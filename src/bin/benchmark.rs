@@ -15,7 +15,8 @@ use ow_gameplay::handling::{FourWheelVehicle, HandlingConfig};
 use ow_gameplay::script::{ScriptManager, ScriptYield};
 use ow_world::streaming::{SectorId, StreamingBudget, StreamingConfig, StreamingManager, WorldChunk};
 use ow_net::{
-    plan_packets, EntityKind, EntityState, InterestConfig, ReplicationConfig, Snapshot,
+    plan_packets, EntityKind, EntityState, InterestConfig, LinkConfig, Loopback, ReliableChannelConfig,
+    ReplicationConfig, Snapshot,
 };
 use ow_world::environment::EnvironmentSystem;
 use ow_world::camera::OrbitCameraRig;
@@ -96,6 +97,7 @@ fn main() {
     if want("scripts") { bench_scripts(); }
     if want("jobs") { bench_jobs(); }
     if want("net") { bench_net(); }
+    if want("transport") { bench_transport(); }
     if want("deferred") { bench_deferred(); }
     if want("audio") { bench_audio(); }
     if want("navigation") { bench_navigation(); }
@@ -558,6 +560,53 @@ fn bench_net() {
     );
     assert_eq!(known.len(), ENTITIES as usize);
     assert!(steady.bytes < initial.bytes);
+}
+
+fn bench_transport() {
+    bench_section("Reliable Datagram Transport (ow-net)");
+
+    let mut loopback = Loopback::new(
+        ReliableChannelConfig::default(),
+        LinkConfig {
+            latency: 0.02,
+            jitter: 0.005,
+            loss: 0.05,
+            duplicate: 0.02,
+            reorder: 0.01,
+        },
+        0x5EED,
+    );
+    const MESSAGES: usize = 500;
+    let payload = vec![0xA5u8; 200];
+    for _ in 0..MESSAGES {
+        loopback.client.queue(payload.clone()).unwrap();
+    }
+
+    let t0 = Instant::now();
+    let mut delivered = 0usize;
+    for _ in 0..2_000 {
+        loopback.step(1.0 / 120.0);
+        delivered += loopback.server.take_delivered().len();
+        if delivered == MESSAGES {
+            break;
+        }
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    assert_eq!(delivered, MESSAGES);
+    let stats = loopback.client.stats();
+    println!(
+        "  {} messages x 200B, 5% loss  : {:>7.2} ms wall | {:>8.0} msg/s",
+        MESSAGES,
+        elapsed * 1000.0,
+        MESSAGES as f64 / elapsed.max(1e-9)
+    );
+    println!(
+        "  datagrams sent={} retrans={} acked={} dropped={}",
+        stats.sent,
+        stats.retransmitted,
+        stats.acked,
+        loopback.link.stats().dropped
+    );
 }
 
 fn bench_deferred() {

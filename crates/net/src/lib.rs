@@ -10,15 +10,22 @@
 //! Socket I/O, reliability and encryption belong to the transport layer.
 
 pub mod interest;
+pub mod messages;
 pub mod replication;
 pub mod serialize;
 pub mod snapshot;
 pub mod state;
+pub mod transport;
 
 pub use interest::{filter_snapshot, InterestConfig};
+pub use messages::NetMessage;
 pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
 pub use serialize::{NetError, Reader, Writer};
 pub use snapshot::{BaselineHistory, Delta, EntityDelta, Snapshot};
+pub use transport::{
+    Direction, LinkConfig, LinkStats, Loopback, PacketHeader, ReliableChannel,
+    ReliableChannelConfig, SimulatedLink, TransportError, TransportStats,
+};
 pub use state::{
     dequantize_heading, dequantize_position, dequantize_velocity, quantize_heading,
     quantize_position, quantize_velocity, EntityFlags, EntityKind, EntityState, FIELD_ALL,

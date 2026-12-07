@@ -295,5 +295,10 @@ lighting + SSAO **15.2 ms**, post (bloom/tonemap/FXAA) **28.5 ms**, for a total 
 these numbers describe the software path's headroom, not a like-for-like GPU
 comparison.
 
+Reliable transport (`benchmark transport`, `ow-net`): 500 messages of 200 bytes
+over a link with 5% loss, 2% duplication, jitter and reordering were all
+delivered in **0.84 ms** of wall time; the run sent 1,194 datagrams (694
+retransmissions) and the simulated link dropped 61.
+
 
 
