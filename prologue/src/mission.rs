@@ -12,6 +12,7 @@
 use ow_math::Vec3;
 
 use crate::actors::{self, ActorState, Companion, Cop, Hostage, Player, PLAYER_HEIGHT, PLAYER_RADIUS};
+use crate::assets::AssetLibrary;
 use crate::audio::Sound;
 use crate::camera::{CameraMode, CameraRig};
 use crate::collision::{self, dist_xz, ray_capsule};
@@ -1205,15 +1206,30 @@ impl Mission {
         }
     }
 
-    pub fn build_actors(&self, out: &mut MeshBuf) {
-        self.player.actor.build_body(out, 1.8);
-        self.trevor.actor.build_body(out, 1.8);
-        self.brad.actor.build_body(out, 1.8);
+    pub fn build_actors(
+        &self,
+        out: &mut MeshBuf,
+        mut skinned: Option<&mut AssetLibrary>,
+        viewer: Vec3,
+        max_skinned: usize,
+    ) {
+        let mut budget = max_skinned;
+        let mut draw = |actor: &crate::actors::Actor, out: &mut MeshBuf, budget: &mut usize| {
+            let near = (actor.feet - viewer).length_squared() <= 60.0 * 60.0;
+            if near && *budget > 0 && actor.try_build_animated(out, &mut skinned, 1.8) {
+                *budget -= 1;
+                return;
+            }
+            actor.build_body(out, 1.8);
+        };
+        draw(&self.player.actor, out, &mut budget);
+        draw(&self.trevor.actor, out, &mut budget);
+        draw(&self.brad.actor, out, &mut budget);
         for h in &self.hostages {
-            h.actor.build_body(out, 1.8);
+            draw(&h.actor, out, &mut budget);
         }
         for c in &self.cops {
-            c.actor.build_body(out, 1.8);
+            draw(&c.actor, out, &mut budget);
         }
     }
 }

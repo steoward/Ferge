@@ -401,8 +401,13 @@ impl App {
     // -- Frame pieces ------------------------------------------------------
 
     fn build_dynamic_geometry(&mut self) {
+        self.mission.build_actors(
+            &mut self.renderer.dyn_actors,
+            Some(&mut self.assets),
+            self.camera.pos,
+            4,
+        );
         let assets = &self.assets;
-        self.mission.build_actors(&mut self.renderer.dyn_actors);
         self.mission
             .car
             .build(&mut self.renderer.dyn_actors, Some(assets));

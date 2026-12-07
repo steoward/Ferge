@@ -18,10 +18,13 @@ pub mod ik;
 pub mod skinning;
 pub mod blend_tree;
 
-pub use skeleton::{Skeleton, Bone, BoneFlags};
+pub use skeleton::{local_to_model, Skeleton, Bone, BoneFlags, NO_PARENT};
 pub use track::{Keyframe, VectorTrack, QuaternionTrack, TransformTrack, Interpolation};
 pub use clip::{AnimationClip, ClipSample};
 pub use blend::{Pose, pose_blend, pose_additive, cross_fade};
 pub use ik::{solve_two_bone_ik, aim_constraint};
-pub use skinning::{compute_skinning_matrices, pack_skinning_matrices_flat, apply_skinning, Skin};
+pub use skinning::{
+    compute_skinning_matrices, decompose_matrix, pack_skinning_matrices_flat, apply_skinning,
+    apply_skinning_normals, apply_skinning_positions, VertexInfluences, Skin,
+};
 pub use blend_tree::{BlendNode, BlendTree, Blend1D, Blend2D, evaluate};

@@ -135,6 +135,7 @@ src/
   collision.rs   كبسولة ضد AABB، ray tests
   camera.rs      شخص ثالث / تصويب / مركبة / سينمائي
   render.rs      VBO ثابت للمستوى + ديناميكي للفاعلين
+  skinned.rs     تحريك هيكلي: GLB -> Skeleton/Clip/Skin من ow-animation + skinning على CPU
   hud.rs         خط 5×7، هدف المهمة، النتائج
   fx.rs          ثلج، وميض، انفجارات، دم
   audio.rs       winmm PlaySoundW (no-op رشيق عند الغياب)
@@ -143,6 +144,16 @@ src/
 
 الخطوة الزمنية ثابتة (`FIXED_DT = 1/60`) وكل الأنظمة تفترضها، فالسلوك حتمي
 و`--smoke` يعطي النتيجة نفسها في كل تشغيل.
+
+### التحريك الهيكلي
+
+عند توفر مقاطع GLB المحلية (`game/assets/animations/*.glb` أو
+`prologue/assets/local/animations`)، يحمّل `skinned.rs` ستة مقاطع: هيكل Mixamo
+بـ65 عظمة، mesh بنحو 15.9 ألف رأس، ومقطع حركة واحد بمدة 3.96 ثانية لكل ملف. يُحوَّل
+ذلك إلى أنواع `ow-animation` الأصلية (`Skeleton` و`AnimationClip` و`Skin`)، وكل إطار
+يُعاين الـclip، يحسب مصفوفات الـskinning، يطبّق Linear Blend Skinning على CPU، ثم
+يمرّر الناتج إلى نفس مسار الرسم الديناميكي. أقرب أربع شخصيات فقط (ضمن 60م) تُحرَّك
+هيكليًا، والباقي يبقى إجرائيًا؛ وغياب الأصول يعيد الحركة الإجرائية بالكامل.
 
 ---
 
@@ -171,13 +182,18 @@ cargo test -p ferge-prologue --test smoke_render -- --ignored --nocapture
 لـ60 هرتز). المستوى يُبنى في VBO ثابت مرة واحدة، ويُعاد بناؤه فقط عند فتح الخزنة
 (`MissionEvent::LevelDirty`).
 
+بعد إضافة التحريك الهيكلي (skinning على CPU لأقرب 4 شخصيات): نفس التشغيل عند
+640×480 استغرق **62.6 ثانية** في release. الرقمان ليسا مقارنة مباشرة (دقة مختلفة)،
+لكنهما يوضحان كلفة skinning على CPU. في debug: **181 ثانية** مع ميزانية LOD مقابل
+**333 ثانية** بدونها.
+
 ---
 
 ## القيود
 
 - **Windows فقط** حاليًا (Win32 + WGL).
 - الصوت: مزج برمجي متعدد الأصوات مع تموضع ثلاثي الأبعاد وتلاشٍ حسب المسافة، يُشغَّل عبر `waveOut` من `winmm`.
-- الحركة إجرائية (لا هيكل عظمي متحرك) — الأجزاء تتحرك ككتل.
+- التحريك الهيكلي يُحمَّل من مقاطع GLB محلية عند توفرها (skinning على CPU لأقرب 4 شخصيات)؛ وإلا تُرسم الأجزاء الإجرائية.
 - لا توجد حيوانات أو مرور عام؛ البلدة خلفية ساكنة.
 
 ---
@@ -250,6 +266,17 @@ bakes each material colour into a `Col` FLOAT_COLOR attribute, and exports
 through `ferge_gta_pipeline.export_gta_glb(basis="ferge")`. The manifest is
 validated by `assets/schema/level.schema.json`.
 
+## Skeletal Animation
+
+When local GLB clips exist (`game/assets/animations/*.glb` or
+`prologue/assets/local/animations`), `skinned.rs` loads six of them: a 65-joint
+Mixamo skeleton, a ~15.9k-vertex mesh and one 3.96 s clip per file. They are
+converted into the engine's own `ow-animation` types (`Skeleton`,
+`AnimationClip`, `Skin`); every frame samples the clip, computes skinning
+matrices, applies CPU linear-blend skinning and feeds the result into the
+existing dynamic draw path. Only the nearest four actors (within 60 m) are
+skinned; the rest stay procedural, and missing assets fall back completely.
+
 ## Tests
 
 ```bash
@@ -264,8 +291,13 @@ finishes in 41 s, ≈13 ms/frame at 1280×720 including start-up, inside the
 16.6 ms budget for 60 Hz. Static geometry is uploaded to one VBO once and
 rebuilt only when the vault opens.
 
+With skeletal animation (CPU skinning of the nearest four actors) the same run
+at 640×480 takes **62.6 s** in release. The two figures use different
+resolutions, so they are indicative rather than a direct comparison; in debug
+the LOD budget brings the run from **333 s** down to **181 s**.
+
 ## Limitations
 
 Windows only (Win32 + WGL) · software-mixed positional audio through `winmm`
-`waveOut` · procedural (rather than skeletal) character animation · static
-background town.
+`waveOut` · CPU-skinned GLB character animation when local clips exist (nearest
+four actors), procedural blocky poses otherwise · static background town.

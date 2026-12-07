@@ -5,9 +5,11 @@
 
 use ow_math::{Quat, Vec3, Vec4};
 
+use crate::assets::AssetLibrary;
 use crate::collision::{self, Capsule};
 use crate::geom::MeshBuf;
 use crate::level::{Level, MarkerKind};
+use crate::skinned::clip_for_actor;
 use crate::weapons::{has_los, Rng};
 
 pub const PLAYER_RADIUS: f32 = 0.35;
@@ -52,6 +54,8 @@ pub struct Actor {
     pub tint: Vec4,
     /// Animation clock, advanced by speed.
     pub phase: f32,
+    /// Independent clock for skinned clips (seconds).
+    pub anim_clock: f32,
     /// Time until the next AI decision / shot.
     pub cooldown: f32,
     /// Where this actor is trying to go (AI).
@@ -90,6 +94,7 @@ impl Actor {
             model,
             tint: Vec4::ONE,
             phase: 0.0,
+            anim_clock: 0.0,
             cooldown: 0.0,
             target: None,
             aim_yaw: yaw,
@@ -147,6 +152,7 @@ impl Actor {
 
     pub fn tick(&mut self, dt: f32) {
         self.phase += self.speed() * dt * 2.4;
+        self.anim_clock += dt * (0.35 + self.speed() * 0.35);
         self.flash = (self.flash - dt).max(0.0);
         self.flinch = (self.flinch - dt).max(0.0);
         self.cooldown = (self.cooldown - dt).max(0.0);
@@ -190,9 +196,33 @@ impl Actor {
         }
     }
 
-    /// Procedural humanoid pose built from the capsule + phase.
-    pub fn build_body(&self, out: &mut MeshBuf, model_bounds_height: f32) {
+    /// Tries to draw the actor with a skinned GLB clip. Returns `false` when
+    /// no clip/model is available, in which case the caller should fall back
+    /// to [`Self::build_body`]. Down/dead actors always fall back because the
+    /// clips have no death pose.
+    pub fn try_build_animated(
+        &self,
+        out: &mut MeshBuf,
+        skinned: &mut Option<&mut AssetLibrary>,
+        model_bounds_height: f32,
+    ) -> bool {
+        if self.is_down() {
+            return false;
+        }
+        if let Some(library) = skinned.as_mut() {
+            if let Some(clip) = clip_for_actor(self) {
+                if let Some(model) = library.skinned_model_mut(clip) {
+                    model.append_animated(out, self.feet, self.yaw, self.tint, self.anim_clock);
+                    return true;
+                }
+            }
+        }
         let _ = model_bounds_height;
+        false
+    }
+
+    /// Procedural humanoid pose built from the capsule + phase.
+    pub fn build_body(&self, out: &mut MeshBuf, model_bounds_height: f32) {        let _ = model_bounds_height;
         let tint = self.tint;
         let h = PLAYER_HEIGHT;
 

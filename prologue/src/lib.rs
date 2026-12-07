@@ -26,6 +26,7 @@ pub mod level_data;
 pub mod menu;
 pub mod mission;
 pub mod render;
+pub mod skinned;
 pub mod vehicles;
 pub mod weapons;
 

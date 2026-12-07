@@ -23,6 +23,7 @@ ow-physics = { path = "../crates/physics" }
 ow-platform = { path = "../crates/platform" }
 ow-asset = { path = "../crates/asset" }
 ow-audio = { path = "../crates/audio" }
+ow-animation = { path = "../crates/animation" }
 ow-gameplay = { path = "../crates/gameplay" }
 ow-world = { path = "../crates/world" }
 
