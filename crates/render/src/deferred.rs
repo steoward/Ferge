@@ -244,8 +244,7 @@ impl ShadowMap {
             for dx in -1..=1 {
                 let sx = x + dx;
                 let sy = y + dy;
-                let inside =
-                    sx >= 0 && sy >= 0 && sx < self.size as i32 && sy < self.size as i32;
+                let inside = sx >= 0 && sy >= 0 && sx < self.size as i32 && sy < self.size as i32;
                 if !inside || depth - bias <= self.get(sx as u32, sy as u32) {
                     lit_samples += 1;
                 }
@@ -407,50 +406,67 @@ impl DeferredFrame {
 
         let light_view_proj = shadow.light_view_proj;
         let size = shadow.size as usize;
-        renderer.for_each_object(|mesh, _, transform| {
-            let vertices = &mesh.vertex_buffer.vertices;
-            let indices = &mesh.index_buffer.indices;
-            let triangles = if indices.is_empty() {
-                vertices.len() / 3
-            } else {
-                indices.len() / 3
-            };
-            for t in 0..triangles {
-                let (i0, i1, i2) = if indices.is_empty() {
-                    (t * 3, t * 3 + 1, t * 3 + 2)
-                } else {
-                    (indices[t * 3] as usize, indices[t * 3 + 1] as usize, indices[t * 3 + 2] as usize)
-                };
-                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
-                    continue;
-                }
-                let world = |v: &Vertex| transform.transform_point(v.position);
-                let project = |p: Vec3| -> Option<(Vec3, f32)> {
-                    let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
-                    if clip.w <= 1.0e-5 {
-                        return None;
-                    }
-                    let inv = 1.0 / clip.w;
-                    let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
-                    let depth = (ndc.z + 1.0) * 0.5;
-                    if !(0.0..=1.0).contains(&depth) {
-                        return None;
-                    }
-                    Some((
-                        Vec3::new(
-                            (ndc.x + 1.0) * 0.5 * size as f32,
-                            (1.0 - ndc.y) * 0.5 * size as f32,
-                            depth,
-                        ),
-                        depth,
-                    ))
-                };
-                let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) =
-                    (project(world(&vertices[i0])), project(world(&vertices[i1])), project(world(&vertices[i2])))
-                else {
-                    continue;
-                };
-                raster_depth_triangle(&mut shadow, s0, s1, s2, [d0, d1, d2]);
+        let bands = worker_bands().min(size);
+        let chunk = size.div_ceil(bands);
+        let mut parts: Vec<&mut [f32]> = shadow.depth.chunks_mut(chunk * size).collect();
+        std::thread::scope(|scope| {
+            for (band, part) in parts.drain(..).enumerate() {
+                let first_row = band * chunk;
+                scope.spawn(move || {
+                    renderer.for_each_object(|mesh, _, transform| {
+                        let vertices = &mesh.vertex_buffer.vertices;
+                        let indices = &mesh.index_buffer.indices;
+                        let triangles = if indices.is_empty() {
+                            vertices.len() / 3
+                        } else {
+                            indices.len() / 3
+                        };
+                        for t in 0..triangles {
+                            let (i0, i1, i2) = if indices.is_empty() {
+                                (t * 3, t * 3 + 1, t * 3 + 2)
+                            } else {
+                                (
+                                    indices[t * 3] as usize,
+                                    indices[t * 3 + 1] as usize,
+                                    indices[t * 3 + 2] as usize,
+                                )
+                            };
+                            if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len()
+                            {
+                                continue;
+                            }
+                            let world = |v: &Vertex| transform.transform_point(v.position);
+                            let project = |p: Vec3| -> Option<(Vec3, f32)> {
+                                let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
+                                if clip.w <= 1.0e-5 {
+                                    return None;
+                                }
+                                let inv = 1.0 / clip.w;
+                                let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
+                                let depth = (ndc.z + 1.0) * 0.5;
+                                if !(0.0..=1.0).contains(&depth) {
+                                    return None;
+                                }
+                                Some((
+                                    Vec3::new(
+                                        (ndc.x + 1.0) * 0.5 * size as f32,
+                                        (1.0 - ndc.y) * 0.5 * size as f32,
+                                        depth,
+                                    ),
+                                    depth,
+                                ))
+                            };
+                            let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) = (
+                                project(world(&vertices[i0])),
+                                project(world(&vertices[i1])),
+                                project(world(&vertices[i2])),
+                            ) else {
+                                continue;
+                            };
+                            raster_depth_triangle(part, size, first_row, s0, s1, s2, [d0, d1, d2]);
+                        }
+                    });
+                });
             }
         });
     }
@@ -466,59 +482,106 @@ impl DeferredFrame {
         gbuffer.clear();
         let width = gbuffer.width as usize;
         let height = gbuffer.height as usize;
+        let bands = worker_bands().min(height);
+        let chunk = height.div_ceil(bands);
 
-        renderer.for_each_object(|mesh, material, transform| {
-            let base_color = material.map_or(Vec4::ONE, |m| m.base_color);
-            let roughness = material.map_or(0.5, |m| m.roughness);
-            let metallic = material.map_or(0.0, |m| m.metallic);
-            let mvp = view_proj * transform;
-            let vertices = &mesh.vertex_buffer.vertices;
-            let indices = &mesh.index_buffer.indices;
-            let triangles = if indices.is_empty() {
-                vertices.len() / 3
-            } else {
-                indices.len() / 3
-            };
+        let gb: &mut GBuffer = &mut gbuffer;
+        let depth_parts = gb.depth.depth.chunks_mut(chunk * width);
+        let albedo_parts = gb.albedo.pixels.chunks_mut(chunk * width);
+        let normal_parts = gb.normal.pixels.chunks_mut(chunk * width);
+        let position_parts = gb.position.pixels.chunks_mut(chunk * width);
+        std::thread::scope(|scope| {
+            let parts = depth_parts
+                .zip(albedo_parts)
+                .zip(normal_parts)
+                .zip(position_parts)
+                .enumerate();
+            for (band, (((depth_buf, albedo_buf), normal_buf), position_buf)) in parts {
+                let first_row = band * chunk;
+                let rows = depth_buf.len() / width;
+                scope.spawn(move || {
+                    renderer.for_each_object(|mesh, material, transform| {
+                        let base_color = material.map_or(Vec4::ONE, |m| m.base_color);
+                        let roughness = material.map_or(0.5, |m| m.roughness);
+                        let metallic = material.map_or(0.0, |m| m.metallic);
+                        let mvp = view_proj * transform;
+                        let vertices = &mesh.vertex_buffer.vertices;
+                        let indices = &mesh.index_buffer.indices;
+                        let triangles = if indices.is_empty() {
+                            vertices.len() / 3
+                        } else {
+                            indices.len() / 3
+                        };
 
-            for t in 0..triangles {
-                let (i0, i1, i2) = if indices.is_empty() {
-                    (t * 3, t * 3 + 1, t * 3 + 2)
-                } else {
-                    (indices[t * 3] as usize, indices[t * 3 + 1] as usize, indices[t * 3 + 2] as usize)
-                };
-                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
-                    continue;
-                }
-                let (Some(p0), Some(p1), Some(p2)) = (
-                    project_vertex(&vertices[i0], &mvp, &transform, width as f32, height as f32),
-                    project_vertex(&vertices[i1], &mvp, &transform, width as f32, height as f32),
-                    project_vertex(&vertices[i2], &mvp, &transform, width as f32, height as f32),
-                ) else {
-                    continue;
-                };
+                        for t in 0..triangles {
+                            let (i0, i1, i2) = if indices.is_empty() {
+                                (t * 3, t * 3 + 1, t * 3 + 2)
+                            } else {
+                                (
+                                    indices[t * 3] as usize,
+                                    indices[t * 3 + 1] as usize,
+                                    indices[t * 3 + 2] as usize,
+                                )
+                            };
+                            if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len()
+                            {
+                                continue;
+                            }
+                            let (Some(p0), Some(p1), Some(p2)) = (
+                                project_vertex(
+                                    &vertices[i0],
+                                    &mvp,
+                                    &transform,
+                                    width as f32,
+                                    height as f32,
+                                ),
+                                project_vertex(
+                                    &vertices[i1],
+                                    &mvp,
+                                    &transform,
+                                    width as f32,
+                                    height as f32,
+                                ),
+                                project_vertex(
+                                    &vertices[i2],
+                                    &mvp,
+                                    &transform,
+                                    width as f32,
+                                    height as f32,
+                                ),
+                            ) else {
+                                continue;
+                            };
 
-                raster_triangle(width, height, &p0, &p1, &p2, |frag| {
-                    if !gbuffer.depth.test_and_set(frag.x, frag.y, frag.depth) {
-                        return;
-                    }
-                    let albedo = Vec4::new(
-                        base_color.x * frag.color.x,
-                        base_color.y * frag.color.y,
-                        base_color.z * frag.color.z,
-                        roughness,
-                    );
-                    let normal = frag.normal.normalize();
-                    gbuffer.albedo.set(frag.x, frag.y, albedo);
-                    gbuffer.normal.set(
-                        frag.x,
-                        frag.y,
-                        Vec4::new(normal.x, normal.y, normal.z, metallic),
-                    );
-                    gbuffer.position.set(
-                        frag.x,
-                        frag.y,
-                        Vec4::new(frag.world.x, frag.world.y, frag.world.z, 1.0),
-                    );
+                            raster_triangle(
+                                width,
+                                height,
+                                first_row..first_row + rows,
+                                &p0,
+                                &p1,
+                                &p2,
+                                |frag| {
+                                    let local = frag.y as usize - first_row;
+                                    let index = local * width + frag.x as usize;
+                                    if frag.depth >= depth_buf[index] {
+                                        return;
+                                    }
+                                    depth_buf[index] = frag.depth;
+                                    albedo_buf[index] = Vec4::new(
+                                        base_color.x * frag.color.x,
+                                        base_color.y * frag.color.y,
+                                        base_color.z * frag.color.z,
+                                        roughness,
+                                    );
+                                    let normal = frag.normal.normalize();
+                                    normal_buf[index] =
+                                        Vec4::new(normal.x, normal.y, normal.z, metallic);
+                                    position_buf[index] =
+                                        Vec4::new(frag.world.x, frag.world.y, frag.world.z, 1.0);
+                                },
+                            );
+                        }
+                    });
                 });
             }
         });
@@ -541,68 +604,67 @@ impl DeferredFrame {
         let gb: &GBuffer = &gbuffer;
         let sh: &ShadowMap = &shadow;
         let shade = |x: usize, y: usize, index: usize, depth: f32| -> Vec4 {
-                let albedo4 = gb.albedo.pixels[index];
-                let normal4 = gb.normal.pixels[index];
-                let position4 = gb.position.pixels[index];
-                let albedo = albedo4.xyz();
-                let roughness = albedo4.w.clamp(0.05, 1.0);
-                let metallic = normal4.w.clamp(0.0, 1.0);
-                let mut normal = normal4.xyz();
-                if normal.length_squared() < 1.0e-6 {
-                    normal = Vec3::UP;
-                } else {
-                    normal = normal.normalize();
+            let albedo4 = gb.albedo.pixels[index];
+            let normal4 = gb.normal.pixels[index];
+            let position4 = gb.position.pixels[index];
+            let albedo = albedo4.xyz();
+            let roughness = albedo4.w.clamp(0.05, 1.0);
+            let metallic = normal4.w.clamp(0.0, 1.0);
+            let mut normal = normal4.xyz();
+            if normal.length_squared() < 1.0e-6 {
+                normal = Vec3::UP;
+            } else {
+                normal = normal.normalize();
+            }
+            let world = position4.xyz();
+            let view = (eye - world).normalize();
+            let shininess = 2.0 / (roughness * roughness * roughness * roughness).max(1.0e-4) - 2.0;
+            let spec_intensity = (0.04 + metallic * 0.5) * shininess / (shininess + 8.0);
+
+            let mut color = albedo * 0.04;
+            for light in &lights {
+                if !light.enabled {
+                    continue;
                 }
-                let world = position4.xyz();
-                let view = (eye - world).normalize();
-                let shininess =
-                    2.0 / (roughness * roughness * roughness * roughness).max(1.0e-4) - 2.0;
-                let spec_intensity = (0.04 + metallic * 0.5) * shininess / (shininess + 8.0);
-
-                let mut color = albedo * 0.04;
-                for light in &lights {
-                    if !light.enabled {
-                        continue;
-                    }
-                    let (to_light, attenuation) = match light.light_type {
-                        LightType::Directional => ((-light.direction).normalize(), 1.0),
-                        LightType::Point => {
-                            let delta = light.position - world;
-                            let distance = delta.length();
-                            if distance >= light.range || distance < 1.0e-5 {
-                                continue;
-                            }
-                            let falloff = 1.0 - distance / light.range;
-                            (delta / distance, falloff * falloff)
+                let (to_light, attenuation) = match light.light_type {
+                    LightType::Directional => ((-light.direction).normalize(), 1.0),
+                    LightType::Point => {
+                        let delta = light.position - world;
+                        let distance = delta.length();
+                        if distance >= light.range || distance < 1.0e-5 {
+                            continue;
                         }
-                        LightType::Spot => {
-                            let delta = light.position - world;
-                            let distance = delta.length();
-                            if distance >= light.range || distance < 1.0e-5 {
-                                continue;
-                            }
-                            let direction = delta / distance;
-                            let axis = light.direction.normalize();
-                            let cos_angle = (-direction).dot(&axis);
-                            let outer = light.outer_cone_angle.to_radians().cos();
-                            let inner = light.inner_cone_angle.to_radians().cos();
-                            if cos_angle <= outer {
-                                continue;
-                            }
-                            let cone = ((cos_angle - outer) / (inner - outer).max(1.0e-4)).clamp(0.0, 1.0);
-                            let falloff = 1.0 - distance / light.range;
-                            (direction, falloff * falloff * cone)
-                        }
-                        LightType::Area => continue,
-                    };
-
-                    let n_dot_l = normal.dot(&to_light).max(0.0);
-                    if n_dot_l <= 0.0 {
-                        continue;
+                        let falloff = 1.0 - distance / light.range;
+                        (delta / distance, falloff * falloff)
                     }
-                    let shadow_factor = if light.cast_shadows
-                        && light.light_type == LightType::Directional
-                    {
+                    LightType::Spot => {
+                        let delta = light.position - world;
+                        let distance = delta.length();
+                        if distance >= light.range || distance < 1.0e-5 {
+                            continue;
+                        }
+                        let direction = delta / distance;
+                        let axis = light.direction.normalize();
+                        let cos_angle = (-direction).dot(&axis);
+                        let outer = light.outer_cone_angle.to_radians().cos();
+                        let inner = light.inner_cone_angle.to_radians().cos();
+                        if cos_angle <= outer {
+                            continue;
+                        }
+                        let cone =
+                            ((cos_angle - outer) / (inner - outer).max(1.0e-4)).clamp(0.0, 1.0);
+                        let falloff = 1.0 - distance / light.range;
+                        (direction, falloff * falloff * cone)
+                    }
+                    LightType::Area => continue,
+                };
+
+                let n_dot_l = normal.dot(&to_light).max(0.0);
+                if n_dot_l <= 0.0 {
+                    continue;
+                }
+                let shadow_factor =
+                    if light.cast_shadows && light.light_type == LightType::Directional {
                         if sh.is_lit(world + normal * 0.02, light.shadow_bias) {
                             1.0
                         } else {
@@ -611,42 +673,46 @@ impl DeferredFrame {
                     } else {
                         1.0
                     };
-                    if shadow_factor <= 0.0 {
-                        continue;
-                    }
-
-                    let half = (to_light + view).normalize();
-                    let specular = normal.dot(&half).max(0.0).powf(shininess) * spec_intensity;
-
-                    let radiance = light.color * light.intensity * attenuation * shadow_factor;
-                    let contribution = albedo * n_dot_l + Vec3::splat(specular * n_dot_l);
-                    color += Vec3::new(
-                        contribution.x * radiance.x,
-                        contribution.y * radiance.y,
-                        contribution.z * radiance.z,
-                    );
+                if shadow_factor <= 0.0 {
+                    continue;
                 }
 
-                if use_ssao {
-                    color *= ssao(gb, x as u32, y as u32, depth);
-                }
-                Vec4::new(color.x, color.y, color.z, 1.0)
+                let half = (to_light + view).normalize();
+                let specular = normal.dot(&half).max(0.0).powf(shininess) * spec_intensity;
+
+                let radiance = light.color * light.intensity * attenuation * shadow_factor;
+                let contribution = albedo * n_dot_l + Vec3::splat(specular * n_dot_l);
+                color += Vec3::new(
+                    contribution.x * radiance.x,
+                    contribution.y * radiance.y,
+                    contribution.z * radiance.z,
+                );
+            }
+
+            if use_ssao {
+                color *= ssao(gb, x as u32, y as u32, depth);
+            }
+            Vec4::new(color.x, color.y, color.z, 1.0)
         };
 
-        parallel_bands(&mut out.pixels, worker_bands().min(height), |_, offset, part| {
-            let first_row = offset / width;
-            for (local_row, row) in part.chunks_mut(width).enumerate() {
-                let y = first_row + local_row;
-                for (x, slot) in row.iter_mut().enumerate() {
-                    let index = y * width + x;
-                    let depth = gb.depth.depth[index];
-                    if depth >= 1.0 {
-                        continue;
+        parallel_bands(
+            &mut out.pixels,
+            worker_bands().min(height),
+            |_, offset, part| {
+                let first_row = offset / width;
+                for (local_row, row) in part.chunks_mut(width).enumerate() {
+                    let y = first_row + local_row;
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        let index = y * width + x;
+                        let depth = gb.depth.depth[index];
+                        if depth >= 1.0 {
+                            continue;
+                        }
+                        *slot = shade(x, y, index, depth);
                     }
-                    *slot = shade(x, y, index, depth);
                 }
-            }
-        });
+            },
+        );
     }
 
     // -- Post process ------------------------------------------------------
@@ -723,8 +789,7 @@ impl DeferredFrame {
                     let dy = (y as f32 / height as f32 - 0.5) * 2.0;
                     for (x, pixel) in row.iter_mut().enumerate() {
                         let dx = (x as f32 / width as f32 - 0.5) * 2.0;
-                        let falloff =
-                            (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
+                        let falloff = (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
                         *pixel = *pixel * falloff;
                     }
                 }
@@ -818,16 +883,19 @@ fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 fn raster_triangle(
     width: usize,
     height: usize,
+    rows: std::ops::Range<usize>,
     v0: &Projected,
     v1: &Projected,
     v2: &Projected,
     mut fragment: impl FnMut(Fragment),
 ) {
+    let rows_end = rows.end.min(height);
+    if rows.start >= rows_end {
+        return;
+    }
     let (a, mut b, mut c) = (*v0, *v1, *v2);
     let mut area = edge(
-        a.screen.x, a.screen.y,
-        b.screen.x, b.screen.y,
-        c.screen.x, c.screen.y,
+        a.screen.x, a.screen.y, b.screen.x, b.screen.y, c.screen.x, c.screen.y,
     );
     if area < 0.0 {
         std::mem::swap(&mut b, &mut c);
@@ -838,9 +906,27 @@ fn raster_triangle(
     }
 
     let min_x = a.screen.x.min(b.screen.x).min(c.screen.x).floor().max(0.0) as i32;
-    let max_x = a.screen.x.max(b.screen.x).max(c.screen.x).ceil().min(width as f32 - 1.0) as i32;
-    let min_y = a.screen.y.min(b.screen.y).min(c.screen.y).floor().max(0.0) as i32;
-    let max_y = a.screen.y.max(b.screen.y).max(c.screen.y).ceil().min(height as f32 - 1.0) as i32;
+    let max_x = a
+        .screen
+        .x
+        .max(b.screen.x)
+        .max(c.screen.x)
+        .ceil()
+        .min(width as f32 - 1.0) as i32;
+    let min_y = a
+        .screen
+        .y
+        .min(b.screen.y)
+        .min(c.screen.y)
+        .floor()
+        .max(rows.start as f32) as i32;
+    let max_y = a
+        .screen
+        .y
+        .max(b.screen.y)
+        .max(c.screen.y)
+        .ceil()
+        .min(rows_end as f32 - 1.0) as i32;
     if min_x > max_x || min_y > max_y {
         return;
     }
@@ -867,18 +953,15 @@ fn raster_triangle(
                 continue;
             }
             let denom = 1.0 / inv_w;
-            let world = (a.world * (b0 * a.inv_w)
-                + b.world * (b1 * b.inv_w)
-                + c.world * (b2 * c.inv_w))
-                * denom;
-            let normal = (a.normal * (b0 * a.inv_w)
-                + b.normal * (b1 * b.inv_w)
-                + c.normal * (b2 * c.inv_w))
-                * denom;
-            let color = (a.color * (b0 * a.inv_w)
-                + b.color * (b1 * b.inv_w)
-                + c.color * (b2 * c.inv_w))
-                * denom;
+            let world =
+                (a.world * (b0 * a.inv_w) + b.world * (b1 * b.inv_w) + c.world * (b2 * c.inv_w))
+                    * denom;
+            let normal =
+                (a.normal * (b0 * a.inv_w) + b.normal * (b1 * b.inv_w) + c.normal * (b2 * c.inv_w))
+                    * denom;
+            let color =
+                (a.color * (b0 * a.inv_w) + b.color * (b1 * b.inv_w) + c.color * (b2 * c.inv_w))
+                    * denom;
             fragment(Fragment {
                 x: x as u32,
                 y: y as u32,
@@ -891,13 +974,30 @@ fn raster_triangle(
     }
 }
 
+/// Rasterises one triangle into a row band of a shadow map.
+///
+/// `depth_buffer` starts at `first_row` and holds `depth_buffer.len() / size`
+/// rows; each band owns disjoint rows, so bands can run concurrently.
+#[allow(clippy::too_many_arguments)]
 fn raster_depth_triangle(
-    shadow: &mut ShadowMap,
+    depth_buffer: &mut [f32],
+    size: usize,
+    first_row: usize,
     s0: Vec3,
     s1: Vec3,
     s2: Vec3,
     depths: [f32; 3],
 ) {
+    if size == 0 {
+        return;
+    }
+    let rows = depth_buffer.len() / size;
+    if rows == 0 {
+        return;
+    }
+    let row_start = first_row as i32;
+    let row_end = (first_row + rows) as i32 - 1;
+
     let (a, mut b, mut c) = (s0, s1, s2);
     let (da, mut db, mut dc) = (depths[0], depths[1], depths[2]);
     let mut area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
@@ -909,15 +1009,16 @@ fn raster_depth_triangle(
     if area < 1.0e-6 {
         return;
     }
-    let size = shadow.size as i32;
+    let size_i = size as i32;
     let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
-    let max_x = a.x.max(b.x).max(c.x).ceil().min(size as f32 - 1.0) as i32;
-    let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
-    let max_y = a.y.max(b.y).max(c.y).ceil().min(size as f32 - 1.0) as i32;
+    let max_x = a.x.max(b.x).max(c.x).ceil().min(size_i as f32 - 1.0) as i32;
+    let min_y = a.y.min(b.y).min(c.y).floor().max(row_start as f32) as i32;
+    let max_y = a.y.max(b.y).max(c.y).ceil().min(row_end as f32) as i32;
     if min_x > max_x || min_y > max_y {
         return;
     }
     for y in min_y..=max_y {
+        let base = (y as usize - first_row) * size;
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
@@ -928,7 +1029,13 @@ fn raster_depth_triangle(
                 continue;
             }
             let depth = (w0 * da + w1 * db + w2 * dc) / area;
-            shadow.test_and_set(x as u32, y as u32, depth);
+            if !(0.0..=1.0).contains(&depth) {
+                continue;
+            }
+            let index = base + x as usize;
+            if depth < depth_buffer[index] {
+                depth_buffer[index] = depth;
+            }
         }
     }
 }
@@ -1077,7 +1184,16 @@ fn hash01(x: u32, y: u32) -> f32 {
 }
 
 fn ssao(gbuffer: &GBuffer, x: u32, y: u32, depth: f32) -> f32 {
-    let offsets = [(2i32, 0), (-2, 0), (0, 2), (0, -2), (2, 2), (-2, -2), (2, -2), (-2, 2)];
+    let offsets = [
+        (2i32, 0),
+        (-2, 0),
+        (0, 2),
+        (0, -2),
+        (2, 2),
+        (-2, -2),
+        (2, -2),
+        (-2, 2),
+    ];
     let mut occluded = 0;
     for (dx, dy) in offsets {
         let sx = x as i32 + dx;
@@ -1119,8 +1235,7 @@ mod tests {
         let mut camera =
             Camera::new_perspective(Vec3::new(0.0, 0.0, 5.0), 60f32.to_radians(), 0.1, 100.0);
         camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
-        camera.projection_matrix =
-            Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        camera.projection_matrix = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
         camera
     }
 
@@ -1133,9 +1248,8 @@ mod tests {
         });
         renderer.add_camera(camera());
         let mesh = renderer.register_mesh(quad_mesh(1.0));
-        let material = renderer.register_material(
-            Material::new("red").with_base_color(Vec4::new(1.0, 0.0, 0.0, 1.0)),
-        );
+        let material = renderer
+            .register_material(Material::new("red").with_base_color(Vec4::new(1.0, 0.0, 0.0, 1.0)));
         renderer.add_object(RenderObject::new(mesh, Mat4::identity()).with_material(material));
         renderer.add_light(
             Light::new("key", LightType::Directional)
@@ -1213,10 +1327,7 @@ mod tests {
     fn post_process_tonemaps_hdr_into_range() {
         let renderer = scene();
         let frame = renderer.deferred_frame();
-        frame
-            .lighting
-            .write()
-            .clear(Vec4::new(8.0, 4.0, 2.0, 1.0));
+        frame.lighting.write().clear(Vec4::new(8.0, 4.0, 2.0, 1.0));
 
         let mut post = PostProcessPass::new();
         post.remove_effect(PostProcessEffect::Bloom);
@@ -1225,8 +1336,14 @@ mod tests {
 
         let pixel = frame.post.read().final_target.get(10, 10);
         assert!(pixel.x <= 1.0 && pixel.y <= 1.0 && pixel.z <= 1.0);
-        assert!(pixel.x > pixel.y && pixel.y > pixel.z, "ordering lost: {pixel:?}");
-        assert!(pixel.x > 0.5, "HDR 8 should survive tone mapping: {pixel:?}");
+        assert!(
+            pixel.x > pixel.y && pixel.y > pixel.z,
+            "ordering lost: {pixel:?}"
+        );
+        assert!(
+            pixel.x > 0.5,
+            "HDR 8 should survive tone mapping: {pixel:?}"
+        );
     }
 
     #[test]
@@ -1247,7 +1364,10 @@ mod tests {
         let neighbour = post.final_target.get(34, 32).x;
         let far = post.final_target.get(0, 0).x;
         assert!(centre > neighbour, "centre {centre} neighbour {neighbour}");
-        assert!(neighbour > far, "bloom must bleed: neighbour {neighbour} far {far}");
+        assert!(
+            neighbour > far,
+            "bloom must bleed: neighbour {neighbour} far {far}"
+        );
         assert!(post.bloom[0].pixels.iter().any(|p| p.x > 0.0));
     }
 
