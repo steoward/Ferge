@@ -1,5 +1,7 @@
 // Gameplay systems: character, vehicle, weapon, ai, quest, world, handling, script
 pub mod handling;
+pub mod rage;
+pub mod save;
 pub mod script;
 
 pub mod character {

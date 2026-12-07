@@ -1,6 +1,7 @@
 pub mod streaming;
 pub mod environment;
 pub mod camera;
+pub mod navigation;
 pub mod population;
 
 pub use streaming::{
@@ -13,6 +14,7 @@ pub use environment::{
 pub use camera::{
     CameraMode, OrbitCameraRig,
 };
+pub use navigation::{NavGrid, NavPath};
 pub use population::{
     RoadNode, RoadLane, RoadNetwork, AmbientVehicle, AmbientPedestrian,
     PopulationConfig, PopulationManager,

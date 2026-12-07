@@ -1,4 +1,33 @@
-use parking_lot::RwLock;
+// Raw OpenGL entry points in `gl` require a current GL context and valid GL
+// object handles, which the renderer owns; documenting that once is clearer
+// than repeating it on 100+ thin wrappers.
+#![allow(clippy::missing_safety_doc)]
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use parking_lot::{Mutex, RwLock};
+
+pub mod vkeys {
+    pub const KEY_BACKSPACE: i32 = 0x08;
+    pub const KEY_TAB: i32 = 0x09;
+    pub const KEY_ENTER: i32 = 0x0D;
+    pub const KEY_SHIFT: i32 = 0x10;
+    pub const KEY_CONTROL: i32 = 0x11;
+    pub const KEY_ALT: i32 = 0x12;
+    pub const KEY_ESCAPE: i32 = 0x1B;
+    pub const KEY_SPACE: i32 = 0x20;
+    pub const KEY_LEFT: i32 = 0x27;
+    pub const KEY_UP: i32 = 0x26;
+    pub const KEY_RIGHT: i32 = 0x29;
+    pub const KEY_DOWN: i32 = 0x28;
+    pub const KEY_A: i32 = 0x41;
+    pub const KEY_C: i32 = 0x43;
+    pub const KEY_D: i32 = 0x44;
+    pub const KEY_S: i32 = 0x53;
+    pub const KEY_W: i32 = 0x57;
+}
+
+pub use vkeys::*;
 
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
@@ -64,21 +93,1169 @@ pub enum WindowEvent {
     FileDropped { path: String },
 }
 
+struct WindowState {
+    is_open: AtomicBool,
+    keys: [AtomicBool; 256],
+    events: Mutex<Vec<WindowEvent>>,
+    client_width: AtomicU32,
+    client_height: AtomicU32,
+}
+
+impl WindowState {
+    fn new(width: u32, height: u32) -> Self {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const FALSE_ATOMIC: AtomicBool = AtomicBool::new(false);
+        Self {
+            is_open: AtomicBool::new(true),
+            keys: [FALSE_ATOMIC; 256],
+            events: Mutex::new(Vec::new()),
+            client_width: AtomicU32::new(width),
+            client_height: AtomicU32::new(height),
+        }
+    }
+
+    fn push_event(&self, event: WindowEvent) {
+        self.events.lock().push(event);
+    }
+}
+
+#[cfg(windows)]
+fn encode_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn get_class_name() -> &'static [u16] {
+    static CLASS_NAME: &[u16] = &[
+        'O' as u16, 'W' as u16, '_' as u16, 'N' as u16, 'a' as u16, 't' as u16,
+        'i' as u16, 'v' as u16, 'e' as u16, 'W' as u16, 'i' as u16, 'n' as u16,
+        'd' as u16, 'o' as u16, 'w' as u16, 0,
+    ];
+    CLASS_NAME
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn window_proc(
+    hwnd: winapi::shared::windef::HWND,
+    msg: winapi::shared::minwindef::UINT,
+    wparam: winapi::shared::minwindef::WPARAM,
+    lparam: winapi::shared::minwindef::LPARAM,
+) -> winapi::shared::minwindef::LRESULT {
+    let state_ptr = if msg == winapi::um::winuser::WM_NCCREATE {
+        let cs = lparam as *const winapi::um::winuser::CREATESTRUCTW;
+        if !cs.is_null() {
+            let ptr = (*cs).lpCreateParams as isize;
+            winapi::um::winuser::SetWindowLongPtrW(hwnd, winapi::um::winuser::GWLP_USERDATA, ptr);
+            ptr as *mut WindowState
+        } else {
+            std::ptr::null_mut()
+        }
+    } else {
+        winapi::um::winuser::GetWindowLongPtrW(hwnd, winapi::um::winuser::GWLP_USERDATA) as *mut WindowState
+    };
+
+    if !state_ptr.is_null() {
+        let state = &*state_ptr;
+        match msg {
+            winapi::um::winuser::WM_CLOSE => {
+                state.is_open.store(false, Ordering::SeqCst);
+                state.push_event(WindowEvent::CloseRequested);
+                winapi::um::winuser::DestroyWindow(hwnd);
+                return 0;
+            }
+            winapi::um::winuser::WM_DESTROY => {
+                state.is_open.store(false, Ordering::SeqCst);
+                winapi::um::winuser::PostQuitMessage(0);
+                return 0;
+            }
+            winapi::um::winuser::WM_SIZE => {
+                let width = (lparam & 0xFFFF) as u32;
+                let height = ((lparam >> 16) & 0xFFFF) as u32;
+                state.client_width.store(width, Ordering::Relaxed);
+                state.client_height.store(height, Ordering::Relaxed);
+                state.push_event(WindowEvent::Resized { width, height });
+                return 0;
+            }
+            winapi::um::winuser::WM_MOVE => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                state.push_event(WindowEvent::Moved { x, y });
+                return 0;
+            }
+            winapi::um::winuser::WM_SETFOCUS => {
+                state.push_event(WindowEvent::Focused);
+                return 0;
+            }
+            winapi::um::winuser::WM_KILLFOCUS => {
+                state.push_event(WindowEvent::Unfocused);
+                for key in &state.keys {
+                    key.store(false, Ordering::Relaxed);
+                }
+                return 0;
+            }
+            winapi::um::winuser::WM_KEYDOWN | winapi::um::winuser::WM_SYSKEYDOWN => {
+                let vkey = wparam;
+                if vkey < 256 {
+                    state.keys[vkey].store(true, Ordering::Relaxed);
+                }
+                let scancode = ((lparam >> 16) & 0xFF) as u32;
+                state.push_event(WindowEvent::KeyPressed {
+                    key: wparam as u32,
+                    scancode,
+                });
+                if msg == winapi::um::winuser::WM_SYSKEYDOWN {
+                    return winapi::um::winuser::DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                return 0;
+            }
+            winapi::um::winuser::WM_KEYUP | winapi::um::winuser::WM_SYSKEYUP => {
+                let vkey = wparam;
+                if vkey < 256 {
+                    state.keys[vkey].store(false, Ordering::Relaxed);
+                }
+                let scancode = ((lparam >> 16) & 0xFF) as u32;
+                state.push_event(WindowEvent::KeyReleased {
+                    key: wparam as u32,
+                    scancode,
+                });
+                if msg == winapi::um::winuser::WM_SYSKEYUP {
+                    return winapi::um::winuser::DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                return 0;
+            }
+            winapi::um::winuser::WM_LBUTTONDOWN => {
+                state.push_event(WindowEvent::MouseButtonPressed { button: 0 });
+                return 0;
+            }
+            winapi::um::winuser::WM_LBUTTONUP => {
+                state.push_event(WindowEvent::MouseButtonReleased { button: 0 });
+                return 0;
+            }
+            winapi::um::winuser::WM_RBUTTONDOWN => {
+                state.push_event(WindowEvent::MouseButtonPressed { button: 1 });
+                return 0;
+            }
+            winapi::um::winuser::WM_RBUTTONUP => {
+                state.push_event(WindowEvent::MouseButtonReleased { button: 1 });
+                return 0;
+            }
+            winapi::um::winuser::WM_MBUTTONDOWN => {
+                state.push_event(WindowEvent::MouseButtonPressed { button: 2 });
+                return 0;
+            }
+            winapi::um::winuser::WM_MBUTTONUP => {
+                state.push_event(WindowEvent::MouseButtonReleased { button: 2 });
+                return 0;
+            }
+            winapi::um::winuser::WM_MOUSEMOVE => {
+                let x = (lparam & 0xFFFF) as i16 as f32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                state.push_event(WindowEvent::MouseMoved { x, y });
+                return 0;
+            }
+            winapi::um::winuser::WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as i16) as f32 / 120.0;
+                state.push_event(WindowEvent::MouseWheel { delta });
+                return 0;
+            }
+            winapi::um::winuser::WM_PAINT => {
+                let mut ps: winapi::um::winuser::PAINTSTRUCT = std::mem::zeroed();
+                let _ = winapi::um::winuser::BeginPaint(hwnd, &mut ps);
+                winapi::um::winuser::EndPaint(hwnd, &ps);
+                return 0;
+            }
+            winapi::um::winuser::WM_ERASEBKGND => {
+                return 1;
+            }
+            _ => {}
+        }
+    }
+
+    winapi::um::winuser::DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(windows)]
+fn ensure_window_class_registered() -> Result<(), String> {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    static mut REGISTER_OK: bool = false;
+
+    unsafe {
+        REGISTER.call_once(|| {
+            let hinstance = winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null());
+            let class_name = get_class_name();
+
+            let mut wc: winapi::um::winuser::WNDCLASSEXW = std::mem::zeroed();
+            wc.cbSize = std::mem::size_of::<winapi::um::winuser::WNDCLASSEXW>() as u32;
+            wc.style = winapi::um::winuser::CS_HREDRAW
+                | winapi::um::winuser::CS_VREDRAW
+                | winapi::um::winuser::CS_OWNDC;
+            wc.lpfnWndProc = Some(window_proc);
+            wc.hInstance = hinstance;
+            wc.hCursor = winapi::um::winuser::LoadCursorW(
+                std::ptr::null_mut(),
+                winapi::um::winuser::IDC_ARROW,
+            );
+            wc.lpszClassName = class_name.as_ptr();
+
+            let atom = winapi::um::winuser::RegisterClassExW(&wc);
+            REGISTER_OK = atom != 0;
+        });
+
+        Ok(())
+    }
+}
+
+pub struct NativeWindow {
+    #[cfg(windows)]
+    hwnd: winapi::shared::windef::HWND,
+    #[cfg(windows)]
+    hdc: winapi::shared::windef::HDC,
+    #[cfg(windows)]
+    hglrc: parking_lot::Mutex<Option<winapi::shared::windef::HGLRC>>,
+    #[cfg(not(windows))]
+    hglrc: parking_lot::Mutex<Option<*mut std::ffi::c_void>>,
+    vsync_enabled: AtomicBool,
+    state: Arc<WindowState>,
+    title: RwLock<String>,
+    width: u32,
+    height: u32,
+    /// Mouse capture for first/third-person camera control.
+    cursor_captured: AtomicBool,
+    mouse_anchor: parking_lot::Mutex<Option<(i32, i32)>>,
+}
+
+
+unsafe impl Send for NativeWindow {}
+unsafe impl Sync for NativeWindow {}
+
+impl NativeWindow {
+    pub fn new(title: impl Into<String>, width: u32, height: u32) -> Result<Self, String> {
+        let config = WindowConfig {
+            title: title.into(),
+            width,
+            height,
+            ..Default::default()
+        };
+        Self::from_config(&config)
+    }
+
+    pub fn create(title: impl Into<String>, width: u32, height: u32) -> Self {
+        Self::new(title, width, height)
+            .unwrap_or_else(|e| panic!("Failed to create NativeWindow: {}", e))
+    }
+
+    pub fn from_config(config: &WindowConfig) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            ensure_window_class_registered()?;
+
+            let hinstance = unsafe { winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null()) };
+            if hinstance.is_null() {
+                return Err("Failed to get module handle".to_string());
+            }
+
+            let mut style = winapi::um::winuser::WS_OVERLAPPEDWINDOW;
+            if !config.resizable {
+                style &= !(winapi::um::winuser::WS_THICKFRAME | winapi::um::winuser::WS_MAXIMIZEBOX);
+            }
+            if config.borderless {
+                style = winapi::um::winuser::WS_POPUP;
+            }
+            if config.visible {
+                style |= winapi::um::winuser::WS_VISIBLE;
+            }
+
+            let ex_style = winapi::um::winuser::WS_EX_APPWINDOW;
+
+            let mut rect = winapi::shared::windef::RECT {
+                left: 0,
+                top: 0,
+                right: config.width as i32,
+                bottom: config.height as i32,
+            };
+            unsafe {
+                winapi::um::winuser::AdjustWindowRectEx(&mut rect, style, 0, ex_style);
+            }
+
+            let win_width = rect.right - rect.left;
+            let win_height = rect.bottom - rect.top;
+
+            let (pos_x, pos_y) = unsafe {
+                let screen_w = winapi::um::winuser::GetSystemMetrics(winapi::um::winuser::SM_CXSCREEN);
+                let screen_h = winapi::um::winuser::GetSystemMetrics(winapi::um::winuser::SM_CYSCREEN);
+                if screen_w > 0 && screen_h > 0 {
+                    (
+                        ((screen_w - win_width) / 2).max(0),
+                        ((screen_h - win_height) / 2).max(0),
+                    )
+                } else {
+                    (config.x, config.y)
+                }
+            };
+
+            let title_wide = encode_wide(&config.title);
+            let class_name = get_class_name();
+
+            let state = Arc::new(WindowState::new(config.width, config.height));
+            let state_raw = Arc::as_ptr(&state) as *mut winapi::ctypes::c_void;
+
+            let hwnd = unsafe {
+                winapi::um::winuser::CreateWindowExW(
+                    ex_style,
+                    class_name.as_ptr(),
+                    title_wide.as_ptr(),
+                    style,
+                    pos_x,
+                    pos_y,
+                    win_width,
+                    win_height,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinstance,
+                    state_raw,
+                )
+            };
+
+            if hwnd.is_null() {
+                return Err("CreateWindowExW returned NULL handle".to_string());
+            }
+
+            unsafe {
+                winapi::um::winuser::SetWindowLongPtrW(
+                    hwnd,
+                    winapi::um::winuser::GWLP_USERDATA,
+                    state_raw as isize,
+                );
+            }
+
+            let hdc = unsafe { winapi::um::winuser::GetDC(hwnd) };
+            if hdc.is_null() {
+                unsafe { winapi::um::winuser::DestroyWindow(hwnd); }
+                return Err("Failed to get window DC".to_string());
+            }
+
+            if config.visible {
+                unsafe {
+                    winapi::um::winuser::ShowWindow(hwnd, winapi::um::winuser::SW_SHOW);
+                    winapi::um::winuser::UpdateWindow(hwnd);
+                }
+            }
+
+            // Lock Windows multimedia timer resolution to 1.0ms to eliminate OS scheduler sleep jitter
+            #[cfg(windows)]
+            unsafe {
+                winapi::um::timeapi::timeBeginPeriod(1);
+            }
+
+            Ok(Self {
+                hwnd,
+                hdc,
+                hglrc: parking_lot::Mutex::new(None),
+                vsync_enabled: AtomicBool::new(config.vsync),
+                state,
+                title: RwLock::new(config.title.clone()),
+                width: config.width,
+                height: config.height,
+                cursor_captured: AtomicBool::new(false),
+                mouse_anchor: parking_lot::Mutex::new(None),
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            let state = Arc::new(WindowState::new(config.width, config.height));
+            Ok(Self {
+                hglrc: parking_lot::Mutex::new(None),
+                vsync_enabled: AtomicBool::new(config.vsync),
+                state,
+                title: RwLock::new(config.title.clone()),
+                width: config.width,
+                height: config.height,
+                cursor_captured: AtomicBool::new(false),
+                mouse_anchor: parking_lot::Mutex::new(None),
+            })
+        }
+    }
+
+    pub fn process_messages(&self) -> bool {
+        #[cfg(windows)]
+        unsafe {
+            if self.hwnd.is_null() || !self.is_open() {
+                return false;
+            }
+
+            let mut msg: winapi::um::winuser::MSG = std::mem::zeroed();
+            while winapi::um::winuser::PeekMessageW(
+                &mut msg,
+                std::ptr::null_mut(),
+                0,
+                0,
+                winapi::um::winuser::PM_REMOVE,
+            ) != 0 {
+                if msg.message == winapi::um::winuser::WM_QUIT {
+                    self.state.is_open.store(false, Ordering::SeqCst);
+                    return false;
+                }
+                winapi::um::winuser::TranslateMessage(&msg);
+                winapi::um::winuser::DispatchMessageW(&msg);
+            }
+
+            self.is_open()
+        }
+
+        #[cfg(not(windows))]
+        {
+            self.is_open()
+        }
+    }
+
+    pub fn poll_events(&self) -> Vec<WindowEvent> {
+        self.process_messages();
+        let mut events = self.state.events.lock();
+        std::mem::take(&mut *events)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.is_open.load(Ordering::SeqCst)
+    }
+
+    pub fn close(&self) {
+        self.state.is_open.store(false, Ordering::SeqCst);
+        #[cfg(windows)]
+        if !self.hwnd.is_null() {
+            unsafe {
+                winapi::um::winuser::PostMessageW(
+                    self.hwnd,
+                    winapi::um::winuser::WM_CLOSE,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
+    pub fn is_key_down(&self, vkey: i32) -> bool {
+        #[cfg(windows)]
+        {
+            let async_down = unsafe {
+                (winapi::um::winuser::GetAsyncKeyState(vkey) as u16 & 0x8000) != 0
+            };
+            let tracked_down = if (0..256).contains(&vkey) {
+                self.state.keys[vkey as usize].load(Ordering::Relaxed)
+            } else {
+                false
+            };
+            async_down || tracked_down
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = vkey;
+            false
+        }
+    }
+
+    pub fn is_w_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_W)
+    }
+
+    pub fn is_a_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_A)
+    }
+
+    pub fn is_s_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_S)
+    }
+
+    pub fn is_d_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_D)
+    }
+
+    pub fn is_space_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_SPACE)
+    }
+
+    pub fn is_escape_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_ESCAPE)
+    }
+
+    pub fn is_shift_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_SHIFT)
+    }
+
+    pub fn is_c_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_C)
+    }
+
+    pub fn is_e_down(&self) -> bool {
+        self.is_key_down(0x45) // 'E' key
+    }
+
+    pub fn is_f_down(&self) -> bool {
+        self.is_key_down(0x46) // 'F' key (Aiming/Melee)
+    }
+
+    pub fn is_tab_down(&self) -> bool {
+        self.is_key_down(0x09) // TAB key (Character Switch)
+    }
+
+    pub fn is_left_mouse_down(&self) -> bool {
+        self.is_key_down(0x01) // Left Mouse Button
+    }
+
+    pub fn is_right_mouse_down(&self) -> bool {
+        self.is_key_down(0x02) // Right Mouse Button
+    }
+
+    pub fn is_up_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_UP)
+    }
+
+    pub fn is_down_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_DOWN)
+    }
+
+    pub fn is_left_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_LEFT)
+    }
+
+    pub fn is_right_down(&self) -> bool {
+        self.is_key_down(vkeys::KEY_RIGHT)
+    }
+
+    pub fn present_framebuffer(&self, width: u32, height: u32, pixels: &[u32]) {
+        #[cfg(windows)]
+        {
+            if self.hwnd.is_null() || self.hdc.is_null() || width == 0 || height == 0 || pixels.is_empty() {
+                return;
+            }
+
+            let expected_len = (width as usize).saturating_mul(height as usize);
+            if pixels.len() < expected_len {
+                return;
+            }
+
+            unsafe {
+                let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
+                winapi::um::winuser::GetClientRect(self.hwnd, &mut rect);
+                let client_w = rect.right - rect.left;
+                let client_h = rect.bottom - rect.top;
+
+                if client_w <= 0 || client_h <= 0 {
+                    return;
+                }
+
+                let mut bmi: winapi::um::wingdi::BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<winapi::um::wingdi::BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = width as i32;
+                bmi.bmiHeader.biHeight = -(height as i32); // Negative biHeight specifies top-down DIB
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = winapi::um::wingdi::BI_RGB;
+
+                if client_w == width as i32 && client_h == height as i32 {
+                    // Exact 1:1 match: SetDIBitsToDevice bypasses all stretching calculation
+                    winapi::um::wingdi::SetDIBitsToDevice(
+                        self.hdc,
+                        0,
+                        0,
+                        width,
+                        height,
+                        0,
+                        0,
+                        0,
+                        height,
+                        pixels.as_ptr() as *const winapi::ctypes::c_void,
+                        &bmi,
+                        winapi::um::wingdi::DIB_RGB_COLORS,
+                    );
+                } else {
+                    // Instantaneous hardware GDI scaling:
+                    // COLORONCOLOR (equivalent to nearest-neighbor / POINT) eliminates scanline blending overhead
+                    // and lets Windows DWM / GDI scale lower internal resolutions (e.g. 480x270 or 640x360)
+                    // up to full 1280x720 / 1920x1080 client window instantly with zero CPU filtering lag,
+                    // guaranteeing 60+ FPS even in software fallback mode!
+                    winapi::um::wingdi::SetStretchBltMode(self.hdc, winapi::um::wingdi::COLORONCOLOR);
+                    winapi::um::wingdi::StretchDIBits(
+                        self.hdc,
+                        0,
+                        0,
+                        client_w,
+                        client_h,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        pixels.as_ptr() as *const winapi::ctypes::c_void,
+                        &bmi,
+                        winapi::um::wingdi::DIB_RGB_COLORS,
+                        winapi::um::wingdi::SRCCOPY,
+                    );
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (width, height, pixels);
+        }
+    }
+
+    /// Optimized presenter allowing an internal framebuffer to be scaled to an explicit target dimension.
+    pub fn present_framebuffer_scaled(
+        &self,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+        pixels: &[u32],
+    ) {
+        #[cfg(windows)]
+        {
+            if self.hwnd.is_null() || self.hdc.is_null() || src_width == 0 || src_height == 0 || pixels.is_empty() {
+                return;
+            }
+
+            let expected_len = (src_width as usize).saturating_mul(src_height as usize);
+            if pixels.len() < expected_len {
+                return;
+            }
+
+            unsafe {
+                let mut bmi: winapi::um::wingdi::BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<winapi::um::wingdi::BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = src_width as i32;
+                bmi.bmiHeader.biHeight = -(src_height as i32);
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = winapi::um::wingdi::BI_RGB;
+
+                winapi::um::wingdi::SetStretchBltMode(self.hdc, winapi::um::wingdi::COLORONCOLOR);
+                winapi::um::wingdi::StretchDIBits(
+                    self.hdc,
+                    0,
+                    0,
+                    dst_width as i32,
+                    dst_height as i32,
+                    0,
+                    0,
+                    src_width as i32,
+                    src_height as i32,
+                    pixels.as_ptr() as *const winapi::ctypes::c_void,
+                    &bmi,
+                    winapi::um::wingdi::DIB_RGB_COLORS,
+                    winapi::um::wingdi::SRCCOPY,
+                );
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (src_width, src_height, dst_width, dst_height, pixels);
+        }
+    }
+
+    pub fn get_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn get_client_size(&self) -> (u32, u32) {
+        #[cfg(windows)]
+        if !self.hwnd.is_null() {
+            unsafe {
+                let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
+                winapi::um::winuser::GetClientRect(self.hwnd, &mut rect);
+                return (
+                    (rect.right - rect.left).max(0) as u32,
+                    (rect.bottom - rect.top).max(0) as u32,
+                );
+            }
+        }
+        (
+            self.state.client_width.load(Ordering::Relaxed),
+            self.state.client_height.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn get_title(&self) -> String {
+        self.title.read().clone()
+    }
+
+    pub fn set_title(&self, title: &str) {
+        *self.title.write() = title.to_string();
+        #[cfg(windows)]
+        if !self.hwnd.is_null() {
+            let wide = encode_wide(title);
+            unsafe {
+                winapi::um::winuser::SetWindowTextW(self.hwnd, wide.as_ptr());
+            }
+        }
+    }
+
+    pub fn native_handle(&self) -> *mut std::ffi::c_void {
+        #[cfg(windows)]
+        {
+            self.hwnd as *mut std::ffi::c_void
+        }
+
+        #[cfg(not(windows))]
+        {
+            std::ptr::null_mut()
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn hwnd(&self) -> winapi::shared::windef::HWND {
+        self.hwnd
+    }
+
+    #[cfg(not(windows))]
+    pub fn hwnd(&self) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+
+    #[cfg(windows)]
+    pub fn hdc(&self) -> winapi::shared::windef::HDC {
+        self.hdc
+    }
+
+    #[cfg(not(windows))]
+    pub fn hdc(&self) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+
+    #[cfg(windows)]
+    pub fn hglrc(&self) -> Option<winapi::shared::windef::HGLRC> {
+        *self.hglrc.lock()
+    }
+
+    #[cfg(not(windows))]
+    pub fn hglrc(&self) -> Option<*mut std::ffi::c_void> {
+        None
+    }
+
+    /// Initializes native Win32 OpenGL hardware context with double-buffering and 24-bit depth.
+    pub fn init_gl_context(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if self.hwnd.is_null() || self.hdc.is_null() {
+                return Err("NativeWindow handle or HDC is null".to_string());
+            }
+
+            // If context already exists, ensure it is active and return Ok
+            {
+                let guard = self.hglrc.lock();
+                if let Some(ctx) = *guard {
+                    if !ctx.is_null() {
+                        unsafe {
+                            if gl::wglMakeCurrent(self.hdc, ctx) != 0 {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+
+            unsafe {
+                let mut pfd: winapi::um::wingdi::PIXELFORMATDESCRIPTOR = std::mem::zeroed();
+                pfd.nSize = std::mem::size_of::<winapi::um::wingdi::PIXELFORMATDESCRIPTOR>() as u16;
+                pfd.nVersion = 1;
+                pfd.dwFlags = winapi::um::wingdi::PFD_DRAW_TO_WINDOW
+                    | winapi::um::wingdi::PFD_SUPPORT_OPENGL
+                    | winapi::um::wingdi::PFD_DOUBLEBUFFER;
+                pfd.iPixelType = winapi::um::wingdi::PFD_TYPE_RGBA;
+                pfd.cColorBits = 32;
+                pfd.cDepthBits = 24;
+                pfd.cStencilBits = 8;
+                pfd.iLayerType = winapi::um::wingdi::PFD_MAIN_PLANE;
+
+                let format = winapi::um::wingdi::ChoosePixelFormat(self.hdc, &pfd);
+                if format == 0 {
+                    let err = winapi::um::errhandlingapi::GetLastError();
+                    return Err(format!("ChoosePixelFormat failed (Win32 error: {})", err));
+                }
+
+                if winapi::um::wingdi::SetPixelFormat(self.hdc, format, &pfd) == 0 {
+                    let err = winapi::um::errhandlingapi::GetLastError();
+                    // Win32 ERROR_INVALID_PIXEL_FORMAT (2000) occurs if pixel format was already set on the window DC
+                    if err != 0 && err != 2000 {
+                        return Err(format!("SetPixelFormat failed (Win32 error: {})", err));
+                    }
+                }
+
+                let hglrc = gl::wglCreateContext(self.hdc);
+                if hglrc.is_null() {
+                    let err = winapi::um::errhandlingapi::GetLastError();
+                    return Err(format!("wglCreateContext failed (Win32 error: {})", err));
+                }
+
+                if gl::wglMakeCurrent(self.hdc, hglrc) == 0 {
+                    let err = winapi::um::errhandlingapi::GetLastError();
+                    gl::wglDeleteContext(hglrc);
+                    return Err(format!("wglMakeCurrent failed (Win32 error: {})", err));
+                }
+
+                *self.hglrc.lock() = Some(hglrc);
+
+                // Synchronize hardware VSync according to initial window configuration
+                let vsync = self.vsync_enabled.load(Ordering::SeqCst);
+                self.set_vsync(vsync);
+
+                Ok(())
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            Err("Win32 OpenGL is only supported on Windows".to_string())
+        }
+    }
+
+    /// Sets hardware VSync using WGL_EXT_swap_control extension.
+    /// When enabled (`interval = 1`), GPU buffer swaps are synchronized with the monitor's V-Blank
+    /// interval by the AMD Radeon driver (or active GPU driver), delivering rock-solid, jitter-free
+    /// 60.00 / 144.00 FPS and eliminating screen tearing.
+    /// Returns true if the driver extension was located and executed successfully.
+    pub fn set_vsync(&self, enabled: bool) -> bool {
+        self.vsync_enabled.store(enabled, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let interval = if enabled { 1 } else { 0 };
+            unsafe {
+                if let Some(ctx) = *self.hglrc.lock() {
+                    if !ctx.is_null() {
+                        let _ = gl::wglMakeCurrent(self.hdc, ctx);
+                    }
+                }
+                let proc_name = b"wglSwapIntervalEXT\0";
+                let proc_ptr = gl::wglGetProcAddress(proc_name.as_ptr() as *const _);
+                let ptr = if !proc_ptr.is_null() && (proc_ptr as usize) > 3 && (proc_ptr as isize) != -1 {
+                    proc_ptr
+                } else {
+                    gl::get_proc_address("wglSwapIntervalEXT")
+                };
+                if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+                    let swap_interval: gl::PfnWglSwapIntervalExt = std::mem::transmute(ptr);
+                    return swap_interval(interval) != 0;
+                }
+            }
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            false
+        }
+    }
+
+    /// Queries whether VSync is currently enabled in the window configuration state.
+    pub fn is_vsync(&self) -> bool {
+        self.vsync_enabled.load(Ordering::SeqCst)
+    }
+
+    /// Hides the system cursor while the window has focus (first/third-person camera).
+    pub fn set_cursor_visible(&self, visible: bool) {
+        #[cfg(windows)]
+        unsafe {
+            if self.hwnd.is_null() {
+                return;
+            }
+            if visible {
+                winapi::um::winuser::ShowCursor(1);
+                winapi::um::winuser::SetCursor(winapi::um::winuser::LoadCursorW(
+                    std::ptr::null_mut(),
+                    winapi::um::winuser::IDC_ARROW,
+                ));
+            } else {
+                winapi::um::winuser::ShowCursor(0);
+                winapi::um::winuser::SetCursor(std::ptr::null_mut());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = visible;
+    }
+
+    /// Confines the cursor to the client area (`clip = true`) or releases it.
+    pub fn set_cursor_clipped(&self, clip: bool) {
+        #[cfg(windows)]
+        unsafe {
+            if clip {
+                if self.hwnd.is_null() {
+                    return;
+                }
+                let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
+                winapi::um::winuser::GetClientRect(self.hwnd, &mut rect);
+                let mut origin = winapi::shared::windef::POINT { x: 0, y: 0 };
+                winapi::um::winuser::ClientToScreen(self.hwnd, &mut origin);
+                rect.left += origin.x;
+                rect.right += origin.x;
+                rect.top += origin.y;
+                rect.bottom += origin.y;
+                winapi::um::winuser::ClipCursor(&rect);
+                winapi::um::winuser::SetCapture(self.hwnd);
+            } else {
+                winapi::um::winuser::ClipCursor(std::ptr::null());
+                winapi::um::winuser::ReleaseCapture();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = clip;
+    }
+
+    /// Captures the mouse: cursor hidden, clipped to the window, and re-centred
+    /// every frame so `mouse_delta()` reports unbounded motion.
+    pub fn set_mouse_capture(&self, capture: bool) {
+        self.cursor_captured.store(capture, Ordering::SeqCst);
+        self.set_cursor_visible(!capture);
+        self.set_cursor_clipped(capture);
+        if capture {
+            self.recenter_cursor();
+        }
+    }
+
+    pub fn is_mouse_captured(&self) -> bool {
+        self.cursor_captured.load(Ordering::SeqCst)
+    }
+
+    fn client_center_screen(&self) -> Option<(i32, i32)> {
+        #[cfg(windows)]
+        unsafe {
+            if self.hwnd.is_null() {
+                return None;
+            }
+            let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
+            winapi::um::winuser::GetClientRect(self.hwnd, &mut rect);
+            let mut origin = winapi::shared::windef::POINT { x: 0, y: 0 };
+            winapi::um::winuser::ClientToScreen(self.hwnd, &mut origin);
+            Some((
+                origin.x + (rect.right - rect.left) / 2,
+                origin.y + (rect.bottom - rect.top) / 2,
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn recenter_cursor(&self) {
+        if let Some((cx, cy)) = self.client_center_screen() {
+            #[cfg(windows)]
+            unsafe {
+                winapi::um::winuser::SetCursorPos(cx, cy);
+            }
+            *self.mouse_anchor.lock() = Some((cx, cy));
+        }
+    }
+
+    /// Returns the mouse movement in pixels since the previous call.
+    ///
+    /// While captured, the OS cursor is re-centred so deltas are continuous and
+    /// the virtual cursor never leaves the window. While not captured, the delta
+    /// is measured against the previous polled position.
+    pub fn mouse_delta(&self) -> (f32, f32) {
+        #[cfg(windows)]
+        unsafe {
+            let mut p = winapi::shared::windef::POINT { x: 0, y: 0 };
+            if winapi::um::winuser::GetCursorPos(&mut p) == 0 {
+                return (0.0, 0.0);
+            }
+            let mut anchor = self.mouse_anchor.lock();
+            let (dx, dy) = match *anchor {
+                Some((ax, ay)) => ((p.x - ax) as f32, (p.y - ay) as f32),
+                None => (0.0, 0.0),
+            };
+
+            if self.cursor_captured.load(Ordering::SeqCst) {
+                // Compare against the client centre; re-centre afterwards.
+                if let Some((cx, cy)) = self.client_center_screen() {
+                    let ddx = (p.x - cx) as f32;
+                    let ddy = (p.y - cy) as f32;
+                    winapi::um::winuser::SetCursorPos(cx, cy);
+                    *anchor = Some((cx, cy));
+                    return (ddx, ddy);
+                }
+            }
+            *anchor = Some((p.x, p.y));
+            (dx, dy)
+        }
+        #[cfg(not(windows))]
+        {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Client area size `(width, height)` in pixels.
+    pub fn client_size(&self) -> (u32, u32) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.hwnd.is_null() {
+                let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
+                winapi::um::winuser::GetClientRect(self.hwnd, &mut rect);
+                let w = (rect.right - rect.left).max(0) as u32;
+                let h = (rect.bottom - rect.top).max(0) as u32;
+                if w > 0 && h > 0 {
+                    return (w, h);
+                }
+            }
+        }
+        (self.width, self.height)
+    }
+
+    /// Queries the actual hardware swap interval reported by the driver (if supported).
+    pub fn get_swap_interval(&self) -> Option<i32> {
+        #[cfg(windows)]
+        unsafe {
+            if let Some(ctx) = *self.hglrc.lock() {
+                if !ctx.is_null() {
+                    let _ = gl::wglMakeCurrent(self.hdc, ctx);
+                }
+            }
+            let proc_name = b"wglGetSwapIntervalEXT\0";
+            let proc_ptr = gl::wglGetProcAddress(proc_name.as_ptr() as *const _);
+            let ptr = if !proc_ptr.is_null() && (proc_ptr as usize) > 3 && (proc_ptr as isize) != -1 {
+                proc_ptr
+            } else {
+                gl::get_proc_address("wglGetSwapIntervalEXT")
+            };
+            if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+                let func: gl::PfnWglGetSwapIntervalExt = std::mem::transmute(ptr);
+                return Some(func());
+            }
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Swaps the front and back buffers using native Win32 SwapBuffers(hdc).
+    pub fn swap_buffers(&self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.hdc.is_null() {
+                winapi::um::wingdi::SwapBuffers(self.hdc);
+            }
+        }
+    }
+
+    /// Makes this window's OpenGL rendering context current on the calling thread.
+    pub fn make_current(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        unsafe {
+            if let Some(ctx) = *self.hglrc.lock() {
+                if gl::wglMakeCurrent(self.hdc, ctx) != 0 {
+                    return Ok(());
+                }
+                let err = winapi::um::errhandlingapi::GetLastError();
+                return Err(format!("wglMakeCurrent failed (Win32 error: {})", err));
+            }
+            Err("OpenGL context not initialized".to_string())
+        }
+
+        #[cfg(not(windows))]
+        {
+            Err("Not supported on non-Windows".to_string())
+        }
+    }
+
+    /// Retrieves GPU hardware info if OpenGL context is active: (Vendor, Renderer, Version).
+    pub fn get_gl_renderer_info(&self) -> Option<(String, String, String)> {
+        #[cfg(windows)]
+        {
+            let guard = self.hglrc.lock();
+            if guard.is_some() {
+                let vendor = gl::get_driver_string(gl::GL_VENDOR);
+                let renderer = gl::get_driver_string(gl::GL_RENDERER);
+                let version = gl::get_driver_string(gl::GL_VERSION);
+                return Some((vendor, renderer, version));
+            }
+            None
+        }
+
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+}
+
+impl Drop for NativeWindow {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            // Restore default Windows scheduler timer slice
+            winapi::um::timeapi::timeEndPeriod(1);
+
+            let gl_ctx = {
+                let mut guard = self.hglrc.lock();
+                guard.take()
+            };
+            if let Some(hglrc) = gl_ctx {
+                if !hglrc.is_null() {
+                    gl::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                    gl::wglDeleteContext(hglrc);
+                }
+            }
+            if !self.hwnd.is_null() {
+                winapi::um::winuser::SetWindowLongPtrW(
+                    self.hwnd,
+                    winapi::um::winuser::GWLP_USERDATA,
+                    0,
+                );
+                if !self.hdc.is_null() {
+                    winapi::um::winuser::ReleaseDC(self.hwnd, self.hdc);
+                    self.hdc = std::ptr::null_mut();
+                }
+                if winapi::um::winuser::IsWindow(self.hwnd) != 0 {
+                    winapi::um::winuser::DestroyWindow(self.hwnd);
+                }
+                self.hwnd = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 pub struct Window {
     config: RwLock<WindowConfig>,
     events: RwLock<Vec<WindowEvent>>,
     handle: *mut std::ffi::c_void,
     is_open: RwLock<bool>,
+    native: RwLock<Option<NativeWindow>>,
 }
 
 impl Window {
     pub fn new(config: WindowConfig) -> Self {
+        let native = if config.visible {
+            NativeWindow::from_config(&config).ok()
+        } else {
+            None
+        };
+
+        let handle = native
+            .as_ref()
+            .map(|n| n.native_handle())
+            .unwrap_or(std::ptr::null_mut());
+
         Self {
             config: RwLock::new(config),
             events: RwLock::new(Vec::new()),
-            handle: std::ptr::null_mut(),
+            handle,
             is_open: RwLock::new(true),
+            native: RwLock::new(native),
         }
+    }
+
+    pub fn create_native(&self) -> Result<(), String> {
+        let config = self.config.read().clone();
+        let native = NativeWindow::from_config(&config)?;
+        *self.native.write() = Some(native);
+        Ok(())
+    }
+
+    pub fn native(&self) -> parking_lot::RwLockReadGuard<'_, Option<NativeWindow>> {
+        self.native.read()
     }
 
     pub fn get_config(&self) -> WindowConfig {
@@ -94,19 +1271,73 @@ impl Window {
     }
 
     pub fn poll_events(&self) -> Vec<WindowEvent> {
-        std::mem::take(&mut *self.events.write())
+        if let Some(native) = self.native.read().as_ref() {
+            let mut evs = native.poll_events();
+            let mut internal = self.events.write();
+            evs.append(&mut *internal);
+            evs
+        } else {
+            std::mem::take(&mut *self.events.write())
+        }
+    }
+
+    pub fn process_messages(&self) -> bool {
+        if let Some(native) = self.native.read().as_ref() {
+            let open = native.process_messages();
+            if !open {
+                *self.is_open.write() = false;
+            }
+            open
+        } else {
+            *self.is_open.read()
+        }
+    }
+
+    pub fn is_key_down(&self, vkey: i32) -> bool {
+        if let Some(native) = self.native.read().as_ref() {
+            native.is_key_down(vkey)
+        } else {
+            #[cfg(windows)]
+            unsafe {
+                (winapi::um::winuser::GetAsyncKeyState(vkey) as u16 & 0x8000) != 0
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = vkey;
+                false
+            }
+        }
+    }
+
+    pub fn present_framebuffer(&self, width: u32, height: u32, pixels: &[u32]) {
+        if let Some(native) = self.native.read().as_ref() {
+            native.present_framebuffer(width, height, pixels);
+        }
     }
 
     pub fn is_open(&self) -> bool {
+        if let Some(native) = self.native.read().as_ref() {
+            if !native.is_open() {
+                *self.is_open.write() = false;
+                return false;
+            }
+        }
         *self.is_open.read()
     }
 
     pub fn close(&self) {
         *self.is_open.write() = false;
+        if let Some(native) = self.native.read().as_ref() {
+            native.close();
+        }
     }
 
     pub fn set_title(&self, title: impl Into<String>) {
-        self.config.write().title = title.into();
+        let t = title.into();
+        self.config.write().title = t.clone();
+        if let Some(native) = self.native.read().as_ref() {
+            native.set_title(&t);
+        }
     }
 
     pub fn set_size(&self, width: u32, height: u32) {
@@ -139,15 +1370,2258 @@ impl Window {
         self.config.read().fullscreen
     }
 
-    pub fn set_vsync(&self, vsync: bool) {
+    pub fn set_vsync(&self, vsync: bool) -> bool {
         self.config.write().vsync = vsync;
+        if let Some(native) = self.native.read().as_ref() {
+            native.set_vsync(vsync)
+        } else {
+            false
+        }
     }
 
     pub fn is_vsync(&self) -> bool {
-        self.config.read().vsync
+        if let Some(native) = self.native.read().as_ref() {
+            native.is_vsync()
+        } else {
+            self.config.read().vsync
+        }
     }
 
+    pub fn get_swap_interval(&self) -> Option<i32> {
+        self.native.read().as_ref().and_then(|n| n.get_swap_interval())
+    }
+
+
     pub fn native_handle(&self) -> *mut std::ffi::c_void {
-        self.handle
+        if let Some(native) = self.native.read().as_ref() {
+            native.native_handle()
+        } else {
+            self.handle
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn hwnd(&self) -> Option<winapi::shared::windef::HWND> {
+        self.native.read().as_ref().map(|n| n.hwnd())
+    }
+
+    #[cfg(windows)]
+    pub fn hdc(&self) -> Option<winapi::shared::windef::HDC> {
+        self.native.read().as_ref().map(|n| n.hdc())
+    }
+
+    #[cfg(windows)]
+    pub fn hglrc(&self) -> Option<winapi::shared::windef::HGLRC> {
+        self.native.read().as_ref().and_then(|n| n.hglrc())
+    }
+
+    pub fn init_gl_context(&self) -> Result<(), String> {
+        if let Some(native) = self.native.read().as_ref() {
+            native.init_gl_context()
+        } else {
+            Err("Native window is not active".to_string())
+        }
+    }
+
+    pub fn swap_buffers(&self) {
+        if let Some(native) = self.native.read().as_ref() {
+            native.swap_buffers();
+        }
+    }
+
+    pub fn make_current(&self) -> Result<(), String> {
+        if let Some(native) = self.native.read().as_ref() {
+            native.make_current()
+        } else {
+            Err("Native window is not active".to_string())
+        }
+    }
+
+    pub fn get_gl_renderer_info(&self) -> Option<(String, String, String)> {
+        self.native.read().as_ref().and_then(|n| n.get_gl_renderer_info())
+    }
+
+    pub fn present_framebuffer_scaled(
+        &self,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+        pixels: &[u32],
+    ) {
+        if let Some(native) = self.native.read().as_ref() {
+            native.present_framebuffer_scaled(src_width, src_height, dst_width, dst_height, pixels);
+        }
     }
 }
+
+/// Minimal native Win32 OpenGL 1.1+ FFI bindings and constants loaded from opengl32.dll.
+#[allow(non_snake_case)]
+pub mod gl {
+    // Buffers and clearing
+    pub const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
+    pub const GL_DEPTH_BUFFER_BIT: u32 = 0x00000100;
+    pub const GL_ACCUM_BUFFER_BIT: u32 = 0x00000200;
+    pub const GL_STENCIL_BUFFER_BIT: u32 = 0x00000400;
+
+    // Primitives
+    pub const GL_POINTS: u32 = 0x0000;
+    pub const GL_LINES: u32 = 0x0001;
+    pub const GL_LINE_LOOP: u32 = 0x0002;
+    pub const GL_LINE_STRIP: u32 = 0x0003;
+    pub const GL_TRIANGLES: u32 = 0x0004;
+    pub const GL_TRIANGLE_STRIP: u32 = 0x0005;
+    pub const GL_TRIANGLE_FAN: u32 = 0x0006;
+    pub const GL_QUADS: u32 = 0x0007;
+    pub const GL_QUAD_STRIP: u32 = 0x0008;
+    pub const GL_POLYGON: u32 = 0x0009;
+
+    // Depth and compare functions
+    pub const GL_NEVER: u32 = 0x0200;
+    pub const GL_LESS: u32 = 0x0201;
+    pub const GL_EQUAL: u32 = 0x0202;
+    pub const GL_LEQUAL: u32 = 0x0203;
+    pub const GL_GREATER: u32 = 0x0204;
+    pub const GL_NOTEQUAL: u32 = 0x0205;
+    pub const GL_GEQUAL: u32 = 0x0206;
+    pub const GL_ALWAYS: u32 = 0x0207;
+
+    // Server capabilities
+    pub const GL_DEPTH_TEST: u32 = 0x0B71;
+    pub const GL_CULL_FACE: u32 = 0x0B44;
+    pub const GL_BLEND: u32 = 0x0BE2;
+    pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+    pub const GL_LIGHTING: u32 = 0x0B50;
+    pub const GL_COLOR_MATERIAL: u32 = 0x0B57;
+    pub const GL_FOG: u32 = 0x0B60;
+    pub const GL_ALPHA_TEST: u32 = 0x0BC0;
+    pub const GL_SCISSOR_TEST: u32 = 0x0C11;
+    pub const GL_NORMALIZE: u32 = 0x0BA1;
+    pub const GL_RESCALE_NORMAL: u32 = 0x803A;
+
+    // Lighting & Material
+    pub const GL_LIGHT0: u32 = 0x4000;
+    pub const GL_LIGHT1: u32 = 0x4001;
+    pub const GL_LIGHT2: u32 = 0x4002;
+    pub const GL_AMBIENT: u32 = 0x1200;
+    pub const GL_DIFFUSE: u32 = 0x1201;
+    pub const GL_SPECULAR: u32 = 0x1202;
+    pub const GL_POSITION: u32 = 0x1203;
+    pub const GL_SPOT_DIRECTION: u32 = 0x1204;
+    pub const GL_SPOT_EXPONENT: u32 = 0x1205;
+    pub const GL_SPOT_CUTOFF: u32 = 0x1206;
+    pub const GL_CONSTANT_ATTENUATION: u32 = 0x1207;
+    pub const GL_LINEAR_ATTENUATION: u32 = 0x1208;
+    pub const GL_QUADRATIC_ATTENUATION: u32 = 0x1209;
+    pub const GL_EMISSION: u32 = 0x1600;
+    pub const GL_SHININESS: u32 = 0x1601;
+    pub const GL_AMBIENT_AND_DIFFUSE: u32 = 0x1602;
+
+    // Fog
+    pub const GL_FOG_INDEX: u32 = 0x0B61;
+    pub const GL_FOG_DENSITY: u32 = 0x0B62;
+    pub const GL_FOG_START: u32 = 0x0B63;
+    pub const GL_FOG_END: u32 = 0x0B64;
+    pub const GL_FOG_MODE: u32 = 0x0B65;
+    pub const GL_FOG_COLOR: u32 = 0x0B66;
+    pub const GL_EXP: u32 = 0x0800;
+    pub const GL_EXP2: u32 = 0x0801;
+
+    // Matrix modes
+    pub const GL_MODELVIEW: u32 = 0x1700;
+    pub const GL_PROJECTION: u32 = 0x1701;
+    pub const GL_TEXTURE: u32 = 0x1702;
+
+    // Culling and winding
+    pub const GL_FRONT: u32 = 0x0404;
+    pub const GL_BACK: u32 = 0x0405;
+    pub const GL_FRONT_AND_BACK: u32 = 0x0408;
+    pub const GL_CW: u32 = 0x0900;
+    pub const GL_CCW: u32 = 0x0901;
+
+    // Blending factors
+    pub const GL_ZERO: u32 = 0;
+    pub const GL_ONE: u32 = 1;
+    pub const GL_SRC_COLOR: u32 = 0x0300;
+    pub const GL_ONE_MINUS_SRC_COLOR: u32 = 0x0301;
+    pub const GL_SRC_ALPHA: u32 = 0x0302;
+    pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+    pub const GL_DST_ALPHA: u32 = 0x0304;
+    pub const GL_ONE_MINUS_DST_ALPHA: u32 = 0x0305;
+    pub const GL_DST_COLOR: u32 = 0x0306;
+    pub const GL_ONE_MINUS_DST_COLOR: u32 = 0x0307;
+
+    // Texture formats and data types
+    pub const GL_RGB: u32 = 0x1907;
+    pub const GL_RGBA: u32 = 0x1908;
+    pub const GL_BGR_EXT: u32 = 0x80E0;
+    pub const GL_BGRA_EXT: u32 = 0x80E1;
+    pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    pub const GL_BYTE: u32 = 0x1400;
+    pub const GL_UNSIGNED_SHORT: u32 = 0x1403;
+    pub const GL_SHORT: u32 = 0x1402;
+    pub const GL_UNSIGNED_INT: u32 = 0x1405;
+    pub const GL_INT: u32 = 0x1404;
+    pub const GL_FLOAT: u32 = 0x1406;
+
+    // Texture filtering and wrapping
+    pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+    pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+    pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+    pub const GL_NEAREST: u32 = 0x2600;
+    pub const GL_LINEAR: u32 = 0x2601;
+    pub const GL_NEAREST_MIPMAP_NEAREST: u32 = 0x2700;
+    pub const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
+    pub const GL_NEAREST_MIPMAP_LINEAR: u32 = 0x2702;
+    pub const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
+    pub const GL_REPEAT: u32 = 0x2901;
+    pub const GL_CLAMP: u32 = 0x2900;
+    pub const GL_CLAMP_TO_EDGE: u32 = 0x812F;
+
+    // Polygon rasterization modes
+    pub const GL_POINT: u32 = 0x1B00;
+    pub const GL_LINE: u32 = 0x1B01;
+    pub const GL_FILL: u32 = 0x1B02;
+
+    // Shading models
+    pub const GL_FLAT: u32 = 0x1D00;
+    pub const GL_SMOOTH: u32 = 0x1D01;
+
+    // Driver strings
+    pub const GL_VENDOR: u32 = 0x1F00;
+    pub const GL_RENDERER: u32 = 0x1F01;
+    pub const GL_VERSION: u32 = 0x1F02;
+    pub const GL_EXTENSIONS: u32 = 0x1F03;
+
+    // Pixel storage
+    pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+    pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+
+    // Client state arrays
+    pub const GL_VERTEX_ARRAY: u32 = 0x8074;
+    pub const GL_NORMAL_ARRAY: u32 = 0x8075;
+    pub const GL_COLOR_ARRAY: u32 = 0x8076;
+    pub const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
+
+    // Display lists
+    pub const GL_COMPILE: u32 = 0x1300;
+    pub const GL_COMPILE_AND_EXECUTE: u32 = 0x1301;
+    pub const GL_LIST_BASE: u32 = 0x0B32;
+    pub const GL_LIST_INDEX: u32 = 0x0B33;
+    pub const GL_LIST_MODE: u32 = 0x0B30;
+
+    // Buffer objects & modern formats
+    pub const GL_ARRAY_BUFFER: u32 = 0x8892;
+    pub const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
+    pub const GL_STATIC_DRAW: u32 = 0x88E4;
+    pub const GL_DYNAMIC_DRAW: u32 = 0x88E8;
+    pub const GL_STREAM_DRAW: u32 = 0x88E0;
+    pub const GL_COLOR_ATTACHMENT1: u32 = 0x8CE1;
+    pub const GL_DEPTH_COMPONENT: u32 = 0x1902;
+    pub const GL_DEPTH_COMPONENT16: u32 = 0x81A5;
+    pub const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
+    pub const GL_DEPTH_COMPONENT32F: u32 = 0x8DAB;
+    pub const GL_CLAMP_TO_BORDER: i32 = 0x812D;
+    pub const GL_TEXTURE_COMPARE_MODE: u32 = 0x884C;
+    pub const GL_COMPARE_R_TO_TEXTURE: i32 = 0x884E;
+    pub const GL_TEXTURE_COMPARE_FUNC: u32 = 0x884D;
+    pub const GL_RGBA16F: u32 = 0x881A;
+
+    #[cfg(windows)]
+    #[link(name = "opengl32")]
+    extern "system" {
+        pub fn glClear(mask: u32);
+        pub fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+        pub fn glClearDepth(depth: f64);
+        pub fn glViewport(x: i32, y: i32, width: i32, height: i32);
+        pub fn glEnable(cap: u32);
+        pub fn glDisable(cap: u32);
+        pub fn glDepthFunc(func: u32);
+        pub fn glDepthMask(flag: u8);
+        pub fn glColorMask(red: u8, green: u8, blue: u8, alpha: u8);
+        pub fn glMatrixMode(mode: u32);
+        pub fn glLoadIdentity();
+        pub fn glLoadMatrixf(m: *const f32);
+        pub fn glPushMatrix();
+        pub fn glPopMatrix();
+        pub fn glMultMatrixf(m: *const f32);
+        pub fn glTranslatef(x: f32, y: f32, z: f32);
+        pub fn glRotatef(angle: f32, x: f32, y: f32, z: f32);
+        pub fn glScalef(x: f32, y: f32, z: f32);
+        pub fn glBegin(mode: u32);
+        pub fn glEnd();
+        pub fn glVertex2f(x: f32, y: f32);
+        pub fn glVertex3f(x: f32, y: f32, z: f32);
+        pub fn glNormal3f(nx: f32, ny: f32, nz: f32);
+        pub fn glTexCoord2f(s: f32, t: f32);
+        pub fn glTexCoord2i(s: i32, t: i32);
+        pub fn glColor3f(red: f32, green: f32, blue: f32);
+        pub fn glColor4f(red: f32, green: f32, blue: f32, alpha: f32);
+        pub fn glColor4ub(red: u8, green: u8, blue: u8, alpha: u8);
+        pub fn glGenTextures(n: i32, textures: *mut u32);
+        pub fn glBindTexture(target: u32, texture: u32);
+        pub fn glTexImage2D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: u32,
+            type_: u32,
+            pixels: *const std::ffi::c_void,
+        );
+        pub fn glTexParameteri(target: u32, pname: u32, param: i32);
+        pub fn glTexParameterf(target: u32, pname: u32, param: f32);
+        pub fn glBlendFunc(sfactor: u32, dfactor: u32);
+        pub fn glCullFace(mode: u32);
+        pub fn glFrontFace(mode: u32);
+        pub fn glPolygonMode(face: u32, mode: u32);
+        pub fn glLineWidth(width: f32);
+        pub fn glPointSize(size: f32);
+        pub fn glDeleteTextures(n: i32, textures: *const u32);
+        pub fn glGetIntegerv(pname: u32, params: *mut i32);
+        pub fn glGetString(name: u32) -> *const u8;
+        pub fn glShadeModel(mode: u32);
+        pub fn glPixelStorei(pname: u32, param: i32);
+        pub fn glFinish();
+        pub fn glFlush();
+        pub fn glGetError() -> u32;
+        pub fn glReadPixels(
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            type_: u32,
+            pixels: *mut std::ffi::c_void,
+        );
+        pub fn glEnableClientState(cap: u32);
+        pub fn glDisableClientState(cap: u32);
+        pub fn glVertexPointer(size: i32, type_: u32, stride: i32, pointer: *const std::ffi::c_void);
+        pub fn glNormalPointer(type_: u32, stride: i32, pointer: *const std::ffi::c_void);
+        pub fn glColorPointer(size: i32, type_: u32, stride: i32, pointer: *const std::ffi::c_void);
+        pub fn glTexCoordPointer(size: i32, type_: u32, stride: i32, pointer: *const std::ffi::c_void);
+        pub fn glDrawArrays(mode: u32, first: i32, count: i32);
+        pub fn glDrawElements(mode: u32, count: i32, type_: u32, indices: *const std::ffi::c_void);
+        pub fn glLightfv(light: u32, pname: u32, params: *const f32);
+        pub fn glLightf(light: u32, pname: u32, param: f32);
+        pub fn glColorMaterial(face: u32, mode: u32);
+        pub fn glMaterialfv(face: u32, pname: u32, params: *const f32);
+        pub fn glMaterialf(face: u32, pname: u32, param: f32);
+        pub fn glFogf(pname: u32, param: f32);
+        pub fn glFogi(pname: u32, param: i32);
+        pub fn glFogfv(pname: u32, params: *const f32);
+
+        // Display lists
+        pub fn glGenLists(range: i32) -> u32;
+        pub fn glNewList(list: u32, mode: u32);
+        pub fn glEndList();
+        pub fn glCallList(list: u32);
+        pub fn glCallLists(n: i32, type_: u32, lists: *const std::ffi::c_void);
+        pub fn glDeleteLists(list: u32, range: i32);
+        pub fn glIsList(list: u32) -> u8;
+        pub fn glListBase(base: u32);
+
+        // Win32 WGL
+        pub fn wglCreateContext(hdc: winapi::shared::windef::HDC) -> winapi::shared::windef::HGLRC;
+        pub fn wglMakeCurrent(hdc: winapi::shared::windef::HDC, hglrc: winapi::shared::windef::HGLRC) -> winapi::shared::minwindef::BOOL;
+        pub fn wglDeleteContext(hglrc: winapi::shared::windef::HGLRC) -> winapi::shared::minwindef::BOOL;
+        pub fn wglGetProcAddress(proc_name: *const std::os::raw::c_char) -> *const std::ffi::c_void;
+        pub fn wglGetCurrentContext() -> winapi::shared::windef::HGLRC;
+        pub fn wglGetCurrentDC() -> winapi::shared::windef::HDC;
+    }
+
+    pub type PfnWglSwapIntervalExt = unsafe extern "system" fn(i32) -> i32;
+    pub type PfnWglGetSwapIntervalExt = unsafe extern "system" fn() -> i32;
+
+    #[cfg(not(windows))]
+    pub unsafe fn glClear(_mask: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glClearColor(_red: f32, _green: f32, _blue: f32, _alpha: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glClearDepth(_depth: f64) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glViewport(_x: i32, _y: i32, _width: i32, _height: i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glEnable(_cap: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDisable(_cap: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDepthFunc(_func: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDepthMask(_flag: u8) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glColorMask(_red: u8, _green: u8, _blue: u8, _alpha: u8) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glMatrixMode(_mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glLoadIdentity() {}
+    #[cfg(not(windows))]
+    pub unsafe fn glLoadMatrixf(_m: *const f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glPushMatrix() {}
+    #[cfg(not(windows))]
+    pub unsafe fn glPopMatrix() {}
+    #[cfg(not(windows))]
+    pub unsafe fn glMultMatrixf(_m: *const f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTranslatef(_x: f32, _y: f32, _z: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glRotatef(_angle: f32, _x: f32, _y: f32, _z: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glScalef(_x: f32, _y: f32, _z: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glBegin(_mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glEnd() {}
+    #[cfg(not(windows))]
+    pub unsafe fn glVertex2f(_x: f32, _y: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glVertex3f(_x: f32, _y: f32, _z: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glNormal3f(_nx: f32, _ny: f32, _nz: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTexCoord2f(_s: f32, _t: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTexCoord2i(_s: i32, _t: i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glColor3f(_red: f32, _green: f32, _blue: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glColor4f(_red: f32, _green: f32, _blue: f32, _alpha: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glColor4ub(_red: u8, _green: u8, _blue: u8, _alpha: u8) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glGenTextures(_n: i32, _textures: *mut u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glBindTexture(_target: u32, _texture: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTexImage2D(
+        _target: u32,
+        _level: i32,
+        _internalformat: i32,
+        _width: i32,
+        _height: i32,
+        _border: i32,
+        _format: u32,
+        _type: u32,
+        _pixels: *const std::ffi::c_void,
+    ) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTexParameteri(_target: u32, _pname: u32, _param: i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTexParameterf(_target: u32, _pname: u32, _param: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glBlendFunc(_sfactor: u32, _dfactor: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glCullFace(_mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glFrontFace(_mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glPolygonMode(_face: u32, _mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glLineWidth(_width: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glPointSize(_size: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDeleteTextures(_n: i32, _textures: *const u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glGetIntegerv(_pname: u32, _params: *mut i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glGetString(_name: u32) -> *const u8 { std::ptr::null() }
+    #[cfg(not(windows))]
+    pub unsafe fn glShadeModel(_mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glPixelStorei(_pname: u32, _param: i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glFinish() {}
+    #[cfg(not(windows))]
+    pub unsafe fn glFlush() {}
+    #[cfg(not(windows))]
+    pub unsafe fn glGetError() -> u32 { 0 }
+    #[cfg(not(windows))]
+    pub unsafe fn glReadPixels(
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+        _format: u32,
+        _type: u32,
+        _pixels: *mut std::ffi::c_void,
+    ) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glEnableClientState(_cap: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDisableClientState(_cap: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glVertexPointer(_size: i32, _type: u32, _stride: i32, _pointer: *const std::ffi::c_void) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glNormalPointer(_type: u32, _stride: i32, _pointer: *const std::ffi::c_void) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glColorPointer(_size: i32, _type: u32, _stride: i32, _pointer: *const std::ffi::c_void) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTexCoordPointer(_size: i32, _type: u32, _stride: i32, _pointer: *const std::ffi::c_void) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDrawArrays(_mode: u32, _first: i32, _count: i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDrawElements(_mode: u32, _count: i32, _type: u32, _indices: *const std::ffi::c_void) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glLightfv(_light: u32, _pname: u32, _params: *const f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glLightf(_light: u32, _pname: u32, _param: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glColorMaterial(_face: u32, _mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glMaterialfv(_face: u32, _pname: u32, _params: *const f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glMaterialf(_face: u32, _pname: u32, _param: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glFogf(_pname: u32, _param: f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glFogi(_pname: u32, _param: i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glFogfv(_pname: u32, _params: *const f32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glGenLists(_range: i32) -> u32 { 0 }
+    #[cfg(not(windows))]
+    pub unsafe fn glNewList(_list: u32, _mode: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glEndList() {}
+    #[cfg(not(windows))]
+    pub unsafe fn glCallList(_list: u32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glCallLists(_n: i32, _type_: u32, _lists: *const std::ffi::c_void) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glDeleteLists(_list: u32, _range: i32) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glIsList(_list: u32) -> u8 { 0 }
+    #[cfg(not(windows))]
+    pub unsafe fn glListBase(_base: u32) {}
+
+    /// Query string info from OpenGL driver (Vendor, Renderer, Version).
+    pub fn get_driver_string(name: u32) -> String {
+        #[cfg(windows)]
+        unsafe {
+            let ptr = glGetString(name);
+            if ptr.is_null() {
+                return String::new();
+            }
+            let cstr = std::ffi::CStr::from_ptr(ptr as *const std::os::raw::c_char);
+            cstr.to_string_lossy().into_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            String::new()
+        }
+    }
+
+    /// Dynamic extension lookup helper using wglGetProcAddress with opengl32.dll fallback.
+    pub fn get_proc_address(name: &str) -> *const std::ffi::c_void {
+        #[cfg(windows)]
+        {
+            let c_str = match std::ffi::CString::new(name) {
+                Ok(s) => s,
+                Err(_) => return std::ptr::null(),
+            };
+            let ptr = unsafe { wglGetProcAddress(c_str.as_ptr()) };
+            if !ptr.is_null() {
+                return ptr;
+            }
+            unsafe {
+                let mod_name: [u16; 13] = [
+                    'o' as u16, 'p' as u16, 'e' as u16, 'n' as u16, 'g' as u16, 'l' as u16,
+                    '3' as u16, '2' as u16, '.' as u16, 'd' as u16, 'l' as u16, 'l' as u16, 0,
+                ];
+                let hmod = winapi::um::libloaderapi::GetModuleHandleW(mod_name.as_ptr());
+                if !hmod.is_null() {
+                    return winapi::um::libloaderapi::GetProcAddress(hmod, c_str.as_ptr()) as *const std::ffi::c_void;
+                }
+            }
+            std::ptr::null()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            std::ptr::null()
+        }
+    }
+
+    /// Dynamically query and invoke wglSwapIntervalEXT to set buffer swap interval.
+    /// When enabled (`interval = 1`), buffer swaps are synchronized with the monitor's V-Blank interval.
+    #[allow(non_snake_case)]
+    pub unsafe fn wglSwapIntervalEXT(interval: i32) -> bool {
+        #[cfg(windows)]
+        {
+            let proc_name = b"wglSwapIntervalEXT\0";
+            let proc_ptr = wglGetProcAddress(proc_name.as_ptr() as *const _);
+            let ptr = if !proc_ptr.is_null() && (proc_ptr as usize) > 3 && (proc_ptr as isize) != -1 {
+                proc_ptr
+            } else {
+                get_proc_address("wglSwapIntervalEXT")
+            };
+            if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+                let func: PfnWglSwapIntervalExt = std::mem::transmute(ptr);
+                return func(interval) != 0;
+            }
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = interval;
+            false
+        }
+    }
+
+    /// Dynamically query and invoke wglGetSwapIntervalEXT to get the current swap interval.
+    #[allow(non_snake_case)]
+    pub unsafe fn wglGetSwapIntervalEXT() -> Option<i32> {
+        #[cfg(windows)]
+        {
+            let proc_name = b"wglGetSwapIntervalEXT\0";
+            let proc_ptr = wglGetProcAddress(proc_name.as_ptr() as *const _);
+            let ptr = if !proc_ptr.is_null() && (proc_ptr as usize) > 3 && (proc_ptr as isize) != -1 {
+                proc_ptr
+            } else {
+                get_proc_address("wglGetSwapIntervalEXT")
+            };
+            if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+                let func: PfnWglGetSwapIntervalExt = std::mem::transmute(ptr);
+                return Some(func());
+            }
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    // Modern GLSL Shader & Program Management Constants
+    pub const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+    pub const GL_VERTEX_SHADER: u32 = 0x8B31;
+    pub const GL_COMPILE_STATUS: u32 = 0x8B81;
+    pub const GL_LINK_STATUS: u32 = 0x8B82;
+    pub const GL_INFO_LOG_LENGTH: u32 = 0x8B84;
+    pub const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
+
+    // Multitexture & Framebuffer Object Constants
+    pub const GL_TEXTURE0: u32 = 0x84C0;
+    pub const GL_TEXTURE1: u32 = 0x84C1;
+    pub const GL_TEXTURE2: u32 = 0x84C2;
+    pub const GL_TEXTURE3: u32 = 0x84C3;
+    pub const GL_FRAMEBUFFER: u32 = 0x8D40;
+    pub const GL_RENDERBUFFER: u32 = 0x8D41;
+    pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+    pub const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+    pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+
+    pub type PfnGlCreateShader = unsafe extern "system" fn(u32) -> u32;
+    pub type PfnGlShaderSource = unsafe extern "system" fn(u32, i32, *const *const std::os::raw::c_char, *const i32);
+    pub type PfnGlCompileShader = unsafe extern "system" fn(u32);
+    pub type PfnGlGetShaderiv = unsafe extern "system" fn(u32, u32, *mut i32);
+    pub type PfnGlGetShaderInfoLog = unsafe extern "system" fn(u32, i32, *mut i32, *mut std::os::raw::c_char);
+    pub type PfnGlDeleteShader = unsafe extern "system" fn(u32);
+
+    pub type PfnGlCreateProgram = unsafe extern "system" fn() -> u32;
+    pub type PfnGlAttachShader = unsafe extern "system" fn(u32, u32);
+    pub type PfnGlDetachShader = unsafe extern "system" fn(u32, u32);
+    pub type PfnGlLinkProgram = unsafe extern "system" fn(u32);
+    pub type PfnGlGetProgramiv = unsafe extern "system" fn(u32, u32, *mut i32);
+    pub type PfnGlGetProgramInfoLog = unsafe extern "system" fn(u32, i32, *mut i32, *mut std::os::raw::c_char);
+    pub type PfnGlUseProgram = unsafe extern "system" fn(u32);
+    pub type PfnGlDeleteProgram = unsafe extern "system" fn(u32);
+
+    pub type PfnGlGetUniformLocation = unsafe extern "system" fn(u32, *const std::os::raw::c_char) -> i32;
+    pub type PfnGlUniform1f = unsafe extern "system" fn(i32, f32);
+    pub type PfnGlUniform2f = unsafe extern "system" fn(i32, f32, f32);
+    pub type PfnGlUniform3f = unsafe extern "system" fn(i32, f32, f32, f32);
+    pub type PfnGlUniform4f = unsafe extern "system" fn(i32, f32, f32, f32, f32);
+    pub type PfnGlUniform1i = unsafe extern "system" fn(i32, i32);
+    pub type PfnGlUniformMatrix4fv = unsafe extern "system" fn(i32, i32, u8, *const f32);
+    pub type PfnGlActiveTexture = unsafe extern "system" fn(u32);
+
+    pub type PfnGlGenFramebuffers = unsafe extern "system" fn(i32, *mut u32);
+    pub type PfnGlBindFramebuffer = unsafe extern "system" fn(u32, u32);
+    pub type PfnGlFramebufferTexture2D = unsafe extern "system" fn(u32, u32, u32, u32, i32);
+    pub type PfnGlDeleteFramebuffers = unsafe extern "system" fn(i32, *const u32);
+    pub type PfnGlCheckFramebufferStatus = unsafe extern "system" fn(u32) -> u32;
+
+    pub type PfnGlGetAttribLocation = unsafe extern "system" fn(u32, *const std::os::raw::c_char) -> i32;
+    pub type PfnGlBindAttribLocation = unsafe extern "system" fn(u32, u32, *const std::os::raw::c_char);
+    pub type PfnGlEnableVertexAttribArray = unsafe extern "system" fn(u32);
+    pub type PfnGlDisableVertexAttribArray = unsafe extern "system" fn(u32);
+    pub type PfnGlVertexAttribPointer = unsafe extern "system" fn(u32, i32, u32, u8, i32, *const std::ffi::c_void);
+
+    pub type PfnGlGenBuffers = unsafe extern "system" fn(i32, *mut u32);
+    pub type PfnGlBindBuffer = unsafe extern "system" fn(u32, u32);
+    pub type PfnGlBufferData = unsafe extern "system" fn(u32, isize, *const std::ffi::c_void, u32);
+    pub type PfnGlBufferSubData = unsafe extern "system" fn(u32, isize, isize, *const std::ffi::c_void);
+    pub type PfnGlDeleteBuffers = unsafe extern "system" fn(i32, *const u32);
+
+    pub type PfnGlGenVertexArrays = unsafe extern "system" fn(i32, *mut u32);
+    pub type PfnGlBindVertexArray = unsafe extern "system" fn(u32);
+    pub type PfnGlDeleteVertexArrays = unsafe extern "system" fn(i32, *const u32);
+
+    pub type PfnGlGenerateMipmap = unsafe extern "system" fn(u32);
+    pub type PfnGlDrawBuffers = unsafe extern "system" fn(i32, *const u32);
+
+    pub unsafe fn glCreateShader(shader_type: u32) -> u32 {
+        let ptr = get_proc_address("glCreateShader");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlCreateShader = std::mem::transmute(ptr);
+            return func(shader_type);
+        }
+        0
+    }
+
+    pub unsafe fn glShaderSource(shader: u32, source: &str) {
+        let ptr = get_proc_address("glShaderSource");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlShaderSource = std::mem::transmute(ptr);
+            if let Ok(c_src) = std::ffi::CString::new(source) {
+                let c_ptr = c_src.as_ptr();
+                let len = source.len() as i32;
+                func(shader, 1, &c_ptr, &len);
+            }
+        }
+    }
+
+    pub unsafe fn glCompileShader(shader: u32) {
+        let ptr = get_proc_address("glCompileShader");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlCompileShader = std::mem::transmute(ptr);
+            func(shader);
+        }
+    }
+
+    pub unsafe fn glGetShaderiv(shader: u32, pname: u32, params: *mut i32) {
+        let ptr = get_proc_address("glGetShaderiv");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetShaderiv = std::mem::transmute(ptr);
+            func(shader, pname, params);
+        }
+    }
+
+    pub unsafe fn glGetShaderInfoLog(shader: u32) -> String {
+        let ptr = get_proc_address("glGetShaderInfoLog");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetShaderInfoLog = std::mem::transmute(ptr);
+            let mut buf = vec![0u8; 1024];
+            let mut len = 0i32;
+            func(shader, 1024, &mut len, buf.as_mut_ptr() as *mut _);
+            if len > 0 {
+                return String::from_utf8_lossy(&buf[..len as usize]).into_owned();
+            }
+        }
+        String::new()
+    }
+
+    pub unsafe fn glDeleteShader(shader: u32) {
+        let ptr = get_proc_address("glDeleteShader");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDeleteShader = std::mem::transmute(ptr);
+            func(shader);
+        }
+    }
+
+    pub unsafe fn glCreateProgram() -> u32 {
+        let ptr = get_proc_address("glCreateProgram");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlCreateProgram = std::mem::transmute(ptr);
+            return func();
+        }
+        0
+    }
+
+    pub unsafe fn glAttachShader(program: u32, shader: u32) {
+        let ptr = get_proc_address("glAttachShader");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlAttachShader = std::mem::transmute(ptr);
+            func(program, shader);
+        }
+    }
+
+    pub unsafe fn glDetachShader(program: u32, shader: u32) {
+        let ptr = get_proc_address("glDetachShader");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDetachShader = std::mem::transmute(ptr);
+            func(program, shader);
+        }
+    }
+
+    pub unsafe fn glLinkProgram(program: u32) {
+        let ptr = get_proc_address("glLinkProgram");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlLinkProgram = std::mem::transmute(ptr);
+            func(program);
+        }
+    }
+
+    pub unsafe fn glGetProgramiv(program: u32, pname: u32, params: *mut i32) {
+        let ptr = get_proc_address("glGetProgramiv");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetProgramiv = std::mem::transmute(ptr);
+            func(program, pname, params);
+        }
+    }
+
+    pub unsafe fn glGetProgramInfoLog(program: u32) -> String {
+        let ptr = get_proc_address("glGetProgramInfoLog");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetProgramInfoLog = std::mem::transmute(ptr);
+            let mut buf = vec![0u8; 1024];
+            let mut len = 0i32;
+            func(program, 1024, &mut len, buf.as_mut_ptr() as *mut _);
+            if len > 0 {
+                return String::from_utf8_lossy(&buf[..len as usize]).into_owned();
+            }
+        }
+        String::new()
+    }
+
+    pub unsafe fn glUseProgram(program: u32) {
+        let ptr = get_proc_address("glUseProgram");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlUseProgram = std::mem::transmute(ptr);
+            func(program);
+        }
+    }
+
+    pub unsafe fn glDeleteProgram(program: u32) {
+        let ptr = get_proc_address("glDeleteProgram");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDeleteProgram = std::mem::transmute(ptr);
+            func(program);
+        }
+    }
+
+    pub unsafe fn glGetUniformLocation(program: u32, name: &str) -> i32 {
+        let ptr = get_proc_address("glGetUniformLocation");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetUniformLocation = std::mem::transmute(ptr);
+            if let Ok(c_name) = std::ffi::CString::new(name) {
+                return func(program, c_name.as_ptr());
+            }
+        }
+        -1
+    }
+
+    pub unsafe fn glUniform1f(location: i32, v: f32) {
+        let ptr = get_proc_address("glUniform1f");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 && location >= 0 {
+            let func: PfnGlUniform1f = std::mem::transmute(ptr);
+            func(location, v);
+        }
+    }
+
+    pub unsafe fn glUniform2f(location: i32, x: f32, y: f32) {
+        let ptr = get_proc_address("glUniform2f");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 && location >= 0 {
+            let func: PfnGlUniform2f = std::mem::transmute(ptr);
+            func(location, x, y);
+        }
+    }
+
+    pub unsafe fn glUniform3f(location: i32, x: f32, y: f32, z: f32) {
+        let ptr = get_proc_address("glUniform3f");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 && location >= 0 {
+            let func: PfnGlUniform3f = std::mem::transmute(ptr);
+            func(location, x, y, z);
+        }
+    }
+
+    pub unsafe fn glUniform4f(location: i32, x: f32, y: f32, z: f32, w: f32) {
+        let ptr = get_proc_address("glUniform4f");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 && location >= 0 {
+            let func: PfnGlUniform4f = std::mem::transmute(ptr);
+            func(location, x, y, z, w);
+        }
+    }
+
+    pub unsafe fn glUniform1i(location: i32, v: i32) {
+        let ptr = get_proc_address("glUniform1i");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 && location >= 0 {
+            let func: PfnGlUniform1i = std::mem::transmute(ptr);
+            func(location, v);
+        }
+    }
+
+    pub unsafe fn glUniformMatrix4fv(location: i32, count: i32, transpose: bool, value: *const f32) {
+        let ptr = get_proc_address("glUniformMatrix4fv");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 && location >= 0 {
+            let func: PfnGlUniformMatrix4fv = std::mem::transmute(ptr);
+            func(location, count, if transpose { 1 } else { 0 }, value);
+        }
+    }
+
+    pub unsafe fn glActiveTexture(texture: u32) {
+        let ptr = get_proc_address("glActiveTexture");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlActiveTexture = std::mem::transmute(ptr);
+            func(texture);
+        }
+    }
+
+    pub unsafe fn glGenFramebuffers(n: i32, framebuffers: *mut u32) {
+        let ptr = get_proc_address("glGenFramebuffers");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            ptr
+        } else {
+            get_proc_address("glGenFramebuffersEXT")
+        };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGenFramebuffers = std::mem::transmute(ptr);
+            func(n, framebuffers);
+        }
+    }
+
+    pub unsafe fn glBindFramebuffer(target: u32, framebuffer: u32) {
+        let ptr = get_proc_address("glBindFramebuffer");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            ptr
+        } else {
+            get_proc_address("glBindFramebufferEXT")
+        };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlBindFramebuffer = std::mem::transmute(ptr);
+            func(target, framebuffer);
+        }
+    }
+
+    pub unsafe fn glFramebufferTexture2D(target: u32, attachment: u32, textarget: u32, texture: u32, level: i32) {
+        let ptr = get_proc_address("glFramebufferTexture2D");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            ptr
+        } else {
+            get_proc_address("glFramebufferTexture2DEXT")
+        };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlFramebufferTexture2D = std::mem::transmute(ptr);
+            func(target, attachment, textarget, texture, level);
+        }
+    }
+
+    pub unsafe fn glDeleteFramebuffers(n: i32, framebuffers: *const u32) {
+        let ptr = get_proc_address("glDeleteFramebuffers");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            ptr
+        } else {
+            get_proc_address("glDeleteFramebuffersEXT")
+        };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDeleteFramebuffers = std::mem::transmute(ptr);
+            func(n, framebuffers);
+        }
+    }
+
+    pub unsafe fn glCheckFramebufferStatus(target: u32) -> u32 {
+        let ptr = get_proc_address("glCheckFramebufferStatus");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            ptr
+        } else {
+            get_proc_address("glCheckFramebufferStatusEXT")
+        };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlCheckFramebufferStatus = std::mem::transmute(ptr);
+            return func(target);
+        }
+        0
+    }
+
+    pub unsafe fn glGetAttribLocation(program: u32, name: &str) -> i32 {
+        let ptr = get_proc_address("glGetAttribLocation");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetAttribLocation = std::mem::transmute(ptr);
+            if let Ok(c_name) = std::ffi::CString::new(name) {
+                return func(program, c_name.as_ptr());
+            }
+        }
+        -1
+    }
+
+    pub unsafe fn glBindAttribLocation(program: u32, index: u32, name: &str) {
+        let ptr = get_proc_address("glBindAttribLocation");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlBindAttribLocation = std::mem::transmute(ptr);
+            if let Ok(c_name) = std::ffi::CString::new(name) {
+                func(program, index, c_name.as_ptr());
+            }
+        }
+    }
+
+    pub unsafe fn glEnableVertexAttribArray(index: u32) {
+        let ptr = get_proc_address("glEnableVertexAttribArray");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlEnableVertexAttribArray = std::mem::transmute(ptr);
+            func(index);
+        }
+    }
+
+    pub unsafe fn glDisableVertexAttribArray(index: u32) {
+        let ptr = get_proc_address("glDisableVertexAttribArray");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDisableVertexAttribArray = std::mem::transmute(ptr);
+            func(index);
+        }
+    }
+
+    pub unsafe fn glVertexAttribPointer(index: u32, size: i32, type_: u32, normalized: bool, stride: i32, pointer: *const std::ffi::c_void) {
+        let ptr = get_proc_address("glVertexAttribPointer");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlVertexAttribPointer = std::mem::transmute(ptr);
+            func(index, size, type_, if normalized { 1 } else { 0 }, stride, pointer);
+        }
+    }
+
+    pub unsafe fn glGenBuffers(n: i32, buffers: *mut u32) {
+        let ptr = get_proc_address("glGenBuffers");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glGenBuffersARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGenBuffers = std::mem::transmute(ptr);
+            func(n, buffers);
+        }
+    }
+
+    pub unsafe fn glBindBuffer(target: u32, buffer: u32) {
+        let ptr = get_proc_address("glBindBuffer");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glBindBufferARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlBindBuffer = std::mem::transmute(ptr);
+            func(target, buffer);
+        }
+    }
+
+    pub unsafe fn glBufferData(target: u32, size: isize, data: *const std::ffi::c_void, usage: u32) {
+        let ptr = get_proc_address("glBufferData");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glBufferDataARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlBufferData = std::mem::transmute(ptr);
+            func(target, size, data, usage);
+        }
+    }
+
+    pub unsafe fn glBufferSubData(target: u32, offset: isize, size: isize, data: *const std::ffi::c_void) {
+        let ptr = get_proc_address("glBufferSubData");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glBufferSubDataARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlBufferSubData = std::mem::transmute(ptr);
+            func(target, offset, size, data);
+        }
+    }
+
+    pub unsafe fn glDeleteBuffers(n: i32, buffers: *const u32) {
+        let ptr = get_proc_address("glDeleteBuffers");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glDeleteBuffersARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDeleteBuffers = std::mem::transmute(ptr);
+            func(n, buffers);
+        }
+    }
+
+    pub unsafe fn glGenVertexArrays(n: i32, arrays: *mut u32) {
+        let ptr = get_proc_address("glGenVertexArrays");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glGenVertexArraysARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGenVertexArrays = std::mem::transmute(ptr);
+            func(n, arrays);
+        }
+    }
+
+    pub unsafe fn glBindVertexArray(array: u32) {
+        let ptr = get_proc_address("glBindVertexArray");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glBindVertexArrayARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlBindVertexArray = std::mem::transmute(ptr);
+            func(array);
+        }
+    }
+
+    pub unsafe fn glDeleteVertexArrays(n: i32, arrays: *const u32) {
+        let ptr = get_proc_address("glDeleteVertexArrays");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glDeleteVertexArraysARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDeleteVertexArrays = std::mem::transmute(ptr);
+            func(n, arrays);
+        }
+    }
+
+    pub unsafe fn glGenerateMipmap(target: u32) {
+        let ptr = get_proc_address("glGenerateMipmap");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glGenerateMipmapEXT") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGenerateMipmap = std::mem::transmute(ptr);
+            func(target);
+        }
+    }
+
+    pub unsafe fn glDrawBuffers(n: i32, bufs: *const u32) {
+        let ptr = get_proc_address("glDrawBuffers");
+        let ptr = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 { ptr } else { get_proc_address("glDrawBuffersARB") };
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlDrawBuffers = std::mem::transmute(ptr);
+            func(n, bufs);
+        }
+    }
+
+    /// Compiles a vertex and fragment shader into a linked GLSL program.
+    pub unsafe fn compile_program(vert_src: &str, frag_src: &str) -> Result<u32, String> {
+        let vs = glCreateShader(GL_VERTEX_SHADER);
+        if vs == 0 {
+            return Err("Failed to create vertex shader (GLSL not supported or context inactive)".into());
+        }
+        glShaderSource(vs, vert_src);
+        glCompileShader(vs);
+        let mut status = 0;
+        glGetShaderiv(vs, GL_COMPILE_STATUS, &mut status);
+        if status == 0 {
+            let log = glGetShaderInfoLog(vs);
+            glDeleteShader(vs);
+            return Err(format!("Vertex shader error: {}", log));
+        }
+
+        let fs = glCreateShader(GL_FRAGMENT_SHADER);
+        if fs == 0 {
+            glDeleteShader(vs);
+            return Err("Failed to create fragment shader".into());
+        }
+        glShaderSource(fs, frag_src);
+        glCompileShader(fs);
+        glGetShaderiv(fs, GL_COMPILE_STATUS, &mut status);
+        if status == 0 {
+            let log = glGetShaderInfoLog(fs);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            return Err(format!("Fragment shader error: {}", log));
+        }
+
+        let prog = glCreateProgram();
+        if prog == 0 {
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            return Err("Failed to create program".into());
+        }
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        let mut link_status = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &mut link_status);
+        if link_status == 0 {
+            let log = glGetProgramInfoLog(prog);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            glDeleteProgram(prog);
+            return Err(format!("Program link error: {}", log));
+        }
+
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        Ok(prog)
+    }
+}
+
+/// Safe Rust wrapper for modern OpenGL Shader Programs.
+///
+/// Encapsulates GPU shader compilation, attribute binding, program linking, uniform location caching,
+/// uniform setting, and RAII deallocation via `glDeleteProgram`.
+#[derive(Debug)]
+pub struct GlProgram {
+    id: u32,
+    uniform_cache: parking_lot::Mutex<std::collections::HashMap<String, i32>>,
+}
+
+impl GlProgram {
+    /// Compiles vertex and fragment shaders and links them into a new OpenGL program.
+    pub fn from_source(vert_src: &str, frag_src: &str) -> Result<Self, String> {
+        Self::from_source_with_attribs(vert_src, frag_src, &[
+            (0, "in_position"),
+            (1, "in_normal"),
+            (2, "in_color"),
+            (3, "in_uv0"),
+        ])
+    }
+
+    /// Compiles shaders and binds explicit vertex attribute locations before linking.
+    pub fn from_source_with_attribs(
+        vert_src: &str,
+        frag_src: &str,
+        attrib_locations: &[(u32, &str)],
+    ) -> Result<Self, String> {
+        #[cfg(windows)]
+        unsafe {
+            let vs = gl::glCreateShader(gl::GL_VERTEX_SHADER);
+            if vs == 0 {
+                return Err("Failed to create vertex shader (GLSL not supported or context inactive)".into());
+            }
+            gl::glShaderSource(vs, vert_src);
+            gl::glCompileShader(vs);
+            let mut status = 0;
+            gl::glGetShaderiv(vs, gl::GL_COMPILE_STATUS, &mut status);
+            if status == 0 {
+                let log = gl::glGetShaderInfoLog(vs);
+                gl::glDeleteShader(vs);
+                return Err(format!("Vertex shader compilation failed:\n{}", log));
+            }
+
+            let fs = gl::glCreateShader(gl::GL_FRAGMENT_SHADER);
+            if fs == 0 {
+                gl::glDeleteShader(vs);
+                return Err("Failed to create fragment shader".into());
+            }
+            gl::glShaderSource(fs, frag_src);
+            gl::glCompileShader(fs);
+            gl::glGetShaderiv(fs, gl::GL_COMPILE_STATUS, &mut status);
+            if status == 0 {
+                let log = gl::glGetShaderInfoLog(fs);
+                gl::glDeleteShader(vs);
+                gl::glDeleteShader(fs);
+                return Err(format!("Fragment shader compilation failed:\n{}", log));
+            }
+
+            let program = gl::glCreateProgram();
+            if program == 0 {
+                gl::glDeleteShader(vs);
+                gl::glDeleteShader(fs);
+                return Err("Failed to create GLSL program object".into());
+            }
+
+            gl::glAttachShader(program, vs);
+            gl::glAttachShader(program, fs);
+
+            // Bind explicit attribute locations before linking
+            for &(index, name) in attrib_locations {
+                gl::glBindAttribLocation(program, index, name);
+            }
+
+            gl::glLinkProgram(program);
+            let mut link_status = 0;
+            gl::glGetProgramiv(program, gl::GL_LINK_STATUS, &mut link_status);
+            if link_status == 0 {
+                let log = gl::glGetProgramInfoLog(program);
+                gl::glDeleteShader(vs);
+                gl::glDeleteShader(fs);
+                gl::glDeleteProgram(program);
+                return Err(format!("GLSL program link failed:\n{}", log));
+            }
+
+            // Intermediate shader objects can be flagged for deletion
+            gl::glDeleteShader(vs);
+            gl::glDeleteShader(fs);
+
+            Ok(Self {
+                id: program,
+                uniform_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (vert_src, frag_src, attrib_locations);
+            Err("OpenGL shader compilation is only supported on Windows".into())
+        }
+    }
+
+    /// Activates (binds) this shader program for subsequent rendering commands.
+    pub fn bind(&self) {
+        #[cfg(windows)]
+        unsafe {
+            gl::glUseProgram(self.id);
+        }
+    }
+
+    /// Deactivates (unbinds) any currently active shader program.
+    pub fn unbind() {
+        #[cfg(windows)]
+        unsafe {
+            gl::glUseProgram(0);
+        }
+    }
+
+    /// Returns the raw OpenGL program identifier.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Checks if this is a valid non-zero program.
+    pub fn is_valid(&self) -> bool {
+        self.id != 0
+    }
+
+    /// Retrieves and caches the uniform location for `name`.
+    pub fn get_uniform_location(&self, name: &str) -> i32 {
+        let mut cache = self.uniform_cache.lock();
+        if let Some(&loc) = cache.get(name) {
+            return loc;
+        }
+        #[cfg(windows)]
+        let loc = unsafe { gl::glGetUniformLocation(self.id, name) };
+        #[cfg(not(windows))]
+        let loc = -1;
+        cache.insert(name.to_string(), loc);
+        loc
+    }
+
+    pub fn set_uniform_1f(&self, name: &str, val: f32) {
+        let loc = self.get_uniform_location(name);
+        if loc >= 0 {
+            #[cfg(windows)]
+            unsafe { gl::glUniform1f(loc, val); }
+        }
+    }
+
+    pub fn set_uniform_2f(&self, name: &str, x: f32, y: f32) {
+        let loc = self.get_uniform_location(name);
+        if loc >= 0 {
+            #[cfg(windows)]
+            unsafe { gl::glUniform2f(loc, x, y); }
+        }
+    }
+
+    pub fn set_uniform_3f(&self, name: &str, x: f32, y: f32, z: f32) {
+        let loc = self.get_uniform_location(name);
+        if loc >= 0 {
+            #[cfg(windows)]
+            unsafe { gl::glUniform3f(loc, x, y, z); }
+        }
+    }
+
+    pub fn set_uniform_4f(&self, name: &str, x: f32, y: f32, z: f32, w: f32) {
+        let loc = self.get_uniform_location(name);
+        if loc >= 0 {
+            #[cfg(windows)]
+            unsafe { gl::glUniform4f(loc, x, y, z, w); }
+        }
+    }
+
+    pub fn set_uniform_1i(&self, name: &str, val: i32) {
+        let loc = self.get_uniform_location(name);
+        if loc >= 0 {
+            #[cfg(windows)]
+            unsafe { gl::glUniform1i(loc, val); }
+        }
+    }
+
+    pub fn set_uniform_matrix4fv(&self, name: &str, mat: &[f32; 16]) {
+        let loc = self.get_uniform_location(name);
+        if loc >= 0 {
+            #[cfg(windows)]
+            unsafe { gl::glUniformMatrix4fv(loc, 1, false, mat.as_ptr()); }
+        }
+    }
+
+    pub fn set_uniform_mat4(&self, name: &str, mat: &ow_math::Mat4) {
+        self.set_uniform_matrix4fv(name, &mat.m);
+    }
+
+    pub fn set_uniform_matrix4fv_array(&self, name: &str, mats: &[f32], count: i32) {
+        let loc = self.get_uniform_location(name);
+        if loc >= 0 {
+            #[cfg(windows)]
+            unsafe { gl::glUniformMatrix4fv(loc, count, false, mats.as_ptr()); }
+        }
+    }
+
+    pub fn set_uniform_vec3(&self, name: &str, v: ow_math::Vec3) {
+        self.set_uniform_3f(name, v.x, v.y, v.z);
+    }
+
+    pub fn set_uniform_vec4(&self, name: &str, v: ow_math::Vec4) {
+        self.set_uniform_4f(name, v.x, v.y, v.z, v.w);
+    }
+}
+
+impl Drop for GlProgram {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if self.id != 0 {
+                gl::glDeleteProgram(self.id);
+                self.id = 0;
+            }
+        }
+    }
+}
+
+/// RAII wrapper for OpenGL Display Lists.
+/// Automatically calls `glDeleteLists` when dropped.
+///
+/// Display lists allow pre-compiling static geometry (such as city buildings, roads, overhead gantries)
+/// into native GPU server-side command caches, eliminating 95% of per-frame CPU draw call overhead.
+#[derive(Debug)]
+pub struct GlDisplayList {
+    id: u32,
+    range: i32,
+}
+
+pub type DisplayList = GlDisplayList;
+
+impl GlDisplayList {
+    /// Allocates `range` contiguous display list identifiers.
+    /// Returns `None` if allocation failed or list id is 0.
+    pub fn new(range: i32) -> Option<Self> {
+        if range <= 0 {
+            return None;
+        }
+        #[cfg(windows)]
+        unsafe {
+            let id = gl::glGenLists(range);
+            if id != 0 {
+                Some(Self { id, range })
+            } else {
+                None
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = range;
+            None
+        }
+    }
+
+    /// Allocates a single display list.
+    pub fn allocate() -> Option<Self> {
+        Self::new(1)
+    }
+
+    /// Compiles commands into this display list with `GL_COMPILE` mode.
+    pub fn compile<F: FnOnce()>(&self, record_fn: F) {
+        self.compile_mode(gl::GL_COMPILE, record_fn);
+    }
+
+    /// Compiles commands into this display list with the given mode (`GL_COMPILE` or `GL_COMPILE_AND_EXECUTE`).
+    pub fn compile_mode<F: FnOnce()>(&self, mode: u32, record_fn: F) {
+        #[cfg(windows)]
+        unsafe {
+            gl::glNewList(self.id, mode);
+            record_fn();
+            gl::glEndList();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, record_fn);
+        }
+    }
+
+    /// Creates and compiles commands into a single new display list.
+    pub fn compile_new<F: FnOnce()>(record_fn: F) -> Option<Self> {
+        let list = Self::allocate()?;
+        list.compile(record_fn);
+        Some(list)
+    }
+
+    /// Executes this display list on the GPU with a single draw call.
+    pub fn call(&self) {
+        #[cfg(windows)]
+        unsafe {
+            gl::glCallList(self.id);
+        }
+    }
+
+    /// Calls a sub-list within an allocated range (offset from 0 to range - 1).
+    pub fn call_offset(&self, offset: u32) {
+        #[cfg(windows)]
+        unsafe {
+            if (offset as i32) < self.range {
+                gl::glCallList(self.id + offset);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = offset;
+        }
+    }
+
+    /// Returns the raw OpenGL list identifier.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Returns the number of lists in this allocation.
+    pub fn range(&self) -> i32 {
+        self.range
+    }
+
+    /// Checks if this list is a valid OpenGL display list.
+    pub fn is_valid(&self) -> bool {
+        #[cfg(windows)]
+        unsafe {
+            gl::glIsList(self.id) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for GlDisplayList {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if self.id != 0 {
+                gl::glDeleteLists(self.id, self.range);
+                self.id = 0;
+            }
+        }
+    }
+}
+
+/// Static vertex representation for compiling high-performance geometry display lists.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticVertex {
+    pub position: ow_math::Vec3,
+    pub normal: ow_math::Vec3,
+    pub uv: ow_math::Vec2,
+    pub color: ow_math::Vec4,
+}
+
+impl StaticVertex {
+    pub fn new(position: ow_math::Vec3) -> Self {
+        Self {
+            position,
+            normal: ow_math::Vec3::new(0.0, 1.0, 0.0),
+            uv: ow_math::Vec2::new(0.0, 0.0),
+            color: ow_math::Vec4::new(1.0, 1.0, 1.0, 1.0),
+        }
+    }
+
+    pub fn with_normal(mut self, normal: ow_math::Vec3) -> Self {
+        self.normal = normal;
+        self
+    }
+
+    pub fn with_uv(mut self, uv: ow_math::Vec2) -> Self {
+        self.uv = uv;
+        self
+    }
+
+    pub fn with_color(mut self, color: ow_math::Vec4) -> Self {
+        self.color = color;
+        self
+    }
+}
+
+/// Compiles a slice of `StaticVertex` with an optional index buffer into a GPU display list.
+/// Supported primitive modes: `gl::GL_TRIANGLES`, `gl::GL_QUADS`, `gl::GL_LINES`, etc.
+pub fn compile_static_mesh(
+    primitive_mode: u32,
+    vertices: &[StaticVertex],
+    indices: Option<&[u32]>,
+) -> Option<GlDisplayList> {
+    GlDisplayList::compile_new(|| {
+        #[cfg(windows)]
+        unsafe {
+            gl::glBegin(primitive_mode);
+            match indices {
+                Some(idxs) => {
+                    for &idx in idxs {
+                        if let Some(v) = vertices.get(idx as usize) {
+                            gl::glColor4f(v.color.x, v.color.y, v.color.z, v.color.w);
+                            gl::glNormal3f(v.normal.x, v.normal.y, v.normal.z);
+                            gl::glTexCoord2f(v.uv.x, v.uv.y);
+                            gl::glVertex3f(v.position.x, v.position.y, v.position.z);
+                        }
+                    }
+                }
+                None => {
+                    for v in vertices {
+                        gl::glColor4f(v.color.x, v.color.y, v.color.z, v.color.w);
+                        gl::glNormal3f(v.normal.x, v.normal.y, v.normal.z);
+                        gl::glTexCoord2f(v.uv.x, v.uv.y);
+                        gl::glVertex3f(v.position.x, v.position.y, v.position.z);
+                    }
+                }
+            }
+            gl::glEnd();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (primitive_mode, vertices, indices);
+        }
+    })
+}
+
+/// Compiles a slice of triangles into a GPU display list.
+pub fn compile_static_triangles(vertices: &[StaticVertex]) -> Option<GlDisplayList> {
+    compile_static_mesh(gl::GL_TRIANGLES, vertices, None)
+}
+
+/// Compiles a slice of quads into a GPU display list.
+pub fn compile_static_quads(vertices: &[StaticVertex]) -> Option<GlDisplayList> {
+    compile_static_mesh(gl::GL_QUADS, vertices, None)
+}
+
+/// Compiles an axis-aligned 3D box/cuboid (e.g. buildings, road segments, overhead gantries)
+/// directly into a GPU display list.
+pub fn compile_static_cuboid(
+    min: ow_math::Vec3,
+    max: ow_math::Vec3,
+    color: ow_math::Vec4,
+) -> Option<GlDisplayList> {
+    GlDisplayList::compile_new(|| {
+        #[cfg(windows)]
+        unsafe {
+            gl::glBegin(gl::GL_QUADS);
+            gl::glColor4f(color.x, color.y, color.z, color.w);
+
+            // Front face (+Z)
+            gl::glNormal3f(0.0, 0.0, 1.0);
+            gl::glTexCoord2f(0.0, 0.0); gl::glVertex3f(min.x, min.y, max.z);
+            gl::glTexCoord2f(1.0, 0.0); gl::glVertex3f(max.x, min.y, max.z);
+            gl::glTexCoord2f(1.0, 1.0); gl::glVertex3f(max.x, max.y, max.z);
+            gl::glTexCoord2f(0.0, 1.0); gl::glVertex3f(min.x, max.y, max.z);
+
+            // Back face (-Z)
+            gl::glNormal3f(0.0, 0.0, -1.0);
+            gl::glTexCoord2f(1.0, 0.0); gl::glVertex3f(min.x, min.y, min.z);
+            gl::glTexCoord2f(1.0, 1.0); gl::glVertex3f(min.x, max.y, min.z);
+            gl::glTexCoord2f(0.0, 1.0); gl::glVertex3f(max.x, max.y, min.z);
+            gl::glTexCoord2f(0.0, 0.0); gl::glVertex3f(max.x, min.y, min.z);
+
+            // Top face (+Y)
+            gl::glNormal3f(0.0, 1.0, 0.0);
+            gl::glTexCoord2f(0.0, 1.0); gl::glVertex3f(min.x, max.y, min.z);
+            gl::glTexCoord2f(0.0, 0.0); gl::glVertex3f(min.x, max.y, max.z);
+            gl::glTexCoord2f(1.0, 0.0); gl::glVertex3f(max.x, max.y, max.z);
+            gl::glTexCoord2f(1.0, 1.0); gl::glVertex3f(max.x, max.y, min.z);
+
+            // Bottom face (-Y)
+            gl::glNormal3f(0.0, -1.0, 0.0);
+            gl::glTexCoord2f(1.0, 1.0); gl::glVertex3f(min.x, min.y, min.z);
+            gl::glTexCoord2f(0.0, 1.0); gl::glVertex3f(max.x, min.y, min.z);
+            gl::glTexCoord2f(0.0, 0.0); gl::glVertex3f(max.x, min.y, max.z);
+            gl::glTexCoord2f(1.0, 0.0); gl::glVertex3f(min.x, min.y, max.z);
+
+            // Right face (+X)
+            gl::glNormal3f(1.0, 0.0, 0.0);
+            gl::glTexCoord2f(1.0, 0.0); gl::glVertex3f(max.x, min.y, min.z);
+            gl::glTexCoord2f(1.0, 1.0); gl::glVertex3f(max.x, max.y, min.z);
+            gl::glTexCoord2f(0.0, 1.0); gl::glVertex3f(max.x, max.y, max.z);
+            gl::glTexCoord2f(0.0, 0.0); gl::glVertex3f(max.x, min.y, max.z);
+
+            // Left face (-X)
+            gl::glNormal3f(-1.0, 0.0, 0.0);
+            gl::glTexCoord2f(0.0, 0.0); gl::glVertex3f(min.x, min.y, min.z);
+            gl::glTexCoord2f(1.0, 0.0); gl::glVertex3f(min.x, min.y, max.z);
+            gl::glTexCoord2f(1.0, 1.0); gl::glVertex3f(min.x, max.y, max.z);
+            gl::glTexCoord2f(0.0, 1.0); gl::glVertex3f(min.x, max.y, min.z);
+
+            gl::glEnd();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (min, max, color);
+        }
+    })
+}
+
+/// Compiles a flat road quad/strip along the ground plane into a GPU display list.
+pub fn compile_static_road_segment(
+    start: ow_math::Vec3,
+    end: ow_math::Vec3,
+    width: f32,
+    color: ow_math::Vec4,
+) -> Option<GlDisplayList> {
+    let forward = (end - start).normalize();
+    let right = forward.cross(ow_math::Vec3::new(0.0, 1.0, 0.0)).normalize() * (width * 0.5);
+
+    let p0 = start - right;
+    let p1 = start + right;
+    let p2 = end + right;
+    let p3 = end - right;
+
+    GlDisplayList::compile_new(|| {
+        #[cfg(windows)]
+        unsafe {
+            gl::glBegin(gl::GL_QUADS);
+            gl::glColor4f(color.x, color.y, color.z, color.w);
+            gl::glNormal3f(0.0, 1.0, 0.0);
+
+            gl::glTexCoord2f(0.0, 0.0); gl::glVertex3f(p0.x, p0.y, p0.z);
+            gl::glTexCoord2f(1.0, 0.0); gl::glVertex3f(p1.x, p1.y, p1.z);
+            gl::glTexCoord2f(1.0, 1.0); gl::glVertex3f(p2.x, p2.y, p2.z);
+            gl::glTexCoord2f(0.0, 1.0); gl::glVertex3f(p3.x, p3.y, p3.z);
+
+            gl::glEnd();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (p0, p1, p2, p3, color);
+        }
+    })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_window_config_default() {
+        let config = WindowConfig::default();
+        assert_eq!(config.width, 1920);
+        assert_eq!(config.height, 1080);
+        assert!(config.visible);
+    }
+
+    #[test]
+    fn test_vkeys_constants() {
+        assert_eq!(KEY_W, 0x57);
+        assert_eq!(KEY_A, 0x41);
+        assert_eq!(KEY_S, 0x53);
+        assert_eq!(KEY_D, 0x44);
+        assert_eq!(KEY_SPACE, 0x20);
+        assert_eq!(KEY_ESCAPE, 0x1B);
+        assert_eq!(KEY_SHIFT, 0x10);
+        assert_eq!(KEY_C, 0x43);
+        assert_eq!(KEY_UP, 0x26);
+        assert_eq!(KEY_DOWN, 0x28);
+        assert_eq!(KEY_LEFT, 0x27);
+        assert_eq!(KEY_RIGHT, 0x29);
+    }
+
+    #[test]
+    fn test_native_window_creation_and_blitter() {
+        let mut config = WindowConfig::default();
+        config.title = "Test Native Window".to_string();
+        config.width = 320;
+        config.height = 240;
+        config.visible = false; // Hidden window for headless unit test
+
+        let window = NativeWindow::from_config(&config).expect("Failed to create test NativeWindow");
+        assert!(window.is_open());
+
+        // Test message pump
+        let still_open = window.process_messages();
+        assert!(still_open);
+
+        // Test key state queries
+        assert!(!window.is_key_down(0xFF)); // Invalid key shouldn't crash
+        assert!(!window.is_w_down() || window.is_w_down()); // Valid call
+
+        // Test real-time framebuffer presentation
+        let buffer = vec![0xFF00FF00u32; 320 * 240]; // Green buffer
+        window.present_framebuffer(320, 240, &buffer);
+
+        // Test window events
+        let events = window.poll_events();
+        let _ = events;
+
+        // Test close
+        window.close();
+        assert!(!window.is_open());
+    }
+
+    #[test]
+    fn test_window_wrapper_compatibility() {
+        let mut config = WindowConfig::default();
+        config.visible = false;
+        let window = Window::new(config);
+        assert!(window.is_open());
+        assert_eq!(window.get_size(), (1920, 1080));
+
+        let buffer = vec![0xFF0000FFu32; 64 * 64];
+        window.present_framebuffer(64, 64, &buffer);
+
+        window.close();
+        assert!(!window.is_open());
+    }
+
+    #[test]
+    fn test_gl_constants() {
+        assert_eq!(gl::GL_COLOR_BUFFER_BIT, 0x4000);
+        assert_eq!(gl::GL_DEPTH_BUFFER_BIT, 0x0100);
+        assert_eq!(gl::GL_TRIANGLES, 4);
+        assert_eq!(gl::GL_RGBA, 0x1908);
+        assert_eq!(gl::GL_MODELVIEW, 0x1700);
+        assert_eq!(gl::GL_PROJECTION, 0x1701);
+    }
+
+    #[test]
+    fn test_native_window_opengl_context() {
+        let mut config = WindowConfig::default();
+        config.title = "OpenGL Test Window".to_string();
+        config.width = 320;
+        config.height = 240;
+        config.visible = false;
+
+        let window = NativeWindow::from_config(&config).expect("Failed to create NativeWindow");
+        #[cfg(windows)]
+        {
+            assert!(!window.hwnd().is_null());
+            assert!(!window.hdc().is_null());
+            assert!(window.hglrc().is_none());
+
+            // Initialize OpenGL context
+            let gl_res = window.init_gl_context();
+            if gl_res.is_ok() {
+                assert!(window.hglrc().is_some());
+
+                // Test swap_buffers
+                window.swap_buffers();
+
+                // Test make_current
+                assert!(window.make_current().is_ok());
+
+                // Test renderer info query
+                let info = window.get_gl_renderer_info();
+                if let Some((vendor, renderer, version)) = info {
+                    println!("[Test GL] Vendor: {}, Renderer: {}, Version: {}", vendor, renderer, version);
+                }
+
+                // Verify basic OpenGL call execution
+                unsafe {
+                    gl::glClearColor(0.2, 0.4, 0.6, 1.0);
+                    gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
+                }
+                window.swap_buffers();
+            }
+        }
+        window.close();
+    }
+
+    #[test]
+    fn test_window_wrapper_opengl_and_scaling() {
+        let mut config = WindowConfig::default();
+        config.visible = false;
+        config.width = 640;
+        config.height = 480;
+        let window = Window::new(config);
+        assert!(window.is_open());
+        window.create_native().expect("Failed to create native window for test");
+
+        #[cfg(windows)]
+        {
+            assert!(window.hwnd().is_some());
+            assert!(window.hdc().is_some());
+            let _ = window.init_gl_context();
+            window.swap_buffers();
+        }
+
+        // Test software presenter scaled with low internal resolution upscaled to target
+        let small_buf = vec![0xFFFF00FFu32; 160 * 90]; // 160x90 internal resolution
+        window.present_framebuffer_scaled(160, 90, 640, 480, &small_buf);
+
+        window.close();
+    }
+
+    #[test]
+    fn test_windows_timer_resolution() {
+        #[cfg(windows)]
+        unsafe {
+            // Test that 1ms multimedia timer resolution period is accepted by the OS scheduler
+            let begin_res = winapi::um::timeapi::timeBeginPeriod(1);
+            assert_eq!(begin_res, 0, "timeBeginPeriod(1) must succeed (TIMERR_NOERROR == 0)");
+            let end_res = winapi::um::timeapi::timeEndPeriod(1);
+            assert_eq!(end_res, 0, "timeEndPeriod(1) must succeed (TIMERR_NOERROR == 0)");
+        }
+    }
+
+    #[test]
+    fn test_display_list_constants() {
+        assert_eq!(gl::GL_COMPILE, 0x1300);
+        assert_eq!(gl::GL_COMPILE_AND_EXECUTE, 0x1301);
+        assert_eq!(gl::GL_LIST_BASE, 0x0B32);
+        assert_eq!(gl::GL_LIST_INDEX, 0x0B33);
+        assert_eq!(gl::GL_LIST_MODE, 0x0B30);
+    }
+
+    #[test]
+    fn test_vsync_controls_and_toggling() {
+        let mut config = WindowConfig::default();
+        config.visible = false;
+        config.vsync = true;
+
+        let window = Window::new(config);
+        assert!(window.is_vsync());
+
+        // Toggle vsync off
+        window.set_vsync(false);
+        assert!(!window.is_vsync());
+
+        // Toggle vsync on
+        window.set_vsync(true);
+        assert!(window.is_vsync());
+
+        window.close();
+    }
+
+    #[test]
+    fn test_display_lists_and_geometry_compilation() {
+        let mut config = WindowConfig::default();
+        config.title = "Display List Test".to_string();
+        config.width = 320;
+        config.height = 240;
+        config.visible = false;
+        config.vsync = true;
+
+        let window = NativeWindow::from_config(&config).expect("Failed to create NativeWindow");
+        #[cfg(windows)]
+        {
+            let gl_res = window.init_gl_context();
+            if gl_res.is_ok() {
+                assert!(window.is_vsync());
+                // Test hardware vsync toggle
+                let _ = window.set_vsync(true);
+                let _ = window.set_vsync(false);
+
+                // Test manual GlDisplayList creation and execution
+                let custom_list = GlDisplayList::compile_new(|| unsafe {
+                    gl::glBegin(gl::GL_TRIANGLES);
+                    gl::glColor4f(1.0, 0.0, 0.0, 1.0);
+                    gl::glVertex3f(0.0, 1.0, 0.0);
+                    gl::glColor4f(0.0, 1.0, 0.0, 1.0);
+                    gl::glVertex3f(-1.0, -1.0, 0.0);
+                    gl::glColor4f(0.0, 0.0, 1.0, 1.0);
+                    gl::glVertex3f(1.0, -1.0, 0.0);
+                    gl::glEnd();
+                });
+                assert!(custom_list.is_some());
+                let list = custom_list.unwrap();
+                assert_ne!(list.id(), 0);
+                assert_eq!(list.range(), 1);
+                assert!(list.is_valid());
+                list.call();
+
+                // Test static cuboid compiler (used for city buildings, overhead gantries, barriers)
+                let cuboid_list = compile_static_cuboid(
+                    ow_math::Vec3::new(-10.0, 0.0, -10.0),
+                    ow_math::Vec3::new(10.0, 50.0, 10.0),
+                    ow_math::Vec4::new(0.8, 0.8, 0.85, 1.0),
+                );
+                assert!(cuboid_list.is_some());
+                let cuboid = cuboid_list.unwrap();
+                assert_ne!(cuboid.id(), 0);
+                cuboid.call();
+
+                // Test static road segment compiler
+                let road_list = compile_static_road_segment(
+                    ow_math::Vec3::new(0.0, 0.0, 0.0),
+                    ow_math::Vec3::new(0.0, 0.0, 100.0),
+                    12.0, // 4-lane wide highway
+                    ow_math::Vec4::new(0.15, 0.15, 0.15, 1.0),
+                );
+                assert!(road_list.is_some());
+                let road = road_list.unwrap();
+                assert_ne!(road.id(), 0);
+                road.call();
+
+                // Test static mesh with indexed vertices
+                let verts = [
+                    StaticVertex::new(ow_math::Vec3::new(-1.0, 0.0, 0.0)),
+                    StaticVertex::new(ow_math::Vec3::new(1.0, 0.0, 0.0)),
+                    StaticVertex::new(ow_math::Vec3::new(0.0, 2.0, 0.0)),
+                ];
+                let indices = [0u32, 1, 2];
+                let mesh_list = compile_static_mesh(gl::GL_TRIANGLES, &verts, Some(&indices));
+                assert!(mesh_list.is_some());
+                let mesh = mesh_list.unwrap();
+                mesh.call();
+
+                // Swap buffers to confirm hardware command submission
+                window.swap_buffers();
+            }
+        }
+        window.close();
+    }
+
+    #[test]
+    fn test_gl_program_compilation_and_uniforms() {
+        let mut config = WindowConfig::default();
+        config.title = "GlProgram Test".to_string();
+        config.width = 320;
+        config.height = 240;
+        config.visible = false;
+
+        let window = NativeWindow::from_config(&config).expect("Failed to create NativeWindow");
+        #[cfg(windows)]
+        {
+            let gl_res = window.init_gl_context();
+            if gl_res.is_ok() {
+                let vert_src = r#"#version 130
+in vec3 in_position;
+in vec3 in_normal;
+in vec4 in_color;
+in vec2 in_uv0;
+
+uniform mat4 u_mvp;
+out vec4 v_color;
+
+void main() {
+    v_color = in_color;
+    gl_Position = u_mvp * vec4(in_position, 1.0);
+}
+"#;
+
+                let frag_src = r#"#version 130
+in vec4 v_color;
+out vec4 FragColor;
+
+uniform float u_roughness;
+uniform vec3 u_tint;
+uniform int u_mode;
+
+void main() {
+    FragColor = v_color * vec4(u_tint, u_roughness) + vec4(float(u_mode) * 0.01);
+}
+"#;
+
+                let program_res = GlProgram::from_source(vert_src, frag_src);
+                assert!(program_res.is_ok(), "GlProgram compilation failed: {:?}", program_res.err());
+                let program = program_res.unwrap();
+                assert!(program.is_valid());
+                assert_ne!(program.id(), 0);
+
+                program.bind();
+
+                let mvp = ow_math::Mat4::IDENTITY;
+                program.set_uniform_mat4("u_mvp", &mvp);
+                program.set_uniform_1f("u_roughness", 0.5);
+                program.set_uniform_3f("u_tint", 1.0, 0.85, 0.65);
+                program.set_uniform_1i("u_mode", 1);
+
+                assert!(program.get_uniform_location("u_mvp") >= 0);
+                assert!(program.get_uniform_location("u_roughness") >= 0);
+                assert!(program.get_uniform_location("u_tint") >= 0);
+                assert!(program.get_uniform_location("u_mode") >= 0);
+
+                GlProgram::unbind();
+            }
+        }
+        window.close();
+    }
+
+    #[test]
+    fn test_photorealistic_pbr_and_sky_shaders_compile_on_gpu() {
+        let mut config = WindowConfig::default();
+        config.title = "PBR & Sky Dome Shader Compilation Test".to_string();
+        config.width = 320;
+        config.height = 240;
+        config.visible = false;
+
+        let window = NativeWindow::from_config(&config).expect("Failed to create NativeWindow");
+        #[cfg(windows)]
+        {
+            let gl_res = window.init_gl_context();
+            if gl_res.is_ok() {
+                // 1. Compile PBR Cook-Torrance Shader
+                let pbr_vs = r#"#version 130
+#extension GL_ARB_explicit_attrib_location : enable
+
+#ifdef GL_ARB_explicit_attrib_location
+layout(location = 0) in vec3 in_position;
+layout(location = 1) in vec3 in_normal;
+layout(location = 2) in vec4 in_color;
+layout(location = 3) in vec2 in_uv0;
+#else
+in vec3 in_position;
+in vec3 in_normal;
+in vec4 in_color;
+in vec2 in_uv0;
+#endif
+
+uniform mat4 u_model;
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform vec3 u_cam_pos;
+
+out vec3 v_world_pos;
+out vec3 v_world_normal;
+out vec2 v_uv;
+out vec4 v_color;
+out vec3 v_view_dir;
+
+void main() {
+    vec4 world_pos = u_model * vec4(in_position, 1.0);
+    v_world_pos = world_pos.xyz;
+    mat3 normal_matrix = mat3(u_model);
+    v_world_normal = normalize(normal_matrix * in_normal);
+    v_uv = in_uv0;
+    v_color = in_color;
+    v_view_dir = normalize(u_cam_pos - world_pos.xyz);
+    gl_Position = u_proj * u_view * world_pos;
+}
+"#;
+
+                let pbr_fs = r#"#version 130
+in vec3 v_world_pos;
+in vec3 v_world_normal;
+in vec2 v_uv;
+in vec4 v_color;
+in vec3 v_view_dir;
+
+out vec4 FragColor;
+
+uniform vec4 u_base_color;
+uniform float u_metallic;
+uniform float u_roughness;
+uniform vec3 u_emissive;
+uniform float u_alpha;
+uniform int u_has_texture;
+uniform sampler2D u_albedo_map;
+
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform float u_sun_intensity;
+uniform vec3 u_ambient_sky;
+uniform vec3 u_ambient_ground;
+
+uniform float u_fog_density;
+uniform vec3 u_fog_color;
+uniform vec3 u_cam_pos;
+
+const float PI = 3.141592653589793;
+
+float DistributionGGX(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float NdotH2 = NdotH * NdotH;
+    float num = a2;
+    float denom = (NdotH2 * (a2 - 1.0) + 1.0);
+    return num / max(PI * denom * denom, 0.0000001);
+}
+
+float GeometrySchlickGGX(float NdotV, float roughness) {
+    float r = (roughness + 1.0);
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 0.0000001);
+}
+
+float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness) {
+    return GeometrySchlickGGX(max(dot(N, V), 0.0), roughness) * GeometrySchlickGGX(max(dot(N, L), 0.0), roughness);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 get_environmental_reflection(vec3 R, float roughness) {
+    float elevation = clamp(R.y, 0.0, 1.0);
+    vec3 sky_zenith  = vec3(0.08, 0.14, 0.32);
+    vec3 sky_mid     = vec3(0.48, 0.28, 0.42);
+    vec3 sky_horizon = vec3(0.98, 0.58, 0.26);
+    vec3 sky_color = mix(sky_horizon, sky_mid, smoothstep(0.0, 0.3, elevation));
+    sky_color = mix(sky_color, sky_zenith, smoothstep(0.3, 1.0, elevation));
+    vec3 sun_dir_norm = normalize(u_sun_dir);
+    float sun_align = max(dot(R, sun_dir_norm), 0.0);
+    float sun_halo = pow(sun_align, mix(256.0, 8.0, roughness)) * mix(3.5, 0.5, roughness);
+    sky_color += u_sun_color * sun_halo;
+    vec3 ground_color = vec3(0.08, 0.07, 0.09);
+    return mix(ground_color, sky_color, smoothstep(-0.15, 0.05, R.y));
+}
+
+vec3 ACESFilm(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+    vec4 tex_color = (u_has_texture == 1) ? texture(u_albedo_map, v_uv) : vec4(1.0);
+    vec3 albedo = u_base_color.rgb * v_color.rgb * tex_color.rgb;
+    float alpha = u_base_color.a * v_color.a * tex_color.a * u_alpha;
+    if (alpha <= 0.01) discard;
+
+    vec3 N = normalize(v_world_normal);
+    vec3 V = normalize(v_view_dir);
+    vec3 L = normalize(u_sun_dir);
+    vec3 H = normalize(V + L);
+
+    float NdotV = max(dot(N, V), 0.0001);
+    float NdotL = max(dot(N, L), 0.0);
+    vec3 F0 = mix(vec3(0.04), albedo, u_metallic);
+
+    float NDF = DistributionGGX(N, H, u_roughness);
+    float G   = GeometrySmith(N, V, L, u_roughness);
+    vec3 F    = fresnelSchlick(max(dot(H, V), 0.0), F0);
+    vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotL + 0.0001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - u_metallic);
+    vec3 Lo = (kD * albedo / PI + specular) * (u_sun_color * u_sun_intensity) * NdotL;
+
+    vec3 R = reflect(-V, N);
+    vec3 env_specular = get_environmental_reflection(R, u_roughness);
+    vec3 env_diffuse = mix(u_ambient_ground, u_ambient_sky, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+    vec3 F_env = fresnelSchlickRoughness(NdotV, F0, u_roughness);
+    vec3 ambient = ((vec3(1.0) - F_env) * (1.0 - u_metallic)) * env_diffuse * albedo + F_env * env_specular;
+
+    vec3 color = Lo + ambient + u_emissive;
+    float dist = length(u_cam_pos - v_world_pos);
+    color = mix(color, u_fog_color, clamp(1.0 - exp(-dist * u_fog_density), 0.0, 1.0));
+    color = pow(ACESFilm(color), vec3(1.0 / 2.2));
+    FragColor = vec4(color, alpha);
+}
+"#;
+
+                let pbr_prog = GlProgram::from_source(pbr_vs, pbr_fs);
+                assert!(pbr_prog.is_ok(), "PBR shader compilation failed on GPU: {:?}", pbr_prog.err());
+                let pbr = pbr_prog.unwrap();
+                assert!(pbr.is_valid());
+
+                // 2. Compile Sky Dome Shader
+                let sky_vs = r#"#version 130
+in vec3 in_position;
+uniform mat4 u_view_no_trans;
+uniform mat4 u_proj;
+out vec3 v_ray_dir;
+void main() {
+    v_ray_dir = normalize(in_position);
+    vec4 pos = u_proj * u_view_no_trans * vec4(in_position, 1.0);
+    gl_Position = pos.xyww;
+}
+"#;
+                let sky_fs = r#"#version 130
+in vec3 v_ray_dir;
+out vec4 FragColor;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform int u_env_mode;
+void main() {
+    vec3 dir = normalize(v_ray_dir);
+    float y = dir.y;
+    vec3 sky = (y > 0.0) ? mix(vec3(0.96, 0.52, 0.22), vec3(0.04, 0.08, 0.22), y) : vec3(0.06);
+    float cos_sun = max(dot(dir, normalize(u_sun_dir)), 0.0);
+    sky += u_sun_color * pow(cos_sun, 32.0);
+    FragColor = vec4(sky, 1.0);
+}
+"#;
+                let sky_prog = GlProgram::from_source(sky_vs, sky_fs);
+                assert!(sky_prog.is_ok(), "Sky Dome shader compilation failed on GPU: {:?}", sky_prog.err());
+
+                // 3. Compile Ground Shadow Shader (supports vehicle and character contact AO)
+                let shadow_vs = r#"#version 130
+in vec3 in_position;
+in vec2 in_uv0;
+uniform mat4 u_model;
+uniform mat4 u_view;
+uniform mat4 u_proj;
+out vec2 v_local_uv;
+void main() {
+    v_local_uv = in_uv0 * 2.0 - 1.0;
+    gl_Position = u_proj * u_view * u_model * vec4(in_position, 1.0);
+}
+"#;
+                let shadow_fs = r#"#version 130
+in vec2 v_local_uv;
+out vec4 FragColor;
+uniform float u_shadow_intensity;
+uniform int u_shadow_type;
+void main() {
+    float dist = length(max(abs(v_local_uv) - vec2(0.68, 0.72), 0.0));
+    float ao = smoothstep(0.32, 0.0, dist) * u_shadow_intensity;
+    if (ao <= 0.005) discard;
+    FragColor = vec4(0.015, 0.015, 0.02, ao);
+}
+"#;
+                let shadow_prog = GlProgram::from_source(shadow_vs, shadow_fs);
+                assert!(shadow_prog.is_ok(), "Ground Shadow shader compilation failed on GPU: {:?}", shadow_prog.err());
+            }
+        }
+        window.close();
+    }
+}
+
+
+

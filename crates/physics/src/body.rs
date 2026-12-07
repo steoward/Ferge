@@ -62,21 +62,21 @@ impl RigidBody {
         if self.body_type != BodyType::Dynamic || self.is_sleeping {
             return;
         }
-        self.velocity = self.velocity + force * self.inv_mass;
+        self.velocity += force * self.inv_mass;
     }
 
     pub fn apply_impulse(&mut self, impulse: Vec3) {
         if self.body_type != BodyType::Dynamic || self.is_sleeping {
             return;
         }
-        self.velocity = self.velocity + impulse * self.inv_mass;
+        self.velocity += impulse * self.inv_mass;
     }
 
     pub fn apply_torque(&mut self, torque: Vec3) {
         if self.body_type != BodyType::Dynamic || self.is_sleeping {
             return;
         }
-        self.angular_velocity = self.angular_velocity + torque * self.inv_mass;
+        self.angular_velocity += torque * self.inv_mass;
     }
 
     pub fn integrate(&mut self, dt: f32, gravity: Vec3) {
@@ -85,11 +85,11 @@ impl RigidBody {
         }
 
         let gravity_force = gravity * self.gravity_scale;
-        self.velocity = self.velocity + gravity_force * dt;
-        self.velocity = self.velocity * (1.0 - self.linear_damping);
-        self.angular_velocity = self.angular_velocity * (1.0 - self.angular_damping);
+        self.velocity += gravity_force * dt;
+        self.velocity *= 1.0 - self.linear_damping;
+        self.angular_velocity *= 1.0 - self.angular_damping;
 
-        self.position = self.position + self.velocity * dt;
+        self.position += self.velocity * dt;
 
         if self.angular_velocity.length() > 0.0 {
             let angle = self.angular_velocity.length() * dt;

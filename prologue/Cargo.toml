@@ -1,0 +1,29 @@
+[package]
+name = "ferge-prologue"
+version = "0.1.0"
+edition = "2021"
+authors = ["Ferge Engine Contributors"]
+description = "Prologue - Ludendorff 2004: a clean-room, standalone mission built on the Ferge engine"
+publish = false
+
+[lib]
+name = "ferge_prologue"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferge-prologue"
+path = "src/main.rs"
+
+[dependencies]
+ow-core = { path = "../crates/core" }
+ow-math = { path = "../crates/math" }
+ow-memory = { path = "../crates/memory" }
+ow-render = { path = "../crates/render" }
+ow-physics = { path = "../crates/physics" }
+ow-platform = { path = "../crates/platform" }
+ow-asset = { path = "../crates/asset" }
+ow-audio = { path = "../crates/audio" }
+ow-gameplay = { path = "../crates/gameplay" }
+ow-world = { path = "../crates/world" }
+
+# Audio uses a direct `winmm` link in `src/audio.rs` — no extra crate dependency.

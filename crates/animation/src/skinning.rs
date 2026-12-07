@@ -131,6 +131,16 @@ pub fn compute_skinning_matrices(
         .collect()
 }
 
+/// Flattens skinning matrices into a contiguous float buffer suitable for GPU uniform arrays.
+pub fn pack_skinning_matrices_flat(matrices: &[Mat4], out: &mut [f32]) {
+    for (i, m) in matrices.iter().enumerate() {
+        let offset = i * 16;
+        if offset + 16 <= out.len() {
+            out[offset..offset + 16].copy_from_slice(&m.m);
+        }
+    }
+}
+
 /// Applies skinning to positions, in place.
 pub fn apply_skinning_positions(
     skin: &Skin,
@@ -152,7 +162,7 @@ pub fn apply_skinning_positions(
                 continue;
             }
             let m = &matrices[w.bone_index as usize];
-            accumulated = accumulated + m.transform_point(base) * w.weight;
+            accumulated += m.transform_point(base) * w.weight;
         }
         out_positions[i] = accumulated;
     }
@@ -184,7 +194,7 @@ pub fn apply_skinning_normals(
                 continue;
             }
             let m = &matrices[w.bone_index as usize];
-            accumulated = accumulated + m.transform_vector(base) * w.weight;
+            accumulated += m.transform_vector(base) * w.weight;
         }
         out_normals[i] = accumulated.normalize();
     }

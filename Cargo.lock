@@ -96,6 +96,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferge-prologue"
+version = "0.1.0"
+dependencies = [
+ "ow-asset",
+ "ow-audio",
+ "ow-core",
+ "ow-gameplay",
+ "ow-math",
+ "ow-memory",
+ "ow-physics",
+ "ow-platform",
+ "ow-render",
+ "ow-world",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -223,6 +239,7 @@ dependencies = [
  "ow-core",
  "ow-ecs",
  "ow-math",
+ "ow-platform",
  "parking_lot",
 ]
 

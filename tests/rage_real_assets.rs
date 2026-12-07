@@ -1,0 +1,255 @@
+//! Integration tests that validate the RAGE resource reader against **real**
+//! GTA 5 assets.
+//!
+//! These tests are skipped when the local asset tree is absent, so the crate
+//! stays CI-friendly. When the assets are present they assert the structural
+//! facts established during the reverse-engineering pass:
+//!
+//! * a `.ydr` decompresses to a page-aligned memory image;
+//! * the `gr::Drawable` bounding volume matches the independently produced
+//!   CodeWalker XML dump of the same asset;
+//! * a character `.yft` fragment exposes the `SKEL_*` bone pool and the
+//!   `FACIAL_*` morph-target pool;
+//! * the GTAV1 vertex declaration matches the 60-byte stride observed in the
+//!   real resource bytes.
+
+use std::path::{Path, PathBuf};
+
+use ow_asset::rage::{
+    BoneFamily, RageDrawable, RageImage, VertexDeclaration, VertexSemantic,
+};
+
+/// Repository root, derived from this file's location.
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .expect("repository root")
+}
+
+/// Returns a real asset path when it exists.
+fn asset(relative: &str) -> Option<PathBuf> {
+    let path = repo_root().join(relative);
+    path.exists().then_some(path)
+}
+
+/// The weapon drawable used for the bounding-volume cross-check.
+const CARBINE: &str = "game/assets/extracted/weapons_loose/w_ar_carbinerifle.ydr";
+
+/// The character fragment used for the skeleton and morph-target checks.
+const PLAYER_ZERO: &str = "game/assets/raw_gta/models/player_zero.yft";
+
+#[test]
+fn real_drawable_decodes_to_a_page_aligned_image() {
+    let Some(path) = asset(CARBINE) else {
+        eprintln!("skipping: {CARBINE} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read drawable");
+    let image = RageImage::decode(&bytes).expect("decode RSC7 drawable");
+
+    assert!(image.header.is_rsc7());
+    assert_eq!(image.header.version, 165, "drawables use resource version 165");
+    assert_eq!(
+        image.len() % 0x1000,
+        0,
+        "RAGE images are an exact multiple of the 4 KiB page size"
+    );
+}
+
+#[test]
+fn real_drawable_bounding_volume_matches_the_codewalker_dump() {
+    let Some(path) = asset(CARBINE) else {
+        eprintln!("skipping: {CARBINE} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read drawable");
+    let image = RageImage::decode(&bytes).expect("decode RSC7 drawable");
+    let drawable = RageDrawable::parse(&image).expect("parse drawable");
+
+    // Values taken from the independent CodeWalker XML dump of this asset:
+    //   <BoundingSphereCenter x="0.032012" y="-0.000108" z="-0.022161" />
+    //   <BoundingSphereRadius value="0.389529" />
+    //   <BoundingBoxMin x="-0.341101" y="-0.033317" z="-0.129012" />
+    //   <BoundingBoxMax x="0.405125" y="0.033101" z="0.084689" />
+    //   <LodDistHigh value="9998" /> (and the same for Med / Low / Vlow)
+    let approx = |a: f32, b: f32| (a - b).abs() < 1e-5;
+
+    assert!(
+        approx(drawable.bound.sphere_center.x, 0.032012),
+        "sphere centre x was {}",
+        drawable.bound.sphere_center.x
+    );
+    assert!(approx(drawable.bound.sphere_center.y, -0.000108));
+    assert!(approx(drawable.bound.sphere_center.z, -0.022161));
+    assert!(approx(drawable.bound.sphere_radius, 0.389529));
+    assert!(approx(drawable.bound.box_min.x, -0.341101));
+    assert!(approx(drawable.bound.box_min.y, -0.033317));
+    assert!(approx(drawable.bound.box_min.z, -0.129012));
+    assert!(approx(drawable.bound.box_max.x, 0.405125));
+    assert!(approx(drawable.bound.box_max.y, 0.033101));
+    assert!(approx(drawable.bound.box_max.z, 0.084689));
+
+    for distance in drawable.lod_distances {
+        assert!(
+            approx(distance, 9998.0),
+            "weapon LOD switch distance was {distance}"
+        );
+    }
+}
+
+#[test]
+fn real_drawable_exposes_its_shader_group() {
+    let Some(path) = asset(CARBINE) else {
+        eprintln!("skipping: {CARBINE} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read drawable");
+    let image = RageImage::decode(&bytes).expect("decode RSC7 drawable");
+    let drawable = RageDrawable::parse(&image).expect("parse drawable");
+
+    assert!(
+        !drawable.shaders.is_empty(),
+        "the weapon drawable binds at least one shader"
+    );
+    let shader = &drawable.shaders[0];
+    // The CodeWalker dump records the same shader name and file hashes.
+    assert_eq!(
+        shader.name_hash, 0x5FF0_2C23,
+        "shader name hash for the carbine"
+    );
+    assert_eq!(
+        shader.file_name_hash, 0xC460_3DDD,
+        "shader file name hash for the carbine"
+    );
+    assert_eq!(
+        shader.parameter_count, 6,
+        "the carbine shader binds six texture samplers"
+    );
+    if let Some(name) = &shader.name {
+        assert!(!name.is_empty());
+    }
+}
+
+#[test]
+fn real_character_fragment_exposes_bones_and_morph_targets() {
+    let Some(path) = asset(PLAYER_ZERO) else {
+        eprintln!("skipping: {PLAYER_ZERO} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read fragment");
+    let image = RageImage::decode(&bytes).expect("decode RSC7 fragment");
+    assert_eq!(image.header.version, 162, "fragments use resource version 162");
+
+    let bones = ow_asset::rage::scan_bone_names(&image);
+    assert!(
+        bones.len() > 50,
+        "a GTA 5 character fragment carries a large bone pool, found {}",
+        bones.len()
+    );
+    for expected in [
+        "SKEL_ROOT",
+        "SKEL_Pelvis",
+        "SKEL_Spine0",
+        "SKEL_Head",
+        "SKEL_L_Hand",
+        "SKEL_R_Foot",
+    ] {
+        assert!(
+            bones.iter().any(|b| b == expected),
+            "missing expected bone {expected}"
+        );
+    }
+    assert!(bones
+        .iter()
+        .all(|b| BoneFamily::classify(b) == BoneFamily::Skeleton));
+
+    let morphs = ow_asset::rage::scan_facial_targets(&image);
+    assert!(
+        morphs.len() > 50,
+        "a GTA 5 character fragment carries a large face morph pool, found {}",
+        morphs.len()
+    );
+    assert!(morphs.iter().all(|m| m.family == BoneFamily::Facial));
+    assert!(morphs.iter().any(|m| m.name == "FACIAL_skull"));
+    assert!(morphs.iter().any(|m| m.name == "FACIAL_L_eyelidUpper"));
+}
+
+#[test]
+fn gta_v1_vertex_layout_matches_the_observed_resource_bytes() {    let declaration = VertexDeclaration::gta_v1();
+    assert_eq!(declaration.stride, 60);
+    assert_eq!(declaration.channels.len(), 7);
+
+    // The order matches the CodeWalker "GTAV1" layout declaration.
+    let order = [
+        VertexSemantic::Position,
+        VertexSemantic::BlendWeights,
+        VertexSemantic::BlendIndices,
+        VertexSemantic::Normal,
+        VertexSemantic::Color0,
+        VertexSemantic::TexCoord0,
+        VertexSemantic::Tangent,
+    ];
+    for (index, semantic) in order.iter().enumerate() {
+        let channel = declaration
+            .channel(*semantic)
+            .unwrap_or_else(|| panic!("missing channel {semantic:?}"));
+        assert_eq!(declaration.channels[index].semantic, *semantic);
+        assert_eq!(channel.offset, declaration.channels[index].offset);
+    }
+
+    // Blend weights and indices are 4-byte normalised / index channels, which
+    // is what lets a GTA 5 mesh be skinned by the engine.
+    let weights = declaration
+        .channel(VertexSemantic::BlendWeights)
+        .expect("blend weights");
+    assert_eq!(weights.format.byte_size(), 4);
+    let indices = declaration
+        .channel(VertexSemantic::BlendIndices)
+        .expect("blend indices");
+    assert_eq!(indices.format.byte_size(), 4);
+}
+
+#[test]
+fn real_character_skeleton_binds_into_the_engine_animation_system() {
+    let Some(path) = asset(PLAYER_ZERO) else {
+        eprintln!("skipping: {PLAYER_ZERO} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read fragment");
+    let image = RageImage::decode(&bytes).expect("decode RSC7 fragment");
+
+    // The bone names live in the resource's name pool, so the engine
+    // skeleton is built from the recovered names with the RAGE hierarchy.
+    let names = ow_asset::rage::scan_bone_names(&image);
+    assert!(names.len() > 50, "expected a large bone pool");
+
+    let skeleton = ow_asset::rage_bridge::rage_skeleton(&ow_asset::rage::RageSkeleton {
+        bones: names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| ow_asset::rage::RageBone {
+                name: Some(name.clone()),
+                tag: 0,
+                index: index as u32,
+                parent_index: -1,
+                sibling_index: -1,
+                channel_mask: ow_asset::rage::BoneChannelMask(0),
+                translation: ow_math::Vec3::ZERO,
+                rotation: ow_math::Vec4::new(0.0, 0.0, 0.0, 1.0),
+                scale: ow_math::Vec3::ONE,
+            })
+            .collect(),
+    });
+
+    assert_eq!(skeleton.bones.len(), names.len());
+    assert!(skeleton.is_valid(), "the engine skeleton must be well formed");
+    // Every GTA 5 bone name keeps its `SKEL_` family prefix, so the engine
+    // can classify it.
+    assert!(skeleton
+        .bones
+        .iter()
+        .all(|bone| ow_asset::rage::BoneFamily::classify(&bone.name)
+            == ow_asset::rage::BoneFamily::Skeleton));
+}

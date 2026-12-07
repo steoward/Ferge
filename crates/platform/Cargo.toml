@@ -10,4 +10,5 @@ parking_lot = "0.12"
 crossbeam = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["libloaderapi"] }
+winapi = { version = "0.3", features = ["libloaderapi", "winuser", "wingdi", "windef", "minwindef", "errhandlingapi", "timeapi"] }
+

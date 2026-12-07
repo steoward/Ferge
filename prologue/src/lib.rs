@@ -1,0 +1,40 @@
+//! Prologue — Ludendorff 2004.
+//!
+//! A standalone, clean-room re-creation of a bank-heist mission built on the
+//! Ferge engine. The crate is deliberately split into a library (everything that
+//! can run without a GL context — level data, mission state machine, collision,
+//! weapons, vehicle sim) and a thin binary that owns the window and render loop.
+//!
+//! Asset policy: the level is procedural by default. Local, user-owned GTA V
+//! derived meshes and textures are picked up at runtime when they exist under
+//! `assets/local` (gitignored) and are never committed; the mission script never
+//! branches on which source produced the geometry.
+
+#![allow(dead_code)]
+
+pub mod actors;
+pub mod assets;
+pub mod audio;
+pub mod camera;
+pub mod collision;
+pub mod fx;
+pub mod geom;
+pub mod hud;
+pub mod input;
+pub mod level;
+pub mod level_data;
+pub mod menu;
+pub mod mission;
+pub mod render;
+pub mod vehicles;
+pub mod weapons;
+
+#[cfg(windows)]
+pub mod app;
+pub mod smoke;
+
+/// Fixed simulation step. Every system assumes this timestep.
+pub const FIXED_DT: f32 = 1.0 / 60.0;
+
+/// Version string shown in the title bar and the startup banner.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

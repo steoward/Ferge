@@ -602,7 +602,12 @@ mod tests {
                 archive.encryption()
             );
             assert!(archive.total_files() > 10);
-            assert!(archive.get_entry("levels/gta5/vehicles.rpf").is_some());
+            let entry = archive.get_entry("levels/gta5/vehicles.rpf");
+            assert!(entry.is_some());
+            let mut archive_mut = archive;
+            let veh_bytes = archive_mut.read_decompressed_by_path("levels/gta5/vehicles.rpf").expect("Failed to read vehicles.rpf");
+            let inner_archive = RpfArchive::from_bytes(veh_bytes).expect("Failed to parse inner vehicles.rpf");
+            assert_eq!(inner_archive.total_files(), 1118);
         }
     }
 }

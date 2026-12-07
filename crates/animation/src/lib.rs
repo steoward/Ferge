@@ -23,5 +23,5 @@ pub use track::{Keyframe, VectorTrack, QuaternionTrack, TransformTrack, Interpol
 pub use clip::{AnimationClip, ClipSample};
 pub use blend::{Pose, pose_blend, pose_additive, cross_fade};
 pub use ik::{solve_two_bone_ik, aim_constraint};
-pub use skinning::{compute_skinning_matrices, apply_skinning, Skin};
+pub use skinning::{compute_skinning_matrices, pack_skinning_matrices_flat, apply_skinning, Skin};
 pub use blend_tree::{BlendNode, BlendTree, Blend1D, Blend2D, evaluate};

@@ -72,6 +72,8 @@ fn main() {
     bench_streaming();
     bench_atmosphere();
     bench_scripts();
+    bench_audio();
+    bench_navigation();
     bench_texture_streaming();
     bench_rsc7();
     bench_rasterizer();
@@ -378,6 +380,70 @@ fn bench_scripts() {
         us_per_tick * 1000.0,
         frames as f64 / el
     );
+}
+
+fn bench_audio() {
+    bench_section("Software Audio Mixer (ow-audio)");
+
+    // 6. Audio mixer: 32 looping 3D voices into 1024-frame stereo buffers.
+    let audio = ow_audio::AudioSystem::new(ow_audio::AudioConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        max_voices: 256,
+        ..ow_audio::AudioConfig::default()
+    });
+    let tone: Vec<f32> = (0..480_000)
+        .map(|i| (i as f32 * 0.05).sin() * 0.25)
+        .collect();
+    let tone_id = audio.register_sound(
+        ow_audio::Sound::new("tone", ow_audio::SoundFormat::PCM16, 48_000, 1)
+            .with_samples(tone)
+            .with_3d(true)
+            .with_distance_range(2.0, 120.0),
+    );
+    for i in 0..32 {
+        let angle = i as f32 / 32.0 * std::f32::consts::TAU;
+        audio.play_looping_sound(
+            tone_id,
+            Some(Vec3::new(angle.cos() * 15.0, 0.0, angle.sin() * 15.0)),
+        );
+    }
+    audio.set_listener_position(Vec3::ZERO);
+    audio.set_listener_orientation(Vec3::FORWARD, Vec3::UP);
+    let mut mix_buf = vec![0.0f32; 1024 * 2];
+    let mix_iterations = 4_000;
+    let t0 = Instant::now();
+    for _ in 0..mix_iterations {
+        audio.mix_interleaved(&mut mix_buf);
+    }
+    let el = t0.elapsed().as_secs_f64();
+    print_result("Mix 1024 frames x 32 3D voices", mix_iterations * 1024, el);
+    assert_eq!(audio.playing_voice_count(), 32);
+
+}
+
+fn bench_navigation() {
+    bench_section("Navigation & A* (ow-world)");
+
+    // 7. Navigation: A* across a 512x512 grid with wall gaps.
+    let mut grid = ow_world::navigation::NavGrid::new(512, 512, 1.0, Vec3::ZERO);
+    for x in (32..512).step_by(64) {
+        for z in 0..512 {
+            if z % 64 != 0 {
+                grid.set_blocked(x, z, true);
+            }
+        }
+    }
+    let nav_iterations = 200;
+    let t0 = Instant::now();
+    for _ in 0..nav_iterations {
+        let path = grid
+            .find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(511.5, 0.0, 511.5))
+            .expect("maze must stay connected");
+        assert!(path.length > 500.0);
+    }
+    let el = t0.elapsed().as_secs_f64();
+    print_result("A* 512x512 maze path", nav_iterations, el);
 }
 
 fn bench_texture_streaming() {

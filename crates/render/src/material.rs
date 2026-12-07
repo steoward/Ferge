@@ -173,4 +173,105 @@ impl Texture {
         };
         (self.width * self.height * bpp) as usize
     }
+
+    /// Fetches a pixel as Vec4 (r, g, b, a in [0.0, 1.0]).
+    pub fn get_pixel_vec4(&self, x: u32, y: u32) -> Vec4 {
+        if self.width == 0 || self.height == 0 || self.data.is_empty() {
+            return Vec4::ONE;
+        }
+        let clamped_x = x.min(self.width - 1);
+        let clamped_y = y.min(self.height - 1);
+        let idx = (clamped_y * self.width + clamped_x) as usize;
+
+        match self.format {
+            TextureFormat::RGBA8 => {
+                let offset = idx * 4;
+                if offset + 3 < self.data.len() {
+                    Vec4::new(
+                        self.data[offset] as f32 / 255.0,
+                        self.data[offset + 1] as f32 / 255.0,
+                        self.data[offset + 2] as f32 / 255.0,
+                        self.data[offset + 3] as f32 / 255.0,
+                    )
+                } else {
+                    Vec4::ONE
+                }
+            }
+            TextureFormat::RGB8 => {
+                let offset = idx * 3;
+                if offset + 2 < self.data.len() {
+                    Vec4::new(
+                        self.data[offset] as f32 / 255.0,
+                        self.data[offset + 1] as f32 / 255.0,
+                        self.data[offset + 2] as f32 / 255.0,
+                        1.0,
+                    )
+                } else {
+                    Vec4::ONE
+                }
+            }
+            TextureFormat::R8 => {
+                if idx < self.data.len() {
+                    let val = self.data[idx] as f32 / 255.0;
+                    Vec4::new(val, val, val, 1.0)
+                } else {
+                    Vec4::ONE
+                }
+            }
+            _ => Vec4::ONE,
+        }
+    }
+
+    /// Samples texture at normalized UV coordinates using nearest-neighbor filtering.
+    pub fn sample_nearest(&self, u: f32, v: f32) -> Vec4 {
+        if self.width == 0 || self.height == 0 || self.data.is_empty() {
+            return Vec4::ONE;
+        }
+        let u_wrapped = u.rem_euclid(1.0);
+        let v_wrapped = v.rem_euclid(1.0);
+        let x = ((u_wrapped * self.width as f32).floor() as u32).min(self.width - 1);
+        let y = ((v_wrapped * self.height as f32).floor() as u32).min(self.height - 1);
+        self.get_pixel_vec4(x, y)
+    }
+
+    /// Samples texture at normalized UV coordinates using bilinear filtering with repeat wrapping.
+    pub fn sample_bilinear(&self, u: f32, v: f32) -> Vec4 {
+        if self.width == 0 || self.height == 0 || self.data.is_empty() {
+            return Vec4::ONE;
+        }
+
+        let u_wrapped = u.rem_euclid(1.0);
+        let v_wrapped = v.rem_euclid(1.0);
+
+        let fx = u_wrapped * (self.width as f32) - 0.5;
+        let fy = v_wrapped * (self.height as f32) - 0.5;
+
+        let x0 = (fx.floor() as i64).rem_euclid(self.width as i64) as u32;
+        let y0 = (fy.floor() as i64).rem_euclid(self.height as i64) as u32;
+        let x1 = (x0 + 1) % self.width;
+        let y1 = (y0 + 1) % self.height;
+
+        let frac_x = fx - fx.floor();
+        let frac_y = fy - fy.floor();
+
+        let c00 = self.get_pixel_vec4(x0, y0);
+        let c10 = self.get_pixel_vec4(x1, y0);
+        let c01 = self.get_pixel_vec4(x0, y1);
+        let c11 = self.get_pixel_vec4(x1, y1);
+
+        let top = lerp_vec4(c00, c10, frac_x);
+        let bottom = lerp_vec4(c01, c11, frac_x);
+
+        lerp_vec4(top, bottom, frac_y)
+    }
+}
+
+#[inline]
+fn lerp_vec4(a: Vec4, b: Vec4, t: f32) -> Vec4 {
+    Vec4::new(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+        a.w + (b.w - a.w) * t,
+    )
 }

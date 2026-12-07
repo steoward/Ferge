@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 
 use crate::camera::Camera;
 use crate::light::LightType;
+use crate::material::Texture;
 use crate::mesh::Vertex;
 use crate::pass::{RenderPass, RenderPassType};
 use crate::renderer::Renderer;
@@ -291,6 +292,8 @@ pub struct Rasterizer {
     pub specular_power: f32,
     pub specular_intensity: f32,
     pub stats: RasterizerStats,
+    pub active_texture: Option<Texture>,
+    pub active_normal_map: Option<Texture>,
 }
 
 impl Default for Rasterizer {
@@ -311,7 +314,27 @@ impl Rasterizer {
             specular_power: 32.0,
             specular_intensity: 0.5,
             stats: RasterizerStats::default(),
+            active_texture: None,
+            active_normal_map: None,
         }
+    }
+
+    pub fn with_texture(mut self, texture: Texture) -> Self {
+        self.active_texture = Some(texture);
+        self
+    }
+
+    pub fn with_normal_map(mut self, normal_map: Texture) -> Self {
+        self.active_normal_map = Some(normal_map);
+        self
+    }
+
+    pub fn set_active_texture(&mut self, texture: Option<Texture>) {
+        self.active_texture = texture;
+    }
+
+    pub fn set_active_normal_map(&mut self, normal_map: Option<Texture>) {
+        self.active_normal_map = normal_map;
     }
 
     pub fn with_shading(mut self, model: ShadingModel) -> Self {
@@ -639,7 +662,7 @@ impl Rasterizer {
                         let n_over_w = sv0.world_normal * (sv0.inv_w * lambda0)
                             + sv1.world_normal * (sv1.inv_w * lambda1)
                             + sv2.world_normal * (sv2.inv_w * lambda2);
-                        let normal = (n_over_w * w).normalize();
+                        let mut normal = (n_over_w * w).normalize();
 
                         let p_over_w = sv0.world_pos * (sv0.inv_w * lambda0)
                             + sv1.world_pos * (sv1.inv_w * lambda1)
@@ -649,7 +672,33 @@ impl Rasterizer {
                         let c_over_w = sv0.color * (sv0.inv_w * lambda0)
                             + sv1.color * (sv1.inv_w * lambda1)
                             + sv2.color * (sv2.inv_w * lambda2);
-                        let base_color = c_over_w * w;
+                        let mut base_color = c_over_w * w;
+
+                        if self.active_texture.is_some() || self.active_normal_map.is_some() {
+                            let uv_over_w = sv0.uv * (sv0.inv_w * lambda0)
+                                + sv1.uv * (sv1.inv_w * lambda1)
+                                + sv2.uv * (sv2.inv_w * lambda2);
+                            let uv = uv_over_w * w;
+
+                            if let Some(tex) = &self.active_texture {
+                                let tex_sample = tex.sample_bilinear(uv.x, uv.y);
+                                base_color = Vec4::new(
+                                    base_color.x * tex_sample.x,
+                                    base_color.y * tex_sample.y,
+                                    base_color.z * tex_sample.z,
+                                    base_color.w * tex_sample.w,
+                                );
+                            }
+                            if let Some(nmap) = &self.active_normal_map {
+                                let n_sampled = nmap.sample_bilinear(uv.x, uv.y);
+                                let bump = Vec3::new(
+                                    n_sampled.x * 2.0 - 1.0,
+                                    n_sampled.y * 2.0 - 1.0,
+                                    (n_sampled.z * 2.0 - 1.0).max(0.1),
+                                );
+                                normal = (normal + bump * 0.5).normalize();
+                            }
+                        }
 
                         self.shade_fragment(world_pos, normal, base_color, light_dir, light_color, cam_pos)
                     }
@@ -879,6 +928,16 @@ impl SoftwareRasterPass {
     /// Exports the current frame to disk as a binary PPM image.
     pub fn export_frame_ppm(&self, path: &Path) -> std::io::Result<()> {
         self.framebuffer.read().save_ppm(path)
+    }
+
+    /// Sets the active texture on the rasterizer.
+    pub fn set_texture(&self, texture: Option<Texture>) {
+        self.rasterizer.write().set_active_texture(texture);
+    }
+
+    /// Sets the active normal map on the rasterizer.
+    pub fn set_normal_map(&self, normal_map: Option<Texture>) {
+        self.rasterizer.write().set_active_normal_map(normal_map);
     }
 }
 

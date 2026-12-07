@@ -188,14 +188,14 @@ impl PhysicsWorld {
                 if let Some(impulse) = impulse {
                     body_a.apply_impulse(impulse);
                 }
-                body_a.position = body_a.position + correction;
+                body_a.position += correction;
             }
 
             if let Some(body_b) = self.bodies.get_mut(&body_b) {
                 if let Some(impulse) = impulse {
                     body_b.apply_impulse(-impulse);
                 }
-                body_b.position = body_b.position - correction;
+                body_b.position -= correction;
             }
         }
     }

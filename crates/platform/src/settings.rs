@@ -1,0 +1,399 @@
+//! Persistent native engine settings.
+//!
+//! Grand-V keeps its graphics, audio and controller options in browser storage
+//! scoped to the launcher origin. A native build has a real, per-user config
+//! file, so the options survive reinstalls, work offline, and can be edited or
+//! version-controlled by the player. The format is a deliberately small INI
+//! subset: unknown keys are ignored, out-of-range values are clamped, and the
+//! file is written atomically so a crash mid-save cannot corrupt it.
+
+use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::pacing::FrameCap;
+
+pub const SETTINGS_SCHEMA: u32 = 1;
+
+/// Resolution, presentation and quality options.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoSettings {
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+    pub vsync: bool,
+    pub frame_cap: FrameCap,
+    /// Internal render scale (`0.5` = half resolution upscaled by the presenter).
+    pub render_scale: f32,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fullscreen: false,
+            vsync: true,
+            frame_cap: FrameCap::Fps60,
+            render_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioSettings {
+    pub master_volume: f32,
+    pub muted: bool,
+    pub music_volume: f32,
+    pub effects_volume: f32,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            master_volume: 0.8,
+            muted: false,
+            music_volume: 0.7,
+            effects_volume: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputSettings {
+    pub mouse_sensitivity: f32,
+    pub invert_y: bool,
+    /// Radial XInput stick dead zone, in normalized units.
+    pub gamepad_dead_zone: f32,
+    pub gamepad_vibration: bool,
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: 1.0,
+            invert_y: false,
+            gamepad_dead_zone: 0.18,
+            gamepad_vibration: true,
+        }
+    }
+}
+
+/// Newest mode the player used, so the launcher can resume it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GameModePreference {
+    #[default]
+    Story,
+    Sandbox,
+}
+
+impl GameModePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GameModePreference::Story => "story",
+            GameModePreference::Sandbox => "sandbox",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "story" => Some(GameModePreference::Story),
+            "sandbox" => Some(GameModePreference::Sandbox),
+            _ => None,
+        }
+    }
+}
+
+/// Complete persisted engine configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineSettings {
+    pub schema: u32,
+    pub video: VideoSettings,
+    pub audio: AudioSettings,
+    pub input: InputSettings,
+    pub last_mode: GameModePreference,
+    pub last_slot: u8,
+    pub show_performance: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            schema: SETTINGS_SCHEMA,
+            video: VideoSettings::default(),
+            audio: AudioSettings::default(),
+            input: InputSettings::default(),
+            last_mode: GameModePreference::default(),
+            last_slot: 1,
+            show_performance: true,
+        }
+    }
+}
+
+impl EngineSettings {
+    /// Clamps every value into a range the renderer and input code can trust.
+    pub fn sanitized(mut self) -> Self {
+        self.schema = SETTINGS_SCHEMA;
+        self.video.width = self.video.width.clamp(320, 7680);
+        self.video.height = self.video.height.clamp(200, 4320);
+        self.video.render_scale = clamp_finite(self.video.render_scale, 0.25, 2.0, 1.0);
+        self.audio.master_volume = clamp_finite(self.audio.master_volume, 0.0, 1.0, 0.8);
+        self.audio.music_volume = clamp_finite(self.audio.music_volume, 0.0, 1.0, 0.7);
+        self.audio.effects_volume = clamp_finite(self.audio.effects_volume, 0.0, 1.0, 1.0);
+        self.input.mouse_sensitivity = clamp_finite(self.input.mouse_sensitivity, 0.05, 10.0, 1.0);
+        self.input.gamepad_dead_zone =
+            clamp_finite(self.input.gamepad_dead_zone, 0.0, 0.9, 0.18);
+        self.last_slot = self.last_slot.clamp(1, 9);
+        self
+    }
+
+    /// Usage-preserving defaults when the file is missing or unreadable.
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load(path).unwrap_or_default()
+    }
+
+    pub fn load(path: &Path) -> Result<Self, SettingsError> {
+        let text = std::fs::read_to_string(path).map_err(SettingsError::Io)?;
+        Ok(Self::from_ini(&text))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(SettingsError::Io)?;
+            }
+        }
+        let text = self.clone().sanitized().to_ini();
+        write_atomically(path, text.as_bytes()).map_err(SettingsError::Io)
+    }
+
+    /// Serializes the settings to the INI subset understood by [`Self::from_ini`].
+    pub fn to_ini(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("; Ferge engine settings. Safe to edit by hand.\n");
+        let _ = writeln!(out, "[engine]");
+        let _ = writeln!(out, "schema={}", SETTINGS_SCHEMA);
+        let _ = writeln!(out, "last_mode={}", self.last_mode.as_str());
+        let _ = writeln!(out, "last_slot={}", self.last_slot);
+        let _ = writeln!(out, "show_performance={}", u8::from(self.show_performance));
+
+        out.push_str("\n[video]\n");
+        let _ = writeln!(out, "width={}", self.video.width);
+        let _ = writeln!(out, "height={}", self.video.height);
+        let _ = writeln!(out, "fullscreen={}", u8::from(self.video.fullscreen));
+        let _ = writeln!(out, "vsync={}", u8::from(self.video.vsync));
+        let _ = writeln!(out, "frame_cap={}", self.video.frame_cap.as_str());
+        let _ = writeln!(out, "render_scale={:.2}", self.video.render_scale);
+
+        out.push_str("\n[audio]\n");
+        let _ = writeln!(out, "master_volume={:.2}", self.audio.master_volume);
+        let _ = writeln!(out, "music_volume={:.2}", self.audio.music_volume);
+        let _ = writeln!(out, "effects_volume={:.2}", self.audio.effects_volume);
+        let _ = writeln!(out, "muted={}", u8::from(self.audio.muted));
+
+        out.push_str("\n[input]\n");
+        let _ = writeln!(out, "mouse_sensitivity={:.2}", self.input.mouse_sensitivity);
+        let _ = writeln!(out, "invert_y={}", u8::from(self.input.invert_y));
+        let _ = writeln!(
+            out,
+            "gamepad_dead_zone={:.2}",
+            self.input.gamepad_dead_zone
+        );
+        let _ = writeln!(
+            out,
+            "gamepad_vibration={}",
+            u8::from(self.input.gamepad_vibration)
+        );
+        out
+    }
+
+    /// Parses the INI subset. Missing or malformed entries keep their defaults.
+    pub fn from_ini(text: &str) -> Self {
+        let mut settings = EngineSettings::default();
+        let mut section = String::new();
+
+        for raw_line in text.lines() {
+            let line = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+
+            match (section.as_str(), key.as_str()) {
+                ("engine", "schema") => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.schema = v;
+                    }
+                }
+                ("engine", "last_mode") => {
+                    if let Some(mode) = GameModePreference::parse(value) {
+                        settings.last_mode = mode;
+                    }
+                }
+                ("engine", "last_slot") => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        settings.last_slot = v;
+                    }
+                }
+                ("engine", "show_performance") => {
+                    settings.show_performance = parse_bool(value).unwrap_or(settings.show_performance);
+                }
+                ("video", "width") => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.video.width = v;
+                    }
+                }
+                ("video", "height") => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.video.height = v;
+                    }
+                }
+                ("video", "fullscreen") => {
+                    settings.video.fullscreen =
+                        parse_bool(value).unwrap_or(settings.video.fullscreen);
+                }
+                ("video", "vsync") => {
+                    settings.video.vsync = parse_bool(value).unwrap_or(settings.video.vsync);
+                }
+                ("video", "frame_cap") => {
+                    if let Some(cap) = FrameCap::parse(value) {
+                        settings.video.frame_cap = cap;
+                    }
+                }
+                ("video", "render_scale") => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.video.render_scale = v;
+                    }
+                }
+                ("audio", "master_volume") => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.audio.master_volume = v;
+                    }
+                }
+                ("audio", "music_volume") => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.audio.music_volume = v;
+                    }
+                }
+                ("audio", "effects_volume") => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.audio.effects_volume = v;
+                    }
+                }
+                ("audio", "muted") => {
+                    settings.audio.muted = parse_bool(value).unwrap_or(settings.audio.muted);
+                }
+                ("input", "mouse_sensitivity") => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.input.mouse_sensitivity = v;
+                    }
+                }
+                ("input", "invert_y") => {
+                    settings.input.invert_y = parse_bool(value).unwrap_or(settings.input.invert_y);
+                }
+                ("input", "gamepad_dead_zone") => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.input.gamepad_dead_zone = v;
+                    }
+                }
+                ("input", "gamepad_vibration") => {
+                    settings.input.gamepad_vibration =
+                        parse_bool(value).unwrap_or(settings.input.gamepad_vibration);
+                }
+                _ => {}
+            }
+        }
+
+        settings.sanitized()
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+/// Writes through a sibling temp file and renames, so readers never see a
+/// half-written config or save.
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
+/// Per-user directory for settings and saves.
+///
+/// `%APPDATA%\Ferge` on Windows, the XDG data directory elsewhere, and a
+/// project-local fallback when no home directory is available.
+pub fn user_data_dir(app: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join(app);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".local").join("share").join(app);
+        }
+    }
+    PathBuf::from(".ferge").join(app)
+}
+
+/// Path of the settings file inside [`user_data_dir`].
+pub fn default_settings_path(app: &str) -> PathBuf {
+    user_data_dir(app).join("settings.ini")
+}
+
+#[derive(Debug)]
+pub enum SettingsError {
+    Io(io::Error),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SettingsError::Io(err) => write!(f, "settings I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SettingsError::Io(err) => Some(err),
+        }
+    }
+}

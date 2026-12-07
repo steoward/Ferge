@@ -98,7 +98,7 @@ impl Transform {
     }
 
     pub fn translate(&mut self, translation: Vec3) {
-        self.position = self.position + translation;
+        self.position += translation;
     }
 
     pub fn rotate(&mut self, rotation: Quat) {

@@ -1,0 +1,167 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ferge.local/schemas/prologue/level.schema.json",
+  "title": "Ferge Prologue level manifest",
+  "description": "Written by prologue/tools/blender/build_level.py and read by prologue/src/level_data.rs. Coordinates are metres in the engine frame: +X right, +Y up, +Z into the bank.",
+  "type": "object",
+  "required": ["version", "static_objects", "colliders", "markers"],
+  "additionalProperties": true,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest revision. The loader accepts 1."
+    },
+    "generator": {
+      "type": "string",
+      "description": "Free-form provenance string."
+    },
+    "units": {
+      "type": "string",
+      "const": "metres"
+    },
+    "static_objects": {
+      "type": "array",
+      "description": "One GLB per draw batch. Each becomes a StaticBatch in the engine.",
+      "items": {
+        "type": "object",
+        "required": ["name", "glb", "texture"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Batch name. The engine prefixes it with its array index, so `vault_door` becomes `vault_door_4`."
+          },
+          "glb": {
+            "type": "string",
+            "description": "File name relative to the directory holding level.json."
+          },
+          "texture": {
+            "type": "string",
+            "enum": ["bank", "vault", "interior", "snow"],
+            "description": "Texture slot. bank/vault/interior bind the interior atlas; snow binds the exterior atlas."
+          },
+          "metallic": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.05 },
+          "roughness": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.85 },
+          "env_mode": {
+            "type": "integer",
+            "enum": [0, 1, 2],
+            "default": 1,
+            "description": "0 sunset, 1 snowstorm, 2 bank interior."
+          }
+        }
+      }
+    },
+    "colliders": {
+      "type": "array",
+      "description": "Axis-aligned boxes used for capsule collision, grounding and hitscan.",
+      "items": {
+        "type": "object",
+        "required": ["center", "half_extents"],
+        "additionalProperties": false,
+        "properties": {
+          "center": { "$ref": "#/definitions/vec3" },
+          "half_extents": { "$ref": "#/definitions/vec3" },
+          "half": {
+            "$ref": "#/definitions/vec3",
+            "description": "Alias for half_extents."
+          },
+          "tag": {
+            "type": "string",
+            "enum": ["solid", "floor", "door"],
+            "default": "solid",
+            "description": "floor boxes are walkable, door boxes become floor when the vault opens."
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 0,
+            "description": "Door identifier; 1 is the vault door."
+          }
+        }
+      }
+    },
+    "markers": {
+      "type": "array",
+      "description": "Named points the mission script queries by name.",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "pos"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "teller, vault, suv, train_trigger, exit, cash_N, police_car_N, cop_N, route_N."
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["interact", "pickup", "vehicle", "trigger", "cop_spawn", "waypoint"]
+          },
+          "pos": { "$ref": "#/definitions/vec3" },
+          "radius": { "type": "number", "exclusiveMinimum": 0, "default": 2.0 },
+          "yaw": { "type": "number", "default": 0.0, "description": "Radians; 0 faces +Z." },
+          "value": {
+            "type": "number",
+            "default": 0.0,
+            "description": "Pickup value in dollars for kind=pickup."
+          }
+        }
+      }
+    },
+    "camera_paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "keys"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["cold_open", "police_arrival", "train_finale"]
+          },
+          "keys": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "object",
+              "required": ["t", "pos", "look"],
+              "additionalProperties": false,
+              "properties": {
+                "t": { "type": "number", "minimum": 0, "description": "Seconds from the start of the shot." },
+                "pos": { "$ref": "#/definitions/vec3" },
+                "look": { "$ref": "#/definitions/vec3" },
+                "fov": { "type": "number", "exclusiveMinimum": 0, "maximum": 179, "default": 42.0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "vehicle_paths": {
+      "type": "array",
+      "description": "Navigation polylines. Unknown names are ignored.",
+      "items": {
+        "type": "object",
+        "required": ["name", "points"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "enum": ["getaway", "enemy", "companion"] },
+          "points": {
+            "type": "array",
+            "minItems": 2,
+            "items": { "$ref": "#/definitions/vec3" }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    }
+  }
+}

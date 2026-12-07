@@ -1,0 +1,431 @@
+//! Low-level procedural geometry builders.
+//!
+//! Everything in the Prologue level is authored as tri-mesh data in the engine's
+//! `ow_render::mesh::Vertex` layout, so the exact same code path serves the
+//! procedural fallback and the Blender-authored level.
+
+use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ow_render::mesh::Vertex;
+
+/// Accumulates vertices + 32-bit indices for one draw batch.
+#[derive(Default, Clone)]
+pub struct MeshBuf {
+    pub verts: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+impl MeshBuf {
+    pub fn new() -> Self {
+        Self {
+            verts: Vec::with_capacity(1024),
+            indices: Vec::with_capacity(2048),
+        }
+    }
+
+    pub fn with_capacity(v: usize, i: usize) -> Self {
+        Self {
+            verts: Vec::with_capacity(v),
+            indices: Vec::with_capacity(i),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.verts.clear();
+        self.indices.clear();
+    }
+
+    pub fn tri_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Appends one quad, given in counter-clockwise order as seen from `normal`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quad(&mut self, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, normal: Vec3, color: Vec4) {
+        self.quad_uv(p0, p1, p2, p3, normal, Vec2::ZERO, Vec2::ONE, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn quad_uv(
+        &mut self,
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        p3: Vec3,
+        normal: Vec3,
+        uv0: Vec2,
+        uv1: Vec2,
+        color: Vec4,
+    ) {
+        let base = self.verts.len() as u32;
+        self.verts.push(Vertex::new(p0).with_normal(normal).with_uv(Vec2::new(uv0.x, uv0.y)).with_color(color));
+        self.verts.push(Vertex::new(p1).with_normal(normal).with_uv(Vec2::new(uv1.x, uv0.y)).with_color(color));
+        self.verts.push(Vertex::new(p2).with_normal(normal).with_uv(Vec2::new(uv1.x, uv1.y)).with_color(color));
+        self.verts.push(Vertex::new(p3).with_normal(normal).with_uv(Vec2::new(uv0.x, uv1.y)).with_color(color));
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    /// Appends a triangle.
+    pub fn tri(&mut self, p0: Vec3, p1: Vec3, p2: Vec3, normal: Vec3, color: Vec4) {
+        let base = self.verts.len() as u32;
+        self.verts.push(Vertex::new(p0).with_normal(normal).with_color(color));
+        self.verts.push(Vertex::new(p1).with_normal(normal).with_color(color));
+        self.verts.push(Vertex::new(p2).with_normal(normal).with_color(color));
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+
+    /// Axis-aligned box. `uv_scale` tiles textures per metre across each face.
+    pub fn aabb(&mut self, center: Vec3, half: Vec3, color: Vec4, uv_scale: f32) {
+        self.oriented_box(center, half, Quat::IDENTITY, color, uv_scale);
+    }
+
+    /// Box rotated by `rot` about its centre.
+    pub fn oriented_box(
+        &mut self,
+        center: Vec3,
+        half: Vec3,
+        rot: Quat,
+        color: Vec4,
+        uv_scale: f32,
+    ) {
+        let (hx, hy, hz) = (half.x, half.y, half.z);
+        // Local corners, counter-clockwise per face.
+        let faces: [([Vec3; 4], Vec3); 6] = [
+            // +Z
+            (
+                [
+                    Vec3::new(-hx, -hy, hz),
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(hx, hy, hz),
+                    Vec3::new(-hx, hy, hz),
+                ],
+                Vec3::new(0.0, 0.0, 1.0),
+            ),
+            // -Z
+            (
+                [
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(-hx, hy, -hz),
+                    Vec3::new(hx, hy, -hz),
+                ],
+                Vec3::new(0.0, 0.0, -1.0),
+            ),
+            // +X
+            (
+                [
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(hx, hy, -hz),
+                    Vec3::new(hx, hy, hz),
+                ],
+                Vec3::new(1.0, 0.0, 0.0),
+            ),
+            // -X
+            (
+                [
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(-hx, -hy, hz),
+                    Vec3::new(-hx, hy, hz),
+                    Vec3::new(-hx, hy, -hz),
+                ],
+                Vec3::new(-1.0, 0.0, 0.0),
+            ),
+            // +Y
+            (
+                [
+                    Vec3::new(-hx, hy, hz),
+                    Vec3::new(hx, hy, hz),
+                    Vec3::new(hx, hy, -hz),
+                    Vec3::new(-hx, hy, -hz),
+                ],
+                Vec3::new(0.0, 1.0, 0.0),
+            ),
+            // -Y
+            (
+                [
+                    Vec3::new(-hx, -hy, -hz),
+                    Vec3::new(hx, -hy, -hz),
+                    Vec3::new(hx, -hy, hz),
+                    Vec3::new(-hx, -hy, hz),
+                ],
+                Vec3::new(0.0, -1.0, 0.0),
+            ),
+        ];
+
+        for (corners, n) in faces {
+            let uvs = face_uvs(half, n, uv_scale);
+            let mut world = [Vec3::ZERO; 4];
+            for (i, c) in corners.iter().enumerate() {
+                world[i] = center + rot.rotate_vector(*c);
+            }
+            let normal = rot.rotate_vector(n);
+            self.quad_uv(world[0], world[1], world[2], world[3], normal, uvs.0, uvs.1, color);
+        }
+    }
+
+    /// Vertical cylinder (or truncated cone) from `start` to `end`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cylinder(
+        &mut self,
+        start: Vec3,
+        end: Vec3,
+        r_start: f32,
+        r_end: f32,
+        segments: usize,
+        color: Vec4,
+    ) {
+        let axis = (end - start).normalize();
+        let up = if axis.y.abs() > 0.95 { Vec3::RIGHT } else { Vec3::UP };
+        let t = axis.cross(up).normalize();
+        let b = axis.cross(t).normalize();
+
+        let base = self.verts.len() as u32;
+        for i in 0..segments {
+            let a = (i as f32 / segments as f32) * std::f32::consts::TAU;
+            let (sa, ca) = (a.sin(), a.cos());
+            let dir = t * ca + b * sa;
+            let p0 = start + dir * r_start;
+            let p1 = end + dir * r_end;
+            self.verts.push(Vertex::new(p0).with_normal(dir).with_uv(Vec2::new(i as f32 / segments as f32, 1.0)).with_color(color));
+            self.verts.push(Vertex::new(p1).with_normal(dir).with_uv(Vec2::new(i as f32 / segments as f32, 0.0)).with_color(color));
+        }
+        for i in 0..segments {
+            let i0 = base + (i as u32) * 2;
+            let i1 = base + (((i + 1) % segments) as u32) * 2;
+            self.indices.extend_from_slice(&[i0, i1, i1 + 1, i0, i1 + 1, i0 + 1]);
+        }
+    }
+
+    /// Flat disc facing `normal`.
+    pub fn disc(&mut self, center: Vec3, normal: Vec3, radius: f32, segments: usize, color: Vec4) {
+        let up = if normal.y.abs() > 0.95 { Vec3::RIGHT } else { Vec3::UP };
+        let t = normal.cross(up).normalize();
+        let b = normal.cross(t).normalize();
+        let base = self.verts.len() as u32;
+        self.verts.push(Vertex::new(center).with_normal(normal).with_color(color));
+        for i in 0..=segments {
+            let a = (i as f32 / segments as f32) * std::f32::consts::TAU;
+            let p = center + t * (a.cos() * radius) + b * (a.sin() * radius);
+            self.verts.push(Vertex::new(p).with_normal(normal).with_color(color));
+        }
+        for i in 0..segments as u32 {
+            self.indices.extend_from_slice(&[base, base + 1 + i, base + 2 + i]);
+        }
+    }
+
+    /// Frustum-ish snow bank: a rounded ridge along `dir` with a soft crown.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ridge(
+        &mut self,
+        center: Vec3,
+        half_len: f32,
+        half_width: f32,
+        height: f32,
+        dir: Vec3,
+        segments: usize,
+        color: Vec4,
+    ) {
+        let d = Vec3::new(dir.x, 0.0, dir.z).normalize();
+        let side = Vec3::new(-d.z, 0.0, d.x);
+        let base = self.verts.len() as u32;
+        // cross-section profile: base-left -> crown-left -> crown-right -> base-right
+        let profile = [
+            (-half_width, 0.0f32),
+            (-half_width * 0.55, height * 0.78),
+            (0.0, height),
+            (half_width * 0.55, height * 0.78),
+            (half_width, 0.0),
+        ];
+        let rows = segments + 1;
+        for r in 0..rows {
+            let t = r as f32 / segments as f32;
+            let along = -half_len + t * half_len * 2.0;
+            // taper the ends
+            let taper = (1.0 - (t * 2.0 - 1.0).powi(2)).sqrt().max(0.15);
+            for (off, h) in profile {
+                let p = center + d * along + side * (off * taper) + Vec3::new(0.0, h * taper, 0.0);
+                self.verts.push(Vertex::new(p).with_normal(Vec3::UP).with_color(color));
+            }
+        }
+        let n = profile.len() as u32;
+        for r in 0..segments as u32 {
+            for c in 0..n - 1 {
+                let a = base + r * n + c;
+                let b = base + (r + 1) * n + c;
+                self.indices.extend_from_slice(&[a, b, b + 1, a, b + 1, a + 1]);
+            }
+        }
+    }
+
+    /// Appends another mesh transformed by `mat`, tinted with `tint`.
+    pub fn append_transformed(&mut self, src: &MeshBuf, mat: &Mat4, tint: Vec4) {
+        let base = self.verts.len() as u32;
+        for v in &src.verts {
+            let mut nv = *v;
+            nv.position = mat.transform_point(v.position);
+            nv.normal = transform_normal(mat, v.normal);
+            nv.color = Vec4::new(
+                v.color.x * tint.x,
+                v.color.y * tint.y,
+                v.color.z * tint.z,
+                v.color.w * tint.w,
+            );
+            self.verts.push(nv);
+        }
+        self.indices.extend(src.indices.iter().map(|i| i + base));
+    }
+}
+
+fn face_uvs(half: Vec3, normal: Vec3, scale: f32) -> (Vec2, Vec2) {
+    let s = if scale <= 0.0 { 1.0 } else { scale };
+    let (u, v) = if normal.x.abs() > 0.5 {
+        (half.z * 2.0, half.y * 2.0)
+    } else if normal.y.abs() > 0.5 {
+        (half.x * 2.0, half.z * 2.0)
+    } else {
+        (half.x * 2.0, half.y * 2.0)
+    };
+    (Vec2::new(0.0, 0.0), Vec2::new(u * s, v * s))
+}
+
+/// Transforms a normal by the inverse-transpose of `mat`'s upper-left 3x3.
+///
+/// `ow_math::Mat4` stores a row-major `[f32; 16]` with translation in `m[12..15]`,
+/// matching how it is uploaded to GL (`transpose()` is applied only when needed).
+pub fn transform_normal(mat: &Mat4, n: Vec3) -> Vec3 {
+    let m = &mat.m;
+    // Inverse-transpose of the 3x3 linear part, computed via cofactors.
+    let a = Vec3::new(m[0], m[4], m[8]);
+    let b = Vec3::new(m[1], m[5], m[9]);
+    let c = Vec3::new(m[2], m[6], m[10]);
+    // Columns of the 3x3 are (a, b, c); the inverse-transpose maps n by the
+    // cofactor matrix rows, which is exactly (b x c, c x a, a x b).
+    let det = a.dot(&b.cross(c));
+    if det.abs() < 1e-8 {
+        return n;
+    }
+    let cof = Vec3::new(
+        b.cross(c).dot(&n),
+        c.cross(a).dot(&n),
+        a.cross(b).dot(&n),
+    );
+    cof.normalize()
+}
+
+/// Recomputes smooth-ish face normals for a mesh (used after raw vertex edits).
+pub fn recompute_normals(mesh: &mut MeshBuf) {
+    for v in mesh.verts.iter_mut() {
+        v.normal = Vec3::ZERO;
+    }
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= mesh.verts.len() || i1 >= mesh.verts.len() || i2 >= mesh.verts.len() {
+            continue;
+        }
+        let p0 = mesh.verts[i0].position;
+        let p1 = mesh.verts[i1].position;
+        let p2 = mesh.verts[i2].position;
+        let n = (p1 - p0).cross(p2 - p0);
+        mesh.verts[i0].normal = mesh.verts[i0].normal + n;
+        mesh.verts[i1].normal = mesh.verts[i1].normal + n;
+        mesh.verts[i2].normal = mesh.verts[i2].normal + n;
+    }
+    for v in mesh.verts.iter_mut() {
+        if v.normal.length_squared() > 1e-12 {
+            v.normal = v.normal.normalize();
+        } else {
+            v.normal = Vec3::UP;
+        }
+    }
+}
+
+/// Convenience: build a transform from position + yaw (radians, +Z forward).
+pub fn trs(pos: Vec3, yaw: f32, scale: Vec3) -> Mat4 {
+    Mat4::IDENTITY
+        .translate(pos)
+        .rotate(Quat::from_axis_angle(Vec3::UP, yaw))
+        .scale(scale)
+}
+
+/// Builds a low-poly humanoid silhouette used when no GTA model is available.
+pub fn build_fallback_humanoid(palette: [Vec4; 4]) -> MeshBuf {
+    // palette: [coat, trousers, skin, hair]
+    let mut m = MeshBuf::new();
+    let (coat, trousers, skin, hair) = (palette[0], palette[1], palette[2], palette[3]);
+
+    // Torso (chest to hips)
+    m.aabb(Vec3::new(0.0, 1.16, 0.0), Vec3::new(0.25, 0.32, 0.16), coat, 1.0);
+    // Shoulders
+    m.aabb(Vec3::new(0.0, 1.42, 0.0), Vec3::new(0.31, 0.09, 0.17), coat, 1.0);
+    // Head + hair
+    m.aabb(Vec3::new(0.0, 1.62, 0.0), Vec3::new(0.115, 0.13, 0.12), skin, 1.0);
+    m.aabb(Vec3::new(0.0, 1.72, -0.01), Vec3::new(0.122, 0.05, 0.125), hair, 1.0);
+    // Neck
+    m.aabb(Vec3::new(0.0, 1.48, 0.0), Vec3::new(0.07, 0.05, 0.07), skin, 1.0);
+
+    // Arms
+    for s in [-1.0f32, 1.0] {
+        m.aabb(Vec3::new(s * 0.34, 1.20, 0.0), Vec3::new(0.075, 0.24, 0.09), coat, 1.0);
+        m.aabb(Vec3::new(s * 0.34, 0.90, 0.02), Vec3::new(0.065, 0.10, 0.07), skin, 1.0);
+    }
+
+    // Legs
+    for s in [-1.0f32, 1.0] {
+        m.aabb(Vec3::new(s * 0.12, 0.72, 0.0), Vec3::new(0.105, 0.20, 0.115), trousers, 1.0);
+        m.aabb(Vec3::new(s * 0.12, 0.32, 0.0), Vec3::new(0.095, 0.22, 0.105), trousers, 1.0);
+        // boot
+        m.aabb(Vec3::new(s * 0.12, 0.07, 0.04), Vec3::new(0.10, 0.07, 0.16), Vec4::new(0.08, 0.07, 0.06, 1.0), 1.0);
+    }
+    m
+}
+
+/// Builds a boxy but readable SUV silhouette for the getaway vehicle fallback.
+pub fn build_fallback_suv(body: Vec4) -> MeshBuf {
+    let mut m = MeshBuf::new();
+    let glass = Vec4::new(0.10, 0.13, 0.16, 1.0);
+    let tyre = Vec4::new(0.045, 0.045, 0.05, 1.0);
+    let trim = Vec4::new(0.12, 0.12, 0.13, 1.0);
+
+    // Lower body
+    m.aabb(Vec3::new(0.0, 0.62, 0.0), Vec3::new(0.98, 0.30, 2.25), body, 1.0);
+    // Upper cabin
+    m.aabb(Vec3::new(0.0, 1.10, 0.15), Vec3::new(0.90, 0.30, 1.55), body, 1.0);
+    // Windscreen / side glass
+    m.aabb(Vec3::new(0.0, 1.12, 1.62), Vec3::new(0.86, 0.22, 0.06), glass, 1.0);
+    m.aabb(Vec3::new(0.0, 1.12, -1.34), Vec3::new(0.86, 0.20, 0.06), glass, 1.0);
+    for s in [-1.0f32, 1.0] {
+        m.aabb(Vec3::new(s * 0.91, 1.14, 0.2), Vec3::new(0.03, 0.18, 1.30), glass, 1.0);
+    }
+    // Bumpers + roof rack
+    m.aabb(Vec3::new(0.0, 0.48, 2.28), Vec3::new(1.00, 0.13, 0.10), trim, 1.0);
+    m.aabb(Vec3::new(0.0, 0.48, -2.28), Vec3::new(1.00, 0.13, 0.10), trim, 1.0);
+    m.aabb(Vec3::new(0.0, 1.42, 0.10), Vec3::new(0.72, 0.05, 1.30), trim, 1.0);
+    // Wheels
+    for sx in [-1.0f32, 1.0] {
+        for sz in [-1.45f32, 1.45] {
+            m.cylinder(
+                Vec3::new(sx * 0.90, 0.42, sz),
+                Vec3::new(sx * 1.10, 0.42, sz),
+                0.42,
+                0.42,
+                12,
+                tyre,
+            );
+        }
+    }
+    // Headlights
+    for sx in [-0.62f32, 0.62] {
+        m.aabb(
+            Vec3::new(sx, 0.72, 2.32),
+            Vec3::new(0.18, 0.10, 0.04),
+            Vec4::new(1.0, 0.95, 0.78, 1.0),
+            1.0,
+        );
+    }
+    m
+}

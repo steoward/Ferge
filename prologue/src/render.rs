@@ -1,0 +1,563 @@
+//! OpenGL render pipeline for the Prologue.
+//!
+//! Mirrors the engine's existing PBR / sky / ground-shadow programs, but keeps the
+//! static level in one immutable buffer built at load time and only rebuilds the
+//! dynamic actor buffer each frame.
+
+use ow_math::{Mat4, Vec2, Vec3, Vec4};
+use ow_platform::{gl, GlProgram};
+use ow_render::mesh::Vertex;
+use ow_render::{
+    GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER, PBR_FRAGMENT_SHADER,
+    PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
+};
+
+use crate::geom::MeshBuf;
+use crate::level::{Level, TextureSlot};
+
+// ---------------------------------------------------------------------------
+// Environment presets
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Env {
+    /// Warm blizzard dusk on the street (mission intro and getaway).
+    BlizzardDusk = 0,
+    /// Cold, flat daylight blizzard.
+    BlizzardDay = 1,
+    /// Bank vault interior lighting.
+    VaultInterior = 2,
+}
+
+#[derive(Clone, Copy)]
+pub struct EnvParams {
+    pub sun_dir: Vec3,
+    pub sun_color: Vec3,
+    pub sun_intensity: f32,
+    pub ambient_sky: Vec3,
+    pub ambient_ground: Vec3,
+    pub fog_density: f32,
+    pub fog_color: Vec3,
+    pub clear_color: Vec4,
+}
+
+impl Env {
+    pub fn params(self) -> EnvParams {
+        match self {
+            Env::VaultInterior => EnvParams {
+                sun_dir: Vec3::new(0.20, 0.95, 0.25).normalize(),
+                sun_color: Vec3::new(1.0, 0.97, 0.88),
+                sun_intensity: 2.6,
+                ambient_sky: Vec3::new(0.52, 0.52, 0.55),
+                ambient_ground: Vec3::new(0.36, 0.35, 0.38),
+                fog_density: 0.0012,
+                fog_color: Vec3::new(0.33, 0.33, 0.38),
+                clear_color: Vec4::new(0.10, 0.10, 0.12, 1.0),
+            },
+            Env::BlizzardDay => EnvParams {
+                sun_dir: Vec3::new(0.35, 0.80, -0.50).normalize(),
+                sun_color: Vec3::new(0.88, 0.92, 1.0),
+                sun_intensity: 1.9,
+                ambient_sky: Vec3::new(0.56, 0.61, 0.72),
+                ambient_ground: Vec3::new(0.44, 0.48, 0.58),
+                fog_density: 0.0060,
+                fog_color: Vec3::new(0.76, 0.80, 0.88),
+                clear_color: Vec4::new(0.72, 0.76, 0.84, 1.0),
+            },
+            Env::BlizzardDusk => EnvParams {
+                sun_dir: Vec3::new(0.42, 0.32, -0.85).normalize(),
+                sun_color: Vec3::new(1.0, 0.70, 0.46),
+                sun_intensity: 1.6,
+                ambient_sky: Vec3::new(0.34, 0.38, 0.52),
+                ambient_ground: Vec3::new(0.24, 0.26, 0.34),
+                fog_density: 0.0052,
+                fog_color: Vec3::new(0.52, 0.52, 0.62),
+                clear_color: Vec4::new(0.36, 0.38, 0.48, 1.0),
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+
+pub struct Renderer {
+    pub pbr: GlProgram,
+    pub sky: GlProgram,
+    pub shadow: GlProgram,
+
+    pub sky_verts: Vec<Vertex>,
+    pub sky_indices: Vec<u32>,
+    pub shadow_verts: Vec<Vertex>,
+    pub shadow_indices: Vec<u32>,
+
+    pub width: i32,
+    pub height: i32,
+
+    /// Static level geometry, rebuilt only when the level changes.
+    bank_static: MeshBuf,
+    street_static: MeshBuf,
+    props_static: MeshBuf,
+    realbank_static: MeshBuf,
+
+    /// Per-frame dynamic buffers.
+    pub dyn_actors: MeshBuf,
+    pub dyn_emissive: MeshBuf,
+    pub dyn_particles: MeshBuf,
+
+    /// Frame statistics.
+    pub draw_calls: u32,
+    pub triangles: u32,
+}
+
+impl Renderer {
+    pub fn new(width: u32, height: u32, level: &Level) -> Result<Self, String> {
+        let pbr = GlProgram::from_source(PBR_VERTEX_SHADER, PBR_FRAGMENT_SHADER)
+            .map_err(|e| format!("PBR shader: {e}"))?;
+        let sky = GlProgram::from_source(SKY_DOME_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER)
+            .map_err(|e| format!("sky shader: {e}"))?;
+        let shadow = GlProgram::from_source(GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER)
+            .map_err(|e| format!("shadow shader: {e}"))?;
+
+        let (sky_verts, sky_indices) = build_sky_dome(16, 24, 600.0, -40.0);
+        let (shadow_verts, shadow_indices) = build_ground_shadow(1.35, 2.65);
+
+        let mut r = Self {
+            pbr,
+            sky,
+            shadow,
+            sky_verts,
+            sky_indices,
+            shadow_verts,
+            shadow_indices,
+            width: width as i32,
+            height: height as i32,
+            bank_static: MeshBuf::new(),
+            street_static: MeshBuf::new(),
+            props_static: MeshBuf::new(),
+            realbank_static: MeshBuf::new(),
+            dyn_actors: MeshBuf::with_capacity(64_000, 128_000),
+            dyn_emissive: MeshBuf::with_capacity(4_000, 8_000),
+            dyn_particles: MeshBuf::with_capacity(12_000, 24_000),
+            draw_calls: 0,
+            triangles: 0,
+        };
+        r.upload_level(level);
+
+        unsafe {
+            gl::glViewport(0, 0, r.width, r.height);
+            gl::glEnable(gl::GL_DEPTH_TEST);
+            gl::glDepthFunc(gl::GL_LEQUAL);
+            gl::glEnable(gl::GL_CULL_FACE);
+            gl::glCullFace(gl::GL_BACK);
+            gl::glShadeModel(gl::GL_SMOOTH);
+        }
+        Ok(r)
+    }
+
+    pub fn upload_level(&mut self, level: &Level) {
+        self.bank_static.clear();
+        self.street_static.clear();
+        self.props_static.clear();
+        self.realbank_static.clear();
+        for b in &level.batches {
+            let dst = match b.texture {
+                TextureSlot::Bank if b.name.contains("bank") => &mut self.bank_static,
+                TextureSlot::Bank => &mut self.props_static,
+                TextureSlot::Snow => &mut self.street_static,
+                TextureSlot::RealBank => &mut self.realbank_static,
+            };
+            let base = dst.verts.len() as u32;
+            dst.verts.extend_from_slice(&b.mesh.verts);
+            dst.indices.extend(b.mesh.indices.iter().map(|i| i + base));
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width as i32;
+        self.height = height as i32;
+        unsafe { gl::glViewport(0, 0, self.width, self.height) };
+    }
+
+    pub fn aspect(&self) -> f32 {
+        self.width as f32 / self.height.max(1) as f32
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.dyn_actors.clear();
+        self.dyn_emissive.clear();
+        self.dyn_particles.clear();
+        self.draw_calls = 0;
+        self.triangles = 0;
+    }
+
+    /// Builds the 3×3 rotation+scale part used for shadows under a footprint.
+    pub fn ground_shadow_matrix(pos: Vec3, yaw: f32, scale: Vec3) -> Mat4 {
+        Mat4::IDENTITY
+            .translate(Vec3::new(pos.x, 0.03, pos.z))
+            .rotate(ow_math::Quat::from_axis_angle(Vec3::UP, yaw))
+            .scale(scale)
+    }
+
+    /// Full frame submission.
+    ///
+    /// `env` selects lighting; `bank_texture`/`snow_texture` are GL texture ids.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        camera: &CameraView,
+        env: Env,
+        bank_tex: u32,
+        snow_tex: u32,
+        realbank_tex: u32,
+    ) {
+        let p = env.params();
+        let proj = Mat4::perspective(
+            camera.fov_deg.to_radians(),
+            self.aspect(),
+            0.08,
+            900.0,
+        );
+        let view = Mat4::look_at(camera.pos, camera.look, Vec3::UP);
+
+        unsafe {
+            gl::glViewport(0, 0, self.width, self.height);
+            gl::glClearColor(p.clear_color.x, p.clear_color.y, p.clear_color.z, 1.0);
+            gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
+
+            // ---- Sky dome ----
+            gl::glDisable(gl::GL_CULL_FACE);
+            gl::glDepthMask(0);
+            self.sky.bind();
+            let mut view_no_trans = view;
+            view_no_trans.m[12] = 0.0;
+            view_no_trans.m[13] = 0.0;
+            view_no_trans.m[14] = 0.0;
+            self.sky.set_uniform_mat4("u_view_no_trans", &view_no_trans);
+            self.sky.set_uniform_mat4("u_proj", &proj);
+            self.sky.set_uniform_vec3("u_sun_dir", p.sun_dir);
+            self.sky.set_uniform_vec3("u_sun_color", p.sun_color);
+            self.sky.set_uniform_1i("u_env_mode", env as i32);
+            draw_mesh(&self.sky_verts, &self.sky_indices);
+            self.draw_calls += 1;
+
+            gl::glDepthMask(1);
+            gl::glEnable(gl::GL_DEPTH_TEST);
+            gl::glDepthFunc(gl::GL_LEQUAL);
+            gl::glEnable(gl::GL_CULL_FACE);
+            gl::glCullFace(gl::GL_BACK);
+
+            // ---- PBR ----
+            self.pbr.bind();
+            self.pbr.set_uniform_mat4("u_proj", &proj);
+            self.pbr.set_uniform_mat4("u_view", &view);
+            self.pbr.set_uniform_vec3("u_cam_pos", camera.pos);
+            self.pbr.set_uniform_vec3("u_sun_dir", p.sun_dir);
+            self.pbr.set_uniform_vec3("u_sun_color", p.sun_color);
+            self.pbr.set_uniform_1f("u_sun_intensity", p.sun_intensity);
+            self.pbr.set_uniform_3f("u_ambient_sky", p.ambient_sky.x, p.ambient_sky.y, p.ambient_sky.z);
+            self.pbr.set_uniform_3f(
+                "u_ambient_ground",
+                p.ambient_ground.x,
+                p.ambient_ground.y,
+                p.ambient_ground.z,
+            );
+            self.pbr.set_uniform_1f("u_fog_density", p.fog_density);
+            self.pbr.set_uniform_3f("u_fog_color", p.fog_color.x, p.fog_color.y, p.fog_color.z);
+            self.pbr.set_uniform_1i("u_env_mode", env as i32);
+            self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+            self.pbr.set_uniform_1i("u_has_texture", 1);
+            self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
+            self.pbr.set_uniform_1f("u_alpha", 1.0);
+            self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+
+            // Street (snow suite)
+            self.pbr.set_uniform_1f("u_metallic", 0.02);
+            self.pbr.set_uniform_1f("u_roughness", 0.92);
+            bind_texture(snow_tex);
+            draw_static_mesh(&self.street_static, &mut self.draw_calls, &mut self.triangles);
+
+            // Bank interior / props (vault suite)
+            self.pbr.set_uniform_1f("u_metallic", 0.12);
+            self.pbr.set_uniform_1f("u_roughness", 0.70);
+            bind_texture(bank_tex);
+            draw_static_mesh(&self.bank_static, &mut self.draw_calls, &mut self.triangles);
+
+            // Real GTA V cash depot (own atlas)
+            self.pbr.set_uniform_1f("u_metallic", 0.10);
+            self.pbr.set_uniform_1f("u_roughness", 0.70);
+            bind_texture(realbank_tex);
+            draw_static_mesh(&self.realbank_static, &mut self.draw_calls, &mut self.triangles);
+
+            if !self.props_static.is_empty() {
+                self.pbr.set_uniform_1f("u_metallic", 0.45);
+                self.pbr.set_uniform_1f("u_roughness", 0.45);
+                draw_static_mesh(&self.props_static, &mut self.draw_calls, &mut self.triangles);
+            }
+
+            // ---- Ground contact shadows (blended, no depth write) ----
+            self.shadow.bind();
+            self.shadow.set_uniform_mat4("u_proj", &proj);
+            self.shadow.set_uniform_mat4("u_view", &view);
+            self.shadow.set_uniform_1f("u_shadow_intensity", 0.78);
+            gl::glEnable(gl::GL_BLEND);
+            gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+            gl::glDepthMask(0);
+            self.shadow.set_uniform_1i("u_shadow_type", 0);
+            self.shadow.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+            draw_mesh(&self.shadow_verts, &self.shadow_indices);
+            self.draw_calls += 1;
+            gl::glDepthMask(1);
+            gl::glDisable(gl::GL_BLEND);
+
+            // ---- Actors (characters, vehicles) ----
+            self.pbr.bind();
+            self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+            self.pbr.set_uniform_1i("u_has_texture", 1);
+            self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
+            self.pbr.set_uniform_1f("u_metallic", 0.10);
+            self.pbr.set_uniform_1f("u_roughness", 0.55);
+            bind_texture(snow_tex);
+            let (verts, indices) = (&self.dyn_actors.verts, &self.dyn_actors.indices);
+            if !indices.is_empty() {
+                draw_mesh(verts, indices);
+                self.draw_calls += 1;
+                self.triangles += indices.len() as u32 / 3;
+            }
+
+            // ---- Emissive (C4 LED, headlights, muzzle flashes) ----
+            if !self.dyn_emissive.is_empty() {
+                gl::glDisable(gl::GL_CULL_FACE);
+                self.pbr.set_uniform_1i("u_has_texture", 0);
+                self.pbr.set_uniform_1f("u_metallic", 0.0);
+                self.pbr.set_uniform_1f("u_roughness", 0.25);
+                self.pbr.set_uniform_3f("u_emissive", 2.4, 2.3, 2.1);
+                draw_mesh(&self.dyn_emissive.verts, &self.dyn_emissive.indices);
+                self.draw_calls += 1;
+                self.triangles += self.dyn_emissive.indices.len() as u32 / 3;
+                self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+                gl::glEnable(gl::GL_CULL_FACE);
+            }
+
+            // ---- Blended particles + snow (depth-tested, no depth write) ----
+            if !self.dyn_particles.is_empty() {
+                gl::glDisable(gl::GL_CULL_FACE);
+                gl::glEnable(gl::GL_BLEND);
+                gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+                gl::glDepthMask(0);
+                self.pbr.set_uniform_1i("u_has_texture", 0);
+                self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
+                self.pbr.set_uniform_1f("u_metallic", 0.0);
+                self.pbr.set_uniform_1f("u_roughness", 0.95);
+                self.pbr.set_uniform_3f("u_emissive", 0.45, 0.45, 0.48);
+                draw_mesh(&self.dyn_particles.verts, &self.dyn_particles.indices);
+                self.draw_calls += 1;
+                self.triangles += self.dyn_particles.indices.len() as u32 / 3;
+                self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+                gl::glDepthMask(1);
+                gl::glDisable(gl::GL_BLEND);
+                gl::glEnable(gl::GL_CULL_FACE);
+            }
+
+            gl::glDepthMask(1);
+            GlProgram::unbind();
+        }
+    }
+
+    /// Draws camera-facing snow flakes as soft quads in the blended pass.
+    pub fn build_snow(&mut self, flakes: &[[f32; 7]], cam_right: Vec3, cam_up: Vec3) {
+        for f in flakes {
+            let [x, y, z, size, r, g, b] = *f;
+            let c = Vec3::new(x, y, z);
+            let a = f[6];
+            let color = Vec4::new(r, g, b, a);
+            let h = cam_right * size;
+            let v = cam_up * size;
+            let base = self.dyn_particles.verts.len() as u32;
+            self.dyn_particles
+                .verts
+                .push(Vertex::new(c - h - v).with_normal(cam_up).with_color(color));
+            self.dyn_particles
+                .verts
+                .push(Vertex::new(c + h - v).with_normal(cam_up).with_color(color));
+            self.dyn_particles
+                .verts
+                .push(Vertex::new(c + h + v).with_normal(cam_up).with_color(color));
+            self.dyn_particles
+                .verts
+                .push(Vertex::new(c - h + v).with_normal(cam_up).with_color(color));
+            self.dyn_particles
+                .indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+
+
+    /// Screen-space flash / vignette drawn after the 3D pass.
+    pub fn draw_screen_flash(&self, alpha: f32, color: [f32; 4]) {
+        if alpha <= 0.002 {
+            return;
+        }
+        unsafe {
+            gl::glDisable(gl::GL_DEPTH_TEST);
+            gl::glEnable(gl::GL_BLEND);
+            gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+            begin_2d(self.width as f32, self.height as f32);
+            gl::glColor4f(color[0], color[1], color[2], color[3] * alpha.min(1.0));
+            gl::glBegin(gl::GL_QUADS);
+            gl::glVertex2f(0.0, 0.0);
+            gl::glVertex2f(self.width as f32, 0.0);
+            gl::glVertex2f(self.width as f32, self.height as f32);
+            gl::glVertex2f(0.0, self.height as f32);
+            gl::glEnd();
+            end_2d();
+            gl::glDisable(gl::GL_BLEND);
+            gl::glEnable(gl::GL_DEPTH_TEST);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Camera view
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct CameraView {
+    pub pos: Vec3,
+    pub look: Vec3,
+    pub fov_deg: f32,
+}
+
+impl Default for CameraView {
+    fn default() -> Self {
+        Self {
+            pos: Vec3::new(0.0, 2.6, -2.0),
+            look: Vec3::new(0.0, 1.4, 8.0),
+            fov_deg: 58.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2D helpers shared with the HUD
+// ---------------------------------------------------------------------------
+
+pub unsafe fn begin_2d(width: f32, height: f32) {
+    gl::glMatrixMode(gl::GL_PROJECTION);
+    gl::glPushMatrix();
+    gl::glLoadIdentity();
+    let ortho = Mat4::orthographic(0.0, width, height, 0.0, -1.0, 1.0);
+    gl::glLoadMatrixf(ortho.m.as_ptr());
+    gl::glMatrixMode(gl::GL_MODELVIEW);
+    gl::glPushMatrix();
+    gl::glLoadIdentity();
+}
+
+pub unsafe fn end_2d() {
+    gl::glMatrixMode(gl::GL_MODELVIEW);
+    gl::glPopMatrix();
+    gl::glMatrixMode(gl::GL_PROJECTION);
+    gl::glPopMatrix();
+    gl::glMatrixMode(gl::GL_MODELVIEW);
+}
+
+pub fn bind_texture(id: u32) {
+    unsafe {
+        gl::glActiveTexture(gl::GL_TEXTURE0);
+        gl::glBindTexture(gl::GL_TEXTURE_2D, id);
+    }
+}
+
+/// Draws a static batch and folds it into the frame statistics.
+fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
+    if buf.indices.is_empty() {
+        return;
+    }
+    unsafe {
+        draw_mesh(&buf.verts, &buf.indices);
+    }
+    *draw_calls += 1;
+    *triangles += buf.indices.len() as u32 / 3;
+}
+
+/// Hardware vertex submission for the engine's interleaved `Vertex` layout.
+///
+/// Attribute byte offsets: position 0, normal 12, colour 48, uv0 64.
+pub unsafe fn draw_mesh(verts: &[Vertex], indices: &[u32]) {
+    if verts.is_empty() || indices.is_empty() {
+        return;
+    }
+    let stride = std::mem::size_of::<Vertex>() as i32;
+    let base = verts.as_ptr() as *const u8;
+
+    gl::glEnableVertexAttribArray(0);
+    gl::glEnableVertexAttribArray(1);
+    gl::glEnableVertexAttribArray(2);
+    gl::glEnableVertexAttribArray(3);
+
+    gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, base as *const _);
+    gl::glVertexAttribPointer(1, 3, gl::GL_FLOAT, false, stride, base.add(12) as *const _);
+    gl::glVertexAttribPointer(2, 4, gl::GL_FLOAT, false, stride, base.add(48) as *const _);
+    gl::glVertexAttribPointer(3, 2, gl::GL_FLOAT, false, stride, base.add(64) as *const _);
+
+    gl::glDrawElements(
+        gl::GL_TRIANGLES,
+        indices.len() as i32,
+        gl::GL_UNSIGNED_INT,
+        indices.as_ptr() as *const _,
+    );
+
+    gl::glDisableVertexAttribArray(3);
+    gl::glDisableVertexAttribArray(2);
+    gl::glDisableVertexAttribArray(1);
+    gl::glDisableVertexAttribArray(0);
+}
+
+// ---------------------------------------------------------------------------
+// Mesh factories
+// ---------------------------------------------------------------------------
+
+fn build_sky_dome(rings: usize, sectors: usize, radius: f32, y_offset: f32) -> (Vec<Vertex>, Vec<u32>) {
+    let mut verts = Vec::with_capacity((rings + 1) * (sectors + 1));
+    let mut indices = Vec::with_capacity(rings * sectors * 6);
+
+    for r in 0..=rings {
+        let phi = (r as f32 / rings as f32) * (std::f32::consts::PI * 0.5);
+        let y = phi.sin() * radius + y_offset;
+        let rx = phi.cos() * radius;
+        for s in 0..=sectors {
+            let theta = (s as f32 / sectors as f32) * std::f32::consts::TAU;
+            let p = Vec3::new(theta.cos() * rx, y, theta.sin() * rx);
+            let n = Vec3::new(theta.cos() * phi.cos(), phi.sin(), theta.sin() * phi.cos());
+            verts.push(
+                Vertex::new(p)
+                    .with_normal(n)
+                    .with_uv(Vec2::new(s as f32 / sectors as f32, r as f32 / rings as f32))
+                    .with_color(Vec4::ONE),
+            );
+        }
+    }
+
+    for r in 0..rings {
+        for s in 0..sectors {
+            let a = (r * (sectors + 1) + s) as u32;
+            let b = a + 1;
+            let c = a + (sectors + 1) as u32;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    (verts, indices)
+}
+
+fn build_ground_shadow(hw: f32, hl: f32) -> (Vec<Vertex>, Vec<u32>) {
+    let y = 0.02f32;
+    let verts = vec![
+        Vertex::new(Vec3::new(-hw, y, -hl)).with_normal(Vec3::UP).with_uv(Vec2::new(0.0, 0.0)),
+        Vertex::new(Vec3::new(hw, y, -hl)).with_normal(Vec3::UP).with_uv(Vec2::new(1.0, 0.0)),
+        Vertex::new(Vec3::new(hw, y, hl)).with_normal(Vec3::UP).with_uv(Vec2::new(1.0, 1.0)),
+        Vertex::new(Vec3::new(-hw, y, hl)).with_normal(Vec3::UP).with_uv(Vec2::new(0.0, 1.0)),
+    ];
+    (verts, vec![0, 1, 2, 0, 2, 3])
+}

@@ -20,6 +20,7 @@ members = [
     "crates/animation",
     "crates/asset",
     "crates/world",
+    "prologue",
 ]
 
 [profile.release]

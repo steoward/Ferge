@@ -1,5 +1,6 @@
 use ow_math::{Vec2, Vec3, Vec4};
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vertex {
     pub position: Vec3,
@@ -180,3 +181,96 @@ impl Mesh {
         self.vertex_buffer.vertex_count
     }
 }
+
+/// Computes and assigns orthonormal tangents and bitangents for a triangle mesh.
+pub fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
+    let mut tangents = vec![Vec3::ZERO; verts.len()];
+    let mut bitangents = vec![Vec3::ZERO; verts.len()];
+
+    for chunk in indices.chunks_exact(3) {
+        let i0 = chunk[0] as usize;
+        let i1 = chunk[1] as usize;
+        let i2 = chunk[2] as usize;
+
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            continue;
+        }
+
+        let p0 = verts[i0].position;
+        let p1 = verts[i1].position;
+        let p2 = verts[i2].position;
+
+        let uv0 = verts[i0].uv0;
+        let uv1 = verts[i1].uv0;
+        let uv2 = verts[i2].uv0;
+
+        let edge1 = p1 - p0;
+        let edge2 = p2 - p0;
+        let delta_uv1 = uv1 - uv0;
+        let delta_uv2 = uv2 - uv0;
+
+        let det = delta_uv1.x * delta_uv2.y - delta_uv2.x * delta_uv1.y;
+        if det.abs() > 1e-6 {
+            let f = 1.0 / det;
+            let tangent = Vec3::new(
+                f * (delta_uv2.y * edge1.x - delta_uv1.y * edge2.x),
+                f * (delta_uv2.y * edge1.y - delta_uv1.y * edge2.y),
+                f * (delta_uv2.y * edge1.z - delta_uv1.y * edge2.z),
+            );
+            let bitangent = Vec3::new(
+                f * (-delta_uv2.x * edge1.x + delta_uv1.x * edge2.x),
+                f * (-delta_uv2.x * edge1.y + delta_uv1.x * edge2.y),
+                f * (-delta_uv2.x * edge1.z + delta_uv1.x * edge2.z),
+            );
+
+            tangents[i0] = tangents[i0] + tangent;
+            tangents[i1] = tangents[i1] + tangent;
+            tangents[i2] = tangents[i2] + tangent;
+
+            bitangents[i0] = bitangents[i0] + bitangent;
+            bitangents[i1] = bitangents[i1] + bitangent;
+            bitangents[i2] = bitangents[i2] + bitangent;
+        }
+    }
+
+    for (i, v) in verts.iter_mut().enumerate() {
+        let n = v.normal;
+        let mut t = tangents[i];
+        if t.length_squared() > 1e-6 {
+            // Gram-Schmidt orthogonalize
+            let proj = n * n.dot(&t);
+            let ortho = t - proj;
+            t = if ortho.length_squared() > 1e-6 { ortho.normalize() } else { Vec3::RIGHT };
+        } else {
+            // Fallback tangent perpendicular to normal
+            let c1 = n.cross(Vec3::UP);
+            let c2 = n.cross(Vec3::RIGHT);
+            t = if c1.length_squared() > c2.length_squared() { c1.normalize() } else { c2.normalize() };
+        }
+        let b = n.cross(t).normalize();
+        v.tangent = t;
+        v.bitangent = b;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vertex_c_abi_layout() {
+        assert_eq!(std::mem::size_of::<Vertex>(), 112);
+        let v = Vertex::new(Vec3::new(1.0, 2.0, 3.0));
+        let base = &v as *const _ as usize;
+        let pos_offset = &v.position as *const _ as usize - base;
+        let norm_offset = &v.normal as *const _ as usize - base;
+        let col_offset = &v.color as *const _ as usize - base;
+        let uv0_offset = &v.uv0 as *const _ as usize - base;
+
+        assert_eq!(pos_offset, 0);
+        assert_eq!(norm_offset, 12);
+        assert_eq!(col_offset, 48);
+        assert_eq!(uv0_offset, 64);
+    }
+}
+

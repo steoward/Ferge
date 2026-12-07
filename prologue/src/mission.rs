@@ -1,0 +1,1240 @@
+//! Mission state machine for "Prologue".
+//!
+//! Eleven stages run in a fixed order, each owning its own objective text,
+//! success condition and scripted events. The mission owns every simulated
+//! entity (player, companions, hostages, police, the SUV, the train) so a
+//! checkpoint restart is a matter of rebuilding that state, not rewinding the
+//! whole app.
+//!
+//! The script never branches on whether the level came from Blender or the
+//! procedural fallback: it addresses landmarks by marker name only.
+
+use ow_math::Vec3;
+
+use crate::actors::{self, ActorState, Companion, Cop, Hostage, Player, PLAYER_HEIGHT, PLAYER_RADIUS};
+use crate::audio::Sound;
+use crate::camera::{CameraMode, CameraRig};
+use crate::collision::{self, dist_xz, ray_capsule};
+use crate::geom::MeshBuf;
+use crate::input::PlayerInput;
+use crate::level::{
+    CameraPath, ColliderTag, Level, MarkerKind, CASH_PILES, CASH_REQUIRED, PLAYER_SPAWN,
+    PLAYER_SPAWN_YAW, SUV_SPAWN, SUV_SPAWN_YAW, TELLER_POS, TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS,
+    VAULT_DOOR_Z,
+};
+use crate::vehicles::{Car, PursuitCar, Train};
+use crate::weapons::{self, spread_dir, Rng, Weapon, WeaponKind};
+
+// ---------------------------------------------------------------------------
+// Stages
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    ColdOpen,
+    FollowTrevor,
+    HostageControl,
+    PlantC4,
+    BlowVault,
+    CollectCash,
+    PoliceArrival,
+    StreetShootout,
+    Getaway,
+    TrainCrossing,
+    Passed,
+    Failed,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::ColdOpen => "ColdOpen",
+            Stage::FollowTrevor => "FollowTrevor",
+            Stage::HostageControl => "HostageControl",
+            Stage::PlantC4 => "PlantC4",
+            Stage::BlowVault => "BlowVault",
+            Stage::CollectCash => "CollectCash",
+            Stage::PoliceArrival => "PoliceArrival",
+            Stage::StreetShootout => "StreetShootout",
+            Stage::Getaway => "Getaway",
+            Stage::TrainCrossing => "TrainCrossing",
+            Stage::Passed => "Passed",
+            Stage::Failed => "Failed",
+        }
+    }
+
+    /// Checkpoint label shown on the fail screen.
+    pub fn checkpoint(self) -> &'static str {
+        match self {
+            Stage::ColdOpen | Stage::FollowTrevor => "BANK LOBBY",
+            Stage::HostageControl | Stage::PlantC4 => "TELLER COUNTER",
+            Stage::BlowVault | Stage::CollectCash => "VAULT",
+            Stage::PoliceArrival | Stage::StreetShootout => "STREET",
+            Stage::Getaway | Stage::TrainCrossing => "GETAWAY",
+            Stage::Passed | Stage::Failed => "MISSION START",
+        }
+    }
+
+    pub fn is_playing(self) -> bool {
+        !matches!(self, Stage::Passed | Stage::Failed)
+    }
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// Side effects the app applies (audio, particles, screen shake).
+#[derive(Clone, Copy, Debug)]
+pub enum MissionEvent {
+    Sound(Sound),
+    Loop(Sound),
+    StopLoop(Sound),
+    Explosion(Vec3),
+    CashBurst(Vec3),
+    MuzzleFlash(Vec3, Vec3),
+    Blood(Vec3, Vec3),
+    Impact(Vec3, Vec3),
+    Shake(f32),
+    Flash(f32),
+    /// The level changed; the renderer must re-upload static geometry.
+    LevelDirty,
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub stage: Stage,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub health: f32,
+    pub cash: u32,
+    pub magazine: u32,
+    pub reserve: u32,
+    pub vault_open: bool,
+    pub collected: [bool; 3],
+    pub cops_killed: u32,
+    pub in_vehicle: bool,
+    pub car_pos: Vec3,
+    pub car_yaw: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Mission
+// ---------------------------------------------------------------------------
+
+pub struct Mission {
+    pub stage: Stage,
+    pub stage_time: f32,
+    pub total_time: f32,
+
+    pub player: Player,
+    pub trevor: Companion,
+    pub brad: Companion,
+    pub hostages: Vec<Hostage>,
+    pub cops: Vec<Cop>,
+    pub weapon: Weapon,
+
+    pub cash: u32,
+    pub cash_collected: [bool; 3],
+    pub cops_killed: u32,
+    pub cops_required: u32,
+
+    pub car: Car,
+    pub in_vehicle: bool,
+    pub pursuits: Vec<PursuitCar>,
+    pub police_cars: Vec<Car>,
+    pub train: Train,
+
+    pub vault_open: bool,
+    pub c4_planted: bool,
+    pub c4_pos: Vec3,
+
+    pub objective: String,
+    pub subtitle: String,
+    pub subtitle_time: f32,
+    pub interact_prompt: Option<String>,
+
+    pub failed_reason: String,
+    pub checkpoint: Option<Checkpoint>,
+    pub last_checkpoint_name: &'static str,
+
+    /// Camera yaw for camera-relative movement, refreshed each frame.
+    move_basis: f32,
+    /// Player locomotion state.
+    vel: Vec3,
+    grounded: bool,
+    /// Cumulative aim time for HostageControl.
+    aim_hold: f32,
+    /// Slow-motion factor applied by the train finale.
+    pub time_scale: f32,
+    /// Screen fade 0..1 (black).
+    pub fade: f32,
+    /// Set once the crash sequence has been consumed.
+    crash_done: bool,
+    /// Stage transition log, surfaced by the smoke test.
+    pub stage_log: Vec<Stage>,
+
+    /// Cached level routes, so the mission does not need the level for AI.
+    getaway_path: Vec<Vec3>,
+    camera_paths: Vec<CameraPath>,
+
+    rng: Rng,
+}
+
+impl Mission {
+    pub fn new(level: &Level) -> Self {
+        let player = Player::new(PLAYER_SPAWN, PLAYER_SPAWN_YAW);
+        let mut trevor = Companion::new(
+            "TREVOR",
+            "trevor",
+            ow_math::Vec4::new(0.30, 0.42, 0.26, 1.0),
+            crate::level::TREVOR_SPAWN,
+            0.0,
+        );
+        let mut brad = Companion::new(
+            "BRAD",
+            "brad",
+            ow_math::Vec4::new(0.42, 0.24, 0.18, 1.0),
+            crate::level::BRAD_SPAWN,
+            0.0,
+        );
+        trevor.follow_target = crate::level::TREVOR_SPAWN;
+        brad.follow_target = crate::level::BRAD_SPAWN;
+
+        let car = Car::suv(SUV_SPAWN, SUV_SPAWN_YAW);
+
+        let mut m = Self {
+            stage: Stage::ColdOpen,
+            stage_time: 0.0,
+            total_time: 0.0,
+            player,
+            trevor,
+            brad,
+            hostages: actors::spawn_hostages(),
+            cops: Vec::new(),
+            weapon: Weapon::new(WeaponKind::Rifle),
+            cash: 0,
+            cash_collected: [false; 3],
+            cops_killed: 0,
+            cops_required: 6,
+            car,
+            in_vehicle: false,
+            pursuits: Vec::new(),
+            police_cars: Vec::new(),
+            train: Train::new(),
+            vault_open: false,
+            c4_planted: false,
+            c4_pos: Vec3::ZERO,
+            objective: String::new(),
+            subtitle: String::new(),
+            subtitle_time: 0.0,
+            interact_prompt: None,
+            failed_reason: String::new(),
+            checkpoint: None,
+            last_checkpoint_name: "MISSION START",
+            move_basis: 0.0,
+            vel: Vec3::ZERO,
+            grounded: true,
+            aim_hold: 0.0,
+            time_scale: 1.0,
+            fade: 1.0,
+            crash_done: false,
+            stage_log: Vec::new(),
+            getaway_path: level.getaway_path.clone(),
+            camera_paths: level.camera_paths.clone(),
+            rng: Rng::new(0x1BAD_B002_C0FF_EE01),
+        };
+        m.enter_stage(Stage::ColdOpen);
+        m
+    }
+
+    pub fn is_finished(&self) -> bool {
+        matches!(self.stage, Stage::Passed)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.stage == Stage::Failed
+    }
+
+    pub fn accuracy(&self) -> f32 {
+        self.weapon.accuracy()
+    }
+
+    // -- Stage plumbing ----------------------------------------------------
+
+    fn set_stage(&mut self, stage: Stage) {
+        if self.stage == stage {
+            return;
+        }
+        self.enter_stage(stage);
+    }
+
+    fn enter_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.stage_time = 0.0;
+        self.stage_log.push(stage);
+        println!("[MISSION] stage -> {}", stage.name());
+
+        self.objective = self.objective_for(stage).to_string();
+        self.interact_prompt = None;
+
+        match stage {
+            Stage::ColdOpen => {
+                self.fade = 1.0;
+                self.save_checkpoint(Stage::ColdOpen);
+            }
+            Stage::FollowTrevor => {
+                self.fade = 1.0;
+                self.save_checkpoint(Stage::FollowTrevor);
+                self.say("TREVOR: Move up. Counter's on the left.", 3.5);
+            }
+            Stage::HostageControl => {
+                self.save_checkpoint(Stage::HostageControl);
+                self.say("MICHAEL: Everybody down! Hands where I can see them.", 3.5);
+            }
+            Stage::PlantC4 => {
+                self.save_checkpoint(Stage::PlantC4);
+                self.say("TREVOR: Vault's behind the counter. Plant it.", 3.0);
+            }
+            Stage::BlowVault => {
+                self.save_checkpoint(Stage::BlowVault);
+                self.say("MICHAEL: Get back. Blowing it.", 2.5);
+            }
+            Stage::CollectCash => {
+                self.save_checkpoint(Stage::CollectCash);
+                self.say("TREVOR: Grab everything. We need at least 170.", 3.0);
+            }
+            Stage::PoliceArrival => {
+                self.save_checkpoint(Stage::PoliceArrival);
+                self.say("BRAD: Police! They're on the street!", 3.0);
+            }
+            Stage::StreetShootout => {
+                self.save_checkpoint(Stage::StreetShootout);
+                self.say("TREVOR: Light them up! Get to the truck!", 3.0);
+                for c in &mut self.cops {
+                    c.actor.alerted = true;
+                }
+                self.trevor.fighting = true;
+                self.brad.fighting = true;
+            }
+            Stage::Getaway => {
+                self.save_checkpoint(Stage::Getaway);
+                self.say("MICHAEL: I'm driving. Get in!", 2.5);
+            }
+            Stage::TrainCrossing => {
+                self.save_checkpoint(Stage::TrainCrossing);
+                self.say("TREVOR: Train! TRAIN!", 2.0);
+                self.train.start(38.0);
+            }
+            Stage::Passed => {
+                self.objective = "MISSION PASSED".into();
+                self.subtitle.clear();
+                self.subtitle_time = 0.0;
+            }
+            Stage::Failed => {}
+        }
+    }
+
+    fn objective_for(&self, stage: Stage) -> &'static str {
+        match stage {
+            Stage::ColdOpen => "LUDENDORFF, NORTH YANKTON - 2004",
+            Stage::FollowTrevor => "Follow Trevor to the counter",
+            Stage::HostageControl => "Keep the hostages covered",
+            Stage::PlantC4 => "Plant the C4 on the vault door",
+            Stage::BlowVault => "Get clear and detonate the C4",
+            Stage::CollectCash => "Collect the cash - at least $170,000",
+            Stage::PoliceArrival => "Police are arriving",
+            Stage::StreetShootout => "Fight your way to the getaway truck",
+            Stage::Getaway => "Lose the police - head for the crossing",
+            Stage::TrainCrossing => "Survive",
+            Stage::Passed => "MISSION PASSED",
+            Stage::Failed => "MISSION FAILED",
+        }
+    }
+
+    fn say(&mut self, text: &str, seconds: f32) {
+        self.subtitle = text.to_string();
+        self.subtitle_time = seconds;
+    }
+
+    fn save_checkpoint(&mut self, stage: Stage) {
+        self.last_checkpoint_name = stage.checkpoint();
+        self.checkpoint = Some(Checkpoint {
+            stage,
+            pos: self.player.position(),
+            yaw: self.player.actor.yaw,
+            health: self.player.health.max(45.0),
+            cash: self.cash,
+            magazine: self.weapon.in_magazine,
+            reserve: self.weapon.reserve,
+            vault_open: self.vault_open,
+            collected: self.cash_collected,
+            cops_killed: self.cops_killed,
+            in_vehicle: self.in_vehicle,
+            car_pos: self.car.pos(),
+            car_yaw: self.car.yaw,
+        });
+    }
+
+    /// Restores the last checkpoint (R on the fail screen).
+    pub fn restart_from_checkpoint(&mut self, level: &mut Level) -> Vec<MissionEvent> {
+        let mut events = Vec::new();
+        let cp = self.checkpoint.clone().unwrap_or(Checkpoint {
+            stage: Stage::ColdOpen,
+            pos: PLAYER_SPAWN,
+            yaw: PLAYER_SPAWN_YAW,
+            health: 100.0,
+            cash: 0,
+            magazine: 30,
+            reserve: 240,
+            vault_open: false,
+            collected: [false; 3],
+            cops_killed: 0,
+            in_vehicle: false,
+            car_pos: SUV_SPAWN,
+            car_yaw: SUV_SPAWN_YAW,
+        });
+
+        self.player = Player::new(cp.pos, cp.yaw);
+        self.player.health = cp.health;
+        self.player.actor.health = cp.health;
+        self.cash = cp.cash;
+        self.cash_collected = cp.collected;
+        self.cops_killed = cp.cops_killed;
+        self.weapon = Weapon::new(WeaponKind::Rifle);
+        self.weapon.in_magazine = cp.magazine;
+        self.weapon.reserve = cp.reserve;
+        self.vel = Vec3::ZERO;
+        self.grounded = true;
+        self.car = Car::suv(cp.car_pos, cp.car_yaw);
+        self.in_vehicle = cp.in_vehicle;
+        self.pursuits.clear();
+        self.police_cars.clear();
+        self.cops.clear();
+        self.hostages = actors::spawn_hostages();
+        self.trevor.fighting = false;
+        self.brad.fighting = false;
+        self.trevor.actor.health = self.trevor.actor.max_health;
+        self.brad.actor.health = self.brad.actor.max_health;
+        self.trevor.actor.feet = crate::level::TREVOR_SPAWN;
+        self.brad.actor.feet = crate::level::BRAD_SPAWN;
+        self.trevor.actor.state = ActorState::Idle;
+        self.brad.actor.state = ActorState::Idle;
+        self.time_scale = 1.0;
+        self.crash_done = false;
+        self.aim_hold = 0.0;
+        self.failed_reason.clear();
+        self.fade = 1.0;
+        self.train = Train::new();
+        self.getaway_path = level.getaway_path.clone();
+        self.camera_paths = level.camera_paths.clone();
+
+        if cp.vault_open {
+            open_vault(level, &mut events);
+        }
+        self.vault_open = cp.vault_open;
+        self.c4_planted = cp.vault_open;
+
+        // A street checkpoint must rebuild the police line, otherwise retrying
+        // after death leaves the shootout with nothing to fight.
+        if cp.stage == Stage::StreetShootout {
+            self.spawn_police(level);
+        }
+
+        events.push(MissionEvent::LevelDirty);
+
+        self.enter_stage(cp.stage);
+        events
+    }
+
+    /// Called by the app when the player dies or the truck is destroyed.
+    fn fail(&mut self, reason: &str, events: &mut Vec<MissionEvent>) {
+        if !self.stage.is_playing() {
+            return;
+        }
+        self.failed_reason = reason.to_string();
+        self.stage = Stage::Failed;
+        self.objective = "MISSION FAILED".into();
+        self.stage_log.push(Stage::Failed);
+        println!("[MISSION] stage -> Failed ({})", reason);
+        events.push(MissionEvent::Sound(Sound::Impact));
+        events.push(MissionEvent::StopLoop(Sound::Siren));
+        events.push(MissionEvent::StopLoop(Sound::Wind));
+    }
+
+    // -- Per-frame ---------------------------------------------------------
+
+    pub fn update(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        let scaled = dt * self.time_scale;
+        self.total_time += scaled;
+        self.stage_time += scaled;
+        self.subtitle_time = (self.subtitle_time - dt).max(0.0);
+        if self.subtitle_time <= 0.0 {
+            self.subtitle.clear();
+        }
+        self.fade = (self.fade - dt * 1.6).max(0.0);
+
+        if self.stage == Stage::Failed {
+            self.player.tick(dt);
+            return;
+        }
+
+        // Camera look is always live (cutscenes ignore it internally).
+        camera.apply_look(input.look_yaw, input.look_pitch);
+
+        self.weapon.tick(dt);
+        self.player.tick(dt);
+        for h in &mut self.hostages {
+            h.update(dt, level, self.player.position());
+        }
+
+        match self.stage {
+            Stage::ColdOpen => self.update_cold_open(dt, input, camera, events),
+            Stage::FollowTrevor => self.update_follow_trevor(dt, input, level, camera),
+            Stage::HostageControl => self.update_hostage_control(dt, input, level, camera),
+            Stage::PlantC4 => self.update_plant_c4(dt, input, level, camera, events),
+            Stage::BlowVault => self.update_blow_vault(dt, input, level, camera, events),
+            Stage::CollectCash => self.update_collect_cash(dt, input, level, camera, events),
+            Stage::PoliceArrival => self.update_police_arrival(dt, level, camera, events),
+            Stage::StreetShootout => self.update_shootout(dt, input, level, camera, events),
+            Stage::Getaway => self.update_getaway(dt, input, level, camera, events),
+            Stage::TrainCrossing => self.update_train_crossing(dt, input, level, camera, events),
+            Stage::Passed | Stage::Failed => {}
+        }
+
+        // Companions and police always simulate while the mission is running.
+        self.update_companions(scaled, level, events);
+        self.update_cops(scaled, level, events);
+        self.check_death(events);
+    }
+
+    // -- Stage implementations --------------------------------------------
+
+    fn update_cold_open(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        camera.set_mode(CameraMode::Cutscene);
+        if let Some(path) = self.camera_path("cold_open") {
+            if let Some((pos, look, fov)) = path.sample(self.stage_time) {
+                camera.update_cutscene(dt, pos, look, fov);
+            }
+        }
+        if self.stage_time < dt * 1.5 {
+            events.push(MissionEvent::Loop(Sound::Wind));
+        }
+        if self.stage_time > 8.0 || input.enter_exit || input.interact {
+            events.push(MissionEvent::StopLoop(Sound::Wind));
+            self.set_stage(Stage::FollowTrevor);
+        }
+    }
+
+    fn update_follow_trevor(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+    ) {
+        self.camera_on_foot(dt, input, level, camera);
+
+        let teller = TELLER_POS + Vec3::new(-1.8, 0.0, 0.0);
+        if dist_xz(self.trevor.actor.feet, teller) > 0.8 {
+            self.trevor.actor.steer_to(level, teller, 2.6, dt);
+        } else {
+            self.trevor.actor.vel = Vec3::ZERO;
+            self.trevor.actor.state = ActorState::Idle;
+            self.trevor.actor.yaw = std::f32::consts::PI;
+        }
+        self.trevor.follow_target = teller;
+        self.brad.follow_target = teller + Vec3::new(3.0, 0.0, -0.5);
+
+        if let Some(m) = level.marker("teller") {
+            if dist_xz(self.player.position(), m.pos) <= m.radius {
+                self.set_stage(Stage::HostageControl);
+            }
+        }
+    }
+
+    fn update_hostage_control(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+    ) {
+        self.camera_on_foot(dt, input, level, camera);
+        if input.aim {
+            self.aim_hold += dt;
+        } else {
+            self.aim_hold = (self.aim_hold - dt * 0.6).max(0.0);
+        }
+        self.trevor.actor.yaw = std::f32::consts::PI;
+        self.brad.actor.yaw = std::f32::consts::PI;
+
+        if self.aim_hold >= 2.0 {
+            self.set_stage(Stage::PlantC4);
+        }
+    }
+
+    fn update_plant_c4(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        self.camera_on_foot(dt, input, level, camera);
+        self.trevor.follow_target = Vec3::new(-2.0, 0.0, VAULT_DOOR_Z - 4.0);
+        self.brad.follow_target = Vec3::new(2.4, 0.0, VAULT_DOOR_Z - 4.5);
+
+        let near = level
+            .marker("vault")
+            .map(|m| dist_xz(self.player.position(), m.pos) <= m.radius)
+            .unwrap_or(false);
+
+        self.interact_prompt = if near {
+            Some("PRESS [E] TO PLANT THE C4".into())
+        } else {
+            None
+        };
+
+        if near && input.interact {
+            self.c4_planted = true;
+            self.c4_pos = Vec3::new(0.0, 1.0, VAULT_DOOR_Z - 0.55);
+            events.push(MissionEvent::Sound(Sound::Impact));
+            self.set_stage(Stage::BlowVault);
+        }
+    }
+
+    fn update_blow_vault(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        self.camera_on_foot(dt, input, level, camera);
+
+        let dist = dist_xz(self.player.position(), Vec3::new(0.0, 0.0, VAULT_DOOR_Z));
+        let clear = dist > 4.5;
+
+        self.interact_prompt = Some(if clear {
+            "PRESS [F] TO DETONATE".into()
+        } else {
+            "GET BACK FROM THE DOOR".into()
+        });
+
+        let fired = input.shoot && self.weapon.can_fire();
+        if clear && (input.enter_exit || fired) {
+            open_vault(level, events);
+            self.vault_open = true;
+            self.set_stage(Stage::CollectCash);
+        }
+    }
+
+    fn update_collect_cash(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        self.camera_on_foot(dt, input, level, camera);
+        self.trevor.follow_target = Vec3::new(-2.0, 0.0, VAULT_DOOR_Z + 4.0);
+        self.brad.follow_target = Vec3::new(2.4, 0.0, VAULT_DOOR_Z + 3.6);
+
+        let p = self.player.position();
+        for i in 0..CASH_PILES.len() {
+            if self.cash_collected[i] {
+                continue;
+            }
+            let (pos, value) = CASH_PILES[i];
+            if dist_xz(p, pos) < 2.2 {
+                self.cash_collected[i] = true;
+                self.cash += value;
+                events.push(MissionEvent::CashBurst(pos + Vec3::new(0.0, 0.4, 0.0)));
+                events.push(MissionEvent::Sound(Sound::Cash));
+            }
+        }
+
+        if self.cash >= CASH_REQUIRED {
+            self.set_stage(Stage::PoliceArrival);
+        }
+    }
+
+    fn update_police_arrival(
+        &mut self,
+        dt: f32,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        camera.set_mode(CameraMode::Cutscene);
+        if let Some(path) = self.camera_path("police_arrival") {
+            if let Some((pos, look, fov)) = path.sample(self.stage_time) {
+                camera.update_cutscene(dt, pos, look, fov);
+            }
+        }
+        if self.stage_time < dt * 1.5 {
+            events.push(MissionEvent::Loop(Sound::Siren));
+            self.spawn_police(level);
+        }
+        if self.stage_time > 5.0 {
+            self.set_stage(Stage::StreetShootout);
+        }
+    }
+
+    fn update_shootout(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        self.camera_on_foot(dt, input, level, camera);
+
+        if input.shoot {
+            self.try_player_shot(input.aim, level, camera, events);
+        }
+        if input.reload {
+            self.weapon.begin_reload();
+        }
+
+        let suv_near = level
+            .marker("suv")
+            .map(|m| dist_xz(self.player.position(), m.pos) <= m.radius)
+            .unwrap_or(false);
+        let cleared = self.cops_killed >= self.cops_required;
+
+        self.interact_prompt = if cleared && suv_near {
+            Some("PRESS [E] TO GET IN THE TRUCK".into())
+        } else if cleared {
+            Some("HEAD FOR THE GETAWAY TRUCK".into())
+        } else {
+            None
+        };
+
+        if cleared && suv_near && input.interact {
+            self.enter_vehicle(events);
+            self.set_stage(Stage::Getaway);
+        }
+    }
+
+    fn update_getaway(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        if self.in_vehicle {
+            self.drive_vehicle(dt, input, level, camera, events);
+        } else {
+            self.camera_on_foot(dt, input, level, camera);
+            if dist_xz(self.player.position(), self.car.pos()) < 3.0 {
+                self.enter_vehicle(events);
+            }
+        }
+
+        self.update_pursuits(dt, events);
+
+        if self.pursuits.len() < 2 && self.stage_time > 3.0 {
+            self.spawn_pursuit();
+        }
+
+        let p = if self.in_vehicle {
+            self.car.pos()
+        } else {
+            self.player.position()
+        };
+        if dist_xz(p, TRAIN_TRIGGER) <= TRAIN_TRIGGER_RADIUS {
+            self.set_stage(Stage::TrainCrossing);
+        }
+    }
+
+    fn update_train_crossing(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &mut Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        let t = self.stage_time;
+
+        if t < 1.2 {
+            if self.in_vehicle {
+                self.drive_vehicle(dt, input, level, camera, events);
+            }
+            if !self.train.horn_played {
+                self.train.horn_played = true;
+                events.push(MissionEvent::Sound(Sound::TrainHorn));
+            }
+            self.train.update(dt);
+        } else if t < 3.4 {
+            self.time_scale = 0.35;
+            if self.in_vehicle {
+                self.drive_vehicle(dt * self.time_scale, input, level, camera, events);
+            }
+            self.train.update(dt * self.time_scale);
+            camera.add_shake(dt * 2.4);
+        } else {
+            if !self.crash_done {
+                self.crash_done = true;
+                events.push(MissionEvent::Sound(Sound::TrainCrash));
+                events.push(MissionEvent::Shake(1.0));
+                events.push(MissionEvent::Flash(0.9));
+                self.car.damage(self.car.max_health);
+                camera.add_shake(1.0);
+            }
+            self.time_scale = 1.0;
+            self.fade = (self.fade + dt * 1.4).min(1.0);
+            self.train.update(dt * 0.4);
+            camera.set_mode(CameraMode::Cutscene);
+            if let Some(path) = self.camera_path("train_finale") {
+                let ct = (t - 3.4).min(3.6);
+                if let Some((pos, look, fov)) = path.sample(ct) {
+                    camera.update_cutscene(dt, pos, look, fov);
+                }
+            }
+            if t > 6.4 {
+                self.time_scale = 1.0;
+                self.set_stage(Stage::Passed);
+            }
+        }
+    }
+
+    // -- Player control ----------------------------------------------------
+
+    fn camera_on_foot(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &Level,
+        camera: &mut CameraRig,
+    ) {
+        if self.in_vehicle {
+            return;
+        }
+        camera.set_mode(if input.aim {
+            CameraMode::Aim
+        } else {
+            CameraMode::ThirdPerson
+        });
+        self.move_basis = camera.yaw;
+        self.move_player(dt, input, level);
+
+        if input.aim {
+            self.player.actor.yaw = camera.yaw;
+            self.player.actor.state = ActorState::Aim;
+        }
+        if input.shoot && self.weapon.can_fire() && !self.weapon.is_reloading() {
+            self.player.actor.state = ActorState::Shoot;
+        }
+
+        let speed = self.player.actor.speed();
+        camera.update_follow(dt, level, self.player.position(), self.player.actor.yaw, speed);
+    }
+
+    fn move_player(&mut self, dt: f32, input: &PlayerInput, level: &Level) {
+        if !self.player.alive {
+            return;
+        }
+
+        let mut wish = Vec3::ZERO;
+        if input.is_moving() {
+            wish = Vec3::new(input.right, 0.0, input.forward);
+            if wish.length() > 1.0 {
+                wish = wish.normalize();
+            }
+        }
+
+        let (sy, cy) = (self.move_basis.sin(), self.move_basis.cos());
+        let world = Vec3::new(sy * wish.z + cy * wish.x, 0.0, cy * wish.z - sy * wish.x);
+
+        let target_speed = if input.aim {
+            2.4
+        } else if input.sprint {
+            8.2
+        } else {
+            4.9
+        };
+
+        let accel = 34.0;
+        let desired = world * target_speed;
+        let delta = desired - Vec3::new(self.vel.x, 0.0, self.vel.z);
+        let max_step = accel * dt;
+        let dv = if delta.length() > max_step {
+            delta.normalize() * max_step
+        } else {
+            delta
+        };
+        self.vel.x += dv.x;
+        self.vel.z += dv.z;
+
+        if !input.is_moving() {
+            let damp = (1.0 - 12.0 * dt).clamp(0.0, 1.0);
+            self.vel.x *= damp;
+            self.vel.z *= damp;
+        }
+
+        self.vel.y -= 19.6 * dt;
+        if self.grounded && input.jump {
+            self.vel.y = 6.0;
+            self.grounded = false;
+        }
+
+        let delta = self.vel * dt;
+        let mut cap = self.player.actor.capsule();
+        let res = collision::move_capsule(level, &mut cap, delta);
+        self.player.actor.feet = cap.feet;
+        self.grounded = res.grounded;
+        if res.grounded && self.vel.y < 0.0 {
+            self.vel.y = 0.0;
+        }
+        if res.hit_ceiling && self.vel.y > 0.0 {
+            self.vel.y = 0.0;
+        }
+        if res.hit_wall {
+            self.vel.x *= 0.4;
+            self.vel.z *= 0.4;
+        }
+
+        if !input.aim && input.is_moving() {
+            let face = world.x.atan2(world.z);
+            self.player.actor.yaw = actors::approach_angle(self.player.actor.yaw, face, 12.0 * dt);
+        }
+
+        let speed = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
+        self.player.actor.vel = Vec3::new(self.vel.x, 0.0, self.vel.z);
+        if !input.aim {
+            self.player.actor.state = if speed > 0.3 {
+                if speed > 6.0 {
+                    ActorState::Run
+                } else {
+                    ActorState::Walk
+                }
+            } else {
+                ActorState::Idle
+            };
+        }
+    }
+
+    fn drive_vehicle(
+        &mut self,
+        dt: f32,
+        input: &PlayerInput,
+        level: &Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        camera.set_mode(CameraMode::Vehicle);
+        let throttle = input.forward.max(0.0);
+        let brake = (-input.forward).max(0.0);
+        let handbrake = input.jump;
+        let steer = input.right;
+
+        self.car.drive(dt, throttle, brake, handbrake, steer, 0.0);
+
+        let pos = self.car.pos();
+        camera.update_vehicle(dt, level, pos, self.car.yaw, self.car.speed());
+        self.player.actor.feet = pos;
+        self.player.actor.yaw = self.car.yaw;
+
+        if self.car.destroyed && self.stage == Stage::Getaway {
+            events.push(MissionEvent::Sound(Sound::Explosion));
+            events.push(MissionEvent::Explosion(pos));
+            self.fail("The getaway truck was destroyed", events);
+        }
+    }
+
+    fn enter_vehicle(&mut self, events: &mut Vec<MissionEvent>) {
+        self.in_vehicle = true;
+        self.player.actor.state = ActorState::Idle;
+        self.vel = Vec3::ZERO;
+        events.push(MissionEvent::Sound(Sound::Impact));
+        self.spawn_pursuit();
+        self.spawn_pursuit();
+    }
+
+    // -- AI ----------------------------------------------------------------
+
+    fn update_companions(&mut self, dt: f32, level: &Level, events: &mut Vec<MissionEvent>) {
+        if dt <= 0.0 {
+            return;
+        }
+        let cops: Vec<(Vec3, bool)> = self
+            .cops
+            .iter()
+            .map(|c| (c.actor.feet, c.actor.is_alive()))
+            .collect();
+
+        if self.stage == Stage::StreetShootout {
+            let p = self.player.position();
+            let yaw = self.player.actor.yaw;
+            let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+            self.trevor.follow_target = p + right * -2.2;
+            self.brad.follow_target = p + right * 2.2;
+        } else if self.stage < Stage::StreetShootout {
+            let p = self.player.position();
+            let yaw = self.player.actor.yaw;
+            let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+            let back = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+            self.trevor.follow_target = p + right * -1.6 + back * 1.4;
+            self.brad.follow_target = p + right * 1.7 + back * 1.7;
+        }
+
+        if let Some((origin, dir, dmg)) = self.trevor.update(dt, level, &cops, &mut self.rng) {
+            self.resolve_companion_shot(origin, dir, dmg, events);
+            events.push(MissionEvent::Sound(Sound::Rifle));
+        }
+        if let Some((origin, dir, dmg)) = self.brad.update(dt, level, &cops, &mut self.rng) {
+            self.resolve_companion_shot(origin, dir, dmg, events);
+            events.push(MissionEvent::Sound(Sound::Rifle));
+        }
+    }
+
+    fn resolve_companion_shot(
+        &mut self,
+        origin: Vec3,
+        dir: Vec3,
+        damage: f32,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, c) in self.cops.iter().enumerate() {
+            if !c.actor.is_alive() {
+                continue;
+            }
+            if let Some(t) =
+                ray_capsule(origin, dir, c.actor.feet, PLAYER_RADIUS, PLAYER_HEIGHT, 80.0)
+            {
+                if best.map_or(true, |b| t < b.1) {
+                    best = Some((i, t));
+                }
+            }
+        }
+        if let Some((i, _)) = best {
+            let killed = self.cops[i].damage(damage);
+            if killed {
+                self.cops_killed += 1;
+                events.push(MissionEvent::Sound(Sound::Impact));
+            }
+        }
+    }
+
+    fn update_cops(&mut self, dt: f32, level: &Level, events: &mut Vec<MissionEvent>) {
+        if dt <= 0.0 || self.cops.is_empty() {
+            return;
+        }
+        let feet = self.player.position();
+        let mut shots: Vec<(Vec3, Vec3, f32)> = Vec::new();
+        for c in &mut self.cops {
+            if let Some(s) = c.update(dt, level, feet, &mut self.rng) {
+                shots.push(s);
+            }
+        }
+        for (origin, dir, dmg) in shots {
+            events.push(MissionEvent::Sound(Sound::Pistol));
+            if ray_capsule(origin, dir, feet, PLAYER_RADIUS, PLAYER_HEIGHT, 70.0).is_some() {
+                if self.player.damage(dmg) {
+                    self.fail("Michael was killed", events);
+                } else {
+                    events.push(MissionEvent::Shake(0.10));
+                }
+            }
+        }
+    }
+
+    fn update_pursuits(&mut self, dt: f32, events: &mut Vec<MissionEvent>) {
+        let target = self.car.pos();
+        let path = self.getaway_path.clone();
+        for p in &mut self.pursuits {
+            p.path = path.clone();
+            p.update(dt, target, 24.0, 0.0);
+        }
+        if !self.pursuits.is_empty() {
+            events.push(MissionEvent::Loop(Sound::Siren));
+        }
+    }
+
+    // -- Combat ------------------------------------------------------------
+
+    fn try_player_shot(
+        &mut self,
+        aiming: bool,
+        level: &Level,
+        camera: &mut CameraRig,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        let spread = match self.weapon.consume_shot(aiming) {
+            Some(s) => s,
+            None => return,
+        };
+
+        let origin = self.player.eye();
+        let forward = camera.aim_dir();
+        let dir = spread_dir(forward, spread, &mut self.rng);
+        let spec = self.weapon.spec();
+
+        let targets: Vec<(Vec3, f32, f32, bool)> = self
+            .cops
+            .iter()
+            .map(|c| (c.actor.feet, PLAYER_RADIUS, PLAYER_HEIGHT, c.actor.is_alive()))
+            .collect();
+
+        let outcome = weapons::fire(level, origin, dir, &spec, &targets);
+
+        let (rp, ry) = self.weapon.recoil();
+        camera.pitch = (camera.pitch + rp).min(0.85);
+        camera.yaw += self.rng.range(-ry, ry);
+
+        events.push(MissionEvent::Sound(Sound::Rifle));
+        events.push(MissionEvent::MuzzleFlash(origin + forward * 0.6, dir));
+
+        if let Some(idx) = outcome.hit_actor {
+            let killed = self.cops[idx].damage(outcome.damage);
+            self.weapon.shots_hit += 1;
+            events.push(MissionEvent::Blood(outcome.end, dir));
+            if killed {
+                self.cops_killed += 1;
+                events.push(MissionEvent::Sound(Sound::Impact));
+            }
+        } else if outcome.hit_world {
+            events.push(MissionEvent::Impact(outcome.end, -dir));
+        }
+    }
+
+    // -- Spawning ----------------------------------------------------------
+
+    fn spawn_police(&mut self, level: &Level) {
+        for (i, m) in level
+            .markers_of(MarkerKind::CopSpawn)
+            .filter(|m| m.name.starts_with("police_car"))
+            .enumerate()
+        {
+            let mut car = Car::suv(m.pos, m.yaw);
+            car.model = if i % 2 == 0 { "policeold1" } else { "policeold2" };
+            self.police_cars.push(car);
+        }
+        self.cops = actors::spawn_cops(level);
+        self.cops_required = 6.min(self.cops.len() as u32);
+    }
+
+    fn spawn_pursuit(&mut self) {
+        if self.pursuits.len() >= 3 {
+            return;
+        }
+        let idx = self.pursuits.len();
+        let back = self.car.pos() - Vec3::new(0.0, 0.0, 20.0) * (idx as f32 + 1.0);
+        let lane = if idx % 2 == 0 { -3.5 } else { 3.5 };
+        let mut p = PursuitCar::new(
+            back + Vec3::new(lane, 0.4, 0.0),
+            0.0,
+            self.getaway_path.clone(),
+            lane,
+        );
+        p.index = 0;
+        self.pursuits.push(p);
+    }
+
+    // -- Failure -----------------------------------------------------------
+
+    fn check_death(&mut self, events: &mut Vec<MissionEvent>) {
+        if !self.player.alive && self.stage.is_playing() {
+            self.fail("Michael was killed", events);
+        }
+    }
+
+    // -- Accessors used by the app ----------------------------------------
+
+    fn camera_path(&self, name: &str) -> Option<&CameraPath> {
+        self.camera_paths.iter().find(|p| p.name == name)
+    }
+
+    pub fn interact_prompt(&self) -> Option<&str> {
+        self.interact_prompt.as_deref()
+    }
+
+    pub fn hud_weapon(&self) -> &'static str {
+        self.weapon.spec().name
+    }
+
+    pub fn cops_remaining(&self) -> u32 {
+        self.cops.iter().filter(|c| c.actor.is_alive()).count() as u32
+    }
+
+    /// True while the level should render the bank interior lighting.
+    pub fn env_for_player(&self) -> crate::render::Env {
+        let p = if self.in_vehicle {
+            self.car.pos()
+        } else {
+            self.player.position()
+        };
+        if p.z > -1.0 && p.z < 52.0 && p.x.abs() < 12.0 {
+            crate::render::Env::VaultInterior
+        } else if self.stage == Stage::ColdOpen || self.stage == Stage::Passed {
+            crate::render::Env::BlizzardDusk
+        } else {
+            crate::render::Env::BlizzardDay
+        }
+    }
+
+    pub fn build_actors(&self, out: &mut MeshBuf) {
+        self.player.actor.build_body(out, 1.8);
+        self.trevor.actor.build_body(out, 1.8);
+        self.brad.actor.build_body(out, 1.8);
+        for h in &self.hostages {
+            h.actor.build_body(out, 1.8);
+        }
+        for c in &self.cops {
+            c.actor.build_body(out, 1.8);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Level mutation
+// ---------------------------------------------------------------------------
+
+/// Detonates the vault: the door collider becomes walkable and its geometry is
+/// dropped from the static batches.
+fn open_vault(level: &mut Level, events: &mut Vec<MissionEvent>) {
+    for c in &mut level.colliders {
+        if c.tag == ColliderTag::Door {
+            c.tag = ColliderTag::Floor;
+        }
+    }
+    // The Blender manifest suffixes every batch with its object index
+    // (`vault_door_4`), so match the prefix rather than the exact name.
+    level
+        .batches
+        .retain(|b| b.name != "vault_door" && !b.name.starts_with("vault_door_"));
+    events.push(MissionEvent::LevelDirty);
+}

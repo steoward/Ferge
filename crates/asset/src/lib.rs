@@ -17,6 +17,13 @@ pub mod model;
 pub mod loader;
 pub mod rpf;
 pub mod rsc7;
+pub mod rage;
+pub mod rage_bridge;
+pub mod gta;
+pub mod ped_assembler;
+pub mod smart_streamer;
+pub mod texture;
+pub mod vfs;
 
 pub use glb::{GlbHeader, GlbChunk, read_glb_chunks};
 pub use json::{JsonValue, parse_json, JsonError};
@@ -40,3 +47,25 @@ pub use rsc7::{
     create_synthetic_rsc7_drawable,
     RSC7_MAGIC, RSC7_ALT_MAGIC, RSC7_VERSION_DRAWABLE, RSC7_SYSTEM_BASE, RSC7_GRAPHICS_BASE,
 };
+pub use gta::{
+    GtaVertex, GtaVehicleModel, GtaAssetPipeline,
+    build_authentic_adder_supercar, build_authentic_police_interceptor,
+};
+pub use rage::{
+    RageImage, RageHeader, RageError, RageDrawable, RageGeometry, RageShader, RageBound,
+    RageVertex, RageSkeleton, RageBone, RageMorphTarget, BoneChannelMask, BoneFamily,
+    VertexDeclaration, VertexChannel, VertexSemantic, VertexFormat,
+    RAGE_SYSTEM_BASE, RAGE_GRAPHICS_BASE, RAGE_PAGE_SIZE, RSC7_HEADER_SIZE,
+    scan_bone_names, scan_facial_targets,
+};
+pub use rage_bridge::{rage_skeleton, rage_skin, skin_is_normalised, skin_weight_total};
+pub use texture::{
+    TextureRgba, generate_and_save_all_textures,
+    generate_highway_asphalt_2048, generate_jersey_barrier_1024,
+    generate_adder_atlas_2048, generate_police_atlas_2048,
+    generate_skyscraper_facade_2048, generate_gantry_signs_1024,
+    generate_prologue_vault_suite_2048, generate_prologue_character_atlas_2048,
+    generate_ludendorff_snow_suite_2048,
+};
+pub use vfs::{VirtualFileSystem, VfsError};
+

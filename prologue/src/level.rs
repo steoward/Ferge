@@ -1,0 +1,1323 @@
+#![allow(dead_code)]
+//! Level data: static geometry, colliders, spawn points, markers and paths.
+//!
+//! Two sources produce the same `Level`:
+//!   * [`Level::procedural`] — pure engine geometry, always available (CI path).
+//!   * [`Level::load`] — a Blender-authored `level.json` + GLB meshes, when present.
+//!
+//! Prologue layout (metres, +Z is "into the bank", +X is right when facing the bank):
+//!
+//! ```text
+//!   z=-360  train crossing (rails run along X)
+//!   z=-320  train trigger
+//!   z=-50   getaway SUV
+//!   z=-14   police line-up / street shootout
+//!   z=-6    sidewalk in front of the bank
+//!   z= 0    bank facade
+//!   z= 16   teller counter
+//!   z= 36   vault door
+//!   z= 40   cash piles
+//!   z= 46   vault back wall
+//! ```
+//!
+//! `#![allow(dead_code)]` is intentional: the Level type is the data contract
+//! shared with the Blender pipeline, so it exposes the full schema even where the
+//! mission script only touches part of it.
+
+use ow_math::{Vec2, Vec3, Vec4};
+
+use crate::geom::{self, MeshBuf};
+
+// ---------------------------------------------------------------------------
+// Landmarks. These are the single source of truth for mission scripting.
+// ---------------------------------------------------------------------------
+
+/// Player spawn, inside the lobby facing the teller counter.
+pub const PLAYER_SPAWN: Vec3 = Vec3::new(0.0, 0.0, 6.0);
+pub const PLAYER_SPAWN_YAW: f32 = 0.0;
+
+/// Trevor stands between the player and the counter.
+pub const TREVOR_SPAWN: Vec3 = Vec3::new(-2.4, 0.0, 9.5);
+/// Brad covers the lobby from the left flank.
+pub const BRAD_SPAWN: Vec3 = Vec3::new(2.6, 0.0, 9.0);
+
+/// Hostage counter.
+pub const TELLER_POS: Vec3 = Vec3::new(0.0, 0.0, 16.0);
+/// Vault door plane.
+pub const VAULT_DOOR_Z: f32 = 36.0;
+/// Cash piles (total 179,000 — matches the "170k or more" objective).
+pub const CASH_PILES: [(Vec3, u32); 3] = [
+    (Vec3::new(0.0, 0.0, 40.0), 48_500),
+    (Vec3::new(-3.2, 0.0, 42.2), 62_400),
+    (Vec3::new(3.1, 0.0, 42.6), 68_100),
+];
+pub const CASH_TOTAL: u32 = 179_000;
+pub const CASH_REQUIRED: u32 = 170_000;
+
+/// Bank interior bounds (walls).
+pub const INTERIOR_MIN_X: f32 = -9.0;
+pub const INTERIOR_MAX_X: f32 = 9.0;
+pub const INTERIOR_MIN_Z: f32 = 0.0;
+pub const INTERIOR_MAX_Z: f32 = 46.0;
+pub const CEILING_Y: f32 = 5.2;
+
+/// Street geometry.
+pub const ROAD_HALF_WIDTH: f32 = 12.0;
+pub const ROAD_START_Z: f32 = -6.0;
+pub const ROAD_END_Z: f32 = -390.0;
+
+/// The getaway SUV.
+pub const SUV_SPAWN: Vec3 = Vec3::new(0.0, 0.40, -50.0);
+pub const SUV_SPAWN_YAW: f32 = std::f32::consts::PI;
+
+/// Train crossing.
+pub const TRAIN_CROSSING_Z: f32 = -360.0;
+pub const TRAIN_TRIGGER: Vec3 = Vec3::new(0.0, 0.0, -320.0);
+pub const TRAIN_TRIGGER_RADIUS: f32 = 14.0;
+
+/// Where police cars park when they arrive.
+pub const POLICE_ARRIVAL: [(Vec3, f32); 3] = [
+    (Vec3::new(-7.5, 0.0, -14.0), 0.0),
+    (Vec3::new(0.0, 0.0, -18.0), 0.0),
+    (Vec3::new(7.5, 0.0, -14.0), 0.0),
+];
+
+/// Street shootout cover positions for the police.
+pub const COP_COVER: [Vec3; 8] = [
+    Vec3::new(-10.0, 0.0, -16.0),
+    Vec3::new(-5.0, 0.0, -21.0),
+    Vec3::new(0.0, 0.0, -24.0),
+    Vec3::new(5.5, 0.0, -20.0),
+    Vec3::new(10.5, 0.0, -16.5),
+    Vec3::new(-8.0, 0.0, -27.0),
+    Vec3::new(3.0, 0.0, -30.0),
+    Vec3::new(-2.5, 0.0, -32.0),
+];
+
+// ---------------------------------------------------------------------------
+// Data model
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerKind {
+    /// Walk here and press E.
+    Interact,
+    /// Cash pickup.
+    Pickup,
+    /// Vehicle entry.
+    Vehicle,
+    /// Volume trigger for the mission script.
+    Trigger,
+    /// Where police spawn.
+    CopSpawn,
+    /// Navigation waypoint for followers.
+    Waypoint,
+}
+
+#[derive(Clone, Debug)]
+pub struct Marker {
+    pub name: String,
+    pub kind: MarkerKind,
+    pub pos: Vec3,
+    pub radius: f32,
+    pub yaw: f32,
+    /// Free-form scalar payload (cash value, wave index, ...).
+    pub value: f32,
+}
+
+impl Marker {
+    pub fn new(name: &str, kind: MarkerKind, pos: Vec3, radius: f32) -> Self {
+        Self {
+            name: name.to_string(),
+            kind,
+            pos,
+            radius,
+            yaw: 0.0,
+            value: 0.0,
+        }
+    }
+
+    pub fn with_yaw(mut self, yaw: f32) -> Self {
+        self.yaw = yaw;
+        self
+    }
+
+    pub fn with_value(mut self, v: f32) -> Self {
+        self.value = v;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColliderTag {
+    /// Solid wall / floor — blocks movement and stops bullets.
+    Solid,
+    /// Interior floor, does not block movement but catches bullets.
+    Floor,
+    /// Door that can be opened by the script.
+    Door,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoxCollider {
+    pub center: Vec3,
+    pub half: Vec3,
+    pub tag: ColliderTag,
+    /// Optional link to a script object (door, train car…).
+    pub id: u8,
+}
+
+impl BoxCollider {
+    pub fn solid(center: Vec3, half: Vec3) -> Self {
+        Self { center, half, tag: ColliderTag::Solid, id: 0 }
+    }
+
+    pub fn floor(center: Vec3, half: Vec3) -> Self {
+        Self { center, half, tag: ColliderTag::Floor, id: 0 }
+    }
+
+    pub fn min(&self) -> Vec3 {
+        self.center - self.half
+    }
+
+    pub fn max(&self) -> Vec3 {
+        self.center + self.half
+    }
+
+    pub fn contains(&self, p: Vec3, pad: f32) -> bool {
+        p.x >= self.center.x - self.half.x - pad
+            && p.x <= self.center.x + self.half.x + pad
+            && p.y >= self.center.y - self.half.y - pad
+            && p.y <= self.center.y + self.half.y + pad
+            && p.z >= self.center.z - self.half.z - pad
+            && p.z <= self.center.z + self.half.z + pad
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureSlot {
+    /// Interior bank materials (vault suite).
+    Bank = 0,
+    /// Exterior street / snow materials.
+    Snow = 1,
+    /// Real GTA V cash-depot atlas built by import_realbank.py.
+    RealBank = 2,
+}
+
+#[derive(Clone, Debug)]
+pub struct CameraKey {
+    pub t: f32,
+    pub pos: Vec3,
+    pub look: Vec3,
+    pub fov: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CameraPath {
+    pub name: String,
+    pub keys: Vec<CameraKey>,
+}
+
+impl CameraPath {
+    pub fn sample(&self, t: f32) -> Option<(Vec3, Vec3, f32)> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        if t <= self.keys[0].t {
+            let k = &self.keys[0];
+            return Some((k.pos, k.look, k.fov));
+        }
+        let last = self.keys.last().unwrap();
+        if t >= last.t {
+            return Some((last.pos, last.look, last.fov));
+        }
+        for w in self.keys.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            if t >= a.t && t <= b.t {
+                let span = (b.t - a.t).max(1e-5);
+                let u = (t - a.t) / span;
+                let e = u * u * (3.0 - 2.0 * u); // smoothstep
+                return Some((
+                    a.pos.lerp(&b.pos, e),
+                    a.look.lerp(&b.look, e),
+                    a.fov + (b.fov - a.fov) * e,
+                ));
+            }
+        }
+        Some((last.pos, last.look, last.fov))
+    }
+}
+
+/// One draw batch: a mesh plus the material it is rendered with.
+#[derive(Clone)]
+pub struct StaticBatch {
+    pub name: String,
+    pub texture: TextureSlot,
+    pub mesh: MeshBuf,
+    pub metallic: f32,
+    pub roughness: f32,
+    /// 2 = interior vault, 1 = blizzard exterior, 0 = dusk exterior.
+    pub env_mode: i32,
+}
+
+#[derive(Clone)]
+pub struct Level {
+    pub source: LevelSource,
+    pub batches: Vec<StaticBatch>,
+    pub colliders: Vec<BoxCollider>,
+    pub markers: Vec<Marker>,
+    pub camera_paths: Vec<CameraPath>,
+    /// Pursuit route for the getaway (world-space waypoints along the street).
+    pub getaway_path: Vec<Vec3>,
+    pub enemy_path: Vec<Vec3>,
+    pub companion_route: Vec<Vec3>,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelSource {
+    Procedural,
+    Blender,
+}
+
+impl std::fmt::Display for LevelSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LevelSource::Procedural => write!(f, "procedural"),
+            LevelSource::Blender => write!(f, "blender"),
+        }
+    }
+}
+
+impl Level {
+    /// Attempts to load a Blender-authored level, falling back to procedural.
+    pub fn load(assets_root: &std::path::Path) -> Self {
+        match crate::level_data::load_from_json(assets_root) {
+            Ok(Some(level)) => {
+                println!("[LEVEL] Loaded Blender-authored level from {}", assets_root.display());
+                level
+            }
+            Ok(None) => {
+                println!("[LEVEL] No level.json found — building procedural Ludendorff");
+                Self::procedural()
+            }
+            Err(e) => {
+                eprintln!("[LEVEL] level.json rejected ({}), using procedural", e);
+                Self::procedural()
+            }
+        }
+    }
+
+    pub fn batch(&self, name: &str) -> Option<&StaticBatch> {
+        self.batches.iter().find(|b| b.name == name)
+    }
+
+    pub fn marker(&self, name: &str) -> Option<&Marker> {
+        self.markers.iter().find(|m| m.name == name)
+    }
+
+    pub fn markers_of(&self, kind: MarkerKind) -> impl Iterator<Item = &Marker> {
+        self.markers.iter().filter(move |m| m.kind == kind)
+    }
+
+    pub fn camera_path(&self, name: &str) -> Option<&CameraPath> {
+        self.camera_paths.iter().find(|p| p.name == name)
+    }
+
+    pub fn total_triangles(&self) -> usize {
+        self.batches.iter().map(|b| b.mesh.tri_count()).sum()
+    }
+
+    /// Highest solid surface under `p` (for on-foot grounding).
+    pub fn ground_height(&self, p: Vec3, max_step: f32) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for c in &self.colliders {
+            if !c.contains(Vec3::new(p.x, c.center.y, p.z), 0.0) {
+                continue;
+            }
+            let top = c.max().y;
+            if top <= p.y + max_step {
+                best = Some(best.map_or(top, |b: f32| b.max(top)));
+            }
+        }
+        best
+    }
+
+    // -----------------------------------------------------------------------
+    // Procedural Ludendorff
+    // -----------------------------------------------------------------------
+
+    pub fn procedural() -> Self {
+        let mut level = Level {
+            source: LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders: Vec::new(),
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::new(-200.0, -2.0, -400.0),
+            bounds_max: Vec3::new(200.0, 40.0, 60.0),
+        };
+
+        let mut bank = MeshBuf::new();
+        let mut snow = MeshBuf::new();
+        let mut props = MeshBuf::new();
+        let mut door = MeshBuf::new();
+
+        build_bank_interior(&mut bank, &mut level.colliders);
+        build_bank_exterior(&mut bank, &mut snow, &mut level.colliders);
+        build_street(&mut snow, &mut props, &mut level.colliders);
+        build_town(&mut snow, &mut level.colliders);
+        build_train_crossing(&mut snow, &mut props, &mut level.colliders);
+        build_vault_door(&mut props, &mut door, &mut level.colliders);
+        build_street_props(&mut props, &mut level.colliders);
+
+        // Cash bundles live in one batch each so the mission can delete a pile
+        // the moment it is collected.
+        for (i, (pos, _)) in CASH_PILES.iter().enumerate() {
+            let mut pile = MeshBuf::new();
+            build_cash_pile(&mut pile, *pos);
+            level.batches.push(StaticBatch {
+                name: format!("cash_{}", i),
+                texture: TextureSlot::Bank,
+                mesh: pile,
+                metallic: 0.05,
+                roughness: 0.75,
+                env_mode: 2,
+            });
+        }
+
+        level.batches.push(StaticBatch {
+            name: "bank".into(),
+            texture: TextureSlot::Bank,
+            mesh: bank,
+            metallic: 0.10,
+            roughness: 0.72,
+            env_mode: 2,
+        });
+        level.batches.push(StaticBatch {
+            name: "street".into(),
+            texture: TextureSlot::Snow,
+            mesh: snow,
+            metallic: 0.02,
+            roughness: 0.90,
+            env_mode: 1,
+        });
+        level.batches.push(StaticBatch {
+            name: "props".into(),
+            texture: TextureSlot::Bank,
+            mesh: props,
+            metallic: 0.55,
+            roughness: 0.42,
+            env_mode: 1,
+        });
+        level.batches.push(StaticBatch {
+            name: "vault_door".into(),
+            texture: TextureSlot::Bank,
+            mesh: door,
+            metallic: 0.65,
+            roughness: 0.35,
+            env_mode: 2,
+        });
+
+        level.markers = build_markers();
+        level.camera_paths = build_camera_paths();
+        level.getaway_path = vec![
+            Vec3::new(0.0, 0.0, -50.0),
+            Vec3::new(0.0, 0.0, -90.0),
+            Vec3::new(-1.5, 0.0, -140.0),
+            Vec3::new(1.5, 0.0, -200.0),
+            Vec3::new(0.0, 0.0, -260.0),
+            Vec3::new(0.0, 0.0, -320.0),
+            Vec3::new(0.0, 0.0, -345.0),
+        ];
+        level.enemy_path = vec![
+            Vec3::new(-6.0, 0.0, -18.0),
+            Vec3::new(-3.0, 0.0, -24.0),
+            Vec3::new(1.0, 0.0, -28.0),
+            Vec3::new(5.0, 0.0, -22.0),
+        ];
+        level.companion_route = vec![
+            Vec3::new(-2.4, 0.0, 9.5),
+            Vec3::new(-2.0, 0.0, 14.5),
+            Vec3::new(-3.0, 0.0, 20.0),
+            Vec3::new(-2.0, 0.0, 30.0),
+            Vec3::new(-2.4, 0.0, 38.0),
+        ];
+
+        level
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bank interior
+// ---------------------------------------------------------------------------
+
+fn build_bank_interior(m: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
+    let marble = Vec4::new(0.62, 0.60, 0.56, 1.0);
+    let floor_col = Vec4::new(0.28, 0.27, 0.26, 1.0);
+    let wall = Vec4::new(0.55, 0.52, 0.47, 1.0);
+    let ceiling = Vec4::new(0.42, 0.41, 0.39, 1.0);
+    let trim = Vec4::new(0.30, 0.24, 0.18, 1.0);
+
+    let (minx, maxx) = (INTERIOR_MIN_X, INTERIOR_MAX_X);
+    let (minz, maxz) = (INTERIOR_MIN_Z, INTERIOR_MAX_Z);
+    let cy = CEILING_Y;
+
+    // Floor
+    m.quad_uv(
+        Vec3::new(minx, 0.0, minz),
+        Vec3::new(maxx, 0.0, minz),
+        Vec3::new(maxx, 0.0, maxz),
+        Vec3::new(minx, 0.0, maxz),
+        Vec3::UP,
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.5, 11.5),
+        floor_col,
+    );
+    // Ceiling
+    m.quad_uv(
+        Vec3::new(minx, cy, maxz),
+        Vec3::new(maxx, cy, maxz),
+        Vec3::new(maxx, cy, minz),
+        Vec3::new(minx, cy, minz),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.5, 11.5),
+        ceiling,
+    );
+    colliders.push(BoxCollider::floor(
+        Vec3::new(0.0, -0.25, (minz + maxz) * 0.5),
+        Vec3::new((maxx - minx) * 0.5, 0.25, (maxz - minz) * 0.5),
+    ));
+    colliders.push(BoxCollider::solid(
+        Vec3::new(0.0, cy + 0.25, (minz + maxz) * 0.5),
+        Vec3::new((maxx - minx) * 0.5, 0.25, (maxz - minz) * 0.5),
+    ));
+
+    // Side walls
+    for (x, nx) in [(minx, 1.0f32), (maxx, -1.0)] {
+        m.quad_uv(
+            Vec3::new(x, 0.0, minz),
+            Vec3::new(x, 0.0, maxz),
+            Vec3::new(x, cy, maxz),
+            Vec3::new(x, cy, minz),
+            Vec3::new(nx, 0.0, 0.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(11.5, 1.3),
+            wall,
+        );
+        colliders.push(BoxCollider::solid(
+            Vec3::new(x + nx * 0.3, cy * 0.5, (minz + maxz) * 0.5),
+            Vec3::new(0.3, cy * 0.5, (maxz - minz) * 0.5),
+        ));
+    }
+
+    // Back wall
+    m.quad_uv(
+        Vec3::new(maxx, 0.0, maxz),
+        Vec3::new(minx, 0.0, maxz),
+        Vec3::new(minx, cy, maxz),
+        Vec3::new(maxx, cy, maxz),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.5, 1.3),
+        wall,
+    );
+    colliders.push(BoxCollider::solid(
+        Vec3::new(0.0, cy * 0.5, maxz + 0.3),
+        Vec3::new((maxx - minx) * 0.5, cy * 0.5, 0.3),
+    ));
+
+    // Front wall with a 4.4 m doorway at x = 0
+    let door_half = 2.2f32;
+    for (x0, x1) in [(minx, -door_half), (door_half, maxx)] {
+        let cx = (x0 + x1) * 0.5;
+        let hx = (x1 - x0) * 0.5;
+        m.quad_uv(
+            Vec3::new(x1, 0.0, minz),
+            Vec3::new(x0, 0.0, minz),
+            Vec3::new(x0, cy, minz),
+            Vec3::new(x1, cy, minz),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(hx * 0.4, 1.3),
+            wall,
+        );
+        colliders.push(BoxCollider::solid(
+            Vec3::new(cx, cy * 0.5, minz - 0.3),
+            Vec3::new(hx, cy * 0.5, 0.3),
+        ));
+    }
+    // Lintel above the door
+    m.quad_uv(
+        Vec3::new(-door_half, 3.4, minz),
+        Vec3::new(door_half, 3.4, minz),
+        Vec3::new(door_half, cy, minz),
+        Vec3::new(-door_half, cy, minz),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec2::new(0.0, 0.0),
+        Vec2::new(0.5, 0.5),
+        wall,
+    );
+    colliders.push(BoxCollider::solid(
+        Vec3::new(0.0, (3.4 + cy) * 0.5, minz - 0.3),
+        Vec3::new(door_half, (cy - 3.4) * 0.5, 0.3),
+    ));
+
+    // Baseboard trim along both walls
+    for x in [minx + 0.06, maxx - 0.06] {
+        m.aabb(Vec3::new(x, 0.09, (minz + maxz) * 0.5), Vec3::new(0.06, 0.09, (maxz - minz) * 0.5), trim, 1.0);
+    }
+
+    // ---- Teller counter (z = 16), with a walk-through gap on the right ----
+    let counter_z = TELLER_POS.z;
+    let counter_col = Vec4::new(0.34, 0.28, 0.22, 1.0);
+    let counter_top = Vec4::new(0.52, 0.48, 0.42, 1.0);
+    let (c_x0, c_x1) = (-7.5f32, 5.2f32);
+    let c_cx = (c_x0 + c_x1) * 0.5;
+    let c_hx = (c_x1 - c_x0) * 0.5;
+    m.aabb(Vec3::new(c_cx, 0.55, counter_z), Vec3::new(c_hx, 0.55, 0.35), counter_col, 1.0);
+    m.aabb(Vec3::new(c_cx, 1.13, counter_z), Vec3::new(c_hx + 0.08, 0.05, 0.44), counter_top, 1.0);
+    // Glass screen above the counter
+    m.aabb(
+        Vec3::new(c_cx, 1.55, counter_z + 0.42),
+        Vec3::new(c_hx - 0.6, 0.40, 0.03),
+        Vec4::new(0.70, 0.80, 0.85, 1.0),
+        1.0,
+    );
+    colliders.push(BoxCollider::solid(
+        Vec3::new(c_cx, 0.6, counter_z),
+        Vec3::new(c_hx, 0.6, 0.4),
+    ));
+
+    // Counter back wall (teller side) with a door gap at x = 7
+    m.aabb(Vec3::new(-1.2, 1.4, counter_z + 2.4), Vec3::new(6.4, 1.4, 0.12), wall, 1.0);
+    colliders.push(BoxCollider::solid(Vec3::new(-1.2, 1.4, counter_z + 2.4), Vec3::new(6.4, 1.4, 0.12)));
+
+    // Columns down the hall
+    for z in [22.0f32, 28.0, 32.0] {
+        for x in [-7.6f32, 7.6] {
+            m.cylinder(Vec3::new(x, 0.0, z), Vec3::new(x, cy, z), 0.28, 0.24, 10, marble);
+            colliders.push(BoxCollider::solid(Vec3::new(x, cy * 0.5, z), Vec3::new(0.28, cy * 0.5, 0.28)));
+        }
+    }
+
+    // ---- Vault room (z 36..46) ----
+    let v_min_z = VAULT_DOOR_Z;
+    // Vault partition walls with a 3.2 m steel door
+    let dv = 1.6f32;
+    for (x0, x1) in [(minx, -dv), (dv, maxx)] {
+        let cx = (x0 + x1) * 0.5;
+        let hx = (x1 - x0) * 0.5;
+        m.aabb(Vec3::new(cx, cy * 0.5, v_min_z), Vec3::new(hx, cy * 0.5, 0.35), Vec4::new(0.30, 0.31, 0.33, 1.0), 1.0);
+        colliders.push(BoxCollider::solid(Vec3::new(cx, cy * 0.5, v_min_z), Vec3::new(hx, cy * 0.5, 0.35)));
+    }
+    // Header above the vault door
+    m.aabb(
+        Vec3::new(0.0, (3.6 + cy) * 0.5, v_min_z),
+        Vec3::new(dv, (cy - 3.6) * 0.5, 0.35),
+        Vec4::new(0.30, 0.31, 0.33, 1.0),
+        1.0,
+    );
+    colliders.push(BoxCollider::solid(Vec3::new(0.0, (3.6 + cy) * 0.5, v_min_z), Vec3::new(dv, (cy - 3.6) * 0.5, 0.35)));
+
+    // Vault interior: safe deposit boxes on the back wall
+    let box_col = Vec4::new(0.42, 0.36, 0.20, 1.0);
+    for row in 0..5 {
+        for col in 0..9 {
+            let x = -7.0 + col as f32 * 1.75;
+            let y = 1.0 + row as f32 * 0.72;
+            m.aabb(Vec3::new(x, y, maxz - 0.22), Vec3::new(0.72, 0.30, 0.22), box_col, 1.0);
+        }
+    }
+    colliders.push(BoxCollider::solid(Vec3::new(0.0, 2.0, maxz - 0.25), Vec3::new(8.0, 2.0, 0.25)));
+
+    // Vault floor wash light panel
+    m.aabb(Vec3::new(0.0, cy - 0.03, 41.0), Vec3::new(3.2, 0.03, 3.2), Vec4::new(1.0, 0.98, 0.88, 1.0), 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Bank exterior
+// ---------------------------------------------------------------------------
+
+fn build_bank_exterior(bank: &mut MeshBuf, snow: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
+    let brick = Vec4::new(0.40, 0.33, 0.27, 1.0);
+    let stone = Vec4::new(0.60, 0.57, 0.52, 1.0);
+    let roof_col = Vec4::new(0.20, 0.21, 0.23, 1.0);
+    let glass = Vec4::new(0.30, 0.40, 0.46, 1.0);
+    let snow_col = Vec4::new(0.90, 0.93, 0.97, 1.0);
+
+    let hx = 13.0f32;
+    let z0 = -1.0f32;
+    let z1 = 47.0f32;
+    let h = 9.0f32;
+    let cz = (z0 + z1) * 0.5;
+    let hz = (z1 - z0) * 0.5;
+
+    // Front facade, split around the entrance
+    let door_half = 2.2f32;
+    let door_h = 3.4f32;
+    for (x0, x1) in [(-hx, -door_half), (door_half, hx)] {
+        let cx = (x0 + x1) * 0.5;
+        let hxx = (x1 - x0) * 0.5;
+        bank.aabb(
+            Vec3::new(cx, h * 0.5, z0 - 0.4),
+            Vec3::new(hxx, h * 0.5, 0.4),
+            brick,
+            0.5,
+        );
+        colliders.push(BoxCollider::solid(Vec3::new(cx, h * 0.5, z0 - 0.4), Vec3::new(hxx, h * 0.5, 0.4)));
+    }
+    bank.aabb(
+        Vec3::new(0.0, (door_h + h) * 0.5, z0 - 0.4),
+        Vec3::new(door_half, (h - door_h) * 0.5, 0.4),
+        brick,
+        0.5,
+    );
+    colliders.push(BoxCollider::solid(
+        Vec3::new(0.0, (door_h + h) * 0.5, z0 - 0.4),
+        Vec3::new(door_half, (h - door_h) * 0.5, 0.4),
+    ));
+
+    // Entrance vestibule (tunnel through the facade)
+    for x in [-door_half, door_half] {
+        bank.aabb(Vec3::new(x, door_h * 0.5, -0.5), Vec3::new(0.2, door_h * 0.5, 0.5), stone, 1.0);
+        colliders.push(BoxCollider::solid(Vec3::new(x, door_h * 0.5, -0.5), Vec3::new(0.2, door_h * 0.5, 0.5)));
+    }
+    bank.aabb(Vec3::new(0.0, door_h + 0.15, -0.5), Vec3::new(door_half, 0.15, 0.5), stone, 1.0);
+    bank.aabb(Vec3::new(0.0, 0.02, -0.5), Vec3::new(door_half, 0.02, 0.5), stone, 1.0);
+
+    // Side and back walls
+    for x in [-hx, hx] {
+        bank.aabb(Vec3::new(x, h * 0.5, cz), Vec3::new(0.4, h * 0.5, hz), brick, 0.5);
+        colliders.push(BoxCollider::solid(Vec3::new(x, h * 0.5, cz), Vec3::new(0.4, h * 0.5, hz)));
+    }
+    bank.aabb(Vec3::new(0.0, h * 0.5, z1), Vec3::new(hx, h * 0.5, 0.4), brick, 0.5);
+    colliders.push(BoxCollider::solid(Vec3::new(0.0, h * 0.5, z1), Vec3::new(hx, h * 0.5, 0.4)));
+
+    // Roof + cornice
+    bank.aabb(Vec3::new(0.0, h + 0.15, cz), Vec3::new(hx + 0.5, 0.15, hz + 0.5), roof_col, 0.3);
+    bank.aabb(Vec3::new(0.0, h - 0.25, z0 - 0.55), Vec3::new(hx + 0.15, 0.25, 0.25), stone, 1.0);
+
+    // Snow on the roof
+    snow.aabb(Vec3::new(0.0, h + 0.34, cz), Vec3::new(hx + 0.35, 0.06, hz + 0.35), snow_col, 0.2);
+
+    // Facade windows (two rows), plus snow sills
+    let window_frames: [(f32, f32); 6] = [(-11.0, 2.2), (-7.4, 2.2), (-3.8, 2.2), (3.8, 2.2), (7.4, 2.2), (11.0, 2.2)];
+    for (wx, wy) in window_frames {
+        for row in 0..2 {
+            let y = wy + row as f32 * 2.6;
+            bank.aabb(Vec3::new(wx, y, z0 - 0.45), Vec3::new(1.05, 0.95, 0.06), stone, 1.0);
+            bank.aabb(Vec3::new(wx, y, z0 - 0.52), Vec3::new(0.85, 0.78, 0.05), glass, 1.0);
+            // mullion
+            bank.aabb(Vec3::new(wx, y, z0 - 0.58), Vec3::new(0.05, 0.78, 0.03), stone, 1.0);
+            bank.aabb(Vec3::new(wx, y, z0 - 0.58), Vec3::new(0.85, 0.05, 0.03), stone, 1.0);
+            snow.aabb(Vec3::new(wx, y - 0.99, z0 - 0.55), Vec3::new(1.05, 0.07, 0.20), snow_col, 0.3);
+        }
+    }
+
+    // Entrance columns + portico
+    for x in [-3.6f32, 3.6] {
+        bank.cylinder(Vec3::new(x, 0.0, z0 - 2.2), Vec3::new(x, 5.4, z0 - 2.2), 0.34, 0.30, 12, stone);
+        colliders.push(BoxCollider::solid(Vec3::new(x, 2.7, z0 - 2.2), Vec3::new(0.34, 2.7, 0.34)));
+        snow.disc(Vec3::new(x, 5.42, z0 - 2.2), Vec3::UP, 0.36, 12, snow_col);
+    }
+    bank.aabb(Vec3::new(0.0, 5.6, z0 - 2.2), Vec3::new(4.4, 0.28, 1.4), stone, 1.0);
+    snow.aabb(Vec3::new(0.0, 5.92, z0 - 2.2), Vec3::new(4.4, 0.06, 1.4), snow_col, 0.3);
+
+    // Steps up to the entrance
+    for i in 0..3 {
+        let d = i as f32;
+        bank.aabb(
+            Vec3::new(0.0, 0.06 + d * 0.05, z0 - 3.0 - d * 0.45),
+            Vec3::new(3.2, 0.06 + d * 0.05, 0.45),
+            stone,
+            1.0,
+        );
+        colliders.push(BoxCollider::floor(
+            Vec3::new(0.0, 0.06 + d * 0.05, z0 - 3.0 - d * 0.45),
+            Vec3::new(3.2, 0.06 + d * 0.05, 0.45),
+        ));
+    }
+
+    // Sign board
+    bank.aabb(Vec3::new(0.0, 7.2, z0 - 0.62), Vec3::new(3.4, 0.7, 0.08), Vec4::new(0.10, 0.18, 0.30, 1.0), 1.0);
+    bank.aabb(Vec3::new(0.0, 7.2, z0 - 0.68), Vec3::new(2.7, 0.30, 0.03), Vec4::new(0.85, 0.78, 0.55, 1.0), 1.0);
+
+    // Steam vent by the door
+    bank.cylinder(Vec3::new(-4.6, 0.0, -3.6), Vec3::new(-4.6, 1.4, -3.6), 0.10, 0.10, 8, roof_col);
+}
+
+// ---------------------------------------------------------------------------
+// Street
+// ---------------------------------------------------------------------------
+
+fn build_street(snow: &mut MeshBuf, props: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
+    let tarmac = Vec4::new(0.26, 0.27, 0.29, 1.0);
+    let snow_col = Vec4::new(0.88, 0.91, 0.96, 1.0);
+    let snow_dirty = Vec4::new(0.72, 0.76, 0.82, 1.0);
+    let kerb = Vec4::new(0.52, 0.53, 0.55, 1.0);
+    let line = Vec4::new(0.80, 0.78, 0.62, 1.0);
+
+    let z0 = ROAD_START_Z;
+    let z1 = ROAD_END_Z;
+    let cz = (z0 + z1) * 0.5;
+    let hz = (z0 - z1) * 0.5;
+
+    // Ground snow plane (wide)
+    snow.quad_uv(
+        Vec3::new(-220.0, -0.02, z1 - 60.0),
+        Vec3::new(220.0, -0.02, z1 - 60.0),
+        Vec3::new(220.0, -0.02, z0 + 40.0),
+        Vec3::new(-220.0, -0.02, z0 + 40.0),
+        Vec3::UP,
+        Vec2::new(0.0, 0.0),
+        Vec2::new(60.0, 100.0),
+        snow_col,
+    );
+    colliders.push(BoxCollider::floor(
+        Vec3::new(0.0, -0.5, cz),
+        Vec3::new(220.0, 0.5, hz + 60.0),
+    ));
+
+    // Road surface
+    snow.quad_uv(
+        Vec3::new(-ROAD_HALF_WIDTH, 0.0, z1),
+        Vec3::new(ROAD_HALF_WIDTH, 0.0, z1),
+        Vec3::new(ROAD_HALF_WIDTH, 0.0, z0),
+        Vec3::new(-ROAD_HALF_WIDTH, 0.0, z0),
+        Vec3::UP,
+        Vec2::new(0.0, 0.0),
+        Vec2::new(3.0, 96.0),
+        tarmac,
+    );
+
+    // Centre dashes
+    let mut z = z0 - 6.0;
+    while z > z1 + 6.0 {
+        props.aabb(
+            Vec3::new(0.0, 0.012, z),
+            Vec3::new(0.16, 0.008, 1.4),
+            line,
+            1.0,
+        );
+        z -= 8.0;
+    }
+
+    // Kerbs + sidewalk slabs
+    for s in [-1.0f32, 1.0] {
+        let x = s * (ROAD_HALF_WIDTH + 2.0);
+        props.aabb(
+            Vec3::new(x, 0.09, cz),
+            Vec3::new(2.0, 0.09, hz),
+            kerb,
+            0.5,
+        );
+        colliders.push(BoxCollider::floor(Vec3::new(x, 0.09, cz), Vec3::new(2.0, 0.09, hz)));
+
+        // Snow banks along the kerb, interrupted around the bank entrance
+        let mut bz = z0 - 4.0;
+        while bz > z1 + 6.0 {
+            if !(s < 0.0 && bz > -20.0 && bz < -2.0) {
+                snow.ridge(
+                    Vec3::new(s * (ROAD_HALF_WIDTH + 5.2), 0.0, bz),
+                    2.6,
+                    1.6,
+                    0.55 + ((bz * 0.37).sin().abs() * 0.25),
+                    Vec3::UP,
+                    4,
+                    snow_dirty,
+                );
+            }
+            bz -= 5.5;
+        }
+    }
+
+    // Plaza in front of the bank
+    snow.quad_uv(
+        Vec3::new(-9.0, 0.005, -8.0),
+        Vec3::new(9.0, 0.005, -8.0),
+        Vec3::new(9.0, 0.005, -1.0),
+        Vec3::new(-9.0, 0.005, -1.0),
+        Vec3::UP,
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.0, 2.0),
+        snow_dirty,
+    );
+
+    // Snow drifts against the facade
+    for x in [-10.5f32, -6.0, 6.0, 10.5] {
+        snow.ridge(Vec3::new(x, 0.0, -2.2), 1.6, 1.1, 0.45, Vec3::RIGHT, 3, snow_col);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Town buildings and street furniture
+// ---------------------------------------------------------------------------
+
+fn build_town(snow: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
+    let facades = [
+        (Vec4::new(0.36, 0.30, 0.26, 1.0), Vec3::new(-26.0, 0.0, -22.0), Vec3::new(5.0, 5.5, 7.0)),
+        (Vec4::new(0.30, 0.30, 0.32, 1.0), Vec3::new(26.0, 0.0, -26.0), Vec3::new(5.5, 4.5, 8.0)),
+        (Vec4::new(0.42, 0.34, 0.24, 1.0), Vec3::new(-30.0, 0.0, -62.0), Vec3::new(6.0, 6.5, 9.0)),
+        (Vec4::new(0.28, 0.30, 0.28, 1.0), Vec3::new(30.0, 0.0, -70.0), Vec3::new(6.5, 5.0, 10.0)),
+        (Vec4::new(0.34, 0.28, 0.24, 1.0), Vec3::new(-34.0, 0.0, -130.0), Vec3::new(7.0, 7.5, 11.0)),
+        (Vec4::new(0.30, 0.26, 0.24, 1.0), Vec3::new(34.0, 0.0, -180.0), Vec3::new(7.5, 6.0, 12.0)),
+    ];
+    let window_col = Vec4::new(0.16, 0.20, 0.26, 1.0);
+    let snow_col = Vec4::new(0.90, 0.93, 0.97, 1.0);
+
+    for (col, pos, half) in facades {
+        snow.aabb(pos + Vec3::new(0.0, half.y, 0.0), half, col, 0.25);
+        colliders.push(BoxCollider::solid(pos + Vec3::new(0.0, half.y, 0.0), half));
+        // Roof snow
+        snow.aabb(
+            pos + Vec3::new(0.0, half.y * 2.0 + 0.12, 0.0),
+            Vec3::new(half.x + 0.25, 0.12, half.z + 0.25),
+            snow_col,
+            0.2,
+        );
+        // Window grid on the street-facing side
+        let face_x = if pos.x < 0.0 { pos.x + half.x + 0.02 } else { pos.x - half.x - 0.02 };
+        let cols = 3;
+        for r in 0..3 {
+            for c in 0..cols {
+                let y = 1.8 + r as f32 * 2.1;
+                if y > half.y * 1.8 { continue; }
+                let z = pos.z - half.z + 1.6 + c as f32 * (half.z * 2.0 - 3.2) / (cols as f32 - 1.0).max(1.0);
+                let off = if pos.x < 0.0 { 0.06 } else { -0.06 };
+                snow.aabb(
+                    Vec3::new(face_x + off, y, z),
+                    Vec3::new(0.05, 0.72, 0.62),
+                    window_col,
+                    1.0,
+                );
+            }
+        }
+    }
+
+    // Street lamps down the west side
+    let mut z = -18.0f32;
+    let lamp_post = Vec4::new(0.14, 0.15, 0.16, 1.0);
+    let lamp_glow = Vec4::new(1.0, 0.86, 0.58, 1.0);
+    while z > ROAD_END_Z + 20.0 {
+        let base = Vec3::new(-ROAD_HALF_WIDTH - 3.4, 0.0, z);
+        snow.cylinder(base, base + Vec3::new(0.0, 6.2, 0.0), 0.11, 0.09, 8, lamp_post);
+        snow.cylinder(
+            base + Vec3::new(0.0, 6.1, 0.0),
+            base + Vec3::new(1.6, 6.35, 0.0),
+            0.08,
+            0.07,
+            6,
+            lamp_post,
+        );
+        props_glow(snow, base + Vec3::new(1.65, 6.2, 0.0), lamp_glow);
+        colliders.push(BoxCollider::solid(base + Vec3::new(0.0, 3.1, 0.0), Vec3::new(0.15, 3.1, 0.15)));
+        z -= 34.0;
+    }
+
+    // Fire hydrants / bollards near the bank
+    for x in [-5.0f32, 5.0] {
+        snow.cylinder(
+            Vec3::new(x, 0.0, -3.4),
+            Vec3::new(x, 0.55, -3.4),
+            0.10,
+            0.09,
+            8,
+            Vec4::new(0.55, 0.12, 0.10, 1.0),
+        );
+    }
+}
+
+fn props_glow(m: &mut MeshBuf, pos: Vec3, color: Vec4) {
+    m.aabb(pos, Vec3::new(0.16, 0.10, 0.16), color, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Train crossing
+// ---------------------------------------------------------------------------
+
+fn build_train_crossing(snow: &mut MeshBuf, props: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
+    let z = TRAIN_CROSSING_Z;
+    let sleeper = Vec4::new(0.24, 0.20, 0.17, 1.0);
+    let rail = Vec4::new(0.42, 0.43, 0.46, 1.0);
+    let snow_col = Vec4::new(0.90, 0.93, 0.97, 1.0);
+    let signal_red = Vec4::new(0.85, 0.12, 0.10, 1.0);
+    let white = Vec4::new(0.92, 0.92, 0.92, 1.0);
+
+    // Ballast bed across the road
+    snow.aabb(
+        Vec3::new(0.0, 0.04, z),
+        Vec3::new(220.0, 0.04, 3.4),
+        Vec4::new(0.32, 0.31, 0.29, 1.0),
+        0.6,
+    );
+
+    // Sleepers
+    let mut x = -220.0f32;
+    while x < 220.0 {
+        props.aabb(Vec3::new(x, 0.10, z), Vec3::new(0.12, 0.06, 2.4), sleeper, 1.0);
+        x += 0.65;
+    }
+
+    // Rails (two tracks)
+    for dz in [-0.72f32, 0.72] {
+        props.aabb(
+            Vec3::new(0.0, 0.17, z + dz),
+            Vec3::new(220.0, 0.05, 0.07),
+            rail,
+            1.0,
+        );
+    }
+
+    // Snow between the rails
+    snow.aabb(Vec3::new(0.0, 0.14, z), Vec3::new(220.0, 0.03, 0.5), snow_col, 0.4);
+
+    // Crossing planks
+    for k in 0..10 {
+        let px = -ROAD_HALF_WIDTH - 2.0 + k as f32 * 2.8;
+        props.aabb(Vec3::new(px, 0.19, z), Vec3::new(1.2, 0.05, 2.6), sleeper, 1.0);
+    }
+
+    // Crossbuck signs + signal masts on both sides
+    for s in [-1.0f32, 1.0] {
+        let base = Vec3::new(s * (ROAD_HALF_WIDTH + 3.0), 0.0, z + 4.6);
+        props.cylinder(base, base + Vec3::new(0.0, 3.6, 0.0), 0.10, 0.10, 8, Vec4::new(0.10, 0.10, 0.11, 1.0));
+        props.aabb(base + Vec3::new(0.0, 3.1, 0.0), Vec3::new(0.06, 0.9, 0.9), white, 1.0);
+        props.aabb(base + Vec3::new(0.06, 3.1, 0.0), Vec3::new(0.02, 0.62, 0.62), signal_red, 1.0);
+        props.aabb(base + Vec3::new(0.0, 3.6, 0.0), Vec3::new(0.30, 0.10, 0.10), Vec4::new(0.95, 0.75, 0.20, 1.0), 1.0);
+        colliders.push(BoxCollider::solid(base + Vec3::new(0.0, 1.8, 0.0), Vec3::new(0.15, 1.8, 0.15)));
+    }
+
+    // Guard rail along the approach
+    for s in [-1.0f32, 1.0] {
+        let x = s * (ROAD_HALF_WIDTH + 1.2);
+        let mut gz = z + 12.0;
+        while gz < z + 60.0 {
+            props.cylinder(
+                Vec3::new(x, 0.0, gz),
+                Vec3::new(x, 0.65, gz),
+                0.05,
+                0.05,
+                6,
+                Vec4::new(0.55, 0.55, 0.56, 1.0),
+            );
+            gz += 2.4;
+        }
+        props.aabb(
+            Vec3::new(x, 0.62, z + 36.0),
+            Vec3::new(0.04, 0.10, 24.0),
+            Vec4::new(0.62, 0.62, 0.64, 1.0),
+            1.0,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vault door, cash and debris
+// ---------------------------------------------------------------------------
+
+fn build_vault_door(props: &mut MeshBuf, door: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
+    let steel = Vec4::new(0.34, 0.35, 0.38, 1.0);
+    let dark = Vec4::new(0.18, 0.19, 0.21, 1.0);
+    let gold = Vec4::new(0.72, 0.60, 0.30, 1.0);
+    let z = VAULT_DOOR_Z;
+    let (hw, h) = (1.7f32, 1.8f32);
+
+    // Door slab (blocks passage until detonated). It lives in its own batch so
+    // the mission can delete it when the C4 goes off.
+    door.aabb(Vec3::new(0.0, h, z), Vec3::new(hw, h, 0.22), steel, 1.0);
+    door.aabb(Vec3::new(0.0, h, z - 0.25), Vec3::new(hw + 0.12, h + 0.12, 0.05), dark, 1.0);
+    // Wheel + bolts
+    door.cylinder(Vec3::new(0.0, h, z - 0.30), Vec3::new(0.0, h, z - 0.42), 0.42, 0.42, 14, gold);
+    for i in 0..8 {
+        let a = i as f32 / 8.0 * std::f32::consts::TAU;
+        door.cylinder(
+            Vec3::new(a.cos() * 0.34, h + a.sin() * 0.34, z - 0.42),
+            Vec3::new(a.cos() * 0.34, h + a.sin() * 0.34, z - 0.50),
+            0.05,
+            0.05,
+            6,
+            gold,
+        );
+    }
+
+    // Frame stays behind in the props batch.
+    for x in [-hw - 0.18, hw + 0.18] {
+        props.aabb(Vec3::new(x, h, z), Vec3::new(0.20, h + 0.16, 0.42), dark, 1.0);
+    }
+    props.aabb(Vec3::new(0.0, h * 2.0 + 0.16, z), Vec3::new(hw + 0.38, 0.20, 0.42), dark, 1.0);
+    // Hinges
+    for x in [-hw + 0.1, hw - 0.1] {
+        props.aabb(Vec3::new(x, h, z - 0.28), Vec3::new(0.10, 0.55, 0.10), dark, 1.0);
+    }
+
+    colliders.push(BoxCollider {
+        center: Vec3::new(0.0, h, z),
+        half: Vec3::new(hw, h, 0.28),
+        tag: ColliderTag::Door,
+        id: 1,
+    });
+}
+
+fn build_cash_pile(props: &mut MeshBuf, pos: Vec3) {
+    let note = Vec4::new(0.42, 0.56, 0.30, 1.0);
+    let strap = Vec4::new(0.85, 0.80, 0.60, 1.0);
+    // A low mound of banded bundles.
+    for row in 0..3 {
+        for col in 0..3 {
+            let x = pos.x - 0.5 + col as f32 * 0.5;
+            let z = pos.z - 0.4 + row as f32 * 0.4;
+            let y = 0.11 + ((row + col) % 2) as f32 * 0.02;
+            props.aabb(Vec3::new(x, y, z), Vec3::new(0.24, 0.11, 0.19), note, 1.0);
+        }
+    }
+    props.aabb(
+        Vec3::new(pos.x, 0.36, pos.z - 0.02),
+        Vec3::new(0.55, 0.06, 0.42),
+        strap,
+        1.0,
+    );
+}
+
+fn build_street_props(props: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
+    // Police barricades that the shootout uses for cover.
+    let barrier = Vec4::new(0.62, 0.30, 0.16, 1.0);
+    let white = Vec4::new(0.88, 0.88, 0.86, 1.0);
+    for (i, p) in COP_COVER.iter().enumerate() {
+        if i % 2 == 0 {
+            props.aabb(*p + Vec3::new(0.0, 0.55, 0.0), Vec3::new(1.4, 0.55, 0.35), barrier, 1.0);
+            props.aabb(*p + Vec3::new(0.0, 0.62, -0.36), Vec3::new(1.4, 0.16, 0.03), white, 1.0);
+            colliders.push(BoxCollider::solid(*p + Vec3::new(0.0, 0.55, 0.0), Vec3::new(1.4, 0.55, 0.35)));
+        }
+    }
+
+    // Snow-covered parked cars along the kerb (simple boxes with a cabin).
+    let car_cols = [
+        Vec4::new(0.28, 0.30, 0.34, 1.0),
+        Vec4::new(0.45, 0.16, 0.14, 1.0),
+        Vec4::new(0.55, 0.55, 0.58, 1.0),
+    ];
+    let glass = Vec4::new(0.12, 0.15, 0.18, 1.0);
+    let snow_col = Vec4::new(0.90, 0.93, 0.97, 1.0);
+    let mut z = -40.0f32;
+    let mut idx = 0usize;
+    while z > -300.0 {
+        let x = if idx % 2 == 0 { -14.4 } else { 14.4 };
+        let col = car_cols[idx % car_cols.len()];
+        props.aabb(Vec3::new(x, 0.55, z), Vec3::new(0.95, 0.42, 2.1), col, 1.0);
+        props.aabb(Vec3::new(x, 1.02, z + 0.1), Vec3::new(0.88, 0.34, 1.2), glass, 1.0);
+        props.aabb(Vec3::new(x, 1.32, z + 0.1), Vec3::new(0.90, 0.10, 1.24), col, 1.0);
+        props.aabb(Vec3::new(x, 1.42, z + 0.05), Vec3::new(0.86, 0.06, 1.15), snow_col, 0.3);
+        colliders.push(BoxCollider::solid(Vec3::new(x, 0.8, z), Vec3::new(1.0, 0.8, 2.2)));
+        z -= 24.0;
+        idx += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Markers + camera paths
+// ---------------------------------------------------------------------------
+
+fn build_markers() -> Vec<Marker> {
+    use MarkerKind::*;
+    let mut v = vec![
+        Marker::new("teller", Interact, TELLER_POS + Vec3::new(0.0, 0.0, -1.6), 3.0),
+        Marker::new("vault", Interact, Vec3::new(0.0, 0.0, VAULT_DOOR_Z - 2.2), 3.5),
+        Marker::new("suv", Vehicle, SUV_SPAWN, 5.0).with_yaw(SUV_SPAWN_YAW),
+        Marker::new("train_trigger", Trigger, TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS),
+        Marker::new("exit", Trigger, Vec3::new(0.0, 0.0, -6.0), 6.0),
+    ];
+
+    for (i, (pos, _)) in CASH_PILES.iter().enumerate() {
+        v.push(
+            Marker::new(
+                &format!("cash_{}", i),
+                Pickup,
+                *pos + Vec3::new(0.0, 0.5, 0.0),
+                1.6,
+            )
+            .with_value(CASH_PILES[i].1 as f32),
+        );
+    }
+
+    for (i, (pos, yaw)) in POLICE_ARRIVAL.iter().enumerate() {
+        v.push(Marker::new(&format!("police_car_{}", i), CopSpawn, *pos, 2.0).with_yaw(*yaw));
+    }
+
+    for (i, pos) in COP_COVER.iter().enumerate() {
+        v.push(Marker::new(&format!("cop_{}", i), CopSpawn, *pos, 1.0));
+    }
+
+    // Companion waypoints along the bank hall.
+    let route = [
+        Vec3::new(-1.2, 0.0, 12.0),
+        Vec3::new(-2.0, 0.0, 18.5),
+        Vec3::new(-2.6, 0.0, 26.0),
+        Vec3::new(-2.2, 0.0, 33.5),
+        Vec3::new(-1.6, 0.0, 39.0),
+    ];
+    for (i, p) in route.iter().enumerate() {
+        v.push(Marker::new(&format!("route_{}", i), Waypoint, *p, 1.0));
+    }
+
+    v
+}
+
+fn build_camera_paths() -> Vec<CameraPath> {
+    let keys = |v: Vec<(f32, Vec3, Vec3, f32)>| {
+        v.into_iter()
+            .map(|(t, pos, look, fov)| CameraKey { t, pos, look, fov })
+            .collect()
+    };
+
+    vec![
+        CameraPath {
+            name: "cold_open".into(),
+            keys: keys(vec![
+                (0.0, Vec3::new(-8.5, 3.6, -12.0), Vec3::new(0.0, 2.5, 4.0), 42.0),
+                (3.0, Vec3::new(-6.0, 2.9, -6.5), Vec3::new(0.0, 2.1, 8.0), 40.0),
+                (5.0, Vec3::new(2.0, 2.4, -5.0), Vec3::new(0.0, 1.8, 10.0), 38.0),
+                (7.0, Vec3::new(4.6, 2.2, 2.0), Vec3::new(0.0, 1.7, 14.0), 36.0),
+                (8.0, Vec3::new(3.0, 1.9, 7.5), Vec3::new(0.0, 1.6, 16.0), 36.0),
+            ]),
+        },
+        CameraPath {
+            name: "police_arrival".into(),
+            keys: keys(vec![
+                (0.0, Vec3::new(4.0, 2.2, -4.0), Vec3::new(-2.0, 1.4, -18.0), 44.0),
+                (2.5, Vec3::new(2.0, 2.6, -9.0), Vec3::new(0.0, 1.2, -22.0), 42.0),
+                (5.0, Vec3::new(-3.0, 2.4, -12.0), Vec3::new(2.0, 1.4, -24.0), 40.0),
+            ]),
+        },
+        CameraPath {
+            name: "train_finale".into(),
+            keys: keys(vec![
+                (0.0, Vec3::new(-9.0, 3.2, -336.0), Vec3::new(0.0, 1.2, -352.0), 46.0),
+                (1.2, Vec3::new(-12.0, 2.6, -344.0), Vec3::new(0.0, 1.0, -358.0), 44.0),
+                (2.4, Vec3::new(-6.0, 4.5, -352.0), Vec3::new(0.0, 1.0, -360.0), 40.0),
+                (3.6, Vec3::new(6.0, 6.5, -356.0), Vec3::new(0.0, 0.8, -360.0), 36.0),
+            ]),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Truck/train actor mesh (used by vehicles.rs); kept here so both the
+// procedural and Blender paths share identical silhouettes.
+// ---------------------------------------------------------------------------
+
+pub fn build_train_mesh() -> MeshBuf {
+    let paint = Vec4::new(0.16, 0.18, 0.22, 1.0);
+    let trim = Vec4::new(0.55, 0.58, 0.62, 1.0);
+    let rust = Vec4::new(0.32, 0.18, 0.10, 1.0);
+    let mut m = MeshBuf::new();
+
+    // Locomotive
+    m.aabb(Vec3::new(0.0, 2.0, 0.0), Vec3::new(14.0, 1.6, 1.55), paint, 1.0);
+    m.aabb(Vec3::new(2.0, 3.9, 0.0), Vec3::new(3.2, 0.6, 1.35), trim, 1.0);
+    m.aabb(Vec3::new(13.4, 1.6, 0.0), Vec3::new(0.6, 1.4, 1.5), trim, 1.0);
+    // Cab
+    m.aabb(Vec3::new(-9.0, 3.2, 0.0), Vec3::new(3.4, 1.8, 1.5), paint, 1.0);
+    m.aabb(Vec3::new(-9.0, 3.4, 1.52), Vec3::new(2.2, 0.7, 0.06), Vec4::new(0.08, 0.10, 0.13, 1.0), 1.0);
+    // Wheels
+    for sx in [-9.0f32, -6.5, 6.0, 9.0, 11.5] {
+        for sz in [-1.5f32, 1.5] {
+            m.cylinder(
+                Vec3::new(sx, 0.52, sz - 0.05),
+                Vec3::new(sx, 0.52, sz + 0.28),
+                0.52,
+                0.52,
+                12,
+                Vec4::new(0.09, 0.09, 0.10, 1.0),
+            );
+        }
+    }
+    // Snow on the roof
+    m.aabb(Vec3::new(0.0, 3.68, 0.0), Vec3::new(14.0, 0.06, 1.4), Vec4::new(0.90, 0.93, 0.97, 1.0), 0.3);
+    // Headlight
+    m.aabb(Vec3::new(14.0, 2.0, 0.9), Vec3::new(0.10, 0.22, 0.28), Vec4::new(1.0, 0.96, 0.80, 1.0), 1.0);
+
+    // Two trailing boxcars
+    for k in 0..2 {
+        let off = -26.0 - k as f32 * 24.0;
+        m.aabb(Vec3::new(off, 2.4, 0.0), Vec3::new(10.0, 2.0, 1.55), rust, 1.0);
+        m.aabb(Vec3::new(off, 4.5, 0.0), Vec3::new(10.2, 0.14, 1.65), trim, 1.0);
+        m.aabb(Vec3::new(off, 4.68, 0.0), Vec3::new(10.2, 0.06, 1.65), Vec4::new(0.90, 0.93, 0.97, 1.0), 0.3);
+        for sx in [-6.0f32, 6.0] {
+            for sz in [-1.5f32, 1.5] {
+                m.cylinder(
+                    Vec3::new(off + sx, 0.52, sz - 0.05),
+                    Vec3::new(off + sx, 0.52, sz + 0.28),
+                    0.50,
+                    0.50,
+                    10,
+                    Vec4::new(0.09, 0.09, 0.10, 1.0),
+                );
+            }
+        }
+    }
+    m
+}
+
+/// Simple police cruiser silhouette (fallback when no GTA model is present).
+pub fn build_police_car_mesh() -> MeshBuf {
+    let body = Vec4::new(0.88, 0.89, 0.91, 1.0);
+    let glass = Vec4::new(0.10, 0.13, 0.17, 1.0);
+    let black = Vec4::new(0.07, 0.07, 0.08, 1.0);
+    let red = Vec4::new(0.80, 0.10, 0.10, 1.0);
+    let blue = Vec4::new(0.12, 0.28, 0.85, 1.0);
+    let mut m = MeshBuf::new();
+    m.aabb(Vec3::new(0.0, 0.52, 0.0), Vec3::new(0.92, 0.34, 2.25), body, 1.0);
+    m.aabb(Vec3::new(0.0, 0.98, 0.15), Vec3::new(0.84, 0.32, 1.15), body, 1.0);
+    m.aabb(Vec3::new(0.0, 1.02, 1.30), Vec3::new(0.80, 0.26, 0.06), glass, 1.0);
+    m.aabb(Vec3::new(0.0, 1.02, -1.02), Vec3::new(0.80, 0.24, 0.06), glass, 1.0);
+    for s in [-1.0f32, 1.0] {
+        m.aabb(Vec3::new(s * 0.85, 1.02, 0.15), Vec3::new(0.03, 0.22, 1.05), glass, 1.0);
+    }
+    // Light bar
+    m.aabb(Vec3::new(0.0, 1.34, 0.15), Vec3::new(0.66, 0.06, 0.18), black, 1.0);
+    m.aabb(Vec3::new(-0.34, 1.40, 0.15), Vec3::new(0.28, 0.05, 0.16), red, 1.0);
+    m.aabb(Vec3::new(0.34, 1.40, 0.15), Vec3::new(0.28, 0.05, 0.16), blue, 1.0);
+    // Bumpers
+    m.aabb(Vec3::new(0.0, 0.40, 2.30), Vec3::new(0.94, 0.12, 0.08), black, 1.0);
+    m.aabb(Vec3::new(0.0, 0.40, -2.30), Vec3::new(0.94, 0.12, 0.08), black, 1.0);
+    for sx in [-1.0f32, 1.0] {
+        for sz in [-1.45f32, 1.45] {
+            m.cylinder(
+                Vec3::new(sx * 0.82, 0.36, sz),
+                Vec3::new(sx * 1.02, 0.36, sz),
+                0.36,
+                0.36,
+                12,
+                black,
+            );
+        }
+    }
+    m
+}
+
+/// The Ludendorff town gate/sign at the far end of the escape.
+pub fn build_road_gate_mesh() -> MeshBuf {
+    let post = Vec4::new(0.22, 0.20, 0.18, 1.0);
+    let board = Vec4::new(0.14, 0.26, 0.20, 1.0);
+    let mut m = MeshBuf::new();
+    for s in [-1.0f32, 1.0] {
+        m.aabb(Vec3::new(s * 15.5, 3.0, 0.0), Vec3::new(0.22, 3.0, 0.22), post, 1.0);
+    }
+    m.aabb(Vec3::new(0.0, 6.0, 0.0), Vec3::new(15.7, 0.16, 0.16), post, 1.0);
+    m.aabb(Vec3::new(0.0, 5.2, 0.0), Vec3::new(4.2, 0.62, 0.08), board, 1.0);
+    m
+}
+
+// Keep the helper trait alias used by callers.
+pub type LevelMesh = MeshBuf;
+
+#[allow(dead_code)]
+fn _assert_geom_used() {
+    let _ = geom::trs(Vec3::ZERO, 0.0, Vec3::ONE);
+}

@@ -29,8 +29,8 @@ All Subject B figures were measured from the Rust source code.
 | Binary / source size | 54,386,152 bytes (54.4 MB) | 13,366 lines of Rust |
 | Source files | binary (monolithic image) | 79 `.rs` files |
 | Top-level units | 1 monolithic executable | 13 crates in workspace |
-| Discovered functions | **91,045** | 680+ public functions |
-| Memory blocks / segments | **12** (including dual `.text` regions) | heap + stack (Rust memory safety) |
+| Discovered functions | **93,768** | 680+ public functions |
+| Memory blocks / segments | **13** (including dual `.text` regions) | heap + stack (Rust memory safety) |
 | External library deps | **33 DLLs, 445 symbols** | 1 (`parking_lot`) + std |
 | Test coverage | proprietary internal QA | **135 passing integration tests + 20 unit tests** |
 | Memory safety | raw C++ pointers, manual heaps | safe Rust (generational handles, zero unsafe API) |
@@ -47,13 +47,15 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 | Core Memory | custom sub-allocators over a 19.8 MB `.data` segment | `ow-memory` (generational pool, bump, free-list, stack) |
 | Math | SIMD intrinsics inside `.text` | `ow-math` (Vec2/3/4, Mat3/4, Quat, Transform, Copy POD) |
 | Input | DINPUT8 + XINPUT1_4 + IMM32 | `ow-input` (keyboard, mouse, gamepad with deadzones & actions) |
-| Physics | in-house RAGE solver + GJK/EPA | `ow-physics` (GJK/EPA narrowphase, SpatialHash broadphase, impulse solver) |
+| Physics | in-house RAGE solver + GJK/EPA, cloth & rope | `ow-physics` (GJK/EPA narrowphase, SpatialHash broadphase, impulse solver, Verlet cloth/rope) |
 | World Streaming | sector streaming from `.rpf` archives | `ow-world::streaming` (spatial grid, predictive velocity cache, budget LRU) |
 | Atmosphere & Sky | time-of-day orbital cycle & weather presets | `ow-world::environment` (24h celestial orbits, weather blending, surface wetness) |
 | Camera System | 3rd person & vehicle follow with obstacle raycast | `ow-world::camera` (OrbitCameraRig with predictive wall collision clamping) |
 | Crowd & Traffic | ambient population generator along road nodes | `ow-world::population` (annulus spawner, road network, vehicle & ped AI) |
 | Vehicle Dynamics | RAGE `handling.dat` 4-wheel raycast simulation | `ow-gameplay::handling` (4-wheel raycast suspension, transmission, Pacejka slip) |
 | Skeletal Animation| multi-layer blend trees, 2-bone IK, rigs | `ow-animation` (bone hierarchies, 1D/2D blend trees, 2-bone IK, GPU skinning) |
+| Audio | in-house RAGE audio engine: 3D positional sounds, occlusion, reverb, radio | `ow-audio` (software mixer: multi-voice mixing, resampling, distance rolloff, stereo panning, WAV decoding) + `prologue::audio` streaming `waveOut` backend |
+| Navigation & Pathfinding | navmesh-driven pedestrian/vehicle AI | `ow-world::navigation` (walkable grid, A* with octile heuristic, traversal costs, path smoothing) |
 | Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, glTF 2.0 / GLB) |
 | Rendering & Output | Direct3D 11 deferred renderer | `ow-render` (Z-buffer SoftwareRasterPass, Blinn-Phong, BMP/PPM frame export) |
 | Scripting VM | cooperative fibers running `.ysc` bytecode | `ow-gameplay::script` (cooperative ScriptFiber scheduler with wait conditions) |
@@ -90,6 +92,14 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 ### 3.6 Cooperative Script Fibers (Script VM)
 - **Subject A**: RAGE executes gameplay missions and ambient scripts in cooperative fibers (`.ysc`), allowing scripts to sleep for frames or seconds without halting the game loop.
 - **Subject B (`ow-gameplay::script`)**: `ScriptManager` provides lightweight cooperative `ScriptFiber` coroutines that yield execution with `WaitFrames`, `WaitSeconds`, or `WaitUntil` predicate closures, sharing global state flags (`ScriptContext`) across missions and ambient triggers.
+
+### 3.7 Audio Mixing & Spatialisation
+- **Subject A**: RAGE ships a full audio engine with 3D emitters, distance attenuation, occlusion, reverb zones, streaming radio and per-category buses.
+- **Subject B (`ow-audio` + `prologue::audio`)**: A software mixer pulls registered sounds into interleaved stereo buffers. Voices resample with linear interpolation, loop or stop at their end, and support per-voice volume, pitch, pause/resume and position. Positional voices use inverse-distance rolloff faded to silence at a configurable maximum and constant-power panning from the listener's right vector. `wav` decodes PCM 8/16/24/32 and IEEE float32/64, and the Prologue streams mixed buffers to `winmm` `waveOut`, replacing the previous single-channel `PlaySoundW`. Occlusion, reverb zones and radio streaming remain unimplemented.
+
+### 3.8 Navigation & Pathfinding
+- **Subject A**: Navigation meshes baked per region drive pedestrians, police and traffic, with area costs and corridor queries.
+- **Subject B (`ow-world::navigation`)**: A walkable-cell grid with per-cell traversal costs, eight-connected A* using an octile heuristic, diagonal corner-cut rejection, blocked-endpoint snapping, and supercover line-of-sight string pulling that reduces a cell corridor to a short waypoint polyline. It is a cell-layer navmesh, not yet a polygon navmesh with off-mesh links or crowd avoidance.
 
 ---
 

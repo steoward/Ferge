@@ -6,3 +6,21 @@
 .vscode
 *.swp
 *.pdb
+game/assets/
+tests/gta_extract.rs
+
+# --- Prologue (clean-room): local GTA V derived assets are NEVER committed ---
+prologue/assets/local/
+prologue/assets/generated/
+prologue/*.bmp
+prologue/*.log
+__pycache__/
+*.pyc
+
+.rea-analysis/
+
+# --- Generated / proprietary local artifacts (never pushed) ---
+crates/asset/game/
+test_p0.yft
+test_p0_standalone.yft
+test_carbine.xml

@@ -7,6 +7,8 @@ pub struct Mat4 {
 }
 
 impl Mat4 {
+    pub const IDENTITY: Self = Self::identity();
+
     pub const fn identity() -> Self {
         Self {
             m: [
@@ -16,6 +18,26 @@ impl Mat4 {
                 0.0, 0.0, 0.0, 1.0,
             ],
         }
+    }
+
+    pub fn translation(translation: Vec3) -> Self {
+        Self::identity().translate(translation)
+    }
+
+    pub fn scaling(scale: Vec3) -> Self {
+        Self::identity().scale(scale)
+    }
+
+    pub fn rotation_x(angle: f32) -> Self {
+        Self::identity().rotate(Quat::from_axis_angle(Vec3::RIGHT, angle))
+    }
+
+    pub fn rotation_y(angle: f32) -> Self {
+        Self::identity().rotate(Quat::from_axis_angle(Vec3::UP, angle))
+    }
+
+    pub fn rotation_z(angle: f32) -> Self {
+        Self::identity().rotate(Quat::from_axis_angle(Vec3::FORWARD, angle))
     }
 
     pub const fn from_cols(cols: [Vec4; 4]) -> Self {
@@ -54,8 +76,8 @@ impl Mat4 {
 
     pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let f = (target - eye).normalize();
-        let s = f.cross(up).normalize();
-        let u = s.cross(f);
+        let s = up.cross(f).normalize();
+        let u = f.cross(s);
 
         let mut m = [0.0f32; 16];
         m[0] = s.x;
@@ -164,11 +186,13 @@ impl std::ops::Mul for Mat4 {
     type Output = Self;
     fn mul(self, other: Self) -> Self {
         let mut result = [0.0f32; 16];
-        for i in 0..4 {
-            for j in 0..4 {
+        for c in 0..4 {
+            for r in 0..4 {
+                let mut sum = 0.0f32;
                 for k in 0..4 {
-                    result[i * 4 + j] += self.m[i * 4 + k] * other.m[k * 4 + j];
+                    sum += self.m[k * 4 + r] * other.m[c * 4 + k];
                 }
+                result[c * 4 + r] = sum;
             }
         }
         Self { m: result }
@@ -201,5 +225,32 @@ impl Mat3 {
                 0.0, 0.0, 1.0,
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_matrix_multiplication_associativity() {
+        let t = Mat4::translation(Vec3::new(3.0, 4.0, 5.0));
+        let s = Mat4::scaling(Vec3::new(2.0, 2.0, 2.0));
+        let ts = t * s;
+
+        let v = Vec4::new(1.0, 2.0, 3.0, 1.0);
+        let res1 = ts * v;
+        let res2 = t * (s * v);
+
+        assert!((res1.x - res2.x).abs() < 1e-5);
+        assert!((res1.y - res2.y).abs() < 1e-5);
+        assert!((res1.z - res2.z).abs() < 1e-5);
+        assert!((res1.w - res2.w).abs() < 1e-5);
+
+        // s * v should scale (1,2,3) to (2,4,6)
+        // t * (2,4,6) should translate to (5,8,11)
+        assert!((res1.x - 5.0).abs() < 1e-5);
+        assert!((res1.y - 8.0).abs() < 1e-5);
+        assert!((res1.z - 11.0).abs() < 1e-5);
     }
 }

@@ -1,0 +1,608 @@
+//! Asset library: GTA-derived meshes when available, procedural fallbacks always.
+//!
+//! Clean-room policy: nothing here is shipped. The game reads user-owned local
+//! files at runtime when they exist and silently falls back to engine-authored
+//! geometry when they do not, so CI and machines without GTA V behave identically
+//! from the mission's point of view.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use ow_asset::gta::GtaVehicleModel;
+use ow_asset::{load_glb, TextureRgba};
+use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ow_platform::gl;
+use ow_render::mesh::Vertex;
+
+use crate::geom::{self, MeshBuf};
+use crate::level::{self, TextureSlot};
+
+// ---------------------------------------------------------------------------
+// Model asset
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub struct ModelAsset {
+    pub name: String,
+    pub mesh: MeshBuf,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    /// `Some(path)` when the geometry came from a real local asset file.
+    pub source: Option<String>,
+    /// True when this is engine-authored fallback geometry.
+    pub procedural: bool,
+}
+
+impl ModelAsset {
+    pub fn triangle_count(&self) -> usize {
+        self.mesh.tri_count()
+    }
+
+    pub fn height(&self) -> f32 {
+        (self.bounds_max.y - self.bounds_min.y).abs()
+    }
+
+    /// Reads the source geometry, applying a rotation, uniform scale and tint.
+    pub fn append(&self, dst: &mut MeshBuf, pos: Vec3, yaw: f32, scale: f32, tint: Vec4) {
+        let mat = Mat4::IDENTITY
+            .translate(pos)
+            .rotate(Quat::from_axis_angle(Vec3::UP, yaw))
+            .scale(Vec3::new(scale, scale, scale));
+        dst.append_transformed(&self.mesh, &mat, tint);
+    }
+
+    pub fn append_raw(&self, dst: &mut MeshBuf, mat: &Mat4, tint: Vec4) {
+        dst.append_transformed(&self.mesh, mat, tint);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texture asset
+// ---------------------------------------------------------------------------
+
+pub struct TextureAsset {
+    pub name: String,
+    pub texture: TextureRgba,
+    pub gl_id: u32,
+    pub source: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Library
+// ---------------------------------------------------------------------------
+
+/// Where the game looks for assets, in priority order.
+pub struct AssetRoots {
+    /// Engine-authored procedural textures/models are generated here.
+    pub generated: PathBuf,
+    /// Blender output: `level.json`, `level_*.glb`.
+    pub authored: PathBuf,
+    /// User-owned local files (gitignored).
+    pub local: PathBuf,
+    /// The repository's converted GTA-derived asset pool (`game/assets`).
+    pub legacy: PathBuf,
+}
+
+impl AssetRoots {
+    pub fn resolve(explicit: Option<&Path>) -> Self {
+        // Without an explicit root, accept being launched from the repository
+        // root (`prologue/assets`), from the crate directory (`assets`) or from
+        // a test binary one level deeper. The first existing candidate wins so
+        // `cargo run -p ferge-prologue` and `cargo test` agree.
+        let base = match explicit {
+            Some(p) => p.to_path_buf(),
+            None => [
+                PathBuf::from("prologue/assets"),
+                PathBuf::from("assets"),
+                PathBuf::from("../prologue/assets"),
+                PathBuf::from("../../prologue/assets"),
+            ]
+            .iter()
+            .find(|p| p.is_dir())
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("prologue/assets")),
+        };
+
+        // Legacy pool: converted GTA-derived models and PNG textures that the
+        // prologue reuses read-only, never copied.
+        let legacy_candidates = [
+            PathBuf::from("game/assets"),
+            PathBuf::from("../game/assets"),
+            PathBuf::from("../../game/assets"),
+        ];
+        let legacy = legacy_candidates
+            .iter()
+            .find(|p| p.exists())
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("game/assets"));
+
+        Self {
+            generated: base.join("generated"),
+            authored: base.join("generated"),
+            local: base.join("local"),
+            legacy,
+        }
+    }
+
+    pub fn models_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.authored.clone(),
+            self.local.join("models"),
+            self.legacy.join("models"),
+        ]
+    }
+
+    pub fn textures_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.authored.clone(),
+            self.local.join("textures"),
+            self.legacy.join("textures"),
+        ]
+    }
+}
+
+pub struct AssetLibrary {
+    pub roots: AssetRoots,
+    models: HashMap<String, ModelAsset>,
+    textures: HashMap<String, TextureAsset>,
+    /// Counts for the startup report.
+    pub real_models: usize,
+    pub procedural_models: usize,
+    pub real_textures: usize,
+    pub procedural_textures: usize,
+}
+
+impl AssetLibrary {
+    pub fn load(roots: AssetRoots) -> Self {
+        let mut lib = Self {
+            roots,
+            models: HashMap::new(),
+            textures: HashMap::new(),
+            real_models: 0,
+            procedural_models: 0,
+            real_textures: 0,
+            procedural_textures: 0,
+        };
+
+        lib.load_models();
+        lib.load_textures();
+        lib
+    }
+
+    // -- models -----------------------------------------------------------
+
+    fn load_models(&mut self) {
+        // name -> (file stem candidates, procedural fallback)
+        let roster: Vec<(&str, &[&str])> = vec![
+            ("michael", &["michael", "player_zero"]),
+            ("trevor", &["trevor", "player_two"]),
+            ("brad", &["brad", "cs_brad"]),
+            ("guard", &["guard"]),
+            ("police_trooper", &["police_trooper", "snowcop"]),
+            ("hostage", &["hostage"]),
+            ("rancherxl", &["rancherxl"]),
+            ("policeold1", &["policeold1"]),
+            ("carbine", &["carbine_rifle", "carbine"]),
+            ("pistol", &["combat_pistol", "pistol"]),
+            ("vault_door", &["bank_vault_door", "vault_door"]),
+            ("cash_pile", &["cash_pile"]),
+            ("bank_building", &["prologue_bank_building", "bank_building"]),
+        ];
+
+        let dirs = self.roots.models_dirs();
+        for (name, stems) in roster {
+            let mut found = None;
+            'outer: for dir in &dirs {
+                for stem in stems {
+                    for ext in ["bin", "glb"] {
+                        let p = dir.join(format!("{}.{}", stem, ext));
+                        if !p.exists() {
+                            continue;
+                        }
+                        match Self::read_model(name, &p, ext) {
+                            Ok(m) => {
+                                found = Some(m);
+                                break 'outer;
+                            }
+                            Err(e) => {
+                                eprintln!("[ASSETS] {}: {} ({})", name, e, p.display());
+                            }
+                        }
+                    }
+                }
+            }
+            match found {
+                Some(m) => {
+                    self.real_models += 1;
+                    self.models.insert(name.to_string(), m);
+                }
+                None => {
+                    self.procedural_models += 1;
+                    self.models.insert(name.to_string(), Self::fallback_model(name));
+                }
+            }
+        }
+
+        // These have no plausible GTA source — always procedural unless authored.
+        for extra in ["train", "police_car", "road_gate"] {
+            if !self.models.contains_key(extra) {
+                self.procedural_models += 1;
+                self.models.insert(extra.to_string(), Self::fallback_model(extra));
+            }
+        }
+    }
+
+    fn read_model(name: &str, path: &Path, ext: &str) -> Result<ModelAsset, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        match ext {
+            "bin" => {
+                let m = GtaVehicleModel::from_binary(name, &bytes)?;
+                Ok(Self::from_gta(m, path))
+            }
+            "glb" => {
+                let loaded = load_glb(&bytes).map_err(|e| format!("{:?}", e))?;
+                let doc = &loaded.document;
+                let mut mesh = MeshBuf::new();
+                let (mut bmin, mut bmax) =
+                    (Vec3::new(f32::MAX, f32::MAX, f32::MAX), Vec3::new(f32::MIN, f32::MIN, f32::MIN));
+
+                for md in &doc.meshes {
+                    for prim in &md.primitives {
+                        let pos_idx = match prim.positions() {
+                            Some(i) => i,
+                            None => continue,
+                        };
+                        let positions = match loaded.accessor_f32(pos_idx) {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        let normals = prim.normals().and_then(|i| loaded.accessor_f32(i));
+                        let uvs = prim.uvs().and_then(|i| loaded.accessor_f32(i));
+                        let colors = prim.attributes.iter()
+                            .find(|(k, _)| k == "COLOR_0")
+                            .and_then(|(_, i)| loaded.accessor_f32(*i));
+
+                        let vcount = positions.len() / 3;
+                        let base = mesh.verts.len() as u32;
+                        for i in 0..vcount {
+                            let p = Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+                            bmin = Vec3::new(bmin.x.min(p.x), bmin.y.min(p.y), bmin.z.min(p.z));
+                            bmax = Vec3::new(bmax.x.max(p.x), bmax.y.max(p.y), bmax.z.max(p.z));
+                            let n = normals
+                                .as_ref()
+                                .map(|nf| Vec3::new(nf[i * 3], nf[i * 3 + 1], nf[i * 3 + 2]))
+                                .unwrap_or(Vec3::UP);
+                            let uv = uvs
+                                .as_ref()
+                                .map(|uf| Vec2::new(uf[i * 2], uf[i * 2 + 1]))
+                                .unwrap_or(Vec2::ZERO);
+                            let col = colors
+                                .as_ref()
+                                .map(|cf| {
+                                    Vec4::new(cf[i * 4], cf[i * 4 + 1], cf[i * 4 + 2], cf[i * 4 + 3])
+                                })
+                                .unwrap_or(Vec4::ONE);
+                            mesh.verts.push(Vertex::new(p).with_normal(n).with_uv(uv).with_color(col));
+                        }
+                        if let Some(ii) = prim.indices {
+                            if let Some(idx) = loaded.accessor_u32(ii) {
+                                mesh.indices.extend(idx.iter().map(|i| i + base));
+                            }
+                        } else {
+                            mesh.indices.extend((0..vcount as u32).map(|i| i + base));
+                        }
+                    }
+                }
+
+                if mesh.verts.is_empty() {
+                    return Err("GLB contained no primitives".into());
+                }
+                if bmin.x > bmax.x {
+                    bmin = Vec3::ZERO;
+                    bmax = Vec3::ZERO;
+                }
+                Ok(ModelAsset {
+                    name: name.to_string(),
+                    mesh,
+                    bounds_min: bmin,
+                    bounds_max: bmax,
+                    source: Some(path.display().to_string()),
+                    procedural: false,
+                })
+            }
+            _ => Err("unknown model extension".into()),
+        }
+    }
+
+    fn from_gta(m: GtaVehicleModel, path: &Path) -> ModelAsset {
+        let mut mesh = MeshBuf::with_capacity(m.vertices.len(), m.indices.len());
+        for v in &m.vertices {
+            mesh.verts.push(
+                Vertex::new(v.position)
+                    .with_normal(v.normal)
+                    .with_uv(v.uv)
+                    .with_color(v.color),
+            );
+        }
+        mesh.indices = m.indices;
+        ModelAsset {
+            name: m.name,
+            mesh,
+            bounds_min: m.bounding_box_min,
+            bounds_max: m.bounding_box_max,
+            source: Some(path.display().to_string()),
+            procedural: false,
+        }
+    }
+
+    pub fn fallback_model(name: &str) -> ModelAsset {
+        let (mesh, tint, h) = match name {
+            "michael" => (
+                geom::build_fallback_humanoid([
+                    Vec4::new(0.22, 0.24, 0.28, 1.0), // dark suit coat
+                    Vec4::new(0.16, 0.17, 0.20, 1.0), // trousers
+                    Vec4::new(0.78, 0.62, 0.50, 1.0), // skin
+                    Vec4::new(0.18, 0.14, 0.11, 1.0), // hair
+                ]),
+                Vec4::ONE,
+                1.8,
+            ),
+            "trevor" => (
+                geom::build_fallback_humanoid([
+                    Vec4::new(0.55, 0.52, 0.42, 1.0), // dirty parka
+                    Vec4::new(0.28, 0.26, 0.30, 1.0),
+                    Vec4::new(0.74, 0.58, 0.46, 1.0),
+                    Vec4::new(0.42, 0.30, 0.18, 1.0),
+                ]),
+                Vec4::ONE,
+                1.8,
+            ),
+            "brad" => (
+                geom::build_fallback_humanoid([
+                    Vec4::new(0.46, 0.20, 0.18, 1.0), // red hoodie
+                    Vec4::new(0.20, 0.22, 0.28, 1.0),
+                    Vec4::new(0.80, 0.65, 0.53, 1.0),
+                    Vec4::new(0.30, 0.20, 0.12, 1.0),
+                ]),
+                Vec4::ONE,
+                1.78,
+            ),
+            "guard" => (
+                geom::build_fallback_humanoid([
+                    Vec4::new(0.16, 0.18, 0.26, 1.0), // security blue
+                    Vec4::new(0.12, 0.13, 0.18, 1.0),
+                    Vec4::new(0.76, 0.60, 0.48, 1.0),
+                    Vec4::new(0.10, 0.09, 0.08, 1.0),
+                ]),
+                Vec4::ONE,
+                1.82,
+            ),
+            "police_trooper" | "police_car" => (
+                geom::build_fallback_humanoid([
+                    Vec4::new(0.10, 0.14, 0.30, 1.0), // N.Y.S.P. navy
+                    Vec4::new(0.09, 0.12, 0.26, 1.0),
+                    Vec4::new(0.78, 0.62, 0.50, 1.0),
+                    Vec4::new(0.08, 0.08, 0.10, 1.0),
+                ]),
+                Vec4::ONE,
+                1.80,
+            ),
+            "hostage" => (
+                geom::build_fallback_humanoid([
+                    Vec4::new(0.62, 0.60, 0.55, 1.0), // teller uniform
+                    Vec4::new(0.24, 0.24, 0.28, 1.0),
+                    Vec4::new(0.82, 0.66, 0.54, 1.0),
+                    Vec4::new(0.26, 0.18, 0.12, 1.0),
+                ]),
+                Vec4::ONE,
+                1.72,
+            ),
+            "rancherxl" => (geom::build_fallback_suv(Vec4::new(0.72, 0.70, 0.66, 1.0)), Vec4::ONE, 1.9),
+            "policeold1" => (level::build_police_car_mesh(), Vec4::ONE, 1.5),
+            "train" => (level::build_train_mesh(), Vec4::ONE, 4.0),
+            "road_gate" => (level::build_road_gate_mesh(), Vec4::ONE, 6.0),
+            "cash_pile" => {
+                let mut m = MeshBuf::new();
+                let note = Vec4::new(0.42, 0.56, 0.30, 1.0);
+                for row in 0..3 {
+                    for col in 0..3 {
+                        m.aabb(
+                            Vec3::new(-0.5 + col as f32 * 0.5, 0.11, -0.4 + row as f32 * 0.4),
+                            Vec3::new(0.24, 0.11, 0.19),
+                            note,
+                            1.0,
+                        );
+                    }
+                }
+                (m, Vec4::ONE, 0.4)
+            }
+            "vault_door" => {
+                let mut m = MeshBuf::new();
+                m.aabb(Vec3::ZERO, Vec3::new(1.7, 1.8, 0.22), Vec4::new(0.34, 0.35, 0.38, 1.0), 1.0);
+                m.cylinder(
+                    Vec3::new(0.0, 0.0, -0.3),
+                    Vec3::new(0.0, 0.0, -0.42),
+                    0.42,
+                    0.42,
+                    14,
+                    Vec4::new(0.72, 0.60, 0.30, 1.0),
+                );
+                (m, Vec4::ONE, 3.6)
+            }
+            // Fallback for the bank building: the exterior block only. The
+            // interior is always built procedurally so shootouts have cover.
+            "bank_building" => {
+                let mut m = MeshBuf::new();
+                m.aabb(
+                    Vec3::new(0.0, 4.5, 23.0),
+                    Vec3::new(13.0, 4.5, 24.0),
+                    Vec4::new(0.40, 0.33, 0.27, 1.0),
+                    0.5,
+                );
+                (m, Vec4::ONE, 9.0)
+            }
+            _ => (geom::build_fallback_humanoid([Vec4::ONE; 4]), Vec4::ONE, 1.8),
+        };
+
+        let _ = tint;
+        let mut bounds_max = Vec3::new(0.6, h, 0.6);
+        let mut bounds_min = Vec3::new(-0.6, 0.0, -0.6);
+        if matches!(name, "rancherxl" | "policeold1" | "train" | "road_gate" | "bank_building") {
+            bounds_min = Vec3::new(-2.4, 0.0, -14.0);
+            bounds_max = Vec3::new(2.4, h, 14.0);
+        }
+
+        ModelAsset {
+            name: name.to_string(),
+            mesh,
+            bounds_min,
+            bounds_max,
+            source: None,
+            procedural: true,
+        }
+    }
+
+    pub fn model(&self, name: &str) -> &ModelAsset {
+        self.models.get(name).unwrap_or_else(|| {
+            static EMPTY: std::sync::OnceLock<ModelAsset> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| ModelAsset {
+                name: "empty".into(),
+                mesh: MeshBuf::new(),
+                bounds_min: Vec3::ZERO,
+                bounds_max: Vec3::ZERO,
+                source: None,
+                procedural: true,
+            })
+        })
+    }
+
+    pub fn has_real_model(&self, name: &str) -> bool {
+        self.models.get(name).map(|m| !m.procedural).unwrap_or(false)
+    }
+
+    // -- textures ---------------------------------------------------------
+
+    fn load_textures(&mut self) {
+        let dirs = self.roots.textures_dirs();
+
+        // Slots the PBR passes bind. Each tries a real file first.
+        let slots: [(&str, &[&str], TextureSlot); 3] = [
+            (
+                "bank",
+                &[
+                    "prologue_vault_suite_2048.bmp",
+                    "bank_atlas_2048.bmp",
+                    "atlas_bank_2048.bmp",
+                ],
+                TextureSlot::Bank,
+            ),
+            (
+                "snow",
+                &[
+                    "ludendorff_snow_suite_2048.bmp",
+                    "north_yankton_2048.bmp",
+                    "atlas_vehicle_2048.bmp",
+                ],
+                TextureSlot::Snow,
+            ),
+            (
+                "realbank",
+                &["realbank_atlas.bmp"],
+                TextureSlot::RealBank,
+            ),
+        ];
+
+        for (name, candidates, slot) in slots {
+            let mut loaded = None;
+            'search: for dir in &dirs {
+                for cand in candidates {
+                    let p = dir.join(cand);
+                    if !p.exists() {
+                        continue;
+                    }
+                    match TextureRgba::load_from_bmp(&p) {
+                        Ok(t) => {
+                            loaded = Some((t, p.display().to_string()));
+                            break 'search;
+                        }
+                        Err(e) => eprintln!("[ASSETS] texture {} rejected: {}", p.display(), e),
+                    }
+                }
+            }
+
+            let (tex, src, procedural) = match loaded {
+                Some((t, s)) => (t, Some(s), false),
+                None => (Self::procedural_texture(slot), None, true),
+            };
+
+            if procedural {
+                self.procedural_textures += 1;
+            } else {
+                self.real_textures += 1;
+            }
+            self.textures.insert(
+                name.to_string(),
+                TextureAsset {
+                    name: name.to_string(),
+                    texture: tex,
+                    gl_id: 0,
+                    source: src,
+                },
+            );
+        }
+    }
+
+    /// Engine-authored stand-in that still gives the PBR pass something to sample.
+    pub fn procedural_texture(slot: TextureSlot) -> TextureRgba {
+        match slot {
+            TextureSlot::Bank => ow_asset::generate_prologue_vault_suite_2048(),
+            TextureSlot::Snow => ow_asset::generate_ludendorff_snow_suite_2048(),
+            TextureSlot::RealBank => ow_asset::generate_prologue_vault_suite_2048(),
+        }
+    }
+
+    pub fn texture(&self, name: &str) -> Option<&TextureAsset> {
+        self.textures.get(name)
+    }
+
+    /// Uploads every texture and records the GL handle.
+    pub fn upload_textures(&mut self) {
+        for entry in self.textures.values_mut() {
+            entry.gl_id = upload_texture_gl(&entry.texture, true);
+        }
+    }
+
+    pub fn report(&self) {
+        println!(
+            "[ASSETS] models: {} real / {} procedural | textures: {} real / {} procedural",
+            self.real_models, self.procedural_models, self.real_textures, self.procedural_textures
+        );
+    }
+}
+
+pub fn upload_texture_gl(tex: &TextureRgba, repeat: bool) -> u32 {
+    let mut id = 0u32;
+    unsafe {
+        gl::glGenTextures(1, &mut id);
+        gl::glBindTexture(gl::GL_TEXTURE_2D, id);
+        let wrap = if repeat { gl::GL_REPEAT } else { gl::GL_CLAMP_TO_EDGE };
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_LINEAR as i32);
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR as i32);
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_S, wrap as i32);
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_T, wrap as i32);
+        gl::glPixelStorei(gl::GL_PACK_ALIGNMENT, 1);
+        gl::glPixelStorei(gl::GL_UNPACK_ALIGNMENT, 1);
+        gl::glTexImage2D(
+            gl::GL_TEXTURE_2D,
+            0,
+            gl::GL_RGBA as i32,
+            tex.width as i32,
+            tex.height as i32,
+            0,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            tex.data.as_ptr() as *const std::ffi::c_void,
+        );
+    }
+    id
+}

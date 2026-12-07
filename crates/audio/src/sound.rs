@@ -145,8 +145,27 @@ impl Sound {
         self.samples.len()
     }
 
+    /// Number of sample frames (samples divided by interleaved channels).
+    pub fn frame_count(&self) -> usize {
+        if self.channels == 0 {
+            0
+        } else {
+            self.samples.len() / self.channels as usize
+        }
+    }
+
     pub fn channel_count(&self) -> usize {
         self.channels as usize
+    }
+
+    /// One interleaved sample, or silence when out of range.
+    pub fn sample_at(&self, frame: usize, channel: usize) -> f32 {
+        let channels = self.channels as usize;
+        if channels == 0 {
+            return 0.0;
+        }
+        let index = frame * channels + channel.min(channels - 1);
+        self.samples.get(index).copied().unwrap_or(0.0)
     }
 
     pub fn size_in_bytes(&self) -> usize {
