@@ -478,8 +478,117 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     }
 }
 
-fn nonce_for(role: SessionRole, sequence: u32) -> [u8; NONCE_LEN] {
-    let mut nonce = [0u8; NONCE_LEN];
+/// Server-side collection of sessions, keyed by session id.
+///
+/// HELLO messages create a session; sealed frames are routed by the session id
+/// in their header. Closed or timed-out sessions are dropped on `tick`.
+pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
+    config: SessionConfig,
+    aead: A,
+    key_exchange: K,
+    sessions: std::collections::BTreeMap<u32, Session<A, K>>,
+}
+
+impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
+    pub fn new(config: SessionConfig, aead: A, key_exchange: K) -> Self {
+        Self {
+            config,
+            aead,
+            key_exchange,
+            sessions: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    pub fn session_ids(&self) -> Vec<u32> {
+        self.sessions.keys().copied().collect()
+    }
+
+    pub fn is_established(&self, session_id: u32) -> bool {
+        self.sessions
+            .get(&session_id)
+            .map(Session::is_established)
+            .unwrap_or(false)
+    }
+
+    /// Feeds one message from any client. Outputs are tagged with the session
+    /// they belong to.
+    pub fn handle(&mut self, message: &[u8], now: f64) -> Vec<(u32, SessionOutput)> {
+        let mut out = Vec::new();
+        let Some(&kind) = message.first() else {
+            return out;
+        };
+        if kind == KIND_HELLO {
+            let mut session = Session::server(
+                self.config,
+                self.aead.clone(),
+                self.key_exchange.clone(),
+            );
+            let outputs = session.receive(message, now);
+            if let Some(session_id) = session.session_id() {
+                for output in outputs {
+                    out.push((session_id, output));
+                }
+                self.sessions.insert(session_id, session);
+            }
+            return out;
+        }
+        if kind != KIND_SEALED || message.len() < 5 {
+            return out;
+        }
+        let session_id = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+        let mut closed = false;
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            for output in session.receive(message, now) {
+                out.push((session_id, output));
+            }
+            closed = session.is_closed();
+        }
+        if closed {
+            self.sessions.remove(&session_id);
+        }
+        out
+    }
+
+    /// Drives heartbeats and deadlines for every session.
+    pub fn tick(&mut self, now: f64) -> Vec<(u32, SessionOutput)> {
+        let mut out = Vec::new();
+        let mut closed = Vec::new();
+        for (&session_id, session) in self.sessions.iter_mut() {
+            for output in session.tick(now) {
+                out.push((session_id, output));
+            }
+            if session.is_closed() {
+                closed.push(session_id);
+            }
+        }
+        for session_id in closed {
+            self.sessions.remove(&session_id);
+        }
+        out
+    }
+
+    /// Encrypts a payload for one session.
+    pub fn seal(&mut self, session_id: u32, payload: &[u8], now: f64) -> Option<Vec<u8>> {
+        self.sessions.get_mut(&session_id)?.seal(payload, now)
+    }
+
+    /// Announces a clean close for one session.
+    pub fn close(&mut self, session_id: u32, now: f64) -> Option<Vec<u8>> {
+        let message = self.sessions.get_mut(&session_id)?.close(now)?;
+        self.sessions.remove(&session_id);
+        Some(message)
+    }
+}
+
+fn nonce_for(role: SessionRole, sequence: u32) -> [u8; NONCE_LEN] {    let mut nonce = [0u8; NONCE_LEN];
     nonce[0] = role.tag();
     nonce[1..5].copy_from_slice(&sequence.to_le_bytes());
     nonce
@@ -616,6 +725,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct TestKeyExchange {
         private: Vec<u8>,
     }
@@ -834,5 +944,146 @@ mod tests {
         assert!(outputs.contains(&SessionOutput::Closed));
         assert!(server.is_closed());
         assert!(client.seal(b"after close", now).is_none());
+    }
+
+    fn first_send(outputs: Vec<(u32, SessionOutput)>) -> Option<(u32, Vec<u8>)> {
+        outputs.into_iter().find_map(|(id, output)| match output {
+            SessionOutput::Send(message) => Some((id, message)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn session_table_routes_multiple_clients() {
+        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
+        let mut clients: Vec<Session<TestAead, TestKeyExchange>> = (0..2)
+            .map(|i| Session::client(config(), TestAead, TestKeyExchange::new(10 + i)))
+            .collect();
+        let now = 0.0;
+        let mut ids = Vec::new();
+        for client in clients.iter_mut() {
+            let hello = client.start(now).pop().unwrap();
+            let (_, welcome) = first_send(table.handle(&hello, now)).expect("welcome");
+            let confirm = client
+                .receive(&welcome, now)
+                .into_iter()
+                .find_map(|output| match output {
+                    SessionOutput::Send(m) => Some(m),
+                    _ => None,
+                })
+                .expect("confirm");
+            let outputs = table.handle(&confirm, now);
+            let (id, ack) = first_send(outputs.clone()).expect("ack");
+            assert!(outputs
+                .iter()
+                .any(|(_, output)| *output == SessionOutput::Established));
+            client.receive(&ack, now);
+            assert!(client.is_established());
+            ids.push(id);
+        }
+        assert_eq!(table.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+
+        // Sealed data is routed by the session id in the header.
+        let sealed = clients[1].seal(b"from second client", now).unwrap();
+        let outputs = table.handle(&sealed, now);
+        assert!(outputs.iter().any(|(id, output)| *id == ids[1]
+            && *output == SessionOutput::Payload(b"from second client".to_vec())));
+
+        // Closing one session removes it from the table.
+        let close = table.close(ids[0], now).unwrap();
+        assert_eq!(table.len(), 1);
+        assert!(clients[0].receive(&close, now).contains(&SessionOutput::Closed));
+
+        // The idle session times out and is evicted.
+        let outputs = table.tick(now + 100.0);
+        assert!(outputs
+            .iter()
+            .any(|(_, output)| *output == SessionOutput::TimedOut));
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn session_handshake_over_real_udp_sockets() {
+        use crate::transport::{ReliableChannelConfig, UdpEndpoint, UdpLink};
+
+        let client_socket = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let server_socket = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let client_address = client_socket.local_addr().unwrap();
+        let server_address = server_socket.local_addr().unwrap();
+        let mut client_link = UdpLink::from_endpoint(
+            client_socket,
+            server_address,
+            ReliableChannelConfig::default(),
+        );
+        let mut server_link = UdpLink::from_endpoint(
+            server_socket,
+            client_address,
+            ReliableChannelConfig::default(),
+        );
+
+        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
+        let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let mut now = 0.0;
+        for message in client.start(now) {
+            client_link.queue(message).unwrap();
+        }
+
+        let mut server_payloads = Vec::new();
+        let (mut client_up, mut server_up) = (false, false);
+        for _ in 0..4000 {
+            now += 1.0 / 120.0;
+            client_link.poll(now).unwrap();
+            server_link.poll(now).unwrap();
+            server_link.receive(now).unwrap();
+            client_link.receive(now).unwrap();
+            for message in server_link.take_delivered() {
+                for output in server.receive(&message, now) {
+                    match output {
+                        SessionOutput::Send(m) => server_link.queue(m).unwrap(),
+                        SessionOutput::Established => server_up = true,
+                        SessionOutput::Payload(p) => server_payloads.push(p),
+                        _ => {}
+                    }
+                }
+            }
+            for message in client_link.take_delivered() {
+                for output in client.receive(&message, now) {
+                    match output {
+                        SessionOutput::Send(m) => client_link.queue(m).unwrap(),
+                        SessionOutput::Established => client_up = true,
+                        _ => {}
+                    }
+                }
+            }
+            if client_up && server_up {
+                break;
+            }
+        }
+        assert!(
+            client_up && server_up,
+            "session handshake did not complete over UDP"
+        );
+
+        let sealed = client.seal(b"over real udp", now).unwrap();
+        client_link.queue(sealed).unwrap();
+        for _ in 0..2000 {
+            now += 1.0 / 120.0;
+            client_link.poll(now).unwrap();
+            server_link.poll(now).unwrap();
+            server_link.receive(now).unwrap();
+            client_link.receive(now).unwrap();
+            for message in server_link.take_delivered() {
+                for output in server.receive(&message, now) {
+                    if let SessionOutput::Payload(p) = output {
+                        server_payloads.push(p);
+                    }
+                }
+            }
+            if !server_payloads.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(server_payloads, vec![b"over real udp".to_vec()]);
     }
 }

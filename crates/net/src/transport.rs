@@ -451,6 +451,108 @@ impl UdpEndpoint {
     }
 }
 
+/// A [`ReliableChannel`] bound to one UDP peer.
+///
+/// This is the composition used by networked game sessions: the channel owns
+/// the protocol state, the endpoint owns the OS socket, and `poll`/`receive`
+/// move datagrams between them.
+pub struct UdpLink {
+    endpoint: UdpEndpoint,
+    peer: SocketAddr,
+    channel: ReliableChannel,
+}
+
+impl UdpLink {
+    /// Binds a local UDP socket and targets `peer`.
+    pub fn bind(
+        local: &str,
+        peer: SocketAddr,
+        config: ReliableChannelConfig,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            endpoint: UdpEndpoint::bind(local)?,
+            peer,
+            channel: ReliableChannel::new(config),
+        })
+    }
+
+    pub fn from_endpoint(
+        endpoint: UdpEndpoint,
+        peer: SocketAddr,
+        config: ReliableChannelConfig,
+    ) -> Self {
+        Self {
+            endpoint,
+            peer,
+            channel: ReliableChannel::new(config),
+        }
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    pub fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    pub fn queue(&mut self, payload: Vec<u8>) -> Result<(), TransportError> {
+        self.channel.queue(payload)
+    }
+
+    pub fn channel(&self) -> &ReliableChannel {
+        &self.channel
+    }
+
+    pub fn channel_mut(&mut self) -> &mut ReliableChannel {
+        &mut self.channel
+    }
+
+    pub fn take_delivered(&mut self) -> Vec<Vec<u8>> {
+        self.channel.take_delivered()
+    }
+
+    /// Sends every datagram the channel wants on the wire now.
+    pub fn poll(&mut self, now: f64) -> std::io::Result<usize> {
+        let datagrams = self.channel.poll_outgoing(now);
+        let count = datagrams.len();
+        for datagram in datagrams {
+            self.endpoint.send_to(&datagram, self.peer)?;
+        }
+        Ok(count)
+    }
+
+    /// Drains the socket into the channel, ignoring datagrams from others.
+    pub fn receive(&mut self, now: f64) -> std::io::Result<usize> {
+        let mut buffer = [0u8; 2048];
+        let mut count = 0usize;
+        loop {
+            match self.endpoint.recv_from(&mut buffer) {
+                Ok((length, from)) => {
+                    if from != self.peer {
+                        continue;
+                    }
+                    // A malformed datagram is dropped exactly like UDP would.
+                    let _ = self.channel.receive(&buffer[..length], now);
+                    count += 1;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(count)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Simulated link
 // ---------------------------------------------------------------------------

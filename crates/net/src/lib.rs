@@ -25,12 +25,13 @@ pub use messages::NetMessage;
 pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
 pub use serialize::{NetError, Reader, Writer};
 pub use session::{
-    ReplayWindow, Session, SessionConfig, SessionOutput, SessionRole, PROTOCOL_VERSION,
+    ReplayWindow, Session, SessionConfig, SessionOutput, SessionRole, SessionTable,
+    PROTOCOL_VERSION,
 };
 pub use snapshot::{BaselineHistory, Delta, EntityDelta, Snapshot};
 pub use transport::{
     Direction, LinkConfig, LinkStats, Loopback, PacketHeader, ReliableChannel,
-    ReliableChannelConfig, SimulatedLink, TransportError, TransportStats, UdpEndpoint,
+    ReliableChannelConfig, SimulatedLink, TransportError, TransportStats, UdpEndpoint, UdpLink,
 };
 pub use state::{
     dequantize_heading, dequantize_position, dequantize_velocity, quantize_heading,

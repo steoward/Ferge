@@ -155,7 +155,7 @@ All code in this repository was authored from scratch in Rust.
 | `ow-asset` | glTF 2.0 & binary GLB container loader, JSON parser, clean-room RPFv7 archive reader, RAGE-style virtual filesystem |
 | `ow-gameplay` | Character controller, 4-wheel vehicle physics (transmission & slip), weapons, AI, cooperative script fibers |
 | `ow-world` | World streaming with predictive velocity caching, 24h day/night, dynamic weather, orbit camera rig, ambient population & traffic, grid navigation/A* |
-| `ow-net` | Entity snapshot replication and reliable sequenced transport: quantized state, field-level deltas, interest management, bounded packet planning, ACK/retransmission over a lossy link, session handshake with heartbeat/timeout, replay window and a pluggable AEAD/key-exchange boundary |
+| `ow-net` | Entity snapshot replication and reliable sequenced transport: quantized state, field-level deltas, interest management, bounded packet planning, ACK/retransmission over a lossy link, UDP link binding, session handshake with heartbeat/timeout, replay window, a multi-client session table and a pluggable AEAD/key-exchange boundary |
 | `ow-platform` | Cross-platform windowing, parallel job system (joinable jobs + parallel-for), filesystem, timers, dynamic libraries |
 
 ## Build & Verify
@@ -189,7 +189,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**355 passing tests** across the workspace's integration suites and crate unit tests:
+**357 passing tests** across the workspace's integration suites and crate unit tests:
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
