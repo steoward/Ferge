@@ -4,6 +4,7 @@ pub mod material;
 pub mod shader;
 pub mod light;
 pub mod renderer;
+pub mod deferred;
 pub mod pass;
 pub mod texture_streamer;
 pub mod particles;
@@ -25,7 +26,10 @@ pub use shader::{
     GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER,
 };
 pub use light::{Light, LightType, DirectionalLight, PointLight, SpotLight};
-pub use renderer::{Renderer, RenderConfig, RenderStats};
+pub use renderer::{Renderer, RenderConfig, RenderStats, RenderObject};
+pub use deferred::{
+    DeferredFrame, GBuffer, ShadowMap, RenderTarget, DepthTarget, PostTargets, BLOOM_MIPS,
+};
 pub use pass::{RenderPass, RenderPassType, ShadowPass, GeometryPass, LightingPass, PostProcessPass};
 pub use texture_streamer::{
     TextureStreamer, StreamableTexture, TextureId, TextureFormat, TextureStreamingStats,

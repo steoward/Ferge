@@ -149,7 +149,7 @@ All code in this repository was authored from scratch in Rust.
 | `ow-input` | Keyboard, mouse, gamepad with deadzone mapping & actions |
 | `ow-ecs` | Data-oriented ECS with stage/priority scheduling |
 | `ow-physics` | Rigid bodies, colliders, GJK/EPA narrowphase, SpatialHash broadphase, raycasts, Verlet cloth & rope |
-| `ow-render` | Cameras, meshes, materials, shaders, lights, multi-pass deferred pipeline, progressive texture streamer |
+| `ow-render` | Cameras, meshes, materials, shaders, lights, multi-pass deferred pipeline (shadow / G-buffer / lighting / post), particle system, progressive texture streamer |
 | `ow-audio` | Software 3D audio mixer: WAV decoding, voice management, spatial attenuation & panning, channel groups |
 | `ow-animation`| Bone hierarchies, keyframe tracks, blend trees, 2-bone IK, GPU skinning matrices |
 | `ow-asset` | glTF 2.0 & binary GLB container loader, JSON parser, clean-room RPFv7 archive reader, RAGE-style virtual filesystem |
@@ -189,7 +189,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**311 passing tests** across the workspace's integration suites and crate unit tests:
+**318 passing tests** across the workspace's integration suites and crate unit tests:
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
@@ -201,6 +201,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 - **Navigation & Effects** — A* around walls, no diagonal corner cutting, costly-cell avoidance, blocked-endpoint snapping, path smoothing; deterministic particle emission, lifetimes, gravity, drag and billboard output.
 - **Virtual Filesystem** — overlay shadowing, case-insensitive fallback, traversal rejection and merged listings.
 - **Network Replication** — quantized state roundtrip, field-mask deltas, deterministic delta encoding, interest filtering, packet splitting with ordered reconstruction, and corrupt-packet rejection.
+- **Deferred Rendering** — G-buffer fill, directional shadow projection and PCF lookup, light-facing shading, HDR tone mapping, bloom spread, the complete pass chain, and disabled-pass isolation.
 - **Math** — vector/matrix/quaternion algebra, transform compositions, view and perspective matrices.
 - **ECS** — entity lifecycle, component storage, priority-based system scheduling.
 - **Native Runtime** — frame-cap budgets, fixed-step splitting at 30/60/120/144/240 Hz, spiral-of-death protection, pacing statistics, INI round-trip and clamping, save CRC/version rejection, per-mode slot isolation, NaN sanitisation, radial XInput dead-zone mapping.
@@ -249,6 +250,7 @@ python tools/blender_mcp/smoke_test.py
 11. **Verlet Cloth & Rope**: Position-based cloth sheet with structural/shear/bend constraints, pinning, gravity, wind, per-particle AABB collision and substepped integration, plus a one-dimensional rope chain sharing the same distance solver.
 12. **Parallel Job System**: Persistent worker pool with joinable job handles and a blocking `parallel_for` that lets the calling thread participate, with nested-call detection that runs inner loops inline instead of deadlocking a saturated pool.
 13. **Entity Snapshot Replication**: Quantized entity state (position, velocity, heading, health, flags, kind, model), field-mask deltas against an acknowledged baseline, deterministic binary packets, interest-radius filtering with nearest-first caps, baseline history, and bounded packet planning that reconstructs the target world in order.
+14. **Deferred Rendering Pipeline**: Shadow map with PCF, G-buffer (albedo/roughness, normal/metallic, world position, depth), deferred Blinn-Phong lighting with SSAO, and a post stack (bloom mip chain, tone mapping with a combined LUT, simplified FXAA, vignette, film grain, chromatic aberration) writing an inspectable LDR target.
 
 ---
 

@@ -1,0 +1,1216 @@
+//! Deferred rendering targets and the software passes that fill them.
+//!
+//! The pipeline is the classic RAGE-style split:
+//! `ShadowPass` -> `GeometryPass` -> `LightingPass` -> `PostProcessPass`.
+//! Targets live on a [`DeferredFrame`] owned by the [`Renderer`], so the four
+//! passes compose automatically when added in that order.
+//!
+//! Everything is CPU-side and deterministic; the output can be inspected
+//! pixel by pixel, which is what the tests below do.
+
+use parking_lot::RwLock;
+
+use ow_math::{Mat4, Vec3, Vec4};
+
+use crate::light::LightType;
+use crate::mesh::Vertex;
+use crate::pass::PostProcessEffect;
+use crate::renderer::Renderer;
+
+/// Number of bloom mip levels kept by the post stack.
+pub const BLOOM_MIPS: usize = 4;
+
+// ---------------------------------------------------------------------------
+// Targets
+// ---------------------------------------------------------------------------
+
+/// HDR color target.
+#[derive(Debug, Clone)]
+pub struct RenderTarget {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<Vec4>,
+}
+
+impl RenderTarget {
+    pub fn new(width: u32, height: u32, clear: Vec4) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        Self {
+            width,
+            height,
+            pixels: vec![clear; (width * height) as usize],
+        }
+    }
+
+    pub fn clear(&mut self, color: Vec4) {
+        self.pixels.fill(color);
+    }
+
+    #[inline]
+    pub fn get(&self, x: u32, y: u32) -> Vec4 {
+        if x < self.width && y < self.height {
+            self.pixels[(y * self.width + x) as usize]
+        } else {
+            Vec4::new(0.0, 0.0, 0.0, 0.0)
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: u32, y: u32, value: Vec4) {
+        if x < self.width && y < self.height {
+            self.pixels[(y * self.width + x) as usize] = value;
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, clear: Vec4) {
+        if self.width != width.max(1) || self.height != height.max(1) {
+            *self = Self::new(width, height, clear);
+        } else {
+            self.clear(clear);
+        }
+    }
+}
+
+/// Depth buffer, cleared to `1.0` (far).
+#[derive(Debug, Clone)]
+pub struct DepthTarget {
+    pub width: u32,
+    pub height: u32,
+    pub depth: Vec<f32>,
+}
+
+impl DepthTarget {
+    pub fn new(width: u32, height: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        Self {
+            width,
+            height,
+            depth: vec![1.0; (width * height) as usize],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.depth.fill(1.0);
+    }
+
+    #[inline]
+    pub fn get(&self, x: u32, y: u32) -> f32 {
+        if x < self.width && y < self.height {
+            self.depth[(y * self.width + x) as usize]
+        } else {
+            1.0
+        }
+    }
+
+    /// Writes `value` when it is closer than the stored depth.
+    #[inline]
+    pub fn test_and_set(&mut self, x: u32, y: u32, value: f32) -> bool {
+        if x >= self.width || y >= self.height || !(0.0..=1.0).contains(&value) {
+            return false;
+        }
+        let index = (y * self.width + x) as usize;
+        if value < self.depth[index] {
+            self.depth[index] = value;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Geometry buffer: albedo+roughness, normal+metallic, world position, depth.
+#[derive(Debug, Clone)]
+pub struct GBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub albedo: RenderTarget,
+    pub normal: RenderTarget,
+    pub position: RenderTarget,
+    pub depth: DepthTarget,
+}
+
+impl GBuffer {
+    pub fn new(width: u32, height: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        Self {
+            width,
+            height,
+            albedo: RenderTarget::new(width, height, Vec4::new(0.0, 0.0, 0.0, 0.5)),
+            normal: RenderTarget::new(width, height, Vec4::new(0.0, 0.0, 1.0, 0.0)),
+            position: RenderTarget::new(width, height, Vec4::new(0.0, 0.0, 0.0, 1.0)),
+            depth: DepthTarget::new(width, height),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.albedo.clear(Vec4::new(0.0, 0.0, 0.0, 0.5));
+        self.normal.clear(Vec4::new(0.0, 0.0, 1.0, 0.0));
+        self.position.clear(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        self.depth.clear();
+    }
+
+    /// Pixels with geometry written.
+    pub fn occupied(&self) -> usize {
+        self.depth.depth.iter().filter(|d| **d < 1.0).count()
+    }
+}
+
+/// Directional shadow map with PCF sampling.
+#[derive(Debug, Clone)]
+pub struct ShadowMap {
+    pub size: u32,
+    pub depth: Vec<f32>,
+    pub light_view_proj: Mat4,
+}
+
+impl ShadowMap {
+    pub fn new(size: u32) -> Self {
+        let size = size.max(1);
+        Self {
+            size,
+            depth: vec![1.0; (size * size) as usize],
+            light_view_proj: Mat4::identity(),
+        }
+    }
+
+    pub fn ensure_size(&mut self, size: u32) {
+        let size = size.max(1);
+        if self.size != size {
+            *self = Self::new(size);
+        } else {
+            self.depth.fill(1.0);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, x: u32, y: u32) -> f32 {
+        if x < self.size && y < self.size {
+            self.depth[(y * self.size + x) as usize]
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub fn test_and_set(&mut self, x: u32, y: u32, value: f32) -> bool {
+        if x >= self.size || y >= self.size || !(0.0..=1.0).contains(&value) {
+            return false;
+        }
+        let index = (y * self.size + x) as usize;
+        if value < self.depth[index] {
+            self.depth[index] = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Projects a world position into shadow-map UV space and normalized depth.
+    pub fn project(&self, world: Vec3) -> Option<(f32, f32, f32)> {
+        let clip = self.light_view_proj * Vec4::new(world.x, world.y, world.z, 1.0);
+        if clip.w <= 1.0e-5 {
+            return None;
+        }
+        let inv_w = 1.0 / clip.w;
+        let ndc = Vec3::new(clip.x * inv_w, clip.y * inv_w, clip.z * inv_w);
+        let u = (ndc.x + 1.0) * 0.5;
+        let v = (1.0 - ndc.y) * 0.5;
+        let depth = (ndc.z + 1.0) * 0.5;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) || !(0.0..=1.0).contains(&depth) {
+            return None;
+        }
+        Some((u, v, depth))
+    }
+
+    /// Fraction of shadow texels that contain an occluder.
+    pub fn occluded_fraction(&self) -> f32 {
+        let written = self.depth.iter().filter(|d| **d < 1.0).count();
+        written as f32 / self.depth.len().max(1) as f32
+    }
+
+    /// PCF shadow test: true when the world point is visible from the light.
+    pub fn is_lit(&self, world: Vec3, bias: f32) -> bool {
+        let Some((u, v, depth)) = self.project(world) else {
+            return true;
+        };
+        let x = (u * self.size as f32) as i32;
+        let y = (v * self.size as f32) as i32;
+        let mut lit_samples = 0;
+        let mut total = 0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let sx = x + dx;
+                let sy = y + dy;
+                if sx < 0 || sy < 0 || sx >= self.size as i32 || sy >= self.size as i32 {
+                    lit_samples += 1;
+                } else if depth - bias <= self.get(sx as u32, sy as u32) {
+                    lit_samples += 1;
+                }
+                total += 1;
+            }
+        }
+        lit_samples * 2 >= total
+    }
+}
+
+/// HDR lighting plus the bloom mip chain and the final LDR image.
+#[derive(Debug, Clone)]
+pub struct PostTargets {
+    pub bloom: Vec<RenderTarget>,
+    pub final_target: RenderTarget,
+}
+
+impl PostTargets {
+    pub fn new(width: u32, height: u32) -> Self {
+        let mut bloom = Vec::with_capacity(BLOOM_MIPS);
+        let mut w = (width / 2).max(1);
+        let mut h = (height / 2).max(1);
+        for _ in 0..BLOOM_MIPS {
+            bloom.push(RenderTarget::new(w, h, Vec4::ZERO));
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        Self {
+            bloom,
+            final_target: RenderTarget::new(width, height, Vec4::ZERO),
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if self.final_target.width != width.max(1) || self.final_target.height != height.max(1) {
+            *self = Self::new(width, height);
+        } else {
+            for mip in &mut self.bloom {
+                mip.clear(Vec4::ZERO);
+            }
+            self.final_target.clear(Vec4::ZERO);
+        }
+    }
+}
+
+/// All deferred targets for one renderer, shared by the four passes.
+pub struct DeferredFrame {
+    pub width: u32,
+    pub height: u32,
+    pub shadow: RwLock<ShadowMap>,
+    pub gbuffer: RwLock<GBuffer>,
+    pub lighting: RwLock<RenderTarget>,
+    pub post: RwLock<PostTargets>,
+}
+
+impl std::fmt::Debug for DeferredFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+impl DeferredFrame {
+    pub fn new(width: u32, height: u32, shadow_map_size: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        Self {
+            width,
+            height,
+            shadow: RwLock::new(ShadowMap::new(shadow_map_size)),
+            gbuffer: RwLock::new(GBuffer::new(width, height)),
+            lighting: RwLock::new(RenderTarget::new(width, height, Vec4::ZERO)),
+            post: RwLock::new(PostTargets::new(width, height)),
+        }
+    }
+
+    // -- Shadow pass -------------------------------------------------------
+
+    /// Renders the first enabled shadow-casting directional light.
+    pub fn render_shadows(&self, renderer: &Renderer, requested_size: u32) {
+        let lights = renderer.get_all_lights();
+        let light = lights
+            .iter()
+            .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Directional)
+            .or_else(|| {
+                lights
+                    .iter()
+                    .find(|l| l.enabled && l.light_type == LightType::Directional)
+            });
+        let Some(light) = light else {
+            return;
+        };
+
+        let mut shadow = self.shadow.write();
+        shadow.ensure_size(requested_size);
+
+        // Fit an orthographic light volume around the submitted geometry.
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        renderer.for_each_object(|mesh, _, transform| {
+            for vertex in &mesh.vertex_buffer.vertices {
+                let p = transform.transform_point(vertex.position);
+                min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+                max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+            }
+        });
+        if !min.x.is_finite() || !max.x.is_finite() {
+            min = Vec3::splat(-1.0);
+            max = Vec3::splat(1.0);
+        }
+        let center = (min + max) * 0.5;
+        let radius = ((max - min).length() * 0.5).max(1.0);
+        let direction = light.direction.normalize();
+        let eye = center - direction * radius * 2.5;
+        let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
+            Vec3::FORWARD
+        } else {
+            Vec3::UP
+        };
+        let view = Mat4::look_at(eye, center, up);
+        let projection = Mat4::orthographic(-radius, radius, -radius, radius, 0.05, radius * 6.0);
+        shadow.light_view_proj = projection * view;
+
+        let light_view_proj = shadow.light_view_proj;
+        let size = shadow.size as usize;
+        renderer.for_each_object(|mesh, _, transform| {
+            let vertices = &mesh.vertex_buffer.vertices;
+            let indices = &mesh.index_buffer.indices;
+            let triangles = if indices.is_empty() {
+                vertices.len() / 3
+            } else {
+                indices.len() / 3
+            };
+            for t in 0..triangles {
+                let (i0, i1, i2) = if indices.is_empty() {
+                    (t * 3, t * 3 + 1, t * 3 + 2)
+                } else {
+                    (indices[t * 3] as usize, indices[t * 3 + 1] as usize, indices[t * 3 + 2] as usize)
+                };
+                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+                    continue;
+                }
+                let world = |v: &Vertex| transform.transform_point(v.position);
+                let project = |p: Vec3| -> Option<(Vec3, f32)> {
+                    let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
+                    if clip.w <= 1.0e-5 {
+                        return None;
+                    }
+                    let inv = 1.0 / clip.w;
+                    let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
+                    let depth = (ndc.z + 1.0) * 0.5;
+                    if !(0.0..=1.0).contains(&depth) {
+                        return None;
+                    }
+                    Some((
+                        Vec3::new(
+                            (ndc.x + 1.0) * 0.5 * size as f32,
+                            (1.0 - ndc.y) * 0.5 * size as f32,
+                            depth,
+                        ),
+                        depth,
+                    ))
+                };
+                let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) =
+                    (project(world(&vertices[i0])), project(world(&vertices[i1])), project(world(&vertices[i2])))
+                else {
+                    continue;
+                };
+                raster_depth_triangle(&mut shadow, s0, s1, s2, [d0, d1, d2]);
+            }
+        });
+    }
+
+    // -- Geometry pass -----------------------------------------------------
+
+    pub fn render_geometry(&self, renderer: &Renderer) {
+        let Some(camera) = renderer.get_camera(0) else {
+            return;
+        };
+        let view_proj = camera.projection_matrix * camera.view_matrix;
+        let mut gbuffer = self.gbuffer.write();
+        gbuffer.clear();
+        let width = gbuffer.width as usize;
+        let height = gbuffer.height as usize;
+
+        renderer.for_each_object(|mesh, material, transform| {
+            let base_color = material.map_or(Vec4::ONE, |m| m.base_color);
+            let roughness = material.map_or(0.5, |m| m.roughness);
+            let metallic = material.map_or(0.0, |m| m.metallic);
+            let mvp = view_proj * transform;
+            let vertices = &mesh.vertex_buffer.vertices;
+            let indices = &mesh.index_buffer.indices;
+            let triangles = if indices.is_empty() {
+                vertices.len() / 3
+            } else {
+                indices.len() / 3
+            };
+
+            for t in 0..triangles {
+                let (i0, i1, i2) = if indices.is_empty() {
+                    (t * 3, t * 3 + 1, t * 3 + 2)
+                } else {
+                    (indices[t * 3] as usize, indices[t * 3 + 1] as usize, indices[t * 3 + 2] as usize)
+                };
+                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+                    continue;
+                }
+                let (Some(p0), Some(p1), Some(p2)) = (
+                    project_vertex(&vertices[i0], &mvp, &transform, width as f32, height as f32),
+                    project_vertex(&vertices[i1], &mvp, &transform, width as f32, height as f32),
+                    project_vertex(&vertices[i2], &mvp, &transform, width as f32, height as f32),
+                ) else {
+                    continue;
+                };
+
+                raster_triangle(width, height, &p0, &p1, &p2, |frag| {
+                    if !gbuffer.depth.test_and_set(frag.x, frag.y, frag.depth) {
+                        return;
+                    }
+                    let albedo = Vec4::new(
+                        base_color.x * frag.color.x,
+                        base_color.y * frag.color.y,
+                        base_color.z * frag.color.z,
+                        roughness,
+                    );
+                    let normal = frag.normal.normalize();
+                    gbuffer.albedo.set(frag.x, frag.y, albedo);
+                    gbuffer.normal.set(
+                        frag.x,
+                        frag.y,
+                        Vec4::new(normal.x, normal.y, normal.z, metallic),
+                    );
+                    gbuffer.position.set(
+                        frag.x,
+                        frag.y,
+                        Vec4::new(frag.world.x, frag.world.y, frag.world.z, 1.0),
+                    );
+                });
+            }
+        });
+    }
+
+    // -- Lighting pass -----------------------------------------------------
+
+    pub fn render_lighting(&self, renderer: &Renderer, use_ssao: bool) {
+        let camera = renderer.get_camera(0);
+        let lights = renderer.get_all_lights();
+        let gbuffer = self.gbuffer.read();
+        let shadow = self.shadow.read();
+        let mut out = self.lighting.write();
+        out.clear(Vec4::ZERO);
+
+        let eye = camera.as_ref().map(|c| c.position).unwrap_or(Vec3::ZERO);
+
+        for y in 0..gbuffer.height {
+            for x in 0..gbuffer.width {
+                let index = (y * gbuffer.width + x) as usize;
+                let depth = gbuffer.depth.depth[index];
+                if depth >= 1.0 {
+                    continue;
+                }
+                let albedo4 = gbuffer.albedo.pixels[index];
+                let normal4 = gbuffer.normal.pixels[index];
+                let position4 = gbuffer.position.pixels[index];
+                let albedo = albedo4.xyz();
+                let roughness = albedo4.w.clamp(0.05, 1.0);
+                let metallic = normal4.w.clamp(0.0, 1.0);
+                let mut normal = normal4.xyz();
+                if normal.length_squared() < 1.0e-6 {
+                    normal = Vec3::UP;
+                } else {
+                    normal = normal.normalize();
+                }
+                let world = position4.xyz();
+                let view = (eye - world).normalize();
+                let shininess =
+                    2.0 / (roughness * roughness * roughness * roughness).max(1.0e-4) - 2.0;
+                let spec_intensity = (0.04 + metallic * 0.5) * shininess / (shininess + 8.0);
+
+                let mut color = albedo * 0.04;
+                for light in &lights {
+                    if !light.enabled {
+                        continue;
+                    }
+                    let (to_light, attenuation) = match light.light_type {
+                        LightType::Directional => ((-light.direction).normalize(), 1.0),
+                        LightType::Point => {
+                            let delta = light.position - world;
+                            let distance = delta.length();
+                            if distance >= light.range || distance < 1.0e-5 {
+                                continue;
+                            }
+                            let falloff = 1.0 - distance / light.range;
+                            (delta / distance, falloff * falloff)
+                        }
+                        LightType::Spot => {
+                            let delta = light.position - world;
+                            let distance = delta.length();
+                            if distance >= light.range || distance < 1.0e-5 {
+                                continue;
+                            }
+                            let direction = delta / distance;
+                            let axis = light.direction.normalize();
+                            let cos_angle = (-direction).dot(&axis);
+                            let outer = light.outer_cone_angle.to_radians().cos();
+                            let inner = light.inner_cone_angle.to_radians().cos();
+                            if cos_angle <= outer {
+                                continue;
+                            }
+                            let cone = ((cos_angle - outer) / (inner - outer).max(1.0e-4)).clamp(0.0, 1.0);
+                            let falloff = 1.0 - distance / light.range;
+                            (direction, falloff * falloff * cone)
+                        }
+                        LightType::Area => continue,
+                    };
+
+                    let n_dot_l = normal.dot(&to_light).max(0.0);
+                    if n_dot_l <= 0.0 {
+                        continue;
+                    }
+                    let shadow_factor = if light.cast_shadows
+                        && light.light_type == LightType::Directional
+                    {
+                        if shadow.is_lit(world + normal * 0.02, light.shadow_bias) {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    if shadow_factor <= 0.0 {
+                        continue;
+                    }
+
+                    let half = (to_light + view).normalize();
+                    let specular = normal.dot(&half).max(0.0).powf(shininess) * spec_intensity;
+
+                    let radiance = light.color * light.intensity * attenuation * shadow_factor;
+                    let contribution = albedo * n_dot_l + Vec3::splat(specular * n_dot_l);
+                    color += Vec3::new(
+                        contribution.x * radiance.x,
+                        contribution.y * radiance.y,
+                        contribution.z * radiance.z,
+                    );
+                }
+
+                if use_ssao {
+                    color = color * ssao(&gbuffer, x, y, depth);
+                }
+                out.pixels[index] = Vec4::new(color.x, color.y, color.z, 1.0);
+            }
+        }
+    }
+
+    // -- Post process ------------------------------------------------------
+
+    pub fn render_post(&self, effects: &[PostProcessEffect]) {
+        let has = |effect: PostProcessEffect| effects.contains(&effect);
+        let lighting = self.lighting.read();
+        let width = lighting.width as usize;
+        let height = lighting.height as usize;
+        let target_width = lighting.width;
+        let target_height = lighting.height;
+
+        // Work in linear HDR until the tone-mapping stage.
+        let mut hdr: Vec<Vec4> = lighting.pixels.clone();
+        drop(lighting);
+
+        if has(PostProcessEffect::Bloom) {
+            let mut post = self.post.write();
+            post.resize(target_width, target_height);
+            build_bloom(&hdr, width, height, &mut post.bloom);
+            // Additive composite of the half-resolution bloom.
+            let bloom = &post.bloom[0];
+            let bloom_width = bloom.width as usize;
+            let bloom_height = bloom.height as usize;
+            for y in 0..height {
+                let row = (y / 2).min(bloom_height - 1) * bloom_width;
+                for x in 0..width {
+                    let bx = (x / 2).min(bloom_width - 1);
+                    hdr[y * width + x] += bloom.pixels[row + bx] * 0.6;
+                }
+            }
+        }
+
+        if has(PostProcessEffect::ChromaticAberration) {
+            let source = hdr.clone();
+            for y in 0..height {
+                for x in 0..width {
+                    let r = source[y * width + x.saturating_sub(1)];
+                    let b = source[y * width + (x + 1).min(width - 1)];
+                    hdr[y * width + x] = Vec4::new(r.x, source[y * width + x].y, b.z, 1.0);
+                }
+            }
+        }
+
+        if has(PostProcessEffect::ToneMapping) {
+            let lut = tonemap_lut();
+            for pixel in &mut hdr {
+                pixel.x = tonemap_from(lut, pixel.x);
+                pixel.y = tonemap_from(lut, pixel.y);
+                pixel.z = tonemap_from(lut, pixel.z);
+                pixel.w = 1.0;
+            }
+        }
+
+        if has(PostProcessEffect::FXAA) {
+            hdr = fxaa(&hdr, width, height);
+        }
+
+        if has(PostProcessEffect::Vignette) {
+            for y in 0..height {
+                for x in 0..width {
+                    let dx = (x as f32 / width as f32 - 0.5) * 2.0;
+                    let dy = (y as f32 / height as f32 - 0.5) * 2.0;
+                    let falloff = (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
+                    hdr[y * width + x] = hdr[y * width + x] * falloff;
+                }
+            }
+        }
+
+        if has(PostProcessEffect::FilmGrain) {
+            for y in 0..height {
+                for x in 0..width {
+                    let n = hash01(x as u32, y as u32) - 0.5;
+                    hdr[y * width + x] += Vec4::splat(n * 0.02);
+                }
+            }
+        }
+
+        let mut post = self.post.write();
+        let final_target = &mut post.final_target;
+        for (dst, src) in final_target.pixels.iter_mut().zip(hdr.iter()) {
+            *dst = Vec4::new(
+                src.x.clamp(0.0, 1.0),
+                src.y.clamp(0.0, 1.0),
+                src.z.clamp(0.0, 1.0),
+                1.0,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rasterisation helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Projected {
+    screen: Vec3,
+    inv_w: f32,
+    world: Vec3,
+    normal: Vec3,
+    color: Vec4,
+}
+
+struct Fragment {
+    x: u32,
+    y: u32,
+    depth: f32,
+    world: Vec3,
+    normal: Vec3,
+    color: Vec4,
+}
+
+fn project_vertex(
+    vertex: &Vertex,
+    mvp: &Mat4,
+    model: &Mat4,
+    width: f32,
+    height: f32,
+) -> Option<Projected> {
+    let world = model.transform_point(vertex.position);
+    let normal = model.transform_vector(vertex.normal).normalize();
+    let clip = *mvp * Vec4::new(vertex.position.x, vertex.position.y, vertex.position.z, 1.0);
+    if clip.w <= 1.0e-5 {
+        return None;
+    }
+    let inv_w = 1.0 / clip.w;
+    let ndc = Vec3::new(clip.x * inv_w, clip.y * inv_w, clip.z * inv_w);
+    if !(-1.0..=1.0).contains(&ndc.z) {
+        return None;
+    }
+    Some(Projected {
+        screen: Vec3::new(
+            (ndc.x + 1.0) * 0.5 * width,
+            (1.0 - ndc.y) * 0.5 * height,
+            (ndc.z + 1.0) * 0.5,
+        ),
+        inv_w,
+        world,
+        normal,
+        color: vertex.color,
+    })
+}
+
+#[inline]
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+fn raster_triangle(
+    width: usize,
+    height: usize,
+    v0: &Projected,
+    v1: &Projected,
+    v2: &Projected,
+    mut fragment: impl FnMut(Fragment),
+) {
+    let (a, mut b, mut c) = (*v0, *v1, *v2);
+    let mut area = edge(
+        a.screen.x, a.screen.y,
+        b.screen.x, b.screen.y,
+        c.screen.x, c.screen.y,
+    );
+    if area < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+        area = -area;
+    }
+    if area < 1.0e-6 {
+        return;
+    }
+
+    let min_x = a.screen.x.min(b.screen.x).min(c.screen.x).floor().max(0.0) as i32;
+    let max_x = a.screen.x.max(b.screen.x).max(c.screen.x).ceil().min(width as f32 - 1.0) as i32;
+    let min_y = a.screen.y.min(b.screen.y).min(c.screen.y).floor().max(0.0) as i32;
+    let max_y = a.screen.y.max(b.screen.y).max(c.screen.y).ceil().min(height as f32 - 1.0) as i32;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let w0 = edge(b.screen.x, b.screen.y, c.screen.x, c.screen.y, px, py);
+            let w1 = edge(c.screen.x, c.screen.y, a.screen.x, a.screen.y, px, py);
+            let w2 = edge(a.screen.x, a.screen.y, b.screen.x, b.screen.y, px, py);
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let b0 = w0 / area;
+            let b1 = w1 / area;
+            let b2 = w2 / area;
+            let depth = b0 * a.screen.z + b1 * b.screen.z + b2 * c.screen.z;
+            if !(0.0..=1.0).contains(&depth) {
+                continue;
+            }
+            let inv_w = b0 * a.inv_w + b1 * b.inv_w + b2 * c.inv_w;
+            if inv_w <= 1.0e-8 {
+                continue;
+            }
+            let denom = 1.0 / inv_w;
+            let world = (a.world * (b0 * a.inv_w)
+                + b.world * (b1 * b.inv_w)
+                + c.world * (b2 * c.inv_w))
+                * denom;
+            let normal = (a.normal * (b0 * a.inv_w)
+                + b.normal * (b1 * b.inv_w)
+                + c.normal * (b2 * c.inv_w))
+                * denom;
+            let color = (a.color * (b0 * a.inv_w)
+                + b.color * (b1 * b.inv_w)
+                + c.color * (b2 * c.inv_w))
+                * denom;
+            fragment(Fragment {
+                x: x as u32,
+                y: y as u32,
+                depth,
+                world,
+                normal,
+                color,
+            });
+        }
+    }
+}
+
+fn raster_depth_triangle(
+    shadow: &mut ShadowMap,
+    s0: Vec3,
+    s1: Vec3,
+    s2: Vec3,
+    depths: [f32; 3],
+) {
+    let (a, mut b, mut c) = (s0, s1, s2);
+    let (da, mut db, mut dc) = (depths[0], depths[1], depths[2]);
+    let mut area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
+    if area < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+        std::mem::swap(&mut db, &mut dc);
+        area = -area;
+    }
+    if area < 1.0e-6 {
+        return;
+    }
+    let size = shadow.size as i32;
+    let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
+    let max_x = a.x.max(b.x).max(c.x).ceil().min(size as f32 - 1.0) as i32;
+    let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
+    let max_y = a.y.max(b.y).max(c.y).ceil().min(size as f32 - 1.0) as i32;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let w0 = edge(b.x, b.y, c.x, c.y, px, py);
+            let w1 = edge(c.x, c.y, a.x, a.y, px, py);
+            let w2 = edge(a.x, a.y, b.x, b.y, px, py);
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let depth = (w0 * da + w1 * db + w2 * dc) / area;
+            shadow.test_and_set(x as u32, y as u32, depth);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Post helpers
+// ---------------------------------------------------------------------------
+
+/// Combined Reinhard + sRGB table over `0..64` HDR, indexed at 1/64 steps.
+/// Indexing by the HDR value avoids the per-channel divide that dominated the
+/// tone-mapping loop.
+fn tonemap_lut() -> &'static [f32; 4096] {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f32; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 4096];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let x = i as f32 / 64.0;
+            *slot = srgb_from(srgb_lut(), x / (1.0 + x));
+        }
+        table
+    })
+}
+
+#[inline(always)]
+fn tonemap_from(lut: &[f32; 4096], x: f32) -> f32 {
+    lut[((x.max(0.0) * 64.0) as usize).min(4095)]
+}
+
+/// 1024-entry sRGB transfer table; `powf` per channel per pixel dominates
+/// otherwise.
+fn srgb_lut() -> &'static [f32; 1024] {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f32; 1024]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 1024];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = (i as f32 / 1023.0).powf(1.0 / 2.2);
+        }
+        table
+    })
+}
+
+#[inline(always)]
+fn srgb_from(lut: &[f32; 1024], x: f32) -> f32 {
+    lut[((x.clamp(0.0, 1.0) * 1023.0) as usize).min(1023)]
+}
+
+fn build_bloom(hdr: &[Vec4], width: usize, height: usize, mips: &mut [RenderTarget]) {
+    // Bright-pass + 2x2 downsample into mip 0.
+    for y in 0..mips[0].height as usize {
+        for x in 0..mips[0].width as usize {
+            let mut acc = Vec4::ZERO;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = (x * 2 + dx).min(width - 1);
+                    let sy = (y * 2 + dy).min(height - 1);
+                    let c = hdr[sy * width + sx];
+                    let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+                    if luma > 1.0 {
+                        acc += c * ((luma - 1.0) / luma);
+                    }
+                }
+            }
+            mips[0].set(x as u32, y as u32, acc * 0.25);
+        }
+    }
+    // Progressive box downsample.
+    for level in 1..mips.len() {
+        let (dst_w, dst_h) = (mips[level].width as usize, mips[level].height as usize);
+        for y in 0..dst_h {
+            for x in 0..dst_w {
+                let mut acc = Vec4::ZERO;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        acc += mips[level - 1].get(
+                            ((x * 2 + dx) as u32).min(mips[level - 1].width - 1),
+                            ((y * 2 + dy) as u32).min(mips[level - 1].height - 1),
+                        );
+                    }
+                }
+                mips[level].set(x as u32, y as u32, acc * 0.25);
+            }
+        }
+    }
+    // Additive upsample back into the larger mips. Each source texel
+    // contributes to the 2x2 block it covers, so the glow actually spreads.
+    for level in (1..mips.len()).rev() {
+        let (src_w, src_h) = (mips[level].width as usize, mips[level].height as usize);
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let src = mips[level].get(x as u32, y as u32) * 0.25;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let tx = (x * 2 + dx) as u32;
+                        let ty = (y * 2 + dy) as u32;
+                        if tx < mips[level - 1].width && ty < mips[level - 1].height {
+                            let dst = mips[level - 1].get(tx, ty);
+                            mips[level - 1].set(tx, ty, dst + src);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fxaa(input: &[Vec4], width: usize, height: usize) -> Vec<Vec4> {
+    let luma = |c: Vec4| c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+    // One luma pass: the edge test otherwise recomputes it five times per pixel.
+    let luma_map: Vec<f32> = input.iter().map(|c| luma(*c)).collect();
+    let mut out = input.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let left = luma_map[y * width + x.saturating_sub(1)];
+            let right = luma_map[y * width + (x + 1).min(width - 1)];
+            let up = luma_map[y.saturating_sub(1) * width + x];
+            let down = luma_map[(y + 1).min(height - 1) * width + x];
+            let centre = luma_map[y * width + x];
+            let lo = left.min(right).min(up).min(down).min(centre);
+            let hi = left.max(right).max(up).max(down).max(centre);
+            if hi - lo > 0.12 {
+                let index = y * width + x;
+                out[index] = (input[y * width + x.saturating_sub(1)]
+                    + input[y * width + (x + 1).min(width - 1)]
+                    + input[y.saturating_sub(1) * width + x]
+                    + input[(y + 1).min(height - 1) * width + x]
+                    + input[index])
+                    * 0.2;
+            }
+        }
+    }
+    out
+}
+
+fn hash01(x: u32, y: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    (h & 0xFFFF) as f32 / 65535.0
+}
+
+fn ssao(gbuffer: &GBuffer, x: u32, y: u32, depth: f32) -> f32 {
+    let offsets = [(2i32, 0), (-2, 0), (0, 2), (0, -2), (2, 2), (-2, -2), (2, -2), (-2, 2)];
+    let mut occluded = 0;
+    for (dx, dy) in offsets {
+        let sx = x as i32 + dx;
+        let sy = y as i32 + dy;
+        if sx < 0 || sy < 0 || sx >= gbuffer.width as i32 || sy >= gbuffer.height as i32 {
+            continue;
+        }
+        let neighbour = gbuffer.depth.depth[sy as usize * gbuffer.width as usize + sx as usize];
+        if neighbour < depth - 0.0025 {
+            occluded += 1;
+        }
+    }
+    (1.0 - 0.055 * occluded as f32).clamp(0.35, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Camera;
+    use crate::light::Light;
+    use crate::material::Material;
+    use crate::mesh::{Mesh, Vertex};
+    use crate::pass::{GeometryPass, LightingPass, PostProcessPass, RenderPass, ShadowPass};
+    use crate::renderer::{RenderConfig, RenderObject};
+
+    fn quad_mesh(half: f32) -> Mesh {
+        let vertex = |x: f32, y: f32| Vertex::new(Vec3::new(x, y, 0.0)).with_normal(Vec3::FORWARD);
+        Mesh::new("quad")
+            .with_vertices(vec![
+                vertex(-half, -half),
+                vertex(half, -half),
+                vertex(half, half),
+                vertex(-half, half),
+            ])
+            .with_indices(vec![0, 1, 2, 0, 2, 3])
+    }
+
+    fn camera() -> Camera {
+        let mut camera =
+            Camera::new_perspective(Vec3::new(0.0, 0.0, 5.0), 60f32.to_radians(), 0.1, 100.0);
+        camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
+        camera.projection_matrix =
+            Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        camera
+    }
+
+    fn scene() -> Renderer {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        let mesh = renderer.register_mesh(quad_mesh(1.0));
+        let material = renderer.register_material(
+            Material::new("red").with_base_color(Vec4::new(1.0, 0.0, 0.0, 1.0)),
+        );
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()).with_material(material));
+        renderer.add_light(
+            Light::new("key", LightType::Directional)
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_color(Vec3::ONE)
+                .with_intensity(1.0)
+                .with_shadows(true),
+        );
+        renderer
+    }
+
+    #[test]
+    fn geometry_pass_fills_the_gbuffer() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        GeometryPass::new().execute(&renderer);
+
+        let gbuffer = frame.gbuffer.read();
+        assert!(gbuffer.occupied() > 100, "occupied {}", gbuffer.occupied());
+        let albedo = gbuffer.albedo.get(32, 32);
+        assert!(albedo.x > 0.9 && albedo.y < 0.05, "albedo {albedo:?}");
+        let normal = gbuffer.normal.get(32, 32);
+        assert!(normal.z > 0.9, "normal {normal:?}");
+        let depth = gbuffer.depth.get(32, 32);
+        assert!(depth > 0.0 && depth < 1.0, "depth {depth}");
+        // Outside the quad the depth stays at the far plane.
+        assert_eq!(gbuffer.depth.get(1, 1), 1.0);
+    }
+
+    #[test]
+    fn shadow_pass_writes_occluder_depth() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        ShadowPass::new(256, 1).execute(&renderer);
+
+        let shadow = frame.shadow.read();
+        assert!(shadow.occluded_fraction() > 0.0);
+        assert!(
+            !shadow.is_lit(Vec3::new(0.0, 0.0, -1.0), 0.002),
+            "a point behind the quad must be shadowed"
+        );
+        assert!(
+            shadow.is_lit(Vec3::new(0.0, 0.0, 1.0), 0.002),
+            "a point between light and quad must be lit"
+        );
+    }
+
+    #[test]
+    fn lighting_pass_shades_a_facing_surface() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        ShadowPass::new(256, 1).execute(&renderer);
+        GeometryPass::new().execute(&renderer);
+        LightingPass::new().execute(&renderer);
+        let lit = frame.lighting.read().get(32, 32);
+        assert!(lit.x > 0.2, "lit pixel {lit:?}");
+
+        // Same scene with the light pointing the other way: only ambient remains.
+        let dark_renderer = scene();
+        dark_renderer.remove_light(0);
+        dark_renderer.add_light(
+            Light::new("back", LightType::Directional)
+                .with_direction(Vec3::new(0.0, 0.0, 1.0))
+                .with_color(Vec3::ONE)
+                .with_intensity(1.0),
+        );
+        let dark_frame = dark_renderer.deferred_frame();
+        GeometryPass::new().execute(&dark_renderer);
+        LightingPass::new().execute(&dark_renderer);
+        let dark = dark_frame.lighting.read().get(32, 32);
+        assert!(dark.x < lit.x * 0.5, "dark {dark:?} vs lit {lit:?}");
+    }
+
+    #[test]
+    fn post_process_tonemaps_hdr_into_range() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        frame
+            .lighting
+            .write()
+            .clear(Vec4::new(8.0, 4.0, 2.0, 1.0));
+
+        let mut post = PostProcessPass::new();
+        post.remove_effect(PostProcessEffect::Bloom);
+        post.remove_effect(PostProcessEffect::FXAA);
+        post.execute(&renderer);
+
+        let pixel = frame.post.read().final_target.get(10, 10);
+        assert!(pixel.x <= 1.0 && pixel.y <= 1.0 && pixel.z <= 1.0);
+        assert!(pixel.x > pixel.y && pixel.y > pixel.z, "ordering lost: {pixel:?}");
+        assert!(pixel.x > 0.5, "HDR 8 should survive tone mapping: {pixel:?}");
+    }
+
+    #[test]
+    fn bloom_spreads_a_bright_pixel() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        {
+            let mut lighting = frame.lighting.write();
+            lighting.clear(Vec4::ZERO);
+            lighting.set(32, 32, Vec4::new(16.0, 16.0, 16.0, 1.0));
+        }
+        let mut post = PostProcessPass::new();
+        post.remove_effect(PostProcessEffect::FXAA);
+        post.execute(&renderer);
+
+        let post = frame.post.read();
+        let centre = post.final_target.get(32, 32).x;
+        let neighbour = post.final_target.get(34, 32).x;
+        let far = post.final_target.get(0, 0).x;
+        assert!(centre > neighbour, "centre {centre} neighbour {neighbour}");
+        assert!(neighbour > far, "bloom must bleed: neighbour {neighbour} far {far}");
+        assert!(post.bloom[0].pixels.iter().any(|p| p.x > 0.0));
+    }
+
+    #[test]
+    fn full_deferred_pipeline_produces_an_image() {
+        let renderer = scene();
+        renderer.add_render_pass(Box::new(ShadowPass::new(256, 1)));
+        renderer.add_render_pass(Box::new(GeometryPass::new()));
+        renderer.add_render_pass(Box::new(LightingPass::new()));
+        renderer.add_render_pass(Box::new(PostProcessPass::new()));
+        renderer.render();
+
+        let frame = renderer.deferred_frame();
+        let post = frame.post.read();
+        assert_eq!(post.final_target.width, 64);
+        assert_eq!(post.final_target.height, 64);
+        let non_black = post
+            .final_target
+            .pixels
+            .iter()
+            .filter(|p| p.x > 0.0 || p.y > 0.0 || p.z > 0.0)
+            .count();
+        assert!(non_black > 100, "non-black pixels {non_black}");
+    }
+
+    #[test]
+    fn disabled_passes_do_not_touch_targets() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        let mut geometry = GeometryPass::new();
+        geometry.set_enabled(false);
+        geometry.execute(&renderer);
+        assert_eq!(frame.gbuffer.read().occupied(), 0);
+    }
+}

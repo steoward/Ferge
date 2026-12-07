@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use parking_lot::RwLock;
+use ow_math::Mat4;
 use crate::camera::Camera;
+use crate::deferred::DeferredFrame;
 use crate::mesh::Mesh;
 use crate::material::Material;
 use crate::light::Light;
@@ -46,13 +49,38 @@ pub struct RenderStats {
     pub fps: f32,
 }
 
+/// One instance of a mesh in the scene.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderObject {
+    pub mesh_id: u32,
+    pub material_id: Option<u32>,
+    pub transform: Mat4,
+}
+
+impl RenderObject {
+    pub fn new(mesh_id: u32, transform: Mat4) -> Self {
+        Self {
+            mesh_id,
+            material_id: None,
+            transform,
+        }
+    }
+
+    pub fn with_material(mut self, material_id: u32) -> Self {
+        self.material_id = Some(material_id);
+        self
+    }
+}
+
 pub struct Renderer {
     config: RenderConfig,
     cameras: RwLock<Vec<Camera>>,
     meshes: RwLock<HashMap<u32, Mesh>>,
     materials: RwLock<HashMap<u32, Material>>,
     lights: RwLock<Vec<Light>>,
+    objects: RwLock<Vec<RenderObject>>,
     render_passes: RwLock<Vec<Box<dyn RenderPass>>>,
+    deferred: RwLock<Option<Arc<DeferredFrame>>>,
     stats: RwLock<RenderStats>,
     next_mesh_id: RwLock<u32>,
     next_material_id: RwLock<u32>,
@@ -66,7 +94,9 @@ impl Renderer {
             meshes: RwLock::new(HashMap::new()),
             materials: RwLock::new(HashMap::new()),
             lights: RwLock::new(Vec::new()),
+            objects: RwLock::new(Vec::new()),
             render_passes: RwLock::new(Vec::new()),
+            deferred: RwLock::new(None),
             stats: RwLock::new(RenderStats::default()),
             next_mesh_id: RwLock::new(0),
             next_material_id: RwLock::new(0),
@@ -186,5 +216,74 @@ impl Renderer {
 
     pub fn render_pass_count(&self) -> usize {
         self.render_passes.read().len()
+    }
+
+    // -- Scene objects -----------------------------------------------------
+
+    /// Adds an instance; returns its index.
+    pub fn add_object(&self, object: RenderObject) -> usize {
+        let mut objects = self.objects.write();
+        objects.push(object);
+        objects.len() - 1
+    }
+
+    pub fn remove_object(&self, index: usize) {
+        self.objects.write().remove(index);
+    }
+
+    pub fn clear_objects(&self) {
+        self.objects.write().clear();
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.objects.read().len()
+    }
+
+    pub fn get_object(&self, index: usize) -> Option<RenderObject> {
+        self.objects.read().get(index).copied()
+    }
+
+    /// Visits every drawable in the scene. When no [`RenderObject`] was added,
+    /// every registered mesh is drawn once with an identity transform and no
+    /// material, which keeps the simple demo path working.
+    pub fn for_each_object<F>(&self, mut f: F)
+    where
+        F: FnMut(&Mesh, Option<&Material>, Mat4),
+    {
+        let objects = self.objects.read();
+        let meshes = self.meshes.read();
+        let materials = self.materials.read();
+        if objects.is_empty() {
+            for mesh in meshes.values() {
+                f(mesh, None, Mat4::identity());
+            }
+        } else {
+            for object in objects.iter() {
+                if let Some(mesh) = meshes.get(&object.mesh_id) {
+                    let material = object.material_id.and_then(|id| materials.get(&id));
+                    f(mesh, material, object.transform);
+                }
+            }
+        }
+    }
+
+    /// Shared deferred targets, sized from the render config. Recreated when
+    /// the config resolution changes.
+    pub fn deferred_frame(&self) -> Arc<DeferredFrame> {
+        let width = self.config.width.max(1);
+        let height = self.config.height.max(1);
+        let shadow_size = self.config.shadow_map_size.max(1);
+        let mut slot = self.deferred.write();
+        if let Some(frame) = slot.as_ref() {
+            if frame.width == width
+                && frame.height == height
+                && frame.shadow.read().size == shadow_size
+            {
+                return Arc::clone(frame);
+            }
+        }
+        let frame = Arc::new(DeferredFrame::new(width, height, shadow_size));
+        *slot = Some(Arc::clone(&frame));
+        frame
     }
 }

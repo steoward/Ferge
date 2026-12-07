@@ -24,6 +24,16 @@ use ow_asset::rsc7::{create_synthetic_rsc7_drawable, Rsc7Drawable};
 use ow_render::mesh::Vertex;
 use ow_render::rasterizer::{FrameBuffer, Rasterizer, ShadingModel};
 use ow_render::texture_streamer::{TextureStreamer, StreamableTexture, TextureId, TextureFormat};
+use ow_render::camera::Camera as DeferredCamera;
+use ow_render::light::{Light as DeferredLight, LightType as DeferredLightType};
+use ow_render::material::Material as DeferredMaterial;
+use ow_render::mesh::Mesh as DeferredMesh;
+use ow_render::pass::{
+    GeometryPass, LightingPass, PostProcessEffect, PostProcessPass, RenderPass, ShadowPass,
+};
+use ow_render::renderer::{
+    RenderConfig as DeferredConfig, RenderObject, Renderer as DeferredRenderer,
+};
 
 struct PositionIntegrator;
 impl System for PositionIntegrator {
@@ -86,6 +96,7 @@ fn main() {
     if want("scripts") { bench_scripts(); }
     if want("jobs") { bench_jobs(); }
     if want("net") { bench_net(); }
+    if want("deferred") { bench_deferred(); }
     if want("audio") { bench_audio(); }
     if want("navigation") { bench_navigation(); }
     if want("texture") { bench_texture_streaming(); }
@@ -547,6 +558,163 @@ fn bench_net() {
     );
     assert_eq!(known.len(), ENTITIES as usize);
     assert!(steady.bytes < initial.bytes);
+}
+
+fn bench_deferred() {
+    bench_section("Deferred Render Pipeline (ow-render)");
+
+    let width = 640u32;
+    let height = 480u32;
+    let renderer = DeferredRenderer::new(DeferredConfig {
+        width,
+        height,
+        shadow_map_size: 1024,
+        ..DeferredConfig::default()
+    });
+
+    let eye = Vec3::new(0.0, 5.0, 12.0);
+    let mut camera = DeferredCamera::new_perspective(eye, 60f32.to_radians(), 0.1, 200.0);
+    camera.view_matrix = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    camera.projection_matrix =
+        Mat4::perspective(60f32.to_radians(), width as f32 / height as f32, 0.1, 200.0);
+    renderer.add_camera(camera);
+
+    let mesh_id = renderer.register_mesh(bench_cube_mesh());
+    let material_id = renderer.register_material(
+        DeferredMaterial::new("bench")
+            .with_base_color(ow_math::Vec4::new(0.8, 0.5, 0.2, 1.0))
+            .with_roughness(0.4)
+            .with_metallic(0.1),
+    );
+    let mut objects = 0;
+    for z in -4..=4 {
+        for x in -4..=4 {
+            let transform = Mat4::identity()
+                .translate(Vec3::new(x as f32 * 1.4, 0.0, z as f32 * 1.4))
+                .scale(Vec3::splat(0.5));
+            renderer.add_object(RenderObject::new(mesh_id, transform).with_material(material_id));
+            objects += 1;
+        }
+    }
+    renderer.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(Vec3::new(-0.4, -1.0, -0.3))
+            .with_color(Vec3::ONE)
+            .with_intensity(1.2)
+            .with_shadows(true),
+    );
+
+    let shadow = ShadowPass::new(1024, 1);
+    let geometry = GeometryPass::new();
+    let lighting = LightingPass::new();
+    let post = PostProcessPass::new();
+
+    let frames = 8u32;
+    let (mut shadow_s, mut geometry_s, mut lighting_s, mut post_s) = (0.0f64, 0.0, 0.0, 0.0);
+    for _ in 0..frames {
+        let t = Instant::now();
+        shadow.execute(&renderer);
+        shadow_s += t.elapsed().as_secs_f64();
+
+        let t = Instant::now();
+        geometry.execute(&renderer);
+        geometry_s += t.elapsed().as_secs_f64();
+
+        let t = Instant::now();
+        lighting.execute(&renderer);
+        lighting_s += t.elapsed().as_secs_f64();
+
+        let t = Instant::now();
+        post.execute(&renderer);
+        post_s += t.elapsed().as_secs_f64();
+    }
+    let frames = frames as f64;
+    let total = shadow_s + geometry_s + lighting_s + post_s;
+    println!(
+        "  Shadow 1024^2               : {:>7.2} ms/frame",
+        shadow_s / frames * 1000.0
+    );
+    println!(
+        "  Geometry {}x{} ({} objects) : {:>7.2} ms/frame",
+        width, height, objects, geometry_s / frames * 1000.0
+    );
+    println!(
+        "  Lighting + SSAO             : {:>7.2} ms/frame",
+        lighting_s / frames * 1000.0
+    );
+    println!(
+        "  Post (bloom/tonemap/FXAA)    : {:>7.2} ms/frame",
+        post_s / frames * 1000.0
+    );
+    println!(
+        "  Total deferred frame        : {:>7.2} ms/frame | {:>6.1} FPS",
+        total / frames * 1000.0,
+        frames / total.max(1.0e-9)
+    );
+
+    for (label, bloom, tonemap, fxaa) in [
+        ("bloom", true, false, false),
+        ("tonemap", false, true, false),
+        ("fxaa", false, false, true),
+        ("all", true, true, true),
+    ] {
+        let mut pass = PostProcessPass::new();
+        if !bloom {
+            pass.remove_effect(PostProcessEffect::Bloom);
+        }
+        if !tonemap {
+            pass.remove_effect(PostProcessEffect::ToneMapping);
+        }
+        if !fxaa {
+            pass.remove_effect(PostProcessEffect::FXAA);
+        }
+        let iterations = 4;
+        let t = Instant::now();
+        for _ in 0..iterations {
+            pass.execute(&renderer);
+        }
+        println!(
+            "  Post {:<22}: {:>7.2} ms/frame",
+            label,
+            t.elapsed().as_secs_f64() / iterations as f64 * 1000.0
+        );
+    }
+    let frame = renderer.deferred_frame();
+    assert!(frame.gbuffer.read().occupied() > 0);
+    assert!(frame.post.read().final_target.pixels.iter().any(|p| p.x > 0.0));
+}
+
+fn bench_cube_mesh() -> DeferredMesh {
+    let corners = [
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(1.0, 1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+    ];
+    let faces: [([usize; 4], Vec3); 6] = [
+        ([0, 1, 2, 3], Vec3::new(0.0, 0.0, -1.0)),
+        ([4, 5, 6, 7], Vec3::new(0.0, 0.0, 1.0)),
+        ([0, 3, 7, 4], Vec3::new(-1.0, 0.0, 0.0)),
+        ([1, 5, 6, 2], Vec3::new(1.0, 0.0, 0.0)),
+        ([0, 4, 5, 1], Vec3::new(0.0, -1.0, 0.0)),
+        ([3, 2, 6, 7], Vec3::new(0.0, 1.0, 0.0)),
+    ];
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (quad, normal) in faces {
+        let base = vertices.len() as u32;
+        for corner in quad {
+            vertices.push(Vertex::new(corners[corner]).with_normal(normal));
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    DeferredMesh::new("bench_cube")
+        .with_vertices(vertices)
+        .with_indices(indices)
 }
 
 fn bench_audio() {

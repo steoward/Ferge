@@ -53,8 +53,13 @@ impl RenderPass for ShadowPass {
         RenderPassType::Shadow
     }
 
-    fn execute(&self, _renderer: &Renderer) {
-        // Shadow map rendering implementation
+    fn execute(&self, renderer: &Renderer) {
+        if !self.enabled {
+            return;
+        }
+        renderer
+            .deferred_frame()
+            .render_shadows(renderer, self.shadow_map_size);
     }
 
     fn is_enabled(&self) -> bool {
@@ -119,8 +124,11 @@ impl RenderPass for GeometryPass {
         RenderPassType::Geometry
     }
 
-    fn execute(&self, _renderer: &Renderer) {
-        // Geometry buffer rendering implementation
+    fn execute(&self, renderer: &Renderer) {
+        if !self.enabled {
+            return;
+        }
+        renderer.deferred_frame().render_geometry(renderer);
     }
 
     fn is_enabled(&self) -> bool {
@@ -185,8 +193,13 @@ impl RenderPass for LightingPass {
         RenderPassType::Lighting
     }
 
-    fn execute(&self, _renderer: &Renderer) {
-        // Lighting calculation implementation
+    fn execute(&self, renderer: &Renderer) {
+        if !self.enabled {
+            return;
+        }
+        renderer
+            .deferred_frame()
+            .render_lighting(renderer, self.use_ssao);
     }
 
     fn is_enabled(&self) -> bool {
@@ -259,8 +272,11 @@ impl RenderPass for PostProcessPass {
         RenderPassType::PostProcess
     }
 
-    fn execute(&self, _renderer: &Renderer) {
-        // Post-processing implementation
+    fn execute(&self, renderer: &Renderer) {
+        if !self.enabled {
+            return;
+        }
+        renderer.deferred_frame().render_post(&self.effects);
     }
 
     fn is_enabled(&self) -> bool {

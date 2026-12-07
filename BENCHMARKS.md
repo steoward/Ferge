@@ -288,5 +288,12 @@ Replication (`benchmark net`, `ow-net`): a 2,000-entity initial sync produced
 32 packets of 54.9 KB in **0.963 ms**; the steady-state delta where every entity
 moved and half changed health produced 33.4 KB in **1.184 ms**.
 
+Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
+shadow map, pure CPU software rendering): shadow **10.6 ms**, geometry **10.0 ms**,
+lighting + SSAO **15.2 ms**, post (bloom/tonemap/FXAA) **28.5 ms**, for a total of
+**64.2 ms/frame (15.6 FPS)**. RAGE performs the equivalent stages on the GPU, so
+these numbers describe the software path's headroom, not a like-for-like GPU
+comparison.
+
 
 

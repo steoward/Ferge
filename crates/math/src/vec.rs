@@ -189,6 +189,10 @@ impl Vec4 {
     pub const ZERO: Self = Self::new(0.0, 0.0, 0.0, 0.0);
     pub const ONE: Self = Self::new(1.0, 1.0, 1.0, 1.0);
 
+    pub const fn splat(value: f32) -> Self {
+        Self::new(value, value, value, value)
+    }
+
     pub fn xyz(&self) -> Vec3 {
         Vec3::new(self.x, self.y, self.z)
     }
