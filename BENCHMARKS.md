@@ -279,3 +279,9 @@ Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective
 The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
 contact, and `gjk` alone takes 107-136 ns depending on the shape.
 
+The job system was measured separately with `benchmark jobs`: 20,000,000
+integer-mixing operations took **48.39 ms** sequentially and **14.13 ms** on 7
+workers (**3.42x** speedup; the host exposes 8 logical CPUs, so this is
+consistent with a 4-core/8-thread part rather than a scaling failure).
+
+

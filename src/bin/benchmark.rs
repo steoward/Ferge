@@ -1,6 +1,8 @@
 use std::time::Instant;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use ow_math::{Mat4, Quat, Transform, Vec3};
 use ow_memory::pool::Pool;
 use ow_ecs::world::World;
@@ -79,6 +81,7 @@ fn main() {
     if want("streaming") { bench_streaming(); }
     if want("atmosphere") { bench_atmosphere(); }
     if want("scripts") { bench_scripts(); }
+    if want("jobs") { bench_jobs(); }
     if want("audio") { bench_audio(); }
     if want("navigation") { bench_navigation(); }
     if want("texture") { bench_texture_streaming(); }
@@ -418,6 +421,53 @@ fn bench_scripts() {
         us_per_tick * 1000.0,
         frames as f64 / el
     );
+}
+
+fn bench_jobs() {
+    bench_section("Job System & Parallel For (ow-platform)");
+
+    // Enough mixing rounds that the work is compute-bound, not atomic-bound.
+    fn mix(mut x: u64) -> u64 {
+        for _ in 0..4 {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 29;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        }
+        x
+    }
+
+    const WORK: usize = 20_000_000;
+    const CHUNKS: usize = 20_000;
+    const PER: usize = WORK / CHUNKS;
+
+    let t0 = Instant::now();
+    let mut sequential = 0u64;
+    for i in 0..WORK {
+        sequential = sequential.wrapping_add(mix(i as u64));
+    }
+    let seq = t0.elapsed().as_secs_f64();
+    print_result("Sequential integer mixing", WORK, seq);
+
+    let pool = ow_platform::ThreadPool::with_available_parallelism();
+    let total = Arc::new(AtomicU64::new(0));
+    let acc = Arc::clone(&total);
+    let t0 = Instant::now();
+    pool.parallel_for(CHUNKS, move |chunk| {
+        let mut local = 0u64;
+        for i in chunk * PER..(chunk + 1) * PER {
+            local = local.wrapping_add(mix(i as u64));
+        }
+        acc.fetch_add(local, Ordering::Relaxed);
+    });
+    let par = t0.elapsed().as_secs_f64();
+    print_result("parallel_for integer mixing", WORK, par);
+    println!(
+        "  {} workers                       : {:>6.2}x speedup",
+        pool.worker_count(),
+        seq / par.max(1e-9)
+    );
+    assert_eq!(sequential, total.load(Ordering::Relaxed));
 }
 
 fn bench_audio() {

@@ -155,7 +155,7 @@ All code in this repository was authored from scratch in Rust.
 | `ow-asset` | glTF 2.0 & binary GLB container loader, JSON parser, clean-room RPFv7 archive reader, RAGE-style virtual filesystem |
 | `ow-gameplay` | Character controller, 4-wheel vehicle physics (transmission & slip), weapons, AI, cooperative script fibers |
 | `ow-world` | World streaming with predictive velocity caching, 24h day/night, dynamic weather, orbit camera rig, ambient population & traffic, grid navigation/A* |
-| `ow-platform` | Cross-platform windowing, thread pool, filesystem, timers, dynamic libraries |
+| `ow-platform` | Cross-platform windowing, parallel job system (joinable jobs + parallel-for), filesystem, timers, dynamic libraries |
 
 ## Build & Verify
 
@@ -245,6 +245,7 @@ python tools/blender_mcp/smoke_test.py
 9. **Grid Navigation & A\***: Walkable-cell navmesh layer with traversal costs, eight-connected A* using an octile heuristic, diagonal corner-cut rejection, blocked-endpoint snapping, and line-of-sight string-pulling for compact waypoint paths.
 10. **RAGE-Style Virtual Filesystem**: Overlay mounts for virtual roots (`common:/`, `platform:/`, `update:/`, `audio:/`, `assets:/`, ...) with update/DLC shadowing, separator normalization, traversal rejection, Windows-style case-insensitive fallback and merged directory listings.
 11. **Verlet Cloth & Rope**: Position-based cloth sheet with structural/shear/bend constraints, pinning, gravity, wind, per-particle AABB collision and substepped integration, plus a one-dimensional rope chain sharing the same distance solver.
+12. **Parallel Job System**: Persistent worker pool with joinable job handles and a blocking `parallel_for` that lets the calling thread participate, with nested-call detection that runs inner loops inline instead of deadlocking a saturated pool.
 
 ---
 

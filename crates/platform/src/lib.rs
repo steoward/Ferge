@@ -15,7 +15,7 @@ pub use window::{
 };
 pub use window::vkeys::*;
 pub use filesystem::{FileSystem, FileHandle, FileMode, SeekOrigin};
-pub use thread::ThreadPool;
+pub use thread::{JobHandle, ThreadPool};
 pub use time::Timer;
 pub use pacing::{FrameCap, FramePacer, FrameTiming, PacerConfig, PacerStats};
 pub use settings::{
