@@ -63,6 +63,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 let v = it.next().ok_or("--screenshot needs a path")?;
                 opts.screenshot = Some(PathBuf::from(v));
             }
+            "--shot-every" => opts.shot_every = Some(next_u64(&mut it, "--shot-every")?),
+            "--shot-prefix" => {
+                let v = it.next().ok_or("--shot-prefix needs a path")?;
+                opts.shot_prefix = Some(PathBuf::from(v));
+            }
             "--smoke" => opts.smoke = true,
             "--no-audio" | "--mute" => opts.no_audio = true,
             "--splash" => opts.splash = true,
@@ -77,6 +82,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                     opts.assets = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--screenshot=") {
                     opts.screenshot = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--shot-every=") {
+                    opts.shot_every = Some(v.parse().map_err(|_| format!("bad --shot-every={v}"))?);
+                } else if let Some(v) = other.strip_prefix("--shot-prefix=") {
+                    opts.shot_prefix = Some(PathBuf::from(v));
                 } else {
                     return Err(format!("unknown argument `{other}`"));
                 }
@@ -114,6 +123,8 @@ OPTIONS:
     --frames N           Run exactly N fixed 60 Hz frames, then exit
     --smoke              Play the scripted mission and validate the result
     --screenshot PATH    Write a BMP of the final frame
+    --shot-every N       Capture a frame every N frames (needs --shot-prefix)
+    --shot-prefix PATH   Base path for periodic captures (PATH_00000.bmp)
     --no-audio           Start muted
     --splash             Show the title card before the mission
     -h, --help           Show this help

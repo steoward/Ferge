@@ -46,6 +46,10 @@ pub struct Options {
     pub no_audio: bool,
     /// Show the title card before the mission starts.
     pub splash: bool,
+    /// Capture a frame every N frames (debug/observation).
+    pub shot_every: Option<u64>,
+    /// Base path for periodic captures (`<prefix>_<frame>.bmp`).
+    pub shot_prefix: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -59,6 +63,8 @@ impl Default for Options {
             screenshot: None,
             no_audio: false,
             splash: false,
+            shot_every: None,
+            shot_prefix: None,
         }
     }
 }
@@ -84,6 +90,8 @@ pub struct App {
 
     smoke: Option<SmokeRun>,
     pending_shot: Option<PathBuf>,
+    shot_every: Option<u64>,
+    shot_prefix: Option<PathBuf>,
     exit_requested: bool,
     print_fps: bool,
     menu: PauseMenu,
@@ -180,6 +188,8 @@ impl App {
             last_frame: Instant::now(),
             smoke,
             pending_shot: None,
+            shot_every: opts.shot_every,
+            shot_prefix: opts.shot_prefix.clone(),
             exit_requested: false,
             print_fps: opts.frames.is_none() && !opts.smoke,
             menu,
@@ -239,10 +249,13 @@ impl App {
         }
 
         // One final frame so a screenshot requested on the last simulated frame
-        // is captured even when the frame budget ran out first.
-        if let Some(path) = opts.screenshot.clone() {
-            self.pending_shot = Some(path);
-            self.step(&PlayerInput::default());
+        // is captured even when the frame budget ran out first. A smoke run
+        // already wrote its own screenshot, so do not overwrite it.
+        if self.smoke.is_none() {
+            if let Some(path) = opts.screenshot.clone() {
+                self.pending_shot = Some(path);
+                self.step(&PlayerInput::default());
+            }
         }
 
         if let Some(smoke) = self.smoke.take() {
@@ -381,6 +394,16 @@ impl App {
         };
         if let Some(path) = requested {
             self.capture(&path, w, h);
+        }
+
+        // Periodic observation captures for playing/debugging the mission.
+        if let (Some(prefix), Some(every)) = (&self.shot_prefix, self.shot_every) {
+            if every > 0 && self.frames.is_multiple_of(every) {
+                let stem = prefix.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
+                let ext = prefix.extension().and_then(|s| s.to_str()).unwrap_or("bmp");
+                let path = prefix.with_file_name(format!("{stem}_{:05}.{ext}", self.frames));
+                self.capture(&path, w, h);
+            }
         }
 
         self.window.swap_buffers();
