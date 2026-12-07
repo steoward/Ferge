@@ -5,6 +5,7 @@ pub mod shader;
 pub mod light;
 pub mod renderer;
 pub mod deferred;
+pub mod gpu_deferred;
 pub mod pass;
 pub mod texture_streamer;
 pub mod particles;

@@ -98,7 +98,9 @@ fn main() {
     if want("jobs") { bench_jobs(); }
     if want("net") { bench_net(); }
     if want("transport") { bench_transport(); }
-    if want("deferred") { bench_deferred(); }
+    let mut deferred_cpu_ms = 0.0;
+    if want("deferred") { deferred_cpu_ms = bench_deferred(); }
+    if want("gpu") || want("deferred") { bench_deferred_gpu(deferred_cpu_ms); }
     if want("audio") { bench_audio(); }
     if want("navigation") { bench_navigation(); }
     if want("texture") { bench_texture_streaming(); }
@@ -609,7 +611,7 @@ fn bench_transport() {
     );
 }
 
-fn bench_deferred() {
+fn bench_deferred() -> f64 {
     bench_section("Deferred Render Pipeline (ow-render)");
 
     let width = 640u32;
@@ -731,6 +733,91 @@ fn bench_deferred() {
     let frame = renderer.deferred_frame();
     assert!(frame.gbuffer.read().occupied() > 0);
     assert!(frame.post.read().final_target.pixels.iter().any(|p| p.x > 0.0));
+    total / frames * 1000.0
+}
+
+fn bench_deferred_gpu(cpu_total_ms: f64) {
+    bench_section("Deferred Render Pipeline - GPU (ow-render / OpenGL)");
+
+    let window = match ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+        title: "Ferge GPU benchmark".to_string(),
+        width: 640,
+        height: 480,
+        visible: false,
+        ..ow_platform::WindowConfig::default()
+    }) {
+        Ok(window) => window,
+        Err(e) => {
+            println!("  GPU context unavailable: {e}");
+            return;
+        }
+    };
+    if let Err(e) = window.init_gl_context() {
+        println!("  GPU context unavailable: {e}");
+        return;
+    }
+    let gpu = match ow_render::gpu_deferred::GpuDeferred::new(640, 480) {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            println!("  GPU pipeline unavailable: {e}");
+            return;
+        }
+    };
+
+    let mesh = bench_cube_mesh();
+    let vertices = mesh.vertex_buffer.vertices;
+    let indices = mesh.index_buffer.indices;
+    let mut transforms = Vec::new();
+    for z in -4..=4 {
+        for x in -4..=4 {
+            transforms.push(
+                Mat4::identity()
+                    .translate(Vec3::new(x as f32 * 1.4, 0.0, z as f32 * 1.4))
+                    .scale(Vec3::splat(0.5)),
+            );
+        }
+    }
+    let objects: Vec<(&[Vertex], &[u32], Mat4)> = transforms
+        .iter()
+        .map(|transform| (vertices.as_slice(), indices.as_slice(), *transform))
+        .collect();
+    let eye = Vec3::new(0.0, 5.0, 12.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = Mat4::perspective(60f32.to_radians(), 640.0 / 480.0, 0.1, 200.0);
+    let light_dir = Vec3::new(-0.4, -1.0, -0.3).normalize();
+
+    for _ in 0..3 {
+        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye);
+    }
+    gpu.finish();
+
+    let frames = 16;
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye);
+    }
+    gpu.finish();
+    let gpu_ms = t0.elapsed().as_secs_f64() / frames as f64 * 1000.0;
+
+    println!(
+        "  640x480 deferred ({} objects): {:>7.2} ms/frame | {:>8.0} FPS",
+        objects.len(),
+        gpu_ms,
+        1000.0 / gpu_ms.max(1e-6)
+    );
+    if cpu_total_ms > 0.0 {
+        println!(
+            "  software reference          : {:>7.2} ms/frame | speedup {:>5.1}x",
+            cpu_total_ms,
+            cpu_total_ms / gpu_ms.max(1e-6)
+        );
+    }
+    let pixel = gpu.read_pixel(320, 240);
+    println!("  centre pixel RGBA           : {pixel:?}");
+    assert!(
+        pixel.iter().any(|channel| *channel != 0),
+        "GPU frame should not be black"
+    );
 }
 
 fn bench_cube_mesh() -> DeferredMesh {

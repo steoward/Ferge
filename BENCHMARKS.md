@@ -291,6 +291,13 @@ Replication (`benchmark net`, `ow-net`): a 2,000-entity initial sync produced
 32 packets of 54.9 KB in **0.963 ms**; the steady-state delta where every entity
 moved and half changed health produced 33.4 KB in **1.184 ms**.
 
+GPU deferred path (`benchmark gpu`, `ow-render::gpu_deferred`, OpenGL 4.6 on a
+hidden 640x480 window): an MRT G-buffer, full-screen lighting shader and
+tone-map/post pass over the same 81-object scene run in **4.0 ms/frame
+(248 FPS)**, against the software reference's 25-37 ms in the same runs
+(**6-9x**). The software rasterizer remains the reference implementation; the
+GPU path is what moves the deferred stages off the CPU.
+
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
 shadow map, pure CPU software rendering): shadow **4.2 ms**, geometry **4.6 ms**,
 lighting + SSAO **5.0 ms**, post (bloom/tonemap/FXAA) **11.1 ms**, for a total of
