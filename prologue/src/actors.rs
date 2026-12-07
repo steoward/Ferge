@@ -9,7 +9,7 @@ use crate::assets::AssetLibrary;
 use crate::collision::{self, Capsule};
 use crate::geom::MeshBuf;
 use crate::level::{Level, MarkerKind};
-use crate::skinned::{clip_for_actor, AnimState};
+use crate::skinned::{clip_for_actor, AnimState, LayeredPose};
 use crate::weapons::{has_los, Rng};
 
 pub const PLAYER_RADIUS: f32 = 0.35;
@@ -58,6 +58,8 @@ pub struct Actor {
     pub anim_clock: f32,
     /// Cross-fade between the previous and the desired skinned clip.
     pub anim: AnimState,
+    /// 0..1 fade of the additive aim overlay.
+    pub aim_blend: f32,
     /// Time until the next AI decision / shot.
     pub cooldown: f32,
     /// Where this actor is trying to go (AI).
@@ -98,6 +100,7 @@ impl Actor {
             phase: 0.0,
             anim_clock: 0.0,
             anim: AnimState::default(),
+            aim_blend: 0.0,
             cooldown: 0.0,
             target: None,
             aim_yaw: yaw,
@@ -160,6 +163,12 @@ impl Actor {
             self.anim.set_target(clip);
             self.anim.update(dt);
         }
+        let aim_target = if matches!(self.state, ActorState::Aim | ActorState::Shoot) {
+            1.0
+        } else {
+            0.0
+        };
+        self.aim_blend += (aim_target - self.aim_blend) * (dt * 10.0).min(1.0);
         self.flash = (self.flash - dt).max(0.0);
         self.flinch = (self.flinch - dt).max(0.0);
         self.cooldown = (self.cooldown - dt).max(0.0);
@@ -218,14 +227,30 @@ impl Actor {
         }
         if let Some(library) = skinned.as_mut() {
             if let Some(model) = library.skinned_character_mut() {
-                let weights = self.anim.weights();
-                if model.append_blended(
+                let base = self.anim.weights();
+                // Aim is an additive upper-body overlay on top of locomotion;
+                // the trooper's base clip already *is* the stance.
+                let additive = if self.aim_blend > 0.01
+                    && self.model != "police_trooper"
+                    && model.has_clip("trooper_stance")
+                {
+                    Some(("trooper_stance", self.aim_blend))
+                } else {
+                    None
+                };
+                let pose = LayeredPose {
+                    base: &base,
+                    upper: &[],
+                    upper_weight: 0.0,
+                    additive,
+                };
+                if model.append_layered(
                     out,
                     self.feet,
                     self.yaw,
                     self.tint,
                     self.anim_clock,
-                    &weights,
+                    &pose,
                 ) {
                     return true;
                 }

@@ -156,7 +156,9 @@ src/
 هيكليًا، والباقي يبقى إجرائيًا؛ وغياب الأصول يعيد الحركة الإجرائية بالكامل.
 يحمل `SkinnedModel` عدة مقاطع على الهيكل نفسه، و`AnimState` يمزج بين مقطعين
 بـcross-fade زمني (smoothstep) قبل تنفيذ skinning واحد، فينتقل المشي/الجري/التصويب
-بسلاسة بدل القفز بين الوضعيات.
+بسلاسة بدل القفز بين الوضعيات. فوق ذلك يدعم `append_layered` طبقات: قناع عظام
+للجزء العلوي/السفلي (مع وزن نصف على عظمة العمود الفقري لتفادي القطع الحاد)،
+وOverlay إضافي للتصويب يُطبَّق على العظام العلوية فقط نسبةً إلى وضعية الربط.
 
 ---
 
@@ -281,7 +283,10 @@ existing dynamic draw path. Only the nearest four actors (within 60 m) are
 skinned; the rest stay procedural, and missing assets fall back completely.
 A `SkinnedModel` holds several clips on one skeleton and `AnimState` cross-fades
 between two of them (smoothstep) before a single skinning pass, so
-walk/run/aim transitions are continuous instead of snapping.
+walk/run/aim transitions are continuous instead of snapping. `append_layered`
+adds layers on top: an upper/lower-body bone mask (half weight on the spine seam
+to avoid a hard crease) and an additive aim overlay applied only to upper-body
+bones, relative to the bind pose.
 
 ## Tests
 

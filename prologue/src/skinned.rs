@@ -28,6 +28,111 @@ use ow_render::mesh::Vertex;
 use crate::actors::{Actor, ActorState};
 use crate::geom::MeshBuf;
 
+/// Per-bone weights in `0..=1`. Used to confine a layer to part of the body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoneMask {
+    pub weights: Vec<f32>,
+}
+
+impl BoneMask {
+    pub fn new(bone_count: usize) -> Self {
+        Self {
+            weights: vec![0.0; bone_count],
+        }
+    }
+
+    /// Matches `predicate` and every descendant of a matching bone.
+    pub fn from_skeleton(skeleton: &Skeleton, predicate: impl Fn(&str) -> bool) -> Self {
+        let mut mask = Self::new(skeleton.len());
+        let mut stack: Vec<usize> = Vec::new();
+        for (index, bone) in skeleton.bones.iter().enumerate() {
+            if predicate(&bone.name) {
+                stack.push(index);
+            }
+        }
+        while let Some(index) = stack.pop() {
+            // The seam bone is half weighted so the split is not a hard crease.
+            mask.weights[index] = mask.weights[index].max(0.5);
+            for child in skeleton.children(index) {
+                if mask.weights[child] < 1.0 {
+                    mask.weights[child] = 1.0;
+                    stack.push(child);
+                }
+            }
+        }
+        mask
+    }
+
+    /// Everything from the spine upward (spine, neck, head, arms, hands).
+    pub fn upper_body(skeleton: &Skeleton) -> Self {
+        let mut mask = Self::new(skeleton.len());
+        let Some(spine) = skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.to_ascii_lowercase().contains(":spine"))
+        else {
+            return mask;
+        };
+        // Half weight on the seam bone, full weight on everything above it.
+        mask.weights[spine] = 0.5;
+        let mut stack: Vec<usize> = skeleton.children(spine);
+        while let Some(index) = stack.pop() {
+            mask.weights[index] = 1.0;
+            stack.extend(skeleton.children(index));
+        }
+        mask
+    }
+
+    pub fn lower_body(skeleton: &Skeleton) -> Self {
+        let upper = Self::upper_body(skeleton);
+        Self {
+            weights: upper.weights.iter().map(|w| 1.0 - w).collect(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.weights.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.weights.is_empty()
+    }
+
+    pub fn weight(&self, bone: usize) -> f32 {
+        self.weights.get(bone).copied().unwrap_or(0.0)
+    }
+
+    pub fn set_weight(&mut self, bone: usize, weight: f32) {
+        if let Some(slot) = self.weights.get_mut(bone) {
+            *slot = weight.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// One frame of layered animation.
+#[derive(Debug, Clone, Copy)]
+pub struct LayeredPose<'a> {
+    /// Full-body base clips, e.g. locomotion.
+    pub base: &'a [(&'a str, f32)],
+    /// Clips that replace the upper body only.
+    pub upper: &'a [(&'a str, f32)],
+    /// Weight of the upper-body override.
+    pub upper_weight: f32,
+    /// Additive aim overlay: clip name and weight.
+    pub additive: Option<(&'a str, f32)>,
+}
+
+impl<'a> Default for LayeredPose<'a> {
+    fn default() -> Self {
+        Self {
+            base: &[],
+            upper: &[],
+            upper_weight: 0.0,
+            additive: None,
+        }
+    }
+}
+
 /// One skinned character with a set of named clips, ready to render.
 pub struct SkinnedModel {
     pub name: String,
@@ -39,6 +144,8 @@ pub struct SkinnedModel {
     pub indices: Vec<u32>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
+    /// Weights confining a layer to the upper body.
+    upper_mask: BoneMask,
     scratch_model: Vec<Transform>,
     scratch_matrices: Vec<Mat4>,
     scratch_positions: Vec<Vec3>,
@@ -206,6 +313,7 @@ impl SkinnedModel {
         if skeleton.len() < 4 || !skeleton.is_valid() {
             return Err("recovered skeleton is degenerate".into());
         }
+        let upper_mask = BoneMask::upper_body(&skeleton);
 
         // Explicit inverse bind matrices from the skin accessor.
         if let Some(accessor) = skin_def.inverse_bind_matrices {
@@ -284,6 +392,7 @@ impl SkinnedModel {
             indices,
             bounds_min,
             bounds_max,
+            upper_mask,
             scratch_model: Vec::with_capacity(bones),
             scratch_matrices: Vec::with_capacity(bones),
             scratch_positions: vec![Vec3::ZERO; vertex_count],
@@ -356,43 +465,13 @@ impl SkinnedModel {
         time: f32,
         weights: &[(&str, f32)],
     ) -> bool {
-        let bones = self.skeleton.len();
-        if self.scratch_locals.len() != bones {
-            self.scratch_locals = vec![Transform::identity(); bones];
-            self.scratch_weights = vec![0.0; bones];
-        }
-        self.scratch_locals.fill(Transform::identity());
-        self.scratch_weights.fill(0.0);
-
-        let mut total = 0.0;
-        for (clip_name, weight) in weights {
-            let weight = weight.max(0.0);
-            if weight <= 0.0 {
-                continue;
-            }
-            let Some(clip) = self.clips.get(*clip_name) else {
-                continue;
-            };
-            total += weight;
-            let sample = clip.sample(time, bones);
-            for bone in 0..bones {
-                let incoming = sample.locals[bone];
-                let accumulated = self.scratch_weights[bone];
-                let denominator = accumulated + weight;
-                let t = if denominator > 0.0 {
-                    weight / denominator
-                } else {
-                    0.0
-                };
-                let current = self.scratch_locals[bone];
-                self.scratch_locals[bone] = Transform::new(
-                    current.position.lerp(&incoming.position, t),
-                    current.rotation.slerp(&incoming.rotation, t),
-                    current.scale.lerp(&incoming.scale, t),
-                );
-                self.scratch_weights[bone] = denominator;
-            }
-        }
+        let total = blend_clip_weights(
+            &self.clips,
+            weights,
+            time,
+            &mut self.scratch_locals,
+            &mut self.scratch_weights,
+        );
         if total <= 0.0 {
             return false;
         }
@@ -411,6 +490,89 @@ impl SkinnedModel {
         clip: &str,
     ) -> bool {
         self.append_blended(out, feet, yaw, tint, time, &[(clip, 1.0)])
+    }
+
+    pub fn upper_body_mask(&self) -> &BoneMask {
+        &self.upper_mask
+    }
+
+    /// Evaluates a layered pose: a full-body base, an optional upper-body
+    /// override confined by the bone mask, and an optional additive aim
+    /// overlay (also masked to the upper body), then skins once.
+    pub fn append_layered(
+        &mut self,
+        out: &mut MeshBuf,
+        feet: Vec3,
+        yaw: f32,
+        tint: Vec4,
+        time: f32,
+        pose: &LayeredPose,
+    ) -> bool {
+        let bones = self.skeleton.len();
+        let mut base = vec![Transform::identity(); bones];
+        let mut accumulator = vec![0.0f32; bones];
+        if blend_clip_weights(&self.clips, pose.base, time, &mut base, &mut accumulator) <= 0.0 {
+            return false;
+        }
+
+        // Upper-body override: replace part of the base pose.
+        if pose.upper_weight > 0.0 && !pose.upper.is_empty() {
+            let mut upper = vec![Transform::identity(); bones];
+            let mut upper_acc = vec![0.0f32; bones];
+            if blend_clip_weights(&self.clips, pose.upper, time, &mut upper, &mut upper_acc) > 0.0 {
+                for (bone, slot) in base.iter_mut().enumerate() {
+                    let w = (self.upper_mask.weight(bone) * pose.upper_weight).clamp(0.0, 1.0);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let target = upper[bone];
+                    *slot = Transform::new(
+                        slot.position.lerp(&target.position, w),
+                        slot.rotation.slerp(&target.rotation, w),
+                        slot.scale.lerp(&target.scale, w),
+                    );
+                }
+            }
+        }
+
+        // Additive aim overlay: bind-relative offset added on masked bones.
+        if let Some((clip_name, weight)) = pose.additive {
+            let weight = weight.clamp(0.0, 1.0);
+            if weight > 0.0 {
+                if let Some(clip) = self.clips.get(clip_name) {
+                    let sample = clip.sample(time, bones);
+                    for (bone, slot) in base.iter_mut().enumerate() {
+                        let w = (self.upper_mask.weight(bone) * weight).clamp(0.0, 1.0);
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let reference = self.skeleton.bones[bone].bind_local;
+                        let target = sample.locals[bone];
+
+                        let position_offset = target.position - reference.position;
+                        let rotation_offset = target.rotation * reference.rotation.conjugate();
+                        let scale_offset = Vec3::new(
+                            target.scale.x / reference.scale.x.max(1.0e-6),
+                            target.scale.y / reference.scale.y.max(1.0e-6),
+                            target.scale.z / reference.scale.z.max(1.0e-6),
+                        );
+
+                        slot.position += position_offset * w;
+                        let rotation = Quat::IDENTITY.slerp(&rotation_offset, w);
+                        slot.rotation = (slot.rotation * rotation).normalize();
+                        slot.scale = Vec3::new(
+                            slot.scale.x * (1.0 + (scale_offset.x - 1.0) * w),
+                            slot.scale.y * (1.0 + (scale_offset.y - 1.0) * w),
+                            slot.scale.z * (1.0 + (scale_offset.z - 1.0) * w),
+                        );
+                    }
+                }
+            }
+        }
+
+        self.scratch_locals.copy_from_slice(&base);
+        self.append_from_locals(out, feet, yaw, tint);
+        true
     }
 
     fn append_from_locals(&mut self, out: &mut MeshBuf, feet: Vec3, yaw: f32, tint: Vec4) {
@@ -479,6 +641,50 @@ pub fn clip_for_actor(actor: &Actor) -> Option<&'static str> {
             }
         }
     }
+}
+
+/// Weighted blend of clip poses into `out`, normalising incrementally so the
+/// order of the weights does not matter. Returns the total weight of the clips
+/// that actually existed.
+fn blend_clip_weights(
+    clips: &HashMap<String, AnimationClip>,
+    weights: &[(&str, f32)],
+    time: f32,
+    out: &mut [Transform],
+    accumulator: &mut [f32],
+) -> f32 {
+    out.fill(Transform::identity());
+    accumulator.fill(0.0);
+    let mut total = 0.0;
+    for (clip_name, weight) in weights {
+        let weight = weight.max(0.0);
+        if weight <= 0.0 {
+            continue;
+        }
+        let Some(clip) = clips.get(*clip_name) else {
+            continue;
+        };
+        total += weight;
+        let sample = clip.sample(time, out.len());
+        for bone in 0..out.len() {
+            let incoming = sample.locals[bone];
+            let accumulated = accumulator[bone];
+            let denominator = accumulated + weight;
+            let t = if denominator > 0.0 {
+                weight / denominator
+            } else {
+                0.0
+            };
+            let current = out[bone];
+            out[bone] = Transform::new(
+                current.position.lerp(&incoming.position, t),
+                current.rotation.slerp(&incoming.rotation, t),
+                current.scale.lerp(&incoming.scale, t),
+            );
+            accumulator[bone] = denominator;
+        }
+    }
+    total
 }
 
 fn build_clip(
@@ -849,5 +1055,153 @@ mod tests {
             &[("does_not_exist", 1.0)]
         ));
         assert!(out.verts.is_empty());
+    }
+
+    // -- Layered blending --------------------------------------------------
+
+    fn bone_named(model: &SkinnedModel, needle: &str) -> usize {
+        let needle = needle.to_ascii_lowercase();
+        model
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.to_ascii_lowercase().contains(&needle))
+            .unwrap_or_else(|| panic!("no bone matching {needle}"))
+    }
+
+    fn quat_close(a: Quat, b: Quat, tolerance: f32) -> bool {
+        let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        dot.abs() > 1.0 - tolerance
+    }
+
+    fn transform_close(a: &Transform, b: &Transform, tolerance: f32) -> bool {
+        (a.position - b.position).length() < tolerance
+            && (a.scale - b.scale).length() < tolerance
+            && quat_close(a.rotation, b.rotation, tolerance)
+    }
+
+    fn quat_angle(a: Quat, b: Quat) -> f32 {
+        let dot = (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs().min(1.0);
+        2.0 * dot.acos()
+    }
+
+    fn pose_locals(
+        model: &mut SkinnedModel,
+        weights: &[(&str, f32)],
+        time: f32,
+    ) -> Vec<Transform> {
+        let mut out = MeshBuf::new();
+        assert!(model.append_blended(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            time,
+            weights
+        ));
+        model.scratch_locals.clone()
+    }
+
+    #[test]
+    fn bone_mask_splits_upper_from_lower() {
+        let Some(model) = load_local() else { return };
+        let upper = BoneMask::upper_body(&model.skeleton);
+        let lower = BoneMask::lower_body(&model.skeleton);
+        let spine = bone_named(&model, ":spine");
+        let foot = bone_named(&model, "foot");
+        assert!(upper.weight(spine) >= 0.5);
+        assert_eq!(upper.weight(foot), 0.0);
+        assert!(lower.weight(foot) >= 0.5);
+        for i in 0..model.skeleton.len() {
+            assert!((upper.weight(i) + lower.weight(i) - 1.0).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn upper_override_keeps_lower_body_from_base() {
+        let Some(model) = load_local() else { return };
+        let mut model = with_sprint(model);
+        if !model.has_clip("michael_sprint") {
+            return;
+        }
+        let time = 0.5;
+        let base = pose_locals(&mut model, &[("michael_walk", 1.0)], time);
+        let upper = pose_locals(&mut model, &[("michael_sprint", 1.0)], time);
+
+        let mut out = MeshBuf::new();
+        assert!(model.append_layered(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            time,
+            &LayeredPose {
+                base: &[("michael_walk", 1.0)],
+                upper: &[("michael_sprint", 1.0)],
+                upper_weight: 1.0,
+                additive: None,
+            }
+        ));
+        let layered = model.scratch_locals.clone();
+
+        let foot = bone_named(&model, "foot");
+        let spine1 = bone_named(&model, ":spine1");
+        assert!(
+            transform_close(&layered[foot], &base[foot], 1.0e-5),
+            "lower body must stay on the base layer"
+        );
+        assert!(
+            transform_close(&layered[spine1], &upper[spine1], 1.0e-3),
+            "upper body must take the override layer"
+        );
+    }
+
+    #[test]
+    fn additive_aim_is_masked_and_scales_with_weight() {
+        let Some(model) = load_local() else { return };
+        let mut model = with_sprint(model);
+        if !model.has_clip("michael_sprint") {
+            return;
+        }
+        let time = 0.7;
+        let base = pose_locals(&mut model, &[("michael_walk", 1.0)], time);
+        let sample = |model: &mut SkinnedModel, weight: f32| {
+            let mut out = MeshBuf::new();
+            assert!(model.append_layered(
+                &mut out,
+                Vec3::ZERO,
+                0.0,
+                Vec4::ONE,
+                time,
+                &LayeredPose {
+                    base: &[("michael_walk", 1.0)],
+                    upper: &[],
+                    upper_weight: 0.0,
+                    additive: Some(("michael_sprint", weight)),
+                }
+            ));
+            model.scratch_locals.clone()
+        };
+        let zero = sample(&mut model, 0.0);
+        let half = sample(&mut model, 0.5);
+        let full = sample(&mut model, 1.0);
+
+        for i in 0..base.len() {
+            assert!(transform_close(&zero[i], &base[i], 1.0e-5));
+        }
+        for i in 0..base.len() {
+            if model.upper_body_mask().weight(i) == 0.0 {
+                assert!(
+                    transform_close(&full[i], &base[i], 1.0e-5),
+                    "bone {i} is outside the upper-body mask"
+                );
+            }
+        }
+
+        let spine1 = bone_named(&model, ":spine1");
+        let half_delta = quat_angle(half[spine1].rotation, base[spine1].rotation);
+        let full_delta = quat_angle(full[spine1].rotation, base[spine1].rotation);
+        assert!(half_delta > 1.0e-3, "half weight should move the spine");
+        assert!(full_delta > half_delta, "full weight should move it more");
     }
 }
