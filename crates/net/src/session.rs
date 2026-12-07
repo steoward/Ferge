@@ -1,0 +1,838 @@
+//! Session management and authenticated packet protection.
+//!
+//! A [`Session`] runs a small handshake over a reliable channel, then wraps
+//! application payloads with an [`Aead`]:
+//!
+//! ```text
+//! client                                   server
+//!   HELLO  { version, nonce, public key } ->
+//!                                           <- WELCOME { session id, nonce, public key }
+//!   key = AEAD(shared(secret), salt, label)
+//!   SEALED { CONFIRM }                    ->
+//!                                           <- SEALED { CONFIRM_ACK }
+//!   SEALED { DATA | PING | PONG | CLOSE } <-> SEALED { ... }
+//! ```
+//!
+//! Every sealed frame carries the session id and a per-direction sequence
+//! number. The nonce is derived from (sender role, sequence) and the header is
+//! authenticated as associated data, so tampering, cross-session injection and
+//! replays are rejected by a 64-bit sliding [`ReplayWindow`].
+//!
+//! No production cipher ships here: see [`crate::crypto`]. The tests below use
+//! an intentionally insecure AEAD/key-exchange pair to exercise the state
+//! machine, heartbeats and replay protection over a lossy loopback link.
+
+use crate::crypto::{Aead, KeyExchange, NONCE_LEN};
+use crate::serialize::{Reader, Writer};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+const KEY_LABEL: &[u8] = b"ferge-net-session-v1";
+
+const KIND_HELLO: u8 = 1;
+const KIND_WELCOME: u8 = 2;
+const KIND_SEALED: u8 = 3;
+
+const TAG_CONFIRM: u8 = 1;
+const TAG_CONFIRM_ACK: u8 = 2;
+const TAG_DATA: u8 = 3;
+const TAG_PING: u8 = 4;
+const TAG_PONG: u8 = 5;
+const TAG_CLOSE: u8 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    Client,
+    Server,
+}
+
+impl SessionRole {
+    fn peer(self) -> Self {
+        match self {
+            SessionRole::Client => SessionRole::Server,
+            SessionRole::Server => SessionRole::Client,
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            SessionRole::Client => 0xC1,
+            SessionRole::Server => 0x5E,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionConfig {
+    /// Seconds of silence before a heartbeat is sent.
+    pub ping_interval: f64,
+    /// Seconds of silence before the session is declared dead.
+    pub timeout: f64,
+    /// Seconds before an unfinished handshake is abandoned.
+    pub handshake_timeout: f64,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            ping_interval: 0.5,
+            timeout: 5.0,
+            handshake_timeout: 5.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionOutput {
+    /// Queue this message on the reliable channel.
+    Send(Vec<u8>),
+    /// Authenticated application payload.
+    Payload(Vec<u8>),
+    /// The handshake completed.
+    Established,
+    /// The peer closed the session.
+    Closed,
+    /// Heartbeat or handshake deadline expired.
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Idle,
+    HelloSent,
+    Handshaking,
+    WelcomeSent,
+    Established,
+    Closed,
+}
+
+/// 64-bit sliding replay window (bit `d` set means `highest - d` was seen).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplayWindow {
+    highest: u64,
+    bitmap: u64,
+    initialized: bool,
+}
+
+impl ReplayWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn highest(&self) -> Option<u64> {
+        self.initialized.then_some(self.highest)
+    }
+
+    /// Whether `sequence` is fresh (not too old, not already seen).
+    pub fn would_accept(&self, sequence: u64) -> bool {
+        if !self.initialized {
+            return true;
+        }
+        if sequence > self.highest {
+            return true;
+        }
+        let distance = self.highest - sequence;
+        distance < 64 && (self.bitmap & (1 << distance)) == 0
+    }
+
+    /// Records a sequence number that was accepted.
+    pub fn mark(&mut self, sequence: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = sequence;
+            self.bitmap = 1;
+            return;
+        }
+        if sequence > self.highest {
+            let shift = sequence - self.highest;
+            self.bitmap = if shift >= 64 { 0 } else { self.bitmap << shift };
+            self.bitmap |= 1;
+            self.highest = sequence;
+        } else {
+            let distance = self.highest - sequence;
+            if distance < 64 {
+                self.bitmap |= 1 << distance;
+            }
+        }
+    }
+}
+
+/// One endpoint of an encrypted session.
+pub struct Session<A: Aead, K: KeyExchange> {
+    role: SessionRole,
+    config: SessionConfig,
+    aead: A,
+    key_exchange: K,
+    state: State,
+    session_id: u32,
+    key: Vec<u8>,
+    send_sequence: u32,
+    receive_window: ReplayWindow,
+    local_nonce: [u8; 16],
+    remote_nonce: [u8; 16],
+    local_public: Vec<u8>,
+    peer_public: Vec<u8>,
+    started_at: f64,
+    last_received: f64,
+    last_sent: f64,
+}
+
+impl<A: Aead, K: KeyExchange> Session<A, K> {
+    pub fn client(config: SessionConfig, aead: A, key_exchange: K) -> Self {
+        Self::new(SessionRole::Client, config, aead, key_exchange)
+    }
+
+    pub fn server(config: SessionConfig, aead: A, key_exchange: K) -> Self {
+        Self::new(SessionRole::Server, config, aead, key_exchange)
+    }
+
+    fn new(role: SessionRole, config: SessionConfig, aead: A, key_exchange: K) -> Self {
+        Self {
+            role,
+            config,
+            aead,
+            key_exchange,
+            state: State::Idle,
+            session_id: 0,
+            key: Vec::new(),
+            send_sequence: 0,
+            receive_window: ReplayWindow::new(),
+            local_nonce: [0; 16],
+            remote_nonce: [0; 16],
+            local_public: Vec::new(),
+            peer_public: Vec::new(),
+            started_at: 0.0,
+            last_received: 0.0,
+            last_sent: 0.0,
+        }
+    }
+
+    pub fn role(&self) -> SessionRole {
+        self.role
+    }
+
+    pub fn is_established(&self) -> bool {
+        self.state == State::Established
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state == State::Closed
+    }
+
+    pub fn session_id(&self) -> Option<u32> {
+        (self.session_id != 0).then_some(self.session_id)
+    }
+
+    /// Client: generates the key pair and returns the HELLO message.
+    /// Server: returns nothing (it answers a HELLO).
+    pub fn start(&mut self, now: f64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.role == SessionRole::Client && self.state == State::Idle {
+            self.local_public = self.key_exchange.generate();
+            self.local_nonce = nonce_from_public(&self.local_public);
+            self.started_at = now;
+            self.last_sent = now;
+            self.state = State::HelloSent;
+            out.push(self.build_hello());
+        }
+        out
+    }
+
+    fn build_hello(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_raw(&self.local_nonce);
+        w.write_varint(self.local_public.len() as u32);
+        w.write_raw(&self.local_public);
+        w.into_inner()
+    }
+
+    fn build_welcome(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.write_u8(KIND_WELCOME);
+        w.write_u32(self.session_id);
+        w.write_raw(&self.local_nonce);
+        w.write_varint(self.local_public.len() as u32);
+        w.write_raw(&self.local_public);
+        w.into_inner()
+    }
+
+    fn salt(&self) -> Vec<u8> {
+        let mut salt = Vec::with_capacity(32);
+        match self.role {
+            SessionRole::Client => {
+                salt.extend_from_slice(&self.local_nonce);
+                salt.extend_from_slice(&self.remote_nonce);
+            }
+            SessionRole::Server => {
+                salt.extend_from_slice(&self.remote_nonce);
+                salt.extend_from_slice(&self.local_nonce);
+            }
+        }
+        salt
+    }
+
+    fn derive_key(&mut self) {
+        let shared = self.key_exchange.shared_secret(&self.peer_public);
+        self.key = self.aead.derive_key(&shared, &self.salt(), KEY_LABEL);
+    }
+
+    fn seal_frame(&mut self, tag: u8, body: &[u8]) -> Option<Vec<u8>> {
+        if self.key.is_empty() {
+            return None;
+        }
+        let sequence = self.send_sequence;
+        self.send_sequence = self.send_sequence.wrapping_add(1);
+        let nonce = nonce_for(self.role, sequence);
+        let aad = aad_for(self.session_id, sequence);
+        let mut plaintext = Vec::with_capacity(1 + body.len());
+        plaintext.push(tag);
+        plaintext.extend_from_slice(body);
+        let ciphertext = self.aead.seal(&self.key, &nonce, &aad, &plaintext);
+
+        let mut w = Writer::new();
+        w.write_u8(KIND_SEALED);
+        w.write_u32(self.session_id);
+        w.write_u32(sequence);
+        w.write_raw(&ciphertext);
+        Some(w.into_inner())
+    }
+
+    /// Handles one message from the peer.
+    pub fn receive(&mut self, message: &[u8], now: f64) -> Vec<SessionOutput> {
+        let mut out = Vec::new();
+        if self.state == State::Closed {
+            return out;
+        }
+        let mut reader = Reader::new(message);
+        let Ok(kind) = reader.read_u8() else {
+            return out;
+        };
+        match kind {
+            KIND_HELLO => {
+                if self.role != SessionRole::Server || self.state != State::Idle {
+                    return out;
+                }
+                let Ok(version) = reader.read_u16() else {
+                    return out;
+                };
+                if version != PROTOCOL_VERSION {
+                    return out;
+                }
+                let Ok(nonce) = reader.read_raw(16) else {
+                    return out;
+                };
+                self.remote_nonce.copy_from_slice(nonce);
+                let Ok(length) = reader.read_varint() else {
+                    return out;
+                };
+                let Ok(public) = reader.read_raw(length as usize) else {
+                    return out;
+                };
+                self.peer_public = public.to_vec();
+                self.local_public = self.key_exchange.generate();
+                self.local_nonce = nonce_from_public(&self.local_public);
+                self.session_id = derive_session_id(&self.local_nonce, &self.remote_nonce);
+                self.started_at = now;
+                self.last_received = now;
+                self.last_sent = now;
+                self.derive_key();
+                self.state = State::WelcomeSent;
+                out.push(SessionOutput::Send(self.build_welcome()));
+            }
+            KIND_WELCOME => {
+                if self.role != SessionRole::Client || self.state != State::HelloSent {
+                    return out;
+                }
+                let Ok(session_id) = reader.read_u32() else {
+                    return out;
+                };
+                let Ok(nonce) = reader.read_raw(16) else {
+                    return out;
+                };
+                self.remote_nonce.copy_from_slice(nonce);
+                let Ok(length) = reader.read_varint() else {
+                    return out;
+                };
+                let Ok(public) = reader.read_raw(length as usize) else {
+                    return out;
+                };
+                self.peer_public = public.to_vec();
+                self.session_id = session_id;
+                self.last_received = now;
+                self.derive_key();
+                self.state = State::Handshaking;
+                if let Some(confirm) = self.seal_frame(TAG_CONFIRM, &[]) {
+                    self.last_sent = now;
+                    out.push(SessionOutput::Send(confirm));
+                }
+            }
+            KIND_SEALED => {
+                let Ok(session_id) = reader.read_u32() else {
+                    return out;
+                };
+                if session_id != self.session_id || self.key.is_empty() {
+                    return out;
+                }
+                let Ok(sequence) = reader.read_u32() else {
+                    return out;
+                };
+                if !self.receive_window.would_accept(sequence as u64) {
+                    return out;
+                }
+                let Ok(ciphertext) = reader.read_raw(reader.remaining()) else {
+                    return out;
+                };
+                let nonce = nonce_for(self.role.peer(), sequence);
+                let aad = aad_for(session_id, sequence);
+                let Some(plaintext) = self.aead.open(&self.key, &nonce, &aad, ciphertext) else {
+                    return out;
+                };
+                self.receive_window.mark(sequence as u64);
+                self.last_received = now;
+                let Some((&tag, body)) = plaintext.split_first() else {
+                    return out;
+                };
+                match tag {
+                    TAG_CONFIRM => {
+                        if self.role == SessionRole::Server && self.state == State::WelcomeSent {
+                            self.state = State::Established;
+                            out.push(SessionOutput::Established);
+                            if let Some(ack) = self.seal_frame(TAG_CONFIRM_ACK, &[]) {
+                                self.last_sent = now;
+                                out.push(SessionOutput::Send(ack));
+                            }
+                        }
+                    }
+                    TAG_CONFIRM_ACK => {
+                        if self.role == SessionRole::Client && self.state == State::Handshaking {
+                            self.state = State::Established;
+                            out.push(SessionOutput::Established);
+                        }
+                    }
+                    TAG_DATA => out.push(SessionOutput::Payload(body.to_vec())),
+                    TAG_PING => {
+                        if let Some(pong) = self.seal_frame(TAG_PONG, &[]) {
+                            self.last_sent = now;
+                            out.push(SessionOutput::Send(pong));
+                        }
+                    }
+                    TAG_PONG => {}
+                    TAG_CLOSE => {
+                        self.state = State::Closed;
+                        out.push(SessionOutput::Closed);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Encrypts an application payload, or `None` before establishment.
+    pub fn seal(&mut self, payload: &[u8], now: f64) -> Option<Vec<u8>> {
+        if self.state != State::Established {
+            return None;
+        }
+        let message = self.seal_frame(TAG_DATA, payload)?;
+        self.last_sent = now;
+        Some(message)
+    }
+
+    /// Announces a clean close and moves to the closed state.
+    pub fn close(&mut self, now: f64) -> Option<Vec<u8>> {
+        if self.state != State::Established {
+            return None;
+        }
+        let message = self.seal_frame(TAG_CLOSE, &[])?;
+        self.last_sent = now;
+        self.state = State::Closed;
+        Some(message)
+    }
+
+    /// Drives heartbeats and deadlines.
+    pub fn tick(&mut self, now: f64) -> Vec<SessionOutput> {
+        let mut out = Vec::new();
+        match self.state {
+            State::Established => {
+                if now - self.last_received > self.config.timeout {
+                    self.state = State::Closed;
+                    out.push(SessionOutput::TimedOut);
+                } else if now - self.last_sent >= self.config.ping_interval {
+                    if let Some(ping) = self.seal_frame(TAG_PING, &[]) {
+                        self.last_sent = now;
+                        out.push(SessionOutput::Send(ping));
+                    }
+                }
+            }
+            State::HelloSent | State::Handshaking | State::WelcomeSent => {
+                if now - self.started_at > self.config.handshake_timeout {
+                    self.state = State::Closed;
+                    out.push(SessionOutput::TimedOut);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+fn nonce_for(role: SessionRole, sequence: u32) -> [u8; NONCE_LEN] {
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce[0] = role.tag();
+    nonce[1..5].copy_from_slice(&sequence.to_le_bytes());
+    nonce
+}
+
+fn aad_for(session_id: u32, sequence: u32) -> [u8; 8] {
+    let mut aad = [0u8; 8];
+    aad[..4].copy_from_slice(&session_id.to_le_bytes());
+    aad[4..].copy_from_slice(&sequence.to_le_bytes());
+    aad
+}
+
+fn nonce_from_public(public: &[u8]) -> [u8; 16] {
+    let mut nonce = [0u8; 16];
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in public {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    nonce[..8].copy_from_slice(&hash.to_le_bytes());
+    nonce[8..].copy_from_slice(&hash.rotate_left(32).to_le_bytes());
+    nonce
+}
+
+fn derive_session_id(local: &[u8; 16], remote: &[u8; 16]) -> u32 {
+    let mut value = 0x4647_5247u32;
+    for (index, byte) in local.iter().chain(remote.iter()).enumerate() {
+        value ^= (*byte as u32) << ((index % 4) * 8);
+        value = value.rotate_left(5);
+    }
+    if value == 0 {
+        1
+    } else {
+        value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{LinkConfig, Loopback, ReliableChannelConfig};
+
+    // -- Intentionally insecure primitives, for state-machine tests only ----
+
+    #[derive(Clone, Copy)]
+    struct TestAead;
+
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+    fn fnv(bytes: &[u8]) -> u64 {
+        let mut hash = FNV_OFFSET;
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    }
+
+    fn stream_state(key: &[u8], nonce: &[u8; NONCE_LEN]) -> u64 {
+        let mut hash = FNV_OFFSET;
+        for byte in key.iter().chain(nonce.iter()) {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        if hash == 0 {
+            1
+        } else {
+            hash
+        }
+    }
+
+    fn keystream_byte(state: &mut u64) -> u8 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state & 0xFF) as u8
+    }
+
+    fn tag(key: &[u8], nonce: &[u8; NONCE_LEN], aad: &[u8], data: &[u8]) -> [u8; 8] {
+        let mut hash = FNV_OFFSET;
+        for byte in key.iter().chain(nonce.iter()).chain(aad.iter()).chain(data.iter()) {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash.to_le_bytes()
+    }
+
+    impl Aead for TestAead {
+        fn derive_key(&self, shared_secret: &[u8], salt: &[u8], info: &[u8]) -> Vec<u8> {
+            let mut material = Vec::new();
+            material.extend_from_slice(shared_secret);
+            material.extend_from_slice(salt);
+            material.extend_from_slice(info);
+            let mut key = Vec::with_capacity(16);
+            key.extend_from_slice(&fnv(&material).to_le_bytes());
+            key.extend_from_slice(&fnv(&key).to_le_bytes());
+            key
+        }
+
+        fn seal(
+            &self,
+            key: &[u8],
+            nonce: &[u8; NONCE_LEN],
+            aad: &[u8],
+            plaintext: &[u8],
+        ) -> Vec<u8> {
+            let mut state = stream_state(key, nonce);
+            let mut out: Vec<u8> = plaintext
+                .iter()
+                .map(|byte| byte ^ keystream_byte(&mut state))
+                .collect();
+            out.extend_from_slice(&tag(key, nonce, aad, plaintext));
+            out
+        }
+
+        fn open(
+            &self,
+            key: &[u8],
+            nonce: &[u8; NONCE_LEN],
+            aad: &[u8],
+            ciphertext: &[u8],
+        ) -> Option<Vec<u8>> {
+            if ciphertext.len() < 8 {
+                return None;
+            }
+            let (body, expected) = ciphertext.split_at(ciphertext.len() - 8);
+            let mut state = stream_state(key, nonce);
+            let plaintext: Vec<u8> = body
+                .iter()
+                .map(|byte| byte ^ keystream_byte(&mut state))
+                .collect();
+            (tag(key, nonce, aad, &plaintext).as_slice() == expected).then_some(plaintext)
+        }
+    }
+
+    struct TestKeyExchange {
+        private: Vec<u8>,
+    }
+
+    impl TestKeyExchange {
+        fn new(seed: u8) -> Self {
+            Self {
+                private: vec![seed; 32],
+            }
+        }
+    }
+
+    impl KeyExchange for TestKeyExchange {
+        fn generate(&mut self) -> Vec<u8> {
+            // Public == private: deliberately not a real key exchange.
+            self.private.clone()
+        }
+
+        fn shared_secret(&self, peer_public: &[u8]) -> Vec<u8> {
+            self.private
+                .iter()
+                .zip(peer_public.iter().cycle())
+                .map(|(a, b)| a ^ b)
+                .collect()
+        }
+    }
+
+    fn config() -> SessionConfig {
+        SessionConfig {
+            ping_interval: 0.5,
+            timeout: 5.0,
+            handshake_timeout: 5.0,
+        }
+    }
+
+    fn link() -> (Loopback, Session<TestAead, TestKeyExchange>, Session<TestAead, TestKeyExchange>) {
+        let loopback = Loopback::new(
+            ReliableChannelConfig::default(),
+            LinkConfig {
+                latency: 0.02,
+                jitter: 0.01,
+                loss: 0.1,
+                duplicate: 0.05,
+                reorder: 0.02,
+            },
+            0xBEEF,
+        );
+        let client = Session::client(config(), TestAead, TestKeyExchange::new(1));
+        let server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        (loopback, client, server)
+    }
+
+    /// One simulated step: deliver, process, queue replies, run heartbeats.
+    #[allow(clippy::too_many_arguments)]
+    fn pump(
+        loopback: &mut Loopback,
+        client: &mut Session<TestAead, TestKeyExchange>,
+        server: &mut Session<TestAead, TestKeyExchange>,
+        now: f64,
+        client_payloads: &mut Vec<Vec<u8>>,
+        server_payloads: &mut Vec<Vec<u8>>,
+    ) {
+        loopback.step(1.0 / 120.0);
+        for message in loopback.server.take_delivered() {
+            for output in server.receive(&message, now) {
+                match output {
+                    SessionOutput::Send(m) => loopback.server.queue(m).unwrap(),
+                    SessionOutput::Payload(p) => server_payloads.push(p),
+                    _ => {}
+                }
+            }
+        }
+        for message in loopback.client.take_delivered() {
+            for output in client.receive(&message, now) {
+                match output {
+                    SessionOutput::Send(m) => loopback.client.queue(m).unwrap(),
+                    SessionOutput::Payload(p) => client_payloads.push(p),
+                    _ => {}
+                }
+            }
+        }
+        for output in client.tick(now) {
+            if let SessionOutput::Send(m) = output {
+                loopback.client.queue(m).unwrap();
+            }
+        }
+        for output in server.tick(now) {
+            if let SessionOutput::Send(m) = output {
+                loopback.server.queue(m).unwrap();
+            }
+        }
+    }
+
+    fn establish() -> (
+        Loopback,
+        Session<TestAead, TestKeyExchange>,
+        Session<TestAead, TestKeyExchange>,
+        f64,
+    ) {
+        let (mut loopback, mut client, mut server) = link();
+        let mut now = 0.0;
+        for message in client.start(now) {
+            loopback.client.queue(message).unwrap();
+        }
+        for _ in 0..3000 {
+            now += 1.0 / 120.0;
+            pump(&mut loopback, &mut client, &mut server, now, &mut Vec::new(), &mut Vec::new());
+            if client.is_established() && server.is_established() {
+                return (loopback, client, server, now);
+            }
+        }
+        panic!("handshake did not complete");
+    }
+
+    #[test]
+    fn replay_window_accepts_in_order_and_out_of_order_once() {
+        let mut window = ReplayWindow::new();
+        assert!(window.would_accept(0));
+        window.mark(0);
+        assert!(!window.would_accept(0));
+        assert!(window.would_accept(1));
+        window.mark(1);
+        assert!(!window.would_accept(0));
+        // Out of order within the window.
+        assert!(window.would_accept(5));
+        window.mark(5);
+        assert!(!window.would_accept(5));
+        assert!(window.would_accept(2));
+        window.mark(2);
+        assert!(!window.would_accept(2));
+        // Too old.
+        let mut window = ReplayWindow::new();
+        window.mark(1000);
+        assert!(!window.would_accept(1000 - 64));
+        assert!(window.would_accept(1000 - 63));
+        // Far ahead resets the bitmap.
+        window.mark(5000);
+        assert_eq!(window.highest(), Some(5000));
+        assert!(!window.would_accept(1000));
+    }
+
+    #[test]
+    fn handshake_completes_over_a_lossy_link() {
+        let (_loopback, client, server, _now) = establish();
+        assert!(client.is_established());
+        assert!(server.is_established());
+        assert_eq!(client.session_id(), server.session_id());
+        assert!(client.session_id().is_some());
+    }
+
+    #[test]
+    fn data_roundtrips_and_replays_are_rejected() {
+        let (_loopback, mut client, mut server, now) = establish();
+        let sealed = client.seal(b"hello ped", now).unwrap();
+        let first = server.receive(&sealed, now);
+        assert!(first.contains(&SessionOutput::Payload(b"hello ped".to_vec())));
+        // The exact same frame is a replay.
+        let second = server.receive(&sealed, now);
+        assert!(second.is_empty(), "replay must be rejected: {second:?}");
+    }
+
+    #[test]
+    fn tampered_or_cross_session_frames_are_rejected() {
+        let (_loopback, mut client, mut server, now) = establish();
+        let sealed = client.seal(b"payload", now).unwrap();
+
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(server.receive(&tampered, now).is_empty());
+
+        let mut wrong_session = sealed.clone();
+        wrong_session[1] ^= 0xFF;
+        assert!(server.receive(&wrong_session, now).is_empty());
+
+        // The untouched frame still works (rejected frames do not consume it).
+        let accepted = server.receive(&sealed, now);
+        assert!(accepted.contains(&SessionOutput::Payload(b"payload".to_vec())));
+    }
+
+    #[test]
+    fn heartbeat_keeps_the_session_alive_and_idle_times_out() {
+        let (_loopback, mut client, mut server, now) = establish();
+        // Advance past the ping interval but not the timeout.
+        let tick_time = now + 0.6;
+        let outputs = client.tick(tick_time);
+        let ping = outputs
+            .iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message.clone()),
+                _ => None,
+            })
+            .expect("heartbeat should produce a ping");
+        let replies = server.receive(&ping, tick_time);
+        let pong = replies
+            .iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message.clone()),
+                _ => None,
+            })
+            .expect("peer should answer the ping with a pong");
+        client.receive(&pong, tick_time);
+
+        // Silence past the timeout kills the session.
+        let dead = now + config().timeout + 1.0;
+        assert!(server.tick(dead).contains(&SessionOutput::TimedOut));
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn close_is_announced_and_stops_the_session() {
+        let (_loopback, mut client, mut server, now) = establish();
+        let close = client.close(now).unwrap();
+        assert!(client.is_closed());
+        let outputs = server.receive(&close, now);
+        assert!(outputs.contains(&SessionOutput::Closed));
+        assert!(server.is_closed());
+        assert!(client.seal(b"after close", now).is_none());
+    }
+}

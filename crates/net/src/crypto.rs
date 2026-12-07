@@ -1,0 +1,55 @@
+//! Pluggable authenticated encryption and key exchange.
+//!
+//! The engine deliberately ships **no** production cipher implementation:
+//! rolling your own crypto is how engines get broken. These traits are the
+//! seam where a vetted library plugs in (for example X25519 for key exchange
+//! and ChaCha20-Poly1305 or AES-GCM for the AEAD). Tests in
+//! [`crate::session`] provide an intentionally insecure implementation so the
+//! session state machine can be exercised without pretending it is secure.
+//!
+//!```text
+//! KeyExchange::generate    -> local public key
+//! KeyExchange::shared      -> shared secret (Diffie-Hellman in production)
+//! Aead::derive_key         -> session key from the shared secret + nonces
+//! Aead::seal / Aead::open  -> authenticated ciphertext for each packet
+//!```
+
+/// Nonce length passed to [`Aead::seal`] and [`Aead::open`].
+pub const NONCE_LEN: usize = 12;
+
+/// Authenticated encryption with associated data.
+///
+/// Implementations must be deterministic for the same inputs, must
+/// authenticate `aad`, and `open` must return `None` for any tampered input.
+pub trait Aead {
+    /// Derives a session key from the shared secret, the handshake nonces and
+    /// a protocol label.
+    fn derive_key(&self, shared_secret: &[u8], salt: &[u8], info: &[u8]) -> Vec<u8>;
+
+    /// Encrypts and authenticates `plaintext`, binding `aad`.
+    fn seal(
+        &self,
+        key: &[u8],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Vec<u8>;
+
+    /// Verifies and decrypts a sealed message.
+    fn open(
+        &self,
+        key: &[u8],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Option<Vec<u8>>;
+}
+
+/// Diffie-Hellman-style key agreement.
+pub trait KeyExchange {
+    /// Generates a fresh key pair and returns the public half.
+    fn generate(&mut self) -> Vec<u8>;
+
+    /// Computes the shared secret with the peer's public key.
+    fn shared_secret(&self, peer_public: &[u8]) -> Vec<u8>;
+}

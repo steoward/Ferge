@@ -104,7 +104,7 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 
 ### 3.9 Network Replication
 - **Subject A**: RAGE replicates networked world state through hundreds of per-subsystem `CPacket*` classes (ped, vehicle, weapon, sound, rope, script, water, PTFX, ...), session management and cloud services.
-- **Subject B (`ow-net`)**: A transport-agnostic replication core with quantized entity state, field-masked deltas against a client's acknowledged baseline, deterministic binary encoding (varints + little-endian fields), interest-radius filtering with nearest-first caps, baseline history and bounded packet planning. A reliable sequenced channel on top carries packets over an unreliable link with cumulative + selective ACKs, adaptive RTO, retransmission and duplicate suppression; socket I/O and encryption remain a separate layer.
+- **Subject B (`ow-net`)**: A transport-agnostic replication core with quantized entity state, field-masked deltas against a client's acknowledged baseline, deterministic binary encoding (varints + little-endian fields), interest-radius filtering with nearest-first caps, baseline history and bounded packet planning. A reliable sequenced channel on top carries packets over an unreliable link with cumulative + selective ACKs, adaptive RTO, retransmission and duplicate suppression. Session management adds a handshake with session ids, heartbeats/timeouts and a 64-bit replay window, while authenticated frame protection sits behind `Aead`/`KeyExchange` traits: production crypto plugs in from a vetted library rather than being hand-rolled, and the tests use an intentionally insecure implementation to exercise the state machine.
 
 ---
 
