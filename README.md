@@ -189,7 +189,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**348 passing tests** across the workspace's integration suites and crate unit tests:
+**349 passing tests** across the workspace's integration suites and crate unit tests:
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.

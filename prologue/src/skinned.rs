@@ -16,11 +16,12 @@ use std::path::Path;
 
 use ow_animation::{
     apply_skinning_normals, apply_skinning_positions, decompose_matrix, local_to_model,
-    AnimationClip, Bone, Interpolation as AnimInterpolation, Keyframe, QuaternionTrack, Skeleton,
-    Skin, TransformTrack, VectorTrack, VertexInfluences, NO_PARENT,
+    retarget_pose, AnimationClip, Bone, BoneMapping, Interpolation as AnimInterpolation, Keyframe,
+    QuaternionTrack, Skeleton, Skin, TransformTrack, VectorTrack, VertexInfluences, NO_PARENT,
 };
 use ow_asset::loader::LoadedModel;
 use ow_asset::model::{GltfNode, TargetPath};
+use ow_asset::rage::RageGeometry;
 use ow_asset::load_glb;
 use ow_math::{Mat4, Quat, Transform, Vec3, Vec4};
 use ow_render::mesh::Vertex;
@@ -146,6 +147,13 @@ pub struct SkinnedModel {
     pub bounds_max: Vec3,
     /// Weights confining a layer to the upper body.
     upper_mask: BoneMask,
+    /// Extra model-space orientation applied before the actor yaw (for example
+    /// GTA's Z-up ped space to the engine's Y-up world).
+    model_rotation: Quat,
+    /// Uniform scale applied to the skinned result.
+    model_scale: f32,
+    /// Model-space translation applied before `model_rotation`.
+    model_offset: Vec3,
     scratch_model: Vec<Transform>,
     scratch_matrices: Vec<Mat4>,
     scratch_positions: Vec<Vec3>,
@@ -393,6 +401,90 @@ impl SkinnedModel {
             bounds_min,
             bounds_max,
             upper_mask,
+            model_rotation: Quat::IDENTITY,
+            model_scale: 1.0,
+            model_offset: Vec3::ZERO,
+            scratch_model: Vec::with_capacity(bones),
+            scratch_matrices: Vec::with_capacity(bones),
+            scratch_positions: vec![Vec3::ZERO; vertex_count],
+            scratch_normals: vec![Vec3::ZERO; vertex_count],
+            scratch_locals: vec![Transform::identity(); bones],
+            scratch_weights: vec![0.0; bones],
+        })
+    }
+
+    /// Builds a renderable character from real GTA ped geometries bound to a
+    /// recovered GTA skeleton.
+    ///
+    /// Ped models are authored Z-up with the origin near the waist, so the
+    /// model transform converts them to the engine's Y-up world and lifts the
+    /// feet onto the ground plane.
+    pub fn from_rage(
+        name: &str,
+        geometries: &[RageGeometry],
+        skeleton: Skeleton,
+    ) -> Result<Self, String> {
+        if geometries.is_empty() {
+            return Err("no ped geometries".into());
+        }
+        let mut base_positions = Vec::new();
+        let mut base_normals = Vec::new();
+        let mut influences = Vec::new();
+        let mut indices = Vec::new();
+        for geometry in geometries {
+            let base = base_positions.len() as u32;
+            for vertex in &geometry.vertices {
+                base_positions.push(vertex.position);
+                base_normals.push(vertex.normal);
+                let mut influence = VertexInfluences::default();
+                for slot in 0..4 {
+                    let weight = vertex.blend_weights[slot];
+                    if weight > 0.0 {
+                        influence.push(vertex.blend_indices[slot] as u16, weight);
+                    }
+                }
+                influence.normalize();
+                influences.push(influence);
+            }
+            indices.extend(geometry.indices.iter().map(|index| base + index));
+        }
+        if base_positions.is_empty() {
+            return Err("ped geometries had no vertices".into());
+        }
+
+        let mut bounds_min = Vec3::splat(f32::MAX);
+        let mut bounds_max = Vec3::splat(f32::MIN);
+        for p in &base_positions {
+            bounds_min = Vec3::new(
+                bounds_min.x.min(p.x),
+                bounds_min.y.min(p.y),
+                bounds_min.z.min(p.z),
+            );
+            bounds_max = Vec3::new(
+                bounds_max.x.max(p.x),
+                bounds_max.y.max(p.y),
+                bounds_max.z.max(p.z),
+            );
+        }
+
+        let bones = skeleton.len();
+        let vertex_count = base_positions.len();
+        let upper_mask = BoneMask::upper_body(&skeleton);
+        let ground_offset = -bounds_min.z;
+        Ok(Self {
+            name: name.to_string(),
+            skeleton,
+            clips: HashMap::new(),
+            skin: Skin::new(influences),
+            base_positions,
+            base_normals,
+            indices,
+            bounds_min,
+            bounds_max,
+            upper_mask,
+            model_rotation: Quat::from_axis_angle(Vec3::RIGHT, -std::f32::consts::FRAC_PI_2),
+            model_scale: 1.0,
+            model_offset: Vec3::new(0.0, 0.0, ground_offset),
             scratch_model: Vec::with_capacity(bones),
             scratch_matrices: Vec::with_capacity(bones),
             scratch_positions: vec![Vec3::ZERO; vertex_count],
@@ -575,6 +667,50 @@ impl SkinnedModel {
         true
     }
 
+    /// Skins this model with a pose retargeted from another skeleton's clips.
+    ///
+    /// `source` supplies the clips and bind pose (for example the Mixamo
+    /// character), `mapping` matches its bones to this model's skeleton, and
+    /// `source_weights` selects/blends the clips.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_retargeted(
+        &mut self,
+        out: &mut MeshBuf,
+        feet: Vec3,
+        yaw: f32,
+        tint: Vec4,
+        time: f32,
+        source: &SkinnedModel,
+        source_weights: &[(&str, f32)],
+        mapping: &BoneMapping,
+    ) -> bool {
+        let mut source_locals = vec![Transform::identity(); source.skeleton.len()];
+        let mut accumulator = vec![0.0f32; source.skeleton.len()];
+        if blend_clip_weights(
+            &source.clips,
+            source_weights,
+            time,
+            &mut source_locals,
+            &mut accumulator,
+        ) <= 0.0
+        {
+            return false;
+        }
+        let locals = retarget_pose(
+            &source.skeleton,
+            &source_locals,
+            &self.skeleton,
+            mapping,
+            1.0,
+        );
+        if locals.len() != self.scratch_locals.len() {
+            return false;
+        }
+        self.scratch_locals.copy_from_slice(&locals);
+        self.append_from_locals(out, feet, yaw, tint);
+        true
+    }
+
     fn append_from_locals(&mut self, out: &mut MeshBuf, feet: Vec3, yaw: f32, tint: Vec4) {
         self.scratch_model = local_to_model(&self.skeleton, &self.scratch_locals);
 
@@ -599,7 +735,10 @@ impl SkinnedModel {
 
         let world = Mat4::identity()
             .translate(feet)
-            .rotate(Quat::from_axis_angle(Vec3::UP, yaw));
+            .rotate(Quat::from_axis_angle(Vec3::UP, yaw))
+            .rotate(self.model_rotation)
+            .scale(Vec3::splat(self.model_scale))
+            .translate(self.model_offset);
         let base = out.verts.len() as u32;
         out.verts.reserve(self.base_positions.len());
         for i in 0..self.base_positions.len() {
@@ -1246,5 +1385,65 @@ mod tests {
             assert!(transform.position.z.is_finite());
             assert!(transform.rotation.w.is_finite());
         }
+    }
+
+    #[test]
+    fn gta_ped_mesh_renders_with_retargeted_mixamo_clips() {
+        let roots = crate::assets::AssetRoots::resolve(None);
+        let mut library = crate::assets::AssetLibrary::load(roots);
+        if !library.gta_character_loaded() {
+            return;
+        }
+
+        let mut out = MeshBuf::new();
+        assert!(library.retarget_actor(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            0.0,
+            &[("michael_walk", 1.0)],
+        ));
+        assert!(!out.verts.is_empty());
+
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for vertex in &out.verts {
+            let p = vertex.position;
+            assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+            min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+            max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+        }
+        assert!(
+            max.y - min.y > 1.2,
+            "ped should stand upright after the Z-up fix: y {}..{}",
+            min.y,
+            max.y
+        );
+        assert!(
+            min.y > -0.5,
+            "feet should stay near the ground, got {}",
+            min.y
+        );
+
+        let mut later = MeshBuf::new();
+        assert!(library.retarget_actor(
+            &mut later,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            0.5,
+            &[("michael_walk", 1.0)],
+        ));
+        let moved = out
+            .verts
+            .iter()
+            .zip(later.verts.iter())
+            .filter(|(a, b)| (a.position - b.position).length() > 0.01)
+            .count();
+        assert!(
+            moved > 100,
+            "retargeted animation should move vertices, moved {moved}"
+        );
     }
 }

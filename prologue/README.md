@@ -167,6 +167,11 @@ src/
 مصفوفة العظام، ويختبر إعادة توجيه مقطع مشي Mixamo حقيقي عليه؛ وعند غياب الأصل
 يستخدم هيكلًا تقديريًا مبنيًا من التسلسل الموثّق.
 
+يُبنى بعد ذلك **جسم GTA الحقيقي** من مكوّنات `game/assets/extracted/peds_loose/player_zero/*.ydd`
+(رأس وجذع وساقان، 11,246 رأسًا و17,429 مثلثًا) مع أوزان الجلد الأصلية، ويُربط بهيكل GTA
+المستعاد ثم يُحرَّك بإعادة توجيه مقاطع Mixamo إليه. ملفات `.ydd` هي قواميس drawable،
+وقارئ RAGE يستخرج هندستها المخلوطة؛ وعند غيابها يعود الـPrologue إلى جسم Mixamo.
+
 ---
 
 ## الاختبارات
@@ -302,6 +307,13 @@ target local transforms are solved. The Prologue reads the real GTA skeleton
 (353 bones in `player_zero.yft`) from the local fragment by scanning its bone
 array, and tests a real Mixamo walk clip retargeted onto it; without the asset a
 T-pose built from the documented hierarchy is used instead.
+
+The real GTA ped body is then assembled from
+`game/assets/extracted/peds_loose/player_zero/*.ydd` (head, upper and lower body;
+11,246 vertices and 17,429 triangles) with its original skin weights, bound to
+the recovered GTA skeleton and driven by the retargeted Mixamo clips. `.ydd`
+files are drawable dictionaries; the RAGE reader extracts their skinned
+geometry. Without them the Prologue keeps the Mixamo body.
 
 ## Tests
 

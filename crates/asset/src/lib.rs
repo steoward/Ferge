@@ -52,11 +52,11 @@ pub use gta::{
     build_authentic_adder_supercar, build_authentic_police_interceptor,
 };
 pub use rage::{
-    RageImage, RageHeader, RageError, RageDrawable, RageGeometry, RageShader, RageBound,
-    RageVertex, RageSkeleton, RageBone, RageMorphTarget, BoneChannelMask, BoneFamily,
-    VertexDeclaration, VertexChannel, VertexSemantic, VertexFormat,
-    RAGE_SYSTEM_BASE, RAGE_GRAPHICS_BASE, RAGE_PAGE_SIZE, RSC7_HEADER_SIZE,
-    scan_bone_names, scan_facial_targets,
+    RageImage, RageHeader, RageError, RageDrawable, RageDrawableDictionary, RagePedDrawable,
+    RageGeometry, RageShader, RageBound, RageVertex, RageSkeleton, RageBone, RageMorphTarget,
+    BoneChannelMask, BoneFamily, VertexDeclaration, VertexChannel, VertexSemantic, VertexFormat,
+    RAGE_SYSTEM_BASE, RAGE_GRAPHICS_BASE, RAGE_PAGE_SIZE, RSC7_HEADER_SIZE, scan_bone_names,
+    scan_facial_targets,
 };
 pub use rage_bridge::{rage_skeleton, rage_skin, skin_is_normalised, skin_weight_total};
 pub use texture::{

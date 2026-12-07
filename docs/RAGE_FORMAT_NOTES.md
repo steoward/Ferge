@@ -127,6 +127,32 @@ packed field at `+0x78` reads `0x0000FF05`, whose low byte is `0x05`.
 
 ---
 
+### Drawable dictionaries (`.ydd`) and buffers
+
+Ped component `.ydd` files are `pgDictionary<grmDrawable>` resources rather than
+single drawables. The dictionary header holds two `atArray` records: `hashes`
+at `+0x20` and drawable `entries` at `+0x30`, each laid out as
+`{ u64 data; u16 count; u16 capacity; }`. Each entry points at a `grmDrawable`.
+
+The `grmDrawable` record follows the CodeWalker layout: the `ShaderGroup`
+pointer at `+0x10`, the skeleton at `+0x18`, bounding sphere/box at
+`+0x20..+0x48`, and the four LOD model-list headers at `+0x50/+0x58/+0x60/+0x68`.
+Each header is a `ResourcePointerListHeader { u64 array; u16 count; u16 capacity; }`
+pointing at an array of `DrawableModel` records; a model carries its geometry
+array pointer at `+0x08` and count at `+0x10`.
+
+Three buffer facts matter when decoding vertices:
+
+- `VertexBuffer.VertexStride` (`+0x08`) is authoritative. Ped vertices are
+  declared as 60-byte GTAV1 but stored with a **72-byte stride** (12 bytes of
+  padding). Using the declaration stride misaligns every vertex after the first
+  few.
+- `IndexBuffer.IndicesCount` (`+0x08`) and `VertexBuffer.VertexCount` (`+0x18`)
+  are authoritative; the geometry record's copies can differ. Index width is
+  16-bit when the vertex count is at most 65,535 and 32-bit above.
+- Vertex and index buffer pointers may live in either the system or the
+  graphics segment, so pointer resolution must try both.
+
 ## 4. `gr::ShaderGroup`
 
 The shader group is reached through the drawable's `+0x10` pointer. The group

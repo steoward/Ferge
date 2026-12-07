@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use ow_asset::gta::GtaVehicleModel;
+use ow_asset::rage::{RageDrawableDictionary, RageImage};
 use ow_asset::{load_glb, TextureRgba};
+use ow_animation::BoneMapping;
 use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ow_platform::gl;
 use ow_render::mesh::Vertex;
@@ -147,6 +149,10 @@ pub struct AssetLibrary {
     models: HashMap<String, ModelAsset>,
     textures: HashMap<String, TextureAsset>,
     skinned_character: Option<SkinnedModel>,
+    /// Real GTA ped mesh bound to the recovered GTA skeleton.
+    gta_character: Option<SkinnedModel>,
+    /// Mixamo -> GTA bone mapping for retargeting.
+    gta_mapping: Option<BoneMapping>,
     /// Counts for the startup report.
     pub real_models: usize,
     pub procedural_models: usize,
@@ -162,6 +168,8 @@ impl AssetLibrary {
             models: HashMap::new(),
             textures: HashMap::new(),
             skinned_character: None,
+            gta_character: None,
+            gta_mapping: None,
             real_models: 0,
             procedural_models: 0,
             real_textures: 0,
@@ -171,6 +179,7 @@ impl AssetLibrary {
 
         lib.load_models();
         lib.load_skinned();
+        lib.load_gta_character();
         lib.load_textures();
         lib
     }
@@ -281,6 +290,76 @@ impl AssetLibrary {
 
     pub fn skinned_character_mut(&mut self) -> Option<&mut SkinnedModel> {
         self.skinned_character.as_mut()
+    }
+
+    /// Loads the real GTA ped mesh (extracted `.ydd` components) and binds it
+    /// to the recovered GTA skeleton. Silently skipped when unavailable.
+    fn load_gta_character(&mut self) {
+        let Some(skeleton) = crate::gta_rig::load_gta_skeleton(&self.roots.legacy) else {
+            return;
+        };
+        let directory = self
+            .roots
+            .legacy
+            .join("extracted")
+            .join("peds_loose")
+            .join("player_zero");
+        let mut geometries = Vec::new();
+        for name in ["uppr_000_u.ydd", "lowr_000_u.ydd", "head_000_r.ydd"] {
+            let path = directory.join(name);
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(image) = RageImage::decode(&bytes) else {
+                continue;
+            };
+            let Ok(dictionary) = RageDrawableDictionary::parse(&image) else {
+                continue;
+            };
+            for drawable in dictionary.drawables {
+                geometries.extend(drawable.geometries);
+            }
+        }
+        if geometries.is_empty() {
+            return;
+        }
+        match SkinnedModel::from_rage("gta_player", &geometries, skeleton) {
+            Ok(model) => {
+                if let Some(source) = &self.skinned_character {
+                    self.gta_mapping =
+                        Some(BoneMapping::humanoid(&source.skeleton, &model.skeleton));
+                }
+                self.gta_character = Some(model);
+            }
+            Err(e) => eprintln!("[ASSETS] GTA ped rejected: {e}"),
+        }
+    }
+
+    /// Renders the GTA ped mesh with clips retargeted from the Mixamo source.
+    pub fn retarget_actor(
+        &mut self,
+        out: &mut MeshBuf,
+        feet: Vec3,
+        yaw: f32,
+        tint: Vec4,
+        time: f32,
+        weights: &[(&str, f32)],
+    ) -> bool {
+        let (Some(target), Some(source), Some(mapping)) = (
+            self.gta_character.as_mut(),
+            self.skinned_character.as_ref(),
+            self.gta_mapping.as_ref(),
+        ) else {
+            return false;
+        };
+        target.append_retargeted(out, feet, yaw, tint, time, source, weights, mapping)
+    }
+
+    pub fn gta_character_loaded(&self) -> bool {
+        self.gta_character.is_some()
     }
 
     fn read_model(name: &str, path: &Path, ext: &str) -> Result<ModelAsset, String> {

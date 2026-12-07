@@ -540,8 +540,7 @@ impl Default for RageVertex {
 
 /// A decoded geometry (one sub-mesh) of a drawable.
 #[derive(Debug, Clone)]
-pub struct RageGeometry {
-    /// Index of the owning LOD.
+pub struct RageGeometry {    /// Index of the owning LOD.
     pub lod_index: usize,
     /// Index of the geometry inside its LOD.
     pub geometry_index: usize,
@@ -551,6 +550,22 @@ pub struct RageGeometry {
     pub vertices: Vec<RageVertex>,
     /// Triangle indices.
     pub indices: Vec<u32>,
+}
+
+impl RageGeometry {
+    /// Parses a geometry record at an explicit image offset.
+    ///
+    /// Ped `.ydd` files wrap their drawables differently from `.ydr`, so the
+    /// geometry records are reached by scanning rather than by a fixed
+    /// drawable layout.
+    pub fn parse_at(
+        image: &RageImage,
+        offset: usize,
+        lod_index: usize,
+        geometry_index: usize,
+    ) -> Option<Self> {
+        parse_geometry(image, offset, lod_index, geometry_index)
+    }
 }
 
 /// A shader entry of a `gr::ShaderGroup`.
@@ -628,7 +643,15 @@ impl RageDrawable {
     pub fn parse(image: &RageImage) -> Result<Self, RageError> {
         // The drawable record starts 8 bytes into the resource image: the first
         // eight bytes hold a file-info pointer and a resource counter.
-        let base = 0x08;
+        Self::parse_at(image, 0x08)
+    }
+
+    /// Parses a drawable record at an explicit image offset.
+    ///
+    /// Ped component `.ydd` files are drawable dictionaries, so their
+    /// individual drawables live at arbitrary system-segment offsets rather
+    /// than at the start of the image.
+    pub fn parse_at(image: &RageImage, base: usize) -> Result<Self, RageError> {
         if image.len() < base + drawable_layout::FLAGS + 4 {
             return Err(RageError::Truncated {
                 need: base + drawable_layout::FLAGS + 4,
@@ -676,7 +699,105 @@ impl RageDrawable {
     }
 }
 
-/// Parses a `gr::ShaderGroup` at a system-segment offset.
+/// One skinned drawable of a ped component dictionary.
+#[derive(Debug, Clone, Default)]
+pub struct RagePedDrawable {
+    /// Merged geometry of the preferred LOD, with skin attributes.
+    pub geometries: Vec<RageGeometry>,
+}
+
+/// A `.ydd` drawable dictionary (`pgDictionary<grmDrawable>`).
+///
+/// Ped component files hold one or more drawables keyed by name hash. The
+/// dictionary header carries two `atArray` records (hashes and entry
+/// pointers) at `+0x20` / `+0x30`; each entry points at a `grmDrawable`.
+#[derive(Debug, Clone, Default)]
+pub struct RageDrawableDictionary {
+    pub drawables: Vec<RagePedDrawable>,
+}
+
+impl RageDrawableDictionary {
+    pub fn parse(image: &RageImage) -> Result<Self, RageError> {
+        let mut drawables = Vec::new();
+        let entries_pointer = image.u64_at(0x30).unwrap_or(0);
+        let entries_count = image.u16_at(0x38).unwrap_or(0) as usize;
+        let Some(entries) = image.resolve_any(entries_pointer) else {
+            return Ok(Self { drawables });
+        };
+        for index in 0..entries_count {
+            let Some(drawable) = image
+                .u64_at(entries + index * 8)
+                .and_then(|pointer| image.resolve_any(pointer))
+            else {
+                continue;
+            };
+            drawables.push(parse_ped_drawable(image, drawable));
+        }
+        Ok(Self { drawables })
+    }
+}
+
+/// Reads the model lists of one ped drawable and merges the first usable LOD.
+fn parse_ped_drawable(image: &RageImage, drawable: usize) -> RagePedDrawable {
+    // Model-list headers (ResourcePointerListHeader) hang off the drawable.
+    // The exact slot differs between the drawable flavours, so every list slot
+    // is tried and the first one that yields geometry wins.
+    for field in [0x50usize, 0x58, 0x60, 0x68, 0x48] {
+        let Some(header) = image
+            .u64_at(drawable + field)
+            .and_then(|pointer| image.resolve_any(pointer))
+        else {
+            continue;
+        };
+        let array_pointer = image.u64_at(header).unwrap_or(0);
+        let model_count = image.u16_at(header + 8).unwrap_or(0) as usize;
+        if model_count == 0 {
+            continue;
+        }
+        let Some(array) = image.resolve_any(array_pointer) else {
+            continue;
+        };
+
+        let mut geometries = Vec::new();
+        let mut seen: Vec<usize> = Vec::new();
+        for model_index in 0..model_count {
+            let Some(model) = image
+                .u64_at(array + model_index * 8)
+                .and_then(|pointer| image.resolve_any(pointer))
+            else {
+                continue;
+            };
+            let geometry_pointer = image.u64_at(model + 0x08).unwrap_or(0);
+            let geometry_count = image.u16_at(model + 0x10).unwrap_or(0) as usize;
+            let Some(geometry_list) = image.resolve_any(geometry_pointer) else {
+                continue;
+            };
+            for geometry_index in 0..geometry_count {
+                let Some(geometry_offset) = image
+                    .u64_at(geometry_list + geometry_index * 8)
+                    .and_then(|pointer| image.resolve_any(pointer))
+                else {
+                    continue;
+                };
+                if seen.contains(&geometry_offset) {
+                    continue;
+                }
+                seen.push(geometry_offset);
+                if let Some(geometry) = parse_geometry(image, geometry_offset, 0, geometries.len()) {
+                    if !geometry.vertices.is_empty() {
+                        geometries.push(geometry);
+                    }
+                }
+            }
+        }
+        if !geometries.is_empty() {
+            return RagePedDrawable { geometries };
+        }
+    }
+    RagePedDrawable::default()
+}
+
+/// Decodes a `gr::ShaderGroup` at a system-segment offset.
 ///
 /// The group stores a pointer to an array of pointers to per-LOD shader
 /// arrays. Each entry of a shader array is 48 bytes.
@@ -806,15 +927,42 @@ fn parse_geometry(
     //   +0x58 index count, +0x5C vertex count.
     let vertex_buffer_ptr = image.u64_at(geo_offset + 0x18)?;
     let index_buffer_ptr = image.u64_at(geo_offset + 0x38)?;
-    let index_count = image.u32_at(geo_offset + 0x58)? as usize;
-    let vertex_count = image.u32_at(geo_offset + 0x5C)? as usize;
+    let declared_index_count = image.u32_at(geo_offset + 0x58).unwrap_or(0) as usize;
+    let declared_vertex_count = image.u32_at(geo_offset + 0x5C).unwrap_or(0) as usize;
+
+    // The authoritative counts live in the buffers themselves:
+    // IndexBuffer.IndicesCount at +0x08 and VertexBuffer.VertexCount at +0x18.
+    // The geometry record's copies are kept as a fallback.
+    let vertex_count = image
+        .resolve_any(vertex_buffer_ptr)
+        .and_then(|offset| image.u32_at(offset + 0x18))
+        .map(|count| count as usize)
+        .filter(|count| *count > 0)
+        .unwrap_or(declared_vertex_count);
+    let index_count = image
+        .resolve_any(index_buffer_ptr)
+        .and_then(|offset| image.u32_at(offset + 0x08))
+        .map(|count| count as usize)
+        .filter(|count| *count > 0)
+        .unwrap_or(declared_index_count);
     if vertex_count == 0 || vertex_count > 4_000_000 {
         return None;
     }
 
     let declaration = read_vertex_declaration(image, geo_offset);
+    // The buffer records its own stride at +0x08; trust it when it is larger
+    // than the declaration's tightly packed size (padding between vertices).
+    let mut declaration = declaration;
+    if let Some(buffer_stride) = image
+        .resolve_any(vertex_buffer_ptr)
+        .and_then(|offset| image.u16_at(offset + 0x08))
+        .map(|stride| stride as u32)
+        .filter(|stride| *stride >= declaration.stride && *stride <= 512)
+    {
+        declaration.stride = buffer_stride;
+    }
     let vertices = read_vertices(image, vertex_buffer_ptr, &declaration, vertex_count);
-    let indices = read_indices(image, index_buffer_ptr, index_count);
+    let indices = read_indices(image, index_buffer_ptr, index_count, vertex_count);
 
     Some(RageGeometry {
         lod_index,
@@ -904,13 +1052,13 @@ fn read_vertices(
     declaration: &VertexDeclaration,
     vertex_count: usize,
 ) -> Vec<RageVertex> {
-    let Some(buffer_offset) = image.graphics_ptr(vertex_buffer_ptr) else {
+    let Some(buffer_offset) = image.resolve_any(vertex_buffer_ptr) else {
         return Vec::new();
     };
     let Some(decl_ptr) = image.u64_at(buffer_offset + 0x10) else {
         return Vec::new();
     };
-    let Some(data_offset) = image.graphics_ptr(decl_ptr) else {
+    let Some(data_offset) = image.resolve_any(decl_ptr) else {
         return Vec::new();
     };
     let stride = declaration.stride.max(1) as usize;
@@ -977,36 +1125,36 @@ fn read_vertices(
 }
 
 /// Reads triangle indices from an index buffer.
-fn read_indices(image: &RageImage, index_buffer_ptr: u64, index_count: usize) -> Vec<u32> {
-    let Some(buffer_offset) = image.graphics_ptr(index_buffer_ptr) else {
+fn read_indices(
+    image: &RageImage,
+    index_buffer_ptr: u64,
+    index_count: usize,
+    vertex_count: usize,
+) -> Vec<u32> {
+    let Some(buffer_offset) = image.resolve_any(index_buffer_ptr) else {
         return Vec::new();
     };
     let Some(data_ptr) = image.u64_at(buffer_offset + 0x10) else {
         return Vec::new();
     };
-    let Some(data_offset) = image.graphics_ptr(data_ptr) else {
+    let Some(data_offset) = image.resolve_any(data_ptr) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(index_count);
     // GTA 5 index buffers are 16-bit for meshes below 65 536 vertices and
-    // 32-bit above. The declared count disambiguates the two cases.
+    // 32-bit above; the vertex count decides the element width.
+    let wide = vertex_count > 0xFFFF;
     for i in 0..index_count {
-        let at = data_offset + i * 2;
-        if at + 2 > image.len() {
+        let at = data_offset + i * if wide { 4 } else { 2 };
+        let value = if wide {
+            image.u32_at(at)
+        } else {
+            image.u16_at(at).map(u32::from)
+        };
+        let Some(value) = value else {
             break;
-        }
-        let value = image.u16_at(at).unwrap_or(0) as u32;
+        };
         out.push(value);
-    }
-    if out.len() == index_count && image.len() >= data_offset + index_count * 4 {
-        // A 16-bit read that produced more than 65 535 in any slot indicates a
-        // 32-bit buffer; re-read with 32-bit elements.
-        let wide: Vec<u32> = (0..index_count)
-            .filter_map(|i| image.u32_at(data_offset + i * 4))
-            .collect();
-        if wide.len() == index_count && wide.iter().any(|&v| v > 0xFFFF) {
-            return wide;
-        }
     }
     out
 }

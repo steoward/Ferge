@@ -226,8 +226,19 @@ impl Actor {
             return false;
         }
         if let Some(library) = skinned.as_mut() {
+            let base = self.anim.weights();
+            // Prefer the real GTA ped mesh, driven by the retargeted clips.
+            if library.retarget_actor(
+                out,
+                self.feet,
+                self.yaw,
+                self.tint,
+                self.anim_clock,
+                &base,
+            ) {
+                return true;
+            }
             if let Some(model) = library.skinned_character_mut() {
-                let base = self.anim.weights();
                 // Aim is an additive upper-body overlay on top of locomotion;
                 // the trooper's base clip already *is* the stance.
                 let additive = if self.aim_blend > 0.01
