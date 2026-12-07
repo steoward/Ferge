@@ -153,6 +153,8 @@ pub struct AssetLibrary {
     gta_character: Option<SkinnedModel>,
     /// Mixamo -> GTA bone mapping for retargeting.
     gta_mapping: Option<BoneMapping>,
+    /// Number of ped component files that contributed to the GTA body.
+    pub gta_components: usize,
     /// Counts for the startup report.
     pub real_models: usize,
     pub procedural_models: usize,
@@ -170,6 +172,7 @@ impl AssetLibrary {
             skinned_character: None,
             gta_character: None,
             gta_mapping: None,
+            gta_components: 0,
             real_models: 0,
             procedural_models: 0,
             real_textures: 0,
@@ -292,24 +295,78 @@ impl AssetLibrary {
         self.skinned_character.as_mut()
     }
 
-    /// Loads the real GTA ped mesh (extracted `.ydd` components) and binds it
-    /// to the recovered GTA skeleton. Silently skipped when unavailable.
+    /// Loads the most complete GTA ped available on disk.
+    ///
+    /// The retail `streamedpeds` archive is AES-encrypted and cannot be read
+    /// here, so the engine uses the pre-extracted loose components. The ped
+    /// with the largest component set wins: a full cutscene ped carries hands,
+    /// feet, teeth, hair and accessories, while the extracted story player has
+    /// only head/upper/lower.
     fn load_gta_character(&mut self) {
-        let Some(skeleton) = crate::gta_rig::load_gta_skeleton(&self.roots.legacy) else {
-            return;
-        };
-        let directory = self
-            .roots
-            .legacy
-            .join("extracted")
-            .join("peds_loose")
-            .join("player_zero");
-        let mut geometries = Vec::new();
-        for name in ["uppr_000_u.ydd", "lowr_000_u.ydd", "head_000_r.ydd"] {
-            let path = directory.join(name);
-            if !path.is_file() {
+        let legacy = &self.roots.legacy;
+        let candidates = [
+            (
+                legacy.join("extracted/peds_loose/player_zero.yft"),
+                legacy.join("extracted/peds_loose/player_zero"),
+            ),
+            (
+                legacy.join(
+                    "extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad.yft",
+                ),
+                legacy.join(
+                    "extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad",
+                ),
+            ),
+            (
+                legacy.join(
+                    "extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_prolsec_02.yft",
+                ),
+                legacy.join(
+                    "extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_prolsec_02",
+                ),
+            ),
+        ];
+
+        let mut best: Option<(Vec<std::path::PathBuf>, &std::path::Path)> = None;
+        for (skeleton, directory) in &candidates {
+            let mut components: Vec<std::path::PathBuf> = std::fs::read_dir(directory)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("ydd"))
+                        .filter(|path| {
+                            // Task components are attached props, not body parts.
+                            !path
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .unwrap_or("")
+                                .starts_with("task_")
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            components.sort();
+            if components.is_empty() {
                 continue;
             }
+            if best
+                .as_ref()
+                .is_none_or(|(current, _)| components.len() > current.len())
+            {
+                best = Some((components, skeleton.as_path()));
+            }
+        }
+        let Some((components, skeleton_path)) = best else {
+            return;
+        };
+        let Some(skeleton) = crate::gta_rig::load_gta_skeleton_from(skeleton_path) else {
+            return;
+        };
+
+        let mut geometries = Vec::new();
+        let mut loaded = 0usize;
+        for path in components {
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
@@ -319,8 +376,12 @@ impl AssetLibrary {
             let Ok(dictionary) = RageDrawableDictionary::parse(&image) else {
                 continue;
             };
+            let before = geometries.len();
             for drawable in dictionary.drawables {
                 geometries.extend(drawable.geometries);
+            }
+            if geometries.len() > before {
+                loaded += 1;
             }
         }
         if geometries.is_empty() {
@@ -333,6 +394,7 @@ impl AssetLibrary {
                         Some(BoneMapping::humanoid(&source.skeleton, &model.skeleton));
                 }
                 self.gta_character = Some(model);
+                self.gta_components = loaded;
             }
             Err(e) => eprintln!("[ASSETS] GTA ped rejected: {e}"),
         }
@@ -710,6 +772,18 @@ impl AssetLibrary {
             self.real_textures,
             self.procedural_textures,
             self.skinned_clips
+        );
+        println!(
+            "[ASSETS] GTA ped: {} components, {} vertices, {} bones",
+            self.gta_components,
+            self.gta_character
+                .as_ref()
+                .map(|model| model.vertex_count())
+                .unwrap_or(0),
+            self.gta_character
+                .as_ref()
+                .map(|model| model.bone_count())
+                .unwrap_or(0)
         );
     }
 }

@@ -702,6 +702,8 @@ impl RageDrawable {
 /// One skinned drawable of a ped component dictionary.
 #[derive(Debug, Clone, Default)]
 pub struct RagePedDrawable {
+    /// Shaders bound by the drawable's shader group.
+    pub shaders: Vec<RageShader>,
     /// Merged geometry of the preferred LOD, with skin attributes.
     pub geometries: Vec<RageGeometry>,
 }
@@ -739,6 +741,11 @@ impl RageDrawableDictionary {
 
 /// Reads the model lists of one ped drawable and merges the first usable LOD.
 fn parse_ped_drawable(image: &RageImage, drawable: usize) -> RagePedDrawable {
+    let shaders = image
+        .u64_at(drawable + 0x10)
+        .and_then(|pointer| image.resolve_any(pointer))
+        .map(|offset| parse_shader_group(image, offset))
+        .unwrap_or_default();
     // Model-list headers (ResourcePointerListHeader) hang off the drawable.
     // The exact slot differs between the drawable flavours, so every list slot
     // is tried and the first one that yields geometry wins.
@@ -791,10 +798,13 @@ fn parse_ped_drawable(image: &RageImage, drawable: usize) -> RagePedDrawable {
             }
         }
         if !geometries.is_empty() {
-            return RagePedDrawable { geometries };
+            return RagePedDrawable { shaders, geometries };
         }
     }
-    RagePedDrawable::default()
+    RagePedDrawable {
+        shaders,
+        geometries: Vec::new(),
+    }
 }
 
 /// Decodes a `gr::ShaderGroup` at a system-segment offset.

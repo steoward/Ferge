@@ -142,6 +142,8 @@ pub struct SkinnedModel {
     pub skin: Skin,
     pub base_positions: Vec<Vec3>,
     pub base_normals: Vec<Vec3>,
+    /// Per-vertex material colour from the source asset (white for GLB).
+    pub base_colors: Vec<Vec4>,
     pub indices: Vec<u32>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
@@ -154,6 +156,9 @@ pub struct SkinnedModel {
     model_scale: f32,
     /// Model-space translation applied before `model_rotation`.
     model_offset: Vec3,
+    /// Keeps the lowest skinned vertex on the ground plane (GTA ped poses
+    /// deviate from the bind pose, so a fixed offset is not enough).
+    ground_clamp: bool,
     scratch_model: Vec<Transform>,
     scratch_matrices: Vec<Mat4>,
     scratch_positions: Vec<Vec3>,
@@ -397,6 +402,7 @@ impl SkinnedModel {
             skin,
             base_positions: base_positions.clone(),
             base_normals,
+            base_colors: vec![Vec4::ONE; vertex_count],
             indices,
             bounds_min,
             bounds_max,
@@ -404,6 +410,7 @@ impl SkinnedModel {
             model_rotation: Quat::IDENTITY,
             model_scale: 1.0,
             model_offset: Vec3::ZERO,
+            ground_clamp: false,
             scratch_model: Vec::with_capacity(bones),
             scratch_matrices: Vec::with_capacity(bones),
             scratch_positions: vec![Vec3::ZERO; vertex_count],
@@ -427,8 +434,10 @@ impl SkinnedModel {
         if geometries.is_empty() {
             return Err("no ped geometries".into());
         }
+        let bone_count = skeleton.len();
         let mut base_positions = Vec::new();
         let mut base_normals = Vec::new();
+        let mut base_colors = Vec::new();
         let mut influences = Vec::new();
         let mut indices = Vec::new();
         for geometry in geometries {
@@ -436,10 +445,19 @@ impl SkinnedModel {
             for vertex in &geometry.vertices {
                 base_positions.push(vertex.position);
                 base_normals.push(vertex.normal);
+                base_colors.push(Vec4::new(
+                    vertex.color[0],
+                    vertex.color[1],
+                    vertex.color[2],
+                    vertex.color[3],
+                ));
                 let mut influence = VertexInfluences::default();
                 for slot in 0..4 {
                     let weight = vertex.blend_weights[slot];
-                    if weight > 0.0 {
+                    // Components can reference a bone just past a partially
+                    // recovered skeleton; drop it and renormalise instead of
+                    // indexing out of bounds.
+                    if weight > 0.0 && (vertex.blend_indices[slot] as usize) < bone_count {
                         influence.push(vertex.blend_indices[slot] as u16, weight);
                     }
                 }
@@ -478,6 +496,7 @@ impl SkinnedModel {
             skin: Skin::new(influences),
             base_positions,
             base_normals,
+            base_colors,
             indices,
             bounds_min,
             bounds_max,
@@ -485,6 +504,7 @@ impl SkinnedModel {
             model_rotation: Quat::from_axis_angle(Vec3::RIGHT, -std::f32::consts::FRAC_PI_2),
             model_scale: 1.0,
             model_offset: Vec3::new(0.0, 0.0, ground_offset),
+            ground_clamp: true,
             scratch_model: Vec::with_capacity(bones),
             scratch_matrices: Vec::with_capacity(bones),
             scratch_positions: vec![Vec3::ZERO; vertex_count],
@@ -744,12 +764,32 @@ impl SkinnedModel {
         for i in 0..self.base_positions.len() {
             let position = world.transform_point(self.scratch_positions[i]);
             let normal = world.transform_vector(self.scratch_normals[i]).normalize();
+            let base_color = self.base_colors.get(i).copied().unwrap_or(Vec4::ONE);
+            let color = Vec4::new(
+                base_color.x * tint.x,
+                base_color.y * tint.y,
+                base_color.z * tint.z,
+                base_color.w * tint.w,
+            );
             out.verts
-                .push(Vertex::new(position).with_normal(normal).with_color(tint));
+                .push(Vertex::new(position).with_normal(normal).with_color(color));
         }
         out.indices.reserve(self.indices.len());
         out.indices
             .extend(self.indices.iter().map(|index| base + index));
+
+        if self.ground_clamp {
+            let start = base as usize;
+            let mut min_y = f32::MAX;
+            for vertex in &out.verts[start..] {
+                min_y = min_y.min(vertex.position.y);
+            }
+            if min_y < 0.0 {
+                for vertex in &mut out.verts[start..] {
+                    vertex.position.y -= min_y;
+                }
+            }
+        }
     }
 }
 
@@ -1394,6 +1434,8 @@ mod tests {
         if !library.gta_character_loaded() {
             return;
         }
+        println!("gta components: {}", library.gta_components);
+        assert!(library.gta_components >= 3);
 
         let mut out = MeshBuf::new();
         assert!(library.retarget_actor(
@@ -1424,6 +1466,25 @@ mod tests {
             min.y > -0.5,
             "feet should stay near the ground, got {}",
             min.y
+        );
+
+        // Original per-vertex material colours must reach the renderer.
+        let distinct: std::collections::BTreeSet<[u8; 4]> = out
+            .verts
+            .iter()
+            .map(|v| {
+                [
+                    (v.color.x * 255.0) as u8,
+                    (v.color.y * 255.0) as u8,
+                    (v.color.z * 255.0) as u8,
+                    (v.color.w * 255.0) as u8,
+                ]
+            })
+            .collect();
+        assert!(
+            distinct.len() > 10,
+            "expected per-material colours, got {} distinct",
+            distinct.len()
         );
 
         let mut later = MeshBuf::new();

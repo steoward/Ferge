@@ -20,23 +20,24 @@ const FRAGMENT_CANDIDATES: [&str; 3] = [
 /// recovered, in which case callers fall back to
 /// [`gta_humanoid_skeleton`].
 pub fn load_gta_skeleton(assets_root: &std::path::Path) -> Option<Skeleton> {
-    for relative in FRAGMENT_CANDIDATES {
-        let path = assets_root.join(relative);
-        if !path.is_file() {
-            continue;
-        }
-        let bytes = std::fs::read(&path).ok()?;
-        let image = ow_asset::rage::RageImage::decode(&bytes).ok()?;
-        let rage = ow_asset::rage::RageSkeleton::parse_fragment(&image).ok()?;
-        if rage.bones.len() < 20 {
-            continue;
-        }
-        let skeleton = ow_asset::rage_bridge::rage_skeleton(&rage);
-        if skeleton.is_valid() {
-            return Some(skeleton);
-        }
+    FRAGMENT_CANDIDATES
+        .iter()
+        .find_map(|relative| load_gta_skeleton_from(&assets_root.join(relative)))
+}
+
+/// Reads one character fragment and converts its recovered skeleton.
+pub fn load_gta_skeleton_from(fragment: &std::path::Path) -> Option<Skeleton> {
+    if !fragment.is_file() {
+        return None;
     }
-    None
+    let bytes = std::fs::read(fragment).ok()?;
+    let image = ow_asset::rage::RageImage::decode(&bytes).ok()?;
+    let rage = ow_asset::rage::RageSkeleton::parse_fragment(&image).ok()?;
+    if rage.bones.len() < 20 {
+        return None;
+    }
+    let skeleton = ow_asset::rage_bridge::rage_skeleton(&rage);
+    skeleton.is_valid().then_some(skeleton)
 }
 
 fn add(skeleton: &mut Skeleton, name: &str, parent: usize, position: Vec3) -> usize {

@@ -291,7 +291,13 @@ impl App {
         let dt = FIXED_DT;
 
         // --- Pause / settings menu ---
-        let menu_action = self.menu.update(&self.window);
+        // A smoke run has no interactive user, so window key state must never
+        // pause it (a stray Escape used to freeze the simulation).
+        let menu_action = if self.smoke.is_some() {
+            MenuAction::None
+        } else {
+            self.menu.update(&self.window)
+        };
         if self.menu.take_dirty() {
             self.settings.audio.master_volume = self.menu.master_volume;
             self.settings.audio.muted = self.menu.muted;

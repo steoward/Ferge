@@ -167,10 +167,14 @@ src/
 مصفوفة العظام، ويختبر إعادة توجيه مقطع مشي Mixamo حقيقي عليه؛ وعند غياب الأصل
 يستخدم هيكلًا تقديريًا مبنيًا من التسلسل الموثّق.
 
-يُبنى بعد ذلك **جسم GTA الحقيقي** من مكوّنات `game/assets/extracted/peds_loose/player_zero/*.ydd`
-(رأس وجذع وساقان، 11,246 رأسًا و17,429 مثلثًا) مع أوزان الجلد الأصلية، ويُربط بهيكل GTA
-المستعاد ثم يُحرَّك بإعادة توجيه مقاطع Mixamo إليه. ملفات `.ydd` هي قواميس drawable،
-وقارئ RAGE يستخرج هندستها المخلوطة؛ وعند غيابها يعود الـPrologue إلى جسم Mixamo.
+يُبنى بعد ذلك **جسم GTA الحقيقي** من أكثر مشاة متاح اكتمالًا محليًا (حاليًا `cs_brad`:
+11 مكوّنًا تشمل الرأس والجذع والساقين والأيدي والأقدام والأسنان والشعر والإكسسوارات،
+**31,287 رأسًا** على هيكل **227 عظمة**) مع أوزان الجلد الأصلية وألوان المواد الأصلية
+(COLOR_0 لكل رأس)، ويُربط بهيكل GTA المستعاد ثم يُحرَّك بإعادة توجيه مقاطع Mixamo إليه.
+ملفات `.ydd` هي قواميس drawable، وقارئ RAGE يستخرج هندستها المخلوطة. `player_zero`
+محليًا ثلاثة مكوّنات فقط لأن البقية داخل RPF مشفّر AES؛ لذلك تختار اللعبة الأكثر
+اكتمالًا، وعند غياب الجميع تعود إلى جسم Mixamo. الوضعية المعاد توجيهها تُثبَّت رأسيًا
+على الأرض بعد الـskinning لأن إطارات Mixamo وGTA تختلف.
 
 ---
 
@@ -308,12 +312,17 @@ target local transforms are solved. The Prologue reads the real GTA skeleton
 array, and tests a real Mixamo walk clip retargeted onto it; without the asset a
 T-pose built from the documented hierarchy is used instead.
 
-The real GTA ped body is then assembled from
-`game/assets/extracted/peds_loose/player_zero/*.ydd` (head, upper and lower body;
-11,246 vertices and 17,429 triangles) with its original skin weights, bound to
-the recovered GTA skeleton and driven by the retargeted Mixamo clips. `.ydd`
-files are drawable dictionaries; the RAGE reader extracts their skinned
-geometry. Without them the Prologue keeps the Mixamo body.
+The real GTA ped body is then assembled from the most complete ped available
+locally (currently `cs_brad`: 11 components covering head, upper, lower, hands,
+feet, teeth, hair and accessories; **31,287 vertices** on a **227-bone**
+skeleton) with its original skin weights and per-vertex material colours
+(COLOR_0), bound to the recovered GTA skeleton and driven by the retargeted
+Mixamo clips. `.ydd` files are drawable dictionaries; the RAGE reader extracts
+their skinned geometry. Locally `player_zero` only has three extracted
+components because the rest sit in an AES-encrypted RPF, so the loader picks the
+most complete ped, and without any of them the Prologue keeps the Mixamo body.
+The retargeted pose is clamped vertically onto the ground after skinning because
+the Mixamo and GTA frames differ.
 
 ## Tests
 

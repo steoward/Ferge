@@ -257,7 +257,7 @@ python tools/blender_mcp/smoke_test.py
 15. **Session Management & AEAD Boundary**: A handshake that agrees a session id and key, heartbeat/timeout handling, per-direction sequence numbers with a 64-bit sliding replay window, and authenticated frame protection behind pluggable `Aead`/`KeyExchange` traits. No production cipher is hand-rolled; a vetted library plugs into the seam.
 15. **Deferred Rendering Pipeline**: Shadow map with PCF, G-buffer (albedo/roughness, normal/metallic, world position, depth), deferred Blinn-Phong lighting with SSAO, and a post stack (bloom mip chain, tone mapping with a combined LUT, simplified FXAA, vignette, film grain, chromatic aberration) writing an inspectable LDR target.
 16. **GTA Character Skeleton Recovery**: Locates the `gr::Skeleton` bone array in a `.yft` resource image by pointer scanning and decodes the real 353-bone hierarchy and bind pose (packed parent index, local quaternions), feeding the humanoid retargeting path.
-17. **GTA Ped Mesh & Retargeted Render Path**: Extracts the skinned head/upper/lower body geometries from `.ydd` drawable dictionaries, binds their original blend weights to the recovered GTA skeleton, converts GTA's Z-up space to the engine's Y-up world, and skins the real GTA mesh with Mixamo clips retargeted onto it.
+17. **GTA Ped Mesh & Retargeted Render Path**: Extracts skinned geometries from `.ydd` drawable dictionaries across the full ped component set (head, upper, lower, hands, feet, teeth, hair, accessories), binds their original blend weights and per-vertex material colours to the recovered GTA skeleton, converts GTA's Z-up space to the engine's Y-up world, grounds the retargeted pose, and skins the real GTA mesh with Mixamo clips retargeted onto it.
 
 ---
 
