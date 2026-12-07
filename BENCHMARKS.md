@@ -275,6 +275,7 @@ Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective
 | EPA face expansion without cloning the polytope per iteration | 87,030 ns (sphere) | 68,837 ns (generic path) |
 | A* scratch reuse (generation stamps instead of ~3 MB of per-query arrays) | 7.15 ms/path | **5.11 ms/path** |
 | Mat4 / Transform benchmarks kept live with `black_box` (they were optimized away) | invalid (0 ms) | 5.87 ns / 18.11 ns per op |
+| Parallel deferred lighting and post passes (scoped row bands across logical CPUs) | 64.2 ms/frame (15.6 FPS) | **43.5 ms/frame (23.0 FPS)** |
 
 The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
 contact, and `gjk` alone takes 107-136 ns depending on the shape.
@@ -289,9 +290,9 @@ Replication (`benchmark net`, `ow-net`): a 2,000-entity initial sync produced
 moved and half changed health produced 33.4 KB in **1.184 ms**.
 
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
-shadow map, pure CPU software rendering): shadow **10.6 ms**, geometry **10.0 ms**,
-lighting + SSAO **15.2 ms**, post (bloom/tonemap/FXAA) **28.5 ms**, for a total of
-**64.2 ms/frame (15.6 FPS)**. RAGE performs the equivalent stages on the GPU, so
+shadow map, pure CPU software rendering): shadow **11.1 ms**, geometry **9.8 ms**,
+lighting + SSAO **5.5 ms**, post (bloom/tonemap/FXAA) **17.1 ms**, for a total of
+**43.5 ms/frame (23.0 FPS)**. RAGE performs the equivalent stages on the GPU, so
 these numbers describe the software path's headroom, not a like-for-like GPU
 comparison.
 

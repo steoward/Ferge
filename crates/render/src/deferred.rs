@@ -291,6 +291,40 @@ impl PostTargets {
     }
 }
 
+/// Logical worker count used to split per-pixel passes.
+fn worker_bands() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1)
+}
+
+/// Splits `data` into contiguous bands and runs `f(band, element_offset, slice)`
+/// for each band on its own scoped thread.
+///
+/// The work inside a band is independent by construction: the deferred passes
+/// only write the pixels of their own band and read immutable inputs. Scoped
+/// threads keep this allocation- and lifetime-safe without a global pool.
+fn parallel_bands<T, F>(data: &mut [T], bands: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, usize, &mut [T]) + Sync,
+{
+    let bands = bands.clamp(1, data.len().max(1));
+    if bands == 1 {
+        f(0, 0, data);
+        return;
+    }
+    let chunk = data.len().div_ceil(bands);
+    let mut parts: Vec<&mut [T]> = data.chunks_mut(chunk).collect();
+    std::thread::scope(|scope| {
+        for (index, part) in parts.drain(..).enumerate() {
+            let f = &f;
+            scope.spawn(move || f(index, index * chunk, part));
+        }
+    });
+}
+
 /// All deferred targets for one renderer, shared by the four passes.
 pub struct DeferredFrame {
     pub width: u32,
@@ -502,16 +536,14 @@ impl DeferredFrame {
 
         let eye = camera.as_ref().map(|c| c.position).unwrap_or(Vec3::ZERO);
 
-        for y in 0..gbuffer.height {
-            for x in 0..gbuffer.width {
-                let index = (y * gbuffer.width + x) as usize;
-                let depth = gbuffer.depth.depth[index];
-                if depth >= 1.0 {
-                    continue;
-                }
-                let albedo4 = gbuffer.albedo.pixels[index];
-                let normal4 = gbuffer.normal.pixels[index];
-                let position4 = gbuffer.position.pixels[index];
+        let width = gbuffer.width as usize;
+        let height = gbuffer.height as usize;
+        let gb: &GBuffer = &gbuffer;
+        let sh: &ShadowMap = &shadow;
+        let shade = |x: usize, y: usize, index: usize, depth: f32| -> Vec4 {
+                let albedo4 = gb.albedo.pixels[index];
+                let normal4 = gb.normal.pixels[index];
+                let position4 = gb.position.pixels[index];
                 let albedo = albedo4.xyz();
                 let roughness = albedo4.w.clamp(0.05, 1.0);
                 let metallic = normal4.w.clamp(0.0, 1.0);
@@ -571,7 +603,7 @@ impl DeferredFrame {
                     let shadow_factor = if light.cast_shadows
                         && light.light_type == LightType::Directional
                     {
-                        if shadow.is_lit(world + normal * 0.02, light.shadow_bias) {
+                        if sh.is_lit(world + normal * 0.02, light.shadow_bias) {
                             1.0
                         } else {
                             0.0
@@ -596,11 +628,25 @@ impl DeferredFrame {
                 }
 
                 if use_ssao {
-                    color *= ssao(&gbuffer, x, y, depth);
+                    color *= ssao(gb, x as u32, y as u32, depth);
                 }
-                out.pixels[index] = Vec4::new(color.x, color.y, color.z, 1.0);
+                Vec4::new(color.x, color.y, color.z, 1.0)
+        };
+
+        parallel_bands(&mut out.pixels, worker_bands().min(height), |_, offset, part| {
+            let first_row = offset / width;
+            for (local_row, row) in part.chunks_mut(width).enumerate() {
+                let y = first_row + local_row;
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let index = y * width + x;
+                    let depth = gb.depth.depth[index];
+                    if depth >= 1.0 {
+                        continue;
+                    }
+                    *slot = shade(x, y, index, depth);
+                }
             }
-        }
+        });
     }
 
     // -- Post process ------------------------------------------------------
@@ -625,34 +671,44 @@ impl DeferredFrame {
             let bloom = &post.bloom[0];
             let bloom_width = bloom.width as usize;
             let bloom_height = bloom.height as usize;
-            for y in 0..height {
-                let row = (y / 2).min(bloom_height - 1) * bloom_width;
-                for x in 0..width {
-                    let bx = (x / 2).min(bloom_width - 1);
-                    hdr[y * width + x] += bloom.pixels[row + bx] * 0.6;
+            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
+                let first_row = offset / width;
+                for (local_row, row) in part.chunks_mut(width).enumerate() {
+                    let y = first_row + local_row;
+                    let bloom_row = (y / 2).min(bloom_height - 1) * bloom_width;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let bx = (x / 2).min(bloom_width - 1);
+                        *pixel += bloom.pixels[bloom_row + bx] * 0.6;
+                    }
                 }
-            }
+            });
         }
 
         if has(PostProcessEffect::ChromaticAberration) {
             let source = hdr.clone();
-            for y in 0..height {
-                for x in 0..width {
-                    let r = source[y * width + x.saturating_sub(1)];
-                    let b = source[y * width + (x + 1).min(width - 1)];
-                    hdr[y * width + x] = Vec4::new(r.x, source[y * width + x].y, b.z, 1.0);
+            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
+                let first_row = offset / width;
+                for (local_row, row) in part.chunks_mut(width).enumerate() {
+                    let y = first_row + local_row;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let r = source[y * width + x.saturating_sub(1)];
+                        let b = source[y * width + (x + 1).min(width - 1)];
+                        *pixel = Vec4::new(r.x, source[y * width + x].y, b.z, 1.0);
+                    }
                 }
-            }
+            });
         }
 
         if has(PostProcessEffect::ToneMapping) {
             let lut = tonemap_lut();
-            for pixel in &mut hdr {
-                pixel.x = tonemap_from(lut, pixel.x);
-                pixel.y = tonemap_from(lut, pixel.y);
-                pixel.z = tonemap_from(lut, pixel.z);
-                pixel.w = 1.0;
-            }
+            parallel_bands(&mut hdr, worker_bands().min(height), |_, _, part| {
+                for pixel in part {
+                    pixel.x = tonemap_from(lut, pixel.x);
+                    pixel.y = tonemap_from(lut, pixel.y);
+                    pixel.z = tonemap_from(lut, pixel.z);
+                    pixel.w = 1.0;
+                }
+            });
         }
 
         if has(PostProcessEffect::FXAA) {
@@ -660,23 +716,32 @@ impl DeferredFrame {
         }
 
         if has(PostProcessEffect::Vignette) {
-            for y in 0..height {
-                for x in 0..width {
-                    let dx = (x as f32 / width as f32 - 0.5) * 2.0;
+            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
+                let first_row = offset / width;
+                for (local_row, row) in part.chunks_mut(width).enumerate() {
+                    let y = first_row + local_row;
                     let dy = (y as f32 / height as f32 - 0.5) * 2.0;
-                    let falloff = (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
-                    hdr[y * width + x] = hdr[y * width + x] * falloff;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let dx = (x as f32 / width as f32 - 0.5) * 2.0;
+                        let falloff =
+                            (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
+                        *pixel = *pixel * falloff;
+                    }
                 }
-            }
+            });
         }
 
         if has(PostProcessEffect::FilmGrain) {
-            for y in 0..height {
-                for x in 0..width {
-                    let n = hash01(x as u32, y as u32) - 0.5;
-                    hdr[y * width + x] += Vec4::splat(n * 0.02);
+            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
+                let first_row = offset / width;
+                for (local_row, row) in part.chunks_mut(width).enumerate() {
+                    let y = first_row + local_row;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let n = hash01(x as u32, y as u32) - 0.5;
+                        *pixel += Vec4::splat(n * 0.02);
+                    }
                 }
-            }
+            });
         }
 
         let mut post = self.post.write();
@@ -976,26 +1041,30 @@ fn fxaa(input: &[Vec4], width: usize, height: usize) -> Vec<Vec4> {
     // One luma pass: the edge test otherwise recomputes it five times per pixel.
     let luma_map: Vec<f32> = input.iter().map(|c| luma(*c)).collect();
     let mut out = input.to_vec();
-    for y in 0..height {
-        for x in 0..width {
-            let left = luma_map[y * width + x.saturating_sub(1)];
-            let right = luma_map[y * width + (x + 1).min(width - 1)];
-            let up = luma_map[y.saturating_sub(1) * width + x];
-            let down = luma_map[(y + 1).min(height - 1) * width + x];
-            let centre = luma_map[y * width + x];
-            let lo = left.min(right).min(up).min(down).min(centre);
-            let hi = left.max(right).max(up).max(down).max(centre);
-            if hi - lo > 0.12 {
-                let index = y * width + x;
-                out[index] = (input[y * width + x.saturating_sub(1)]
-                    + input[y * width + (x + 1).min(width - 1)]
-                    + input[y.saturating_sub(1) * width + x]
-                    + input[(y + 1).min(height - 1) * width + x]
-                    + input[index])
-                    * 0.2;
+    parallel_bands(&mut out, worker_bands().min(height), |_, offset, part| {
+        let first_row = offset / width;
+        for (local_row, row) in part.chunks_mut(width).enumerate() {
+            let y = first_row + local_row;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let left = luma_map[y * width + x.saturating_sub(1)];
+                let right = luma_map[y * width + (x + 1).min(width - 1)];
+                let up = luma_map[y.saturating_sub(1) * width + x];
+                let down = luma_map[(y + 1).min(height - 1) * width + x];
+                let centre = luma_map[y * width + x];
+                let lo = left.min(right).min(up).min(down).min(centre);
+                let hi = left.max(right).max(up).max(down).max(centre);
+                if hi - lo > 0.12 {
+                    let index = y * width + x;
+                    *pixel = (input[y * width + x.saturating_sub(1)]
+                        + input[y * width + (x + 1).min(width - 1)]
+                        + input[y.saturating_sub(1) * width + x]
+                        + input[(y + 1).min(height - 1) * width + x]
+                        + input[index])
+                        * 0.2;
+                }
             }
         }
-    }
+    });
     out
 }
 
