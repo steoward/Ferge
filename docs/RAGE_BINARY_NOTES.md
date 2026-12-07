@@ -167,9 +167,93 @@ DirectX 9/10/10.1/11 feature-level table · `mscoree.dll` (CLR host) ·
 | --- | --- | --- |
 | Which subsystems are named in the string table? | Complete string inventory, then local categorization | answered (section 6) |
 | Which strings are referenced by which functions? | REA `xrefs` on selected string addresses | pending |
-| What are the graphics/audio/network dependencies? | Import table and string families | partly answered (section 6) |
+| What are the graphics/audio/network dependencies? | Import table and string families | answered (sections 6.5 and 8.1) |
+| Which modules does the shipped game load at runtime? | Live process module inventory compared with the static imports | answered (section 8.1) |
 | How is the script VM organized? | Procedure clusters around script/native strings | pending |
 
 Every future entry must cite its Evidence ID and keep observations, inferences
 and unknowns separate.
+
+## 8. Live Process Observation (2026-12-07)
+
+`GTA5.exe` was running on the analysis machine (PID 6648, ~2.7 GB working set,
+command line `GTA5.exe -nobattleye`) while the following facts were collected
+from the live process and its file activity. This section complements the static
+analysis above; it does not replace it.
+
+### 8.1 Runtime module inventory (164 modules loaded)
+
+Notable modules that the static string inventory did not show directly:
+
+| Module | Meaning |
+| --- | --- |
+| `XAudio2_7.dll`, `AUDIOSES.dll`, `avrt.dll`, `MMDevApi.dll`, `ResampleDmo.dll` | Audio output stack; XAudio2 is the live mixer behind the engine's audio |
+| `D3D11.dll` | The active renderer |
+| `D3D10_1.DLL`, `d3d10_1core.dll`, `D3D12.dll`, `d3d9.dll` | Loaded for capability probing/interop rather than as parallel renderers |
+| `D3DCOMPILER_43.dll`, `d3dcompiler_47.dll`, `d3dx11_43.dll`, `d3dx9_43.dll` | Shader compilation and legacy helper paths |
+| `MF.dll`, `MFPlat.DLL`, `MFReadWrite.dll`, `RTWorkQ.DLL` | Media Foundation (video and cutscene codecs) |
+| `bink2w64.dll` | Bink video |
+| `GFSDK_ShadowLib.win64.dll`, `GFSDK_TXAA_AlphaResolve.win64.dll` | NVIDIA shadow and TXAA helpers |
+| `socialclub.dll`, `launc.dll` | Rockstar Social Club and launcher |
+| `XINPUT1_4.dll`, `DINPUT8.dll` | Gamepad and DirectInput |
+| `dbghelp.dll`, `dbgcore.dll` | Crash reporting |
+| `amsi.dll`, `Oleacc.dll` | Antimalware scan interface and UI accessibility |
+| `wbemprox.dll`/`wbemcomn.dll`/`fastprox.dll`, `FirewallAPI.dll`, `WINHTTP.dll`, `WININET.dll`, `WS2_32.dll`, `schannel.dll` | WMI diagnostics, networking and TLS |
+| `aticfx64.dll`, `atidxx64.dll`, `atiuxp64.dll`, `amdihk64.dll` | AMD driver components |
+
+The process also loads user mods, which are **environment, not RAGE**:
+`ScriptHookV.dll`, `Menyoo.asi`, `NVE.asi`, `OpenIV.asi`,
+`GTAV.HeapAdjuster.asi`, `openCameraV.asi`, `dxgi.asi` and a local
+`DINPUT8.dll` ASI loader.
+
+Inference: the shipped engine uses D3D11 for rendering, XAudio2 for audio
+mixdown, Media Foundation and Bink for video, and Social Club for platform
+services. The presence of D3D10.1/D3D12/D3D9 modules is not evidence of
+several active renderers.
+
+### 8.2 Files created or updated at runtime
+
+Relative to the 20:07 start time, the running game wrote:
+
+- `D:\Games\Grand Theft Auto V\OpenIV.log`
+- `D:\Games\Grand Theft Auto V\asiloader.log`
+- `D:\Games\Grand Theft Auto V\ScriptHookV.log`
+- `D:\Games\Grand Theft Auto V\menyooLog.txt`, `menyooStuff\menyooConfig.ini`
+- `D:\Games\Grand Theft Auto V\openCameraV.log`, `ReShade.log`
+- `%TEMP%\ReShade\`: **99 compiled shader files** (56 families, 0.68 MB)
+  produced by NVE's ReShade post effects: VolumetricClouds (`Clouds`, `TAA`,
+  `TAAHD`, `TAAFull`, `EdgeMask`, `EdgeMaskGrow`, `Final`, `FinalDraw`,
+  `FinalDrawHD`, `CloudShadows`, `CloudsFillGap`), Rain (`RainLens`,
+  `RainLensFinalPass`), Vignette, GreenScreen, Tonemap (`SDRtoHDR`,
+  `HDRtoSDR`), Flip and Noop.
+
+These are runtime artifacts of the installed mod stack, not files shipped by
+RAGE.
+
+### 8.3 Concurrent extraction from the running game
+
+While the game held its archives open, the engine's clean-room RPF reader ran a
+read-only extraction against the same installation:
+
+| Operation | Result |
+| --- | --- |
+| `mods/x64e.rpf` | 23 entries opened |
+| `levels/gta5/vehicles.rpf` | decompressed to **736.18 MB**, 1118 entries |
+| `NVE_vehicles/dlc.rpf` | inner `x64/vehicles.rpf` **487.03 MB**, 483 files |
+| `adder.yft` (NVE) | RSC7 v162 decompressed, **1.97 MB** payload |
+| `adder.ytd` (NVE) | RSC7 v13 decompressed, **0.51 MB** payload |
+| `NVE_lspd/dlc.rpf` | prop drawables listed through the TOC hierarchy |
+
+The reader only opened files for reading; it wrote nothing into the game
+directory. Windows shares the archives for read access while the game runs, so
+extraction can proceed in parallel with a live session.
+
+### 8.4 Prologue asset pipeline
+
+The Prologue's own extraction/build pipeline was checked in the same live
+session: `python prologue/tools/build_assets.py --check` reports
+**41 present, 0 missing** (12 models, 12 GLBs, 6 texture atlases, 10 WAVs and
+the Blender level manifest). The build is complete and idempotent; no stage
+needed to be re-run.
+
 
