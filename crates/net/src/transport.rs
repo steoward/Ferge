@@ -414,6 +414,44 @@ fn decode_datagram(bytes: &[u8]) -> Result<(PacketHeader, &[u8]), TransportError
 }
 
 // ---------------------------------------------------------------------------
+// OS socket endpoint
+// ---------------------------------------------------------------------------
+
+use std::net::{SocketAddr, UdpSocket};
+
+/// Thin non-blocking UDP endpoint: the operating-system side of the reliable
+/// channel. `poll_outgoing` datagrams are sent through [`Self::send_to`] and
+/// received datagrams are fed back into [`ReliableChannel::receive`].
+#[derive(Debug)]
+pub struct UdpEndpoint {
+    socket: UdpSocket,
+}
+
+impl UdpEndpoint {
+    pub fn bind(address: &str) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(address)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    pub fn send_to(&self, bytes: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+        self.socket.send_to(bytes, peer)
+    }
+
+    pub fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        self.socket.recv_from(buffer)
+    }
+
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Simulated link
 // ---------------------------------------------------------------------------
 
@@ -773,6 +811,31 @@ mod tests {
         let link = loopback.link.stats();
         assert!(transport.retransmitted > 0, "loss must force retransmits");
         assert!(link.dropped > 0, "the link must actually drop packets");
+    }
+
+    #[test]
+    fn udp_endpoints_exchange_a_datagram() {
+        let a = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let b = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let peer = b.local_addr().unwrap();
+        a.send_to(b"hello udp", peer).unwrap();
+
+        let mut buffer = [0u8; 64];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match b.recv_from(&mut buffer) {
+                Ok((n, from)) => {
+                    assert_eq!(&buffer[..n], b"hello udp");
+                    assert_eq!(from, a.local_addr().unwrap());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "datagram never arrived");
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
     }
 
     #[test]

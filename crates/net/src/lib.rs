@@ -24,7 +24,7 @@ pub use serialize::{NetError, Reader, Writer};
 pub use snapshot::{BaselineHistory, Delta, EntityDelta, Snapshot};
 pub use transport::{
     Direction, LinkConfig, LinkStats, Loopback, PacketHeader, ReliableChannel,
-    ReliableChannelConfig, SimulatedLink, TransportError, TransportStats,
+    ReliableChannelConfig, SimulatedLink, TransportError, TransportStats, UdpEndpoint,
 };
 pub use state::{
     dequantize_heading, dequantize_position, dequantize_velocity, quantize_heading,
