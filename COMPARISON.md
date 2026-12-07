@@ -53,7 +53,7 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 | Camera System | 3rd person & vehicle follow with obstacle raycast | `ow-world::camera` (OrbitCameraRig with predictive wall collision clamping) |
 | Crowd & Traffic | ambient population generator along road nodes | `ow-world::population` (annulus spawner, road network, vehicle & ped AI) |
 | Vehicle Dynamics | RAGE `handling.dat` 4-wheel raycast simulation | `ow-gameplay::handling` (4-wheel raycast suspension, transmission, Pacejka slip) |
-| Skeletal Animation| multi-layer blend trees, 2-bone IK, rigs | `ow-animation` (bone hierarchies, 1D/2D blend trees, 2-bone IK, GPU skinning); the Prologue plays GLB character clips through it with CPU linear-blend skinning |
+| Skeletal Animation| multi-layer blend trees, 2-bone IK, rigs | `ow-animation` (bone hierarchies, 1D/2D blend trees, 2-bone IK, GPU skinning); the Prologue plays GLB character clips through it with CPU linear-blend skinning and smoothstep cross-fades between walk/run/aim |
 | Audio | in-house RAGE audio engine: 3D positional sounds, occlusion, reverb, radio | `ow-audio` (software mixer: multi-voice mixing, resampling, distance rolloff, stereo panning, WAV decoding) + `prologue::audio` streaming `waveOut` backend |
 | Navigation & Pathfinding | navmesh-driven pedestrian/vehicle AI | `ow-world::navigation` (walkable grid, A* with octile heuristic, traversal costs, path smoothing) |
 | Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, glTF 2.0 / GLB) |

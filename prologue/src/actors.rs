@@ -9,7 +9,7 @@ use crate::assets::AssetLibrary;
 use crate::collision::{self, Capsule};
 use crate::geom::MeshBuf;
 use crate::level::{Level, MarkerKind};
-use crate::skinned::clip_for_actor;
+use crate::skinned::{clip_for_actor, AnimState};
 use crate::weapons::{has_los, Rng};
 
 pub const PLAYER_RADIUS: f32 = 0.35;
@@ -56,6 +56,8 @@ pub struct Actor {
     pub phase: f32,
     /// Independent clock for skinned clips (seconds).
     pub anim_clock: f32,
+    /// Cross-fade between the previous and the desired skinned clip.
+    pub anim: AnimState,
     /// Time until the next AI decision / shot.
     pub cooldown: f32,
     /// Where this actor is trying to go (AI).
@@ -95,6 +97,7 @@ impl Actor {
             tint: Vec4::ONE,
             phase: 0.0,
             anim_clock: 0.0,
+            anim: AnimState::default(),
             cooldown: 0.0,
             target: None,
             aim_yaw: yaw,
@@ -153,6 +156,10 @@ impl Actor {
     pub fn tick(&mut self, dt: f32) {
         self.phase += self.speed() * dt * 2.4;
         self.anim_clock += dt * (0.35 + self.speed() * 0.35);
+        if let Some(clip) = clip_for_actor(self) {
+            self.anim.set_target(clip);
+            self.anim.update(dt);
+        }
         self.flash = (self.flash - dt).max(0.0);
         self.flinch = (self.flinch - dt).max(0.0);
         self.cooldown = (self.cooldown - dt).max(0.0);
@@ -210,9 +217,16 @@ impl Actor {
             return false;
         }
         if let Some(library) = skinned.as_mut() {
-            if let Some(clip) = clip_for_actor(self) {
-                if let Some(model) = library.skinned_model_mut(clip) {
-                    model.append_animated(out, self.feet, self.yaw, self.tint, self.anim_clock);
+            if let Some(model) = library.skinned_character_mut() {
+                let weights = self.anim.weights();
+                if model.append_blended(
+                    out,
+                    self.feet,
+                    self.yaw,
+                    self.tint,
+                    self.anim_clock,
+                    &weights,
+                ) {
                     return true;
                 }
             }

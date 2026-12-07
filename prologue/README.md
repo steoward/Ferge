@@ -154,6 +154,9 @@ src/
 يُعاين الـclip، يحسب مصفوفات الـskinning، يطبّق Linear Blend Skinning على CPU، ثم
 يمرّر الناتج إلى نفس مسار الرسم الديناميكي. أقرب أربع شخصيات فقط (ضمن 60م) تُحرَّك
 هيكليًا، والباقي يبقى إجرائيًا؛ وغياب الأصول يعيد الحركة الإجرائية بالكامل.
+يحمل `SkinnedModel` عدة مقاطع على الهيكل نفسه، و`AnimState` يمزج بين مقطعين
+بـcross-fade زمني (smoothstep) قبل تنفيذ skinning واحد، فينتقل المشي/الجري/التصويب
+بسلاسة بدل القفز بين الوضعيات.
 
 ---
 
@@ -276,6 +279,9 @@ converted into the engine's own `ow-animation` types (`Skeleton`,
 matrices, applies CPU linear-blend skinning and feeds the result into the
 existing dynamic draw path. Only the nearest four actors (within 60 m) are
 skinned; the rest stay procedural, and missing assets fall back completely.
+A `SkinnedModel` holds several clips on one skeleton and `AnimState` cross-fades
+between two of them (smoothstep) before a single skinning pass, so
+walk/run/aim transitions are continuous instead of snapping.
 
 ## Tests
 

@@ -146,13 +146,13 @@ pub struct AssetLibrary {
     pub roots: AssetRoots,
     models: HashMap<String, ModelAsset>,
     textures: HashMap<String, TextureAsset>,
-    skinned: HashMap<String, SkinnedModel>,
+    skinned_character: Option<SkinnedModel>,
     /// Counts for the startup report.
     pub real_models: usize,
     pub procedural_models: usize,
     pub real_textures: usize,
     pub procedural_textures: usize,
-    pub skinned_models: usize,
+    pub skinned_clips: usize,
 }
 
 impl AssetLibrary {
@@ -161,12 +161,12 @@ impl AssetLibrary {
             roots,
             models: HashMap::new(),
             textures: HashMap::new(),
-            skinned: HashMap::new(),
+            skinned_character: None,
             real_models: 0,
             procedural_models: 0,
             real_textures: 0,
             procedural_textures: 0,
-            skinned_models: 0,
+            skinned_clips: 0,
         };
 
         lib.load_models();
@@ -238,8 +238,9 @@ impl AssetLibrary {
         }
     }
 
-    /// Loads the skinned character clips from the animation pool. Missing or
-    /// unreadable files are simply skipped: actors keep their procedural pose.
+    /// Loads the skinned character and every available clip from the
+    /// animation pool. Missing or unreadable files are skipped: actors keep
+    /// their procedural pose.
     fn load_skinned(&mut self) {
         let roster: [(&str, &str); 6] = [
             ("michael_walk", "michael_walk_mixamo.glb"),
@@ -250,29 +251,36 @@ impl AssetLibrary {
             ("trooper_stance", "trooper_shoot_stance.glb"),
         ];
         let dirs = skinned::animation_dirs(&self.roots.local, &self.roots.legacy);
-        for (name, file) in roster {
-            for dir in &dirs {
-                let path = dir.join(file);
-                if !path.is_file() {
+        for (clip, file) in roster {
+            let Some(path) = dirs.iter().map(|dir| dir.join(file)).find(|p| p.is_file()) else {
+                continue;
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!("[ASSETS] skinned {}: {}", path.display(), e);
                     continue;
                 }
-                let result = std::fs::read(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| SkinnedModel::from_glb(name, &bytes));
-                match result {
+            };
+            let result = match self.skinned_character.as_mut() {
+                Some(model) => model.add_clip_from_glb(clip, &bytes),
+                None => match SkinnedModel::from_glb("humanoid", clip, &bytes) {
                     Ok(model) => {
-                        self.skinned.insert(name.to_string(), model);
-                        self.skinned_models += 1;
-                        break;
+                        self.skinned_character = Some(model);
+                        Ok(())
                     }
-                    Err(e) => eprintln!("[ASSETS] skinned {} rejected: {}", path.display(), e),
-                }
+                    Err(e) => Err(e),
+                },
+            };
+            match result {
+                Ok(()) => self.skinned_clips += 1,
+                Err(e) => eprintln!("[ASSETS] skinned {} rejected: {}", path.display(), e),
             }
         }
     }
 
-    pub fn skinned_model_mut(&mut self, name: &str) -> Option<&mut SkinnedModel> {
-        self.skinned.get_mut(name)
+    pub fn skinned_character_mut(&mut self) -> Option<&mut SkinnedModel> {
+        self.skinned_character.as_mut()
     }
 
     fn read_model(name: &str, path: &Path, ext: &str) -> Result<ModelAsset, String> {
@@ -622,7 +630,7 @@ impl AssetLibrary {
             self.procedural_models,
             self.real_textures,
             self.procedural_textures,
-            self.skinned_models
+            self.skinned_clips
         );
     }
 }

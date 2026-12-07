@@ -19,6 +19,7 @@ use ow_animation::{
     AnimationClip, Bone, Interpolation as AnimInterpolation, Keyframe, QuaternionTrack, Skeleton,
     Skin, TransformTrack, VectorTrack, VertexInfluences, NO_PARENT,
 };
+use ow_asset::loader::LoadedModel;
 use ow_asset::model::{GltfNode, TargetPath};
 use ow_asset::load_glb;
 use ow_math::{Mat4, Quat, Transform, Vec3, Vec4};
@@ -27,11 +28,11 @@ use ow_render::mesh::Vertex;
 use crate::actors::{Actor, ActorState};
 use crate::geom::MeshBuf;
 
-/// One skinned character plus its clip, ready to render.
+/// One skinned character with a set of named clips, ready to render.
 pub struct SkinnedModel {
     pub name: String,
     pub skeleton: Skeleton,
-    pub clip: AnimationClip,
+    pub clips: HashMap<String, AnimationClip>,
     pub skin: Skin,
     pub base_positions: Vec<Vec3>,
     pub base_normals: Vec<Vec3>,
@@ -42,6 +43,8 @@ pub struct SkinnedModel {
     scratch_matrices: Vec<Mat4>,
     scratch_positions: Vec<Vec3>,
     scratch_normals: Vec<Vec3>,
+    scratch_locals: Vec<Transform>,
+    scratch_weights: Vec<f32>,
 }
 
 impl std::fmt::Debug for SkinnedModel {
@@ -50,7 +53,7 @@ impl std::fmt::Debug for SkinnedModel {
             .field("name", &self.name)
             .field("bones", &self.skeleton.len())
             .field("vertices", &self.base_positions.len())
-            .field("duration", &self.clip.duration)
+            .field("clips", &self.clips.len())
             .finish()
     }
 }
@@ -58,7 +61,7 @@ impl std::fmt::Debug for SkinnedModel {
 impl SkinnedModel {
     /// Parses a GLB, choosing the densest skinned primitive and the skin bound
     /// to its mesh node.
-    pub fn from_glb(name: &str, bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_glb(name: &str, clip_name: &str, bytes: &[u8]) -> Result<Self, String> {
         let loaded = load_glb(bytes).map_err(|e| e.to_string())?;
         let document = &loaded.document;
 
@@ -250,103 +253,9 @@ impl SkinnedModel {
             .animations
             .first()
             .ok_or("GLB has no animation")?;
-        let mut clip = AnimationClip::new(
-            animation
-                .name
-                .clone()
-                .unwrap_or_else(|| name.to_string()),
-        );
-        clip.wrap_mode = ow_animation::clip::WrapMode::Loop;
-
-        for bone_index in 0..skeleton.len() {
-            let bind = skeleton.bones[bone_index].bind_local;
-            let mut track = TransformTrack::new(AnimInterpolation::Linear);
-            track.translation = VectorTrack::constant(bind.position);
-            track.rotation = QuaternionTrack::constant(bind.rotation);
-            track.scale = VectorTrack::constant(bind.scale);
-
-            for channel in &animation.channels {
-                let Some(target) = channel.target_node else {
-                    continue;
-                };
-                if node_to_bone.get(&target) != Some(&bone_index) {
-                    continue;
-                }
-                let Some(sampler) = animation.samplers.get(channel.sampler) else {
-                    continue;
-                };
-                let Some(times) = loaded.accessor_f32(sampler.input) else {
-                    continue;
-                };
-                let Some(values) = loaded.accessor_f32(sampler.output) else {
-                    continue;
-                };
-                let cubic = matches!(
-                    sampler.interpolation,
-                    ow_asset::model::Interpolation::CubicSpline
-                );
-                let interpolation = match sampler.interpolation {
-                    ow_asset::model::Interpolation::Step => AnimInterpolation::Step,
-                    _ => AnimInterpolation::Linear,
-                };
-
-                match channel.target_path {
-                    TargetPath::Translation => {
-                        let mut keys = Vec::with_capacity(times.len());
-                        for (k, time) in times.iter().enumerate() {
-                            let base = key_offset(k, cubic, 3);
-                            if base + 3 > values.len() {
-                                break;
-                            }
-                            keys.push(Keyframe::new(
-                                *time,
-                                Vec3::new(values[base], values[base + 1], values[base + 2]),
-                            ));
-                        }
-                        track.translation = VectorTrack::new(interpolation).with_keys(keys);
-                    }
-                    TargetPath::Rotation => {
-                        let mut keys = Vec::with_capacity(times.len());
-                        for (k, time) in times.iter().enumerate() {
-                            let base = key_offset(k, cubic, 4);
-                            if base + 4 > values.len() {
-                                break;
-                            }
-                            keys.push(Keyframe::new(
-                                *time,
-                                Quat::new(
-                                    values[base],
-                                    values[base + 1],
-                                    values[base + 2],
-                                    values[base + 3],
-                                )
-                                .normalize(),
-                            ));
-                        }
-                        track.rotation = QuaternionTrack::new(interpolation).with_keys(keys);
-                    }
-                    TargetPath::Scale => {
-                        let mut keys = Vec::with_capacity(times.len());
-                        for (k, time) in times.iter().enumerate() {
-                            let base = key_offset(k, cubic, 3);
-                            if base + 3 > values.len() {
-                                break;
-                            }
-                            keys.push(Keyframe::new(
-                                *time,
-                                Vec3::new(values[base], values[base + 1], values[base + 2]),
-                            ));
-                        }
-                        track.scale = VectorTrack::new(interpolation).with_keys(keys);
-                    }
-                    TargetPath::Weights => {}
-                }
-            }
-            clip.add_channel(bone_index, track);
-        }
-        if clip.duration <= 0.0 {
-            return Err("animation clip has zero duration".into());
-        }
+        let clip = build_clip(&skeleton, &node_to_bone, animation, &loaded, clip_name)?;
+        let mut clips = HashMap::new();
+        clips.insert(clip_name.to_string(), clip);
 
         // -- Bounds --------------------------------------------------------
         let mut bounds_min = Vec3::splat(f32::MAX);
@@ -368,7 +277,7 @@ impl SkinnedModel {
         Ok(Self {
             name: name.to_string(),
             skeleton,
-            clip,
+            clips,
             skin,
             base_positions: base_positions.clone(),
             base_normals,
@@ -379,11 +288,30 @@ impl SkinnedModel {
             scratch_matrices: Vec::with_capacity(bones),
             scratch_positions: vec![Vec3::ZERO; vertex_count],
             scratch_normals: vec![Vec3::ZERO; vertex_count],
+            scratch_locals: vec![Transform::identity(); bones],
+            scratch_weights: vec![0.0; bones],
         })
     }
 
     pub fn duration(&self) -> f32 {
-        self.clip.duration
+        self.clips
+            .values()
+            .map(|clip| clip.duration)
+            .fold(0.0, f32::max)
+    }
+
+    pub fn duration_of(&self, clip: &str) -> Option<f32> {
+        self.clips.get(clip).map(|c| c.duration)
+    }
+
+    pub fn clip_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.clips.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    pub fn has_clip(&self, clip: &str) -> bool {
+        self.clips.contains_key(clip)
     }
 
     pub fn vertex_count(&self) -> usize {
@@ -394,8 +322,85 @@ impl SkinnedModel {
         self.skeleton.len()
     }
 
-    /// Samples the clip at `time`, skins the mesh and appends it at `feet`
-    /// rotated by `yaw`.
+    /// Adds another GLB's animation to this character, mapping its nodes to
+    /// our bones by name. The mesh/skeleton are unchanged.
+    pub fn add_clip_from_glb(&mut self, clip_name: &str, bytes: &[u8]) -> Result<(), String> {
+        let loaded = load_glb(bytes).map_err(|e| e.to_string())?;
+        let animation = loaded
+            .document
+            .animations
+            .first()
+            .ok_or("GLB has no animation")?;
+        let mut node_to_bone = HashMap::new();
+        for (index, node) in loaded.document.nodes.iter().enumerate() {
+            if let Some(node_name) = &node.name {
+                if let Some(bone) = self.skeleton.bone_index(node_name) {
+                    node_to_bone.insert(index, bone);
+                }
+            }
+        }
+        let clip = build_clip(&self.skeleton, &node_to_bone, animation, &loaded, clip_name)?;
+        self.clips.insert(clip_name.to_string(), clip);
+        Ok(())
+    }
+
+    /// Blends the bone-local poses of `weights` (clip name, weight), skins the
+    /// result once and appends it to `out`. Returns `false` when no named clip
+    /// exists.
+    pub fn append_blended(
+        &mut self,
+        out: &mut MeshBuf,
+        feet: Vec3,
+        yaw: f32,
+        tint: Vec4,
+        time: f32,
+        weights: &[(&str, f32)],
+    ) -> bool {
+        let bones = self.skeleton.len();
+        if self.scratch_locals.len() != bones {
+            self.scratch_locals = vec![Transform::identity(); bones];
+            self.scratch_weights = vec![0.0; bones];
+        }
+        self.scratch_locals.fill(Transform::identity());
+        self.scratch_weights.fill(0.0);
+
+        let mut total = 0.0;
+        for (clip_name, weight) in weights {
+            let weight = weight.max(0.0);
+            if weight <= 0.0 {
+                continue;
+            }
+            let Some(clip) = self.clips.get(*clip_name) else {
+                continue;
+            };
+            total += weight;
+            let sample = clip.sample(time, bones);
+            for bone in 0..bones {
+                let incoming = sample.locals[bone];
+                let accumulated = self.scratch_weights[bone];
+                let denominator = accumulated + weight;
+                let t = if denominator > 0.0 {
+                    weight / denominator
+                } else {
+                    0.0
+                };
+                let current = self.scratch_locals[bone];
+                self.scratch_locals[bone] = Transform::new(
+                    current.position.lerp(&incoming.position, t),
+                    current.rotation.slerp(&incoming.rotation, t),
+                    current.scale.lerp(&incoming.scale, t),
+                );
+                self.scratch_weights[bone] = denominator;
+            }
+        }
+        if total <= 0.0 {
+            return false;
+        }
+        self.append_from_locals(out, feet, yaw, tint);
+        true
+    }
+
+    /// Single-clip convenience wrapper.
     pub fn append_animated(
         &mut self,
         out: &mut MeshBuf,
@@ -403,9 +408,13 @@ impl SkinnedModel {
         yaw: f32,
         tint: Vec4,
         time: f32,
-    ) {
-        let sample = self.clip.sample(time, self.skeleton.len());
-        self.scratch_model = local_to_model(&self.skeleton, &sample.locals);
+        clip: &str,
+    ) -> bool {
+        self.append_blended(out, feet, yaw, tint, time, &[(clip, 1.0)])
+    }
+
+    fn append_from_locals(&mut self, out: &mut MeshBuf, feet: Vec3, yaw: f32, tint: Vec4) {
+        self.scratch_model = local_to_model(&self.skeleton, &self.scratch_locals);
 
         self.scratch_matrices.clear();
         for (model, bone) in self.scratch_model.iter().zip(self.skeleton.bones.iter()) {
@@ -447,11 +456,12 @@ impl SkinnedModel {
 /// matching asset.
 pub fn clip_for_actor(actor: &Actor) -> Option<&'static str> {
     let moving = actor.speed() > 0.2;
+    let aiming = matches!(actor.state, ActorState::Aim | ActorState::Shoot);
     match actor.model {
         "michael" => {
-            if !moving {
-                Some("michael_walk")
-            } else if actor.speed() > 4.5 {
+            if aiming {
+                Some("trooper_stance")
+            } else if moving && actor.speed() > 4.5 {
                 Some("michael_sprint")
             } else {
                 Some("michael_walk")
@@ -461,11 +471,187 @@ pub fn clip_for_actor(actor: &Actor) -> Option<&'static str> {
         "brad" => Some("brad_march"),
         "police_trooper" => Some("trooper_stance"),
         "hostage" | "guard" => Some("guard_react"),
-        _ => match actor.state {
-            ActorState::Aim | ActorState::Shoot => Some("trooper_stance"),
-            _ => None,
-        },
+        _ => {
+            if aiming {
+                Some("trooper_stance")
+            } else {
+                None
+            }
+        }
     }
+}
+
+fn build_clip(
+    skeleton: &Skeleton,
+    node_to_bone: &HashMap<usize, usize>,
+    animation: &ow_asset::model::GltfAnimation,
+    loaded: &LoadedModel,
+    name: &str,
+) -> Result<AnimationClip, String> {
+    let mut clip = AnimationClip::new(name);
+    clip.wrap_mode = ow_animation::clip::WrapMode::Loop;
+
+    for bone_index in 0..skeleton.len() {
+        let bind = skeleton.bones[bone_index].bind_local;
+        let mut track = TransformTrack::new(AnimInterpolation::Linear);
+        track.translation = VectorTrack::constant(bind.position);
+        track.rotation = QuaternionTrack::constant(bind.rotation);
+        track.scale = VectorTrack::constant(bind.scale);
+
+        for channel in &animation.channels {
+            let Some(target) = channel.target_node else {
+                continue;
+            };
+            if node_to_bone.get(&target) != Some(&bone_index) {
+                continue;
+            }
+            let Some(sampler) = animation.samplers.get(channel.sampler) else {
+                continue;
+            };
+            let Some(times) = loaded.accessor_f32(sampler.input) else {
+                continue;
+            };
+            let Some(values) = loaded.accessor_f32(sampler.output) else {
+                continue;
+            };
+            let cubic = matches!(
+                sampler.interpolation,
+                ow_asset::model::Interpolation::CubicSpline
+            );
+            let interpolation = match sampler.interpolation {
+                ow_asset::model::Interpolation::Step => AnimInterpolation::Step,
+                _ => AnimInterpolation::Linear,
+            };
+
+            match channel.target_path {
+                TargetPath::Translation => {
+                    let mut keys = Vec::with_capacity(times.len());
+                    for (k, time) in times.iter().enumerate() {
+                        let base = key_offset(k, cubic, 3);
+                        if base + 3 > values.len() {
+                            break;
+                        }
+                        keys.push(Keyframe::new(
+                            *time,
+                            Vec3::new(values[base], values[base + 1], values[base + 2]),
+                        ));
+                    }
+                    track.translation = VectorTrack::new(interpolation).with_keys(keys);
+                }
+                TargetPath::Rotation => {
+                    let mut keys = Vec::with_capacity(times.len());
+                    for (k, time) in times.iter().enumerate() {
+                        let base = key_offset(k, cubic, 4);
+                        if base + 4 > values.len() {
+                            break;
+                        }
+                        keys.push(Keyframe::new(
+                            *time,
+                            Quat::new(
+                                values[base],
+                                values[base + 1],
+                                values[base + 2],
+                                values[base + 3],
+                            )
+                            .normalize(),
+                        ));
+                    }
+                    track.rotation = QuaternionTrack::new(interpolation).with_keys(keys);
+                }
+                TargetPath::Scale => {
+                    let mut keys = Vec::with_capacity(times.len());
+                    for (k, time) in times.iter().enumerate() {
+                        let base = key_offset(k, cubic, 3);
+                        if base + 3 > values.len() {
+                            break;
+                        }
+                        keys.push(Keyframe::new(
+                            *time,
+                            Vec3::new(values[base], values[base + 1], values[base + 2]),
+                        ));
+                    }
+                    track.scale = VectorTrack::new(interpolation).with_keys(keys);
+                }
+                TargetPath::Weights => {}
+            }
+        }
+        clip.add_channel(bone_index, track);
+    }
+    if clip.duration <= 0.0 {
+        return Err("animation clip has zero duration".into());
+    }
+    Ok(clip)
+}
+
+/// Cross-fade state between two clips, owned by one actor.
+#[derive(Debug, Clone)]
+pub struct AnimState {
+    from: &'static str,
+    to: &'static str,
+    blend: f32,
+    duration: f32,
+}
+
+impl Default for AnimState {
+    fn default() -> Self {
+        Self {
+            from: "",
+            to: "",
+            blend: 1.0,
+            duration: 0.25,
+        }
+    }
+}
+
+impl AnimState {
+    pub fn new(clip: &'static str) -> Self {
+        Self {
+            from: clip,
+            to: clip,
+            blend: 1.0,
+            duration: 0.25,
+        }
+    }
+
+    /// Starts a cross-fade toward `clip`; asking for the current target is a
+    /// no-op so held states do not restart the fade.
+    pub fn set_target(&mut self, clip: &'static str) {
+        if clip == self.to {
+            return;
+        }
+        self.from = if self.to.is_empty() { clip } else { self.to };
+        self.to = clip;
+        self.blend = 0.0;
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        if self.blend < 1.0 {
+            self.blend = (self.blend + dt / self.duration.max(1.0e-3)).min(1.0);
+        }
+    }
+
+    /// `(from, 1 - smoothstep)`, `(to, smoothstep)`.
+    pub fn weights(&self) -> [(&'static str, f32); 2] {
+        let t = smoothstep(self.blend);
+        [(self.from, 1.0 - t), (self.to, t)]
+    }
+
+    pub fn target(&self) -> &'static str {
+        self.to
+    }
+
+    pub fn blend(&self) -> f32 {
+        self.blend
+    }
+
+    pub fn is_fading(&self) -> bool {
+        self.blend < 1.0
+    }
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn key_offset(key: usize, cubic: bool, components: usize) -> usize {
@@ -508,17 +694,32 @@ pub fn animation_dirs(local: &Path, legacy: &Path) -> Vec<std::path::PathBuf> {
 mod tests {
     use super::*;
 
-    fn load_local() -> Option<SkinnedModel> {
-        let path = [
-            "game/assets/animations/michael_walk_mixamo.glb",
-            "../game/assets/animations/michael_walk_mixamo.glb",
-            "../../game/assets/animations/michael_walk_mixamo.glb",
+    fn find_animation(file: &str) -> Option<std::path::PathBuf> {
+        [
+            format!("game/assets/animations/{file}"),
+            format!("../game/assets/animations/{file}"),
+            format!("../../game/assets/animations/{file}"),
         ]
         .iter()
         .map(Path::new)
-        .find(|p| p.exists())?;
+        .find(|p| p.exists())
+        .map(Path::to_path_buf)
+    }
+
+    fn load_local() -> Option<SkinnedModel> {
+        let path = find_animation("michael_walk_mixamo.glb")?;
         let bytes = std::fs::read(path).unwrap();
-        Some(SkinnedModel::from_glb("michael_walk", &bytes).expect("GLB loads"))
+        Some(SkinnedModel::from_glb("humanoid", "michael_walk", &bytes).expect("GLB loads"))
+    }
+
+    fn with_sprint(mut model: SkinnedModel) -> SkinnedModel {
+        if let Some(path) = find_animation("michael_snow_sprint.glb") {
+            let bytes = std::fs::read(path).unwrap();
+            model
+                .add_clip_from_glb("michael_sprint", &bytes)
+                .expect("sprint clip loads");
+        }
+        model
     }
 
     #[test]
@@ -528,14 +729,23 @@ mod tests {
         assert!(model.vertex_count() > 1_000, "verts {}", model.vertex_count());
         assert!(model.duration() > 0.5, "duration {}", model.duration());
         assert!(!model.indices.is_empty());
+        assert!(model.has_clip("michael_walk"));
     }
 
     #[test]
     fn skinned_pose_stays_upright_and_moves() {
         let Some(mut model) = load_local() else { return };
+        let half = model.duration() * 0.5;
         let sample = |model: &mut SkinnedModel, time: f32| {
             let mut out = MeshBuf::new();
-            model.append_animated(&mut out, Vec3::ZERO, 0.0, Vec4::ONE, time);
+            assert!(model.append_animated(
+                &mut out,
+                Vec3::ZERO,
+                0.0,
+                Vec4::ONE,
+                time,
+                "michael_walk"
+            ));
             assert_eq!(out.verts.len(), model.vertex_count());
             let mut min = Vec3::splat(f32::MAX);
             let mut max = Vec3::splat(f32::MIN);
@@ -554,7 +764,6 @@ mod tests {
             min.y,
             max.y
         );
-        let half = model.duration() * 0.5;
         let (b, _, _) = sample(&mut model, half);
         let moved = a
             .verts
@@ -563,5 +772,82 @@ mod tests {
             .filter(|(a, b)| (a.position - b.position).length() > 0.01)
             .count();
         assert!(moved > 100, "animation should move vertices, moved {moved}");
+    }
+
+    #[test]
+    fn cross_fade_weights_move_from_source_to_target() {
+        let mut state = AnimState::new("walk");
+        state.set_target("sprint");
+        let start = state.weights();
+        assert_eq!(start[0], ("walk", 1.0));
+        assert_eq!(start[1], ("sprint", 0.0));
+        assert!(state.is_fading());
+
+        state.update(0.125); // half of the default 0.25 s fade
+        let middle = state.weights();
+        assert!((middle[0].1 - 0.5).abs() < 1.0e-3, "{middle:?}");
+        assert!((middle[1].1 - 0.5).abs() < 1.0e-3, "{middle:?}");
+
+        state.update(1.0);
+        let end = state.weights();
+        assert_eq!(end[0], ("walk", 0.0));
+        assert_eq!(end[1], ("sprint", 1.0));
+        assert!(!state.is_fading());
+        assert_eq!(state.target(), "sprint");
+    }
+
+    #[test]
+    fn blended_pose_sits_between_two_clips() {
+        let Some(model) = load_local() else { return };
+        let mut model = with_sprint(model);
+        if !model.has_clip("michael_sprint") {
+            return;
+        }
+        let mut sampled = |weights: &[(&str, f32)]| {
+            let mut out = MeshBuf::new();
+            assert!(model.append_blended(&mut out, Vec3::ZERO, 0.0, Vec4::ONE, 0.5, weights));
+            out
+        };
+        let walk = sampled(&[("michael_walk", 1.0)]);
+        let sprint = sampled(&[("michael_sprint", 1.0)]);
+        let blend = sampled(&[("michael_walk", 0.5), ("michael_sprint", 0.5)]);
+
+        let differ = |a: &MeshBuf, b: &MeshBuf| {
+            a.verts
+                .iter()
+                .zip(b.verts.iter())
+                .filter(|(a, b)| (a.position - b.position).length() > 0.005)
+                .count()
+        };
+        assert!(differ(&walk, &sprint) > 100, "clips must differ");
+        assert!(differ(&walk, &blend) > 100, "blend must differ from walk");
+        assert!(differ(&sprint, &blend) > 100, "blend must differ from sprint");
+
+        let mean_distance = |a: &MeshBuf, b: &MeshBuf| {
+            a.verts
+                .iter()
+                .zip(b.verts.iter())
+                .map(|(a, b)| (a.position - b.position).length())
+                .sum::<f32>()
+                / a.verts.len() as f32
+        };
+        let extremes = mean_distance(&walk, &sprint);
+        assert!(mean_distance(&walk, &blend) < extremes);
+        assert!(mean_distance(&sprint, &blend) < extremes);
+    }
+
+    #[test]
+    fn unknown_clip_returns_false() {
+        let Some(mut model) = load_local() else { return };
+        let mut out = MeshBuf::new();
+        assert!(!model.append_blended(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            0.0,
+            &[("does_not_exist", 1.0)]
+        ));
+        assert!(out.verts.is_empty());
     }
 }
