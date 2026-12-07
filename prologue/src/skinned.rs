@@ -28,6 +28,7 @@ use ow_render::mesh::Vertex;
 
 use crate::actors::{Actor, ActorState};
 use crate::geom::MeshBuf;
+use crate::render::TexturedBatch;
 
 /// Per-bone weights in `0..=1`. Used to confine a layer to part of the body.
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +145,10 @@ pub struct SkinnedModel {
     pub base_normals: Vec<Vec3>,
     /// Per-vertex material colour from the source asset (white for GLB).
     pub base_colors: Vec<Vec4>,
+    /// Material slot of each vertex.
+    pub vertex_materials: Vec<u16>,
+    /// Contiguous index ranges grouped by material: (material, start, count).
+    pub material_ranges: Vec<(u16, u32, u32)>,
     pub indices: Vec<u32>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
@@ -165,6 +170,7 @@ pub struct SkinnedModel {
     scratch_normals: Vec<Vec3>,
     scratch_locals: Vec<Transform>,
     scratch_weights: Vec<f32>,
+    scratch_mesh: MeshBuf,
 }
 
 impl std::fmt::Debug for SkinnedModel {
@@ -403,6 +409,8 @@ impl SkinnedModel {
             base_positions: base_positions.clone(),
             base_normals,
             base_colors: vec![Vec4::ONE; vertex_count],
+            vertex_materials: vec![0; vertex_count],
+            material_ranges: Vec::new(),
             indices,
             bounds_min,
             bounds_max,
@@ -417,6 +425,7 @@ impl SkinnedModel {
             scratch_normals: vec![Vec3::ZERO; vertex_count],
             scratch_locals: vec![Transform::identity(); bones],
             scratch_weights: vec![0.0; bones],
+            scratch_mesh: MeshBuf::new(),
         })
     }
 
@@ -428,7 +437,7 @@ impl SkinnedModel {
     /// feet onto the ground plane.
     pub fn from_rage(
         name: &str,
-        geometries: &[RageGeometry],
+        geometries: &[(RageGeometry, u16)],
         skeleton: Skeleton,
     ) -> Result<Self, String> {
         if geometries.is_empty() {
@@ -438,9 +447,10 @@ impl SkinnedModel {
         let mut base_positions = Vec::new();
         let mut base_normals = Vec::new();
         let mut base_colors = Vec::new();
+        let mut vertex_materials = Vec::new();
         let mut influences = Vec::new();
         let mut indices = Vec::new();
-        for geometry in geometries {
+        for (geometry, material) in geometries {
             let base = base_positions.len() as u32;
             for vertex in &geometry.vertices {
                 base_positions.push(vertex.position);
@@ -451,6 +461,7 @@ impl SkinnedModel {
                     vertex.color[2],
                     vertex.color[3],
                 ));
+                vertex_materials.push(*material);
                 let mut influence = VertexInfluences::default();
                 for slot in 0..4 {
                     let weight = vertex.blend_weights[slot];
@@ -487,6 +498,7 @@ impl SkinnedModel {
 
         let bones = skeleton.len();
         let vertex_count = base_positions.len();
+        let material_ranges = group_material_ranges(&vertex_materials, &indices);
         let upper_mask = BoneMask::upper_body(&skeleton);
         let ground_offset = -bounds_min.z;
         Ok(Self {
@@ -497,6 +509,8 @@ impl SkinnedModel {
             base_positions,
             base_normals,
             base_colors,
+            vertex_materials,
+            material_ranges,
             indices,
             bounds_min,
             bounds_max,
@@ -511,6 +525,7 @@ impl SkinnedModel {
             scratch_normals: vec![Vec3::ZERO; vertex_count],
             scratch_locals: vec![Transform::identity(); bones],
             scratch_weights: vec![0.0; bones],
+            scratch_mesh: MeshBuf::new(),
         })
     }
 
@@ -704,6 +719,21 @@ impl SkinnedModel {
         source_weights: &[(&str, f32)],
         mapping: &BoneMapping,
     ) -> bool {
+        if !self.retarget_locals(time, source, source_weights, mapping) {
+            return false;
+        }
+        self.append_from_locals(out, feet, yaw, tint);
+        true
+    }
+
+    /// Computes and stores the retargeted local pose of this model.
+    fn retarget_locals(
+        &mut self,
+        time: f32,
+        source: &SkinnedModel,
+        source_weights: &[(&str, f32)],
+        mapping: &BoneMapping,
+    ) -> bool {
         let mut source_locals = vec![Transform::identity(); source.skeleton.len()];
         let mut accumulator = vec![0.0f32; source.skeleton.len()];
         if blend_clip_weights(
@@ -727,7 +757,45 @@ impl SkinnedModel {
             return false;
         }
         self.scratch_locals.copy_from_slice(&locals);
-        self.append_from_locals(out, feet, yaw, tint);
+        true
+    }
+
+    /// Textured variant for the GTA ped path: appends one vertex array and
+    /// emits the material index ranges with the caller's texture ids.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_retargeted_textured(
+        &mut self,
+        out: &mut TexturedBatch,
+        feet: Vec3,
+        yaw: f32,
+        tint: Vec4,
+        time: f32,
+        source: &SkinnedModel,
+        source_weights: &[(&str, f32)],
+        mapping: &BoneMapping,
+        material_textures: &[u32],
+    ) -> bool {
+        if !self.retarget_locals(time, source, source_weights, mapping) {
+            return false;
+        }
+        let mut mesh = std::mem::take(&mut self.scratch_mesh);
+        mesh.clear();
+        self.append_from_locals(&mut mesh, feet, yaw, tint);
+
+        let vertex_base = out.verts.len() as u32;
+        let index_base = out.indices.len() as u32;
+        out.verts.extend_from_slice(&mesh.verts);
+        out.indices
+            .extend(mesh.indices.iter().map(|index| vertex_base + index));
+        for (material, start, count) in &self.material_ranges {
+            let texture = material_textures
+                .get(*material as usize)
+                .copied()
+                .unwrap_or(0);
+            out.ranges.push((texture, index_base + start, *count));
+        }
+
+        self.scratch_mesh = mesh;
         true
     }
 
@@ -825,6 +893,26 @@ pub fn clip_for_actor(actor: &Actor) -> Option<&'static str> {
 /// Weighted blend of clip poses into `out`, normalising incrementally so the
 /// order of the weights does not matter. Returns the total weight of the clips
 /// that actually existed.
+fn group_material_ranges(materials: &[u16], indices: &[u32]) -> Vec<(u16, u32, u32)> {
+    let mut ranges = Vec::new();
+    if indices.is_empty() || materials.is_empty() {
+        return ranges;
+    }
+    let material_of = |index: u32| materials.get(index as usize).copied().unwrap_or(0);
+    let mut current = material_of(indices[0]);
+    let mut start = 0u32;
+    for (triangle, triangle_indices) in indices.chunks_exact(3).enumerate() {
+        let material = material_of(triangle_indices[0]);
+        if material != current {
+            ranges.push((current, start, triangle as u32 * 3 - start));
+            current = material;
+            start = triangle as u32 * 3;
+        }
+    }
+    ranges.push((current, start, indices.len() as u32 - start));
+    ranges
+}
+
 fn blend_clip_weights(
     clips: &HashMap<String, AnimationClip>,
     weights: &[(&str, f32)],
@@ -1437,7 +1525,7 @@ mod tests {
         println!("gta components: {}", library.gta_components);
         assert!(library.gta_components >= 3);
 
-        let mut out = MeshBuf::new();
+        let mut out = crate::render::TexturedBatch::default();
         assert!(library.retarget_actor(
             &mut out,
             Vec3::ZERO,
@@ -1447,6 +1535,14 @@ mod tests {
             &[("michael_walk", 1.0)],
         ));
         assert!(!out.verts.is_empty());
+        assert!(
+            out.ranges.len() >= 3,
+            "expected one index range per material, got {}",
+            out.ranges.len()
+        );
+        for (_, start, count) in &out.ranges {
+            assert!((*start + *count) as usize <= out.indices.len());
+        }
 
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
@@ -1487,7 +1583,7 @@ mod tests {
             distinct.len()
         );
 
-        let mut later = MeshBuf::new();
+        let mut later = crate::render::TexturedBatch::default();
         assert!(library.retarget_actor(
             &mut later,
             Vec3::ZERO,

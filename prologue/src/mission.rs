@@ -1209,6 +1209,7 @@ impl Mission {
     pub fn build_actors(
         &self,
         out: &mut MeshBuf,
+        textured: &mut crate::render::TexturedBatch,
         mut skinned: Option<&mut AssetLibrary>,
         viewer: Vec3,
         max_skinned: usize,
@@ -1216,7 +1217,7 @@ impl Mission {
         let mut budget = max_skinned;
         let mut draw = |actor: &crate::actors::Actor, out: &mut MeshBuf, budget: &mut usize| {
             let near = (actor.feet - viewer).length_squared() <= 60.0 * 60.0;
-            if near && *budget > 0 && actor.try_build_animated(out, &mut skinned, 1.8) {
+            if near && *budget > 0 && actor.try_build_animated(out, textured, &mut skinned, 1.8) {
                 *budget -= 1;
                 return;
             }

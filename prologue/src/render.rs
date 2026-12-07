@@ -107,6 +107,8 @@ pub struct Renderer {
 
     /// Per-frame dynamic buffers.
     pub dyn_actors: MeshBuf,
+    /// Textured dynamic actors: one vertex array with per-material index ranges.
+    pub dyn_textured: TexturedBatch,
     pub dyn_emissive: MeshBuf,
     pub dyn_particles: MeshBuf,
 
@@ -142,6 +144,7 @@ impl Renderer {
             props_static: MeshBuf::new(),
             realbank_static: MeshBuf::new(),
             dyn_actors: MeshBuf::with_capacity(64_000, 128_000),
+            dyn_textured: TexturedBatch::default(),
             dyn_emissive: MeshBuf::with_capacity(4_000, 8_000),
             dyn_particles: MeshBuf::with_capacity(12_000, 24_000),
             draw_calls: 0,
@@ -190,6 +193,7 @@ impl Renderer {
 
     pub fn begin_frame(&mut self) {
         self.dyn_actors.clear();
+        self.dyn_textured.clear();
         self.dyn_emissive.clear();
         self.dyn_particles.clear();
         self.draw_calls = 0;
@@ -328,6 +332,11 @@ impl Renderer {
                 draw_mesh(verts, indices);
                 self.draw_calls += 1;
                 self.triangles += indices.len() as u32 / 3;
+            }
+            if !self.dyn_textured.indices.is_empty() {
+                draw_textured(&self.dyn_textured, &self.pbr);
+                self.draw_calls += self.dyn_textured.ranges.len().max(1) as u32;
+                self.triangles += self.dyn_textured.indices.len() as u32 / 3;
             }
 
             // ---- Emissive (C4 LED, headlights, muzzle flashes) ----
@@ -483,6 +492,74 @@ fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
     }
     *draw_calls += 1;
     *triangles += buf.indices.len() as u32 / 3;
+}
+
+/// A dynamic mesh whose index buffer is grouped into per-material ranges.
+///
+/// The vertex array is submitted once; each range is drawn with its own
+/// texture bound, which is how a multi-material character is drawn without
+/// duplicating vertices.
+#[derive(Default, Clone)]
+pub struct TexturedBatch {
+    pub verts: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    /// (texture id, first index, index count). A texture id of 0 falls back to
+    /// vertex colour.
+    pub ranges: Vec<(u32, u32, u32)>,
+}
+
+impl TexturedBatch {
+    pub fn clear(&mut self) {
+        self.verts.clear();
+        self.indices.clear();
+        self.ranges.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.verts.is_empty() || self.indices.is_empty()
+    }
+}
+
+/// Draws a [`TexturedBatch`]: attributes are bound once, then one indexed draw
+/// per material range with that material's texture.
+pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
+    if batch.is_empty() {
+        return;
+    }
+    let stride = std::mem::size_of::<Vertex>() as i32;
+    let base = batch.verts.as_ptr() as *const u8;
+
+    gl::glEnableVertexAttribArray(0);
+    gl::glEnableVertexAttribArray(1);
+    gl::glEnableVertexAttribArray(2);
+    gl::glEnableVertexAttribArray(3);
+    gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, base as *const _);
+    gl::glVertexAttribPointer(1, 3, gl::GL_FLOAT, false, stride, base.add(12) as *const _);
+    gl::glVertexAttribPointer(2, 4, gl::GL_FLOAT, false, stride, base.add(48) as *const _);
+    gl::glVertexAttribPointer(3, 2, gl::GL_FLOAT, false, stride, base.add(64) as *const _);
+
+    for (texture, start, count) in &batch.ranges {
+        let Some(range) = batch.indices.get(*start as usize..) else {
+            continue;
+        };
+        if *texture != 0 {
+            program.set_uniform_1i("u_has_texture", 1);
+            bind_texture(*texture);
+        } else {
+            program.set_uniform_1i("u_has_texture", 0);
+        }
+        gl::glDrawElements(
+            gl::GL_TRIANGLES,
+            *count as i32,
+            gl::GL_UNSIGNED_INT,
+            range.as_ptr() as *const _,
+        );
+    }
+
+    gl::glDisableVertexAttribArray(3);
+    gl::glDisableVertexAttribArray(2);
+    gl::glDisableVertexAttribArray(1);
+    gl::glDisableVertexAttribArray(0);
 }
 
 /// Hardware vertex submission for the engine's interleaved `Vertex` layout.

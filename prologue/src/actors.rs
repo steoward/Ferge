@@ -8,6 +8,7 @@ use ow_math::{Quat, Vec3, Vec4};
 use crate::assets::AssetLibrary;
 use crate::collision::{self, Capsule};
 use crate::geom::MeshBuf;
+use crate::render::TexturedBatch;
 use crate::level::{Level, MarkerKind};
 use crate::skinned::{clip_for_actor, AnimState, LayeredPose};
 use crate::weapons::{has_los, Rng};
@@ -219,6 +220,7 @@ impl Actor {
     pub fn try_build_animated(
         &self,
         out: &mut MeshBuf,
+        textured: &mut TexturedBatch,
         skinned: &mut Option<&mut AssetLibrary>,
         model_bounds_height: f32,
     ) -> bool {
@@ -229,7 +231,7 @@ impl Actor {
             let base = self.anim.weights();
             // Prefer the real GTA ped mesh, driven by the retargeted clips.
             if library.retarget_actor(
-                out,
+                textured,
                 self.feet,
                 self.yaw,
                 self.tint,

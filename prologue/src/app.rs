@@ -432,6 +432,7 @@ impl App {
     fn build_dynamic_geometry(&mut self) {
         self.mission.build_actors(
             &mut self.renderer.dyn_actors,
+            &mut self.renderer.dyn_textured,
             Some(&mut self.assets),
             self.camera.pos,
             4,

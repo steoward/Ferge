@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use ow_asset::gta::GtaVehicleModel;
-use ow_asset::rage::{RageDrawableDictionary, RageImage};
+use ow_asset::rage::{RageDrawableDictionary, RageImage, RageTextureDictionary};
 use ow_asset::{load_glb, TextureRgba};
 use ow_animation::BoneMapping;
 use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -151,6 +151,8 @@ pub struct AssetLibrary {
     skinned_character: Option<SkinnedModel>,
     /// Real GTA ped mesh bound to the recovered GTA skeleton.
     gta_character: Option<SkinnedModel>,
+    /// Diffuse textures of the ped components, in material-slot order.
+    gta_materials: Vec<TextureAsset>,
     /// Mixamo -> GTA bone mapping for retargeting.
     gta_mapping: Option<BoneMapping>,
     /// Number of ped component files that contributed to the GTA body.
@@ -171,6 +173,7 @@ impl AssetLibrary {
             textures: HashMap::new(),
             skinned_character: None,
             gta_character: None,
+            gta_materials: Vec::new(),
             gta_mapping: None,
             gta_components: 0,
             real_models: 0,
@@ -376,9 +379,72 @@ impl AssetLibrary {
             let Ok(dictionary) = RageDrawableDictionary::parse(&image) else {
                 continue;
             };
+
+            // The component's diffuse texture is a sibling `<prefix>_diff*.ytd`.
+            let prefix = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("")
+                .split('_')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let texture_path = std::fs::read_dir(path.parent().unwrap_or(Path::new(".")))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|candidate| {
+                    let name = candidate
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("");
+                    candidate.extension().and_then(|e| e.to_str()) == Some("ytd")
+                        && name.starts_with(&format!("{prefix}_diff"))
+                })
+                .min();
+            let material = self.gta_materials.len() as u16;
+            let texture = texture_path
+                .and_then(|texture_path| {
+                    let bytes = std::fs::read(&texture_path).ok()?;
+                    let image = RageImage::decode(&bytes).ok()?;
+                    let dictionary = RageTextureDictionary::parse(&image).ok()?;
+                    let (texture, rgba) = dictionary
+                        .textures
+                        .iter()
+                        .find_map(|texture| texture.decode_rgba().map(|rgba| (texture, rgba)))?;
+                    Some(TextureAsset {
+                        name: texture
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("{prefix}_diffuse")),
+                        texture: TextureRgba {
+                            width: texture.width as u32,
+                            height: texture.height as u32,
+                            data: rgba,
+                        },
+                        gl_id: 0,
+                        source: Some(texture_path.display().to_string()),
+                    })
+                })
+                .unwrap_or_else(|| TextureAsset {
+                    name: format!("{prefix}_fallback"),
+                    texture: TextureRgba {
+                        width: 1,
+                        height: 1,
+                        data: vec![255, 255, 255, 255],
+                    },
+                    gl_id: 0,
+                    source: None,
+                });
+            self.gta_materials.push(texture);
+
             let before = geometries.len();
             for drawable in dictionary.drawables {
-                geometries.extend(drawable.geometries);
+                for geometry in drawable.geometries {
+                    geometries.push((geometry, material));
+                }
             }
             if geometries.len() > before {
                 loaded += 1;
@@ -403,13 +469,18 @@ impl AssetLibrary {
     /// Renders the GTA ped mesh with clips retargeted from the Mixamo source.
     pub fn retarget_actor(
         &mut self,
-        out: &mut MeshBuf,
+        out: &mut crate::render::TexturedBatch,
         feet: Vec3,
         yaw: f32,
         tint: Vec4,
         time: f32,
         weights: &[(&str, f32)],
     ) -> bool {
+        let textures: Vec<u32> = self
+            .gta_materials
+            .iter()
+            .map(|material| material.gl_id)
+            .collect();
         let (Some(target), Some(source), Some(mapping)) = (
             self.gta_character.as_mut(),
             self.skinned_character.as_ref(),
@@ -417,7 +488,9 @@ impl AssetLibrary {
         ) else {
             return false;
         };
-        target.append_retargeted(out, feet, yaw, tint, time, source, weights, mapping)
+        target.append_retargeted_textured(
+            out, feet, yaw, tint, time, source, weights, mapping, &textures,
+        )
     }
 
     pub fn gta_character_loaded(&self) -> bool {
@@ -761,6 +834,9 @@ impl AssetLibrary {
     pub fn upload_textures(&mut self) {
         for entry in self.textures.values_mut() {
             entry.gl_id = upload_texture_gl(&entry.texture, true);
+        }
+        for material in &mut self.gta_materials {
+            material.gl_id = upload_texture_gl(&material.texture, true);
         }
     }
 
