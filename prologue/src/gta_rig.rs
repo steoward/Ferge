@@ -1,14 +1,43 @@
 //! GTA 5 humanoid skeleton (`SKEL_*`) used as a retargeting target.
 //!
-//! The bone names and parent relationships come from the documented GTA 5
-//! character skeleton recovered from real `player_zero.yft` fragments. The
-//! rest-pose translations are an approximate T-pose: the fragment's skeleton
-//! record pointer chain is not resolvable yet, so the bind pose cannot be read
-//! from the resource. Retargeting transfers global rotational deltas, so the
-//! approximation affects the resulting proportions, not the transferred motion.
+//! [`load_gta_skeleton`] reads the real bind pose and hierarchy from a local
+//! `.yft` fragment. [`gta_humanoid_skeleton`] is an approximate T-pose fallback
+//! built from the documented hierarchy when no asset is available.
 
 use ow_animation::Skeleton;
 use ow_math::{Quat, Transform, Vec3};
+
+/// Character fragment candidates, relative to an asset root.
+const FRAGMENT_CANDIDATES: [&str; 3] = [
+    "raw_gta/models/player_zero.yft",
+    "raw_gta/models/player_two.yft",
+    "extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad.yft",
+];
+
+/// Reads a real GTA character skeleton from the first available `.yft`.
+///
+/// Returns `None` when no fragment exists or its bone array cannot be
+/// recovered, in which case callers fall back to
+/// [`gta_humanoid_skeleton`].
+pub fn load_gta_skeleton(assets_root: &std::path::Path) -> Option<Skeleton> {
+    for relative in FRAGMENT_CANDIDATES {
+        let path = assets_root.join(relative);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let image = ow_asset::rage::RageImage::decode(&bytes).ok()?;
+        let rage = ow_asset::rage::RageSkeleton::parse_fragment(&image).ok()?;
+        if rage.bones.len() < 20 {
+            continue;
+        }
+        let skeleton = ow_asset::rage_bridge::rage_skeleton(&rage);
+        if skeleton.is_valid() {
+            return Some(skeleton);
+        }
+    }
+    None
+}
 
 fn add(skeleton: &mut Skeleton, name: &str, parent: usize, position: Vec3) -> usize {
     let index = skeleton.add_child(name, parent);
@@ -17,6 +46,9 @@ fn add(skeleton: &mut Skeleton, name: &str, parent: usize, position: Vec3) -> us
 }
 
 /// A ~1.8 m GTA-style humanoid in a T-pose.
+///
+/// Fallback for [`load_gta_skeleton`]: hierarchy and names are real, the rest
+/// translations are inferred.
 pub fn gta_humanoid_skeleton() -> Skeleton {
     let mut skeleton = Skeleton::new();
     let root = skeleton.add_root("SKEL_ROOT");
@@ -70,5 +102,16 @@ mod tests {
         }
         let head = skeleton.bone_index("SKEL_Head").unwrap();
         assert!(skeleton.bones[head].bind_model.position.y > 1.4);
+    }
+
+    #[test]
+    fn real_fragment_skeleton_loads_when_available() {
+        let roots = crate::assets::AssetRoots::resolve(None);
+        if let Some(skeleton) = load_gta_skeleton(&roots.legacy) {
+            assert!(skeleton.len() > 300, "bones {}", skeleton.len());
+            assert!(skeleton.is_valid());
+            assert!(skeleton.bone_index("SKEL_L_UpperArm").is_some());
+            assert!(skeleton.bone_index("SKEL_Pelvis").is_some());
+        }
     }
 }

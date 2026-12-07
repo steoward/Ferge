@@ -197,31 +197,30 @@ Because blend weights and blend indices are present, a GTA 5 mesh is
 
 A character `.yft` fragment carries a `gr::Skeleton`. The bone pool is a
 contiguous run of NUL-terminated names in the system segment, and the bone
-records are 80 bytes:
+records are 80 bytes (`0x50`). The layout below was verified against
+`player_zero.yft` (353 records; every parent index valid, every bind quaternion
+unit length):
 
 | Offset | Type | Field |
 | --- | --- | --- |
 | `+0x00` | `vec3` | bind translation |
-| `+0x0C` | `vec4` | bind rotation (quaternion) |
-| `+0x1C` | `vec3` | bind scale |
-| `+0x20` | `i32` | parent bone index (`-1` for the root) |
-| `+0x24` | `i32` | next sibling bone index (`-1` for none) |
+| `+0x0C` | pad | zero |
+| `+0x10` | `vec3` | bind scale (`1,1,1` in the player skeleton) |
+| `+0x1C` | pad | |
+| `+0x20` | `u32` | `parent << 16 \| flags` — reading this as a plain `i32` yields nonsense parents |
+| `+0x24` | `u32` | zero / unknown |
 | `+0x28` | `u64` | bone name pointer |
 | `+0x30` | `u32` | bone tag |
-| `+0x38` | `u32` | bone index |
-| `+0x70` | `u8` | **animation channel mask** |
+| `+0x38` | `u32` | packed index/flags (high 16 matches the record ordinal) |
+| `+0x40` | `vec4` | local bind rotation (quaternion) |
 
 ### Channel mask
 
-The mask bits are, in order:
-
-```
-RotX  RotY  RotZ  TransX  TransY  TransZ  Unk0
- 1     2     4     8      16      32     64
-```
-
-A bone that a clip never drives has the corresponding bits clear. This is
-what tells an animator which channels of a joint are actually animated.
+The Blender pipeline uses the documented per-bone channel table
+(`RotX RotY RotZ TransX TransY TransZ Unk0` = `1 2 4 8 16 32 64`), but the
+mask's location inside the 80-byte record is **not established**. An earlier
+note claimed `+0x70`, which lies beyond the record and is therefore wrong. The
+recovered parser leaves the mask at zero rather than inventing a value.
 
 ### Bone naming families
 

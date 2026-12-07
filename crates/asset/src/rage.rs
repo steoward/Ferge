@@ -1094,57 +1094,129 @@ pub struct RageSkeleton {
 impl RageSkeleton {
     /// Parses the skeleton of a `.yft` fragment.
     ///
-    /// The skeleton is reached through the fragment record; the exact pointer
-    /// chain is resolved defensively so a malformed resource degrades to an
-    /// empty skeleton instead of failing.
+    /// The bone array is located by scanning the image for a record whose name
+    /// pointer references a bone-family string, then walking records while
+    /// their parent index, name and unit quaternion stay valid. This is robust
+    /// against the fragment header layout changing between resource versions;
+    /// the documented pointer chain is kept as a fallback.
     pub fn parse_fragment(image: &RageImage) -> Result<Self, RageError> {
-        // Fragment record layout: `{ u64 file_info, u32 count, u32 pad,
-        // u64 drawable, u64 skeleton, ... }`.
+        let scanned = recover_bone_array(image);
+        if !scanned.is_empty() {
+            return Ok(RageSkeleton { bones: scanned });
+        }
+
+        // Fallback: fragment record layout
+        // `{ u64 file_info, u32 count, u32 pad, u64 drawable, u64 skeleton, ... }`.
         let Some(skeleton_ptr) = image.u64_at(0x10) else {
             return Err(RageError::Malformed("fragment header truncated"));
         };
         let Some(skeleton_offset) = image.system_ptr(skeleton_ptr) else {
             return Err(RageError::Malformed("fragment skeleton pointer unresolved"));
         };
-        Ok(parse_skeleton(image, skeleton_offset))
+        let Some(array_ptr) = image.u64_at(skeleton_offset + 0x10) else {
+            return Err(RageError::Malformed("skeleton array pointer missing"));
+        };
+        let Some(array_offset) = image.system_ptr(array_ptr) else {
+            return Err(RageError::Malformed("skeleton array pointer unresolved"));
+        };
+        Ok(RageSkeleton {
+            bones: walk_bone_array(image, array_offset),
+        })
     }
 }
 
-/// Parses a `gr::Skeleton` record at a system-segment offset.
-fn parse_skeleton(image: &RageImage, offset: usize) -> RageSkeleton {
+/// Upper bound for a character bone array (GTA peds are a few hundred bones
+/// including facial helpers).
+const MAX_BONES: usize = 1024;
+
+/// Locates and parses the longest valid bone array in the image.
+fn recover_bone_array(image: &RageImage) -> Vec<RageBone> {
+    let mut best: Vec<RageBone> = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= image.len() {
+        if let Some(pointer) = image.u64_at(offset) {
+            if let Some(name_offset) = image.resolve_any(pointer) {
+                if let Some(name) = image.cstr(name_offset) {
+                    if name.starts_with("SKEL_") {
+                        if let Some(base) = offset.checked_sub(0x28) {
+                            // Only the true root starts a full array.
+                            if image
+                                .u32_at(base + 0x20)
+                                .is_some_and(|packed| (packed >> 16) as i16 == -1)
+                            {
+                                let bones = walk_bone_array(image, base);
+                                if bones.len() > best.len() {
+                                    best = bones;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        offset += 8;
+    }
+    best
+}
+
+/// Reads consecutive bone records while they remain structurally valid.
+///
+/// Record layout (0x50 bytes): translation `Vec3` at `+0x00`, packed
+/// `parent<<16 | flags` at `+0x20`, name pointer at `+0x28`, tag at `+0x30`,
+/// local rotation quaternion at `+0x40`.
+fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
     let mut bones = Vec::new();
-    // The skeleton record holds a pointer to the bone array and a count.
-    // The bone array pointer is the second 64-bit field of the record.
-    let Some(array_ptr) = image.u64_at(offset + 0x10) else {
-        return RageSkeleton { bones };
-    };
-    let Some(array_offset) = image.system_ptr(array_ptr) else {
-        return RageSkeleton { bones };
-    };
-    let count = image.u32_at(offset + 0x08).unwrap_or(0) as usize;
-    let count = count.min(4096);
-    for i in 0..count {
-        let bone_offset = array_offset + i * BONE_RECORD_SIZE;
-        if bone_offset + BONE_RECORD_SIZE > image.len() {
+    for index in 0..MAX_BONES {
+        let base = start + index * BONE_RECORD_SIZE;
+        let Some(packed) = image.u32_at(base + 0x20) else {
+            break;
+        };
+        let parent = (packed >> 16) as i16;
+        let Some(name_ptr) = image.u64_at(base + 0x28) else {
+            break;
+        };
+        let Some(name) = image.cstr_at(name_ptr) else {
+            break;
+        };
+        if name.is_empty() {
             break;
         }
-        let name_ptr = image.u64_at(bone_offset + 0x28).unwrap_or(0);
-        let bone = RageBone {
-            name: image.cstr_at(name_ptr).map(|s| s.to_string()),
-            tag: image.u32_at(bone_offset + 0x30).unwrap_or(0),
-            index: image.u32_at(bone_offset + 0x38).unwrap_or(i as u32),
-            parent_index: image.i32_at(bone_offset + 0x20).unwrap_or(-1),
-            sibling_index: image.i32_at(bone_offset + 0x24).unwrap_or(-1),
-            channel_mask: BoneChannelMask(
-                image.u8_at(bone_offset + 0x70).unwrap_or(0),
-            ),
-            translation: image.vec3_at(bone_offset).unwrap_or(Vec3::ZERO),
-            rotation: image.vec4_at(bone_offset + 0x0C).unwrap_or(Vec4::new(0.0, 0.0, 0.0, 1.0)),
-            scale: image.vec3_at(bone_offset + 0x1C).unwrap_or(Vec3::ONE),
+        let Some(rotation) = image.vec4_at(base + 0x40) else {
+            break;
         };
-        bones.push(bone);
+        let length = (rotation.x * rotation.x
+            + rotation.y * rotation.y
+            + rotation.z * rotation.z
+            + rotation.w * rotation.w)
+            .sqrt();
+        if (length - 1.0).abs() > 0.01 {
+            break;
+        }
+        let Some(translation) = image.vec3_at(base) else {
+            break;
+        };
+        if !translation.x.is_finite()
+            || !translation.y.is_finite()
+            || !translation.z.is_finite()
+        {
+            break;
+        }
+        if parent < -1 || (parent >= 0 && parent as usize >= index) {
+            break;
+        }
+        bones.push(RageBone {
+            name: Some(name.to_string()),
+            tag: image.u32_at(base + 0x30).unwrap_or(0),
+            index: index as u32,
+            parent_index: parent as i32,
+            sibling_index: -1,
+            channel_mask: BoneChannelMask(0),
+            translation,
+            rotation,
+            scale: Vec3::ONE,
+        });
     }
-    RageSkeleton { bones }
+    bones
 }
 
 /// The naming families used by GTA 5 character skeletons.

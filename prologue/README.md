@@ -162,10 +162,10 @@ src/
 
 يدعم `ow-animation::retarget` أيضًا إعادة التوجيه بين الهياكل: مطابقة أسماء العظام
 (عائلات Mixamo وGTA `SKEL_*`) عبر هوية بشرية موحّدة، ثم نقل **فرق الدوران العالمي**
-من وضعية ربط المصدر إلى وضعية ربط الهدف وحل التحويلات المحلية. يختبر الـPrologue
-إعادة توجيه مقطع مشي Mixamo حقيقي إلى هيكل GTA. استخراج وضعية الربط الحقيقية من
-`.yft` ما زال محجوبًا بسلسلة مؤشرات غير قابلة للحل، لذا مواقع عظام هيكل GTA تقديرية
-(T-pose) وليست مقروءة من الملف.
+من وضعية ربط المصدر إلى وضعية ربط الهدف وحل التحويلات المحلية. يقرأ الـPrologue
+هيكل GTA الحقيقي (353 عظمة في `player_zero.yft`) من الـfragment المحلي عبر مسح
+مصفوفة العظام، ويختبر إعادة توجيه مقطع مشي Mixamo حقيقي عليه؛ وعند غياب الأصل
+يستخدم هيكلًا تقديريًا مبنيًا من التسلسل الموثّق.
 
 ---
 
@@ -298,10 +298,10 @@ bones, relative to the bind pose.
 `ow-animation::retarget` also transfers motion between rigs: bone names from the
 Mixamo and GTA `SKEL_*` families are matched to a shared humanoid identity, the
 source's global rotational delta is applied to the target's rest pose, and the
-target local transforms are solved. The Prologue tests a real Mixamo walk clip
-retargeted onto a GTA skeleton. Reading the real bind pose from `.yft` is still
-blocked by an unresolved pointer chain, so the GTA rest translations are an
-approximate T-pose rather than data from the file.
+target local transforms are solved. The Prologue reads the real GTA skeleton
+(353 bones in `player_zero.yft`) from the local fragment by scanning its bone
+array, and tests a real Mixamo walk clip retargeted onto it; without the asset a
+T-pose built from the documented hierarchy is used instead.
 
 ## Tests
 

@@ -1210,7 +1210,14 @@ mod tests {
         use ow_animation::{retarget_pose, BoneMapping};
 
         let Some(model) = load_local() else { return };
-        let gta = crate::gta_rig::gta_humanoid_skeleton();
+        let roots = crate::assets::AssetRoots::resolve(None);
+        let real = crate::gta_rig::load_gta_skeleton(&roots.legacy);
+        let gta = real
+            .clone()
+            .unwrap_or_else(crate::gta_rig::gta_humanoid_skeleton);
+        if real.is_some() {
+            assert!(gta.len() > 300, "real GTA skeleton should be large");
+        }
         let mapping = BoneMapping::humanoid(&model.skeleton, &gta);
         assert!(mapping.len() >= 15, "only {} bones matched", mapping.len());
 

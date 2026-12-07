@@ -253,3 +253,52 @@ fn real_character_skeleton_binds_into_the_engine_animation_system() {
         .all(|bone| ow_asset::rage::BoneFamily::classify(&bone.name)
             == ow_asset::rage::BoneFamily::Skeleton));
 }
+
+#[test]
+fn real_character_fragment_recovers_the_full_bone_hierarchy() {
+    let Some(path) = asset(PLAYER_ZERO) else {
+        eprintln!("skipping: {PLAYER_ZERO} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read fragment");
+    let image = RageImage::decode(&bytes).expect("decode RSC7 fragment");
+    let skeleton =
+        ow_asset::rage::RageSkeleton::parse_fragment(&image).expect("parse skeleton");
+    assert!(
+        skeleton.bones.len() >= 300,
+        "a GTA 5 ped skeleton is large, recovered {}",
+        skeleton.bones.len()
+    );
+
+    let index = |name: &str| {
+        skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let root = index("SKEL_ROOT");
+    let pelvis = index("SKEL_Pelvis");
+    let arm = index("SKEL_L_UpperArm");
+    let forearm = index("SKEL_L_Forearm");
+    assert_eq!(skeleton.bones[root].parent_index, -1);
+    assert_eq!(skeleton.bones[pelvis].parent_index as usize, root);
+    assert_eq!(skeleton.bones[forearm].parent_index as usize, arm);
+
+    for bone in &skeleton.bones {
+        let q = bone.rotation;
+        let length = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+        assert!(
+            (length - 1.0).abs() < 0.02,
+            "{} has a non-unit bind rotation (|q| = {length})",
+            bone.name.clone().unwrap_or_default()
+        );
+        assert!(bone.parent_index < bone.index as i32);
+    }
+
+    let converted = ow_asset::rage_bridge::rage_skeleton(&skeleton);
+    assert!(converted.is_valid());
+    assert_eq!(converted.bones.len(), skeleton.bones.len());
+    let engine_pelvis = converted.bone_index("SKEL_Pelvis").unwrap();
+    assert_ne!(converted.bones[engine_pelvis].parent, ow_animation::NO_PARENT);
+}
