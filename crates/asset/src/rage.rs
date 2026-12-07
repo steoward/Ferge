@@ -581,6 +581,8 @@ pub struct RageShader {
     pub flags: u32,
     /// Number of shader parameters bound by this shader.
     pub parameter_count: u32,
+    /// Number of those parameters that are texture samplers.
+    pub texture_parameter_count: u32,
     /// First of the two small `u16` fields, whose meaning is not established.
     pub bucket: u16,
     /// Second of the two small `u16` fields, whose meaning is not established.
@@ -620,11 +622,11 @@ mod drawable_layout {
     pub const LOD_ARRAY: usize = 0x00;
     #[allow(dead_code)]
     pub const GEOMETRY_ARRAY: usize = 0x08;
-    pub const SHADER_GROUP: usize = 0x10;
+    pub const SHADER_GROUP: usize = 0x08;
     pub const SPHERE_CENTER: usize = 0x18;
     pub const SPHERE_RADIUS: usize = 0x24;
     pub const BOX_MIN: usize = 0x28;
-    pub const BOX_MAX: usize = 0x34;
+    pub const BOX_MAX: usize = 0x38;
     pub const LOD_DISTANCES: usize = 0x68;
     pub const FLAGS: usize = 0x78;
 }
@@ -807,6 +809,295 @@ fn parse_ped_drawable(image: &RageImage, drawable: usize) -> RagePedDrawable {
     }
 }
 
+/// One texture from a `.ytd` dictionary.
+#[derive(Debug, Clone)]
+pub struct RageTexture {
+    pub name: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    pub levels: u8,
+    pub stride: u16,
+    /// Legacy D3D format code (`DXT1`, `DXT5`, `A8R8G8B8`, ...).
+    pub format: u32,
+    /// Raw mip chain, level 0 first.
+    pub data: Vec<u8>,
+}
+
+/// Legacy D3D format codes observed in GTA V texture dictionaries.
+pub mod texture_format {
+    pub const A8R8G8B8: u32 = 21;
+    pub const X8R8G8B8: u32 = 22;
+    pub const A1R5G5B5: u32 = 25;
+    pub const A8: u32 = 28;
+    pub const A8B8G8R8: u32 = 32;
+    pub const L8: u32 = 50;
+    pub const DXT1: u32 = 0x3154_5844;
+    pub const DXT3: u32 = 0x3354_5844;
+    pub const DXT5: u32 = 0x3554_5844;
+    pub const ATI1: u32 = 0x3149_5441;
+    pub const ATI2: u32 = 0x3249_5441;
+    pub const BC7: u32 = 0x2037_4342;
+}
+
+impl RageTexture {
+    /// Decodes mip 0 into tightly packed RGBA8.
+    pub fn decode_rgba(&self) -> Option<Vec<u8>> {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let mut out = vec![0u8; width * height * 4];
+        match self.format {
+            texture_format::DXT1 => decode_bc1(&self.data, width, height, &mut out, false),
+            texture_format::DXT3 => decode_bc2(&self.data, width, height, &mut out),
+            texture_format::DXT5 => decode_bc3(&self.data, width, height, &mut out),
+            texture_format::A8R8G8B8 | texture_format::X8R8G8B8 => {
+                // Stored as BGRA bytes.
+                for (source, target) in self.data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                    target[0] = source[2];
+                    target[1] = source[1];
+                    target[2] = source[0];
+                    target[3] = if self.format == texture_format::A8R8G8B8 {
+                        source[3]
+                    } else {
+                        255
+                    };
+                }
+            }
+            texture_format::A8B8G8R8 => {
+                let length = out.len().min(self.data.len());
+                out[..length].copy_from_slice(&self.data[..length]);
+            }
+            texture_format::L8 => {
+                for (source, target) in self.data.iter().zip(out.chunks_exact_mut(4)) {
+                    target[0] = *source;
+                    target[1] = *source;
+                    target[2] = *source;
+                    target[3] = 255;
+                }
+            }
+            texture_format::A8 => {
+                for (source, target) in self.data.iter().zip(out.chunks_exact_mut(4)) {
+                    target[0] = 255;
+                    target[1] = 255;
+                    target[2] = 255;
+                    target[3] = *source;
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+}
+
+/// A `.ytd` texture dictionary (`pgDictionary<grcTexture>`).
+#[derive(Debug, Clone, Default)]
+pub struct RageTextureDictionary {
+    pub textures: Vec<RageTexture>,
+}
+
+impl RageTextureDictionary {
+    pub fn parse(image: &RageImage) -> Result<Self, RageError> {
+        let mut textures = Vec::new();
+        let list_pointer = image.u64_at(0x30).unwrap_or(0);
+        let count = image.u16_at(0x38).unwrap_or(0) as usize;
+        let Some(list) = image.resolve_any(list_pointer) else {
+            return Ok(Self { textures });
+        };
+        for index in 0..count {
+            let Some(texture) = image
+                .u64_at(list + index * 8)
+                .and_then(|pointer| image.resolve_any(pointer))
+            else {
+                continue;
+            };
+            let name = image
+                .u64_at(texture + 0x28)
+                .and_then(|pointer| image.cstr_at(pointer))
+                .map(str::to_string);
+            let width = image.u16_at(texture + 0x50).unwrap_or(0);
+            let height = image.u16_at(texture + 0x52).unwrap_or(0);
+            let stride = image.u16_at(texture + 0x56).unwrap_or(0);
+            let format = image.u32_at(texture + 0x58).unwrap_or(0);
+            let levels = image.u8_at(texture + 0x5D).unwrap_or(1).max(1);
+            let Some(data_offset) = image
+                .u64_at(texture + 0x70)
+                .and_then(|pointer| image.resolve_any(pointer))
+            else {
+                continue;
+            };
+            // Mip chain size: stride*height, quartered per level.
+            let mut length = stride as usize * height as usize;
+            let mut total = 0usize;
+            for _ in 0..levels {
+                total += length;
+                length /= 4;
+            }
+            let data = image
+                .image
+                .get(data_offset..data_offset + total)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            textures.push(RageTexture {
+                name,
+                width,
+                height,
+                levels,
+                stride,
+                format,
+                data,
+            });
+        }
+        Ok(Self { textures })
+    }
+}
+
+fn rgba565(color: u16) -> [u8; 4] {
+    let r = ((color >> 11) & 0x1F) as u32;
+    let g = ((color >> 5) & 0x3F) as u32;
+    let b = (color & 0x1F) as u32;
+    [
+        ((r * 255 + 15) / 31) as u8,
+        ((g * 255 + 31) / 63) as u8,
+        ((b * 255 + 15) / 31) as u8,
+        255,
+    ]
+}
+
+fn decode_bc1(data: &[u8], width: usize, height: usize, out: &mut [u8], force_four: bool) {
+    let block_width = width.div_ceil(4);
+    let block_height = height.div_ceil(4);
+    for by in 0..block_height {
+        for bx in 0..block_width {
+            let offset = (by * block_width + bx) * 8;
+            let Some(block) = data.get(offset..offset + 8) else {
+                return;
+            };
+            let c0 = u16::from_le_bytes([block[0], block[1]]);
+            let c1 = u16::from_le_bytes([block[2], block[3]]);
+            let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+            let mut palette = [[0u8; 4]; 4];
+            palette[0] = rgba565(c0);
+            palette[1] = rgba565(c1);
+            if c0 > c1 || force_four {
+                palette[2] = [
+                    ((palette[0][0] as u16 * 2 + palette[1][0] as u16) / 3) as u8,
+                    ((palette[0][1] as u16 * 2 + palette[1][1] as u16) / 3) as u8,
+                    ((palette[0][2] as u16 * 2 + palette[1][2] as u16) / 3) as u8,
+                    255,
+                ];
+                palette[3] = [
+                    ((palette[1][0] as u16 * 2 + palette[0][0] as u16) / 3) as u8,
+                    ((palette[1][1] as u16 * 2 + palette[0][1] as u16) / 3) as u8,
+                    ((palette[1][2] as u16 * 2 + palette[0][2] as u16) / 3) as u8,
+                    255,
+                ];
+            } else {
+                palette[2] = [
+                    ((palette[0][0] as u16 + palette[1][0] as u16) / 2) as u8,
+                    ((palette[0][1] as u16 + palette[1][1] as u16) / 2) as u8,
+                    ((palette[0][2] as u16 + palette[1][2] as u16) / 2) as u8,
+                    255,
+                ];
+                palette[3] = [0, 0, 0, 0];
+            }
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let selector = ((bits >> (2 * (py * 4 + px))) & 0x3) as usize;
+                    let target = (y * width + x) * 4;
+                    out[target..target + 4].copy_from_slice(&palette[selector]);
+                }
+            }
+        }
+    }
+}
+
+fn decode_bc2(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let block_width = width.div_ceil(4);
+    let block_height = height.div_ceil(4);
+    for by in 0..block_height {
+        for bx in 0..block_width {
+            let offset = (by * block_width + bx) * 16;
+            let Some(block) = data.get(offset..offset + 16) else {
+                return;
+            };
+            let alpha = u64::from_le_bytes([
+                block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+            ]);
+            let mut color = [0u8; 4 * 4 * 4];
+            decode_bc1(&block[8..16], 4, 4, &mut color, true);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let nibble = ((alpha >> (4 * (py * 4 + px))) & 0xF) as u8;
+                    let target = (y * width + x) * 4;
+                    let source = (py * 4 + px) * 4;
+                    out[target..target + 3].copy_from_slice(&color[source..source + 3]);
+                    out[target + 3] = nibble * 17;
+                }
+            }
+        }
+    }
+}
+
+fn decode_bc3(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let block_width = width.div_ceil(4);
+    let block_height = height.div_ceil(4);
+    for by in 0..block_height {
+        for bx in 0..block_width {
+            let offset = (by * block_width + bx) * 16;
+            let Some(block) = data.get(offset..offset + 16) else {
+                return;
+            };
+            let a0 = block[0] as u16;
+            let a1 = block[1] as u16;
+            let mut alpha = [0u8; 8];
+            alpha[0] = a0 as u8;
+            alpha[1] = a1 as u8;
+            if a0 > a1 {
+                for i in 0..6 {
+                    alpha[i + 2] = (((6 - i) as u16 * a0 + (i + 1) as u16 * a1) / 7) as u8;
+                }
+            } else {
+                for i in 0..4 {
+                    alpha[i + 2] = (((4 - i) as u16 * a0 + (i + 1) as u16 * a1) / 5) as u8;
+                }
+                alpha[6] = 0;
+                alpha[7] = 255;
+            }
+            let bits = u64::from_le_bytes([
+                block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
+            ]);
+            let mut color = [0u8; 4 * 4 * 4];
+            decode_bc1(&block[8..16], 4, 4, &mut color, true);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let selector = ((bits >> (3 * (py * 4 + px))) & 0x7) as usize;
+                    let target = (y * width + x) * 4;
+                    let source = (py * 4 + px) * 4;
+                    out[target..target + 3].copy_from_slice(&color[source..source + 3]);
+                    out[target + 3] = alpha[selector];
+                }
+            }
+        }
+    }
+}
+
 /// Decodes a `gr::ShaderGroup` at a system-segment offset.
 ///
 /// The group stores a pointer to an array of pointers to per-LOD shader
@@ -840,24 +1131,29 @@ fn parse_shader_group(image: &RageImage, group_offset: usize) -> Vec<RageShader>
             if entry_offset + SHADER_ENTRY_SIZE > image.len() {
                 break;
             }
-            let Some(name_ptr) = image.u64_at(entry_offset) else {
+            let Some(parameter_pointer) = image.u64_at(entry_offset) else {
                 break;
             };
-            if name_ptr == 0 {
+            if parameter_pointer == 0 {
                 break;
             }
             let name_hash = image.u32_at(entry_offset + 0x08).unwrap_or(0);
             let flags = image.u32_at(entry_offset + 0x0C).unwrap_or(0);
-            let bucket = image.u16_at(entry_offset + 0x10).unwrap_or(0);
+            let parameter_count = image.u8_at(entry_offset + 0x10).unwrap_or(0) as u32;
+            let bucket = image.u8_at(entry_offset + 0x11).unwrap_or(0) as u16;
             let unknown_u16 = image.u16_at(entry_offset + 0x12).unwrap_or(0);
-            let file_name_hash = image.u32_at(entry_offset + 0x14).unwrap_or(0);
-            let parameter_count = image.u32_at(entry_offset + 0x24).unwrap_or(0);
+            let file_name_hash = image.u32_at(entry_offset + 0x18).unwrap_or(0);
+            let texture_parameter_count =
+                image.u8_at(entry_offset + 0x27).unwrap_or(0) as u32;
             shaders.push(RageShader {
-                name: image.cstr_at(name_ptr).map(|s| s.to_string()),
+                // ShaderFX stores only the name hash; string resolution would
+                // need the shader name pool.
+                name: None,
                 name_hash,
                 file_name_hash,
                 flags,
                 parameter_count,
+                texture_parameter_count,
                 bucket,
                 unknown_u16,
             });

@@ -272,6 +272,43 @@ Texture dictionaries (`.ytd`) use the same container with version `13`. The
 texture name pool starts at a fixed offset inside the decompressed image
 (observed `0xF0`).
 
+### Verified dictionary layout
+
+Following CodeWalker's `TextureDictionary` layout, the image is a
+`pgDictionary<grcTexture>`: `ResourceFileBase` (16 bytes) plus 16 bytes of
+unknowns, then two 16-byte `atArray` records:
+
+| Offset | Field |
+| --- | --- |
+| `+0x20` | texture name hashes (`u64 data; u16 count; u16 capacity`) |
+| `+0x30` | texture pointers (`u64 data; u16 count; u16 capacity`) |
+
+Each texture record (`TextureBase` + `Texture`) carries:
+
+| Offset | Field |
+| --- | --- |
+| `+0x28` | name pointer (`u64`, NUL-terminated string) |
+| `+0x50` | width (`u16`), `+0x52` height, `+0x54` depth, `+0x56` stride |
+| `+0x58` | D3D format code (`u32`) |
+| `+0x5D` | mip levels (`u8`) |
+| `+0x70` | mip data pointer (`u64`) |
+
+Mip data length is `stride * height` for level 0, quartered for each further
+level. Verified on `cs_brad/head_diff_000_a_whi.ytd`: `head_diff_000_a_whi`,
+**1024x1024**, 9 levels, **DXT1** (`0x31545844`), stride 512, 699,048 bytes.
+
+Supported decodes in `ow-asset`: DXT1/BC1, DXT3/BC2, DXT5/BC3 and uncompressed
+`A8R8G8B8`, `X8R8G8B8`, `A8B8G8R8`, `L8`, `A8`. BC7 is recognised but not yet
+decoded.
+
+### ShaderFX offsets (corrected)
+
+A `gr::Shader` entry is 48 bytes: parameters pointer `+0x00`, name hash
+`+0x08`, `+0x10` parameter count (`u8`), `+0x11` render bucket, `+0x14`
+parameter size, `+0x18` file name hash, `+0x20` render-bucket mask, `+0x27`
+texture parameter count. There is no shader-name pointer in the entry; the
+name exists only as a hash.
+
 The convention for a texture set is a base name plus suffixes, matching the
 six shader samplers:
 

@@ -13,19 +13,16 @@
 //! * the GTAV1 vertex declaration matches the 60-byte stride observed in the
 //!   real resource bytes.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ow_asset::rage::{
     BoneFamily, RageDrawable, RageImage, VertexDeclaration, VertexSemantic,
 };
 
-/// Repository root, derived from this file's location.
+/// Repository root: integration tests live in the root package, so the
+/// manifest directory *is* the repository root.
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .expect("repository root")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
 /// Returns a real asset path when it exists.
@@ -39,6 +36,10 @@ const CARBINE: &str = "game/assets/extracted/weapons_loose/w_ar_carbinerifle.ydr
 
 /// The character fragment used for the skeleton and morph-target checks.
 const PLAYER_ZERO: &str = "game/assets/raw_gta/models/player_zero.yft";
+
+/// A ped diffuse texture dictionary.
+const PED_TEXTURE: &str =
+    "game/assets/extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad/head_diff_000_a_whi.ytd";
 
 #[test]
 fn real_drawable_decodes_to_a_page_aligned_image() {
@@ -124,9 +125,10 @@ fn real_drawable_exposes_its_shader_group() {
         "shader file name hash for the carbine"
     );
     assert_eq!(
-        shader.parameter_count, 6,
+        shader.texture_parameter_count, 6,
         "the carbine shader binds six texture samplers"
     );
+    assert!(shader.parameter_count >= 6);
     if let Some(name) = &shader.name {
         assert!(!name.is_empty());
     }
@@ -301,4 +303,47 @@ fn real_character_fragment_recovers_the_full_bone_hierarchy() {
     assert_eq!(converted.bones.len(), skeleton.bones.len());
     let engine_pelvis = converted.bone_index("SKEL_Pelvis").unwrap();
     assert_ne!(converted.bones[engine_pelvis].parent, ow_animation::NO_PARENT);
+}
+
+#[test]
+fn real_ped_texture_dictionary_decodes_to_rgba() {
+    let Some(path) = asset(PED_TEXTURE) else {
+        eprintln!("skipping: {PED_TEXTURE} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read ytd");
+    let image = RageImage::decode(&bytes).expect("decode ytd");
+    assert_eq!(image.header.version, 13, "texture dictionaries use version 13");
+
+    let dictionary =
+        ow_asset::rage::RageTextureDictionary::parse(&image).expect("parse ytd");
+    assert!(!dictionary.textures.is_empty(), "dictionary has textures");
+    let texture = &dictionary.textures[0];
+    println!(
+        "texture {:?}: {}x{} levels={} format={:#x} stride={} data={} bytes",
+        texture.name,
+        texture.width,
+        texture.height,
+        texture.levels,
+        texture.format,
+        texture.stride,
+        texture.data.len()
+    );
+    assert!(texture.width >= 256 && texture.height >= 256);
+    assert!(!texture.data.is_empty());
+
+    let rgba = texture.decode_rgba().expect("decode mip 0");
+    assert_eq!(
+        rgba.len(),
+        texture.width as usize * texture.height as usize * 4
+    );
+    // A real face texture is not a single flat colour.
+    let first = [rgba[0], rgba[1], rgba[2], rgba[3]];
+    assert!(
+        rgba.chunks_exact(4).any(|pixel| pixel != first),
+        "decoded texture is a flat colour"
+    );
+    // Alpha of an opaque ped diffuse is mostly 255.
+    let opaque = rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
+    assert!(opaque > rgba.len() / 4 / 2);
 }

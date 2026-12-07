@@ -54,6 +54,7 @@ pub use gta::{
 pub use rage::{
     RageImage, RageHeader, RageError, RageDrawable, RageDrawableDictionary, RagePedDrawable,
     RageGeometry, RageShader, RageBound, RageVertex, RageSkeleton, RageBone, RageMorphTarget,
+    RageTexture, RageTextureDictionary,
     BoneChannelMask, BoneFamily, VertexDeclaration, VertexChannel, VertexSemantic, VertexFormat,
     RAGE_SYSTEM_BASE, RAGE_GRAPHICS_BASE, RAGE_PAGE_SIZE, RSC7_HEADER_SIZE, scan_bone_names,
     scan_facial_targets,
