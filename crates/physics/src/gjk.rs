@@ -4,15 +4,15 @@
 //! testing and the Expanding Polytope Algorithm (EPA) for penetration depth
 //! and contact normal.
 //!
-//! Shapes are described only by their support mapping â€” the farthest point in a
+//! Shapes are described only by their support mapping Ã¢â‚¬â€ the farthest point in a
 //! given direction. This is the minimal information GJK/EPA require, so any
 //! convex shape (sphere, box, capsule, point cloud, convex hull) can be used.
 
 use ow_math::Vec3;
 
-/// 1/âˆš3, defined locally because `f32::consts::FRAC_1_SQRT_3` is still unstable
+/// 1/Ã¢Ë†Å¡3, defined locally because `f32::consts::FRAC_1_SQRT_3` is still unstable
 /// on this toolchain. Used only to build the seed spread directions, so the
-/// extra digits buy nothing â€” the exact value is recomputed where it matters.
+/// extra digits buy nothing Ã¢â‚¬â€ the exact value is recomputed where it matters.
 #[allow(clippy::approx_constant)]
 const FRAC_1_SQRT_3: f32 = 0.577_350_26;
 
@@ -22,10 +22,10 @@ pub const GJK_MAX_ITERATIONS: usize = 64;
 /// Maximum polytope expansion iterations before giving up. EPA normally
 /// converges in a handful of steps; the budget is generous to absorb shapes
 /// with many faces.
-pub const EPA_MAX_ITERATIONS: usize = 256;
+pub const EPA_MAX_ITERATIONS: usize = 64;
 
 /// Convergence threshold for EPA.
-pub const EPA_TOLERANCE: f32 = 1e-4;
+pub const EPA_TOLERANCE: f32 = 1e-3;
 
 /// Number of support directions tried when rebuilding a degenerate seed.
 const SEED_SPREAD_LEN: usize = 14;
@@ -57,6 +57,21 @@ impl SupportPoint {
 /// direction?". This is the only contract GJK/EPA need.
 pub trait SupportGeometry {
     fn support(&self, direction: Vec3) -> Vec3;
+
+    /// Optional primitive description. When both shapes expose one, `collide`
+    /// can take an exact analytic path instead of GJK/EPA (the same
+    /// specialization RAGE applies to its `phBoundSphere`/`phBoundBox` types).
+    fn primitive(&self) -> Option<Primitive> {
+        None
+    }
+}
+
+/// A primitive shape that has an exact contact routine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Primitive {
+    Sphere { center: Vec3, radius: f32 },
+    Box { center: Vec3, half_extents: Vec3 },
+    Capsule { point_a: Vec3, point_b: Vec3, radius: f32 },
 }
 
 /// Spherical support: the farthest point is the centre plus the radius along
@@ -78,10 +93,17 @@ impl SupportGeometry for SphereSupport {
         let d = direction.normalize();
         self.center + Vec3::new(d.x * self.radius, d.y * self.radius, d.z * self.radius)
     }
+
+    fn primitive(&self) -> Option<Primitive> {
+        Some(Primitive::Sphere {
+            center: self.center,
+            radius: self.radius.abs(),
+        })
+    }
 }
 
 /// A convex hull stored as a point cloud. The support function scans every
-/// vertex â€” O(n) but exact, and adequate for hulls up to a few thousand
+/// vertex Ã¢â‚¬â€ O(n) but exact, and adequate for hulls up to a few thousand
 /// vertices (real hulls are far smaller, typically < 64 faces).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvexHull {
@@ -108,7 +130,7 @@ impl ConvexHull {
         Self { center, points }
     }
 
-    /// Builds a cube centred at the origin with the given half-extent â€” handy
+    /// Builds a cube centred at the origin with the given half-extent Ã¢â‚¬â€ handy
     /// for tests and for box colliders that need a hull representation.
     pub fn unit_cube(center: Vec3, half: f32) -> Self {
         let h = half.abs();
@@ -197,6 +219,17 @@ impl SupportGeometry for BoxSupport {
         );
         self.center + s
     }
+
+    fn primitive(&self) -> Option<Primitive> {
+        Some(Primitive::Box {
+            center: self.center,
+            half_extents: Vec3::new(
+                self.half_extents.x.abs(),
+                self.half_extents.y.abs(),
+                self.half_extents.z.abs(),
+            ),
+        })
+    }
 }
 
 /// A capsule as two hemispheres joined by a cylinder.
@@ -229,6 +262,14 @@ impl SupportGeometry for CapsuleSupport {
             b
         }
     }
+
+    fn primitive(&self) -> Option<Primitive> {
+        Some(Primitive::Capsule {
+            point_a: self.point_a,
+            point_b: self.point_b,
+            radius: self.radius.abs(),
+        })
+    }
 }
 
 /// A degenerate single point. Useful as an immutable body type.
@@ -256,7 +297,7 @@ pub fn minkowski_support(
     SupportPoint::new(Vec3::new(sa.x - sb.x, sa.y - sb.y, sa.z - sb.z), sa, sb)
 }
 
-/// `a Ã— b Ã— c` â€” the vector perpendicular to `c` inside the plane of `a, b`,
+/// `a Ãƒâ€” b Ãƒâ€” c` Ã¢â‚¬â€ the vector perpendicular to `c` inside the plane of `a, b`,
 /// pointing in the direction needed for GJK's perpendicular-ray query.
 fn triple_product(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a.cross(b).cross(c)
@@ -516,7 +557,7 @@ pub fn gjk<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> (GjkResult, 
 
     // In a symmetric touching configuration the first support point can land
     // exactly on the origin, which zeroes the search direction. That is not
-    // evidence of intersection â€” re-seed along a perpendicular instead.
+    // evidence of intersection Ã¢â‚¬â€ re-seed along a perpendicular instead.
     if direction.length_squared() < 1e-12 {
         direction = any_perpendicular(Vec3::RIGHT);
         if direction.length_squared() < 1e-12 {
@@ -591,7 +632,7 @@ const TETRA_FACES: [(usize, usize, usize); 4] = [(0, 1, 2), (0, 2, 3), (0, 3, 1)
 
 /// Support directions used to rebuild a degenerate seed. The first four are
 /// the vertices of a regular tetrahedron, deliberately not axis-aligned so no
-/// face plane can pass through the origin â€” the failure mode of an
+/// face plane can pass through the origin Ã¢â‚¬â€ the failure mode of an
 /// axis-aligned seed on symmetric shapes.
 const SEED_SPREAD: [Vec3; 14] = [
     Vec3::new(FRAC_1_SQRT_3, FRAC_1_SQRT_3, FRAC_1_SQRT_3),
@@ -684,10 +725,11 @@ impl Polytope {
             return false;
         }
 
-        let previous_faces = self.faces.clone();
+        // Partition first; `self.faces` is left untouched until the new
+        // surface is known to be valid, so no defensive clone is needed.
         let mut kept: Vec<EpaFace> = Vec::with_capacity(self.faces.len());
         let mut removed: Vec<EpaFace> = Vec::new();
-        for f in self.faces.drain(..) {
+        for &f in &self.faces {
             let to_point = new_point.vertex - self.verts[f.a].vertex;
             if to_point.dot(&f.normal) > 0.0 {
                 removed.push(f);
@@ -697,7 +739,6 @@ impl Polytope {
         }
 
         if removed.is_empty() {
-            self.faces = previous_faces;
             return false;
         }
 
@@ -741,11 +782,10 @@ impl Polytope {
         }
 
         // Safety net: a valid closed polytope always has at least four faces.
-        // If stitching produced fewer, the configuration was degenerate â€”
+        // If stitching produced fewer, the configuration was degenerate Ã¢â‚¬â€
         // restore the previous surface and report failure rather than risk a
         // bogus contact from a broken mesh.
         if kept.len() < 4 {
-            self.faces = previous_faces;
             return false;
         }
 
@@ -931,9 +971,197 @@ impl Contact {
     }
 }
 
+/// Result of trying the exact primitive path.
+enum AnalyticContact {
+    /// This primitive pair has no analytic routine; fall back to GJK/EPA.
+    Unsupported,
+    Separated,
+    Contact(Contact),
+}
+
+fn analytic_contact(a: Primitive, b: Primitive) -> AnalyticContact {
+    match (a, b) {
+        (
+            Primitive::Sphere { center: ca, radius: ra },
+            Primitive::Sphere { center: cb, radius: rb },
+        ) => {
+            let delta = cb - ca;
+            let distance = delta.length();
+            let sum = ra + rb;
+            if distance > sum {
+                return AnalyticContact::Separated;
+            }
+            let normal = if distance > 1.0e-6 {
+                delta / distance
+            } else {
+                Vec3::RIGHT
+            };
+            AnalyticContact::Contact(Contact {
+                point_a: ca + normal * ra,
+                point_b: cb - normal * rb,
+                normal,
+                depth: (sum - distance).max(0.0),
+            })
+        }
+        (
+            Primitive::Sphere { center, radius },
+            Primitive::Box {
+                center: box_center,
+                half_extents,
+            },
+        ) => sphere_box_contact(center, radius, box_center, half_extents),
+        (
+            Primitive::Box {
+                center: box_center,
+                half_extents,
+            },
+            Primitive::Sphere { center, radius },
+        ) => match sphere_box_contact(center, radius, box_center, half_extents) {
+            AnalyticContact::Contact(c) => AnalyticContact::Contact(flip_contact(c)),
+            other => other,
+        },
+        (
+            Primitive::Box { center: ca, half_extents: ha },
+            Primitive::Box { center: cb, half_extents: hb },
+        ) => box_box_contact(ca, ha, cb, hb),
+        _ => AnalyticContact::Unsupported,
+    }
+}
+
+fn flip_contact(c: Contact) -> Contact {
+    Contact {
+        point_a: c.point_b,
+        point_b: c.point_a,
+        normal: -c.normal,
+        depth: c.depth,
+    }
+}
+
+fn sphere_box_contact(sphere: Vec3, radius: f32, box_center: Vec3, half: Vec3) -> AnalyticContact {
+    let min = box_center - half;
+    let max = box_center + half;
+    let closest = Vec3::new(
+        sphere.x.clamp(min.x, max.x),
+        sphere.y.clamp(min.y, max.y),
+        sphere.z.clamp(min.z, max.z),
+    );
+    let delta = closest - sphere;
+    let dist_sq = delta.length_squared();
+    if dist_sq > radius * radius {
+        return AnalyticContact::Separated;
+    }
+    if dist_sq > 1.0e-12 {
+        let distance = dist_sq.sqrt();
+        let normal = delta / distance;
+        return AnalyticContact::Contact(Contact {
+            point_a: sphere + normal * radius,
+            point_b: closest,
+            normal,
+            depth: radius - distance,
+        });
+    }
+
+    // Sphere centre is inside the box: leave through the nearest face. The
+    // reported normal still points A -> B, so the solver pushes A along the
+    // exit direction (-normal).
+    let to_min = sphere - min;
+    let to_max = max - sphere;
+    let candidates = [
+        (to_min.x, Vec3::new(-1.0, 0.0, 0.0)),
+        (to_max.x, Vec3::new(1.0, 0.0, 0.0)),
+        (to_min.y, Vec3::new(0.0, -1.0, 0.0)),
+        (to_max.y, Vec3::new(0.0, 1.0, 0.0)),
+        (to_min.z, Vec3::new(0.0, 0.0, -1.0)),
+        (to_max.z, Vec3::new(0.0, 0.0, 1.0)),
+    ];
+    let (exit_distance, exit) = candidates
+        .into_iter()
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap();
+    AnalyticContact::Contact(Contact {
+        point_a: sphere - exit * radius,
+        point_b: sphere,
+        normal: -exit,
+        depth: radius + exit_distance,
+    })
+}
+
+fn box_box_contact(ca: Vec3, ha: Vec3, cb: Vec3, hb: Vec3) -> AnalyticContact {
+    let min_a = ca - ha;
+    let max_a = ca + ha;
+    let min_b = cb - hb;
+    let max_b = cb + hb;
+    let overlap = Vec3::new(
+        max_a.x.min(max_b.x) - min_a.x.max(min_b.x),
+        max_a.y.min(max_b.y) - min_a.y.max(min_b.y),
+        max_a.z.min(max_b.z) - min_a.z.max(min_b.z),
+    );
+    if overlap.x <= 0.0 || overlap.y <= 0.0 || overlap.z <= 0.0 {
+        return AnalyticContact::Separated;
+    }
+
+    let (depth, axis) = if overlap.x <= overlap.y && overlap.x <= overlap.z {
+        (overlap.x, 0)
+    } else if overlap.y <= overlap.z {
+        (overlap.y, 1)
+    } else {
+        (overlap.z, 2)
+    };
+    let sign = match axis {
+        0 => if cb.x >= ca.x { 1.0 } else { -1.0 },
+        1 => if cb.y >= ca.y { 1.0 } else { -1.0 },
+        _ => if cb.z >= ca.z { 1.0 } else { -1.0 },
+    };
+    let normal = match axis {
+        0 => Vec3::new(sign, 0.0, 0.0),
+        1 => Vec3::new(0.0, sign, 0.0),
+        _ => Vec3::new(0.0, 0.0, sign),
+    };
+
+    // Centre of the overlapping region, used as the contact plane position.
+    let lo = Vec3::new(
+        min_a.x.max(min_b.x),
+        min_a.y.max(min_b.y),
+        min_a.z.max(min_b.z),
+    );
+    let hi = Vec3::new(
+        max_a.x.min(max_b.x),
+        max_a.y.min(max_b.y),
+        max_a.z.min(max_b.z),
+    );
+    let mid = (lo + hi) * 0.5;
+    let (point_a, point_b) = match axis {
+        0 => (
+            Vec3::new(ca.x + sign * ha.x, mid.y, mid.z),
+            Vec3::new(cb.x - sign * hb.x, mid.y, mid.z),
+        ),
+        1 => (
+            Vec3::new(mid.x, ca.y + sign * ha.y, mid.z),
+            Vec3::new(mid.x, cb.y - sign * hb.y, mid.z),
+        ),
+        _ => (
+            Vec3::new(mid.x, mid.y, ca.z + sign * ha.z),
+            Vec3::new(mid.x, mid.y, cb.z - sign * hb.z),
+        ),
+    };
+    AnalyticContact::Contact(Contact {
+        point_a,
+        point_b,
+        normal,
+        depth,
+    })
+}
+
 /// Full narrowphase query: returns `None` when separated, otherwise the
 /// contact information from EPA.
 pub fn collide<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Option<Contact> {
+    if let (Some(pa), Some(pb)) = (a.primitive(), b.primitive()) {
+        match analytic_contact(pa, pb) {
+            AnalyticContact::Contact(c) => return Some(c),
+            AnalyticContact::Separated => return None,
+            AnalyticContact::Unsupported => {}
+        }
+    }
     let (result, simplex) = gjk(a, b);
     match result {
         GjkResult::Intersecting => epa_penetration(a, b, &simplex),

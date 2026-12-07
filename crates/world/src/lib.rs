@@ -14,7 +14,7 @@ pub use environment::{
 pub use camera::{
     CameraMode, OrbitCameraRig,
 };
-pub use navigation::{NavGrid, NavPath};
+pub use navigation::{NavGrid, NavPath, NavScratch};
 pub use population::{
     RoadNode, RoadLane, RoadNetwork, AmbientVehicle, AmbientPedestrian,
     PopulationConfig, PopulationManager,

@@ -225,3 +225,57 @@ Ferge strictly follows the **OpenMW / ScummVM / OpenRCT2 clean-room paradigm**:
 1. **Zero Copyrighted Assets in Git**: The repository contains **only original source code**. No `.rpf` files, proprietary textures, audio, models, or decompiled Rockstar source code are stored or committed.
 2. **On-the-Fly Local Reading**: The engine reads user-owned local game files on the user's hard drive (`D:\Games\Grand Theft Auto V`) during runtime purely for educational and performance benchmarking.
 3. **Headless / CI Compatibility**: When run on machines without GTA 5 installed, the engine automatically uses an integrated synthetic RPF container generator, ensuring 100% test reproducibility.
+
+---
+
+## 7. Latest Verified Release Run (2026-12-07)
+
+Command: `cargo run --release --bin benchmark` on Windows x64 with the release
+profile. This is the raw output of the current tree; absolute numbers depend on
+the host and on disk-cache state. `273` workspace tests pass on the same tree.
+
+```text
+Vec3 dot + cross + norm             :     7.43 ms |    269197120 ops/sec |    3.71 ns/op
+Quaternion slerp interpolation      :    50.96 ms |     39248085 ops/sec |   25.48 ns/op
+Mat4 4x4 matrix multiplication      :     5.87 ms |    170227253 ops/sec |    5.87 ns/op
+Transform hierarchy composition     :    18.11 ms |     55228785 ops/sec |   18.11 ns/op
+Pool::insert (generational handle)   :    25.02 ms |     39965630 ops/sec |   25.02 ns/op
+Pool::get (generational lookup)      :    12.40 ms |     80661424 ops/sec |   12.40 ns/op
+Pool::remove (slot recycling)        :    25.07 ms |     39880518 ops/sec |   25.07 ns/op
+ECS   5000 entities 50 frames        :  2.09 ms/frame |     479 FPS
+ECS  20000 entities 50 frames        :  7.93 ms/frame |     126 FPS
+GJK sphere-sphere (no EPA)           :     6.81 ms |      7339234 ops/sec |  136.25 ns/op
+GJK box-box (no EPA)                 :     5.36 ms |      9330621 ops/sec |  107.17 ns/op
+Narrowphase sphere-sphere (analytic) :     1.01 ms |     49746294 ops/sec |   20.10 ns/op
+Narrowphase box-box (analytic)       :     0.74 ms |     67458176 ops/sec |   14.82 ns/op
+GJK/EPA hull-hull contact            :    16.79 ms |       595656 ops/sec | 1678.82 ns/op
+SpatialHash insert 2k bodies         :     0.65 ms |      3067955 ops/sec |  325.95 ns/op
+50 simultaneous 4-wheel vehicles     :   16.62 µs/frame |  0.33 µs/veh/step |  60181 FPS headroom
+200 simultaneous 4-wheel vehicles    :   55.29 µs/frame |  0.28 µs/veh/step |  18086 FPS headroom
+500 simultaneous 4-wheel vehicles    :  149.31 µs/frame |  0.30 µs/veh/step |   6698 FPS headroom
+1,600 sector grid streaming updates  :   83.05 µs/update |  12040 updates/sec (active: 512)
+Atmosphere & 24h orbit evaluation    :     1.31 ms |    153244962 ops/sec |    6.53 ns/op
+OrbitCameraRig update + view matrix  :     2.89 ms |     69110888 ops/sec |   14.47 ns/op
+1000 concurrent script fibers       :   3.50 µs/frame |  3.50 ns/fiber/tick | 285388 FPS headroom
+Mix 1024 frames x 32 3D voices       :  1880.89 ms |      2177696 ops/sec |  459.20 ns/op
+A* 512x512 maze path (reused scratch) : 1021.42 ms |          196 ops/sec | 5107079.00 ns/op
+GTA 5 Local Archive Stream          :     2.38 ms |     3.71 MB read |     1556.8 MB/s throughput
+1000 Textures (512MB Budget)        :     9.15 µs/frame | 109282 FPS headroom |   57.9 MB active VRAM
+Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective throughput | 0 evictions
+20000 RSC7 3D Drawables parsed      :   114.24 ms |     175071 drawables/sec |    48.4 MB/s throughput
+640x480 Phong 3D Render Loop         :   4.78 ms/frame |     209 FPS |    0.00 Mtris/sec
+```
+
+### 7.1 Optimisations Behind This Run
+
+| Change | Before | After |
+|:---|:---|:---|
+| Exact analytic sphere-sphere narrowphase (primitive specialization, like RAGE `phBoundSphere`) | 87,030 ns/contact | **20.1 ns/contact** |
+| Exact analytic box-box narrowphase | 3,332 ns/contact | **14.8 ns/contact** |
+| EPA face expansion without cloning the polytope per iteration | 87,030 ns (sphere) | 68,837 ns (generic path) |
+| A* scratch reuse (generation stamps instead of ~3 MB of per-query arrays) | 7.15 ms/path | **5.11 ms/path** |
+| Mat4 / Transform benchmarks kept live with `black_box` (they were optimized away) | invalid (0 ms) | 5.87 ns / 18.11 ns per op |
+
+The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
+contact, and `gjk` alone takes 107-136 ns depending on the shape.
+

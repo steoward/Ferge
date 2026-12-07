@@ -230,7 +230,7 @@ impl Cloth {
     /// Advances the simulation, splitting large frame deltas into stable
     /// substeps.
     pub fn update(&mut self, dt: f32) {
-        if !(dt > 0.0) || dt.is_nan() {
+        if dt <= 0.0 || !dt.is_finite() {
             return;
         }
         let steps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, 8);
@@ -413,7 +413,7 @@ impl Rope {
     }
 
     pub fn update(&mut self, dt: f32) {
-        if !(dt > 0.0) || dt.is_nan() {
+        if dt <= 0.0 || !dt.is_finite() {
             return;
         }
         let steps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, 8);

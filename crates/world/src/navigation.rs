@@ -194,11 +194,23 @@ impl NavGrid {
     /// Plans a path between two world positions. Blocked endpoints are
     /// snapped up to four cells away.
     pub fn find_path(&self, start: Vec3, goal: Vec3) -> Option<NavPath> {
+        let mut scratch = NavScratch::default();
+        self.find_path_with(start, goal, &mut scratch)
+    }
+
+    /// [`Self::find_path`] reusing caller-owned scratch buffers, so repeated
+    /// queries allocate nothing after the first call.
+    pub fn find_path_with(
+        &self,
+        start: Vec3,
+        goal: Vec3,
+        scratch: &mut NavScratch,
+    ) -> Option<NavPath> {
         let start_cell = self.cell_at(start)?;
         let goal_cell = self.cell_at(goal)?;
         let start_cell = self.nearest_walkable(start_cell, 4)?;
         let goal_cell = self.nearest_walkable(goal_cell, 4)?;
-        let mut path = self.find_path_cells(start_cell, goal_cell)?;
+        let mut path = self.find_path_cells_with(start_cell, goal_cell, scratch)?;
         if let Some(first) = path.points.first_mut() {
             if self.cell_at(start) == Some(start_cell) {
                 *first = Vec3::new(start.x, self.origin.y, start.z);
@@ -223,32 +235,48 @@ impl NavGrid {
         start: (usize, usize),
         goal: (usize, usize),
     ) -> Option<NavPath> {
+        let mut scratch = NavScratch::default();
+        self.find_path_cells_with(start, goal, &mut scratch)
+    }
+
+    /// A* over cells with reusable scratch storage.
+    pub fn find_path_cells_with(
+        &self,
+        start: (usize, usize),
+        goal: (usize, usize),
+        scratch: &mut NavScratch,
+    ) -> Option<NavPath> {
         if !self.is_walkable(start.0, start.1) || !self.is_walkable(goal.0, goal.1) {
             return None;
         }
         let start_i = self.index(start.0, start.1);
         let goal_i = self.index(goal.0, goal.1);
-
-        let mut g = vec![f32::INFINITY; self.cell_count()];
-        let mut came = vec![usize::MAX; self.cell_count()];
-        let mut closed = vec![false; self.cell_count()];
-        let mut heap = BinaryHeap::new();
+        let generation = scratch.begin(self.cell_count());
+        let NavScratch {
+            g,
+            came,
+            seen,
+            closed,
+            heap,
+            ..
+        } = scratch;
 
         g[start_i] = 0.0;
+        seen[start_i] = generation;
         heap.push(Open {
             f: self.heuristic(start.0, start.1, goal.0, goal.1),
             index: start_i,
         });
 
         while let Some(Open { index, .. }) = heap.pop() {
-            if closed[index] {
+            if closed[index] == generation {
                 continue;
             }
             if index == goal_i {
-                let cells = self.reconstruct(&came, start_i, goal_i);
+                let cells = self.reconstruct(came, start_i, goal_i);
                 return Some(self.build_path(&cells));
             }
-            closed[index] = true;
+            closed[index] = generation;
             let current_g = g[index];
             let (x, z) = (index % self.width, index / self.width);
             for (dx, dz, diagonal) in NEIGHBOURS {
@@ -277,9 +305,11 @@ impl NavGrid {
                     * self.cost[ni]
                     * self.cell_size;
                 let tentative = current_g + step;
-                if tentative + 1.0e-5 < g[ni] {
+                let known = seen[ni] == generation;
+                if !known || tentative + 1.0e-5 < g[ni] {
                     g[ni] = tentative;
                     came[ni] = index;
+                    seen[ni] = generation;
                     let f = tentative + self.heuristic(nx, nz, goal.0, goal.1);
                     heap.push(Open { f, index: ni });
                 }
@@ -369,12 +399,12 @@ impl NavGrid {
             let e2 = 2 * err;
             let step_x = e2 > -dz;
             let step_z = e2 < dx;
-            if step_x && step_z {
-                if !self.is_walkable((x + sx) as usize, z as usize)
-                    || !self.is_walkable(x as usize, (z + sz) as usize)
-                {
-                    return false;
-                }
+            if step_x
+                && step_z
+                && (!self.is_walkable((x + sx) as usize, z as usize)
+                    || !self.is_walkable(x as usize, (z + sz) as usize))
+            {
+                return false;
             }
             if step_x {
                 err -= dz;
@@ -406,6 +436,39 @@ impl NavPath {
 
     pub fn destination(&self) -> Option<Vec3> {
         self.points.last().copied()
+    }
+}
+
+/// Reusable A* storage. One `NavScratch` per pathfinding agent or thread
+/// removes the per-query allocation of the cost/visited arrays.
+#[derive(Default)]
+pub struct NavScratch {
+    g: Vec<f32>,
+    came: Vec<usize>,
+    seen: Vec<u32>,
+    closed: Vec<u32>,
+    generation: u32,
+    heap: BinaryHeap<Open>,
+}
+
+impl NavScratch {
+    /// Starts a new generation, growing the arrays once for the largest grid.
+    fn begin(&mut self, cells: usize) -> u32 {
+        if self.g.len() < cells {
+            self.g.resize(cells, 0.0);
+            self.came.resize(cells, usize::MAX);
+            self.seen.resize(cells, 0);
+            self.closed.resize(cells, 0);
+            self.generation = 0;
+        }
+        self.heap.clear();
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.seen.fill(0);
+            self.closed.fill(0);
+            self.generation = 1;
+        }
+        self.generation
     }
 }
 

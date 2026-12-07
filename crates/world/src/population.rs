@@ -118,7 +118,7 @@ impl AmbientVehicle {
                 // Smooth acceleration toward target speed
                 self.speed += (self.target_speed - self.speed) * (4.0 * dt).min(1.0);
                 self.velocity = forward * self.speed;
-                self.position = self.position + self.velocity * dt;
+                self.position += self.velocity * dt;
             }
         }
     }
@@ -149,7 +149,7 @@ impl AmbientPedestrian {
             let forward = to_target.normalize();
             let effective_speed = if self.is_panicked { self.walk_speed * 3.0 } else { self.walk_speed };
             self.velocity = forward * effective_speed;
-            self.position = self.position + self.velocity * dt;
+            self.position += self.velocity * dt;
         }
     }
 

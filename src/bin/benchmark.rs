@@ -7,7 +7,7 @@ use ow_ecs::world::World;
 use ow_ecs::entity::EntityId;
 use ow_ecs::component::{Position, Velocity, Health};
 use ow_ecs::system::{System, SystemStage};
-use ow_physics::gjk::{collide, SphereSupport, BoxSupport};
+use ow_physics::gjk::{collide, gjk, BoxSupport, ConvexHull, GjkResult, SphereSupport};
 use ow_physics::broadphase::{SpatialHash, Aabb};
 use ow_gameplay::handling::{FourWheelVehicle, HandlingConfig};
 use ow_gameplay::script::{ScriptManager, ScriptYield};
@@ -64,19 +64,26 @@ fn main() {
     println!("Build Profile: Release (opt-level=3, LTO=true, codegen-units=1)");
     println!("Hardware Target: x86_64 Native");
 
-    bench_math();
-    bench_memory();
-    bench_ecs();
-    bench_physics();
-    bench_vehicles();
-    bench_streaming();
-    bench_atmosphere();
-    bench_scripts();
-    bench_audio();
-    bench_navigation();
-    bench_texture_streaming();
-    bench_rsc7();
-    bench_rasterizer();
+    // Optional section filter: `benchmark physics` runs only matching suites.
+    let only = std::env::args().nth(1).map(|s| s.to_ascii_lowercase());
+    let want = |name: &str| match &only {
+        None => true,
+        Some(filter) => name.contains(filter.as_str()) || filter.contains(name),
+    };
+
+    if want("math") { bench_math(); }
+    if want("memory") { bench_memory(); }
+    if want("ecs") { bench_ecs(); }
+    if want("physics") { bench_physics(); }
+    if want("vehicles") { bench_vehicles(); }
+    if want("streaming") { bench_streaming(); }
+    if want("atmosphere") { bench_atmosphere(); }
+    if want("scripts") { bench_scripts(); }
+    if want("audio") { bench_audio(); }
+    if want("navigation") { bench_navigation(); }
+    if want("texture") { bench_texture_streaming(); }
+    if want("rsc7") { bench_rsc7(); }
+    if want("rasterizer") { bench_rasterizer(); }
 
     println!("\nAll benchmark suites completed successfully.\n");
 }
@@ -117,9 +124,9 @@ fn bench_math() {
     let m1 = Mat4::perspective(1.0, 1.77, 0.1, 1000.0);
     let m2 = Mat4::look_at(Vec3::new(0.0, 5.0, 10.0), Vec3::ZERO, Vec3::UP);
     let t0 = Instant::now();
-    let mut m_acc = Mat4::identity();
+    let mut m_acc = m1;
     for _ in 0..m_ops {
-        m_acc = m1 * m2;
+        m_acc = std::hint::black_box(m_acc * m2);
     }
     let el = t0.elapsed().as_secs_f64();
     print_result("Mat4 4x4 matrix multiplication", m_ops, el);
@@ -130,9 +137,9 @@ fn bench_math() {
     let tr1 = Transform::new(Vec3::new(10.0, 2.0, -5.0), q2, Vec3::new(2.0, 2.0, 2.0));
     let tr2 = Transform::new(Vec3::new(0.0, 1.5, 0.0), q1, Vec3::ONE);
     let t0 = Instant::now();
-    let mut tr_res = Transform::identity();
+    let mut tr_res = tr1;
     for _ in 0..t_ops {
-        tr_res = tr1 * tr2;
+        tr_res = std::hint::black_box(tr_res * tr2);
     }
     let el = t0.elapsed().as_secs_f64();
     print_result("Transform hierarchy composition", t_ops, el);
@@ -209,21 +216,52 @@ fn bench_ecs() {
 fn bench_physics() {
     bench_section("Collision Broadphase & Narrowphase (ow-physics)");
 
-    // 1. GJK / EPA Narrowphase
-    let n = 200_000;
+    // 1. GJK / EPA Narrowphase, spheres and boxes measured separately.
+    let n = 50_000;
     let s1 = SphereSupport::new(Vec3::ZERO, 1.0);
     let s2 = SphereSupport::new(Vec3::new(1.5, 0.0, 0.0), 1.0);
     let b1 = BoxSupport::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
     let b2 = BoxSupport::new(Vec3::new(1.8, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
 
-    let t0 = Instant::now();
     let mut hits = 0;
+    let t0 = Instant::now();
+    for _ in 0..n {
+        if matches!(gjk(&s1, &s2).0, GjkResult::Intersecting) { hits += 1; }
+    }
+    let el = t0.elapsed().as_secs_f64();
+    print_result("GJK sphere-sphere (no EPA)", n, el);
+
+    let t0 = Instant::now();
+    for _ in 0..n {
+        if matches!(gjk(&b1, &b2).0, GjkResult::Intersecting) { hits += 1; }
+    }
+    let el = t0.elapsed().as_secs_f64();
+    print_result("GJK box-box (no EPA)", n, el);
+
+    let t0 = Instant::now();
     for _ in 0..n {
         if collide(&s1, &s2).is_some() { hits += 1; }
+    }
+    let el = t0.elapsed().as_secs_f64();
+    print_result("Narrowphase sphere-sphere (analytic)", n, el);
+
+    let t0 = Instant::now();
+    for _ in 0..n {
         if collide(&b1, &b2).is_some() { hits += 1; }
     }
     let el = t0.elapsed().as_secs_f64();
-    print_result("GJK/EPA narrowphase contact pair", n * 2, el);
+    print_result("Narrowphase box-box (analytic)", n, el);
+
+    // The generic path still matters for hulls and custom shapes.
+    let h1 = ConvexHull::unit_cube(Vec3::ZERO, 1.0);
+    let h2 = ConvexHull::unit_cube(Vec3::new(1.2, 0.3, 0.1), 1.0);
+    let hull_n = 10_000;
+    let t0 = Instant::now();
+    for _ in 0..hull_n {
+        if collide(&h1, &h2).is_some() { hits += 1; }
+    }
+    let el = t0.elapsed().as_secs_f64();
+    print_result("GJK/EPA hull-hull contact", hull_n, el);
     assert!(hits > 0);
 
     // 2. SpatialHash Broadphase
@@ -435,15 +473,20 @@ fn bench_navigation() {
         }
     }
     let nav_iterations = 200;
+    let mut scratch = ow_world::navigation::NavScratch::default();
     let t0 = Instant::now();
     for _ in 0..nav_iterations {
         let path = grid
-            .find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(511.5, 0.0, 511.5))
+            .find_path_with(
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(511.5, 0.0, 511.5),
+                &mut scratch,
+            )
             .expect("maze must stay connected");
         assert!(path.length > 500.0);
     }
     let el = t0.elapsed().as_secs_f64();
-    print_result("A* 512x512 maze path", nav_iterations, el);
+    print_result("A* 512x512 maze path (reused scratch)", nav_iterations, el);
 }
 
 fn bench_texture_streaming() {
