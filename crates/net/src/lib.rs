@@ -1,0 +1,27 @@
+//! Network state replication core.
+//!
+//! Mirrors the architecture RAGE uses for its networked world state
+//! (`CPacket*` families): entities are identified by `u32` ids, their state is
+//! quantized, and updates travel as field-level deltas against an acknowledged
+//! baseline. Interest management decides which entities are relevant, and the
+//! packet planner splits large deltas into bounded, ordered packets.
+//!
+//! This crate is transport-agnostic: it produces and consumes byte packets.
+//! Socket I/O, reliability and encryption belong to the transport layer.
+
+pub mod interest;
+pub mod replication;
+pub mod serialize;
+pub mod snapshot;
+pub mod state;
+
+pub use interest::{filter_snapshot, InterestConfig};
+pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
+pub use serialize::{NetError, Reader, Writer};
+pub use snapshot::{BaselineHistory, Delta, EntityDelta, Snapshot};
+pub use state::{
+    dequantize_heading, dequantize_position, dequantize_velocity, quantize_heading,
+    quantize_position, quantize_velocity, EntityFlags, EntityKind, EntityState, FIELD_ALL,
+    FIELD_FLAGS, FIELD_HEADING, FIELD_HEALTH, FIELD_KIND, FIELD_MODEL, FIELD_POSITION,
+    FIELD_VELOCITY, POSITION_SCALE, VELOCITY_SCALE,
+};

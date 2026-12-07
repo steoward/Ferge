@@ -1,0 +1,9 @@
+[package]
+name = "ow-net"
+version = "0.1.0"
+edition = "2021"
+authors = ["Ferge Engine Contributors"]
+description = "Entity snapshot replication: quantized state, delta encoding, interest management"
+
+[dependencies]
+ow-math = { path = "../math" }

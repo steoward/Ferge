@@ -155,6 +155,7 @@ All code in this repository was authored from scratch in Rust.
 | `ow-asset` | glTF 2.0 & binary GLB container loader, JSON parser, clean-room RPFv7 archive reader, RAGE-style virtual filesystem |
 | `ow-gameplay` | Character controller, 4-wheel vehicle physics (transmission & slip), weapons, AI, cooperative script fibers |
 | `ow-world` | World streaming with predictive velocity caching, 24h day/night, dynamic weather, orbit camera rig, ambient population & traffic, grid navigation/A* |
+| `ow-net` | Entity snapshot replication: quantized state, field-level deltas, interest management, bounded packet planning |
 | `ow-platform` | Cross-platform windowing, parallel job system (joinable jobs + parallel-for), filesystem, timers, dynamic libraries |
 
 ## Build & Verify
@@ -188,7 +189,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**273 passing tests** across the workspace's integration suites and crate unit tests:
+**311 passing tests** across the workspace's integration suites and crate unit tests:
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
@@ -199,6 +200,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 - **Audio** — WAV decoding (PCM and float), voice mixing, loop wrap, distance rolloff, stereo panning, Doppler shift, one-pole low-pass, bus mute/solo, master gain.
 - **Navigation & Effects** — A* around walls, no diagonal corner cutting, costly-cell avoidance, blocked-endpoint snapping, path smoothing; deterministic particle emission, lifetimes, gravity, drag and billboard output.
 - **Virtual Filesystem** — overlay shadowing, case-insensitive fallback, traversal rejection and merged listings.
+- **Network Replication** — quantized state roundtrip, field-mask deltas, deterministic delta encoding, interest filtering, packet splitting with ordered reconstruction, and corrupt-packet rejection.
 - **Math** — vector/matrix/quaternion algebra, transform compositions, view and perspective matrices.
 - **ECS** — entity lifecycle, component storage, priority-based system scheduling.
 - **Native Runtime** — frame-cap budgets, fixed-step splitting at 30/60/120/144/240 Hz, spiral-of-death protection, pacing statistics, INI round-trip and clamping, save CRC/version rejection, per-mode slot isolation, NaN sanitisation, radial XInput dead-zone mapping.
@@ -246,6 +248,7 @@ python tools/blender_mcp/smoke_test.py
 10. **RAGE-Style Virtual Filesystem**: Overlay mounts for virtual roots (`common:/`, `platform:/`, `update:/`, `audio:/`, `assets:/`, ...) with update/DLC shadowing, separator normalization, traversal rejection, Windows-style case-insensitive fallback and merged directory listings.
 11. **Verlet Cloth & Rope**: Position-based cloth sheet with structural/shear/bend constraints, pinning, gravity, wind, per-particle AABB collision and substepped integration, plus a one-dimensional rope chain sharing the same distance solver.
 12. **Parallel Job System**: Persistent worker pool with joinable job handles and a blocking `parallel_for` that lets the calling thread participate, with nested-call detection that runs inner loops inline instead of deadlocking a saturated pool.
+13. **Entity Snapshot Replication**: Quantized entity state (position, velocity, heading, health, flags, kind, model), field-mask deltas against an acknowledged baseline, deterministic binary packets, interest-radius filtering with nearest-first caps, baseline history, and bounded packet planning that reconstructs the target world in order.
 
 ---
 

@@ -89,6 +89,7 @@ dependencies = [
  "ow-input",
  "ow-math",
  "ow-memory",
+ "ow-net",
  "ow-physics",
  "ow-platform",
  "ow-render",
@@ -208,6 +209,13 @@ version = "0.1.0"
 dependencies = [
  "ow-core",
  "parking_lot",
+]
+
+[[package]]
+name = "ow-net"
+version = "0.1.0"
+dependencies = [
+ "ow-math",
 ]
 
 [[package]]

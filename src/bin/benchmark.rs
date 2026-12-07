@@ -14,6 +14,9 @@ use ow_physics::broadphase::{SpatialHash, Aabb};
 use ow_gameplay::handling::{FourWheelVehicle, HandlingConfig};
 use ow_gameplay::script::{ScriptManager, ScriptYield};
 use ow_world::streaming::{SectorId, StreamingBudget, StreamingConfig, StreamingManager, WorldChunk};
+use ow_net::{
+    plan_packets, EntityKind, EntityState, InterestConfig, ReplicationConfig, Snapshot,
+};
 use ow_world::environment::EnvironmentSystem;
 use ow_world::camera::OrbitCameraRig;
 use ow_asset::rpf::{RpfArchive, create_synthetic_rpf};
@@ -82,6 +85,7 @@ fn main() {
     if want("atmosphere") { bench_atmosphere(); }
     if want("scripts") { bench_scripts(); }
     if want("jobs") { bench_jobs(); }
+    if want("net") { bench_net(); }
     if want("audio") { bench_audio(); }
     if want("navigation") { bench_navigation(); }
     if want("texture") { bench_texture_streaming(); }
@@ -468,6 +472,81 @@ fn bench_jobs() {
         seq / par.max(1e-9)
     );
     assert_eq!(sequential, total.load(Ordering::Relaxed));
+}
+
+fn bench_net() {
+    bench_section("Entity Snapshot Replication (ow-net)");
+
+    const ENTITIES: u32 = 2_000;
+    let mut known = Snapshot::new(0);
+    let mut current = Snapshot::new(1);
+    for id in 0..ENTITIES {
+        current.insert(
+            id,
+            EntityState {
+                kind: if id % 3 == 0 { EntityKind::Vehicle } else { EntityKind::Ped },
+                model: id % 97,
+                position: Vec3::new(
+                    (id % 50) as f32 * 4.0,
+                    0.0,
+                    (id / 50) as f32 * 4.0,
+                ),
+                velocity: Vec3::new(1.0, 0.0, 0.5),
+                heading: id as f32 * 0.01,
+                health: 100,
+                ..EntityState::default()
+            },
+        );
+    }
+    let config = ReplicationConfig {
+        interest: InterestConfig {
+            radius: 1_000.0,
+            max_entities: ENTITIES as usize,
+        },
+        max_entities_per_packet: 64,
+    };
+
+    let t0 = Instant::now();
+    let initial = plan_packets(&known, &current, Vec3::ZERO, &config);
+    let initial_time = t0.elapsed().as_secs_f64();
+    for packet in &initial.packets {
+        known.apply_delta(packet).unwrap();
+    }
+    assert_eq!(known.len(), ENTITIES as usize);
+    println!(
+        "  Initial sync {:>4} entities    : {:>8.3} ms | {:>3} packets | {:>7.1} KB",
+        ENTITIES,
+        initial_time * 1000.0,
+        initial.packets.len(),
+        initial.bytes as f64 / 1024.0
+    );
+
+    // Steady state: every entity moved and half of them changed health.
+    let mut next = known.clone();
+    next.tick = 2;
+    for id in 0..ENTITIES {
+        if let Some(state) = next.entities.get_mut(&id) {
+            state.position += Vec3::new(0.1, 0.0, 0.0);
+            if id % 2 == 0 {
+                state.health = 80;
+            }
+        }
+    }
+    let t0 = Instant::now();
+    let steady = plan_packets(&known, &next, Vec3::ZERO, &config);
+    let steady_time = t0.elapsed().as_secs_f64();
+    for packet in &steady.packets {
+        known.apply_delta(packet).unwrap();
+    }
+    println!(
+        "  Steady delta {:>4} entities  : {:>8.3} ms | {:>3} packets | {:>7.1} KB",
+        ENTITIES,
+        steady_time * 1000.0,
+        steady.packets.len(),
+        steady.bytes as f64 / 1024.0
+    );
+    assert_eq!(known.len(), ENTITIES as usize);
+    assert!(steady.bytes < initial.bytes);
 }
 
 fn bench_audio() {

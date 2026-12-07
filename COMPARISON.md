@@ -59,6 +59,7 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 | Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, glTF 2.0 / GLB) |
 | Rendering & Output | Direct3D 11 deferred renderer | `ow-render` (Z-buffer SoftwareRasterPass, Blinn-Phong, BMP/PPM frame export) |
 | Scripting VM | cooperative fibers running `.ysc` bytecode | `ow-gameplay::script` (cooperative ScriptFiber scheduler with wait conditions) |
+| Networking | session stack, cloud services, `CPacket*` world-state replication | `ow-net` (snapshot/delta replication core; transport layer not implemented) |
 
 ---
 
@@ -100,6 +101,10 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 ### 3.8 Navigation & Pathfinding
 - **Subject A**: Navigation meshes baked per region drive pedestrians, police and traffic, with area costs and corridor queries.
 - **Subject B (`ow-world::navigation`)**: A walkable-cell grid with per-cell traversal costs, eight-connected A* using an octile heuristic, diagonal corner-cut rejection, blocked-endpoint snapping, and supercover line-of-sight string pulling that reduces a cell corridor to a short waypoint polyline. It is a cell-layer navmesh, not yet a polygon navmesh with off-mesh links or crowd avoidance.
+
+### 3.9 Network Replication
+- **Subject A**: RAGE replicates networked world state through hundreds of per-subsystem `CPacket*` classes (ped, vehicle, weapon, sound, rope, script, water, PTFX, ...), session management and cloud services.
+- **Subject B (`ow-net`)**: A transport-agnostic replication core with quantized entity state, field-masked deltas against a client's acknowledged baseline, deterministic binary encoding (varints + little-endian fields), interest-radius filtering with nearest-first caps, baseline history and bounded packet planning. Socket I/O, reliability and encryption remain a separate transport layer.
 
 ---
 

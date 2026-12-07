@@ -284,4 +284,9 @@ integer-mixing operations took **48.39 ms** sequentially and **14.13 ms** on 7
 workers (**3.42x** speedup; the host exposes 8 logical CPUs, so this is
 consistent with a 4-core/8-thread part rather than a scaling failure).
 
+Replication (`benchmark net`, `ow-net`): a 2,000-entity initial sync produced
+32 packets of 54.9 KB in **0.963 ms**; the steady-state delta where every entity
+moved and half changed health produced 33.4 KB in **1.184 ms**.
+
+
 
