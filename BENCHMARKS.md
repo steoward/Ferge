@@ -278,6 +278,7 @@ Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective
 | Parallel deferred lighting and post passes (scoped row bands across logical CPUs) | 64.2 ms/frame (15.6 FPS) | **43.5 ms/frame (23.0 FPS)** |
 | Parallel shadow and geometry row bands | 43.5 ms/frame (23.0 FPS) | **32.4 ms/frame (30.8 FPS)** |
 | Parallel bloom mip chain + reused post scratch buffers | 32.4 ms/frame (30.8 FPS) | **25.0 ms/frame (40.0 FPS)** |
+| Full GPU deferred pipeline (shadow, SSAO, bloom, FXAA) | 24.0 ms/frame (software, 41.7 FPS) | **7.3 ms/frame (136 FPS)** |
 
 The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
 contact, and `gjk` alone takes 107-136 ns depending on the shape.
@@ -292,11 +293,12 @@ Replication (`benchmark net`, `ow-net`): a 2,000-entity initial sync produced
 moved and half changed health produced 33.4 KB in **1.184 ms**.
 
 GPU deferred path (`benchmark gpu`, `ow-render::gpu_deferred`, OpenGL 4.6 on a
-hidden 640x480 window): an MRT G-buffer, full-screen lighting shader and
-tone-map/post pass over the same 81-object scene run in **4.0 ms/frame
-(248 FPS)**, against the software reference's 25-37 ms in the same runs
-(**6-9x**). The software rasterizer remains the reference implementation; the
-GPU path is what moves the deferred stages off the CPU.
+hidden 640x480 window): the shadow map, MRT G-buffer, full-screen lighting with
+SSAO, a two-level bloom chain, tone mapping and FXAA over the same 81-object
+scene run in **7.3 ms/frame (136 FPS)**, against the software reference's
+**24.0 ms/frame (41.7 FPS)** in the same run (**3.3x**). Earlier software runs
+under different background load measured 25-37 ms, so the observed ratio ranged
+from 3x to 9x. The software rasterizer remains the reference implementation.
 
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
 shadow map, pure CPU software rendering): shadow **4.2 ms**, geometry **4.6 ms**,

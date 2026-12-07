@@ -73,10 +73,49 @@ in vec2 v_uv;
 uniform sampler2D u_albedo;
 uniform sampler2D u_normal;
 uniform sampler2D u_position;
+uniform sampler2D u_shadow_map;
+uniform mat4 u_light_view_proj;
+uniform float u_shadow_bias;
+uniform vec2 u_inv_resolution;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_eye;
 out vec4 fragColor;
+
+float shadow_factor(vec3 world) {
+    vec4 clip = u_light_view_proj * vec4(world, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+    vec3 proj = clip.xyz / clip.w * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+        return 1.0;
+    }
+    float lit = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float stored = texture(u_shadow_map, proj.xy + vec2(x, y) * u_inv_resolution * 1.5).r;
+            lit += (proj.z - u_shadow_bias <= stored) ? 1.0 : 0.0;
+        }
+    }
+    return lit / 9.0;
+}
+
+float ambient_occlusion(vec3 origin, vec3 normal) {
+    float occlusion = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float angle = float(i) / 8.0 * 6.2831853;
+        vec2 offset = vec2(cos(angle), sin(angle)) * u_inv_resolution * 3.0;
+        vec3 sample_pos = texture(u_position, v_uv + offset).xyz;
+        vec3 diff = sample_pos - origin;
+        float distance = length(diff);
+        if (distance > 0.001 && distance < 0.6) {
+            occlusion += max(0.0, dot(normalize(diff), normal) - 0.1);
+        }
+    }
+    return clamp(1.0 - 0.12 * occlusion, 0.4, 1.0);
+}
+
 void main() {
     vec4 position = texture(u_position, v_uv);
     if (position.a < 0.5) {
@@ -91,7 +130,10 @@ void main() {
     vec3 view = normalize(u_eye - world);
     vec3 half_v = normalize(l + view);
     float spec = pow(max(dot(normal, half_v), 0.0), 32.0) * 0.25;
-    vec3 color = albedo * (ndl * u_light_color) + spec * u_light_color + albedo * 0.04;
+    float shadow = shadow_factor(world);
+    float ao = ambient_occlusion(world, normal);
+    vec3 color = (albedo * (ndl * u_light_color) + spec * u_light_color) * shadow * ao
+        + albedo * 0.04 * ao;
     fragColor = vec4(color, 1.0);
 }
 "#;
@@ -99,12 +141,78 @@ void main() {
 const POST_FRAGMENT: &str = r#"#version 130
 in vec2 v_uv;
 uniform sampler2D u_hdr;
+uniform sampler2D u_bloom_half;
+uniform sampler2D u_bloom_quarter;
 out vec4 fragColor;
 void main() {
-    vec3 color = texture(u_hdr, v_uv).rgb;
+    vec3 color = texture(u_hdr, v_uv).rgb
+        + 0.6 * texture(u_bloom_half, v_uv).rgb
+        + 0.6 * texture(u_bloom_quarter, v_uv).rgb;
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
     fragColor = vec4(color, 1.0);
+}
+"#;
+
+const SHADOW_VERTEX: &str = r#"#version 130
+in vec3 in_position;
+uniform mat4 u_light_mvp;
+uniform mat4 u_model;
+void main() {
+    gl_Position = u_light_mvp * u_model * vec4(in_position, 1.0);
+}
+"#;
+
+const SHADOW_FRAGMENT: &str = r#"#version 130
+void main() { }
+"#;
+
+const BRIGHT_FRAGMENT: &str = r#"#version 130
+in vec2 v_uv;
+uniform sampler2D u_source;
+out vec4 fragColor;
+void main() {
+    vec3 color = texture(u_source, v_uv).rgb;
+    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    vec3 bright = (luma > 1.0) ? color * ((luma - 1.0) / luma) : vec3(0.0);
+    fragColor = vec4(bright, 1.0);
+}
+"#;
+
+const DOWNSAMPLE_FRAGMENT: &str = r#"#version 130
+in vec2 v_uv;
+uniform sampler2D u_source;
+uniform vec2 u_texel;
+out vec4 fragColor;
+void main() {
+    vec3 color = 0.25 * (
+        texture(u_source, v_uv + u_texel * vec2(-0.5, -0.5)).rgb +
+        texture(u_source, v_uv + u_texel * vec2( 0.5, -0.5)).rgb +
+        texture(u_source, v_uv + u_texel * vec2(-0.5,  0.5)).rgb +
+        texture(u_source, v_uv + u_texel * vec2( 0.5,  0.5)).rgb);
+    fragColor = vec4(color, 1.0);
+}
+"#;
+
+const FXAA_FRAGMENT: &str = r#"#version 130
+in vec2 v_uv;
+uniform sampler2D u_source;
+uniform vec2 u_inv_resolution;
+out vec4 fragColor;
+float luma(vec3 color) { return dot(color, vec3(0.2126, 0.7152, 0.0722)); }
+void main() {
+    vec4 center = texture(u_source, v_uv);
+    vec3 left = texture(u_source, v_uv - vec2(u_inv_resolution.x, 0.0)).rgb;
+    vec3 right = texture(u_source, v_uv + vec2(u_inv_resolution.x, 0.0)).rgb;
+    vec3 up = texture(u_source, v_uv - vec2(0.0, u_inv_resolution.y)).rgb;
+    vec3 down = texture(u_source, v_uv + vec2(0.0, u_inv_resolution.y)).rgb;
+    float lo = min(min(luma(left), luma(right)), min(luma(up), luma(down)));
+    float hi = max(max(luma(left), luma(right)), max(luma(up), luma(down)));
+    if (hi - lo > 0.12) {
+        fragColor = vec4((left + right + up + down + center.rgb) * 0.2, 1.0);
+    } else {
+        fragColor = center;
+    }
 }
 "#;
 
@@ -119,9 +227,23 @@ pub struct GpuDeferred {
     depth: u32,
     lighting_framebuffer: u32,
     lighting: u32,
+    shadow_framebuffer: u32,
+    shadow_color: u32,
+    shadow_depth: u32,
+    shadow_size: i32,
+    bloom_half_framebuffer: u32,
+    bloom_half: u32,
+    bloom_quarter_framebuffer: u32,
+    bloom_quarter: u32,
+    ldr_framebuffer: u32,
+    ldr: u32,
     geometry: GlProgram,
+    shadow_program: GlProgram,
     lighting_program: GlProgram,
+    bright_program: GlProgram,
+    downsample_program: GlProgram,
     post: GlProgram,
+    fxaa_program: GlProgram,
     quad: [f32; 8],
 }
 
@@ -130,14 +252,31 @@ impl GpuDeferred {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let width = width.max(1) as i32;
         let height = height.max(1) as i32;
-        let geometry = GlProgram::from_source(GEOMETRY_VERTEX, GEOMETRY_FRAGMENT)?;
+        let geometry = GlProgram::from_source(GEOMETRY_VERTEX, GEOMETRY_FRAGMENT).map_err(|e| format!("geometry: {e}"))?;
+        let shadow_program = GlProgram::from_source(SHADOW_VERTEX, SHADOW_FRAGMENT).map_err(|e| format!("shadow: {e}"))?;
         let lighting_program = GlProgram::from_source_with_attribs(
             QUAD_VERTEX,
             LIGHTING_FRAGMENT,
             &[(0, "in_position")],
-        )?;
-        let post =
-            GlProgram::from_source_with_attribs(QUAD_VERTEX, POST_FRAGMENT, &[(0, "in_position")])?;
+        )
+        .map_err(|e| format!("lighting: {e}"))?;
+        let bright_program = GlProgram::from_source_with_attribs(
+            QUAD_VERTEX,
+            BRIGHT_FRAGMENT,
+            &[(0, "in_position")],
+        )
+        .map_err(|e| format!("bright: {e}"))?;
+        let downsample_program = GlProgram::from_source_with_attribs(
+            QUAD_VERTEX,
+            DOWNSAMPLE_FRAGMENT,
+            &[(0, "in_position")],
+        )
+        .map_err(|e| format!("downsample: {e}"))?;
+        let post = GlProgram::from_source_with_attribs(QUAD_VERTEX, POST_FRAGMENT, &[(0, "in_position")])
+            .map_err(|e| format!("post: {e}"))?;
+        let fxaa_program =
+            GlProgram::from_source_with_attribs(QUAD_VERTEX, FXAA_FRAGMENT, &[(0, "in_position")])
+                .map_err(|e| format!("fxaa: {e}"))?;
 
         unsafe {
             let mut framebuffer = 0u32;
@@ -186,6 +325,44 @@ impl GpuDeferred {
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("lighting framebuffer incomplete ({status:#x})"));
             }
+            let shadow_size = 1024i32;
+            let mut shadow_framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut shadow_framebuffer);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, shadow_framebuffer);
+            let shadow_color = create_color_texture(
+                shadow_size,
+                shadow_size,
+                gl::GL_RGBA as i32,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+            );
+            let shadow_depth = create_depth_texture(shadow_size, shadow_size);
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                shadow_color,
+                0,
+            );
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                gl::GL_TEXTURE_2D,
+                shadow_depth,
+                0,
+            );
+            gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
+            let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                return Err(format!("shadow framebuffer incomplete ({status:#x})"));
+            }
+
+            let (bloom_half_framebuffer, bloom_half) =
+                create_target(width / 2, height / 2, false)?;
+            let (bloom_quarter_framebuffer, bloom_quarter) =
+                create_target(width / 4, height / 4, false)?;
+            let (ldr_framebuffer, ldr) = create_target(width, height, false)?;
+
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
             Ok(Self {
@@ -198,9 +375,23 @@ impl GpuDeferred {
                 depth,
                 lighting_framebuffer,
                 lighting,
+                shadow_framebuffer,
+                shadow_color,
+                shadow_depth,
+                shadow_size,
+                bloom_half_framebuffer,
+                bloom_half,
+                bloom_quarter_framebuffer,
+                bloom_quarter,
+                ldr_framebuffer,
+                ldr,
                 geometry,
+                shadow_program,
                 lighting_program,
+                bright_program,
+                downsample_program,
                 post,
+                fxaa_program,
                 // Full-screen triangle strip in clip space.
                 quad: [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
             })
@@ -226,7 +417,37 @@ impl GpuDeferred {
         eye: Vec3,
     ) {
         let view_projection = *projection * *view;
+        let light_view_projection = self.light_view_projection(objects, light_direction);
         unsafe {
+            // -- Shadow map --
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.shadow_framebuffer);
+            gl::glViewport(0, 0, self.shadow_size, self.shadow_size);
+            gl::glEnable(gl::GL_DEPTH_TEST);
+            gl::glDisable(gl::GL_BLEND);
+            gl::glDisable(gl::GL_CULL_FACE);
+            gl::glColorMask(0, 0, 0, 0);
+            gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+            gl::glClearDepth(1.0);
+            gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
+            self.shadow_program.bind();
+            for (vertices, indices, model) in objects {
+                if vertices.is_empty() || indices.is_empty() {
+                    continue;
+                }
+                let light_mvp = light_view_projection * *model;
+                self.shadow_program.set_uniform_mat4("u_light_mvp", &light_mvp);
+                self.shadow_program.set_uniform_mat4("u_model", model);
+                bind_vertex_layout(vertices);
+                gl::glDrawElements(
+                    gl::GL_TRIANGLES,
+                    indices.len() as i32,
+                    gl::GL_UNSIGNED_INT,
+                    indices.as_ptr() as *const _,
+                );
+            }
+            disable_vertex_layout();
+            gl::glColorMask(1, 1, 1, 1);
+
             // -- Geometry into the G-buffer --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer);
             gl::glViewport(0, 0, self.width, self.height);
@@ -268,6 +489,16 @@ impl GpuDeferred {
             self.lighting_program.set_uniform_1i("u_albedo", 0);
             self.lighting_program.set_uniform_1i("u_normal", 1);
             self.lighting_program.set_uniform_1i("u_position", 2);
+            bind_unit(3, self.shadow_depth);
+            self.lighting_program.set_uniform_1i("u_shadow_map", 3);
+            self.lighting_program
+                .set_uniform_mat4("u_light_view_proj", &light_view_projection);
+            self.lighting_program.set_uniform_1f("u_shadow_bias", 0.0025);
+            self.lighting_program.set_uniform_2f(
+                "u_inv_resolution",
+                1.0 / self.width as f32,
+                1.0 / self.height as f32,
+            );
             self.lighting_program
                 .set_uniform_3f("u_light_dir", light_direction.x, light_direction.y, light_direction.z);
             self.lighting_program
@@ -275,16 +506,90 @@ impl GpuDeferred {
             self.lighting_program.set_uniform_3f("u_eye", eye.x, eye.y, eye.z);
             draw_quad(&self.quad);
 
-            // -- Post: tone map to the default framebuffer --
+            // -- Bloom: bright pass + downsample --
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_half_framebuffer);
+            gl::glViewport(0, 0, self.width / 2, self.height / 2);
+            gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+            self.bright_program.bind();
+            bind_unit(0, self.lighting);
+            self.bright_program.set_uniform_1i("u_source", 0);
+            draw_quad(&self.quad);
+
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_quarter_framebuffer);
+            gl::glViewport(0, 0, self.width / 4, self.height / 4);
+            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+            self.downsample_program.bind();
+            bind_unit(0, self.bloom_half);
+            self.downsample_program.set_uniform_1i("u_source", 0);
+            self.downsample_program.set_uniform_2f(
+                "u_texel",
+                2.0 / self.width as f32,
+                2.0 / self.height as f32,
+            );
+            draw_quad(&self.quad);
+
+            // -- Tone map into the LDR target --
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.ldr_framebuffer);
+            gl::glViewport(0, 0, self.width, self.height);
+            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+            self.post.bind();
+            bind_unit(0, self.lighting);
+            bind_unit(1, self.bloom_half);
+            bind_unit(2, self.bloom_quarter);
+            self.post.set_uniform_1i("u_hdr", 0);
+            self.post.set_uniform_1i("u_bloom_half", 1);
+            self.post.set_uniform_1i("u_bloom_quarter", 2);
+            draw_quad(&self.quad);
+
+            // -- FXAA to the default framebuffer --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             gl::glViewport(0, 0, self.width, self.height);
             gl::glClearColor(0.0, 0.0, 0.0, 1.0);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT);
-            self.post.bind();
-            bind_unit(0, self.lighting);
-            self.post.set_uniform_1i("u_hdr", 0);
+            self.fxaa_program.bind();
+            bind_unit(0, self.ldr);
+            self.fxaa_program.set_uniform_1i("u_source", 0);
+            self.fxaa_program.set_uniform_2f(
+                "u_inv_resolution",
+                1.0 / self.width as f32,
+                1.0 / self.height as f32,
+            );
             draw_quad(&self.quad);
         }
+    }
+
+    /// Orthographic light volume fitted to the submitted geometry.
+    fn light_view_projection(
+        &self,
+        objects: &[(&[Vertex], &[u32], Mat4)],
+        direction: Vec3,
+    ) -> Mat4 {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for (vertices, _, model) in objects {
+            for vertex in vertices.iter() {
+                let p = model.transform_point(vertex.position);
+                min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+                max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+            }
+        }
+        if !min.x.is_finite() {
+            min = Vec3::splat(-1.0);
+            max = Vec3::splat(1.0);
+        }
+        let center = (min + max) * 0.5;
+        let radius = ((max - min).length() * 0.5).max(1.0);
+        let direction = direction.normalize();
+        let eye = center - direction * radius * 2.5;
+        let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
+            Vec3::FORWARD
+        } else {
+            Vec3::UP
+        };
+        let view = Mat4::look_at(eye, center, up);
+        let projection = Mat4::orthographic(-radius, radius, -radius, radius, 0.05, radius * 6.0);
+        projection * view
     }
 
     /// Blocks until the GPU is idle (used for benchmark timing).
@@ -313,13 +618,53 @@ impl GpuDeferred {
 impl Drop for GpuDeferred {
     fn drop(&mut self) {
         unsafe {
-            for texture in [self.albedo, self.normal, self.position, self.depth, self.lighting] {
+            for texture in [
+                self.albedo,
+                self.normal,
+                self.position,
+                self.depth,
+                self.lighting,
+                self.shadow_color,
+                self.shadow_depth,
+                self.bloom_half,
+                self.bloom_quarter,
+                self.ldr,
+            ] {
                 gl::glDeleteTextures(1, &texture);
             }
-            gl::glDeleteFramebuffers(1, &self.framebuffer);
-            gl::glDeleteFramebuffers(1, &self.lighting_framebuffer);
+            for framebuffer in [
+                self.framebuffer,
+                self.lighting_framebuffer,
+                self.shadow_framebuffer,
+                self.bloom_half_framebuffer,
+                self.bloom_quarter_framebuffer,
+                self.ldr_framebuffer,
+            ] {
+                gl::glDeleteFramebuffers(1, &framebuffer);
+            }
         }
     }
+}
+
+/// Creates a color-only framebuffer with one texture.
+unsafe fn create_target(width: i32, height: i32, hdr: bool) -> Result<(u32, u32), String> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let mut framebuffer = 0u32;
+    gl::glGenFramebuffers(1, &mut framebuffer);
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    let texture = if hdr {
+        create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT)
+    } else {
+        create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE)
+    };
+    gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, texture, 0);
+    gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
+    let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if status != GL_FRAMEBUFFER_COMPLETE {
+        return Err(format!("framebuffer incomplete ({status:#x})"));
+    }
+    Ok((framebuffer, texture))
 }
 
 fn create_color_texture(
