@@ -260,6 +260,12 @@ impl ShadowMap {
 pub struct PostTargets {
     pub bloom: Vec<RenderTarget>,
     pub final_target: RenderTarget,
+    /// Reused working image; avoids a per-frame allocation.
+    pub hdr: Vec<Vec4>,
+    /// Reused FXAA output, swapped with `hdr` after the pass.
+    pub fxaa_out: Vec<Vec4>,
+    /// Reused FXAA luma cache.
+    pub luma: Vec<f32>,
 }
 
 impl PostTargets {
@@ -272,9 +278,13 @@ impl PostTargets {
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
+        let pixels = width.max(1) as usize * height.max(1) as usize;
         Self {
             bloom,
             final_target: RenderTarget::new(width, height, Vec4::ZERO),
+            hdr: vec![Vec4::ZERO; pixels],
+            fxaa_out: vec![Vec4::ZERO; pixels],
+            luma: vec![0.0; pixels],
         }
     }
 
@@ -310,7 +320,8 @@ where
     F: Fn(usize, usize, &mut [T]) + Sync,
 {
     let bands = bands.clamp(1, data.len().max(1));
-    if bands == 1 {
+    // Small bands cost more to spawn than to run; keep tiny mips serial.
+    if bands == 1 || data.len() < 4096 {
         f(0, 0, data);
         return;
     }
@@ -725,100 +736,143 @@ impl DeferredFrame {
         let target_width = lighting.width;
         let target_height = lighting.height;
 
-        // Work in linear HDR until the tone-mapping stage.
-        let mut hdr: Vec<Vec4> = lighting.pixels.clone();
+        let mut post = self.post.write();
+        post.resize(target_width, target_height);
+        let PostTargets {
+            bloom,
+            final_target,
+            hdr,
+            fxaa_out,
+            luma,
+        } = &mut *post;
+
+        // Work in linear HDR until the tone-mapping stage, reusing scratch.
+        hdr.copy_from_slice(&lighting.pixels);
         drop(lighting);
 
         if has(PostProcessEffect::Bloom) {
-            let mut post = self.post.write();
-            post.resize(target_width, target_height);
-            build_bloom(&hdr, width, height, &mut post.bloom);
+            build_bloom(hdr, width, height, bloom);
             // Additive composite of the half-resolution bloom.
-            let bloom = &post.bloom[0];
-            let bloom_width = bloom.width as usize;
-            let bloom_height = bloom.height as usize;
-            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
-                let first_row = offset / width;
-                for (local_row, row) in part.chunks_mut(width).enumerate() {
-                    let y = first_row + local_row;
-                    let bloom_row = (y / 2).min(bloom_height - 1) * bloom_width;
-                    for (x, pixel) in row.iter_mut().enumerate() {
-                        let bx = (x / 2).min(bloom_width - 1);
-                        *pixel += bloom.pixels[bloom_row + bx] * 0.6;
+            let bloom0 = &bloom[0];
+            let bloom_width = bloom0.width as usize;
+            let bloom_height = bloom0.height as usize;
+            parallel_bands(
+                hdr.as_mut_slice(),
+                worker_bands().min(height),
+                |_, offset, part| {
+                    let first_row = offset / width;
+                    for (local_row, row) in part.chunks_mut(width).enumerate() {
+                        let y = first_row + local_row;
+                        let bloom_row = (y / 2).min(bloom_height - 1) * bloom_width;
+                        for (x, pixel) in row.iter_mut().enumerate() {
+                            let bx = (x / 2).min(bloom_width - 1);
+                            *pixel += bloom0.pixels[bloom_row + bx] * 0.6;
+                        }
                     }
-                }
-            });
+                },
+            );
         }
 
         if has(PostProcessEffect::ChromaticAberration) {
-            let source = hdr.clone();
-            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
-                let first_row = offset / width;
-                for (local_row, row) in part.chunks_mut(width).enumerate() {
-                    let y = first_row + local_row;
-                    for (x, pixel) in row.iter_mut().enumerate() {
-                        let r = source[y * width + x.saturating_sub(1)];
-                        let b = source[y * width + (x + 1).min(width - 1)];
-                        *pixel = Vec4::new(r.x, source[y * width + x].y, b.z, 1.0);
+            fxaa_out.copy_from_slice(hdr);
+            let source = &*fxaa_out;
+            parallel_bands(
+                hdr.as_mut_slice(),
+                worker_bands().min(height),
+                |_, offset, part| {
+                    let first_row = offset / width;
+                    for (local_row, row) in part.chunks_mut(width).enumerate() {
+                        let y = first_row + local_row;
+                        for (x, pixel) in row.iter_mut().enumerate() {
+                            let r = source[y * width + x.saturating_sub(1)];
+                            let b = source[y * width + (x + 1).min(width - 1)];
+                            *pixel = Vec4::new(r.x, source[y * width + x].y, b.z, 1.0);
+                        }
                     }
-                }
-            });
+                },
+            );
         }
 
         if has(PostProcessEffect::ToneMapping) {
             let lut = tonemap_lut();
-            parallel_bands(&mut hdr, worker_bands().min(height), |_, _, part| {
-                for pixel in part {
-                    pixel.x = tonemap_from(lut, pixel.x);
-                    pixel.y = tonemap_from(lut, pixel.y);
-                    pixel.z = tonemap_from(lut, pixel.z);
-                    pixel.w = 1.0;
-                }
-            });
+            parallel_bands(
+                hdr.as_mut_slice(),
+                worker_bands().min(height),
+                |_, _, part| {
+                    for pixel in part {
+                        pixel.x = tonemap_from(lut, pixel.x);
+                        pixel.y = tonemap_from(lut, pixel.y);
+                        pixel.z = tonemap_from(lut, pixel.z);
+                        pixel.w = 1.0;
+                    }
+                },
+            );
         }
 
         if has(PostProcessEffect::FXAA) {
-            hdr = fxaa(&hdr, width, height);
+            fxaa_into(
+                hdr.as_slice(),
+                width,
+                height,
+                fxaa_out.as_mut_slice(),
+                luma.as_mut_slice(),
+            );
+            std::mem::swap(hdr, fxaa_out);
         }
 
         if has(PostProcessEffect::Vignette) {
-            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
-                let first_row = offset / width;
-                for (local_row, row) in part.chunks_mut(width).enumerate() {
-                    let y = first_row + local_row;
-                    let dy = (y as f32 / height as f32 - 0.5) * 2.0;
-                    for (x, pixel) in row.iter_mut().enumerate() {
-                        let dx = (x as f32 / width as f32 - 0.5) * 2.0;
-                        let falloff = (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
-                        *pixel = *pixel * falloff;
+            parallel_bands(
+                hdr.as_mut_slice(),
+                worker_bands().min(height),
+                |_, offset, part| {
+                    let first_row = offset / width;
+                    for (local_row, row) in part.chunks_mut(width).enumerate() {
+                        let y = first_row + local_row;
+                        let dy = (y as f32 / height as f32 - 0.5) * 2.0;
+                        for (x, pixel) in row.iter_mut().enumerate() {
+                            let dx = (x as f32 / width as f32 - 0.5) * 2.0;
+                            let falloff =
+                                (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
+                            *pixel = *pixel * falloff;
+                        }
                     }
-                }
-            });
+                },
+            );
         }
 
         if has(PostProcessEffect::FilmGrain) {
-            parallel_bands(&mut hdr, worker_bands().min(height), |_, offset, part| {
-                let first_row = offset / width;
-                for (local_row, row) in part.chunks_mut(width).enumerate() {
-                    let y = first_row + local_row;
-                    for (x, pixel) in row.iter_mut().enumerate() {
-                        let n = hash01(x as u32, y as u32) - 0.5;
-                        *pixel += Vec4::splat(n * 0.02);
+            parallel_bands(
+                hdr.as_mut_slice(),
+                worker_bands().min(height),
+                |_, offset, part| {
+                    let first_row = offset / width;
+                    for (local_row, row) in part.chunks_mut(width).enumerate() {
+                        let y = first_row + local_row;
+                        for (x, pixel) in row.iter_mut().enumerate() {
+                            let n = hash01(x as u32, y as u32) - 0.5;
+                            *pixel += Vec4::splat(n * 0.02);
+                        }
                     }
-                }
-            });
-        }
-
-        let mut post = self.post.write();
-        let final_target = &mut post.final_target;
-        for (dst, src) in final_target.pixels.iter_mut().zip(hdr.iter()) {
-            *dst = Vec4::new(
-                src.x.clamp(0.0, 1.0),
-                src.y.clamp(0.0, 1.0),
-                src.z.clamp(0.0, 1.0),
-                1.0,
+                },
             );
         }
+
+        // Presentation copy, split into row bands.
+        let chunk = height.div_ceil(worker_bands().min(height)) * width;
+        std::thread::scope(|scope| {
+            for (dst, src) in final_target.pixels.chunks_mut(chunk).zip(hdr.chunks(chunk)) {
+                scope.spawn(move || {
+                    for (d, s) in dst.iter_mut().zip(src.iter()) {
+                        *d = Vec4::new(
+                            s.x.clamp(0.0, 1.0),
+                            s.y.clamp(0.0, 1.0),
+                            s.z.clamp(0.0, 1.0),
+                            1.0,
+                        );
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -1086,69 +1140,98 @@ fn srgb_from(lut: &[f32; 1024], x: f32) -> f32 {
 
 fn build_bloom(hdr: &[Vec4], width: usize, height: usize, mips: &mut [RenderTarget]) {
     // Bright-pass + 2x2 downsample into mip 0.
-    for y in 0..mips[0].height as usize {
-        for x in 0..mips[0].width as usize {
-            let mut acc = Vec4::ZERO;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let sx = (x * 2 + dx).min(width - 1);
-                    let sy = (y * 2 + dy).min(height - 1);
-                    let c = hdr[sy * width + sx];
-                    let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
-                    if luma > 1.0 {
-                        acc += c * ((luma - 1.0) / luma);
+    {
+        let dst = &mut mips[0];
+        let dst_width = dst.width as usize;
+        let dst_height = dst.height as usize;
+        parallel_bands(
+            dst.pixels.as_mut_slice(),
+            worker_bands().min(dst_height),
+            |_, offset, part| {
+                let first_row = offset / dst_width;
+                for (local_row, row) in part.chunks_mut(dst_width).enumerate() {
+                    let y = first_row + local_row;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let mut acc = Vec4::ZERO;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let sx = (x * 2 + dx).min(width - 1);
+                                let sy = (y * 2 + dy).min(height - 1);
+                                let c = hdr[sy * width + sx];
+                                let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+                                if luma > 1.0 {
+                                    acc += c * ((luma - 1.0) / luma);
+                                }
+                            }
+                        }
+                        *pixel = acc * 0.25;
                     }
                 }
-            }
-            mips[0].set(x as u32, y as u32, acc * 0.25);
-        }
+            },
+        );
     }
     // Progressive box downsample.
     for level in 1..mips.len() {
-        let (dst_w, dst_h) = (mips[level].width as usize, mips[level].height as usize);
-        for y in 0..dst_h {
-            for x in 0..dst_w {
-                let mut acc = Vec4::ZERO;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        acc += mips[level - 1].get(
-                            ((x * 2 + dx) as u32).min(mips[level - 1].width - 1),
-                            ((y * 2 + dy) as u32).min(mips[level - 1].height - 1),
-                        );
+        let (lower, upper) = mips.split_at_mut(level);
+        let src = &lower[level - 1];
+        let dst = &mut upper[0];
+        let (src_w, src_h) = (src.width as usize, src.height as usize);
+        let (dst_w, dst_h) = (dst.width as usize, dst.height as usize);
+        parallel_bands(
+            dst.pixels.as_mut_slice(),
+            worker_bands().min(dst_h),
+            |_, offset, part| {
+                let first_row = offset / dst_w;
+                for (local_row, row) in part.chunks_mut(dst_w).enumerate() {
+                    let y = first_row + local_row;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let mut acc = Vec4::ZERO;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                acc += src.pixels[((y * 2 + dy).min(src_h - 1)) * src_w
+                                    + (x * 2 + dx).min(src_w - 1)];
+                            }
+                        }
+                        *pixel = acc * 0.25;
                     }
                 }
-                mips[level].set(x as u32, y as u32, acc * 0.25);
-            }
-        }
+            },
+        );
     }
     // Additive upsample back into the larger mips. Each source texel
     // contributes to the 2x2 block it covers, so the glow actually spreads.
     for level in (1..mips.len()).rev() {
-        let (src_w, src_h) = (mips[level].width as usize, mips[level].height as usize);
-        for y in 0..src_h {
-            for x in 0..src_w {
-                let src = mips[level].get(x as u32, y as u32) * 0.25;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let tx = (x * 2 + dx) as u32;
-                        let ty = (y * 2 + dy) as u32;
-                        if tx < mips[level - 1].width && ty < mips[level - 1].height {
-                            let dst = mips[level - 1].get(tx, ty);
-                            mips[level - 1].set(tx, ty, dst + src);
-                        }
+        let (lower, upper) = mips.split_at_mut(level);
+        let src = &upper[0];
+        let dst = &mut lower[level - 1];
+        let src_w = src.width as usize;
+        let dst_w = dst.width as usize;
+        let dst_h = dst.height as usize;
+        parallel_bands(
+            dst.pixels.as_mut_slice(),
+            worker_bands().min(dst_h),
+            |_, offset, part| {
+                let first_row = offset / dst_w;
+                for (local_row, row) in part.chunks_mut(dst_w).enumerate() {
+                    let y = first_row + local_row;
+                    let sy = y / 2;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        *pixel += src.pixels[sy * src_w + x / 2] * 0.25;
                     }
                 }
-            }
-        }
+            },
+        );
     }
 }
 
-fn fxaa(input: &[Vec4], width: usize, height: usize) -> Vec<Vec4> {
+fn fxaa_into(input: &[Vec4], width: usize, height: usize, out: &mut [Vec4], luma_map: &mut [f32]) {
     let luma = |c: Vec4| c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
     // One luma pass: the edge test otherwise recomputes it five times per pixel.
-    let luma_map: Vec<f32> = input.iter().map(|c| luma(*c)).collect();
-    let mut out = input.to_vec();
-    parallel_bands(&mut out, worker_bands().min(height), |_, offset, part| {
+    for (slot, color) in luma_map.iter_mut().zip(input.iter()) {
+        *slot = luma(*color);
+    }
+    out.copy_from_slice(input);
+    parallel_bands(out, worker_bands().min(height), |_, offset, part| {
         let first_row = offset / width;
         for (local_row, row) in part.chunks_mut(width).enumerate() {
             let y = first_row + local_row;
@@ -1172,7 +1255,6 @@ fn fxaa(input: &[Vec4], width: usize, height: usize) -> Vec<Vec4> {
             }
         }
     });
-    out
 }
 
 fn hash01(x: u32, y: u32) -> f32 {

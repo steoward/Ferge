@@ -277,6 +277,7 @@ Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective
 | Mat4 / Transform benchmarks kept live with `black_box` (they were optimized away) | invalid (0 ms) | 5.87 ns / 18.11 ns per op |
 | Parallel deferred lighting and post passes (scoped row bands across logical CPUs) | 64.2 ms/frame (15.6 FPS) | **43.5 ms/frame (23.0 FPS)** |
 | Parallel shadow and geometry row bands | 43.5 ms/frame (23.0 FPS) | **32.4 ms/frame (30.8 FPS)** |
+| Parallel bloom mip chain + reused post scratch buffers | 32.4 ms/frame (30.8 FPS) | **25.0 ms/frame (40.0 FPS)** |
 
 The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
 contact, and `gjk` alone takes 107-136 ns depending on the shape.
@@ -291,9 +292,9 @@ Replication (`benchmark net`, `ow-net`): a 2,000-entity initial sync produced
 moved and half changed health produced 33.4 KB in **1.184 ms**.
 
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
-shadow map, pure CPU software rendering): shadow **4.3 ms**, geometry **5.3 ms**,
-lighting + SSAO **5.8 ms**, post (bloom/tonemap/FXAA) **17.0 ms**, for a total of
-**32.4 ms/frame (30.8 FPS)**. RAGE performs the equivalent stages on the GPU, so
+shadow map, pure CPU software rendering): shadow **4.2 ms**, geometry **4.6 ms**,
+lighting + SSAO **5.0 ms**, post (bloom/tonemap/FXAA) **11.1 ms**, for a total of
+**25.0 ms/frame (40.0 FPS)**. RAGE performs the equivalent stages on the GPU, so
 these numbers describe the software path's headroom, not a like-for-like GPU
 comparison.
 
