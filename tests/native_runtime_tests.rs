@@ -321,8 +321,10 @@ fn xinput_mapping_is_radial_and_thresholded() {
     let curved = apply_radial_deadzone(Vec2::new(0.5, 0.0), 0.1, 2.0).x;
     assert!(curved < linear);
 
-    let mut state = GamepadState::default();
-    state.raw_buttons = GamepadButton::A.bit() | GamepadButton::DPadUp.bit();
+    let state = GamepadState {
+        raw_buttons: GamepadButton::A.bit() | GamepadButton::DPadUp.bit(),
+        ..GamepadState::default()
+    };
     assert!(state.button(GamepadButton::A));
     assert!(state.button(GamepadButton::DPadUp));
     assert!(!state.button(GamepadButton::B));

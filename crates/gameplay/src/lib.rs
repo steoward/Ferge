@@ -221,26 +221,26 @@ pub mod vehicle {
 
             if self.is_engine_running && self.throttle_input > 0.0 {
                 let force = forward * self.engine_force * self.throttle_input / self.mass;
-                self.velocity = self.velocity + force * dt;
+                self.velocity += force * dt;
             }
 
             if self.brake_input > 0.0 || self.is_braking {
                 let brake_decel = self.brake_force * dt / self.mass * 10.0;
                 let current_speed = self.velocity.length();
                 if current_speed > brake_decel {
-                    self.velocity = self.velocity * (1.0 - brake_decel / current_speed);
+                    self.velocity *= 1.0 - brake_decel / current_speed;
                 } else {
                     self.velocity = Vec3::ZERO;
                 }
             }
 
             let rolling_resistance = 1.0 - (self.linear_damping * dt).min(0.99);
-            self.velocity = self.velocity * rolling_resistance;
+            self.velocity *= rolling_resistance;
 
             self.speed = self.velocity.dot(&forward);
 
             if self.speed.abs() > self.max_speed {
-                self.velocity = self.velocity * (self.max_speed / self.speed.abs());
+                self.velocity *= self.max_speed / self.speed.abs();
                 self.speed = self.velocity.dot(&forward);
             }
 
@@ -248,7 +248,7 @@ pub mod vehicle {
             let delta_rotation = ow_math::Quat::from_axis_angle(Vec3::UP, steer_amount * dt);
             self.rotation = (delta_rotation * self.rotation).normalize();
 
-            self.position = self.position + forward * self.speed * dt;
+            self.position += forward * self.speed * dt;
 
             if self.speed > 0.1 {
                 self.state = VehicleState::Driving;

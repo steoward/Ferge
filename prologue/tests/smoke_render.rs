@@ -33,7 +33,7 @@ fn read_bmp(path: &Path) -> (u32, u32, Vec<(u8, u8, u8)>) {
     let bpp = u16::from_le_bytes(data[28..30].try_into().unwrap()) as usize;
     assert!(bpp == 24 || bpp == 32, "unexpected BMP depth {bpp}");
 
-    let stride = ((width as usize * bpp / 8) + 3) / 4 * 4;
+    let stride = (width as usize * bpp / 8).div_ceil(4) * 4;
     let mut pixels = Vec::with_capacity(width as usize * height as usize);
     for y in 0..height as usize {
         for x in 0..width as usize {

@@ -244,9 +244,9 @@ impl ShadowMap {
             for dx in -1..=1 {
                 let sx = x + dx;
                 let sy = y + dy;
-                if sx < 0 || sy < 0 || sx >= self.size as i32 || sy >= self.size as i32 {
-                    lit_samples += 1;
-                } else if depth - bias <= self.get(sx as u32, sy as u32) {
+                let inside =
+                    sx >= 0 && sy >= 0 && sx < self.size as i32 && sy < self.size as i32;
+                if !inside || depth - bias <= self.get(sx as u32, sy as u32) {
                     lit_samples += 1;
                 }
                 total += 1;
@@ -596,7 +596,7 @@ impl DeferredFrame {
                 }
 
                 if use_ssao {
-                    color = color * ssao(&gbuffer, x, y, depth);
+                    color *= ssao(&gbuffer, x, y, depth);
                 }
                 out.pixels[index] = Vec4::new(color.x, color.y, color.z, 1.0);
             }

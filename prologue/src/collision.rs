@@ -196,7 +196,7 @@ pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> O
         }
         let (cmin, cmax) = (c.min(), c.max());
         if let Some((t, n)) = ray_aabb(origin, dir, cmin, cmax, max_dist) {
-            if best.map_or(true, |b| t < b.t) {
+            if best.is_none_or(|b| t < b.t) {
                 best = Some(RayHit {
                     t,
                     point: origin + dir * t,

@@ -246,13 +246,13 @@ impl GtaVehicleModel {
         out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
         out.extend_from_slice(json_bytes);
-        out.extend(std::iter::repeat(b' ').take(json_padded - json_bytes.len()));
+        out.extend(std::iter::repeat_n(b' ', json_padded - json_bytes.len()));
 
         // BIN Chunk
         out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
         out.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
         out.extend_from_slice(&bin);
-        out.extend(std::iter::repeat(0u8).take(bin_padded - bin.len()));
+        out.extend(std::iter::repeat_n(0u8, bin_padded - bin.len()));
 
         out
     }
@@ -420,6 +420,7 @@ impl GtaAssetPipeline {
 // =============================================================================
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn add_quad(
     verts: &mut Vec<GtaVertex>,
     indices: &mut Vec<u32>,
@@ -431,6 +432,7 @@ fn add_quad(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn add_quad_uv(
     verts: &mut Vec<GtaVertex>,
     indices: &mut Vec<u32>,
@@ -455,6 +457,7 @@ fn add_quad_uv(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn add_quad_rect_uv(
     verts: &mut Vec<GtaVertex>,
     indices: &mut Vec<u32>,
@@ -475,6 +478,7 @@ fn add_quad_rect_uv(
 
 #[inline]
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 fn add_curved_strip(
     verts: &mut Vec<GtaVertex>,
     indices: &mut Vec<u32>,
@@ -506,6 +510,7 @@ fn add_curved_strip(
 }
 
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 fn add_curved_cylinder(
     verts: &mut Vec<GtaVertex>,
     indices: &mut Vec<u32>,
@@ -519,6 +524,7 @@ fn add_curved_cylinder(
     add_curved_cylinder_uv(verts, indices, center, radius, width, segments, axis_x, Vec2::ZERO, Vec2::ONE, color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_curved_cylinder_uv(
     verts: &mut Vec<GtaVertex>,
     indices: &mut Vec<u32>,
@@ -629,7 +635,7 @@ pub fn build_authentic_adder_supercar(verts: &mut Vec<GtaVertex>, indices: &mut 
 
         let (use_col, uv_region) = if z0 < 0.80 && z0 > -0.80 && h0 > 0.85 {
             (col_glass, uv_glass) // Cockpit canopy
-        } else if z0 > 1.40 || z0 < -1.40 {
+        } else if !(-1.40..=1.40).contains(&z0) {
             (col_body, uv_body)
         } else {
             (col_body_accent, uv_body) // Signature side C-line contour accent

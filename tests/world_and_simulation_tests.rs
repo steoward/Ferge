@@ -35,12 +35,14 @@ fn sector_id_conversions_and_bounds() {
 
 #[test]
 fn streaming_manager_loads_near_chunks_and_predicts_velocity() {
-    let mut config = StreamingConfig::default();
-    config.sector_size = 100.0;
-    config.high_lod_radius = 120.0;
-    config.medium_lod_radius = 250.0;
-    config.max_streaming_radius = 600.0;
-    config.velocity_anticipation_seconds = 2.0;
+    let config = StreamingConfig {
+        sector_size: 100.0,
+        high_lod_radius: 120.0,
+        medium_lod_radius: 250.0,
+        max_streaming_radius: 600.0,
+        velocity_anticipation_seconds: 2.0,
+        ..StreamingConfig::default()
+    };
 
     let budget = StreamingBudget {
         max_memory_bytes: 100 * 1024 * 1024,

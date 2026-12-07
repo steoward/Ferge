@@ -28,7 +28,7 @@ impl System for VelocitySystem {
         entity.add_component(Position(ow_math::Vec3::ZERO));
 
         entity.with_component_mut::<Position, _>(|p| {
-            p.0 = p.0 + ow_math::Vec3::new(0.0, 0.0, 10.0) * dt;
+            p.0 += ow_math::Vec3::new(0.0, 0.0, 10.0) * dt;
         });
 
         let final_pos = entity.get_component::<Position>().unwrap();

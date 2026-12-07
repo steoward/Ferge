@@ -248,7 +248,7 @@ impl ParticleSystem {
         for p in &mut self.particles {
             p.age += dt;
             p.velocity += gravity * dt;
-            p.velocity = p.velocity * drag;
+            p.velocity *= drag;
             p.position += p.velocity * dt;
             let t = p.t();
             p.size = size_start + (size_end - size_start) * t;

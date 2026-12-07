@@ -4,6 +4,11 @@
 //! [`crate::render::begin_2d`]. Nothing here allocates per frame except the
 //! formatted `String`s, which are reused.
 
+// These are thin wrappers over OpenGL entry points: every one requires a
+// current GL context. That single contract is documented here instead of on
+// each function.
+#![allow(clippy::missing_safety_doc)]
+
 use ow_math::Mat4;
 use ow_platform::gl;
 
@@ -123,6 +128,7 @@ pub unsafe fn circle(cx: f32, cy: f32, r: f32, segments: usize, color: [f32; 4])
     gl::glEnd();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn ring(
     cx: f32,
     cy: f32,
@@ -206,7 +212,7 @@ pub fn format_money(n: u32) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     let len = s.len();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -472,7 +478,7 @@ unsafe fn draw_minimap(h: &HudState) {
 
     // Compass letter
     let dir = match h.heading_deg {
-        d if d < 45.0 || d >= 315.0 => "N",
+        d if !(45.0..315.0).contains(&d) => "N",
         d if d < 135.0 => "E",
         d if d < 225.0 => "S",
         _ => "W",

@@ -6,6 +6,9 @@
 use std::collections::HashMap;
 use ow_math::Vec3;
 
+/// Sector coordinates loaded and unloaded by one streaming update.
+pub type SectorChanges = (Vec<(i32, i32)>, Vec<(i32, i32)>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
     Unloaded,
@@ -56,6 +59,12 @@ pub struct SmartStreamer {
     sectors: HashMap<(i32, i32), WorldSector>,
 }
 
+impl Default for SmartStreamer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SmartStreamer {
     pub fn new() -> Self {
         Self {
@@ -69,7 +78,7 @@ impl SmartStreamer {
     }
 
     /// Updates streaming sector states based on camera position and forward velocity.
-    pub fn update(&mut self, cam_pos: Vec3, cam_forward: Vec3) -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
+    pub fn update(&mut self, cam_pos: Vec3, cam_forward: Vec3) -> SectorChanges {
         let center_x = (cam_pos.x / self.sector_size).floor() as i32;
         let center_z = (cam_pos.z / self.sector_size).floor() as i32;
 

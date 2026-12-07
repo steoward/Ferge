@@ -389,7 +389,7 @@ impl App {
         self.frame_time_sum += elapsed;
         self.last_frame = frame_start;
 
-        if self.print_fps && self.frames % 120 == 0 {
+        if self.print_fps && self.frames.is_multiple_of(120) {
             self.window.set_title(&format!(
                 "Ferge - Prologue | {:.0} FPS | {:?}",
                 1.0 / elapsed.max(1e-6),

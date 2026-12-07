@@ -223,13 +223,13 @@ pub fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
                 f * (-delta_uv2.x * edge1.z + delta_uv1.x * edge2.z),
             );
 
-            tangents[i0] = tangents[i0] + tangent;
-            tangents[i1] = tangents[i1] + tangent;
-            tangents[i2] = tangents[i2] + tangent;
+            tangents[i0] += tangent;
+            tangents[i1] += tangent;
+            tangents[i2] += tangent;
 
-            bitangents[i0] = bitangents[i0] + bitangent;
-            bitangents[i1] = bitangents[i1] + bitangent;
-            bitangents[i2] = bitangents[i2] + bitangent;
+            bitangents[i0] += bitangent;
+            bitangents[i1] += bitangent;
+            bitangents[i2] += bitangent;
         }
     }
 

@@ -4,6 +4,10 @@
 //! static level in one immutable buffer built at load time and only rebuilds the
 //! dynamic actor buffer each frame.
 
+// The raw GL entry points below require a current context; that contract is
+// documented once here.
+#![allow(clippy::missing_safety_doc)]
+
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::Vertex;

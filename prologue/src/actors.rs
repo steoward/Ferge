@@ -500,10 +500,7 @@ impl Cop {
                     return Some((origin, aim, 11.0));
                 }
 
-                if !los || dist > 34.0 {
-                    self.state = CopState::Reposition;
-                    self.aim_timer = 0.0;
-                } else if rng.chance(dt * 0.18) {
+                if !los || dist > 34.0 || rng.chance(dt * 0.18) {
                     self.state = CopState::Reposition;
                     self.aim_timer = 0.0;
                 }
@@ -586,11 +583,10 @@ impl Companion {
                     continue;
                 }
                 let d = collision::dist_xz(eye, *feet);
-                if d < 30.0 && has_los(level, eye, *feet + Vec3::new(0.0, 1.1, 0.0)) {
-                    if best.map_or(true, |b| d < b.1) {
+                if d < 30.0 && has_los(level, eye, *feet + Vec3::new(0.0, 1.1, 0.0))
+                    && best.is_none_or(|b| d < b.1) {
                         best = Some((*feet, d));
                     }
-                }
             }
         }
 

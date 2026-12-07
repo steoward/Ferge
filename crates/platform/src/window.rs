@@ -3053,6 +3053,7 @@ pub fn compile_static_road_segment(
 
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests build configs by tweaking defaults
 mod tests {
     use super::*;
 

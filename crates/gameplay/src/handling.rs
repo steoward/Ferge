@@ -265,11 +265,11 @@ impl FourWheelVehicle {
 
                 let normal_load = (spring_force + damper_force).max(0.0);
                 let susp_force_vec = up * normal_load;
-                total_suspension_force = total_suspension_force + susp_force_vec;
+                total_suspension_force += susp_force_vec;
 
                 // Moment arm around center of mass
                 let arm = world_mount - self.position;
-                total_torque = total_torque + arm.cross(susp_force_vec);
+                total_torque += arm.cross(susp_force_vec);
 
                 // 3. Wheel Heading and Local Velocity
                 let wheel_rot = Quat::from_axis_angle(up, w.steer_angle);
@@ -321,8 +321,8 @@ impl FourWheelVehicle {
                 let lateral_force_clamped = lateral_force_mag.clamp(-normal_load * 1.5, normal_load * 1.5);
 
                 let tire_force_vec = wheel_forward * long_force_mag + wheel_right * lateral_force_clamped;
-                total_tire_force = total_tire_force + tire_force_vec;
-                total_torque = total_torque + arm.cross(tire_force_vec);
+                total_tire_force += tire_force_vec;
+                total_torque += arm.cross(tire_force_vec);
 
                 // Skid / smoke intensity
                 let total_slip = (w.slip_angle.abs() * 2.0 + (lateral_speed.abs() / 15.0)).min(1.0);
@@ -352,8 +352,8 @@ impl FourWheelVehicle {
         let net_force = total_suspension_force + total_tire_force + drag_force + downforce + gravity_force;
         let linear_accel = net_force / self.handling.mass;
 
-        self.linear_velocity = self.linear_velocity + linear_accel * dt;
-        self.position = self.position + self.linear_velocity * dt;
+        self.linear_velocity += linear_accel * dt;
+        self.position += self.linear_velocity * dt;
 
         // Ground clamping prevention from falling through floor
         if self.position.y < ground_y + 0.34 {
@@ -366,10 +366,10 @@ impl FourWheelVehicle {
         // 6. Rotational Dynamics (Yaw, Pitch, Roll)
         let inertia = self.handling.mass * 2.5; // Simplified box inertia
         let angular_accel = total_torque / inertia;
-        self.angular_velocity = self.angular_velocity + angular_accel * dt;
+        self.angular_velocity += angular_accel * dt;
 
         // Rotational damping
-        self.angular_velocity = self.angular_velocity * (1.0 - (4.0 * dt).min(0.95));
+        self.angular_velocity *= 1.0 - (4.0 * dt).min(0.95) ;
 
         let angle_delta = self.angular_velocity.length() * dt;
         if angle_delta > 1e-5 {

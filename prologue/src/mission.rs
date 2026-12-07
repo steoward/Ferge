@@ -668,11 +668,10 @@ impl Mission {
         self.brad.follow_target = Vec3::new(2.4, 0.0, VAULT_DOOR_Z + 3.6);
 
         let p = self.player.position();
-        for i in 0..CASH_PILES.len() {
+        for (i, &(pos, value)) in CASH_PILES.iter().enumerate() {
             if self.cash_collected[i] {
                 continue;
             }
-            let (pos, value) = CASH_PILES[i];
             if dist_xz(p, pos) < 2.2 {
                 self.cash_collected[i] = true;
                 self.cash += value;
@@ -1035,7 +1034,7 @@ impl Mission {
             if let Some(t) =
                 ray_capsule(origin, dir, c.actor.feet, PLAYER_RADIUS, PLAYER_HEIGHT, 80.0)
             {
-                if best.map_or(true, |b| t < b.1) {
+                if best.is_none_or(|b| t < b.1) {
                     best = Some((i, t));
                 }
             }
@@ -1153,7 +1152,7 @@ impl Mission {
         }
         let idx = self.pursuits.len();
         let back = self.car.pos() - Vec3::new(0.0, 0.0, 20.0) * (idx as f32 + 1.0);
-        let lane = if idx % 2 == 0 { -3.5 } else { 3.5 };
+        let lane = if idx.is_multiple_of(2) { -3.5 } else { 3.5 };
         let mut p = PursuitCar::new(
             back + Vec3::new(lane, 0.4, 0.0),
             0.0,

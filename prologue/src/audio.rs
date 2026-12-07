@@ -324,7 +324,7 @@ mod waveout {
     const FRAMES: usize = 1024;
     const BUFFERS: usize = 4;
 
-    type HWAVEOUT = *mut c_void;
+    type WaveOutHandle = *mut c_void;
 
     #[repr(C)]
     struct WaveFormatEx {
@@ -353,18 +353,18 @@ mod waveout {
     extern "system" {
         fn waveOutGetNumDevs() -> u32;
         fn waveOutOpen(
-            phwo: *mut HWAVEOUT,
+            phwo: *mut WaveOutHandle,
             u_device_id: u32,
             pwfx: *const WaveFormatEx,
             dw_callback: usize,
             dw_instance: usize,
             fdw_open: u32,
         ) -> u32;
-        fn waveOutPrepareHeader(hwo: HWAVEOUT, pwh: *mut WaveHdr, cbwh: u32) -> u32;
-        fn waveOutUnprepareHeader(hwo: HWAVEOUT, pwh: *mut WaveHdr, cbwh: u32) -> u32;
-        fn waveOutWrite(hwo: HWAVEOUT, pwh: *mut WaveHdr, cbwh: u32) -> u32;
-        fn waveOutReset(hwo: HWAVEOUT) -> u32;
-        fn waveOutClose(hwo: HWAVEOUT) -> u32;
+        fn waveOutPrepareHeader(hwo: WaveOutHandle, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutUnprepareHeader(hwo: WaveOutHandle, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutWrite(hwo: WaveOutHandle, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutReset(hwo: WaveOutHandle) -> u32;
+        fn waveOutClose(hwo: WaveOutHandle) -> u32;
     }
 
     struct Block {
@@ -426,7 +426,7 @@ mod waveout {
             w_bits_per_sample: 16,
             cb_size: 0,
         };
-        let mut device: HWAVEOUT = null_mut();
+        let mut device: WaveOutHandle = null_mut();
         let rc = unsafe { waveOutOpen(&mut device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) };
         if rc != 0 {
             eprintln!("[AUDIO] waveOutOpen failed ({rc}); output disabled");

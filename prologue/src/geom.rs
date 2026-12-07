@@ -331,9 +331,9 @@ pub fn recompute_normals(mesh: &mut MeshBuf) {
         let p1 = mesh.verts[i1].position;
         let p2 = mesh.verts[i2].position;
         let n = (p1 - p0).cross(p2 - p0);
-        mesh.verts[i0].normal = mesh.verts[i0].normal + n;
-        mesh.verts[i1].normal = mesh.verts[i1].normal + n;
-        mesh.verts[i2].normal = mesh.verts[i2].normal + n;
+        mesh.verts[i0].normal += n;
+        mesh.verts[i1].normal += n;
+        mesh.verts[i2].normal += n;
     }
     for v in mesh.verts.iter_mut() {
         if v.normal.length_squared() > 1e-12 {

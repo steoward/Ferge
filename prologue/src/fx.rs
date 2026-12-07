@@ -77,7 +77,7 @@ impl Snow {
         for f in &mut self.flakes {
             f.phase += dt * 1.7;
             let swirl = Vec3::new(f.phase.sin() * 0.55, 0.0, (f.phase * 0.73).cos() * 0.45);
-            f.pos = f.pos + (self.wind + swirl + Vec3::new(0.0, -f.fall, 0.0)) * dt;
+            f.pos += (self.wind + swirl + Vec3::new(0.0, -f.fall, 0.0)) * dt;
 
             // Wrap around the focus point.
             let dx = f.pos.x - focus.x;
@@ -185,16 +185,15 @@ impl Fx {
                 continue;
             }
             p.vel.y -= p.gravity * dt;
-            p.vel = p.vel * (1.0 - p.drag * dt).max(0.0);
-            p.pos = p.pos + p.vel * dt;
-            if p.kind == ParticleKind::Debris || p.kind == ParticleKind::Cash {
-                if p.pos.y < 0.04 {
+            p.vel *= (1.0 - p.drag * dt).max(0.0);
+            p.pos += p.vel * dt;
+            if (p.kind == ParticleKind::Debris || p.kind == ParticleKind::Cash)
+                && p.pos.y < 0.04 {
                     p.pos.y = 0.04;
                     p.vel.y *= -0.32;
                     p.vel.x *= 0.6;
                     p.vel.z *= 0.6;
                 }
-            }
             i += 1;
         }
 

@@ -73,7 +73,7 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, String> {
             let half = c
                 .get("half_extents")
                 .or_else(|| c.get("half"))
-                .map(|h| parse_vec3(h))
+                .map(parse_vec3)
                 .transpose()?
                 .unwrap_or(Vec3::new(0.5, 0.5, 0.5));
             let tag = match c.get_str("tag").unwrap_or("solid") {

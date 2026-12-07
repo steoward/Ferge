@@ -154,8 +154,8 @@ impl TextureRgba {
 
         for c in text.chars() {
             let glyph = get_font_glyph(c);
-            for col in 0..5 {
-                let bits = glyph[col];
+            for (col, bits) in glyph.iter().enumerate() {
+                let bits = *bits;
                 for row in 0..7 {
                     if (bits & (1 << row)) != 0 {
                         let px = cur_x + (col as u32) * scale;
@@ -421,9 +421,9 @@ pub fn generate_highway_asphalt_2048() -> TextureRgba {
             }
             if in_track_factor > 0.0 {
                 // Polished darker aggregate with slight smooth sheen
-                r = r * (1.0 - in_track_factor * 0.18);
-                g = g * (1.0 - in_track_factor * 0.18);
-                b = b * (1.0 - in_track_factor * 0.16);
+                r *= 1.0 - in_track_factor * 0.18;
+                g *= 1.0 - in_track_factor * 0.18;
+                b *= 1.0 - in_track_factor * 0.16;
             }
 
             // 3. Central Lane Oil Stains (Drippings between wheel tracks)
@@ -455,8 +455,8 @@ pub fn generate_highway_asphalt_2048() -> TextureRgba {
             // 5. Authentic California / GTA 5 Highway Markings
 
             // A. Double Solid Yellow Center Line (u in [0.490..0.496] and [0.504..0.510])
-            let in_yellow_1 = u >= 0.490 && u <= 0.496;
-            let in_yellow_2 = u >= 0.504 && u <= 0.510;
+            let in_yellow_1 = (0.490..=0.496).contains(&u);
+            let in_yellow_2 = (0.504..=0.510).contains(&u);
             if in_yellow_1 || in_yellow_2 {
                 // Microscopic retroreflective glass bead shimmer
                 let bead = if hash_f32(x, y) > 0.70 { 28.0 } else { 0.0 };
@@ -470,8 +470,8 @@ pub fn generate_highway_asphalt_2048() -> TextureRgba {
             // B. High-Speed Dashed White Lane Dividers (Lane 1-2 divider at u=0.275, Lane 3-4 divider at u=0.725)
             // Highway distance spacing: 128px dash, 256px gap (cycle = 384px)
             let is_dash_y = (y % 384) < 128;
-            let in_white_dash_1 = (u >= 0.272 && u <= 0.278) && is_dash_y;
-            let in_white_dash_2 = (u >= 0.722 && u <= 0.728) && is_dash_y;
+            let in_white_dash_1 = (0.272..=0.278).contains(&u) && is_dash_y;
+            let in_white_dash_2 = (0.722..=0.728).contains(&u) && is_dash_y;
             if in_white_dash_1 || in_white_dash_2 {
                 let bead = if hash_f32(x, y) > 0.65 { 22.0 } else { 0.0 };
                 let wear = hash_f32(x, y) * 15.0;
@@ -481,8 +481,8 @@ pub fn generate_highway_asphalt_2048() -> TextureRgba {
             }
 
             // C. Solid White Shoulder Lines (Left at u=0.055, Right at u=0.945)
-            let in_shoulder_l = u >= 0.053 && u <= 0.060;
-            let in_shoulder_r = u >= 0.940 && u <= 0.947;
+            let in_shoulder_l = (0.053..=0.060).contains(&u);
+            let in_shoulder_r = (0.940..=0.947).contains(&u);
             if in_shoulder_l || in_shoulder_r {
                 let bead = if hash_f32(x, y) > 0.75 { 20.0 } else { 0.0 };
                 let wear = hash_f32(x, y) * 12.0;
@@ -629,7 +629,7 @@ pub fn generate_adder_atlas_2048() -> TextureRgba {
         for x in 1024..2048 {
             let lx = x - 1024;
             // 2x2 twill pattern: 8x8 period
-            let pattern = (((lx + y) / 4) % 2) ^ (((lx as i32 - y as i32).abs() as u32 / 4) % 2);
+            let pattern = (((lx + y) / 4) % 2) ^ (((lx as i32 - y as i32).unsigned_abs() / 4) % 2);
             let thread_shimmer = ((lx % 4) as f32 / 4.0 - 0.5).abs() * 12.0;
 
             let base = if pattern != 0 { 38.0 + thread_shimmer } else { 18.0 - thread_shimmer };
@@ -968,9 +968,9 @@ pub fn generate_skyscraper_facade_2048() -> TextureRgba {
             let bx = bay * 64;
             let by = 1024 + floor * 128;
 
-            let h_val = hash_2d(floor as u32, bay as u32);
-            let lit = h_val % 3 != 0;
-            let warm = h_val % 2 == 0;
+            let h_val = hash_2d(floor, bay);
+            let lit = !h_val.is_multiple_of(3);
+            let warm = h_val.is_multiple_of(2);
 
             let glass_col = if lit {
                 if warm {
@@ -988,7 +988,7 @@ pub fn generate_skyscraper_facade_2048() -> TextureRgba {
             tex.fill_rect(bx, by, 4, 128, [45, 48, 55, 255]);
 
             // Venetian blind slats
-            if h_val % 4 == 0 {
+            if h_val.is_multiple_of(4) {
                 for slat in (by + 16..by + 112).step_by(8) {
                     tex.fill_rect(bx + 4, slat, 56, 2, [180, 185, 195, 200]);
                 }
@@ -1077,7 +1077,7 @@ pub fn generate_gantry_signs_1024() -> TextureRgba {
         // Arrow head pointing down
         for row in 0..16 {
             let span = (16 - row) * 2;
-            tex.fill_rect(arrow_x - span / 2, 440 + row, span as u32, 1, [255, 255, 255, 255]);
+            tex.fill_rect(arrow_x - span / 2, 440 + row, span, 1, [255, 255, 255, 255]);
         }
     }
 
@@ -1143,7 +1143,7 @@ pub fn generate_prologue_vault_suite_2048() -> TextureRgba {
                 let mut vb = 105.0 + radial_grain + noise;
 
                 // Outer reinforced rim (dist in 430..495)
-                if dist >= 430.0 && dist <= 495.0 {
+                if (430.0..=495.0).contains(&dist) {
                     let rim_grad = ((dist - 462.5).abs() / 32.5).clamp(0.0, 1.0);
                     let rim_col = 140.0 - rim_grad * 45.0;
                     vr = rim_col;
@@ -1215,9 +1215,9 @@ pub fn generate_prologue_vault_suite_2048() -> TextureRgba {
                         vg = 90.0 * (1.0 - blast_dist / 65.0) + 18.0;
                         vb = 15.0;
                     } else {
-                        vr = vr * (1.0 - soot * 0.85);
-                        vg = vg * (1.0 - soot * 0.85);
-                        vb = vb * (1.0 - soot * 0.80);
+                        vr *= 1.0 - soot * 0.85;
+                        vg *= 1.0 - soot * 0.85;
+                        vb *= 1.0 - soot * 0.80;
                     }
                 }
 
@@ -1245,19 +1245,19 @@ pub fn generate_prologue_vault_suite_2048() -> TextureRgba {
                     let mut sg: f32 = base_steel + 2.0;
                     let mut sb: f32 = base_steel + 6.0;
 
-                    let d_master = (((bx as f32 - 35.0).powi(2) + (by as f32 - 31.0).powi(2))).sqrt();
-                    let d_cust = (((bx as f32 - 88.0).powi(2) + (by as f32 - 31.0).powi(2))).sqrt();
+                    let d_master = ((bx as f32 - 35.0).powi(2) + (by as f32 - 31.0).powi(2)).sqrt();
+                    let d_cust = ((bx as f32 - 88.0).powi(2) + (by as f32 - 31.0).powi(2)).sqrt();
                     if d_master < 7.0 || d_cust < 7.0 {
                         sr = 18.0;
                         sg = 18.0;
                         sb = 20.0;
-                    } else if (d_master < 11.0 && d_master >= 7.0) || (d_cust < 11.0 && d_cust >= 7.0) {
+                    } else if (7.0..11.0).contains(&d_master) || (7.0..11.0).contains(&d_cust) {
                         sr = 195.0;
                         sg = 165.0;
                         sb = 75.0;
                     }
 
-                    if bx >= 52 && bx <= 72 && by >= 44 && by <= 52 {
+                    if (52..=72).contains(&bx) && (44..=52).contains(&by) {
                         let handle_spec: f32 = if by == 45 { 50.0 } else { -30.0 };
                         sr = (130.0f32 + handle_spec).clamp(0.0, 255.0);
                         sg = (134.0f32 + handle_spec).clamp(0.0, 255.0);
@@ -1280,7 +1280,7 @@ pub fn generate_prologue_vault_suite_2048() -> TextureRgba {
                 if is_stack_seam {
                     (18, 24, 18)
                 } else {
-                    let in_strap = bx >= 105 && bx <= 150;
+                    let in_strap = (105..=150).contains(&bx);
                     if in_strap {
                         let paper_grain = hash_f32(lx, ly) * 14.0;
                         let band_r = 230.0 + paper_grain;
@@ -1455,7 +1455,7 @@ pub fn generate_prologue_character_atlas_2048() -> TextureRgba {
                     steel += hash_f32(lx, ly) * 10.0;
 
                     // Mag window showing brass 5.56x45mm cartridges
-                    if lx >= 400 && lx <= 520 && ly >= 180 && ly <= 360 {
+                    if (400..=520).contains(&lx) && (180..=360).contains(&ly) {
                         let _round_idx = (ly - 180) / 36;
                         let in_case = (ly - 180) % 36 < 28;
                         if in_case {
@@ -1474,9 +1474,9 @@ pub fn generate_prologue_character_atlas_2048() -> TextureRgba {
                     (p_col as u8, p_col as u8, p_col as u8)
                 } else {
                     // C4 Plastic Explosive Block with Digital Timer
-                    if lx >= 200 && lx <= 600 && ly >= 780 && ly <= 980 {
+                    if (200..=600).contains(&lx) && (780..=980).contains(&ly) {
                         // Digital Timer Board & Display
-                        if lx >= 320 && lx <= 480 && ly >= 840 && ly <= 920 {
+                        if (320..=480).contains(&lx) && (840..=920).contains(&ly) {
                             // Bright red LED 7-segment digital display
                             (245, 25, 20)
                         } else {
@@ -1552,8 +1552,8 @@ pub fn generate_ludendorff_snow_suite_2048() -> TextureRgba {
                 let asphalt = hash_f32(lx, ly) * 18.0 + 45.0;
 
                 // Muddy tire ruts at lx = 280..420 and lx = 620..760
-                let in_rut_1 = lx >= 280 && lx <= 420;
-                let in_rut_2 = lx >= 620 && lx <= 760;
+                let in_rut_1 = (280..=420).contains(&lx);
+                let in_rut_2 = (620..=760).contains(&lx);
 
                 if in_rut_1 || in_rut_2 {
                     let tread_pattern = ((ly % 32) as f32 - 16.0).abs() * 2.5;

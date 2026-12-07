@@ -46,7 +46,7 @@ impl System for PositionIntegrator {
             let id = EntityId { id: i, generation: 0 };
             if let Some(entity) = world.get_entity(id) {
                 entity.with_component_mut::<Position, _>(|p| {
-                    p.0 = p.0 + Vec3::new(1.0, 0.0, 2.0) * dt;
+                    p.0 += Vec3::new(1.0, 0.0, 2.0) * dt;
                 });
             }
         }

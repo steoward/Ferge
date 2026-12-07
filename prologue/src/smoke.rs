@@ -369,11 +369,12 @@ impl Navigator {
     fn aim_at(&self, eye: Vec3, target: Vec3, camera: &CameraRig) -> PlayerInput {
         let d = target - eye;
         let horiz = (d.x * d.x + d.z * d.z).sqrt().max(0.05);
-        let mut out = PlayerInput::default();
-        out.aim = true;
-        out.look_yaw = wrap_angle(d.x.atan2(d.z) - camera.yaw);
-        out.look_pitch = d.y.atan2(horiz) - camera.pitch;
-        out
+        PlayerInput {
+            aim: true,
+            look_yaw: wrap_angle(d.x.atan2(d.z) - camera.yaw),
+            look_pitch: d.y.atan2(horiz) - camera.pitch,
+            ..PlayerInput::default()
+        }
     }
 
     fn shootout(&mut self, mission: &Mission, level: &Level, camera: &CameraRig) -> PlayerInput {
@@ -404,7 +405,7 @@ impl Navigator {
                 if d > 34.0 {
                     continue;
                 }
-                if best.map_or(true, |b| d < b.1) {
+                if best.is_none_or(|b| d < b.1) {
                     best = Some((head, d));
                 }
             }
@@ -460,8 +461,8 @@ impl Default for Navigator {
 fn drive(mission: &Mission, level: &Level) -> PlayerInput {
     let car = &mission.car;
     let pos = car.pos();
-    let mut out = PlayerInput::default();
-    out.forward = 1.0;
+    let mut forward = 1.0;
+    let mut right = 0.0;
 
     // Look ahead along the scripted route so the truck tracks the road. Anchor
     // on the nearest node first — picking the first node farther than the
@@ -492,12 +493,16 @@ fn drive(mission: &Mission, level: &Level) -> PlayerInput {
     if dx.abs() + dz.abs() > 1e-3 {
         let want = dx.atan2(dz);
         let err = wrap_angle(want - car.yaw);
-        out.right = (err * 2.2).clamp(-1.0, 1.0);
+        right = (err * 2.2).clamp(-1.0, 1.0);
         if err.abs() > 0.8 {
-            out.forward = 0.35;
+            forward = 0.35;
         }
     }
-    out
+    PlayerInput {
+        forward,
+        right,
+        ..PlayerInput::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -572,7 +577,7 @@ impl SmokeRun {
         self.report.elapsed = mission.total_time;
 
         if std::env::var_os("FERGE_SMOKE_TRACE").is_some()
-            && (self.frames % 60 == 0 || mission.stage == Stage::Passed)
+            && (self.frames.is_multiple_of(60) || mission.stage == Stage::Passed)
         {
             let p = mission.player.position();
             println!(

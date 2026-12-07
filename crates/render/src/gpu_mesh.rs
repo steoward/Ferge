@@ -49,7 +49,7 @@ impl GpuMesh {
             gl::glBindBuffer(gl::GL_ARRAY_BUFFER, vbo);
             gl::glBufferData(
                 gl::GL_ARRAY_BUFFER,
-                (vertices.len() * size_of::<Vertex>()) as isize,
+                std::mem::size_of_val(vertices) as isize,
                 vertices.as_ptr() as *const _,
                 usage,
             );
@@ -58,7 +58,7 @@ impl GpuMesh {
             gl::glBindBuffer(gl::GL_ELEMENT_ARRAY_BUFFER, ebo);
             gl::glBufferData(
                 gl::GL_ELEMENT_ARRAY_BUFFER,
-                (indices.len() * size_of::<u32>()) as isize,
+                std::mem::size_of_val(indices) as isize,
                 indices.as_ptr() as *const _,
                 usage,
             );
@@ -67,7 +67,7 @@ impl GpuMesh {
 
             // 0: position (vec3, offset 0)
             gl::glEnableVertexAttribArray(0);
-            gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, 0 as *const _);
+            gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, std::ptr::null());
 
             // 1: normal (vec3, offset 12)
             gl::glEnableVertexAttribArray(1);
@@ -124,7 +124,7 @@ impl GpuMesh {
                 gl::glBindBuffer(gl::GL_ARRAY_BUFFER, self.vbo);
                 gl::glBufferData(
                     gl::GL_ARRAY_BUFFER,
-                    (vertices.len() * size_of::<Vertex>()) as isize,
+                    std::mem::size_of_val(vertices) as isize,
                     vertices.as_ptr() as *const _,
                     gl::GL_DYNAMIC_DRAW,
                 );
@@ -137,7 +137,7 @@ impl GpuMesh {
                 gl::glBufferSubData(
                     gl::GL_ARRAY_BUFFER,
                     0,
-                    (vertices.len() * size_of::<Vertex>()) as isize,
+                    std::mem::size_of_val(vertices) as isize,
                     vertices.as_ptr() as *const _,
                 );
                 gl::glBindBuffer(gl::GL_ARRAY_BUFFER, 0);
@@ -152,7 +152,7 @@ impl GpuMesh {
                 gl::glBindBuffer(gl::GL_ELEMENT_ARRAY_BUFFER, self.ebo);
                 gl::glBufferData(
                     gl::GL_ELEMENT_ARRAY_BUFFER,
-                    (indices.len() * size_of::<u32>()) as isize,
+                    std::mem::size_of_val(indices) as isize,
                     indices.as_ptr() as *const _,
                     gl::GL_DYNAMIC_DRAW,
                 );
@@ -165,7 +165,7 @@ impl GpuMesh {
                 gl::glBufferSubData(
                     gl::GL_ELEMENT_ARRAY_BUFFER,
                     0,
-                    (indices.len() * size_of::<u32>()) as isize,
+                    std::mem::size_of_val(indices) as isize,
                     indices.as_ptr() as *const _,
                 );
                 gl::glBindBuffer(gl::GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -185,7 +185,7 @@ impl GpuMesh {
                 gl::GL_TRIANGLES,
                 self.index_count as i32,
                 gl::GL_UNSIGNED_INT,
-                0 as *const _,
+                std::ptr::null(),
             );
             gl::glBindVertexArray(0);
         }

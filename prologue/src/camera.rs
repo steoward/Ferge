@@ -143,7 +143,7 @@ impl CameraRig {
         } else {
             0.0
         };
-        self.pos = self.pos + toward * follow.clamp(0.0, 1.0);
+        self.pos += toward * follow.clamp(0.0, 1.0);
         if self.pos.y < feet.y + 0.35 {
             self.pos.y = feet.y + 0.35;
         }
@@ -215,8 +215,8 @@ impl CameraRig {
             (t * 61.0).cos() * amp * 0.8,
             (t * 53.0).sin() * amp,
         );
-        self.pos = self.pos + off;
-        self.look = self.look + off * 0.55;
+        self.pos += off;
+        self.look += off * 0.55;
     }
 
     pub fn view(&self) -> CameraView {

@@ -72,6 +72,12 @@ pub mod sys {
         initialized: Vec<u32>,
     }
 
+    impl Default for DependencyRegistry {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl DependencyRegistry {
         pub fn new() -> Self {
             let mut reg = Self {
@@ -169,6 +175,12 @@ pub mod scr {
         pub out_vector: Vec3,
     }
 
+    impl Default for NativeCallContext {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl NativeCallContext {
         pub fn new() -> Self {
             Self {
@@ -249,6 +261,12 @@ pub mod scr {
         pub next_entity_id: u32,
     }
 
+    impl Default for RageWorldState {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl RageWorldState {
         pub fn new() -> Self {
             let mut s = Self {
@@ -275,6 +293,12 @@ pub mod scr {
     /// Central RAGE Native Dispatcher Table.
     pub struct NativeDispatcher {
         handlers: HashMap<NativeHash, NativeHandler>,
+    }
+
+    impl Default for NativeDispatcher {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl NativeDispatcher {
@@ -605,6 +629,12 @@ pub mod cam {
         pub min_elevation: f32,
     }
 
+    impl Default for RageFollowCamera {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl RageFollowCamera {
         pub fn new() -> Self {
             Self {
@@ -673,6 +703,12 @@ pub mod aud {
     /// Procedural vehicle engine acoustic synthesizer based on RPM harmonics.
     pub struct VehicleEngineAcoustic {
         phase: f32,
+    }
+
+    impl Default for VehicleEngineAcoustic {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl VehicleEngineAcoustic {

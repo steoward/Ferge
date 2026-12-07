@@ -210,7 +210,7 @@ pub fn fire(
             continue;
         }
         if let Some(t) = ray_capsule(origin, dir, *feet, *radius, *height, world_t) {
-            if best.map_or(true, |b| t < b.1) {
+            if best.is_none_or(|b| t < b.1) {
                 // Headshot if the impact is in the top 18% of the capsule.
                 let p = origin + dir * t;
                 let head_y = feet.y + height * 0.86;

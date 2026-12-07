@@ -90,13 +90,13 @@ fn build_glb(json: &str, bin: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
     out.extend_from_slice(json_bytes);
-    out.extend(std::iter::repeat(b' ').take(json_padded - json_bytes.len()));
+    out.extend(std::iter::repeat_n(b' ', json_padded - json_bytes.len()));
 
     // BIN chunk
     out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     out.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
     out.extend_from_slice(bin);
-    out.extend(std::iter::repeat(0u8).take(bin_padded - bin.len()));
+    out.extend(std::iter::repeat_n(0u8, bin_padded - bin.len()));
 
     out
 }
@@ -486,8 +486,8 @@ fn loaded_glb_rotation_quaternion_is_xyzw() {
 "#;
     let model = ow_asset::loader::load_gltf_from_bytes(json, vec![]).unwrap();
     let r = &model.document.nodes[0].trs.rotation;
-    assert!((r[1] - 0.7071068).abs() < 1e-6, "y should be sin(45°)");
-    assert!((r[3] - 0.7071068).abs() < 1e-6, "w should be cos(45°)");
+    assert!((r[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6, "y should be sin(45°)");
+    assert!((r[3] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6, "w should be cos(45°)");
     assert!((r[0]).abs() < 1e-6);
     assert!((r[2]).abs() < 1e-6);
 

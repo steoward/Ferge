@@ -1107,7 +1107,7 @@ fn build_street_props(props: &mut MeshBuf, colliders: &mut Vec<BoxCollider>) {
     let mut z = -40.0f32;
     let mut idx = 0usize;
     while z > -300.0 {
-        let x = if idx % 2 == 0 { -14.4 } else { 14.4 };
+        let x = if idx.is_multiple_of(2) { -14.4 } else { 14.4 };
         let col = car_cols[idx % car_cols.len()];
         props.aabb(Vec3::new(x, 0.55, z), Vec3::new(0.95, 0.42, 2.1), col, 1.0);
         props.aabb(Vec3::new(x, 1.02, z + 0.1), Vec3::new(0.88, 0.34, 1.2), glass, 1.0);

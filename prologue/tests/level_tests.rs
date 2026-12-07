@@ -10,6 +10,9 @@ use ferge_prologue::level::{
 };
 use ow_math::Vec3;
 
+// Layout invariant checked at compile time: the road ends before the crossing.
+const _: () = assert!(ROAD_END_Z < TRAIN_CROSSING_Z);
+
 fn level() -> Level {
     // Prefer the Blender manifest when it has been generated, so the same
     // assertions cover both sources.
@@ -133,7 +136,6 @@ fn street_runs_from_the_sidewalk_to_the_train_crossing() {
             "no ground on the road at z = {z}"
         );
     }
-    assert!(ROAD_END_Z < TRAIN_CROSSING_Z, "road ends before the crossing");
 }
 
 #[test]
