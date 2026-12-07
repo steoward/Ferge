@@ -17,6 +17,7 @@ pub mod blend;
 pub mod ik;
 pub mod skinning;
 pub mod blend_tree;
+pub mod retarget;
 
 pub use skeleton::{local_to_model, Skeleton, Bone, BoneFlags, NO_PARENT};
 pub use track::{Keyframe, VectorTrack, QuaternionTrack, TransformTrack, Interpolation};
@@ -28,3 +29,4 @@ pub use skinning::{
     apply_skinning_normals, apply_skinning_positions, VertexInfluences, Skin,
 };
 pub use blend_tree::{BlendNode, BlendTree, Blend1D, Blend2D, evaluate};
+pub use retarget::{canonical_bone, retarget_pose, BoneMapping, HumanoidBone};

@@ -151,7 +151,7 @@ All code in this repository was authored from scratch in Rust.
 | `ow-physics` | Rigid bodies, colliders, GJK/EPA narrowphase, SpatialHash broadphase, raycasts, Verlet cloth & rope |
 | `ow-render` | Cameras, meshes, materials, shaders, lights, multi-pass deferred pipeline (shadow / G-buffer / lighting / post), particle system, progressive texture streamer |
 | `ow-audio` | Software 3D audio mixer: WAV decoding, voice management, spatial attenuation & panning, channel groups |
-| `ow-animation`| Bone hierarchies, keyframe tracks, blend trees, 2-bone IK, GPU skinning matrices |
+| `ow-animation`| Bone hierarchies, keyframe tracks, blend trees, 2-bone IK, GPU skinning matrices, humanoid skeleton retargeting |
 | `ow-asset` | glTF 2.0 & binary GLB container loader, JSON parser, clean-room RPFv7 archive reader, RAGE-style virtual filesystem |
 | `ow-gameplay` | Character controller, 4-wheel vehicle physics (transmission & slip), weapons, AI, cooperative script fibers |
 | `ow-world` | World streaming with predictive velocity caching, 24h day/night, dynamic weather, orbit camera rig, ambient population & traffic, grid navigation/A* |
@@ -189,7 +189,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**339 passing tests** across the workspace's integration suites and crate unit tests:
+**346 passing tests** across the workspace's integration suites and crate unit tests:
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
@@ -202,7 +202,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 - **Virtual Filesystem** — overlay shadowing, case-insensitive fallback, traversal rejection and merged listings.
 - **Network Replication** — quantized state roundtrip, field-mask deltas, deterministic delta encoding, interest filtering, packet splitting with ordered reconstruction, and corrupt-packet rejection.
 - **Transport** — in-order delivery, cumulative/selective ACK retirement, RTO retransmission recovery, out-of-order buffering, duplicate suppression, receive-window overflow without false acks, and the delta planner driven end-to-end through a lossy loopback.
-- **Skeletal Animation** — GLB skeleton/skin/clip recovery, upright skinned poses with moving vertices, smoothstep cross-fade weights, blended poses that stay between two source clips, upper/lower-body mask isolation, and an additive aim overlay that scales with weight.
+- **Skeletal Animation** — GLB skeleton/skin/clip recovery, upright skinned poses with moving vertices, smoothstep cross-fade weights, blended poses that stay between two source clips, upper/lower-body mask isolation, an additive aim overlay that scales with weight, humanoid bone matching across Mixamo and GTA names, global-delta retargeting onto a differently oriented rest pose, and a real Mixamo clip retargeted onto the GTA `SKEL_*` rig.
 - **Deferred Rendering** — G-buffer fill, directional shadow projection and PCF lookup, light-facing shading, HDR tone mapping, bloom spread, the complete pass chain, and disabled-pass isolation.
 - **Math** — vector/matrix/quaternion algebra, transform compositions, view and perspective matrices.
 - **ECS** — entity lifecycle, component storage, priority-based system scheduling.

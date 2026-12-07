@@ -1204,4 +1204,40 @@ mod tests {
         assert!(half_delta > 1.0e-3, "half weight should move the spine");
         assert!(full_delta > half_delta, "full weight should move it more");
     }
+
+    #[test]
+    fn mixamo_clip_retargets_onto_the_gta_skeleton() {
+        use ow_animation::{retarget_pose, BoneMapping};
+
+        let Some(model) = load_local() else { return };
+        let gta = crate::gta_rig::gta_humanoid_skeleton();
+        let mapping = BoneMapping::humanoid(&model.skeleton, &gta);
+        assert!(mapping.len() >= 15, "only {} bones matched", mapping.len());
+
+        let clip = model.clips.get("michael_walk").expect("walk clip");
+        let sample = clip.sample(0.6, model.skeleton.len());
+        let locals = retarget_pose(&model.skeleton, &sample.locals, &gta, &mapping, 1.0);
+        let global = local_to_model(&gta, &locals);
+
+        let index = |name: &str| {
+            gta.bones
+                .iter()
+                .position(|b| b.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let arm = index("SKEL_L_UpperArm");
+        let moved = quat_angle(global[arm].rotation, gta.bones[arm].bind_model.rotation);
+        assert!(moved > 0.01, "arm should move, angle {moved}");
+
+        // Fingers are not part of the humanoid identity, so they stay bound.
+        let finger = index("SKEL_L_Finger00");
+        assert!(transform_close(&locals[finger], &gta.bones[finger].bind_local, 1.0e-6));
+
+        for transform in &global {
+            assert!(transform.position.x.is_finite());
+            assert!(transform.position.y.is_finite());
+            assert!(transform.position.z.is_finite());
+            assert!(transform.rotation.w.is_finite());
+        }
+    }
 }
