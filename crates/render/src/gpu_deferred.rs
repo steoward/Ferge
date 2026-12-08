@@ -121,7 +121,38 @@ uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_eye;
 uniform vec3 u_background;
+uniform vec3 u_fog_color;
+uniform float u_fog_density;
+uniform int u_num_point_lights;
+uniform vec3 u_point_light_pos[4];
+uniform vec3 u_point_light_color[4];
+uniform float u_point_light_intensity[4];
+uniform float u_point_light_radius[4];
 out vec4 fragColor;
+
+vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float roughness, float metallic) {
+    float n_dot_l = max(dot(n, l), 0.0);
+    if (n_dot_l <= 0.0) {
+        return vec3(0.0);
+    }
+    float n_dot_v = max(dot(n, v), 1.0e-4);
+    vec3 h = normalize(l + v);
+    float n_dot_h = max(dot(n, h), 0.0);
+    float v_dot_h = max(dot(v, h), 0.0);
+
+    float a = max(roughness * roughness, 1.0e-4);
+    float a2 = a * a;
+    float denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    float distribution = a2 / (3.14159265 * denom * denom);
+    float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    float geometry = (n_dot_l / (n_dot_l * (1.0 - k) + k))
+        * (n_dot_v / (n_dot_v * (1.0 - k) + k));
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    vec3 fresnel = f0 + (vec3(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
+    vec3 specular = fresnel * (distribution * geometry / max(4.0 * n_dot_l * n_dot_v, 1.0e-4));
+    vec3 diffuse = albedo * ((1.0 - metallic) / 3.14159265);
+    return (diffuse + specular) * n_dot_l * radiance;
+}
 
 float shadow_factor(vec3 world) {
     vec4 clip = u_light_view_proj * vec4(world, 1.0);
@@ -173,28 +204,25 @@ void main() {
     vec3 l = normalize(-u_light_dir);
     vec3 view = normalize(u_eye - world);
 
-    float n_dot_l = max(dot(normal, l), 0.0);
-    float n_dot_v = max(dot(normal, view), 1.0e-4);
-    vec3 half_v = normalize(l + view);
-    float n_dot_h = max(dot(normal, half_v), 0.0);
-    float v_dot_h = max(dot(view, half_v), 0.0);
-
-    float a = max(roughness * roughness, 1.0e-4);
-    float a2 = a * a;
-    float denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    float distribution = a2 / (3.14159265 * denom * denom);
-    float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
-    float geometry = (n_dot_l / (n_dot_l * (1.0 - k) + k))
-        * (n_dot_v / (n_dot_v * (1.0 - k) + k));
-    vec3 f0 = mix(vec3(0.04), albedo, metallic);
-    vec3 fresnel = f0 + (vec3(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
-    vec3 specular = fresnel * (distribution * geometry / max(4.0 * n_dot_l * n_dot_v, 1.0e-4));
-    vec3 diffuse = albedo * ((1.0 - metallic) / 3.14159265);
-
     float shadow = shadow_factor(world);
     float ao = ambient_occlusion(world, normal);
-    vec3 color = (diffuse + specular) * n_dot_l * u_light_color * shadow * ao
-        + albedo * vec3(0.04, 0.045, 0.055) * ao;
+    vec3 color = shade(normal, view, l, u_light_color, albedo, roughness, metallic) * shadow * ao;
+    for (int i = 0; i < 4; i++) {
+        if (i >= u_num_point_lights) {
+            break;
+        }
+        vec3 delta = u_point_light_pos[i] - world;
+        float distance = length(delta);
+        if (distance >= u_point_light_radius[i] || distance < 1.0e-5) {
+            continue;
+        }
+        float falloff = 1.0 - distance / u_point_light_radius[i];
+        vec3 radiance = u_point_light_color[i] * u_point_light_intensity[i] * falloff * falloff;
+        color += shade(normal, view, delta / distance, radiance, albedo, roughness, metallic) * ao;
+    }
+    color += albedo * vec3(0.04, 0.045, 0.055) * ao;
+    float fog = 1.0 - exp(-u_fog_density * length(world - u_eye));
+    color = mix(color, u_fog_color, clamp(fog, 0.0, 1.0));
     fragColor = vec4(color, 1.0);
 }
 "#;
@@ -296,6 +324,40 @@ impl GpuMaterial {
             roughness,
             metallic,
             ..Self::default()
+        }
+    }
+}
+
+/// One dynamic point light for the GPU lighting pass.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuPointLight {
+    pub position: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    pub radius: f32,
+}
+
+/// Lighting inputs for one GPU deferred frame.
+pub struct GpuLighting<'a> {
+    pub direction: Vec3,
+    pub color: Vec3,
+    pub eye: Vec3,
+    pub background: Vec3,
+    pub fog_color: Vec3,
+    pub fog_density: f32,
+    pub point_lights: &'a [GpuPointLight],
+}
+
+impl<'a> GpuLighting<'a> {
+    pub fn new(direction: Vec3, color: Vec3, eye: Vec3, background: Vec3) -> Self {
+        Self {
+            direction,
+            color,
+            eye,
+            background,
+            fog_color: Vec3::ZERO,
+            fog_density: 0.0,
+            point_lights: &[],
         }
     }
 }
@@ -517,38 +579,29 @@ impl GpuDeferred {
         objects: &[GpuObject],
         view: &Mat4,
         projection: &Mat4,
-        light_direction: Vec3,
-        light_color: Vec3,
-        eye: Vec3,
-        background: Vec3,
+        lighting: &GpuLighting,
     ) {
         let bounds = object_bounds(objects);
-        self.render_with_bounds(
-            objects,
-            view,
-            projection,
-            light_direction,
-            light_color,
-            eye,
-            background,
-            bounds,
-        );
+        self.render_with_bounds(objects, view, projection, lighting, bounds);
     }
 
     /// Renders with explicit scene bounds, avoiding a per-vertex scan when the
     /// caller already knows the world extents.
-    #[allow(clippy::too_many_arguments)]
     pub fn render_with_bounds(
         &self,
         objects: &[GpuObject],
         view: &Mat4,
         projection: &Mat4,
-        light_direction: Vec3,
-        light_color: Vec3,
-        eye: Vec3,
-        background: Vec3,
+        lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) {
+        let light_direction = lighting.direction;
+        let light_color = lighting.color;
+        let eye = lighting.eye;
+        let background = lighting.background;
+        let fog_color = lighting.fog_color;
+        let fog_density = lighting.fog_density;
+        let point_lights = lighting.point_lights;
         let view_projection = *projection * *view;
         let trace = trace_enabled();
         let mut mark = std::time::Instant::now();
@@ -665,6 +718,33 @@ impl GpuDeferred {
             self.lighting_program.set_uniform_3f("u_eye", eye.x, eye.y, eye.z);
             self.lighting_program
                 .set_uniform_3f("u_background", background.x, background.y, background.z);
+            self.lighting_program
+                .set_uniform_3f("u_fog_color", fog_color.x, fog_color.y, fog_color.z);
+            self.lighting_program.set_uniform_1f("u_fog_density", fog_density);
+            self.lighting_program
+                .set_uniform_1i("u_num_point_lights", point_lights.len().min(4) as i32);
+            for (index, light) in point_lights.iter().take(4).enumerate() {
+                self.lighting_program.set_uniform_3f(
+                    &format!("u_point_light_pos[{index}]"),
+                    light.position.x,
+                    light.position.y,
+                    light.position.z,
+                );
+                self.lighting_program.set_uniform_3f(
+                    &format!("u_point_light_color[{index}]"),
+                    light.color.x,
+                    light.color.y,
+                    light.color.z,
+                );
+                self.lighting_program.set_uniform_1f(
+                    &format!("u_point_light_intensity[{index}]"),
+                    light.intensity,
+                );
+                self.lighting_program.set_uniform_1f(
+                    &format!("u_point_light_radius[{index}]"),
+                    light.radius,
+                );
+            }
             draw_quad(&self.quad);
             stage("lighting");
 

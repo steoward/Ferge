@@ -51,7 +51,7 @@ pub struct Options {
     pub shot_every: Option<u64>,
     /// Base path for periodic captures (`<prefix>_<frame>.bmp`).
     pub shot_prefix: Option<PathBuf>,
-    /// Render the opaque scene through the GPU deferred pipeline.
+    /// Render the opaque scene through the GPU deferred pipeline (default).
     pub gpu_deferred: bool,
 }
 
@@ -68,7 +68,7 @@ impl Default for Options {
             splash: false,
             shot_every: None,
             shot_prefix: None,
-            gpu_deferred: false,
+            gpu_deferred: true,
         }
     }
 }
@@ -133,7 +133,7 @@ impl App {
 
         let renderer = Renderer::new(w, h, &level)?;
         let mut renderer = renderer;
-        renderer.use_gpu_deferred = opts.gpu_deferred;
+        renderer.use_gpu_deferred = opts.gpu_deferred && renderer.gpu_deferred.is_some();
 
         let mut assets = assets;
         assets.upload_textures();

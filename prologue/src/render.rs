@@ -11,7 +11,7 @@
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::Vertex;
-use ow_render::gpu_deferred::{GpuDeferred, GpuMaterial, GpuObject};
+use ow_render::gpu_deferred::{GpuDeferred, GpuLighting, GpuMaterial, GpuObject};
 use ow_render::{
     GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
@@ -315,16 +315,12 @@ impl Renderer {
                     let light_color = p.sun_color * p.sun_intensity;
                     let background =
                         Vec3::new(p.clear_color.x, p.clear_color.y, p.clear_color.z);
-                    gpu.render_with_bounds(
-                        &objects,
-                        &view,
-                        &proj,
-                        light_direction,
-                        light_color,
-                        camera.pos,
-                        background,
-                        self.scene_bounds,
-                    );
+                    let lighting = GpuLighting {
+                        fog_color: p.fog_color,
+                        fog_density: p.fog_density,
+                        ..GpuLighting::new(light_direction, light_color, camera.pos, background)
+                    };
+                    gpu.render_with_bounds(&objects, &view, &proj, &lighting, self.scene_bounds);
                     self.draw_calls += objects.len() as u32;
                     self.triangles += objects
                         .iter()

@@ -37,7 +37,7 @@ cargo run --release -p ferge-prologue
 | `↑/↓` و `←/→` و `Enter` | التنقل داخل القائمة وتعديل القيم وتأكيدها |
 
 خيار سطر الأوامر `--gpu-deferred` يرسم المشهد غير الشفاف عبر خط العرض المؤجل على الـGPU
-بدل المسار الأمامي (الافتراضي).
+وهو الافتراضي الآن، و`--forward` يعيد المسار الأمامي.
 
 ### سطور الأوامر المفيدة
 
@@ -248,8 +248,8 @@ RMB aim · LMB fire · `E` interact/enter · `F` enter/exit vehicle · `R` reloa
 (and retry on the fail screen) · `Esc` pause/settings menu (resume, volume, mute,
 mouse sensitivity, restart checkpoint, quit) · arrows + `Enter` navigate it.
 
-The `--gpu-deferred` command-line option renders the opaque scene through the
-GPU deferred pipeline instead of the default forward path.
+The GPU deferred path is now the default renderer (`--forward` switches to the
+forward PBR path).
 
 ## Mission stages
 

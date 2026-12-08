@@ -70,6 +70,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             }
             "--smoke" => opts.smoke = true,
             "--gpu-deferred" => opts.gpu_deferred = true,
+            "--forward" => opts.gpu_deferred = false,
             "--no-audio" | "--mute" => opts.no_audio = true,
             "--splash" => opts.splash = true,
             other => {
@@ -126,8 +127,8 @@ OPTIONS:
     --screenshot PATH    Write a BMP of the final frame
     --shot-every N       Capture a frame every N frames (needs --shot-prefix)
     --shot-prefix PATH   Base path for periodic captures (PATH_00000.bmp)
-    --gpu-deferred       Render the opaque scene through the GPU deferred path
-    --gpu-deferred       Render the opaque scene through the GPU deferred path
+    --gpu-deferred       Render the opaque scene through the GPU deferred path (default)
+    --forward            Use the forward PBR renderer instead
     --no-audio           Start muted
     --splash             Show the title card before the mission
     -h, --help           Show this help

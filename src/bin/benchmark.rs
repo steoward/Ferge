@@ -791,15 +791,34 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
     let projection = Mat4::perspective(60f32.to_radians(), 640.0 / 480.0, 0.1, 200.0);
     let light_dir = Vec3::new(-0.4, -1.0, -0.3).normalize();
 
+    let point_lights = [
+        ow_render::gpu_deferred::GpuPointLight {
+            position: Vec3::new(3.0, 3.0, 3.0),
+            color: Vec3::new(1.0, 0.4, 0.2),
+            intensity: 2.0,
+            radius: 8.0,
+        },
+        ow_render::gpu_deferred::GpuPointLight {
+            position: Vec3::new(-4.0, 2.0, -2.0),
+            color: Vec3::new(0.2, 0.4, 1.0),
+            intensity: 1.5,
+            radius: 7.0,
+        },
+    ];
+    let lighting = ow_render::gpu_deferred::GpuLighting {
+        point_lights: &point_lights,
+        ..ow_render::gpu_deferred::GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO)
+    };
+
     for _ in 0..3 {
-        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye, Vec3::ZERO);
+        gpu.render(&objects, &view, &projection, &lighting);
     }
     gpu.finish();
 
     let frames = 16;
     let t0 = Instant::now();
     for _ in 0..frames {
-        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye, Vec3::ZERO);
+        gpu.render(&objects, &view, &projection, &lighting);
     }
     gpu.finish();
     let gpu_ms = t0.elapsed().as_secs_f64() / frames as f64 * 1000.0;
@@ -857,6 +876,15 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             .with_intensity(1.0)
             .with_shadows(true),
     );
+    for light in &point_lights {
+        reference.add_light(
+            DeferredLight::new("point", DeferredLightType::Point)
+                .with_position(light.position)
+                .with_color(light.color)
+                .with_intensity(light.intensity)
+                .with_range(light.radius),
+        );
+    }
     ShadowPass::new(1024, 1).execute(&reference);
     GeometryPass::new().execute(&reference);
     LightingPass::new().execute(&reference);

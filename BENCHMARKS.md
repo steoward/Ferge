@@ -296,13 +296,13 @@ moved and half changed health produced 33.4 KB in **1.184 ms**.
 GPU deferred path (`benchmark gpu`, `ow-render::gpu_deferred`, OpenGL 4.6 on a
 hidden 640x480 window): the shadow map, MRT G-buffer with per-material
 albedo/normal/roughness-metallic textures, Cook-Torrance GGX lighting with
-SSAO, a two-level bloom chain, tone mapping and FXAA over the same 81-object
-scene run in **10.9 ms/frame (92 FPS)** in the latest run (6.2 ms/161 FPS in an
-idle run), against the software reference's **24.0 ms/frame (41.7 FPS)**
-(**2-4x**). The GPU lighting buffer matches the software GGX reference with a
-**mean absolute error of 0.0007** over 104,402 covered pixels (asserted
-tolerance 0.12), so the two paths shade identically. The software rasterizer
-remains the reference implementation.
+SSAO, directional + point lights, fog, a two-level bloom chain, tone mapping and
+FXAA over the same 81-object scene run in **8.0 ms/frame (125 FPS)** in the
+latest run, against the software reference's **24.0 ms/frame (41.7 FPS)**
+(**3x**). The GPU lighting buffer matches the software GGX reference (with the
+same two point lights) with a **mean absolute error of 0.0310** over 104,402
+covered pixels (asserted tolerance 0.12), so the two paths shade equivalently.
+The software rasterizer remains the reference implementation.
 
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
 shadow map, pure CPU software rendering): shadow **4.2 ms**, geometry **4.6 ms**,
