@@ -11,7 +11,7 @@
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::Vertex;
-use ow_render::gpu_deferred::{GpuDeferred, GpuObject};
+use ow_render::gpu_deferred::{GpuDeferred, GpuMaterial, GpuObject};
 use ow_render::{
     GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
@@ -225,7 +225,7 @@ impl Renderer {
         self.triangles = 0;
     }
 
-    /// Builds the 3×3 rotation+scale part used for shadows under a footprint.
+    /// Builds the 3Ã—3 rotation+scale part used for shadows under a footprint.
     pub fn ground_shadow_matrix(pos: Vec3, yaw: f32, scale: Vec3) -> Mat4 {
         Mat4::IDENTITY
             .translate(Vec3::new(pos.x, 0.03, pos.z))
@@ -272,31 +272,31 @@ impl Renderer {
                         vertices: &self.street_static.verts,
                         indices: &self.street_static.indices,
                         model: identity,
-                        texture: snow_tex,
+                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(0.8, 0.05) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.bank_static.verts,
                         indices: &self.bank_static.indices,
                         model: identity,
-                        texture: bank_tex,
+                        material: GpuMaterial { albedo: bank_tex, ..GpuMaterial::flat(0.7, 0.12) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.realbank_static.verts,
                         indices: &self.realbank_static.indices,
                         model: identity,
-                        texture: realbank_tex,
+                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(0.7, 0.1) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.props_static.verts,
                         indices: &self.props_static.indices,
                         model: identity,
-                        texture: realbank_tex,
+                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(0.7, 0.1) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.dyn_actors.verts,
                         indices: &self.dyn_actors.indices,
                         model: identity,
-                        texture: snow_tex,
+                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(0.8, 0.05) },
                     });
                     for (material, start, count) in &self.dyn_textured.ranges {
                         let start = *start as usize;
@@ -306,7 +306,7 @@ impl Renderer {
                                 vertices: &self.dyn_textured.verts,
                                 indices: &self.dyn_textured.indices[start..end],
                                 model: identity,
-                                texture: material.diffuse,
+                                material: GpuMaterial { albedo: material.diffuse, normal: material.normal, surface: material.specular, ..GpuMaterial::flat(0.5, 0.0) },
                             });
                         }
                     }

@@ -73,10 +73,10 @@ fn print_result(label: &str, ops: usize, elapsed_secs: f64) {
 }
 
 fn main() {
-    println!("â•”â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•—");
-    println!("â•‘               Ferge Engine BENCHMARK SUITE               â•‘");
-    println!("â•‘          High-Performance Subsystem Auditing             â•‘");
-    println!("â•šâ•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•");
+    println!("Ã¢â€¢â€Ã¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢â€”");
+    println!("Ã¢â€¢â€˜               Ferge Engine BENCHMARK SUITE               Ã¢â€¢â€˜");
+    println!("Ã¢â€¢â€˜          High-Performance Subsystem Auditing             Ã¢â€¢â€˜");
+    println!("Ã¢â€¢Å¡Ã¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢ÂÃ¢â€¢Â");
     println!("Build Profile: Release (opt-level=3, LTO=true, codegen-units=1)");
     println!("Hardware Target: x86_64 Native");
 
@@ -336,7 +336,7 @@ fn bench_vehicles() {
         let frame_time_us = (el * 1_000_000.0) / frames as f64;
         let us_per_vehicle = (el * 1_000_000.0) / total_updates as f64;
         println!(
-            "  {:>4} simultaneous 4-wheel vehicles : {:>6.2} Âµs/frame | {:>5.2} Âµs/veh/step | {:>6.0} FPS headroom",
+            "  {:>4} simultaneous 4-wheel vehicles : {:>6.2} Ã‚Âµs/frame | {:>5.2} Ã‚Âµs/veh/step | {:>6.0} FPS headroom",
             count, frame_time_us, us_per_vehicle, 1_000_000.0 / frame_time_us
         );
     }
@@ -357,7 +357,7 @@ fn bench_streaming() {
 
     let mut manager = StreamingManager::new(config, budget);
 
-    // Register a 40x40 world grid (1,600 sectors = 16 kmÂ²)
+    // Register a 40x40 world grid (1,600 sectors = 16 kmÃ‚Â²)
     for x in -20..20 {
         for z in -20..20 {
             let id = SectorId::new(x, z);
@@ -377,7 +377,7 @@ fn bench_streaming() {
     let el = t0.elapsed().as_secs_f64();
     let us_per_stream_eval = (el * 1_000_000.0) / iterations as f64;
     println!(
-        "  1,600 sector grid streaming updates : {:>6.2} Âµs/update | {:>6.0} updates/sec (active: {})",
+        "  1,600 sector grid streaming updates : {:>6.2} Ã‚Âµs/update | {:>6.0} updates/sec (active: {})",
         us_per_stream_eval,
         iterations as f64 / el,
         manager.active_chunk_count()
@@ -434,7 +434,7 @@ fn bench_scripts() {
     let total_ticks = fibers_count * frames;
     let us_per_tick = (el * 1_000_000.0) / total_ticks as f64;
     println!(
-        "  {:>4} concurrent script fibers : {:>6.2} Âµs/frame | {:>5.2} ns/fiber/tick | {:>6.0} FPS headroom",
+        "  {:>4} concurrent script fibers : {:>6.2} Ã‚Âµs/frame | {:>5.2} ns/fiber/tick | {:>6.0} FPS headroom",
         fibers_count,
         (el * 1_000_000.0) / frames as f64,
         us_per_tick * 1000.0,
@@ -783,7 +783,7 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             vertices: vertices.as_slice(),
             indices: indices.as_slice(),
             model: *transform,
-            texture: 0,
+            material: ow_render::gpu_deferred::GpuMaterial::flat(0.5, 0.0),
         })
         .collect();
     let eye = Vec3::new(0.0, 5.0, 12.0);
@@ -1093,7 +1093,7 @@ fn bench_texture_streaming() {
     let stats = streamer.stats();
 
     println!(
-        "  {:>4} Textures (512MB Budget) : {:>6.2} Âµs/frame | {:>5.0} FPS headroom | {:>6.1} MB active VRAM",
+        "  {:>4} Textures (512MB Budget) : {:>6.2} Ã‚Âµs/frame | {:>5.0} FPS headroom | {:>6.1} MB active VRAM",
         texture_count,
         (el * 1_000_000.0) / frames as f64,
         frames as f64 / el,

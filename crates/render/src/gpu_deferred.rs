@@ -37,16 +37,23 @@ in vec3 in_position;
 in vec3 in_normal;
 in vec4 in_color;
 in vec2 in_uv0;
+in vec4 in_tangent;
+in vec3 in_bitangent;
 uniform mat4 u_mvp;
 uniform mat4 u_model;
 out vec3 v_world;
 out vec3 v_normal;
 out vec4 v_color;
 out vec2 v_uv;
+out vec3 v_tangent;
+out vec3 v_bitangent;
 void main() {
     vec4 world = u_model * vec4(in_position, 1.0);
     v_world = world.xyz;
-    v_normal = mat3(u_model) * in_normal;
+    mat3 normal_matrix = mat3(u_model);
+    v_normal = normal_matrix * in_normal;
+    v_tangent = normal_matrix * in_tangent.xyz;
+    v_bitangent = normal_matrix * in_bitangent;
     v_color = in_color;
     v_uv = in_uv0;
     gl_Position = u_mvp * vec4(in_position, 1.0);
@@ -58,16 +65,36 @@ in vec3 v_world;
 in vec3 v_normal;
 in vec4 v_color;
 in vec2 v_uv;
+in vec3 v_tangent;
+in vec3 v_bitangent;
 uniform sampler2D u_albedo_map;
-uniform int u_has_texture;
+uniform sampler2D u_normal_map;
+uniform sampler2D u_surface_map;
+uniform int u_has_albedo;
+uniform int u_has_normal;
+uniform int u_has_surface;
+uniform float u_roughness;
+uniform float u_metallic;
 void main() {
-    vec4 tint = v_color;
-    if (u_has_texture == 1) {
-        tint *= texture(u_albedo_map, v_uv);
+    vec4 albedo = v_color;
+    if (u_has_albedo == 1) {
+        albedo *= texture(u_albedo_map, v_uv);
     }
-    // Constant material for now: the G-buffer carries it for the lighting pass.
-    gl_FragData[0] = vec4(tint.rgb, 0.5);
-    gl_FragData[1] = vec4(normalize(v_normal), 0.0);
+    vec3 normal = normalize(v_normal);
+    if (u_has_normal == 1) {
+        vec3 sampled = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
+        mat3 tbn = mat3(normalize(v_tangent), normalize(v_bitangent), normal);
+        normal = normalize(tbn * sampled);
+    }
+    float roughness = u_roughness;
+    float metallic = u_metallic;
+    if (u_has_surface == 1) {
+        vec4 surface = texture(u_surface_map, v_uv);
+        roughness = clamp(surface.r, 0.05, 1.0);
+        metallic = clamp(surface.g, 0.0, 1.0);
+    }
+    gl_FragData[0] = vec4(albedo.rgb, roughness);
+    gl_FragData[1] = vec4(normal, metallic);
     gl_FragData[2] = vec4(v_world, 1.0);
 }
 "#;
@@ -251,13 +278,34 @@ void main() {
 }
 "#;
 
+/// Per-object material for the GPU deferred G-buffer.
+#[derive(Default, Clone, Copy)]
+pub struct GpuMaterial {
+    pub albedo: u32,
+    pub normal: u32,
+    /// Packed surface map: `r` = roughness, `g` = metallic.
+    pub surface: u32,
+    /// Constant fallbacks used when the maps are absent.
+    pub roughness: f32,
+    pub metallic: f32,
+}
+
+impl GpuMaterial {
+    pub fn flat(roughness: f32, metallic: f32) -> Self {
+        Self {
+            roughness,
+            metallic,
+            ..Self::default()
+        }
+    }
+}
+
 /// One drawable submitted to the GPU deferred pipeline.
 pub struct GpuObject<'a> {
     pub vertices: &'a [Vertex],
     pub indices: &'a [u32],
     pub model: Mat4,
-    /// Albedo texture id, or 0 to use vertex colour.
-    pub texture: u32,
+    pub material: GpuMaterial,
 }
 
 /// Deferred GPU pipeline owning its framebuffers and programs.
@@ -296,7 +344,19 @@ impl GpuDeferred {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let width = width.max(1) as i32;
         let height = height.max(1) as i32;
-        let geometry = GlProgram::from_source(GEOMETRY_VERTEX, GEOMETRY_FRAGMENT).map_err(|e| format!("geometry: {e}"))?;
+        let geometry = GlProgram::from_source_with_attribs(
+            GEOMETRY_VERTEX,
+            GEOMETRY_FRAGMENT,
+            &[
+                (0, "in_position"),
+                (1, "in_normal"),
+                (2, "in_color"),
+                (3, "in_uv0"),
+                (4, "in_tangent"),
+                (5, "in_bitangent"),
+            ],
+        )
+        .map_err(|e| format!("geometry: {e}"))?;
         let shadow_program = GlProgram::from_source(SHADOW_VERTEX, SHADOW_FRAGMENT).map_err(|e| format!("shadow: {e}"))?;
         let lighting_program = GlProgram::from_source_with_attribs(
             QUAD_VERTEX,
@@ -543,6 +603,8 @@ impl GpuDeferred {
 
             self.geometry.bind();
             self.geometry.set_uniform_1i("u_albedo_map", 0);
+            self.geometry.set_uniform_1i("u_normal_map", 1);
+            self.geometry.set_uniform_1i("u_surface_map", 2);
             for object in objects {
                 if object.vertices.is_empty() || object.indices.is_empty() {
                     continue;
@@ -550,12 +612,18 @@ impl GpuDeferred {
                 let mvp = view_projection * object.model;
                 self.geometry.set_uniform_mat4("u_mvp", &mvp);
                 self.geometry.set_uniform_mat4("u_model", &object.model);
-                if object.texture != 0 {
-                    self.geometry.set_uniform_1i("u_has_texture", 1);
-                    bind_unit(0, object.texture);
-                } else {
-                    self.geometry.set_uniform_1i("u_has_texture", 0);
-                }
+                let material = object.material;
+                self.geometry
+                    .set_uniform_1i("u_has_albedo", i32::from(material.albedo != 0));
+                self.geometry
+                    .set_uniform_1i("u_has_normal", i32::from(material.normal != 0));
+                self.geometry
+                    .set_uniform_1i("u_has_surface", i32::from(material.surface != 0));
+                self.geometry.set_uniform_1f("u_roughness", material.roughness);
+                self.geometry.set_uniform_1f("u_metallic", material.metallic);
+                bind_unit(0, material.albedo);
+                bind_unit(1, material.normal);
+                bind_unit(2, material.surface);
                 bind_vertex_layout(object.vertices);
                 gl::glDrawElements(
                     gl::GL_TRIANGLES,
@@ -886,25 +954,34 @@ unsafe fn bind_unit(unit: u32, texture: u32) {
 }
 
 /// Matches the engine's interleaved `Vertex`: position 0, normal 12,
-/// colour 48, uv 64.
+/// tangent 24, bitangent 36, colour 48, uv 64.
 unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
     let stride = std::mem::size_of::<Vertex>() as i32;
     let base = vertices.as_ptr() as *const u8;
-    gl::glEnableVertexAttribArray(0);
-    gl::glEnableVertexAttribArray(1);
-    gl::glEnableVertexAttribArray(2);
-    gl::glEnableVertexAttribArray(3);
-    gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, base as *const _);
-    gl::glVertexAttribPointer(1, 3, gl::GL_FLOAT, false, stride, base.add(12) as *const _);
-    gl::glVertexAttribPointer(2, 4, gl::GL_FLOAT, false, stride, base.add(48) as *const _);
-    gl::glVertexAttribPointer(3, 2, gl::GL_FLOAT, false, stride, base.add(64) as *const _);
+    for (index, components, offset) in [
+        (0u32, 3i32, 0usize),
+        (1, 3, 12),
+        (2, 4, 48),
+        (3, 2, 64),
+        (4, 3, 24),
+        (5, 3, 36),
+    ] {
+        gl::glEnableVertexAttribArray(index);
+        gl::glVertexAttribPointer(
+            index,
+            components,
+            gl::GL_FLOAT,
+            false,
+            stride,
+            base.add(offset) as *const _,
+        );
+    }
 }
 
 unsafe fn disable_vertex_layout() {
-    gl::glDisableVertexAttribArray(3);
-    gl::glDisableVertexAttribArray(2);
-    gl::glDisableVertexAttribArray(1);
-    gl::glDisableVertexAttribArray(0);
+    for index in (0..=5).rev() {
+        gl::glDisableVertexAttribArray(index);
+    }
 }
 
 unsafe fn draw_quad(quad: &[f32; 8]) {

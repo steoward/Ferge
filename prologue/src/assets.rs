@@ -481,7 +481,7 @@ impl AssetLibrary {
                     let Some(rgba) = texture.decode_rgba() else {
                         continue;
                     };
-                    let asset = TextureAsset {
+                    let mut asset = TextureAsset {
                         name: texture
                             .name
                             .clone()
@@ -497,6 +497,16 @@ impl AssetLibrary {
                     if name.contains("normal") {
                         material.normal = Some(asset);
                     } else if name.contains("spec") {
+                        // Provisional mapping from GTA's specular map to the
+                        // engine surface convention (r = roughness,
+                        // g = metallic, b = specular mask).
+                        for pixel in asset.texture.data.chunks_exact_mut(4) {
+                            let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
+                            pixel[0] = 255 - g;
+                            pixel[1] = b;
+                            pixel[2] = r;
+                            pixel[3] = 255;
+                        }
                         material.specular = Some(asset);
                     }
                 }
