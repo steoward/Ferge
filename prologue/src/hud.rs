@@ -266,17 +266,30 @@ const RED: [f32; 4] = [0.88, 0.24, 0.20, 1.0];
 const BLUE: [f32; 4] = [0.35, 0.62, 0.96, 1.0];
 
 pub unsafe fn draw(h: &HudState) {
+    // Retained-mode panels: objective, money/police, health and weapon.
+    let panels = crate::ui::HudPanels {
+        objective: h.objective.to_string(),
+        objective_sub: h.objective_sub.map(str::to_string),
+        money: h.money,
+        money_required: h.money_required,
+        health: h.health,
+        max_health: h.max_health,
+        weapon: h.weapon.to_string(),
+        ammo: h.ammo,
+        magazine: h.magazine,
+        wanted: h.wanted,
+        cops_remaining: h.cops_remaining,
+    };
+    let viewport = ow_math::Vec2::new(h.win_w, h.win_h);
+    crate::ui::draw_trees(&crate::ui::hud_trees(&panels), viewport);
+
+    // Specialised immediate-mode overlays that are not panels.
     begin_2d(h.win_w, h.win_h);
     gl::glDisable(gl::GL_DEPTH_TEST);
     gl::glEnable(gl::GL_BLEND);
     gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
 
-    draw_objective(h);
     draw_crosshair(h);
-    draw_health_armour(h);
-    draw_weapon(h);
-    draw_money(h);
-    draw_police(h);
     if h.in_vehicle {
         draw_speedo(h);
     }

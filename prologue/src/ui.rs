@@ -140,6 +140,13 @@ pub enum Widget {
         selected: bool,
         enabled: bool,
     },
+    /// Progress bar (health, armour).
+    Bar {
+        fraction: f32,
+        fill: [f32; 4],
+        background: [f32; 4],
+        size: Vec2,
+    },
     Spacer {
         height: f32,
     },
@@ -152,6 +159,7 @@ impl Widget {
                 Vec2::new(hud::text_width(text, *scale), hud::CHAR_H * *scale)
             }
             Widget::Row { .. } => Vec2::new(available.x, hud::CHAR_H * 1.6),
+            Widget::Bar { size, .. } => *size,
             Widget::Spacer { height } => Vec2::new(0.0, *height),
             Widget::Outline { size, .. } => *size,
             Widget::Panel {
@@ -364,6 +372,24 @@ fn place(widget: &Widget, rect: Rect, commands: &mut Vec<UiCommand>) {
             });
         }
         Widget::Spacer { .. } => {}
+        Widget::Bar {
+            fraction,
+            fill,
+            background,
+            ..
+        } => {
+            commands.push(UiCommand::Rect {
+                rect,
+                color: *background,
+            });
+            let filled = rect.w * fraction.clamp(0.0, 1.0);
+            if filled > 0.0 {
+                commands.push(UiCommand::Rect {
+                    rect: Rect::new(rect.x, rect.y, filled, rect.h),
+                    color: *fill,
+                });
+            }
+        }
     }
 }
 
@@ -438,6 +464,169 @@ impl MenuModel {
         };
         UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
     }
+}
+
+// ---------------------------------------------------------------------------
+// HUD panels
+// ---------------------------------------------------------------------------
+
+/// Plain data for the HUD panels rendered through the UI tree.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudPanels {
+    pub objective: String,
+    pub objective_sub: Option<String>,
+    pub money: u32,
+    pub money_required: u32,
+    pub health: f32,
+    pub max_health: f32,
+    pub weapon: String,
+    pub ammo: u32,
+    pub magazine: u32,
+    pub wanted: u32,
+    pub cops_remaining: u32,
+}
+
+const HUD_GOLD: [f32; 4] = [0.94, 0.78, 0.32, 1.0];
+const HUD_WHITE: [f32; 4] = [0.96, 0.96, 0.96, 1.0];
+const HUD_DIM: [f32; 4] = [0.72, 0.74, 0.78, 1.0];
+const HUD_RED: [f32; 4] = [0.88, 0.24, 0.20, 1.0];
+
+fn hud_panel(align: Align, children: Vec<Widget>) -> Widget {
+    Widget::Panel {
+        color: [0.02, 0.02, 0.03, 0.55],
+        accent: None,
+        size: None,
+        layout: StackLayout {
+            direction: Direction::Column,
+            gap: 4.0,
+            padding: 10.0,
+            align,
+        },
+        children,
+    }
+}
+
+/// Builds the retained HUD panels: objective, money/police, health, weapon.
+pub fn hud_trees(h: &HudPanels) -> Vec<UiTree> {
+    let margin = 18.0;
+
+    let mut objective = vec![
+        Widget::Label {
+            text: "PROLOGUE - LUDENDORFF 2004".into(),
+            scale: 1.4,
+            color: HUD_GOLD,
+        },
+        Widget::Label {
+            text: h.objective.clone(),
+            scale: 1.4,
+            color: HUD_WHITE,
+        },
+    ];
+    if let Some(sub) = &h.objective_sub {
+        objective.push(Widget::Label {
+            text: sub.clone(),
+            scale: 1.0,
+            color: HUD_DIM,
+        });
+    }
+
+    let wanted = if h.wanted == 0 {
+        String::new()
+    } else {
+        vec!["*"; h.wanted.min(5) as usize].join(" ")
+    };
+    let money = hud_panel(
+        Align::End,
+        vec![
+            Widget::Label {
+                text: hud::format_money(h.money),
+                scale: 1.6,
+                color: [0.55, 0.85, 0.45, 1.0],
+            },
+            Widget::Label {
+                text: format!("TARGET {}", hud::format_money(h.money_required)),
+                scale: 0.9,
+                color: HUD_DIM,
+            },
+            Widget::Label {
+                text: wanted,
+                scale: 1.4,
+                color: HUD_RED,
+            },
+            Widget::Label {
+                text: if h.cops_remaining > 0 {
+                    format!("COPS {}", h.cops_remaining)
+                } else {
+                    String::new()
+                },
+                scale: 0.9,
+                color: HUD_DIM,
+            },
+        ],
+    );
+
+    let health_fraction = if h.max_health > 0.0 {
+        h.health / h.max_health
+    } else {
+        0.0
+    };
+    let health = hud_panel(
+        Align::Start,
+        vec![
+            Widget::Label {
+                text: "HEALTH".into(),
+                scale: 1.0,
+                color: HUD_DIM,
+            },
+            Widget::Bar {
+                fraction: health_fraction,
+                fill: [0.32, 0.78, 0.38, 1.0],
+                background: [0.08, 0.09, 0.10, 1.0],
+                size: Vec2::new(180.0, 8.0),
+            },
+            Widget::Label {
+                text: format!("{:.0}/{:.0}", h.health.max(0.0), h.max_health.max(0.0)),
+                scale: 0.9,
+                color: HUD_WHITE,
+            },
+        ],
+    );
+
+    let weapon = hud_panel(
+        Align::End,
+        vec![
+            Widget::Label {
+                text: h.weapon.to_uppercase(),
+                scale: 1.2,
+                color: HUD_WHITE,
+            },
+            Widget::Label {
+                text: format!("{}/{}", h.magazine, h.ammo),
+                scale: 1.4,
+                color: HUD_GOLD,
+            },
+        ],
+    );
+
+    vec![
+        UiTree::new(hud_panel(Align::Start, objective))
+            .with_anchor(Anchor::TopLeft, Vec2::new(margin, margin)),
+        UiTree::new(money).with_anchor(Anchor::TopRight, Vec2::new(-margin, margin)),
+        UiTree::new(health).with_anchor(Anchor::BottomLeft, Vec2::new(margin, -margin)),
+        UiTree::new(weapon).with_anchor(Anchor::BottomRight, Vec2::new(-margin, -margin)),
+    ]
+}
+
+/// Lays out several trees and draws them in one 2D pass.
+///
+/// # Safety
+/// Requires a current GL context; the caller owns the window lifetime.
+pub unsafe fn draw_trees(trees: &[UiTree], viewport: Vec2) {
+    let mut commands = Vec::new();
+    for tree in trees {
+        commands.extend(tree.layout(viewport));
+    }
+    draw_commands(&commands, viewport);
 }
 
 /// Executes flattened commands with the bitmap font primitives.
@@ -616,5 +805,90 @@ mod tests {
         // The selected row draws the cursor and both its label and value.
         assert!(labels.contains(&">"));
         assert!(labels.contains(&"80%"));
+    }
+
+    #[test]
+    fn hud_trees_expose_the_core_panels() {
+        let panels = HudPanels {
+            objective: "PLANT THE C4".into(),
+            objective_sub: Some("REACH THE VAULT".into()),
+            money: 179_000,
+            money_required: 170_000,
+            health: 75.0,
+            max_health: 100.0,
+            weapon: "carbine".into(),
+            ammo: 120,
+            magazine: 24,
+            wanted: 3,
+            cops_remaining: 6,
+        };
+        let trees = hud_trees(&panels);
+        assert_eq!(trees.len(), 4);
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut commands = Vec::new();
+        for tree in &trees {
+            commands.extend(tree.layout(viewport));
+        }
+        let texts: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. } | UiCommand::TextRight { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "PLANT THE C4",
+            "REACH THE VAULT",
+            "179,000",
+            "TARGET 170,000",
+            "* * *",
+            "COPS 6",
+            "HEALTH",
+            "CARBINE",
+            "24/120",
+        ] {
+            assert!(texts.contains(&expected), "missing {expected}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn health_bar_fills_proportionally_and_clamps() {
+        let panel = |fraction: f32| Widget::Panel {
+            color: [0.0; 4],
+            accent: None,
+            size: Some(Vec2::new(200.0, 50.0)),
+            layout: StackLayout {
+                direction: Direction::Column,
+                gap: 0.0,
+                padding: 10.0,
+                align: Align::Start,
+            },
+            children: vec![Widget::Bar {
+                fraction,
+                fill: [1.0; 4],
+                background: [0.0; 4],
+                size: Vec2::new(100.0, 8.0),
+            }],
+        };
+        let rects = |fraction: f32| -> Vec<Rect> {
+            UiTree::new(panel(fraction))
+                .with_anchor(Anchor::TopLeft, Vec2::ZERO)
+                .layout(Vec2::new(200.0, 50.0))
+                .into_iter()
+                .filter_map(|command| match command {
+                    UiCommand::Rect { rect, .. } => Some(rect),
+                    _ => None,
+                })
+                .collect()
+        };
+        let half = rects(0.5);
+        assert_eq!(half[0], Rect::new(0.0, 0.0, 200.0, 50.0));
+        assert_eq!(half[1], Rect::new(10.0, 10.0, 100.0, 8.0));
+        assert_eq!(half[2], Rect::new(10.0, 10.0, 50.0, 8.0));
+        // Out-of-range fractions clamp to the bar.
+        assert_eq!(rects(2.0)[2].w, 100.0);
+        assert_eq!(rects(-1.0).len(), 2); // no fill rect at all
     }
 }

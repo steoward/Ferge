@@ -189,7 +189,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**365 passing tests** across the workspace's integration suites and crate unit tests:
+**367 passing tests** across the workspace's integration suites and crate unit tests:
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
@@ -203,7 +203,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 - **Network Replication** — quantized state roundtrip, field-mask deltas, deterministic delta encoding, interest filtering, packet splitting with ordered reconstruction, and corrupt-packet rejection.
 - **Transport** — in-order delivery, cumulative/selective ACK retirement, RTO retransmission recovery, out-of-order buffering, duplicate suppression, receive-window overflow without false acks, and the delta planner driven end-to-end through a lossy loopback.
 - **Sessions & AEAD** — handshake over a lossy link, session-id agreement, data roundtrip, replay/tamper/cross-session rejection, heartbeat keep-alive, idle timeout and clean close, plus epoch rotation with replay-window reset and repeated rekeys under loss.
-- **UI layer** — anchored placement in every corner and centre, column stacking with gaps, centre alignment inside the content box, and data-driven menu rows (selection cursor, formatted values) built from pause-menu state.
+- **UI layer** — anchored placement in every corner and centre, column stacking with gaps, centre alignment inside the content box, proportional bar filling with clamping, and data-driven menu/HUD rows (selection cursor, formatted values, wanted stars, player/cop counts) built from pause-menu and HUD state.
 - **Skeletal Animation** — GLB skeleton/skin/clip recovery, upright skinned poses with moving vertices, smoothstep cross-fade weights, blended poses that stay between two source clips, upper/lower-body mask isolation, an additive aim overlay that scales with weight, humanoid bone matching across Mixamo and GTA names, global-delta retargeting onto a differently oriented rest pose, and a real Mixamo clip retargeted onto the GTA `SKEL_*` rig.
 - **Deferred Rendering** — G-buffer fill, directional shadow projection and PCF lookup, light-facing shading, HDR tone mapping, bloom spread, the complete pass chain, and disabled-pass isolation.
 - **Math** — vector/matrix/quaternion algebra, transform compositions, view and perspective matrices.
@@ -259,7 +259,7 @@ python tools/blender_mcp/smoke_test.py
 15. **Deferred Rendering Pipeline**: Shadow map with PCF, G-buffer (albedo/roughness, normal/metallic, world position, depth), deferred Cook-Torrance GGX lighting with SSAO, and a post stack (bloom mip chain, tone mapping with a combined LUT, simplified FXAA, vignette, film grain, chromatic aberration) writing an inspectable LDR target, plus an OpenGL GPU backend (shadow map, MRT G-buffer with metallic/roughness, GGX lighting with SSAO, bloom, tone mapping and FXAA) whose lighting matches the software reference to MAE 0.0007, with the software rasterizer kept as the reference implementation.
 16. **GTA Character Skeleton Recovery**: Locates the `gr::Skeleton` bone array in a `.yft` resource image by pointer scanning and decodes the real 353-bone hierarchy and bind pose (packed parent index, local quaternions), feeding the humanoid retargeting path.
 17. **GTA Ped Mesh & Retargeted Render Path**: Extracts skinned geometries from `.ydd` drawable dictionaries across the full ped component set (head, upper, lower, hands, feet, teeth, hair, accessories), binds their original blend weights and per-vertex material colours to the recovered GTA skeleton, converts GTA's Z-up space to the engine's Y-up world, grounds the retargeted pose, and skins the real GTA mesh with Mixamo clips retargeted onto it.
-18. **Retained-Mode UI Layer**: A widget tree (panels, rows, labels, outlines, spacers) with anchor-based placement, column/row stacking, cross-axis alignment and data-driven menu screens flattened into bitmap-font draw commands. This is a structured UI layer, not a Scaleform/Flash runtime.
+18. **Retained-Mode UI Layer**: A widget tree (panels, rows, labels, bars, outlines, spacers) with anchor-based placement, column/row stacking, cross-axis alignment and data-driven menu/HUD screens flattened into bitmap-font draw commands. The Prologue's objective, money/police, health and weapon panels now render through it while the minimap keeps its specialised immediate drawing. This is a structured UI layer, not a Scaleform/Flash runtime.
 
 ---
 
