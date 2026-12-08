@@ -279,7 +279,7 @@ Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective
 | Parallel shadow and geometry row bands | 43.5 ms/frame (23.0 FPS) | **32.4 ms/frame (30.8 FPS)** |
 | Parallel bloom mip chain + reused post scratch buffers | 32.4 ms/frame (30.8 FPS) | **25.0 ms/frame (40.0 FPS)** |
 | Full GPU deferred pipeline (shadow, SSAO, bloom, FXAA) | 24.0 ms/frame (software, 41.7 FPS) | **6.2 ms/frame (161 FPS)** |
-| GPU lighting parity vs software GGX reference | - | **MAE 0.0007** over 104,402 pixels (tolerance 0.12) |
+| GPU lighting parity vs software GGX reference | - | **MAE 0.0024** over 104,402 pixels (tolerance 0.02) |
 
 The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
 contact, and `gjk` alone takes 107-136 ns depending on the shape.
@@ -301,13 +301,13 @@ fog, a two-level bloom chain, tone mapping and FXAA over the same 81-object
 scene run in **7.7 ms/frame (129 FPS)** in the latest run, against the software
 reference's **24.0 ms/frame (41.7 FPS)** (**3x**). The GPU lighting buffer
 matches the software GGX reference (with the same point and spot lights) with a
-**mean absolute error of 0.1076** over 104,402 covered pixels (asserted
-tolerance 0.12), so the two paths shade equivalently. Isolating the residual:
-zeroing the spot intensity lowers MAE to 0.0403, so the spot stage accounts for
-most of the difference, and the environment term adds about 0.009 over the 0.031
-directional+point baseline. The exact cause of the spot-stage difference is not
-yet established. Point and spot shadow maps are not implemented (only the
-directional light casts shadows). The software rasterizer remains the reference
+**mean absolute error of 0.0024** over 104,402 covered pixels (asserted
+tolerance 0.02), so the two paths shade equivalently. The earlier 0.1076
+residual was traced to 8-bit G-buffer attachments clamping world positions and
+quantising normals; position and normal now use RGBA16F, which brings the
+sampled geometry mismatch from 417/418 pixels to 0/418 and the flat-surface
+(interior) MAE to 0.0007. Spot-light shadow maps are implemented in both paths;
+point-light shadows are not. The software rasterizer remains the reference
 implementation.
 
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
