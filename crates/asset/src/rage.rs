@@ -706,6 +706,9 @@ impl RageDrawable {
 pub struct RagePedDrawable {
     /// Shaders bound by the drawable's shader group.
     pub shaders: Vec<RageShader>,
+    /// Textures embedded in the drawable's shader group (diffuse, normal,
+    /// specular and masks).
+    pub textures: Vec<RageTexture>,
     /// Merged geometry of the preferred LOD, with skin attributes.
     pub geometries: Vec<RageGeometry>,
 }
@@ -743,10 +746,17 @@ impl RageDrawableDictionary {
 
 /// Reads the model lists of one ped drawable and merges the first usable LOD.
 fn parse_ped_drawable(image: &RageImage, drawable: usize) -> RagePedDrawable {
-    let shaders = image
+    let shader_group = image
         .u64_at(drawable + 0x10)
-        .and_then(|pointer| image.resolve_any(pointer))
+        .and_then(|pointer| image.resolve_any(pointer));
+    let shaders = shader_group
         .map(|offset| parse_shader_group(image, offset))
+        .unwrap_or_default();
+    let textures = shader_group
+        .and_then(|offset| image.u64_at(offset + 0x08))
+        .and_then(|pointer| image.resolve_any(pointer))
+        .and_then(|dictionary| RageTextureDictionary::parse_at(image, dictionary).ok())
+        .map(|dictionary| dictionary.textures)
         .unwrap_or_default();
     // Model-list headers (ResourcePointerListHeader) hang off the drawable.
     // The exact slot differs between the drawable flavours, so every list slot
@@ -800,11 +810,12 @@ fn parse_ped_drawable(image: &RageImage, drawable: usize) -> RagePedDrawable {
             }
         }
         if !geometries.is_empty() {
-            return RagePedDrawable { shaders, geometries };
+            return RagePedDrawable { shaders, textures, geometries };
         }
     }
     RagePedDrawable {
         shaders,
+        textures,
         geometries: Vec::new(),
     }
 }
@@ -898,10 +909,17 @@ pub struct RageTextureDictionary {
 }
 
 impl RageTextureDictionary {
+    /// Parses a texture dictionary at the start of a resource image.
     pub fn parse(image: &RageImage) -> Result<Self, RageError> {
+        Self::parse_at(image, 0)
+    }
+
+    /// Parses a texture dictionary at an explicit image offset (ped `.ydd`
+    /// files embed one inside their shader group).
+    pub fn parse_at(image: &RageImage, offset: usize) -> Result<Self, RageError> {
         let mut textures = Vec::new();
-        let list_pointer = image.u64_at(0x30).unwrap_or(0);
-        let count = image.u16_at(0x38).unwrap_or(0) as usize;
+        let list_pointer = image.u64_at(offset + 0x30).unwrap_or(0);
+        let count = image.u16_at(offset + 0x38).unwrap_or(0) as usize;
         let Some(list) = image.resolve_any(list_pointer) else {
             return Ok(Self { textures });
         };
@@ -1680,29 +1698,29 @@ fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
 /// importer must treat it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoneFamily {
-    /// `SKEL_*` — the core humanoid skeleton.
+    /// `SKEL_*` â€” the core humanoid skeleton.
     Skeleton,
-    /// `FACIAL_*` — face morph targets (not bones).
+    /// `FACIAL_*` â€” face morph targets (not bones).
     Facial,
-    /// `IK_*` — inverse-kinematics targets.
+    /// `IK_*` â€” inverse-kinematics targets.
     Ik,
-    /// `PH_*` — physics bones.
+    /// `PH_*` â€” physics bones.
     Physics,
-    /// `MH_*` — clothing (shirt / trousers) bones.
+    /// `MH_*` â€” clothing (shirt / trousers) bones.
     Clothing,
-    /// `SM_*` — shirt accessory bones.
+    /// `SM_*` â€” shirt accessory bones.
     Shirt,
-    /// `SPR_*` — sprayer / prop bones.
+    /// `SPR_*` â€” sprayer / prop bones.
     Sprayer,
-    /// `RB_*` — ribbon bones.
+    /// `RB_*` â€” ribbon bones.
     Ribbon,
-    /// `Trap_*` — trapezius helper bones.
+    /// `Trap_*` â€” trapezius helper bones.
     Trapezius,
-    /// `FX_*` — effect bones.
+    /// `FX_*` â€” effect bones.
     Effect,
-    /// `Bag*` — bag bones.
+    /// `Bag*` â€” bag bones.
     Bag,
-    /// `Harness_*` — harness bones.
+    /// `Harness_*` â€” harness bones.
     Harness,
     /// Anything else.
     Other,

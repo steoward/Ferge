@@ -41,6 +41,10 @@ const PLAYER_ZERO: &str = "game/assets/raw_gta/models/player_zero.yft";
 const PED_TEXTURE: &str =
     "game/assets/extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad/head_diff_000_a_whi.ytd";
 
+/// A ped drawable whose shader group embeds the material maps.
+const PED_DRAWABLE: &str =
+    "game/assets/extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad/head_000_r.ydd";
+
 #[test]
 fn real_drawable_decodes_to_a_page_aligned_image() {
     let Some(path) = asset(CARBINE) else {
@@ -303,6 +307,42 @@ fn real_character_fragment_recovers_the_full_bone_hierarchy() {
     assert_eq!(converted.bones.len(), skeleton.bones.len());
     let engine_pelvis = converted.bone_index("SKEL_Pelvis").unwrap();
     assert_ne!(converted.bones[engine_pelvis].parent, ow_animation::NO_PARENT);
+}
+
+#[test]
+fn real_ped_drawable_embeds_material_textures() {
+    let Some(path) = asset(PED_DRAWABLE) else {
+        eprintln!("skipping: {PED_DRAWABLE} not present");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read ydd");
+    let image = RageImage::decode(&bytes).expect("decode ydd");
+    let dictionary =
+        ow_asset::rage::RageDrawableDictionary::parse(&image).expect("parse dictionary");
+    let textures: Vec<&ow_asset::rage::RageTexture> = dictionary
+        .drawables
+        .iter()
+        .flat_map(|drawable| drawable.textures.iter())
+        .collect();
+    assert!(!textures.is_empty(), "ped drawable embeds its material maps");
+    for texture in &textures {
+        println!(
+            "texture {:?}: {}x{} format={:#x}",
+            texture.name, texture.width, texture.height, texture.format
+        );
+        assert!(
+            texture.decode_rgba().is_some(),
+            "every embedded material map decodes"
+        );
+    }
+    assert!(textures.iter().any(|texture| texture
+        .name
+        .as_deref()
+        .is_some_and(|name| name.contains("normal"))));
+    assert!(textures.iter().any(|texture| texture
+        .name
+        .as_deref()
+        .is_some_and(|name| name.contains("spec"))));
 }
 
 #[test]
