@@ -983,6 +983,60 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             gpu_gbuffer[0], gpu_gbuffer[1], gpu_gbuffer[2]
         );
     }
+
+    // Difference histogram split by surface interior vs depth edges.
+    {
+        let (mut interior_error, mut interior_count) = (0.0f64, 0usize);
+        let (mut edge_error, mut edge_count) = (0.0f64, 0usize);
+        let mut buckets = [0usize; 5];
+        for y in 2..478usize {
+            for x in 2..638usize {
+                let index = y * 640 + x;
+                if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
+                    continue;
+                }
+                let depth = software_depth[index];
+                let flat = [index - 2, index + 2, index - 2 * 640, index + 2 * 640]
+                    .iter()
+                    .all(|neighbor| (software_depth[*neighbor] - depth).abs() < 1.0e-4);
+                let diff = ((software[index].x - gpu_lighting[index].x).abs()
+                    + (software[index].y - gpu_lighting[index].y).abs()
+                    + (software[index].z - gpu_lighting[index].z).abs())
+                    as f64
+                    / 3.0;
+                if flat {
+                    interior_error += diff;
+                    interior_count += 1;
+                } else {
+                    edge_error += diff;
+                    edge_count += 1;
+                }
+                let bucket = if diff < 0.02 {
+                    0
+                } else if diff < 0.05 {
+                    1
+                } else if diff < 0.1 {
+                    2
+                } else if diff < 0.2 {
+                    3
+                } else {
+                    4
+                };
+                buckets[bucket] += 1;
+            }
+        }
+        println!(
+            "  interior MAE {:.4} ({} px) | edge MAE {:.4} ({} px)",
+            interior_error / interior_count.max(1) as f64,
+            interior_count,
+            edge_error / edge_count.max(1) as f64,
+            edge_count
+        );
+        println!(
+            "  diff histogram: <0.02 {} | <0.05 {} | <0.1 {} | <0.2 {} | >=0.2 {}",
+            buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]
+        );
+    }
     assert!(
         compared > 10_000,
         "not enough covered pixels to compare: {compared}"
