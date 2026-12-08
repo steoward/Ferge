@@ -128,6 +128,14 @@ uniform vec3 u_point_light_pos[4];
 uniform vec3 u_point_light_color[4];
 uniform float u_point_light_intensity[4];
 uniform float u_point_light_radius[4];
+uniform int u_num_spot_lights;
+uniform vec3 u_spot_light_pos[4];
+uniform vec3 u_spot_light_dir[4];
+uniform vec3 u_spot_light_color[4];
+uniform float u_spot_light_intensity[4];
+uniform float u_spot_light_radius[4];
+uniform float u_spot_light_inner[4];
+uniform float u_spot_light_outer[4];
 out vec4 fragColor;
 
 vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float roughness, float metallic) {
@@ -220,6 +228,40 @@ void main() {
         vec3 radiance = u_point_light_color[i] * u_point_light_intensity[i] * falloff * falloff;
         color += shade(normal, view, delta / distance, radiance, albedo, roughness, metallic) * ao;
     }
+    for (int i = 0; i < 4; i++) {
+        if (i >= u_num_spot_lights) {
+            break;
+        }
+        vec3 delta = u_spot_light_pos[i] - world;
+        float distance = length(delta);
+        if (distance >= u_spot_light_radius[i] || distance < 1.0e-5) {
+            continue;
+        }
+        vec3 to_light = delta / distance;
+        float cos_angle = dot(-to_light, normalize(u_spot_light_dir[i]));
+        if (cos_angle <= u_spot_light_outer[i]) {
+            continue;
+        }
+        float cone = clamp(
+            (cos_angle - u_spot_light_outer[i])
+                / max(u_spot_light_inner[i] - u_spot_light_outer[i], 1.0e-4),
+            0.0,
+            1.0);
+        float falloff = 1.0 - distance / u_spot_light_radius[i];
+        vec3 radiance = u_spot_light_color[i] * u_spot_light_intensity[i] * falloff * falloff * cone;
+        color += shade(normal, view, to_light, radiance, albedo, roughness, metallic) * ao;
+    }
+
+    vec3 reflected = reflect(-view, normal);
+    vec3 environment = mix(
+        vec3(0.05, 0.05, 0.06),
+        vec3(0.35, 0.42, 0.55),
+        clamp(reflected.y * 0.5 + 0.5, 0.0, 1.0));
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    float n_dot_v = max(dot(normal, view), 1.0e-4);
+    vec3 f_environment = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - n_dot_v, 5.0);
+    color += environment * f_environment * ao;
+
     color += albedo * vec3(0.04, 0.045, 0.055) * ao;
     float fog = 1.0 - exp(-u_fog_density * length(world - u_eye));
     color = mix(color, u_fog_color, clamp(fog, 0.0, 1.0));
@@ -337,6 +379,18 @@ pub struct GpuPointLight {
     pub radius: f32,
 }
 
+/// One dynamic spot light for the GPU lighting pass.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuSpotLight {
+    pub position: Vec3,
+    pub direction: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    pub radius: f32,
+    pub inner_cone_cosine: f32,
+    pub outer_cone_cosine: f32,
+}
+
 /// Lighting inputs for one GPU deferred frame.
 pub struct GpuLighting<'a> {
     pub direction: Vec3,
@@ -346,6 +400,7 @@ pub struct GpuLighting<'a> {
     pub fog_color: Vec3,
     pub fog_density: f32,
     pub point_lights: &'a [GpuPointLight],
+    pub spot_lights: &'a [GpuSpotLight],
 }
 
 impl<'a> GpuLighting<'a> {
@@ -358,6 +413,7 @@ impl<'a> GpuLighting<'a> {
             fog_color: Vec3::ZERO,
             fog_density: 0.0,
             point_lights: &[],
+            spot_lights: &[],
         }
     }
 }
@@ -602,6 +658,7 @@ impl GpuDeferred {
         let fog_color = lighting.fog_color;
         let fog_density = lighting.fog_density;
         let point_lights = lighting.point_lights;
+        let spot_lights = lighting.spot_lights;
         let view_projection = *projection * *view;
         let trace = trace_enabled();
         let mut mark = std::time::Instant::now();
@@ -743,6 +800,44 @@ impl GpuDeferred {
                 self.lighting_program.set_uniform_1f(
                     &format!("u_point_light_radius[{index}]"),
                     light.radius,
+                );
+            }
+            self.lighting_program
+                .set_uniform_1i("u_num_spot_lights", spot_lights.len().min(4) as i32);
+            for (index, light) in spot_lights.iter().take(4).enumerate() {
+                self.lighting_program.set_uniform_3f(
+                    &format!("u_spot_light_pos[{index}]"),
+                    light.position.x,
+                    light.position.y,
+                    light.position.z,
+                );
+                self.lighting_program.set_uniform_3f(
+                    &format!("u_spot_light_dir[{index}]"),
+                    light.direction.x,
+                    light.direction.y,
+                    light.direction.z,
+                );
+                self.lighting_program.set_uniform_3f(
+                    &format!("u_spot_light_color[{index}]"),
+                    light.color.x,
+                    light.color.y,
+                    light.color.z,
+                );
+                self.lighting_program.set_uniform_1f(
+                    &format!("u_spot_light_intensity[{index}]"),
+                    light.intensity,
+                );
+                self.lighting_program.set_uniform_1f(
+                    &format!("u_spot_light_radius[{index}]"),
+                    light.radius,
+                );
+                self.lighting_program.set_uniform_1f(
+                    &format!("u_spot_light_inner[{index}]"),
+                    light.inner_cone_cosine,
+                );
+                self.lighting_program.set_uniform_1f(
+                    &format!("u_spot_light_outer[{index}]"),
+                    light.outer_cone_cosine,
                 );
             }
             draw_quad(&self.quad);

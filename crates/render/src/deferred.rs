@@ -700,6 +700,27 @@ impl DeferredFrame {
                 );
             }
 
+            {
+                // Hemisphere environment term, shared with the GPU path.
+                let incident = -view;
+                let reflected = incident - normal * (2.0 * incident.dot(&normal));
+                let blend = (reflected.y * 0.5 + 0.5).clamp(0.0, 1.0);
+                let environment = Vec3::new(0.05, 0.05, 0.06)
+                    .lerp(&Vec3::new(0.35, 0.42, 0.55), blend);
+                let f0 = Vec3::splat(0.04).lerp(&albedo, metallic);
+                let n_dot_v = normal.dot(&view).max(1.0e-4);
+                let max_rough = Vec3::new(
+                    (1.0 - roughness).max(f0.x),
+                    (1.0 - roughness).max(f0.y),
+                    (1.0 - roughness).max(f0.z),
+                );
+                let fresnel = f0 + (max_rough - f0) * (1.0 - n_dot_v).powf(5.0);
+                color += Vec3::new(
+                    environment.x * fresnel.x,
+                    environment.y * fresnel.y,
+                    environment.z * fresnel.z,
+                );
+            }
             if use_ssao {
                 color *= ssao(gb, x as u32, y as u32, depth);
             }

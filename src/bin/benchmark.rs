@@ -805,8 +805,18 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             radius: 7.0,
         },
     ];
+    let spot_lights = [ow_render::gpu_deferred::GpuSpotLight {
+        position: Vec3::new(0.0, 6.0, 0.0),
+        direction: Vec3::new(0.0, -1.0, 0.0),
+        color: Vec3::new(0.8, 0.9, 1.0),
+        intensity: 2.5,
+        radius: 12.0,
+        inner_cone_cosine: 20f32.to_radians().cos(),
+        outer_cone_cosine: 35f32.to_radians().cos(),
+    }];
     let lighting = ow_render::gpu_deferred::GpuLighting {
         point_lights: &point_lights,
+        spot_lights: &spot_lights,
         ..ow_render::gpu_deferred::GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO)
     };
 
@@ -885,6 +895,15 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
                 .with_range(light.radius),
         );
     }
+    reference.add_light(
+        DeferredLight::new("spot", DeferredLightType::Spot)
+            .with_position(Vec3::new(0.0, 6.0, 0.0))
+            .with_direction(Vec3::new(0.0, -1.0, 0.0))
+            .with_color(Vec3::new(0.8, 0.9, 1.0))
+            .with_intensity(2.5)
+            .with_range(12.0)
+            .with_cone_angles(20.0, 35.0),
+    );
     ShadowPass::new(1024, 1).execute(&reference);
     GeometryPass::new().execute(&reference);
     LightingPass::new().execute(&reference);
