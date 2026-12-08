@@ -160,8 +160,7 @@ impl GBuffer {
 
 /// Directional shadow map with PCF sampling.
 #[derive(Debug, Clone)]
-pub struct ShadowMap {
-    pub size: u32,
+pub struct ShadowMap {    pub size: u32,
     pub depth: Vec<f32>,
     pub light_view_proj: Mat4,
 }
@@ -252,6 +251,50 @@ impl ShadowMap {
             }
         }
         lit_samples * 2 >= total
+    }
+}
+
+/// Six-face shadow map for one point light.
+#[derive(Debug, Clone)]
+pub struct CubeShadowMap {
+    pub faces: [ShadowMap; 6],
+    pub position: Vec3,
+    pub far: f32,
+}
+
+impl CubeShadowMap {
+    pub fn new(size: u32) -> Self {
+        Self {
+            faces: std::array::from_fn(|_| ShadowMap::new(size)),
+            position: Vec3::ZERO,
+            far: 100.0,
+        }
+    }
+
+    pub fn ensure_size(&mut self, size: u32) {
+        for face in &mut self.faces {
+            face.ensure_size(size);
+        }
+    }
+
+    /// Installs the six face view-projections for a light at `position`.
+    pub fn set_position(&mut self, position: Vec3, near: f32, far: f32) {
+        self.position = position;
+        self.far = far.max(near + 0.01);
+        let matrices = crate::gpu_deferred::cube_face_view_projections(position, near, self.far);
+        for (face, matrix) in self.faces.iter_mut().zip(matrices) {
+            face.light_view_proj = matrix;
+        }
+    }
+
+    /// PCF shadow test for a world point, using the face its direction selects.
+    pub fn is_lit(&self, world: Vec3, bias: f32) -> bool {
+        let relative = world - self.position;
+        if relative.length() >= self.far {
+            return true;
+        }
+        let face = crate::gpu_deferred::cube_face_for_direction(relative);
+        self.faces[face].is_lit(world, bias)
     }
 }
 
@@ -1518,8 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn spot_shadow_pass_writes_occluder_depth() {
-        let renderer = scene();
+    fn spot_shadow_pass_writes_occluder_depth() {        let renderer = scene();
         renderer.remove_light(0);
         renderer.add_light(
             Light::new("spot", LightType::Spot)
@@ -1546,6 +1588,30 @@ mod tests {
         assert!(
             spot.is_lit(Vec3::new(0.0, 0.0, 1.0), 0.002),
             "a point between the spot and the quad must be lit"
+        );
+    }
+
+    #[test]
+    fn cube_shadow_selects_the_face_and_shadows_behind_an_occluder() {
+        let mut cube = CubeShadowMap::new(64);
+        cube.set_position(Vec3::ZERO, 0.1, 50.0);
+        // An occluder plane at 5 m on the +X face.
+        let (_, _, occluder_depth) = cube.faces[0]
+            .project(Vec3::new(5.0, 0.0, 0.0))
+            .expect("projects into the +X face");
+        cube.faces[0].depth.fill(occluder_depth);
+
+        assert!(
+            !cube.is_lit(Vec3::new(10.0, 0.0, 0.0), 0.001),
+            "a point behind the occluder on +X is shadowed"
+        );
+        assert!(
+            cube.is_lit(Vec3::new(1.0, 0.0, 0.0), 0.001),
+            "a point in front of the occluder is lit"
+        );
+        assert!(
+            cube.is_lit(Vec3::new(-10.0, 0.0, 0.0), 0.001),
+            "the untouched -X face stays lit"
         );
     }
 

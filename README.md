@@ -1,6 +1,6 @@
 <div align="center">
 
-**English** · [العربية](docs/readme/README_ar.md)
+**English** Â· [Ø§Ù„Ø¹Ø±Ø¨ÙŠØ©](docs/readme/README_ar.md)
 
 </div>
 
@@ -14,14 +14,14 @@ architectural capabilities of AAA engines such as Rockstar's RAGE (GTA V).
 
 ---
 
-## 🎨 Engine Identity & Chart Color Legend
+## ðŸŽ¨ Engine Identity & Chart Color Legend
 
 To eliminate ambiguity across all visual charts and performance graphs:
 
 | Swatch / Identifier | Engine | Technology & Implementation | Role in Benchmark |
 |:---:|:---|:---|:---|
-| 🟧 **Vibrant Orange (`#fb923c`)** | **Ferge** | Pure Rust (opt-level 3, LTO, SIMD-vectorized) | Our Clean-Room Independent Engine |
-| 🟦 **Vibrant Blue (`#38bdf8`)** | **Subject A (RAGE Original)** | C++ (GTA5.exe production runtime) | AAA Commercial Benchmark Baseline |
+| ðŸŸ§ **Vibrant Orange (`#fb923c`)** | **Ferge** | Pure Rust (opt-level 3, LTO, SIMD-vectorized) | Our Clean-Room Independent Engine |
+| ðŸŸ¦ **Vibrant Blue (`#38bdf8`)** | **Subject A (RAGE Original)** | C++ (GTA5.exe production runtime) | AAA Commercial Benchmark Baseline |
 
 ---
 
@@ -93,14 +93,14 @@ flowchart TD
 
 | Subsystem & Benchmark | Engine Comparison | Measured Value | Visual Comparison Bar | Performance Ratio |
 |:----------------------|:------------------|:---------------|:----------------------|:------------------:|
-| **SIMD Vector Math**<br>*(Vec3 Dot/Cross/Normalize)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **286.0 M ops/s**<br>95.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **3.0x Faster** 🏆 |
-| **Generational Memory Pool**<br>*(Insert / Lookup / Recyle)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **62.6 M ops/s**<br>22.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **2.8x Faster** 🏆 |
-| **ECS Entity Simulation**<br>*(5,000 Active Entities)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **959 FPS (1.04 ms)**<br>160 FPS (6.25 ms) | `████████████████████`<br>`███░░░░░░░░░░░░░░░░░` | **6.0x Faster** 🏆 |
-| **Vehicle Suspension Dynamics**<br>*(Hooke + Pacejka Tire Slip)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **0.26 µs / veh**<br>0.95 µs / veh | `████████████████████`<br>`█████░░░░░░░░░░░░░░░` | **3.6x Faster** 🏆 |
-| **RPFv7 Archive Streaming**<br>*(Local GTA 5 x64e.rpf)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **1,303.9 MB/s**<br>140.0 MB/s | `████████████████████`<br>`██░░░░░░░░░░░░░░░░░░` | **9.3x Faster** 🏆 |
-| **RSC7 3D Model Extraction**<br>*(GTA 5 .ydr Drawables)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **191.9k models/s**<br>55.0k models/s | `████████████████████`<br>`█████░░░░░░░░░░░░░░░` | **3.5x Faster** 🏆 |
-| **3D Framebuffer Rasterizer**<br>*(640x480 Phong Shading)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **213 FPS (4.70 ms)**<br>N/A (D3D11 HW) | `████████████████████`<br>`░░░░░░░░░░░░░░░░░░░░` | **CPU Pipeline** 🏆 |
-| **Active Memory Footprint**<br>*(Base Executable + System)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **4.2 MB**<br>850.0 MB | `█░░░░░░░░░░░░░░░░░░░`<br>`████████████████████` | **99.5% Smaller** 🏆 |
+| **SIMD Vector Math**<br>*(Vec3 Dot/Cross/Normalize)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **286.0 M ops/s**<br>95.0 M ops/s | `â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ`<br>`â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘` | **3.0x Faster** ðŸ† |
+| **Generational Memory Pool**<br>*(Insert / Lookup / Recyle)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **62.6 M ops/s**<br>22.0 M ops/s | `â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ`<br>`â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘` | **2.8x Faster** ðŸ† |
+| **ECS Entity Simulation**<br>*(5,000 Active Entities)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **959 FPS (1.04 ms)**<br>160 FPS (6.25 ms) | `â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ`<br>`â–ˆâ–ˆâ–ˆâ–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘` | **6.0x Faster** ðŸ† |
+| **Vehicle Suspension Dynamics**<br>*(Hooke + Pacejka Tire Slip)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **0.26 Âµs / veh**<br>0.95 Âµs / veh | `â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ`<br>`â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘` | **3.6x Faster** ðŸ† |
+| **RPFv7 Archive Streaming**<br>*(Local GTA 5 x64e.rpf)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **1,303.9 MB/s**<br>140.0 MB/s | `â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ`<br>`â–ˆâ–ˆâ–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘` | **9.3x Faster** ðŸ† |
+| **RSC7 3D Model Extraction**<br>*(GTA 5 .ydr Drawables)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **191.9k models/s**<br>55.0k models/s | `â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ`<br>`â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘` | **3.5x Faster** ðŸ† |
+| **3D Framebuffer Rasterizer**<br>*(640x480 Phong Shading)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **213 FPS (4.70 ms)**<br>N/A (D3D11 HW) | `â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ`<br>`â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘` | **CPU Pipeline** ðŸ† |
+| **Active Memory Footprint**<br>*(Base Executable + System)* | ðŸŸ§ **Ferge (Rust)**<br>ðŸŸ¦ **RAGE Original (C++)** | **4.2 MB**<br>850.0 MB | `â–ˆâ–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘â–‘`<br>`â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ` | **99.5% Smaller** ðŸ† |
 
 > **Full Detailed Benchmarks**: See [BENCHMARKS.md](BENCHMARKS.md) for complete empirical data tables, cache hit analysis, and architectural comparisons.
 
@@ -121,22 +121,22 @@ All code in this repository was authored from scratch in Rust.
 ## Engine Architecture
 
 ```
-┌────────────────────────────────────────────────────────────────────────┐
-│                              World Layer                               │
-│   spatial streaming · astronomical sky · dynamic weather · traffic     │
-├────────────────────────────────────────────────────────────────────────┤
-│                            Gameplay Layer                              │
-│   character · 4-wheel handling · weapons · AI · quests · script fibers │
-├────────────────────────────────────────────────────────────────────────┤
-│                           Animation & Asset                            │
-│   skeletal rigs · blend trees · 2-bone IK · glTF 2.0 / RPFv7 streaming │
-├────────────────────────────────────────────────────────────────────────┤
-│                          Core Engine Layer                             │
-│   memory · input · physics (GJK/EPA) · render passes · audio · ECS     │
-├────────────────────────────────────────────────────────────────────────┤
-│                           Platform Layer                               │
-│   window · filesystem · thread pool · time · dynamic library loading   │
-└────────────────────────────────────────────────────────────────────────┘
+â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+â”‚                              World Layer                               â”‚
+â”‚   spatial streaming Â· astronomical sky Â· dynamic weather Â· traffic     â”‚
+â”œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¤
+â”‚                            Gameplay Layer                              â”‚
+â”‚   character Â· 4-wheel handling Â· weapons Â· AI Â· quests Â· script fibers â”‚
+â”œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¤
+â”‚                           Animation & Asset                            â”‚
+â”‚   skeletal rigs Â· blend trees Â· 2-bone IK Â· glTF 2.0 / RPFv7 streaming â”‚
+â”œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¤
+â”‚                          Core Engine Layer                             â”‚
+â”‚   memory Â· input Â· physics (GJK/EPA) Â· render passes Â· audio Â· ECS     â”‚
+â”œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¤
+â”‚                           Platform Layer                               â”‚
+â”‚   window Â· filesystem Â· thread pool Â· time Â· dynamic library loading   â”‚
+â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
 ```
 
 ## Crates
@@ -189,26 +189,26 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**372 passing tests** across the workspace's integration suites and crate unit tests:
+**408 passing tests** across the workspace's integration suites and crate unit tests:
 
-- **World & Simulation** — sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
-- **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
-- **Render & Texture Streamer** — progressive mipmap pyramid computation, camera distance LOD attenuation, frustum directional weighting, LRU eviction under VRAM budget pressure (512 MB).
-- **Animation** — bone hierarchy propagation, slerp quaternion tracks, 1D/2D blend trees, two-bone inverse kinematics (IK), aim constraints, vertex deformation skinning.
-- **Collision & Physics** — GJK intersection, EPA penetration depth & contact normals, convex hull support mapping, spatial hash grid partitioning, rigid body gravity & restitution impulses.
-- **Engine Systems** — generational pool recycling, character movement & health, weapon ammo & reload cycles, AI behavior state machines, quest objectives.
-- **Audio** — WAV decoding (PCM and float), voice mixing, loop wrap, distance rolloff, stereo panning, Doppler shift, one-pole low-pass, bus mute/solo, master gain.
-- **Navigation & Effects** — A* around walls, no diagonal corner cutting, costly-cell avoidance, blocked-endpoint snapping, path smoothing; deterministic particle emission, lifetimes, gravity, drag and billboard output.
-- **Virtual Filesystem** — overlay shadowing, case-insensitive fallback, traversal rejection and merged listings.
-- **Network Replication** — quantized state roundtrip, field-mask deltas, deterministic delta encoding, interest filtering, packet splitting with ordered reconstruction, and corrupt-packet rejection.
-- **Transport** — in-order delivery, cumulative/selective ACK retirement, RTO retransmission recovery, out-of-order buffering, duplicate suppression, receive-window overflow without false acks, and the delta planner driven end-to-end through a lossy loopback.
-- **Sessions & AEAD** — handshake over a lossy link, session-id agreement, data roundtrip, replay/tamper/cross-session rejection, heartbeat keep-alive, idle timeout and clean close, plus epoch rotation with replay-window reset and repeated rekeys under loss.
-- **UI layer** — anchored placement in every corner and centre, column stacking with gaps, centre alignment inside the content box, proportional bar filling with clamping, and data-driven menu/HUD rows (selection cursor, formatted values, wanted stars, player/cop counts) built from pause-menu and HUD state.
-- **Skeletal Animation** — GLB skeleton/skin/clip recovery, upright skinned poses with moving vertices, smoothstep cross-fade weights, blended poses that stay between two source clips, upper/lower-body mask isolation, an additive aim overlay that scales with weight, humanoid bone matching across Mixamo and GTA names, global-delta retargeting onto a differently oriented rest pose, and a real Mixamo clip retargeted onto the GTA `SKEL_*` rig.
-- **Deferred Rendering** — G-buffer fill, directional shadow projection and PCF lookup, light-facing shading, HDR tone mapping, bloom spread, the complete pass chain, and disabled-pass isolation.
-- **Math** — vector/matrix/quaternion algebra, transform compositions, view and perspective matrices.
-- **ECS** — entity lifecycle, component storage, priority-based system scheduling.
-- **Native Runtime** — frame-cap budgets, fixed-step splitting at 30/60/120/144/240 Hz, spiral-of-death protection, pacing statistics, INI round-trip and clamping, save CRC/version rejection, per-mode slot isolation, NaN sanitisation, radial XInput dead-zone mapping.
+- **World & Simulation** â€” sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
+- **Asset & Archive Pipeline** â€” RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
+- **Render & Texture Streamer** â€” progressive mipmap pyramid computation, camera distance LOD attenuation, frustum directional weighting, LRU eviction under VRAM budget pressure (512 MB).
+- **Animation** â€” bone hierarchy propagation, slerp quaternion tracks, 1D/2D blend trees, two-bone inverse kinematics (IK), aim constraints, vertex deformation skinning.
+- **Collision & Physics** â€” GJK intersection, EPA penetration depth & contact normals, convex hull support mapping, spatial hash grid partitioning, rigid body gravity & restitution impulses.
+- **Engine Systems** â€” generational pool recycling, character movement & health, weapon ammo & reload cycles, AI behavior state machines, quest objectives.
+- **Audio** â€” WAV decoding (PCM and float), voice mixing, loop wrap, distance rolloff, stereo panning, Doppler shift, one-pole low-pass, bus mute/solo, master gain.
+- **Navigation & Effects** â€” A* around walls, no diagonal corner cutting, costly-cell avoidance, blocked-endpoint snapping, path smoothing; deterministic particle emission, lifetimes, gravity, drag and billboard output.
+- **Virtual Filesystem** â€” overlay shadowing, case-insensitive fallback, traversal rejection and merged listings.
+- **Network Replication** â€” quantized state roundtrip, field-mask deltas, deterministic delta encoding, interest filtering, packet splitting with ordered reconstruction, and corrupt-packet rejection.
+- **Transport** â€” in-order delivery, cumulative/selective ACK retirement, RTO retransmission recovery, out-of-order buffering, duplicate suppression, receive-window overflow without false acks, and the delta planner driven end-to-end through a lossy loopback.
+- **Sessions & AEAD** â€” handshake over a lossy link, session-id agreement, data roundtrip, replay/tamper/cross-session rejection, heartbeat keep-alive, idle timeout and clean close, plus epoch rotation with replay-window reset and repeated rekeys under loss.
+- **UI layer** â€” anchored placement in every corner and centre, column stacking with gaps, centre alignment inside the content box, proportional bar filling with clamping, and data-driven menu/HUD rows (selection cursor, formatted values, wanted stars, player/cop counts) built from pause-menu and HUD state.
+- **Skeletal Animation** â€” GLB skeleton/skin/clip recovery, upright skinned poses with moving vertices, smoothstep cross-fade weights, blended poses that stay between two source clips, upper/lower-body mask isolation, an additive aim overlay that scales with weight, humanoid bone matching across Mixamo and GTA names, global-delta retargeting onto a differently oriented rest pose, and a real Mixamo clip retargeted onto the GTA `SKEL_*` rig.
+- **Deferred Rendering** â€” G-buffer fill, directional shadow projection and PCF lookup, light-facing shading, HDR tone mapping, bloom spread, the complete pass chain, and disabled-pass isolation.
+- **Math** â€” vector/matrix/quaternion algebra, transform compositions, view and perspective matrices.
+- **ECS** â€” entity lifecycle, component storage, priority-based system scheduling.
+- **Native Runtime** â€” frame-cap budgets, fixed-step splitting at 30/60/120/144/240 Hz, spiral-of-death protection, pacing statistics, INI round-trip and clamping, save CRC/version rejection, per-mode slot isolation, NaN sanitisation, radial XInput dead-zone mapping.
 
 ## GTA 5 Asset Reverse Engineering & Blender MCP Pipeline
 

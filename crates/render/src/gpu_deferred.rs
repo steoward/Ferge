@@ -13,6 +13,10 @@
 //! benchmark window). All GL constants that the platform binding does not
 //! expose are declared locally so the pipeline stays self-contained.
 
+// The test module sits next to the shadow helpers it covers; the remaining
+// free functions after it are GL wrappers that predate it.
+#![allow(clippy::items_after_test_module)]
+
 use ow_math::{Mat4, Vec3, Vec4};
 use ow_platform::gl;
 use ow_platform::GlProgram;
