@@ -534,8 +534,10 @@ impl GpuDeferred {
                 .map_err(|e| format!("fxaa: {e}"))?;
 
         unsafe {
+            let mut resources = GlResources::new();
             let mut framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut framebuffer);
+            resources.framebuffer(framebuffer);
             gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             let albedo = create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
             let normal = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
@@ -560,6 +562,8 @@ impl GpuDeferred {
             );
             let attachments = [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2];
             gl::glDrawBuffers(3, attachments.as_ptr());
+            resources.textures.extend([albedo, normal, position, depth]);
+            resources.framebuffers.push(framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("G-buffer framebuffer incomplete ({status:#x})"));
@@ -577,6 +581,8 @@ impl GpuDeferred {
                 0,
             );
             gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
+            resources.textures.push(lighting);
+            resources.framebuffers.push(lighting_framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("lighting framebuffer incomplete ({status:#x})"));
@@ -608,6 +614,8 @@ impl GpuDeferred {
                 0,
             );
             gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
+            resources.textures.extend([shadow_color, shadow_depth]);
+            resources.framebuffers.push(shadow_framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("shadow framebuffer incomplete ({status:#x})"));
@@ -640,18 +648,22 @@ impl GpuDeferred {
                 0,
             );
             gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
+            resources.textures.extend([spot_shadow_color, spot_shadow_depth]);
+            resources.framebuffers.push(spot_shadow_framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("spot shadow framebuffer incomplete ({status:#x})"));
             }
 
             let (bloom_half_framebuffer, bloom_half) =
-                create_target(width / 2, height / 2, true)?;
+                create_target(width / 2, height / 2, true, &mut resources)?;
             let (bloom_quarter_framebuffer, bloom_quarter) =
-                create_target(width / 4, height / 4, true)?;
-            let (ldr_framebuffer, ldr) = create_target(width, height, false)?;
+                create_target(width / 4, height / 4, true, &mut resources)?;
+            let (ldr_framebuffer, ldr) =
+                create_target(width, height, false, &mut resources)?;
 
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            resources.disarm();
 
             Ok(Self {
                 width,
@@ -1156,6 +1168,57 @@ fn normal_matrix(model: &Mat4) -> Mat4 {
     out
 }
 
+/// Deletes partially created GL objects when [`GpuDeferred::new`] fails.
+///
+/// Resources are registered as soon as they are created; on success the guard
+/// is disarmed because the pipeline takes ownership, on any error return its
+/// `Drop` deletes everything and rebinds the default framebuffer.
+struct GlResources {
+    textures: Vec<u32>,
+    framebuffers: Vec<u32>,
+}
+
+impl GlResources {
+    fn new() -> Self {
+        Self {
+            textures: Vec::new(),
+            framebuffers: Vec::new(),
+        }
+    }
+
+    fn texture(&mut self, texture: u32) -> u32 {
+        self.textures.push(texture);
+        texture
+    }
+
+    fn framebuffer(&mut self, framebuffer: u32) -> u32 {
+        self.framebuffers.push(framebuffer);
+        framebuffer
+    }
+
+    fn disarm(&mut self) {
+        self.textures.clear();
+        self.framebuffers.clear();
+    }
+}
+
+impl Drop for GlResources {
+    fn drop(&mut self) {
+        if self.textures.is_empty() && self.framebuffers.is_empty() {
+            return;
+        }
+        unsafe {
+            for texture in &self.textures {
+                gl::glDeleteTextures(1, texture);
+            }
+            for framebuffer in &self.framebuffers {
+                gl::glDeleteFramebuffers(1, framebuffer);
+            }
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+    }
+}
+
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
 fn object_bounds(objects: &[GpuObject]) -> (Vec3, Vec3) {
     let mut min = Vec3::splat(f32::INFINITY);
@@ -1235,17 +1298,24 @@ impl Drop for GpuDeferred {
 }
 
 /// Creates a color-only framebuffer with one texture.
-unsafe fn create_target(width: i32, height: i32, hdr: bool) -> Result<(u32, u32), String> {
+unsafe fn create_target(
+    width: i32,
+    height: i32,
+    hdr: bool,
+    resources: &mut GlResources,
+) -> Result<(u32, u32), String> {
     let width = width.max(1);
     let height = height.max(1);
     let mut framebuffer = 0u32;
     gl::glGenFramebuffers(1, &mut framebuffer);
+    resources.framebuffer(framebuffer);
     gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     let texture = if hdr {
         create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT)
     } else {
         create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE)
     };
+    resources.texture(texture);
     gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, texture, 0);
     gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
     let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
