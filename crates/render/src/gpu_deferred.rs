@@ -192,6 +192,7 @@ uniform sampler2D u_shadow_map;
 uniform mat4 u_light_view_proj;
 uniform float u_shadow_bias;
 uniform vec2 u_inv_resolution;
+uniform vec2 u_shadow_inv_size;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_eye;
@@ -288,7 +289,7 @@ float shadow_factor(vec3 world) {
     float lit = 0.0;
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-            float stored = texture(u_shadow_map, proj.xy + vec2(x, y) * u_inv_resolution * 1.5).r;
+            float stored = texture(u_shadow_map, proj.xy + vec2(x, y) * u_shadow_inv_size * 1.5).r;
             lit += (proj.z - u_shadow_bias <= stored) ? 1.0 : 0.0;
         }
     }
@@ -1189,6 +1190,11 @@ impl GpuDeferred {
                 "u_inv_resolution",
                 1.0 / self.width as f32,
                 1.0 / self.height as f32,
+            );
+            self.lighting_program.set_uniform_2f(
+                "u_shadow_inv_size",
+                1.0 / self.shadow_size as f32,
+                1.0 / self.shadow_size as f32,
             );
             self.lighting_program
                 .set_uniform_3f("u_light_dir", light_direction.x, light_direction.y, light_direction.z);
