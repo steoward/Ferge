@@ -253,15 +253,48 @@ impl UiTree {
 
     /// Lays the tree out for a viewport and flattens it into draw commands.
     pub fn layout(&self, viewport: Vec2) -> Vec<UiCommand> {
+        self.layout_with_interactive(viewport).0
+    }
+
+    /// Lays the tree out once, returning draw commands and interactive rects
+    /// in draw order.
+    fn layout_with_interactive(&self, viewport: Vec2) -> (Vec<UiCommand>, Vec<Rect>) {
         let mut commands = Vec::new();
+        let mut interactive = Vec::new();
         let size = self.root.measure(viewport);
         let rect = anchored_rect(viewport, self.anchor, self.offset, size);
-        place(&self.root, rect, &mut commands);
-        commands
+        place(&self.root, rect, &mut commands, &mut interactive);
+        (commands, interactive)
+    }
+
+    /// Rects of the interactive widgets in draw order.
+    ///
+    /// Only [`Widget::Row`] is interactive; panels, labels, bars, outlines and
+    /// spacers are decoration. Disabled rows stay interactive so keyboard
+    /// focus can still land on them; the activation handler decides whether
+    /// to act.
+    pub fn interactive_rects(&self, viewport: Vec2) -> Vec<Rect> {
+        self.layout_with_interactive(viewport).1
+    }
+
+    /// Returns the rect of the top-most interactive widget containing `point`.
+    ///
+    /// The tree is laid out for `viewport` on the fly (there is no cache).
+    /// Later widgets are drawn on top, so the search runs back to front.
+    pub fn hit_test(&self, viewport: Vec2, point: Vec2) -> Option<Rect> {
+        self.interactive_rects(viewport)
+            .into_iter()
+            .rev()
+            .find(|rect| rect.contains(point))
     }
 }
 
-fn place(widget: &Widget, rect: Rect, commands: &mut Vec<UiCommand>) {
+fn place(
+    widget: &Widget,
+    rect: Rect,
+    commands: &mut Vec<UiCommand>,
+    interactive: &mut Vec<Rect>,
+) {
     match widget {
         Widget::Panel {
             color,
@@ -302,7 +335,7 @@ fn place(widget: &Widget, rect: Rect, commands: &mut Vec<UiCommand>) {
                     }
                     Direction::Row => Rect::new(cursor, content.y, child_size.x, child_size.y),
                 };
-                place(child, child_rect, commands);
+                place(child, child_rect, commands, interactive);
                 match layout.direction {
                     Direction::Column => cursor += child_size.y,
                     Direction::Row => cursor += child_size.x,
@@ -329,6 +362,7 @@ fn place(widget: &Widget, rect: Rect, commands: &mut Vec<UiCommand>) {
             selected,
             enabled,
         } => {
+            interactive.push(rect);
             let highlight = if *selected {
                 [0.94, 0.78, 0.32, 0.16]
             } else {
@@ -389,6 +423,81 @@ fn place(widget: &Widget, rect: Rect, commands: &mut Vec<UiCommand>) {
                     color: *fill,
                 });
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focus
+// ---------------------------------------------------------------------------
+
+/// A key the focus ring understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Activate,
+}
+
+/// Keyboard focus over an ordered list of interactive rects.
+///
+/// Up/Left move to the previous rect, Down/Right to the next; both wrap at the
+/// ends. Activate is a no-op here: the caller reads [`Self::focused_rect`] and
+/// performs the action.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FocusState {
+    pub rects: Vec<Rect>,
+    pub index: usize,
+}
+
+impl FocusState {
+    pub fn new(rects: Vec<Rect>) -> Self {
+        Self { rects, index: 0 }
+    }
+
+    /// Builds focus over `rects` with `index` selected (clamped into range).
+    pub fn with_index(rects: Vec<Rect>, index: usize) -> Self {
+        let mut state = Self::new(rects);
+        state.set_index(index);
+        state
+    }
+
+    pub fn len(&self) -> usize {
+        self.rects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    /// Selects `index`, clamped to the last rect (or 0 when empty).
+    pub fn set_index(&mut self, index: usize) {
+        self.index = index.min(self.rects.len().saturating_sub(1));
+    }
+
+    pub fn focus_next(&mut self) {
+        if !self.rects.is_empty() {
+            self.index = (self.index + 1) % self.rects.len();
+        }
+    }
+
+    pub fn focus_previous(&mut self) {
+        if !self.rects.is_empty() {
+            self.index = (self.index + self.rects.len() - 1) % self.rects.len();
+        }
+    }
+
+    pub fn focused_rect(&self) -> Option<Rect> {
+        self.rects.get(self.index).copied()
+    }
+
+    pub fn handle_key(&mut self, key: FocusKey) {
+        match key {
+            FocusKey::Up | FocusKey::Left => self.focus_previous(),
+            FocusKey::Down | FocusKey::Right => self.focus_next(),
+            FocusKey::Activate => {}
         }
     }
 }
@@ -463,6 +572,12 @@ impl MenuModel {
             children,
         };
         UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+    }
+
+    /// Keyboard focus over the menu rows, starting on the selected row.
+    pub fn focus_state(&self, viewport: Vec2) -> FocusState {
+        let rects = self.tree(viewport).interactive_rects(viewport);
+        FocusState::with_index(rects, self.selected)
     }
 }
 
@@ -890,5 +1005,94 @@ mod tests {
         // Out-of-range fractions clamp to the bar.
         assert_eq!(rects(2.0)[2].w, 100.0);
         assert_eq!(rects(-1.0).len(), 2); // no fill rect at all
+    }
+
+    fn menu_model(row_count: usize, selected: usize) -> MenuModel {
+        MenuModel {
+            title: "PAUSED".into(),
+            subtitle: "PROLOGUE".into(),
+            rows: (0..row_count)
+                .map(|index| MenuRow {
+                    label: format!("ROW {index}"),
+                    value: String::new(),
+                    enabled: true,
+                })
+                .collect(),
+            selected,
+            footer: "ESC RESUME".into(),
+        }
+    }
+
+    #[test]
+    fn hit_test_matches_rows_and_ignores_panels() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let tree = menu_model(3, 0).tree(viewport);
+        let rows = tree.interactive_rects(viewport);
+        assert_eq!(rows.len(), 3);
+
+        let centre = Vec2::new(rows[1].x + rows[1].w * 0.5, rows[1].y + rows[1].h * 0.5);
+        assert_eq!(tree.hit_test(viewport, centre), Some(rows[1]));
+
+        // Inside the panel but in the gap above the first row: panels are not
+        // interactive, so nothing is hit.
+        let gap = Vec2::new(rows[0].x + 1.0, rows[0].y - 5.0);
+        assert_eq!(tree.hit_test(viewport, gap), None);
+
+        // Far outside the panel.
+        assert_eq!(tree.hit_test(viewport, Vec2::new(0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn focus_navigation_wraps_in_both_directions() {
+        let rects = vec![
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(0.0, 20.0, 10.0, 10.0),
+            Rect::new(0.0, 40.0, 10.0, 10.0),
+        ];
+        let mut focus = FocusState::new(rects.clone());
+        assert_eq!(focus.focused_rect(), Some(rects[0]));
+
+        focus.focus_previous();
+        assert_eq!(focus.index, 2);
+        focus.focus_next();
+        assert_eq!(focus.index, 0);
+
+        focus.handle_key(FocusKey::Down);
+        assert_eq!(focus.index, 1);
+        focus.handle_key(FocusKey::Up);
+        assert_eq!(focus.index, 0);
+        focus.handle_key(FocusKey::Left);
+        assert_eq!(focus.index, 2);
+        focus.handle_key(FocusKey::Right);
+        assert_eq!(focus.index, 0);
+        focus.handle_key(FocusKey::Activate);
+        assert_eq!(focus.index, 0);
+
+        let mut empty = FocusState::default();
+        empty.focus_next();
+        empty.focus_previous();
+        assert_eq!(empty.focused_rect(), None);
+    }
+
+    #[test]
+    fn focus_state_starts_on_the_selected_row() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let model = menu_model(4, 2);
+        let rows = model.tree(viewport).interactive_rects(viewport);
+        let focus = model.focus_state(viewport);
+        assert_eq!(focus.index, 2);
+        assert_eq!(focus.focused_rect(), Some(rows[2]));
+    }
+
+    #[test]
+    fn interactive_rect_count_matches_menu_rows() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        for row_count in [1usize, 3, 6] {
+            let model = menu_model(row_count, 0);
+            assert_eq!(
+                model.tree(viewport).interactive_rects(viewport).len(),
+                model.rows.len()
+            );
+        }
     }
 }
