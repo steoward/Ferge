@@ -533,8 +533,8 @@ impl GpuDeferred {
             gl::glGenFramebuffers(1, &mut framebuffer);
             gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             let albedo = create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
-            let normal = create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
-            let position = create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
+            let normal = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
+            let position = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
             let depth = create_depth_texture(width, height);
             for (index, texture) in [albedo, normal, position].into_iter().enumerate() {
                 gl::glFramebufferTexture2D(
