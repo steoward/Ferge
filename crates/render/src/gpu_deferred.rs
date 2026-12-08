@@ -36,6 +36,9 @@ const GL_RGBA16F: i32 = 0x881A;
 const GL_RGBA32F: i32 = 0x8814;
 const GL_FLOAT: u32 = 0x1406;
 const GL_TEXTURE0: u32 = 0x84C0;
+const GL_TEXTURE_CUBE_MAP: u32 = 0x8513;
+const GL_TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
+const GL_TEXTURE_WRAP_R: u32 = 0x8072;
 
 const GEOMETRY_VERTEX: &str = r#"#version 130
 in vec3 in_position;
@@ -149,6 +152,11 @@ uniform sampler2D u_spot_shadow_map;
 uniform mat4 u_spot_light_vp;
 uniform float u_spot_shadow_bias;
 uniform vec2 u_spot_shadow_inv_size;
+uniform samplerCube u_point_shadow_cube;
+uniform vec3 u_point_shadow_pos;
+uniform mat4 u_point_shadow_faces[6];
+uniform float u_point_shadow_bias;
+uniform int u_point_shadow_enabled;
 out vec4 fragColor;
 
 float spot_shadow_factor(vec3 world) {
@@ -192,6 +200,17 @@ vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float roughness, 
     vec3 specular = fresnel * (distribution * geometry / max(4.0 * n_dot_l * n_dot_v, 1.0e-4));
     vec3 diffuse = albedo * ((1.0 - metallic) / 3.14159265);
     return (diffuse + specular) * n_dot_l * radiance;
+}
+
+int cube_face_index(vec3 direction) {
+    vec3 magnitude = abs(direction);
+    if (magnitude.x >= magnitude.y && magnitude.x >= magnitude.z) {
+        return direction.x >= 0.0 ? 0 : 1;
+    }
+    if (magnitude.y >= magnitude.z) {
+        return direction.y >= 0.0 ? 2 : 3;
+    }
+    return direction.z >= 0.0 ? 4 : 5;
 }
 
 float shadow_factor(vec3 world) {
@@ -257,7 +276,27 @@ void main() {
             continue;
         }
         float falloff = 1.0 - distance / u_point_light_radius[i];
-        vec3 radiance = u_point_light_color[i] * u_point_light_intensity[i] * falloff * falloff;
+        float point_shadow = 1.0;
+        if (i == 0 && u_point_shadow_enabled == 1) {
+            vec3 offset = world - u_point_shadow_pos;
+            vec3 direction = normalize(offset);
+            vec4 clip = u_point_shadow_faces[cube_face_index(direction)] * vec4(offset, 1.0);
+            float fragment_depth = (clip.z / clip.w) * 0.5 + 0.5;
+            vec3 helper = abs(direction.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+            vec3 tangent = normalize(cross(helper, direction));
+            vec3 bitangent = cross(direction, tangent);
+            float lit = 0.0;
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) {
+                    vec3 sample_dir = normalize(
+                        direction + (tangent * float(x) + bitangent * float(y)) * 0.004);
+                    float stored = texture(u_point_shadow_cube, sample_dir).r;
+                    lit += (fragment_depth - u_point_shadow_bias <= stored) ? 1.0 : 0.0;
+                }
+            }
+            point_shadow = (lit >= 5.0) ? 1.0 : 0.0;
+        }
+        vec3 radiance = u_point_light_color[i] * u_point_light_intensity[i] * falloff * falloff * point_shadow;
         color += shade(normal, view, delta / distance, radiance, albedo, roughness, metallic) * ao;
     }
     for (int i = 0; i < 4; i++) {
@@ -410,6 +449,8 @@ pub struct GpuPointLight {
     pub color: Vec3,
     pub intensity: f32,
     pub radius: f32,
+    /// Whether this light's cube shadow map is rendered and sampled.
+    pub cast_shadows: bool,
 }
 
 /// One dynamic spot light for the GPU lighting pass.
@@ -478,6 +519,10 @@ pub struct GpuDeferred {
     spot_shadow_color: u32,
     spot_shadow_depth: u32,
     spot_shadow_size: i32,
+    point_shadow_framebuffer: u32,
+    point_shadow_color: u32,
+    point_shadow_cube: u32,
+    point_shadow_size: i32,
     bloom_half_framebuffer: u32,
     bloom_half: u32,
     bloom_quarter_framebuffer: u32,
@@ -659,6 +704,62 @@ impl GpuDeferred {
                 return Err(format!("spot shadow framebuffer incomplete ({status:#x})"));
             }
 
+            let point_shadow_size = 256i32;
+            let mut point_shadow_framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut point_shadow_framebuffer);
+            resources.framebuffer(point_shadow_framebuffer);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, point_shadow_framebuffer);
+            let point_shadow_color = create_color_texture(
+                point_shadow_size,
+                point_shadow_size,
+                gl::GL_RGBA as i32,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+            );
+            resources.texture(point_shadow_color);
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                point_shadow_color,
+                0,
+            );
+            gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
+
+            let mut point_shadow_cube = 0u32;
+            gl::glGenTextures(1, &mut point_shadow_cube);
+            resources.texture(point_shadow_cube);
+            gl::glBindTexture(GL_TEXTURE_CUBE_MAP, point_shadow_cube);
+            gl::glTexParameteri(GL_TEXTURE_CUBE_MAP, gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32);
+            gl::glTexParameteri(GL_TEXTURE_CUBE_MAP, gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32);
+            gl::glTexParameteri(GL_TEXTURE_CUBE_MAP, gl::GL_TEXTURE_WRAP_S, gl::GL_CLAMP_TO_EDGE as i32);
+            gl::glTexParameteri(GL_TEXTURE_CUBE_MAP, gl::GL_TEXTURE_WRAP_T, gl::GL_CLAMP_TO_EDGE as i32);
+            gl::glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, gl::GL_CLAMP_TO_EDGE as i32);
+            for face in 0..6 {
+                gl::glTexImage2D(
+                    GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                    0,
+                    GL_DEPTH_COMPONENT24,
+                    point_shadow_size,
+                    point_shadow_size,
+                    0,
+                    GL_DEPTH_COMPONENT,
+                    gl::GL_UNSIGNED_INT,
+                    std::ptr::null(),
+                );
+            }
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X,
+                point_shadow_cube,
+                0,
+            );
+            let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                return Err(format!("point shadow framebuffer incomplete ({status:#x})"));
+            }
+
             let (bloom_half_framebuffer, bloom_half) =
                 create_target(width / 2, height / 2, true, &mut resources)?;
             let (bloom_quarter_framebuffer, bloom_quarter) =
@@ -687,6 +788,10 @@ impl GpuDeferred {
                 spot_shadow_color,
                 spot_shadow_depth,
                 spot_shadow_size,
+                point_shadow_framebuffer,
+                point_shadow_color,
+                point_shadow_cube,
+                point_shadow_size,
                 bloom_half_framebuffer,
                 bloom_half,
                 bloom_quarter_framebuffer,
@@ -828,6 +933,46 @@ impl GpuDeferred {
                 gl::glColorMask(1, 1, 1, 1);
             }
             stage("spot-shadow");
+
+            // -- Point shadow map (cube, first shadow-casting point light) --
+            if let Some(point) = point_lights.iter().find(|light| light.cast_shadows) {
+                let faces =
+                    cube_face_view_projections(point.position, 0.1, point.radius.max(1.0));
+                gl::glBindFramebuffer(GL_FRAMEBUFFER, self.point_shadow_framebuffer);
+                gl::glViewport(0, 0, self.point_shadow_size, self.point_shadow_size);
+                gl::glEnable(gl::GL_DEPTH_TEST);
+                gl::glColorMask(0, 0, 0, 0);
+                gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+                gl::glClearDepth(1.0);
+                self.shadow_program.bind();
+                for (face, matrix) in faces.iter().enumerate() {
+                    gl::glFramebufferTexture2D(
+                        GL_FRAMEBUFFER,
+                        GL_DEPTH_ATTACHMENT,
+                        GL_TEXTURE_CUBE_MAP_POSITIVE_X + face as u32,
+                        self.point_shadow_cube,
+                        0,
+                    );
+                    gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
+                    for object in objects {
+                        if object.vertices.is_empty() || object.indices.is_empty() {
+                            continue;
+                        }
+                        self.shadow_program.set_uniform_mat4("u_light_mvp", matrix);
+                        self.shadow_program.set_uniform_mat4("u_model", &object.model);
+                        bind_vertex_layout(object.vertices);
+                        gl::glDrawElements(
+                            gl::GL_TRIANGLES,
+                            object.indices.len() as i32,
+                            gl::GL_UNSIGNED_INT,
+                            object.indices.as_ptr() as *const _,
+                        );
+                    }
+                    disable_vertex_layout();
+                }
+                gl::glColorMask(1, 1, 1, 1);
+            }
+            stage("point-shadow");
 
             // -- Geometry into the G-buffer --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer);
@@ -981,6 +1126,26 @@ impl GpuDeferred {
                     1.0 / self.spot_shadow_size as f32,
                     1.0 / self.spot_shadow_size as f32,
                 );
+            }
+            if let Some(point) = point_lights.iter().find(|light| light.cast_shadows) {
+                bind_unit(5, self.point_shadow_cube);
+                self.lighting_program.set_uniform_1i("u_point_shadow_cube", 5);
+                self.lighting_program.set_uniform_1i("u_point_shadow_enabled", 1);
+                self.lighting_program.set_uniform_3f(
+                    "u_point_shadow_pos",
+                    point.position.x,
+                    point.position.y,
+                    point.position.z,
+                );
+                let faces =
+                    cube_face_view_projections(point.position, 0.1, point.radius.max(1.0));
+                for (face, matrix) in faces.iter().enumerate() {
+                    self.lighting_program
+                        .set_uniform_mat4(&format!("u_point_shadow_faces[{face}]"), matrix);
+                }
+                self.lighting_program.set_uniform_1f("u_point_shadow_bias", 0.005);
+            } else {
+                self.lighting_program.set_uniform_1i("u_point_shadow_enabled", 0);
             }
             draw_quad(&self.quad);
             stage("lighting");
@@ -1367,6 +1532,8 @@ impl Drop for GpuDeferred {
                 self.shadow_depth,
                 self.spot_shadow_color,
                 self.spot_shadow_depth,
+                self.point_shadow_color,
+                self.point_shadow_cube,
                 self.bloom_half,
                 self.bloom_quarter,
                 self.ldr,
@@ -1378,6 +1545,7 @@ impl Drop for GpuDeferred {
                 self.lighting_framebuffer,
                 self.shadow_framebuffer,
                 self.spot_shadow_framebuffer,
+                self.point_shadow_framebuffer,
                 self.bloom_half_framebuffer,
                 self.bloom_quarter_framebuffer,
                 self.ldr_framebuffer,
