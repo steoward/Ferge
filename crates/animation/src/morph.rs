@@ -1,0 +1,421 @@
+//! Facial morph-target (blend shape) driving.
+//!
+//! RAGE peds carry a large set of `FACIAL_*` morph targets -- one per
+//! expressive movement (jaw open, brow raise, lip corner pull, ...). Each
+//! target stores a per-vertex position delta and contributes
+//! `weight * delta` to the final vertex positions:
+//!
+//! ```text
+//! out_v = base_v + sum_t (weight_t * delta_t,v)
+//! ```
+//!
+//! Visemes -- the mouth shapes that accompany phonemes -- are just named
+//! morph targets, so a phoneme key such as `"AA"` drives the right facial
+//! target through [`VisemeMap`].
+
+use ow_math::Vec3;
+
+/// A single morph target: a name plus one position delta per vertex.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MorphTarget {
+    pub name: String,
+    pub deltas: Vec<Vec3>,
+}
+
+impl MorphTarget {
+    /// Creates a target from a name and one position delta per vertex.
+    pub fn new(name: impl Into<String>, deltas: Vec<Vec3>) -> Self {
+        Self {
+            name: name.into(),
+            deltas,
+        }
+    }
+}
+
+/// Errors returned by [`MorphSet::apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MorphError {
+    /// `out` has a different vertex count than `base`.
+    OutputLength { expected: usize, actual: usize },
+    /// A weighted target's delta buffer has a different vertex count than
+    /// `base`.
+    DeltaLength {
+        target: usize,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl std::fmt::Display for MorphError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MorphError::OutputLength { expected, actual } => {
+                write!(f, "output buffer has {actual} vertices, expected {expected}")
+            }
+            MorphError::DeltaLength {
+                target,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "morph target {target} has {actual} deltas, expected {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MorphError {}
+
+/// A collection of morph targets with one weight each.
+///
+/// Weights are always kept in `0..=1`; targets start at weight zero.
+#[derive(Debug, Clone, Default)]
+pub struct MorphSet {
+    targets: Vec<MorphTarget>,
+    weights: Vec<f32>,
+}
+
+impl MorphSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a target, replacing an existing target with the same name.
+    ///
+    /// A newly added target starts at weight zero; replacement keeps the
+    /// current weight.
+    pub fn add_target(&mut self, target: MorphTarget) {
+        if let Some(index) = self.index_of(&target.name) {
+            self.targets[index] = target;
+        } else {
+            self.targets.push(target);
+            self.weights.push(0.0);
+        }
+    }
+
+    /// Sets a target's weight, clamped to `0..=1`.
+    ///
+    /// Unknown target names are a no-op.
+    pub fn set_weight(&mut self, name: &str, weight: f32) {
+        if let Some(index) = self.index_of(name) {
+            // `f32::clamp` propagates NaN; collapse it to zero so a bad input
+            // cannot poison the whole blend.
+            self.weights[index] = if weight.is_nan() {
+                0.0
+            } else {
+                weight.clamp(0.0, 1.0)
+            };
+        }
+    }
+
+    /// A target's current weight, or `0.0` when the name is unknown.
+    pub fn weight(&self, name: &str) -> f32 {
+        self.index_of(name).map_or(0.0, |index| self.weights[index])
+    }
+
+    /// The names of all targets, in insertion order.
+    pub fn target_names(&self) -> Vec<&str> {
+        self.targets.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    /// Writes `base + sum(weight * delta)` into `out`.
+    ///
+    /// Returns [`MorphError::OutputLength`] when `out` and `base` have
+    /// different lengths, or [`MorphError::DeltaLength`] when a weighted
+    /// target's delta buffer does not match `base`. On error `out` is left
+    /// untouched: all lengths are validated before anything is written.
+    pub fn apply(&self, base: &[Vec3], out: &mut [Vec3]) -> Result<(), MorphError> {
+        if out.len() != base.len() {
+            return Err(MorphError::OutputLength {
+                expected: base.len(),
+                actual: out.len(),
+            });
+        }
+
+        for (index, target) in self.targets.iter().enumerate() {
+            if self.weights[index] == 0.0 {
+                continue;
+            }
+            if target.deltas.len() != base.len() {
+                return Err(MorphError::DeltaLength {
+                    target: index,
+                    expected: base.len(),
+                    actual: target.deltas.len(),
+                });
+            }
+        }
+
+        out.copy_from_slice(base);
+        for (index, target) in self.targets.iter().enumerate() {
+            let weight = self.weights[index];
+            if weight == 0.0 {
+                continue;
+            }
+            for (vertex, delta) in out.iter_mut().zip(&target.deltas) {
+                *vertex += *delta * weight;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rescales the weights so they sum to one.
+    ///
+    /// A set whose weights are all zero (or not finite) is left untouched:
+    /// there is no shape to normalise towards and dividing by zero would
+    /// poison the weights with NaNs.
+    pub fn normalize_weights(&mut self) {
+        let sum: f32 = self.weights.iter().sum();
+        if !sum.is_finite() || sum <= 0.0 {
+            return;
+        }
+        let inv = 1.0 / sum;
+        for weight in &mut self.weights {
+            *weight = (*weight * inv).clamp(0.0, 1.0);
+        }
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.targets.iter().position(|target| target.name == name)
+    }
+}
+
+/// Maps phoneme keys to facial morph target names.
+///
+/// The conventional viseme set is `AA`, `E`, `IH`, `OH` and `U`, but any key
+/// can be registered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VisemeMap {
+    entries: Vec<(String, String)>,
+}
+
+impl VisemeMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a map from `(phoneme, target name)` pairs.
+    ///
+    /// Later pairs win when a key is repeated.
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut map = Self::new();
+        for (key, target) in pairs {
+            map.insert(key, target);
+        }
+        map
+    }
+
+    /// Registers `target` for `key`, replacing any previous binding.
+    pub fn insert(&mut self, key: impl Into<String>, target: impl Into<String>) {
+        let key = key.into();
+        let target = target.into();
+        if let Some(entry) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            entry.1 = target;
+        } else {
+            self.entries.push((key, target));
+        }
+    }
+
+    /// The target name bound to `key`, if any.
+    pub fn target(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, target)| target.as_str())
+    }
+
+    /// Drives the morph target bound to `key` with `weight`.
+    ///
+    /// Unknown keys, and bindings whose target is not present in `set`, are
+    /// no-ops. Returns `true` when a weight was assigned.
+    pub fn apply_viseme(&self, set: &mut MorphSet, key: &str, weight: f32) -> bool {
+        let Some(target) = self.target(key) else {
+            return false;
+        };
+        if set.index_of(target).is_none() {
+            return false;
+        }
+        set.set_weight(target, weight);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(name: &str, deltas: &[Vec3]) -> MorphTarget {
+        MorphTarget::new(name, deltas.to_vec())
+    }
+
+    fn set_with(name: &str, deltas: &[Vec3]) -> MorphSet {
+        let mut set = MorphSet::new();
+        set.add_target(target(name, deltas));
+        set
+    }
+
+    #[test]
+    fn full_weight_applies_exactly_the_delta() {
+        let base = vec![Vec3::new(1.0, 2.0, 3.0), Vec3::new(-1.0, 0.5, 0.0)];
+        let delta = vec![Vec3::new(0.0, 1.0, -2.0), Vec3::new(0.5, -0.5, 1.0)];
+        let mut set = set_with("FACIAL_JAW_OPEN", &delta);
+        set.set_weight("FACIAL_JAW_OPEN", 1.0);
+
+        let mut out = vec![Vec3::ZERO; base.len()];
+        set.apply(&base, &mut out).unwrap();
+
+        assert_eq!(out, vec![base[0] + delta[0], base[1] + delta[1]]);
+    }
+
+    #[test]
+    fn half_weight_applies_half_the_delta() {
+        let base = vec![Vec3::new(2.0, 4.0, 6.0)];
+        let delta = vec![Vec3::new(2.0, -4.0, 8.0)];
+        let mut set = set_with("FACIAL_BROW_RAISE", &delta);
+        set.set_weight("FACIAL_BROW_RAISE", 0.5);
+
+        let mut out = vec![Vec3::ZERO; 1];
+        set.apply(&base, &mut out).unwrap();
+
+        assert_eq!(out[0], Vec3::new(3.0, 2.0, 10.0));
+    }
+
+    #[test]
+    fn two_targets_accumulate() {
+        let base = vec![Vec3::ZERO];
+        let mut set = MorphSet::new();
+        set.add_target(target("FACIAL_SMILE_LEFT", &[Vec3::new(2.0, 0.0, 0.0)]));
+        set.add_target(target("FACIAL_SMILE_RIGHT", &[Vec3::new(0.0, 4.0, 0.0)]));
+        set.set_weight("FACIAL_SMILE_LEFT", 0.5);
+        set.set_weight("FACIAL_SMILE_RIGHT", 0.25);
+
+        let mut out = vec![Vec3::ZERO; 1];
+        set.apply(&base, &mut out).unwrap();
+
+        assert_eq!(out[0], Vec3::new(1.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn weights_clamp_to_unit_range() {
+        let mut set = set_with("FACIAL_SMILE", &[Vec3::ONE]);
+
+        set.set_weight("FACIAL_SMILE", 2.5);
+        assert_eq!(set.weight("FACIAL_SMILE"), 1.0);
+
+        set.set_weight("FACIAL_SMILE", -3.0);
+        assert_eq!(set.weight("FACIAL_SMILE"), 0.0);
+
+        set.set_weight("FACIAL_SMILE", f32::NAN);
+        assert_eq!(set.weight("FACIAL_SMILE"), 0.0);
+    }
+
+    #[test]
+    fn mismatched_out_length_is_rejected() {
+        let base = vec![Vec3::ZERO; 2];
+        let mut set = set_with("FACIAL_BLINK", &[Vec3::ONE, Vec3::ONE]);
+        set.set_weight("FACIAL_BLINK", 1.0);
+
+        let mut out = vec![Vec3::ZERO; 3];
+        let err = set.apply(&base, &mut out).unwrap_err();
+
+        assert_eq!(
+            err,
+            MorphError::OutputLength {
+                expected: 2,
+                actual: 3
+            }
+        );
+        assert_eq!(out, vec![Vec3::ZERO; 3]);
+    }
+
+    #[test]
+    fn mismatched_delta_length_is_rejected() {
+        let base = vec![Vec3::ZERO; 2];
+        let mut set = set_with("FACIAL_BROKEN", &[Vec3::ONE]);
+        set.set_weight("FACIAL_BROKEN", 1.0);
+
+        let mut out = vec![Vec3::ZERO; 2];
+        let err = set.apply(&base, &mut out).unwrap_err();
+
+        assert_eq!(
+            err,
+            MorphError::DeltaLength {
+                target: 0,
+                expected: 2,
+                actual: 1
+            }
+        );
+        assert_eq!(out, vec![Vec3::ZERO; 2]);
+    }
+
+    #[test]
+    fn unknown_names_are_no_ops() {
+        let mut set = set_with("FACIAL_SMILE", &[Vec3::ONE]);
+
+        set.set_weight("FACIAL_DOES_NOT_EXIST", 1.0);
+        assert_eq!(set.weight("FACIAL_DOES_NOT_EXIST"), 0.0);
+        assert_eq!(set.weight("FACIAL_SMILE"), 0.0);
+        assert_eq!(set.target_names(), vec!["FACIAL_SMILE"]);
+    }
+
+    #[test]
+    fn viseme_mapping_drives_the_bound_target() {
+        let mut set = MorphSet::new();
+        set.add_target(target("FACIAL_MOUTH_AA", &[Vec3::new(0.0, -1.0, 0.0)]));
+        set.add_target(target("FACIAL_MOUTH_U", &[Vec3::new(0.0, 0.0, 1.0)]));
+        let map = VisemeMap::from_pairs([
+            ("AA", "FACIAL_MOUTH_AA"),
+            ("E", "FACIAL_MOUTH_E"),
+            ("U", "FACIAL_MOUTH_U"),
+        ]);
+
+        assert!(map.apply_viseme(&mut set, "AA", 0.75));
+        assert_eq!(set.weight("FACIAL_MOUTH_AA"), 0.75);
+        assert_eq!(set.weight("FACIAL_MOUTH_U"), 0.0);
+
+        assert!(map.apply_viseme(&mut set, "U", 2.0));
+        assert_eq!(set.weight("FACIAL_MOUTH_U"), 1.0);
+
+        // Unmapped key and mapped-but-missing target are both no-ops.
+        assert!(!map.apply_viseme(&mut set, "OH", 1.0));
+        assert!(!map.apply_viseme(&mut set, "E", 1.0));
+    }
+
+    #[test]
+    fn apply_leaves_base_untouched() {
+        let base = vec![Vec3::new(1.0, 2.0, 3.0)];
+        let original = base.clone();
+        let mut set = set_with("FACIAL_JAW_DROP", &[Vec3::new(0.0, -2.0, 1.0)]);
+        set.set_weight("FACIAL_JAW_DROP", 0.5);
+
+        let mut out = vec![Vec3::ZERO; 1];
+        set.apply(&base, &mut out).unwrap();
+
+        assert_eq!(base, original);
+        assert_ne!(out[0], base[0]);
+    }
+
+    #[test]
+    fn normalize_weights_makes_them_sum_to_one() {
+        let mut set = MorphSet::new();
+        set.add_target(target("A", &[Vec3::ONE]));
+        set.add_target(target("B", &[Vec3::ONE]));
+        set.set_weight("A", 0.6);
+        set.set_weight("B", 0.2);
+
+        set.normalize_weights();
+
+        assert!((set.weight("A") - 0.75).abs() < 1e-6);
+        assert!((set.weight("B") - 0.25).abs() < 1e-6);
+
+        // An all-zero set stays zero instead of dividing by zero.
+        let mut empty = MorphSet::new();
+        empty.add_target(target("A", &[Vec3::ONE]));
+        empty.normalize_weights();
+        assert_eq!(empty.weight("A"), 0.0);
+    }
+}
