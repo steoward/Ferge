@@ -246,9 +246,14 @@ impl Renderer {
         // Optional GPU deferred path: the same opaque scene through the
         // G-buffer/lighting/post pipeline in `ow-render::gpu_deferred`.
         if self.use_gpu_deferred {
+            unsafe {
+                gl::glViewport(0, 0, self.width, self.height);
+                gl::glClearColor(p.clear_color.x, p.clear_color.y, p.clear_color.z, 1.0);
+                gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
+                self.draw_sky(&proj, &view, env);
+            }
             if let Some(gpu) = self.gpu_deferred.as_ref() {
                 {
-                    let trace_started = std::time::Instant::now();
                     let identity = Mat4::IDENTITY;
                     let mut objects: Vec<GpuObject> =
                         Vec::with_capacity(6 + self.dyn_textured.ranges.len());
@@ -295,17 +300,10 @@ impl Renderer {
                         }
                     }
 
-                    unsafe {
-                        gl::glViewport(0, 0, self.width, self.height);
-                        gl::glClearColor(p.clear_color.x, p.clear_color.y, p.clear_color.z, 1.0);
-                        gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
-                    }
                     let light_direction = -p.sun_dir;
                     let light_color = p.sun_color * p.sun_intensity;
                     let background =
                         Vec3::new(p.clear_color.x, p.clear_color.y, p.clear_color.z);
-                    let build_elapsed = trace_started.elapsed();
-                    let draw_started = std::time::Instant::now();
                     gpu.render_with_bounds(
                         &objects,
                         &view,
@@ -316,19 +314,19 @@ impl Renderer {
                         background,
                         self.scene_bounds,
                     );
-                    if std::env::var_os("FERGE_GPU_TRACE").is_some() {
-                        eprintln!(
-                            "[GPU-TRACE] objects={} build={:?} draw={:?}",
-                            objects.len(),
-                            build_elapsed,
-                            draw_started.elapsed()
-                        );
-                    }
                     self.draw_calls += objects.len() as u32;
                     self.triangles += objects
                         .iter()
                         .map(|object| object.indices.len() as u32 / 3)
                         .sum::<u32>();
+                }
+                unsafe {
+                    self.pbr.bind();
+                    self.draw_ground_shadows(&proj, &view);
+                    self.draw_emissive();
+                    self.draw_particles();
+                    gl::glDepthMask(1);
+                    GlProgram::unbind();
                 }
                 return;
             }
@@ -340,26 +338,7 @@ impl Renderer {
             gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
 
             // ---- Sky dome ----
-            gl::glDisable(gl::GL_CULL_FACE);
-            gl::glDepthMask(0);
-            self.sky.bind();
-            let mut view_no_trans = view;
-            view_no_trans.m[12] = 0.0;
-            view_no_trans.m[13] = 0.0;
-            view_no_trans.m[14] = 0.0;
-            self.sky.set_uniform_mat4("u_view_no_trans", &view_no_trans);
-            self.sky.set_uniform_mat4("u_proj", &proj);
-            self.sky.set_uniform_vec3("u_sun_dir", p.sun_dir);
-            self.sky.set_uniform_vec3("u_sun_color", p.sun_color);
-            self.sky.set_uniform_1i("u_env_mode", env as i32);
-            draw_mesh(&self.sky_verts, &self.sky_indices);
-            self.draw_calls += 1;
-
-            gl::glDepthMask(1);
-            gl::glEnable(gl::GL_DEPTH_TEST);
-            gl::glDepthFunc(gl::GL_LEQUAL);
-            gl::glEnable(gl::GL_CULL_FACE);
-            gl::glCullFace(gl::GL_BACK);
+            self.draw_sky(&proj, &view, env);
 
             // ---- PBR ----
             self.pbr.bind();
@@ -410,19 +389,7 @@ impl Renderer {
             }
 
             // ---- Ground contact shadows (blended, no depth write) ----
-            self.shadow.bind();
-            self.shadow.set_uniform_mat4("u_proj", &proj);
-            self.shadow.set_uniform_mat4("u_view", &view);
-            self.shadow.set_uniform_1f("u_shadow_intensity", 0.78);
-            gl::glEnable(gl::GL_BLEND);
-            gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-            gl::glDepthMask(0);
-            self.shadow.set_uniform_1i("u_shadow_type", 0);
-            self.shadow.set_uniform_mat4("u_model", &Mat4::IDENTITY);
-            draw_mesh(&self.shadow_verts, &self.shadow_indices);
-            self.draw_calls += 1;
-            gl::glDepthMask(1);
-            gl::glDisable(gl::GL_BLEND);
+            self.draw_ground_shadows(&proj, &view);
 
             // ---- Actors (characters, vehicles) ----
             self.pbr.bind();
@@ -445,42 +412,96 @@ impl Renderer {
             }
 
             // ---- Emissive (C4 LED, headlights, muzzle flashes) ----
-            if !self.dyn_emissive.is_empty() {
-                gl::glDisable(gl::GL_CULL_FACE);
-                self.pbr.set_uniform_1i("u_has_texture", 0);
-                self.pbr.set_uniform_1f("u_metallic", 0.0);
-                self.pbr.set_uniform_1f("u_roughness", 0.25);
-                self.pbr.set_uniform_3f("u_emissive", 2.4, 2.3, 2.1);
-                draw_mesh(&self.dyn_emissive.verts, &self.dyn_emissive.indices);
-                self.draw_calls += 1;
-                self.triangles += self.dyn_emissive.indices.len() as u32 / 3;
-                self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
-                gl::glEnable(gl::GL_CULL_FACE);
-            }
+            self.draw_emissive();
 
             // ---- Blended particles + snow (depth-tested, no depth write) ----
-            if !self.dyn_particles.is_empty() {
-                gl::glDisable(gl::GL_CULL_FACE);
-                gl::glEnable(gl::GL_BLEND);
-                gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-                gl::glDepthMask(0);
-                self.pbr.set_uniform_1i("u_has_texture", 0);
-                self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
-                self.pbr.set_uniform_1f("u_metallic", 0.0);
-                self.pbr.set_uniform_1f("u_roughness", 0.95);
-                self.pbr.set_uniform_3f("u_emissive", 0.45, 0.45, 0.48);
-                draw_mesh(&self.dyn_particles.verts, &self.dyn_particles.indices);
-                self.draw_calls += 1;
-                self.triangles += self.dyn_particles.indices.len() as u32 / 3;
-                self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
-                gl::glDepthMask(1);
-                gl::glDisable(gl::GL_BLEND);
-                gl::glEnable(gl::GL_CULL_FACE);
-            }
+            self.draw_particles();
 
             gl::glDepthMask(1);
             GlProgram::unbind();
         }
+    }
+
+    /// Blended, depth-tested particles and snow.
+    unsafe fn draw_particles(&mut self) {
+        if self.dyn_particles.is_empty() {
+            return;
+        }
+        gl::glDisable(gl::GL_CULL_FACE);
+        gl::glEnable(gl::GL_BLEND);
+        gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+        gl::glDepthMask(0);
+        self.pbr.set_uniform_1i("u_has_texture", 0);
+        self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
+        self.pbr.set_uniform_1f("u_metallic", 0.0);
+        self.pbr.set_uniform_1f("u_roughness", 0.95);
+        self.pbr.set_uniform_3f("u_emissive", 0.45, 0.45, 0.48);
+        draw_mesh(&self.dyn_particles.verts, &self.dyn_particles.indices);
+        self.draw_calls += 1;
+        self.triangles += self.dyn_particles.indices.len() as u32 / 3;
+        self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+        gl::glDepthMask(1);
+        gl::glDisable(gl::GL_BLEND);
+        gl::glEnable(gl::GL_CULL_FACE);
+    }
+
+    /// Unlit additive geometry (C4 LED, headlights, muzzle flashes).
+    unsafe fn draw_emissive(&mut self) {
+        if self.dyn_emissive.is_empty() {
+            return;
+        }
+        gl::glDisable(gl::GL_CULL_FACE);
+        self.pbr.set_uniform_1i("u_has_texture", 0);
+        self.pbr.set_uniform_1f("u_metallic", 0.0);
+        self.pbr.set_uniform_1f("u_roughness", 0.25);
+        self.pbr.set_uniform_3f("u_emissive", 2.4, 2.3, 2.1);
+        draw_mesh(&self.dyn_emissive.verts, &self.dyn_emissive.indices);
+        self.draw_calls += 1;
+        self.triangles += self.dyn_emissive.indices.len() as u32 / 3;
+        self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+        gl::glEnable(gl::GL_CULL_FACE);
+    }
+
+    /// Soft ground-contact blobs under the actors.
+    unsafe fn draw_ground_shadows(&mut self, proj: &Mat4, view: &Mat4) {
+        self.shadow.bind();
+        self.shadow.set_uniform_mat4("u_proj", proj);
+        self.shadow.set_uniform_mat4("u_view", view);
+        self.shadow.set_uniform_1f("u_shadow_intensity", 0.78);
+        gl::glEnable(gl::GL_BLEND);
+        gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+        gl::glDepthMask(0);
+        self.shadow.set_uniform_1i("u_shadow_type", 0);
+        self.shadow.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+        draw_mesh(&self.shadow_verts, &self.shadow_indices);
+        self.draw_calls += 1;
+        gl::glDepthMask(1);
+        gl::glDisable(gl::GL_BLEND);
+    }
+
+    /// Sky dome gradient, drawn before the opaque scene.
+    unsafe fn draw_sky(&mut self, proj: &Mat4, view: &Mat4, env: Env) {
+        let p = env.params();
+        gl::glDisable(gl::GL_CULL_FACE);
+        gl::glDepthMask(0);
+        self.sky.bind();
+        let mut view_no_trans = *view;
+        view_no_trans.m[12] = 0.0;
+        view_no_trans.m[13] = 0.0;
+        view_no_trans.m[14] = 0.0;
+        self.sky.set_uniform_mat4("u_view_no_trans", &view_no_trans);
+        self.sky.set_uniform_mat4("u_proj", proj);
+        self.sky.set_uniform_vec3("u_sun_dir", p.sun_dir);
+        self.sky.set_uniform_vec3("u_sun_color", p.sun_color);
+        self.sky.set_uniform_1i("u_env_mode", env as i32);
+        draw_mesh(&self.sky_verts, &self.sky_indices);
+        self.draw_calls += 1;
+
+        gl::glDepthMask(1);
+        gl::glEnable(gl::GL_DEPTH_TEST);
+        gl::glDepthFunc(gl::GL_LEQUAL);
+        gl::glEnable(gl::GL_CULL_FACE);
+        gl::glCullFace(gl::GL_BACK);
     }
 
     /// Draws camera-facing snow flakes as soft quads in the blended pass.

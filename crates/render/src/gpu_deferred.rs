@@ -21,6 +21,8 @@ use crate::mesh::Vertex;
 
 // Framebuffer / texture constants (core GL 3.x values).
 const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
 const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
@@ -130,7 +132,7 @@ float ambient_occlusion(vec3 origin, vec3 normal) {
 void main() {
     vec4 position = texture(u_position, v_uv);
     if (position.a < 0.5) {
-        fragColor = vec4(u_background, 1.0);
+        fragColor = vec4(u_background, 0.0);
         return;
     }
     vec3 albedo = texture(u_albedo, v_uv).rgb;
@@ -159,9 +161,10 @@ void main() {
     vec3 color = texture(u_hdr, v_uv).rgb
         + 0.6 * texture(u_bloom_half, v_uv).rgb
         + 0.6 * texture(u_bloom_quarter, v_uv).rgb;
+    float alpha = texture(u_hdr, v_uv).a;
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
-    fragColor = vec4(color, 1.0);
+    fragColor = vec4(color, alpha);
 }
 "#;
 
@@ -220,7 +223,7 @@ void main() {
     float lo = min(min(luma(left), luma(right)), min(luma(up), luma(down)));
     float hi = max(max(luma(left), luma(right)), max(luma(up), luma(down)));
     if (hi - lo > 0.12) {
-        fragColor = vec4((left + right + up + down + center.rgb) * 0.2, 1.0);
+        fragColor = vec4((left + right + up + down + center.rgb) * 0.2, center.a);
     } else {
         fragColor = center;
     }
@@ -466,7 +469,7 @@ impl GpuDeferred {
         bounds: (Vec3, Vec3),
     ) {
         let view_projection = *projection * *view;
-        let trace = std::env::var_os("FERGE_GPU_TRACE").is_some();
+        let trace = trace_enabled();
         let mut mark = std::time::Instant::now();
         let mut stage = |name: &str| {
             if trace {
@@ -614,11 +617,25 @@ impl GpuDeferred {
             draw_quad(&self.quad);
             stage("post");
 
-            // -- FXAA to the default framebuffer --
+            // -- Copy depth for forward overlays, then FXAA over the image --
+            gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, self.framebuffer);
+            gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            gl::glBlitFramebuffer(
+                0,
+                0,
+                self.width,
+                self.height,
+                0,
+                0,
+                self.width,
+                self.height,
+                gl::GL_DEPTH_BUFFER_BIT,
+                gl::GL_NEAREST,
+            );
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             gl::glViewport(0, 0, self.width, self.height);
-            gl::glClearColor(0.0, 0.0, 0.0, 1.0);
-            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+            gl::glEnable(gl::GL_BLEND);
+            gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
             self.fxaa_program.bind();
             bind_unit(0, self.ldr);
             self.fxaa_program.set_uniform_1i("u_source", 0);
@@ -628,6 +645,7 @@ impl GpuDeferred {
                 1.0 / self.height as f32,
             );
             draw_quad(&self.quad);
+            gl::glDisable(gl::GL_BLEND);
             stage("fxaa");
         }
     }
@@ -653,6 +671,13 @@ impl GpuDeferred {
         }
         pixel
     }
+}
+
+/// Whether per-stage GPU timing is requested (cached once per process).
+fn trace_enabled() -> bool {
+    use std::sync::OnceLock;
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("FERGE_GPU_TRACE").is_some())
 }
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.

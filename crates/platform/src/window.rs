@@ -2066,7 +2066,9 @@ pub mod gl {
 
     pub type PfnGlGenerateMipmap = unsafe extern "system" fn(u32);
     pub type PfnGlDrawBuffers = unsafe extern "system" fn(i32, *const u32);
-
+    pub type PfnGlBlitFramebuffer = unsafe extern "system" fn(
+        i32, i32, i32, i32, i32, i32, i32, i32, u32, u32,
+    );
     pub unsafe fn glCreateShader(shader_type: u32) -> u32 {
         let ptr = get_proc_address("glCreateShader");
         if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
@@ -2462,6 +2464,28 @@ pub mod gl {
         if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
             let func: PfnGlDrawBuffers = std::mem::transmute(ptr);
             func(n, bufs);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn glBlitFramebuffer(
+        src_x0: i32,
+        src_y0: i32,
+        src_x1: i32,
+        src_y1: i32,
+        dst_x0: i32,
+        dst_y0: i32,
+        dst_x1: i32,
+        dst_y1: i32,
+        mask: u32,
+        filter: u32,
+    ) {
+        let ptr = get_proc_address("glBlitFramebuffer");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlBlitFramebuffer = std::mem::transmute(ptr);
+            func(
+                src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter,
+            );
         }
     }
 
