@@ -294,8 +294,13 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         if self.key.is_empty() {
             return None;
         }
+        // Never reuse a (key, nonce) pair: stop at the sequence limit instead
+        // of wrapping. A rekey installs a fresh key and resets the counter.
+        if self.send_sequence == u32::MAX {
+            return None;
+        }
         let sequence = self.send_sequence;
-        self.send_sequence = self.send_sequence.wrapping_add(1);
+        self.send_sequence += 1;
         let epoch = self.epoch;
         let nonce = nonce_for(self.role, epoch, sequence);
         let aad = aad_for(self.session_id, epoch, sequence);
@@ -444,7 +449,9 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     }
                     TAG_PONG => {}
                     TAG_REKEY => {
-                        if self.state == State::Established {
+                        // Ignore duplicates and delayed REKEYs from an older
+                        // epoch; only the current epoch may rotate the key.
+                        if self.state == State::Established && epoch == self.epoch {
                             self.rotate();
                         }
                     }
@@ -555,16 +562,35 @@ pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     aead: A,
     key_exchange: K,
     sessions: std::collections::BTreeMap<u32, Session<A, K>>,
+    max_sessions: usize,
 }
+
+/// Default cap on concurrent sessions held by a [`SessionTable`].
+pub const DEFAULT_MAX_SESSIONS: usize = 64;
 
 impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     pub fn new(config: SessionConfig, aead: A, key_exchange: K) -> Self {
+        Self::with_capacity(config, aead, key_exchange, DEFAULT_MAX_SESSIONS)
+    }
+
+    /// Builds a table that holds at most `max_sessions` sessions.
+    pub fn with_capacity(
+        config: SessionConfig,
+        aead: A,
+        key_exchange: K,
+        max_sessions: usize,
+    ) -> Self {
         Self {
             config,
             aead,
             key_exchange,
             sessions: std::collections::BTreeMap::new(),
+            max_sessions,
         }
+    }
+
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions
     }
 
     pub fn len(&self) -> usize {
@@ -600,12 +626,30 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
                 self.key_exchange.clone(),
             );
             let outputs = session.receive(message, now);
-            if let Some(session_id) = session.session_id() {
-                for output in outputs {
-                    out.push((session_id, output));
-                }
-                self.sessions.insert(session_id, session);
+            let Some(session_id) = session.session_id() else {
+                return out;
+            };
+            // A colliding id must never replace the session already using it.
+            if self.sessions.contains_key(&session_id) {
+                return out;
             }
+            // Bound the table; make room only by evicting a closed session.
+            if self.sessions.len() >= self.max_sessions {
+                let closed = self
+                    .sessions
+                    .iter()
+                    .find_map(|(&id, session)| session.is_closed().then_some(id));
+                match closed {
+                    Some(id) => {
+                        self.sessions.remove(&id);
+                    }
+                    None => return out,
+                }
+            }
+            for output in outputs {
+                out.push((session_id, output));
+            }
+            self.sessions.insert(session_id, session);
             return out;
         }
         if kind != KIND_SEALED || message.len() < 5 {
@@ -1017,6 +1061,26 @@ mod tests {
         assert!(client.seal(b"after close", now).is_none());
     }
 
+    #[test]
+    fn sequence_exhaustion_stops_sealing_until_a_rekey() {
+        let (_loopback, mut client, _server, now) = establish();
+
+        client.send_sequence = u32::MAX;
+        assert!(client.seal(b"at the limit", now).is_none());
+        assert_eq!(client.send_sequence, u32::MAX, "counter must not wrap");
+
+        // A rekey rotates the key and resets the sequence, restoring sending.
+        client.rotate();
+        assert_eq!(client.send_sequence, 0);
+        assert!(client.seal(b"after rekey", now).is_some());
+
+        // With one sequence left a REKEY announcement still fits.
+        client.send_sequence = u32::MAX - 1;
+        assert!(client.rekey(now).is_some());
+        assert_eq!(client.send_sequence, 0);
+        assert!(client.seal(b"after announced rekey", now).is_some());
+    }
+
     fn first_send(outputs: Vec<(u32, SessionOutput)>) -> Option<(u32, Vec<u8>)> {
         outputs.into_iter().find_map(|(id, output)| match output {
             SessionOutput::Send(message) => Some((id, message)),
@@ -1072,6 +1136,53 @@ mod tests {
             .iter()
             .any(|(_, output)| *output == SessionOutput::TimedOut));
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn session_table_never_exceeds_its_capacity() {
+        let mut table =
+            SessionTable::with_capacity(config(), TestAead, TestKeyExchange::new(7), 4);
+        assert_eq!(table.max_sessions(), 4);
+        let now = 0.0;
+        for seed in 0..32u8 {
+            let mut client = Session::client(config(), TestAead, TestKeyExchange::new(seed));
+            let hello = client.start(now).pop().unwrap();
+            table.handle(&hello, now);
+            assert!(table.len() <= 4, "table grew past its cap");
+        }
+        assert_eq!(table.len(), 4);
+    }
+
+    #[test]
+    fn duplicate_session_id_does_not_replace_the_established_session() {
+        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
+        let now = 0.0;
+        let mut first = Session::client(config(), TestAead, TestKeyExchange::new(10));
+        let hello = first.start(now).pop().unwrap();
+        let (id, welcome) = first_send(table.handle(&hello, now)).expect("welcome");
+        let confirm = first
+            .receive(&welcome, now)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("confirm");
+        table.handle(&confirm, now);
+        assert!(table.is_established(id));
+
+        // Same key material derives the same session id.
+        let mut second = Session::client(config(), TestAead, TestKeyExchange::new(10));
+        let hello = second.start(now).pop().unwrap();
+        assert!(
+            table.handle(&hello, now).is_empty(),
+            "colliding HELLO must be dropped"
+        );
+        assert_eq!(table.len(), 1);
+        assert!(
+            table.is_established(id),
+            "established session must survive"
+        );
     }
 
     #[test]
@@ -1226,5 +1337,24 @@ mod tests {
         assert!(server
             .receive(&frame, now)
             .contains(&SessionOutput::Payload(b"after rotations".to_vec())));
+    }
+
+    #[test]
+    fn rekey_from_old_epoch_rotates_exactly_once() {
+        let (_loopback, mut client, mut server, now) = establish();
+        assert_eq!(server.epoch(), 0);
+
+        // Two distinct REKEY frames sealed under epoch 0 before rotating.
+        let first = client.seal_frame(TAG_REKEY, &[]).unwrap();
+        let second = client.seal_frame(TAG_REKEY, &[]).unwrap();
+
+        server.receive(&first, now);
+        assert_eq!(server.epoch(), 1);
+
+        // The duplicate and the delayed second REKEY are still openable
+        // through the previous epoch's key/window, but must not rotate again.
+        server.receive(&first, now);
+        server.receive(&second, now);
+        assert_eq!(server.epoch(), 1);
     }
 }
