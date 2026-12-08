@@ -933,6 +933,38 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
     println!(
         "  lighting parity (GPU vs software): MAE {mae:.4} over {compared} covered pixels"
     );
+    {
+        let mut max_diff = 0.0f32;
+        let mut max_at = 0usize;
+        for (index, (software_pixel, gpu_pixel)) in
+            software.iter().zip(gpu_lighting.iter()).enumerate()
+        {
+            if software_depth[index] >= 1.0 || gpu_pixel.w < 0.5 {
+                continue;
+            }
+            let diff = (software_pixel.x - gpu_pixel.x)
+                .abs()
+                .max((software_pixel.y - gpu_pixel.y).abs())
+                .max((software_pixel.z - gpu_pixel.z).abs());
+            if diff > max_diff {
+                max_diff = diff;
+                max_at = index;
+            }
+        }
+        let s = software[max_at];
+        let g = gpu_lighting[max_at];
+        println!(
+            "  max diff {max_diff:.4} at ({}, {}): software ({:.4},{:.4},{:.4}) gpu ({:.4},{:.4},{:.4})",
+            max_at % 640,
+            max_at / 640,
+            s.x,
+            s.y,
+            s.z,
+            g.x,
+            g.y,
+            g.z
+        );
+    }
     assert!(
         compared > 10_000,
         "not enough covered pixels to compare: {compared}"
