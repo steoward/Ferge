@@ -385,6 +385,8 @@ pub struct DeferredFrame {
     pub shadow: RwLock<ShadowMap>,
     /// Spot-light shadow map (single perspective map).
     pub spot_shadow: RwLock<ShadowMap>,
+    /// Point-light cube shadow map.
+    pub point_shadow: RwLock<CubeShadowMap>,
     pub gbuffer: RwLock<GBuffer>,
     pub lighting: RwLock<RenderTarget>,
     pub post: RwLock<PostTargets>,
@@ -408,6 +410,7 @@ impl DeferredFrame {
             height,
             shadow: RwLock::new(ShadowMap::new(shadow_map_size)),
             spot_shadow: RwLock::new(ShadowMap::new((shadow_map_size / 2).max(64))),
+            point_shadow: RwLock::new(CubeShadowMap::new((shadow_map_size / 2).max(64))),
             gbuffer: RwLock::new(GBuffer::new(width, height)),
             lighting: RwLock::new(RenderTarget::new(width, height, Vec4::ZERO)),
             post: RwLock::new(PostTargets::new(width, height)),
@@ -597,6 +600,77 @@ impl DeferredFrame {
                 }
             });
         }
+
+        // Point-light cube shadow map: six perspective faces.
+        if let Some(point) = lights
+            .iter()
+            .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Point)
+        {
+            let mut cube = self.point_shadow.write();
+            cube.ensure_size(requested_size.clamp(64, 256));
+            cube.set_position(point.position, 0.1, point.range.max(1.0));
+            for face in 0..6 {
+                self.rasterize_shadow(renderer, &mut cube.faces[face]);
+            }
+        }
+    }
+
+    /// Rasterises every submitted triangle into one shadow map.
+    fn rasterize_shadow(&self, renderer: &Renderer, shadow: &mut ShadowMap) {
+        let light_view_proj = shadow.light_view_proj;
+        let size = shadow.size as usize;
+        renderer.for_each_object(|mesh, _, transform| {
+            let vertices = &mesh.vertex_buffer.vertices;
+            let indices = &mesh.index_buffer.indices;
+            let triangles = if indices.is_empty() {
+                vertices.len() / 3
+            } else {
+                indices.len() / 3
+            };
+            for t in 0..triangles {
+                let (i0, i1, i2) = if indices.is_empty() {
+                    (t * 3, t * 3 + 1, t * 3 + 2)
+                } else {
+                    (
+                        indices[t * 3] as usize,
+                        indices[t * 3 + 1] as usize,
+                        indices[t * 3 + 2] as usize,
+                    )
+                };
+                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+                    continue;
+                }
+                let world = |v: &Vertex| transform.transform_point(v.position);
+                let project = |p: Vec3| -> Option<(Vec3, f32)> {
+                    let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
+                    if clip.w <= 1.0e-5 {
+                        return None;
+                    }
+                    let inv = 1.0 / clip.w;
+                    let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
+                    let depth = (ndc.z + 1.0) * 0.5;
+                    if !(0.0..=1.0).contains(&depth) {
+                        return None;
+                    }
+                    Some((
+                        Vec3::new(
+                            (ndc.x + 1.0) * 0.5 * size as f32,
+                            (1.0 - ndc.y) * 0.5 * size as f32,
+                            depth,
+                        ),
+                        depth,
+                    ))
+                };
+                let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) = (
+                    project(world(&vertices[i0])),
+                    project(world(&vertices[i1])),
+                    project(world(&vertices[i2])),
+                ) else {
+                    continue;
+                };
+                raster_depth_triangle(&mut shadow.depth, size, 0, s0, s1, s2, [d0, d1, d2]);
+            }
+        });
     }
 
     // -- Geometry pass -----------------------------------------------------
@@ -723,6 +797,7 @@ impl DeferredFrame {
         let gbuffer = self.gbuffer.read();
         let shadow = self.shadow.read();
         let spot_shadow = self.spot_shadow.read();
+        let point_shadow = self.point_shadow.read();
         let mut out = self.lighting.write();
         out.clear(Vec4::ZERO);
 
@@ -766,7 +841,16 @@ impl DeferredFrame {
                             continue;
                         }
                         let falloff = 1.0 - distance / light.range;
-                        (delta / distance, falloff * falloff)
+                        let point_factor = if light.cast_shadows {
+                            if point_shadow.is_lit(world + normal * 0.02, light.shadow_bias) {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            1.0
+                        };
+                        (delta / distance, falloff * falloff * point_factor)
                     }
                     LightType::Spot => {
                         let delta = light.position - world;
@@ -1588,6 +1672,37 @@ mod tests {
         assert!(
             spot.is_lit(Vec3::new(0.0, 0.0, 1.0), 0.002),
             "a point between the spot and the quad must be lit"
+        );
+    }
+
+    #[test]
+    fn point_shadow_pass_writes_occluder_depth() {
+        let renderer = scene();
+        renderer.remove_light(0);
+        renderer.add_light(
+            Light::new("point", LightType::Point)
+                .with_position(Vec3::new(0.0, 0.0, 5.0))
+                .with_color(Vec3::ONE)
+                .with_intensity(1.0)
+                .with_range(50.0)
+                .with_shadows(true),
+        );
+        let frame = renderer.deferred_frame();
+        ShadowPass::new(256, 1).execute(&renderer);
+
+        let cube = frame.point_shadow.read();
+        // The quad at z=0 sits 5 m in front of the light, on the -Z face.
+        assert!(
+            cube.faces[5].occluded_fraction() > 0.0,
+            "the -Z face should contain the quad"
+        );
+        assert!(
+            !cube.is_lit(Vec3::new(0.0, 0.0, -1.0), 0.002),
+            "a point behind the quad must be shadowed"
+        );
+        assert!(
+            cube.is_lit(Vec3::new(0.0, 0.0, 1.0), 0.002),
+            "a point between the light and the quad must be lit"
         );
     }
 
