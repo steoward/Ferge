@@ -23,12 +23,12 @@ use ow_asset::loader::LoadedModel;
 use ow_asset::model::{GltfNode, TargetPath};
 use ow_asset::rage::RageGeometry;
 use ow_asset::load_glb;
-use ow_math::{Mat4, Quat, Transform, Vec3, Vec4};
+use ow_math::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
 use ow_render::mesh::Vertex;
 
 use crate::actors::{Actor, ActorState};
 use crate::geom::MeshBuf;
-use crate::render::TexturedBatch;
+use crate::render::{MaterialTextures, TexturedBatch};
 
 /// Per-bone weights in `0..=1`. Used to confine a layer to part of the body.
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +145,11 @@ pub struct SkinnedModel {
     pub base_normals: Vec<Vec3>,
     /// Per-vertex material colour from the source asset (white for GLB).
     pub base_colors: Vec<Vec4>,
+    /// Per-vertex texture coordinates.
+    pub base_uvs: Vec<Vec2>,
+    /// Per-vertex tangent and bitangent, for normal mapping.
+    pub base_tangents: Vec<Vec3>,
+    pub base_bitangents: Vec<Vec3>,
     /// Material slot of each vertex.
     pub vertex_materials: Vec<u16>,
     /// Contiguous index ranges grouped by material: (material, start, count).
@@ -246,6 +251,33 @@ impl SkinnedModel {
         } else {
             vec![Vec3::UP; vertex_count]
         };
+        let uvs_raw = prim
+            .uvs()
+            .and_then(|a| loaded.accessor_f32(a))
+            .unwrap_or_default();
+        let base_uvs: Vec<Vec2> = if uvs_raw.len() >= vertex_count * 2 {
+            uvs_raw
+                .chunks_exact(2)
+                .map(|c| Vec2::new(c[0], c[1]))
+                .collect()
+        } else {
+            vec![Vec2::ZERO; vertex_count]
+        };
+        let tangents_raw = prim
+            .tangents()
+            .and_then(|a| loaded.accessor_f32(a))
+            .unwrap_or_default();
+        let base_tangents: Vec<Vec3> = if tangents_raw.len() >= vertex_count * 4 {
+            tangents_raw
+                .chunks_exact(4)
+                .map(|c| Vec3::new(c[0], c[1], c[2]))
+                .collect()
+        } else {
+            vec![Vec3::RIGHT; vertex_count]
+        };
+        let base_bitangents: Vec<Vec3> = (0..vertex_count)
+            .map(|i| base_normals[i].cross(base_tangents[i]))
+            .collect();
 
         let joints_raw = loaded
             .accessor_joints(prim.joints().ok_or("missing JOINTS_0")?)
@@ -409,6 +441,9 @@ impl SkinnedModel {
             base_positions: base_positions.clone(),
             base_normals,
             base_colors: vec![Vec4::ONE; vertex_count],
+            base_uvs,
+            base_tangents,
+            base_bitangents,
             vertex_materials: vec![0; vertex_count],
             material_ranges: Vec::new(),
             indices,
@@ -447,6 +482,9 @@ impl SkinnedModel {
         let mut base_positions = Vec::new();
         let mut base_normals = Vec::new();
         let mut base_colors = Vec::new();
+        let mut base_uvs = Vec::new();
+        let mut base_tangents = Vec::new();
+        let mut base_bitangents = Vec::new();
         let mut vertex_materials = Vec::new();
         let mut influences = Vec::new();
         let mut indices = Vec::new();
@@ -462,6 +500,10 @@ impl SkinnedModel {
                     vertex.color[3],
                 ));
                 vertex_materials.push(*material);
+                base_uvs.push(vertex.uv0);
+                let tangent = Vec3::new(vertex.tangent.x, vertex.tangent.y, vertex.tangent.z);
+                base_tangents.push(tangent);
+                base_bitangents.push(vertex.normal.cross(tangent) * vertex.tangent.w);
                 let mut influence = VertexInfluences::default();
                 for slot in 0..4 {
                     let weight = vertex.blend_weights[slot];
@@ -509,6 +551,9 @@ impl SkinnedModel {
             base_positions,
             base_normals,
             base_colors,
+            base_uvs,
+            base_tangents,
+            base_bitangents,
             vertex_materials,
             material_ranges,
             indices,
@@ -773,7 +818,7 @@ impl SkinnedModel {
         source: &SkinnedModel,
         source_weights: &[(&str, f32)],
         mapping: &BoneMapping,
-        material_textures: &[u32],
+        material_textures: &[MaterialTextures],
     ) -> bool {
         if !self.retarget_locals(time, source, source_weights, mapping) {
             return false;
@@ -788,11 +833,11 @@ impl SkinnedModel {
         out.indices
             .extend(mesh.indices.iter().map(|index| vertex_base + index));
         for (material, start, count) in &self.material_ranges {
-            let texture = material_textures
+            let textures = material_textures
                 .get(*material as usize)
                 .copied()
-                .unwrap_or(0);
-            out.ranges.push((texture, index_base + start, *count));
+                .unwrap_or_default();
+            out.ranges.push((textures, index_base + start, *count));
         }
 
         self.scratch_mesh = mesh;
@@ -839,8 +884,21 @@ impl SkinnedModel {
                 base_color.z * tint.z,
                 base_color.w * tint.w,
             );
-            out.verts
-                .push(Vertex::new(position).with_normal(normal).with_color(color));
+            let mut rendered = Vertex::new(position)
+                .with_normal(normal)
+                .with_uv(self.base_uvs.get(i).copied().unwrap_or(Vec2::ZERO))
+                .with_color(color);
+            rendered.tangent = self
+                .base_tangents
+                .get(i)
+                .copied()
+                .unwrap_or(Vec3::RIGHT);
+            rendered.bitangent = self
+                .base_bitangents
+                .get(i)
+                .copied()
+                .unwrap_or(Vec3::FORWARD);
+            out.verts.push(rendered);
         }
         out.indices.reserve(self.indices.len());
         out.indices
@@ -1524,6 +1582,11 @@ mod tests {
         }
         println!("gta components: {}", library.gta_components);
         assert!(library.gta_components >= 3);
+        let (diffuse, normal, specular) = library.gta_material_map_counts();
+        println!("gta material maps: diffuse={diffuse} normal={normal} specular={specular}");
+        assert!(diffuse > 0);
+        assert!(normal > 0, "embedded normal maps should be loaded");
+        assert!(specular > 0, "embedded specular maps should be loaded");
 
         let mut out = crate::render::TexturedBatch::default();
         assert!(library.retarget_actor(

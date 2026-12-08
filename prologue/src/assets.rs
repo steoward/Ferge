@@ -70,6 +70,33 @@ pub struct TextureAsset {
     pub source: Option<String>,
 }
 
+/// Material maps of one ped component: diffuse, normal and specular.
+#[derive(Default)]
+pub struct GtaMaterial {
+    pub diffuse: Option<TextureAsset>,
+    pub normal: Option<TextureAsset>,
+    pub specular: Option<TextureAsset>,
+}
+
+impl GtaMaterial {
+    fn upload(&mut self) {
+        for texture in [&mut self.diffuse, &mut self.normal, &mut self.specular]
+            .into_iter()
+            .flatten()
+        {
+            texture.gl_id = upload_texture_gl(&texture.texture, true);
+        }
+    }
+
+    fn gl_textures(&self) -> crate::render::MaterialTextures {
+        crate::render::MaterialTextures {
+            diffuse: self.diffuse.as_ref().map(|t| t.gl_id).unwrap_or(0),
+            normal: self.normal.as_ref().map(|t| t.gl_id).unwrap_or(0),
+            specular: self.specular.as_ref().map(|t| t.gl_id).unwrap_or(0),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Library
 // ---------------------------------------------------------------------------
@@ -151,8 +178,9 @@ pub struct AssetLibrary {
     skinned_character: Option<SkinnedModel>,
     /// Real GTA ped mesh bound to the recovered GTA skeleton.
     gta_character: Option<SkinnedModel>,
-    /// Diffuse textures of the ped components, in material-slot order.
-    gta_materials: Vec<TextureAsset>,
+    /// Diffuse, normal and specular maps of the ped components, in
+    /// material-slot order.
+    gta_materials: Vec<GtaMaterial>,
     /// Mixamo -> GTA bone mapping for retargeting.
     gta_mapping: Option<BoneMapping>,
     /// Number of ped component files that contributed to the GTA body.
@@ -404,46 +432,83 @@ impl AssetLibrary {
                         && name.starts_with(&format!("{prefix}_diff"))
                 })
                 .min();
-            let material = self.gta_materials.len() as u16;
-            let texture = texture_path
-                .and_then(|texture_path| {
-                    let bytes = std::fs::read(&texture_path).ok()?;
-                    let image = RageImage::decode(&bytes).ok()?;
-                    let dictionary = RageTextureDictionary::parse(&image).ok()?;
-                    let (texture, rgba) = dictionary
-                        .textures
-                        .iter()
-                        .find_map(|texture| texture.decode_rgba().map(|rgba| (texture, rgba)))?;
-                    Some(TextureAsset {
+            let mut material = GtaMaterial {
+                diffuse: Some(texture_path
+                    .and_then(|texture_path| {
+                        let bytes = std::fs::read(&texture_path).ok()?;
+                        let image = RageImage::decode(&bytes).ok()?;
+                        let dictionary = RageTextureDictionary::parse(&image).ok()?;
+                        let (texture, rgba) =
+                            dictionary.textures.iter().find_map(|texture| {
+                                texture.decode_rgba().map(|rgba| (texture, rgba))
+                            })?;
+                        Some(TextureAsset {
+                            name: texture
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| format!("{prefix}_diffuse")),
+                            texture: TextureRgba {
+                                width: texture.width as u32,
+                                height: texture.height as u32,
+                                data: rgba,
+                            },
+                            gl_id: 0,
+                            source: Some(texture_path.display().to_string()),
+                        })
+                    })
+                    .unwrap_or_else(|| TextureAsset {
+                        name: format!("{prefix}_fallback"),
+                        texture: TextureRgba {
+                            width: 1,
+                            height: 1,
+                            data: vec![255, 255, 255, 255],
+                        },
+                        gl_id: 0,
+                        source: None,
+                    })),
+                ..GtaMaterial::default()
+            };
+
+            // Normal and specular maps are embedded in the drawable's shader
+            // group texture dictionary.
+            for drawable in &dictionary.drawables {
+                for texture in &drawable.textures {
+                    let name = texture
+                        .name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let Some(rgba) = texture.decode_rgba() else {
+                        continue;
+                    };
+                    let asset = TextureAsset {
                         name: texture
                             .name
                             .clone()
-                            .unwrap_or_else(|| format!("{prefix}_diffuse")),
+                            .unwrap_or_else(|| format!("{prefix}_map")),
                         texture: TextureRgba {
                             width: texture.width as u32,
                             height: texture.height as u32,
                             data: rgba,
                         },
                         gl_id: 0,
-                        source: Some(texture_path.display().to_string()),
-                    })
-                })
-                .unwrap_or_else(|| TextureAsset {
-                    name: format!("{prefix}_fallback"),
-                    texture: TextureRgba {
-                        width: 1,
-                        height: 1,
-                        data: vec![255, 255, 255, 255],
-                    },
-                    gl_id: 0,
-                    source: None,
-                });
-            self.gta_materials.push(texture);
+                        source: Some(path.display().to_string()),
+                    };
+                    if name.contains("normal") {
+                        material.normal = Some(asset);
+                    } else if name.contains("spec") {
+                        material.specular = Some(asset);
+                    }
+                }
+            }
+
+            let material_index = self.gta_materials.len() as u16;
+            self.gta_materials.push(material);
 
             let before = geometries.len();
             for drawable in dictionary.drawables {
                 for geometry in drawable.geometries {
-                    geometries.push((geometry, material));
+                    geometries.push((geometry, material_index));
                 }
             }
             if geometries.len() > before {
@@ -476,10 +541,10 @@ impl AssetLibrary {
         time: f32,
         weights: &[(&str, f32)],
     ) -> bool {
-        let textures: Vec<u32> = self
+        let textures: Vec<crate::render::MaterialTextures> = self
             .gta_materials
             .iter()
-            .map(|material| material.gl_id)
+            .map(GtaMaterial::gl_textures)
             .collect();
         let (Some(target), Some(source), Some(mapping)) = (
             self.gta_character.as_mut(),
@@ -495,6 +560,24 @@ impl AssetLibrary {
 
     pub fn gta_character_loaded(&self) -> bool {
         self.gta_character.is_some()
+    }
+
+    /// Counts of (diffuse, normal, specular) maps among the loaded ped
+    /// materials.
+    pub fn gta_material_map_counts(&self) -> (usize, usize, usize) {
+        let mut counts = (0, 0, 0);
+        for material in &self.gta_materials {
+            if material.diffuse.is_some() {
+                counts.0 += 1;
+            }
+            if material.normal.is_some() {
+                counts.1 += 1;
+            }
+            if material.specular.is_some() {
+                counts.2 += 1;
+            }
+        }
+        counts
     }
 
     fn read_model(name: &str, path: &Path, ext: &str) -> Result<ModelAsset, String> {
@@ -836,7 +919,7 @@ impl AssetLibrary {
             entry.gl_id = upload_texture_gl(&entry.texture, true);
         }
         for material in &mut self.gta_materials {
-            material.gl_id = upload_texture_gl(&material.texture, true);
+            material.upload();
         }
     }
 

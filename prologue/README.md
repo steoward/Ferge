@@ -176,7 +176,8 @@ src/
 (COLOR_0 لكل رأس) والأنسجة المنتشرة الأصلية (`.ytd`)، ويُربط بهيكل GTA المستعاد ثم
 يُحرَّك بإعادة توجيه مقاطع Mixamo إليه. يُرسم كدفعات مواد: مصفوفة رؤوس واحدة، ونطاق
 فهارس ونسيج لكل مادة. ملفات `.ydd` هي قواميس drawable، وقارئ RAGE يستخرج هندستها
-المخلوطة وقواميس أنسجتها. `player_zero`
+المخلوطة وقواميس أنسجتها، وخرائط normal/specular المدمجة في ShaderGroup تُفكّ وتُستخدم
+في إضاءة PBR. `player_zero`
 محليًا ثلاثة مكوّنات فقط لأن البقية داخل RPF مشفّر AES؛ لذلك تختار اللعبة الأكثر
 اكتمالًا، وعند غياب الجميع تعود إلى جسم Mixamo. الوضعية المعاد توجيهها تُثبَّت رأسيًا
 على الأرض بعد الـskinning لأن إطارات Mixamo وGTA تختلف.
@@ -328,7 +329,9 @@ skeleton) with its original skin weights, per-vertex material colours
 driven by the retargeted Mixamo clips. `.ydd` files are drawable dictionaries;
 the RAGE reader extracts their skinned geometry and texture dictionaries, and
 the renderer draws the character as one vertex array with one index range and
-texture per material. Locally `player_zero` only has three extracted components
+texture per material. Normal and specular maps embedded in each drawable's
+shader group are decoded too and drive tangent-space normal mapping and the
+specular mask in the PBR shader. Locally `player_zero` only has three extracted components
 because the rest sit in an AES-encrypted RPF, so the loader picks the most
 complete ped, and without any of them the Prologue keeps the Mixamo body.
 The retargeted pose is clamped vertically onto the ground after skinning because

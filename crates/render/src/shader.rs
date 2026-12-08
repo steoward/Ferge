@@ -155,11 +155,15 @@ layout(location = 0) in vec3 in_position;
 layout(location = 1) in vec3 in_normal;
 layout(location = 2) in vec4 in_color;
 layout(location = 3) in vec2 in_uv0;
+layout(location = 4) in vec4 in_tangent;
+layout(location = 5) in vec3 in_bitangent;
 #else
 in vec3 in_position;
 in vec3 in_normal;
 in vec4 in_color;
 in vec2 in_uv0;
+in vec4 in_tangent;
+in vec3 in_bitangent;
 #endif
 
 uniform mat4 u_model;
@@ -172,6 +176,8 @@ out vec3 v_world_normal;
 out vec2 v_uv;
 out vec4 v_color;
 out vec3 v_view_dir;
+out vec3 v_tangent;
+out vec3 v_bitangent;
 
 void main() {
     vec4 world_pos = u_model * vec4(in_position, 1.0);
@@ -179,6 +185,8 @@ void main() {
     
     mat3 normal_matrix = mat3(u_model);
     v_world_normal = normalize(normal_matrix * in_normal);
+    v_tangent = normalize(normal_matrix * in_tangent.xyz);
+    v_bitangent = normalize(normal_matrix * in_bitangent);
     
     v_uv = in_uv0;
     v_color = in_color;
@@ -204,6 +212,8 @@ in vec3 v_world_normal;
 in vec2 v_uv;
 in vec4 v_color;
 in vec3 v_view_dir;
+in vec3 v_tangent;
+in vec3 v_bitangent;
 
 out vec4 FragColor;
 
@@ -215,6 +225,10 @@ uniform vec3 u_emissive;
 uniform float u_alpha;
 uniform int u_has_texture;
 uniform sampler2D u_albedo_map;
+uniform sampler2D u_normal_map;
+uniform sampler2D u_specular_map;
+uniform int u_has_normal_map;
+uniform int u_has_specular_map;
 
 // Directional Golden Hour Sun Lighting
 uniform vec3 u_sun_dir;
@@ -355,6 +369,12 @@ void main() {
     
     // 2. Normal, View Direction, and Vectors
     vec3 N = normalize(v_world_normal);
+    if (u_has_normal_map == 1) {
+        vec3 sampled = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
+        vec3 T = normalize(v_tangent);
+        vec3 B = normalize(v_bitangent);
+        N = normalize(mat3(T, B, N) * sampled);
+    }
     vec3 V = normalize(v_view_dir);
     vec3 L = normalize(u_sun_dir);
     vec3 H = normalize(V + L);
@@ -373,6 +393,9 @@ void main() {
     vec3 numerator    = NDF * G * F;
     float denominator = 4.0 * NdotV * NdotL + 0.0001;
     vec3 specular     = numerator / denominator;
+    if (u_has_specular_map == 1) {
+        specular *= texture(u_specular_map, v_uv).r;
+    }
     
     vec3 kS = F;
     vec3 kD = (vec3(1.0) - kS) * (1.0 - u_metallic);

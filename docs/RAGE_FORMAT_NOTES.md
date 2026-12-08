@@ -272,6 +272,20 @@ Texture dictionaries (`.ytd`) use the same container with version `13`. The
 texture name pool starts at a fixed offset inside the decompressed image
 (observed `0xF0`).
 
+### Embedded material dictionaries
+
+Ped drawables embed a `pgDictionary<grcTexture>` inside their `gr::ShaderGroup`
+rather than shipping every map as a separate `.ytd`. The ShaderGroup record is
+`{ vft, refcount, textureDictionary u64 at +0x08, shaders u64 at +0x10,
+shaderCount u16 at +0x18, ... }`; the embedded dictionary has the same layout
+as a `.ytd` but sits at an arbitrary image offset (use
+`RageTextureDictionary::parse_at`).
+
+Verified on `cs_brad/head_000_r.ydd`: `head_normal_000` (1024x1024 DXT1),
+`head_spec_000` (512x512 DXT5), `head_wrinkle_a`/`head_wrinkle_b` and six
+`head_wrinkle_mask_*` maps, all decoding to RGBA. The loose `*_diff_*.ytd` files
+provide the diffuse albedo.
+
 ### Verified dictionary layout
 
 Following CodeWalker's `TextureDictionary` layout, the image is a

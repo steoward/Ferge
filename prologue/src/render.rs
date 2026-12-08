@@ -126,8 +126,19 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(width: u32, height: u32, level: &Level) -> Result<Self, String> {
-        let pbr = GlProgram::from_source(PBR_VERTEX_SHADER, PBR_FRAGMENT_SHADER)
-            .map_err(|e| format!("PBR shader: {e}"))?;
+        let pbr = GlProgram::from_source_with_attribs(
+            PBR_VERTEX_SHADER,
+            PBR_FRAGMENT_SHADER,
+            &[
+                (0, "in_position"),
+                (1, "in_normal"),
+                (2, "in_color"),
+                (3, "in_uv0"),
+                (4, "in_tangent"),
+                (5, "in_bitangent"),
+            ],
+        )
+        .map_err(|e| format!("PBR shader: {e}"))?;
         let sky = GlProgram::from_source(SKY_DOME_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER)
             .map_err(|e| format!("sky shader: {e}"))?;
         let shadow = GlProgram::from_source(GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER)
@@ -287,7 +298,7 @@ impl Renderer {
                         model: identity,
                         texture: snow_tex,
                     });
-                    for (texture, start, count) in &self.dyn_textured.ranges {
+                    for (material, start, count) in &self.dyn_textured.ranges {
                         let start = *start as usize;
                         let end = (start + *count as usize).min(self.dyn_textured.indices.len());
                         if start < end {
@@ -295,7 +306,7 @@ impl Renderer {
                                 vertices: &self.dyn_textured.verts,
                                 indices: &self.dyn_textured.indices[start..end],
                                 model: identity,
-                                texture: *texture,
+                                texture: material.diffuse,
                             });
                         }
                     }
@@ -608,6 +619,14 @@ pub fn bind_texture(id: u32) {
     }
 }
 
+/// Binds a texture to one texture unit.
+pub fn bind_texture_unit(unit: u32, id: u32) {
+    unsafe {
+        gl::glActiveTexture(gl::GL_TEXTURE0 + unit);
+        gl::glBindTexture(gl::GL_TEXTURE_2D, id);
+    }
+}
+
 /// Draws a static batch and folds it into the frame statistics.
 fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
     if buf.indices.is_empty() {
@@ -620,18 +639,26 @@ fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
     *triangles += buf.indices.len() as u32 / 3;
 }
 
+/// Texture set of one ped material.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialTextures {
+    pub diffuse: u32,
+    pub normal: u32,
+    pub specular: u32,
+}
+
 /// A dynamic mesh whose index buffer is grouped into per-material ranges.
 ///
 /// The vertex array is submitted once; each range is drawn with its own
-/// texture bound, which is how a multi-material character is drawn without
-/// duplicating vertices.
+/// material textures bound, which is how a multi-material character is drawn
+/// without duplicating vertices.
 #[derive(Default, Clone)]
 pub struct TexturedBatch {
     pub verts: Vec<Vertex>,
     pub indices: Vec<u32>,
-    /// (texture id, first index, index count). A texture id of 0 falls back to
-    /// vertex colour.
-    pub ranges: Vec<(u32, u32, u32)>,
+    /// (material textures, first index, index count). A texture id of 0 falls
+    /// back to vertex colour / a flat normal.
+    pub ranges: Vec<(MaterialTextures, u32, u32)>,
 }
 
 impl TexturedBatch {
@@ -659,21 +686,27 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
     gl::glEnableVertexAttribArray(1);
     gl::glEnableVertexAttribArray(2);
     gl::glEnableVertexAttribArray(3);
+    gl::glEnableVertexAttribArray(4);
+    gl::glEnableVertexAttribArray(5);
     gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, base as *const _);
     gl::glVertexAttribPointer(1, 3, gl::GL_FLOAT, false, stride, base.add(12) as *const _);
     gl::glVertexAttribPointer(2, 4, gl::GL_FLOAT, false, stride, base.add(48) as *const _);
     gl::glVertexAttribPointer(3, 2, gl::GL_FLOAT, false, stride, base.add(64) as *const _);
+    gl::glVertexAttribPointer(4, 3, gl::GL_FLOAT, false, stride, base.add(24) as *const _);
+    gl::glVertexAttribPointer(5, 3, gl::GL_FLOAT, false, stride, base.add(36) as *const _);
 
-    for (texture, start, count) in &batch.ranges {
+    for (material, start, count) in &batch.ranges {
         let Some(range) = batch.indices.get(*start as usize..) else {
             continue;
         };
-        if *texture != 0 {
-            program.set_uniform_1i("u_has_texture", 1);
-            bind_texture(*texture);
-        } else {
-            program.set_uniform_1i("u_has_texture", 0);
-        }
+        program.set_uniform_1i("u_has_texture", i32::from(material.diffuse != 0));
+        program.set_uniform_1i("u_has_normal_map", i32::from(material.normal != 0));
+        program.set_uniform_1i("u_has_specular_map", i32::from(material.specular != 0));
+        program.set_uniform_1i("u_normal_map", 1);
+        program.set_uniform_1i("u_specular_map", 2);
+        bind_texture_unit(0, material.diffuse);
+        bind_texture_unit(1, material.normal);
+        bind_texture_unit(2, material.specular);
         gl::glDrawElements(
             gl::GL_TRIANGLES,
             *count as i32,
@@ -682,6 +715,8 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
         );
     }
 
+    gl::glDisableVertexAttribArray(5);
+    gl::glDisableVertexAttribArray(4);
     gl::glDisableVertexAttribArray(3);
     gl::glDisableVertexAttribArray(2);
     gl::glDisableVertexAttribArray(1);
@@ -702,11 +737,15 @@ pub unsafe fn draw_mesh(verts: &[Vertex], indices: &[u32]) {
     gl::glEnableVertexAttribArray(1);
     gl::glEnableVertexAttribArray(2);
     gl::glEnableVertexAttribArray(3);
+    gl::glEnableVertexAttribArray(4);
+    gl::glEnableVertexAttribArray(5);
 
     gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, base as *const _);
     gl::glVertexAttribPointer(1, 3, gl::GL_FLOAT, false, stride, base.add(12) as *const _);
     gl::glVertexAttribPointer(2, 4, gl::GL_FLOAT, false, stride, base.add(48) as *const _);
     gl::glVertexAttribPointer(3, 2, gl::GL_FLOAT, false, stride, base.add(64) as *const _);
+    gl::glVertexAttribPointer(4, 3, gl::GL_FLOAT, false, stride, base.add(24) as *const _);
+    gl::glVertexAttribPointer(5, 3, gl::GL_FLOAT, false, stride, base.add(36) as *const _);
 
     gl::glDrawElements(
         gl::GL_TRIANGLES,
@@ -715,6 +754,8 @@ pub unsafe fn draw_mesh(verts: &[Vertex], indices: &[u32]) {
         indices.as_ptr() as *const _,
     );
 
+    gl::glDisableVertexAttribArray(5);
+    gl::glDisableVertexAttribArray(4);
     gl::glDisableVertexAttribArray(3);
     gl::glDisableVertexAttribArray(2);
     gl::glDisableVertexAttribArray(1);
