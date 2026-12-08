@@ -18,9 +18,13 @@
 //! authenticated as associated data, so tampering, cross-session injection and
 //! replays are rejected by a 64-bit sliding [`ReplayWindow`].
 //!
-//! No production cipher ships here: see [`crate::crypto`]. The tests below use
-//! an intentionally insecure AEAD/key-exchange pair to exercise the state
-//! machine, heartbeats and replay protection over a lossy loopback link.
+//! Production callers should build sessions through the secure constructors
+//! in [`crate::secure`] (`Session::client_secure`, `Session::server_secure`,
+//! `SessionTable::secure`), which plug in the vetted RustCrypto primitives from
+//! [`crate::rustcrypto`]. The AEAD/key-exchange pair in the tests below is
+//! intentionally insecure and remains **test-only**: it exercises the state
+//! machine, heartbeats and replay protection over a lossy loopback link and
+//! must never be used outside `#[cfg(test)]`.
 
 use crate::crypto::{Aead, KeyExchange, NONCE_LEN};
 use crate::serialize::{Reader, Writer};

@@ -1,11 +1,12 @@
 //! Pluggable authenticated encryption and key exchange.
 //!
-//! The engine deliberately ships **no** production cipher implementation:
-//! rolling your own crypto is how engines get broken. These traits are the
-//! seam where a vetted library plugs in (for example X25519 for key exchange
-//! and ChaCha20-Poly1305 or AES-GCM for the AEAD). Tests in
+//! These traits are the seam where a vetted library plugs in. The production
+//! implementations live in [`crate::rustcrypto`] (X25519 key exchange,
+//! ChaCha20-Poly1305 with HKDF-SHA256), and [`crate::secure`] wires them into
+//! [`crate::session`] constructors that production callers should use. Tests in
 //! [`crate::session`] provide an intentionally insecure implementation so the
-//! session state machine can be exercised without pretending it is secure.
+//! session state machine can be exercised without pretending it is secure;
+//! that implementation is test-only and never compiled into the library.
 //!
 //!```text
 //! KeyExchange::generate    -> local public key

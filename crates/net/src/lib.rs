@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod messages;
 pub mod replication;
 pub mod rustcrypto;
+pub mod secure;
 pub mod serialize;
 pub mod session;
 pub mod snapshot;
@@ -24,6 +25,7 @@ pub use interest::{filter_snapshot, InterestConfig};
 pub use crypto::{Aead, KeyExchange, NONCE_LEN};
 pub use messages::NetMessage;
 pub use rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
+pub use secure::{SecureSession, SecureSessionTable};
 pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
 pub use serialize::{NetError, Reader, Writer};
 pub use session::{

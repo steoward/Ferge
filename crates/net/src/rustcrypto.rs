@@ -89,7 +89,7 @@ impl Aead for ChaCha20Poly1305Aead {
 /// [`KeyExchange::shared_secret`]. Invalid peer keys (wrong length or
 /// low-order points yielding an all-zero secret) produce an empty shared
 /// secret, which callers should treat as a failed handshake.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct X25519KeyExchange {
     secret: Option<StaticSecret>,
     public: Option<PublicKey>,
