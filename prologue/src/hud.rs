@@ -564,14 +564,9 @@ pub unsafe fn draw_fade(win_w: f32, win_h: f32, alpha: f32) {
     if alpha <= 0.002 {
         return;
     }
-    begin_2d(win_w, win_h);
-    gl::glDisable(gl::GL_DEPTH_TEST);
-    gl::glEnable(gl::GL_BLEND);
-    gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-    rect(0.0, 0.0, win_w, win_h, [0.0, 0.0, 0.0, alpha.min(1.0)]);
-    gl::glDisable(gl::GL_BLEND);
-    gl::glEnable(gl::GL_DEPTH_TEST);
-    end_2d();
+    let viewport = ow_math::Vec2::new(win_w, win_h);
+    let screen = crate::ui::fade_screen(alpha);
+    crate::ui::draw_trees(&[screen.tree], viewport);
 }
 
 // ---------------------------------------------------------------------------
@@ -671,17 +666,10 @@ pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
 }
 
 /// Draws the engine logo / title card used by `--splash`.
-pub unsafe fn draw_title_card(win_w: f32, win_h: f32) {    begin_2d(win_w, win_h);
-    gl::glDisable(gl::GL_DEPTH_TEST);
-    gl::glEnable(gl::GL_BLEND);
-    gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-    rect(0.0, 0.0, win_w, win_h, [0.02, 0.03, 0.05, 1.0]);
-    text_centered("FERGE ENGINE", win_w * 0.5, win_h * 0.5 - 70.0, 3.4, [0.96, 0.80, 0.34, 1.0]);
-    text_centered("PROLOGUE - LUDENDORFF 2004", win_w * 0.5, win_h * 0.5 - 26.0, 1.8, [0.86, 0.88, 0.92, 1.0]);
-    text_centered("PRESS ENTER TO BEGIN", win_w * 0.5, win_h * 0.5 + 44.0, 1.5, [0.70, 0.72, 0.76, 1.0]);
-    gl::glDisable(gl::GL_BLEND);
-    gl::glEnable(gl::GL_DEPTH_TEST);
-    end_2d();
+pub unsafe fn draw_title_card(win_w: f32, win_h: f32) {
+    let viewport = ow_math::Vec2::new(win_w, win_h);
+    let screen = crate::ui::title_card_screen(viewport);
+    crate::ui::draw_trees(&[screen.tree], viewport);
 }
 
 /// Helper for screenshots: reads the framebuffer into a top-down BGRA buffer.

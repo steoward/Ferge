@@ -167,6 +167,10 @@ pub enum Widget {
         width: f32,
         color: [f32; 4],
     },
+    /// Solid rectangle covering all available layout space (fade overlays).
+    Fill {
+        color: [f32; 4],
+    },
     Label {
         text: String,
         scale: f32,
@@ -221,6 +225,7 @@ impl Widget {
             Widget::Row { .. } => Vec2::new(available.x, hud::CHAR_H * 1.6),
             Widget::Bar { size, .. } => *size,
             Widget::Spacer { height } => Vec2::new(0.0, *height),
+            Widget::Fill { .. } => available,
             Widget::Outline { size, .. } => *size,
             Widget::Panel {
                 size,
@@ -329,10 +334,10 @@ impl UiTree {
 
     /// Rects of the interactive widgets in draw order.
     ///
-    /// Only [`Widget::Row`] is interactive; panels, labels, bars, outlines and
-    /// spacers are decoration. Disabled rows stay interactive so keyboard
-    /// focus can still land on them; the activation handler decides whether
-    /// to act.
+    /// Only [`Widget::Row`] is interactive; panels, labels, bars, outlines,
+    /// fills and spacers are decoration. Disabled rows stay interactive so
+    /// keyboard focus can still land on them; the activation handler decides
+    /// whether to act.
     pub fn interactive_rects(&self, viewport: Vec2) -> Vec<Rect> {
         self.layout_with_interactive(viewport).1
     }
@@ -408,6 +413,10 @@ fn place(
         Widget::Outline { width, color, .. } => commands.push(UiCommand::Outline {
             rect,
             width: *width,
+            color: *color,
+        }),
+        Widget::Fill { color } => commands.push(UiCommand::Rect {
+            rect,
             color: *color,
         }),
         Widget::Label { text, scale, color } => commands.push(UiCommand::Text {
@@ -1017,6 +1026,123 @@ pub unsafe fn draw_commands(commands: &[UiCommand], viewport: Vec2) {
     crate::render::end_2d();
 }
 
+// ---------------------------------------------------------------------------
+// Screen stack
+// ---------------------------------------------------------------------------
+
+/// A named retained-mode screen: a widget tree plus a stable name for
+/// debugging and stack management.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    pub name: String,
+    pub tree: UiTree,
+}
+
+impl Screen {
+    pub fn new(name: impl Into<String>, tree: UiTree) -> Self {
+        Self {
+            name: name.into(),
+            tree,
+        }
+    }
+}
+
+/// A stack of screens; only the top screen is current.
+///
+/// Screens are pushed when a menu or overlay opens and popped when it closes.
+/// Popping an empty stack is a no-op.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScreenStack {
+    screens: Vec<Screen>,
+}
+
+impl ScreenStack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, screen: Screen) {
+        self.screens.push(screen);
+    }
+
+    /// Removes and returns the current screen, or `None` when the stack is empty.
+    pub fn pop(&mut self) -> Option<Screen> {
+        self.screens.pop()
+    }
+
+    pub fn current(&self) -> Option<&Screen> {
+        self.screens.last()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.screens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.screens.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full-screen cards
+// ---------------------------------------------------------------------------
+
+/// The engine title card: logo, mission name and the start prompt.
+///
+/// The panel fills `viewport`, so the card is a complete screen at any window
+/// size, with its text block centred.
+pub fn title_card_screen(viewport: Vec2) -> Screen {
+    let gold = [0.96, 0.80, 0.34, 1.0];
+    let light = [0.86, 0.88, 0.92, 1.0];
+    let dim = [0.70, 0.72, 0.76, 1.0];
+
+    let title_scale = 3.4;
+    let subtitle_scale = 1.8;
+    let prompt_scale = 1.5;
+    let gap = 18.0;
+    let block_height = hud::CHAR_H * (title_scale + subtitle_scale + prompt_scale) + gap * 2.0;
+    let top = ((viewport.y - block_height) * 0.5).max(0.0);
+
+    let panel = Widget::Panel {
+        color: [0.02, 0.03, 0.05, 1.0],
+        accent: None,
+        size: Some(viewport),
+        layout: StackLayout {
+            direction: Direction::Column,
+            gap,
+            padding: 0.0,
+            align: Align::Center,
+        },
+        children: vec![
+            Widget::Spacer { height: top },
+            Widget::Label {
+                text: "FERGE ENGINE".into(),
+                scale: title_scale,
+                color: gold,
+            },
+            Widget::Label {
+                text: "PROLOGUE - LUDENDORFF 2004".into(),
+                scale: subtitle_scale,
+                color: light,
+            },
+            Widget::Label {
+                text: "PRESS ENTER TO BEGIN".into(),
+                scale: prompt_scale,
+                color: dim,
+            },
+        ],
+    };
+    Screen::new("title_card", UiTree::new(panel))
+}
+
+/// A full-viewport dark overlay; `alpha` is clamped to 0..1.
+pub fn fade_screen(alpha: f32) -> Screen {
+    let panel = Widget::Fill {
+        color: [0.0, 0.0, 0.0, alpha.clamp(0.0, 1.0)],
+    };
+    Screen::new("fade", UiTree::new(panel))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1519,5 +1645,78 @@ mod tests {
                 "{line:?} is wider than {max_width}"
             );
         }
+    }
+
+    #[test]
+    fn screen_stack_pushes_and_pops_in_order() {
+        let viewport = Vec2::new(320.0, 200.0);
+        let mut stack = ScreenStack::new();
+        assert_eq!(stack.depth(), 0);
+        assert_eq!(stack.current(), None);
+
+        stack.push(title_card_screen(viewport));
+        stack.push(fade_screen(0.5));
+        assert_eq!(stack.depth(), 2);
+        assert_eq!(
+            stack.current().map(|screen| screen.name.as_str()),
+            Some("fade")
+        );
+
+        let popped = stack.pop().expect("the fade screen pops");
+        assert_eq!(popped.name, "fade");
+        assert_eq!(
+            stack.current().map(|screen| screen.name.as_str()),
+            Some("title_card")
+        );
+        assert_eq!(stack.depth(), 1);
+    }
+
+    #[test]
+    fn popping_an_empty_screen_stack_is_a_no_op() {
+        let mut stack = ScreenStack::default();
+        assert_eq!(stack.pop(), None);
+        assert_eq!(stack.pop(), None);
+        assert!(stack.is_empty());
+        assert_eq!(stack.depth(), 0);
+    }
+
+    #[test]
+    fn title_card_lists_its_three_lines_and_is_anchored_centre() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let screen = title_card_screen(viewport);
+        assert_eq!(screen.name, "title_card");
+        assert_eq!(screen.tree.anchor, Anchor::Center);
+        assert_eq!(screen.tree.offset, Vec2::ZERO);
+
+        let texts = texts(&screen.tree, viewport);
+        for expected in [
+            "FERGE ENGINE",
+            "PROLOGUE - LUDENDORFF 2004",
+            "PRESS ENTER TO BEGIN",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fade_screen_covers_the_viewport_and_clamps_alpha() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let rect_and_alpha = |alpha: f32| -> (Rect, f32) {
+            let commands = fade_screen(alpha).tree.layout(viewport);
+            match commands.first() {
+                Some(UiCommand::Rect { rect, color }) => (*rect, color[3]),
+                other => panic!("expected a fill rect, got {other:?}"),
+            }
+        };
+
+        let (rect, alpha) = rect_and_alpha(0.5);
+        assert_eq!(rect, Rect::new(0.0, 0.0, viewport.x, viewport.y));
+        assert_eq!(alpha, 0.5);
+
+        assert_eq!(rect_and_alpha(-0.5).1, 0.0);
+        assert_eq!(rect_and_alpha(2.0).1, 1.0);
     }
 }
