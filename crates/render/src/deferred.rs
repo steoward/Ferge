@@ -340,6 +340,8 @@ pub struct DeferredFrame {
     pub width: u32,
     pub height: u32,
     pub shadow: RwLock<ShadowMap>,
+    /// Spot-light shadow map (single perspective map).
+    pub spot_shadow: RwLock<ShadowMap>,
     pub gbuffer: RwLock<GBuffer>,
     pub lighting: RwLock<RenderTarget>,
     pub post: RwLock<PostTargets>,
@@ -362,6 +364,7 @@ impl DeferredFrame {
             width,
             height,
             shadow: RwLock::new(ShadowMap::new(shadow_map_size)),
+            spot_shadow: RwLock::new(ShadowMap::new((shadow_map_size / 2).max(64))),
             gbuffer: RwLock::new(GBuffer::new(width, height)),
             lighting: RwLock::new(RenderTarget::new(width, height, Vec4::ZERO)),
             post: RwLock::new(PostTargets::new(width, height)),
@@ -381,10 +384,7 @@ impl DeferredFrame {
                     .iter()
                     .find(|l| l.enabled && l.light_type == LightType::Directional)
             });
-        let Some(light) = light else {
-            return;
-        };
-
+        if let Some(light) = light {
         let mut shadow = self.shadow.write();
         shadow.ensure_size(requested_size);
 
@@ -480,6 +480,80 @@ impl DeferredFrame {
                 });
             }
         });
+        }
+
+        // Spot-light shadow map: one perspective depth map from the cone apex.
+        if let Some(spot) = lights
+            .iter()
+            .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Spot)
+        {
+            let mut spot_shadow = self.spot_shadow.write();
+            spot_shadow.ensure_size(requested_size.clamp(64, 512));
+            let direction = spot.direction.normalize();
+            let fov = (spot.outer_cone_angle * 2.0).to_radians().clamp(0.1, 3.0);
+            let projection = Mat4::perspective(fov, 1.0, 0.1, spot.range.max(1.0));
+            let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
+                Vec3::FORWARD
+            } else {
+                Vec3::UP
+            };
+            let view = Mat4::look_at(spot.position, spot.position + direction, up);
+            spot_shadow.light_view_proj = projection * view;
+            let light_view_proj = spot_shadow.light_view_proj;
+            let size = spot_shadow.size as usize;
+            renderer.for_each_object(|mesh, _, transform| {
+                let vertices = &mesh.vertex_buffer.vertices;
+                let indices = &mesh.index_buffer.indices;
+                let triangles = if indices.is_empty() {
+                    vertices.len() / 3
+                } else {
+                    indices.len() / 3
+                };
+                for t in 0..triangles {
+                    let (i0, i1, i2) = if indices.is_empty() {
+                        (t * 3, t * 3 + 1, t * 3 + 2)
+                    } else {
+                        (
+                            indices[t * 3] as usize,
+                            indices[t * 3 + 1] as usize,
+                            indices[t * 3 + 2] as usize,
+                        )
+                    };
+                    if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+                        continue;
+                    }
+                    let world = |v: &Vertex| transform.transform_point(v.position);
+                    let project = |p: Vec3| -> Option<(Vec3, f32)> {
+                        let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
+                        if clip.w <= 1.0e-5 {
+                            return None;
+                        }
+                        let inv = 1.0 / clip.w;
+                        let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
+                        let depth = (ndc.z + 1.0) * 0.5;
+                        if !(0.0..=1.0).contains(&depth) {
+                            return None;
+                        }
+                        Some((
+                            Vec3::new(
+                                (ndc.x + 1.0) * 0.5 * size as f32,
+                                (1.0 - ndc.y) * 0.5 * size as f32,
+                                depth,
+                            ),
+                            depth,
+                        ))
+                    };
+                    let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) = (
+                        project(world(&vertices[i0])),
+                        project(world(&vertices[i1])),
+                        project(world(&vertices[i2])),
+                    ) else {
+                        continue;
+                    };
+                    raster_depth_triangle(&mut spot_shadow.depth, size, 0, s0, s1, s2, [d0, d1, d2]);
+                }
+            });
+        }
     }
 
     // -- Geometry pass -----------------------------------------------------
@@ -605,6 +679,7 @@ impl DeferredFrame {
         let lights = renderer.get_all_lights();
         let gbuffer = self.gbuffer.read();
         let shadow = self.shadow.read();
+        let spot_shadow = self.spot_shadow.read();
         let mut out = self.lighting.write();
         out.clear(Vec4::ZERO);
 
@@ -667,7 +742,16 @@ impl DeferredFrame {
                         let cone =
                             ((cos_angle - outer) / (inner - outer).max(1.0e-4)).clamp(0.0, 1.0);
                         let falloff = 1.0 - distance / light.range;
-                        (direction, falloff * falloff * cone)
+                        let spot_factor = if light.cast_shadows {
+                            if spot_shadow.is_lit(world + normal * 0.02, light.shadow_bias) {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            1.0
+                        };
+                        (direction, falloff * falloff * cone * spot_factor)
                     }
                     LightType::Area => continue,
                 };
@@ -1430,6 +1514,38 @@ mod tests {
         assert!(
             shadow.is_lit(Vec3::new(0.0, 0.0, 1.0), 0.002),
             "a point between light and quad must be lit"
+        );
+    }
+
+    #[test]
+    fn spot_shadow_pass_writes_occluder_depth() {
+        let renderer = scene();
+        renderer.remove_light(0);
+        renderer.add_light(
+            Light::new("spot", LightType::Spot)
+                .with_position(Vec3::new(0.0, 0.0, 5.0))
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_color(Vec3::ONE)
+                .with_intensity(1.0)
+                .with_range(50.0)
+                .with_cone_angles(30.0, 45.0)
+                .with_shadows(true),
+        );
+        let frame = renderer.deferred_frame();
+        ShadowPass::new(256, 1).execute(&renderer);
+
+        let spot = frame.spot_shadow.read();
+        assert!(
+            spot.occluded_fraction() > 0.0,
+            "the spot shadow map should contain the quad"
+        );
+        assert!(
+            !spot.is_lit(Vec3::new(0.0, 0.0, -1.0), 0.002),
+            "a point behind the quad must be shadowed by the spot"
+        );
+        assert!(
+            spot.is_lit(Vec3::new(0.0, 0.0, 1.0), 0.002),
+            "a point between the spot and the quad must be lit"
         );
     }
 
