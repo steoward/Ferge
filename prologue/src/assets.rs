@@ -12,6 +12,8 @@ use ow_asset::gta::GtaVehicleModel;
 use ow_asset::rage::{RageDrawableDictionary, RageImage, RageTextureDictionary};
 use ow_asset::{load_glb, TextureRgba};
 use ow_animation::BoneMapping;
+use ow_gameplay::handling::HandlingConfig;
+use ow_gameplay::handling_data::HandlingData;
 use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ow_platform::gl;
 use ow_render::mesh::Vertex;
@@ -103,6 +105,8 @@ impl GtaMaterial {
 
 /// Where the game looks for assets, in priority order.
 pub struct AssetRoots {
+    /// Prologue asset root (`prologue/assets` unless overridden).
+    pub base: PathBuf,
     /// Engine-authored procedural textures/models are generated here.
     pub generated: PathBuf,
     /// Blender output: `level.json`, `level_*.glb`.
@@ -151,6 +155,7 @@ impl AssetRoots {
             authored: base.join("generated"),
             local: base.join("local"),
             legacy,
+            base,
         }
     }
 
@@ -185,6 +190,8 @@ pub struct AssetLibrary {
     gta_mapping: Option<BoneMapping>,
     /// Number of ped component files that contributed to the GTA body.
     pub gta_components: usize,
+    /// Parsed `handling.dat` table, when a local copy exists.
+    handling: Option<HandlingData>,
     /// Counts for the startup report.
     pub real_models: usize,
     pub procedural_models: usize,
@@ -204,6 +211,7 @@ impl AssetLibrary {
             gta_materials: Vec::new(),
             gta_mapping: None,
             gta_components: 0,
+            handling: None,
             real_models: 0,
             procedural_models: 0,
             real_textures: 0,
@@ -212,6 +220,7 @@ impl AssetLibrary {
         };
 
         lib.load_models();
+        lib.load_handling();
         lib.load_skinned();
         lib.load_gta_character();
         lib.load_textures();
@@ -279,6 +288,21 @@ impl AssetLibrary {
                 self.models.insert(extra.to_string(), Self::fallback_model(extra));
             }
         }
+    }
+
+    // -- handling ---------------------------------------------------------
+
+    /// Loads the classic RAGE `handling.dat` when one is available locally.
+    fn load_handling(&mut self) {
+        self.handling = crate::handling::load(&self.roots);
+    }
+
+    /// Handling tuning for `model` from the loaded `handling.dat`, if any.
+    ///
+    /// Returns `None` when no file was found or the model has no row, so the
+    /// caller can keep its engine-authored defaults.
+    pub fn vehicle_handling(&self, model: &str) -> Option<HandlingConfig> {
+        crate::handling::handling_for(self.handling.as_ref(), model)
     }
 
     /// Loads the skinned character and every available clip from the

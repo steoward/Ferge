@@ -20,6 +20,7 @@ pub mod collision;
 pub mod fx;
 pub mod geom;
 pub mod gta_rig;
+pub mod handling;
 pub mod hud;
 pub mod input;
 pub mod level;

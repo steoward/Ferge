@@ -9,6 +9,7 @@
 //! The script never branches on whether the level came from Blender or the
 //! procedural fallback: it addresses landmarks by marker name only.
 
+use ow_gameplay::handling::HandlingConfig;
 use ow_math::Vec3;
 
 use crate::actors::{self, ActorState, Companion, Cop, Hostage, Player, PLAYER_HEIGHT, PLAYER_RADIUS};
@@ -189,11 +190,20 @@ pub struct Mission {
     getaway_path: Vec<Vec3>,
     camera_paths: Vec<CameraPath>,
 
+    /// `handling.dat`-derived tuning for the getaway SUV, when available.
+    suv_handling: Option<HandlingConfig>,
+
     rng: Rng,
 }
 
 impl Mission {
     pub fn new(level: &Level) -> Self {
+        Self::with_suv_handling(level, None)
+    }
+
+    /// Same as [`Mission::new`], but the getaway SUV uses `suv_handling` when
+    /// given (for example the `rancherxl` row of a local `handling.dat`).
+    pub fn with_suv_handling(level: &Level, suv_handling: Option<HandlingConfig>) -> Self {
         let player = Player::new(PLAYER_SPAWN, PLAYER_SPAWN_YAW);
         let mut trevor = Companion::new(
             "TREVOR",
@@ -212,7 +222,7 @@ impl Mission {
         trevor.follow_target = crate::level::TREVOR_SPAWN;
         brad.follow_target = crate::level::BRAD_SPAWN;
 
-        let car = Car::suv(SUV_SPAWN, SUV_SPAWN_YAW);
+        let car = Self::build_suv(SUV_SPAWN, SUV_SPAWN_YAW, suv_handling.as_ref());
 
         let mut m = Self {
             stage: Stage::ColdOpen,
@@ -253,10 +263,19 @@ impl Mission {
             stage_log: Vec::new(),
             getaway_path: level.getaway_path.clone(),
             camera_paths: level.camera_paths.clone(),
+            suv_handling,
             rng: Rng::new(0x1BAD_B002_C0FF_EE01),
         };
         m.enter_stage(Stage::ColdOpen);
         m
+    }
+
+    /// Creates the getaway SUV, preferring `handling` over the built-in tuning.
+    fn build_suv(pos: Vec3, yaw: f32, handling: Option<&HandlingConfig>) -> Car {
+        match handling {
+            Some(handling) => Car::suv_with_handling(pos, yaw, handling.clone()),
+            None => Car::suv(pos, yaw),
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -417,7 +436,7 @@ impl Mission {
         self.weapon.reserve = cp.reserve;
         self.vel = Vec3::ZERO;
         self.grounded = true;
-        self.car = Car::suv(cp.car_pos, cp.car_yaw);
+        self.car = Self::build_suv(cp.car_pos, cp.car_yaw, self.suv_handling.as_ref());
         self.in_vehicle = cp.in_vehicle;
         self.pursuits.clear();
         self.police_cars.clear();

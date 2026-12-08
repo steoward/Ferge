@@ -168,7 +168,7 @@ impl App {
         input.set_sensitivity(0.0022 * settings.input.mouse_sensitivity);
         input.set_invert_y(settings.input.invert_y);
 
-        let mission = Mission::new(&level);
+        let mission = Mission::with_suv_handling(&level, assets.vehicle_handling("rancherxl"));
         let camera = CameraRig::new();
 
         let smoke = if opts.smoke {

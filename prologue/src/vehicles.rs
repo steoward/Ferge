@@ -40,7 +40,8 @@ pub struct Car {
 }
 
 impl Car {
-    pub fn suv(pos: Vec3, yaw: f32) -> Self {
+    /// Baseline handling for the getaway SUV when no `handling.dat` is loaded.
+    pub fn suv_handling() -> HandlingConfig {
         let mut handling = HandlingConfig {
             mass: 2100.0,
             drive_force: 8200.0,
@@ -51,6 +52,15 @@ impl Car {
             ..HandlingConfig::default()
         };
         handling.gear_ratios = [-3.0, 3.4, 2.2, 1.55, 1.15, 0.92, 0.78];
+        handling
+    }
+
+    pub fn suv(pos: Vec3, yaw: f32) -> Self {
+        Self::suv_with_handling(pos, yaw, Self::suv_handling())
+    }
+
+    /// Builds the SUV with explicit handling, e.g. a parsed `rancherxl` row.
+    pub fn suv_with_handling(pos: Vec3, yaw: f32, handling: HandlingConfig) -> Self {
         let mut v = FourWheelVehicle::new(handling);
         v.position = Vec3::new(pos.x, pos.y, pos.z);
         v.rotation = Quat::from_axis_angle(Vec3::UP, yaw);
