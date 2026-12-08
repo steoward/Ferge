@@ -28,6 +28,7 @@ pub mod menu;
 pub mod mission;
 pub mod render;
 pub mod skinned;
+pub mod ui;
 pub mod vehicles;
 pub mod weapons;
 

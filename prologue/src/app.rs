@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ow_math::{Mat4, Vec3, Vec4};
+use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::settings::{default_settings_path, EngineSettings};
 use ow_platform::NativeWindow;
 
@@ -24,6 +24,7 @@ use crate::{
     mission::{Mission, MissionEvent, Stage},
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
+    ui,
     FIXED_DT,
 };
 
@@ -377,20 +378,13 @@ impl App {
         let (w, h) = self.window.client_size();
         self.draw_overlays(w, h);
         if self.menu.open {
+            let viewport = Vec2::new(w as f32, h as f32);
+            let model = self
+                .menu
+                .model(self.mission.stage.is_playing() || self.mission.is_failed());
+            let commands = model.tree(viewport).layout(viewport);
             unsafe {
-                hud::draw_pause_menu(
-                    w as f32,
-                    h as f32,
-                    &hud::PauseMenuView {
-                        selected: self.menu.selected,
-                        volume: self.menu.master_volume,
-                        muted: self.menu.muted,
-                        sensitivity: self.menu.sensitivity,
-                        restart_enabled: self.mission.stage.is_playing()
-                            || self.mission.is_failed(),
-                        footer: "UP/DOWN SELECT   LEFT/RIGHT ADJUST   ENTER CONFIRM   ESC RESUME",
-                    },
-                );
+                ui::draw_commands(&commands, viewport);
             }
         }
 

@@ -189,6 +189,56 @@ impl PauseMenu {
             self.master_volume
         }
     }
+
+    /// Data-driven description of the menu for the retained UI layer.
+    pub fn model(&self, restart_enabled: bool) -> crate::ui::MenuModel {
+        use crate::ui::MenuRow;
+
+        let rows = MENU_ITEMS
+            .iter()
+            .map(|item| {
+                let value = match item {
+                    MenuItem::MasterVolume => {
+                        if self.muted {
+                            "MUTED".to_string()
+                        } else {
+                            format!("{:.0}%", self.master_volume * 100.0)
+                        }
+                    }
+                    MenuItem::Mute => {
+                        if self.muted {
+                            "OFF".to_string()
+                        } else {
+                            "ON".to_string()
+                        }
+                    }
+                    MenuItem::Sensitivity => format!("{:.2}X", self.sensitivity),
+                    MenuItem::Restart => {
+                        if restart_enabled {
+                            String::new()
+                        } else {
+                            "UNAVAILABLE".to_string()
+                        }
+                    }
+                    _ => String::new(),
+                };
+                MenuRow {
+                    label: item.label().to_string(),
+                    value,
+                    enabled: !matches!(item, MenuItem::Restart) || restart_enabled,
+                }
+            })
+            .collect();
+
+        crate::ui::MenuModel {
+            title: "PAUSED".to_string(),
+            subtitle: "PROLOGUE - LUDENDORFF 2004".to_string(),
+            rows,
+            selected: self.selected,
+            footer: "UP/DOWN SELECT   LEFT/RIGHT ADJUST   ENTER CONFIRM   ESC RESUME"
+                .to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
