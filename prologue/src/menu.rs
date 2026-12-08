@@ -7,6 +7,11 @@
 
 use ow_platform::NativeWindow;
 
+use crate::ui::Transition;
+
+/// Seconds the pause menu takes to fade in or out.
+pub const MENU_FADE_SECONDS: f32 = 0.15;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     None,
@@ -78,6 +83,7 @@ pub struct PauseMenu {
     pub sensitivity: f32,
     prev: MenuKeys,
     dirty: bool,
+    fade: Transition,
 }
 
 impl PauseMenu {
@@ -90,11 +96,41 @@ impl PauseMenu {
             sensitivity: sensitivity.clamp(0.25, 3.0),
             prev: MenuKeys::default(),
             dirty: false,
+            fade: Transition::new(0.0, 0.0, 0.0),
         }
     }
 
     pub fn selected_item(&self) -> MenuItem {
         MENU_ITEMS[self.selected.min(MENU_ITEMS.len() - 1)]
+    }
+
+    /// Selects `index`, clamped to the available menu items.
+    pub fn set_selected(&mut self, index: usize) {
+        self.selected = index.min(MENU_ITEMS.len() - 1);
+    }
+
+    /// Advances the open/close fade; call once per frame with the frame time.
+    ///
+    /// The fade follows [`Self::open`] rather than the individual key paths,
+    /// so every way of opening or closing the menu (Escape, Resume, Restart)
+    /// gets the same transition, and a reversal continues from the current
+    /// alpha instead of snapping.
+    pub fn advance_fade(&mut self, dt: f32) {
+        let target = if self.open { 1.0 } else { 0.0 };
+        if self.fade.to != target {
+            self.fade = Transition::new(self.fade.value(), target, MENU_FADE_SECONDS);
+        }
+        self.fade.advance(dt);
+    }
+
+    /// Current menu opacity in 0..=1.
+    pub fn fade_alpha(&self) -> f32 {
+        self.fade.value()
+    }
+
+    /// True once the fade has settled on its target.
+    pub fn fade_done(&self) -> bool {
+        self.fade.is_done()
     }
 
     /// Consumes one frame. Returns the action the app should perform.
@@ -305,5 +341,64 @@ mod tests {
             MenuAction::Resume
         );
         assert!(!menu.open);
+    }
+
+    #[test]
+    fn set_selected_clamps_to_the_menu_items() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.set_selected(2);
+        assert_eq!(menu.selected, 2);
+        assert_eq!(menu.selected_item(), MenuItem::Mute);
+
+        menu.set_selected(usize::MAX);
+        assert_eq!(menu.selected, MENU_ITEMS.len() - 1);
+        assert_eq!(menu.selected_item(), MenuItem::Quit);
+
+        menu.set_selected(0);
+        assert_eq!(menu.selected_item(), MenuItem::Resume);
+    }
+
+    #[test]
+    fn menu_fades_in_on_open_and_out_on_close() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        assert_eq!(menu.fade_alpha(), 0.0);
+        assert!(menu.fade_done());
+
+        menu.open = true;
+        menu.advance_fade(MENU_FADE_SECONDS * 0.5);
+        let opening = menu.fade_alpha();
+        assert!(opening > 0.0 && opening < 1.0, "opening alpha {opening}");
+        assert!(!menu.fade_done());
+
+        menu.advance_fade(MENU_FADE_SECONDS);
+        assert_eq!(menu.fade_alpha(), 1.0);
+        assert!(menu.fade_done());
+
+        menu.open = false;
+        menu.advance_fade(MENU_FADE_SECONDS * 0.5);
+        let closing = menu.fade_alpha();
+        assert!(closing > 0.0 && closing < 1.0, "closing alpha {closing}");
+
+        menu.advance_fade(MENU_FADE_SECONDS);
+        assert_eq!(menu.fade_alpha(), 0.0);
+        assert!(menu.fade_done());
+    }
+
+    #[test]
+    fn reopening_mid_fade_reverses_from_the_current_alpha() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        menu.advance_fade(MENU_FADE_SECONDS * 0.5);
+        let before = menu.fade_alpha();
+
+        menu.open = false;
+        menu.advance_fade(MENU_FADE_SECONDS * 0.25);
+        let dipped = menu.fade_alpha();
+        assert!(dipped < before, "{dipped} !< {before}");
+
+        menu.open = true;
+        menu.advance_fade(MENU_FADE_SECONDS * 0.25);
+        let recovered = menu.fade_alpha();
+        assert!(recovered > dipped, "{recovered} !> {dipped}");
     }
 }

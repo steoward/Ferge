@@ -784,6 +784,8 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             indices: indices.as_slice(),
             model: *transform,
             material: ow_render::gpu_deferred::GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
         })
         .collect();
     let eye = Vec3::new(0.0, 5.0, 12.0);

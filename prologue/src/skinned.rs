@@ -28,7 +28,7 @@ use ow_render::mesh::Vertex;
 
 use crate::actors::{Actor, ActorState};
 use crate::geom::MeshBuf;
-use crate::render::{MaterialTextures, TexturedBatch};
+use crate::render::{MaterialTextures, RangeSkin, TexturedBatch};
 
 /// Per-bone weights in `0..=1`. Used to confine a layer to part of the body.
 #[derive(Debug, Clone, PartialEq)]
@@ -603,6 +603,13 @@ impl SkinnedModel {
         self.skeleton.len()
     }
 
+    /// Skinning matrices (`model * inverse_bind`) computed by the most recent
+    /// pose evaluation, in skeleton bone order. This is the palette the GPU
+    /// skinning path uploads to the G-buffer vertex shader.
+    pub fn last_skinning_matrices(&self) -> &[Mat4] {
+        &self.scratch_matrices
+    }
+
     /// Adds another GLB's animation to this character, mapping its nodes to
     /// our bones by name. The mesh/skeleton are unchanged.
     pub fn add_clip_from_glb(&mut self, clip_name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -807,6 +814,11 @@ impl SkinnedModel {
 
     /// Textured variant for the GTA ped path: appends one vertex array and
     /// emits the material index ranges with the caller's texture ids.
+    ///
+    /// With `out.gpu_skinning` set the vertices stay in bind pose (carrying
+    /// bone weights/indices) and the palette is recorded on the batch, so the
+    /// G-buffer vertex shader deforms them; otherwise they are skinned on the
+    /// CPU as before.
     #[allow(clippy::too_many_arguments)]
     pub fn append_retargeted_textured(
         &mut self,
@@ -823,6 +835,10 @@ impl SkinnedModel {
         if !self.retarget_locals(time, source, source_weights, mapping) {
             return false;
         }
+        if out.gpu_skinning {
+            self.append_skinned_textured(out, feet, yaw, tint, material_textures);
+            return true;
+        }
         let mut mesh = std::mem::take(&mut self.scratch_mesh);
         mesh.clear();
         self.append_from_locals(&mut mesh, feet, yaw, tint);
@@ -838,13 +854,109 @@ impl SkinnedModel {
                 .copied()
                 .unwrap_or_default();
             out.ranges.push((textures, index_base + start, *count));
+            out.range_skins.push(RangeSkin::default());
         }
 
         self.scratch_mesh = mesh;
         true
     }
 
-    fn append_from_locals(&mut self, out: &mut MeshBuf, feet: Vec3, yaw: f32, tint: Vec4) {
+    /// GPU-skinning variant of the textured append: emits bind-pose vertices
+    /// with bone attributes, records the bone palette, and stores the world
+    /// transform (including the ground clamp) per material range.
+    fn append_skinned_textured(
+        &mut self,
+        out: &mut TexturedBatch,
+        feet: Vec3,
+        yaw: f32,
+        tint: Vec4,
+        material_textures: &[MaterialTextures],
+    ) {
+        self.compute_pose();
+        let world = self.world_matrix(feet, yaw);
+        // The CPU path clamps the lowest skinned vertex onto the ground plane
+        // after the world transform; fold the same shift into the model matrix.
+        let ground_shift = if self.ground_clamp {
+            let mut min_y = f32::MAX;
+            for position in &self.scratch_positions {
+                min_y = min_y.min(world.transform_point(*position).y);
+            }
+            if min_y < 0.0 {
+                -min_y
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let model = Mat4::translation(Vec3::new(0.0, ground_shift, 0.0)) * world;
+
+        let bone_start = out.bone_palettes.len() as u32;
+        let bone_count = self.scratch_matrices.len() as u32;
+        out.bone_palettes.extend_from_slice(&self.scratch_matrices);
+
+        let vertex_base = out.verts.len() as u32;
+        let index_base = out.indices.len() as u32;
+        out.verts.reserve(self.base_positions.len());
+        for i in 0..self.base_positions.len() {
+            let base_color = self.base_colors.get(i).copied().unwrap_or(Vec4::ONE);
+            let color = Vec4::new(
+                base_color.x * tint.x,
+                base_color.y * tint.y,
+                base_color.z * tint.z,
+                base_color.w * tint.w,
+            );
+            let mut rendered = Vertex::new(self.base_positions[i])
+                .with_normal(self.base_normals[i])
+                .with_uv(self.base_uvs.get(i).copied().unwrap_or(Vec2::ZERO))
+                .with_color(color);
+            rendered.tangent = self.base_tangents.get(i).copied().unwrap_or(Vec3::RIGHT);
+            rendered.bitangent = self
+                .base_bitangents
+                .get(i)
+                .copied()
+                .unwrap_or(Vec3::FORWARD);
+            if let Some(influence) = self.skin.influences.get(i) {
+                let mut weights = [0.0f32; 4];
+                let mut indices = [0u32; 4];
+                for (slot, influence) in influence.weights.iter().enumerate() {
+                    weights[slot] = influence.weight;
+                    indices[slot] = influence.bone_index as u32;
+                }
+                rendered.bone_weights = Vec4::new(weights[0], weights[1], weights[2], weights[3]);
+                rendered.bone_indices = indices;
+            }
+            out.verts.push(rendered);
+        }
+        out.indices
+            .extend(self.indices.iter().map(|index| vertex_base + index));
+        for (material, start, count) in &self.material_ranges {
+            let textures = material_textures
+                .get(*material as usize)
+                .copied()
+                .unwrap_or_default();
+            out.ranges.push((textures, index_base + start, *count));
+            out.range_skins.push(RangeSkin {
+                bone_start,
+                bone_count,
+                model,
+            });
+        }
+    }
+
+    /// Actor world transform: feet, yaw, source orientation and model offset.
+    fn world_matrix(&self, feet: Vec3, yaw: f32) -> Mat4 {
+        Mat4::identity()
+            .translate(feet)
+            .rotate(Quat::from_axis_angle(Vec3::UP, yaw))
+            .rotate(self.model_rotation)
+            .scale(Vec3::splat(self.model_scale))
+            .translate(self.model_offset)
+    }
+
+    /// Evaluates the current local pose into skinning matrices and skinned
+    /// positions/normals (model space).
+    fn compute_pose(&mut self) {
         self.scratch_model = local_to_model(&self.skeleton, &self.scratch_locals);
 
         self.scratch_matrices.clear();
@@ -865,13 +977,12 @@ impl SkinnedModel {
             &self.scratch_matrices,
             &mut self.scratch_normals,
         );
+    }
 
-        let world = Mat4::identity()
-            .translate(feet)
-            .rotate(Quat::from_axis_angle(Vec3::UP, yaw))
-            .rotate(self.model_rotation)
-            .scale(Vec3::splat(self.model_scale))
-            .translate(self.model_offset);
+    fn append_from_locals(&mut self, out: &mut MeshBuf, feet: Vec3, yaw: f32, tint: Vec4) {
+        self.compute_pose();
+
+        let world = self.world_matrix(feet, yaw);
         let base = out.verts.len() as u32;
         out.verts.reserve(self.base_positions.len());
         for i in 0..self.base_positions.len() {
@@ -1303,6 +1414,96 @@ mod tests {
             .filter(|(a, b)| (a.position - b.position).length() > 0.01)
             .count();
         assert!(moved > 100, "animation should move vertices, moved {moved}");
+    }
+
+    #[test]
+    fn gpu_weighted_bone_sum_matches_cpu_skinning_reference() {
+        // Fixed pose: four distinct bone transforms.
+        let matrices = [
+            Mat4::IDENTITY,
+            Mat4::translation(Vec3::new(0.5, -1.0, 2.0)),
+            Mat4::IDENTITY.rotate(Quat::from_axis_angle(Vec3::UP, 0.7)),
+            Mat4::IDENTITY
+                .translate(Vec3::new(-1.0, 0.25, 0.5))
+                .rotate(Quat::from_axis_angle(Vec3::RIGHT, -0.4))
+                .scale(Vec3::new(1.5, 1.5, 1.5)),
+        ];
+        let base = Vec3::new(0.25, 1.5, -0.75);
+
+        let mut influence = VertexInfluences::default();
+        influence.push(1, 0.4);
+        influence.push(3, 0.35);
+        influence.push(2, 0.25);
+        let skin = Skin::new(vec![influence]);
+
+        // CPU reference used by the existing Prologue path.
+        let mut cpu = [Vec3::ZERO];
+        apply_skinning_positions(&skin, &[base], &matrices, &mut cpu);
+
+        // Mirrors GEOMETRY_VERTEX: accumulate the weighted matrix, then
+        // transform the position once.
+        let mut blended = Mat4 { m: [0.0; 16] };
+        for weight in &skin.influences[0].weights {
+            if weight.weight == 0.0 {
+                continue;
+            }
+            let matrix = &matrices[weight.bone_index as usize];
+            for (dst, src) in blended.m.iter_mut().zip(matrix.m.iter()) {
+                *dst += src * weight.weight;
+            }
+        }
+        let gpu = blended.transform_point(base);
+
+        assert!(
+            (cpu[0] - gpu).length() < 1.0e-5,
+            "GPU weighted sum {gpu:?} must match CPU skinning {:?}",
+            cpu[0]
+        );
+    }
+
+    #[test]
+    fn recorded_palette_reproduces_cpu_skinned_positions() {
+        let Some(mut model) = load_local() else { return };
+        let mut out = MeshBuf::new();
+        assert!(model.append_animated(
+            &mut out,
+            Vec3::ZERO,
+            0.6,
+            Vec4::ONE,
+            0.35,
+            "michael_walk"
+        ));
+        let matrices = model.last_skinning_matrices().to_vec();
+        assert!(!matrices.is_empty());
+
+        let mut checked = 0;
+        for (vertex, influence) in model.skin.influences.iter().enumerate() {
+            if influence.influence_count() == 0 {
+                continue;
+            }
+            // Mirrors GEOMETRY_VERTEX: weighted matrix, then one transform.
+            let mut blended = Mat4 { m: [0.0; 16] };
+            for weight in &influence.weights {
+                if weight.weight == 0.0 {
+                    continue;
+                }
+                let matrix = &matrices[weight.bone_index as usize];
+                for (dst, src) in blended.m.iter_mut().zip(matrix.m.iter()) {
+                    *dst += src * weight.weight;
+                }
+            }
+            let gpu = blended.transform_point(model.base_positions[vertex]);
+            let cpu = model.scratch_positions[vertex];
+            assert!(
+                (gpu - cpu).length() < 1.0e-4,
+                "vertex {vertex}: gpu {gpu:?} cpu {cpu:?}"
+            );
+            checked += 1;
+            if checked >= 500 {
+                break;
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]

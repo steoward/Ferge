@@ -118,6 +118,59 @@ pub fn wrap_text(text: &str, scale: f32, max_width: f32) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Transitions
+// ---------------------------------------------------------------------------
+
+/// A timed, eased interpolation between two scalar values.
+///
+/// Used for menu fades: [`Self::value`] is smoothstep-eased, so the endpoints
+/// are exact and the curve is flat at both ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transition {
+    pub from: f32,
+    pub to: f32,
+    pub elapsed: f32,
+    pub duration: f32,
+}
+
+impl Transition {
+    pub fn new(from: f32, to: f32, duration: f32) -> Self {
+        Self {
+            from,
+            to,
+            elapsed: 0.0,
+            duration,
+        }
+    }
+
+    /// Fraction of the transition completed, clamped to 0..=1.
+    pub fn progress(&self) -> f32 {
+        if self.duration <= 0.0 {
+            1.0
+        } else {
+            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Advances the clock; negative deltas are ignored and the end is never
+    /// overshot.
+    pub fn advance(&mut self, dt: f32) {
+        self.elapsed = (self.elapsed + dt.max(0.0)).min(self.duration.max(0.0));
+    }
+
+    /// Eased value between `from` and `to` (smoothstep).
+    pub fn value(&self) -> f32 {
+        let t = self.progress();
+        let eased = t * t * (3.0 - 2.0 * t);
+        self.from + (self.to - self.from) * eased
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.duration <= 0.0 || self.elapsed >= self.duration
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Widgets
 // ---------------------------------------------------------------------------
 
@@ -293,6 +346,20 @@ pub enum UiCommand {
     },
 }
 
+/// Multiplies every command's colour alpha by `opacity`, clamped to 0..=1.
+pub fn apply_opacity(commands: &mut [UiCommand], opacity: f32) {
+    for command in commands {
+        let color = match command {
+            UiCommand::Rect { color, .. }
+            | UiCommand::Outline { color, .. }
+            | UiCommand::Text { color, .. }
+            | UiCommand::TextRight { color, .. }
+            | UiCommand::TextCentered { color, .. } => color,
+        };
+        color[3] = (color[3] * opacity).clamp(0.0, 1.0);
+    }
+}
+
 /// A widget tree anchored in the viewport.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiTree {
@@ -319,6 +386,13 @@ impl UiTree {
     /// Lays the tree out for a viewport and flattens it into draw commands.
     pub fn layout(&self, viewport: Vec2) -> Vec<UiCommand> {
         self.layout_with_interactive(viewport).0
+    }
+
+    /// Lays the tree out and multiplies every command's alpha by `opacity`.
+    pub fn layout_with_opacity(&self, viewport: Vec2, opacity: f32) -> Vec<UiCommand> {
+        let mut commands = self.layout(viewport);
+        apply_opacity(&mut commands, opacity);
+        commands
     }
 
     /// Lays the tree out once, returning draw commands and interactive rects
@@ -577,6 +651,22 @@ impl FocusState {
 
     pub fn focused_rect(&self) -> Option<Rect> {
         self.rects.get(self.index).copied()
+    }
+
+    /// Index of the interactive rect containing `point`, top-most first.
+    pub fn hit_index(&self, point: Vec2) -> Option<usize> {
+        self.rects.iter().rposition(|rect| rect.contains(point))
+    }
+
+    /// Moves focus to the rect under `point`; returns whether one was hit.
+    pub fn focus_at(&mut self, point: Vec2) -> bool {
+        match self.hit_index(point) {
+            Some(index) => {
+                self.index = index;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn handle_key(&mut self, key: FocusKey) {
@@ -1751,5 +1841,145 @@ mod tests {
 
         assert_eq!(rect_and_alpha(-0.5).1, 0.0);
         assert_eq!(rect_and_alpha(2.0).1, 1.0);
+    }
+
+    #[test]
+    fn transition_progress_is_monotonic_and_clamped() {
+        let mut transition = Transition::new(0.0, 1.0, 0.5);
+        assert_eq!(transition.progress(), 0.0);
+        assert!(!transition.is_done());
+
+        let mut last_value = transition.value();
+        for _ in 0..10 {
+            transition.advance(0.06);
+            let progress = transition.progress();
+            assert!((0.0..=1.0).contains(&progress), "progress {progress}");
+            let value = transition.value();
+            assert!(value >= last_value, "{value} < {last_value}");
+            last_value = value;
+        }
+        assert!(transition.is_done());
+        assert_eq!(transition.progress(), 1.0);
+        assert_eq!(transition.value(), 1.0);
+
+        // Negative dt never moves the transition backwards.
+        let mut backwards = Transition::new(0.0, 1.0, 1.0);
+        backwards.advance(0.25);
+        let progress = backwards.progress();
+        backwards.advance(-0.5);
+        assert_eq!(backwards.progress(), progress);
+    }
+
+    #[test]
+    fn transition_value_uses_smoothstep_endpoints() {
+        let mut transition = Transition::new(2.0, 4.0, 1.0);
+        assert_eq!(transition.value(), 2.0);
+        transition.advance(0.5);
+        assert!((transition.value() - 3.0).abs() < 1e-6);
+        transition.advance(0.5);
+        assert_eq!(transition.value(), 4.0);
+
+        // A zero-duration transition is complete immediately.
+        let instant = Transition::new(1.0, 0.0, 0.0);
+        assert!(instant.is_done());
+        assert_eq!(instant.progress(), 1.0);
+        assert_eq!(instant.value(), 0.0);
+    }
+
+    #[test]
+    fn apply_opacity_scales_and_clamps_command_alpha() {
+        let mut commands = vec![
+            UiCommand::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                color: [1.0, 1.0, 1.0, 0.8],
+            },
+            UiCommand::Text {
+                text: "A".into(),
+                position: Vec2::ZERO,
+                scale: 1.0,
+                color: [1.0, 1.0, 1.0, 0.5],
+            },
+        ];
+
+        apply_opacity(&mut commands, 0.5);
+        let alphas: Vec<f32> = commands
+            .iter()
+            .map(|command| match command {
+                UiCommand::Rect { color, .. }
+                | UiCommand::Outline { color, .. }
+                | UiCommand::Text { color, .. }
+                | UiCommand::TextRight { color, .. }
+                | UiCommand::TextCentered { color, .. } => color[3],
+            })
+            .collect();
+        assert!((alphas[0] - 0.4).abs() < 1e-6);
+        assert!((alphas[1] - 0.25).abs() < 1e-6);
+
+        // Applying a factor above 1 clamps every alpha at 1.
+        apply_opacity(&mut commands, 10.0);
+        for command in &commands {
+            let alpha = match command {
+                UiCommand::Rect { color, .. }
+                | UiCommand::Outline { color, .. }
+                | UiCommand::Text { color, .. }
+                | UiCommand::TextRight { color, .. }
+                | UiCommand::TextCentered { color, .. } => color[3],
+            };
+            assert_eq!(alpha, 1.0);
+        }
+
+        // A negative factor fades everything out.
+        apply_opacity(&mut commands, -1.0);
+        for command in &commands {
+            let alpha = match command {
+                UiCommand::Rect { color, .. }
+                | UiCommand::Outline { color, .. }
+                | UiCommand::Text { color, .. }
+                | UiCommand::TextRight { color, .. }
+                | UiCommand::TextCentered { color, .. } => color[3],
+            };
+            assert_eq!(alpha, 0.0);
+        }
+    }
+
+    #[test]
+    fn layout_with_opacity_scales_a_menu_tree() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let tree = menu_model(2, 0).tree(viewport);
+        let opaque = tree.layout(viewport);
+        let faded = tree.layout_with_opacity(viewport, 0.5);
+        assert_eq!(opaque.len(), faded.len());
+        for (full, half) in opaque.iter().zip(&faded) {
+            let alpha = |command: &UiCommand| match command {
+                UiCommand::Rect { color, .. }
+                | UiCommand::Outline { color, .. }
+                | UiCommand::Text { color, .. }
+                | UiCommand::TextRight { color, .. }
+                | UiCommand::TextCentered { color, .. } => color[3],
+            };
+            assert!((alpha(half) - alpha(full) * 0.5).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn focus_follows_hover_on_a_synthetic_point() {
+        let rects = vec![
+            Rect::new(0.0, 0.0, 100.0, 20.0),
+            Rect::new(0.0, 30.0, 100.0, 20.0),
+            Rect::new(0.0, 60.0, 100.0, 20.0),
+        ];
+        let mut focus = FocusState::new(rects);
+
+        let over_second = Vec2::new(50.0, 40.0);
+        assert_eq!(focus.hit_index(over_second), Some(1));
+        assert!(focus.focus_at(over_second));
+        assert_eq!(focus.index, 1);
+
+        // Off every row: focus is unchanged.
+        assert!(!focus.focus_at(Vec2::new(500.0, 500.0)));
+        assert_eq!(focus.index, 1);
+
+        assert!(focus.focus_at(Vec2::new(50.0, 70.0)));
+        assert_eq!(focus.index, 2);
     }
 }

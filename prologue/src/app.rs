@@ -53,6 +53,8 @@ pub struct Options {
     pub shot_prefix: Option<PathBuf>,
     /// Render the opaque scene through the GPU deferred pipeline (default).
     pub gpu_deferred: bool,
+    /// Skin characters in the G-buffer vertex shader instead of on the CPU.
+    pub gpu_skinning: bool,
 }
 
 impl Default for Options {
@@ -69,6 +71,7 @@ impl Default for Options {
             shot_every: None,
             shot_prefix: None,
             gpu_deferred: true,
+            gpu_skinning: false,
         }
     }
 }
@@ -99,6 +102,10 @@ pub struct App {
     exit_requested: bool,
     print_fps: bool,
     menu: PauseMenu,
+    /// Virtual menu cursor, driven by mouse deltas while the menu is open.
+    menu_cursor: Option<Vec2>,
+    /// Previous left-button state, for edge-triggered menu clicks.
+    menu_click_held: bool,
     ui: ui::ScreenStack,
     settings: EngineSettings,
     settings_path: PathBuf,
@@ -135,6 +142,7 @@ impl App {
         let renderer = Renderer::new(w, h, &level)?;
         let mut renderer = renderer;
         renderer.use_gpu_deferred = opts.gpu_deferred && renderer.gpu_deferred.is_some();
+        renderer.use_gpu_skinning = opts.gpu_skinning;
 
         let mut assets = assets;
         assets.upload_textures();
@@ -200,6 +208,8 @@ impl App {
             exit_requested: false,
             print_fps: opts.frames.is_none() && !opts.smoke,
             menu,
+            menu_cursor: None,
+            menu_click_held: false,
             ui: ui::ScreenStack::new(),
             settings,
             settings_path,
@@ -306,6 +316,9 @@ impl App {
         } else {
             self.menu.update(&self.window)
         };
+        // The fade follows the menu's open state, including the frame it
+        // closes, so the pause screen can fade out before it is popped.
+        self.menu.advance_fade(dt);
         if self.menu.take_dirty() {
             self.settings.audio.master_volume = self.menu.master_volume;
             self.settings.audio.muted = self.menu.muted;
@@ -380,10 +393,18 @@ impl App {
         let (w, h) = self.window.client_size();
         self.draw_overlays(w, h);
         let viewport = Vec2::new(w as f32, h as f32);
+        // Pointer first so a hovered row is rebuilt into the screen this frame.
+        self.update_menu_pointer(viewport, input);
         self.sync_pause_screen(viewport);
         if let Some(screen) = self.ui.current() {
+            let alpha = if screen.name == "pause" {
+                self.menu.fade_alpha()
+            } else {
+                1.0
+            };
+            let commands = screen.tree.layout_with_opacity(viewport, alpha);
             unsafe {
-                ui::draw_trees(std::slice::from_ref(&screen.tree), viewport);
+                ui::draw_commands(&commands, viewport);
             }
         }
 
@@ -432,9 +453,10 @@ impl App {
     /// The menu opens and closes inside `PauseMenu::update`, so the stack is
     /// reconciled from the current state each frame. The screen is rebuilt
     /// whenever the menu model or viewport changes, and popped once the menu
-    /// is no longer open (Resume/Escape, restart or quit).
+    /// is closed and its fade-out has finished (Resume/Escape, restart or
+    /// quit).
     fn sync_pause_screen(&mut self, viewport: Vec2) {
-        if !self.menu.open {
+        if !self.menu.open && self.menu.fade_done() {
             if self.ui.current().is_some_and(|screen| screen.name == "pause") {
                 self.ui.pop();
             }
@@ -451,6 +473,43 @@ impl App {
             self.ui.pop();
         }
         self.ui.push(screen);
+    }
+
+    /// Drives a virtual menu cursor from the mouse and focuses the hovered row.
+    ///
+    /// The physical cursor is captured and re-centred during play, so there is
+    /// no absolute position to read; the per-frame delta already sampled into
+    /// [`PlayerInput`] moves a virtual cursor instead. Hovering focuses a row
+    /// and a left click selects it; activation stays on the keyboard.
+    fn update_menu_pointer(&mut self, viewport: Vec2, input: &PlayerInput) {
+        if !self.menu.open || self.smoke.is_some() {
+            self.menu_cursor = None;
+            self.menu_click_held = false;
+            return;
+        }
+
+        let cursor = self
+            .menu_cursor
+            .get_or_insert(Vec2::new(viewport.x * 0.5, viewport.y * 0.5));
+        cursor.x = (cursor.x + input.mouse_dx).clamp(0.0, viewport.x);
+        cursor.y = (cursor.y + input.mouse_dy).clamp(0.0, viewport.y);
+        let cursor = *cursor;
+
+        let Some(screen) = self.ui.current().filter(|screen| screen.name == "pause") else {
+            return;
+        };
+        let mut focus = ui::FocusState::new(screen.tree.interactive_rects(viewport));
+        if focus.focus_at(cursor) {
+            self.menu.set_selected(focus.index);
+        }
+
+        let held = self.window.is_left_mouse_down();
+        if held && !self.menu_click_held {
+            if let Some(index) = focus.hit_index(cursor) {
+                self.menu.set_selected(index);
+            }
+        }
+        self.menu_click_held = held;
     }
 
     fn build_dynamic_geometry(&mut self) {

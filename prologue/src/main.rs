@@ -71,6 +71,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             "--smoke" => opts.smoke = true,
             "--gpu-deferred" => opts.gpu_deferred = true,
             "--forward" => opts.gpu_deferred = false,
+            "--gpu-skinning" => opts.gpu_skinning = true,
             "--no-audio" | "--mute" => opts.no_audio = true,
             "--splash" => opts.splash = true,
             other => {
@@ -129,6 +130,7 @@ OPTIONS:
     --shot-prefix PATH   Base path for periodic captures (PATH_00000.bmp)
     --gpu-deferred       Render the opaque scene through the GPU deferred path (default)
     --forward            Use the forward PBR renderer instead
+    --gpu-skinning       Skin characters in the G-buffer shader (needs --gpu-deferred)
     --no-audio           Start muted
     --splash             Show the title card before the mission
     -h, --help           Show this help

@@ -23,6 +23,14 @@ use ow_platform::GlProgram;
 
 use crate::mesh::Vertex;
 
+/// Maximum bone matrices a G-buffer draw can upload.
+///
+/// 64 `mat4` is 1024 floats, the vertex uniform component minimum guaranteed
+/// by OpenGL 3.0. The GTA ped has 227 bones, so a full palette will need a
+/// bone texture (sampler in the vertex shader) later; until then indices are
+/// clamped to this range.
+pub const MAX_GPU_BONES: usize = 64;
+
 // Framebuffer / texture constants (core GL 3.x values).
 const GL_FRAMEBUFFER: u32 = 0x8D40;
 const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
@@ -47,9 +55,15 @@ in vec4 in_color;
 in vec2 in_uv0;
 in vec4 in_tangent;
 in vec3 in_bitangent;
+in vec4 in_bone_weights;
+in vec4 in_bone_indices;
 uniform mat4 u_mvp;
 uniform mat4 u_model;
 uniform mat4 u_normal_matrix;
+uniform int u_is_skinned;
+// 64 mat4 = 1024 floats: the guaranteed GL 3.0 vertex uniform minimum.
+// The GTA ped has 227 bones, so a full palette needs a bone texture later.
+uniform mat4 u_bones[64];
 out vec3 v_world;
 out vec3 v_normal;
 out vec4 v_color;
@@ -57,15 +71,39 @@ out vec2 v_uv;
 out vec3 v_tangent;
 out vec3 v_bitangent;
 void main() {
-    vec4 world = u_model * vec4(in_position, 1.0);
+    vec4 local = vec4(in_position, 1.0);
+    vec3 local_normal = in_normal;
+    vec3 local_tangent = in_tangent.xyz;
+    vec3 local_bitangent = in_bitangent;
+    if (u_is_skinned == 1) {
+        int i0 = clamp(int(in_bone_indices.x), 0, 63);
+        int i1 = clamp(int(in_bone_indices.y), 0, 63);
+        int i2 = clamp(int(in_bone_indices.z), 0, 63);
+        int i3 = clamp(int(in_bone_indices.w), 0, 63);
+        float w0 = max(in_bone_weights.x, 0.0);
+        float w1 = max(in_bone_weights.y, 0.0);
+        float w2 = max(in_bone_weights.z, 0.0);
+        float w3 = max(in_bone_weights.w, 0.0);
+        float total = w0 + w1 + w2 + w3;
+        if (total > 0.0) {
+            mat4 skin = w0 * u_bones[i0] + w1 * u_bones[i1]
+                + w2 * u_bones[i2] + w3 * u_bones[i3];
+            local = skin * vec4(in_position, 1.0);
+            mat3 rotation = mat3(skin);
+            local_normal = rotation * in_normal;
+            local_tangent = rotation * in_tangent.xyz;
+            local_bitangent = rotation * in_bitangent;
+        }
+    }
+    vec4 world = u_model * local;
     v_world = world.xyz;
     mat3 normal_matrix = mat3(u_normal_matrix);
-    v_normal = normal_matrix * in_normal;
-    v_tangent = normal_matrix * in_tangent.xyz;
-    v_bitangent = normal_matrix * in_bitangent;
+    v_normal = normal_matrix * local_normal;
+    v_tangent = normal_matrix * local_tangent;
+    v_bitangent = normal_matrix * local_bitangent;
     v_color = in_color;
     v_uv = in_uv0;
-    gl_Position = u_mvp * vec4(in_position, 1.0);
+    gl_Position = u_mvp * local;
 }
 "#;
 
@@ -507,6 +545,15 @@ pub struct GpuObject<'a> {
     pub indices: &'a [u32],
     pub model: Mat4,
     pub material: GpuMaterial,
+    /// Optional bone palette indexed by each vertex's `bone_indices`. When
+    /// present, the G-buffer vertex shader skins the vertex with the weighted
+    /// sum of the referenced matrices (linear blend skinning). The shadow
+    /// passes ignore the palette and draw the bind pose, and scene bounds are
+    /// still derived from the bind-pose vertices.
+    pub bones: Option<&'a [Mat4]>,
+    /// Number of valid entries in `bones`; the shader only sees
+    /// [`MAX_GPU_BONES`] of them. Ignored when `bones` is `None`.
+    pub bone_count: u32,
 }
 
 /// Deferred GPU pipeline owning its framebuffers and programs.
@@ -564,6 +611,8 @@ impl GpuDeferred {
                 (3, "in_uv0"),
                 (4, "in_tangent"),
                 (5, "in_bitangent"),
+                (7, "in_bone_weights"),
+                (8, "in_bone_indices"),
             ],
         )
         .map_err(|e| format!("geometry: {e}"))?;
@@ -1001,6 +1050,7 @@ impl GpuDeferred {
             self.geometry.set_uniform_1i("u_albedo_map", 0);
             self.geometry.set_uniform_1i("u_normal_map", 1);
             self.geometry.set_uniform_1i("u_surface_map", 2);
+            let mut bone_palette: Vec<f32> = Vec::new();
             for object in objects {
                 if object.vertices.is_empty() || object.indices.is_empty() {
                     continue;
@@ -1010,6 +1060,25 @@ impl GpuDeferred {
                 self.geometry.set_uniform_mat4("u_model", &object.model);
                 self.geometry
                     .set_uniform_mat4("u_normal_matrix", &normal_matrix(&object.model));
+                let bone_count = match object.bones {
+                    Some(bones) if object.bone_count > 0 => {
+                        (object.bone_count as usize).min(bones.len()).min(MAX_GPU_BONES)
+                    }
+                    _ => 0,
+                };
+                self.geometry
+                    .set_uniform_1i("u_is_skinned", i32::from(bone_count > 0));
+                if bone_count > 0 {
+                    bone_palette.clear();
+                    for matrix in &object.bones.unwrap_or(&[])[..bone_count] {
+                        bone_palette.extend_from_slice(&matrix.m);
+                    }
+                    self.geometry.set_uniform_matrix4fv_array(
+                        "u_bones[0]",
+                        &bone_palette,
+                        bone_count as i32,
+                    );
+                }
                 let material = object.material;
                 self.geometry
                     .set_uniform_1i("u_has_albedo", i32::from(material.albedo != 0));
@@ -1739,7 +1808,8 @@ unsafe fn bind_unit(unit: u32, texture: u32) {
 }
 
 /// Matches the engine's interleaved `Vertex`: position 0, normal 12,
-/// tangent 24, bitangent 36, colour 48, uv 64.
+/// tangent 24, bitangent 36, colour 48, uv 64, bone weights 80,
+/// bone indices 96.
 unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
     let stride = std::mem::size_of::<Vertex>() as i32;
     let base = vertices.as_ptr() as *const u8;
@@ -1750,6 +1820,7 @@ unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
         (3, 2, 64),
         (4, 3, 24),
         (5, 3, 36),
+        (7, 4, 80),
     ] {
         gl::glEnableVertexAttribArray(index);
         gl::glVertexAttribPointer(
@@ -1761,10 +1832,21 @@ unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
             base.add(offset) as *const _,
         );
     }
+    // Bone indices are stored as u32; GL converts them to floats for the
+    // shader (bone counts are far below the exact-integer float range).
+    gl::glEnableVertexAttribArray(8);
+    gl::glVertexAttribPointer(
+        8,
+        4,
+        gl::GL_UNSIGNED_INT,
+        false,
+        stride,
+        base.add(96) as *const _,
+    );
 }
 
 unsafe fn disable_vertex_layout() {
-    for index in (0..=5).rev() {
+    for index in (0..=8).rev() {
         gl::glDisableVertexAttribArray(index);
     }
 }

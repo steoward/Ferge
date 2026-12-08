@@ -120,6 +120,9 @@ pub struct Renderer {
     /// Optional GPU deferred path (OpenGL-backed).
     pub gpu_deferred: Option<GpuDeferred>,
     pub use_gpu_deferred: bool,
+    /// Submit skinned meshes as bind-pose vertices plus a bone palette
+    /// instead of CPU-deformed vertices (only valid with the deferred path).
+    pub use_gpu_skinning: bool,
     /// World bounds of the loaded level, used to fit the GPU light volume.
     scene_bounds: (Vec3, Vec3),
 }
@@ -169,6 +172,7 @@ impl Renderer {
             triangles: 0,
             gpu_deferred: GpuDeferred::new(width, height).ok(),
             use_gpu_deferred: false,
+            use_gpu_skinning: false,
             scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
         };
         r.upload_level(level);
@@ -219,6 +223,9 @@ impl Renderer {
     pub fn begin_frame(&mut self) {
         self.dyn_actors.clear();
         self.dyn_textured.clear();
+        // GPU skinning only makes sense when the deferred pipeline consumes
+        // the batch; the forward path expects CPU-deformed vertices.
+        self.dyn_textured.gpu_skinning = self.use_gpu_skinning && self.use_gpu_deferred;
         self.dyn_emissive.clear();
         self.dyn_particles.clear();
         self.draw_calls = 0;
@@ -272,41 +279,70 @@ impl Renderer {
                         vertices: &self.street_static.verts,
                         indices: &self.street_static.indices,
                         model: identity,
+                        bones: None,
+                        bone_count: 0,
                         material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(0.8, 0.05) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.bank_static.verts,
                         indices: &self.bank_static.indices,
                         model: identity,
+                        bones: None,
+                        bone_count: 0,
                         material: GpuMaterial { albedo: bank_tex, ..GpuMaterial::flat(0.7, 0.12) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.realbank_static.verts,
                         indices: &self.realbank_static.indices,
                         model: identity,
+                        bones: None,
+                        bone_count: 0,
                         material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(0.7, 0.1) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.props_static.verts,
                         indices: &self.props_static.indices,
                         model: identity,
+                        bones: None,
+                        bone_count: 0,
                         material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(0.7, 0.1) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.dyn_actors.verts,
                         indices: &self.dyn_actors.indices,
                         model: identity,
+                        bones: None,
+                        bone_count: 0,
                         material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(0.8, 0.05) },
                     });
-                    for (material, start, count) in &self.dyn_textured.ranges {
+                    for (range_index, (material, start, count)) in
+                        self.dyn_textured.ranges.iter().enumerate()
+                    {
                         let start = *start as usize;
                         let end = (start + *count as usize).min(self.dyn_textured.indices.len());
                         if start < end {
+                            let skin = self
+                                .dyn_textured
+                                .range_skins
+                                .get(range_index)
+                                .copied()
+                                .unwrap_or_default();
+                            let bones = if skin.bone_count > 0 {
+                                let bone_start = skin.bone_start as usize;
+                                let bone_end = (bone_start + skin.bone_count as usize)
+                                    .min(self.dyn_textured.bone_palettes.len());
+                                (bone_start < bone_end)
+                                    .then(|| &self.dyn_textured.bone_palettes[bone_start..bone_end])
+                            } else {
+                                None
+                            };
                             objects.push(GpuObject {
                                 vertices: &self.dyn_textured.verts,
                                 indices: &self.dyn_textured.indices[start..end],
-                                model: identity,
+                                model: skin.model,
                                 material: GpuMaterial { albedo: material.diffuse, normal: material.normal, surface: material.specular, ..GpuMaterial::flat(0.5, 0.0) },
+                                bone_count: bones.map_or(0, |bones| bones.len() as u32),
+                                bones,
                             });
                         }
                     }
@@ -644,6 +680,27 @@ pub struct MaterialTextures {
     pub specular: u32,
 }
 
+/// GPU skinning metadata for one textured range.
+#[derive(Clone, Copy)]
+pub struct RangeSkin {
+    /// First matrix in [`TexturedBatch::bone_palettes`].
+    pub bone_start: u32,
+    /// Number of matrices; zero means the range is already CPU-skinned.
+    pub bone_count: u32,
+    /// Model transform applied after skinning (actor world + ground clamp).
+    pub model: Mat4,
+}
+
+impl Default for RangeSkin {
+    fn default() -> Self {
+        Self {
+            bone_start: 0,
+            bone_count: 0,
+            model: Mat4::IDENTITY,
+        }
+    }
+}
+
 /// A dynamic mesh whose index buffer is grouped into per-material ranges.
 ///
 /// The vertex array is submitted once; each range is drawn with its own
@@ -656,6 +713,13 @@ pub struct TexturedBatch {
     /// (material textures, first index, index count). A texture id of 0 falls
     /// back to vertex colour / a flat normal.
     pub ranges: Vec<(MaterialTextures, u32, u32)>,
+    /// Parallel to `ranges`: GPU skinning state of each range.
+    pub range_skins: Vec<RangeSkin>,
+    /// Concatenated bone matrices referenced by `range_skins`.
+    pub bone_palettes: Vec<Mat4>,
+    /// When set, appends emit bind-pose vertices with bone attributes instead
+    /// of CPU-deformed vertices. Configured per frame by the renderer.
+    pub gpu_skinning: bool,
 }
 
 impl TexturedBatch {
@@ -663,6 +727,9 @@ impl TexturedBatch {
         self.verts.clear();
         self.indices.clear();
         self.ranges.clear();
+        self.range_skins.clear();
+        self.bone_palettes.clear();
+        self.gpu_skinning = false;
     }
 
     pub fn is_empty(&self) -> bool {
