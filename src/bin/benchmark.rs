@@ -823,6 +823,77 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
         pixel.iter().any(|channel| *channel != 0),
         "GPU frame should not be black"
     );
+
+    // -- Tolerance-based lighting parity against the software reference --
+    let reference = DeferredRenderer::new(DeferredConfig {
+        width: 640,
+        height: 480,
+        shadow_map_size: 1024,
+        ..DeferredConfig::default()
+    });
+    let mut reference_camera =
+        DeferredCamera::new_perspective(eye, 60f32.to_radians(), 0.1, 200.0);
+    reference_camera.view_matrix = view;
+    reference_camera.projection_matrix = projection;
+    reference.add_camera(reference_camera);
+
+    let reference_mesh = DeferredMesh::new("parity")
+        .with_vertices(vertices.clone())
+        .with_indices(indices.clone());
+    let mesh_id = reference.register_mesh(reference_mesh);
+    let material_id = reference.register_material(
+        DeferredMaterial::new("parity")
+            .with_base_color(ow_math::Vec4::ONE)
+            .with_roughness(0.5)
+            .with_metallic(0.0),
+    );
+    for transform in &transforms {
+        reference.add_object(RenderObject::new(mesh_id, *transform).with_material(material_id));
+    }
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+    ShadowPass::new(1024, 1).execute(&reference);
+    GeometryPass::new().execute(&reference);
+    LightingPass::new().execute(&reference);
+
+    let software = reference.deferred_frame().lighting.read().pixels.clone();
+    let software_depth = reference
+        .deferred_frame()
+        .gbuffer
+        .read()
+        .depth
+        .depth
+        .clone();
+    let gpu_lighting = gpu.read_lighting();
+    let mut error = 0.0f64;
+    let mut compared = 0usize;
+    for (index, (software_pixel, gpu_pixel)) in software.iter().zip(gpu_lighting.iter()).enumerate() {
+        if software_depth[index] >= 1.0 || gpu_pixel.w < 0.5 {
+            continue;
+        }
+        error += ((software_pixel.x - gpu_pixel.x).abs()
+            + (software_pixel.y - gpu_pixel.y).abs()
+            + (software_pixel.z - gpu_pixel.z).abs()) as f64
+            / 3.0;
+        compared += 1;
+    }
+    let mae = error / compared.max(1) as f64;
+    println!(
+        "  lighting parity (GPU vs software): MAE {mae:.4} over {compared} covered pixels"
+    );
+    assert!(
+        compared > 10_000,
+        "not enough covered pixels to compare: {compared}"
+    );
+    assert!(
+        mae < 0.12,
+        "GPU lighting diverges from the software reference: MAE {mae:.4}"
+    );
 }
 
 fn bench_cube_mesh() -> DeferredMesh {

@@ -629,10 +629,12 @@ impl DeferredFrame {
             }
             let world = position4.xyz();
             let view = (eye - world).normalize();
-            let shininess = 2.0 / (roughness * roughness * roughness * roughness).max(1.0e-4) - 2.0;
-            let spec_intensity = (0.04 + metallic * 0.5) * shininess / (shininess + 8.0);
 
-            let mut color = albedo * 0.04;
+            let mut color = Vec3::new(
+                albedo.x * 0.04,
+                albedo.y * 0.045,
+                albedo.z * 0.055,
+            );
             for light in &lights {
                 if !light.enabled {
                     continue;
@@ -688,11 +690,9 @@ impl DeferredFrame {
                     continue;
                 }
 
-                let half = (to_light + view).normalize();
-                let specular = normal.dot(&half).max(0.0).powf(shininess) * spec_intensity;
-
                 let radiance = light.color * light.intensity * attenuation * shadow_factor;
-                let contribution = albedo * n_dot_l + Vec3::splat(specular * n_dot_l);
+                let contribution =
+                    shade_pbr(normal, view, to_light, albedo, roughness, metallic);
                 color += Vec3::new(
                     contribution.x * radiance.x,
                     contribution.y * radiance.y,
@@ -1263,6 +1263,39 @@ fn hash01(x: u32, y: u32) -> f32 {
     h = h.wrapping_mul(0xC2B2_AE35);
     h ^= h >> 16;
     (h & 0xFFFF) as f32 / 65535.0
+}
+
+/// Cook-Torrance GGX direct lighting for one light, returning the
+/// diffuse + specular response (before radiance).
+fn shade_pbr(
+    normal: Vec3,
+    view: Vec3,
+    light_dir: Vec3,
+    albedo: Vec3,
+    roughness: f32,
+    metallic: f32,
+) -> Vec3 {
+    let n_dot_l = normal.dot(&light_dir).max(0.0);
+    if n_dot_l <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let n_dot_v = normal.dot(&view).max(1.0e-4);
+    let half = (light_dir + view).normalize();
+    let n_dot_h = normal.dot(&half).max(0.0);
+    let v_dot_h = view.dot(&half).max(0.0);
+
+    let a = (roughness * roughness).max(1.0e-4);
+    let a2 = a * a;
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    let distribution = a2 / (std::f32::consts::PI * denom * denom);
+    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    let geometry =
+        (n_dot_l / (n_dot_l * (1.0 - k) + k)) * (n_dot_v / (n_dot_v * (1.0 - k) + k));
+    let f0 = Vec3::splat(0.04).lerp(&albedo, metallic);
+    let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - v_dot_h).powf(5.0);
+    let specular = fresnel * (distribution * geometry / (4.0 * n_dot_l * n_dot_v).max(1.0e-4));
+    let diffuse = albedo * ((1.0 - metallic) / std::f32::consts::PI);
+    (diffuse + specular) * n_dot_l
 }
 
 fn ssao(gbuffer: &GBuffer, x: u32, y: u32, depth: f32) -> f32 {

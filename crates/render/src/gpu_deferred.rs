@@ -13,7 +13,7 @@
 //! benchmark window). All GL constants that the platform binding does not
 //! expose are declared locally so the pipeline stays self-contained.
 
-use ow_math::{Mat4, Vec3};
+use ow_math::{Mat4, Vec3, Vec4};
 use ow_platform::gl;
 use ow_platform::GlProgram;
 
@@ -65,6 +65,7 @@ void main() {
     if (u_has_texture == 1) {
         tint *= texture(u_albedo_map, v_uv);
     }
+    // Constant material for now: the G-buffer carries it for the lighting pass.
     gl_FragData[0] = vec4(tint.rgb, 0.5);
     gl_FragData[1] = vec4(normalize(v_normal), 0.0);
     gl_FragData[2] = vec4(v_world, 1.0);
@@ -135,18 +136,38 @@ void main() {
         fragColor = vec4(u_background, 0.0);
         return;
     }
-    vec3 albedo = texture(u_albedo, v_uv).rgb;
-    vec3 normal = normalize(texture(u_normal, v_uv).xyz);
+    vec4 albedo4 = texture(u_albedo, v_uv);
+    vec3 albedo = albedo4.rgb;
+    float roughness = clamp(albedo4.a, 0.05, 1.0);
+    vec4 normal4 = texture(u_normal, v_uv);
+    vec3 normal = normalize(normal4.xyz);
+    float metallic = clamp(normal4.a, 0.0, 1.0);
     vec3 world = position.xyz;
     vec3 l = normalize(-u_light_dir);
-    float ndl = max(dot(normal, l), 0.0);
     vec3 view = normalize(u_eye - world);
+
+    float n_dot_l = max(dot(normal, l), 0.0);
+    float n_dot_v = max(dot(normal, view), 1.0e-4);
     vec3 half_v = normalize(l + view);
-    float spec = pow(max(dot(normal, half_v), 0.0), 32.0) * 0.25;
+    float n_dot_h = max(dot(normal, half_v), 0.0);
+    float v_dot_h = max(dot(view, half_v), 0.0);
+
+    float a = max(roughness * roughness, 1.0e-4);
+    float a2 = a * a;
+    float denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    float distribution = a2 / (3.14159265 * denom * denom);
+    float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    float geometry = (n_dot_l / (n_dot_l * (1.0 - k) + k))
+        * (n_dot_v / (n_dot_v * (1.0 - k) + k));
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    vec3 fresnel = f0 + (vec3(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
+    vec3 specular = fresnel * (distribution * geometry / max(4.0 * n_dot_l * n_dot_v, 1.0e-4));
+    vec3 diffuse = albedo * ((1.0 - metallic) / 3.14159265);
+
     float shadow = shadow_factor(world);
     float ao = ambient_occlusion(world, normal);
-    vec3 color = (albedo * (ndl * u_light_color) + spec * u_light_color) * shadow * ao
-        + albedo * 0.04 * ao;
+    vec3 color = (diffuse + specular) * n_dot_l * u_light_color * shadow * ao
+        + albedo * vec3(0.04, 0.045, 0.055) * ao;
     fragColor = vec4(color, 1.0);
 }
 "#;
@@ -648,6 +669,35 @@ impl GpuDeferred {
             gl::glDisable(gl::GL_BLEND);
             stage("fxaa");
         }
+    }
+
+    /// Reads the HDR lighting target as top-down RGBA rows.
+    pub fn read_lighting(&self) -> Vec<Vec4> {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let mut raw = vec![0f32; width * height * 4];
+        unsafe {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.lighting_framebuffer);
+            gl::glReadPixels(
+                0,
+                0,
+                self.width,
+                self.height,
+                gl::GL_RGBA,
+                GL_FLOAT,
+                raw.as_mut_ptr() as *mut _,
+            );
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        let mut out = vec![Vec4::ZERO; width * height];
+        for y in 0..height {
+            let source = (height - 1 - y) * width;
+            for x in 0..width {
+                let at = (source + x) * 4;
+                out[y * width + x] = Vec4::new(raw[at], raw[at + 1], raw[at + 2], raw[at + 3]);
+            }
+        }
+        out
     }
 
     /// Blocks until the GPU is idle (used for benchmark timing).
