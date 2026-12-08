@@ -11,6 +11,7 @@
 //! spec (cameras, extensions, sparse accessors) is reported as `GlbError::Unsupported`
 //! rather than silently ignored.
 
+pub mod async_streamer;
 pub mod glb;
 pub mod json;
 pub mod model;
@@ -69,4 +70,5 @@ pub use texture::{
     generate_ludendorff_snow_suite_2048,
 };
 pub use vfs::{VirtualFileSystem, VfsError};
+pub use async_streamer::{AsyncStreamer, CompletedRead, ReadPriority, ReadRequest};
 
