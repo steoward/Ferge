@@ -42,6 +42,7 @@ in vec4 in_tangent;
 in vec3 in_bitangent;
 uniform mat4 u_mvp;
 uniform mat4 u_model;
+uniform mat4 u_normal_matrix;
 out vec3 v_world;
 out vec3 v_normal;
 out vec4 v_color;
@@ -51,7 +52,7 @@ out vec3 v_bitangent;
 void main() {
     vec4 world = u_model * vec4(in_position, 1.0);
     v_world = world.xyz;
-    mat3 normal_matrix = mat3(u_model);
+    mat3 normal_matrix = mat3(u_normal_matrix);
     v_normal = normal_matrix * in_normal;
     v_tangent = normal_matrix * in_tangent.xyz;
     v_bitangent = normal_matrix * in_bitangent;
@@ -833,6 +834,8 @@ impl GpuDeferred {
                 let mvp = view_projection * object.model;
                 self.geometry.set_uniform_mat4("u_mvp", &mvp);
                 self.geometry.set_uniform_mat4("u_model", &object.model);
+                self.geometry
+                    .set_uniform_mat4("u_normal_matrix", &normal_matrix(&object.model));
                 let material = object.material;
                 self.geometry
                     .set_uniform_1i("u_has_albedo", i32::from(material.albedo != 0));
@@ -1120,6 +1123,37 @@ fn trace_enabled() -> bool {
     use std::sync::OnceLock;
     static TRACE: OnceLock<bool> = OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("FERGE_GPU_TRACE").is_some())
+}
+
+/// Inverse-transpose of the upper-left 3x3, for transforming normals.
+fn normal_matrix(model: &Mat4) -> Mat4 {
+    let m = &model.m;
+    let a = [m[0], m[1], m[2]];
+    let b = [m[4], m[5], m[6]];
+    let c = [m[8], m[9], m[10]];
+    let cross = |u: [f32; 3], v: [f32; 3]| {
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    };
+    let bc = cross(b, c);
+    let ca = cross(c, a);
+    let ab = cross(a, b);
+    let determinant = a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
+    if determinant.abs() < 1.0e-8 {
+        return Mat4::IDENTITY;
+    }
+    let inverse_columns = [bc, ca, ab];
+    let inverse_determinant = 1.0 / determinant;
+    let mut out = Mat4::IDENTITY;
+    for row in 0..3 {
+        for column in 0..3 {
+            out.m[column * 4 + row] = inverse_columns[row][column] * inverse_determinant;
+        }
+    }
+    out
 }
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
