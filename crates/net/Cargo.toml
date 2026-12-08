@@ -6,4 +6,9 @@ authors = ["Ferge Engine Contributors"]
 description = "Entity snapshot replication: quantized state, delta encoding, interest management"
 
 [dependencies]
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+hkdf = "0.12"
 ow-math = { path = "../math" }
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
