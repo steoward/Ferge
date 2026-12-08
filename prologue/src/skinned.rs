@@ -1775,6 +1775,41 @@ mod tests {
     }
 
     #[test]
+    fn gpu_skinning_submits_the_full_ped_palette() {
+        let roots = crate::assets::AssetRoots::resolve(None);
+        let mut library = crate::assets::AssetLibrary::load(roots);
+        if !library.gta_character_loaded() {
+            return;
+        }
+        let mut out = crate::render::TexturedBatch {
+            gpu_skinning: true,
+            ..Default::default()
+        };
+        assert!(library.retarget_actor(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            0.0,
+            &[("michael_walk", 1.0)],
+        ));
+        let skin = *out.range_skins.first().expect("one skin per material range");
+        println!("ped palette bones: {}", skin.bone_count);
+        assert!(
+            skin.bone_count as usize > ow_render::gpu_deferred::MAX_GPU_BONES,
+            "ped palette {} should exceed the uniform-array limit",
+            skin.bone_count
+        );
+        assert!(
+            skin.bone_count as usize <= ow_render::gpu_deferred::MAX_TEXTURE_BONES,
+            "ped palette {} should fit the bone texture",
+            skin.bone_count
+        );
+        let end = skin.bone_start as usize + skin.bone_count as usize;
+        assert!(end <= out.bone_palettes.len(), "palette was truncated");
+    }
+
+    #[test]
     fn gta_ped_mesh_renders_with_retargeted_mixamo_clips() {
         let roots = crate::assets::AssetRoots::resolve(None);
         let mut library = crate::assets::AssetLibrary::load(roots);

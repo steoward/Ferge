@@ -23,13 +23,23 @@ use ow_platform::GlProgram;
 
 use crate::mesh::Vertex;
 
-/// Maximum bone matrices a G-buffer draw can upload.
+/// Maximum bone matrices a G-buffer draw can upload through the uniform array.
 ///
 /// 64 `mat4` is 1024 floats, the vertex uniform component minimum guaranteed
-/// by OpenGL 3.0. The GTA ped has 227 bones, so a full palette will need a
-/// bone texture (sampler in the vertex shader) later; until then indices are
-/// clamped to this range.
+/// by OpenGL 3.0. Larger palettes (the GTA ped has 227 bones) go through
+/// [`MAX_TEXTURE_BONES`] instead.
 pub const MAX_GPU_BONES: usize = 64;
+
+/// Maximum bone matrices addressable through the bone palette texture.
+///
+/// The palette is a 4 x `MAX_TEXTURE_BONES` RGBA32F texture: four texels per
+/// bone (one per `mat4` column), one texel row per bone. 256 bones is 16 KiB,
+/// covers the 227-bone GTA ped with headroom, and stays far below the OpenGL
+/// 3.0 minimums for texture size (1024) and vertex texture units (16).
+pub const MAX_TEXTURE_BONES: usize = 256;
+
+/// Texture unit the bone palette is bound to during the geometry pass.
+const BONE_TEXTURE_UNIT: u32 = 6;
 
 // Framebuffer / texture constants (core GL 3.x values).
 const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -62,32 +72,47 @@ uniform mat4 u_model;
 uniform mat4 u_normal_matrix;
 uniform int u_is_skinned;
 // 64 mat4 = 1024 floats: the guaranteed GL 3.0 vertex uniform minimum.
-// The GTA ped has 227 bones, so a full palette needs a bone texture later.
 uniform mat4 u_bones[64];
+// Bone palette texture: 4 texels per bone (one per mat4 column), one row per
+// bone, used when the palette exceeds the uniform array.
+uniform sampler2D u_bone_texture;
+uniform int u_use_bone_texture;
 out vec3 v_world;
 out vec3 v_normal;
 out vec4 v_color;
 out vec2 v_uv;
 out vec3 v_tangent;
 out vec3 v_bitangent;
+mat4 bone_matrix(int index) {
+    if (u_use_bone_texture == 1) {
+        return mat4(
+            texelFetch(u_bone_texture, ivec2(0, index), 0),
+            texelFetch(u_bone_texture, ivec2(1, index), 0),
+            texelFetch(u_bone_texture, ivec2(2, index), 0),
+            texelFetch(u_bone_texture, ivec2(3, index), 0));
+    }
+    return u_bones[clamp(index, 0, 63)];
+}
 void main() {
     vec4 local = vec4(in_position, 1.0);
     vec3 local_normal = in_normal;
     vec3 local_tangent = in_tangent.xyz;
     vec3 local_bitangent = in_bitangent;
     if (u_is_skinned == 1) {
-        int i0 = clamp(int(in_bone_indices.x), 0, 63);
-        int i1 = clamp(int(in_bone_indices.y), 0, 63);
-        int i2 = clamp(int(in_bone_indices.z), 0, 63);
-        int i3 = clamp(int(in_bone_indices.w), 0, 63);
+        // 63/255 are MAX_GPU_BONES/MAX_TEXTURE_BONES - 1; keep in sync.
+        int limit = u_use_bone_texture == 1 ? 255 : 63;
+        int i0 = clamp(int(in_bone_indices.x), 0, limit);
+        int i1 = clamp(int(in_bone_indices.y), 0, limit);
+        int i2 = clamp(int(in_bone_indices.z), 0, limit);
+        int i3 = clamp(int(in_bone_indices.w), 0, limit);
         float w0 = max(in_bone_weights.x, 0.0);
         float w1 = max(in_bone_weights.y, 0.0);
         float w2 = max(in_bone_weights.z, 0.0);
         float w3 = max(in_bone_weights.w, 0.0);
         float total = w0 + w1 + w2 + w3;
         if (total > 0.0) {
-            mat4 skin = w0 * u_bones[i0] + w1 * u_bones[i1]
-                + w2 * u_bones[i2] + w3 * u_bones[i3];
+            mat4 skin = w0 * bone_matrix(i0) + w1 * bone_matrix(i1)
+                + w2 * bone_matrix(i2) + w3 * bone_matrix(i3);
             local = skin * vec4(in_position, 1.0);
             mat3 rotation = mat3(skin);
             local_normal = rotation * in_normal;
@@ -547,12 +572,16 @@ pub struct GpuObject<'a> {
     pub material: GpuMaterial,
     /// Optional bone palette indexed by each vertex's `bone_indices`. When
     /// present, the G-buffer vertex shader skins the vertex with the weighted
-    /// sum of the referenced matrices (linear blend skinning). The shadow
-    /// passes ignore the palette and draw the bind pose, and scene bounds are
-    /// still derived from the bind-pose vertices.
+    /// sum of the referenced matrices (linear blend skinning): palettes up to
+    /// [`MAX_GPU_BONES`] use the uniform array, larger ones (up to
+    /// [`MAX_TEXTURE_BONES`]) the bone palette texture. The shadow passes
+    /// ignore the palette and draw the bind pose, and scene bounds are still
+    /// derived from the bind-pose vertices.
     pub bones: Option<&'a [Mat4]>,
     /// Number of valid entries in `bones`; the shader only sees
-    /// [`MAX_GPU_BONES`] of them. Ignored when `bones` is `None`.
+    /// [`MAX_GPU_BONES`] of them through the uniform array, or
+    /// [`MAX_TEXTURE_BONES`] through the bone texture. Ignored when `bones`
+    /// is `None`.
     pub bone_count: u32,
 }
 
@@ -586,6 +615,8 @@ pub struct GpuDeferred {
     bloom_quarter: u32,
     ldr_framebuffer: u32,
     ldr: u32,
+    /// RGBA32F bone palette: 4 texels per bone (mat4 columns), one row per bone.
+    bone_texture: u32,
     geometry: GlProgram,
     shadow_program: GlProgram,
     lighting_program: GlProgram,
@@ -645,6 +676,8 @@ impl GpuDeferred {
 
         unsafe {
             let mut resources = GlResources::new();
+            let bone_texture = create_bone_texture();
+            resources.texture(bone_texture);
             let mut framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut framebuffer);
             resources.framebuffer(framebuffer);
@@ -860,6 +893,7 @@ impl GpuDeferred {
                 bloom_quarter,
                 ldr_framebuffer,
                 ldr,
+                bone_texture,
                 geometry,
                 shadow_program,
                 lighting_program,
@@ -1050,6 +1084,9 @@ impl GpuDeferred {
             self.geometry.set_uniform_1i("u_albedo_map", 0);
             self.geometry.set_uniform_1i("u_normal_map", 1);
             self.geometry.set_uniform_1i("u_surface_map", 2);
+            self.geometry
+                .set_uniform_1i("u_bone_texture", BONE_TEXTURE_UNIT as i32);
+            bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
             let mut bone_palette: Vec<f32> = Vec::new();
             for object in objects {
                 if object.vertices.is_empty() || object.indices.is_empty() {
@@ -1062,22 +1099,50 @@ impl GpuDeferred {
                     .set_uniform_mat4("u_normal_matrix", &normal_matrix(&object.model));
                 let bone_count = match object.bones {
                     Some(bones) if object.bone_count > 0 => {
-                        (object.bone_count as usize).min(bones.len()).min(MAX_GPU_BONES)
+                        (object.bone_count as usize).min(bones.len())
                     }
                     _ => 0,
                 };
+                // Small palettes keep using the uniform array; anything past
+                // its 64 matrices (the GTA ped has 227 bones) goes through the
+                // palette texture.
+                let use_bone_texture = bone_count > MAX_GPU_BONES;
+                let bone_count = bone_count.min(if use_bone_texture {
+                    MAX_TEXTURE_BONES
+                } else {
+                    MAX_GPU_BONES
+                });
                 self.geometry
                     .set_uniform_1i("u_is_skinned", i32::from(bone_count > 0));
+                self.geometry
+                    .set_uniform_1i("u_use_bone_texture", i32::from(use_bone_texture));
                 if bone_count > 0 {
-                    bone_palette.clear();
-                    for matrix in &object.bones.unwrap_or(&[])[..bone_count] {
-                        bone_palette.extend_from_slice(&matrix.m);
+                    let bones = &object.bones.unwrap_or(&[])[..bone_count];
+                    if use_bone_texture {
+                        let palette = bone_palette_texels(bones);
+                        bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
+                        gl::glTexSubImage2D(
+                            gl::GL_TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            4,
+                            bone_count as i32,
+                            gl::GL_RGBA,
+                            GL_FLOAT,
+                            palette.as_ptr() as *const _,
+                        );
+                    } else {
+                        bone_palette.clear();
+                        for matrix in bones {
+                            bone_palette.extend_from_slice(&matrix.m);
+                        }
+                        self.geometry.set_uniform_matrix4fv_array(
+                            "u_bones[0]",
+                            &bone_palette,
+                            bone_count as i32,
+                        );
                     }
-                    self.geometry.set_uniform_matrix4fv_array(
-                        "u_bones[0]",
-                        &bone_palette,
-                        bone_count as i32,
-                    );
                 }
                 let material = object.material;
                 self.geometry
@@ -1637,6 +1702,88 @@ mod tests {
             );
         }
     }
+
+    /// Deterministic palette: one distinct affine matrix per bone.
+    fn synthetic_bones(count: usize) -> Vec<Mat4> {
+        (0..count)
+            .map(|bone| {
+                let mut m = [0.0f32; 16];
+                for (index, value) in m.iter_mut().enumerate() {
+                    *value = (bone * 16 + index) as f32 * 0.125 - 3.0;
+                }
+                m[3] = 0.0;
+                m[7] = 0.0;
+                m[11] = 0.0;
+                m[15] = 1.0;
+                Mat4 { m }
+            })
+            .collect()
+    }
+
+    /// Mirrors the vertex shader:
+    /// `texelFetch(u_bone_texture, ivec2(column, bone), 0)` per column.
+    fn fetch_bone(texels: &[f32], bone: usize) -> Mat4 {
+        let mut m = [0.0f32; 16];
+        for column in 0..4 {
+            let texel = (bone * 4 + column) * 4;
+            m[column * 4..column * 4 + 4].copy_from_slice(&texels[texel..texel + 4]);
+        }
+        Mat4 { m }
+    }
+
+    /// Linear blend skinning of a point, the same weighted sum the shader
+    /// builds for `skin`.
+    fn skin_position(
+        palette: &[Mat4],
+        indices: [usize; 4],
+        weights: [f32; 4],
+        position: Vec3,
+    ) -> Vec3 {
+        let mut m = [0.0f32; 16];
+        for (index, weight) in indices.iter().zip(weights) {
+            for (slot, value) in palette[*index].m.iter().enumerate() {
+                m[slot] += weight * value;
+            }
+        }
+        Mat4 { m }.transform_point(position)
+    }
+
+    #[test]
+    fn bone_texture_layout_round_trips_every_matrix() {
+        let bones = synthetic_bones(MAX_TEXTURE_BONES);
+        let texels = bone_palette_texels(&bones);
+        // Four texels per bone, four floats per texel, one row per bone.
+        assert_eq!(texels.len(), MAX_TEXTURE_BONES * 4 * 4);
+        for (index, expected) in bones.iter().enumerate() {
+            assert_eq!(fetch_bone(&texels, index), *expected, "bone {index}");
+        }
+        // The 227-bone GTA ped fits in the documented texture limit.
+        assert_eq!(fetch_bone(&texels, 227), bones[227]);
+        // Column 2 of bone 227 lives at texel (2, 227).
+        let texel = (227 * 4 + 2) * 4;
+        assert_eq!(&texels[texel..texel + 4], &bones[227].m[8..12]);
+    }
+
+    #[test]
+    fn texture_skinning_matches_cpu_reference_past_64_bones() {
+        let bones = synthetic_bones(100);
+        let texels = bone_palette_texels(&bones);
+        let fetched: Vec<Mat4> = (0..bones.len()).map(|bone| fetch_bone(&texels, bone)).collect();
+        let indices = [3usize, 42, 77, 99];
+        let weights = [0.1f32, 0.2, 0.3, 0.4];
+        let position = Vec3::new(0.5, -1.5, 2.0);
+
+        let reference = skin_position(&bones, indices, weights, position);
+        let from_texture = skin_position(&fetched, indices, weights, position);
+        assert!(
+            (reference - from_texture).length() < 1.0e-3,
+            "cpu {reference:?} texture {from_texture:?}"
+        );
+        // Clamping the indices to the 64-bone uniform range gives a different
+        // pose, so this really exercises bones past the old limit.
+        let clamped = skin_position(&bones[..MAX_GPU_BONES], [3, 42, 63, 63], weights, position);
+        assert!((clamped - reference).length() > 1.0e-1);
+    }
 }
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
@@ -1701,6 +1848,7 @@ impl Drop for GpuDeferred {
                 self.bloom_half,
                 self.bloom_quarter,
                 self.ldr,
+                self.bone_texture,
             ] {
                 gl::glDeleteTextures(1, &texture);
             }
@@ -1800,6 +1948,47 @@ fn create_depth_texture(width: i32, height: i32) -> u32 {
         );
         texture
     }
+}
+
+/// Creates the RGBA32F bone palette texture: four texels per bone (one per
+/// `mat4` column) and one texel row per bone. The contents are uploaded per
+/// skinned draw with [`gl::glTexSubImage2D`].
+fn create_bone_texture() -> u32 {
+    unsafe {
+        let mut texture = 0u32;
+        gl::glGenTextures(1, &mut texture);
+        gl::glBindTexture(gl::GL_TEXTURE_2D, texture);
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32);
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32);
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_S, gl::GL_CLAMP_TO_EDGE as i32);
+        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_T, gl::GL_CLAMP_TO_EDGE as i32);
+        gl::glTexImage2D(
+            gl::GL_TEXTURE_2D,
+            0,
+            GL_RGBA32F,
+            4,
+            MAX_TEXTURE_BONES as i32,
+            0,
+            gl::GL_RGBA,
+            GL_FLOAT,
+            std::ptr::null(),
+        );
+        texture
+    }
+}
+
+/// Packs a bone palette into the bone texture layout read by the vertex
+/// shader with `texelFetch(u_bone_texture, ivec2(column, bone), 0)`.
+///
+/// [`Mat4`] stores its columns contiguously, so each bone's 16 floats are
+/// exactly its four column texels and the flattened palette is already the
+/// texel stream in (column, bone) order.
+pub fn bone_palette_texels(bones: &[Mat4]) -> Vec<f32> {
+    let mut texels = Vec::with_capacity(bones.len() * 16);
+    for bone in bones {
+        texels.extend_from_slice(&bone.m);
+    }
+    texels
 }
 
 unsafe fn bind_unit(unit: u32, texture: u32) {

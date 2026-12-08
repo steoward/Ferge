@@ -1672,6 +1672,17 @@ pub mod gl {
             type_: u32,
             pixels: *const std::ffi::c_void,
         );
+        pub fn glTexSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            type_: u32,
+            pixels: *const std::ffi::c_void,
+        );
         pub fn glTexParameteri(target: u32, pname: u32, param: i32);
         pub fn glTexParameterf(target: u32, pname: u32, param: f32);
         pub fn glBlendFunc(sfactor: u32, dfactor: u32);
@@ -1804,6 +1815,18 @@ pub mod gl {
         _width: i32,
         _height: i32,
         _border: i32,
+        _format: u32,
+        _type: u32,
+        _pixels: *const std::ffi::c_void,
+    ) {}
+    #[cfg(not(windows))]
+    pub unsafe fn glTexSubImage2D(
+        _target: u32,
+        _level: i32,
+        _xoffset: i32,
+        _yoffset: i32,
+        _width: i32,
+        _height: i32,
         _format: u32,
         _type: u32,
         _pixels: *const std::ffi::c_void,
