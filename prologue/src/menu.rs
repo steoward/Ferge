@@ -7,7 +7,9 @@
 
 use ow_platform::NativeWindow;
 
-use crate::ui::Transition;
+use crate::ui::{
+    SettingsKind, SettingsPage, SettingsRouter, SettingsRow, SettingsSection, Transition,
+};
 
 /// Seconds the pause menu takes to fade in or out.
 pub const MENU_FADE_SECONDS: f32 = 0.15;
@@ -60,6 +62,9 @@ pub struct MenuKeys {
     pub left: bool,
     pub right: bool,
     pub enter: bool,
+    pub tab: bool,
+    /// Held Shift, turning Tab into the previous-page shortcut.
+    pub shift: bool,
 }
 
 impl MenuKeys {
@@ -71,6 +76,8 @@ impl MenuKeys {
             left: window.is_key_down(0x25) || window.is_a_down(),
             right: window.is_key_down(0x27) || window.is_d_down(),
             enter: window.is_key_down(0x0D) || window.is_key_down(0x45),
+            tab: window.is_key_down(0x09),
+            shift: window.is_key_down(0x10),
         }
     }
 }
@@ -84,7 +91,14 @@ pub struct PauseMenu {
     prev: MenuKeys,
     dirty: bool,
     fade: Transition,
+    /// Whether the multi-page settings view replaces the main item list.
+    settings_open: bool,
+    settings_page: usize,
+    settings_selected: usize,
 }
+
+/// Page indices inside [`PauseMenu::settings_pages`].
+const AUDIO_PAGE: usize = 0;
 
 impl PauseMenu {
     pub fn new(master_volume: f32, muted: bool, sensitivity: f32) -> Self {
@@ -97,6 +111,9 @@ impl PauseMenu {
             prev: MenuKeys::default(),
             dirty: false,
             fade: Transition::new(0.0, 0.0, 0.0),
+            settings_open: false,
+            settings_page: AUDIO_PAGE,
+            settings_selected: 0,
         }
     }
 
@@ -104,9 +121,128 @@ impl PauseMenu {
         MENU_ITEMS[self.selected.min(MENU_ITEMS.len() - 1)]
     }
 
-    /// Selects `index`, clamped to the available menu items.
+    /// Selects `index`, clamped to the available menu items (or settings rows
+    /// while the settings view is open).
     pub fn set_selected(&mut self, index: usize) {
+        if self.settings_open {
+            let mut router = self.settings();
+            router.set_selected(index);
+            self.settings_page = router.page_index();
+            self.settings_selected = router.selected();
+            return;
+        }
         self.selected = index.min(MENU_ITEMS.len() - 1);
+    }
+
+    /// Whether the settings pages are showing instead of the main items.
+    pub fn settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    /// The settings pages, rebuilt from the live option values.
+    fn settings_pages(&self) -> Vec<SettingsPage> {
+        let sensitivity_fraction =
+            ((self.sensitivity - 0.25) / (3.0 - 0.25)).clamp(0.0, 1.0);
+        vec![
+            SettingsPage {
+                title: "AUDIO".to_string(),
+                sections: vec![SettingsSection {
+                    header: "SOUND".to_string(),
+                    rows: vec![
+                        SettingsRow {
+                            label: "MASTER VOLUME".to_string(),
+                            value: if self.muted {
+                                "MUTED".to_string()
+                            } else {
+                                format!("{:.0}%", self.master_volume * 100.0)
+                            },
+                            kind: SettingsKind::Slider {
+                                value: self.effective_volume(),
+                            },
+                        },
+                        SettingsRow {
+                            label: "MUTE".to_string(),
+                            value: if self.muted {
+                                "OFF".to_string()
+                            } else {
+                                "ON".to_string()
+                            },
+                            kind: SettingsKind::Toggle,
+                        },
+                        SettingsRow {
+                            label: "MOUSE SENSITIVITY".to_string(),
+                            value: format!("{:.2}X", self.sensitivity),
+                            kind: SettingsKind::Slider {
+                                value: sensitivity_fraction,
+                            },
+                        },
+                    ],
+                }],
+            },
+            SettingsPage {
+                title: "INPUT".to_string(),
+                sections: vec![
+                    SettingsSection {
+                        header: "MOUSE".to_string(),
+                        rows: vec![
+                            SettingsRow {
+                                label: "MOUSE SENSITIVITY".to_string(),
+                                value: format!("{:.2}X", self.sensitivity),
+                                kind: SettingsKind::Slider {
+                                    value: sensitivity_fraction,
+                                },
+                            },
+                            SettingsRow {
+                                label: "INVERT Y".to_string(),
+                                value: "OFF".to_string(),
+                                kind: SettingsKind::Toggle,
+                            },
+                        ],
+                    },
+                    SettingsSection {
+                        header: "KEYBOARD".to_string(),
+                        rows: vec![SettingsRow {
+                            label: "BINDINGS".to_string(),
+                            value: "DEFAULT".to_string(),
+                            kind: SettingsKind::Action,
+                        }],
+                    },
+                ],
+            },
+            SettingsPage {
+                title: "GAME".to_string(),
+                sections: vec![SettingsSection {
+                    header: "SESSION".to_string(),
+                    rows: vec![
+                        SettingsRow {
+                            label: "RESTART CHECKPOINT".to_string(),
+                            value: String::new(),
+                            kind: SettingsKind::Action,
+                        },
+                        SettingsRow {
+                            label: "QUIT TO DESKTOP".to_string(),
+                            value: String::new(),
+                            kind: SettingsKind::Action,
+                        },
+                    ],
+                }],
+            },
+        ]
+    }
+
+    /// A router over the live settings pages, positioned at the current page
+    /// and row. Rebuilt on demand so the rows always reflect the option values.
+    pub fn settings(&self) -> SettingsRouter {
+        let mut router = SettingsRouter::new(self.settings_pages());
+        router.set_page(self.settings_page);
+        router.set_selected(self.settings_selected);
+        router
+    }
+
+    /// Menu item edited by a settings row, if the row is backed by one.
+    fn settings_item(&self, router: &SettingsRouter) -> Option<MenuItem> {
+        let label = router.current()?.rows().nth(router.selected())?.label.clone();
+        MENU_ITEMS.iter().copied().find(|item| item.label() == label)
     }
 
     /// Advances the open/close fade; call once per frame with the frame time.
@@ -134,6 +270,11 @@ impl PauseMenu {
     }
 
     /// Consumes one frame. Returns the action the app should perform.
+    ///
+    /// The main item list behaves exactly as before. Tab opens the settings
+    /// pages; there Tab/Shift-Tab switch pages, Up/Down move the row cursor
+    /// and Left/Right edit the row through the same option logic as the main
+    /// items. Escape closes the settings view first.
     pub fn handle(&mut self, keys: MenuKeys) -> MenuAction {
         let esc = keys.esc && !self.prev.esc;
         let up = keys.up && !self.prev.up;
@@ -141,9 +282,15 @@ impl PauseMenu {
         let left = keys.left && !self.prev.left;
         let right = keys.right && !self.prev.right;
         let enter = keys.enter && !self.prev.enter;
+        let tab = keys.tab && !self.prev.tab;
+        let shift = keys.shift;
         self.prev = keys;
 
         if esc {
+            if self.settings_open {
+                self.settings_open = false;
+                return MenuAction::None;
+            }
             self.open = !self.open;
             if self.open {
                 self.selected = 0;
@@ -155,6 +302,46 @@ impl PauseMenu {
             return MenuAction::None;
         }
 
+        if tab {
+            if self.settings_open {
+                let mut router = self.settings();
+                if shift {
+                    router.previous_page();
+                } else {
+                    router.next_page();
+                }
+                self.settings_page = router.page_index();
+                self.settings_selected = router.selected();
+            } else {
+                self.settings_open = true;
+                self.settings_page = AUDIO_PAGE;
+                self.settings_selected = 0;
+            }
+            return MenuAction::None;
+        }
+
+        if self.settings_open {
+            if up || down {
+                let mut router = self.settings();
+                if up {
+                    router.select_previous();
+                }
+                if down {
+                    router.select_next();
+                }
+                self.settings_page = router.page_index();
+                self.settings_selected = router.selected();
+            }
+            let item = {
+                let router = self.settings();
+                self.settings_item(&router)
+            };
+            return match item {
+                Some(item) => self.edit_item(item, left, right, enter),
+                None => MenuAction::None,
+            };
+        }
+
         if up {
             self.selected = (self.selected + MENU_ITEMS.len() - 1) % MENU_ITEMS.len();
         }
@@ -162,7 +349,15 @@ impl PauseMenu {
             self.selected = (self.selected + 1) % MENU_ITEMS.len();
         }
 
-        match self.selected_item() {
+        self.edit_item(self.selected_item(), left, right, enter)
+    }
+
+    /// Applies one frame of edit input to `item`.
+    ///
+    /// Shared by the main list and the settings pages, so a settings row edits
+    /// an option exactly like its main-menu entry.
+    fn edit_item(&mut self, item: MenuItem, left: bool, right: bool, enter: bool) -> MenuAction {
+        match item {
             MenuItem::Resume => {
                 if enter {
                     self.open = false;
@@ -266,13 +461,20 @@ impl PauseMenu {
             })
             .collect();
 
+        let router = self.settings();
         crate::ui::MenuModel {
             title: "PAUSED".to_string(),
             subtitle: "PROLOGUE - LUDENDORFF 2004".to_string(),
             rows,
             selected: self.selected,
-            footer: "UP/DOWN SELECT   LEFT/RIGHT ADJUST   ENTER CONFIRM   ESC RESUME"
+            footer: "UP/DOWN SELECT   LEFT/RIGHT ADJUST   ENTER CONFIRM   TAB SETTINGS   ESC RESUME"
                 .to_string(),
+            settings: if self.settings_open {
+                router.current().cloned()
+            } else {
+                None
+            },
+            settings_selected: router.selected(),
         }
     }
 }
@@ -289,7 +491,31 @@ mod tests {
             left,
             right,
             enter,
+            tab: false,
+            shift: false,
         }
+    }
+
+    fn tab_keys(shift: bool) -> MenuKeys {
+        MenuKeys {
+            tab: true,
+            shift,
+            ..MenuKeys::default()
+        }
+    }
+
+    fn texts(menu: &PauseMenu, viewport: ow_math::Vec2) -> Vec<String> {
+        menu.model(true)
+            .tree(viewport)
+            .layout(viewport)
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::ui::UiCommand::Text { text, .. }
+                | crate::ui::UiCommand::TextRight { text, .. }
+                | crate::ui::UiCommand::TextCentered { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -400,5 +626,91 @@ mod tests {
         menu.advance_fade(MENU_FADE_SECONDS * 0.25);
         let recovered = menu.fade_alpha();
         assert!(recovered > dipped, "{recovered} !> {dipped}");
+    }
+
+    #[test]
+    fn tab_opens_settings_and_wraps_pages_with_shift_tab() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+
+        assert_eq!(menu.handle(tab_keys(false)), MenuAction::None);
+        assert!(menu.settings_open());
+        assert_eq!(menu.settings().page_index(), 0, "settings open on AUDIO");
+        menu.handle(MenuKeys::default());
+
+        menu.handle(tab_keys(false));
+        assert_eq!(menu.settings().page_index(), 1, "Tab goes forward");
+        menu.handle(MenuKeys::default());
+        menu.handle(tab_keys(false));
+        assert_eq!(menu.settings().page_index(), 2);
+        menu.handle(MenuKeys::default());
+        menu.handle(tab_keys(false));
+        assert_eq!(menu.settings().page_index(), 0, "Tab wraps");
+
+        menu.handle(MenuKeys::default());
+        menu.handle(tab_keys(true));
+        assert_eq!(menu.settings().page_index(), 2, "Shift-Tab wraps backwards");
+
+        // Escape closes the settings view but leaves the pause menu open.
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(true, false, false, false, false, false));
+        assert!(!menu.settings_open());
+        assert!(menu.open);
+    }
+
+    #[test]
+    fn audio_settings_page_reflects_live_volume_and_mute() {
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.5, false, 1.0);
+        menu.open = true;
+        menu.handle(tab_keys(false));
+        menu.handle(MenuKeys::default());
+
+        let page = texts(&menu, viewport);
+        for expected in ["AUDIO", "SOUND", "MASTER VOLUME", "50%", "MUTE", "ON"] {
+            assert!(
+                page.iter().any(|text| text == expected),
+                "missing {expected}: {page:?}"
+            );
+        }
+
+        // Move to the MUTE row and toggle it with Right.
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!(menu.muted);
+
+        let page = texts(&menu, viewport);
+        for expected in ["MUTED", "OFF"] {
+            assert!(
+                page.iter().any(|text| text == expected),
+                "missing {expected}: {page:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_rows_edit_the_same_options_as_the_main_items() {
+        let mut menu = PauseMenu::new(0.5, false, 1.0);
+        menu.open = true;
+        menu.handle(tab_keys(false));
+        menu.handle(MenuKeys::default());
+
+        // Row 0 is the MASTER VOLUME slider.
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!((menu.master_volume - 0.55).abs() < 1e-5);
+        assert!(menu.take_dirty());
+        assert_eq!(menu.selected_item(), MenuItem::Resume, "main list untouched");
+
+        // Row 2 is the MOUSE SENSITIVITY slider.
+        for _ in 0..2 {
+            menu.handle(keys(false, false, true, false, false, false));
+            menu.handle(MenuKeys::default());
+        }
+        menu.handle(keys(false, false, false, true, false, false));
+        menu.handle(MenuKeys::default());
+        assert!((menu.sensitivity - 0.95).abs() < 1e-5);
     }
 }

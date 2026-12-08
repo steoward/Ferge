@@ -698,11 +698,18 @@ pub struct MenuModel {
     pub rows: Vec<MenuRow>,
     pub selected: usize,
     pub footer: String,
+    /// When set, the tree draws this settings page instead of the menu rows.
+    pub settings: Option<SettingsPage>,
+    /// Selected row inside [`Self::settings`].
+    pub settings_selected: usize,
 }
 
 impl MenuModel {
     /// Builds the retained widget tree for a 640-wide centred panel.
     pub fn tree(&self, viewport: Vec2) -> UiTree {
+        if let Some(settings) = &self.settings {
+            return settings.tree(self.settings_selected, viewport);
+        }
         let gold = [0.94, 0.78, 0.32, 1.0];
         let dim = [0.72, 0.74, 0.78, 1.0];
 
@@ -754,6 +761,242 @@ impl MenuModel {
     pub fn focus_state(&self, viewport: Vec2) -> FocusState {
         let rects = self.tree(viewport).interactive_rects(viewport);
         FocusState::with_index(rects, self.selected)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings pages
+// ---------------------------------------------------------------------------
+
+/// How a settings row is presented and edited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingsKind {
+    /// A one-shot command (restart, quit, rebind).
+    Action,
+    /// A boolean switch; the row's value reads ON or OFF.
+    Toggle,
+    /// A continuous 0..=1 value drawn as a bar.
+    Slider { value: f32 },
+}
+
+/// One editable line inside a [`SettingsSection`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsRow {
+    pub label: String,
+    pub value: String,
+    pub kind: SettingsKind,
+}
+
+impl SettingsRow {
+    /// Text drawn on the right of the row. Toggles always read ON or OFF.
+    pub fn display_value(&self) -> String {
+        match self.kind {
+            SettingsKind::Toggle => {
+                if self.value.eq_ignore_ascii_case("ON") {
+                    "ON".to_string()
+                } else {
+                    "OFF".to_string()
+                }
+            }
+            _ => self.value.clone(),
+        }
+    }
+}
+
+/// A titled group of related rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsSection {
+    pub header: String,
+    pub rows: Vec<SettingsRow>,
+}
+
+/// Plain-data description of one settings page; the tree is derived from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsPage {
+    pub title: String,
+    pub sections: Vec<SettingsSection>,
+}
+
+impl SettingsPage {
+    /// Total number of rows across every section.
+    pub fn row_count(&self) -> usize {
+        self.sections.iter().map(|section| section.rows.len()).sum()
+    }
+
+    /// Every row in draw order (sections flattened).
+    pub fn rows(&self) -> impl Iterator<Item = &SettingsRow> {
+        self.sections.iter().flat_map(|section| section.rows.iter())
+    }
+
+    /// Builds the retained widget tree for a 640-wide centred panel.
+    ///
+    /// `selected` is a flat row index across all sections and is clamped into
+    /// range. Sliders draw a bar under their row; toggles show ON/OFF.
+    pub fn tree(&self, selected: usize, viewport: Vec2) -> UiTree {
+        let gold = [0.94, 0.78, 0.32, 1.0];
+        let dim = [0.72, 0.74, 0.78, 1.0];
+        let header = [0.55, 0.75, 0.95, 1.0];
+        let bar_fill = [0.32, 0.62, 0.90, 1.0];
+        let bar_background = [0.08, 0.09, 0.10, 1.0];
+
+        let selected = selected.min(self.row_count().saturating_sub(1));
+        let mut children = vec![
+            Widget::Label {
+                text: self.title.clone(),
+                scale: 2.4,
+                color: gold,
+            },
+            Widget::Spacer { height: 6.0 },
+        ];
+        let mut index = 0;
+        for section in &self.sections {
+            children.push(Widget::Label {
+                text: section.header.clone(),
+                scale: 1.3,
+                color: header,
+            });
+            for row in &section.rows {
+                children.push(Widget::Row {
+                    label: row.label.clone(),
+                    value: row.display_value(),
+                    selected: index == selected,
+                    enabled: true,
+                });
+                if let SettingsKind::Slider { value } = row.kind {
+                    children.push(Widget::Bar {
+                        fraction: value,
+                        fill: bar_fill,
+                        background: bar_background,
+                        size: Vec2::new(320.0, 6.0),
+                    });
+                }
+                index += 1;
+            }
+            children.push(Widget::Spacer { height: 8.0 });
+        }
+        children.push(Widget::Spacer { height: 4.0 });
+        children.push(Widget::Label {
+            text: "TAB NEXT PAGE   SHIFT+TAB PREVIOUS   ESC BACK".to_string(),
+            scale: 1.0,
+            color: dim,
+        });
+
+        let width = 640.0f32.min(viewport.x - 32.0);
+        let panel = Widget::Panel {
+            color: [0.035, 0.04, 0.05, 0.94],
+            accent: Some(gold),
+            size: Some(Vec2::new(width, 460.0)),
+            layout: StackLayout {
+                direction: Direction::Column,
+                gap: 8.0,
+                padding: 24.0,
+                align: Align::Start,
+            },
+            children,
+        };
+        UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+    }
+}
+
+/// Page navigation plus a per-page row cursor.
+///
+/// Pages wrap in both directions (Tab / Shift-Tab semantics) and the row
+/// selection is clamped whenever the current page gets shorter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsRouter {
+    pages: Vec<SettingsPage>,
+    page: usize,
+    selected: usize,
+}
+
+impl SettingsRouter {
+    pub fn new(pages: Vec<SettingsPage>) -> Self {
+        let mut router = Self {
+            pages,
+            page: 0,
+            selected: 0,
+        };
+        router.clamp();
+        router
+    }
+
+    pub fn pages(&self) -> &[SettingsPage] {
+        &self.pages
+    }
+
+    pub fn page_index(&self) -> usize {
+        self.page
+    }
+
+    /// The page under the cursor, or `None` when the router has no pages.
+    pub fn current(&self) -> Option<&SettingsPage> {
+        self.pages.get(self.page)
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Number of rows on the current page.
+    pub fn row_count(&self) -> usize {
+        self.current().map_or(0, SettingsPage::row_count)
+    }
+
+    fn clamp(&mut self) {
+        if self.pages.is_empty() {
+            self.page = 0;
+            self.selected = 0;
+            return;
+        }
+        self.page = self.page.min(self.pages.len() - 1);
+        let rows = self.row_count();
+        self.selected = self.selected.min(rows.saturating_sub(1));
+    }
+
+    /// Selects a page (clamped) and re-clamps the row cursor for its size.
+    pub fn set_page(&mut self, page: usize) {
+        self.page = page;
+        self.clamp();
+    }
+
+    /// Selects a row (clamped) on the current page.
+    pub fn set_selected(&mut self, selected: usize) {
+        self.selected = selected;
+        self.clamp();
+    }
+
+    /// Moves to the next page, wrapping past the last one.
+    pub fn next_page(&mut self) {
+        if self.pages.is_empty() {
+            return;
+        }
+        self.page = (self.page + 1) % self.pages.len();
+        self.clamp();
+    }
+
+    /// Moves to the previous page, wrapping before the first one.
+    pub fn previous_page(&mut self) {
+        if self.pages.is_empty() {
+            return;
+        }
+        self.page = (self.page + self.pages.len() - 1) % self.pages.len();
+        self.clamp();
+    }
+
+    /// Moves the row cursor down, wrapping at the end of the page.
+    pub fn select_next(&mut self) {
+        let rows = self.row_count();
+        if rows > 0 {
+            self.selected = (self.selected + 1) % rows;
+        }
+    }
+
+    /// Moves the row cursor up, wrapping at the start of the page.
+    pub fn select_previous(&mut self) {
+        let rows = self.row_count();
+        if rows > 0 {
+            self.selected = (self.selected + rows - 1) % rows;
+        }
     }
 }
 
@@ -1344,6 +1587,8 @@ mod tests {
             ],
             selected: 1,
             footer: "ESC RESUME".into(),
+            settings: None,
+            settings_selected: 0,
         };
         let commands = model.tree(Vec2::new(1280.0, 720.0)).layout(Vec2::new(1280.0, 720.0));
         let labels: Vec<&str> = commands
@@ -1460,6 +1705,8 @@ mod tests {
                 .collect(),
             selected,
             footer: "ESC RESUME".into(),
+            settings: None,
+            settings_selected: 0,
         }
     }
 
@@ -1981,5 +2228,182 @@ mod tests {
 
         assert!(focus.focus_at(Vec2::new(50.0, 70.0)));
         assert_eq!(focus.index, 2);
+    }
+
+    fn settings_row(label: &str, value: &str, kind: SettingsKind) -> SettingsRow {
+        SettingsRow {
+            label: label.to_string(),
+            value: value.to_string(),
+            kind,
+        }
+    }
+
+    fn settings_page(title: &str, rows_per_section: &[(&str, usize)]) -> SettingsPage {
+        SettingsPage {
+            title: title.to_string(),
+            sections: rows_per_section
+                .iter()
+                .map(|(header, rows)| SettingsSection {
+                    header: header.to_string(),
+                    rows: (0..*rows)
+                        .map(|index| {
+                            settings_row(
+                                &format!("{header} ROW {index}"),
+                                &format!("VALUE {index}"),
+                                SettingsKind::Action,
+                            )
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn settings_router() -> SettingsRouter {
+        SettingsRouter::new(vec![
+            settings_page("AUDIO", &[("SOUND", 3)]),
+            settings_page("INPUT", &[("MOUSE", 3), ("KEYBOARD", 2)]),
+            settings_page("GAME", &[("SESSION", 2)]),
+        ])
+    }
+
+    #[test]
+    fn settings_page_tree_contains_section_headers_and_row_values() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let page = SettingsPage {
+            title: "AUDIO".into(),
+            sections: vec![
+                SettingsSection {
+                    header: "SOUND".into(),
+                    rows: vec![
+                        settings_row(
+                            "MASTER VOLUME",
+                            "80%",
+                            SettingsKind::Slider { value: 0.8 },
+                        ),
+                        settings_row("MUTE", "ON", SettingsKind::Toggle),
+                    ],
+                },
+                SettingsSection {
+                    header: "DEVICE".into(),
+                    rows: vec![settings_row("OUTPUT", "SPEAKERS", SettingsKind::Action)],
+                },
+            ],
+        };
+        let texts = texts(&page.tree(0, viewport), viewport);
+        for expected in [
+            "AUDIO",
+            "SOUND",
+            "MASTER VOLUME",
+            "80%",
+            "MUTE",
+            "ON",
+            "DEVICE",
+            "OUTPUT",
+            "SPEAKERS",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_page_renders_toggles_as_on_off_and_sliders_as_bars() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let page = SettingsPage {
+            title: "AUDIO".into(),
+            sections: vec![SettingsSection {
+                header: "SOUND".into(),
+                rows: vec![
+                    settings_row("VOLUME", "0.25", SettingsKind::Slider { value: 0.25 }),
+                    settings_row("MUTE", "on", SettingsKind::Toggle),
+                    settings_row("INVERT", "anything", SettingsKind::Toggle),
+                ],
+            }],
+        };
+        let tree = page.tree(0, viewport);
+        let texts = texts(&tree, viewport);
+        assert!(texts.contains(&"ON".to_string()));
+        assert!(texts.contains(&"OFF".to_string()));
+        assert!(!texts.contains(&"anything".to_string()));
+
+        fn bars(widget: &Widget, out: &mut Vec<f32>) {
+            match widget {
+                Widget::Panel { children, .. } => {
+                    for child in children {
+                        bars(child, out);
+                    }
+                }
+                Widget::Bar { fraction, .. } => out.push(*fraction),
+                _ => {}
+            }
+        }
+        let mut fractions = Vec::new();
+        bars(&tree.root, &mut fractions);
+        assert_eq!(fractions, vec![0.25]);
+    }
+
+    #[test]
+    fn settings_router_wraps_pages_in_both_directions() {
+        let mut router = settings_router();
+        assert_eq!(router.page_index(), 0);
+        assert_eq!(router.current().map(|page| page.title.as_str()), Some("AUDIO"));
+
+        router.next_page();
+        assert_eq!(router.current().map(|page| page.title.as_str()), Some("INPUT"));
+        router.next_page();
+        assert_eq!(router.current().map(|page| page.title.as_str()), Some("GAME"));
+        router.next_page();
+        assert_eq!(router.page_index(), 0, "next wraps past the last page");
+
+        router.previous_page();
+        assert_eq!(router.page_index(), 2, "previous wraps before the first page");
+        router.previous_page();
+        assert_eq!(router.page_index(), 1);
+    }
+
+    #[test]
+    fn settings_router_clamps_selection_when_switching_to_a_shorter_page() {
+        let mut router = settings_router();
+        router.set_page(1);
+        assert_eq!(router.row_count(), 5);
+        router.set_selected(4);
+        assert_eq!(router.selected(), 4);
+
+        router.next_page(); // GAME has two rows
+        assert_eq!(router.page_index(), 2);
+        assert_eq!(router.row_count(), 2);
+        assert_eq!(router.selected(), 1, "selection clamps to the shorter page");
+
+        router.previous_page(); // INPUT again: selection stays in range
+        assert_eq!(router.selected(), 1);
+
+        router.set_selected(usize::MAX);
+        assert_eq!(router.selected(), 4);
+        router.set_page(0);
+        assert_eq!(router.selected(), 2, "AUDIO only has three rows");
+    }
+
+    #[test]
+    fn settings_router_row_cursor_wraps_and_handles_empty_pages() {
+        let mut router = settings_router();
+        router.set_page(0);
+        router.select_previous();
+        assert_eq!(router.selected(), 2);
+        router.select_next();
+        assert_eq!(router.selected(), 0);
+
+        let mut empty = SettingsRouter::new(Vec::new());
+        assert_eq!(empty.current(), None);
+        empty.next_page();
+        empty.previous_page();
+        empty.select_next();
+        empty.select_previous();
+        empty.set_selected(5);
+        assert_eq!(empty.page_index(), 0);
+        assert_eq!(empty.selected(), 0);
+        assert_eq!(empty.row_count(), 0);
     }
 }
