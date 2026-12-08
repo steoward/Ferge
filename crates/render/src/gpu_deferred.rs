@@ -34,16 +34,19 @@ const GEOMETRY_VERTEX: &str = r#"#version 130
 in vec3 in_position;
 in vec3 in_normal;
 in vec4 in_color;
+in vec2 in_uv0;
 uniform mat4 u_mvp;
 uniform mat4 u_model;
 out vec3 v_world;
 out vec3 v_normal;
 out vec4 v_color;
+out vec2 v_uv;
 void main() {
     vec4 world = u_model * vec4(in_position, 1.0);
     v_world = world.xyz;
     v_normal = mat3(u_model) * in_normal;
     v_color = in_color;
+    v_uv = in_uv0;
     gl_Position = u_mvp * vec4(in_position, 1.0);
 }
 "#;
@@ -52,8 +55,15 @@ const GEOMETRY_FRAGMENT: &str = r#"#version 130
 in vec3 v_world;
 in vec3 v_normal;
 in vec4 v_color;
+in vec2 v_uv;
+uniform sampler2D u_albedo_map;
+uniform int u_has_texture;
 void main() {
-    gl_FragData[0] = vec4(v_color.rgb, 0.5);
+    vec4 tint = v_color;
+    if (u_has_texture == 1) {
+        tint *= texture(u_albedo_map, v_uv);
+    }
+    gl_FragData[0] = vec4(tint.rgb, 0.5);
     gl_FragData[1] = vec4(normalize(v_normal), 0.0);
     gl_FragData[2] = vec4(v_world, 1.0);
 }
@@ -80,6 +90,7 @@ uniform vec2 u_inv_resolution;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_eye;
+uniform vec3 u_background;
 out vec4 fragColor;
 
 float shadow_factor(vec3 world) {
@@ -119,7 +130,7 @@ float ambient_occlusion(vec3 origin, vec3 normal) {
 void main() {
     vec4 position = texture(u_position, v_uv);
     if (position.a < 0.5) {
-        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        fragColor = vec4(u_background, 1.0);
         return;
     }
     vec3 albedo = texture(u_albedo, v_uv).rgb;
@@ -215,6 +226,15 @@ void main() {
     }
 }
 "#;
+
+/// One drawable submitted to the GPU deferred pipeline.
+pub struct GpuObject<'a> {
+    pub vertices: &'a [Vertex],
+    pub indices: &'a [u32],
+    pub model: Mat4,
+    /// Albedo texture id, or 0 to use vertex colour.
+    pub texture: u32,
+}
 
 /// Deferred GPU pipeline owning its framebuffers and programs.
 pub struct GpuDeferred {
@@ -407,17 +427,55 @@ impl GpuDeferred {
     }
 
     /// Runs the three deferred stages for one frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
-        objects: &[(&[Vertex], &[u32], Mat4)],
+        objects: &[GpuObject],
         view: &Mat4,
         projection: &Mat4,
         light_direction: Vec3,
         light_color: Vec3,
         eye: Vec3,
+        background: Vec3,
+    ) {
+        let bounds = object_bounds(objects);
+        self.render_with_bounds(
+            objects,
+            view,
+            projection,
+            light_direction,
+            light_color,
+            eye,
+            background,
+            bounds,
+        );
+    }
+
+    /// Renders with explicit scene bounds, avoiding a per-vertex scan when the
+    /// caller already knows the world extents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_bounds(
+        &self,
+        objects: &[GpuObject],
+        view: &Mat4,
+        projection: &Mat4,
+        light_direction: Vec3,
+        light_color: Vec3,
+        eye: Vec3,
+        background: Vec3,
+        bounds: (Vec3, Vec3),
     ) {
         let view_projection = *projection * *view;
-        let light_view_projection = self.light_view_projection(objects, light_direction);
+        let trace = std::env::var_os("FERGE_GPU_TRACE").is_some();
+        let mut mark = std::time::Instant::now();
+        let mut stage = |name: &str| {
+            if trace {
+                eprintln!("[GPU-STAGE] {name}: {:?}", mark.elapsed());
+            }
+            mark = std::time::Instant::now();
+        };
+        let light_view_projection = light_view_projection(bounds, light_direction);
+        stage("light-volume");
         unsafe {
             // -- Shadow map --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.shadow_framebuffer);
@@ -430,23 +488,24 @@ impl GpuDeferred {
             gl::glClearDepth(1.0);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
             self.shadow_program.bind();
-            for (vertices, indices, model) in objects {
-                if vertices.is_empty() || indices.is_empty() {
+            for object in objects {
+                if object.vertices.is_empty() || object.indices.is_empty() {
                     continue;
                 }
-                let light_mvp = light_view_projection * *model;
+                let light_mvp = light_view_projection * object.model;
                 self.shadow_program.set_uniform_mat4("u_light_mvp", &light_mvp);
-                self.shadow_program.set_uniform_mat4("u_model", model);
-                bind_vertex_layout(vertices);
+                self.shadow_program.set_uniform_mat4("u_model", &object.model);
+                bind_vertex_layout(object.vertices);
                 gl::glDrawElements(
                     gl::GL_TRIANGLES,
-                    indices.len() as i32,
+                    object.indices.len() as i32,
                     gl::GL_UNSIGNED_INT,
-                    indices.as_ptr() as *const _,
+                    object.indices.as_ptr() as *const _,
                 );
             }
             disable_vertex_layout();
             gl::glColorMask(1, 1, 1, 1);
+            stage("shadow");
 
             // -- Geometry into the G-buffer --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer);
@@ -459,24 +518,32 @@ impl GpuDeferred {
             gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
 
             self.geometry.bind();
-            for (vertices, indices, model) in objects {
-                if vertices.is_empty() || indices.is_empty() {
+            self.geometry.set_uniform_1i("u_albedo_map", 0);
+            for object in objects {
+                if object.vertices.is_empty() || object.indices.is_empty() {
                     continue;
                 }
-                let mvp = view_projection * *model;
+                let mvp = view_projection * object.model;
                 self.geometry.set_uniform_mat4("u_mvp", &mvp);
-                self.geometry.set_uniform_mat4("u_model", model);
-                bind_vertex_layout(vertices);
+                self.geometry.set_uniform_mat4("u_model", &object.model);
+                if object.texture != 0 {
+                    self.geometry.set_uniform_1i("u_has_texture", 1);
+                    bind_unit(0, object.texture);
+                } else {
+                    self.geometry.set_uniform_1i("u_has_texture", 0);
+                }
+                bind_vertex_layout(object.vertices);
                 gl::glDrawElements(
                     gl::GL_TRIANGLES,
-                    indices.len() as i32,
+                    object.indices.len() as i32,
                     gl::GL_UNSIGNED_INT,
-                    indices.as_ptr() as *const _,
+                    object.indices.as_ptr() as *const _,
                 );
             }
             disable_vertex_layout();
 
             // -- Lighting into the HDR target --
+            stage("geometry");
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.lighting_framebuffer);
             gl::glDisable(gl::GL_DEPTH_TEST);
             gl::glClearColor(0.0, 0.0, 0.0, 1.0);
@@ -504,7 +571,10 @@ impl GpuDeferred {
             self.lighting_program
                 .set_uniform_3f("u_light_color", light_color.x, light_color.y, light_color.z);
             self.lighting_program.set_uniform_3f("u_eye", eye.x, eye.y, eye.z);
+            self.lighting_program
+                .set_uniform_3f("u_background", background.x, background.y, background.z);
             draw_quad(&self.quad);
+            stage("lighting");
 
             // -- Bloom: bright pass + downsample --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_half_framebuffer);
@@ -528,6 +598,7 @@ impl GpuDeferred {
                 2.0 / self.height as f32,
             );
             draw_quad(&self.quad);
+            stage("bloom");
 
             // -- Tone map into the LDR target --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.ldr_framebuffer);
@@ -541,6 +612,7 @@ impl GpuDeferred {
             self.post.set_uniform_1i("u_bloom_half", 1);
             self.post.set_uniform_1i("u_bloom_quarter", 2);
             draw_quad(&self.quad);
+            stage("post");
 
             // -- FXAA to the default framebuffer --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -556,40 +628,8 @@ impl GpuDeferred {
                 1.0 / self.height as f32,
             );
             draw_quad(&self.quad);
+            stage("fxaa");
         }
-    }
-
-    /// Orthographic light volume fitted to the submitted geometry.
-    fn light_view_projection(
-        &self,
-        objects: &[(&[Vertex], &[u32], Mat4)],
-        direction: Vec3,
-    ) -> Mat4 {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for (vertices, _, model) in objects {
-            for vertex in vertices.iter() {
-                let p = model.transform_point(vertex.position);
-                min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
-                max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
-            }
-        }
-        if !min.x.is_finite() {
-            min = Vec3::splat(-1.0);
-            max = Vec3::splat(1.0);
-        }
-        let center = (min + max) * 0.5;
-        let radius = ((max - min).length() * 0.5).max(1.0);
-        let direction = direction.normalize();
-        let eye = center - direction * radius * 2.5;
-        let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
-            Vec3::FORWARD
-        } else {
-            Vec3::UP
-        };
-        let view = Mat4::look_at(eye, center, up);
-        let projection = Mat4::orthographic(-radius, radius, -radius, radius, 0.05, radius * 6.0);
-        projection * view
     }
 
     /// Blocks until the GPU is idle (used for benchmark timing).
@@ -613,6 +653,50 @@ impl GpuDeferred {
         }
         pixel
     }
+}
+
+/// World bounds of the submitted objects, deduplicating shared vertex arrays.
+fn object_bounds(objects: &[GpuObject]) -> (Vec3, Vec3) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut seen: Vec<(*const Vertex, usize)> = Vec::new();
+    for object in objects {
+        let key = (object.vertices.as_ptr(), object.vertices.len());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        for vertex in object.vertices {
+            let p = if object.model == Mat4::IDENTITY {
+                vertex.position
+            } else {
+                object.model.transform_point(vertex.position)
+            };
+            min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+            max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+        }
+    }
+    if min.x.is_finite() {
+        (min, max)
+    } else {
+        (Vec3::splat(-1.0), Vec3::splat(1.0))
+    }
+}
+
+/// Orthographic light volume fitted to explicit world bounds.
+fn light_view_projection((min, max): (Vec3, Vec3), direction: Vec3) -> Mat4 {
+    let center = (min + max) * 0.5;
+    let radius = ((max - min).length() * 0.5).max(1.0);
+    let direction = direction.normalize();
+    let eye = center - direction * radius * 2.5;
+    let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
+        Vec3::FORWARD
+    } else {
+        Vec3::UP
+    };
+    let view = Mat4::look_at(eye, center, up);
+    let projection = Mat4::orthographic(-radius, radius, -radius, radius, 0.05, radius * 6.0);
+    projection * view
 }
 
 impl Drop for GpuDeferred {
@@ -734,12 +818,15 @@ unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
     gl::glEnableVertexAttribArray(0);
     gl::glEnableVertexAttribArray(1);
     gl::glEnableVertexAttribArray(2);
+    gl::glEnableVertexAttribArray(3);
     gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, stride, base as *const _);
     gl::glVertexAttribPointer(1, 3, gl::GL_FLOAT, false, stride, base.add(12) as *const _);
     gl::glVertexAttribPointer(2, 4, gl::GL_FLOAT, false, stride, base.add(48) as *const _);
+    gl::glVertexAttribPointer(3, 2, gl::GL_FLOAT, false, stride, base.add(64) as *const _);
 }
 
 unsafe fn disable_vertex_layout() {
+    gl::glDisableVertexAttribArray(3);
     gl::glDisableVertexAttribArray(2);
     gl::glDisableVertexAttribArray(1);
     gl::glDisableVertexAttribArray(0);

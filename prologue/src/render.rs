@@ -11,6 +11,7 @@
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::Vertex;
+use ow_render::gpu_deferred::{GpuDeferred, GpuObject};
 use ow_render::{
     GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
@@ -115,6 +116,12 @@ pub struct Renderer {
     /// Frame statistics.
     pub draw_calls: u32,
     pub triangles: u32,
+
+    /// Optional GPU deferred path (OpenGL-backed).
+    pub gpu_deferred: Option<GpuDeferred>,
+    pub use_gpu_deferred: bool,
+    /// World bounds of the loaded level, used to fit the GPU light volume.
+    scene_bounds: (Vec3, Vec3),
 }
 
 impl Renderer {
@@ -149,6 +156,9 @@ impl Renderer {
             dyn_particles: MeshBuf::with_capacity(12_000, 24_000),
             draw_calls: 0,
             triangles: 0,
+            gpu_deferred: GpuDeferred::new(width, height).ok(),
+            use_gpu_deferred: false,
+            scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
         };
         r.upload_level(level);
 
@@ -164,6 +174,10 @@ impl Renderer {
     }
 
     pub fn upload_level(&mut self, level: &Level) {
+        self.scene_bounds = (
+            level.bounds_min - Vec3::splat(10.0),
+            level.bounds_max + Vec3::splat(10.0),
+        );
         self.bank_static.clear();
         self.street_static.clear();
         self.props_static.clear();
@@ -228,6 +242,97 @@ impl Renderer {
             900.0,
         );
         let view = Mat4::look_at(camera.pos, camera.look, Vec3::UP);
+
+        // Optional GPU deferred path: the same opaque scene through the
+        // G-buffer/lighting/post pipeline in `ow-render::gpu_deferred`.
+        if self.use_gpu_deferred {
+            if let Some(gpu) = self.gpu_deferred.as_ref() {
+                {
+                    let trace_started = std::time::Instant::now();
+                    let identity = Mat4::IDENTITY;
+                    let mut objects: Vec<GpuObject> =
+                        Vec::with_capacity(6 + self.dyn_textured.ranges.len());
+                    objects.push(GpuObject {
+                        vertices: &self.street_static.verts,
+                        indices: &self.street_static.indices,
+                        model: identity,
+                        texture: snow_tex,
+                    });
+                    objects.push(GpuObject {
+                        vertices: &self.bank_static.verts,
+                        indices: &self.bank_static.indices,
+                        model: identity,
+                        texture: bank_tex,
+                    });
+                    objects.push(GpuObject {
+                        vertices: &self.realbank_static.verts,
+                        indices: &self.realbank_static.indices,
+                        model: identity,
+                        texture: realbank_tex,
+                    });
+                    objects.push(GpuObject {
+                        vertices: &self.props_static.verts,
+                        indices: &self.props_static.indices,
+                        model: identity,
+                        texture: realbank_tex,
+                    });
+                    objects.push(GpuObject {
+                        vertices: &self.dyn_actors.verts,
+                        indices: &self.dyn_actors.indices,
+                        model: identity,
+                        texture: snow_tex,
+                    });
+                    for (texture, start, count) in &self.dyn_textured.ranges {
+                        let start = *start as usize;
+                        let end = (start + *count as usize).min(self.dyn_textured.indices.len());
+                        if start < end {
+                            objects.push(GpuObject {
+                                vertices: &self.dyn_textured.verts,
+                                indices: &self.dyn_textured.indices[start..end],
+                                model: identity,
+                                texture: *texture,
+                            });
+                        }
+                    }
+
+                    unsafe {
+                        gl::glViewport(0, 0, self.width, self.height);
+                        gl::glClearColor(p.clear_color.x, p.clear_color.y, p.clear_color.z, 1.0);
+                        gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
+                    }
+                    let light_direction = -p.sun_dir;
+                    let light_color = p.sun_color * p.sun_intensity;
+                    let background =
+                        Vec3::new(p.clear_color.x, p.clear_color.y, p.clear_color.z);
+                    let build_elapsed = trace_started.elapsed();
+                    let draw_started = std::time::Instant::now();
+                    gpu.render_with_bounds(
+                        &objects,
+                        &view,
+                        &proj,
+                        light_direction,
+                        light_color,
+                        camera.pos,
+                        background,
+                        self.scene_bounds,
+                    );
+                    if std::env::var_os("FERGE_GPU_TRACE").is_some() {
+                        eprintln!(
+                            "[GPU-TRACE] objects={} build={:?} draw={:?}",
+                            objects.len(),
+                            build_elapsed,
+                            draw_started.elapsed()
+                        );
+                    }
+                    self.draw_calls += objects.len() as u32;
+                    self.triangles += objects
+                        .iter()
+                        .map(|object| object.indices.len() as u32 / 3)
+                        .sum::<u32>();
+                }
+                return;
+            }
+        }
 
         unsafe {
             gl::glViewport(0, 0, self.width, self.height);

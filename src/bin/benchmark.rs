@@ -73,10 +73,10 @@ fn print_result(label: &str, ops: usize, elapsed_secs: f64) {
 }
 
 fn main() {
-    println!("╔══════════════════════════════════════════════════════════╗");
-    println!("║               Ferge Engine BENCHMARK SUITE               ║");
-    println!("║          High-Performance Subsystem Auditing             ║");
-    println!("╚══════════════════════════════════════════════════════════╝");
+    println!("â•”â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•—");
+    println!("â•‘               Ferge Engine BENCHMARK SUITE               â•‘");
+    println!("â•‘          High-Performance Subsystem Auditing             â•‘");
+    println!("â•šâ•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•");
     println!("Build Profile: Release (opt-level=3, LTO=true, codegen-units=1)");
     println!("Hardware Target: x86_64 Native");
 
@@ -336,7 +336,7 @@ fn bench_vehicles() {
         let frame_time_us = (el * 1_000_000.0) / frames as f64;
         let us_per_vehicle = (el * 1_000_000.0) / total_updates as f64;
         println!(
-            "  {:>4} simultaneous 4-wheel vehicles : {:>6.2} µs/frame | {:>5.2} µs/veh/step | {:>6.0} FPS headroom",
+            "  {:>4} simultaneous 4-wheel vehicles : {:>6.2} Âµs/frame | {:>5.2} Âµs/veh/step | {:>6.0} FPS headroom",
             count, frame_time_us, us_per_vehicle, 1_000_000.0 / frame_time_us
         );
     }
@@ -357,7 +357,7 @@ fn bench_streaming() {
 
     let mut manager = StreamingManager::new(config, budget);
 
-    // Register a 40x40 world grid (1,600 sectors = 16 km²)
+    // Register a 40x40 world grid (1,600 sectors = 16 kmÂ²)
     for x in -20..20 {
         for z in -20..20 {
             let id = SectorId::new(x, z);
@@ -377,7 +377,7 @@ fn bench_streaming() {
     let el = t0.elapsed().as_secs_f64();
     let us_per_stream_eval = (el * 1_000_000.0) / iterations as f64;
     println!(
-        "  1,600 sector grid streaming updates : {:>6.2} µs/update | {:>6.0} updates/sec (active: {})",
+        "  1,600 sector grid streaming updates : {:>6.2} Âµs/update | {:>6.0} updates/sec (active: {})",
         us_per_stream_eval,
         iterations as f64 / el,
         manager.active_chunk_count()
@@ -434,7 +434,7 @@ fn bench_scripts() {
     let total_ticks = fibers_count * frames;
     let us_per_tick = (el * 1_000_000.0) / total_ticks as f64;
     println!(
-        "  {:>4} concurrent script fibers : {:>6.2} µs/frame | {:>5.2} ns/fiber/tick | {:>6.0} FPS headroom",
+        "  {:>4} concurrent script fibers : {:>6.2} Âµs/frame | {:>5.2} ns/fiber/tick | {:>6.0} FPS headroom",
         fibers_count,
         (el * 1_000_000.0) / frames as f64,
         us_per_tick * 1000.0,
@@ -777,9 +777,14 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             );
         }
     }
-    let objects: Vec<(&[Vertex], &[u32], Mat4)> = transforms
+    let objects: Vec<ow_render::gpu_deferred::GpuObject> = transforms
         .iter()
-        .map(|transform| (vertices.as_slice(), indices.as_slice(), *transform))
+        .map(|transform| ow_render::gpu_deferred::GpuObject {
+            vertices: vertices.as_slice(),
+            indices: indices.as_slice(),
+            model: *transform,
+            texture: 0,
+        })
         .collect();
     let eye = Vec3::new(0.0, 5.0, 12.0);
     let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
@@ -787,14 +792,14 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
     let light_dir = Vec3::new(-0.4, -1.0, -0.3).normalize();
 
     for _ in 0..3 {
-        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye);
+        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye, Vec3::ZERO);
     }
     gpu.finish();
 
     let frames = 16;
     let t0 = Instant::now();
     for _ in 0..frames {
-        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye);
+        gpu.render(&objects, &view, &projection, light_dir, Vec3::ONE, eye, Vec3::ZERO);
     }
     gpu.finish();
     let gpu_ms = t0.elapsed().as_secs_f64() / frames as f64 * 1000.0;
@@ -1017,7 +1022,7 @@ fn bench_texture_streaming() {
     let stats = streamer.stats();
 
     println!(
-        "  {:>4} Textures (512MB Budget) : {:>6.2} µs/frame | {:>5.0} FPS headroom | {:>6.1} MB active VRAM",
+        "  {:>4} Textures (512MB Budget) : {:>6.2} Âµs/frame | {:>5.0} FPS headroom | {:>6.1} MB active VRAM",
         texture_count,
         (el * 1_000_000.0) / frames as f64,
         frames as f64 / el,
