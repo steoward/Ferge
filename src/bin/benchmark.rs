@@ -964,6 +964,24 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             g.y,
             g.z
         );
+        let x = (max_at % 640) as u32;
+        let y = (max_at / 640) as u32;
+        {
+            let frame = reference.deferred_frame();
+            let reads = frame.gbuffer.read();
+            println!(
+                "  gbuffer software albedo={:?} normal={:?} world={:?} depth={:.4}",
+                reads.albedo.get(x, y),
+                reads.normal.get(x, y),
+                reads.position.get(x, y),
+                reads.depth.get(x, y)
+            );
+        }
+        let gpu_gbuffer = gpu.read_gbuffer_pixel(x as i32, 479 - y as i32);
+        println!(
+            "  gbuffer gpu      albedo={:?} normal={:?} world={:?}",
+            gpu_gbuffer[0], gpu_gbuffer[1], gpu_gbuffer[2]
+        );
     }
     assert!(
         compared > 10_000,

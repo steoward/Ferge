@@ -1061,6 +1061,30 @@ impl GpuDeferred {
         out
     }
 
+    /// Reads one pixel from each G-buffer attachment (albedo, normal, position).
+    pub fn read_gbuffer_pixel(&self, x: i32, y: i32) -> [Vec4; 3] {
+        let mut out = [Vec4::ZERO; 3];
+        unsafe {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer);
+            for (index, slot) in out.iter_mut().enumerate() {
+                gl::glReadBuffer(GL_COLOR_ATTACHMENT0 + index as u32);
+                let mut pixel = [0f32; 4];
+                gl::glReadPixels(
+                    x,
+                    y,
+                    1,
+                    1,
+                    gl::GL_RGBA,
+                    GL_FLOAT,
+                    pixel.as_mut_ptr() as *mut _,
+                );
+                *slot = Vec4::new(pixel[0], pixel[1], pixel[2], pixel[3]);
+            }
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        out
+    }
+
     /// Blocks until the GPU is idle (used for benchmark timing).
     pub fn finish(&self) {
         unsafe { gl::glFinish() }

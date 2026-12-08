@@ -2066,6 +2066,7 @@ pub mod gl {
 
     pub type PfnGlGenerateMipmap = unsafe extern "system" fn(u32);
     pub type PfnGlDrawBuffers = unsafe extern "system" fn(i32, *const u32);
+    pub type PfnGlReadBuffer = unsafe extern "system" fn(u32);
     pub type PfnGlBlitFramebuffer = unsafe extern "system" fn(
         i32, i32, i32, i32, i32, i32, i32, i32, u32, u32,
     );
@@ -2464,6 +2465,15 @@ pub mod gl {
         if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
             let func: PfnGlDrawBuffers = std::mem::transmute(ptr);
             func(n, bufs);
+        }
+    }
+
+    /// Selects the read buffer of the bound framebuffer (for example a colour attachment).
+    pub unsafe fn glReadBuffer(mode: u32) {
+        let ptr = get_proc_address("glReadBuffer");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlReadBuffer = std::mem::transmute(ptr);
+            func(mode);
         }
     }
 
