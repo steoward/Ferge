@@ -296,6 +296,18 @@ impl CubeShadowMap {
         let face = crate::gpu_deferred::cube_face_for_direction(relative);
         self.faces[face].is_lit(world, bias)
     }
+
+    /// Face, texture coordinates and normalised depth of a world point, used
+    /// to cross-check the GPU cube readback.
+    pub fn project(&self, world: Vec3) -> Option<(usize, f32, f32, f32)> {
+        let relative = world - self.position;
+        if relative.length() >= self.far {
+            return None;
+        }
+        let face = crate::gpu_deferred::cube_face_for_direction(relative);
+        let (u, v, depth) = self.faces[face].project(world)?;
+        Some((face, u, v, depth))
+    }
 }
 
 /// HDR lighting plus the bloom mip chain and the final LDR image.
@@ -1728,6 +1740,15 @@ mod tests {
             cube.is_lit(Vec3::new(-10.0, 0.0, 0.0), 0.001),
             "the untouched -X face stays lit"
         );
+
+        // Projection used to cross-check the GPU cube readback.
+        let (face, u, v, depth) = cube
+            .project(Vec3::new(5.0, 0.0, 0.0))
+            .expect("projects");
+        assert_eq!(face, 0);
+        assert!((u - 0.5).abs() < 0.01 && (v - 0.5).abs() < 0.01);
+        assert!(depth > 0.0 && depth < 1.0);
+        assert_eq!(cube.project(Vec3::new(0.0, 0.0, -5.0)).unwrap().0, 5);
     }
 
     #[test]
