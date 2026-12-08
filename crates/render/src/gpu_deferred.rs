@@ -1168,6 +1168,63 @@ fn normal_matrix(model: &Mat4) -> Mat4 {
     out
 }
 
+/// Cube map face order used everywhere: +X, -X, +Y, -Y, +Z, -Z (GL order).
+pub const CUBE_FACE_DIRECTIONS: [Vec3; 6] = [
+    Vec3::new(1.0, 0.0, 0.0),
+    Vec3::new(-1.0, 0.0, 0.0),
+    Vec3::new(0.0, 1.0, 0.0),
+    Vec3::new(0.0, -1.0, 0.0),
+    Vec3::new(0.0, 0.0, 1.0),
+    Vec3::new(0.0, 0.0, -1.0),
+];
+
+/// Index of the cube face a world direction points at.
+pub fn cube_face_for_direction(direction: Vec3) -> usize {
+    let (x, y, z) = (
+        direction.x.abs(),
+        direction.y.abs(),
+        direction.z.abs(),
+    );
+    if x >= y && x >= z {
+        if direction.x >= 0.0 { 0 } else { 1 }
+    } else if y >= z {
+        if direction.y >= 0.0 { 2 } else { 3 }
+    } else if direction.z >= 0.0 {
+        4
+    } else {
+        5
+    }
+}
+
+/// The six 90-degree view-projection matrices used to render a point light's
+/// cube shadow map. Face order matches [`CUBE_FACE_DIRECTIONS`].
+pub fn cube_face_view_projections(position: Vec3, near: f32, far: f32) -> [Mat4; 6] {
+    let ups: [Vec3; 6] = [
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+    ];
+    let projection = Mat4::perspective(
+        std::f32::consts::FRAC_PI_2,
+        1.0,
+        near.max(0.01),
+        far.max(near + 0.01),
+    );
+    let mut out = [Mat4::IDENTITY; 6];
+    for face in 0..6 {
+        let view = Mat4::look_at(
+            position,
+            position + CUBE_FACE_DIRECTIONS[face],
+            ups[face],
+        );
+        out[face] = projection * view;
+    }
+    out
+}
+
 /// Deletes partially created GL objects when [`GpuDeferred::new`] fails.
 ///
 /// Resources are registered as soon as they are created; on success the guard
@@ -1216,6 +1273,36 @@ impl Drop for GlResources {
             }
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cube_faces_cover_each_axis_direction() {
+        let position = Vec3::new(10.0, -4.0, 3.0);
+        let faces = cube_face_view_projections(position, 0.1, 100.0);
+        for (index, direction) in CUBE_FACE_DIRECTIONS.iter().enumerate() {
+            assert_eq!(cube_face_for_direction(*direction), index);
+            // A point straight down the face axis lands in the face centre.
+            let point = position + *direction * 5.0;
+            let clip = faces[index] * Vec4::new(point.x, point.y, point.z, 1.0);
+            let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+            assert!(
+                ndc.x.abs() < 0.01 && ndc.y.abs() < 0.01,
+                "face {index} centre ndc {ndc:?}"
+            );
+            assert!((-1.0..=1.0).contains(&ndc.z), "face {index} depth {ndc:?}");
+        }
+    }
+
+    #[test]
+    fn direction_picks_the_dominant_axis() {
+        assert_eq!(cube_face_for_direction(Vec3::new(0.1, -3.0, 0.2)), 3);
+        assert_eq!(cube_face_for_direction(Vec3::new(2.0, 1.0, 0.5)), 0);
+        assert_eq!(cube_face_for_direction(Vec3::new(-1.0, 1.0, 2.5)), 4);
     }
 }
 
