@@ -7,6 +7,7 @@ use ow_math::Vec3;
 use crate::channel::ChannelGroup;
 use crate::listener::AudioListener;
 use crate::mixer::{distance_attenuation, doppler_pitch, pan_gains, spatial_pan, LowPass, Voice};
+use crate::reverb::Reverb;
 use crate::sound::{PlaybackMode, Sound, SoundState};
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,7 @@ pub struct AudioSystem {
     voices: RwLock<Vec<Voice>>,
     groups: RwLock<HashMap<ChannelGroup, GroupState>>,
     master_volume: RwLock<f32>,
+    reverb: RwLock<Reverb>,
     next_sound_id: RwLock<u32>,
     next_voice_id: RwLock<u32>,
     is_initialized: RwLock<bool>,
@@ -74,6 +76,7 @@ impl Default for GroupState {
 impl AudioSystem {
     pub fn new(config: AudioConfig) -> Self {
         let master = config.master_volume;
+        let reverb = Reverb::new(config.sample_rate);
         Self {
             config,
             sounds: RwLock::new(HashMap::new()),
@@ -81,6 +84,7 @@ impl AudioSystem {
             voices: RwLock::new(Vec::new()),
             groups: RwLock::new(HashMap::new()),
             master_volume: RwLock::new(master),
+            reverb: RwLock::new(reverb),
             next_sound_id: RwLock::new(0),
             next_voice_id: RwLock::new(0),
             is_initialized: RwLock::new(false),
@@ -342,6 +346,11 @@ impl AudioSystem {
         *self.master_volume.read()
     }
 
+    /// Sets the reverb send amount: `0` is fully dry, `1` fully wet.
+    pub fn set_reverb_wet(&self, wet: f32) {
+        self.reverb.write().set_wet(wet);
+    }
+
     pub fn sound_count(&self) -> usize {
         self.sounds.read().len()
     }
@@ -473,6 +482,26 @@ impl AudioSystem {
         drop(sounds);
         drop(voices);
 
+        let mut reverb = self.reverb.write();
+        if reverb.wet() > 0.0 {
+            if channels == 1 {
+                for sample in out.iter_mut() {
+                    let (left, right) = reverb.process(*sample, *sample);
+                    *sample = (left + right) * 0.5;
+                }
+            } else {
+                for frame in out.chunks_mut(channels) {
+                    if frame.len() < 2 {
+                        break;
+                    }
+                    let (left, right) = reverb.process(frame[0], frame[1]);
+                    frame[0] = left;
+                    frame[1] = right;
+                }
+            }
+        }
+        drop(reverb);
+
         for sample in out.iter_mut() {
             *sample = sample.clamp(-1.0, 1.0);
         }
@@ -498,6 +527,10 @@ mod tests {
             .map(|i| (i as f32 / rate as f32 * freq * TAU).sin() * 0.5)
             .collect();
         Sound::new("tone", SoundFormat::PCM16, rate, 1).with_samples(samples)
+    }
+
+    fn impulse(rate: u32) -> Sound {
+        Sound::new("impulse", SoundFormat::PCM16, rate, 1).with_samples(vec![1.0])
     }
 
     fn rms(samples: &[f32]) -> f32 {
@@ -654,6 +687,34 @@ mod tests {
             rms(&filtered),
             rms(&full)
         );
+    }
+
+    #[test]
+    fn reverb_wet_extends_the_tail() {
+        let dry_system = AudioSystem::default();
+        let dry_id = dry_system.register_sound(impulse(48000));
+        assert!(dry_system.play_sound(dry_id, None));
+        let mut dry = vec![0.0; 8192 * 2];
+        dry_system.mix_interleaved(&mut dry);
+
+        let wet_system = AudioSystem::default();
+        wet_system.set_reverb_wet(1.0);
+        let wet_id = wet_system.register_sound(impulse(48000));
+        assert!(wet_system.play_sound(wet_id, None));
+        let mut wet = vec![0.0; 8192 * 2];
+        wet_system.mix_interleaved(&mut wet);
+
+        // A one-frame impulse leaves the dry mix silent after the first frame.
+        assert!(dry.iter().skip(2).all(|s| *s == 0.0));
+        // The reverb tail keeps ringing long after the source is gone.
+        assert!(wet.iter().all(|s| s.is_finite()));
+        let last_dry = dry.iter().rposition(|s| *s != 0.0).unwrap();
+        let last_wet = wet.iter().rposition(|s| *s != 0.0).unwrap();
+        assert!(
+            last_wet > last_dry + 1000,
+            "wet tail ends at {last_wet}, dry at {last_dry}"
+        );
+        assert_ne!(dry, wet);
     }
 
     #[test]
