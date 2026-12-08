@@ -280,7 +280,7 @@ void main() {
         if (i == 0 && u_point_shadow_enabled == 1) {
             vec3 offset = world - u_point_shadow_pos;
             vec3 direction = normalize(offset);
-            vec4 clip = u_point_shadow_faces[cube_face_index(direction)] * vec4(offset, 1.0);
+            vec4 clip = u_point_shadow_faces[cube_face_index(direction)] * vec4(world, 1.0);
             float fragment_depth = (clip.z / clip.w) * 0.5 + 0.5;
             vec3 helper = abs(direction.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
             vec3 tangent = normalize(cross(helper, direction));
@@ -1369,12 +1369,12 @@ pub fn cube_face_for_direction(direction: Vec3) -> usize {
 /// cube shadow map. Face order matches [`CUBE_FACE_DIRECTIONS`].
 pub fn cube_face_view_projections(position: Vec3, near: f32, far: f32) -> [Mat4; 6] {
     let ups: [Vec3; 6] = [
-        Vec3::new(0.0, -1.0, 0.0),
-        Vec3::new(0.0, -1.0, 0.0),
-        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
         Vec3::new(0.0, 0.0, -1.0),
-        Vec3::new(0.0, -1.0, 0.0),
-        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
     ];
     let projection = Mat4::perspective(
         std::f32::consts::FRAC_PI_2,
@@ -1472,6 +1472,60 @@ mod tests {
         assert_eq!(cube_face_for_direction(Vec3::new(0.1, -3.0, 0.2)), 3);
         assert_eq!(cube_face_for_direction(Vec3::new(2.0, 1.0, 0.5)), 0);
         assert_eq!(cube_face_for_direction(Vec3::new(-1.0, 1.0, 2.5)), 4);
+    }
+
+    /// GL cube-map (s, t) for a direction, per the OpenGL specification.
+    fn gl_cube_uv(direction: Vec3) -> (usize, f32, f32) {
+        let (x, y, z) = (direction.x, direction.y, direction.z);
+        let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+        if ax >= ay && ax >= az {
+            if x >= 0.0 {
+                (0, (-z / ax + 1.0) * 0.5, (-y / ax + 1.0) * 0.5)
+            } else {
+                (1, (z / ax + 1.0) * 0.5, (-y / ax + 1.0) * 0.5)
+            }
+        } else if ay >= az {
+            if y >= 0.0 {
+                (2, (x / ay + 1.0) * 0.5, (z / ay + 1.0) * 0.5)
+            } else {
+                (3, (x / ay + 1.0) * 0.5, (-z / ay + 1.0) * 0.5)
+            }
+        } else if z >= 0.0 {
+            (4, (x / az + 1.0) * 0.5, (-y / az + 1.0) * 0.5)
+        } else {
+            (5, (-x / az + 1.0) * 0.5, (-y / az + 1.0) * 0.5)
+        }
+    }
+
+    #[test]
+    fn face_projections_match_the_gl_cubemap_convention() {
+        let position = Vec3::new(1.0, 2.0, -3.0);
+        let faces = cube_face_view_projections(position, 0.1, 100.0);
+        let mut probes = Vec::new();
+        for direction in CUBE_FACE_DIRECTIONS {
+            let helper = if direction.y.abs() > 0.9 {
+                Vec3::new(0.0, 0.0, 1.0)
+            } else {
+                Vec3::UP
+            };
+            let tangent = direction.cross(helper).normalize();
+            let bitangent = direction.cross(tangent).normalize();
+            for (tx, ty) in [(0.0, 0.0), (0.25, 0.1), (-0.2, 0.3)] {
+                probes.push((direction + tangent * tx + bitangent * ty).normalize());
+            }
+        }
+        for direction in probes {
+            let (face, s, t) = gl_cube_uv(direction);
+            let point = position + direction * 4.0;
+            let clip = faces[face] * Vec4::new(point.x, point.y, point.z, 1.0);
+            let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+            let u = (ndc.x + 1.0) * 0.5;
+            let v = (1.0 - ndc.y) * 0.5;
+            assert!(
+                (u - s).abs() < 1.0e-3 && (v - t).abs() < 1.0e-3,
+                "face {face} dir {direction:?}: gl ({s:.3},{t:.3}) ours ({u:.3},{v:.3})"
+            );
+        }
     }
 }
 
