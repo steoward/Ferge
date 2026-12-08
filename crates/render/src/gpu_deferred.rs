@@ -371,6 +371,15 @@ const SHADOW_FRAGMENT: &str = r#"#version 130
 void main() { }
 "#;
 
+/// Writes the rasterised depth into the colour attachment so it can be read
+/// back with `glReadPixels` for GPU/software comparisons.
+const POINT_SHADOW_FRAGMENT: &str = r#"#version 130
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(gl_FragCoord.z, gl_FragCoord.z, gl_FragCoord.z, 1.0);
+}
+"#;
+
 const BRIGHT_FRAGMENT: &str = r#"#version 130
 in vec2 v_uv;
 uniform sampler2D u_source;
@@ -523,6 +532,7 @@ pub struct GpuDeferred {
     point_shadow_color: u32,
     point_shadow_cube: u32,
     point_shadow_size: i32,
+    point_shadow_program: GlProgram,
     bloom_half_framebuffer: u32,
     bloom_half: u32,
     bloom_quarter_framebuffer: u32,
@@ -558,6 +568,8 @@ impl GpuDeferred {
         )
         .map_err(|e| format!("geometry: {e}"))?;
         let shadow_program = GlProgram::from_source(SHADOW_VERTEX, SHADOW_FRAGMENT).map_err(|e| format!("shadow: {e}"))?;
+        let point_shadow_program = GlProgram::from_source(SHADOW_VERTEX, POINT_SHADOW_FRAGMENT)
+            .map_err(|e| format!("point shadow: {e}"))?;
         let lighting_program = GlProgram::from_source_with_attribs(
             QUAD_VERTEX,
             LIGHTING_FRAGMENT,
@@ -792,6 +804,7 @@ impl GpuDeferred {
                 point_shadow_color,
                 point_shadow_cube,
                 point_shadow_size,
+                point_shadow_program,
                 bloom_half_framebuffer,
                 bloom_half,
                 bloom_quarter_framebuffer,
@@ -941,10 +954,10 @@ impl GpuDeferred {
                 gl::glBindFramebuffer(GL_FRAMEBUFFER, self.point_shadow_framebuffer);
                 gl::glViewport(0, 0, self.point_shadow_size, self.point_shadow_size);
                 gl::glEnable(gl::GL_DEPTH_TEST);
-                gl::glColorMask(0, 0, 0, 0);
+                gl::glColorMask(1, 1, 1, 1);
                 gl::glClearColor(0.0, 0.0, 0.0, 1.0);
                 gl::glClearDepth(1.0);
-                self.shadow_program.bind();
+                self.point_shadow_program.bind();
                 for (face, matrix) in faces.iter().enumerate() {
                     gl::glFramebufferTexture2D(
                         GL_FRAMEBUFFER,
@@ -958,8 +971,8 @@ impl GpuDeferred {
                         if object.vertices.is_empty() || object.indices.is_empty() {
                             continue;
                         }
-                        self.shadow_program.set_uniform_mat4("u_light_mvp", matrix);
-                        self.shadow_program.set_uniform_mat4("u_model", &object.model);
+                        self.point_shadow_program.set_uniform_mat4("u_light_mvp", matrix);
+                        self.point_shadow_program.set_uniform_mat4("u_model", &object.model);
                         bind_vertex_layout(object.vertices);
                         gl::glDrawElements(
                             gl::GL_TRIANGLES,
@@ -1274,6 +1287,34 @@ impl GpuDeferred {
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
         out
+    }
+
+    /// Reads the stored depth of one cube face pixel from the colour
+    /// attachment (written by [`POINT_SHADOW_FRAGMENT`]).
+    pub fn read_point_shadow_face(&self, face: u32, x: i32, y: i32) -> f32 {
+        let mut pixel = [0f32; 4];
+        unsafe {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.point_shadow_framebuffer);
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                self.point_shadow_cube,
+                0,
+            );
+            gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
+            gl::glReadPixels(
+                x,
+                y,
+                1,
+                1,
+                gl::GL_RGBA,
+                GL_FLOAT,
+                pixel.as_mut_ptr() as *mut _,
+            );
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        pixel[0]
     }
 
     /// Blocks until the GPU is idle (used for benchmark timing).
