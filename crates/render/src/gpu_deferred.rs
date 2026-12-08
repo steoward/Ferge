@@ -1148,9 +1148,9 @@ fn normal_matrix(model: &Mat4) -> Mat4 {
     let inverse_columns = [bc, ca, ab];
     let inverse_determinant = 1.0 / determinant;
     let mut out = Mat4::IDENTITY;
-    for row in 0..3 {
-        for column in 0..3 {
-            out.m[column * 4 + row] = inverse_columns[row][column] * inverse_determinant;
+    for (column, inverse_column) in inverse_columns.iter().enumerate() {
+        for (row, value) in inverse_column.iter().enumerate() {
+            out.m[column * 4 + row] = value * inverse_determinant;
         }
     }
     out
