@@ -330,6 +330,7 @@ impl Renderer {
                 unsafe {
                     self.pbr.bind();
                     self.draw_ground_shadows(&proj, &view);
+                    self.pbr.bind();
                     self.draw_emissive();
                     self.draw_particles();
                     gl::glDepthMask(1);

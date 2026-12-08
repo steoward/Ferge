@@ -29,6 +29,7 @@ const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_DEPTH_COMPONENT: u32 = 0x1902;
 const GL_DEPTH_COMPONENT24: i32 = 0x81A6;
 const GL_RGBA16F: i32 = 0x881A;
+const GL_RGBA32F: i32 = 0x8814;
 const GL_FLOAT: u32 = 0x1406;
 const GL_TEXTURE0: u32 = 0x84C0;
 
@@ -534,7 +535,8 @@ impl GpuDeferred {
             gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             let albedo = create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
             let normal = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
-            let position = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
+            let position =
+                create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
             let depth = create_depth_texture(width, height);
             for (index, texture) in [albedo, normal, position].into_iter().enumerate() {
                 gl::glFramebufferTexture2D(
@@ -750,7 +752,7 @@ impl GpuDeferred {
                 if object.vertices.is_empty() || object.indices.is_empty() {
                     continue;
                 }
-                let light_mvp = light_view_projection * object.model;
+                let light_mvp = light_view_projection;
                 self.shadow_program.set_uniform_mat4("u_light_mvp", &light_mvp);
                 self.shadow_program.set_uniform_mat4("u_model", &object.model);
                 bind_vertex_layout(object.vertices);
@@ -1028,6 +1030,8 @@ impl GpuDeferred {
             );
             draw_quad(&self.quad);
             gl::glDisable(gl::GL_BLEND);
+            gl::glEnable(gl::GL_DEPTH_TEST);
+            gl::glDepthFunc(gl::GL_LEQUAL);
             stage("fxaa");
         }
     }
@@ -1119,9 +1123,9 @@ fn trace_enabled() -> bool {
 fn object_bounds(objects: &[GpuObject]) -> (Vec3, Vec3) {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
-    let mut seen: Vec<(*const Vertex, usize)> = Vec::new();
+    let mut seen: Vec<(*const Vertex, usize, Mat4)> = Vec::new();
     for object in objects {
-        let key = (object.vertices.as_ptr(), object.vertices.len());
+        let key = (object.vertices.as_ptr(), object.vertices.len(), object.model);
         if seen.contains(&key) {
             continue;
         }
