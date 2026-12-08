@@ -79,6 +79,45 @@ pub fn anchored_rect(viewport: Vec2, anchor: Anchor, offset: Vec2, size: Vec2) -
 }
 
 // ---------------------------------------------------------------------------
+// Text wrapping
+// ---------------------------------------------------------------------------
+
+/// Splits `text` on whitespace into lines that fit `max_width` at `scale`.
+///
+/// A word wider than `max_width` is kept whole on its own line; words are
+/// never dropped. Empty input yields a single empty line.
+pub fn wrap_text(text: &str, scale: f32, max_width: f32) -> Vec<String> {
+    let max_width = max_width.max(0.0);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate_width = if current.is_empty() {
+            hud::text_width(word, scale)
+        } else {
+            hud::text_width(&current, scale)
+                + hud::text_width(" ", scale)
+                + hud::text_width(word, scale)
+        };
+        if current.is_empty() || candidate_width <= max_width {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
 // Widgets
 // ---------------------------------------------------------------------------
 
@@ -133,6 +172,13 @@ pub enum Widget {
         scale: f32,
         color: [f32; 4],
     },
+    /// Word-wrapped body text.
+    Paragraph {
+        text: String,
+        scale: f32,
+        color: [f32; 4],
+        max_width: f32,
+    },
     /// Menu row: label on the left, value on the right, optional highlight.
     Row {
         label: String,
@@ -157,6 +203,20 @@ impl Widget {
         match self {
             Widget::Label { text, scale, .. } => {
                 Vec2::new(hud::text_width(text, *scale), hud::CHAR_H * *scale)
+            }
+            Widget::Paragraph {
+                text,
+                scale,
+                max_width,
+                ..
+            } => {
+                let lines = wrap_text(text, *scale, *max_width);
+                let width = lines
+                    .iter()
+                    .map(|line| hud::text_width(line, *scale))
+                    .fold(0.0, f32::max)
+                    .min((*max_width).max(0.0));
+                Vec2::new(width, lines.len() as f32 * hud::CHAR_H * *scale)
             }
             Widget::Row { .. } => Vec2::new(available.x, hud::CHAR_H * 1.6),
             Widget::Bar { size, .. } => *size,
@@ -356,6 +416,23 @@ fn place(
             scale: *scale,
             color: *color,
         }),
+        Widget::Paragraph {
+            text,
+            scale,
+            color,
+            max_width,
+        } => {
+            // The enclosing panel aligns the paragraph's block rect; lines
+            // flow left-to-right inside it.
+            for (index, line) in wrap_text(text, *scale, *max_width).into_iter().enumerate() {
+                commands.push(UiCommand::Text {
+                    text: line,
+                    position: Vec2::new(rect.x, rect.y + index as f32 * hud::CHAR_H * *scale),
+                    scale: *scale,
+                    color: *color,
+                });
+            }
+        }
         Widget::Row {
             label,
             value,
@@ -1269,5 +1346,99 @@ mod tests {
             assert_eq!(rect.x + rect.w * 0.5, viewport.x * 0.5);
             assert_eq!(rect.y + rect.h * 0.5, viewport.y * 0.5);
         }
+    }
+
+    #[test]
+    fn wrap_text_breaks_a_long_line_on_words() {
+        let text = "STEAL THE CASH FROM THE VAULT";
+        let max_width = hud::CHAR_W * 10.0;
+        let lines = wrap_text(text, 1.0, max_width);
+        assert!(lines.len() > 1);
+        for line in &lines {
+            assert!(
+                hud::text_width(line, 1.0) <= max_width,
+                "{line:?} is wider than {max_width}"
+            );
+        }
+        assert_eq!(lines.join(" "), text);
+    }
+
+    #[test]
+    fn wrap_text_keeps_an_overlong_word_on_its_own_line() {
+        let word = "SUPERCALIFRAGILISTICEXPIALIDOCIOUS";
+        let lines = wrap_text(&format!("SHORT {word} TAIL"), 1.0, hud::CHAR_W * 10.0);
+        assert_eq!(
+            lines,
+            vec!["SHORT".to_string(), word.to_string(), "TAIL".to_string()]
+        );
+    }
+
+    #[test]
+    fn wrap_text_keeps_words_that_exactly_fit() {
+        let max_width = hud::text_width("AB CD", 1.0);
+        assert_eq!(wrap_text("AB CD", 1.0, max_width), vec!["AB CD".to_string()]);
+        assert_eq!(
+            wrap_text("AB CD EF", 1.0, max_width),
+            vec!["AB CD".to_string(), "EF".to_string()]
+        );
+        // One pixel less and the second word no longer fits.
+        assert_eq!(
+            wrap_text("AB CD", 1.0, max_width - 0.1),
+            vec!["AB".to_string(), "CD".to_string()]
+        );
+    }
+
+    #[test]
+    fn wrap_text_of_empty_input_is_one_empty_line() {
+        assert_eq!(wrap_text("", 1.0, 100.0), vec![String::new()]);
+        assert_eq!(wrap_text("   ", 1.0, 100.0), vec![String::new()]);
+    }
+
+    #[test]
+    fn paragraph_lines_stack_and_grow_the_panel() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let panel = |text: &str| Widget::Panel {
+            color: [0.0; 4],
+            accent: None,
+            size: None,
+            layout: StackLayout {
+                direction: Direction::Column,
+                gap: 0.0,
+                padding: 0.0,
+                align: Align::Start,
+            },
+            children: vec![Widget::Paragraph {
+                text: text.to_string(),
+                scale: 2.0,
+                color: [1.0; 4],
+                max_width: hud::CHAR_W * 2.0 * 12.0,
+            }],
+        };
+
+        let short = UiTree::new(panel("ONE LINE"))
+            .with_anchor(Anchor::TopLeft, Vec2::ZERO)
+            .layout(viewport);
+        let long = UiTree::new(panel("THIS SENTENCE WRAPS OVER SEVERAL LINES"))
+            .with_anchor(Anchor::TopLeft, Vec2::ZERO)
+            .layout(viewport);
+
+        let lines: Vec<(String, Vec2)> = long
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, position, .. } => Some((text.clone(), *position)),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.len() > 1, "expected wrapping: {lines:?}");
+        for (index, (_, position)) in lines.iter().enumerate() {
+            assert_eq!(position.y, index as f32 * hud::CHAR_H * 2.0);
+        }
+
+        let panel_height = |commands: &[UiCommand]| match commands.first() {
+            Some(UiCommand::Rect { rect, .. }) => rect.h,
+            other => panic!("expected a panel rect, got {other:?}"),
+        };
+        assert_eq!(panel_height(&short), hud::CHAR_H * 2.0);
+        assert!(panel_height(&long) > panel_height(&short));
     }
 }
