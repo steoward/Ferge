@@ -7,6 +7,7 @@
 //! Screens are rebuilt from plain data models (for example the pause menu
 //! state), so the same tree code serves any screen.
 
+use ow_asset::json::{parse_json, JsonError, JsonValue};
 use ow_math::Vec2;
 
 use crate::hud;
@@ -1417,6 +1418,428 @@ impl ScreenStack {
 }
 
 // ---------------------------------------------------------------------------
+// Data-driven screens (JSON)
+// ---------------------------------------------------------------------------
+
+/// Error raised while loading a [`Screen`] from JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiError {
+    /// The document is not well-formed JSON.
+    Json(JsonError),
+    /// A field is missing or has the wrong shape or value.
+    Schema { path: String, message: String },
+    /// A widget `type` the loader does not know.
+    UnknownWidget { path: String, kind: String },
+}
+
+impl UiError {
+    fn schema(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Schema {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for UiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UiError::Json(error) => write!(f, "ui screen JSON error: {error}"),
+            UiError::Schema { path, message } => {
+                write!(f, "ui screen schema error at {path}: {message}")
+            }
+            UiError::UnknownWidget { path, kind } => {
+                write!(f, "ui screen error at {path}: unknown widget type `{kind}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            UiError::Json(error) => Some(error),
+            UiError::Schema { .. } | UiError::UnknownWidget { .. } => None,
+        }
+    }
+}
+
+fn ui_object(value: &JsonValue, path: &str) -> Result<(), UiError> {
+    match value {
+        JsonValue::Object(_) => Ok(()),
+        _ => Err(UiError::schema(path, "expected an object")),
+    }
+}
+
+fn ui_required<'a>(
+    object: &'a JsonValue,
+    key: &str,
+    path: &str,
+) -> Result<&'a JsonValue, UiError> {
+    object.get(key).ok_or_else(|| {
+        UiError::schema(
+            format!("{path}.{key}"),
+            format!("missing required field `{key}`"),
+        )
+    })
+}
+
+fn ui_string<'a>(value: &'a JsonValue, path: &str) -> Result<&'a str, UiError> {
+    value
+        .as_str()
+        .ok_or_else(|| UiError::schema(path, "expected a string"))
+}
+
+fn ui_bool(value: &JsonValue, path: &str) -> Result<bool, UiError> {
+    value
+        .as_bool()
+        .ok_or_else(|| UiError::schema(path, "expected a boolean"))
+}
+
+fn ui_f32(value: &JsonValue, path: &str) -> Result<f32, UiError> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| UiError::schema(path, "expected a number"))? as f32;
+    if !number.is_finite() {
+        return Err(UiError::schema(path, "expected a finite number"));
+    }
+    Ok(number)
+}
+
+fn ui_non_negative(value: &JsonValue, path: &str, what: &str) -> Result<f32, UiError> {
+    let number = ui_f32(value, path)?;
+    if number < 0.0 {
+        return Err(UiError::schema(
+            path,
+            format!("{what} must be non-negative, got {number}"),
+        ));
+    }
+    Ok(number)
+}
+
+fn ui_array<'a>(value: &'a JsonValue, path: &str) -> Result<&'a [JsonValue], UiError> {
+    value
+        .as_array()
+        .ok_or_else(|| UiError::schema(path, "expected an array"))
+}
+
+fn optional_f32(
+    object: &JsonValue,
+    key: &str,
+    path: &str,
+    default: f32,
+) -> Result<f32, UiError> {
+    match object.get(key) {
+        Some(value) => ui_f32(value, &format!("{path}.{key}")),
+        None => Ok(default),
+    }
+}
+
+fn optional_non_negative(
+    object: &JsonValue,
+    key: &str,
+    path: &str,
+    default: f32,
+) -> Result<f32, UiError> {
+    match object.get(key) {
+        Some(value) => ui_non_negative(value, &format!("{path}.{key}"), key),
+        None => Ok(default),
+    }
+}
+
+fn optional_bool(
+    object: &JsonValue,
+    key: &str,
+    path: &str,
+    default: bool,
+) -> Result<bool, UiError> {
+    match object.get(key) {
+        Some(value) => ui_bool(value, &format!("{path}.{key}")),
+        None => Ok(default),
+    }
+}
+
+fn optional_string(
+    object: &JsonValue,
+    key: &str,
+    path: &str,
+    default: &str,
+) -> Result<String, UiError> {
+    match object.get(key) {
+        Some(value) => Ok(ui_string(value, &format!("{path}.{key}"))?.to_string()),
+        None => Ok(default.to_string()),
+    }
+}
+
+fn optional_color(
+    object: &JsonValue,
+    key: &str,
+    path: &str,
+    default: [f32; 4],
+) -> Result<[f32; 4], UiError> {
+    match object.get(key) {
+        Some(value) => color_from_json(value, &format!("{path}.{key}")),
+        None => Ok(default),
+    }
+}
+
+fn color_from_json(value: &JsonValue, path: &str) -> Result<[f32; 4], UiError> {
+    let items = ui_array(value, path)?;
+    if items.len() != 4 {
+        return Err(UiError::schema(
+            path,
+            format!("expected 4 colour components, got {}", items.len()),
+        ));
+    }
+    let mut color = [0.0; 4];
+    for (index, item) in items.iter().enumerate() {
+        let component_path = format!("{path}[{index}]");
+        let component = ui_f32(item, &component_path)?;
+        if !(0.0..=1.0).contains(&component) {
+            return Err(UiError::schema(
+                component_path,
+                format!("colour component {component} is outside 0..=1"),
+            ));
+        }
+        color[index] = component;
+    }
+    Ok(color)
+}
+
+/// Reads exactly two finite numbers; sizes additionally reject negatives.
+fn numbers2_from_json(value: &JsonValue, path: &str) -> Result<[f32; 2], UiError> {
+    let items = ui_array(value, path)?;
+    if items.len() != 2 {
+        return Err(UiError::schema(
+            path,
+            format!("expected 2 numbers, got {}", items.len()),
+        ));
+    }
+    Ok([
+        ui_f32(&items[0], &format!("{path}[0]"))?,
+        ui_f32(&items[1], &format!("{path}[1]"))?,
+    ])
+}
+
+fn size_from_json(value: &JsonValue, path: &str) -> Result<Vec2, UiError> {
+    let [x, y] = numbers2_from_json(value, path)?;
+    if x < 0.0 || y < 0.0 {
+        return Err(UiError::schema(
+            path,
+            format!("size must be non-negative, got [{x}, {y}]"),
+        ));
+    }
+    Ok(Vec2::new(x, y))
+}
+
+fn anchor_from_str(text: &str, path: &str) -> Result<Anchor, UiError> {
+    let normalised = text.trim().to_ascii_lowercase().replace('-', "_");
+    let anchor = match normalised.as_str() {
+        "top_left" => Anchor::TopLeft,
+        "top_center" | "top_centre" => Anchor::TopCenter,
+        "top_right" => Anchor::TopRight,
+        "left_center" | "left_centre" => Anchor::LeftCenter,
+        "center" | "centre" => Anchor::Center,
+        "right_center" | "right_centre" => Anchor::RightCenter,
+        "bottom_left" => Anchor::BottomLeft,
+        "bottom_center" | "bottom_centre" => Anchor::BottomCenter,
+        "bottom_right" => Anchor::BottomRight,
+        _ => {
+            return Err(UiError::schema(
+                path,
+                format!("unknown anchor `{text}`"),
+            ))
+        }
+    };
+    Ok(anchor)
+}
+
+fn direction_from_str(text: &str, path: &str) -> Result<Direction, UiError> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "row" => Ok(Direction::Row),
+        "column" | "col" => Ok(Direction::Column),
+        _ => Err(UiError::schema(
+            path,
+            format!("unknown direction `{text}` (expected `row` or `column`)"),
+        )),
+    }
+}
+
+fn align_from_str(text: &str, path: &str) -> Result<Align, UiError> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "start" => Ok(Align::Start),
+        "center" | "centre" => Ok(Align::Center),
+        "end" => Ok(Align::End),
+        _ => Err(UiError::schema(
+            path,
+            format!("unknown align `{text}` (expected `start`, `center` or `end`)"),
+        )),
+    }
+}
+
+fn layout_from_json(value: &JsonValue, path: &str) -> Result<StackLayout, UiError> {
+    ui_object(value, path)?;
+    let defaults = StackLayout::default();
+    let direction = match value.get("direction") {
+        Some(direction) => {
+            let direction_path = format!("{path}.direction");
+            direction_from_str(ui_string(direction, &direction_path)?, &direction_path)?
+        }
+        None => defaults.direction,
+    };
+    let align = match value.get("align") {
+        Some(align) => {
+            let align_path = format!("{path}.align");
+            align_from_str(ui_string(align, &align_path)?, &align_path)?
+        }
+        None => defaults.align,
+    };
+    Ok(StackLayout {
+        direction,
+        gap: optional_non_negative(value, "gap", path, defaults.gap)?,
+        padding: optional_non_negative(value, "padding", path, defaults.padding)?,
+        align,
+    })
+}
+
+fn children_from_json(value: &JsonValue, path: &str) -> Result<Vec<Widget>, UiError> {
+    let Some(children) = value.get("children") else {
+        return Ok(Vec::new());
+    };
+    let children_path = format!("{path}.children");
+    let items = ui_array(children, &children_path)?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, child)| widget_from_json(child, &format!("{children_path}[{index}]")))
+        .collect()
+}
+
+fn widget_from_json(value: &JsonValue, path: &str) -> Result<Widget, UiError> {
+    ui_object(value, path)?;
+    let kind = ui_string(ui_required(value, "type", path)?, &format!("{path}.type"))?;
+    match kind {
+        "panel" => {
+            let color = color_from_json(
+                ui_required(value, "color", path)?,
+                &format!("{path}.color"),
+            )?;
+            let accent = match value.get("accent") {
+                Some(JsonValue::Null) | None => None,
+                Some(accent) => Some(color_from_json(accent, &format!("{path}.accent"))?),
+            };
+            let size = match value.get("size") {
+                Some(JsonValue::Null) | None => None,
+                Some(size) => Some(size_from_json(size, &format!("{path}.size"))?),
+            };
+            let layout = match value.get("layout") {
+                Some(layout) => layout_from_json(layout, &format!("{path}.layout"))?,
+                None => StackLayout::default(),
+            };
+            Ok(Widget::Panel {
+                color,
+                accent,
+                size,
+                layout,
+                children: children_from_json(value, path)?,
+            })
+        }
+        "outline" => Ok(Widget::Outline {
+            size: size_from_json(ui_required(value, "size", path)?, &format!("{path}.size"))?,
+            width: optional_non_negative(value, "width", path, 1.0)?,
+            color: color_from_json(ui_required(value, "color", path)?, &format!("{path}.color"))?,
+        }),
+        "fill" => Ok(Widget::Fill {
+            color: color_from_json(ui_required(value, "color", path)?, &format!("{path}.color"))?,
+        }),
+        "label" => Ok(Widget::Label {
+            text: ui_string(ui_required(value, "text", path)?, &format!("{path}.text"))?
+                .to_string(),
+            scale: optional_f32(value, "scale", path, 1.0)?,
+            color: optional_color(value, "color", path, [1.0; 4])?,
+        }),
+        "paragraph" => Ok(Widget::Paragraph {
+            text: ui_string(ui_required(value, "text", path)?, &format!("{path}.text"))?
+                .to_string(),
+            scale: optional_f32(value, "scale", path, 1.0)?,
+            color: optional_color(value, "color", path, [1.0; 4])?,
+            max_width: optional_non_negative(value, "max_width", path, 480.0)?,
+        }),
+        "row" => Ok(Widget::Row {
+            label: ui_string(ui_required(value, "label", path)?, &format!("{path}.label"))?
+                .to_string(),
+            value: optional_string(value, "value", path, "")?,
+            selected: optional_bool(value, "selected", path, false)?,
+            enabled: optional_bool(value, "enabled", path, true)?,
+        }),
+        "bar" => Ok(Widget::Bar {
+            fraction: ui_f32(
+                ui_required(value, "fraction", path)?,
+                &format!("{path}.fraction"),
+            )?,
+            fill: optional_color(value, "fill", path, [1.0; 4])?,
+            background: optional_color(value, "background", path, [0.0, 0.0, 0.0, 1.0])?,
+            size: match value.get("size") {
+                Some(size) => size_from_json(size, &format!("{path}.size"))?,
+                None => Vec2::new(100.0, 8.0),
+            },
+        }),
+        "spacer" => Ok(Widget::Spacer {
+            height: ui_non_negative(
+                ui_required(value, "height", path)?,
+                &format!("{path}.height"),
+                "height",
+            )?,
+        }),
+        other => Err(UiError::UnknownWidget {
+            path: path.to_string(),
+            kind: other.to_string(),
+        }),
+    }
+}
+
+/// Loads a named screen from a small declarative JSON schema.
+///
+/// The document is an object with an optional `name` (which must match the
+/// `name` argument), an optional `anchor` (default `"center"`), an optional
+/// `offset` (default `[0, 0]`) and a required `root` widget. Every widget names
+/// its variant with a `type` field: `panel`, `outline`, `fill`, `label`,
+/// `paragraph`, `row`, `bar` or `spacer`. Colours are `[r, g, b, a]` arrays in
+/// 0..=1 and sizes are `[width, height]` arrays.
+///
+/// Errors carry the JSON path of the offending value (for example
+/// `$.root.children[0].color`) so data files can be fixed without guessing.
+pub fn screen_from_json(name: &str, source: &str) -> Result<Screen, UiError> {
+    let document = parse_json(source).map_err(UiError::Json)?;
+    ui_object(&document, "$")?;
+    if let Some(document_name) = document.get("name") {
+        let document_name = ui_string(document_name, "$.name")?;
+        if document_name != name {
+            return Err(UiError::schema(
+                "$.name",
+                format!("screen name `{document_name}` does not match `{name}`"),
+            ));
+        }
+    }
+    let anchor = match document.get("anchor") {
+        Some(anchor) => anchor_from_str(ui_string(anchor, "$.anchor")?, "$.anchor")?,
+        None => Anchor::Center,
+    };
+    let offset = match document.get("offset") {
+        Some(offset) => {
+            let [x, y] = numbers2_from_json(offset, "$.offset")?;
+            Vec2::new(x, y)
+        }
+        None => Vec2::ZERO,
+    };
+    let root = widget_from_json(ui_required(&document, "root", "$")?, "$.root")?;
+    Ok(Screen::new(
+        name,
+        UiTree::new(root).with_anchor(anchor, offset),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Pause menu screen
 // ---------------------------------------------------------------------------
 
@@ -2384,6 +2807,199 @@ mod tests {
         assert_eq!(router.selected(), 4);
         router.set_page(0);
         assert_eq!(router.selected(), 2, "AUDIO only has three rows");
+    }
+
+    #[test]
+    fn screen_from_json_builds_every_widget_variant() {
+        let source = r#"{
+            "name": "loader_test",
+            "anchor": "top-left",
+            "offset": [12, -4],
+            "root": {
+                "type": "panel",
+                "color": [0.25, 0.5, 0.75, 1],
+                "accent": [1, 1, 1, 1],
+                "size": [320, 240],
+                "layout": {"direction": "row", "gap": 5, "padding": 8, "align": "center"},
+                "children": [
+                    {"type": "outline", "size": [10, 10], "width": 2, "color": [1, 0, 0, 1]},
+                    {"type": "fill", "color": [0, 0, 0, 0.5]},
+                    {"type": "label", "text": "HI", "scale": 2, "color": [1, 1, 1, 1]},
+                    {"type": "paragraph", "text": "BODY", "scale": 1, "color": [1, 1, 1, 1], "max_width": 100},
+                    {"type": "row", "label": "A", "value": "B", "selected": true, "enabled": false},
+                    {"type": "bar", "fraction": 0.5, "fill": [1, 1, 1, 1], "background": [0, 0, 0, 1], "size": [50, 4]},
+                    {"type": "spacer", "height": 7}
+                ]
+            }
+        }"#;
+        let screen = screen_from_json("loader_test", source).expect("valid screen");
+        assert_eq!(screen.name, "loader_test");
+        assert_eq!(screen.tree.anchor, Anchor::TopLeft);
+        assert_eq!(screen.tree.offset, Vec2::new(12.0, -4.0));
+
+        let Widget::Panel {
+            color,
+            accent,
+            size,
+            layout,
+            children,
+        } = &screen.tree.root
+        else {
+            panic!("expected a panel root, got {:?}", screen.tree.root);
+        };
+        assert_eq!(*color, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(*accent, Some([1.0; 4]));
+        assert_eq!(*size, Some(Vec2::new(320.0, 240.0)));
+        assert_eq!(layout.direction, Direction::Row);
+        assert_eq!(layout.gap, 5.0);
+        assert_eq!(layout.padding, 8.0);
+        assert_eq!(layout.align, Align::Center);
+        assert_eq!(children.len(), 7);
+        assert!(matches!(&children[0], Widget::Outline { .. }));
+        assert!(matches!(&children[1], Widget::Fill { .. }));
+        assert!(matches!(&children[2], Widget::Label { text, .. } if text == "HI"));
+        assert!(matches!(&children[3], Widget::Paragraph { text, .. } if text == "BODY"));
+        assert!(matches!(
+            &children[4],
+            Widget::Row { label, value, selected, enabled }
+                if label == "A" && value == "B" && *selected && !*enabled
+        ));
+        assert!(matches!(&children[5], Widget::Bar { fraction, .. } if *fraction == 0.5));
+        assert!(matches!(&children[6], Widget::Spacer { height } if *height == 7.0));
+    }
+
+    #[test]
+    fn screen_from_json_rejects_an_unknown_widget_type() {
+        let source = r#"{
+            "root": {
+                "type": "panel",
+                "color": [0, 0, 0, 1],
+                "children": [{"type": "marquee"}]
+            }
+        }"#;
+        let error = screen_from_json("bad", source).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                UiError::UnknownWidget { path, kind }
+                    if path == "$.root.children[0]" && kind == "marquee"
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(error.to_string().contains("marquee"));
+    }
+
+    #[test]
+    fn screen_from_json_rejects_missing_required_fields() {
+        let error = screen_from_json("bad", r#"{"root": {"type": "label"}}"#).unwrap_err();
+        assert!(
+            matches!(&error, UiError::Schema { path, .. } if path == "$.root.text"),
+            "unexpected error: {error:?}"
+        );
+        assert!(error.to_string().contains("text"));
+
+        let error = screen_from_json("bad", r#"{"anchor": "center"}"#).unwrap_err();
+        assert!(
+            matches!(&error, UiError::Schema { path, .. } if path == "$.root"),
+            "unexpected error: {error:?}"
+        );
+
+        let error = screen_from_json("bad", r#"{"root": {"color": [0, 0, 0, 1]}}"#).unwrap_err();
+        assert!(
+            matches!(&error, UiError::Schema { path, .. } if path == "$.root.type"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn screen_from_json_rejects_invalid_colours_and_sizes() {
+        let error = screen_from_json(
+            "bad",
+            r#"{"root": {"type": "label", "text": "X", "color": [1, 0, 0]}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, UiError::Schema { path, .. } if path == "$.root.color"),
+            "unexpected error: {error:?}"
+        );
+        assert!(error.to_string().contains("$.root.color"));
+
+        let error = screen_from_json(
+            "bad",
+            r#"{"root": {"type": "label", "text": "X", "color": [1, 0, 0, 2]}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, UiError::Schema { path, .. } if path == "$.root.color[3]"),
+            "unexpected error: {error:?}"
+        );
+
+        let error = screen_from_json(
+            "bad",
+            r#"{"root": {"type": "bar", "fraction": 0.5, "size": [10, -2]}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, UiError::Schema { path, .. } if path == "$.root.size"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn screen_from_json_wraps_json_syntax_errors() {
+        let error = screen_from_json("bad", "{\"root\": ").unwrap_err();
+        assert!(matches!(&error, UiError::Json(_)), "unexpected error: {error:?}");
+        assert!(error.to_string().contains("JSON"));
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn screen_from_json_checks_the_document_name() {
+        let source = r#"{"name": "other", "root": {"type": "spacer", "height": 1}}"#;
+        let error = screen_from_json("pause", source).unwrap_err();
+        assert!(
+            matches!(&error, UiError::Schema { path, .. } if path == "$.name"),
+            "unexpected error: {error:?}"
+        );
+
+        // Without a name field the argument is used as-is.
+        let screen =
+            screen_from_json("pause", r#"{"root": {"type": "spacer", "height": 1}}"#).unwrap();
+        assert_eq!(screen.name, "pause");
+    }
+
+    #[test]
+    fn pause_menu_screen_loads_from_the_sample_asset() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("ui")
+            .join("pausemenu.json");
+        if !path.exists() {
+            return;
+        }
+        let source = std::fs::read_to_string(&path).expect("read pausemenu.json");
+        let screen = screen_from_json("pause", &source).expect("pausemenu.json parses");
+        assert_eq!(screen.name, "pause");
+        assert_eq!(screen.tree.anchor, Anchor::Center);
+        assert_eq!(screen.tree.offset, Vec2::ZERO);
+
+        let viewport = Vec2::new(1280.0, 720.0);
+        let texts = texts(&screen.tree, viewport);
+        for expected in [
+            "PAUSED",
+            "PROLOGUE - LUDENDORFF 2004",
+            "RESUME",
+            "SETTINGS",
+            "QUIT MISSION",
+            "ESC RESUME",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected}: {texts:?}"
+            );
+        }
+        // The three menu rows are the interactive widgets.
+        assert_eq!(screen.tree.interactive_rects(viewport).len(), 3);
     }
 
     #[test]

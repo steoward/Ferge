@@ -1,0 +1,25 @@
+{
+  "name": "pause",
+  "anchor": "center",
+  "offset": [0, 0],
+  "root": {
+    "type": "panel",
+    "color": [0.03, 0.04, 0.05, 0.94],
+    "accent": [0.94, 0.78, 0.32, 1.0],
+    "size": [640, 460],
+    "layout": { "direction": "column", "gap": 10, "padding": 24, "align": "start" },
+    "children": [
+      { "type": "label", "text": "PAUSED", "scale": 2.6, "color": [0.94, 0.78, 0.32, 1.0] },
+      { "type": "label", "text": "PROLOGUE - LUDENDORFF 2004", "scale": 1.1, "color": [0.72, 0.74, 0.78, 1.0] },
+      { "type": "spacer", "height": 10 },
+      { "type": "row", "label": "RESUME", "value": "", "selected": true, "enabled": true },
+      { "type": "row", "label": "SETTINGS", "value": "", "selected": false, "enabled": true },
+      { "type": "row", "label": "QUIT MISSION", "value": "", "selected": false, "enabled": false },
+      { "type": "bar", "fraction": 0.8, "fill": [0.32, 0.62, 0.9, 1.0], "background": [0.08, 0.09, 0.1, 1.0], "size": [320, 6] },
+      { "type": "spacer", "height": 8 },
+      { "type": "paragraph", "text": "Progress is saved at the last checkpoint. Quitting now returns you to the main menu.", "scale": 1.4, "color": [1.0, 1.0, 1.0, 1.0], "max_width": 400 },
+      { "type": "outline", "size": [592, 1], "width": 1, "color": [0.94, 0.78, 0.32, 0.35] },
+      { "type": "label", "text": "ESC RESUME", "scale": 1.0, "color": [0.72, 0.74, 0.78, 1.0] }
+    ]
+  }
+}
