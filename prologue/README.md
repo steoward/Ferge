@@ -141,7 +141,7 @@ src/
   skinned.rs     تحريك هيكلي: GLB -> Skeleton/Clip/Skin من ow-animation + skinning على CPU
   hud.rs         خط 5×7، هدف المهمة، النتائج
   fx.rs          ثلج، وميض، انفجارات، دم
-  audio.rs       winmm PlaySoundW (no-op رشيق عند الغياب)
+  audio.rs       مزج برمجي عبر winmm waveOut (no-op رشيق عند الغياب)
   smoke.rs       مدخلات مبرمجة للاختبار الآلي
 ```
 

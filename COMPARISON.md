@@ -28,11 +28,11 @@ All Subject B figures were measured from the Rust source code.
 |:------------------------|:----------------------------|:-------------------------------|
 | Binary / source size | 54,386,152 bytes (54.4 MB) | 13,366 lines of Rust |
 | Source files | binary (monolithic image) | 79 `.rs` files |
-| Top-level units | 1 monolithic executable | 13 crates in workspace |
+| Top-level units | 1 monolithic executable | 14 crates in workspace |
 | Discovered functions | **93,768** | 680+ public functions |
 | Memory blocks / segments | **13** (including dual `.text` regions) | heap + stack (Rust memory safety) |
 | External library deps | **33 DLLs, 445 symbols** | 1 (`parking_lot`) + std |
-| Test coverage | proprietary internal QA | **135 passing integration tests + 20 unit tests** |
+| Test coverage | proprietary internal QA | **372 passing workspace tests** |
 | Memory safety | raw C++ pointers, manual heaps | safe Rust (generational handles, zero unsafe API) |
 
 ---
@@ -52,14 +52,14 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 | Atmosphere & Sky | time-of-day orbital cycle & weather presets | `ow-world::environment` (24h celestial orbits, weather blending, surface wetness) |
 | Camera System | 3rd person & vehicle follow with obstacle raycast | `ow-world::camera` (OrbitCameraRig with predictive wall collision clamping) |
 | Crowd & Traffic | ambient population generator along road nodes | `ow-world::population` (annulus spawner, road network, vehicle & ped AI) |
-| Vehicle Dynamics | RAGE `handling.dat` 4-wheel raycast simulation | `ow-gameplay::handling` (4-wheel raycast suspension, transmission, Pacejka slip) |
+| Vehicle Dynamics | RAGE `handling.dat` 4-wheel raycast simulation | `ow-gameplay::handling` (4-wheel raycast suspension, transmission, Pacejka slip) plus `handling_data` (GTA `handling.dat` parser mapping mass, brake force, steering lock, traction and drive bias) |
 | Skeletal Animation| multi-layer blend trees, 2-bone IK, rigs | `ow-animation` (bone hierarchies, 1D/2D blend trees, 2-bone IK, GPU skinning, humanoid retargeting); the Prologue plays GLB character clips through it with CPU linear-blend skinning, smoothstep cross-fades, layered upper/lower-body masks plus additive aim overlays, and retargets Mixamo clips onto the real GTA `SKEL_*` skeleton recovered from `.yft` |
 | Audio | in-house RAGE audio engine: 3D positional sounds, occlusion, reverb, radio | `ow-audio` (software mixer: multi-voice mixing, resampling, distance rolloff, stereo panning, WAV decoding) + `prologue::audio` streaming `waveOut` backend |
 | Navigation & Pathfinding | navmesh-driven pedestrian/vehicle AI | `ow-world::navigation` (walkable grid, A* with octile heuristic, traversal costs, path smoothing) |
-| Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, glTF 2.0 / GLB) |
-| Rendering & Output | Direct3D 11 deferred renderer | `ow-render` (Z-buffer SoftwareRasterPass, Blinn-Phong, BMP/PPM frame export) |
+| Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, `.ytd` texture dictionaries decoding BC1/BC2/BC3 and uncompressed formats, glTF 2.0 / GLB) |
+| Rendering & Output | Direct3D 11 deferred renderer | `ow-render` (software deferred reference plus OpenGL GPU deferred pipeline; the Prologue defaults to GPU deferred and `--forward` selects the forward PBR path; BMP/PPM frame export) |
 | Scripting VM | cooperative fibers running `.ysc` bytecode | `ow-gameplay::script` (cooperative ScriptFiber scheduler with wait conditions) |
-| Networking | session stack, cloud services, `CPacket*` world-state replication | `ow-net` (snapshot/delta replication core; transport layer not implemented) |
+| Networking | session stack, cloud services, `CPacket*` world-state replication | `ow-net` (snapshot/delta replication, reliable sequenced transport, sessions and AEAD boundary) |
 
 ---
 
@@ -120,7 +120,7 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 | Math & Algebra | `tests/engine_tests.rs` | 19 | PASS ✅ |
 | ECS Subsystem | `tests/systems_tests.rs` | 6 | PASS ✅ |
 | RSC7 & 3D Software Rasterizer | `tests/rsc7_and_rendering_tests.rs` | 3 | PASS ✅ |
-| **Total Workspace** | **8 integration test suites (+ 20 unit tests)** | **135** | **100% PASS** 🏆 |
+| **Total Workspace** | **Integration suites + crate unit tests** | **372** | **100% PASS** 🏆 |
 
 - **Compiler Status**: Debug and Release builds compile with **0 warnings**.
 - **Linter Status**: `cargo clippy --workspace` passes with **0 warnings**.

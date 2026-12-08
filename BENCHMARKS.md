@@ -210,7 +210,7 @@ An honest engineering comparison recognizes both the architectural agility of Ru
 | Architectural Feature | Ferge (Rust Core) | Subject A: RAGE Original (C++) | Analysis & Winner |
 |:----------------------|:------------------|:-------------------------------|:------------------|
 | **Language & Safety** | Pure Rust (`#![forbid(unsafe_code)]` where applicable) | C++ (C++03/11 dialled with manual memory management) | **Ferge**: 0 data races, compile-time memory safety. |
-| **Modular Architecture** | 13 independent crates with clean boundaries | Single monolithic 54.4 MB PE binary executable | **Ferge**: Hot-reloading, isolated unit testing, easy maintenance. |
+| **Modular Architecture** | 14 independent crates with clean boundaries | Single monolithic 54.4 MB PE binary executable | **Ferge**: Hot-reloading, isolated unit testing, easy maintenance. |
 | **Memory Footprint** | ~4.2 MB base (57.9 MB with 1k textures) | ~850 MB startup, 2.5 GB in-game | **Ferge**: 95% smaller memory footprint. |
 | **Startup / Init Time** | Sub-millisecond (< 5 ms) | 30–60 seconds disk unpacking and shader compilation | **Ferge**: Instant debugging turnaround. |
 | **Texture Streaming** | Distance + Frustum PQ with LRU VRAM budget | Priority-based streaming pool (`grcTexturePC` / `ytd`) | **Tie**: Both support progressive mip pyramids; Ferge achieves lower CPU dispatch overhead (11.99 µs). |
@@ -232,7 +232,7 @@ Ferge strictly follows the **OpenMW / ScummVM / OpenRCT2 clean-room paradigm**:
 
 Command: `cargo run --release --bin benchmark` on Windows x64 with the release
 profile. This is the raw output of the current tree; absolute numbers depend on
-the host and on disk-cache state. `273` workspace tests pass on the same tree.
+the host and on disk-cache state. `372` workspace tests pass on the same tree.
 
 ```text
 Vec3 dot + cross + norm             :     7.43 ms |    269197120 ops/sec |    3.71 ns/op
@@ -279,7 +279,7 @@ Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective
 | Parallel shadow and geometry row bands | 43.5 ms/frame (23.0 FPS) | **32.4 ms/frame (30.8 FPS)** |
 | Parallel bloom mip chain + reused post scratch buffers | 32.4 ms/frame (30.8 FPS) | **25.0 ms/frame (40.0 FPS)** |
 | Full GPU deferred pipeline (shadow, SSAO, bloom, FXAA) | 24.0 ms/frame (software, 41.7 FPS) | **6.2 ms/frame (161 FPS)** |
-| GPU lighting parity vs software GGX reference | - | **MAE 0.0024** over 104,402 pixels (tolerance 0.02) |
+| GPU lighting parity vs software GGX reference | - | **MAE 0.0065** over 104,402 pixels (tolerance 0.02) |
 
 The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
 contact, and `gjk` alone takes 107-136 ns depending on the shape.
@@ -301,7 +301,7 @@ fog, a two-level bloom chain, tone mapping and FXAA over the same 81-object
 scene run in **7.7 ms/frame (129 FPS)** in the latest run, against the software
 reference's **24.0 ms/frame (41.7 FPS)** (**3x**). The GPU lighting buffer
 matches the software GGX reference (with the same point and spot lights) with a
-**mean absolute error of 0.0024** over 104,402 covered pixels (asserted
+**mean absolute error of 0.0065** over 104,402 covered pixels (asserted
 tolerance 0.02), so the two paths shade equivalently. The earlier 0.1076
 residual was traced to 8-bit G-buffer attachments clamping world positions and
 quantising normals; position and normal now use RGBA16F, which brings the
