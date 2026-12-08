@@ -383,7 +383,7 @@ void main() {
             0.0,
             1.0);
         float falloff = 1.0 - distance / u_spot_light_radius[i];
-        float spot_shadow = spot_shadow_factor(world + normal * 0.02);
+        float spot_shadow = (i == 0) ? spot_shadow_factor(world + normal * 0.02) : 1.0;
         vec3 radiance = u_spot_light_color[i] * u_spot_light_intensity[i] * falloff * falloff * cone * spot_shadow;
         color += shade(normal, view, to_light, radiance, albedo, roughness, metallic) * ao;
     }
