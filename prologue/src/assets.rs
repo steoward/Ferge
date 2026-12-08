@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use ow_asset::async_streamer::{AsyncStreamer, ReadPriority, ReadRequest};
 use ow_asset::gta::GtaVehicleModel;
 use ow_asset::rage::{RageDrawableDictionary, RageImage, RageTextureDictionary};
 use ow_asset::{load_glb, TextureRgba};
@@ -419,10 +421,59 @@ impl AssetLibrary {
             return;
         };
 
+        // The component drawables and their sibling diffuse textures are the
+        // largest ped reads, so resolve the whole set and fetch it concurrently
+        // instead of reading one component at a time.
+        let diffuse_paths: Vec<Option<PathBuf>> = components
+            .iter()
+            .map(|path| {
+                // The component's diffuse texture is a sibling `<prefix>_diff*.ytd`.
+                let prefix = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("")
+                    .split('_')
+                    .next()
+                    .unwrap_or("");
+                std::fs::read_dir(path.parent().unwrap_or(Path::new(".")))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|candidate| {
+                        let name = candidate
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("");
+                        candidate.extension().and_then(|e| e.to_str()) == Some("ytd")
+                            && name.starts_with(&format!("{prefix}_diff"))
+                    })
+                    .min()
+            })
+            .collect();
+
+        let mut reads: Vec<(u64, PathBuf, f32)> = Vec::new();
+        for (index, path) in components.iter().enumerate() {
+            let base = index as u64 * 2;
+            reads.push((base, path.clone(), ReadPriority::High.as_f32()));
+            if let Some(diffuse) = &diffuse_paths[index] {
+                reads.push((base + 1, diffuse.clone(), ReadPriority::Normal.as_f32()));
+            }
+        }
+        let mut fetched: HashMap<u64, Result<Vec<u8>, String>> = read_many(&reads)
+            .into_iter()
+            .map(|(id, _, result)| (id, result))
+            .collect();
+
         let mut geometries = Vec::new();
         let mut loaded = 0usize;
-        for path in components {
-            let Ok(bytes) = std::fs::read(&path) else {
+        for (index, path) in components.iter().enumerate() {
+            let base = index as u64 * 2;
+            let Ok(bytes) = fetched
+                .remove(&base)
+                .unwrap_or(Err("component read missing".to_string()))
+            else {
                 continue;
             };
             let Ok(image) = RageImage::decode(&bytes) else {
@@ -432,7 +483,6 @@ impl AssetLibrary {
                 continue;
             };
 
-            // The component's diffuse texture is a sibling `<prefix>_diff*.ytd`.
             let prefix = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -441,25 +491,11 @@ impl AssetLibrary {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let texture_path = std::fs::read_dir(path.parent().unwrap_or(Path::new(".")))
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|candidate| {
-                    let name = candidate
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("");
-                    candidate.extension().and_then(|e| e.to_str()) == Some("ytd")
-                        && name.starts_with(&format!("{prefix}_diff"))
-                })
-                .min();
+            let texture_path = diffuse_paths[index].clone();
             let mut material = GtaMaterial {
                 diffuse: Some(texture_path
                     .and_then(|texture_path| {
-                        let bytes = std::fs::read(&texture_path).ok()?;
+                        let bytes = fetched.remove(&(base + 1))?.ok()?;
                         let image = RageImage::decode(&bytes).ok()?;
                         let dictionary = RageTextureDictionary::parse(&image).ok()?;
                         let (texture, rgba) =
@@ -894,6 +930,29 @@ impl AssetLibrary {
             ),
         ];
 
+        // Resolve every existing candidate first, then fetch the whole set in
+        // one concurrent batch: the atlases are the largest startup reads.
+        let mut reads: Vec<(u64, PathBuf, f32)> = Vec::new();
+        for (_, names, _) in &slots {
+            for dir in &dirs {
+                for cand in *names {
+                    let path = dir.join(cand);
+                    if path.exists() {
+                        let id = reads.len() as u64;
+                        reads.push((id, path, ReadPriority::Critical.as_f32()));
+                    }
+                }
+            }
+        }
+        let prefetched: HashMap<PathBuf, Result<Vec<u8>, String>> = if reads.is_empty() {
+            HashMap::new()
+        } else {
+            read_many(&reads)
+                .into_iter()
+                .map(|(_, path, result)| (path, result))
+                .collect()
+        };
+
         for (name, candidates, slot) in slots {
             let mut loaded = None;
             'search: for dir in &dirs {
@@ -902,7 +961,15 @@ impl AssetLibrary {
                     if !p.exists() {
                         continue;
                     }
-                    match TextureRgba::load_from_bmp(&p) {
+                    let bytes = match prefetched.get(&p) {
+                        Some(Ok(bytes)) => bytes,
+                        Some(Err(e)) => {
+                            eprintln!("[ASSETS] texture {} rejected: {}", p.display(), e);
+                            continue;
+                        }
+                        None => continue,
+                    };
+                    match decode_bmp(bytes) {
                         Ok(t) => {
                             loaded = Some((t, p.display().to_string()));
                             break 'search;
@@ -981,6 +1048,127 @@ impl AssetLibrary {
     }
 }
 
+/// Reads `paths` concurrently through one [`AsyncStreamer`].
+///
+/// Every `(id, path, priority)` request is submitted, completed reads are
+/// drained until all of them arrived, and the streamer is shut down. Results
+/// come back in submission order; ids are caller-chosen and need not be unique.
+fn read_many(paths: &[(u64, PathBuf, f32)]) -> Vec<(u64, PathBuf, Result<Vec<u8>, String>)> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get())
+        .clamp(1, 8);
+    let mut streamer = AsyncStreamer::new(workers);
+
+    // Remember every submission index per id so duplicate ids still map back
+    // to the right slot.
+    let mut indices: HashMap<u64, std::collections::VecDeque<usize>> = HashMap::new();
+    let mut slots: Vec<Option<Result<Vec<u8>, String>>> = paths.iter().map(|_| None).collect();
+    let mut outstanding = 0usize;
+    for (index, (id, path, priority)) in paths.iter().enumerate() {
+        indices.entry(*id).or_default().push_back(index);
+        if streamer.submit(ReadRequest::new(*id, path.clone(), *priority)) {
+            outstanding += 1;
+        } else {
+            slots[index] = Some(Err("async streamer rejected the request".to_string()));
+        }
+    }
+
+    let mut received = 0usize;
+    while received < outstanding {
+        for completed in streamer.poll() {
+            let Some(queue) = indices.get_mut(&completed.id) else {
+                continue;
+            };
+            let Some(index) = queue.pop_front() else {
+                continue;
+            };
+            slots[index] = Some(completed.result);
+            received += 1;
+        }
+        if received < outstanding {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    streamer.shutdown();
+
+    paths
+        .iter()
+        .zip(slots)
+        .map(|((id, path, _), result)| {
+            (
+                *id,
+                path.clone(),
+                result.unwrap_or(Err("read did not complete".to_string())),
+            )
+        })
+        .collect()
+}
+
+/// Decodes a 24/32-bit BMP from memory.
+///
+/// Mirrors [`TextureRgba::load_from_bmp`] so prefetched bytes can feed the same
+/// texture slots without touching disk twice.
+fn decode_bmp(bytes: &[u8]) -> Result<TextureRgba, String> {
+    if bytes.len() < 54 {
+        return Err("Failed to read BMP header: file too short".into());
+    }
+    let header = &bytes[..54];
+    if &header[0..2] != b"BM" {
+        return Err("Not a valid BMP file (missing 'BM' signature)".into());
+    }
+
+    let data_offset = u32::from_le_bytes([header[10], header[11], header[12], header[13]]) as usize;
+    let width = i32::from_le_bytes([header[18], header[19], header[20], header[21]]).unsigned_abs();
+    let height_raw = i32::from_le_bytes([header[22], header[23], header[24], header[25]]);
+    let height = height_raw.unsigned_abs();
+    let bpp = u16::from_le_bytes([header[28], header[29]]);
+    let top_down = height_raw < 0;
+
+    if bpp != 24 && bpp != 32 {
+        return Err(format!(
+            "Unsupported BMP bpp: {} (only 24 and 32 supported)",
+            bpp
+        ));
+    }
+
+    let file_rest = &bytes[54..];
+    let pixels = if data_offset > 54 {
+        let skip = (data_offset - 54).min(file_rest.len());
+        &file_rest[skip..]
+    } else {
+        file_rest
+    };
+
+    let mut tex = TextureRgba::new(width, height);
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let row_stride = (width as usize * bytes_per_pixel + 3) & !3;
+    for row in 0..height {
+        let y = if top_down { row } else { height - 1 - row };
+        let src_row_start = row as usize * row_stride;
+        if src_row_start + width as usize * bytes_per_pixel > pixels.len() {
+            break;
+        }
+        for col in 0..width {
+            let px = src_row_start + col as usize * bytes_per_pixel;
+            let b = pixels[px];
+            let g = pixels[px + 1];
+            let r = pixels[px + 2];
+            let a = if bytes_per_pixel == 4 {
+                pixels[px + 3]
+            } else {
+                255
+            };
+            tex.set_pixel(col, y, [r, g, b, a]);
+        }
+    }
+    Ok(tex)
+}
+
 pub fn upload_texture_gl(tex: &TextureRgba, repeat: bool) -> u32 {
     let mut id = 0u32;
     unsafe {
@@ -1006,4 +1194,147 @@ pub fn upload_texture_gl(tex: &TextureRgba, repeat: bool) -> u32 {
         );
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Unique scratch directory removed on drop. `None` when the system temp
+    /// directory is unavailable so tests can skip instead of failing.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Option<Self> {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ferge-prologue-assets-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).ok()?;
+            Some(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn empty_library(roots: AssetRoots) -> AssetLibrary {
+        AssetLibrary {
+            roots,
+            models: HashMap::new(),
+            textures: HashMap::new(),
+            skinned_character: None,
+            gta_character: None,
+            gta_materials: Vec::new(),
+            gta_mapping: None,
+            gta_components: 0,
+            handling: None,
+            real_models: 0,
+            procedural_models: 0,
+            real_textures: 0,
+            procedural_textures: 0,
+            skinned_clips: 0,
+        }
+    }
+
+    #[test]
+    fn read_many_delivers_every_file_exactly_once_in_submission_order() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+
+        let sizes = [1usize, 7, 64, 1024, 4096];
+        let mut reads = Vec::new();
+        let mut expected = Vec::new();
+        for (id, size) in sizes.into_iter().enumerate() {
+            let path = dir.path().join(format!("part-{id}.bin"));
+            let data: Vec<u8> = (0..size).map(|offset| (id * 37 + offset) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            // Descending priorities: completion order may differ, result order
+            // must not.
+            reads.push((id as u64, path, 1.0 - id as f32 * 0.1));
+            expected.push(data);
+        }
+
+        let results = read_many(&reads);
+        assert_eq!(results.len(), expected.len());
+
+        let mut seen = std::collections::HashSet::new();
+        for (id, ((result_id, result_path, result), data)) in
+            results.iter().zip(&expected).enumerate()
+        {
+            assert_eq!(*result_id, id as u64, "results must follow submission order");
+            assert!(
+                seen.insert(*result_id),
+                "id {result_id} arrived more than once"
+            );
+            assert_eq!(result_path, &reads[id].1, "path for id {id}");
+            assert_eq!(
+                result.as_deref().unwrap(),
+                data.as_slice(),
+                "bytes for id {id}"
+            );
+        }
+        assert_eq!(seen.len(), expected.len());
+    }
+
+    #[test]
+    fn decode_bmp_matches_the_disk_decoder() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let source = TextureRgba {
+            width: 3,
+            height: 2,
+            data: (0..24u8).map(|value| value * 7).collect(),
+        };
+        let path = dir.path().join("probe.bmp");
+        source.save_to_bmp(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            decode_bmp(&bytes).unwrap(),
+            TextureRgba::load_from_bmp(&path).unwrap()
+        );
+    }
+
+    #[test]
+    fn missing_files_still_fall_back() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+
+        // A missing file is reported as an error, never a hang, so callers keep
+        // their synchronous fallback behaviour.
+        let missing = dir.path().join("does-not-exist.bin");
+        let results = read_many(&[(0, missing.clone(), 1.0), (1, missing.clone(), 0.5)]);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].1, missing);
+        assert!(results.iter().all(|(_, _, result)| result.is_err()));
+
+        // With no ped components on disk the loader leaves the procedural
+        // fallback in place.
+        let roots = AssetRoots {
+            base: dir.path().to_path_buf(),
+            generated: dir.path().join("generated"),
+            authored: dir.path().join("generated"),
+            local: dir.path().join("local"),
+            legacy: dir.path().join("legacy"),
+        };
+        let mut library = empty_library(roots);
+        library.load_gta_character();
+        assert!(!library.gta_character_loaded());
+        assert_eq!(library.gta_components, 0);
+        assert!(library.gta_materials.is_empty());
+    }
 }
