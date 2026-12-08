@@ -99,6 +99,7 @@ pub struct App {
     exit_requested: bool,
     print_fps: bool,
     menu: PauseMenu,
+    ui: ui::ScreenStack,
     settings: EngineSettings,
     settings_path: PathBuf,
 }
@@ -199,6 +200,7 @@ impl App {
             exit_requested: false,
             print_fps: opts.frames.is_none() && !opts.smoke,
             menu,
+            ui: ui::ScreenStack::new(),
             settings,
             settings_path,
         })
@@ -377,14 +379,11 @@ impl App {
         // --- Overlays ---
         let (w, h) = self.window.client_size();
         self.draw_overlays(w, h);
-        if self.menu.open {
-            let viewport = Vec2::new(w as f32, h as f32);
-            let model = self
-                .menu
-                .model(self.mission.stage.is_playing() || self.mission.is_failed());
-            let commands = model.tree(viewport).layout(viewport);
+        let viewport = Vec2::new(w as f32, h as f32);
+        self.sync_pause_screen(viewport);
+        if let Some(screen) = self.ui.current() {
             unsafe {
-                ui::draw_commands(&commands, viewport);
+                ui::draw_trees(std::slice::from_ref(&screen.tree), viewport);
             }
         }
 
@@ -427,6 +426,32 @@ impl App {
     }
 
     // -- Frame pieces ------------------------------------------------------
+
+    /// Keeps the retained pause screen in sync with the pause menu.
+    ///
+    /// The menu opens and closes inside `PauseMenu::update`, so the stack is
+    /// reconciled from the current state each frame. The screen is rebuilt
+    /// whenever the menu model or viewport changes, and popped once the menu
+    /// is no longer open (Resume/Escape, restart or quit).
+    fn sync_pause_screen(&mut self, viewport: Vec2) {
+        if !self.menu.open {
+            if self.ui.current().is_some_and(|screen| screen.name == "pause") {
+                self.ui.pop();
+            }
+            return;
+        }
+        let model = self
+            .menu
+            .model(self.mission.stage.is_playing() || self.mission.is_failed());
+        let screen = ui::pause_menu_screen(model, viewport);
+        if self.ui.current() == Some(&screen) {
+            return;
+        }
+        if self.ui.current().is_some_and(|current| current.name == "pause") {
+            self.ui.pop();
+        }
+        self.ui.push(screen);
+    }
 
     fn build_dynamic_geometry(&mut self) {
         self.mission.build_actors(

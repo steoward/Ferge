@@ -1084,6 +1084,15 @@ impl ScreenStack {
 }
 
 // ---------------------------------------------------------------------------
+// Pause menu screen
+// ---------------------------------------------------------------------------
+
+/// The pause menu as a named screen, ready to be pushed on a [`ScreenStack`].
+pub fn pause_menu_screen(model: MenuModel, viewport: Vec2) -> Screen {
+    Screen::new("pause", model.tree(viewport))
+}
+
+// ---------------------------------------------------------------------------
 // Full-screen cards
 // ---------------------------------------------------------------------------
 
@@ -1699,6 +1708,30 @@ mod tests {
                 "missing {expected}: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn pause_menu_screen_is_named_and_contains_title_and_selected_row() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let model = menu_model(4, 2);
+        let screen = pause_menu_screen(model.clone(), viewport);
+        assert_eq!(screen.name, "pause");
+
+        let texts = texts(&screen.tree, viewport);
+        assert!(
+            texts.iter().any(|text| text == &model.title),
+            "missing title {}: {texts:?}",
+            model.title
+        );
+        let selected = &model.rows[model.selected].label;
+        assert!(
+            texts.iter().any(|text| text == selected),
+            "missing selected row {selected}: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == ">"),
+            "missing selection cursor: {texts:?}"
+        );
     }
 
     #[test]
