@@ -38,6 +38,9 @@ const TAG_DATA: u8 = 3;
 const TAG_PING: u8 = 4;
 const TAG_PONG: u8 = 5;
 const TAG_CLOSE: u8 = 6;
+const TAG_REKEY: u8 = 7;
+/// Domain label for epoch key derivation.
+const REKEY_LABEL: &[u8] = b"ferge-net-rekey-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
@@ -165,6 +168,12 @@ pub struct Session<A: Aead, K: KeyExchange> {
     state: State,
     session_id: u32,
     key: Vec<u8>,
+    /// Current key epoch; every sealed frame carries it.
+    epoch: u16,
+    /// Key and replay window of the previous epoch, for late frames.
+    previous_key: Vec<u8>,
+    previous_epoch: u16,
+    previous_window: ReplayWindow,
     send_sequence: u32,
     receive_window: ReplayWindow,
     local_nonce: [u8; 16],
@@ -194,6 +203,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             state: State::Idle,
             session_id: 0,
             key: Vec::new(),
+            epoch: 0,
+            previous_key: Vec::new(),
+            previous_epoch: 0,
+            previous_window: ReplayWindow::new(),
             send_sequence: 0,
             receive_window: ReplayWindow::new(),
             local_nonce: [0; 16],
@@ -283,8 +296,9 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         }
         let sequence = self.send_sequence;
         self.send_sequence = self.send_sequence.wrapping_add(1);
-        let nonce = nonce_for(self.role, sequence);
-        let aad = aad_for(self.session_id, sequence);
+        let epoch = self.epoch;
+        let nonce = nonce_for(self.role, epoch, sequence);
+        let aad = aad_for(self.session_id, epoch, sequence);
         let mut plaintext = Vec::with_capacity(1 + body.len());
         plaintext.push(tag);
         plaintext.extend_from_slice(body);
@@ -293,6 +307,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let mut w = Writer::new();
         w.write_u8(KIND_SEALED);
         w.write_u32(self.session_id);
+        w.write_u16(epoch);
         w.write_u32(sequence);
         w.write_raw(&ciphertext);
         Some(w.into_inner())
@@ -374,21 +389,31 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 if session_id != self.session_id || self.key.is_empty() {
                     return out;
                 }
+                let Ok(epoch) = reader.read_u16() else {
+                    return out;
+                };
                 let Ok(sequence) = reader.read_u32() else {
                     return out;
                 };
-                if !self.receive_window.would_accept(sequence as u64) {
+                let (key, window) = if epoch == self.epoch {
+                    (&self.key, &mut self.receive_window)
+                } else if epoch == self.previous_epoch && !self.previous_key.is_empty() {
+                    (&self.previous_key, &mut self.previous_window)
+                } else {
+                    return out;
+                };
+                if !window.would_accept(sequence as u64) {
                     return out;
                 }
                 let Ok(ciphertext) = reader.read_raw(reader.remaining()) else {
                     return out;
                 };
-                let nonce = nonce_for(self.role.peer(), sequence);
-                let aad = aad_for(session_id, sequence);
-                let Some(plaintext) = self.aead.open(&self.key, &nonce, &aad, ciphertext) else {
+                let nonce = nonce_for(self.role.peer(), epoch, sequence);
+                let aad = aad_for(session_id, epoch, sequence);
+                let Some(plaintext) = self.aead.open(key, &nonce, &aad, ciphertext) else {
                     return out;
                 };
-                self.receive_window.mark(sequence as u64);
+                window.mark(sequence as u64);
                 self.last_received = now;
                 let Some((&tag, body)) = plaintext.split_first() else {
                     return out;
@@ -418,6 +443,11 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                         }
                     }
                     TAG_PONG => {}
+                    TAG_REKEY => {
+                        if self.state == State::Established {
+                            self.rotate();
+                        }
+                    }
                     TAG_CLOSE => {
                         self.state = State::Closed;
                         out.push(SessionOutput::Closed);
@@ -448,6 +478,44 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let message = self.seal_frame(TAG_CLOSE, &[])?;
         self.last_sent = now;
         self.state = State::Closed;
+        Some(message)
+    }
+
+    /// Current key epoch.
+    pub fn epoch(&self) -> u16 {
+        self.epoch
+    }
+
+    /// Derives the next epoch key from the current one (both sides can do it,
+    /// so no key material travels on the wire).
+    fn next_key(&self) -> Vec<u8> {
+        self.aead
+            .derive_key(&self.key, &self.epoch.to_le_bytes(), REKEY_LABEL)
+    }
+
+    /// Switches to the next key epoch, keeping the previous key for frames
+    /// that were already in flight, and resets the current replay window.
+    fn rotate(&mut self) {
+        let next = self.next_key();
+        self.previous_key = std::mem::take(&mut self.key);
+        self.previous_epoch = self.epoch;
+        self.previous_window = std::mem::take(&mut self.receive_window);
+        self.key = next;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.send_sequence = 0;
+        self.receive_window = ReplayWindow::new();
+    }
+
+    /// Announces a key rotation inside the sealed channel, then switches the
+    /// sender to the new epoch. Because the channel is ordered, the peer sees
+    /// the REKEY frame before any frame sealed with the new key.
+    pub fn rekey(&mut self, now: f64) -> Option<Vec<u8>> {
+        if self.state != State::Established {
+            return None;
+        }
+        let message = self.seal_frame(TAG_REKEY, &[])?;
+        self.last_sent = now;
+        self.rotate();
         Some(message)
     }
 
@@ -588,16 +656,19 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     }
 }
 
-fn nonce_for(role: SessionRole, sequence: u32) -> [u8; NONCE_LEN] {    let mut nonce = [0u8; NONCE_LEN];
+fn nonce_for(role: SessionRole, epoch: u16, sequence: u32) -> [u8; NONCE_LEN] {
+    let mut nonce = [0u8; NONCE_LEN];
     nonce[0] = role.tag();
     nonce[1..5].copy_from_slice(&sequence.to_le_bytes());
+    nonce[5..7].copy_from_slice(&epoch.to_le_bytes());
     nonce
 }
 
-fn aad_for(session_id: u32, sequence: u32) -> [u8; 8] {
-    let mut aad = [0u8; 8];
+fn aad_for(session_id: u32, epoch: u16, sequence: u32) -> [u8; 10] {
+    let mut aad = [0u8; 10];
     aad[..4].copy_from_slice(&session_id.to_le_bytes());
-    aad[4..].copy_from_slice(&sequence.to_le_bytes());
+    aad[4..6].copy_from_slice(&epoch.to_le_bytes());
+    aad[6..].copy_from_slice(&sequence.to_le_bytes());
     aad
 }
 
@@ -1085,5 +1156,75 @@ mod tests {
             }
         }
         assert_eq!(server_payloads, vec![b"over real udp".to_vec()]);
+    }
+
+    #[test]
+    fn rekey_rotates_both_sides_and_resets_the_replay_window() {
+        let (mut loopback, mut client, mut server, mut now) = establish();
+        assert_eq!(client.epoch(), 0);
+        assert_eq!(server.epoch(), 0);
+        // Sealed under epoch 0 before the rotation.
+        let old_frame = client.seal(b"old", now).unwrap();
+
+        let rekey = client.rekey(now).unwrap();
+        loopback.client.queue(rekey).unwrap();
+        for _ in 0..800 {
+            now += 1.0 / 120.0;
+            pump(
+                &mut loopback,
+                &mut client,
+                &mut server,
+                now,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            if server.epoch() == 1 {
+                break;
+            }
+        }
+        assert_eq!(server.epoch(), 1);
+        assert_eq!(client.epoch(), 1);
+
+        // The previous epoch is still accepted once, through its own window.
+        let first = server.receive(&old_frame, now);
+        assert!(first.contains(&SessionOutput::Payload(b"old".to_vec())));
+        assert!(server.receive(&old_frame, now).is_empty(), "replay");
+
+        // New-epoch data flows and is replay-protected too.
+        let new_frame = client.seal(b"new", now).unwrap();
+        assert!(server
+            .receive(&new_frame, now)
+            .contains(&SessionOutput::Payload(b"new".to_vec())));
+        assert!(server.receive(&new_frame, now).is_empty(), "replay");
+    }
+
+    #[test]
+    fn repeated_rekeys_survive_loss() {
+        let (mut loopback, mut client, mut server, mut now) = establish();
+        for round in 1..=3u16 {
+            let rekey = client.rekey(now).unwrap();
+            loopback.client.queue(rekey).unwrap();
+            for _ in 0..1200 {
+                now += 1.0 / 120.0;
+                pump(
+                    &mut loopback,
+                    &mut client,
+                    &mut server,
+                    now,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                );
+                if server.epoch() == round {
+                    break;
+                }
+            }
+            assert_eq!(server.epoch(), round, "server epoch after round {round}");
+            assert_eq!(client.epoch(), round, "client epoch after round {round}");
+        }
+
+        let frame = client.seal(b"after rotations", now).unwrap();
+        assert!(server
+            .receive(&frame, now)
+            .contains(&SessionOutput::Payload(b"after rotations".to_vec())));
     }
 }
