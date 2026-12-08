@@ -79,7 +79,10 @@ uniform float u_metallic;
 void main() {
     vec4 albedo = v_color;
     if (u_has_albedo == 1) {
-        albedo *= texture(u_albedo_map, v_uv);
+        vec4 sampled = texture(u_albedo_map, v_uv);
+        // Texture data is authored in sRGB; the lighting target is linear.
+        sampled.rgb = pow(sampled.rgb, vec3(2.2));
+        albedo *= sampled;
     }
     vec3 normal = normalize(v_normal);
     if (u_has_normal == 1) {
@@ -642,9 +645,9 @@ impl GpuDeferred {
             }
 
             let (bloom_half_framebuffer, bloom_half) =
-                create_target(width / 2, height / 2, false)?;
+                create_target(width / 2, height / 2, true)?;
             let (bloom_quarter_framebuffer, bloom_quarter) =
-                create_target(width / 4, height / 4, false)?;
+                create_target(width / 4, height / 4, true)?;
             let (ldr_framebuffer, ldr) = create_target(width, height, false)?;
 
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
