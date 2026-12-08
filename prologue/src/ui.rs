@@ -796,6 +796,19 @@ const HUD_WHITE: [f32; 4] = [0.96, 0.96, 0.96, 1.0];
 const HUD_DIM: [f32; 4] = [0.72, 0.74, 0.78, 1.0];
 const HUD_RED: [f32; 4] = [0.88, 0.24, 0.20, 1.0];
 
+/// Horizontal HUD margin used by the corner panels.
+const HUD_MARGIN: f32 = 18.0;
+/// Preferred wrap width for the objective text.
+const OBJECTIVE_MAX_WIDTH: f32 = 420.0;
+/// Reference viewport for the viewport-less [`hud_trees`] entry point.
+const DEFAULT_HUD_VIEWPORT: Vec2 = Vec2::new(1280.0, 720.0);
+
+/// Widest objective paragraph: about 420 px, clamped to the viewport width
+/// minus the HUD margins on narrow windows.
+fn objective_max_width(viewport: Vec2) -> f32 {
+    OBJECTIVE_MAX_WIDTH.min((viewport.x - HUD_MARGIN * 2.0).max(0.0))
+}
+
 fn hud_panel(align: Align, children: Vec<Widget>) -> Widget {
     Widget::Panel {
         color: [0.02, 0.02, 0.03, 0.55],
@@ -812,8 +825,18 @@ fn hud_panel(align: Align, children: Vec<Widget>) -> Widget {
 }
 
 /// Builds the retained HUD panels: objective, money/police, health, weapon.
+///
+/// The objective text wraps at [`OBJECTIVE_MAX_WIDTH`]. Callers that know the
+/// real viewport should prefer [`hud_trees_for_viewport`], which clamps the
+/// wrap width on narrow windows.
 pub fn hud_trees(h: &HudPanels) -> Vec<UiTree> {
-    let margin = 18.0;
+    hud_trees_for_viewport(h, DEFAULT_HUD_VIEWPORT)
+}
+
+/// Builds the retained HUD panels for a concrete viewport.
+pub fn hud_trees_for_viewport(h: &HudPanels, viewport: Vec2) -> Vec<UiTree> {
+    let margin = HUD_MARGIN;
+    let objective_width = objective_max_width(viewport);
 
     let mut objective = vec![
         Widget::Label {
@@ -821,17 +844,19 @@ pub fn hud_trees(h: &HudPanels) -> Vec<UiTree> {
             scale: 1.4,
             color: HUD_GOLD,
         },
-        Widget::Label {
+        Widget::Paragraph {
             text: h.objective.clone(),
             scale: 1.4,
             color: HUD_WHITE,
+            max_width: objective_width,
         },
     ];
     if let Some(sub) = &h.objective_sub {
-        objective.push(Widget::Label {
+        objective.push(Widget::Paragraph {
             text: sub.clone(),
             scale: 1.0,
             color: HUD_DIM,
+            max_width: objective_width,
         });
     }
 
@@ -1440,5 +1465,59 @@ mod tests {
         };
         assert_eq!(panel_height(&short), hud::CHAR_H * 2.0);
         assert!(panel_height(&long) > panel_height(&short));
+    }
+
+    /// Objective paragraph lines: every text command after the header label.
+    fn objective_lines(panels: &HudPanels, viewport: Vec2) -> Vec<String> {
+        let trees = hud_trees_for_viewport(panels, viewport);
+        texts(&trees[0], viewport).into_iter().skip(1).collect()
+    }
+
+    #[test]
+    fn hud_objective_wraps_long_text_and_keeps_short_text_on_one_line() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let max_width = objective_max_width(viewport);
+        assert_eq!(max_width, OBJECTIVE_MAX_WIDTH);
+
+        let long = "STEAL THE CASH FROM THE VAULT AND ESCAPE BEFORE THE POLICE ARRIVE";
+        let panels = HudPanels {
+            objective: long.into(),
+            ..HudPanels::default()
+        };
+        let lines = objective_lines(&panels, viewport);
+        assert!(lines.len() > 1, "expected wrapping: {lines:?}");
+        for line in &lines {
+            assert!(
+                hud::text_width(line, 1.4) <= max_width,
+                "{line:?} is wider than {max_width}"
+            );
+        }
+        assert_eq!(lines.join(" "), long);
+
+        let short = HudPanels {
+            objective: "PLANT THE C4".into(),
+            ..HudPanels::default()
+        };
+        assert_eq!(objective_lines(&short, viewport), vec!["PLANT THE C4".to_string()]);
+    }
+
+    #[test]
+    fn hud_objective_wrap_width_clamps_on_narrow_viewports() {
+        let viewport = Vec2::new(240.0, 720.0);
+        let max_width = objective_max_width(viewport);
+        assert_eq!(max_width, 240.0 - HUD_MARGIN * 2.0);
+
+        let panels = HudPanels {
+            objective: "A LONG OBJECTIVE THAT MUST WRAP SEVERAL TIMES".into(),
+            ..HudPanels::default()
+        };
+        let lines = objective_lines(&panels, viewport);
+        assert!(lines.len() > 1, "expected wrapping: {lines:?}");
+        for line in &lines {
+            assert!(
+                hud::text_width(line, 1.4) <= max_width,
+                "{line:?} is wider than {max_width}"
+            );
+        }
     }
 }
