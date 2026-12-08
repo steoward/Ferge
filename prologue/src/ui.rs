@@ -582,6 +582,119 @@ impl MenuModel {
 }
 
 // ---------------------------------------------------------------------------
+// Mission result screens
+// ---------------------------------------------------------------------------
+
+fn result_panel_width(viewport: Vec2, preferred: f32) -> f32 {
+    preferred.min((viewport.x - 32.0).max(0.0))
+}
+
+/// Retained panel for the "mission passed" screen.
+pub fn mission_passed_tree(
+    elapsed: f32,
+    cash: u32,
+    kills: u32,
+    accuracy: f32,
+    viewport: Vec2,
+) -> UiTree {
+    let white = [0.96, 0.96, 0.96, 1.0];
+    let gold = [0.94, 0.78, 0.32, 1.0];
+    let body = [0.88, 0.90, 0.92, 1.0];
+    let dim = [0.72, 0.74, 0.78, 1.0];
+
+    let mut children = vec![
+        Widget::Label {
+            text: "MISSION PASSED".into(),
+            scale: 3.0,
+            color: white,
+        },
+        Widget::Label {
+            text: "PROLOGUE".into(),
+            scale: 1.6,
+            color: gold,
+        },
+        Widget::Spacer { height: 8.0 },
+    ];
+    for line in [
+        format!("TIME:      {}", hud::format_time(elapsed)),
+        format!("HAUL:      ${}", hud::format_money(cash)),
+        format!("HOSTILES:  {}", kills),
+        format!("ACCURACY:  {:.0}%", accuracy * 100.0),
+    ] {
+        children.push(Widget::Label {
+            text: line,
+            scale: 1.5,
+            color: body,
+        });
+    }
+    children.push(Widget::Spacer { height: 12.0 });
+    children.push(Widget::Label {
+        text: "PRESS ENTER".into(),
+        scale: 1.4,
+        color: dim,
+    });
+
+    let panel = Widget::Panel {
+        color: [0.03, 0.04, 0.05, 0.86],
+        accent: Some(gold),
+        size: Some(Vec2::new(result_panel_width(viewport, 520.0), 260.0)),
+        layout: StackLayout {
+            direction: Direction::Column,
+            gap: 8.0,
+            padding: 24.0,
+            align: Align::Center,
+        },
+        children,
+    };
+    UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+}
+
+/// Retained panel for the "mission failed" screen.
+pub fn mission_failed_tree(reason: &str, checkpoint: &str, viewport: Vec2) -> UiTree {
+    let white = [0.96, 0.96, 0.96, 1.0];
+    let red = [0.88, 0.24, 0.20, 1.0];
+    let reason_color = [0.90, 0.80, 0.80, 1.0];
+    let dim = [0.72, 0.74, 0.78, 1.0];
+    let gold = [0.94, 0.78, 0.32, 1.0];
+
+    let panel = Widget::Panel {
+        color: [0.03, 0.03, 0.04, 0.88],
+        accent: Some(red),
+        size: Some(Vec2::new(result_panel_width(viewport, 480.0), 168.0)),
+        layout: StackLayout {
+            direction: Direction::Column,
+            gap: 8.0,
+            padding: 24.0,
+            align: Align::Center,
+        },
+        children: vec![
+            Widget::Label {
+                text: "MISSION FAILED".into(),
+                scale: 2.8,
+                color: white,
+            },
+            Widget::Label {
+                text: reason.into(),
+                scale: 1.5,
+                color: reason_color,
+            },
+            Widget::Label {
+                text: format!("CHECKPOINT: {}", checkpoint),
+                scale: 1.2,
+                color: dim,
+            },
+            Widget::Spacer { height: 8.0 },
+            Widget::Label {
+                text: "PRESS R TO RETRY".into(),
+                scale: 1.5,
+                color: gold,
+            },
+        ],
+    };
+    UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+}
+
+// ---------------------------------------------------------------------------
 // HUD panels
 // ---------------------------------------------------------------------------
 
@@ -1093,6 +1206,68 @@ mod tests {
                 model.tree(viewport).interactive_rects(viewport).len(),
                 model.rows.len()
             );
+        }
+    }
+
+    fn texts(tree: &UiTree, viewport: Vec2) -> Vec<String> {
+        tree.layout(viewport)
+            .into_iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. }
+                | UiCommand::TextRight { text, .. }
+                | UiCommand::TextCentered { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mission_passed_tree_shows_time_money_and_accuracy() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let texts = texts(&mission_passed_tree(95.0, 179_000, 12, 0.5, viewport), viewport);
+        for expected in [
+            "MISSION PASSED".to_string(),
+            format!("TIME:      {}", hud::format_time(95.0)),
+            format!("HAUL:      ${}", hud::format_money(179_000)),
+            "HOSTILES:  12".to_string(),
+            "ACCURACY:  50%".to_string(),
+        ] {
+            assert!(texts.contains(&expected), "missing {expected}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn mission_failed_tree_shows_reason_and_checkpoint() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let texts = texts(
+            &mission_failed_tree("THE COPS GOT YOU", "LOADING DOCK", viewport),
+            viewport,
+        );
+        for expected in [
+            "MISSION FAILED",
+            "THE COPS GOT YOU",
+            "CHECKPOINT: LOADING DOCK",
+            "PRESS R TO RETRY",
+        ] {
+            assert!(texts.iter().any(|text| text == expected), "missing {expected}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn mission_result_trees_anchor_at_the_centre() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        for tree in [
+            mission_passed_tree(10.0, 0, 0, 0.0, viewport),
+            mission_failed_tree("OUT OF TIME", "STREET", viewport),
+        ] {
+            assert_eq!(tree.anchor, Anchor::Center);
+            assert_eq!(tree.offset, Vec2::ZERO);
+            let rect = match tree.layout(viewport).first() {
+                Some(UiCommand::Rect { rect, .. }) => *rect,
+                other => panic!("expected a panel rect, got {other:?}"),
+            };
+            assert_eq!(rect.x + rect.w * 0.5, viewport.x * 0.5);
+            assert_eq!(rect.y + rect.h * 0.5, viewport.y * 0.5);
         }
     }
 }

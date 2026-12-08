@@ -533,55 +533,15 @@ unsafe fn draw_status(h: &HudState) {
 // ---------------------------------------------------------------------------
 
 pub unsafe fn draw_mission_passed(win_w: f32, win_h: f32, elapsed: f32, cash: u32, kills: u32, accuracy: f32) {
-    begin_2d(win_w, win_h);
-    gl::glDisable(gl::GL_DEPTH_TEST);
-    gl::glEnable(gl::GL_BLEND);
-    gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-
-    rect(0.0, 0.0, win_w, win_h, [0.0, 0.0, 0.0, 0.72]);
-    rect(win_w * 0.5 - 260.0, win_h * 0.5 - 130.0, 520.0, 260.0, [0.03, 0.04, 0.05, 0.86]);
-    rect(win_w * 0.5 - 260.0, win_h * 0.5 - 130.0, 520.0, 4.0, GOLD);
-
-    text_centered("MISSION PASSED", win_w * 0.5, win_h * 0.5 - 96.0, 3.0, WHITE);
-    text_centered("PROLOGUE", win_w * 0.5, win_h * 0.5 - 56.0, 1.6, GOLD);
-
-    let lines = [
-        format!("TIME:      {}", format_time(elapsed)),
-        format!("HAUL:      ${}", format_money(cash)),
-        format!("HOSTILES:  {}", kills),
-        format!("ACCURACY:  {:.0}%", accuracy * 100.0),
-    ];
-    let mut y = win_h * 0.5 - 16.0;
-    for l in &lines {
-        text_centered(l, win_w * 0.5, y, 1.5, [0.88, 0.90, 0.92, 1.0]);
-        y += 26.0;
-    }
-    text_centered("PRESS ENTER", win_w * 0.5, win_h * 0.5 + 100.0, 1.4, DIM);
-
-    gl::glDisable(gl::GL_BLEND);
-    gl::glEnable(gl::GL_DEPTH_TEST);
-    end_2d();
+    let viewport = ow_math::Vec2::new(win_w, win_h);
+    let tree = crate::ui::mission_passed_tree(elapsed, cash, kills, accuracy, viewport);
+    crate::ui::draw_trees(&[tree], viewport);
 }
 
 pub unsafe fn draw_mission_failed(win_w: f32, win_h: f32, reason: &str, checkpoint_name: &str) {
-    begin_2d(win_w, win_h);
-    gl::glDisable(gl::GL_DEPTH_TEST);
-    gl::glEnable(gl::GL_BLEND);
-    gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-
-    rect(0.0, 0.0, win_w, win_h, [0.10, 0.0, 0.0, 0.60]);
-    rect(win_w * 0.5 - 240.0, win_h * 0.5 - 84.0, 480.0, 168.0, [0.03, 0.03, 0.04, 0.88]);
-    rect(win_w * 0.5 - 240.0, win_h * 0.5 - 84.0, 480.0, 4.0, RED);
-
-    text_centered("MISSION FAILED", win_w * 0.5, win_h * 0.5 - 58.0, 2.8, WHITE);
-    text_centered(reason, win_w * 0.5, win_h * 0.5 - 18.0, 1.5, [0.90, 0.80, 0.80, 1.0]);
-    let cp = format!("CHECKPOINT: {}", checkpoint_name);
-    text_centered(&cp, win_w * 0.5, win_h * 0.5 + 16.0, 1.2, DIM);
-    text_centered("PRESS R TO RETRY", win_w * 0.5, win_h * 0.5 + 52.0, 1.5, GOLD);
-
-    gl::glDisable(gl::GL_BLEND);
-    gl::glEnable(gl::GL_DEPTH_TEST);
-    end_2d();
+    let viewport = ow_math::Vec2::new(win_w, win_h);
+    let tree = crate::ui::mission_failed_tree(reason, checkpoint_name, viewport);
+    crate::ui::draw_trees(&[tree], viewport);
 }
 
 pub unsafe fn draw_letterbox(win_w: f32, win_h: f32, frac: f32, color: [f32; 4]) {
