@@ -863,6 +863,7 @@ impl RageTexture {
             texture_format::DXT1 => decode_bc1(&self.data, width, height, &mut out, false),
             texture_format::DXT3 => decode_bc2(&self.data, width, height, &mut out),
             texture_format::DXT5 => decode_bc3(&self.data, width, height, &mut out),
+            texture_format::BC7 => decode_bc7(&self.data, width, height, &mut out),
             texture_format::A8R8G8B8 | texture_format::X8R8G8B8 => {
                 // Stored as BGRA bytes.
                 for (source, target) in self.data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
@@ -1110,6 +1111,418 @@ fn decode_bc3(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
                     let source = (py * 4 + px) * 4;
                     out[target..target + 3].copy_from_slice(&color[source..source + 3]);
                     out[target + 3] = alpha[selector];
+                }
+            }
+        }
+    }
+}
+
+/// BC7 partition patterns for two subsets.
+///
+/// Each row assigns a subset (0 or 1) to each of the 16 texels in raster
+/// order. A value with bit 7 set marks the fix-up (anchor) texel of that
+/// subset: its most significant index bit is implicit zero and is therefore
+/// not stored in the block.
+const BC7_PARTITION_2: [[u8; 16]; 64] = [
+    [0x80, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0x81],
+    [0x80, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0x81],
+    [0x80, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0x81],
+    [0x80, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0x81],
+    [0x80, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0x81],
+    [0x80, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0x81],
+    [0x80, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0x81],
+    [0x80, 1, 0x81, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0x81, 0, 0, 0, 1, 1, 1, 0],
+    [0x80, 1, 0x81, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+    [0x80, 0, 0x81, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0x80, 0, 0, 0, 1, 0, 0, 0, 0x81, 1, 0, 0, 1, 1, 1, 0],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0x81, 0, 0, 0, 1, 1, 0, 0],
+    [0x80, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0x81],
+    [0x80, 0, 0x81, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+    [0x80, 0, 0, 0, 1, 0, 0, 0, 0x81, 0, 0, 0, 1, 1, 0, 0],
+    [0x80, 1, 0x81, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0],
+    [0x80, 0, 0x81, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0],
+    [0x80, 0, 0, 1, 0, 1, 1, 1, 0x81, 1, 1, 0, 1, 0, 0, 0],
+    [0x80, 0, 0, 0, 1, 1, 1, 1, 0x81, 1, 1, 1, 0, 0, 0, 0],
+    [0x80, 1, 0x81, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0],
+    [0x80, 0, 0x81, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0],
+    [0x80, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0x81],
+    [0x80, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0x81],
+    [0x80, 1, 0, 1, 1, 0, 0x81, 0, 0, 1, 0, 1, 1, 0, 1, 0],
+    [0x80, 0, 1, 1, 0, 0, 1, 1, 0x81, 1, 0, 0, 1, 1, 0, 0],
+    [0x80, 0, 0x81, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0],
+    [0x80, 1, 0, 1, 0, 1, 0, 1, 0x81, 0, 1, 0, 1, 0, 1, 0],
+    [0x80, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 0x81],
+    [0x80, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0x81],
+    [0x80, 1, 0x81, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0],
+    [0x80, 0, 0, 1, 0, 0, 1, 1, 0x81, 1, 0, 0, 1, 0, 0, 0],
+    [0x80, 0, 0x81, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0],
+    [0x80, 0, 0x81, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0],
+    [0x80, 1, 0x81, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0],
+    [0x80, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0x81],
+    [0x80, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 0x81],
+    [0x80, 0, 0, 0, 0, 1, 0x81, 0, 0, 1, 1, 0, 0, 0, 0, 0],
+    [0x80, 1, 0, 0, 1, 1, 0x81, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+    [0x80, 0, 0x81, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0],
+    [0x80, 0, 0, 0, 0, 0, 0x81, 0, 0, 1, 1, 1, 0, 0, 1, 0],
+    [0x80, 0, 0, 0, 0, 1, 0, 0, 0x81, 1, 1, 0, 0, 1, 0, 0],
+    [0x80, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0x81],
+    [0x80, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0x81],
+    [0x80, 1, 0x81, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0],
+    [0x80, 0, 0x81, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0],
+    [0x80, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0x81],
+    [0x80, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0x81],
+    [0x80, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x81],
+    [0x80, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0x81],
+    [0x80, 0, 0x81, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
+    [0x80, 0, 0x81, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0],
+    [0x80, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0x81],
+];
+
+/// BC7 partition patterns for three subsets (same encoding as
+/// [`BC7_PARTITION_2`]).
+const BC7_PARTITION_3: [[u8; 16]; 64] = [
+    [0x80, 0, 1, 0x81, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 0x82],
+    [0x80, 0, 0, 0x81, 0, 0, 1, 1, 0x82, 2, 1, 1, 2, 2, 2, 1],
+    [0x80, 0, 0, 0, 2, 0, 0, 1, 0x82, 2, 1, 1, 2, 2, 1, 0x81],
+    [0x80, 2, 2, 0x82, 0, 0, 2, 2, 0, 0, 1, 1, 0, 1, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0x81, 1, 2, 2, 1, 1, 2, 0x82],
+    [0x80, 0, 1, 0x81, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 2, 0x82],
+    [0x80, 0, 2, 0x82, 0, 0, 2, 2, 1, 1, 1, 1, 1, 1, 1, 0x81],
+    [0x80, 0, 1, 1, 0, 0, 1, 1, 0x82, 2, 1, 1, 2, 2, 1, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0x81, 1, 1, 1, 2, 2, 2, 0x82],
+    [0x80, 0, 0, 0, 1, 1, 1, 1, 0x81, 1, 1, 1, 2, 2, 2, 0x82],
+    [0x80, 0, 0, 0, 1, 1, 0x81, 1, 2, 2, 2, 2, 2, 2, 2, 0x82],
+    [0x80, 0, 1, 2, 0, 0, 0x81, 2, 0, 0, 1, 2, 0, 0, 1, 0x82],
+    [0x80, 1, 1, 2, 0, 1, 0x81, 2, 0, 1, 1, 2, 0, 1, 1, 0x82],
+    [0x80, 1, 2, 2, 0, 0x81, 2, 2, 0, 1, 2, 2, 0, 1, 2, 0x82],
+    [0x80, 0, 1, 0x81, 0, 1, 1, 2, 1, 1, 2, 2, 1, 2, 2, 0x82],
+    [0x80, 0, 1, 0x81, 2, 0, 0, 1, 0x82, 2, 0, 0, 2, 2, 2, 0],
+    [0x80, 0, 0, 0x81, 0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 0x82],
+    [0x80, 1, 1, 0x81, 0, 0, 1, 1, 0x82, 0, 0, 1, 2, 2, 0, 0],
+    [0x80, 0, 0, 0, 1, 1, 2, 2, 0x81, 1, 2, 2, 1, 1, 2, 0x82],
+    [0x80, 0, 2, 0x82, 0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 1, 0x81],
+    [0x80, 1, 1, 0x81, 0, 1, 1, 1, 0, 2, 2, 2, 0, 2, 2, 0x82],
+    [0x80, 0, 0, 0x81, 0, 0, 0, 1, 0x82, 2, 2, 1, 2, 2, 2, 1],
+    [0x80, 0, 0, 0, 0, 0, 0x81, 1, 0, 1, 2, 2, 0, 1, 2, 0x82],
+    [0x80, 0, 0, 0, 1, 1, 0, 0, 0x82, 2, 0x81, 0, 2, 2, 1, 0],
+    [0x80, 1, 2, 0x82, 0, 0x81, 2, 2, 0, 0, 1, 1, 0, 0, 0, 0],
+    [0x80, 0, 1, 2, 0, 0, 1, 2, 0x81, 1, 2, 2, 2, 2, 2, 0x82],
+    [0x80, 1, 1, 0, 1, 2, 0x82, 1, 0x81, 2, 2, 1, 0, 1, 1, 0],
+    [0x80, 0, 0, 0, 0, 1, 0x81, 0, 1, 2, 0x82, 1, 1, 2, 2, 1],
+    [0x80, 0, 2, 2, 1, 1, 0, 2, 0x81, 1, 0, 2, 0, 0, 2, 0x82],
+    [0x80, 1, 1, 0, 0, 0x81, 1, 0, 2, 0, 0, 2, 2, 2, 2, 0x82],
+    [0x80, 0, 1, 1, 0, 1, 2, 2, 0, 1, 0x82, 2, 0, 0, 1, 0x81],
+    [0x80, 0, 0, 0, 2, 0, 0, 0, 0x82, 2, 1, 1, 2, 2, 2, 0x81],
+    [0x80, 0, 0, 0, 0, 0, 0, 2, 0x81, 1, 2, 2, 1, 2, 2, 0x82],
+    [0x80, 2, 2, 0x82, 0, 0, 2, 2, 0, 0, 1, 2, 0, 0, 1, 0x81],
+    [0x80, 0, 1, 0x81, 0, 0, 1, 2, 0, 0, 2, 2, 0, 2, 2, 0x82],
+    [0x80, 1, 2, 0, 0, 0x81, 2, 0, 0, 1, 0x82, 0, 0, 1, 2, 0],
+    [0x80, 0, 0, 0, 1, 1, 0x81, 1, 2, 2, 0x82, 2, 0, 0, 0, 0],
+    [0x80, 1, 2, 0, 1, 2, 0, 1, 0x82, 0, 0x81, 2, 0, 1, 2, 0],
+    [0x80, 1, 2, 0, 2, 0, 1, 2, 0x81, 0x82, 0, 1, 0, 1, 2, 0],
+    [0x80, 0, 1, 1, 2, 2, 0, 0, 1, 1, 0x82, 2, 0, 0, 1, 0x81],
+    [0x80, 0, 1, 1, 1, 1, 0x82, 2, 2, 2, 0, 0, 0, 0, 1, 0x81],
+    [0x80, 1, 0, 0x81, 0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 0x82],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0x82, 1, 2, 1, 2, 1, 2, 0x81],
+    [0x80, 0, 2, 2, 1, 0x81, 2, 2, 0, 0, 2, 2, 1, 1, 2, 0x82],
+    [0x80, 0, 2, 0x82, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 1, 0x81],
+    [0x80, 2, 2, 0, 1, 2, 0x82, 1, 0, 2, 2, 0, 1, 2, 2, 0x81],
+    [0x80, 1, 0, 1, 2, 2, 0x82, 2, 2, 2, 2, 2, 0, 1, 0, 0x81],
+    [0x80, 0, 0, 0, 2, 1, 2, 1, 0x82, 1, 2, 1, 2, 1, 2, 0x81],
+    [0x80, 1, 0, 0x81, 0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 0x82],
+    [0x80, 2, 2, 0x82, 0, 1, 1, 1, 0, 2, 2, 2, 0, 1, 1, 0x81],
+    [0x80, 0, 0, 2, 1, 0x81, 1, 2, 0, 0, 0, 2, 1, 1, 1, 0x82],
+    [0x80, 0, 0, 0, 2, 0x81, 1, 2, 2, 1, 1, 2, 2, 1, 1, 0x82],
+    [0x80, 2, 2, 2, 0, 0x81, 1, 1, 0, 1, 1, 1, 0, 2, 2, 0x82],
+    [0x80, 0, 0, 2, 1, 1, 1, 2, 0x81, 1, 1, 2, 0, 0, 0, 0x82],
+    [0x80, 1, 1, 0, 0, 0x81, 1, 0, 0, 1, 1, 0, 2, 2, 2, 0x82],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0x81, 2, 2, 1, 1, 0x82],
+    [0x80, 1, 1, 0, 0, 0x81, 1, 0, 2, 2, 2, 2, 2, 2, 2, 0x82],
+    [0x80, 0, 2, 2, 0, 0, 1, 1, 0, 0, 0x81, 1, 0, 0, 2, 0x82],
+    [0x80, 0, 2, 2, 1, 1, 2, 2, 0x81, 1, 2, 2, 0, 0, 2, 0x82],
+    [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x81, 1, 0x82],
+    [0x80, 0, 0, 0x82, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0x81],
+    [0x80, 2, 2, 2, 1, 2, 2, 2, 0, 2, 2, 2, 0x81, 2, 2, 0x82],
+    [0x80, 1, 0, 0x81, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0x82],
+    [0x80, 1, 1, 0x81, 2, 0, 1, 1, 0x82, 2, 0, 1, 2, 2, 2, 0],
+];
+
+/// Colour endpoint precision per BC7 mode, before the optional P-bit.
+const BC7_COLOR_BITS: [u32; 8] = [4, 6, 5, 7, 5, 7, 7, 5];
+
+/// Alpha endpoint precision per BC7 mode, before the optional P-bit. Modes
+/// 0-3 store no alpha and decode to opaque.
+const BC7_ALPHA_BITS: [u32; 8] = [0, 0, 0, 0, 6, 8, 7, 5];
+
+/// Modes carrying P-bits (0, 1, 3, 6 and 7).
+const BC7_PBIT_MODES: u8 = 0b1100_1011;
+
+/// BC7 interpolation weights for 2-bit indices.
+const BC7_WEIGHTS_2: [u32; 4] = [0, 21, 43, 64];
+/// BC7 interpolation weights for 3-bit indices.
+const BC7_WEIGHTS_3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+/// BC7 interpolation weights for 4-bit indices.
+const BC7_WEIGHTS_4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+
+/// LSB-first bit reader over one 128-bit BC7 block.
+struct Bc7Bits {
+    bits: u128,
+    position: u32,
+}
+
+impl Bc7Bits {
+    fn read(&mut self, count: u32) -> u32 {
+        let available = 128u32.saturating_sub(self.position);
+        let take = count.min(available);
+        if take == 0 {
+            self.position = self.position.saturating_add(count);
+            return 0;
+        }
+        let mask = if take >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << take) - 1
+        };
+        let value = ((self.bits >> self.position) & mask) as u32;
+        self.position += count;
+        value
+    }
+}
+
+/// Expands a `precision`-bit endpoint component to eight bits by replicating
+/// its most significant bits into the low bits.
+fn bc7_expand(value: u8, precision: u32) -> u8 {
+    if precision >= 8 {
+        value
+    } else {
+        let shifted = value << (8 - precision);
+        shifted | (shifted >> precision)
+    }
+}
+
+/// Interpolates between two endpoint components with a BC7 weight.
+fn bc7_interpolate(start: u8, end: u8, weight: u32) -> u8 {
+    let value = start as u32 * (64 - weight) + end as u32 * weight + 32;
+    (value >> 6) as u8
+}
+
+/// Weight table for an index width.
+fn bc7_weights(index_bits: u32) -> &'static [u32] {
+    match index_bits {
+        2 => &BC7_WEIGHTS_2,
+        3 => &BC7_WEIGHTS_3,
+        _ => &BC7_WEIGHTS_4,
+    }
+}
+
+/// Resolves the subset and fix-up (anchor) flag of one texel.
+fn bc7_subset(subsets: usize, partition: usize, pixel: usize) -> (usize, bool) {
+    if subsets == 1 {
+        return (0, pixel == 0);
+    }
+    let pattern = if subsets == 2 {
+        BC7_PARTITION_2[partition & 63][pixel]
+    } else {
+        BC7_PARTITION_3[partition & 63][pixel]
+    };
+    ((pattern & 0x03) as usize, pattern & 0x80 != 0)
+}
+
+/// Decodes one 16-byte BC7 block into 16 RGBA8 texels in raster order.
+///
+/// All eight BC7 modes are handled. A block with the reserved mode (the first
+/// byte is zero) decodes to transparent black, matching the hardware
+/// specification.
+fn decode_bc7_block(block: &[u8]) -> [[u8; 4]; 16] {
+    let mut raw = [0u8; 16];
+    let length = block.len().min(16);
+    raw[..length].copy_from_slice(&block[..length]);
+    let mut bits = Bc7Bits {
+        bits: u128::from_le_bytes(raw),
+        position: 0,
+    };
+
+    // The mode is the number of leading zero bits before the first one.
+    let mut mode = 0usize;
+    while mode < 8 && bits.read(1) == 0 {
+        mode += 1;
+    }
+    if mode == 8 {
+        return [[0, 0, 0, 0]; 16];
+    }
+
+    let subsets = match mode {
+        0 | 2 => 3,
+        1 | 3 | 7 => 2,
+        _ => 1,
+    };
+    let partition = match mode {
+        0 => bits.read(4) as usize,
+        1 | 2 | 3 | 7 => bits.read(6) as usize,
+        _ => 0,
+    };
+    let rotation = if mode == 4 || mode == 5 {
+        bits.read(2) as usize
+    } else {
+        0
+    };
+    let index_selection = if mode == 4 { bits.read(1) } else { 0 };
+
+    // Endpoints are stored channel-major: every R endpoint, then G, B and A.
+    let endpoint_count = subsets * 2;
+    let mut endpoints = [[0u8; 4]; 6];
+    for channel in 0..3 {
+        for endpoint in endpoints.iter_mut().take(endpoint_count) {
+            endpoint[channel] = bits.read(BC7_COLOR_BITS[mode]) as u8;
+        }
+    }
+    if BC7_ALPHA_BITS[mode] > 0 {
+        for endpoint in endpoints.iter_mut().take(endpoint_count) {
+            endpoint[3] = bits.read(BC7_ALPHA_BITS[mode]) as u8;
+        }
+    }
+
+    let has_pbit = BC7_PBIT_MODES & (1 << mode) != 0;
+    if has_pbit {
+        for endpoint in endpoints.iter_mut().take(endpoint_count) {
+            for component in endpoint.iter_mut() {
+                *component <<= 1;
+            }
+        }
+        if mode == 1 {
+            // Mode 1 shares one P-bit between the two endpoints of a subset.
+            for subset in 0..subsets {
+                let pbit = bits.read(1) as u8;
+                for endpoint in &mut endpoints[subset * 2..subset * 2 + 2] {
+                    for component in endpoint.iter_mut().take(3) {
+                        *component |= pbit;
+                    }
+                }
+            }
+        } else {
+            // The other P-bit modes store one P-bit per endpoint.
+            for endpoint in endpoints.iter_mut().take(endpoint_count) {
+                let pbit = bits.read(1) as u8;
+                for component in endpoint.iter_mut() {
+                    *component |= pbit;
+                }
+            }
+        }
+    }
+
+    let has_pbit = if has_pbit { 1 } else { 0 };
+    let color_precision = BC7_COLOR_BITS[mode] + has_pbit;
+    let alpha_precision = BC7_ALPHA_BITS[mode] + has_pbit;
+    for endpoint in endpoints.iter_mut().take(endpoint_count) {
+        for component in endpoint.iter_mut().take(3) {
+            *component = bc7_expand(*component, color_precision);
+        }
+        endpoint[3] = if BC7_ALPHA_BITS[mode] == 0 {
+            255
+        } else {
+            bc7_expand(endpoint[3], alpha_precision)
+        };
+    }
+
+    let index_bits = match mode {
+        0 | 1 => 3,
+        6 => 4,
+        _ => 2,
+    };
+    let index2_bits = match mode {
+        4 => 3,
+        5 => 2,
+        _ => 0,
+    };
+
+    let mut primary = [0u8; 16];
+    for (pixel, slot) in primary.iter_mut().enumerate() {
+        let (_, anchor) = bc7_subset(subsets, partition, pixel);
+        *slot = bits.read(index_bits - if anchor { 1 } else { 0 }) as u8;
+    }
+    let mut secondary = [0u8; 16];
+    if index2_bits > 0 {
+        for (pixel, slot) in secondary.iter_mut().enumerate() {
+            *slot = bits.read(index2_bits - if pixel == 0 { 1 } else { 0 }) as u8;
+        }
+    }
+
+    let mut texels = [[0u8; 4]; 16];
+    for (pixel, texel) in texels.iter_mut().enumerate() {
+        let (subset, _) = bc7_subset(subsets, partition, pixel);
+        let start = endpoints[subset * 2];
+        let end = endpoints[subset * 2 + 1];
+
+        let (color_index, color_weights, alpha_index, alpha_weights) = if index2_bits == 0 {
+            let weights = bc7_weights(index_bits);
+            (primary[pixel], weights, primary[pixel], weights)
+        } else {
+            let primary_weights = bc7_weights(index_bits);
+            let secondary_weights = bc7_weights(index2_bits);
+            if index_selection == 0 {
+                (primary[pixel], primary_weights, secondary[pixel], secondary_weights)
+            } else {
+                (secondary[pixel], secondary_weights, primary[pixel], primary_weights)
+            }
+        };
+
+        let color_weight = color_weights[color_index as usize];
+        let alpha_weight = alpha_weights[alpha_index as usize];
+        let mut rgba = [
+            bc7_interpolate(start[0], end[0], color_weight),
+            bc7_interpolate(start[1], end[1], color_weight),
+            bc7_interpolate(start[2], end[2], color_weight),
+            bc7_interpolate(start[3], end[3], alpha_weight),
+        ];
+        match rotation {
+            1 => rgba.swap(0, 3),
+            2 => rgba.swap(1, 3),
+            3 => rgba.swap(2, 3),
+            _ => {}
+        }
+        *texel = rgba;
+    }
+    texels
+}
+
+/// Decodes BC7 (BPTC) blocks into tightly packed RGBA8.
+///
+/// The output keeps the texture's native (sRGB) byte values; the G-buffer
+/// shader applies the sRGB-to-linear conversion when it samples them.
+fn decode_bc7(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let block_width = width.div_ceil(4);
+    let block_height = height.div_ceil(4);
+    for by in 0..block_height {
+        for bx in 0..block_width {
+            let offset = (by * block_width + bx) * 16;
+            let Some(block) = data.get(offset..offset + 16) else {
+                // Truncated block: keep what has been decoded so far.
+                return;
+            };
+            let texels = decode_bc7_block(block);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let target = (y * width + x) * 4;
+                    if let Some(slot) = out.get_mut(target..target + 4) {
+                        slot.copy_from_slice(&texels[py * 4 + px]);
+                    }
                 }
             }
         }
@@ -1911,5 +2324,438 @@ mod tests {
         );
         assert!(mask.has_rotation());
         assert!(mask.has_translation());
+    }
+
+    /// LSB-first bit writer for synthesising BC7 blocks.
+    struct Bc7Writer {
+        bits: u128,
+        position: u32,
+    }
+
+    impl Bc7Writer {
+        fn new() -> Self {
+            Bc7Writer {
+                bits: 0,
+                position: 0,
+            }
+        }
+
+        fn write(&mut self, value: u32, count: u32) {
+            if count == 0 {
+                return;
+            }
+            let mask = if count >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << count) - 1
+            };
+            self.bits |= ((value as u128) & mask) << self.position;
+            self.position += count;
+        }
+
+        fn finish(self) -> [u8; 16] {
+            self.bits.to_le_bytes()
+        }
+    }
+
+    fn bc7_texture(width: u16, height: u16, data: Vec<u8>) -> RageTexture {
+        RageTexture {
+            name: None,
+            width,
+            height,
+            levels: 1,
+            stride: 0,
+            format: texture_format::BC7,
+            data,
+        }
+    }
+
+    /// Writes a mode-6 block: one subset, 7-bit RGBA endpoints with one
+    /// P-bit per endpoint, 4-bit indices (the anchor texel stores three bits).
+    fn write_bc7_mode6(endpoint0: [u8; 4], endpoint1: [u8; 4], indices: [u8; 16]) -> [u8; 16] {
+        let mut writer = Bc7Writer::new();
+        writer.write(1 << 6, 7); // mode 6: six zero bits then a one
+        for channel in 0..4 {
+            for endpoint in [endpoint0, endpoint1] {
+                writer.write((endpoint[channel] >> 1) as u32, 7);
+            }
+        }
+        for endpoint in [endpoint0, endpoint1] {
+            writer.write((endpoint[3] & 1) as u32, 1);
+        }
+        for (pixel, index) in indices.iter().enumerate() {
+            let count = if pixel == 0 { 3 } else { 4 };
+            writer.write((*index & ((1 << count) - 1)) as u32, count);
+        }
+        writer.finish()
+    }
+
+    #[test]
+    fn bc7_mode6_round_trips_solid_colors() {
+        // Mode 6 stores 7-bit endpoints plus one shared P-bit per endpoint, so
+        // colours whose channels share a parity round-trip exactly.
+        let colors = [
+            [0u8, 0, 0, 0],
+            [255, 255, 255, 255],
+            [0x12, 0x34, 0x56, 0x78],
+            [0x11, 0x33, 0x55, 0x77],
+            [0x80, 0x80, 0x80, 0x80],
+            [0xFE, 0xFE, 0xFE, 0xFE],
+        ];
+        for color in colors {
+            let block = write_bc7_mode6(color, color, [0; 16]);
+            let texture = bc7_texture(4, 4, block.to_vec());
+            let rgba = texture.decode_rgba().expect("bc7 decodes");
+            for texel in rgba.chunks_exact(4) {
+                assert_eq!(texel, &color[..], "solid colour {color:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bc7_mode6_interpolates_four_bit_indices() {
+        let mut indices = [0u8; 16];
+        for (pixel, index) in indices.iter_mut().enumerate() {
+            *index = pixel as u8;
+        }
+        let block = write_bc7_mode6([0, 0, 0, 0], [255, 255, 255, 255], indices);
+        let mut out = [0u8; 64];
+        decode_bc7(&block, 4, 4, &mut out);
+        // Interpolation of 0..255 with the BC7 4-bit weights.
+        let expected = [
+            0u8, 16, 36, 52, 68, 84, 104, 120, 135, 151, 171, 187, 203, 219, 239, 255,
+        ];
+        for (pixel, value) in expected.iter().enumerate() {
+            assert_eq!(&out[pixel * 4..pixel * 4 + 4], &[*value; 4][..]);
+        }
+    }
+
+    #[test]
+    fn bc7_truncated_block_is_skipped() {
+        // One 4x4 block needs 16 bytes; 15 must leave the output untouched.
+        let texture = bc7_texture(4, 4, vec![0x40; 15]);
+        let rgba = texture.decode_rgba().expect("bc7 decodes");
+        assert_eq!(rgba, vec![0u8; 64]);
+    }
+
+    #[test]
+    fn bc7_decodes_complete_blocks_before_truncation() {
+        // An 8x4 texture needs two blocks; only the first one is present.
+        let color = [0xFE, 0, 0, 0xFE];
+        let block = write_bc7_mode6(color, color, [0; 16]);
+        let texture = bc7_texture(8, 4, block.to_vec());
+        let rgba = texture.decode_rgba().expect("bc7 decodes");
+        for y in 0..4 {
+            for x in 0..8 {
+                let at = (y * 8 + x) * 4;
+                let expected = if x < 4 { color } else { [0, 0, 0, 0] };
+                assert_eq!(&rgba[at..at + 4], &expected[..]);
+            }
+        }
+    }
+
+    #[test]
+    fn bc7_reserved_mode_decodes_to_transparent_black() {
+        let texture = bc7_texture(4, 4, vec![0u8; 16]);
+        let rgba = texture.decode_rgba().expect("bc7 decodes");
+        assert_eq!(rgba, vec![0u8; 64]);
+    }
+
+    /// Writes a mode-5 block: one subset, 7-bit RGB endpoints, 8-bit alpha
+    /// endpoints, a rotation field and two 2-bit index sets.
+    fn write_bc7_mode5(
+        color0: [u8; 3],
+        color1: [u8; 3],
+        alpha0: u8,
+        alpha1: u8,
+        rotation: u32,
+        color_indices: [u8; 16],
+        alpha_indices: [u8; 16],
+    ) -> [u8; 16] {
+        let mut writer = Bc7Writer::new();
+        writer.write(1 << 5, 6); // mode 5
+        writer.write(rotation, 2);
+        for channel in 0..3 {
+            writer.write(color0[channel] as u32 >> 1, 7);
+            writer.write(color1[channel] as u32 >> 1, 7);
+        }
+        writer.write(alpha0 as u32, 8);
+        writer.write(alpha1 as u32, 8);
+        for (pixel, index) in color_indices.iter().enumerate() {
+            let count = if pixel == 0 { 1 } else { 2 };
+            writer.write((*index & ((1 << count) - 1)) as u32, count);
+        }
+        for (pixel, index) in alpha_indices.iter().enumerate() {
+            let count = if pixel == 0 { 1 } else { 2 };
+            writer.write((*index & ((1 << count) - 1)) as u32, count);
+        }
+        writer.finish()
+    }
+
+    #[test]
+    fn bc7_mode5_rotation_restores_channels() {
+        // Rotation 1 declares R as the scalar channel: the vector endpoints
+        // hold A, G and B, and the alpha endpoints hold R.
+        let block = write_bc7_mode5(
+            [40, 20, 30], // A, G, B
+            [40, 20, 30],
+            10, // R
+            10,
+            1,
+            [0; 16],
+            [0; 16],
+        );
+        let mut out = [0u8; 64];
+        decode_bc7(&block, 4, 4, &mut out);
+        for texel in out.chunks_exact(4) {
+            assert_eq!(texel, &[10, 20, 30, 40]);
+        }
+    }
+
+    /// Writes a mode-0 block: three subsets, 5-bit RGB endpoints (stored as
+    /// four bits plus one P-bit per endpoint), and all indices zero.
+    fn write_bc7_mode0(partition: u32, endpoints: [[u8; 3]; 6]) -> [u8; 16] {
+        let mut writer = Bc7Writer::new();
+        writer.write(1, 1); // mode 0
+        writer.write(partition, 4);
+        for channel in 0..3 {
+            for endpoint in endpoints {
+                writer.write((endpoint[channel] >> 1) as u32, 4);
+            }
+        }
+        for endpoint in endpoints {
+            writer.write((endpoint[0] & 1) as u32, 1);
+        }
+        for pixel in 0..16 {
+            let (_, anchor) = bc7_subset(3, partition as usize, pixel);
+            writer.write(0, if anchor { 2 } else { 3 });
+        }
+        writer.finish()
+    }
+
+    #[test]
+    fn bc7_mode0_partition_assigns_subsets() {
+        let red = [31u8, 1, 1];
+        let green = [2, 30, 2];
+        let blue = [2, 2, 30];
+        let block = write_bc7_mode0(0, [red, red, green, green, blue, blue]);
+        let mut out = [0u8; 64];
+        decode_bc7(&block, 4, 4, &mut out);
+        // Partition 0 of the three-subset table:
+        //   0 0 1 1
+        //   0 0 1 1
+        //   0 2 2 1
+        //   2 2 2 2
+        let subsets = [0usize, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 2];
+        // Five-bit endpoint values expanded to eight bits, alpha opaque.
+        let palette = [[255u8, 8, 8, 255], [16, 247, 16, 255], [16, 16, 247, 255]];
+        for (pixel, subset) in subsets.iter().enumerate() {
+            assert_eq!(&out[pixel * 4..pixel * 4 + 4], &palette[*subset][..]);
+        }
+    }
+
+    #[test]
+    fn bc7_matches_reference_vectors_for_every_mode() {
+        // Synthetic blocks covering all eight modes, with the expected
+        // RGBA output computed by an independent reference BC7 decoder.
+        let vectors: [(u8, [u8; 16], [u8; 64]); 24] = [
+            (
+                0,
+                [0x69, 0xCC, 0x90, 0x87, 0x6D, 0x4B, 0x4D, 0x4E, 0x19, 0xAE, 0x9C, 0x4B, 0x38, 0x54, 0xF7, 0xC3],
+                [75, 161, 72, 255, 81, 144, 84, 255, 75, 161, 72, 255, 63, 191, 51, 255,
+                 63, 191, 51, 255, 81, 144, 84, 255, 75, 161, 72, 255, 57, 206, 41, 255,
+                 111, 174, 177, 255, 125, 112, 191, 255, 77, 115, 106, 255, 97, 123, 88, 255,
+                 132, 82, 198, 255, 118, 144, 184, 255, 198, 165, 0, 255, 139, 141, 52, 255],
+            ),
+            (
+                0,
+                [0xA5, 0x97, 0x3F, 0xA7, 0xED, 0x3B, 0x62, 0x96, 0x3C, 0xE6, 0x97, 0x7C, 0x63, 0x15, 0xDB, 0x32],
+                [213, 190, 94, 255, 203, 156, 133, 255, 203, 156, 133, 255, 189, 107, 189, 255,
+                 85, 24, 48, 255, 217, 206, 76, 255, 194, 123, 170, 255, 220, 246, 120, 255,
+                 142, 24, 29, 255, 142, 24, 29, 255, 248, 227, 216, 255, 248, 227, 216, 255,
+                 71, 24, 52, 255, 128, 24, 33, 255, 248, 227, 216, 255, 206, 255, 74, 255],
+            ),
+            (
+                0,
+                [0x3D, 0x3E, 0x50, 0x5F, 0x0A, 0x3B, 0xE6, 0x7D, 0xAF, 0xFA, 0x3B, 0xFE, 0x25, 0xB7, 0x29, 0x2B],
+                [121, 62, 248, 255, 56, 48, 253, 255, 124, 210, 132, 255, 73, 175, 161, 255,
+                 255, 90, 239, 255, 107, 199, 142, 255, 91, 187, 151, 255, 216, 38, 162, 255,
+                 73, 175, 161, 255, 73, 175, 161, 255, 204, 35, 142, 255, 194, 31, 125, 255,
+                 40, 152, 180, 255, 204, 35, 142, 255, 226, 42, 179, 255, 173, 24, 90, 255],
+            ),
+            (
+                1,
+                [0x5A, 0xD5, 0x69, 0x50, 0x98, 0x81, 0x58, 0x5A, 0xE1, 0x66, 0x22, 0x50, 0xE1, 0x19, 0x01, 0x74],
+                [84, 96, 104, 255, 105, 76, 80, 255, 84, 96, 104, 255, 126, 54, 55, 255,
+                 105, 76, 80, 255, 94, 86, 92, 255, 126, 54, 55, 255, 157, 24, 20, 255,
+                 26, 34, 187, 255, 115, 66, 69, 255, 126, 54, 55, 255, 84, 96, 104, 255,
+                 26, 34, 187, 255, 26, 34, 187, 255, 136, 44, 44, 255, 115, 66, 69, 255],
+            ),
+            (
+                1,
+                [0xEA, 0xD1, 0x6E, 0xF9, 0x03, 0x1E, 0xB5, 0x6C, 0x7F, 0x7E, 0xD1, 0x52, 0x77, 0x71, 0x9E, 0xC1],
+                [70, 14, 179, 255, 204, 149, 133, 255, 204, 149, 133, 255, 181, 133, 138, 255,
+                 133, 100, 148, 255, 249, 181, 124, 255, 226, 165, 129, 255, 191, 167, 228, 255,
+                 88, 68, 157, 255, 239, 227, 247, 255, 168, 137, 218, 255, 239, 227, 247, 255,
+                 168, 137, 218, 255, 94, 44, 189, 255, 70, 14, 179, 255, 156, 116, 143, 255],
+            ),
+            (
+                1,
+                [0xA2, 0x1B, 0x30, 0x02, 0x14, 0x56, 0xAF, 0xFC, 0x2D, 0x76, 0x2E, 0xB1, 0xD0, 0xD0, 0x3F, 0x92],
+                [62, 87, 233, 255, 103, 204, 133, 255, 103, 204, 133, 255, 143, 215, 139, 255,
+                 62, 87, 233, 255, 93, 82, 238, 255, 61, 192, 127, 255, 22, 181, 121, 255,
+                 143, 215, 139, 255, 103, 204, 133, 255, 0, 96, 221, 255, 0, 96, 221, 255,
+                 84, 198, 130, 255, 61, 192, 127, 255, 61, 192, 127, 255, 46, 89, 229, 255],
+            ),
+            (
+                2,
+                [0x64, 0x58, 0xDE, 0x16, 0xEB, 0x32, 0xCB, 0xA4, 0x91, 0xFF, 0x0B, 0xEB, 0xC0, 0xAA, 0x0D, 0x39],
+                [99, 41, 231, 255, 222, 41, 189, 255, 181, 156, 132, 255, 209, 148, 73, 255,
+                 171, 118, 247, 255, 194, 118, 151, 255, 222, 41, 189, 255, 214, 140, 24, 255,
+                 171, 118, 247, 255, 209, 79, 170, 255, 222, 41, 189, 255, 209, 148, 73, 255,
+                 99, 41, 231, 255, 181, 156, 132, 255, 209, 79, 170, 255, 198, 165, 173, 255],
+            ),
+            (
+                2,
+                [0xAC, 0x30, 0x83, 0xB7, 0x76, 0xD7, 0x4D, 0x8C, 0x1E, 0x07, 0x02, 0x6A, 0x08, 0x72, 0x2A, 0x4C],
+                [166, 156, 136, 255, 198, 115, 198, 255, 198, 115, 198, 255, 132, 49, 33, 255,
+                 166, 156, 136, 255, 131, 198, 70, 255, 99, 239, 8, 255, 132, 49, 33, 255,
+                 195, 175, 119, 255, 217, 212, 62, 255, 217, 212, 62, 255, 132, 49, 33, 255,
+                 173, 140, 173, 255, 239, 247, 8, 255, 173, 140, 173, 255, 151, 79, 22, 255],
+            ),
+            (
+                2,
+                [0x04, 0x09, 0x2A, 0x97, 0x78, 0xD9, 0xCA, 0x31, 0xFC, 0xAB, 0x67, 0x03, 0x2E, 0xE7, 0xCB, 0x0E],
+                [44, 135, 198, 255, 55, 120, 139, 255, 33, 148, 255, 255, 66, 107, 82, 255,
+                 44, 135, 198, 255, 55, 120, 139, 255, 66, 107, 82, 255, 247, 231, 198, 255,
+                 41, 41, 123, 255, 90, 46, 142, 255, 177, 171, 136, 255, 103, 109, 70, 255,
+                 189, 57, 181, 255, 103, 109, 70, 255, 33, 49, 8, 255, 33, 49, 8, 255],
+            ),
+            (
+                3,
+                [0xE8, 0xC0, 0xAA, 0x41, 0x7B, 0x4D, 0x60, 0x39, 0xB0, 0xD8, 0x3C, 0xB8, 0xC8, 0xFF, 0xFC, 0x78],
+                [96, 106, 88, 255, 121, 73, 130, 255, 146, 38, 175, 255, 171, 5, 217, 255,
+                 236, 14, 224, 255, 236, 14, 224, 255, 236, 14, 224, 255, 165, 34, 154, 255,
+                 201, 24, 190, 255, 236, 14, 224, 255, 236, 14, 224, 255, 165, 34, 154, 255,
+                 130, 44, 120, 255, 236, 14, 224, 255, 236, 14, 224, 255, 130, 44, 120, 255],
+            ),
+            (
+                3,
+                [0xB8, 0xA6, 0x97, 0xE1, 0x22, 0x19, 0xAF, 0xD5, 0xE3, 0xBE, 0x5A, 0xC4, 0xC9, 0xF5, 0x6E, 0x3D],
+                [211, 201, 113, 255, 191, 214, 139, 255, 195, 181, 181, 255, 138, 244, 16, 255,
+                 176, 202, 127, 255, 191, 214, 139, 255, 138, 244, 16, 255, 138, 244, 16, 255,
+                 157, 223, 70, 255, 138, 244, 16, 255, 171, 228, 165, 255, 176, 202, 127, 255,
+                 176, 202, 127, 255, 138, 244, 16, 255, 151, 241, 191, 255, 211, 201, 113, 255],
+            ),
+            (
+                3,
+                [0xF8, 0x9B, 0x20, 0x27, 0xFF, 0xCB, 0xD5, 0x36, 0x03, 0x69, 0x53, 0x15, 0xA9, 0x55, 0x7C, 0x9F],
+                [76, 94, 128, 255, 136, 214, 140, 255, 62, 93, 120, 255, 32, 92, 104, 255,
+                 46, 93, 112, 255, 195, 209, 111, 255, 46, 93, 112, 255, 76, 94, 128, 255,
+                 46, 93, 112, 255, 252, 204, 84, 255, 252, 204, 84, 255, 195, 209, 111, 255,
+                 32, 92, 104, 255, 252, 204, 84, 255, 79, 219, 167, 255, 136, 214, 140, 255],
+            ),
+            (
+                4,
+                [0x70, 0x33, 0x02, 0x36, 0x5E, 0x69, 0xD8, 0x1E, 0xC0, 0x7B, 0x47, 0xCA, 0x67, 0xE2, 0x09, 0x53],
+                [156, 0, 97, 24, 140, 99, 150, 123, 145, 67, 132, 91, 151, 32, 59, 56,
+                 140, 99, 77, 123, 140, 99, 24, 123, 156, 0, 132, 24, 156, 0, 97, 24,
+                 156, 0, 115, 24, 156, 0, 77, 24, 145, 67, 24, 91, 140, 99, 77, 123,
+                 151, 32, 150, 56, 140, 99, 42, 123, 140, 99, 77, 123, 145, 67, 115, 91],
+            ),
+            (
+                4,
+                [0x70, 0x32, 0xFA, 0x0D, 0x5F, 0xCE, 0xEF, 0x00, 0xD5, 0x5E, 0x32, 0xE6, 0x44, 0xA2, 0x4A, 0xB6],
+                [145, 239, 233, 129, 145, 239, 241, 129, 140, 222, 231, 123, 145, 239, 236, 129,
+                 148, 247, 241, 132, 148, 247, 233, 132, 148, 247, 233, 132, 143, 230, 234, 126,
+                 143, 230, 234, 126, 143, 230, 238, 126, 143, 230, 234, 126, 145, 239, 240, 129,
+                 140, 222, 238, 123, 140, 222, 238, 123, 143, 230, 240, 126, 148, 247, 240, 132],
+            ),
+            (
+                4,
+                [0x90, 0x9A, 0x77, 0xBF, 0x8E, 0x9B, 0xAB, 0x92, 0x40, 0x54, 0x80, 0x7B, 0x7E, 0x73, 0x57, 0x1D],
+                [214, 239, 90, 186, 214, 239, 90, 201, 229, 246, 62, 201, 226, 245, 66, 201,
+                 231, 247, 57, 201, 224, 244, 71, 216, 231, 247, 57, 186, 221, 242, 76, 201,
+                 221, 242, 76, 186, 229, 246, 62, 186, 226, 245, 66, 216, 221, 242, 76, 186,
+                 226, 245, 66, 216, 219, 241, 81, 216, 231, 247, 57, 216, 214, 239, 90, 186],
+            ),
+            (
+                5,
+                [0x60, 0x7E, 0xE1, 0xF3, 0x6C, 0x79, 0x22, 0xAD, 0x52, 0x02, 0xCB, 0xC5, 0xB4, 0xAD, 0x1C, 0x67],
+                [72, 159, 44, 253, 104, 191, 121, 172, 171, 191, 121, 172, 139, 159, 44, 253,
+                 104, 175, 82, 214, 171, 159, 44, 253, 139, 159, 44, 253, 139, 191, 121, 172,
+                 72, 175, 82, 214, 171, 175, 82, 214, 104, 191, 121, 172, 72, 207, 159, 133,
+                 171, 191, 121, 172, 104, 159, 44, 253, 139, 191, 121, 172, 104, 175, 82, 214],
+            ),
+            (
+                5,
+                [0xE0, 0xAB, 0x13, 0x22, 0xF3, 0x71, 0x02, 0x05, 0xD6, 0xA7, 0x22, 0x26, 0x85, 0x21, 0x66, 0x44],
+                [83, 27, 64, 93, 81, 39, 85, 126, 81, 39, 64, 126, 78, 50, 108, 157,
+                 78, 50, 85, 157, 86, 16, 64, 62, 83, 27, 108, 93, 83, 27, 64, 93,
+                 83, 27, 108, 93, 86, 16, 85, 62, 83, 27, 108, 93, 86, 16, 85, 62,
+                 78, 50, 64, 157, 86, 16, 85, 62, 83, 27, 64, 93, 81, 39, 85, 126],
+            ),
+            (
+                5,
+                [0xE0, 0x99, 0x49, 0x32, 0x6A, 0xBA, 0xCC, 0x1A, 0x5B, 0xD5, 0xE4, 0x6C, 0xD7, 0xF6, 0x84, 0x66],
+                [50, 147, 185, 76, 38, 163, 185, 46, 42, 158, 185, 56, 42, 158, 198, 56,
+                 42, 158, 192, 56, 42, 158, 185, 56, 42, 158, 198, 56, 46, 152, 198, 66,
+                 42, 158, 179, 56, 50, 147, 185, 76, 38, 163, 179, 46, 46, 152, 192, 66,
+                 42, 158, 192, 56, 46, 152, 185, 66, 38, 163, 192, 46, 42, 158, 185, 56],
+            ),
+            (
+                6,
+                [0xC0, 0xFA, 0xA1, 0x42, 0x43, 0xD3, 0xE8, 0x87, 0x1D, 0x34, 0x1F, 0x89, 0x0F, 0xA6, 0xF1, 0xF6],
+                [146, 68, 167, 144, 221, 47, 203, 219, 177, 59, 181, 175, 190, 56, 188, 189,
+                 15, 105, 105, 15, 221, 47, 203, 219, 104, 80, 147, 104, 118, 76, 154, 117,
+                 15, 105, 105, 15, 235, 43, 209, 233, 146, 68, 167, 144, 87, 85, 139, 87,
+                 221, 47, 203, 219, 15, 105, 105, 15, 146, 68, 167, 144, 15, 105, 105, 15],
+            ),
+            (
+                6,
+                [0x40, 0x78, 0xD8, 0xFC, 0x17, 0x62, 0xE5, 0x8F, 0x04, 0xA9, 0xE7, 0x92, 0x56, 0xD1, 0x9C, 0xA2],
+                [221, 212, 139, 201, 225, 205, 133, 229, 207, 234, 159, 111, 204, 238, 162, 95,
+                 210, 228, 153, 136, 196, 251, 173, 42, 221, 212, 139, 201, 207, 234, 159, 111,
+                 212, 225, 150, 148, 215, 221, 147, 164, 223, 208, 136, 217, 198, 247, 170, 58,
+                 200, 244, 167, 70, 207, 234, 159, 111, 221, 212, 139, 201, 204, 238, 162, 95],
+            ),
+            (
+                6,
+                [0xC0, 0x5D, 0x48, 0x65, 0x02, 0x53, 0xDF, 0x9A, 0x90, 0x34, 0x57, 0xB5, 0x86, 0xB4, 0x8B, 0x5B],
+                [119, 85, 193, 223, 88, 80, 178, 121, 105, 83, 186, 178, 108, 83, 188, 188,
+                 94, 81, 181, 143, 102, 82, 185, 167, 102, 82, 185, 167, 80, 78, 175, 97,
+                 97, 81, 183, 154, 91, 80, 180, 132, 105, 83, 186, 178, 80, 78, 175, 97,
+                 80, 78, 175, 97, 91, 80, 180, 132, 80, 78, 175, 97, 102, 82, 185, 167],
+            ),
+            (
+                7,
+                [0x80, 0x91, 0xB2, 0x72, 0xDD, 0x22, 0x89, 0xCE, 0xCE, 0x6A, 0x2A, 0xE4, 0xAF, 0x41, 0xB4, 0x8E],
+                [117, 142, 212, 199, 131, 113, 138, 63, 131, 113, 138, 63, 112, 73, 161, 107,
+                 117, 142, 212, 199, 85, 190, 215, 215, 85, 190, 215, 215, 131, 113, 138, 63,
+                 85, 190, 215, 215, 117, 142, 212, 199, 182, 44, 207, 166, 150, 92, 210, 182,
+                 150, 92, 210, 182, 182, 44, 207, 166, 85, 190, 215, 215, 150, 92, 210, 182],
+            ),
+            (
+                7,
+                [0x80, 0xB4, 0xC5, 0x4D, 0xEC, 0xF1, 0xC1, 0x92, 0x28, 0xCE, 0x7A, 0xF7, 0x59, 0x0C, 0xEF, 0xB5],
+                [182, 223, 93, 158, 16, 0, 138, 219, 47, 84, 115, 209, 182, 223, 93, 158,
+                 47, 84, 115, 209, 78, 171, 92, 200, 182, 223, 93, 158, 193, 92, 131, 169,
+                 16, 0, 138, 219, 188, 159, 112, 163, 199, 28, 150, 174, 16, 0, 138, 219,
+                 193, 92, 131, 169, 193, 92, 131, 169, 78, 171, 92, 200, 78, 171, 92, 200],
+            ),
+            (
+                7,
+                [0x80, 0xBE, 0xD9, 0xD9, 0x3A, 0x6A, 0xD8, 0x45, 0x59, 0xCF, 0xA9, 0x0A, 0xD1, 0xD4, 0x6E, 0x4A],
+                [48, 113, 186, 154, 163, 146, 105, 154, 207, 52, 207, 85, 219, 162, 65, 154,
+                 48, 113, 186, 154, 104, 129, 146, 154, 197, 67, 208, 70, 219, 162, 65, 154,
+                 188, 82, 210, 55, 178, 97, 211, 40, 188, 82, 210, 55, 104, 129, 146, 154,
+                 188, 82, 210, 55, 188, 82, 210, 55, 207, 52, 207, 85, 104, 129, 146, 154],
+            ),
+        ];
+        for (mode, block, expected) in vectors {
+            let mut out = [0u8; 64];
+            decode_bc7(&block, 4, 4, &mut out);
+            assert_eq!(out, expected, "bc7 mode {mode}");
+        }
     }
 }
