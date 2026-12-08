@@ -302,8 +302,13 @@ scene run in **7.7 ms/frame (129 FPS)** in the latest run, against the software
 reference's **24.0 ms/frame (41.7 FPS)** (**3x**). The GPU lighting buffer
 matches the software GGX reference (with the same point and spot lights) with a
 **mean absolute error of 0.1076** over 104,402 covered pixels (asserted
-tolerance 0.12), so the two paths shade equivalently. The software rasterizer
-remains the reference implementation.
+tolerance 0.12), so the two paths shade equivalently. Isolating the residual:
+zeroing the spot intensity lowers MAE to 0.0403, so the spot stage accounts for
+most of the difference, and the environment term adds about 0.009 over the 0.031
+directional+point baseline. The exact cause of the spot-stage difference is not
+yet established. Point and spot shadow maps are not implemented (only the
+directional light casts shadows). The software rasterizer remains the reference
+implementation.
 
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
 shadow map, pure CPU software rendering): shadow **4.2 ms**, geometry **4.6 ms**,
