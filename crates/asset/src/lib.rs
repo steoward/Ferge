@@ -22,6 +22,7 @@ pub mod rage;
 pub mod rage_bridge;
 pub mod gta;
 pub mod ped_assembler;
+pub mod ptfx;
 pub mod smart_streamer;
 pub mod texture;
 pub mod vfs;
@@ -61,6 +62,10 @@ pub use rage::{
     scan_facial_targets,
 };
 pub use rage_bridge::{rage_skeleton, rage_skin, skin_is_normalised, skin_weight_total};
+pub use ptfx::{
+    detect_keyframe_runs, scan_ptfx_name_pool, PtfxDictionary, PtfxEffect, PtfxEmitter,
+    PtfxError, PtfxKeyframe, PtfxRule,
+};
 pub use texture::{
     TextureRgba, generate_and_save_all_textures,
     generate_highway_asphalt_2048, generate_jersey_barrier_1024,
