@@ -7,11 +7,23 @@
 //! - Operates purely on binary specifications without reverse-engineered Rockstar code or proprietary assets.
 //! - Reads local user archives on the fly from disk for educational and benchmarking purposes.
 //! - Provides synthetic RPF generation for headless CI environments.
+//!
+//! Resource entries are decoded through [`crate::rage::RageImage`]: the
+//! in-archive 16-byte prefix is skipped, the RSC7 header is rebuilt from the
+//! TOC system/graphics flag words, and the DEFLATE body is inflated with the
+//! same bounded inflater used for loose resources. Binaries keep their raw
+//! byte APIs.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+
+use crate::rage::{
+    RageError, RageHeader, RageImage, MAX_RESOURCE_IMAGE_SIZE, RSC7_HEADER_SIZE, RSC7_MAGIC,
+    RSC7_VERSION_BOUNDS, RSC7_VERSION_DRAWABLE, RSC7_VERSION_DRAWABLE_DICT, RSC7_VERSION_FRAGMENT,
+    RSC7_VERSION_TEXTURE_DICT,
+};
 
 /// RPF Magic Number for version 7 (`RPF7` in ASCII, little-endian: 0x52504637).
 pub const RPF7_MAGIC: u32 = 0x52504637;
@@ -59,11 +71,19 @@ pub enum RpfError {
     InvalidTOC(String),
     EntryNotFound(String),
     DecompressionFailed(String),
+    /// A resource entry could not be decoded into a RAGE image.
+    Resource(RageError),
 }
 
 impl From<std::io::Error> for RpfError {
     fn from(err: std::io::Error) -> Self {
         RpfError::Io(err)
+    }
+}
+
+impl From<RageError> for RpfError {
+    fn from(err: RageError) -> Self {
+        RpfError::Resource(err)
     }
 }
 
@@ -76,6 +96,7 @@ impl std::fmt::Display for RpfError {
             RpfError::InvalidTOC(msg) => write!(f, "Corrupted RPF Table of Contents: {}", msg),
             RpfError::EntryNotFound(path) => write!(f, "RPF entry not found: {}", path),
             RpfError::DecompressionFailed(msg) => write!(f, "RPF decompression failed: {}", msg),
+            RpfError::Resource(e) => write!(f, "RPF resource decode failed: {}", e),
         }
     }
 }
@@ -132,6 +153,39 @@ pub struct RpfResourceFileEntry {
     pub system_flags: u32,
     pub graphics_flags: u32,
     pub virtual_path: String,
+}
+
+impl RpfResourceFileEntry {
+    /// Reconstructs the RSC7 header that this TOC entry describes.
+    ///
+    /// The RPF TOC stores the system and graphics flag words but not the
+    /// resource version, and the 16-byte prefix in front of an in-archive
+    /// payload is not a plaintext RSC7 header (`docs/re/format-gaps.md` §0.3),
+    /// so the version is inferred from the file extension (0 when unknown).
+    pub fn rsc7_header(&self) -> RageHeader {
+        RageHeader {
+            magic: RSC7_MAGIC,
+            version: resource_version_from_name(&self.name),
+            system_flags: self.system_flags,
+            graphics_flags: self.graphics_flags,
+        }
+    }
+}
+
+/// Best-effort RSC7 resource version for a file name.
+///
+/// Only the extension is consulted: the archive TOC does not carry the
+/// version. Unknown extensions report 0 rather than a guessed version.
+fn resource_version_from_name(name: &str) -> u32 {
+    let lower = name.to_ascii_lowercase();
+    match lower.rsplit('.').next().unwrap_or("") {
+        "ydr" => RSC7_VERSION_DRAWABLE,
+        "ydd" => RSC7_VERSION_DRAWABLE_DICT,
+        "yft" => RSC7_VERSION_FRAGMENT,
+        "ytd" => RSC7_VERSION_TEXTURE_DICT,
+        "ybn" => RSC7_VERSION_BOUNDS,
+        _ => 0,
+    }
 }
 
 /// Single item within the RPF virtual filesystem.
@@ -374,19 +428,28 @@ impl<R: Read + Seek> RpfArchive<R> {
         self.path_map.get(&normalized).map(|&idx| &self.entries[idx])
     }
 
+    /// Clones the entry at `path` so the archive can be borrowed mutably next.
+    fn lookup(&self, path: &str) -> Result<RpfEntry, RpfError> {
+        let normalized = path.replace('\\', "/").to_ascii_lowercase();
+        self.path_map
+            .get(&normalized)
+            .map(|&idx| self.entries[idx].clone())
+            .ok_or_else(|| RpfError::EntryNotFound(path.to_string()))
+    }
+
     /// Reads raw byte slice of an entry directly by virtual path.
     pub fn read_raw_by_path(&mut self, path: &str) -> Result<Vec<u8>, RpfError> {
-        let normalized = path.replace('\\', "/").to_ascii_lowercase();
-        let idx = *self.path_map.get(&normalized).ok_or_else(|| RpfError::EntryNotFound(path.to_string()))?;
-        let entry = self.entries[idx].clone();
+        let entry = self.lookup(path)?;
         self.read_entry_raw(&entry)
     }
 
     /// Reads and decompresses file entry directly by virtual path.
+    ///
+    /// Resource entries are decoded into their RAGE memory image; use
+    /// [`RpfArchive::read_resource_image_by_path`] when the RSC7 header is
+    /// needed as well.
     pub fn read_decompressed_by_path(&mut self, path: &str) -> Result<Vec<u8>, RpfError> {
-        let normalized = path.replace('\\', "/").to_ascii_lowercase();
-        let idx = *self.path_map.get(&normalized).ok_or_else(|| RpfError::EntryNotFound(path.to_string()))?;
-        let entry = self.entries[idx].clone();
+        let entry = self.lookup(path)?;
         self.read_entry_decompressed(&entry)
     }
 
@@ -412,6 +475,9 @@ impl<R: Read + Seek> RpfArchive<R> {
     }
 
     /// Reads and decompresses file entry bytes if compressed.
+    ///
+    /// Resource entries are decoded into their RAGE memory image; see
+    /// [`RpfArchive::read_resource_image`] for the header as well.
     pub fn read_entry_decompressed(&mut self, entry: &RpfEntry) -> Result<Vec<u8>, RpfError> {
         match entry {
             RpfEntry::Directory(_) => Err(RpfError::InvalidTOC("Cannot decompress directory".into())),
@@ -431,10 +497,94 @@ impl<R: Read + Seek> RpfArchive<R> {
                     Ok(raw)
                 }
             }
-            RpfEntry::ResourceFile(_) => {
-                // For resource files, return raw chunk (system + graphics segments)
-                self.read_entry_raw(entry)
+            RpfEntry::ResourceFile(res) => {
+                // RPF-resident resources are decoded from the TOC flags and the
+                // DEFLATE stream that follows the opaque 16-byte prefix.
+                Ok(self.read_resource_image(res)?.image)
             }
+        }
+    }
+
+    /// Rejects archives whose payloads are encrypted.
+    ///
+    /// AES/NG archives cannot be decoded without the archive key, so resource
+    /// reads fail loudly instead of inflating ciphertext into garbage.
+    fn ensure_unencrypted(&self) -> Result<(), RpfError> {
+        if self.encryption.is_unencrypted() {
+            Ok(())
+        } else {
+            Err(RpfError::UnsupportedEncryption(self.encryption))
+        }
+    }
+
+    /// Decodes an RPF-resident resource into a [`RageImage`].
+    ///
+    /// The RPF TOC carries the system/graphics flag words, so the RSC7 header
+    /// is rebuilt from them, and the DEFLATE body starts 16 bytes into the
+    /// stored payload. The decompressed image is capped at
+    /// [`MAX_RESOURCE_IMAGE_SIZE`] by the RAGE inflater.
+    pub fn read_resource_image(
+        &mut self,
+        entry: &RpfResourceFileEntry,
+    ) -> Result<RageImage, RpfError> {
+        self.read_resource_image_with_limit(entry, MAX_RESOURCE_IMAGE_SIZE)
+    }
+
+    /// Decodes an RPF-resident resource, rejecting images larger than
+    /// `max_image_size` bytes.
+    ///
+    /// The limit is enforced while inflating (see [`RageImage::decode_with_limit`]),
+    /// so a decompression bomb is rejected without allocating past the cap.
+    pub fn read_resource_image_with_limit(
+        &mut self,
+        entry: &RpfResourceFileEntry,
+        max_image_size: usize,
+    ) -> Result<RageImage, RpfError> {
+        self.ensure_unencrypted()?;
+
+        let stored_size = entry.file_size as usize;
+        if stored_size < RSC7_HEADER_SIZE {
+            return Err(RpfError::Resource(RageError::Truncated {
+                need: RSC7_HEADER_SIZE,
+                have: stored_size,
+            }));
+        }
+        // An RSC7 allocation always reserves at least one page in one of the
+        // two segments; both words zero means the TOC entry is malformed.
+        if entry.system_flags == 0 && entry.graphics_flags == 0 {
+            return Err(RpfError::Resource(RageError::Malformed(
+                "resource entry carries zero system and graphics flags",
+            )));
+        }
+
+        let header = entry.rsc7_header();
+        let mut container = vec![0u8; stored_size];
+        container[0..4].copy_from_slice(&header.magic.to_le_bytes());
+        container[4..8].copy_from_slice(&header.version.to_le_bytes());
+        container[8..12].copy_from_slice(&header.system_flags.to_le_bytes());
+        container[12..16].copy_from_slice(&header.graphics_flags.to_le_bytes());
+
+        // The 16-byte prefix is opaque metadata, not an RSC7 header; the
+        // DEFLATE stream starts right after it.
+        self.reader
+            .seek(SeekFrom::Start(entry.file_offset + RSC7_HEADER_SIZE as u64))?;
+        self.reader
+            .read_exact(&mut container[RSC7_HEADER_SIZE..])?;
+
+        RageImage::decode_with_limit(&container, max_image_size).map_err(RpfError::Resource)
+    }
+
+    /// Decodes a resource entry by its virtual hierarchy path.
+    pub fn read_resource_image_by_path(&mut self, path: &str) -> Result<RageImage, RpfError> {
+        // Check encryption before the lookup: the TOC of an AES/NG archive may
+        // itself be ciphertext, so a path miss must not mask the real reason.
+        self.ensure_unencrypted()?;
+        match self.lookup(path)? {
+            RpfEntry::ResourceFile(res) => self.read_resource_image(&res),
+            other => Err(RpfError::InvalidTOC(format!(
+                "entry '{}' is not a RAGE resource file",
+                other.virtual_path()
+            ))),
         }
     }
 
@@ -556,9 +706,141 @@ pub fn create_synthetic_rpf(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
     out
 }
 
+/// One resource entry for [`create_synthetic_resource_rpf`].
+#[derive(Debug, Clone, Copy)]
+pub struct SyntheticResourceEntry<'a> {
+    /// File name (the synthetic archive has a flat root).
+    pub name: &'a str,
+    /// TOC system-segment flag word.
+    pub system_flags: u32,
+    /// TOC graphics-segment flag word.
+    pub graphics_flags: u32,
+    /// Uncompressed RAGE memory image (must be page aligned to decode).
+    pub image: &'a [u8],
+}
+
+/// Creates a synthetic RPF7 archive holding RAGE resource entries.
+///
+/// Each entry is stored the way GTA V stores resources: an opaque 16-byte
+/// prefix followed by the raw-DEFLATE stream of the image, with the system and
+/// graphics flag words in the TOC entry. The prefix is zero-filled here; real
+/// archives put unestablished metadata in it (`docs/re/format-gaps.md` §0.3).
+pub fn create_synthetic_resource_rpf(entries: &[SyntheticResourceEntry<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    let entry_count = (1 + entries.len()) as u32; // 1 root directory + files
+    let mut names_table = Vec::new();
+    let mut name_offsets = Vec::new();
+
+    // Root directory name is empty string at offset 0.
+    names_table.push(0u8);
+
+    for entry in entries {
+        name_offsets.push(names_table.len() as u32);
+        names_table.extend_from_slice(entry.name.as_bytes());
+        names_table.push(0u8); // null terminator
+    }
+
+    let names_len = names_table.len() as u32;
+
+    // Build header (16 bytes).
+    out.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&names_len.to_le_bytes());
+    out.extend_from_slice(&RPF7_OPEN_ENCRYPTION.to_le_bytes());
+
+    let header_and_toc_size = 16 + (entry_count as usize * 16) + names_len as usize;
+    let aligned_first_payload =
+        header_and_toc_size.div_ceil(RPF7_SECTOR_SIZE as usize) * (RPF7_SECTOR_SIZE as usize);
+
+    let mut current_offset = aligned_first_payload as u64;
+    let mut file_entries_meta = Vec::new();
+    let mut payloads = Vec::new();
+
+    for (i, entry) in entries.iter().enumerate() {
+        let compressed = miniz_oxide::deflate::compress_to_vec(entry.image, 6);
+        let mut stored_bytes = Vec::with_capacity(RSC7_HEADER_SIZE + compressed.len());
+        stored_bytes.extend_from_slice(&[0u8; RSC7_HEADER_SIZE]);
+        stored_bytes.extend_from_slice(&compressed);
+
+        let sector_off = current_offset / RPF7_SECTOR_SIZE;
+        file_entries_meta.push((
+            name_offsets[i],
+            sector_off,
+            stored_bytes.len() as u32,
+            entry.system_flags,
+            entry.graphics_flags,
+        ));
+
+        let aligned_len =
+            stored_bytes.len().div_ceil(RPF7_SECTOR_SIZE as usize) * (RPF7_SECTOR_SIZE as usize);
+        stored_bytes.resize(aligned_len, 0u8);
+
+        current_offset += aligned_len as u64;
+        payloads.push(stored_bytes);
+    }
+
+    // TOC entry 0: root directory.
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&RPF7_DIRECTORY_IDENT.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // start_idx
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes()); // count
+
+    // TOC entries 1..N: resource files.
+    for (name_off, sector_off, file_size, system_flags, graphics_flags) in file_entries_meta {
+        out.extend_from_slice(&(name_off as u16).to_le_bytes());
+        let size = file_size.to_le_bytes();
+        out.extend_from_slice(&size[..3]);
+        // Bit 23 of the offset field marks the entry as a resource; the
+        // reader masks it off before scaling the sector offset.
+        let sector = ((sector_off as u32) | 0x800000).to_le_bytes();
+        out.extend_from_slice(&sector[..3]);
+        out.extend_from_slice(&system_flags.to_le_bytes());
+        out.extend_from_slice(&graphics_flags.to_le_bytes());
+    }
+
+    out.extend_from_slice(&names_table);
+
+    while out.len() < aligned_first_payload {
+        out.push(0u8);
+    }
+
+    for payload in payloads {
+        out.extend_from_slice(&payload);
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rage::RAGE_PAGE_SIZE;
+
+    fn repo_asset(relative: &str) -> Option<std::path::PathBuf> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(relative);
+        path.exists().then_some(path)
+    }
+
+    fn synthetic_resource_archive(encryption_word: u32) -> Vec<u8> {
+        let image = vec![0x5Au8; 2 * RAGE_PAGE_SIZE];
+        let mut bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "va_test.ycd",
+            system_flags: 0x20020000,
+            graphics_flags: 0xE0000000,
+            image: &image,
+        }]);
+        bytes[12..16].copy_from_slice(&encryption_word.to_le_bytes());
+        bytes
+    }
+
+    /// Byte offset of the first file payload: entry 0 is the root directory,
+    /// entry 1 starts at byte 32 and stores its sector offset at bytes 5..8.
+    fn first_resource_payload_offset(archive: &[u8]) -> usize {
+        let entry = &archive[32..48];
+        let raw = (entry[5] as u64) | ((entry[6] as u64) << 8) | ((entry[7] as u64) << 16);
+        ((raw & 0x7FFFFF) * RPF7_SECTOR_SIZE) as usize
+    }
 
     #[test]
     fn test_synthetic_rpf_generation_and_reading() {
@@ -591,23 +873,261 @@ mod tests {
     }
 
     #[test]
+    fn test_resource_header_is_built_from_toc_flags() {
+        let entry = RpfResourceFileEntry {
+            name: "adder.yft".into(),
+            name_offset: 0,
+            file_offset: 0,
+            file_size: 0,
+            system_flags: 0xA01612A3,
+            graphics_flags: 0x20000000,
+            virtual_path: "adder.yft".into(),
+        };
+
+        let header = entry.rsc7_header();
+        assert_eq!(header.magic, RSC7_MAGIC);
+        assert_eq!(header.version, RSC7_VERSION_FRAGMENT);
+        assert_eq!(header.system_flags, 0xA01612A3);
+        assert_eq!(header.graphics_flags, 0x20000000);
+
+        let unknown_extension = RpfResourceFileEntry {
+            name: "clip.bin".into(),
+            ..entry
+        };
+        assert_eq!(unknown_extension.rsc7_header().version, 0);
+    }
+
+    #[test]
+    fn test_synthetic_resource_rpf_decodes_to_page_aligned_image() {
+        let image: Vec<u8> = (0..8 * 1024).map(|i| (i % 251) as u8).collect();
+        let archive_bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "va_test.ycd",
+            system_flags: 0x20020000,
+            graphics_flags: 0xE0000000,
+            image: &image,
+        }]);
+
+        let mut archive =
+            RpfArchive::from_bytes(archive_bytes).expect("Failed to parse synthetic resource RPF");
+        assert_eq!(archive.total_files(), 1);
+        assert_eq!(archive.encryption(), RpfEncryption::Open);
+
+        let decoded = archive
+            .read_resource_image_by_path("va_test.ycd")
+            .expect("Failed to decode resource entry");
+        assert_eq!(decoded.image, image);
+        assert_eq!(decoded.image.len() % RAGE_PAGE_SIZE, 0);
+        assert_eq!(decoded.header.magic, RSC7_MAGIC);
+        assert_eq!(decoded.header.system_flags, 0x20020000);
+        assert_eq!(decoded.header.graphics_flags, 0xE0000000);
+
+        // The generic decompressed reader now returns the image itself for
+        // resource entries instead of the raw stored chunk.
+        let decompressed = archive
+            .read_decompressed_by_path("va_test.ycd")
+            .expect("Failed to read decompressed resource");
+        assert_eq!(decompressed, image);
+    }
+
+    #[test]
+    fn test_resource_entry_with_zero_flags_is_rejected() {
+        let image = vec![0u8; RAGE_PAGE_SIZE];
+        let bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "zero.ycd",
+            system_flags: 0,
+            graphics_flags: 0,
+            image: &image,
+        }]);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("Failed to parse synthetic RPF");
+
+        let err = archive
+            .read_resource_image_by_path("zero.ycd")
+            .expect_err("zero flag words must be rejected");
+        assert!(matches!(err, RpfError::Resource(RageError::Malformed(_))));
+    }
+
+    #[test]
+    fn test_truncated_resource_payload_is_a_typed_error() {
+        let image = vec![0u8; RAGE_PAGE_SIZE];
+        let mut bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "trunc.ycd",
+            system_flags: 0x20020000,
+            graphics_flags: 0xE0000000,
+            image: &image,
+        }]);
+        // Entry 1 starts at byte 32; its 24-bit on-disk size is at bytes 2..5.
+        // Shrink it below the 16-byte in-archive prefix.
+        bytes[34] = 8;
+        bytes[35] = 0;
+        bytes[36] = 0;
+
+        let mut archive = RpfArchive::from_bytes(bytes).expect("Failed to parse synthetic RPF");
+        let err = archive
+            .read_resource_image_by_path("trunc.ycd")
+            .expect_err("truncated payload must be rejected");
+        assert!(matches!(
+            err,
+            RpfError::Resource(RageError::Truncated {
+                need: RSC7_HEADER_SIZE,
+                have: 8
+            })
+        ));
+    }
+
+    #[test]
+    fn test_corrupt_resource_payload_is_a_typed_error() {
+        let image = vec![0u8; RAGE_PAGE_SIZE];
+        let mut bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "corrupt.ycd",
+            system_flags: 0x20020000,
+            graphics_flags: 0xE0000000,
+            image: &image,
+        }]);
+        let payload = first_resource_payload_offset(&bytes);
+        for byte in &mut bytes[payload + RSC7_HEADER_SIZE..payload + RSC7_HEADER_SIZE + 32] {
+            *byte = 0xFF;
+        }
+
+        let mut archive = RpfArchive::from_bytes(bytes).expect("Failed to parse synthetic RPF");
+        let err = archive
+            .read_resource_image_by_path("corrupt.ycd")
+            .expect_err("corrupt DEFLATE body must be rejected");
+        assert!(matches!(err, RpfError::Resource(RageError::Inflate(_))));
+    }
+
+    #[test]
+    fn test_resource_decompression_bomb_is_capped() {
+        // 1 MiB of zeros compresses to a few hundred bytes.
+        let image = vec![0u8; 1024 * 1024];
+        let bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "bomb.ycd",
+            system_flags: 0x20040000,
+            graphics_flags: 0xE0000000,
+            image: &image,
+        }]);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("Failed to parse synthetic RPF");
+        let entry = match archive.get_entry("bomb.ycd").expect("entry missing").clone() {
+            RpfEntry::ResourceFile(res) => res,
+            other => panic!("expected a resource entry, got {other:?}"),
+        };
+
+        let err = archive
+            .read_resource_image_with_limit(&entry, RAGE_PAGE_SIZE)
+            .expect_err("decompression bomb must be capped");
+        assert!(matches!(
+            err,
+            RpfError::Resource(RageError::TooLarge {
+                limit: RAGE_PAGE_SIZE
+            })
+        ));
+    }
+
+    #[test]
+    fn test_resource_read_rejects_encrypted_archive() {
+        for encryption_word in [0x0FEFFFFF_u32, 0x0FFFFFFF, 0xDEAD_BEEF] {
+            let bytes = synthetic_resource_archive(encryption_word);
+            let mut archive =
+                RpfArchive::from_bytes(bytes).expect("TOC is plaintext in this synthetic archive");
+            let expected = archive.encryption();
+            assert!(!expected.is_unencrypted());
+
+            let err = archive
+                .read_resource_image_by_path("va_test.ycd")
+                .expect_err("encrypted archive must be rejected");
+            match err {
+                RpfError::UnsupportedEncryption(enc) => assert_eq!(enc, expected),
+                other => panic!("expected UnsupportedEncryption, got {other:?}"),
+            }
+
+            // The encryption check runs before the lookup, so even an
+            // unresolvable path reports the real blocker.
+            let err = archive
+                .read_resource_image_by_path("does_not_exist.ycd")
+                .expect_err("encrypted archive must be rejected before lookup");
+            assert!(matches!(err, RpfError::UnsupportedEncryption(_)));
+        }
+    }
+
+    #[test]
     fn test_local_gta5_rpf_inspection_if_available() {
         let gta5_rpf_path = Path::new(r"D:\Games\Grand Theft Auto V\mods\x64e.rpf");
-        if gta5_rpf_path.exists() {
-            let archive = RpfArchive::open(gta5_rpf_path).expect("Failed to open local GTA 5 x64e.rpf");
-            println!(
-                "Local GTA 5 x64e.rpf verified: {} files, {} folders, encryption={:?}",
-                archive.total_files(),
-                archive.total_directories(),
-                archive.encryption()
-            );
-            assert!(archive.total_files() > 10);
-            let entry = archive.get_entry("levels/gta5/vehicles.rpf");
-            assert!(entry.is_some());
-            let mut archive_mut = archive;
-            let veh_bytes = archive_mut.read_decompressed_by_path("levels/gta5/vehicles.rpf").expect("Failed to read vehicles.rpf");
-            let inner_archive = RpfArchive::from_bytes(veh_bytes).expect("Failed to parse inner vehicles.rpf");
-            assert_eq!(inner_archive.total_files(), 1118);
+        if !gta5_rpf_path.exists() {
+            println!("GTA 5 x64e.rpf not found, skipping.");
+            return;
         }
+
+        let archive = RpfArchive::open(gta5_rpf_path).expect("Failed to open local GTA 5 x64e.rpf");
+        println!(
+            "Local GTA 5 x64e.rpf verified: {} files, {} folders, encryption={:?}",
+            archive.total_files(),
+            archive.total_directories(),
+            archive.encryption()
+        );
+        assert!(archive.total_files() > 10);
+        let entry = archive.get_entry("levels/gta5/vehicles.rpf");
+        assert!(entry.is_some());
+        let mut archive_mut = archive;
+        let veh_bytes = archive_mut
+            .read_decompressed_by_path("levels/gta5/vehicles.rpf")
+            .expect("Failed to read vehicles.rpf");
+        let mut inner_archive =
+            RpfArchive::from_bytes(veh_bytes).expect("Failed to parse inner vehicles.rpf");
+        assert_eq!(inner_archive.total_files(), 1118);
+
+        if !inner_archive.encryption().is_unencrypted() {
+            println!("inner vehicles.rpf is encrypted, skipping resource decode.");
+            return;
+        }
+
+        // RPF-resident resources decode to page-aligned images; their header
+        // flags come from the TOC entry.
+        let clips: Vec<RpfResourceFileEntry> = inner_archive
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                RpfEntry::ResourceFile(res)
+                    if res.name.to_ascii_lowercase().ends_with(".ycd") =>
+                {
+                    Some(res.clone())
+                }
+                _ => None,
+            })
+            .take(3)
+            .collect();
+        assert!(!clips.is_empty(), "vehicles.rpf should contain .ycd resources");
+        for clip in &clips {
+            let image = inner_archive
+                .read_resource_image(clip)
+                .expect("Failed to decode RPF-resident .ycd");
+            assert_eq!(image.image.len() % RAGE_PAGE_SIZE, 0);
+            assert_eq!(image.header.system_flags, clip.system_flags);
+            assert_eq!(image.header.graphics_flags, clip.graphics_flags);
+        }
+
+        // The same asset also exists loose in the repository: both paths must
+        // produce the identical image.
+        let Some(loose_path) = repo_asset("game/assets/extracted/vehicles_loose/policeold1.yft")
+        else {
+            println!("loose policeold1.yft not found, skipping byte comparison.");
+            return;
+        };
+        let loose_bytes = std::fs::read(&loose_path).expect("Failed to read loose policeold1.yft");
+        let loose = RageImage::decode(&loose_bytes).expect("Failed to decode loose policeold1.yft");
+        let entry = inner_archive
+            .get_entry("policeold1.yft")
+            .expect("policeold1.yft missing from vehicles.rpf")
+            .clone();
+        let RpfEntry::ResourceFile(res) = entry else {
+            panic!("policeold1.yft is expected to be a resource entry");
+        };
+        let resident = inner_archive
+            .read_resource_image(&res)
+            .expect("Failed to decode RPF-resident policeold1.yft");
+
+        assert_eq!(resident.image.len() % RAGE_PAGE_SIZE, 0);
+        assert_eq!(resident.header.system_flags, loose.header.system_flags);
+        assert_eq!(resident.header.graphics_flags, loose.header.graphics_flags);
+        assert_eq!(resident.header.version, loose.header.version);
+        assert_eq!(resident.image, loose.image);
     }
 }
