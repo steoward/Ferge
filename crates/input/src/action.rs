@@ -31,6 +31,31 @@ pub enum Action {
     Custom(u32),
 }
 
+impl Action {
+    /// Returns the action that represents the opposite direction of this one,
+    /// if it has one. Used to cancel opposing inputs on an axis.
+    pub fn opposite(self) -> Option<Action> {
+        use Action::*;
+        Some(match self {
+            MoveForward => MoveBackward,
+            MoveBackward => MoveForward,
+            MoveLeft => MoveRight,
+            MoveRight => MoveLeft,
+            CameraUp => CameraDown,
+            CameraDown => CameraUp,
+            CameraLeft => CameraRight,
+            CameraRight => CameraLeft,
+            CameraZoomIn => CameraZoomOut,
+            CameraZoomOut => CameraZoomIn,
+            VehicleAccelerate => VehicleBrake,
+            VehicleBrake => VehicleAccelerate,
+            VehicleSteerLeft => VehicleSteerRight,
+            VehicleSteerRight => VehicleSteerLeft,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionState {
     Pressed,
@@ -164,7 +189,126 @@ impl ActionMap {
         self.bindings.values().map(|v| v.len()).sum()
     }
 
+    /// All bound key codes in ascending order.
+    ///
+    /// Device polling uses this instead of iterating the internal `HashMap`
+    /// directly so that action resolution is deterministic.
+    pub fn key_codes(&self) -> Vec<u32> {
+        let mut codes: Vec<u32> = self.bindings.keys().copied().collect();
+        codes.sort_unstable();
+        codes
+    }
+
     pub fn clear(&mut self) {
         self.bindings.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_codes_round_trip_for_every_variant() {
+        for code in 0..=90u32 {
+            let key = Key::from_key_code(code).expect("all enum codes should map back");
+            assert_eq!(key.key_code(), code);
+        }
+        assert_eq!(Key::from_key_code(91), None);
+        assert_eq!(Key::from_key_code(u32::MAX), None);
+    }
+
+    #[test]
+    fn action_map_supports_multiple_keys_per_action_and_multiple_actions_per_key() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Jump, Key::GamepadA));
+        map.bind(ActionBinding::new(Action::Interact, Key::Space));
+
+        assert_eq!(map.binding_count(), 3);
+        assert_eq!(map.get_bindings(Key::Space.key_code()).unwrap().len(), 2);
+        assert_eq!(map.get_bindings(Key::GamepadA.key_code()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn action_map_key_codes_are_sorted_and_unique() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::GamepadA));
+        map.bind(ActionBinding::new(Action::Jump, Key::A));
+        map.bind(ActionBinding::new(Action::Interact, Key::A));
+
+        assert_eq!(
+            map.key_codes(),
+            vec![Key::A.key_code(), Key::GamepadA.key_code()]
+        );
+    }
+
+    #[test]
+    fn action_map_unbind_removes_every_binding_for_a_key() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Interact, Key::Space));
+        map.bind(ActionBinding::new(Action::Jump, Key::GamepadA));
+
+        map.unbind_key(Key::Space);
+        assert_eq!(map.binding_count(), 1);
+        assert!(map.get_bindings(Key::Space.key_code()).is_none());
+        assert!(map.get_bindings(Key::GamepadA.key_code()).is_some());
+
+        map.unbind(Key::GamepadA.key_code());
+        assert_eq!(map.binding_count(), 0);
+    }
+
+    #[test]
+    fn action_map_clear_empties_everything() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.clear();
+        assert_eq!(map.binding_count(), 0);
+        assert!(map.key_codes().is_empty());
+    }
+
+    #[test]
+    fn opposite_actions_are_symmetric_and_custom_has_none() {
+        let directions = [
+            Action::MoveForward,
+            Action::MoveBackward,
+            Action::MoveLeft,
+            Action::MoveRight,
+            Action::CameraUp,
+            Action::CameraDown,
+            Action::CameraLeft,
+            Action::CameraRight,
+            Action::CameraZoomIn,
+            Action::CameraZoomOut,
+            Action::VehicleAccelerate,
+            Action::VehicleBrake,
+            Action::VehicleSteerLeft,
+            Action::VehicleSteerRight,
+        ];
+        for action in directions {
+            let opposite = action.opposite().expect("direction should have an opposite");
+            assert_ne!(opposite, action);
+            assert_eq!(opposite.opposite(), Some(action));
+        }
+        assert_eq!(Action::Jump.opposite(), None);
+        assert_eq!(Action::Custom(7).opposite(), None);
+    }
+
+    #[test]
+    fn binding_builder_sets_modifiers_and_dead_zone() {
+        let binding = ActionBinding::new(Action::Aim, Key::MouseRight)
+            .with_modifiers(Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: true,
+            })
+            .with_dead_zone(0.25);
+        assert_eq!(binding.action, Action::Aim);
+        assert_eq!(binding.key, Key::MouseRight);
+        assert!(binding.modifiers.shift);
+        assert!(!binding.modifiers.ctrl);
+        assert!(binding.modifiers.alt);
+        assert_eq!(binding.dead_zone, 0.25);
     }
 }
