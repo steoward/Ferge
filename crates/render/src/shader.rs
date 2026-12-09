@@ -650,6 +650,948 @@ void main() {
 }
 "#;
 
+// =============================================================================
+// GLSL interface validation
+//
+// The shaders in this crate are compiled by drivers at runtime, where a typo in
+// a uniform name or a legacy/interface mix-up silently turns into a no-op
+// uniform or a linker failure on one driver only. The validator below parses
+// the declared interface out of a GLSL source (without a GL context) and checks
+// the assumptions the renderer's VBO/attribute/uniform layout relies on.
+// =============================================================================
+
+/// Lowest GLSL version the renderer targets (`in`/`out` interface syntax).
+pub const MIN_SUPPORTED_GLSL_VERSION: u32 = 130;
+/// Highest GLSL version the validator understands.
+pub const MAX_SUPPORTED_GLSL_VERSION: u32 = 460;
+/// Vertex attribute slots assumed available by the VBO layout.
+pub const MAX_VERTEX_ATTRIBUTES: usize = 16;
+
+/// Profile named on the `#version` directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlslProfile {
+    /// No profile token (the default below version 150).
+    Unspecified,
+    Core,
+    Compatibility,
+    Es,
+}
+
+/// One vertex attribute discovered in a shader source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexAttribute {
+    pub name: String,
+    pub location: Option<u32>,
+}
+
+/// Interface declarations extracted from one GLSL source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlslInterface {
+    pub version: u32,
+    pub profile: GlslProfile,
+    /// Uniform base names (array elements collapse to the array name).
+    pub uniforms: Vec<String>,
+    pub vertex_attributes: Vec<VertexAttribute>,
+    /// Inputs received from the previous stage.
+    pub varyings_in: Vec<String>,
+    /// Outputs handed to the next stage.
+    pub varyings_out: Vec<String>,
+    /// User-defined fragment outputs (`out` declarations).
+    pub fragment_outputs: Vec<String>,
+    pub uses_gl_frag_data: bool,
+    pub uses_gl_frag_color: bool,
+}
+
+/// Difference between the uniforms a shader declares and the uniforms host code
+/// actually uploads. Array elements are collapsed to their base name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UniformAudit {
+    /// Declared in GLSL but never set by the Rust side (dead uniform or a
+    /// missing setter).
+    pub declared_not_set: Vec<String>,
+    /// Set by the Rust side but absent from GLSL (a typo or a removed
+    /// declaration would otherwise silently no-op).
+    pub set_not_declared: Vec<String>,
+}
+
+impl UniformAudit {
+    pub fn is_clean(&self) -> bool {
+        self.declared_not_set.is_empty() && self.set_not_declared.is_empty()
+    }
+}
+
+/// Result of validating every stage of one linked program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramReport {
+    pub interfaces: Vec<GlslInterface>,
+    pub audit: UniformAudit,
+}
+
+/// Typed reason a GLSL source is incompatible with the renderer's assumptions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShaderValidationError {
+    MissingVersionDirective,
+    VersionNotFirst,
+    MalformedVersionDirective { line: String },
+    UnsupportedGlslVersion { version: u32, min: u32, max: u32 },
+    UnsupportedProfile { profile: String },
+    AttributeOutsideVertexStage,
+    LegacyKeywordRemoved { keyword: String, version: u32 },
+    MixedInterfaceKeywords { stage: ShaderStage, modern: String, legacy: String },
+    DuplicateDeclaration { kind: &'static str, name: String },
+    ConflictingAttributeLocation { name: String, first: u32, second: u32 },
+    FragmentOutputConflict { out_name: String },
+    LegacyFragmentOutputRemoved { version: u32 },
+    TooManyVertexAttributes { declared: usize, max: usize },
+    DuplicateAttributeLocation { location: u32, first: String, second: String },
+    IncompleteAttributeLocations { located: Vec<String>, unlocated: Vec<String> },
+    ExplicitLocationWithoutExtension { name: String, version: u32 },
+    AttributeLocationOutOfRange { name: String, location: u32, max: usize },
+    VersionMismatch { expected: u32, found: u32 },
+    UnmatchedVarying { name: String },
+}
+
+impl std::fmt::Display for ShaderValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingVersionDirective => write!(f, "shader has no #version directive"),
+            Self::VersionNotFirst => {
+                write!(f, "#version must be the first directive in the source")
+            }
+            Self::MalformedVersionDirective { line } => {
+                write!(f, "malformed #version directive: {line:?}")
+            }
+            Self::UnsupportedGlslVersion { version, min, max } => write!(
+                f,
+                "GLSL version {version} is outside the supported range {min}..={max}"
+            ),
+            Self::UnsupportedProfile { profile } => write!(
+                f,
+                "GLSL profile {profile:?} is not supported by the desktop renderer"
+            ),
+            Self::AttributeOutsideVertexStage => {
+                write!(f, "`attribute` is only valid in a vertex shader")
+            }
+            Self::LegacyKeywordRemoved { keyword, version } => {
+                write!(f, "`{keyword}` is not available in GLSL {version}")
+            }
+            Self::MixedInterfaceKeywords { stage, modern, legacy } => write!(
+                f,
+                "{stage:?} stage mixes modern (`{modern}`) and legacy (`{legacy}`) interface keywords"
+            ),
+            Self::DuplicateDeclaration { kind, name } => {
+                write!(f, "conflicting duplicate {kind} declaration `{name}`")
+            }
+            Self::ConflictingAttributeLocation { name, first, second } => write!(
+                f,
+                "attribute `{name}` is declared at both location {first} and {second}"
+            ),
+            Self::FragmentOutputConflict { out_name } => write!(
+                f,
+                "fragment shader declares `out {out_name}` and also writes gl_FragData/gl_FragColor"
+            ),
+            Self::LegacyFragmentOutputRemoved { version } => write!(
+                f,
+                "gl_FragData/gl_FragColor are not part of GLSL {version} core"
+            ),
+            Self::TooManyVertexAttributes { declared, max } => write!(
+                f,
+                "vertex shader declares {declared} attributes, more than the {max} VBO slots"
+            ),
+            Self::DuplicateAttributeLocation { location, first, second } => write!(
+                f,
+                "attributes `{first}` and `{second}` share location {location}"
+            ),
+            Self::IncompleteAttributeLocations { located, unlocated } => write!(
+                f,
+                "attributes mix explicit and implicit locations: located {located:?}, unlocated {unlocated:?}"
+            ),
+            Self::ExplicitLocationWithoutExtension { name, version } => write!(
+                f,
+                "attribute `{name}` uses layout(location) in GLSL {version} without GL_ARB_explicit_attrib_location"
+            ),
+            Self::AttributeLocationOutOfRange { name, location, max } => write!(
+                f,
+                "attribute `{name}` uses location {location}, outside 0..{max}"
+            ),
+            Self::VersionMismatch { expected, found } => write!(
+                f,
+                "program stages mix GLSL versions {expected} and {found}"
+            ),
+            Self::UnmatchedVarying { name } => {
+                write!(f, "stage input `{name}` has no matching output in an earlier stage")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShaderValidationError {}
+
+/// Validates one GLSL source and extracts its declared interface.
+pub fn validate_glsl(
+    source: &str,
+    stage: ShaderStage,
+) -> Result<GlslInterface, ShaderValidationError> {
+    let cleaned = strip_comments(source);
+    let (version, profile) = parse_version(&cleaned)?;
+    if profile == GlslProfile::Es {
+        return Err(ShaderValidationError::UnsupportedProfile {
+            profile: "es".to_string(),
+        });
+    }
+    if !(MIN_SUPPORTED_GLSL_VERSION..=MAX_SUPPORTED_GLSL_VERSION).contains(&version) {
+        return Err(ShaderValidationError::UnsupportedGlslVersion {
+            version,
+            min: MIN_SUPPORTED_GLSL_VERSION,
+            max: MAX_SUPPORTED_GLSL_VERSION,
+        });
+    }
+    let has_explicit_location_extension = cleaned.contains("GL_ARB_explicit_attrib_location");
+    let code = strip_preprocessor_lines(&cleaned);
+
+    let mut declarations = Vec::new();
+    for statement in split_statements(&code) {
+        if let Some(parsed) = parse_declaration(&statement) {
+            declarations.extend(parsed);
+        }
+    }
+
+    let mut uniforms: std::collections::BTreeMap<String, Option<usize>> =
+        std::collections::BTreeMap::new();
+    let mut vertex_attributes: std::collections::BTreeMap<String, VertexAttribute> =
+        std::collections::BTreeMap::new();
+    let mut varyings_in = std::collections::BTreeSet::new();
+    let mut varyings_out = std::collections::BTreeSet::new();
+    let mut fragment_outputs = std::collections::BTreeSet::new();
+    let mut vertex_input_keywords: std::collections::BTreeMap<&'static str, String> =
+        std::collections::BTreeMap::new();
+    let mut fragment_input_keywords: std::collections::BTreeMap<&'static str, String> =
+        std::collections::BTreeMap::new();
+    let mut vertex_output_keywords: std::collections::BTreeMap<&'static str, String> =
+        std::collections::BTreeMap::new();
+
+    for declaration in &declarations {
+        match declaration.kind {
+            InterfaceKind::Uniform => {
+                if let (Some(existing), Some(new)) = (
+                    uniforms.get(&declaration.name).copied().flatten(),
+                    declaration.array_len,
+                ) {
+                    if existing != new {
+                        return Err(ShaderValidationError::DuplicateDeclaration {
+                            kind: "uniform array size",
+                            name: declaration.name.clone(),
+                        });
+                    }
+                }
+                let entry = uniforms.entry(declaration.name.clone()).or_insert(None);
+                if entry.is_none() {
+                    *entry = declaration.array_len;
+                }
+            }
+            InterfaceKind::Attribute => {
+                if stage != ShaderStage::Vertex {
+                    return Err(ShaderValidationError::AttributeOutsideVertexStage);
+                }
+                merge_vertex_attribute(&mut vertex_attributes, declaration)?;
+                record_keyword(&mut vertex_input_keywords, "attribute", &declaration.name);
+            }
+            InterfaceKind::In => match stage {
+                ShaderStage::Vertex => {
+                    merge_vertex_attribute(&mut vertex_attributes, declaration)?;
+                    record_keyword(&mut vertex_input_keywords, "in", &declaration.name);
+                }
+                ShaderStage::Fragment => {
+                    varyings_in.insert(declaration.name.clone());
+                    record_keyword(&mut fragment_input_keywords, "in", &declaration.name);
+                }
+                _ => {
+                    varyings_in.insert(declaration.name.clone());
+                }
+            },
+            InterfaceKind::Out => {
+                if stage == ShaderStage::Fragment {
+                    fragment_outputs.insert(declaration.name.clone());
+                } else {
+                    varyings_out.insert(declaration.name.clone());
+                    record_keyword(&mut vertex_output_keywords, "out", &declaration.name);
+                }
+            }
+            InterfaceKind::Varying => match stage {
+                ShaderStage::Vertex => {
+                    varyings_out.insert(declaration.name.clone());
+                    record_keyword(&mut vertex_output_keywords, "varying", &declaration.name);
+                }
+                ShaderStage::Fragment => {
+                    varyings_in.insert(declaration.name.clone());
+                    record_keyword(&mut fragment_input_keywords, "varying", &declaration.name);
+                }
+                _ => {
+                    varyings_in.insert(declaration.name.clone());
+                }
+            },
+        }
+    }
+
+    if version >= 140 && profile != GlslProfile::Compatibility {
+        if let Some(declaration) = declarations.iter().find(|declaration| {
+            matches!(
+                declaration.kind,
+                InterfaceKind::Attribute | InterfaceKind::Varying
+            )
+        }) {
+            return Err(ShaderValidationError::LegacyKeywordRemoved {
+                keyword: declaration.kind.keyword().to_string(),
+                version,
+            });
+        }
+    }
+
+    check_keyword_mix(stage, &vertex_input_keywords)?;
+    check_keyword_mix(stage, &fragment_input_keywords)?;
+    check_keyword_mix(stage, &vertex_output_keywords)?;
+
+    let uses_gl_frag_data = code.contains("gl_FragData");
+    let uses_gl_frag_color = code.contains("gl_FragColor");
+    if stage == ShaderStage::Fragment {
+        if let Some(out_name) = fragment_outputs.iter().next() {
+            if uses_gl_frag_data || uses_gl_frag_color {
+                return Err(ShaderValidationError::FragmentOutputConflict {
+                    out_name: out_name.clone(),
+                });
+            }
+        }
+        if version >= 150
+            && profile != GlslProfile::Compatibility
+            && (uses_gl_frag_data || uses_gl_frag_color)
+        {
+            return Err(ShaderValidationError::LegacyFragmentOutputRemoved { version });
+        }
+    }
+
+    if stage == ShaderStage::Vertex {
+        validate_vertex_attributes(&vertex_attributes, version, has_explicit_location_extension)?;
+    }
+
+    Ok(GlslInterface {
+        version,
+        profile,
+        uniforms: uniforms.into_keys().collect(),
+        vertex_attributes: vertex_attributes.into_values().collect(),
+        varyings_in: varyings_in.into_iter().collect(),
+        varyings_out: varyings_out.into_iter().collect(),
+        fragment_outputs: fragment_outputs.into_iter().collect(),
+        uses_gl_frag_data,
+        uses_gl_frag_color,
+    })
+}
+
+/// Validates every stage of one program and cross-checks declared uniforms
+/// against the names the host code uploads.
+pub fn validate_program(
+    sources: &[(&str, ShaderStage)],
+    set_uniforms: &[&str],
+) -> Result<ProgramReport, ShaderValidationError> {
+    let mut interfaces = Vec::with_capacity(sources.len());
+    let mut version = None;
+    for (source, stage) in sources {
+        let interface = validate_glsl(source, *stage)?;
+        if let Some(expected) = version {
+            if expected != interface.version {
+                return Err(ShaderValidationError::VersionMismatch {
+                    expected,
+                    found: interface.version,
+                });
+            }
+        } else {
+            version = Some(interface.version);
+        }
+        interfaces.push(interface);
+    }
+
+    let outputs: std::collections::BTreeSet<&str> = interfaces
+        .iter()
+        .flat_map(|interface| interface.varyings_out.iter().map(String::as_str))
+        .collect();
+    for interface in &interfaces {
+        for input in &interface.varyings_in {
+            if !outputs.contains(input.as_str()) {
+                return Err(ShaderValidationError::UnmatchedVarying {
+                    name: input.clone(),
+                });
+            }
+        }
+    }
+
+    let audit = audit_uniforms(
+        interfaces
+            .iter()
+            .flat_map(|interface| interface.uniforms.iter().map(String::as_str)),
+        set_uniforms,
+    );
+    Ok(ProgramReport { interfaces, audit })
+}
+
+/// Compares declared uniform base names with the names the Rust side sets.
+pub fn audit_uniforms<I, S>(declared: I, set: &[&str]) -> UniformAudit
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let declared: std::collections::BTreeSet<String> = declared
+        .into_iter()
+        .map(|name| uniform_base_name(name.as_ref()).to_string())
+        .collect();
+    let set: std::collections::BTreeSet<String> =
+        set.iter().map(|name| uniform_base_name(name).to_string()).collect();
+    UniformAudit {
+        declared_not_set: declared.difference(&set).cloned().collect(),
+        set_not_declared: set.difference(&declared).cloned().collect(),
+    }
+}
+
+/// Strips the `[index]` suffix so `u_bones[0]` and `u_bones[64]` compare equal.
+fn uniform_base_name(name: &str) -> &str {
+    let name = name.trim();
+    match name.find('[') {
+        Some(index) => &name[..index],
+        None => name,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterfaceKind {
+    Uniform,
+    In,
+    Out,
+    Attribute,
+    Varying,
+}
+
+impl InterfaceKind {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Uniform => "uniform",
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Attribute => "attribute",
+            Self::Varying => "varying",
+        }
+    }
+}
+
+struct RawDeclaration {
+    kind: InterfaceKind,
+    name: String,
+    array_len: Option<usize>,
+    location: Option<u32>,
+}
+
+fn record_keyword(
+    keywords: &mut std::collections::BTreeMap<&'static str, String>,
+    keyword: &'static str,
+    name: &str,
+) {
+    keywords.entry(keyword).or_insert_with(|| name.to_string());
+}
+
+fn check_keyword_mix(
+    stage: ShaderStage,
+    keywords: &std::collections::BTreeMap<&'static str, String>,
+) -> Result<(), ShaderValidationError> {
+    let modern = keywords.get("in").or_else(|| keywords.get("out"));
+    let legacy = keywords.get("attribute").or_else(|| keywords.get("varying"));
+    if let (Some(modern), Some(legacy)) = (modern, legacy) {
+        return Err(ShaderValidationError::MixedInterfaceKeywords {
+            stage,
+            modern: modern.clone(),
+            legacy: legacy.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn merge_vertex_attribute(
+    attributes: &mut std::collections::BTreeMap<String, VertexAttribute>,
+    declaration: &RawDeclaration,
+) -> Result<(), ShaderValidationError> {
+    let entry = attributes
+        .entry(declaration.name.clone())
+        .or_insert_with(|| VertexAttribute {
+            name: declaration.name.clone(),
+            location: None,
+        });
+    match (entry.location, declaration.location) {
+        (Some(first), Some(second)) if first != second => {
+            Err(ShaderValidationError::ConflictingAttributeLocation {
+                name: declaration.name.clone(),
+                first,
+                second,
+            })
+        }
+        (None, location) => {
+            entry.location = location;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_vertex_attributes(
+    attributes: &std::collections::BTreeMap<String, VertexAttribute>,
+    version: u32,
+    has_explicit_location_extension: bool,
+) -> Result<(), ShaderValidationError> {
+    if attributes.len() > MAX_VERTEX_ATTRIBUTES {
+        return Err(ShaderValidationError::TooManyVertexAttributes {
+            declared: attributes.len(),
+            max: MAX_VERTEX_ATTRIBUTES,
+        });
+    }
+    let mut locations: std::collections::BTreeMap<u32, &str> = std::collections::BTreeMap::new();
+    let mut unlocated = Vec::new();
+    for attribute in attributes.values() {
+        match attribute.location {
+            Some(location) => {
+                if location as usize >= MAX_VERTEX_ATTRIBUTES {
+                    return Err(ShaderValidationError::AttributeLocationOutOfRange {
+                        name: attribute.name.clone(),
+                        location,
+                        max: MAX_VERTEX_ATTRIBUTES,
+                    });
+                }
+                if let Some(previous) = locations.insert(location, attribute.name.as_str()) {
+                    return Err(ShaderValidationError::DuplicateAttributeLocation {
+                        location,
+                        first: previous.to_string(),
+                        second: attribute.name.clone(),
+                    });
+                }
+            }
+            None => unlocated.push(attribute.name.clone()),
+        }
+    }
+    if !locations.is_empty() {
+        if !unlocated.is_empty() {
+            return Err(ShaderValidationError::IncompleteAttributeLocations {
+                located: locations
+                    .values()
+                    .map(|name| (*name).to_string())
+                    .collect(),
+                unlocated,
+            });
+        }
+        if version < 330 && !has_explicit_location_extension {
+            let name = locations.values().next().copied().unwrap_or_default();
+            return Err(ShaderValidationError::ExplicitLocationWithoutExtension {
+                name: name.to_string(),
+                version,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Removes `//` and `/* */` comments while preserving newlines.
+fn strip_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '/' {
+            match chars.peek() {
+                Some('/') => {
+                    chars.next();
+                    for character in chars.by_ref() {
+                        if character == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut previous = '\0';
+                    for character in chars.by_ref() {
+                        if previous == '*' && character == '/' {
+                            break;
+                        }
+                        if character == '\n' {
+                            out.push('\n');
+                        }
+                        previous = character;
+                    }
+                }
+                _ => out.push(character),
+            }
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+fn parse_version(cleaned: &str) -> Result<(u32, GlslProfile), ShaderValidationError> {
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(directive) = line.strip_prefix('#') else {
+            return Err(ShaderValidationError::VersionNotFirst);
+        };
+        let directive = directive.trim_start();
+        let Some(rest) = directive.strip_prefix("version") else {
+            return Err(ShaderValidationError::VersionNotFirst);
+        };
+        let mut parts = rest.split_whitespace();
+        let number = parts.next().ok_or_else(|| {
+            ShaderValidationError::MalformedVersionDirective {
+                line: line.to_string(),
+            }
+        })?;
+        let version: u32 =
+            number
+                .parse()
+                .map_err(|_| ShaderValidationError::MalformedVersionDirective {
+                    line: line.to_string(),
+                })?;
+        let profile = match parts.next() {
+            None => GlslProfile::Unspecified,
+            Some("core") => GlslProfile::Core,
+            Some("compatibility") => GlslProfile::Compatibility,
+            Some("es") => GlslProfile::Es,
+            Some(other) => {
+                return Err(ShaderValidationError::UnsupportedProfile {
+                    profile: other.to_string(),
+                })
+            }
+        };
+        return Ok((version, profile));
+    }
+    Err(ShaderValidationError::MissingVersionDirective)
+}
+
+fn strip_preprocessor_lines(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Splits top-level statements on `;`, discarding function/block bodies.
+fn split_statements(code: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut depth: i32 = 0;
+    for character in code.chars() {
+        match character {
+            '{' => {
+                depth += 1;
+                current.push(character);
+            }
+            '}' => {
+                depth = (depth - 1).max(0);
+                current.clear();
+            }
+            ';' => {
+                if depth == 0 {
+                    let statement = current.trim();
+                    if !statement.is_empty() {
+                        statements.push(statement.to_string());
+                    }
+                }
+                current.clear();
+            }
+            _ => {
+                if depth == 0 {
+                    current.push(character);
+                }
+            }
+        }
+    }
+    statements
+}
+
+fn parse_declaration(statement: &str) -> Option<Vec<RawDeclaration>> {
+    let mut rest = statement.trim();
+    let mut location = None;
+    let mut kind = None;
+    loop {
+        let (token, tail) = take_identifier(rest);
+        match token {
+            "" => break,
+            "layout" => {
+                let (group, after) = take_parenthesized(tail)?;
+                if let Some(parsed) = parse_location(group) {
+                    location = Some(parsed);
+                }
+                rest = after;
+            }
+            "uniform" => {
+                kind = Some(InterfaceKind::Uniform);
+                rest = tail;
+            }
+            "in" => {
+                kind = Some(InterfaceKind::In);
+                rest = tail;
+            }
+            "out" => {
+                kind = Some(InterfaceKind::Out);
+                rest = tail;
+            }
+            "attribute" => {
+                kind = Some(InterfaceKind::Attribute);
+                rest = tail;
+            }
+            "varying" => {
+                kind = Some(InterfaceKind::Varying);
+                rest = tail;
+            }
+            "flat" | "smooth" | "noperspective" | "centroid" | "sample" | "invariant"
+            | "precise" | "highp" | "mediump" | "lowp" => {
+                rest = tail;
+            }
+            _ => break,
+        }
+    }
+    let kind = kind?;
+    let (type_name, tail) = take_identifier(rest);
+    if type_name.is_empty() {
+        return None;
+    }
+    let mut declarations = Vec::new();
+    for part in split_top_level(tail, ',') {
+        let part = strip_initializer(part);
+        let (name, after_name) = take_identifier(part);
+        if name.is_empty() {
+            continue;
+        }
+        let array_len = after_name
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|inner| inner.split_once(']'))
+            .and_then(|(length, _)| length.trim().parse::<usize>().ok());
+        declarations.push(RawDeclaration {
+            kind,
+            name: name.to_string(),
+            array_len,
+            location,
+        });
+    }
+    Some(declarations)
+}
+
+fn take_identifier(input: &str) -> (&str, &str) {
+    let input = input.trim_start();
+    let end = input
+        .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .unwrap_or(input.len());
+    (&input[..end], &input[end..])
+}
+
+fn take_parenthesized(input: &str) -> Option<(&str, &str)> {
+    let input = input.trim_start();
+    let rest = input.strip_prefix('(')?;
+    let mut depth = 1i32;
+    for (index, character) in rest.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&rest[..index], &rest[index + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_location(group: &str) -> Option<u32> {
+    for part in group.split(',') {
+        if let Some((key, value)) = part.split_once('=') {
+            if key.trim() == "location" {
+                return value.trim().parse().ok();
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level(input: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, character) in input.char_indices() {
+        match character {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth -= 1,
+            _ if character == separator && depth == 0 => {
+                parts.push(&input[start..index]);
+                start = index + separator.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn strip_initializer(input: &str) -> &str {
+    let mut depth = 0i32;
+    for (index, character) in input.char_indices() {
+        match character {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth -= 1,
+            '=' if depth == 0 => return &input[..index],
+            _ => {}
+        }
+    }
+    input
+}
+
+// =============================================================================
+// Declarative uniform setter lists
+//
+// These mirror the uniform names the Rust side resolves/uploads. They are kept
+// here so `validate_program` can catch a typo or a removed GLSL declaration
+// without a GL context: a mismatch fails a test instead of no-op'ing at runtime.
+// =============================================================================
+
+/// Uniforms uploaded by the prologue renderer (`prologue/src/render.rs`) for
+/// [`PBR_VERTEX_SHADER`] + [`PBR_FRAGMENT_SHADER`].
+pub const PBR_SET_UNIFORMS: &[&str] = &[
+    "u_proj",
+    "u_view",
+    "u_cam_pos",
+    "u_sun_dir",
+    "u_sun_color",
+    "u_sun_intensity",
+    "u_ambient_sky",
+    "u_ambient_ground",
+    "u_fog_density",
+    "u_fog_color",
+    "u_env_mode",
+    "u_model",
+    "u_has_texture",
+    "u_base_color",
+    "u_alpha",
+    "u_emissive",
+    "u_metallic",
+    "u_roughness",
+    "u_albedo_map",
+    "u_normal_map",
+    "u_specular_map",
+    "u_has_normal_map",
+    "u_has_specular_map",
+];
+
+/// Uniforms uploaded for [`SKY_DOME_VERTEX_SHADER`] + [`SKY_DOME_FRAGMENT_SHADER`].
+pub const SKY_DOME_SET_UNIFORMS: &[&str] = &[
+    "u_view_no_trans",
+    "u_proj",
+    "u_sun_dir",
+    "u_sun_color",
+    "u_env_mode",
+];
+
+/// Uniforms uploaded for [`GROUND_SHADOW_VERTEX_SHADER`] + [`GROUND_SHADOW_FRAGMENT_SHADER`].
+pub const GROUND_SHADOW_SET_UNIFORMS: &[&str] = &[
+    "u_proj",
+    "u_view",
+    "u_shadow_intensity",
+    "u_shadow_type",
+    "u_model",
+];
+
+/// Uniforms resolved by `GeometryUniforms` in `gpu_deferred.rs`.
+pub const GPU_GEOMETRY_SET_UNIFORMS: &[&str] = &[
+    "u_albedo_map",
+    "u_normal_map",
+    "u_surface_map",
+    "u_bone_texture",
+    "u_mvp",
+    "u_model",
+    "u_normal_matrix",
+    "u_is_skinned",
+    "u_use_bone_texture",
+    "u_bones",
+    "u_has_albedo",
+    "u_has_normal",
+    "u_has_surface",
+    "u_roughness",
+    "u_metallic",
+];
+
+/// Uniforms resolved by `ShadowUniforms` in `gpu_deferred.rs`.
+pub const GPU_SHADOW_SET_UNIFORMS: &[&str] = &["u_light_mvp", "u_model"];
+
+/// Uniforms resolved by `LightingUniforms` in `gpu_deferred.rs`.
+pub const GPU_LIGHTING_SET_UNIFORMS: &[&str] = &[
+    "u_albedo",
+    "u_normal",
+    "u_position",
+    "u_shadow_map",
+    "u_light_view_proj",
+    "u_shadow_bias",
+    "u_inv_resolution",
+    "u_shadow_inv_size",
+    "u_light_dir",
+    "u_light_color",
+    "u_eye",
+    "u_background",
+    "u_fog_color",
+    "u_fog_density",
+    "u_num_point_lights",
+    "u_point_light_pos",
+    "u_point_light_color",
+    "u_point_light_intensity",
+    "u_point_light_radius",
+    "u_num_spot_lights",
+    "u_spot_light_pos",
+    "u_spot_light_dir",
+    "u_spot_light_color",
+    "u_spot_light_intensity",
+    "u_spot_light_radius",
+    "u_spot_light_inner",
+    "u_spot_light_outer",
+    "u_spot_shadow_map",
+    "u_spot_light_vp",
+    "u_spot_shadow_bias",
+    "u_spot_shadow_inv_size",
+    "u_spot_shadow_index",
+    "u_point_shadow_cube",
+    "u_point_shadow_pos",
+    "u_point_shadow_faces",
+    "u_point_shadow_bias",
+    "u_point_shadow_index",
+];
+
+/// Uniforms resolved by `TaaUniforms` in `gpu_deferred.rs`.
+pub const GPU_TAA_SET_UNIFORMS: &[&str] = &[
+    "u_current",
+    "u_history",
+    "u_position",
+    "u_prev_position",
+    "u_prev_view_proj",
+    "u_inv_resolution",
+    "u_history_weight",
+];
+
+/// Uniforms resolved for the bloom bright-pass program in `gpu_deferred.rs`.
+pub const GPU_BRIGHT_SET_UNIFORMS: &[&str] = &["u_source"];
+
+/// Uniforms resolved for the bloom downsample program in `gpu_deferred.rs`.
+pub const GPU_DOWNSAMPLE_SET_UNIFORMS: &[&str] = &["u_source", "u_texel"];
+
+/// Uniforms resolved for the composite post program in `gpu_deferred.rs`.
+pub const GPU_POST_SET_UNIFORMS: &[&str] = &["u_hdr", "u_bloom_half", "u_bloom_quarter"];
+
+/// Uniforms resolved for the FXAA program in `gpu_deferred.rs`.
+pub const GPU_FXAA_SET_UNIFORMS: &[&str] = &["u_source", "u_inv_resolution"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,6 +1625,437 @@ mod tests {
         assert!(GROUND_SHADOW_FRAGMENT_SHADER.contains("chassis_ao"));
         assert!(GROUND_SHADOW_FRAGMENT_SHADER.contains("tire_ao"));
         assert!(GROUND_SHADOW_FRAGMENT_SHADER.contains("u_shadow_type"));
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn manifest_path(relative: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
+    }
+
+    fn render_source_files() -> Vec<PathBuf> {
+        fn collect(directory: &Path, files: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(directory).expect("read source directory") {
+                let path = entry.expect("read source entry").path();
+                if path.is_dir() {
+                    collect(&path, files);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == std::ffi::OsStr::new("rs"))
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(&manifest_path("src"), &mut files);
+        files.sort();
+        files
+    }
+
+    /// Extracts every embedded `r#"..."#` GLSL literal together with the name
+    /// of the constant it is assigned to.
+    fn extract_glsl_literals(text: &str) -> Vec<(String, String)> {
+        let mut literals = Vec::new();
+        let mut cursor = 0;
+        while let Some(offset) = text[cursor..].find("r#\"") {
+            let start = cursor + offset;
+            let body_start = start + 3;
+            let Some(end_offset) = text[body_start..].find("\"#") else {
+                break;
+            };
+            let body_end = body_start + end_offset;
+            let body = &text[body_start..body_end];
+            if body.trim_start().starts_with("#version") {
+                let prefix = &text[..start];
+                let name = prefix
+                    .rfind("const ")
+                    .map(|index| {
+                        prefix[index + "const ".len()..]
+                            .split(|character: char| {
+                                !(character.is_ascii_alphanumeric() || character == '_')
+                            })
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                literals.push((name, body.to_string()));
+            }
+            cursor = body_end + 2;
+        }
+        literals
+    }
+
+    fn stage_for_name(name: &str) -> ShaderStage {
+        if name.contains("VERTEX") {
+            ShaderStage::Vertex
+        } else if name.contains("FRAGMENT") {
+            ShaderStage::Fragment
+        } else if name.contains("GEOMETRY") {
+            ShaderStage::Geometry
+        } else if name.contains("COMPUTE") {
+            ShaderStage::Compute
+        } else {
+            ShaderStage::Fragment
+        }
+    }
+
+    /// Program pairs embedded in `gpu_deferred.rs` and the uniform names its
+    /// `UniformLocation::resolve` calls look up for them.
+    fn gpu_deferred_programs() -> Vec<(&'static str, Vec<&'static str>, &'static [&'static str])>
+    {
+        vec![
+            (
+                "geometry",
+                vec!["GEOMETRY_VERTEX", "GEOMETRY_FRAGMENT"],
+                GPU_GEOMETRY_SET_UNIFORMS,
+            ),
+            (
+                "shadow",
+                vec!["SHADOW_VERTEX", "SHADOW_FRAGMENT"],
+                GPU_SHADOW_SET_UNIFORMS,
+            ),
+            (
+                "point shadow",
+                vec!["SHADOW_VERTEX", "POINT_SHADOW_FRAGMENT"],
+                GPU_SHADOW_SET_UNIFORMS,
+            ),
+            (
+                "lighting",
+                vec!["QUAD_VERTEX", "LIGHTING_FRAGMENT"],
+                GPU_LIGHTING_SET_UNIFORMS,
+            ),
+            ("taa", vec!["QUAD_VERTEX", "TAA_FRAGMENT"], GPU_TAA_SET_UNIFORMS),
+            (
+                "bright",
+                vec!["QUAD_VERTEX", "BRIGHT_FRAGMENT"],
+                GPU_BRIGHT_SET_UNIFORMS,
+            ),
+            (
+                "downsample",
+                vec!["QUAD_VERTEX", "DOWNSAMPLE_FRAGMENT"],
+                GPU_DOWNSAMPLE_SET_UNIFORMS,
+            ),
+            ("post", vec!["QUAD_VERTEX", "POST_FRAGMENT"], GPU_POST_SET_UNIFORMS),
+            (
+                "fxaa",
+                vec!["QUAD_VERTEX", "FXAA_FRAGMENT"],
+                GPU_FXAA_SET_UNIFORMS,
+            ),
+        ]
+    }
+
+    #[test]
+    fn extracts_uniforms_and_attributes() {
+        let source = "\
+#version 130
+#extension GL_ARB_explicit_attrib_location : enable
+layout(location = 0) in vec3 in_position;
+layout(location = 3) in vec2 in_uv0;
+uniform mat4 u_model;
+uniform vec3 u_lights[4];
+out vec3 v_world;
+void main() {
+    v_world = (u_model * vec4(in_position, 1.0)).xyz + u_lights[0] + vec3(in_uv0, 0.0);
+}
+";
+        let interface = validate_glsl(source, ShaderStage::Vertex).unwrap();
+        assert_eq!(interface.version, 130);
+        assert_eq!(interface.uniforms, vec!["u_lights", "u_model"]);
+        assert_eq!(
+            interface.vertex_attributes,
+            vec![
+                VertexAttribute {
+                    name: "in_position".to_string(),
+                    location: Some(0),
+                },
+                VertexAttribute {
+                    name: "in_uv0".to_string(),
+                    location: Some(3),
+                },
+            ]
+        );
+        assert_eq!(interface.varyings_out, vec!["v_world"]);
+        assert!(interface.varyings_in.is_empty());
+    }
+
+    #[test]
+    fn fragment_interface_extracts_outputs_and_legacy_writes() {
+        let modern = "#version 130\nin vec2 v_uv;\nout vec4 FragColor;\n\
+void main() { FragColor = vec4(v_uv, 0.0, 1.0); }\n";
+        let interface = validate_glsl(modern, ShaderStage::Fragment).unwrap();
+        assert_eq!(interface.varyings_in, vec!["v_uv"]);
+        assert_eq!(interface.fragment_outputs, vec!["FragColor"]);
+        assert!(!interface.uses_gl_frag_data);
+        assert!(!interface.uses_gl_frag_color);
+
+        let legacy = "#version 130\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+        let interface = validate_glsl(legacy, ShaderStage::Fragment).unwrap();
+        assert!(interface.uses_gl_frag_data);
+        assert!(interface.fragment_outputs.is_empty());
+    }
+
+    #[test]
+    fn every_embedded_shader_source_validates() {
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for path in render_source_files() {
+            let text = std::fs::read_to_string(&path).expect("read shader source file");
+            for (name, source) in extract_glsl_literals(&text) {
+                checked += 1;
+                if let Err(error) = validate_glsl(&source, stage_for_name(&name)) {
+                    failures.push(format!("{}::{name}: {error}", path.display()));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "invalid shader sources:\n{}",
+            failures.join("\n")
+        );
+        assert!(
+            checked >= 20,
+            "expected at least 20 embedded GLSL sources, scanned {checked}"
+        );
+    }
+
+    #[test]
+    fn shipped_program_uniforms_match_host_setters() {
+        let pbr = validate_program(
+            &[
+                (PBR_VERTEX_SHADER, ShaderStage::Vertex),
+                (PBR_FRAGMENT_SHADER, ShaderStage::Fragment),
+            ],
+            PBR_SET_UNIFORMS,
+        )
+        .unwrap();
+        assert!(
+            pbr.audit.set_not_declared.is_empty(),
+            "PBR host sets uniforms missing from GLSL: {:?}",
+            pbr.audit.set_not_declared
+        );
+        // The prologue renderer never uploads the PBR point-light uniforms, so
+        // they stay at their GL defaults. Pinned here so adding a setter or
+        // removing the declarations forces this test to be updated.
+        assert_eq!(
+            pbr.audit.declared_not_set,
+            vec![
+                "u_num_point_lights",
+                "u_point_light_color",
+                "u_point_light_intensity",
+                "u_point_light_pos",
+                "u_point_light_radius",
+            ]
+        );
+
+        let sky = validate_program(
+            &[
+                (SKY_DOME_VERTEX_SHADER, ShaderStage::Vertex),
+                (SKY_DOME_FRAGMENT_SHADER, ShaderStage::Fragment),
+            ],
+            SKY_DOME_SET_UNIFORMS,
+        )
+        .unwrap();
+        assert_eq!(sky.audit, UniformAudit::default());
+
+        let shadow = validate_program(
+            &[
+                (GROUND_SHADOW_VERTEX_SHADER, ShaderStage::Vertex),
+                (GROUND_SHADOW_FRAGMENT_SHADER, ShaderStage::Fragment),
+            ],
+            GROUND_SHADOW_SET_UNIFORMS,
+        )
+        .unwrap();
+        assert_eq!(shadow.audit, UniformAudit::default());
+    }
+
+    #[test]
+    fn gpu_deferred_program_uniforms_match_resolved_locations() {
+        let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
+            .expect("read gpu_deferred.rs");
+        let sources: BTreeMap<String, String> = extract_glsl_literals(&text).into_iter().collect();
+        let mut failures = Vec::new();
+        for (program, stages, set_uniforms) in gpu_deferred_programs() {
+            let mut stage_sources = Vec::new();
+            for name in stages {
+                match sources.get(name) {
+                    Some(source) => stage_sources.push((source.as_str(), stage_for_name(name))),
+                    None => failures.push(format!("{program}: missing GLSL source {name}")),
+                }
+            }
+            match validate_program(&stage_sources, set_uniforms) {
+                Ok(report) if !report.audit.is_clean() => {
+                    failures.push(format!("{program}: {:?}", report.audit));
+                }
+                Ok(_) => {}
+                Err(error) => failures.push(format!("{program}: {error}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "gpu_deferred uniform mismatches:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn uniform_audit_normalizes_arrays_and_flags_typos() {
+        let audit = audit_uniforms(["u_bones", "u_roughness"], &["u_bones[0]", "u_roguhness"]);
+        assert_eq!(audit.declared_not_set, vec!["u_roughness"]);
+        assert_eq!(audit.set_not_declared, vec!["u_roguhness"]);
+        assert!(!audit.is_clean());
+        assert!(audit_uniforms(["u_model"], &["u_model"]).is_clean());
+    }
+
+    #[test]
+    fn rejects_mixed_modern_and_legacy_interface_keywords() {
+        let vertex = "#version 130\nin vec3 modern;\nattribute vec3 legacy;\nvoid main() {}\n";
+        assert!(matches!(
+            validate_glsl(vertex, ShaderStage::Vertex),
+            Err(ShaderValidationError::MixedInterfaceKeywords { .. })
+        ));
+        let fragment = "#version 130\nin vec2 modern;\nvarying vec2 legacy;\nvoid main() {}\n";
+        assert!(matches!(
+            validate_glsl(fragment, ShaderStage::Fragment),
+            Err(ShaderValidationError::MixedInterfaceKeywords { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_legacy_keywords_in_glsl_140() {
+        let source = "#version 140\nattribute vec3 position;\nvoid main() {}\n";
+        assert!(matches!(
+            validate_glsl(source, ShaderStage::Vertex),
+            Err(ShaderValidationError::LegacyKeywordRemoved { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_gl_frag_data_alongside_out_declaration() {
+        let source =
+            "#version 130\nout vec4 FragColor;\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+        assert!(matches!(
+            validate_glsl(source, ShaderStage::Fragment),
+            Err(ShaderValidationError::FragmentOutputConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_or_late_version_directive() {
+        assert!(matches!(
+            validate_glsl("", ShaderStage::Vertex),
+            Err(ShaderValidationError::MissingVersionDirective)
+        ));
+        let late = "uniform mat4 u_model;\n#version 130\nvoid main() {}\n";
+        assert!(matches!(
+            validate_glsl(late, ShaderStage::Vertex),
+            Err(ShaderValidationError::VersionNotFirst)
+        ));
+    }
+
+    #[test]
+    fn rejects_es_profile_and_unsupported_versions() {
+        assert!(matches!(
+            validate_glsl("#version 300 es\nvoid main() {}\n", ShaderStage::Vertex),
+            Err(ShaderValidationError::UnsupportedProfile { .. })
+        ));
+        assert!(matches!(
+            validate_glsl("#version 120\nvoid main() {}\n", ShaderStage::Vertex),
+            Err(ShaderValidationError::UnsupportedGlslVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_incomplete_attribute_locations() {
+        let duplicate = "\
+#version 130
+#extension GL_ARB_explicit_attrib_location : enable
+layout(location = 0) in vec3 a;
+layout(location = 0) in vec3 b;
+void main() {}
+";
+        assert!(matches!(
+            validate_glsl(duplicate, ShaderStage::Vertex),
+            Err(ShaderValidationError::DuplicateAttributeLocation { location: 0, .. })
+        ));
+
+        let incomplete = "\
+#version 130
+#extension GL_ARB_explicit_attrib_location : enable
+layout(location = 0) in vec3 a;
+in vec3 b;
+void main() {}
+";
+        assert!(matches!(
+            validate_glsl(incomplete, ShaderStage::Vertex),
+            Err(ShaderValidationError::IncompleteAttributeLocations { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_too_many_vertex_attributes() {
+        let mut source = String::from("#version 130\n");
+        for index in 0..(MAX_VERTEX_ATTRIBUTES + 1) {
+            source.push_str(&format!("in vec3 attribute_{index};\n"));
+        }
+        source.push_str("void main() {}\n");
+        assert!(matches!(
+            validate_glsl(&source, ShaderStage::Vertex),
+            Err(ShaderValidationError::TooManyVertexAttributes { declared, max })
+                if declared == MAX_VERTEX_ATTRIBUTES + 1 && max == MAX_VERTEX_ATTRIBUTES
+        ));
+    }
+
+    #[test]
+    fn rejects_explicit_locations_without_extension() {
+        let source = "#version 130\nlayout(location = 0) in vec3 a;\nvoid main() {}\n";
+        assert!(matches!(
+            validate_glsl(source, ShaderStage::Vertex),
+            Err(ShaderValidationError::ExplicitLocationWithoutExtension { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_attribute_outside_vertex_stage() {
+        let source = "#version 130\nattribute vec3 a;\nvoid main() {}\n";
+        assert!(matches!(
+            validate_glsl(source, ShaderStage::Fragment),
+            Err(ShaderValidationError::AttributeOutsideVertexStage)
+        ));
+    }
+
+    #[test]
+    fn program_validation_rejects_unmatched_varyings_and_version_mix() {
+        let vertex =
+            "#version 130\nout vec3 v_from_vertex;\nvoid main() { v_from_vertex = vec3(1.0); }\n";
+        let fragment = "#version 130\nin vec3 v_typo;\nout vec4 color;\n\
+void main() { color = vec4(v_typo, 1.0); }\n";
+        assert!(matches!(
+            validate_program(
+                &[(vertex, ShaderStage::Vertex), (fragment, ShaderStage::Fragment)],
+                &[]
+            ),
+            Err(ShaderValidationError::UnmatchedVarying { name }) if name == "v_typo"
+        ));
+
+        let modern = "#version 130\nvoid main() {}\n";
+        let old = "#version 140\nvoid main() {}\n";
+        assert!(matches!(
+            validate_program(
+                &[(modern, ShaderStage::Vertex), (old, ShaderStage::Fragment)],
+                &[]
+            ),
+            Err(ShaderValidationError::VersionMismatch {
+                expected: 130,
+                found: 140
+            })
+        ));
     }
 }
 
