@@ -442,16 +442,29 @@ impl DeferredFrame {
 
     /// Renders the first enabled shadow-casting directional light.
     pub fn render_shadows(&self, renderer: &Renderer, requested_size: u32) {
-        let lights = renderer.get_all_lights();
-        let light = lights
-            .iter()
-            .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Directional)
-            .or_else(|| {
-                lights
-                    .iter()
-                    .find(|l| l.enabled && l.light_type == LightType::Directional)
-            });
-        if let Some(light) = light {
+        // Copy out only the fields of the lights that own each shadow map; the
+        // light list itself is visited by reference, never cloned.
+        let (directional_direction, spot_light, point_light) = renderer.with_lights(|lights| {
+            let directional_direction = lights
+                .iter()
+                .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Directional)
+                .or_else(|| {
+                    lights
+                        .iter()
+                        .find(|l| l.enabled && l.light_type == LightType::Directional)
+                })
+                .map(|l| l.direction);
+            let spot_light = lights
+                .iter()
+                .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Spot)
+                .map(|l| (l.position, l.direction, l.outer_cone_angle, l.range));
+            let point_light = lights
+                .iter()
+                .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Point)
+                .map(|l| (l.position, l.range));
+            (directional_direction, spot_light, point_light)
+        });
+        if let Some(direction) = directional_direction {
         let mut shadow = self.shadow.write();
         shadow.ensure_size(requested_size);
 
@@ -471,7 +484,7 @@ impl DeferredFrame {
         }
         let center = (min + max) * 0.5;
         let radius = ((max - min).length() * 0.5).max(1.0);
-        let direction = light.direction.normalize();
+        let direction = direction.normalize();
         let eye = center - direction * radius * 2.5;
         let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
             Vec3::FORWARD
@@ -550,21 +563,18 @@ impl DeferredFrame {
         }
 
         // Spot-light shadow map: one perspective depth map from the cone apex.
-        if let Some(spot) = lights
-            .iter()
-            .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Spot)
-        {
+        if let Some((position, direction, outer_cone_angle, range)) = spot_light {
             let mut spot_shadow = self.spot_shadow.write();
             spot_shadow.ensure_size(requested_size.clamp(64, 512));
-            let direction = spot.direction.normalize();
-            let fov = (spot.outer_cone_angle * 2.0).to_radians().clamp(0.1, 3.0);
-            let projection = Mat4::perspective(fov, 1.0, 0.1, spot.range.max(1.0));
+            let direction = direction.normalize();
+            let fov = (outer_cone_angle * 2.0).to_radians().clamp(0.1, 3.0);
+            let projection = Mat4::perspective(fov, 1.0, 0.1, range.max(1.0));
             let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
                 Vec3::FORWARD
             } else {
                 Vec3::UP
             };
-            let view = Mat4::look_at(spot.position, spot.position + direction, up);
+            let view = Mat4::look_at(position, position + direction, up);
             spot_shadow.light_view_proj = projection * view;
             let light_view_proj = spot_shadow.light_view_proj;
             let size = spot_shadow.size as usize;
@@ -623,13 +633,10 @@ impl DeferredFrame {
         }
 
         // Point-light cube shadow map: six perspective faces.
-        if let Some(point) = lights
-            .iter()
-            .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Point)
-        {
+        if let Some((position, range)) = point_light {
             let mut cube = self.point_shadow.write();
             cube.ensure_size(requested_size.clamp(64, 256));
-            cube.set_position(point.position, 0.1, point.range.max(1.0));
+            cube.set_position(position, 0.1, range.max(1.0));
             for face in 0..6 {
                 self.rasterize_shadow(renderer, &mut cube.faces[face]);
             }
@@ -824,7 +831,7 @@ impl DeferredFrame {
 
     pub fn render_lighting(&self, renderer: &Renderer, use_ssao: bool) {
         let camera = renderer.get_camera(0);
-        let lights = prepare_lights(&renderer.get_all_lights());
+        let lights = renderer.with_lights(prepare_lights);
         let gbuffer = self.gbuffer.read();
         let shadow = self.shadow.read();
         let spot_shadow = self.spot_shadow.read();

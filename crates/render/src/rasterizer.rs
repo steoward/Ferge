@@ -1360,8 +1360,7 @@ impl RenderPass for SoftwareRasterPass {
         };
 
         // Determine directional light
-        let (light_dir, light_color) = {
-            let lights = renderer.get_all_lights();
+        let (light_dir, light_color) = renderer.with_lights(|lights| {
             let dir_light = lights.iter().find(|l| l.enabled && l.light_type == LightType::Directional);
             if let Some(light) = dir_light {
                 (-light.direction, light.color * light.intensity)
@@ -1370,14 +1369,14 @@ impl RenderPass for SoftwareRasterPass {
             } else {
                 (Vec3::new(0.5, 1.0, 0.5).normalize(), Vec3::ONE)
             }
-        };
+        });
 
         let clear_color = vec4_to_u32(renderer.get_config().clear_color);
         let mut fb = self.framebuffer.write();
         fb.clear(clear_color, 1.0);
 
         let mut rasterizer = self.rasterizer.write();
-        for mesh in renderer.get_all_meshes() {
+        renderer.for_each_mesh(|mesh| {
             rasterizer.draw_mesh(
                 &mut fb,
                 &mesh.vertex_buffer.vertices,
@@ -1388,7 +1387,7 @@ impl RenderPass for SoftwareRasterPass {
                 light_dir,
                 light_color,
             );
-        }
+        });
     }
 }
 
