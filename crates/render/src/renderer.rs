@@ -127,12 +127,39 @@ impl Renderer {
         self.meshes.write().remove(&id);
     }
 
+    /// Deprecated for hot paths: clones the whole mesh. Prefer
+    /// [`Renderer::for_each_mesh`] or [`Renderer::with_meshes`].
     pub fn get_mesh(&self, id: u32) -> Option<Mesh> {
         self.meshes.read().get(&id).cloned()
     }
 
+    /// Deprecated for hot paths: clones every vertex of every mesh. Prefer
+    /// [`Renderer::for_each_mesh`] or [`Renderer::with_meshes`].
     pub fn get_all_meshes(&self) -> Vec<Mesh> {
         self.meshes.read().values().cloned().collect()
+    }
+
+    /// Visits every registered mesh by reference, without cloning.
+    ///
+    /// The mesh map stays read-locked for the duration of the callback, so the
+    /// callback must not call back into methods that write-lock meshes.
+    pub fn for_each_mesh<F>(&self, mut f: F)
+    where
+        F: FnMut(&Mesh),
+    {
+        let meshes = self.meshes.read();
+        for mesh in meshes.values() {
+            f(mesh);
+        }
+    }
+
+    /// Runs `f` with read access to the registered mesh map.
+    ///
+    /// This is the borrowed alternative to [`Renderer::get_all_meshes`] for
+    /// callers that need lookups or a slice instead of a plain iteration.
+    pub fn with_meshes<R>(&self, f: impl FnOnce(&HashMap<u32, Mesh>) -> R) -> R {
+        let meshes = self.meshes.read();
+        f(&meshes)
     }
 
     pub fn register_material(&self, material: Material) -> u32 {
@@ -147,8 +174,16 @@ impl Renderer {
         self.materials.write().remove(&id);
     }
 
+    /// Deprecated for hot paths: clones the material. Prefer
+    /// [`Renderer::with_materials`].
     pub fn get_material(&self, id: u32) -> Option<Material> {
         self.materials.read().get(&id).cloned()
+    }
+
+    /// Runs `f` with read access to the registered material map, without cloning.
+    pub fn with_materials<R>(&self, f: impl FnOnce(&HashMap<u32, Material>) -> R) -> R {
+        let materials = self.materials.read();
+        f(&materials)
     }
 
     pub fn add_light(&self, light: Light) {
@@ -159,12 +194,39 @@ impl Renderer {
         self.lights.write().remove(index);
     }
 
+    /// Deprecated for hot paths: clones the light. Prefer
+    /// [`Renderer::for_each_light`] or [`Renderer::with_lights`].
     pub fn get_light(&self, index: usize) -> Option<Light> {
         self.lights.read().get(index).cloned()
     }
 
+    /// Deprecated for hot paths: clones every light. Prefer
+    /// [`Renderer::for_each_light`] or [`Renderer::with_lights`].
     pub fn get_all_lights(&self) -> Vec<Light> {
         self.lights.read().clone()
+    }
+
+    /// Visits every light by reference, without cloning.
+    ///
+    /// The light list stays read-locked for the duration of the callback, so the
+    /// callback must not call back into methods that write-lock lights.
+    pub fn for_each_light<F>(&self, mut f: F)
+    where
+        F: FnMut(&Light),
+    {
+        let lights = self.lights.read();
+        for light in lights.iter() {
+            f(light);
+        }
+    }
+
+    /// Runs `f` with read access to the registered lights as a slice.
+    ///
+    /// This is the borrowed alternative to [`Renderer::get_all_lights`] for
+    /// callers that need indexing or a slice rather than a plain iteration.
+    pub fn with_lights<R>(&self, f: impl FnOnce(&[Light]) -> R) -> R {
+        let lights = self.lights.read();
+        f(&lights)
     }
 
     pub fn add_render_pass(&self, pass: Box<dyn RenderPass>) {
@@ -176,12 +238,17 @@ impl Renderer {
     }
 
     pub fn render(&self) {
-        let mut stats = self.stats.write();
-        stats.draw_calls = 0;
-        stats.triangles = 0;
-        stats.vertices = 0;
+        // Reset counters in a short-lived guard; passes may take seconds and
+        // must not block readers/writers of the stats for the whole frame.
+        {
+            let mut stats = self.stats.write();
+            stats.draw_calls = 0;
+            stats.triangles = 0;
+            stats.vertices = 0;
+        }
 
-        for pass in self.render_passes.read().iter() {
+        let passes = self.render_passes.read();
+        for pass in passes.iter() {
             pass.execute(self);
         }
     }
@@ -285,5 +352,142 @@ impl Renderer {
         let frame = Arc::new(DeferredFrame::new(width, height, shadow_size));
         *slot = Some(Arc::clone(&frame));
         frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::light::LightType;
+    use crate::mesh::Vertex;
+    use crate::pass::{RenderPass, RenderPassType};
+    use ow_math::Vec3;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn sample_mesh(name: &str, vertex_count: usize) -> Mesh {
+        let vertices = (0..vertex_count)
+            .map(|i| Vertex::new(Vec3::new(i as f32, 0.0, 0.0)))
+            .collect();
+        Mesh::new(name).with_vertices(vertices)
+    }
+
+    #[test]
+    fn test_borrowed_mesh_iteration_matches_cloning_getter() {
+        let renderer = Renderer::new(RenderConfig::default());
+        renderer.register_mesh(sample_mesh("alpha", 3));
+        renderer.register_mesh(sample_mesh("beta", 5));
+
+        let mut borrowed = Vec::new();
+        renderer.for_each_mesh(|mesh| borrowed.push((mesh.name.clone(), mesh.vertex_count())));
+        borrowed.sort();
+
+        let mut cloned: Vec<_> = renderer
+            .get_all_meshes()
+            .iter()
+            .map(|mesh| (mesh.name.clone(), mesh.vertex_count()))
+            .collect();
+        cloned.sort();
+
+        assert_eq!(borrowed, cloned);
+        assert_eq!(renderer.with_meshes(HashMap::len), renderer.mesh_count());
+        assert_eq!(
+            renderer.with_meshes(|meshes| meshes.values().map(Mesh::vertex_count).sum::<usize>()),
+            8
+        );
+    }
+
+    #[test]
+    fn test_borrowed_light_iteration_matches_cloning_getter() {
+        let renderer = Renderer::new(RenderConfig::default());
+        renderer.add_light(Light::new("sun", LightType::Directional).with_intensity(2.0));
+        renderer.add_light(
+            Light::new("lamp", LightType::Point).with_position(Vec3::new(1.0, 2.0, 3.0)),
+        );
+
+        let mut borrowed = Vec::new();
+        renderer.for_each_light(|light| borrowed.push((light.name.clone(), light.intensity)));
+        borrowed.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut cloned: Vec<_> = renderer
+            .get_all_lights()
+            .iter()
+            .map(|light| (light.name.clone(), light.intensity))
+            .collect();
+        cloned.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(borrowed, cloned);
+        assert_eq!(renderer.with_lights(<[Light]>::len), renderer.light_count());
+        assert_eq!(
+            renderer.with_lights(|lights| lights.iter().filter(|l| l.enabled).count()),
+            2
+        );
+    }
+
+    #[test]
+    fn test_with_materials_borrows_without_cloning() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let id = renderer.register_material(Material::new("test"));
+
+        assert!(renderer.with_materials(|materials| materials.contains_key(&id)));
+        assert_eq!(renderer.with_materials(HashMap::len), renderer.material_count());
+    }
+
+    #[test]
+    fn test_render_resets_stats_around_passes() {
+        let renderer = Renderer::new(RenderConfig::default());
+        {
+            let mut stats = renderer.stats.write();
+            stats.draw_calls = 9;
+            stats.triangles = 8;
+            stats.vertices = 7;
+        }
+
+        renderer.render();
+
+        let stats = renderer.get_stats();
+        assert_eq!((stats.draw_calls, stats.triangles, stats.vertices), (0, 0, 0));
+    }
+
+    struct StatsProbePass {
+        ran: Arc<AtomicBool>,
+    }
+
+    impl RenderPass for StatsProbePass {
+        fn pass_type(&self) -> RenderPassType {
+            RenderPassType::Debug
+        }
+
+        fn execute(&self, renderer: &Renderer) {
+            self.ran.store(true, Ordering::SeqCst);
+
+            // A writer on another thread must be able to take the stats lock
+            // while this pass is executing. `try_write` makes the check
+            // non-blocking so a regression fails instead of deadlocking.
+            let acquired = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| renderer.stats.try_write().is_some())
+                    .join()
+                    .expect("stats probe thread panicked")
+            });
+            assert!(acquired, "stats writer was blocked for the whole pass");
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn set_enabled(&mut self, _enabled: bool) {}
+    }
+
+    #[test]
+    fn test_stats_writer_not_blocked_during_pass_execution() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let ran = Arc::new(AtomicBool::new(false));
+        renderer.add_render_pass(Box::new(StatsProbePass { ran: Arc::clone(&ran) }));
+
+        renderer.render();
+
+        assert!(ran.load(Ordering::SeqCst), "probe pass did not run");
     }
 }

@@ -91,12 +91,20 @@ impl StreamableTexture {
 
     /// Computes the VRAM footprint in bytes for the currently resident mip levels.
     pub fn resident_vram_bytes(&self) -> usize {
+        self.resident_vram_bytes_at(self.resident_mips)
+    }
+
+    /// Computes the VRAM footprint in bytes if `resident_mips` levels were resident.
+    ///
+    /// This lets the streamer price a promotion without cloning the texture.
+    pub fn resident_vram_bytes_at(&self, resident_mips: u8) -> usize {
+        let resident_mips = resident_mips.clamp(1, self.total_mips);
         let mut bytes = 0;
         let coarsest_level = self.total_mips.saturating_sub(1);
-        let start_level = coarsest_level.saturating_sub(self.resident_mips.saturating_sub(1));
+        let start_level = coarsest_level.saturating_sub(resident_mips.saturating_sub(1));
 
         for level in start_level..=coarsest_level {
-            let factor = 1 << level;
+            let factor = 1u32 << level;
             let w = (self.base_width / factor).max(1);
             let h = (self.base_height / factor).max(1);
             bytes += self.format.compute_mip_bytes(w, h);
@@ -174,6 +182,51 @@ impl Ord for StreamingRequest {
     }
 }
 
+/// Coarse view state used to skip updates when nothing relevant moved.
+///
+/// The camera position is bucketed into a sector grid and the view direction
+/// into a fixed number of yaw buckets, so sub-sector jitter does not rebuild
+/// the request queue every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FocusKey {
+    sector_x: i32,
+    sector_y: i32,
+    sector_z: i32,
+    direction_bucket: u8,
+}
+
+impl FocusKey {
+    const SECTOR_SIZE: f32 = 64.0;
+    const YAW_BUCKETS: u32 = 16;
+    const PITCH_BUCKETS: u32 = 8;
+
+    fn new(camera_pos: Vec3, camera_dir: Vec3) -> Self {
+        let sector = |v: f32| (v / Self::SECTOR_SIZE).floor() as i32;
+        let length = camera_dir.length();
+        let direction_bucket = if length <= f32::EPSILON {
+            0
+        } else {
+            let dir = camera_dir / length;
+            let yaw = dir.z.atan2(dir.x);
+            let yaw_bucket = (((yaw + std::f32::consts::PI) / std::f32::consts::TAU)
+                * Self::YAW_BUCKETS as f32) as u32
+                % Self::YAW_BUCKETS;
+            let pitch = dir.y.clamp(-1.0, 1.0).asin();
+            let pitch_bucket = (((pitch + std::f32::consts::FRAC_PI_2)
+                / std::f32::consts::PI)
+                * Self::PITCH_BUCKETS as f32) as u32
+                % Self::PITCH_BUCKETS;
+            (pitch_bucket * Self::YAW_BUCKETS + yaw_bucket) as u8
+        };
+        Self {
+            sector_x: sector(camera_pos.x),
+            sector_y: sector(camera_pos.y),
+            sector_z: sector(camera_pos.z),
+            direction_bucket,
+        }
+    }
+}
+
 /// Real-time diagnostics for texture streaming telemetry.
 #[derive(Debug, Clone, Default)]
 pub struct TextureStreamingStats {
@@ -192,10 +245,25 @@ pub struct TextureStreamer {
     vram_budget_bytes: usize,
     vram_used_bytes: usize,
     textures: HashMap<TextureId, StreamableTexture>,
+    /// Cached resident byte size per texture, kept in sync with `resident_mips`
+    /// so deltas never require cloning a texture.
+    resident_bytes: HashMap<TextureId, usize>,
     request_queue: BinaryHeap<StreamingRequest>,
+    /// Highest mip target already queued per texture; suppresses duplicates.
+    queued_targets: HashMap<TextureId, u8>,
     max_transfer_bytes_per_frame: usize,
     stats: TextureStreamingStats,
     frame_counter: u64,
+    last_focus: Option<FocusKey>,
+    /// Set when a request could not be satisfied within the VRAM budget, so
+    /// the next update retries even if the camera did not move.
+    pending_retry: bool,
+    /// Reused scratch buffer for queue compaction.
+    scratch_requests: Vec<StreamingRequest>,
+    /// Reused scratch buffer for the per-update eviction ordering.
+    scratch_candidates: Vec<(TextureId, f32, u64)>,
+    eviction_ready: bool,
+    eviction_cursor: usize,
 }
 
 impl TextureStreamer {
@@ -205,13 +273,21 @@ impl TextureStreamer {
             vram_budget_bytes,
             vram_used_bytes: 0,
             textures: HashMap::new(),
+            resident_bytes: HashMap::new(),
             request_queue: BinaryHeap::new(),
+            queued_targets: HashMap::new(),
             max_transfer_bytes_per_frame: 64 * 1024 * 1024, // 64 MB per frame bandwidth cap
             stats: TextureStreamingStats {
                 total_vram_budget_bytes: vram_budget_bytes,
                 ..Default::default()
             },
             frame_counter: 0,
+            last_focus: None,
+            pending_retry: false,
+            scratch_requests: Vec::new(),
+            scratch_candidates: Vec::new(),
+            eviction_ready: false,
+            eviction_cursor: 0,
         }
     }
 
@@ -222,9 +298,23 @@ impl TextureStreamer {
 
     /// Registers a new streamable texture with initial baseline resident mip.
     pub fn register_texture(&mut self, texture: StreamableTexture) {
+        let id = texture.id;
         let initial_bytes = texture.resident_vram_bytes();
+        if let Some(previous) = self.textures.insert(id, texture) {
+            // Re-registering an id replaces the old footprint instead of
+            // double-counting it.
+            let previous_bytes = self
+                .resident_bytes
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| previous.resident_vram_bytes());
+            self.vram_used_bytes = self.vram_used_bytes.saturating_sub(previous_bytes);
+        }
+        self.resident_bytes.insert(id, initial_bytes);
         self.vram_used_bytes += initial_bytes;
-        self.textures.insert(texture.id, texture);
+        self.queued_targets.remove(&id);
+        // New content must be evaluated even if the camera has not moved.
+        self.last_focus = None;
         self.stats.total_registered_textures = self.textures.len();
         self.stats.current_vram_used_bytes = self.vram_used_bytes;
     }
@@ -236,30 +326,59 @@ impl TextureStreamer {
 
     /// Main frame update tick: evaluates camera viewpoint, prioritizes mips, streams data, and evicts LRU.
     pub fn update(&mut self, camera_pos: Vec3, camera_dir: Vec3, _dt: f32) {
+        let focus = FocusKey::new(camera_pos, camera_dir);
+        if self.last_focus == Some(focus) && self.request_queue.is_empty() && !self.pending_retry {
+            // Nothing relevant moved and no work is queued: skip the whole
+            // rebuild rather than re-evaluating and re-sorting every texture.
+            self.stats.mips_loaded_this_frame = 0;
+            self.stats.mips_evicted_this_frame = 0;
+            self.stats.bytes_streamed_this_frame = 0;
+            self.stats.pending_requests_count = 0;
+            return;
+        }
+
+        self.last_focus = Some(focus);
+        self.pending_retry = false;
+        self.eviction_ready = false;
+        self.eviction_cursor = 0;
         self.frame_counter += 1;
         self.stats.mips_loaded_this_frame = 0;
         self.stats.mips_evicted_this_frame = 0;
         self.stats.bytes_streamed_this_frame = 0;
 
-        // 1. Evaluate desired mips for all textures and enqueue requests
+        // 1. Evaluate desired mips for all textures and enqueue requests.
         for (id, tex) in self.textures.iter_mut() {
             let desired_mips = tex.compute_desired_mips(camera_pos, camera_dir);
             if desired_mips > tex.resident_mips {
                 let to_tex = tex.world_pos - camera_pos;
-                let dist = to_tex.length().max(0.1);
+                let dist_sq = to_tex.length_squared().max(0.01);
+                let dist = dist_sq.sqrt();
                 let dot = (to_tex / dist).dot(&camera_dir).max(0.0);
                 let priority = (1.0 / dist) * (1.0 + dot * 2.0) * tex.importance_bias;
+                let target = desired_mips.min(tex.total_mips);
 
-                self.request_queue.push(StreamingRequest {
-                    texture_id: *id,
-                    target_resident_mips: desired_mips,
-                    priority,
-                });
-            } else if desired_mips < tex.resident_mips && self.vram_used_bytes > (self.vram_budget_bytes * 9 / 10) {
-                // If nearing or exceeding budget and texture is far, step down high mips
-                let before = tex.resident_vram_bytes();
+                // Dedup: keep only the highest target per texture.
+                if target > self.queued_targets.get(id).copied().unwrap_or(0) {
+                    self.queued_targets.insert(*id, target);
+                    self.request_queue.push(StreamingRequest {
+                        texture_id: *id,
+                        target_resident_mips: target,
+                        priority,
+                    });
+                }
+            } else if desired_mips < tex.resident_mips
+                && self.vram_used_bytes > (self.vram_budget_bytes * 9 / 10)
+            {
+                // If nearing or exceeding budget and texture is far, step down high mips.
+                self.queued_targets.remove(id);
+                let before = self
+                    .resident_bytes
+                    .get(id)
+                    .copied()
+                    .unwrap_or_else(|| tex.resident_vram_bytes());
                 tex.resident_mips = desired_mips.max(1);
                 let after = tex.resident_vram_bytes();
+                self.resident_bytes.insert(*id, after);
                 if before > after {
                     let freed = before - after;
                     self.vram_used_bytes = self.vram_used_bytes.saturating_sub(freed);
@@ -268,80 +387,136 @@ impl TextureStreamer {
             }
         }
 
-        // 2. Process streaming requests up to per-frame bandwidth limit
+        self.compact_request_queue();
+
+        // 2. Process streaming requests up to per-frame bandwidth limit.
         let mut frame_bytes_transferred = 0;
 
         while let Some(req) = self.request_queue.pop() {
             if frame_bytes_transferred >= self.max_transfer_bytes_per_frame {
+                self.request_queue.push(req);
                 break;
             }
 
-            let delta_opt = if let Some(tex) = self.textures.get(&req.texture_id) {
-                if req.target_resident_mips > tex.resident_mips {
-                    let old_bytes = tex.resident_vram_bytes();
-                    let mut temp = tex.clone();
-                    temp.resident_mips = req.target_resident_mips;
-                    let new_bytes = temp.resident_vram_bytes();
-                    Some(new_bytes.saturating_sub(old_bytes))
-                } else {
-                    None
-                }
-            } else {
-                None
+            // Drop stale requests: a newer target superseded this one, or the
+            // texture already reached it.
+            if self.queued_targets.get(&req.texture_id) != Some(&req.target_resident_mips) {
+                continue;
+            }
+            self.queued_targets.remove(&req.texture_id);
+
+            let Some(tex) = self.textures.get(&req.texture_id) else {
+                continue;
             };
+            let target = req.target_resident_mips.min(tex.total_mips);
+            if target <= tex.resident_mips {
+                continue;
+            }
+            let old_bytes = self
+                .resident_bytes
+                .get(&req.texture_id)
+                .copied()
+                .unwrap_or_else(|| tex.resident_vram_bytes());
+            let new_bytes = tex.resident_vram_bytes_at(target);
+            let delta = new_bytes.saturating_sub(old_bytes);
 
-            if let Some(delta) = delta_opt {
+            if self.vram_used_bytes + delta > self.vram_budget_bytes {
+                self.evict_lru(delta, camera_pos, req.texture_id);
                 if self.vram_used_bytes + delta > self.vram_budget_bytes {
-                    self.evict_lru(delta, camera_pos);
+                    // Retry next update; keep the desire visible even when the
+                    // camera is static.
+                    self.pending_retry = true;
+                    continue;
                 }
+            }
 
-                if let Some(tex) = self.textures.get_mut(&req.texture_id) {
-                    let loaded = (req.target_resident_mips.saturating_sub(tex.resident_mips)) as usize;
-                    tex.resident_mips = req.target_resident_mips;
-                    tex.last_access_frame = self.frame_counter;
-                    self.vram_used_bytes += delta;
-                    frame_bytes_transferred += delta;
-                    self.stats.mips_loaded_this_frame += loaded;
-                }
+            if let Some(tex) = self.textures.get_mut(&req.texture_id) {
+                let loaded = target.saturating_sub(tex.resident_mips) as usize;
+                tex.resident_mips = target;
+                tex.last_access_frame = self.frame_counter;
+                self.resident_bytes.insert(req.texture_id, new_bytes);
+                self.vram_used_bytes += delta;
+                frame_bytes_transferred += delta;
+                self.stats.mips_loaded_this_frame += loaded;
             }
         }
 
-        self.stats.pending_requests_count = self.request_queue.len();
+        // Live requests, not stale heap entries awaiting compaction.
+        self.stats.pending_requests_count = self.queued_targets.len();
         self.stats.bytes_streamed_this_frame = frame_bytes_transferred;
         self.stats.cumulative_bytes_streamed += frame_bytes_transferred as u64;
         self.stats.current_vram_used_bytes = self.vram_used_bytes;
     }
 
-    /// Evicts high mip levels from least recently accessed and distant textures until target bytes are freed.
-    fn evict_lru(&mut self, bytes_needed: usize, camera_pos: Vec3) {
-        let mut candidates: Vec<(TextureId, f32, u64)> = self.textures
-            .iter()
-            .filter(|(_, t)| t.resident_mips > 1) // Only textures with more than base mip
-            .map(|(id, t)| {
-                let dist = (t.world_pos - camera_pos).length();
-                (*id, dist, t.last_access_frame)
-            })
-            .collect();
+    /// Drops stale heap entries once the heap has grown well past the live set.
+    fn compact_request_queue(&mut self) {
+        if self.request_queue.len() <= self.textures.len() * 2 + 16 {
+            return;
+        }
+        self.scratch_requests.clear();
+        while let Some(req) = self.request_queue.pop() {
+            if self.queued_targets.get(&req.texture_id) == Some(&req.target_resident_mips) {
+                self.scratch_requests.push(req);
+            }
+        }
+        for req in self.scratch_requests.drain(..) {
+            self.request_queue.push(req);
+        }
+    }
 
-        // Sort descending: farthest and oldest first
-        candidates.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)
-                .then_with(|| a.2.cmp(&b.2))
-        });
+    /// Evicts high mip levels from least recently accessed and distant textures until target bytes are freed.
+    ///
+    /// The farthest-first ordering is built once per update and consumed from a
+    /// cursor, so repeated evictions in one frame neither re-sort every texture
+    /// nor demote the same candidate twice.
+    fn evict_lru(&mut self, bytes_needed: usize, camera_pos: Vec3, exclude: TextureId) {
+        if !self.eviction_ready {
+            self.scratch_candidates.clear();
+            self.scratch_candidates.extend(
+                self.textures
+                    .iter()
+                    .filter(|(_, t)| t.resident_mips > 1) // Only textures with more than base mip
+                    .map(|(id, t)| {
+                        let dist_sq = (t.world_pos - camera_pos).length_squared();
+                        (*id, dist_sq, t.last_access_frame)
+                    }),
+            );
+
+            // Sort descending: farthest and oldest first. Squared distance
+            // preserves the ordering without a square root per texture.
+            self.scratch_candidates.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            self.eviction_cursor = 0;
+            self.eviction_ready = true;
+        }
 
         let mut bytes_freed = 0;
-        for (id, _, _) in candidates {
-            if bytes_freed >= bytes_needed {
-                break;
+        while bytes_freed < bytes_needed && self.eviction_cursor < self.scratch_candidates.len() {
+            let id = self.scratch_candidates[self.eviction_cursor].0;
+            self.eviction_cursor += 1;
+            if id == exclude {
+                continue;
             }
             if let Some(tex) = self.textures.get_mut(&id) {
-                let before = tex.resident_vram_bytes();
+                if tex.resident_mips <= 1 || tex.last_access_frame == self.frame_counter {
+                    continue;
+                }
+                let before = self
+                    .resident_bytes
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| tex.resident_vram_bytes());
                 tex.resident_mips = 1; // Demote back to baseline ambient mip
                 let after = tex.resident_vram_bytes();
+                self.resident_bytes.insert(id, after);
                 let freed = before.saturating_sub(after);
                 self.vram_used_bytes = self.vram_used_bytes.saturating_sub(freed);
                 bytes_freed += freed;
                 self.stats.mips_evicted_this_frame += 1;
+                self.queued_targets.remove(&id);
             }
         }
     }
@@ -448,5 +623,208 @@ mod tests {
         // VRAM usage must not exceed the specified budget
         assert!(streamer.current_vram_used() <= 2 * 1024 * 1024);
         assert!(streamer.stats().mips_evicted_this_frame > 0 || streamer.current_vram_used() > 0);
+    }
+
+    fn assert_cache_consistent(streamer: &TextureStreamer) {
+        let mut total = 0;
+        for (id, tex) in &streamer.textures {
+            let cached = streamer
+                .resident_bytes
+                .get(id)
+                .copied()
+                .expect("missing resident byte cache entry");
+            assert_eq!(cached, tex.resident_vram_bytes(), "cache mismatch for {id:?}");
+            total += cached;
+        }
+        assert_eq!(total, streamer.vram_used_bytes);
+        assert_eq!(streamer.resident_bytes.len(), streamer.textures.len());
+    }
+
+    fn force_resident(streamer: &mut TextureStreamer, id: TextureId, mips: u8) {
+        let tex = streamer.textures.get_mut(&id).expect("texture");
+        let old = streamer
+            .resident_bytes
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| tex.resident_vram_bytes());
+        tex.resident_mips = mips.min(tex.total_mips);
+        let new = tex.resident_vram_bytes();
+        streamer.resident_bytes.insert(id, new);
+        streamer.vram_used_bytes = streamer.vram_used_bytes - old + new;
+    }
+
+    #[test]
+    fn test_resident_vram_bytes_at_matches_clone_based_size() {
+        let tex = StreamableTexture::new(
+            TextureId(7),
+            "atlas",
+            1024,
+            512,
+            TextureFormat::Bc3Dxt5,
+            Vec3::ZERO,
+        );
+        for mips in 1..=tex.total_mips {
+            let mut clone = tex.clone();
+            clone.resident_mips = mips;
+            assert_eq!(tex.resident_vram_bytes_at(mips), clone.resident_vram_bytes());
+        }
+    }
+
+    #[test]
+    fn test_resident_byte_cache_tracks_mip_changes_and_evictions() {
+        // Small budget so updates promote and evict repeatedly.
+        let mut streamer = TextureStreamer::new(32 * 1024);
+        for i in 0..6 {
+            streamer.register_texture(StreamableTexture::new(
+                TextureId(i),
+                format!("texture_{i}"),
+                256,
+                256,
+                TextureFormat::Bc1Dxt1,
+                Vec3::new(0.0, 0.0, (i as f32 + 1.0) * 4.0),
+            ));
+        }
+        assert_cache_consistent(&streamer);
+
+        let cam_pos = Vec3::ZERO;
+        let cam_dir = Vec3::new(0.0, 0.0, 1.0);
+        for _ in 0..6 {
+            streamer.update(cam_pos, cam_dir, 0.016);
+            assert_cache_consistent(&streamer);
+            assert!(streamer.current_vram_used() <= 32 * 1024);
+        }
+    }
+
+    #[test]
+    fn test_request_dedup_per_texture() {
+        let mut streamer = TextureStreamer::new(64 * 1024 * 1024);
+        streamer.set_bandwidth_limit(0); // Keep requests queued across frames.
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "close",
+            2048,
+            2048,
+            TextureFormat::Bc7,
+            Vec3::new(0.0, 0.0, 5.0),
+        ));
+
+        let cam_pos = Vec3::ZERO;
+        let cam_dir = Vec3::new(0.0, 0.0, 1.0);
+        for _ in 0..3 {
+            streamer.update(cam_pos, cam_dir, 0.016);
+        }
+
+        let queued: Vec<_> = streamer
+            .request_queue
+            .iter()
+            .filter(|req| req.texture_id == TextureId(1))
+            .collect();
+        assert_eq!(queued.len(), 1, "duplicate requests queued for one texture");
+        assert_eq!(
+            streamer.queued_targets.get(&TextureId(1)).copied(),
+            Some(queued[0].target_resident_mips)
+        );
+    }
+
+    #[test]
+    fn test_unchanged_focus_skips_update() {
+        let mut streamer = TextureStreamer::new(64 * 1024 * 1024);
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "close",
+            512,
+            512,
+            TextureFormat::Bc1Dxt1,
+            Vec3::new(0.0, 0.0, 5.0),
+        ));
+
+        let cam_dir = Vec3::new(0.0, 0.0, 1.0);
+        streamer.update(Vec3::ZERO, cam_dir, 0.016);
+        let frame = streamer.frame_counter;
+        let used = streamer.vram_used_bytes;
+
+        // Identical focus: nothing is rebuilt.
+        streamer.update(Vec3::ZERO, cam_dir, 0.016);
+        assert_eq!(streamer.frame_counter, frame);
+        assert_eq!(streamer.vram_used_bytes, used);
+        assert_eq!(streamer.stats().mips_loaded_this_frame, 0);
+
+        // Moving inside the same 64 m sector and yaw bucket also skips.
+        streamer.update(Vec3::new(1.0, 0.0, 0.0), cam_dir, 0.016);
+        assert_eq!(streamer.frame_counter, frame);
+
+        // Crossing a sector boundary forces a real update.
+        streamer.update(Vec3::new(65.0, 0.0, 0.0), cam_dir, 0.016);
+        assert_eq!(streamer.frame_counter, frame + 1);
+
+        // Vertical movement and pitch changes are part of the focus key too.
+        streamer.update(Vec3::new(65.0, 65.0, 0.0), cam_dir, 0.016);
+        assert_eq!(streamer.frame_counter, frame + 2);
+        streamer.update(
+            Vec3::new(65.0, 65.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.016,
+        );
+        assert_eq!(streamer.frame_counter, frame + 3);
+
+        // Registering content invalidates the cached focus.
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(2),
+            "new",
+            512,
+            512,
+            TextureFormat::Bc1Dxt1,
+            Vec3::new(65.0, 65.0, 10.0),
+        ));
+        streamer.update(
+            Vec3::new(65.0, 65.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.016,
+        );
+        assert_eq!(streamer.frame_counter, frame + 4);
+    }
+
+    #[test]
+    fn test_eviction_orders_by_squared_distance_once_per_update() {
+        let mut streamer = TextureStreamer::new(1024 * 1024 * 1024);
+        for (id, z) in [(TextureId(1), 10.0), (TextureId(2), 100.0), (TextureId(3), 50.0)] {
+            streamer.register_texture(StreamableTexture::new(
+                id,
+                "texture",
+                1024,
+                1024,
+                TextureFormat::Bc1Dxt1,
+                Vec3::new(0.0, 0.0, z),
+            ));
+            force_resident(&mut streamer, id, 5);
+        }
+
+        // Advance the frame so baseline last-access timestamps are not treated
+        // as "accessed this frame".
+        streamer.frame_counter = 1;
+        let cam_pos = Vec3::ZERO;
+        streamer.evict_lru(1, cam_pos, TextureId(99));
+        assert_eq!(
+            streamer.get_texture(TextureId(2)).unwrap().resident_mips,
+            1,
+            "farthest texture should be evicted first"
+        );
+        assert!(streamer.get_texture(TextureId(1)).unwrap().resident_mips > 1);
+
+        // Re-promote the farthest texture: the cursor cached for this update
+        // must not revisit it, proving the ordering is not rebuilt per eviction.
+        force_resident(&mut streamer, TextureId(2), 5);
+        streamer.evict_lru(1, cam_pos, TextureId(99));
+        assert_eq!(
+            streamer.get_texture(TextureId(3)).unwrap().resident_mips,
+            1,
+            "next farthest texture should be evicted"
+        );
+        assert_eq!(
+            streamer.get_texture(TextureId(2)).unwrap().resident_mips,
+            5,
+            "a candidate must not be evicted twice in one update"
+        );
+        assert_eq!(streamer.stats().mips_evicted_this_frame, 2);
     }
 }
