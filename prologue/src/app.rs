@@ -20,7 +20,7 @@ use crate::{
     hud::{self, HudState},
     input::{InputState, PlayerInput},
     level::{Level, CASH_REQUIRED},
-    menu::{MenuAction, MenuFingerprint, PauseMenu},
+    menu::{key_vkey, MenuAction, MenuFingerprint, PauseMenu},
     mission::{Mission, MissionEvent, Stage},
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
@@ -176,6 +176,8 @@ impl App {
         );
         menu.taa = settings.video.taa;
         menu.invert_y = settings.input.invert_y;
+        // Defaults live in code; the file only carries the player's overrides.
+        menu.load_bindings(&settings.input.bindings);
         renderer.set_taa_enabled(settings.video.taa);
 
         let mut input = InputState::new();
@@ -244,7 +246,7 @@ impl App {
 
             let input = match self.smoke.as_mut() {
                 Some(s) => s.input(&self.mission, &self.level, &self.camera),
-                None => self.input.sample(&self.window),
+                None => self.sample_player_input(),
             };
 
             self.step(&input);
@@ -331,6 +333,7 @@ impl App {
             self.settings.audio.muted = self.menu.muted;
             self.settings.input.mouse_sensitivity = self.menu.sensitivity;
             self.settings.input.invert_y = self.menu.invert_y;
+            self.settings.input.bindings = self.menu.binding_overrides().into_iter().collect();
             self.settings.video.taa = self.menu.taa;
             self.renderer.set_taa_enabled(self.menu.taa);
             self.input.set_invert_y(self.menu.invert_y);
@@ -459,6 +462,28 @@ impl App {
     }
 
     // -- Frame pieces ------------------------------------------------------
+
+    /// Samples the window and resolves the rebindable digital actions
+    /// through the menu's live binding map.
+    ///
+    /// Look and mouse fields still come from [`InputState`]; the binding map
+    /// replaces the fixed key table for movement and combat so a rebind takes
+    /// effect on the next frame.
+    fn sample_player_input(&mut self) -> PlayerInput {
+        let mut input = self.input.sample(&self.window);
+        let resolved = self.menu.resolve_input(|key| {
+            key_vkey(key).is_some_and(|vkey| self.window.is_key_down(vkey))
+        });
+        input.forward = resolved.forward;
+        input.right = resolved.right;
+        input.sprint = resolved.sprint;
+        input.jump = resolved.jump;
+        input.interact = resolved.interact;
+        input.reload = resolved.reload;
+        input.shoot = resolved.attack;
+        input.aim = resolved.aim;
+        input
+    }
 
     /// Keeps the retained pause screen in sync with the pause menu.
     ///

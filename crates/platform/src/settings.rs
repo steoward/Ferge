@@ -7,6 +7,7 @@
 //! subset: unknown keys are ignored, out-of-range values are clamped, and the
 //! file is written atomically so a crash mid-save cannot corrupt it.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,13 @@ pub struct InputSettings {
     /// Radial XInput stick dead zone, in normalized units.
     pub gamepad_dead_zone: f32,
     pub gamepad_vibration: bool,
+    /// Key-binding overrides keyed by action name, written as
+    /// `bind.<action>=<key>` under `[input]`.
+    ///
+    /// Only actions the player changed are stored; the default map lives in
+    /// code. Names are opaque here (the input layer owns the action and key
+    /// vocabulary) and unknown entries are ignored when applied.
+    pub bindings: BTreeMap<String, String>,
 }
 
 impl Default for InputSettings {
@@ -78,6 +86,7 @@ impl Default for InputSettings {
             invert_y: false,
             gamepad_dead_zone: 0.18,
             gamepad_vibration: true,
+            bindings: BTreeMap::new(),
         }
     }
 }
@@ -146,6 +155,7 @@ impl EngineSettings {
         self.input.mouse_sensitivity = clamp_finite(self.input.mouse_sensitivity, 0.05, 10.0, 1.0);
         self.input.gamepad_dead_zone =
             clamp_finite(self.input.gamepad_dead_zone, 0.0, 0.9, 0.18);
+        self.input.bindings = clean_bindings(std::mem::take(&mut self.input.bindings));
         self.last_slot = self.last_slot.clamp(1, 9);
         self
     }
@@ -209,6 +219,10 @@ impl EngineSettings {
             "gamepad_vibration={}",
             u8::from(self.input.gamepad_vibration)
         );
+        // Only overrides are written; the default binding map lives in code.
+        for (action, key) in &self.input.bindings {
+            let _ = writeln!(out, "bind.{action}={key}");
+        }
         out
     }
 
@@ -322,12 +336,39 @@ impl EngineSettings {
                     settings.input.gamepad_vibration =
                         parse_bool(value).unwrap_or(settings.input.gamepad_vibration);
                 }
+                ("input", key) if key.starts_with("bind.") => {
+                    let action = key["bind.".len()..].trim();
+                    if !action.is_empty() && !value.is_empty() {
+                        // Duplicates keep the last valid value, like every
+                        // other key in the file.
+                        settings
+                            .input
+                            .bindings
+                            .insert(action.to_string(), value.to_string());
+                    }
+                }
                 _ => {}
             }
         }
 
         settings.sanitized()
     }
+}
+
+/// Normalizes binding override names and drops entries that would corrupt
+/// the INI (empty names, separators, line breaks).
+fn clean_bindings(bindings: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let valid = |text: &str| {
+        !text.is_empty() && !text.contains('=') && !text.contains('\n') && !text.contains('\r')
+    };
+    bindings
+        .into_iter()
+        .filter_map(|(action, key)| {
+            let action = action.trim().to_ascii_lowercase();
+            let key = key.trim().to_ascii_lowercase();
+            (valid(&action) && valid(&key)).then_some((action, key))
+        })
+        .collect()
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -435,6 +476,85 @@ whatever=1
         assert!(!settings.show_performance);
         assert!(settings.input.invert_y);
         assert_eq!(settings.input.mouse_sensitivity, 2.5);
+    }
+
+    #[test]
+    fn binding_overrides_round_trip_through_ini() {
+        let mut settings = EngineSettings::default();
+        assert!(
+            !settings.to_ini().contains("bind."),
+            "defaults must not write binding lines"
+        );
+
+        settings
+            .input
+            .bindings
+            .insert("jump".to_string(), "j".to_string());
+        settings
+            .input
+            .bindings
+            .insert("move_forward".to_string(), "i".to_string());
+        let text = settings.to_ini();
+        assert!(text.contains("bind.jump=j"), "{text}");
+        assert!(text.contains("bind.move_forward=i"), "{text}");
+        assert_eq!(EngineSettings::from_ini(&text), settings);
+    }
+
+    #[test]
+    fn binding_overrides_parse_tolerantly() {
+        let text = "\
+[input]
+bind.jump=space
+bind.jump=J
+bind.move_forward=not_a_real_key
+bind.unknown_action=q
+bind.=x
+bind.broken=
+bind.reload= r ; trailing comment
+[other]
+bind.ignored=w
+";
+        let settings = EngineSettings::from_ini(text);
+        let bindings = &settings.input.bindings;
+        // Duplicates keep the last valid value; names are normalized.
+        assert_eq!(bindings.get("jump"), Some(&"j".to_string()));
+        // Unknown names are opaque at this layer and survive for the input
+        // layer to accept or reject.
+        assert_eq!(bindings.get("move_forward"), Some(&"not_a_real_key".to_string()));
+        assert_eq!(bindings.get("unknown_action"), Some(&"q".to_string()));
+        assert_eq!(bindings.get("reload"), Some(&"r".to_string()));
+        // Empty halves and other sections are ignored.
+        assert_eq!(bindings.len(), 4);
+        assert!(!bindings.contains_key(""));
+        assert!(!bindings.contains_key("ignored"));
+    }
+
+    #[test]
+    fn binding_names_that_would_corrupt_the_ini_are_dropped() {
+        let mut settings = EngineSettings::default();
+        settings
+            .input
+            .bindings
+            .insert(" Jump ".to_string(), " Space ".to_string());
+        settings
+            .input
+            .bindings
+            .insert("bad=action".to_string(), "x".to_string());
+        settings
+            .input
+            .bindings
+            .insert("newline".to_string(), "a\nb".to_string());
+        settings
+            .input
+            .bindings
+            .insert("empty".to_string(), "  ".to_string());
+
+        let clean = settings.sanitized();
+        assert_eq!(clean.input.bindings.len(), 1);
+        assert_eq!(
+            clean.input.bindings.get("jump"),
+            Some(&"space".to_string())
+        );
     }
 
     #[test]

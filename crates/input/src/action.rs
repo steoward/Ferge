@@ -1,4 +1,23 @@
-use std::collections::HashMap;
+//! Action binding model.
+//!
+//! An [`ActionMap`] stores bindings keyed by [`Key`]. The map deliberately
+//! allows *shared* keys: several actions may live on one key and one action
+//! may have several keys (for example a keyboard and a gamepad binding).
+//!
+//! Rebinding policy ([`ActionMap::rebind`], [`ActionMap::rebind_action`]):
+//! - A rebind is atomic: it either fully applies or leaves the map untouched.
+//! - Moving an action onto a key held by the *same* action de-duplicates.
+//! - Moving an action onto a key held by a *different* action is refused with
+//!   [`RebindError::Conflict`]; the caller shows the message and can rebind
+//!   the other action first if the swap is intended.
+//! - The map's own multi-action/multi-key capability stays available through
+//!   [`ActionMap::bind`]; only the rebind helpers enforce one action per key.
+//!
+//! Name-based overrides ([`ActionMap::apply_overrides`]) are the persisted
+//! form (`bind.<action>=<key>`): unknown action or key names are reported and
+//! skipped, and the last valid override for an action wins.
+
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -32,6 +51,89 @@ pub enum Action {
 }
 
 impl Action {
+    /// Every built-in action, in declaration order. Custom actions are not
+    /// included because their ids are open-ended.
+    pub const ALL: [Action; 26] = [
+        Action::MoveForward,
+        Action::MoveBackward,
+        Action::MoveLeft,
+        Action::MoveRight,
+        Action::Jump,
+        Action::Crouch,
+        Action::Sprint,
+        Action::Interact,
+        Action::Attack,
+        Action::Aim,
+        Action::Reload,
+        Action::Inventory,
+        Action::Map,
+        Action::Pause,
+        Action::CameraUp,
+        Action::CameraDown,
+        Action::CameraLeft,
+        Action::CameraRight,
+        Action::CameraZoomIn,
+        Action::CameraZoomOut,
+        Action::VehicleAccelerate,
+        Action::VehicleBrake,
+        Action::VehicleSteerLeft,
+        Action::VehicleSteerRight,
+        Action::VehicleHorn,
+        Action::VehicleExit,
+    ];
+
+    /// Stable lowercase name used by settings files and the UI
+    /// (`move_forward`, ..., `custom:7`).
+    pub fn name(self) -> String {
+        match self {
+            Action::MoveForward => "move_forward",
+            Action::MoveBackward => "move_backward",
+            Action::MoveLeft => "move_left",
+            Action::MoveRight => "move_right",
+            Action::Jump => "jump",
+            Action::Crouch => "crouch",
+            Action::Sprint => "sprint",
+            Action::Interact => "interact",
+            Action::Attack => "attack",
+            Action::Aim => "aim",
+            Action::Reload => "reload",
+            Action::Inventory => "inventory",
+            Action::Map => "map",
+            Action::Pause => "pause",
+            Action::CameraUp => "camera_up",
+            Action::CameraDown => "camera_down",
+            Action::CameraLeft => "camera_left",
+            Action::CameraRight => "camera_right",
+            Action::CameraZoomIn => "camera_zoom_in",
+            Action::CameraZoomOut => "camera_zoom_out",
+            Action::VehicleAccelerate => "vehicle_accelerate",
+            Action::VehicleBrake => "vehicle_brake",
+            Action::VehicleSteerLeft => "vehicle_steer_left",
+            Action::VehicleSteerRight => "vehicle_steer_right",
+            Action::VehicleHorn => "vehicle_horn",
+            Action::VehicleExit => "vehicle_exit",
+            Action::Custom(id) => return format!("custom:{id}"),
+        }
+        .to_string()
+    }
+
+    /// Parses a name produced by [`Action::name`]. Case-insensitive; custom
+    /// actions use `custom:<id>`.
+    pub fn from_name(name: &str) -> Option<Action> {
+        let name = name.trim().to_ascii_lowercase();
+        if let Some(id) = name.strip_prefix("custom:") {
+            return id.trim().parse::<u32>().ok().map(Action::Custom);
+        }
+        Action::ALL
+            .into_iter()
+            .find(|action| action.name() == name)
+    }
+
+    /// Human-readable label for menus (`MOVE FORWARD`).
+    pub fn display_name(self) -> String {
+        self.name().replace('_', " ").to_ascii_uppercase()
+    }
+
     /// Returns the action that represents the opposite direction of this one,
     /// if it has one. Used to cancel opposing inputs on an axis.
     pub fn opposite(self) -> Option<Action> {
@@ -108,9 +210,71 @@ pub enum Key {
     GamepadStart, GamepadBack,
 }
 
+/// Canonical persistence names for every [`Key`], indexed by key code.
+///
+/// A test asserts every key code round-trips, so a new [`Key`] variant cannot
+/// silently fall back to `"unknown"`.
+const KEY_NAMES: [&str; 91] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+    "s", "t", "u", "v", "w", "x", "y", "z",
+    "num0", "num1", "num2", "num3", "num4", "num5", "num6", "num7", "num8", "num9",
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    "escape", "tab", "caps_lock", "shift_left", "shift_right", "control_left", "control_right",
+    "alt_left", "alt_right", "space", "enter", "backspace", "delete", "insert",
+    "home", "end", "page_up", "page_down",
+    "arrow_up", "arrow_down", "arrow_left", "arrow_right",
+    "mouse_left", "mouse_right", "mouse_middle", "mouse_button4", "mouse_button5",
+    "gamepad_a", "gamepad_b", "gamepad_x", "gamepad_y",
+    "gamepad_left_shoulder", "gamepad_right_shoulder",
+    "gamepad_left_trigger", "gamepad_right_trigger",
+    "gamepad_dpad_up", "gamepad_dpad_down", "gamepad_dpad_left", "gamepad_dpad_right",
+    "gamepad_left_stick", "gamepad_right_stick",
+    "gamepad_start", "gamepad_back",
+];
+
 impl Key {
     pub fn key_code(&self) -> u32 {
         *self as u32
+    }
+
+    /// Stable lowercase name used by settings files and the UI (`space`,
+    /// `arrow_up`, `mouse_left`, ...).
+    pub fn name(self) -> &'static str {
+        KEY_NAMES.get(self.key_code() as usize).copied().unwrap_or("unknown")
+    }
+
+    /// Parses a name produced by [`Key::name`]. Case-insensitive.
+    pub fn from_name(name: &str) -> Option<Key> {
+        let name = name.trim().to_ascii_lowercase();
+        (0..=90u32)
+            .filter_map(Key::from_key_code)
+            .find(|key| key.name() == name)
+    }
+
+    /// Compact label for menus (`W`, `UP`, `SPACE`, `LMB`, ...).
+    pub fn display_name(self) -> String {
+        match self {
+            Key::ArrowUp => "UP",
+            Key::ArrowDown => "DOWN",
+            Key::ArrowLeft => "LEFT",
+            Key::ArrowRight => "RIGHT",
+            Key::Space => "SPACE",
+            Key::Enter => "ENTER",
+            Key::Escape => "ESC",
+            Key::Tab => "TAB",
+            Key::Backspace => "BACKSPACE",
+            Key::ShiftLeft | Key::ShiftRight => "SHIFT",
+            Key::ControlLeft | Key::ControlRight => "CTRL",
+            Key::AltLeft | Key::AltRight => "ALT",
+            Key::MouseLeft => "LMB",
+            Key::MouseRight => "RMB",
+            Key::MouseMiddle => "MMB",
+            Key::PageUp => "PAGE UP",
+            Key::PageDown => "PAGE DOWN",
+            Key::CapsLock => "CAPS",
+            _ => return self.name().replace('_', " ").to_ascii_uppercase(),
+        }
+        .to_string()
     }
 
     pub fn from_key_code(code: u32) -> Option<Key> {
@@ -174,6 +338,46 @@ impl ActionBinding {
         self.device_id = Some(device_id);
         self
     }
+}
+
+/// Result of a successful [`ActionMap::rebind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindOutcome {
+    /// The binding moved to the new key. `previous` is the key it came from,
+    /// or `None` when the action was not bound to the requested old key.
+    Rebound { previous: Option<Key> },
+    /// The action was already on the new key; nothing changed.
+    Unchanged,
+}
+
+/// Why a rebind request was rejected. The map is unchanged on error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindError {
+    /// The requested key already belongs to another action.
+    Conflict { action: Action },
+}
+
+impl std::fmt::Display for RebindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RebindError::Conflict { action } => {
+                write!(f, "key is already used by {}", action.display_name())
+            }
+        }
+    }
+}
+
+impl std::error::Error for RebindError {}
+
+/// What [`ActionMap::apply_overrides`] did with a list of name-based entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverrideReport {
+    /// Number of actions that received an override.
+    pub applied: usize,
+    /// Unrecognised action names (sorted, unique).
+    pub unknown_actions: Vec<String>,
+    /// Unrecognised key names (sorted, unique).
+    pub unknown_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -252,6 +456,204 @@ impl ActionMap {
 
     pub fn clear(&mut self) {
         self.bindings.clear();
+    }
+
+    /// Sorted, de-duplicated keys bound to `action`.
+    pub fn keys_for_action(&self, action: Action) -> Vec<Key> {
+        let mut keys: Vec<Key> = self
+            .bindings
+            .values()
+            .flatten()
+            .filter(|binding| binding.action == action)
+            .map(|binding| binding.key)
+            .collect();
+        keys.sort_by_key(|key| key.key_code());
+        keys.dedup();
+        keys
+    }
+
+    /// Whether `action` is bound to `key`.
+    pub fn is_bound(&self, action: Action, key: Key) -> bool {
+        self.bindings
+            .get(&key.key_code())
+            .is_some_and(|bindings| bindings.iter().any(|binding| binding.action == action))
+    }
+
+    /// First action other than `action` bound to `key`, ordered by name.
+    ///
+    /// The map allows shared keys, so this reports the conflict a rebind would
+    /// create without changing anything.
+    pub fn conflicting_action(&self, key: Key, action: Action) -> Option<Action> {
+        self.bindings
+            .get(&key.key_code())?
+            .iter()
+            .map(|binding| binding.action)
+            .filter(|bound| *bound != action)
+            .min_by_key(|bound| bound.name())
+    }
+
+    /// Every action with at least one key, sorted by action name, with each
+    /// key list sorted by key code and de-duplicated.
+    ///
+    /// This is the stable shape used by the settings UI and persistence.
+    pub fn bindings_snapshot(&self) -> Vec<(Action, Vec<Key>)> {
+        let mut by_action: HashMap<Action, Vec<Key>> = HashMap::new();
+        for binding in self.bindings.values().flatten() {
+            by_action.entry(binding.action).or_default().push(binding.key);
+        }
+        let mut snapshot: Vec<(Action, Vec<Key>)> = by_action.into_iter().collect();
+        for (_, keys) in &mut snapshot {
+            keys.sort_by_key(|key| key.key_code());
+            keys.dedup();
+        }
+        snapshot.sort_by_key(|(action, _)| action.name());
+        snapshot
+    }
+
+    /// Removes every binding of `action`.
+    pub fn clear_action(&mut self, action: Action) {
+        for bindings in self.bindings.values_mut() {
+            bindings.retain(|binding| binding.action != action);
+        }
+        self.bindings.retain(|_, bindings| !bindings.is_empty());
+    }
+
+    /// Moves one binding of `action` from `old_key` to `new_key`.
+    ///
+    /// The binding keeps its modifiers, dead zone and device restriction. When
+    /// `action` was not bound to `old_key` a plain binding is created, so the
+    /// call still works for an unbound action. See the module docs for the
+    /// conflict and duplicate policy.
+    pub fn rebind(
+        &mut self,
+        action: Action,
+        old_key: Key,
+        new_key: Key,
+    ) -> Result<RebindOutcome, RebindError> {
+        if let Some(conflict) = self.conflicting_action(new_key, action) {
+            return Err(RebindError::Conflict { action: conflict });
+        }
+        if old_key == new_key {
+            if self.is_bound(action, new_key) {
+                return Ok(RebindOutcome::Unchanged);
+            }
+            self.bind(ActionBinding::new(action, new_key));
+            return Ok(RebindOutcome::Rebound { previous: None });
+        }
+        if self.is_bound(action, new_key) {
+            let removed = self.take_binding(action, old_key).is_some();
+            return Ok(if removed {
+                RebindOutcome::Rebound {
+                    previous: Some(old_key),
+                }
+            } else {
+                RebindOutcome::Unchanged
+            });
+        }
+        let previous = self.take_binding(action, old_key);
+        let previous_key = previous.as_ref().map(|binding| binding.key);
+        let mut binding = previous.unwrap_or_else(|| ActionBinding::new(action, new_key));
+        binding.key = new_key;
+        binding.fresh = true;
+        self.bind(binding);
+        Ok(RebindOutcome::Rebound {
+            previous: previous_key,
+        })
+    }
+
+    /// Replaces every key of `action` with `new_key` (used by the capture UI,
+    /// so an action with keyboard and gamepad bindings ends up on one key).
+    ///
+    /// Refused with [`RebindError::Conflict`] when `new_key` belongs to a
+    /// different action; the map is unchanged on error.
+    pub fn rebind_action(&mut self, action: Action, new_key: Key) -> Result<(), RebindError> {
+        if let Some(conflict) = self.conflicting_action(new_key, action) {
+            return Err(RebindError::Conflict { action: conflict });
+        }
+        self.clear_action(action);
+        self.bind(ActionBinding::new(action, new_key));
+        Ok(())
+    }
+
+    /// Removes the single binding of `action` on `key`, returning it.
+    fn take_binding(&mut self, action: Action, key: Key) -> Option<ActionBinding> {
+        let key_code = key.key_code();
+        let bindings = self.bindings.get_mut(&key_code)?;
+        let index = bindings
+            .iter()
+            .position(|binding| binding.action == action)?;
+        let binding = bindings.remove(index);
+        let empty = bindings.is_empty();
+        if empty {
+            self.bindings.remove(&key_code);
+        }
+        Some(binding)
+    }
+
+    /// Applies `(action_name, key_name)` overrides on top of the current map.
+    ///
+    /// Tolerant by design, matching the settings INI: unknown action or key
+    /// names are skipped and reported, and for an action that appears several
+    /// times the last valid entry wins. Each applied override replaces all of
+    /// that action's keys with the single overridden key; other actions keep
+    /// their bindings even if the key ends up shared (the map supports that,
+    /// see the module docs).
+    pub fn apply_overrides<I, A, K>(&mut self, overrides: I) -> OverrideReport
+    where
+        I: IntoIterator<Item = (A, K)>,
+        A: AsRef<str>,
+        K: AsRef<str>,
+    {
+        let mut report = OverrideReport::default();
+        let mut pending: BTreeMap<String, (Action, Key)> = BTreeMap::new();
+        for (action_name, key_name) in overrides {
+            let action_name = action_name.as_ref().trim().to_ascii_lowercase();
+            let key_name = key_name.as_ref().trim().to_ascii_lowercase();
+            match (Action::from_name(&action_name), Key::from_name(&key_name)) {
+                (Some(action), Some(key)) => {
+                    pending.insert(action_name, (action, key));
+                }
+                (action, key) => {
+                    if action.is_none() {
+                        report.unknown_actions.push(action_name);
+                    }
+                    if key.is_none() {
+                        report.unknown_keys.push(key_name);
+                    }
+                }
+            }
+        }
+        report.unknown_actions.sort();
+        report.unknown_actions.dedup();
+        report.unknown_keys.sort();
+        report.unknown_keys.dedup();
+
+        for (_, (action, key)) in pending {
+            self.clear_action(action);
+            self.bind(ActionBinding::new(action, key));
+            report.applied += 1;
+        }
+        report
+    }
+
+    /// The minimal override list that turns `defaults` into this map, sorted
+    /// by action name.
+    ///
+    /// Only actions whose key set differs are emitted, and each action is
+    /// represented by its first key (the persisted `bind.<action>=<key>`
+    /// format holds one key per action). An action removed entirely cannot be
+    /// expressed and is skipped.
+    pub fn binding_overrides(&self, defaults: &ActionMap) -> Vec<(String, String)> {
+        let mut overrides = Vec::new();
+        for (action, keys) in self.bindings_snapshot() {
+            if keys == defaults.keys_for_action(action) {
+                continue;
+            }
+            if let Some(key) = keys.first() {
+                overrides.push((action.name(), key.name().to_string()));
+            }
+        }
+        overrides
     }
 }
 
@@ -388,5 +790,214 @@ mod tests {
         binding.fresh = false;
         map.bind(binding);
         assert!(map.get_bindings(Key::Space.key_code()).unwrap()[0].fresh);
+    }
+
+    #[test]
+    fn action_names_round_trip_for_every_builtin_and_custom_ids() {
+        for code in 0..=90u32 {
+            let key = Key::from_key_code(code).unwrap();
+            assert_ne!(key.name(), "unknown", "missing name for {key:?}");
+            assert_eq!(Key::from_name(key.name()), Some(key));
+            assert_eq!(Key::from_name(&key.name().to_uppercase()), Some(key));
+        }
+        assert_eq!(Key::from_name("not_a_key"), None);
+
+        for action in Action::ALL {
+            assert_eq!(Action::from_name(&action.name()), Some(action));
+            assert_eq!(Action::from_name(&action.name().to_uppercase()), Some(action));
+        }
+        assert_eq!(Action::from_name("custom:7"), Some(Action::Custom(7)));
+        assert_eq!(Action::from_name(" CUSTOM:42 "), Some(Action::Custom(42)));
+        assert_eq!(Action::from_name("custom:x"), None);
+        assert_eq!(Action::from_name("no_such_action"), None);
+        assert_eq!(Action::Custom(7).display_name(), "CUSTOM:7");
+        assert_eq!(Action::MoveForward.display_name(), "MOVE FORWARD");
+        assert_eq!(Key::ArrowUp.display_name(), "UP");
+    }
+
+    #[test]
+    fn rebind_moves_a_binding_and_preserves_its_shape() {
+        let mut map = ActionMap::new();
+        map.bind(
+            ActionBinding::new(Action::Aim, Key::MouseRight)
+                .with_modifiers(Modifiers {
+                    shift: true,
+                    ctrl: false,
+                    alt: false,
+                })
+                .with_dead_zone(0.4)
+                .with_device_id(2),
+        );
+        assert_eq!(map.keys_for_action(Action::Aim), vec![Key::MouseRight]);
+
+        let outcome = map.rebind(Action::Aim, Key::MouseRight, Key::Q).unwrap();
+        assert_eq!(
+            outcome,
+            RebindOutcome::Rebound {
+                previous: Some(Key::MouseRight)
+            }
+        );
+        assert!(map.keys_for_action(Action::Aim) == vec![Key::Q]);
+        assert!(!map.is_bound(Action::Aim, Key::MouseRight));
+        let moved = &map.get_bindings(Key::Q.key_code()).unwrap()[0];
+        assert!(moved.modifiers.shift);
+        assert_eq!(moved.dead_zone, 0.4);
+        assert_eq!(moved.device_id, Some(2));
+        assert!(moved.fresh, "a rebound key must re-arm its pressed edge");
+    }
+
+    #[test]
+    fn rebind_deduplicates_and_reports_unchanged() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Jump, Key::J));
+
+        // Moving J onto the already-bound Space removes the J duplicate.
+        let outcome = map.rebind(Action::Jump, Key::J, Key::Space).unwrap();
+        assert_eq!(
+            outcome,
+            RebindOutcome::Rebound {
+                previous: Some(Key::J)
+            }
+        );
+        assert_eq!(map.keys_for_action(Action::Jump), vec![Key::Space]);
+
+        // Rebinding the same pair again changes nothing.
+        let outcome = map.rebind(Action::Jump, Key::Space, Key::Space).unwrap();
+        assert_eq!(outcome, RebindOutcome::Unchanged);
+        assert_eq!(map.keys_for_action(Action::Jump), vec![Key::Space]);
+    }
+
+    #[test]
+    fn rebind_conflict_is_refused_atomically() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Interact, Key::E));
+
+        let err = map.rebind(Action::Jump, Key::Space, Key::E).unwrap_err();
+        assert_eq!(
+            err,
+            RebindError::Conflict {
+                action: Action::Interact
+            }
+        );
+        assert!(err.to_string().contains("INTERACT"));
+        assert_eq!(map.keys_for_action(Action::Jump), vec![Key::Space]);
+        assert_eq!(map.keys_for_action(Action::Interact), vec![Key::E]);
+        assert_eq!(map.binding_count(), 2);
+
+        // Rebinding an unbound action onto a busy key is refused as well.
+        let err = map
+            .rebind(Action::Reload, Key::R, Key::Space)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RebindError::Conflict {
+                action: Action::Jump
+            }
+        );
+        assert!(!map.has_action(Action::Reload));
+    }
+
+    #[test]
+    fn rebind_action_replaces_every_key_of_the_action() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::MoveForward, Key::W));
+        map.bind(ActionBinding::new(Action::MoveForward, Key::ArrowUp));
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+
+        map.rebind_action(Action::MoveForward, Key::I).unwrap();
+        assert_eq!(map.keys_for_action(Action::MoveForward), vec![Key::I]);
+
+        assert_eq!(
+            map.rebind_action(Action::MoveForward, Key::Space),
+            Err(RebindError::Conflict {
+                action: Action::Jump
+            })
+        );
+        assert_eq!(map.keys_for_action(Action::MoveForward), vec![Key::I]);
+    }
+
+    #[test]
+    fn bindings_snapshot_is_sorted_and_deduplicated() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::MoveForward, Key::W));
+        map.bind(ActionBinding::new(Action::Jump, Key::GamepadA));
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Attack, Key::MouseLeft));
+
+        let snapshot = map.bindings_snapshot();
+        let names: Vec<String> = snapshot.iter().map(|(action, _)| action.name()).collect();
+        assert_eq!(names, vec!["attack", "jump", "move_forward"]);
+        assert_eq!(snapshot[1].1, vec![Key::Space, Key::GamepadA]);
+        assert_eq!(snapshot[2].1, vec![Key::W]);
+        assert!(map.bindings_snapshot() == map.bindings_snapshot());
+    }
+
+    #[test]
+    fn overrides_skip_unknown_names_and_keep_the_last_duplicate() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+
+        let report = map.apply_overrides([
+            ("jump", "j"),
+            ("no_such_action", "k"),
+            ("move_forward", "not_a_key"),
+            ("jump", "space"),
+            ("jump", "k"),
+            ("", ""),
+        ]);
+
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.unknown_actions, vec!["".to_string(), "no_such_action".to_string()]);
+        assert_eq!(report.unknown_keys, vec!["".to_string(), "not_a_key".to_string()]);
+        assert_eq!(map.keys_for_action(Action::Jump), vec![Key::K]);
+    }
+
+    #[test]
+    fn overrides_replace_an_actions_keys_and_allow_shared_keys() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::MoveForward, Key::W));
+        map.bind(ActionBinding::new(Action::MoveForward, Key::ArrowUp));
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+
+        // Two actions may end up on one key when the file says so; the map
+        // documents shared keys, and the rebind UI is what refuses conflicts.
+        let report = map.apply_overrides([("move_forward", "space")]);
+        assert_eq!(report.applied, 1);
+        assert_eq!(map.keys_for_action(Action::MoveForward), vec![Key::Space]);
+        assert_eq!(map.keys_for_action(Action::Jump), vec![Key::Space]);
+        assert_eq!(
+            map.conflicting_action(Key::Space, Action::Jump),
+            Some(Action::MoveForward)
+        );
+    }
+
+    #[test]
+    fn binding_overrides_are_minimal_and_sorted() {
+        let mut defaults = ActionMap::new();
+        defaults.bind(ActionBinding::new(Action::Jump, Key::Space));
+        defaults.bind(ActionBinding::new(Action::MoveForward, Key::W));
+        defaults.bind(ActionBinding::new(Action::MoveForward, Key::ArrowUp));
+
+        let mut map = defaults.clone();
+        assert!(map.binding_overrides(&defaults).is_empty());
+
+        map.rebind_action(Action::Jump, Key::J).unwrap();
+        map.rebind_action(Action::MoveForward, Key::I).unwrap();
+        assert_eq!(
+            map.binding_overrides(&defaults),
+            vec![
+                ("jump".to_string(), "j".to_string()),
+                ("move_forward".to_string(), "i".to_string()),
+            ]
+        );
+
+        // Re-applying the overrides reproduces the same map.
+        let mut restored = defaults.clone();
+        let report = restored.apply_overrides(map.binding_overrides(&defaults));
+        assert_eq!(report.applied, 2);
+        assert_eq!(restored.binding_overrides(&defaults), map.binding_overrides(&defaults));
     }
 }
