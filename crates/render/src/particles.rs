@@ -6,7 +6,7 @@
 //! into billboards. Randomness is seeded and reproducible so gameplay effects
 //! stay stable across runs and tests.
 
-use ow_math::{Vec3, Vec4};
+use ow_math::{Vec2, Vec3, Vec4};
 
 /// Deterministic xorshift32 generator (never returns zero).
 #[derive(Clone, Debug)]
@@ -111,6 +111,81 @@ pub struct ParticleVertex {
     pub position: Vec3,
     pub color: Vec4,
     pub size: f32,
+}
+
+/// Per-instance billboard attributes: one instance expands into a textured
+/// quad in the vertex shader (see [`ParticleInstance::expand`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleInstance {
+    /// Centre of the billboard in world space.
+    pub position: Vec3,
+    /// Base texture coordinate; each corner adds [`ParticleInstance::QUAD_UVS`].
+    pub uv: Vec2,
+    pub color: Vec4,
+    /// Edge length of the quad in world units.
+    pub size: f32,
+}
+
+/// One expanded quad corner, the non-instanced vertex layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleQuadVertex {
+    pub position: Vec3,
+    pub uv: Vec2,
+    pub color: Vec4,
+    pub size: f32,
+}
+
+impl ParticleInstance {
+    /// Corner offsets in quad order: bottom-left, bottom-right, top-left, top-right.
+    pub const QUAD_OFFSETS: [Vec2; 4] = [
+        Vec2::new(-0.5, -0.5),
+        Vec2::new(0.5, -0.5),
+        Vec2::new(-0.5, 0.5),
+        Vec2::new(0.5, 0.5),
+    ];
+
+    /// Corner UVs matching [`Self::QUAD_OFFSETS`].
+    pub const QUAD_UVS: [Vec2; 4] = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(1.0, 1.0),
+    ];
+
+    /// Expands the instance into its four quad corners.
+    pub fn expand(&self) -> [ParticleQuadVertex; 4] {
+        std::array::from_fn(|corner| {
+            let offset = Self::QUAD_OFFSETS[corner];
+            let uv = Self::QUAD_UVS[corner];
+            ParticleQuadVertex {
+                position: self.position + Vec3::new(offset.x * self.size, offset.y * self.size, 0.0),
+                uv: Vec2::new(self.uv.x + uv.x, self.uv.y + uv.y),
+                color: self.color,
+                size: self.size,
+            }
+        })
+    }
+}
+
+/// One material batch, with instances sorted back to front for alpha blending.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleBatch {
+    pub material: u32,
+    pub instances: Vec<ParticleInstance>,
+}
+
+fn instance_from_particle(particle: &Particle) -> ParticleInstance {
+    ParticleInstance {
+        position: particle.position,
+        uv: Vec2::ZERO,
+        color: particle.color,
+        size: particle.size,
+    }
+}
+
+/// Stable material-major, back-to-front depth order.
+fn sort_keyed(entries: &mut [(u32, f32, ParticleInstance)]) {
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
 }
 
 /// Pool + emitter.
@@ -274,10 +349,73 @@ impl ParticleSystem {
             .collect()
     }
 
+    /// Live particles in pool order; expired entries are skipped.
+    pub fn live_particles(&self) -> impl Iterator<Item = &Particle> {
+        self.particles.iter().filter(|p| p.is_alive())
+    }
+
+    /// Deterministic per-instance data for the live particles.
+    ///
+    /// Expired particles are culled, then the list is stable-sorted by
+    /// `material` and back-to-front camera depth (squared distance), so equal
+    /// keys keep their pool order.
+    pub fn build_instances(&self, material: u32, camera_position: Vec3) -> Vec<ParticleInstance> {
+        let mut entries: Vec<(u32, f32, ParticleInstance)> = self
+            .live_particles()
+            .map(|p| {
+                let depth = (p.position - camera_position).length_squared();
+                (material, depth, instance_from_particle(p))
+            })
+            .collect();
+        sort_keyed(&mut entries);
+        entries
+            .into_iter()
+            .map(|(_, _, instance)| instance)
+            .collect()
+    }
+
+    /// Non-instanced reference output: four quad vertices per live particle,
+    /// in pool order.
+    pub fn build_quad_vertices(&self) -> Vec<ParticleQuadVertex> {
+        self.live_particles()
+            .flat_map(|p| instance_from_particle(p).expand())
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         self.particles.clear();
         self.spawn_accumulator = 0.0;
     }
+}
+
+/// Batches several systems together.
+///
+/// Every system contributes its live particles under `material`; expired
+/// particles are culled, then the combined list is stable-sorted by material
+/// (ascending) and camera depth (back to front) and grouped per material.
+pub fn batch_instances<'a>(
+    systems: impl IntoIterator<Item = (u32, &'a ParticleSystem)>,
+    camera_position: Vec3,
+) -> Vec<ParticleBatch> {
+    let mut entries: Vec<(u32, f32, ParticleInstance)> = Vec::new();
+    for (material, system) in systems {
+        for particle in system.live_particles() {
+            let depth = (particle.position - camera_position).length_squared();
+            entries.push((material, depth, instance_from_particle(particle)));
+        }
+    }
+    sort_keyed(&mut entries);
+    let mut batches: Vec<ParticleBatch> = Vec::new();
+    for (material, _, instance) in entries {
+        match batches.last_mut() {
+            Some(batch) if batch.material == material => batch.instances.push(instance),
+            _ => batches.push(ParticleBatch {
+                material,
+                instances: vec![instance],
+            }),
+        }
+    }
+    batches
 }
 
 #[cfg(test)]
@@ -400,5 +538,103 @@ mod tests {
         let mut system = ParticleSystem::new(config());
         system.emit(Vec3::ZERO, 5);
         assert_eq!(system.build_vertices().len(), 5);
+    }
+
+    fn push_particle(system: &mut ParticleSystem, position: Vec3, lifetime: f32, age: f32) {
+        system.particles.push(Particle {
+            position,
+            velocity: Vec3::ZERO,
+            age,
+            lifetime,
+            size: 1.0,
+            color: Vec4::ONE,
+        });
+    }
+
+    #[test]
+    fn instances_expand_to_quad_corners() {
+        let instance = ParticleInstance {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            uv: Vec2::new(0.25, 0.5),
+            color: Vec4::new(1.0, 0.5, 0.25, 1.0),
+            size: 2.0,
+        };
+        let corners = instance.expand();
+        assert_eq!(corners[0].position, Vec3::new(0.0, 1.0, 3.0));
+        assert_eq!(corners[3].position, Vec3::new(2.0, 3.0, 3.0));
+        assert_eq!(corners[0].uv, Vec2::new(0.25, 0.5));
+        assert_eq!(corners[3].uv, Vec2::new(1.25, 1.5));
+        for corner in corners {
+            assert_eq!(corner.color, instance.color);
+            assert_eq!(corner.size, instance.size);
+        }
+    }
+
+    #[test]
+    fn instanced_output_matches_non_instanced_vertices() {
+        let mut system = ParticleSystem::with_seed(config(), 11);
+        system.set_direction(Vec3::new(0.3, 1.0, -0.2));
+        system.emit(Vec3::ZERO, 16);
+        system.advance(0.2);
+
+        let mut reference = system.build_quad_vertices();
+        assert_eq!(reference.len(), system.alive_count() * 4);
+        for instance in system.build_instances(7, Vec3::new(0.0, 0.0, 5.0)) {
+            for corner in instance.expand() {
+                let index = reference
+                    .iter()
+                    .position(|vertex| *vertex == corner)
+                    .expect("instanced corner missing from the non-instanced output");
+                reference.remove(index);
+            }
+        }
+        assert!(
+            reference.is_empty(),
+            "{} non-instanced corners left over",
+            reference.len()
+        );
+    }
+
+    #[test]
+    fn batches_sort_by_material_then_back_to_front() {
+        let mut near_far = ParticleSystem::new(config());
+        push_particle(&mut near_far, Vec3::new(0.0, 0.0, 1.0), 10.0, 0.0);
+        push_particle(&mut near_far, Vec3::new(0.0, 0.0, 5.0), 10.0, 0.0);
+        let mut middle = ParticleSystem::new(config());
+        push_particle(&mut middle, Vec3::new(0.0, 0.0, 2.0), 10.0, 0.0);
+
+        let batches = batch_instances([(3, &near_far), (1, &middle)], Vec3::ZERO);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].material, 1);
+        assert_eq!(batches[1].material, 3);
+        // Back to front: the farthest particle comes first.
+        assert_eq!(batches[1].instances[0].position, Vec3::new(0.0, 0.0, 5.0));
+        assert_eq!(batches[1].instances[1].position, Vec3::new(0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn expired_particles_are_culled() {
+        let mut system = ParticleSystem::new(config());
+        push_particle(&mut system, Vec3::ZERO, 1.0, 2.0);
+        push_particle(&mut system, Vec3::ZERO, 1.0, 0.5);
+        assert_eq!(system.live_particles().count(), 1);
+        assert_eq!(system.build_instances(0, Vec3::ZERO).len(), 1);
+        assert_eq!(system.build_quad_vertices().len(), 4);
+    }
+
+    #[test]
+    fn batching_is_stable_and_deterministic() {
+        let mut system = ParticleSystem::new(config());
+        push_particle(&mut system, Vec3::ZERO, 10.0, 0.0);
+        push_particle(&mut system, Vec3::ZERO, 10.0, 0.0);
+        system.particles[0].color = Vec4::new(1.0, 0.0, 0.0, 1.0);
+        system.particles[1].color = Vec4::new(0.0, 1.0, 0.0, 1.0);
+
+        let first = system.build_instances(5, Vec3::ZERO);
+        let second = system.build_instances(5, Vec3::ZERO);
+        assert_eq!(first, second, "same input must give the same output");
+        // Equal material and depth: the stable sort keeps pool order.
+        assert_eq!(first[0].color, Vec4::new(1.0, 0.0, 0.0, 1.0));
+        assert_eq!(first[1].color, Vec4::new(0.0, 1.0, 0.0, 1.0));
     }
 }
