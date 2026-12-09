@@ -20,6 +20,7 @@ use ow_math::Vec3;
 
 use crate::channel::ChannelGroup;
 use crate::listener::AudioListener;
+use crate::master_bus::{CompressorSettings, EqBand, MasterBus};
 use crate::mixer::{
     distance_attenuation, doppler_pitch, pan_gains, sanitize_direction, sanitize_vec3, spatial_pan,
     LowPass, OcclusionParams, Voice,
@@ -73,6 +74,8 @@ pub struct AudioSystem {
     master_volume: RwLock<f32>,
     reverb: RwLock<Reverb>,
     reverb_zones: RwLock<Vec<(u32, ReverbZone)>>,
+    /// Master-bus DSP (EQ, compressor, limiter); bypassed by default.
+    master_bus: RwLock<MasterBus>,
     next_sound_id: RwLock<u32>,
     next_voice_id: RwLock<u32>,
     next_zone_id: RwLock<u32>,
@@ -139,6 +142,7 @@ impl AudioSystem {
     pub fn new(config: AudioConfig) -> Self {
         let master = sanitize_unit(config.master_volume);
         let reverb = Reverb::new(config.sample_rate);
+        let master_bus = MasterBus::new(config.sample_rate as f32);
         let voice_cap = config.max_voices;
         Self {
             config,
@@ -149,6 +153,7 @@ impl AudioSystem {
             master_volume: RwLock::new(master),
             reverb: RwLock::new(reverb),
             reverb_zones: RwLock::new(Vec::new()),
+            master_bus: RwLock::new(master_bus),
             next_sound_id: RwLock::new(0),
             next_voice_id: RwLock::new(0),
             next_zone_id: RwLock::new(0),
@@ -711,6 +716,71 @@ impl AudioSystem {
         self.reverb.write().set_wet(wet);
     }
 
+    // -- Master bus DSP ----------------------------------------------------
+
+    /// Configures one EQ section (frequency in Hz, gain in dB, Q). The
+    /// section stays bypassed until [`Self::set_eq_enabled`] turns it on.
+    ///
+    /// Hostile values are clamped: frequency to `10 Hz..=0.45 * sample_rate`,
+    /// gain to `-24..=24 dB` and Q to `0.1..=20`.
+    pub fn set_eq_section(&self, band: EqBand, frequency_hz: f32, gain_db: f32, q: f32) {
+        self.master_bus
+            .write()
+            .eq_mut(band)
+            .configure(frequency_hz, gain_db, q);
+    }
+
+    /// Turns one EQ section on or off.
+    pub fn set_eq_enabled(&self, band: EqBand, enabled: bool) {
+        self.master_bus.write().eq_mut(band).set_enabled(enabled);
+    }
+
+    pub fn eq_enabled(&self, band: EqBand) -> bool {
+        self.master_bus.read().eq(band).enabled()
+    }
+
+    /// Replaces the master compressor settings; hostile values are sanitised
+    /// when applied.
+    pub fn set_compressor(&self, settings: CompressorSettings) {
+        self.master_bus
+            .write()
+            .compressor_mut()
+            .set_settings(settings);
+    }
+
+    pub fn compressor_settings(&self) -> CompressorSettings {
+        self.master_bus.read().compressor().settings()
+    }
+
+    /// Current compressor gain reduction in dB (`0` means none).
+    pub fn compressor_gain_reduction_db(&self) -> f32 {
+        self.master_bus.read().compressor().gain_reduction_db()
+    }
+
+    /// Turns the soft limiter on or off. Off (the default) leaves the final
+    /// hard clamp as the only guard.
+    pub fn set_limiter_enabled(&self, enabled: bool) {
+        self.master_bus.write().limiter_mut().set_enabled(enabled);
+    }
+
+    pub fn limiter_enabled(&self) -> bool {
+        self.master_bus.read().limiter().enabled()
+    }
+
+    /// Sets the limiter's soft-knee threshold, clamped to `0.05..=0.99`.
+    pub fn set_limiter_threshold(&self, threshold: f32) {
+        self.master_bus
+            .write()
+            .limiter_mut()
+            .set_threshold(threshold);
+    }
+
+    /// Clears every master-bus filter and envelope state without changing
+    /// its settings.
+    pub fn reset_master_bus(&self) {
+        self.master_bus.write().reset();
+    }
+
     // -- Reverb zones ------------------------------------------------------
 
     /// Adds a reverb zone and returns its id.
@@ -937,6 +1007,35 @@ impl AudioSystem {
             }
         }
         drop(reverb);
+
+        // Master bus (EQ -> compressor -> limiter), applied post-mix and
+        // pre-output. It is fully bypassed by default: when no section is
+        // enabled the samples are not touched at all, so the output stays
+        // bit-identical to the pre-bus mix. The final clamp below remains the
+        // last guard either way.
+        {
+            let mut bus = self.master_bus.write();
+            if bus.is_active() {
+                if channels == 1 {
+                    for sample in out.iter_mut() {
+                        let (left, right) = bus.process_frame(*sample, *sample);
+                        *sample = (left + right) * 0.5;
+                    }
+                } else {
+                    for frame in out.chunks_mut(channels) {
+                        if frame.len() < 2 {
+                            break;
+                        }
+                        let (left, right) = bus.process_frame(frame[0], frame[1]);
+                        frame[0] = left;
+                        frame[1] = right;
+                        for channel in frame.iter_mut().skip(2) {
+                            *channel = (left + right) * 0.5;
+                        }
+                    }
+                }
+            }
+        }
 
         for sample in out.iter_mut() {
             *sample = if sample.is_finite() {
@@ -1566,5 +1665,184 @@ mod tests {
             AUDIBILITY_SNAPSHOTS.load(Ordering::SeqCst) > 0,
             "stealing needs the audibility snapshot"
         );
+    }
+
+    // -- Master bus --------------------------------------------------------
+
+    #[test]
+    fn the_master_bus_is_bypassed_by_default() {
+        use crate::master_bus::{CompressorSettings, EqBand};
+
+        fn render(configure: impl Fn(&AudioSystem)) -> Vec<f32> {
+            let system = AudioSystem::default();
+            let id = system.register_sound(tone(48000, 1.0, 440.0));
+            assert!(system.play_sound(id, None));
+            configure(&system);
+            let mut out = vec![0.0; 4_800 * 2];
+            system.mix_interleaved(&mut out);
+            out
+        }
+
+        let plain = render(|_| {});
+        let toggled = render(|system| {
+            system.set_eq_section(EqBand::Peak, 1_000.0, 12.0, 1.0);
+            system.set_eq_enabled(EqBand::Peak, true);
+            system.set_compressor(CompressorSettings {
+                enabled: true,
+                ..Default::default()
+            });
+            system.set_limiter_enabled(true);
+            system.set_eq_enabled(EqBand::Peak, false);
+            system.set_compressor(CompressorSettings::default());
+            system.set_limiter_enabled(false);
+        });
+        assert!(
+            plain
+                .iter()
+                .zip(&toggled)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "a bypassed master bus must not change a single bit"
+        );
+        assert!(!AudioSystem::default().eq_enabled(EqBand::LowShelf));
+        assert!(!AudioSystem::default().limiter_enabled());
+    }
+
+    #[test]
+    fn eq_sections_shape_the_master_output() {
+        use crate::master_bus::EqBand;
+
+        fn render(configure: impl Fn(&AudioSystem)) -> f32 {
+            let system = AudioSystem::default();
+            let id = system.register_sound(tone(48000, 1.0, 100.0));
+            assert!(system.play_sound(id, None));
+            configure(&system);
+            let mut out = vec![0.0; 4_800 * 2];
+            system.mix_interleaved(&mut out);
+            rms(&out)
+        }
+
+        let flat = render(|_| {});
+        let boosted = render(|system| {
+            system.set_eq_section(EqBand::LowShelf, 100.0, 12.0, 0.707);
+            system.set_eq_enabled(EqBand::LowShelf, true);
+        });
+        let cut = render(|system| {
+            system.set_eq_section(EqBand::LowShelf, 100.0, -12.0, 0.707);
+            system.set_eq_enabled(EqBand::LowShelf, true);
+        });
+        assert!(boosted > flat * 1.5, "boosted {boosted} flat {flat}");
+        assert!(cut < flat * 0.75, "cut {cut} flat {flat}");
+    }
+
+    #[test]
+    fn the_compressor_tames_the_master_output_and_meters_it() {
+        use crate::master_bus::CompressorSettings;
+
+        fn render(enabled: bool) -> (f32, f32) {
+            let system = AudioSystem::default();
+            let id = system.register_sound(tone(48000, 1.0, 440.0));
+            assert!(system.play_sound(id, None));
+            if enabled {
+                system.set_compressor(CompressorSettings {
+                    enabled: true,
+                    threshold_db: -24.0,
+                    ratio: 8.0,
+                    attack_seconds: 0.001,
+                    release_seconds: 0.1,
+                    knee_db: 0.0,
+                    makeup_db: 0.0,
+                });
+            }
+            let mut out = vec![0.0; 24_000 * 2];
+            system.mix_interleaved(&mut out);
+            (rms(&out), system.compressor_gain_reduction_db())
+        }
+
+        let (plain, _) = render(false);
+        let (compressed, meter) = render(true);
+        assert!(
+            compressed < plain * 0.7,
+            "compressed {compressed} vs plain {plain}"
+        );
+        assert!(meter > 3.0, "meter {meter}");
+    }
+
+    #[test]
+    fn the_soft_limiter_replaces_the_hard_clip() {
+        use crate::master_bus::EqBand;
+
+        fn render(limiter: bool) -> Vec<f32> {
+            let system = AudioSystem::default();
+            let id = system.register_sound(tone(48000, 1.0, 1_000.0));
+            assert!(system.play_sound(id, None));
+            system.set_eq_section(EqBand::Peak, 1_000.0, 12.0, 1.0);
+            system.set_eq_enabled(EqBand::Peak, true);
+            if limiter {
+                system.set_limiter_enabled(true);
+            }
+            let mut out = vec![0.0; 9_600 * 2];
+            system.mix_interleaved(&mut out);
+            out
+        }
+
+        let peak = |buffer: &[f32]| buffer.iter().fold(0.0f32, |max, s| max.max(s.abs()));
+        let hard = render(false);
+        let soft = render(true);
+        assert_eq!(peak(&hard), 1.0, "without the limiter the clamp flat-tops");
+        assert!(
+            peak(&soft) < 1.0,
+            "the soft knee must stay below the guard: {}",
+            peak(&soft)
+        );
+        assert!(peak(&soft) > 0.9);
+    }
+
+    #[test]
+    fn the_master_bus_works_in_mono() {
+        use crate::master_bus::EqBand;
+
+        let system = AudioSystem::new(AudioConfig {
+            channels: 1,
+            ..Default::default()
+        });
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+        system.set_eq_section(EqBand::Peak, 440.0, 12.0, 1.0);
+        system.set_eq_enabled(EqBand::Peak, true);
+        system.set_limiter_enabled(true);
+        let mut out = vec![0.0; 4_800];
+        system.mix_interleaved(&mut out);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(rms(&out) > 0.1);
+    }
+
+    #[test]
+    fn hostile_master_bus_parameters_never_poison_the_mix() {
+        use crate::master_bus::{CompressorSettings, EqBand};
+
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+        system.set_eq_section(EqBand::LowShelf, f32::NAN, f32::INFINITY, -1.0);
+        system.set_eq_enabled(EqBand::LowShelf, true);
+        system.set_eq_section(EqBand::Peak, -1.0e9, f32::NAN, f32::NAN);
+        system.set_eq_enabled(EqBand::Peak, true);
+        system.set_eq_section(EqBand::HighShelf, 1.0e9, -1.0e9, 1.0e9);
+        system.set_eq_enabled(EqBand::HighShelf, true);
+        system.set_compressor(CompressorSettings {
+            enabled: true,
+            threshold_db: f32::NAN,
+            ratio: f32::INFINITY,
+            attack_seconds: -1.0,
+            release_seconds: f32::NAN,
+            knee_db: f32::NAN,
+            makeup_db: f32::NAN,
+        });
+        system.set_limiter_enabled(true);
+        system.set_limiter_threshold(f32::NAN);
+
+        let mut out = vec![0.0; 4_800 * 2];
+        system.mix_interleaved(&mut out);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }
