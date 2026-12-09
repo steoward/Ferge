@@ -18,20 +18,29 @@
 //!   point of view.
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::RwLock;
 
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::camera::Camera;
 use crate::light::{Light, LightType};
 use crate::material::{Material, MaterialProperty, Texture};
 use crate::mesh::Vertex;
 use crate::pass::PostProcessEffect;
 use crate::renderer::Renderer;
+use crate::shadow_map::{fit_cascades, select_cascade, Cascade, CascadeConfig, CascadeParams};
 
 /// Number of bloom mip levels kept by the post stack.
 pub const BLOOM_MIPS: usize = 4;
+
+/// Hard cap on the directional shadow cascades a [`DeferredFrame`] keeps.
+///
+/// [`crate::pass::ShadowPass`] accepts any count, but each cascade owns a full
+/// depth map, so the deferred frame bounds the vector to keep memory finite.
+pub const MAX_SHADOW_CASCADES: u32 = 8;
 
 // ---------------------------------------------------------------------------
 // Targets
@@ -582,11 +591,184 @@ impl Default for FogSettings {
     }
 }
 
+/// Directional shadow maps, one per cascade, plus the cascades that fitted
+/// them.
+///
+/// The vector always holds at least one map and is capped at
+/// [`MAX_SHADOW_CASCADES`]. `Deref` exposes the first map so the pre-cascade
+/// API (`frame.shadow.read().is_lit(..)`) keeps working for single-cascade
+/// scenes; use [`ShadowCascades::maps`] and [`ShadowCascades::cascades`] for
+/// the full set.
+#[derive(Debug, Clone)]
+pub struct ShadowCascades {
+    maps: Vec<ShadowMap>,
+    cascades: Vec<Cascade>,
+}
+
+impl ShadowCascades {
+    pub fn new(size: u32, cascade_count: u32) -> Self {
+        let count = sanitized_cascade_count(cascade_count) as usize;
+        Self {
+            maps: (0..count).map(|_| ShadowMap::new(size)).collect(),
+            cascades: Vec::new(),
+        }
+    }
+
+    /// Number of maps, one per configured cascade.
+    pub fn len(&self) -> usize {
+        self.maps.len()
+    }
+
+    /// Always false: a cascade set holds at least one map.
+    pub fn is_empty(&self) -> bool {
+        self.maps.is_empty()
+    }
+
+    pub fn maps(&self) -> &[ShadowMap] {
+        &self.maps
+    }
+
+    pub fn maps_mut(&mut self) -> &mut [ShadowMap] {
+        &mut self.maps
+    }
+
+    /// Cascades fitted for the current maps; empty on the single-map path.
+    pub fn cascades(&self) -> &[Cascade] {
+        &self.cascades
+    }
+
+    /// The first map, the one the single-cascade path renders and samples.
+    pub fn first(&self) -> &ShadowMap {
+        &self.maps[0]
+    }
+
+    pub fn first_mut(&mut self) -> &mut ShadowMap {
+        &mut self.maps[0]
+    }
+
+    /// Map for a cascade index; out-of-range indices clamp to the last map so
+    /// stale cascade metadata can never panic.
+    pub fn map(&self, index: usize) -> &ShadowMap {
+        &self.maps[index.min(self.maps.len() - 1)]
+    }
+
+    /// Resizes every map, keeping the current cascade count.
+    pub fn ensure_size(&mut self, size: u32) {
+        for map in &mut self.maps {
+            map.ensure_size(size);
+        }
+    }
+
+    /// Rebuilds `count` maps of `size`, dropping any fitted cascades.
+    pub fn resize(&mut self, size: u32, count: u32) {
+        let count = sanitized_cascade_count(count) as usize;
+        if self.maps.len() != count {
+            self.maps = (0..count).map(|_| ShadowMap::new(size)).collect();
+        } else {
+            for map in &mut self.maps {
+                map.ensure_size(size);
+            }
+        }
+        self.cascades.clear();
+    }
+
+    /// Stores fitted cascades, truncated to the number of maps.
+    pub fn set_cascades(&mut self, cascades: Vec<Cascade>) {
+        self.cascades = cascades;
+        self.cascades.truncate(self.maps.len());
+    }
+
+    pub fn clear_cascades(&mut self) {
+        self.cascades.clear();
+    }
+
+    /// PCF factor from the cascade selected by camera-space `view_depth`.
+    ///
+    /// With fewer than two fitted cascades this is exactly the single-map
+    /// [`ShadowMap::directional_factor`], so the pre-cascade output is kept.
+    pub fn directional_factor_at_depth(&self, world: Vec3, bias: f32, view_depth: f32) -> f32 {
+        let index = if self.cascades.len() > 1 {
+            select_cascade(&self.cascades, view_depth)
+                .map(|cascade| cascade.index as usize)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.map(index).directional_factor(world, bias)
+    }
+}
+
+impl Deref for ShadowCascades {
+    type Target = ShadowMap;
+
+    fn deref(&self) -> &ShadowMap {
+        self.first()
+    }
+}
+
+impl DerefMut for ShadowCascades {
+    fn deref_mut(&mut self) -> &mut ShadowMap {
+        self.first_mut()
+    }
+}
+
+/// Clamps a requested cascade count into the supported `1..=MAX` range.
+fn sanitized_cascade_count(count: u32) -> u32 {
+    count.clamp(1, MAX_SHADOW_CASCADES)
+}
+
+/// Fits cascades for a camera and sun direction at `map_size` resolution.
+fn fit_cascades_for(
+    camera: &Camera,
+    light_direction: Vec3,
+    map_size: u32,
+    cascade_count: u32,
+) -> Vec<Cascade> {
+    let cascade_count = sanitized_cascade_count(cascade_count);
+    if cascade_count <= 1 {
+        return Vec::new();
+    }
+    fit_cascades(
+        &CascadeParams::from_camera(camera, light_direction),
+        &CascadeConfig {
+            cascade_count,
+            shadow_map_size: map_size,
+            ..CascadeConfig::default()
+        },
+    )
+}
+
+/// Directional shadow factor for a world point.
+///
+/// Selects the cascade containing the point by camera-space view depth and
+/// samples that cascade's map with the same fractional PCF and normal offset as
+/// the single-map path. Without fitted cascades (or with just one) this is
+/// exactly [`ShadowMap::directional_factor`] on the first map.
+fn directional_shadow_factor(
+    shadow: &ShadowCascades,
+    camera: Option<&Camera>,
+    world: Vec3,
+    bias: f32,
+) -> f32 {
+    if shadow.cascades().len() <= 1 {
+        return shadow.first().directional_factor(world, bias);
+    }
+    let view_depth = camera
+        .map(|camera| {
+            let view = camera.view_matrix * Vec4::new(world.x, world.y, world.z, 1.0);
+            -view.z
+        })
+        .unwrap_or(0.0);
+    shadow.directional_factor_at_depth(world, bias, view_depth)
+}
+
 /// All deferred targets for one renderer, shared by the four passes.
 pub struct DeferredFrame {
     pub width: u32,
     pub height: u32,
-    pub shadow: RwLock<ShadowMap>,
+    /// Directional shadow maps, one per cascade; the first map is the
+    /// single-cascade map.
+    pub shadow: RwLock<ShadowCascades>,
     /// Spot-light shadow map (single perspective map).
     pub spot_shadow: RwLock<ShadowMap>,
     /// Point-light cube shadow map.
@@ -618,7 +800,7 @@ impl DeferredFrame {
         Self {
             width,
             height,
-            shadow: RwLock::new(ShadowMap::new(shadow_map_size)),
+            shadow: RwLock::new(ShadowCascades::new(shadow_map_size, 1)),
             spot_shadow: RwLock::new(ShadowMap::new((shadow_map_size / 2).max(64))),
             point_shadow: RwLock::new(CubeShadowMap::new((shadow_map_size / 2).max(64))),
             gbuffer: RwLock::new(GBuffer::new(width, height)),
@@ -658,6 +840,64 @@ impl DeferredFrame {
         *self.fog.write() = FogSettings::NONE;
     }
 
+    // -- Cascaded shadows --------------------------------------------------
+
+    /// Number of directional shadow cascades; `1` is the legacy single map.
+    pub fn cascade_count(&self) -> u32 {
+        self.shadow.read().len() as u32
+    }
+
+    /// Sets the cascade count, clamped to `1..=MAX_SHADOW_CASCADES`.
+    ///
+    /// Resizes the per-cascade maps immediately and drops any fitted
+    /// cascades; the next [`DeferredFrame::render_shadows`] refits them.
+    pub fn set_cascade_count(&self, cascade_count: u32) {
+        let mut shadow = self.shadow.write();
+        let size = shadow.first().size;
+        shadow.resize(size, cascade_count);
+    }
+
+    /// Cascades fitted by the last shadow update; empty on the single-map
+    /// path.
+    pub fn cascades(&self) -> Vec<Cascade> {
+        self.shadow.read().cascades().to_vec()
+    }
+
+    /// Light view-projection matrices of the fitted cascades.
+    pub fn cascade_view_projections(&self) -> Vec<Mat4> {
+        self.shadow
+            .read()
+            .cascades()
+            .iter()
+            .map(|cascade| cascade.view_projection)
+            .collect()
+    }
+
+    /// Fits and stores cascades from a camera and sun direction, returning
+    /// them.
+    ///
+    /// This is the software counterpart of
+    /// [`crate::pass::ShadowPass::update_from_camera`].
+    /// [`DeferredFrame::render_shadows`] performs the same fit every frame
+    /// when more than one cascade is configured; this exposes the result
+    /// (and lets callers fit without rendering). With fewer than two cascades
+    /// the list is cleared and an empty slice is returned.
+    pub fn update_cascades(&self, camera: &Camera, light_direction: Vec3) -> Vec<Cascade> {
+        let mut shadow = self.shadow.write();
+        if shadow.len() <= 1 {
+            shadow.clear_cascades();
+            return Vec::new();
+        }
+        let size = shadow.first().size;
+        let count = shadow.len() as u32;
+        let cascades = fit_cascades_for(camera, light_direction, size, count);
+        for (map, cascade) in shadow.maps_mut().iter_mut().zip(&cascades) {
+            map.light_view_proj = cascade.view_projection;
+        }
+        shadow.set_cascades(cascades.clone());
+        cascades
+    }
+
     // -- Shadow pass -------------------------------------------------------
 
     /// Renders the first enabled shadow-casting directional light.
@@ -680,7 +920,21 @@ impl DeferredFrame {
                 .map(|l| (l.position, l.range));
             (directional_direction, spot_light, point_light)
         });
-        if let Some(direction) = directional_direction {
+        let cascade_count = self.cascade_count();
+        let cascades = if cascade_count > 1 {
+            directional_direction
+                .and_then(|direction| {
+                    renderer.get_camera(0).map(|camera| {
+                        fit_cascades_for(&camera, direction, requested_size, cascade_count)
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if cascades.len() > 1 {
+            self.render_cascaded_directional_shadows(renderer, requested_size, &cascades);
+        } else if let Some(direction) = directional_direction {
         let mut shadow = self.shadow.write();
         shadow.ensure_size(requested_size);
 
@@ -776,10 +1030,13 @@ impl DeferredFrame {
                 });
             }
         });
+        shadow.clear_cascades();
         } else {
             // No casting directional light: clear the previous frame's map so
             // stale depths cannot leak into direct `is_lit` reads.
-            self.shadow.write().ensure_size(requested_size);
+            let mut shadow = self.shadow.write();
+            shadow.ensure_size(requested_size);
+            shadow.clear_cascades();
         }
 
         // Spot-light shadow map: one perspective depth map from the cone apex.
@@ -871,6 +1128,25 @@ impl DeferredFrame {
                 .write()
                 .ensure_size(requested_size.clamp(64, 256));
         }
+    }
+
+    /// Rasterises the scene once per fitted cascade.
+    ///
+    /// Each map gets its cascade's view-projection, so receivers selected by
+    /// [`select_cascade`] sample a depth map fitted exactly to their slice.
+    fn render_cascaded_directional_shadows(
+        &self,
+        renderer: &Renderer,
+        requested_size: u32,
+        cascades: &[Cascade],
+    ) {
+        let mut shadow = self.shadow.write();
+        shadow.resize(requested_size, cascades.len() as u32);
+        for (map, cascade) in shadow.maps_mut().iter_mut().zip(cascades) {
+            map.light_view_proj = cascade.view_projection;
+            self.rasterize_shadow(renderer, map);
+        }
+        shadow.set_cascades(cascades.to_vec());
     }
 
     /// Rasterises every submitted triangle into one shadow map.
@@ -1082,7 +1358,6 @@ impl DeferredFrame {
         let width = gbuffer.width as usize;
         let height = gbuffer.height as usize;
         let gb: &GBuffer = &gbuffer;
-        let sh: &ShadowMap = &shadow;
         let shade = |x: usize, y: usize, index: usize| -> Vec4 {
             let albedo4 = gb.albedo.pixels[index];
             let normal4 = gb.normal.pixels[index];
@@ -1161,7 +1436,12 @@ impl DeferredFrame {
                     && light.light_type == LightType::Directional
                     && light.shadow_owner
                 {
-                    sh.directional_factor(world + normal * 0.02, light.shadow_bias)
+                    directional_shadow_factor(
+                        &shadow,
+                        camera.as_ref(),
+                        world + normal * 0.02,
+                        light.shadow_bias,
+                    )
                 } else {
                     1.0
                 };
@@ -2312,12 +2592,13 @@ fn ssao(gbuffer: &GBuffer, x: u32, y: u32, normal: Vec3, eye: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::Camera;
+    use crate::camera::{Camera, Viewport};
     use crate::light::Light;
     use crate::material::{Material, TextureFormat};
     use crate::mesh::{Mesh, Vertex};
     use crate::pass::{GeometryPass, LightingPass, PostProcessPass, RenderPass, ShadowPass};
     use crate::renderer::{RenderConfig, RenderObject};
+    use crate::shadow_map::select_cascade;
 
     fn quad_mesh(half: f32) -> Mesh {
         let vertex = |x: f32, y: f32| Vertex::new(Vec3::new(x, y, 0.0)).with_normal(Vec3::FORWARD);
@@ -3385,4 +3666,277 @@ mod tests {
         }
     }
 
+    // -- Cascaded directional shadows --------------------------------------
+
+    /// Camera at (0, 0, 5) looking down -Z with a 200-unit far plane.
+    fn long_range_camera() -> Camera {
+        let mut camera =
+            Camera::new_perspective(Vec3::new(0.0, 0.0, 5.0), 60f32.to_radians(), 0.1, 200.0);
+        camera.set_viewport(Viewport::new(0, 0, 64, 64));
+        camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
+        camera.projection_matrix = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 200.0);
+        camera
+    }
+
+    /// Small near occluder plus distant fillers that inflate the single
+    /// cascade's light volume.
+    fn long_range_shadow_scene() -> Renderer {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(long_range_camera());
+        let occluder = renderer.register_mesh(quad_mesh(0.35));
+        renderer.add_object(RenderObject::new(occluder, Mat4::identity()));
+        let filler = renderer.register_mesh(quad_mesh(2.0));
+        for (x, y) in [(60.0, 60.0), (-60.0, 60.0), (60.0, -60.0), (-60.0, -60.0)] {
+            renderer.add_object(RenderObject::new(
+                filler,
+                Mat4::translation(Vec3::new(x, y, -190.0)),
+            ));
+        }
+        renderer.add_light(
+            Light::new("sun", LightType::Directional)
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_color(Vec3::ONE)
+                .with_intensity(1.0)
+                .with_shadows(true),
+        );
+        renderer
+    }
+
+    /// Points just behind the near occluder, expected to be fully shadowed.
+    fn receiver_points() -> Vec<Vec3> {
+        let mut points = Vec::new();
+        for y in [-0.2f32, 0.0, 0.2] {
+            for x in [-0.2f32, 0.0, 0.2] {
+                points.push(Vec3::new(x, y, -0.5));
+            }
+        }
+        points
+    }
+
+    fn average_directional_factor(
+        frame: &DeferredFrame,
+        camera: &Camera,
+        points: &[Vec3],
+    ) -> f32 {
+        let shadow = frame.shadow.read();
+        points
+            .iter()
+            .map(|point| directional_shadow_factor(&shadow, Some(camera), *point, 0.002))
+            .sum::<f32>()
+            / points.len() as f32
+    }
+
+    #[test]
+    fn cascade_count_is_bounded_and_resizes_the_maps() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        assert_eq!(frame.cascade_count(), 1);
+        assert_eq!(frame.shadow.read().maps().len(), 1);
+
+        frame.set_cascade_count(3);
+        assert_eq!(frame.cascade_count(), 3);
+        assert_eq!(frame.shadow.read().maps().len(), 3);
+
+        frame.set_cascade_count(u32::MAX);
+        assert_eq!(frame.cascade_count(), MAX_SHADOW_CASCADES);
+        assert_eq!(
+            frame.shadow.read().maps().len() as u32,
+            MAX_SHADOW_CASCADES
+        );
+
+        frame.set_cascade_count(0);
+        assert_eq!(frame.cascade_count(), 1, "zero falls back to the single map");
+        assert_eq!(frame.shadow.read().maps().len(), 1);
+    }
+
+    #[test]
+    fn cascade_selection_switches_at_split_boundaries() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        frame.set_cascade_count(4);
+        let camera = renderer.get_camera(0).expect("camera");
+        let cascades = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(cascades.len(), 4);
+        assert_eq!(frame.cascades().len(), 4);
+        assert_eq!(frame.cascade_view_projections().len(), 4);
+
+        assert_eq!(select_cascade(&cascades, 0.0).expect("cascade").index, 0);
+        for (index, cascade) in cascades.iter().enumerate() {
+            let middle = (cascade.split_near + cascade.split_far) * 0.5;
+            assert_eq!(
+                select_cascade(&cascades, middle).expect("cascade").index,
+                index as u32
+            );
+            if index + 1 < cascades.len() {
+                assert_eq!(
+                    select_cascade(&cascades, cascade.split_far)
+                        .expect("cascade")
+                        .index,
+                    index as u32 + 1,
+                    "a distance exactly on the split belongs to the next cascade"
+                );
+                assert_eq!(
+                    select_cascade(&cascades, cascade.split_far - 1.0e-3)
+                        .expect("cascade")
+                        .index,
+                    index as u32,
+                    "just inside the split stays in the current cascade"
+                );
+            }
+        }
+        let last = cascades.len() as u32 - 1;
+        assert_eq!(
+            select_cascade(&cascades, f32::MAX).expect("cascade").index,
+            last
+        );
+        assert!(select_cascade(&[], 1.0).is_none());
+    }
+
+    #[test]
+    fn sampling_uses_the_map_of_the_selected_cascade() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        frame.set_cascade_count(3);
+        let camera = renderer.get_camera(0).expect("camera");
+        let cascades = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(cascades.len(), 3);
+
+        // One receiver on the camera axis in the middle of each cascade.
+        let points: Vec<Vec3> = cascades
+            .iter()
+            .map(|cascade| {
+                let depth = (cascade.split_near + cascade.split_far) * 0.5;
+                camera.position + Vec3::new(0.0, 0.0, -depth)
+            })
+            .collect();
+        {
+            let mut shadow = frame.shadow.write();
+            for (map, cascade) in shadow.maps_mut().iter_mut().zip(&cascades) {
+                map.light_view_proj = cascade.view_projection;
+                map.depth.fill(1.0);
+            }
+            // Occlude only cascade 1.
+            shadow.maps_mut()[1].depth.fill(0.0);
+        }
+        let factor = |world: Vec3| {
+            let shadow = frame.shadow.read();
+            directional_shadow_factor(&shadow, Some(&camera), world, 0.0)
+        };
+        assert!(factor(points[0]) > 0.99, "cascade 0 is untouched");
+        assert_eq!(factor(points[1]), 0.0, "cascade 1 is fully occluded");
+        assert!(factor(points[2]) > 0.99, "cascade 2 is untouched");
+
+        // Move the occluder: sampling follows the selection.
+        {
+            let mut shadow = frame.shadow.write();
+            shadow.maps_mut()[1].depth.fill(1.0);
+            shadow.maps_mut()[2].depth.fill(0.0);
+        }
+        assert!(factor(points[0]) > 0.99);
+        assert!(factor(points[1]) > 0.99);
+        assert_eq!(factor(points[2]), 0.0, "cascade 2 is now occluded");
+    }
+
+    #[test]
+    fn lighting_pass_samples_the_selected_cascade_map() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        frame.set_cascade_count(3);
+        let camera = renderer.get_camera(0).expect("camera");
+        let cascades = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(cascades.len(), 3);
+        {
+            let mut shadow = frame.shadow.write();
+            for (map, cascade) in shadow.maps_mut().iter_mut().zip(&cascades) {
+                map.light_view_proj = cascade.view_projection;
+                map.depth.fill(1.0);
+            }
+        }
+
+        let point_in = |index: usize| {
+            let cascade = cascades[index];
+            let depth = (cascade.split_near + cascade.split_far) * 0.5;
+            camera.position + Vec3::new(0.0, 0.0, -depth)
+        };
+        let shade = |world: Vec3| {
+            {
+                let mut gbuffer = frame.gbuffer.write();
+                gbuffer.clear();
+                let index = (32 * 64 + 32) as usize;
+                gbuffer.depth.depth[index] = 0.5;
+                gbuffer.position.pixels[index] = Vec4::new(world.x, world.y, world.z, 1.0);
+                gbuffer.normal.pixels[index] = Vec4::new(0.0, 0.0, 1.0, 0.0);
+                gbuffer.albedo.pixels[index] = Vec4::new(1.0, 1.0, 1.0, 0.5);
+            }
+            LightingPass::new().execute(&renderer);
+            frame.lighting.read().get(32, 32).x
+        };
+
+        let (world0, world1) = (point_in(0), point_in(1));
+        let lit0 = shade(world0);
+        let lit1 = shade(world1);
+
+        // Occlude only cascade 1.
+        frame.shadow.write().maps_mut()[1].depth.fill(0.0);
+        let dark0 = shade(world0);
+        let dark1 = shade(world1);
+        assert!(
+            (dark0 - lit0).abs() < 1.0e-6,
+            "cascade 0 must not sample map 1: {lit0} -> {dark0}"
+        );
+        assert!(
+            lit1 - dark1 > 0.05,
+            "cascade 1 must sample map 1: {lit1} -> {dark1}"
+        );
+    }
+
+    #[test]
+    fn empty_cascade_api_falls_back_to_the_first_map() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        {
+            let mut shadow = frame.shadow.write();
+            shadow.first_mut().light_view_proj = Mat4::identity();
+            shadow.first_mut().depth.fill(0.0);
+        }
+        let shadow = frame.shadow.read();
+        assert!(shadow.cascades().is_empty());
+        assert_eq!(directional_shadow_factor(&shadow, None, Vec3::ZERO, 0.0), 0.0);
+        assert_eq!(shadow.directional_factor_at_depth(Vec3::ZERO, 0.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn cascades_improve_shadow_quality_on_a_long_range_scene() {
+        let renderer = long_range_shadow_scene();
+        let camera = renderer.get_camera(0).expect("camera");
+        let frame = renderer.deferred_frame();
+        let receivers = receiver_points();
+
+        frame.render_shadows(&renderer, 256);
+        assert_eq!(frame.shadow.read().maps().len(), 1);
+        let single = average_directional_factor(&frame, &camera, &receivers);
+        assert!(
+            single > 0.2,
+            "the single cascade should leak on the long-range scene: {single}"
+        );
+
+        frame.set_cascade_count(4);
+        frame.render_shadows(&renderer, 256);
+        assert_eq!(frame.shadow.read().maps().len(), 4);
+        assert_eq!(frame.shadow.read().cascades().len(), 4);
+        let cascaded = average_directional_factor(&frame, &camera, &receivers);
+        assert!(
+            cascaded < single * 0.5,
+            "cascades must tighten the near shadow: single {single} cascaded {cascaded}"
+        );
+        assert!(
+            cascaded < 0.1,
+            "the near cascade should be fully shadowed: {cascaded}"
+        );
+    }
 }
