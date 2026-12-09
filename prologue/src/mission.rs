@@ -9,7 +9,13 @@
 //! The script never branches on whether the level came from Blender or the
 //! procedural fallback: it addresses landmarks by marker name only.
 
+use std::sync::{Arc, Mutex};
+
 use ow_gameplay::handling::HandlingConfig;
+use ow_gameplay::script::{
+    Instruction, NativeContext, NativeRegistry, ScriptManager, ScriptProgram, ScriptProgramBuilder,
+    ScriptVm,
+};
 use ow_math::Vec3;
 
 use crate::actors::{self, ActorState, Companion, Cop, Hostage, Player, PLAYER_HEIGHT, PLAYER_RADIUS};
@@ -186,6 +192,11 @@ pub struct Mission {
     /// Stage transition log, surfaced by the smoke test.
     pub stage_log: Vec<Stage>,
 
+    /// Wanted level escalated by scripted beats (0..=5).
+    pub wanted: u32,
+    /// OWSC beat currently driving mission state, if any.
+    script_beat: Option<ScriptBeat>,
+
     /// Cached level routes, so the mission does not need the level for AI.
     getaway_path: Vec<Vec3>,
     camera_paths: Vec<CameraPath>,
@@ -261,6 +272,8 @@ impl Mission {
             fade: 1.0,
             crash_done: false,
             stage_log: Vec::new(),
+            wanted: 0,
+            script_beat: None,
             getaway_path: level.getaway_path.clone(),
             camera_paths: level.camera_paths.clone(),
             suv_handling,
@@ -337,6 +350,7 @@ impl Mission {
             Stage::PoliceArrival => {
                 self.save_checkpoint(Stage::PoliceArrival);
                 self.say("BRAD: Police! They're on the street!", 3.0);
+                self.start_police_beat();
             }
             Stage::StreetShootout => {
                 self.save_checkpoint(Stage::StreetShootout);
@@ -453,6 +467,8 @@ impl Mission {
         self.time_scale = 1.0;
         self.crash_done = false;
         self.aim_hold = 0.0;
+        self.wanted = 0;
+        self.script_beat = None;
         self.failed_reason.clear();
         self.fade = 1.0;
         self.train = Train::new();
@@ -484,6 +500,7 @@ impl Mission {
         }
         self.failed_reason = reason.to_string();
         self.stage = Stage::Failed;
+        self.script_beat = None;
         self.objective = "MISSION FAILED".into();
         self.stage_log.push(Stage::Failed);
         println!("[MISSION] stage -> Failed ({})", reason);
@@ -561,6 +578,54 @@ impl Mission {
     fn headlights_on(&self) -> bool {
         matches!(self.env_for_player(), crate::render::Env::BlizzardDusk)
             || matches!(self.stage, Stage::Getaway | Stage::TrainCrossing)
+    }
+
+    /// Advances the active OWSC mission beat, if any.
+    ///
+    /// Native callbacks queue wanted-level and subtitle changes on the beat
+    /// bridge; they are drained here, so every native call mutates mission
+    /// state exactly once. No-op before the beat starts and after it finishes.
+    pub fn tick_script(&mut self, dt: f32, events: &mut Vec<MissionEvent>) {
+        let Some(mut beat) = self.script_beat.take() else {
+            return;
+        };
+        if !self.stage.is_playing() {
+            return;
+        }
+
+        // Let the stage's opening line play before the beat escalates.
+        if beat.manager.context.total_time >= 1.0 {
+            beat.manager.context.set_global(BEAT_ARMED_GLOBAL, 1);
+        }
+        beat.manager.update(dt);
+
+        let (wanted, subtitle) = {
+            let mut state = beat.bridge.lock().expect("script beat bridge poisoned");
+            (state.pending_wanted.take(), state.pending_subtitle.take())
+        };
+        if let Some(level) = wanted {
+            self.wanted = level;
+            events.push(MissionEvent::Shake(0.04 * level as f32));
+        }
+        if let Some((text, seconds)) = subtitle {
+            self.say(&text, seconds);
+        }
+
+        if beat.manager.active_fiber_count() > 0 {
+            self.script_beat = Some(beat);
+        }
+    }
+
+    /// Spawns the OWSC beat that scripts the police-arrival escalation.
+    fn start_police_beat(&mut self) {
+        let bridge = Arc::new(Mutex::new(BeatBridge::default()));
+        let registry = beat_native_registry(Arc::clone(&bridge));
+        let mut manager = ScriptManager::new();
+        manager.spawn_vm(
+            "ProloguePoliceArrival",
+            ScriptVm::new(police_arrival_program(), registry),
+        );
+        self.script_beat = Some(ScriptBeat { manager, bridge });
     }
 
     // -- Stage implementations --------------------------------------------
@@ -1273,6 +1338,105 @@ impl Mission {
 }
 
 // ---------------------------------------------------------------------------
+// Scripted beats (OWSC VM)
+// ---------------------------------------------------------------------------
+
+/// Engine global the police-arrival beat waits on before it fires.
+const BEAT_ARMED_GLOBAL: &str = "PROLOGUE_POLICE_BEAT_ARMED";
+
+/// Mission state queued by the beat's natives and drained by
+/// [`Mission::tick_script`].
+#[derive(Default)]
+struct BeatBridge {
+    pending_wanted: Option<u32>,
+    pending_subtitle: Option<(String, f32)>,
+}
+
+/// One running OWSC beat: the fiber scheduler plus the bridge to mission state.
+struct ScriptBeat {
+    manager: ScriptManager,
+    bridge: Arc<Mutex<BeatBridge>>,
+}
+
+/// Assembles the police-arrival beat: a loop over two escalation phases.
+///
+/// Each pass waits for the mission to arm the beat, raises the wanted level,
+/// queues a subtitle and waits half a second before the next pass. The loop
+/// condition is the phase counter in global slot 0.
+fn police_arrival_program() -> ScriptProgram {
+    let mut builder = ScriptProgramBuilder::new().globals(1);
+    let armed = builder.string(BEAT_ARMED_GLOBAL);
+    let set_wanted = builder.native("set_wanted", 1);
+    let show_subtitle = builder.native("show_subtitle", 1);
+
+    // phase = 0
+    builder.emit(Instruction::PushInt(0));
+    builder.emit(Instruction::StoreGlobal(0));
+
+    let head = builder.position();
+    builder.emit(Instruction::PushString(armed));
+    builder.emit(Instruction::WaitUntilCondition);
+    // set_wanted(3 + phase)
+    builder.emit(Instruction::LoadGlobal(0));
+    builder.emit(Instruction::PushInt(3));
+    builder.emit(Instruction::Add);
+    builder.emit(Instruction::CallNative {
+        index: set_wanted,
+        argc: 1,
+    });
+    // show_subtitle(phase)
+    builder.emit(Instruction::LoadGlobal(0));
+    builder.emit(Instruction::CallNative {
+        index: show_subtitle,
+        argc: 1,
+    });
+    builder.emit(Instruction::PushFloat(0.5));
+    builder.emit(Instruction::WaitSeconds);
+    // phase += 1
+    builder.emit(Instruction::LoadGlobal(0));
+    builder.emit(Instruction::PushInt(1));
+    builder.emit(Instruction::Add);
+    builder.emit(Instruction::StoreGlobal(0));
+
+    // Loop while phase < 2: `phase >= 2` is false -> jump back to `head`.
+    builder.emit(Instruction::LoadGlobal(0));
+    builder.emit(Instruction::PushInt(2));
+    builder.emit(Instruction::Ge);
+    let jump_position = builder.position();
+    let offset = head as i64 - (jump_position + Instruction::JumpIfFalse(0).encoded_len()) as i64;
+    builder.emit(Instruction::JumpIfFalse(offset as i32));
+    builder.emit(Instruction::Return);
+
+    builder.build()
+}
+
+/// Builds the native bridge from OWSC calls to mission state.
+fn beat_native_registry(bridge: Arc<Mutex<BeatBridge>>) -> NativeRegistry {
+    let mut registry = NativeRegistry::new();
+
+    let wanted_bridge = Arc::clone(&bridge);
+    registry.register("set_wanted", 1, move |ctx: &mut NativeContext<'_>| {
+        let level = ctx.int_arg(0)?.clamp(0, 5);
+        let mut state = wanted_bridge.lock().expect("script beat bridge poisoned");
+        state.pending_wanted = Some(level as u32);
+        Ok(())
+    });
+
+    registry.register("show_subtitle", 1, move |ctx: &mut NativeContext<'_>| {
+        let phase = ctx.int_arg(0)?;
+        let text = match phase {
+            0 => "POLICE RADIO: All units, armed robbery in progress!",
+            _ => "MICHAEL: They're stacking up outside. Stay sharp!",
+        };
+        let mut state = bridge.lock().expect("script beat bridge poisoned");
+        state.pending_subtitle = Some((text.to_string(), 3.0));
+        Ok(())
+    });
+
+    registry
+}
+
+// ---------------------------------------------------------------------------
 // Level mutation
 // ---------------------------------------------------------------------------
 
@@ -1290,4 +1454,171 @@ fn open_vault(level: &mut Level, events: &mut Vec<MissionEvent>) {
         .batches
         .retain(|b| b.name != "vault_door" && !b.name.starts_with("vault_door_"));
     events.push(MissionEvent::LevelDirty);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    fn spawn_police_beat(budget: Option<u32>) -> (ScriptManager, Arc<Mutex<BeatBridge>>) {
+        let bridge = Arc::new(Mutex::new(BeatBridge::default()));
+        let registry = beat_native_registry(Arc::clone(&bridge));
+        let mut vm = ScriptVm::new(police_arrival_program(), registry);
+        if let Some(budget) = budget {
+            vm = vm.with_instruction_budget(budget);
+        }
+        let mut manager = ScriptManager::new();
+        manager.spawn_vm("PoliceArrivalBeat", vm);
+        (manager, bridge)
+    }
+
+    fn drain(bridge: &Arc<Mutex<BeatBridge>>) -> (Option<u32>, Option<String>) {
+        let mut state = bridge.lock().expect("script beat bridge poisoned");
+        (
+            state.pending_wanted.take(),
+            state.pending_subtitle.take().map(|(text, _)| text),
+        )
+    }
+
+    fn collect_updates(
+        manager: &mut ScriptManager,
+        bridge: &Arc<Mutex<BeatBridge>>,
+        ticks: usize,
+    ) -> (Vec<u32>, Vec<String>) {
+        let mut wanted = Vec::new();
+        let mut subtitles = Vec::new();
+        for _ in 0..ticks {
+            manager.update(DT);
+            let (w, s) = drain(bridge);
+            wanted.extend(w);
+            subtitles.extend(s);
+        }
+        (wanted, subtitles)
+    }
+
+    #[test]
+    fn police_beat_runs_to_completion_and_applies_each_native_once() {
+        let (mut manager, bridge) = spawn_police_beat(None);
+        manager.context.set_global(BEAT_ARMED_GLOBAL, 1);
+
+        let (wanted, subtitles) = collect_updates(&mut manager, &bridge, 600);
+        assert_eq!(wanted, vec![3, 4]);
+        assert_eq!(subtitles.len(), 2);
+        assert!(subtitles[0].starts_with("POLICE RADIO"));
+        assert!(subtitles[1].starts_with("MICHAEL"));
+        assert_eq!(manager.active_fiber_count(), 0);
+
+        // A finished beat never re-applies its natives.
+        let (wanted, subtitles) = collect_updates(&mut manager, &bridge, 120);
+        assert!(wanted.is_empty());
+        assert!(subtitles.is_empty());
+    }
+
+    #[test]
+    fn police_beat_waits_for_the_armed_global() {
+        let (mut manager, bridge) = spawn_police_beat(None);
+
+        let (wanted, subtitles) = collect_updates(&mut manager, &bridge, 120);
+        assert!(wanted.is_empty());
+        assert!(subtitles.is_empty());
+        assert_eq!(manager.active_fiber_count(), 1);
+
+        manager.context.set_global(BEAT_ARMED_GLOBAL, 1);
+        let (wanted, subtitles) = collect_updates(&mut manager, &bridge, 2);
+        assert_eq!(wanted, vec![3]);
+        assert_eq!(subtitles.len(), 1);
+    }
+
+    #[test]
+    fn police_beat_wait_seconds_suspends_between_escalations() {
+        let (mut manager, bridge) = spawn_police_beat(None);
+        manager.context.set_global(BEAT_ARMED_GLOBAL, 1);
+        manager.update(DT); // enters wait_until
+        manager.update(DT); // fires phase 0, then waits 0.5 s
+        assert_eq!(drain(&bridge).0, Some(3));
+
+        // Half of the wait: still suspended.
+        let (wanted, _) = collect_updates(&mut manager, &bridge, 15);
+        assert!(wanted.is_empty());
+
+        // Crossing the wait resumes at phase 1.
+        let (wanted, subtitles) = collect_updates(&mut manager, &bridge, 20);
+        assert_eq!(wanted, vec![4]);
+        assert_eq!(subtitles.len(), 1);
+    }
+
+    #[test]
+    fn police_beat_resumes_across_budget_slices() {
+        let (mut manager, bridge) = spawn_police_beat(Some(4));
+        manager.context.set_global(BEAT_ARMED_GLOBAL, 1);
+
+        let mut ticks = 0;
+        let mut wanted = Vec::new();
+        while manager.active_fiber_count() > 0 && ticks < 10_000 {
+            manager.update(DT);
+            if let Some(level) = drain(&bridge).0 {
+                wanted.push(level);
+            }
+            ticks += 1;
+        }
+        assert_eq!(wanted, vec![3, 4]);
+        assert!(ticks > 4, "a budget of 4 instructions must slice the beat");
+    }
+
+    #[test]
+    fn tick_script_is_noop_until_police_arrival_then_runs_the_beat() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut events = Vec::new();
+
+        for _ in 0..120 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 0);
+        assert!(mission.script_beat.is_none());
+        assert!(events.is_empty());
+
+        mission.enter_stage(Stage::PoliceArrival);
+        assert!(mission.script_beat.is_some());
+
+        for _ in 0..180 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 4);
+        assert!(mission.subtitle.contains("MICHAEL"));
+        assert!(mission.script_beat.is_none());
+        let shakes = events
+            .iter()
+            .filter(|e| matches!(e, MissionEvent::Shake(_)))
+            .count();
+        assert_eq!(shakes, 2, "one shake per wanted escalation");
+
+        // After the beat, ticking is a no-op: nothing re-applies the natives.
+        mission.subtitle_time = 0.25;
+        let events_before = events.len();
+        for _ in 0..30 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.subtitle_time, 0.25);
+        assert_eq!(events.len(), events_before);
+    }
+
+    #[test]
+    fn tick_script_stops_the_beat_when_the_mission_ends() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.enter_stage(Stage::PoliceArrival);
+
+        let mut events = Vec::new();
+        mission.tick_script(DT, &mut events);
+        assert!(mission.script_beat.is_some());
+
+        mission.enter_stage(Stage::Failed);
+        mission.tick_script(DT, &mut events);
+        assert!(mission.script_beat.is_none());
+        assert_eq!(mission.wanted, 0);
+    }
 }
