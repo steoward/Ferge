@@ -9,27 +9,43 @@
 //!
 //! # Recovered record chain
 //!
-//! 1. **Dictionary root** at image offset 0 (0x30 bytes). `+0x20/+0x21` are
-//!    the clip count and capacity bytes (`01 01` for a one-clip dictionary;
-//!    the field width is not established, see below).
+//! 1. **Dictionary root** at image offset 0 (0x30 bytes), tagged with the
+//!    observed `gr::AnimDictionary` vftable word `0x40570818`. `+0x20..+0x24`
+//!    hold the clip count/capacity. The field width is *not* established: the
+//!    local population is `01 01`, which reads as `(1, 1)` both as two `u8`s
+//!    and as a `u16` count followed by garbage. The parser therefore accepts
+//!    either reading when it is self-consistent and matches the recovered
+//!    clip count. A multi-clip specimen would settle the width (see
+//!    `YcdError::ClipCountMismatch`).
 //! 2. **Hash entries** are 16-byte records `{ u32 hash; u32 reserved; u64
 //!    pointer }`. The hash is [`jenkins_one_at_a_time`] of the clip basename
 //!    (`roof`, `drophatch`, `crane`, …), verified in the local population.
 //!    The bucket-slot array that indexes them is *not* decoded, so entries are
 //!    recovered by scanning the image for the observed entry shape and
 //!    requiring the pointer to land on a record with an observed vftable word.
+//!    Entries whose hash does not name the referenced clip are discarded as
+//!    false positives.
 //! 3. **Clip record** (`gr::AnimClip`): name string pointer at `+0x18`,
 //!    hierarchy pointer at `+0x50`, duration `f32` at `+0x5C`.
 //! 4. **Hierarchy record** (`gr::AnimHierarchy`): frame count `u16` at
-//!    `+0x14`, chunk array at `+0x40` (`{ u64 data; u16 count; u16 capacity }`
-//!    followed by pointers to chunk blobs).
+//!    `+0x14`, duration duplicate at `+0x18`, chunk array at `+0x40`
+//!    (`{ u64 data; u16 count; u16 capacity }` followed by pointers to chunk
+//!    blobs).
 //! 5. **Chunk header** (40 bytes): `sizeA` at `+0x04`, `sizeC` at `+0x0C`,
 //!    `sizeB = sizeA + 32` at `+0x10`, frame count `u16` at `+0x16`.
 //!
 //! Two identities are validated while parsing:
-//! `frameCount == round(duration * 30 + 1)` and
+//! `frameCount == round(duration * 30 + 1)` (computed with an `f64`
+//! intermediate from the stored `f32`) and
 //! `Σ chunkFrames == frameCount + chunkCount - 1` (chunks partition the frame
-//! range with a shared boundary frame).
+//! range with a shared boundary frame). A zero duration is accepted as a
+//! one-frame pose: it is the only reading of `round(0 * 30 + 1) = 1`, and no
+//! local clip is zero-length.
+//!
+//! Candidate records are parsed leniently: a scan hit that fails record
+//! validation is treated as a phantom and skipped. The declared clip count is
+//! the final gate, so a genuinely corrupt dictionary still fails, just with a
+//! count error instead of the underlying cause.
 //!
 //! # Out of scope
 //!
@@ -37,11 +53,14 @@
 //! bone mapping) is **not** implemented: the encoding inside a chunk is not
 //! established. The chunk header `hash` word, the packed fields at
 //! `+0x14/+0x18/+0x1C`, the hierarchy `+0x16` value and `+0x1C` hash remain
-//! undecoded. Multi-clip dictionaries cannot be verified on this machine
-//! because ped clip-sets live in AES-encrypted archives; the parser is
-//! written for the general shape but only validated on single-clip vehicle
-//! files.
+//! undecoded, and the `+0x04` refcount words are recorded but not enforced.
+//! The `.ycd` RSC7 version is unknown (the RPF TOC does not carry it and
+//! `rpf.rs` synthesises version 0 for `.ycd` entries), so the parser gates on
+//! the RSC7 magic and the root vftable word instead of a version. Multi-clip
+//! dictionaries cannot be verified on this machine because ped clip-sets live
+//! in AES-encrypted archives.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek};
 
@@ -60,6 +79,9 @@ pub const YCD_CHUNK_HEADER_SIZE: usize = 0x28;
 /// Frames per second assumed by the frame-count identity.
 pub const YCD_FRAMES_PER_SECOND: f32 = 30.0;
 
+/// Observed vftable word of the `gr::AnimDictionary` root record.
+const ANIM_DICTIONARY_VFTABLE: u32 = 0x4057_0818;
+
 /// Observed vftable word of `gr::AnimClip` records (`0x1405A4088` as a u64:
 /// the low half is this tag, the high half is the refcount).
 const ANIM_CLIP_VFTABLE: u32 = 0x405A_4088;
@@ -69,6 +91,10 @@ const ANIM_HIERARCHY_VFTABLE: u32 = 0x405A_58F0;
 
 /// Upper bound on the chunks of one clip.
 const MAX_CLIP_CHUNKS: usize = 256;
+
+/// Upper bound on a clip name string. Real names are ~20 bytes; the cap turns
+/// an unbounded copy into a typed error.
+const MAX_CLIP_NAME_LEN: usize = 1024;
 
 /// Jenkins one-at-a-time hash, the name hash RAGE dictionaries use.
 ///
@@ -135,21 +161,26 @@ impl YcdClip {
         tail.strip_suffix(".clip").unwrap_or(tail)
     }
 
-    /// Frame count implied by [`YcdClip::duration`].
-    pub fn expected_frame_count(&self) -> u32 {
+    /// Frame count implied by [`YcdClip::duration`], or `None` when the
+    /// duration has no representable frame count (non-finite, negative, or
+    /// beyond `u32`).
+    pub fn expected_frame_count(&self) -> Option<u32> {
         expected_frame_count(self.duration)
     }
 
     /// True when `frameCount == round(duration * 30 + 1)`.
     pub fn has_expected_frame_count(&self) -> bool {
-        self.expected_frame_count() == u32::from(self.frame_count)
+        self.expected_frame_count() == Some(u32::from(self.frame_count))
     }
 
     /// Sum of the chunk frame counts.
-    pub fn chunk_frame_sum(&self) -> u32 {
+    ///
+    /// Accumulated in `u64`: the fields are public, so a caller-built clip can
+    /// hold more chunks than a parsed one and must not overflow.
+    pub fn chunk_frame_sum(&self) -> u64 {
         self.chunks
             .iter()
-            .map(|chunk| u32::from(chunk.frame_count))
+            .map(|chunk| u64::from(chunk.frame_count))
             .sum()
     }
 
@@ -159,24 +190,38 @@ impl YcdClip {
     /// covering `frameCount` frames sum to `frameCount + n - 1`.
     pub fn has_consistent_chunk_frames(&self) -> bool {
         !self.chunks.is_empty()
-            && self.chunk_frame_sum() == u32::from(self.frame_count) + self.chunks.len() as u32 - 1
+            && self.chunk_frame_sum() == u64::from(self.frame_count) + self.chunks.len() as u64 - 1
     }
 }
 
 /// Frame count implied by a clip duration: `round(duration * 30 + 1)`.
 ///
 /// The hierarchy record stores exactly this value in all 12 readable local
-/// vehicle dictionaries (`docs/re/format-gaps.md` §1.4). Non-finite or
-/// negative durations have no meaningful frame count; callers should reject
-/// them first (the parser does).
-pub fn expected_frame_count(duration: f32) -> u32 {
-    (duration * YCD_FRAMES_PER_SECOND + 1.0).round() as u32
+/// vehicle dictionaries (`docs/re/format-gaps.md` §1.4). The computation
+/// widens the stored `f32` to `f64` before multiplying, so exact half-way
+/// values are rounded on the exact product rather than on an `f32` product
+/// that has already lost precision (e.g. `1.05` implies 32 frames, not 33).
+///
+/// Returns `None` for non-finite or negative durations and for values beyond
+/// `u32::MAX`, instead of saturating.
+pub fn expected_frame_count(duration: f32) -> Option<u32> {
+    if !duration.is_finite() || duration < 0.0 {
+        return None;
+    }
+    let frames = (f64::from(duration) * f64::from(YCD_FRAMES_PER_SECOND) + 1.0).round();
+    if frames > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(frames as u32)
 }
 
 /// A parsed clip dictionary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct YcdDictionary {
     /// Clips in hash-entry scan order.
+    ///
+    /// The private hash index refers into this vector. Mutating the field can
+    /// make lookups stale, but they degrade to `None` rather than panicking.
     pub clips: Vec<YcdClip>,
     /// Recovered `(Jenkins-OAT hash, clip index)` pairs.
     hash_index: Vec<(u32, usize)>,
@@ -185,11 +230,16 @@ pub struct YcdDictionary {
 impl YcdDictionary {
     /// Parses the dictionary from an already decoded RAGE memory image.
     ///
-    /// The image is validated structurally: the root's clip count must fit its
-    /// capacity, every recovered clip must satisfy the frame-count and
-    /// chunk-sum identities, and the number of recovered clips must equal the
-    /// count declared by the root.
+    /// The image must start with the observed `gr::AnimDictionary` root. Clip
+    /// records are recovered from hash entries; a candidate is accepted only
+    /// when its record parses, its entry hash equals the Jenkins-OAT hash of
+    /// its basename, and its hash has not been claimed by another clip.
+    /// Malformed scan hits are skipped and the root's declared clip count is
+    /// the final gate.
     pub fn parse(image: &RageImage) -> Result<Self, YcdError> {
+        if !image.header.is_rsc7() {
+            return Err(YcdError::Rage(RageError::BadMagic(image.header.magic)));
+        }
         if image.len() < YCD_ROOT_SIZE {
             return Err(YcdError::Truncated {
                 what: "dictionary root",
@@ -198,21 +248,30 @@ impl YcdDictionary {
                 len: image.len(),
             });
         }
-        let declared = read_u8(image, 0x20, "dictionary clip count")?;
-        let capacity = read_u8(image, 0x21, "dictionary clip capacity")?;
-        if declared > capacity {
-            return Err(YcdError::BadClipCount {
-                count: u32::from(declared),
-                capacity: u32::from(capacity),
-            });
+        if read_u32(image, 0, "dictionary root vftable")? != ANIM_DICTIONARY_VFTABLE {
+            return Err(YcdError::Malformed(
+                "image does not start with a gr::AnimDictionary root",
+            ));
         }
 
-        let mut clips = Vec::new();
-        let mut hash_index = Vec::new();
-        let mut seen_targets: Vec<usize> = Vec::new();
+        let count_bytes = [
+            read_u8(image, 0x20, "dictionary clip count")?,
+            read_u8(image, 0x21, "dictionary clip capacity")?,
+            read_u8(image, 0x22, "dictionary clip count high byte")?,
+            read_u8(image, 0x23, "dictionary clip capacity high byte")?,
+        ];
+        let max_declared = max_plausible_clip_count(count_bytes);
+
+        let mut clips: Vec<YcdClip> = Vec::new();
+        let mut hash_index: Vec<(u32, usize)> = Vec::new();
+        let mut accepted_targets: HashSet<usize> = HashSet::new();
+        let mut accepted_hashes: HashSet<u32> = HashSet::new();
+        // Parsing a target once is enough; different entries may reference the
+        // same record with different (possibly bogus) hashes.
+        let mut parsed: HashMap<usize, Option<(YcdClip, u32)>> = HashMap::new();
 
         for entry in scan_hash_entries(image) {
-            if seen_targets.contains(&entry.target) {
+            if accepted_targets.contains(&entry.target) {
                 continue;
             }
             // Hierarchy records share the hash map with clip records; only
@@ -221,30 +280,50 @@ impl YcdDictionary {
             if image.u32_at(entry.target) != Some(ANIM_CLIP_VFTABLE) {
                 continue;
             }
-            let clip = parse_clip(image, entry.target)?;
+            let Some((clip, expected_hash)) = parsed.entry(entry.target).or_insert_with(|| {
+                parse_clip(image, entry.target).ok().map(|clip| {
+                    let hash = jenkins_one_at_a_time(clip.basename().as_bytes());
+                    (clip, hash)
+                })
+            }) else {
+                // A phantom scan hit, not a fatal dictionary error.
+                continue;
+            };
+            // The entry hash must name the clip, or the lookup index would lie
+            // (a bogus early entry must not shadow the genuine one).
+            if entry.hash != *expected_hash {
+                continue;
+            }
+            // Two distinct clips cannot share one lookup key.
+            if !accepted_hashes.insert(entry.hash) {
+                return Err(YcdError::DuplicateClipHash(entry.hash));
+            }
+            accepted_targets.insert(entry.target);
             hash_index.push((entry.hash, clips.len()));
-            clips.push(clip);
-            seen_targets.push(entry.target);
+            clips.push(clip.clone());
+            // The count can never come back down: stop past the largest
+            // plausible declaration instead of parsing every remaining hit.
+            if clips.len() > max_declared {
+                return Err(clip_count_mismatch(count_bytes, clips.len()));
+            }
         }
 
-        if clips.len() != usize::from(declared) {
-            return Err(YcdError::ClipCountMismatch {
-                declared: u32::from(declared),
-                recovered: clips.len(),
-            });
-        }
-
+        resolve_clip_count(count_bytes, clips.len())?;
         Ok(YcdDictionary { clips, hash_index })
     }
 
     /// Reads a `.ycd` resource out of an RPF archive and parses it.
     ///
     /// Convenience wrapper around [`RpfArchive::read_resource_image_by_path`]
-    /// followed by [`YcdDictionary::parse`].
+    /// followed by [`YcdDictionary::parse`]. The path must name a `.ycd`
+    /// resource; other extensions are rejected before reading.
     pub fn from_rpf_path<R: Read + Seek>(
         archive: &mut RpfArchive<R>,
         path: &str,
     ) -> Result<Self, YcdError> {
+        if !path.to_ascii_lowercase().ends_with(".ycd") {
+            return Err(YcdError::Malformed("path does not name a .ycd resource"));
+        }
         let image = archive.read_resource_image_by_path(path)?;
         Self::parse(&image)
     }
@@ -264,7 +343,7 @@ impl YcdDictionary {
         self.hash_index
             .iter()
             .find(|(candidate, _)| *candidate == hash)
-            .map(|&(_, index)| &self.clips[index])
+            .and_then(|&(_, index)| self.clips.get(index))
     }
 
     /// Looks up a clip by basename (e.g. `roof`), hashing it first.
@@ -292,27 +371,37 @@ pub enum YcdError {
         len: usize,
     },
     /// A structure pointer did not resolve inside the memory image.
+    ///
+    /// Pointers with a non-zero high half and pointers into the graphics arena
+    /// are rejected here as well: every observed dictionary pointer is a
+    /// zero-extended system-arena pointer.
     BadPointer {
         /// Field holding the pointer.
         field: &'static str,
         /// The pointer value.
         pointer: u64,
     },
-    /// The root declares an impossible clip count/capacity.
-    BadClipCount {
-        /// Declared count.
-        count: u32,
-        /// Declared capacity.
-        capacity: u32,
-    },
-    /// The number of recovered clips differs from the root's declared count.
+    /// The recovered clip count matches neither plausible root reading.
+    ///
+    /// The root's `+0x20..+0x24` bytes can be read as two `u8`s (count,
+    /// capacity) or as two `u16`s. The local population (`01 01 00 00`) is
+    /// consistent with the `u8` reading; a multi-clip specimen is needed to
+    /// settle the width.
     ClipCountMismatch {
-        /// Count declared by the root.
-        declared: u32,
         /// Clips recovered from hash entries.
         recovered: usize,
+        /// `u8` reading of `+0x20`.
+        count8: u8,
+        /// `u8` reading of `+0x21`.
+        capacity8: u8,
+        /// `u16` reading of `+0x20..+0x22`.
+        count16: u16,
+        /// `u16` reading of `+0x22..+0x24`.
+        capacity16: u16,
     },
-    /// A clip name pointer does not address a NUL-terminated UTF-8 string.
+    /// Two distinct clip records carry the same Jenkins-OAT name hash.
+    DuplicateClipHash(u32),
+    /// A clip name is not a NUL-terminated UTF-8 string within the length cap.
     BadClipName(u64),
     /// The hierarchy's chunk array header is inconsistent.
     BadChunkArray {
@@ -320,6 +409,15 @@ pub enum YcdError {
         count: u16,
         /// Array capacity.
         capacity: u16,
+    },
+    /// A chunk's declared payload does not fit in the memory image.
+    ChunkOutOfBounds {
+        /// Image offset of the chunk header.
+        offset: usize,
+        /// Declared payload size.
+        size_a: u32,
+        /// Size of the memory image.
+        len: usize,
     },
     /// `frameCount != round(duration * 30 + 1)`.
     FrameCountMismatch {
@@ -385,31 +483,41 @@ impl fmt::Display for YcdError {
                     "YCD {field} 0x{pointer:016X} is outside the memory image"
                 )
             }
-            YcdError::BadClipCount { count, capacity } => {
-                write!(
-                    f,
-                    "YCD dictionary declares {count} clips with capacity {capacity}"
-                )
-            }
             YcdError::ClipCountMismatch {
-                declared,
                 recovered,
+                count8,
+                capacity8,
+                count16,
+                capacity16,
             } => write!(
                 f,
-                "YCD dictionary declares {declared} clips but {recovered} were recovered"
+                "YCD dictionary recovered {recovered} clips; root bytes read as \
+                 u8 ({count8}, {capacity8}) or u16 ({count16}, {capacity16})"
             ),
-            YcdError::BadClipName(pointer) => {
-                write!(
-                    f,
-                    "YCD clip name pointer 0x{pointer:016X} is not a UTF-8 string"
-                )
-            }
+            YcdError::DuplicateClipHash(hash) => write!(
+                f,
+                "YCD dictionary has two distinct clips under name hash 0x{hash:08X}"
+            ),
+            YcdError::BadClipName(pointer) => write!(
+                f,
+                "YCD clip name at 0x{pointer:016X} is not a NUL-terminated UTF-8 string \
+                 of at most {MAX_CLIP_NAME_LEN} bytes"
+            ),
             YcdError::BadChunkArray { count, capacity } => {
                 write!(
                     f,
                     "YCD chunk array has count {count} and capacity {capacity}"
                 )
             }
+            YcdError::ChunkOutOfBounds {
+                offset,
+                size_a,
+                len,
+            } => write!(
+                f,
+                "YCD chunk at 0x{offset:X} declares {size_a} payload bytes, \
+                 beyond the {len}-byte image"
+            ),
             YcdError::FrameCountMismatch {
                 duration,
                 frame_count,
@@ -447,7 +555,7 @@ impl std::error::Error for YcdError {
 }
 
 /// One recovered hash-map entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RawHashEntry {
     /// Jenkins-OAT name hash.
     hash: u32,
@@ -459,11 +567,13 @@ struct RawHashEntry {
 ///
 /// The bucket-slot array encoding was never decoded, so entries are found by
 /// scanning every 4-byte-aligned window for `{ hash != 0; reserved == 0;
-/// pointer }` where the pointer resolves to a record starting with an observed
-/// `gr::AnimClip` or `gr::AnimHierarchy` vftable word. Requiring the vftable
-/// tag keeps false positives out of random data.
+/// pointer }` where the pointer is a zero-extended system-arena pointer that
+/// resolves to a record starting with an observed `gr::AnimClip` or
+/// `gr::AnimHierarchy` vftable word. Requiring the vftable tag keeps false
+/// positives out of random data.
 fn scan_hash_entries(image: &RageImage) -> Vec<RawHashEntry> {
     let mut entries = Vec::new();
+    let mut seen: HashSet<RawHashEntry> = HashSet::new();
     let len = image.image.len();
     let mut offset = YCD_ROOT_SIZE;
     while offset + YCD_HASH_ENTRY_SIZE <= len {
@@ -477,7 +587,7 @@ fn scan_hash_entries(image: &RageImage) -> Vec<RawHashEntry> {
         let (Some(hash), Some(reserved), Some(pointer)) = candidate else {
             continue;
         };
-        if hash == 0 || reserved != 0 {
+        if hash == 0 || reserved != 0 || pointer >> 32 != 0 {
             continue;
         }
         let Some(target) = image.system_ptr(pointer) else {
@@ -489,9 +599,8 @@ fn scan_hash_entries(image: &RageImage) -> Vec<RawHashEntry> {
         if tag != ANIM_CLIP_VFTABLE && tag != ANIM_HIERARCHY_VFTABLE {
             continue;
         }
-        let entry = RawHashEntry { hash, target };
-        if !entries.contains(&entry) {
-            entries.push(entry);
+        if seen.insert(RawHashEntry { hash, target }) {
+            entries.push(RawHashEntry { hash, target });
         }
     }
     entries
@@ -500,10 +609,7 @@ fn scan_hash_entries(image: &RageImage) -> Vec<RawHashEntry> {
 /// Parses one clip record, its hierarchy and the chunk headers.
 fn parse_clip(image: &RageImage, offset: usize) -> Result<YcdClip, YcdError> {
     let name_pointer = read_u64(image, offset + 0x18, "clip name pointer")?;
-    let name = image
-        .cstr_at(name_pointer)
-        .ok_or(YcdError::BadClipName(name_pointer))?
-        .to_string();
+    let name = read_clip_name(image, name_pointer)?;
 
     let duration = read_f32(image, offset + 0x5C, "clip duration")?;
     if !duration.is_finite() || duration < 0.0 {
@@ -521,6 +627,13 @@ fn parse_clip(image: &RageImage, offset: usize) -> Result<YcdClip, YcdError> {
     }
 
     let frame_count = read_u16(image, hierarchy + 0x14, "hierarchy frame count")?;
+    let hierarchy_duration = read_f32(image, hierarchy + 0x18, "hierarchy duration")?;
+    if hierarchy_duration != duration {
+        return Err(YcdError::Malformed(
+            "hierarchy duration differs from its clip duration",
+        ));
+    }
+
     let chunk_array_pointer = read_u64(image, hierarchy + 0x40, "hierarchy chunk array")?;
     let chunk_count = read_u16(image, hierarchy + 0x48, "hierarchy chunk count")?;
     let chunk_capacity = read_u16(image, hierarchy + 0x4A, "hierarchy chunk capacity")?;
@@ -542,7 +655,9 @@ fn parse_clip(image: &RageImage, offset: usize) -> Result<YcdClip, YcdError> {
         chunks.push(parse_chunk(image, chunk)?);
     }
 
-    let expected = expected_frame_count(duration);
+    let expected = expected_frame_count(duration).ok_or(YcdError::Malformed(
+        "clip duration has no representable frame count",
+    ))?;
     if expected != u32::from(frame_count) {
         return Err(YcdError::FrameCountMismatch {
             duration,
@@ -573,6 +688,26 @@ fn parse_clip(image: &RageImage, offset: usize) -> Result<YcdClip, YcdError> {
     })
 }
 
+/// Reads a clip name string with an explicit length cap.
+///
+/// The pointer must be a zero-extended system-arena pointer (the only arena
+/// observed for dictionary records) and the NUL terminator must occur within
+/// [`MAX_CLIP_NAME_LEN`] bytes. A pointer that does not resolve is reported as
+/// [`YcdError::BadPointer`]; a resolved pointer whose bytes are not a bounded
+/// NUL-terminated UTF-8 string is [`YcdError::BadClipName`].
+fn read_clip_name(image: &RageImage, pointer: u64) -> Result<String, YcdError> {
+    let offset = resolve_system(image, pointer, "clip name pointer")?;
+    let rest = &image.image[offset..];
+    let window = &rest[..rest.len().min(MAX_CLIP_NAME_LEN + 1)];
+    let end = window
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or(YcdError::BadClipName(pointer))?;
+    std::str::from_utf8(&window[..end])
+        .map(str::to_string)
+        .map_err(|_| YcdError::BadClipName(pointer))
+}
+
 /// Parses one 40-byte chunk header.
 fn parse_chunk(image: &RageImage, offset: usize) -> Result<YcdChunkHeader, YcdError> {
     if offset
@@ -594,10 +729,23 @@ fn parse_chunk(image: &RageImage, offset: usize) -> Result<YcdChunkHeader, YcdEr
     if size_a.checked_add(32) != Some(size_b) {
         return Err(YcdError::ChunkSizeMismatch { size_a, size_b });
     }
+    if size_a == 0 {
+        return Err(YcdError::Malformed("chunk payload sizeA is zero"));
+    }
     if size_c > size_a {
         return Err(YcdError::Malformed(
             "chunk f32 section (sizeC) is larger than the total payload (sizeA)",
         ));
+    }
+    let end = offset
+        .checked_add(YCD_CHUNK_HEADER_SIZE)
+        .and_then(|payload| payload.checked_add(size_a as usize));
+    if end.is_none_or(|end| end > image.len()) {
+        return Err(YcdError::ChunkOutOfBounds {
+            offset,
+            size_a,
+            len: image.len(),
+        });
     }
 
     Ok(YcdChunkHeader {
@@ -606,6 +754,62 @@ fn parse_chunk(image: &RageImage, offset: usize) -> Result<YcdChunkHeader, YcdEr
         size_c,
         frame_count,
     })
+}
+
+/// The two readings of the root count/capacity bytes: `(u8 count, u8
+/// capacity)` and `(u16 count, u16 capacity)`.
+fn clip_count_readings(bytes: [u8; 4]) -> ((u8, u8), (u16, u16)) {
+    (
+        (bytes[0], bytes[1]),
+        (
+            u16::from_le_bytes([bytes[0], bytes[1]]),
+            u16::from_le_bytes([bytes[2], bytes[3]]),
+        ),
+    )
+}
+
+/// Largest clip count any self-consistent root reading declares.
+///
+/// Used to stop the scan as soon as more clips than that have been accepted:
+/// the count can never come back down.
+fn max_plausible_clip_count(bytes: [u8; 4]) -> usize {
+    let ((count8, capacity8), (count16, capacity16)) = clip_count_readings(bytes);
+    let mut max = 0usize;
+    if count8 <= capacity8 {
+        max = max.max(usize::from(count8));
+    }
+    if count16 <= capacity16 {
+        max = max.max(usize::from(count16));
+    }
+    max
+}
+
+/// Builds the count-mismatch error for a root byte quadruple.
+fn clip_count_mismatch(bytes: [u8; 4], recovered: usize) -> YcdError {
+    let ((count8, capacity8), (count16, capacity16)) = clip_count_readings(bytes);
+    YcdError::ClipCountMismatch {
+        recovered,
+        count8,
+        capacity8,
+        count16,
+        capacity16,
+    }
+}
+
+/// Accepts the recovered clip count when either root reading declares it.
+///
+/// The `u8` reading wins when both match (they can only both match when the
+/// readings agree on the count).
+fn resolve_clip_count(bytes: [u8; 4], recovered: usize) -> Result<(), YcdError> {
+    let ((count8, capacity8), (count16, capacity16)) = clip_count_readings(bytes);
+    let recovered_u32 = u32::try_from(recovered).unwrap_or(u32::MAX);
+    if count8 <= capacity8 && u32::from(count8) == recovered_u32 {
+        return Ok(());
+    }
+    if count16 <= capacity16 && u32::from(count16) == recovered_u32 {
+        return Ok(());
+    }
+    Err(clip_count_mismatch(bytes, recovered))
 }
 
 /// Reads a little-endian `u8`, reporting image truncation as a typed error.
@@ -659,7 +863,14 @@ fn read_f32(image: &RageImage, offset: usize, what: &'static str) -> Result<f32,
 }
 
 /// Resolves a system-arena pointer or reports it as a typed error.
+///
+/// The high 32 bits must be zero: real stored pointers are zero-extended on
+/// x64, and ignoring the high half would accept garbage in packed fields that
+/// merely contain a pointer-shaped low word.
 fn resolve_system(image: &RageImage, pointer: u64, field: &'static str) -> Result<usize, YcdError> {
+    if pointer >> 32 != 0 {
+        return Err(YcdError::BadPointer { field, pointer });
+    }
     image
         .system_ptr(pointer)
         .ok_or(YcdError::BadPointer { field, pointer })
@@ -668,17 +879,37 @@ fn resolve_system(image: &RageImage, pointer: u64, field: &'static str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rage::{RageHeader, RAGE_SYSTEM_BASE, RSC7_MAGIC};
+    use crate::rage::{RageHeader, RAGE_GRAPHICS_BASE, RAGE_SYSTEM_BASE, RSC7_MAGIC};
     use crate::rpf::{create_synthetic_resource_rpf, RpfEntry, SyntheticResourceEntry};
     use std::io::{Read, Seek, SeekFrom};
+    use std::time::{Duration, Instant};
 
-    const IMAGE_SIZE: usize = 0x1000;
-    const NAME_AT: usize = 0x080;
-    const CLIP_AT: usize = 0x100;
-    const HIERARCHY_AT: usize = 0x200;
-    const CHUNK_ARRAY_AT: usize = 0x300;
-    const CHUNK_BASE: usize = 0x400;
-    const ENTRY_AT: usize = 0x600;
+    const IMAGE_SIZE: usize = 0x4000;
+    // Per-record regions: enough room for four clips without overlap.
+    const NAME_BASE: usize = 0x100;
+    const NAME_STRIDE: usize = 0x40;
+    const CLIP_BASE: usize = 0x800;
+    const CLIP_STRIDE: usize = 0x100;
+    const HIERARCHY_BASE: usize = 0x1000;
+    const HIERARCHY_STRIDE: usize = 0x100;
+    const ARRAY_BASE: usize = 0x1800;
+    const ARRAY_STRIDE: usize = 0x20;
+    const CHUNK_BASE: usize = 0x2000;
+    const CHUNK_STRIDE: usize = 0x100;
+    const ENTRY_BASE: usize = 0x3000;
+    const ENTRY_STRIDE: usize = 0x20;
+
+    // Records of the first clip, used by the direct parse_* unit tests.
+    const NAME_AT: usize = NAME_BASE;
+    const CLIP_AT: usize = CLIP_BASE;
+    const HIERARCHY_AT: usize = HIERARCHY_BASE;
+
+    struct SyntheticClip<'a> {
+        name: &'a str,
+        hash_name: &'a str,
+        duration: f32,
+        chunk_frames: &'a [u16],
+    }
 
     fn system_pointer(offset: usize) -> u64 {
         RAGE_SYSTEM_BASE + offset as u64
@@ -706,63 +937,85 @@ mod tests {
         write_u64(image, offset + 8, system_pointer(target));
     }
 
-    /// Builds a one-clip dictionary image matching the observed layout.
-    fn build_image(name: &str, hash_name: &str, duration: f32, chunk_frames: &[u16]) -> Vec<u8> {
+    /// Builds a dictionary image matching the observed layout.
+    ///
+    /// `count_bytes` is written verbatim at root `+0x20`.
+    fn build_image(clips: &[SyntheticClip<'_>], count_bytes: [u8; 4]) -> Vec<u8> {
         let mut image = vec![0u8; IMAGE_SIZE];
-        // Dictionary root: one clip, one slot.
-        write_u32(&mut image, 0, 0x4057_0818);
+        write_u32(&mut image, 0, ANIM_DICTIONARY_VFTABLE);
         write_u32(&mut image, 4, 1);
-        image[0x20] = 1; // clip count
-        image[0x21] = 1; // clip capacity
-                         // Clip name string.
-        image[NAME_AT..NAME_AT + name.len()].copy_from_slice(name.as_bytes());
-        // Clip record.
-        write_u32(&mut image, CLIP_AT, ANIM_CLIP_VFTABLE);
-        write_u32(&mut image, CLIP_AT + 4, 1);
-        write_u64(&mut image, CLIP_AT + 0x18, system_pointer(NAME_AT));
-        write_u64(&mut image, CLIP_AT + 0x50, system_pointer(HIERARCHY_AT));
-        write_f32(&mut image, CLIP_AT + 0x5C, duration);
-        // Hierarchy record.
-        write_u32(&mut image, HIERARCHY_AT, ANIM_HIERARCHY_VFTABLE);
-        write_u32(&mut image, HIERARCHY_AT + 4, 1);
-        write_u16(&mut image, HIERARCHY_AT + 0x10, 0x0101);
-        write_u16(
-            &mut image,
-            HIERARCHY_AT + 0x14,
-            expected_frame_count(duration) as u16,
-        );
-        write_f32(&mut image, HIERARCHY_AT + 0x18, duration);
-        write_u64(
-            &mut image,
-            HIERARCHY_AT + 0x40,
-            system_pointer(CHUNK_ARRAY_AT),
-        );
-        write_u16(&mut image, HIERARCHY_AT + 0x48, chunk_frames.len() as u16);
-        write_u16(&mut image, HIERARCHY_AT + 0x4A, chunk_frames.len() as u16);
-        // Chunk pointer array and chunk headers.
-        for (index, &frames) in chunk_frames.iter().enumerate() {
-            let chunk = CHUNK_BASE + index * 0x40;
-            write_u64(
+        image[0x20..0x24].copy_from_slice(&count_bytes);
+
+        for (index, clip) in clips.iter().enumerate() {
+            let name_at = NAME_BASE + index * NAME_STRIDE;
+            let clip_at = CLIP_BASE + index * CLIP_STRIDE;
+            let hierarchy_at = HIERARCHY_BASE + index * HIERARCHY_STRIDE;
+            let array_at = ARRAY_BASE + index * ARRAY_STRIDE;
+            let chunk_base = CHUNK_BASE + index * CHUNK_STRIDE;
+            let entry_at = ENTRY_BASE + index * ENTRY_STRIDE;
+
+            assert!(clip.name.len() < NAME_STRIDE);
+            image[name_at..name_at + clip.name.len()].copy_from_slice(clip.name.as_bytes());
+
+            write_u32(&mut image, clip_at, ANIM_CLIP_VFTABLE);
+            write_u32(&mut image, clip_at + 4, 1);
+            write_u64(&mut image, clip_at + 0x18, system_pointer(name_at));
+            write_u64(&mut image, clip_at + 0x50, system_pointer(hierarchy_at));
+            write_f32(&mut image, clip_at + 0x5C, clip.duration);
+
+            write_u32(&mut image, hierarchy_at, ANIM_HIERARCHY_VFTABLE);
+            write_u32(&mut image, hierarchy_at + 4, 1);
+            write_u16(&mut image, hierarchy_at + 0x10, 0x0101);
+            write_u16(
                 &mut image,
-                CHUNK_ARRAY_AT + index * 8,
-                system_pointer(chunk),
+                hierarchy_at + 0x14,
+                expected_frame_count(clip.duration).expect("finite duration") as u16,
             );
-            write_u32(&mut image, chunk, 0xDEAD_BEEF); // chunk hash: not decoded
-            write_u32(&mut image, chunk + 0x04, 0x100 + index as u32);
-            write_u32(&mut image, chunk + 0x0C, 0x20);
-            write_u32(&mut image, chunk + 0x10, 0x100 + index as u32 + 32);
-            write_u16(&mut image, chunk + 0x16, frames);
+            write_f32(&mut image, hierarchy_at + 0x18, clip.duration);
+            write_u64(&mut image, hierarchy_at + 0x40, system_pointer(array_at));
+            write_u16(
+                &mut image,
+                hierarchy_at + 0x48,
+                clip.chunk_frames.len() as u16,
+            );
+            write_u16(
+                &mut image,
+                hierarchy_at + 0x4A,
+                clip.chunk_frames.len() as u16,
+            );
+
+            for (chunk_index, &frames) in clip.chunk_frames.iter().enumerate() {
+                let chunk = chunk_base + chunk_index * 0x40;
+                write_u64(
+                    &mut image,
+                    array_at + chunk_index * 8,
+                    system_pointer(chunk),
+                );
+                write_u32(&mut image, chunk, 0xDEAD_BEEF); // chunk hash: not decoded
+                write_u32(&mut image, chunk + 0x04, 0x100 + chunk_index as u32);
+                write_u32(&mut image, chunk + 0x0C, 0x20);
+                write_u32(&mut image, chunk + 0x10, 0x100 + chunk_index as u32 + 32);
+                write_u16(&mut image, chunk + 0x16, frames);
+            }
+
+            let hash = jenkins_one_at_a_time(clip.hash_name.as_bytes());
+            write_entry(&mut image, entry_at, hash, clip_at);
+            write_entry(&mut image, entry_at + 0x10, hash, hierarchy_at);
         }
-        // Hash-map entries: one for the clip, one for the hierarchy.
-        let hash = jenkins_one_at_a_time(hash_name.as_bytes());
-        write_entry(&mut image, ENTRY_AT, hash, CLIP_AT);
-        write_entry(
-            &mut image,
-            ENTRY_AT + YCD_HASH_ENTRY_SIZE,
-            hash,
-            HIERARCHY_AT,
-        );
         image
+    }
+
+    /// One-clip dictionary with the verified `u8` count/capacity pair.
+    fn build_single(name: &str, hash_name: &str, duration: f32, chunk_frames: &[u16]) -> Vec<u8> {
+        build_image(
+            &[SyntheticClip {
+                name,
+                hash_name,
+                duration,
+                chunk_frames,
+            }],
+            [1, 1, 0, 0],
+        )
     }
 
     fn synthetic_image(image: Vec<u8>) -> RageImage {
@@ -775,6 +1028,10 @@ mod tests {
             },
             image,
         }
+    }
+
+    fn roof_image() -> Vec<u8> {
+        build_single("pack:/roof.clip", "roof", 1.7, &[52])
     }
 
     #[test]
@@ -790,8 +1047,7 @@ mod tests {
 
     #[test]
     fn parses_synthetic_single_clip_dictionary() {
-        let image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
-        let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
+        let dictionary = YcdDictionary::parse(&synthetic_image(roof_image())).expect("parses");
 
         assert_eq!(dictionary.len(), 1);
         assert!(!dictionary.is_empty());
@@ -831,11 +1087,11 @@ mod tests {
 
     #[test]
     fn duplicate_hash_entries_yield_one_clip() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         // A second hash map references the same clip record.
         write_entry(
             &mut image,
-            ENTRY_AT + 2 * YCD_HASH_ENTRY_SIZE,
+            ENTRY_BASE + 2 * YCD_HASH_ENTRY_SIZE,
             jenkins_one_at_a_time(b"roof"),
             CLIP_AT,
         );
@@ -844,9 +1100,83 @@ mod tests {
     }
 
     #[test]
+    fn verifies_entry_hash_and_ignores_a_bogus_early_entry() {
+        let mut image = roof_image();
+        // A bogus entry earlier in the image must not shadow the genuine one.
+        write_entry(&mut image, 0x40, 0xDEAD_BEEF, CLIP_AT);
+        let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
+
+        assert_eq!(dictionary.len(), 1);
+        assert!(dictionary.clip_by_name("roof").is_some());
+        assert!(dictionary.clip_by_hash(0xDEAD_BEEF).is_none());
+    }
+
+    #[test]
+    fn skips_an_entry_whose_hash_does_not_name_the_clip() {
+        let mut image = roof_image();
+        // The only clip entry hashes "drophatch" but points at the "roof" clip.
+        write_entry(
+            &mut image,
+            ENTRY_BASE,
+            jenkins_one_at_a_time(b"drophatch"),
+            CLIP_AT,
+        );
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(
+            matches!(error, YcdError::ClipCountMismatch { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn phantom_tag_only_record_does_not_abort_the_dictionary() {
+        let mut image = roof_image();
+        // A clip-tagged record inside a chunk payload, referenced by an entry.
+        let phantom = CHUNK_BASE + 0x80;
+        write_u32(&mut image, phantom, ANIM_CLIP_VFTABLE);
+        write_u32(&mut image, phantom + 4, 1);
+        write_entry(
+            &mut image,
+            ENTRY_BASE + 0x20,
+            jenkins_one_at_a_time(b"phantom"),
+            phantom,
+        );
+
+        let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
+        assert_eq!(dictionary.len(), 1);
+        assert_eq!(dictionary.clips[0].basename(), "roof");
+    }
+
+    #[test]
+    fn rejects_duplicate_clip_hash_on_distinct_targets() {
+        let image = build_image(
+            &[
+                SyntheticClip {
+                    name: "pack:/roof.clip",
+                    hash_name: "roof",
+                    duration: 1.7,
+                    chunk_frames: &[52],
+                },
+                SyntheticClip {
+                    name: "pack:/roof.clip",
+                    hash_name: "roof",
+                    duration: 2.0,
+                    chunk_frames: &[61],
+                },
+            ],
+            [2, 2, 0, 0],
+        );
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(
+            matches!(error, YcdError::DuplicateClipHash(hash) if hash == 0xBC96_A7E5),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn parses_multi_chunk_dictionary_with_shared_boundary_frames() {
         // 6.7 s -> 202 frames; two chunks 112 + 91 = 203 = 202 + 2 - 1.
-        let image = build_image("pack:/roof.clip", "roof", 6.7, &[112, 91]);
+        let image = build_single("pack:/roof.clip", "roof", 6.7, &[112, 91]);
         let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
         let clip = &dictionary.clips[0];
         assert_eq!(clip.frame_count, 202);
@@ -855,7 +1185,7 @@ mod tests {
         assert!(clip.has_consistent_chunk_frames());
 
         // 10.7 s -> 322 frames; three chunks 112 + 112 + 100 = 324 = 322 + 3 - 1.
-        let image = build_image("pack:/roof.clip", "roof", 10.7, &[112, 112, 100]);
+        let image = build_single("pack:/roof.clip", "roof", 10.7, &[112, 112, 100]);
         let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
         let clip = &dictionary.clips[0];
         assert_eq!(clip.frame_count, 322);
@@ -864,35 +1194,93 @@ mod tests {
     }
 
     #[test]
+    fn root_count_accepts_both_u8_and_u16_layouts() {
+        // u8 layout (the local population): 1 clip, capacity 1.
+        assert!(resolve_clip_count([1, 1, 0, 0], 1).is_ok());
+        // u16 layout: 2 clips, capacity 2.
+        assert!(resolve_clip_count([2, 0, 2, 0], 2).is_ok());
+        // u16 layout with 256 clips: both readings are self-consistent and
+        // only the recovered count disambiguates them.
+        assert!(resolve_clip_count([0, 1, 0, 1], 256).is_ok());
+        assert!(resolve_clip_count([0, 1, 0, 1], 0).is_ok());
+        // Neither reading explains one clip.
+        assert!(resolve_clip_count([2, 0, 2, 0], 1).is_err());
+        assert!(resolve_clip_count([0xFF, 0xFF, 0xFF, 0xFF], 0).is_err());
+    }
+
+    #[test]
+    fn parses_two_clips_declared_with_the_u16_layout() {
+        let image = build_image(
+            &[
+                SyntheticClip {
+                    name: "pack:/roof.clip",
+                    hash_name: "roof",
+                    duration: 1.7,
+                    chunk_frames: &[52],
+                },
+                SyntheticClip {
+                    name: "pack:/drophatch.clip",
+                    hash_name: "drophatch",
+                    duration: 2.0,
+                    chunk_frames: &[61],
+                },
+            ],
+            [2, 0, 2, 0],
+        );
+        let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
+        assert_eq!(dictionary.len(), 2);
+        assert!(dictionary.clip_by_name("roof").is_some());
+        assert!(dictionary.clip_by_name("drophatch").is_some());
+    }
+
+    #[test]
     fn rejects_truncated_dictionary_root() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         image.truncate(0x20);
         let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
         assert!(matches!(error, YcdError::Truncated { .. }), "{error}");
     }
 
     #[test]
-    fn rejects_clip_count_above_capacity() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+    fn rejects_non_rsc7_header() {
+        let mut image = synthetic_image(roof_image());
+        image.header.magic = 0;
+        let error = YcdDictionary::parse(&image).unwrap_err();
+        assert!(
+            matches!(error, YcdError::Rage(RageError::BadMagic(0))),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_image_without_a_dictionary_root() {
+        // A zeroed resource with declared count 0 must not parse as an empty
+        // dictionary.
+        let error = YcdDictionary::parse(&synthetic_image(vec![0u8; 0x1000])).unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+
+        let mut image = roof_image();
+        write_u32(&mut image, 0, 0xDEAD_BEEF);
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+    }
+
+    #[test]
+    fn rejects_root_count_that_matches_no_reading() {
+        let mut image = roof_image();
         image[0x20] = 2;
         image[0x21] = 1;
         let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
         assert!(
-            matches!(
-                error,
-                YcdError::BadClipCount {
-                    count: 2,
-                    capacity: 1
-                }
-            ),
+            matches!(error, YcdError::ClipCountMismatch { .. }),
             "{error}"
         );
     }
 
     #[test]
     fn rejects_undeclared_clip_when_hash_entries_are_missing() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
-        let entries = ENTRY_AT..ENTRY_AT + 2 * YCD_HASH_ENTRY_SIZE;
+        let mut image = roof_image();
+        let entries = ENTRY_BASE..ENTRY_BASE + 2 * YCD_HASH_ENTRY_SIZE;
         for byte in &mut image[entries] {
             *byte = 0;
         }
@@ -901,8 +1289,9 @@ mod tests {
             matches!(
                 error,
                 YcdError::ClipCountMismatch {
-                    declared: 1,
-                    recovered: 0
+                    recovered: 0,
+                    count8: 1,
+                    ..
                 }
             ),
             "{error}"
@@ -911,39 +1300,83 @@ mod tests {
 
     #[test]
     fn rejects_clip_name_that_is_not_utf8() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         image[NAME_AT] = 0xFF;
         image[NAME_AT + 1] = 0;
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
+    }
+
+    #[test]
+    fn rejects_overlong_clip_name() {
+        let mut image = roof_image();
+        let long = vec![b'a'; MAX_CLIP_NAME_LEN + 100];
+        image[NAME_AT..NAME_AT + long.len()].copy_from_slice(&long);
+        image[NAME_AT + long.len()] = 0;
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
     }
 
     #[test]
     fn rejects_unresolvable_hierarchy_pointer() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         write_u64(
             &mut image,
             CLIP_AT + 0x50,
             RAGE_SYSTEM_BASE + IMAGE_SIZE as u64,
         );
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::BadPointer { .. }), "{error}");
+    }
+
+    #[test]
+    fn rejects_pointer_with_nonzero_high_bits() {
+        let mut image = roof_image();
+        let low = (RAGE_SYSTEM_BASE + HIERARCHY_AT as u64) as u32;
+        write_u64(
+            &mut image,
+            CLIP_AT + 0x50,
+            0xDEAD_BEEF_0000_0000 | u64::from(low),
+        );
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::BadPointer { .. }), "{error}");
+    }
+
+    #[test]
+    fn rejects_name_pointer_in_the_graphics_arena() {
+        let mut image = roof_image();
+        write_u64(
+            &mut image,
+            CLIP_AT + 0x18,
+            RAGE_GRAPHICS_BASE + NAME_AT as u64,
+        );
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(matches!(error, YcdError::BadPointer { .. }), "{error}");
     }
 
     #[test]
     fn rejects_unexpected_hierarchy_vftable() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         write_u32(&mut image, HIERARCHY_AT, 0xDEAD_BEEF);
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+    }
+
+    #[test]
+    fn rejects_hierarchy_duration_that_differs_from_the_clip() {
+        let mut image = roof_image();
+        write_f32(&mut image, HIERARCHY_AT + 0x18, 2.0);
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(matches!(error, YcdError::Malformed(_)), "{error}");
     }
 
     #[test]
     fn rejects_frame_count_inconsistent_with_duration() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         // Hierarchy still stores 52 frames, but 2.0 s implies 61.
         write_f32(&mut image, CLIP_AT + 0x5C, 2.0);
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        write_f32(&mut image, HIERARCHY_AT + 0x18, 2.0);
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -959,17 +1392,44 @@ mod tests {
 
     #[test]
     fn rejects_non_finite_duration() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
-        write_f32(&mut image, CLIP_AT + 0x5C, f32::NAN);
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
-        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let mut image = roof_image();
+            write_f32(&mut image, CLIP_AT + 0x5C, bad);
+            write_f32(&mut image, HIERARCHY_AT + 0x18, bad);
+            let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+            assert!(matches!(error, YcdError::Malformed(_)), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn zero_duration_is_a_one_frame_pose() {
+        for duration in [0.0f32, -0.0] {
+            let image = build_single("pack:/pose.clip", "pose", duration, &[1]);
+            let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
+            assert_eq!(dictionary.clips[0].frame_count, 1);
+            assert_eq!(dictionary.clips[0].expected_frame_count(), Some(1));
+        }
+    }
+
+    #[test]
+    fn expected_frame_count_pins_half_boundaries() {
+        assert_eq!(expected_frame_count(1.7), Some(52));
+        // Widened f64 intermediates: 11 and 32. Naive f32 arithmetic rounds
+        // 10.5 + 1 and 31.5 + 1 away from zero and would give 12 and 33.
+        assert_eq!(expected_frame_count(0.35), Some(11));
+        assert_eq!(expected_frame_count(1.05), Some(32));
+        // No representable frame count rather than a saturating cast.
+        assert_eq!(expected_frame_count(f32::NAN), None);
+        assert_eq!(expected_frame_count(-1.0), None);
+        assert_eq!(expected_frame_count(f32::INFINITY), None);
+        assert_eq!(expected_frame_count(1e30), None);
     }
 
     #[test]
     fn rejects_chunk_size_invariant_violation() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         write_u32(&mut image, CHUNK_BASE + 0x10, 0x121);
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        let error = parse_chunk(&synthetic_image(image), CHUNK_BASE).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -984,10 +1444,31 @@ mod tests {
 
     #[test]
     fn rejects_chunk_section_larger_than_total() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         write_u32(&mut image, CHUNK_BASE + 0x0C, 0x200);
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        let error = parse_chunk(&synthetic_image(image), CHUNK_BASE).unwrap_err();
         assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+    }
+
+    #[test]
+    fn rejects_empty_chunk_payload() {
+        let mut image = roof_image();
+        write_u32(&mut image, CHUNK_BASE + 0x04, 0);
+        write_u32(&mut image, CHUNK_BASE + 0x10, 32);
+        let error = parse_chunk(&synthetic_image(image), CHUNK_BASE).unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+    }
+
+    #[test]
+    fn rejects_chunk_payload_past_the_image_end() {
+        let mut image = roof_image();
+        write_u32(&mut image, CHUNK_BASE + 0x04, 1_000_000);
+        write_u32(&mut image, CHUNK_BASE + 0x10, 1_000_032);
+        let error = parse_chunk(&synthetic_image(image), CHUNK_BASE).unwrap_err();
+        assert!(
+            matches!(error, YcdError::ChunkOutOfBounds { .. }),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1001,8 +1482,8 @@ mod tests {
     #[test]
     fn rejects_chunk_frame_sum_mismatch() {
         // 1.7 s -> 52 frames; two chunks of 30 sum to 60, not 53.
-        let image = build_image("pack:/roof.clip", "roof", 1.7, &[30, 30]);
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        let image = build_single("pack:/roof.clip", "roof", 1.7, &[30, 30]);
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1019,9 +1500,9 @@ mod tests {
 
     #[test]
     fn rejects_chunk_array_count_above_capacity() {
-        let mut image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let mut image = roof_image();
         write_u16(&mut image, HIERARCHY_AT + 0x48, 2);
-        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1035,8 +1516,72 @@ mod tests {
     }
 
     #[test]
+    fn public_helpers_do_not_panic_on_mutated_values() {
+        // 70,000 chunks of 65,535 frames overflow u32 but not u64.
+        let chunk = YcdChunkHeader {
+            size_a: 0,
+            size_b: 32,
+            size_c: 0,
+            frame_count: u16::MAX,
+        };
+        let clip = YcdClip {
+            name: "huge".into(),
+            duration: 1.0,
+            frame_count: 1,
+            chunks: vec![chunk; 70_000],
+        };
+        assert_eq!(clip.chunk_frame_sum(), 70_000 * u64::from(u16::MAX));
+        assert!(!clip.has_consistent_chunk_frames());
+
+        // A caller can clear the public clips field; lookups must not panic.
+        let mut dictionary = YcdDictionary::parse(&synthetic_image(roof_image())).expect("parses");
+        let hash = jenkins_one_at_a_time(b"roof");
+        assert!(dictionary.clip_by_hash(hash).is_some());
+        dictionary.clips.clear();
+        assert!(dictionary.clip_by_hash(hash).is_none());
+    }
+
+    #[test]
+    fn hash_entry_scan_stays_linear() {
+        fn scan_image(count: usize) -> RageImage {
+            let mut image = vec![0u8; 0x100 + count * YCD_HASH_ENTRY_SIZE];
+            write_u32(&mut image, 0, ANIM_DICTIONARY_VFTABLE);
+            write_u32(&mut image, 0x40, ANIM_HIERARCHY_VFTABLE);
+            write_u32(&mut image, 0x44, 1);
+            for index in 0..count {
+                write_entry(
+                    &mut image,
+                    0x100 + index * YCD_HASH_ENTRY_SIZE,
+                    index as u32 + 1,
+                    0x40,
+                );
+            }
+            synthetic_image(image)
+        }
+        fn best_of_three(image: &RageImage) -> Duration {
+            (0..3)
+                .map(|_| {
+                    let start = Instant::now();
+                    let dictionary = YcdDictionary::parse(image).expect("parses");
+                    assert!(dictionary.is_empty());
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        }
+
+        let small = best_of_three(&scan_image(4_000)).max(Duration::from_millis(2));
+        let large = best_of_three(&scan_image(16_000));
+        // Four times the entries is linear (4x) or quadratic (16x); allow 12x.
+        assert!(
+            large < small * 12,
+            "hash entry scan is not linear: {small:?} for 4k entries, {large:?} for 16k"
+        );
+    }
+
+    #[test]
     fn from_rpf_path_decodes_a_synthetic_resource() {
-        let image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let image = roof_image();
         let archive_bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
             name: "va_test.ycd",
             system_flags: 0x2002_0000,
@@ -1052,8 +1597,22 @@ mod tests {
     }
 
     #[test]
+    fn from_rpf_path_rejects_non_ycd_names() {
+        let image = roof_image();
+        let archive_bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "evil.ytd",
+            system_flags: 0x2002_0000,
+            graphics_flags: 0xE000_0000,
+            image: &image,
+        }]);
+        let mut archive = RpfArchive::from_bytes(archive_bytes).expect("synthetic RPF parses");
+        let error = YcdDictionary::from_rpf_path(&mut archive, "evil.ytd").unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+    }
+
+    #[test]
     fn from_rpf_path_reports_a_missing_entry() {
-        let image = build_image("pack:/roof.clip", "roof", 1.7, &[52]);
+        let image = roof_image();
         let archive_bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
             name: "va_test.ycd",
             system_flags: 0x2002_0000,
@@ -1187,8 +1746,8 @@ mod tests {
             let clip = &dictionary.clips[0];
             assert!(clip.duration > 0.0, "{path}: positive duration");
             assert_eq!(
-                u32::from(clip.frame_count),
-                expected_frame_count(clip.duration),
+                clip.expected_frame_count(),
+                Some(u32::from(clip.frame_count)),
                 "{path}: frameCount {} != duration {} * 30 + 1",
                 clip.frame_count,
                 clip.duration

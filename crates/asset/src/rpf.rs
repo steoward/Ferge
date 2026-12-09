@@ -14,7 +14,7 @@
 //! same bounded inflater used for loose resources. Binaries keep their raw
 //! byte APIs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -262,12 +262,39 @@ impl<R: Read + Seek> RpfArchive<R> {
         let enc_raw = u32::from_le_bytes([header_buf[12], header_buf[13], header_buf[14], header_buf[15]]);
         let encryption = RpfEncryption::from_u32(enc_raw);
 
+        // Validate the TOC claims against the stream length before allocating:
+        // a 16-byte file claiming 10,000,000 entries must not reserve 160 MiB.
+        let toc_bytes = entry_count
+            .checked_mul(16)
+            .ok_or_else(|| RpfError::InvalidTOC("TOC entry count overflows its byte size".into()))?;
+        let stream_len = reader.seek(SeekFrom::End(0))?;
+        let available = stream_len.saturating_sub(16);
+        let claimed = (toc_bytes as u64)
+            .checked_add(names_length as u64)
+            .ok_or_else(|| RpfError::InvalidTOC("TOC size overflows u64".into()))?;
+        if claimed > available {
+            return Err(RpfError::InvalidTOC(format!(
+                "header claims {claimed} TOC bytes but only {available} bytes follow it"
+            )));
+        }
+        reader.seek(SeekFrom::Start(16))?;
+
         // Read TOC entries table
-        let mut entries_data = vec![0u8; entry_count * 16];
+        let mut entries_data = Vec::new();
+        entries_data.try_reserve_exact(toc_bytes).map_err(|error| {
+            RpfError::InvalidTOC(format!("cannot reserve {toc_bytes} TOC bytes: {error}"))
+        })?;
+        entries_data.resize(toc_bytes, 0);
         reader.read_exact(&mut entries_data)?;
 
         // Read string names table
-        let mut names_data = vec![0u8; names_length];
+        let mut names_data = Vec::new();
+        names_data.try_reserve_exact(names_length).map_err(|error| {
+            RpfError::InvalidTOC(format!(
+                "cannot reserve {names_length} name-table bytes: {error}"
+            ))
+        })?;
+        names_data.resize(names_length, 0);
         reader.read_exact(&mut names_data)?;
 
         let get_string = |offset: usize| -> String {
@@ -309,7 +336,7 @@ impl<R: Read + Seek> RpfArchive<R> {
                 ]);
                 let name_off = (buf & 0xFFFF) as u32;
                 let file_size = ((buf >> 16) & 0xFFFFFF) as u32;
-                let file_offset_sectors = ((buf >> 40) & 0xFFFFFF) as u64;
+                let file_offset_sectors = (buf >> 40) & 0xFFFFFF;
                 let file_offset_bytes = file_offset_sectors * RPF7_SECTOR_SIZE;
                 let uncompressed_size = w2;
                 let is_encrypted = w3 != 0;
@@ -354,15 +381,28 @@ impl<R: Read + Seek> RpfArchive<R> {
                 root.virtual_path = String::new();
             }
 
+            // A crafted TOC can make a directory's range include itself. The
+            // visited set expands each directory once; the expansion budget is
+            // a hard backstop so a regression cannot loop forever.
+            let mut visited_directories: HashSet<usize> = HashSet::new();
+            let mut expansions = 0usize;
+            let expansion_budget = raw_entries.len().max(1);
             let mut stack = vec![(0usize, String::new())];
             while let Some((dir_idx, current_path)) = stack.pop() {
+                if !visited_directories.insert(dir_idx) {
+                    continue;
+                }
+                expansions += 1;
+                if expansions > expansion_budget {
+                    break;
+                }
                 let (start_idx, count) = if let RpfEntry::Directory(ref d) = raw_entries[dir_idx] {
                     (d.start_index as usize, d.entries_count as usize)
                 } else {
                     continue;
                 };
 
-                for i in start_idx..(start_idx + count) {
+                for i in start_idx..start_idx.saturating_add(count) {
                     if i >= raw_entries.len() {
                         break;
                     }
@@ -1129,5 +1169,51 @@ mod tests {
         assert_eq!(resident.header.graphics_flags, loose.header.graphics_flags);
         assert_eq!(resident.header.version, loose.header.version);
         assert_eq!(resident.image, loose.image);
+    }
+
+    #[test]
+    fn test_toc_claims_are_validated_before_allocation() {
+        for (entry_count, names_length) in [(10_000_000u32, 1_048_576u32), (u32::MAX, 0)] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+            bytes.extend_from_slice(&entry_count.to_le_bytes());
+            bytes.extend_from_slice(&names_length.to_le_bytes());
+            bytes.extend_from_slice(&RPF7_OPEN_ENCRYPTION.to_le_bytes());
+
+            let error = match RpfArchive::from_bytes(bytes) {
+                Ok(_) => panic!("a 16-byte file cannot back a huge TOC claim"),
+                Err(error) => error,
+            };
+            assert!(matches!(error, RpfError::InvalidTOC(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn test_directory_cycle_is_guarded() {
+        // Two TOC entries: a root directory whose range includes itself, and
+        // one file. Path reconstruction must terminate and still reach the file.
+        let mut names = Vec::new();
+        names.push(0u8); // root ""
+        names.extend_from_slice(b"file.bin\0");
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&RPF7_OPEN_ENCRYPTION.to_le_bytes());
+        // Entry 0: root directory, range 0..2 (includes itself).
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&RPF7_DIRECTORY_IDENT.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        // Entry 1: binary file "file.bin" at names offset 1, zero size.
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&names);
+
+        let archive = RpfArchive::from_bytes(bytes).expect("cyclic TOC still terminates");
+        assert_eq!(archive.total_files(), 1);
+        assert!(archive.get_entry("file.bin").is_some());
     }
 }
