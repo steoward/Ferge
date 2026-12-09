@@ -26,6 +26,7 @@ pub mod ptfx;
 pub mod smart_streamer;
 pub mod texture;
 pub mod vfs;
+pub mod ycd;
 
 pub use glb::{GlbHeader, GlbChunk, read_glb_chunks};
 pub use json::{JsonValue, parse_json, JsonError};
@@ -80,5 +81,9 @@ pub use texture::{
     generate_ludendorff_snow_suite_2048,
 };
 pub use vfs::{VirtualFileSystem, VfsError};
+pub use ycd::{
+    jenkins_one_at_a_time, expected_frame_count, YcdChunkHeader, YcdClip, YcdDictionary, YcdError,
+    YCD_CHUNK_HEADER_SIZE, YCD_FRAMES_PER_SECOND, YCD_HASH_ENTRY_SIZE, YCD_ROOT_SIZE,
+};
 pub use async_streamer::{AsyncStreamer, CompletedRead, ReadPriority, ReadRequest};
 
