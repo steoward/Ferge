@@ -1,12 +1,20 @@
 //! Player input mapping.
 //!
-//! Keyboard + mouse are read from the engine window. Automated runs use
+//! Keyboard and mouse are read from the engine window; an XInput pad is
+//! merged into the same [`PlayerInput`] so a rebind, a stick and a mouse all
+//! feed one action stream instead of competing copies. Automated runs use
 //! [`crate::smoke::Navigator`] instead, which derives its input from the live
 //! mission state rather than from a fixed frame script.
 
+use ow_platform::xinput::{GamepadButton, GamepadState};
 use ow_platform::NativeWindow;
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Camera radians per second at full right-stick deflection.
+pub const GAMEPAD_LOOK_SPEED: f32 = 5.5;
+/// Trigger value (`0..=1`) at which an analog trigger counts as pressed.
+pub const GAMEPAD_TRIGGER_ENGAGE: f32 = 0.30;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayerInput {
     /// -1..1 strafe (A/D)
     pub right: f32,
@@ -32,11 +40,117 @@ pub struct PlayerInput {
 
 impl PlayerInput {
     pub fn move_length(&self) -> f32 {
-        (self.forward * self.forward + self.right * self.right).sqrt().min(1.0)
+        (self.forward * self.forward + self.right * self.right)
+            .sqrt()
+            .min(1.0)
     }
 
     pub fn is_moving(&self) -> bool {
         self.move_length() > 0.08
+    }
+
+    /// Clears one-shot actions so a repeated fixed step inside the same
+    /// presented frame cannot fire them twice. Held axes, look and triggers
+    /// stay untouched.
+    pub fn clear_edges(&mut self) {
+        self.jump = false;
+        self.interact = false;
+        self.reload = false;
+        self.enter_exit = false;
+    }
+}
+
+/// Merges an XInput snapshot into `out` on top of keyboard/mouse input.
+///
+/// The pad is a second source, not a replacement: stick axes add and clamp,
+/// held actions OR together, and one-shots use the pad's own edge state, so a
+/// key and the pad can never produce a double-strength action. `look_dt` is the
+/// fixed simulation step, which keeps stick look frame-rate independent.
+pub fn merge_gamepad(
+    previous: &GamepadState,
+    current: &GamepadState,
+    look_dt: f32,
+    invert_y: bool,
+    out: &mut PlayerInput,
+) {
+    if !current.connected {
+        return;
+    }
+
+    let digital = |negative: bool, positive: bool| (positive as i8 - negative as i8) as f32;
+    let dpad_right = digital(
+        current.button(GamepadButton::DPadLeft),
+        current.button(GamepadButton::DPadRight),
+    );
+    let dpad_forward = digital(
+        current.button(GamepadButton::DPadDown),
+        current.button(GamepadButton::DPadUp),
+    );
+
+    out.right = (out.right + current.left_stick.x + dpad_right).clamp(-1.0, 1.0);
+    out.forward = (out.forward + current.left_stick.y + dpad_forward).clamp(-1.0, 1.0);
+
+    out.look_yaw += -current.right_stick.x * GAMEPAD_LOOK_SPEED * look_dt;
+    let pitch = current.right_stick.y * GAMEPAD_LOOK_SPEED * look_dt;
+    out.look_pitch += if invert_y { -pitch } else { pitch };
+
+    out.aim |= current.left_trigger >= GAMEPAD_TRIGGER_ENGAGE
+        || current.button(GamepadButton::RightShoulder);
+    out.shoot |= current.right_trigger >= GAMEPAD_TRIGGER_ENGAGE;
+
+    out.sprint |= current.button(GamepadButton::LeftShoulder);
+    out.jump |= current.just_pressed(previous, GamepadButton::A);
+    out.reload |= current.just_pressed(previous, GamepadButton::B);
+    out.interact |= current.just_pressed(previous, GamepadButton::X);
+    out.enter_exit |= current.just_pressed(previous, GamepadButton::Y);
+}
+
+/// Decaying rumble envelope for the two XInput motors.
+///
+/// Requests are additive in intensity but the envelope keeps the strongest
+/// pulse; every simulation step scales it down linearly until it expires.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rumble {
+    left: f32,
+    right: f32,
+    remaining: f32,
+    duration: f32,
+}
+
+impl Rumble {
+    /// Requests a pulse. Zero or negative requests are ignored; a stronger or
+    /// longer pulse extends the current one instead of replacing it.
+    pub fn kick(&mut self, left: f32, right: f32, seconds: f32) {
+        let left = left.clamp(0.0, 1.0);
+        let right = right.clamp(0.0, 1.0);
+        if seconds <= 0.0 || (left <= 0.0 && right <= 0.0) {
+            return;
+        }
+        self.left = self.left.max(left);
+        self.right = self.right.max(right);
+        if seconds > self.remaining {
+            self.remaining = seconds;
+            self.duration = seconds;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.remaining > 0.0
+    }
+
+    /// Advances the envelope and returns the motor intensities for this step.
+    pub fn tick(&mut self, dt: f32) -> (f32, f32) {
+        if self.remaining <= 0.0 {
+            return (0.0, 0.0);
+        }
+        self.remaining = (self.remaining - dt.max(0.0)).max(0.0);
+        let scale = (self.remaining / self.duration.max(1e-3)).clamp(0.0, 1.0);
+        let output = (self.left * scale, self.right * scale);
+        if self.remaining == 0.0 {
+            self.left = 0.0;
+            self.right = 0.0;
+        }
+        output
     }
 }
 
@@ -138,5 +252,187 @@ impl InputState {
 
     pub fn prev_shoot(&self) -> bool {
         self.prev_shoot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_math::Vec2;
+    use ow_platform::xinput::buttons;
+
+    fn pad(raw_buttons: u16, left: Vec2, right: Vec2, lt: f32, rt: f32) -> GamepadState {
+        GamepadState {
+            connected: true,
+            raw_buttons,
+            left_trigger: lt,
+            right_trigger: rt,
+            left_stick: left,
+            right_stick: right,
+        }
+    }
+
+    fn merged(previous: &GamepadState, current: &GamepadState, invert_y: bool) -> PlayerInput {
+        let mut out = PlayerInput::default();
+        merge_gamepad(previous, current, 1.0 / 60.0, invert_y, &mut out);
+        out
+    }
+
+    #[test]
+    fn sticks_drive_movement_and_camera_look() {
+        let current = pad(0, Vec2::new(0.5, 1.0), Vec2::new(0.5, -0.5), 0.0, 0.0);
+        let out = merged(&GamepadState::default(), &current, false);
+
+        assert!((out.forward - 1.0).abs() < 1e-6, "{}", out.forward);
+        assert!((out.right - 0.5).abs() < 1e-6, "{}", out.right);
+        let dt = 1.0 / 60.0;
+        assert!((out.look_yaw + 0.5 * GAMEPAD_LOOK_SPEED * dt).abs() < 1e-6);
+        assert!((out.look_pitch + 0.5 * GAMEPAD_LOOK_SPEED * dt).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invert_y_flips_only_the_stick_pitch() {
+        let current = pad(0, Vec2::ZERO, Vec2::new(0.0, 0.5), 0.0, 0.0);
+        let normal = merged(&GamepadState::default(), &current, false);
+        let inverted = merged(&GamepadState::default(), &current, true);
+        assert!(normal.look_pitch > 0.0);
+        assert!((normal.look_pitch + inverted.look_pitch).abs() < 1e-6);
+        assert!((normal.look_yaw - inverted.look_yaw).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keyboard_and_pad_axes_merge_without_doubling() {
+        let current = pad(0, Vec2::new(0.4, 0.8), Vec2::ZERO, 0.0, 0.0);
+        let mut out = PlayerInput {
+            forward: 1.0,
+            right: -1.0,
+            ..PlayerInput::default()
+        };
+        merge_gamepad(&GamepadState::default(), &current, 1.0 / 60.0, false, &mut out);
+        assert_eq!(out.forward, 1.0, "forward must clamp, not stack to 1.8");
+        assert_eq!(out.right, -0.6, "the stick adds to the key and clamps");
+        assert!(out.move_length() <= 1.0);
+    }
+
+    #[test]
+    fn triggers_engage_at_the_threshold() {
+        let below = pad(0, Vec2::ZERO, Vec2::ZERO, GAMEPAD_TRIGGER_ENGAGE - 0.01, 0.0);
+        let out = merged(&GamepadState::default(), &below, false);
+        assert!(!out.aim && !out.shoot);
+
+        let above = pad(0, Vec2::ZERO, Vec2::ZERO, 1.0, GAMEPAD_TRIGGER_ENGAGE);
+        let out = merged(&GamepadState::default(), &above, false);
+        assert!(out.aim);
+        assert!(out.shoot);
+    }
+
+    #[test]
+    fn buttons_are_edge_triggered_against_the_previous_state() {
+        let held = pad(buttons::A | buttons::X, Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+        let first = merged(&GamepadState::default(), &held, false);
+        assert!(first.jump && first.interact);
+        assert!(!first.reload && !first.enter_exit);
+
+        let second = merged(&held, &held, false);
+        assert!(!second.jump && !second.interact, "a held button must not repeat");
+
+        let more = pad(buttons::A | buttons::X | buttons::B | buttons::Y, Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+        let third = merged(&held, &more, false);
+        assert!(third.reload && third.enter_exit);
+        assert!(!third.jump && !third.interact);
+    }
+
+    #[test]
+    fn shoulders_map_to_sprint_and_aim() {
+        let current = pad(
+            buttons::LEFT_SHOULDER | buttons::RIGHT_SHOULDER,
+            Vec2::ZERO,
+            Vec2::ZERO,
+            0.0,
+            0.0,
+        );
+        let out = merged(&GamepadState::default(), &current, false);
+        assert!(out.sprint);
+        assert!(out.aim);
+    }
+
+    #[test]
+    fn disconnected_pad_leaves_input_untouched() {
+        let mut out = PlayerInput {
+            forward: 1.0,
+            jump: true,
+            ..PlayerInput::default()
+        };
+        let before = out;
+        merge_gamepad(
+            &GamepadState::default(),
+            &GamepadState::default(),
+            1.0 / 60.0,
+            false,
+            &mut out,
+        );
+        assert_eq!(out, before);
+    }
+
+    #[test]
+    fn clear_edges_keeps_held_actions() {
+        let mut out = PlayerInput {
+            forward: 0.5,
+            right: -0.5,
+            look_yaw: 0.1,
+            look_pitch: -0.2,
+            aim: true,
+            shoot: true,
+            sprint: true,
+            jump: true,
+            interact: true,
+            reload: true,
+            enter_exit: true,
+            ..PlayerInput::default()
+        };
+        out.clear_edges();
+        assert!(!out.jump && !out.interact && !out.reload && !out.enter_exit);
+        assert_eq!(out.forward, 0.5);
+        assert_eq!(out.right, -0.5);
+        assert!(out.aim && out.shoot && out.sprint);
+        assert_eq!(out.look_yaw, 0.1);
+        assert_eq!(out.look_pitch, -0.2);
+    }
+
+    #[test]
+    fn rumble_decays_to_zero_and_forgets_its_motors() {
+        let mut rumble = Rumble::default();
+        assert!(!rumble.is_active());
+        assert_eq!(rumble.tick(1.0 / 60.0), (0.0, 0.0));
+
+        rumble.kick(0.8, 0.4, 1.0);
+        assert!(rumble.is_active());
+        let (left, right) = rumble.tick(0.25);
+        assert!((left - 0.6).abs() < 1e-6, "{left}");
+        assert!((right - 0.3).abs() < 1e-6, "{right}");
+
+        let (left, right) = rumble.tick(10.0);
+        assert_eq!((left, right), (0.0, 0.0));
+        assert!(!rumble.is_active());
+
+        // A weaker pulse afterwards starts from zero, not the old peak.
+        rumble.kick(0.2, 0.1, 0.5);
+        let (left, _) = rumble.tick(0.0);
+        assert!((left - 0.2).abs() < 1e-6, "{left}");
+    }
+
+    #[test]
+    fn stronger_rumble_wins_over_weaker_requests() {
+        let mut rumble = Rumble::default();
+        rumble.kick(0.3, 0.2, 0.2);
+        rumble.kick(0.9, 0.1, 0.1);
+        let (left, right) = rumble.tick(0.0);
+        assert!((left - 0.9).abs() < 1e-6);
+        assert!((right - 0.2).abs() < 1e-6);
+
+        rumble.kick(0.0, 0.0, 5.0); // ignored: no motors
+        rumble.kick(1.0, 1.0, -1.0); // ignored: negative duration
+        let (left, _) = rumble.tick(0.0);
+        assert!((left - 0.9).abs() < 1e-6);
     }
 }
