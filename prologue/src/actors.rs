@@ -520,7 +520,7 @@ const SUPPRESSION_DECAY: f32 = 0.35;
 /// Suppression added by one bullet hit.
 const HIT_SUPPRESSION: f32 = 0.6;
 /// Health fraction below which a cop retreats to cover.
-const RETREAT_HEALTH: f32 = 0.35;
+const RETREAT_HEALTH: f32 = 0.30;
 /// Delay between target acquisition and the first shot.
 const AIM_DELAY: f32 = 0.45;
 /// Time between shots inside one burst.
@@ -528,8 +528,12 @@ const BURST_SHOT_INTERVAL: f32 = 0.13;
 const BURST_MIN_SHOTS: u32 = 2;
 const BURST_MAX_SHOTS: u32 = 4;
 /// Pause between bursts (stretched while suppressed).
-const BURST_SETTLE_MIN: f32 = 0.9;
-const BURST_SETTLE_MAX: f32 = 1.6;
+const BURST_SETTLE_MIN: f32 = 1.2;
+const BURST_SETTLE_MAX: f32 = 2.0;
+/// Damage of one police round. The burst cadence fires more rounds than the
+/// old single-shot AI, so each round hits for less to keep the scripted
+/// shootout survivable.
+const COP_SHOT_DAMAGE: f32 = 6.0;
 /// Search radius for usable cover colliders.
 const COVER_SEARCH_RADIUS: f32 = 16.0;
 /// Lateral offset of a flanking approach.
@@ -777,7 +781,7 @@ impl Cop {
             && self.actor.health <= self.actor.max_health * RETREAT_HEALTH
         {
             self.state = CopState::Retreat;
-            self.retreat_timer = rng.range(1.8, 3.2);
+            self.retreat_timer = rng.range(1.2, 2.2);
             self.aim_timer = 0.0;
             self.burst_left = 0;
             self.cover_refresh = 0.0;
@@ -840,7 +844,7 @@ impl Cop {
                         );
                         (chest + miss - origin).normalize()
                     };
-                    return Some((origin, aim, 11.0));
+                    return Some((origin, aim, COP_SHOT_DAMAGE));
                 }
 
                 // A pinned cop breaks for cover; otherwise the old
@@ -902,7 +906,7 @@ impl Cop {
                 }
                 if self.retreat_timer <= 0.0 {
                     self.state = CopState::Engage;
-                    self.retreat_cooldown = 6.0;
+                    self.retreat_cooldown = 8.0;
                     self.aim_timer = 0.0;
                     self.fire_timer = 0.0;
                     self.burst_left = 0;
@@ -923,7 +927,7 @@ impl Cop {
                 CopState::Engage
             };
             if self.state == CopState::Retreat {
-                self.retreat_timer = 2.4;
+                self.retreat_timer = 1.8;
                 self.retreat_cooldown = 0.0;
                 self.aim_timer = 0.0;
                 self.burst_left = 0;
