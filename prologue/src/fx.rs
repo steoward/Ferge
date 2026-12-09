@@ -146,6 +146,9 @@ struct Particle {
     spin: f32,
 }
 
+/// Hard cap on live FX particles; `Fx::push` drops anything past it.
+const MAX_PARTICLES: usize = 900;
+
 pub struct Fx {
     particles: Vec<Particle>,
     pub snow: Snow,
@@ -203,7 +206,7 @@ impl Fx {
     }
 
     fn push(&mut self, p: Particle) {
-        if self.particles.len() < 900 {
+        if self.particles.len() < MAX_PARTICLES {
             self.particles.push(p);
         }
     }
@@ -431,43 +434,47 @@ impl Fx {
     // -- Rendering ---------------------------------------------------------
 
     /// Builds camera-facing quads for every particle into `out`.
+    ///
+    /// Quads are emitted back-to-front by view depth (stable: equal depths keep
+    /// pool order), so alpha blending composites in the correct order. This is
+    /// the ordering `ow_render::particles::build_instances` provides for the
+    /// shared particle system; the shared *types* themselves do not fit here:
+    ///
+    /// * `ow_render::particles::ParticleSystem` applies one
+    ///   `ParticleEmitterConfig` to a whole pool, while each FX particle carries
+    ///   its own gravity, drag, colour, size curve and [`ParticleKind`] (smoke
+    ///   grows as it ages, debris/cash bounce off the floor, ...).
+    /// * Shared particles count `age` up to a fixed `lifetime`; FX counts
+    ///   `life` down against a per-particle `max_life` that also drives the
+    ///   fade and the smoke growth curve.
+    /// * `ParticleInstance::expand` expands a billboard in the XY plane, but FX
+    ///   quads must be oriented with the camera's `cam_right`/`cam_up` basis in
+    ///   world space.
+    /// * `build_instances`/`batch_instances` only read `ParticleSystem`'s own
+    ///   pool, so FX particles cannot be fed through them, and the FX pass is a
+    ///   single draw call with one blend state, so material grouping has
+    ///   nothing to group.
     pub fn build(&self, out: &mut MeshBuf, cam_right: Vec3, cam_up: Vec3) {
-        for p in &self.particles {
-            let t = (p.life / p.max_life).clamp(0.0, 1.0);
-            let scale = match p.kind {
-                ParticleKind::Smoke | ParticleKind::Dust => p.size * (1.0 + (1.0 - t) * 1.8),
-                _ => p.size,
-            };
-            let mut color = p.color;
-            color.w *= t.min(1.0);
+        // For the basis produced by `camera_basis`, `cam_up × cam_right` points
+        // away from the camera. View depth is `(pos - camera) · forward`; the
+        // camera position is a constant offset that cannot change the order, so
+        // the plain dot product is enough.
+        let forward = cam_up.cross(cam_right);
 
-            let h = cam_right * scale;
-            let v = cam_up * scale;
-            let c = p.pos;
+        // Fixed-size scratch: `push` enforces the cap, so no allocation is
+        // needed here and no heap work is added to the per-frame path.
+        let mut order = [(0.0f32, 0u32); MAX_PARTICLES];
+        let n = self.particles.len();
+        debug_assert!(n <= MAX_PARTICLES, "push enforces the particle cap");
+        for (i, p) in self.particles.iter().enumerate() {
+            order[i] = (p.pos.dot(&forward), i as u32);
+        }
+        // Farthest first. `sort_by` is stable, so equal depths keep pool order
+        // and the output is deterministic.
+        order[..n].sort_by(|a, b| b.0.total_cmp(&a.0));
 
-            let base = out.verts.len() as u32;
-            out.verts.push(
-                ow_render::mesh::Vertex::new(c - h - v)
-                    .with_normal(cam_up)
-                    .with_color(color),
-            );
-            out.verts.push(
-                ow_render::mesh::Vertex::new(c + h - v)
-                    .with_normal(cam_up)
-                    .with_color(color),
-            );
-            out.verts.push(
-                ow_render::mesh::Vertex::new(c + h + v)
-                    .with_normal(cam_up)
-                    .with_color(color),
-            );
-            out.verts.push(
-                ow_render::mesh::Vertex::new(c - h + v)
-                    .with_normal(cam_up)
-                    .with_color(color),
-            );
-            out.indices
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        for &(_, i) in &order[..n] {
+            push_quad(out, &self.particles[i as usize], cam_right, cam_up);
         }
     }
 
@@ -476,8 +483,203 @@ impl Fx {
     }
 }
 
+/// Appends one camera-facing quad for `p`, keeping the original appearance
+/// math (kind-dependent growth, life-based alpha fade).
+fn push_quad(out: &mut MeshBuf, p: &Particle, cam_right: Vec3, cam_up: Vec3) {
+    let t = (p.life / p.max_life).clamp(0.0, 1.0);
+    let scale = match p.kind {
+        ParticleKind::Smoke | ParticleKind::Dust => p.size * (1.0 + (1.0 - t) * 1.8),
+        _ => p.size,
+    };
+    let mut color = p.color;
+    color.w *= t.min(1.0);
+
+    let h = cam_right * scale;
+    let v = cam_up * scale;
+    let c = p.pos;
+
+    let base = out.verts.len() as u32;
+    out.verts.push(
+        ow_render::mesh::Vertex::new(c - h - v)
+            .with_normal(cam_up)
+            .with_color(color),
+    );
+    out.verts.push(
+        ow_render::mesh::Vertex::new(c + h - v)
+            .with_normal(cam_up)
+            .with_color(color),
+    );
+    out.verts.push(
+        ow_render::mesh::Vertex::new(c + h + v)
+            .with_normal(cam_up)
+            .with_color(color),
+    );
+    out.verts.push(
+        ow_render::mesh::Vertex::new(c - h + v)
+            .with_normal(cam_up)
+            .with_color(color),
+    );
+    out.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
 impl Default for Fx {
     fn default() -> Self {
         Self::new(0xFE12_6E00_u64.wrapping_mul(2654435761))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn particle(pos: Vec3, life: f32, color: Vec4) -> Particle {
+        Particle {
+            pos,
+            vel: Vec3::ZERO,
+            life,
+            max_life: 1.0,
+            size: 0.1,
+            color,
+            kind: ParticleKind::Spark,
+            gravity: 0.0,
+            drag: 0.0,
+            spin: 0.0,
+        }
+    }
+
+    /// Builds the way `Fx::build` did before ordering: plain pool order.
+    fn pool_order_build(fx: &Fx, cam_right: Vec3, cam_up: Vec3) -> MeshBuf {
+        let mut out = MeshBuf::new();
+        for p in &fx.particles {
+            push_quad(&mut out, p, cam_right, cam_up);
+        }
+        out
+    }
+
+    /// Asserts both buffers contain the same quads, ignoring their order.
+    fn assert_same_quads(actual: &MeshBuf, expected: &MeshBuf) {
+        assert_eq!(actual.verts.len(), expected.verts.len());
+        assert_eq!(actual.indices.len(), expected.indices.len());
+        let mut remaining: Vec<&[ow_render::mesh::Vertex]> =
+            actual.verts.chunks_exact(4).collect();
+        for quad in expected.verts.chunks_exact(4) {
+            let index = remaining
+                .iter()
+                .position(|candidate| *candidate == quad)
+                .expect("quad from the reference build is missing");
+            remaining.remove(index);
+        }
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn build_orders_quads_back_to_front() {
+        let mut fx = Fx::new(1);
+        // right = X, up = Y gives forward = up × right = -Z, so the smallest z
+        // is the farthest particle.
+        fx.push(particle(Vec3::new(0.0, 0.0, 0.0), 1.0, Vec4::ONE)); // near
+        fx.push(particle(Vec3::new(0.0, 0.0, -10.0), 1.0, Vec4::ONE)); // far
+        fx.push(particle(Vec3::new(0.0, 0.0, -5.0), 1.0, Vec4::ONE)); // middle
+
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+        let zs: Vec<f32> = out
+            .verts
+            .chunks_exact(4)
+            .map(|quad| quad[0].position.z)
+            .collect();
+        assert_eq!(zs, vec![-10.0, -5.0, 0.0]);
+    }
+
+    #[test]
+    fn equal_depth_quads_keep_pool_order() {
+        let mut fx = Fx::new(2);
+        let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+        let green = Vec4::new(0.0, 1.0, 0.0, 1.0);
+        fx.push(particle(Vec3::ZERO, 1.0, red));
+        fx.push(particle(Vec3::ZERO, 1.0, green));
+
+        let mut first = MeshBuf::new();
+        fx.build(&mut first, Vec3::RIGHT, Vec3::UP);
+        let mut second = MeshBuf::new();
+        fx.build(&mut second, Vec3::RIGHT, Vec3::UP);
+
+        assert_eq!(first.verts, second.verts, "repeated builds must match");
+        assert_eq!(first.indices, second.indices);
+        // Stable sort: equal depth keeps the order the particles were pushed.
+        assert_eq!(first.verts[0].color, red);
+        assert_eq!(first.verts[4].color, green);
+    }
+
+    #[test]
+    fn same_seed_builds_identical_buffers() {
+        fn run(seed: u64) -> (MeshBuf, usize) {
+            let mut fx = Fx::new(seed);
+            fx.muzzle_smoke(Vec3::new(0.0, 1.0, 2.0), Vec3::new(0.0, 0.0, 1.0));
+            fx.impact_sparks(Vec3::new(1.0, 0.0, 0.0), Vec3::new(-1.0, 0.2, 0.0));
+            fx.blood(Vec3::new(0.5, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+            fx.explosion(Vec3::new(3.0, 0.5, -2.0));
+            fx.cash_burst(Vec3::new(-1.0, 0.0, 1.0));
+            for _ in 0..5 {
+                fx.update(1.0 / 60.0, Vec3::new(1.0, 2.0, 3.0));
+            }
+            let mut out = MeshBuf::new();
+            fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+            (out, fx.particle_count())
+        }
+
+        // `weapons::Rng` clamps seeds below 0x9E37_79B9_7F4A_7C15, so use
+        // full-range seeds when expecting different streams.
+        let (a, count_a) = run(0xDEAD_BEEF_0000_0001);
+        let (b, count_b) = run(0xDEAD_BEEF_0000_0001);
+        assert_eq!(count_a, count_b);
+        assert!(count_a > 0);
+        assert_eq!(a.verts, b.verts);
+        assert_eq!(a.indices, b.indices);
+
+        let (c, _) = run(0xA5A5_5A5A_0000_0002);
+        assert_ne!(a.verts, c.verts, "a different seed should change the field");
+    }
+
+    #[test]
+    fn expiry_culls_exactly_like_the_pool_order_path() {
+        let mut fx = Fx::new(5);
+        fx.push(particle(Vec3::ZERO, 0.05, Vec4::ONE));
+        fx.push(particle(Vec3::new(1.0, 0.0, 0.0), 1.0, Vec4::ONE));
+
+        let check = |fx: &Fx, expected_particles: usize| {
+            let mut sorted = MeshBuf::new();
+            fx.build(&mut sorted, Vec3::RIGHT, Vec3::UP);
+            let reference = pool_order_build(fx, Vec3::RIGHT, Vec3::UP);
+            assert_eq!(fx.particle_count(), expected_particles);
+            assert_eq!(sorted.verts.len(), expected_particles * 4);
+            assert_same_quads(&sorted, &reference);
+        };
+
+        check(&fx, 2);
+        fx.update(0.1, Vec3::ZERO);
+        check(&fx, 1);
+        fx.update(1.0, Vec3::ZERO);
+        check(&fx, 0);
+    }
+
+    #[test]
+    fn ordering_only_permutes_the_quads() {
+        let mut fx = Fx::new(9);
+        fx.explosion(Vec3::new(1.0, 0.5, -2.0));
+        fx.cash_burst(Vec3::new(0.0, 0.0, 1.0));
+        fx.muzzle_smoke(Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        fx.update(0.3, Vec3::ZERO);
+
+        let mut sorted = MeshBuf::new();
+        fx.build(&mut sorted, Vec3::RIGHT, Vec3::UP);
+        let reference = pool_order_build(&fx, Vec3::RIGHT, Vec3::UP);
+
+        assert_same_quads(&sorted, &reference);
+        assert_ne!(
+            sorted.verts, reference.verts,
+            "the sorted build should actually reorder this scene"
+        );
     }
 }
