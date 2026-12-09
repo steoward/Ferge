@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::rage::{
@@ -36,6 +36,12 @@ pub const RPF7_SECTOR_SIZE: u64 = 512;
 
 /// OpenIV unencrypted marker (`OPEN` in ASCII: 0x4E45504F).
 pub const RPF7_OPEN_ENCRYPTION: u32 = 0x4E45504F;
+
+/// Read-buffer capacity used for file-backed archives.
+///
+/// One MiB turns the header/TOC parse into a single buffered read and serves
+/// sixteen 64 KiB streaming chunks per read syscall instead of one each.
+const RPF_READ_BUFFER_SIZE: usize = 1024 * 1024;
 
 /// RPF Archive Encryption Mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,21 +224,63 @@ impl RpfEntry {
     }
 }
 
+/// Normalizes one path byte for case-insensitive lookup: backslashes become
+/// forward slashes and ASCII letters fold to lower case.
+#[inline]
+fn normalize_path_byte(byte: u8) -> u8 {
+    match byte {
+        b'\\' => b'/',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Allocation-free iterator over the normalized form of a virtual path.
+fn normalized_path_bytes(path: &str) -> impl Iterator<Item = u8> + '_ {
+    path.bytes().map(normalize_path_byte)
+}
+
+/// Case-insensitive, separator-insensitive virtual path equality.
+fn paths_eq(a: &str, b: &str) -> bool {
+    normalized_path_bytes(a).eq(normalized_path_bytes(b))
+}
+
+/// FNV-1a hash of the normalized path, computed without allocating.
+///
+/// Used as the `path_map` key; the stored entry path is verified on lookup so
+/// a collision can never resolve to the wrong entry.
+fn path_hash(path: &str) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in normalized_path_bytes(path) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 /// Clean-room RPF7 Archive reader and progressive streaming handle.
 pub struct RpfArchive<R> {
     reader: R,
     encryption: RpfEncryption,
     entries: Vec<RpfEntry>,
-    path_map: HashMap<String, usize>,
+    /// Normalized-path hash -> entry index. Keys are hashed once at load and
+    /// lookups hash the query in place, so path resolution allocates nothing.
+    path_map: HashMap<u64, usize>,
     total_files: usize,
     total_folders: usize,
 }
 
-impl RpfArchive<File> {
+impl RpfArchive<BufReader<File>> {
     /// Opens an RPF archive directly from a file path on disk.
+    ///
+    /// The file is read through a large [`BufReader`] so the header/TOC parse
+    /// and every subsequent entry read share one buffered stream instead of
+    /// paying a seek+read syscall pair per access.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, RpfError> {
         let file = File::open(path)?;
-        Self::from_reader(file)
+        let reader = BufReader::with_capacity(RPF_READ_BUFFER_SIZE, file);
+        Self::from_reader(reader)
     }
 }
 
@@ -247,6 +295,10 @@ impl RpfArchive<Cursor<Vec<u8>>> {
 impl<R: Read + Seek> RpfArchive<R> {
     /// Reads and initializes an RPF7 archive from any Seek + Read stream.
     pub fn from_reader(mut reader: R) -> Result<Self, RpfError> {
+        // Measure the stream first so the header and both TOC tables can then
+        // be read back-to-back. With a buffered reader that keeps the whole
+        // TOC in one buffer fill instead of invalidating it between seeks.
+        let stream_len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
 
         let mut header_buf = [0u8; 16];
@@ -267,7 +319,6 @@ impl<R: Read + Seek> RpfArchive<R> {
         let toc_bytes = entry_count
             .checked_mul(16)
             .ok_or_else(|| RpfError::InvalidTOC("TOC entry count overflows its byte size".into()))?;
-        let stream_len = reader.seek(SeekFrom::End(0))?;
         let available = stream_len.saturating_sub(16);
         let claimed = (toc_bytes as u64)
             .checked_add(names_length as u64)
@@ -277,9 +328,9 @@ impl<R: Read + Seek> RpfArchive<R> {
                 "header claims {claimed} TOC bytes but only {available} bytes follow it"
             )));
         }
-        reader.seek(SeekFrom::Start(16))?;
 
-        // Read TOC entries table
+        // Read TOC entries table (the reader is positioned right after the
+        // 16-byte header).
         let mut entries_data = Vec::new();
         entries_data.try_reserve_exact(toc_bytes).map_err(|error| {
             RpfError::InvalidTOC(format!("cannot reserve {toc_bytes} TOC bytes: {error}"))
@@ -408,25 +459,21 @@ impl<R: Read + Seek> RpfArchive<R> {
                     }
                     let child_name = raw_entries[i].name().to_string();
                     let child_path = if current_path.is_empty() {
-                        child_name.clone()
+                        child_name
                     } else {
                         format!("{}/{}", current_path, child_name)
                     };
 
+                    // Hash the normalized path once at load; the entry keeps
+                    // its original-case path for display and verification.
+                    path_map.insert(path_hash(&child_path), i);
                     match &mut raw_entries[i] {
                         RpfEntry::Directory(d) => {
                             d.virtual_path = child_path.clone();
-                            path_map.insert(child_path.to_ascii_lowercase(), i);
                             stack.push((i, child_path));
                         }
-                        RpfEntry::BinaryFile(b) => {
-                            b.virtual_path = child_path.clone();
-                            path_map.insert(child_path.to_ascii_lowercase(), i);
-                        }
-                        RpfEntry::ResourceFile(r) => {
-                            r.virtual_path = child_path.clone();
-                            path_map.insert(child_path.to_ascii_lowercase(), i);
-                        }
+                        RpfEntry::BinaryFile(b) => b.virtual_path = child_path,
+                        RpfEntry::ResourceFile(r) => r.virtual_path = child_path,
                     }
                 }
             }
@@ -463,24 +510,43 @@ impl<R: Read + Seek> RpfArchive<R> {
     }
 
     /// Resolves an entry by its virtual hierarchy path (case-insensitive).
+    ///
+    /// The query is hashed in place with backslashes folded to `/` and ASCII
+    /// case ignored, so resolving a path allocates nothing.
     pub fn get_entry(&self, path: &str) -> Option<&RpfEntry> {
-        let normalized = path.replace('\\', "/").to_ascii_lowercase();
-        self.path_map.get(&normalized).map(|&idx| &self.entries[idx])
+        self.lookup_index(path).map(|index| &self.entries[index])
     }
 
-    /// Clones the entry at `path` so the archive can be borrowed mutably next.
-    fn lookup(&self, path: &str) -> Result<RpfEntry, RpfError> {
-        let normalized = path.replace('\\', "/").to_ascii_lowercase();
-        self.path_map
-            .get(&normalized)
-            .map(|&idx| self.entries[idx].clone())
+    /// Resolves `path` to an entry index without allocating.
+    fn lookup_index(&self, path: &str) -> Option<usize> {
+        let index = *self.path_map.get(&path_hash(path))?;
+        if paths_eq(self.entries[index].virtual_path(), path) {
+            return Some(index);
+        }
+        // A hash collision must never resolve to the wrong entry. Scan in
+        // reverse so duplicate paths keep the last-inserted entry, matching
+        // the map's overwrite semantics; index 0 is the root directory, which
+        // is not addressable by path.
+        self.entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, entry)| {
+                (*index != 0 || !entry.virtual_path().is_empty())
+                    && paths_eq(entry.virtual_path(), path)
+            })
+            .map(|(index, _)| index)
+    }
+
+    fn lookup_index_or_err(&self, path: &str) -> Result<usize, RpfError> {
+        self.lookup_index(path)
             .ok_or_else(|| RpfError::EntryNotFound(path.to_string()))
     }
 
     /// Reads raw byte slice of an entry directly by virtual path.
     pub fn read_raw_by_path(&mut self, path: &str) -> Result<Vec<u8>, RpfError> {
-        let entry = self.lookup(path)?;
-        self.read_entry_raw(&entry)
+        let index = self.lookup_index_or_err(path)?;
+        self.read_entry_raw_at(index)
     }
 
     /// Reads and decompresses file entry directly by virtual path.
@@ -489,29 +555,37 @@ impl<R: Read + Seek> RpfArchive<R> {
     /// [`RpfArchive::read_resource_image_by_path`] when the RSC7 header is
     /// needed as well.
     pub fn read_decompressed_by_path(&mut self, path: &str) -> Result<Vec<u8>, RpfError> {
-        let entry = self.lookup(path)?;
-        self.read_entry_decompressed(&entry)
+        let index = self.lookup_index_or_err(path)?;
+        self.read_entry_decompressed_at(index)
     }
 
     /// Reads raw byte slice of an entry directly from the archive.
     pub fn read_entry_raw(&mut self, entry: &RpfEntry) -> Result<Vec<u8>, RpfError> {
         match entry {
             RpfEntry::Directory(_) => Err(RpfError::InvalidTOC("Cannot read bytes from directory".into())),
-            RpfEntry::BinaryFile(bin) => {
-                let size = bin.on_disk_size() as usize;
-                self.reader.seek(SeekFrom::Start(bin.file_offset))?;
-                let mut buf = vec![0u8; size];
-                self.reader.read_exact(&mut buf)?;
-                Ok(buf)
-            }
-            RpfEntry::ResourceFile(res) => {
-                let size = res.file_size as usize;
-                self.reader.seek(SeekFrom::Start(res.file_offset))?;
-                let mut buf = vec![0u8; size];
-                self.reader.read_exact(&mut buf)?;
-                Ok(buf)
-            }
+            RpfEntry::BinaryFile(bin) => self.read_payload(bin.file_offset, bin.on_disk_size() as usize),
+            RpfEntry::ResourceFile(res) => self.read_payload(res.file_offset, res.file_size as usize),
         }
+    }
+
+    /// Reads one entry's raw payload by index, without cloning the entry.
+    fn read_entry_raw_at(&mut self, index: usize) -> Result<Vec<u8>, RpfError> {
+        let (offset, size) = match &self.entries[index] {
+            RpfEntry::Directory(_) => {
+                return Err(RpfError::InvalidTOC("Cannot read bytes from directory".into()))
+            }
+            RpfEntry::BinaryFile(bin) => (bin.file_offset, bin.on_disk_size() as usize),
+            RpfEntry::ResourceFile(res) => (res.file_offset, res.file_size as usize),
+        };
+        self.read_payload(offset, size)
+    }
+
+    /// Seeks once and reads exactly `size` bytes at an absolute archive offset.
+    fn read_payload(&mut self, offset: u64, size: usize) -> Result<Vec<u8>, RpfError> {
+        self.reader.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; size];
+        self.reader.read_exact(&mut buf)?;
+        Ok(buf)
     }
 
     /// Reads and decompresses file entry bytes if compressed.
@@ -524,15 +598,7 @@ impl<R: Read + Seek> RpfArchive<R> {
             RpfEntry::BinaryFile(bin) => {
                 let raw = self.read_entry_raw(entry)?;
                 if bin.is_compressed() {
-                    // GTA 5 Deflate compression format (standard raw deflate / zlib)
-                    match miniz_oxide::inflate::decompress_to_vec_zlib(&raw) {
-                        Ok(decompressed) => Ok(decompressed),
-                        Err(_) => {
-                            // Fallback to raw headerless deflate
-                            miniz_oxide::inflate::decompress_to_vec(&raw)
-                                .map_err(|e| RpfError::DecompressionFailed(format!("{:?}", e)))
-                        }
-                    }
+                    inflate_binary(&raw)
                 } else {
                     Ok(raw)
                 }
@@ -542,6 +608,32 @@ impl<R: Read + Seek> RpfArchive<R> {
                 // DEFLATE stream that follows the opaque 16-byte prefix.
                 Ok(self.read_resource_image(res)?.image)
             }
+        }
+    }
+
+    /// Reads and decompresses an entry by index, without cloning it first.
+    fn read_entry_decompressed_at(&mut self, index: usize) -> Result<Vec<u8>, RpfError> {
+        // Split the borrow: extract what the read needs from the entry before
+        // touching the reader again.
+        let binary = match &self.entries[index] {
+            RpfEntry::Directory(_) => {
+                return Err(RpfError::InvalidTOC("Cannot decompress directory".into()))
+            }
+            RpfEntry::BinaryFile(bin) => {
+                Some((bin.file_offset, bin.on_disk_size() as usize, bin.is_compressed()))
+            }
+            RpfEntry::ResourceFile(_) => None,
+        };
+        match binary {
+            Some((offset, size, compressed)) => {
+                let raw = self.read_payload(offset, size)?;
+                if compressed {
+                    inflate_binary(&raw)
+                } else {
+                    Ok(raw)
+                }
+            }
+            None => self.read_resource_image_at(index).map(|image| image.image),
         }
     }
 
@@ -580,9 +672,36 @@ impl<R: Read + Seek> RpfArchive<R> {
         entry: &RpfResourceFileEntry,
         max_image_size: usize,
     ) -> Result<RageImage, RpfError> {
+        self.read_resource_payload(
+            entry.file_offset,
+            entry.file_size as usize,
+            entry.rsc7_header(),
+            max_image_size,
+        )
+    }
+
+    /// Decodes a resource entry by index, without cloning it.
+    fn read_resource_image_at(&mut self, index: usize) -> Result<RageImage, RpfError> {
+        let (offset, stored_size, header) = match &self.entries[index] {
+            RpfEntry::ResourceFile(res) => {
+                (res.file_offset, res.file_size as usize, res.rsc7_header())
+            }
+            _ => return Err(RpfError::InvalidTOC("entry is not a RAGE resource file".into())),
+        };
+        self.read_resource_payload(offset, stored_size, header, MAX_RESOURCE_IMAGE_SIZE)
+    }
+
+    /// Shared resource decode: validates the TOC claims, rebuilds the RSC7
+    /// header and inflates the DEFLATE body with a bounded inflater.
+    fn read_resource_payload(
+        &mut self,
+        file_offset: u64,
+        stored_size: usize,
+        header: RageHeader,
+        max_image_size: usize,
+    ) -> Result<RageImage, RpfError> {
         self.ensure_unencrypted()?;
 
-        let stored_size = entry.file_size as usize;
         if stored_size < RSC7_HEADER_SIZE {
             return Err(RpfError::Resource(RageError::Truncated {
                 need: RSC7_HEADER_SIZE,
@@ -591,13 +710,12 @@ impl<R: Read + Seek> RpfArchive<R> {
         }
         // An RSC7 allocation always reserves at least one page in one of the
         // two segments; both words zero means the TOC entry is malformed.
-        if entry.system_flags == 0 && entry.graphics_flags == 0 {
+        if header.system_flags == 0 && header.graphics_flags == 0 {
             return Err(RpfError::Resource(RageError::Malformed(
                 "resource entry carries zero system and graphics flags",
             )));
         }
 
-        let header = entry.rsc7_header();
         let mut container = vec![0u8; stored_size];
         container[0..4].copy_from_slice(&header.magic.to_le_bytes());
         container[4..8].copy_from_slice(&header.version.to_le_bytes());
@@ -607,7 +725,7 @@ impl<R: Read + Seek> RpfArchive<R> {
         // The 16-byte prefix is opaque metadata, not an RSC7 header; the
         // DEFLATE stream starts right after it.
         self.reader
-            .seek(SeekFrom::Start(entry.file_offset + RSC7_HEADER_SIZE as u64))?;
+            .seek(SeekFrom::Start(file_offset + RSC7_HEADER_SIZE as u64))?;
         self.reader
             .read_exact(&mut container[RSC7_HEADER_SIZE..])?;
 
@@ -619,13 +737,14 @@ impl<R: Read + Seek> RpfArchive<R> {
         // Check encryption before the lookup: the TOC of an AES/NG archive may
         // itself be ciphertext, so a path miss must not mask the real reason.
         self.ensure_unencrypted()?;
-        match self.lookup(path)? {
-            RpfEntry::ResourceFile(res) => self.read_resource_image(&res),
-            other => Err(RpfError::InvalidTOC(format!(
+        let index = self.lookup_index_or_err(path)?;
+        if !matches!(self.entries[index], RpfEntry::ResourceFile(_)) {
+            return Err(RpfError::InvalidTOC(format!(
                 "entry '{}' is not a RAGE resource file",
-                other.virtual_path()
-            ))),
+                self.entries[index].virtual_path()
+            )));
         }
+        self.read_resource_image_at(index)
     }
 
     /// Streams raw entry bytes into any Write destination with zero redundant allocations.
@@ -650,6 +769,39 @@ impl<R: Read + Seek> RpfArchive<R> {
         }
 
         Ok(total_written)
+    }
+}
+
+/// Inflates a stored binary payload.
+///
+/// GTA 5 entries are either zlib-wrapped or raw DEFLATE. The zlib header is
+/// sniffed first so a raw stream goes straight to the raw inflater instead of
+/// paying a failed zlib attempt (and its allocation) on every file.
+fn inflate_binary(raw: &[u8]) -> Result<Vec<u8>, RpfError> {
+    if has_zlib_header(raw) {
+        match miniz_oxide::inflate::decompress_to_vec_zlib(raw) {
+            Ok(decompressed) => Ok(decompressed),
+            // Some community tools mislabel raw DEFLATE with a zlib-looking
+            // prefix; keep the raw fallback for those.
+            Err(_) => miniz_oxide::inflate::decompress_to_vec(raw)
+                .map_err(|e| RpfError::DecompressionFailed(format!("{:?}", e))),
+        }
+    } else {
+        miniz_oxide::inflate::decompress_to_vec(raw)
+            .map_err(|e| RpfError::DecompressionFailed(format!("{:?}", e)))
+    }
+}
+
+/// Whether `data` starts with a well-formed zlib (RFC 1950) header.
+///
+/// This is the same two-byte validity test zlib itself performs: a DEFLATE
+/// compression method and a header checksum divisible by 31.
+fn has_zlib_header(data: &[u8]) -> bool {
+    match data {
+        [cmf, flg, ..] => {
+            cmf & 0x0F == 8 && (u16::from(*cmf) << 8 | u16::from(*flg)) % 31 == 0
+        }
+        _ => false,
     }
 }
 
@@ -1215,5 +1367,77 @@ mod tests {
         let archive = RpfArchive::from_bytes(bytes).expect("cyclic TOC still terminates");
         assert_eq!(archive.total_files(), 1);
         assert!(archive.get_entry("file.bin").is_some());
+    }
+
+    #[test]
+    fn test_path_lookup_is_case_and_separator_insensitive() {
+        let archive_bytes =
+            create_synthetic_rpf(&[("Textures/Diffuse_2K.DDS", b"payload", false)]);
+        let mut archive = RpfArchive::from_bytes(archive_bytes).expect("synthetic RPF parses");
+
+        for path in [
+            "Textures/Diffuse_2K.DDS",
+            "textures/diffuse_2k.dds",
+            "TEXTURES\\DIFFUSE_2K.DDS",
+            "textures\\diffuse_2k.dds",
+        ] {
+            assert!(archive.get_entry(path).is_some(), "lookup failed for {path}");
+            assert_eq!(
+                archive.read_raw_by_path(path).expect("read by path"),
+                b"payload"
+            );
+        }
+        assert!(archive.get_entry("textures/missing.dds").is_none());
+    }
+
+    #[test]
+    fn test_zlib_header_sniff_selects_inflater() {
+        assert!(has_zlib_header(&[0x78, 0x9C])); // zlib default compression
+        assert!(has_zlib_header(&[0x78, 0x01])); // zlib fastest
+        assert!(!has_zlib_header(&[0x78, 0x9D])); // bad FCHECK
+        assert!(!has_zlib_header(&[0x77, 0x9C])); // not DEFLATE
+        assert!(!has_zlib_header(&[]));
+        assert!(!has_zlib_header(&[0x78]));
+
+        let data: Vec<u8> = (0..4096).map(|i| (i * 7 % 251) as u8).collect();
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let raw = miniz_oxide::deflate::compress_to_vec(&data, 6);
+        assert_eq!(inflate_binary(&zlib).expect("zlib inflates"), data);
+        // Raw DEFLATE is inflated even if its first bytes happen to look like
+        // a zlib header (the fallback keeps that case working).
+        assert_eq!(inflate_binary(&raw).expect("raw inflates"), data);
+    }
+
+    #[test]
+    fn test_open_reads_through_buffered_file() {
+        let path = std::env::temp_dir().join(format!(
+            "ow_asset_rpf_open_{}.rpf",
+            std::process::id()
+        ));
+        let bytes = create_synthetic_rpf(&[("buffered.bin", b"buffered payload", true)]);
+        std::fs::write(&path, bytes).expect("write temporary archive");
+
+        let mut archive = RpfArchive::open(&path).expect("open buffered archive");
+        assert_eq!(archive.total_files(), 1);
+        assert_eq!(
+            archive
+                .read_decompressed_by_path("BUFFERED.BIN")
+                .expect("read through the buffered file"),
+            b"buffered payload"
+        );
+        drop(archive);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_hash_collision_never_aliases_another_entry() {
+        let archive_bytes = create_synthetic_rpf(&[("real.bin", b"real", false)]);
+        let mut archive = RpfArchive::from_bytes(archive_bytes).expect("synthetic RPF parses");
+        let real_index = archive.path_map[&path_hash("real.bin")];
+        // Force a collision: "other.bin" now maps to the "real.bin" slot.
+        archive.path_map.insert(path_hash("other.bin"), real_index);
+
+        assert!(archive.get_entry("other.bin").is_none());
+        assert!(archive.get_entry("real.bin").is_some());
     }
 }
