@@ -207,10 +207,13 @@ impl Actor {
         let mut cap = self.capsule();
         let res = collision::move_capsule(level, &mut cap, delta);
         self.feet = cap.feet;
-        // Keep on the ground: the height was resolved during the move, so no
-        // second level probe is needed here.
+        // Keep on the ground only when it is within a step of the feet: a floor
+        // far below is a fall, not a snap (the probe is already windowed, this
+        // guard keeps the assignment honest on its own).
         if let Some(g) = res.ground {
-            self.feet.y = g;
+            if (g - self.feet.y).abs() <= 0.7 {
+                self.feet.y = g;
+            }
         }
     }
 
@@ -826,7 +829,18 @@ pub fn spawn_cops(level: &Level) -> Vec<Cop> {
             c.actor.feet.z += ((i as f32) * 2.3).cos() * 0.35;
             // Stand on the terrain surface rather than the marker's flat Y.
             c.actor.feet = collision::resolve_spawn(level, c.actor.feet);
-            if let Some(h) = level.ground_height(c.actor.feet.x, c.actor.feet.z) {
+            let feet = c.actor.feet;
+            let ground = level
+                .terrain_height(feet.x, feet.z)
+                .or_else(|| {
+                    // No terrain sample here: fall back to the point probe,
+                    // bounded so a marker never snaps to a floor below it.
+                    level
+                        .ground_height(feet, 0.5)
+                        .filter(|h| (h - feet.y).abs() <= 0.5)
+                })
+                .filter(|h| h.is_finite());
+            if let Some(h) = ground {
                 c.actor.feet.y = h;
             }
             c.actor.health = 100.0;
@@ -851,7 +865,7 @@ pub fn spawn_hostages() -> Vec<Hostage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level::{BoxCollider, ColliderTag, LevelSource};
+    use crate::level::{BoxCollider, ColliderTag, GroundField, LevelSource};
 
     fn test_level(colliders: Vec<BoxCollider>) -> Level {
         Level {
@@ -937,12 +951,12 @@ mod tests {
             }
         }
         let mut level = test_level(Vec::new());
-        level.set_terrain(Some(Heightfield::new(
+        level.set_terrain(Some(GroundField::new(Heightfield::new(
             Vec3::new(-10.0, 0.0, -10.0),
             res,
             1.0,
             heights,
-        )));
+        ))));
 
         let mut actor = Actor::new(
             "TEST",
@@ -952,9 +966,24 @@ mod tests {
             "michael",
         );
         actor.vel = Vec3::new(2.0, 0.0, 0.0);
-        actor.integrate(&level, 0.5);
-        // x = 1.0, where the ramp is 5.5 m high.
-        assert!((actor.feet.y - 5.5).abs() < 1.0e-3, "feet at {}", actor.feet.y);
+        let mut previous = actor.feet.y;
+        for _ in 0..120 {
+            actor.integrate(&level, 1.0 / 60.0);
+            assert!(
+                actor.feet.y + 1.0e-3 >= previous,
+                "actor sank from {previous} to {}",
+                actor.feet.y
+            );
+            previous = actor.feet.y;
+        }
+        // Four metres travelled: the ramp is at 7.0 there.
+        assert!(actor.feet.y > 5.5, "actor did not climb the ramp: {}", actor.feet.y);
+        let terrain = level.terrain_height(actor.feet.x, actor.feet.z).unwrap();
+        assert!(
+            (actor.feet.y - terrain).abs() < 0.7,
+            "actor at {} is not riding the terrain {terrain}",
+            actor.feet.y
+        );
     }
 
     #[test]
@@ -967,7 +996,9 @@ mod tests {
             .collect();
 
         let mut level = test_level(Vec::new());
-        level.set_terrain(Some(Heightfield::new(origin, res, 1.0, hill)));
+        level.set_terrain(Some(GroundField::new(Heightfield::new(
+            origin, res, 1.0, hill,
+        ))));
 
         let mut cop = Cop::new(Vec3::new(0.0, 0.0, -3.0), 0.0, Vec3::ZERO);
         let eye = cop.actor.eye();
@@ -975,7 +1006,29 @@ mod tests {
         assert!(!cop.line_of_sight(&level, eye, chest), "the hill should block");
 
         // Replacing the terrain bumps the revision, so the cached answer dies.
-        level.set_terrain(Some(Heightfield::flat(origin, res, 1.0, 0.0)));
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            origin, res, 1.0, 0.0,
+        ))));
         assert!(cop.line_of_sight(&level, eye, chest), "flat ground should clear");
+    }
+
+    #[test]
+    fn cop_spawns_stay_finite_over_terrain_holes() {
+        use ow_physics::Heightfield;
+        let mut level = Level::procedural();
+        // Tiny field: everywhere else is a hole and falls back to colliders.
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            4,
+            2.0,
+            0.5,
+        ))));
+        for cop in spawn_cops(&level) {
+            let f = cop.actor.feet;
+            assert!(
+                f.x.is_finite() && f.y.is_finite() && f.z.is_finite(),
+                "non-finite spawn {f:?}"
+            );
+        }
     }
 }

@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use ow_math::Vec3;
 use ow_physics::Heightfield;
 
-use crate::level::{BoxCollider, ColliderTag, Level};
+use crate::level::{BoxCollider, ColliderTag, GroundField, Level};
 
 /// Edge length of one spatial-index cell, in metres.
 const GRID_CELL: f32 = 4.0;
@@ -27,6 +27,16 @@ const GRID_PAD: f32 = 1e-3;
 /// so this is only a guard against pathological data; queries stay correct
 /// when it clamps, they just see more candidates per cell.
 const MAX_GRID_CELLS_PER_AXIS: usize = 512;
+/// Maximum terrain rise a moving capsule steps onto, in metres.
+const MAX_STEP: f32 = 0.5;
+/// Minimum terrain normal Y for a rise to count as walkable (~60 degrees).
+const MIN_WALKABLE_NORMAL_Y: f32 = 0.5;
+/// Vertical window below/above the feet for "standing on something".
+const GROUNDED_PROBE: f32 = 0.08;
+/// Vertical window for the ground height fed to `Actor::integrate`: small
+/// ledges snap, real drops do not.
+const SNAP_UP: f32 = 0.5;
+const SNAP_DOWN: f32 = 0.5;
 
 /// Vertical capsule standing on `feet`.
 #[derive(Clone, Copy, Debug)]
@@ -358,26 +368,12 @@ fn collider_fingerprint(level: &Level) -> u64 {
         mix(c.id as u64);
     }
     // The heightfield feeds ground probes and raycasts, so it is part of the
-    // collision state. `terrain_revision` changes whenever it is replaced
-    // through the Level API; the shape/samples guard against a stale revision
-    // after a direct field write.
+    // collision state. `GroundField::signature` hashes every sample and
+    // coverage flag (computed once when the field is installed), so even a
+    // direct replacement of the public field invalidates cached queries.
     mix(level.terrain_revision);
-    match &level.terrain {
-        Some(t) => {
-            mix(1);
-            mix(t.origin.x.to_bits() as u64);
-            mix(t.origin.z.to_bits() as u64);
-            mix(t.resolution as u64);
-            mix(t.cell_size.to_bits() as u64);
-            if !t.heights.is_empty() {
-                let last = t.heights.len() - 1;
-                for i in [0, last / 2, last] {
-                    mix(t.heights[i].to_bits() as u64);
-                }
-            }
-        }
-        None => mix(0),
-    }
+    mix(level.terrain.as_ref().map_or(0, GroundField::signature));
+    mix(level.terrain.is_some() as u64);
     hash
 }
 
@@ -476,12 +472,22 @@ fn move_capsule_with_grid(
         resolve_axes(level, candidates, &mut cap, delta, &mut res, &mut span);
     }
 
-    // Short probe used to report "standing on something".
+    // Short probe used to report "standing on something". Bounded below and
+    // above: a floor metres below an airborne capsule is not ground contact.
     if !res.grounded && delta.y <= 0.0 {
-        res.grounded = ground_height(level, candidates, cap.feet, 0.08).is_some();
+        res.grounded =
+            ground_height_window(level, candidates, cap.feet, GROUNDED_PROBE, GROUNDED_PROBE)
+                .is_some();
     }
-    // Ground height used by Actor::integrate to stay on the floor.
-    res.ground = ground_height(level, candidates, cap.feet + Vec3::new(0.0, 0.2, 0.0), 0.5);
+    // Ground height used by Actor::integrate to stay on the floor. Bounded so
+    // walking off a ledge does not teleport the actor down to the street.
+    res.ground = ground_height_window(
+        level,
+        candidates,
+        cap.feet + Vec3::new(0.0, 0.2, 0.0),
+        SNAP_UP,
+        SNAP_DOWN,
+    );
     *capsule = cap;
     res
 }
@@ -535,6 +541,7 @@ fn resolve_axes(
     // --- Vertical ---
     // Floors carry the vertical support; walls are Solid so they block here too,
     // which is what stops a jump from passing through a ledge.
+    let feet_before_y = capsule.feet.y;
     capsule.feet.y += delta.y;
     for &index in candidates {
         let c = &level.colliders[index as usize];
@@ -564,17 +571,23 @@ fn resolve_axes(
         }
     }
 
-    // --- Heightfield ---
-    // The terrain is the ground surface; resolve the capsule up onto it like a
-    // floor so slopes carry the actor instead of letting it sink in.
-    if let Some(h) = level.terrain_height(capsule.feet.x, capsule.feet.z) {
-        if capsule.feet.y < h {
-            capsule.feet.y = h;
-            if delta.y <= 0.0 {
+    // --- Heightfield (vertical) ---
+    // Treat the terrain like the collider floors: land only when the capsule
+    // reaches the surface this step (crossed it, or shallow penetration).
+    // Deeply buried capsules are not teleported on top (an upper floor over a
+    // street is not the ground), jumps are not snapped, and a head bump is
+    // never undone.
+    if !res.hit_ceiling && delta.y <= 0.0 {
+        if let Some(h) = terrain_support(level, capsule.feet, 0.0, Vec3::ZERO) {
+            let rise = h - capsule.feet.y;
+            let crossed = feet_before_y >= h - 1.0e-4 && capsule.feet.y <= h;
+            if crossed || (0.0..=MAX_STEP).contains(&rise) {
+                capsule.feet.y = h;
                 res.grounded = true;
             }
         }
     }
+    let (before_x, before_z) = (capsule.feet.x, capsule.feet.z);
 
     // --- X ---
     capsule.feet.x += delta.x;
@@ -628,6 +641,48 @@ fn resolve_axes(
             span.observe(capsule);
         }
     }
+
+    // --- Heightfield (horizontal support) ---
+    // The X/Z passes moved within the plane, so the terrain under the capsule
+    // may have changed since the vertical pass. Re-check the footprint (centre
+    // plus leading edge): walk up shallow, walkable rises and block anything
+    // steeper instead of embedding the capsule in the slope.
+    if !res.hit_ceiling {
+        if let Some(h) = terrain_support(level, capsule.feet, capsule.radius, delta) {
+            if h > capsule.feet.y {
+                let rise = h - capsule.feet.y;
+                let normal = level
+                    .ground_normal(capsule.feet.x, capsule.feet.z)
+                    .unwrap_or(Vec3::UP);
+                if rise <= MAX_STEP + 1.0e-4 && normal.y >= MIN_WALKABLE_NORMAL_Y {
+                    capsule.feet.y = h;
+                    if delta.y <= 0.0 {
+                        res.grounded = true;
+                    }
+                } else if delta.x.abs() + delta.z.abs() > 1.0e-6 {
+                    // Too steep: undo the horizontal move instead of embedding.
+                    capsule.feet.x = before_x;
+                    capsule.feet.z = before_z;
+                    res.hit_wall = true;
+                }
+            }
+        }
+    }
+}
+
+/// Highest terrain under the capsule footprint: the centre plus the leading
+/// edge in the direction of horizontal motion.
+fn terrain_support(level: &Level, feet: Vec3, radius: f32, motion: Vec3) -> Option<f32> {
+    let mut best = level.terrain_height(feet.x, feet.z);
+    let horizontal = Vec3::new(motion.x, 0.0, motion.z);
+    let len = horizontal.length();
+    if radius > 0.0 && len > 1.0e-6 {
+        let dir = horizontal / len;
+        if let Some(h) = level.terrain_height(feet.x + dir.x * radius, feet.z + dir.z * radius) {
+            best = Some(best.map_or(h, |b: f32| b.max(h)));
+        }
+    }
+    best
 }
 
 fn overlaps_xz(cap: &Capsule, c: &BoxCollider) -> bool {
@@ -664,6 +719,21 @@ pub fn ground_below(level: &Level, from: Vec3, step: f32) -> Option<f32> {
 
 /// [`ground_below`] over an already-collected candidate set.
 fn ground_height(level: &Level, candidates: &[u32], from: Vec3, step: f32) -> Option<f32> {
+    ground_height_window(level, candidates, from, step, f32::INFINITY)
+}
+
+/// Highest surface in the vertical window `[from.y - drop, from.y + step]`.
+///
+/// The lower bound is what stops an airborne capsule from treating a distant
+/// floor as ground contact; deep probes pass an unbounded `drop`.
+fn ground_height_window(
+    level: &Level,
+    candidates: &[u32],
+    from: Vec3,
+    step: f32,
+    drop: f32,
+) -> Option<f32> {
+    let lowest = from.y - drop;
     let mut best: Option<f32> = None;
     for &index in candidates {
         let c = &level.colliders[index as usize];
@@ -674,14 +744,14 @@ fn ground_height(level: &Level, candidates: &[u32], from: Vec3, step: f32) -> Op
         if from.x < cmin.x || from.x > cmax.x || from.z < cmin.z || from.z > cmax.z {
             continue;
         }
-        if cmax.y <= from.y + step {
+        if cmax.y <= from.y + step && cmax.y >= lowest {
             best = Some(best.map_or(cmax.y, |b: f32| b.max(cmax.y)));
         }
     }
     // The heightfield carries ground where no collider does (slopes, terrain
     // outside the collider set); it never hides a higher collider floor.
     if let Some(h) = level.terrain_height(from.x, from.z) {
-        if h <= from.y + step {
+        if h <= from.y + step && h >= lowest {
             best = Some(best.map_or(h, |b: f32| b.max(h)));
         }
     }
@@ -700,7 +770,17 @@ pub struct RayHit {
 }
 
 /// Slab test against every solid/floor collider, plus the terrain surface.
+///
+/// `dir` need not be unit length: it is normalized once here so the returned
+/// `t` (and `max_dist`) are world-space distances for both halves of the query.
 pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit> {
+    let len = dir.length();
+    if !len.is_finite() || len < 1.0e-9 {
+        return None;
+    }
+    // Leave already-unit directions bit-identical (callers pass normalized
+    // vectors), and scale only genuinely non-unit ones.
+    let dir = if (len - 1.0).abs() > 1.0e-4 { dir / len } else { dir };
     with_index(level, |grid, candidates| {
         grid.collect_ray(origin, dir, max_dist, candidates);
         let mut best = raycast_candidates(level, candidates, origin, dir, max_dist);
@@ -715,64 +795,237 @@ pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> O
     })
 }
 
-/// First terrain crossing along the ray, found by marching at half-cell steps
-/// and bisecting the crossing.
+/// Exact triangle traversal of the terrain grid.
 ///
-/// This deliberately avoids [`Heightfield::raycast`]: that recomputes the
-/// field's full AABB (a scan over every sample) per ray, which is too costly
-/// for per-frame line-of-sight queries. Marching costs O(distance / step)
-/// constant-time height lookups instead.
+/// This matches the triangle surface used by [`Heightfield`] while avoiding
+/// [`Heightfield::raycast`]'s per-ray full-field bounds scan, and it never
+/// treats "origin below the surface" as a hit: only forward triangle
+/// intersections count (a horizontal ray under a deck is not blocked by it,
+/// exactly like the `ow_physics` oracle). The walk is clipped to the XZ
+/// footprint and bounded by the cell count, so huge `max_dist` values cannot
+/// stall it.
 fn raycast_terrain(
-    terrain: &Heightfield,
+    terrain: &GroundField,
     origin: Vec3,
     dir: Vec3,
     max_dist: f32,
 ) -> Option<RayHit> {
-    let len = dir.length();
-    if !len.is_finite() || len < 1.0e-9 {
+    if max_dist < 0.0
+        || !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !origin.z.is_finite()
+    {
         return None;
     }
-    let dir = dir / len;
-    // Finite ranges are the norm (weapon range, camera distance, LOS span).
-    // For an unbounded ray, clip to the field's AABB first; `bounds` is a full
-    // scan, so it is only paid on that rare path.
-    let limit = if max_dist.is_finite() {
-        max_dist
-    } else {
-        let bounds = terrain.bounds();
-        // `ray_aabb` reports entry + normal; the diagonal past entry is a safe
-        // upper bound for leaving the field.
-        ray_aabb(origin, dir, bounds.min, bounds.max, f32::MAX)?.0
-            + (bounds.max - bounds.min).length()
-    };
-    let step = (terrain.cell_size * 0.5).clamp(0.1, 1.0);
-    let inside = |p: Vec3| terrain.height_at(p.x, p.z).is_some_and(|h| p.y <= h);
+    let field = terrain.heightfield();
+    let (t_enter, t_exit) = ray_footprint(field, origin, dir)?;
+    let max_t = max_dist.min(t_exit);
+    if t_enter > max_t {
+        return None;
+    }
 
-    let mut prev = 0.0f32;
-    let mut t = 0.0f32;
-    while t <= limit {
-        if inside(origin + dir * t) {
-            let mut lo = prev;
-            let mut hi = t;
-            for _ in 0..12 {
-                let mid = (lo + hi) * 0.5;
-                if inside(origin + dir * mid) {
-                    hi = mid;
-                } else {
-                    lo = mid;
+    let last_cell = field.resolution - 2;
+    let inv_cell = 1.0 / field.cell_size;
+    let start = origin + dir * t_enter.max(0.0);
+    let mut ix = (((start.x - field.origin.x) * inv_cell).floor() as i64)
+        .clamp(0, last_cell as i64);
+    let mut iz = (((start.z - field.origin.z) * inv_cell).floor() as i64)
+        .clamp(0, last_cell as i64);
+
+    let step_x: i64 = if dir.x > 0.0 {
+        1
+    } else if dir.x < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let step_z: i64 = if dir.z > 0.0 {
+        1
+    } else if dir.z < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let boundary_x =
+        field.origin.x + (ix + if step_x > 0 { 1 } else { 0 }) as f32 * field.cell_size;
+    let boundary_z =
+        field.origin.z + (iz + if step_z > 0 { 1 } else { 0 }) as f32 * field.cell_size;
+    let mut t_max_x = if step_x != 0 {
+        (boundary_x - origin.x) / dir.x
+    } else {
+        f32::INFINITY
+    };
+    let mut t_max_z = if step_z != 0 {
+        (boundary_z - origin.z) / dir.z
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_x = if step_x != 0 {
+        (field.cell_size / dir.x).abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_z = if step_z != 0 {
+        (field.cell_size / dir.z).abs()
+    } else {
+        f32::INFINITY
+    };
+
+    let mut best: Option<RayHit> = None;
+    let mut guard = 0usize;
+    loop {
+        if terrain.cell_covered(ix as usize, iz as usize) {
+            if let Some(hit) =
+                raycast_terrain_cell(field, origin, dir, ix as usize, iz as usize, max_t)
+            {
+                if best.is_none_or(|b| hit.t < b.t) {
+                    best = Some(hit);
                 }
             }
-            let point = origin + dir * hi;
-            let mut normal = terrain.normal_at(point.x, point.z).unwrap_or(Vec3::UP);
-            if normal.dot(&dir) > 0.0 {
-                normal = -normal;
-            }
-            return Some(RayHit { t: hi, point, normal });
         }
-        prev = t;
-        t += step;
+        let t_next = t_max_x.min(t_max_z);
+        if !t_next.is_finite() || t_next > max_t {
+            break;
+        }
+        if best.is_some_and(|b| b.t <= t_next) {
+            break;
+        }
+        if t_max_x < t_max_z {
+            ix += step_x;
+            if ix < 0 || ix > last_cell as i64 {
+                break;
+            }
+            t_max_x += t_delta_x;
+        } else {
+            iz += step_z;
+            if iz < 0 || iz > last_cell as i64 {
+                break;
+            }
+            t_max_z += t_delta_z;
+        }
+        guard += 1;
+        if guard > field.resolution * 2 + 4 {
+            break;
+        }
     }
-    None
+    best
+}
+
+/// Ray clip against the heightfield's XZ footprint: the parameter range
+/// `[enter, exit]` inside it (`enter` may be negative when the origin is
+/// already inside), or `None` when the ray misses.
+fn ray_footprint(field: &Heightfield, origin: Vec3, dir: Vec3) -> Option<(f32, f32)> {
+    let extent = field.extent();
+    let mut t0 = f32::NEG_INFINITY;
+    let mut t1 = f32::INFINITY;
+    for (o, d, lo, hi) in [
+        (
+            origin.x,
+            dir.x,
+            field.origin.x,
+            field.origin.x + extent,
+        ),
+        (
+            origin.z,
+            dir.z,
+            field.origin.z,
+            field.origin.z + extent,
+        ),
+    ] {
+        if d.abs() < 1.0e-9 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut ta = (lo - o) * inv;
+            let mut tb = (hi - o) * inv;
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((t0, t1))
+}
+
+/// Ray against the two triangles of one heightfield cell.
+fn raycast_terrain_cell(
+    field: &Heightfield,
+    origin: Vec3,
+    dir: Vec3,
+    ix: usize,
+    iz: usize,
+    max_t: f32,
+) -> Option<RayHit> {
+    let x0 = field.origin.x + ix as f32 * field.cell_size;
+    let z0 = field.origin.z + iz as f32 * field.cell_size;
+    let x1 = x0 + field.cell_size;
+    let z1 = z0 + field.cell_size;
+    let p00 = Vec3::new(x0, field.sample(ix, iz), z0);
+    let p10 = Vec3::new(x1, field.sample(ix + 1, iz), z0);
+    let p01 = Vec3::new(x0, field.sample(ix, iz + 1), z1);
+    let p11 = Vec3::new(x1, field.sample(ix + 1, iz + 1), z1);
+
+    let mut best: Option<(f32, Vec3)> = None;
+    for (a, b, c) in [(p00, p01, p10), (p10, p01, p11)] {
+        if let Some(hit) = ray_triangle(origin, dir, a, b, c, max_t) {
+            if best.is_none_or(|(t, _)| hit.0 < t) {
+                best = Some(hit);
+            }
+        }
+    }
+    best.map(|(t, normal)| RayHit {
+        t,
+        point: origin + dir * t,
+        normal,
+    })
+}
+
+/// Möller–Trumbore ray/triangle intersection with the normal oriented against
+/// the ray (the same semantics as the heightfield raycast in `ow_physics`).
+fn ray_triangle(
+    origin: Vec3,
+    dir: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    max_t: f32,
+) -> Option<(f32, Vec3)> {
+    const EPS: f32 = 1.0e-5;
+    let edge1 = b - a;
+    let edge2 = c - a;
+    let pvec = dir.cross(edge2);
+    let det = edge1.dot(&pvec);
+    // Scale-relative epsilon: an absolute one rejects tiny cells entirely.
+    let det_epsilon = 1.0e-12 * edge1.length() * edge2.length();
+    if det.abs() <= det_epsilon {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - a;
+    let u = tvec.dot(&pvec) * inv_det;
+    if !(-EPS..=1.0 + EPS).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(edge1);
+    let v = dir.dot(&qvec) * inv_det;
+    if v < -EPS || u + v > 1.0 + EPS {
+        return None;
+    }
+    let t = edge2.dot(&qvec) * inv_det;
+    if t < 0.0 || t > max_t {
+        return None;
+    }
+    let mut normal = edge1.cross(edge2).normalize();
+    if normal.dot(&dir) > 0.0 {
+        normal = -normal;
+    }
+    Some((t, normal))
 }
 
 /// [`raycast_level`] over an already-collected candidate set. Candidates are
@@ -953,13 +1206,16 @@ pub fn resolve_spawn(level: &Level, mut p: Vec3) -> Vec3 {
             }
             moved = true;
         }
+        // Lift inside the loop so a lift that lands in a solid is pushed out
+        // again on the next iteration.
+        if let Some(h) = level.terrain_height(p.x, p.z) {
+            if p.y < h {
+                p.y = h;
+                moved = true;
+            }
+        }
         if !moved {
             break;
-        }
-    }
-    if let Some(h) = level.terrain_height(p.x, p.z) {
-        if p.y < h {
-            p.y = h;
         }
     }
     p
@@ -973,7 +1229,7 @@ pub fn dist_xz(a: Vec3, b: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level::LevelSource;
+    use crate::level::{GroundField, LevelSource};
     use crate::weapons::Rng;
 
     // -- helpers ------------------------------------------------------------
@@ -1092,9 +1348,21 @@ mod tests {
         }
 
         if !res.grounded && delta.y <= 0.0 {
-            res.grounded = ground_below_reference(level, capsule.feet, 0.08).is_some();
+            res.grounded =
+                ground_height_window_reference(level, capsule.feet, 0.08, 0.08).is_some();
         }
         res
+    }
+
+    /// Windowed oracle matching the bounded grounded/ground probes.
+    fn ground_height_window_reference(
+        level: &Level,
+        from: Vec3,
+        step: f32,
+        drop: f32,
+    ) -> Option<f32> {
+        let lowest = from.y - drop;
+        ground_below_reference(level, from, step).filter(|h| *h >= lowest)
     }
 
     fn ground_below_reference(level: &Level, from: Vec3, step: f32) -> Option<f32> {
@@ -1274,7 +1542,12 @@ mod tests {
                 assert_eq!(got_cap.feet, want_cap.feet, "resolved feet diverged");
                 assert_eq!(
                     got.ground,
-                    ground_below_reference(&level, want_cap.feet + Vec3::new(0.0, 0.2, 0.0), 0.5),
+                    ground_height_window_reference(
+                        &level,
+                        want_cap.feet + Vec3::new(0.0, 0.2, 0.0),
+                        0.5,
+                        0.5
+                    ),
                     "reported ground height diverged"
                 );
             }
@@ -1349,7 +1622,6 @@ mod tests {
 
     /// A ramp rising 0.5 m per metre towards +X over [-10, 10]².
     fn ramp_level() -> Level {
-        use ow_physics::Heightfield;
         let res = 21usize;
         let origin = Vec3::new(-10.0, 0.0, -10.0);
         let mut heights = Vec::with_capacity(res * res);
@@ -1359,7 +1631,9 @@ mod tests {
             }
         }
         let mut level = test_level(Vec::new());
-        level.set_terrain(Some(Heightfield::new(origin, res, 1.0, heights)));
+        level.set_terrain(Some(GroundField::new(Heightfield::new(
+            origin, res, 1.0, heights,
+        ))));
         level
     }
 
@@ -1416,19 +1690,25 @@ mod tests {
         approx(n.z, 0.0);
         assert!(n.y > 0.8, "slope normal should stay mostly up: {n:?}");
 
-        // A capsule at the surface walking uphill gets the next height back.
+        // A capsule at the surface walking uphill rides the slope (it must
+        // not stay embedded at the old height). The lift uses the leading edge
+        // of the footprint, so it lands at the radius-ahead height.
         let mut cap = Capsule::new(Vec3::new(0.0, 5.0, 0.0), 0.35, 1.8);
         let res = move_capsule(&level, &mut cap, Vec3::new(0.5, -0.1, 0.0));
         assert!(res.grounded, "slope should count as ground");
         approx(res.ground.expect("ground reported"), 5.25);
-        approx(cap.feet.y, 5.0);
+        approx(cap.feet.y, 5.425);
     }
 
     #[test]
     fn terrain_carries_a_capsule_without_any_collider() {
-        use ow_physics::Heightfield;
         let mut level = test_level(Vec::new());
-        level.set_terrain(Some(Heightfield::flat(Vec3::ZERO, 11, 1.0, 2.0)));
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            11,
+            1.0,
+            2.0,
+        ))));
 
         // Dropping onto the field lands on its surface.
         let mut cap = Capsule::new(Vec3::new(1.0, 4.0, 1.0), 0.35, 1.8);
@@ -1441,7 +1721,6 @@ mod tests {
 
     #[test]
     fn terrain_raycast_blocks_on_a_hill() {
-        use ow_physics::Heightfield;
         let res = 21usize;
         let origin = Vec3::new(-10.0, 0.0, -10.0);
         let mut heights = Vec::with_capacity(res * res);
@@ -1451,7 +1730,9 @@ mod tests {
             }
         }
         let mut level = test_level(Vec::new());
-        level.set_terrain(Some(Heightfield::new(origin, res, 1.0, heights)));
+        level.set_terrain(Some(GroundField::new(Heightfield::new(
+            origin, res, 1.0, heights,
+        ))));
 
         let hit = raycast_level(&level, Vec3::new(-5.0, 1.0, 0.5), Vec3::RIGHT, 20.0)
             .expect("the hill should block the ray");
@@ -1459,16 +1740,69 @@ mod tests {
         assert!(hit.normal.x < 0.0, "hill face should point back: {:?}", hit.normal);
 
         // Flattening the field clears the shot.
-        level.set_terrain(Some(Heightfield::flat(origin, res, 1.0, 0.0)));
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            origin, res, 1.0, 0.0,
+        ))));
         assert!(raycast_level(&level, Vec3::new(-5.0, 1.0, 0.5), Vec3::RIGHT, 20.0).is_none());
+    }
+
+    /// F8: exact traversal must agree with the `ow_physics` triangle
+    /// raycast on adversarial (spiky) geometry, where marching heuristics
+    /// miss thin ridges.
+    #[test]
+    fn terrain_raycast_matches_the_ow_physics_oracle() {
+        use ow_physics::Ray;
+        let res = 8usize;
+        let mut lcg = 1234u32;
+        let mut rand = |min: f32, max: f32| {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            min + (lcg as f32 / u32::MAX as f32) * (max - min)
+        };
+        let heights: Vec<f32> = (0..res * res).map(|_| rand(0.0, 3.0)).collect();
+        let origin = Vec3::new(-2.0, 0.0, -2.0);
+        let hf = Heightfield::new(origin, res, 1.0, heights);
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(hf.clone())));
+
+        let mut compared = 0;
+        for _ in 0..200 {
+            let o = Vec3::new(rand(-3.0, 9.0), rand(-2.0, 8.0), rand(-3.0, 9.0));
+            let d = Vec3::new(rand(-1.0, 1.0), rand(-1.0, 1.0), rand(-1.0, 1.0));
+            if d.length() < 1.0e-3 {
+                continue;
+            }
+            let max_dist = rand(0.0, 30.0);
+            let want = hf.raycast(&Ray::new(o, d).with_max_distance(max_dist));
+            let got = raycast_level(&level, o, d, max_dist);
+            match (got, want) {
+                (None, None) => {}
+                (Some(g), Some(w)) => {
+                    assert!(
+                        (g.t - w.distance).abs() < 2.0e-3,
+                        "distance {} vs {} for origin {o:?} dir {d:?}",
+                        g.t,
+                        w.distance
+                    );
+                }
+                (g, w) => panic!(
+                    "hit/miss diverged: {g:?} vs {w:?} (origin {o:?}, dir {d:?}, max {max_dist})"
+                ),
+            }
+            compared += 1;
+        }
+        assert!(compared > 150, "only {compared} rays compared");
     }
 
     #[test]
     fn terrain_replacement_invalidates_the_index_revision() {
-        use ow_physics::Heightfield;
         let mut level = test_level(Vec::new());
         let before = level_collision_revision(&level);
-        level.set_terrain(Some(Heightfield::flat(Vec3::ZERO, 4, 2.0, 1.0)));
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            4,
+            2.0,
+            1.0,
+        ))));
         let after = level_collision_revision(&level);
         assert_ne!(before, after, "terrain change must bump the revision");
         approx(level.ground_height(1.0f32, 1.0f32).unwrap(), 1.0);
@@ -1488,5 +1822,273 @@ mod tests {
         assert!(flipped > 0, "procedural level has no door collider");
         let after = level_collision_revision(&level);
         assert_ne!(before, after, "door tag flip must invalidate the index");
+    }
+
+    /// F1: a capsule under an upper floor is not teleported onto it.
+    #[test]
+    fn stacked_floors_do_not_teleport_the_capsule() {
+        let mut level = test_level(vec![
+            BoxCollider::floor(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.5, 10.0)),
+            BoxCollider::floor(Vec3::new(0.0, 3.0, 0.0), Vec3::new(10.0, 0.1, 10.0)),
+        ]);
+        level.rebuild_terrain();
+        // The single-valued field keeps the base ground; the deck stays a collider.
+        approx(level.terrain_height(0.0, 0.0).unwrap(), 0.5);
+
+        let mut cap = Capsule::new(Vec3::new(0.0, 0.5, 0.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::ZERO);
+        assert!(!res.hit_ceiling);
+        approx(cap.feet.y, 0.5);
+        assert!(!point_in_solid(&level, Vec3::new(0.0, 1.5, 0.0)));
+
+        // A jump below the deck is not snapped up mid-air.
+        let mut cap = Capsule::new(Vec3::new(0.0, 0.5, 0.0), 0.35, 1.8);
+        move_capsule(&level, &mut cap, Vec3::new(0.0, 0.5, 0.0));
+        assert!(cap.feet.y <= 1.0 + 1.0e-4, "jump snapped to {}", cap.feet.y);
+
+        // Bridge over a void: the surface is high, but a capsule below it is
+        // neither lifted nor "grounded" with zero delta.
+        let mut level = test_level(vec![BoxCollider::floor(
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::new(10.0, 0.1, 10.0),
+        )]);
+        level.rebuild_terrain();
+        approx(level.terrain_height(0.0, 0.0).unwrap(), 3.1);
+        let mut cap = Capsule::new(Vec3::new(0.0, 0.5, 0.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::ZERO);
+        approx(cap.feet.y, 0.5);
+        assert!(!res.grounded, "underside of a bridge is not ground");
+    }
+
+    /// F1: the terrain lift must not undo a head bump.
+    #[test]
+    fn terrain_lift_does_not_undo_a_head_bump() {
+        let mut level = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::new(4.0, 1.0, 4.0),
+        )]);
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            11,
+            1.0,
+            1.0,
+        ))));
+
+        let mut cap = Capsule::new(Vec3::new(2.0, 0.5, 2.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::new(0.0, 0.5, 0.0));
+        assert!(res.hit_ceiling, "ceiling should be hit");
+        approx(cap.feet.y, 2.0 - 1.8);
+    }
+
+    /// F2: rays starting on/under the surface are not self-hits.
+    #[test]
+    fn terrain_raycast_does_not_self_hit() {
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            11,
+            1.0,
+            2.0,
+        ))));
+
+        // Exactly on the surface, horizontal: grazing, no hit (ow-physics parity).
+        assert!(raycast_level(&level, Vec3::new(5.0, 2.0, 5.0), Vec3::RIGHT, 20.0).is_none());
+        // Below the surface, horizontal in both directions: no t=0 self-hit.
+        assert!(raycast_level(&level, Vec3::new(5.0, 1.0, 5.0), Vec3::RIGHT, 20.0).is_none());
+        assert!(raycast_level(&level, Vec3::new(5.0, 1.0, 5.0), Vec3::LEFT, 20.0).is_none());
+        // Below, pointing up: the forward crossing is still reported.
+        let hit = raycast_level(&level, Vec3::new(5.0, 1.0, 5.0), Vec3::UP, 20.0).unwrap();
+        approx(hit.t, 1.0);
+        approx(hit.point.y, 2.0);
+    }
+
+    /// F3: no phantom ground over voids or outside the level bounds.
+    #[test]
+    fn terrain_has_no_phantom_ground() {
+        let mut level = test_level(vec![BoxCollider::floor(
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.1, 1.0),
+        )]);
+        level.rebuild_terrain();
+        assert!(level.terrain_height(0.0, 0.0).is_some());
+        assert_eq!(level.terrain_height(50.0, 50.0), None);
+        assert_eq!(ground_below(&level, Vec3::new(50.0, 5.0, 50.0), 0.5), None);
+        assert!(!point_in_solid(&level, Vec3::new(50.0, -1.0, 50.0)));
+
+        // The square field overshoots the shorter bounds axis; queries must not.
+        let procedural = Level::procedural();
+        assert!(procedural.terrain_height(150.0, 0.0).is_some());
+        assert_eq!(procedural.terrain_height(250.0, 0.0), None);
+        // ...and past the floor's own edge there is no invented plane.
+        assert_eq!(procedural.terrain_height(0.0, 57.0), None);
+    }
+
+    /// F4: steep terrain blocks the move instead of embedding the capsule.
+    #[test]
+    fn steep_terrain_blocks_instead_of_embedding() {
+        let res = 21usize;
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let heights: Vec<f32> = (0..res * res)
+            .map(|i| if i % res >= 5 { 3.0 } else { 0.0 })
+            .collect();
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(Heightfield::new(
+            origin, res, 1.0, heights,
+        ))));
+
+        let mut cap = Capsule::new(Vec3::new(3.0, 0.0, 2.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::new(2.0, 0.0, 0.0));
+        assert!(res.hit_wall, "a 3 m cliff must block the move");
+        approx(cap.feet.x, 3.0);
+        assert!(
+            level.terrain_height(cap.feet.x, cap.feet.z).unwrap() <= cap.feet.y + 1.0e-3,
+            "capsule embedded in the slope at {:?}",
+            cap.feet
+        );
+    }
+
+    /// F5: airborne capsules are not grounded and do not snap to distant floors.
+    #[test]
+    fn airborne_capsule_is_not_grounded() {
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            11,
+            1.0,
+            0.0,
+        ))));
+
+        let mut cap = Capsule::new(Vec3::new(5.0, 9.9, 5.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::new(0.0, -0.1, 0.0));
+        assert!(!res.grounded, "airborne capsule reported grounded");
+        assert!(res.ground.is_none(), "distant floor reported as ground: {:?}", res.ground);
+
+        // The deliberately deep probe keeps its historical semantics.
+        assert!(ground_below(&level, Vec3::new(5.0, 10.0, 5.0), 0.08).is_some());
+    }
+
+    /// F6: distances are world-space for any direction length.
+    #[test]
+    fn raycast_distances_are_world_space_for_any_direction() {
+        let level = test_level(vec![BoxCollider::solid(
+            Vec3::new(5.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        )]);
+        let unit = raycast_level(&level, Vec3::new(0.0, 0.5, 0.0), Vec3::RIGHT, 20.0).unwrap();
+        let scaled =
+            raycast_level(&level, Vec3::new(0.0, 0.5, 0.0), Vec3::new(10.0, 0.0, 0.0), 20.0)
+                .unwrap();
+        approx(unit.t, 4.0);
+        approx(scaled.t, unit.t);
+        approx(scaled.point.x, 4.0);
+    }
+
+    /// F7: replacing the public terrain field directly still invalidates caches.
+    #[test]
+    fn direct_terrain_field_replacement_is_still_detected() {
+        let mut level = test_level(Vec::new());
+        level.terrain = Some(GroundField::new(Heightfield::flat(Vec3::ZERO, 4, 2.0, 1.0)));
+        let first = level_collision_revision(&level);
+
+        // Identical content: no rebuild.
+        level.terrain = Some(GroundField::new(Heightfield::flat(Vec3::ZERO, 4, 2.0, 1.0)));
+        assert_eq!(first, level_collision_revision(&level));
+
+        // One changed sample is enough (full-field signature).
+        level.terrain = Some(GroundField::new(Heightfield::flat(Vec3::ZERO, 4, 2.0, 2.0)));
+        assert_ne!(first, level_collision_revision(&level));
+    }
+
+    /// F9: huge ranges are clipped to the footprint and cannot stall the walk.
+    #[test]
+    fn terrain_raycast_terminates_for_huge_range() {
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::new(-10.0, 0.0, -10.0),
+            21,
+            1.0,
+            0.0,
+        ))));
+
+        // Far outside, passing over the field: clipped, no hit.
+        assert!(
+            raycast_level(&level, Vec3::new(-1000.0, 1.0, 0.0), Vec3::RIGHT, 1.0e8).is_none()
+        );
+        // A vertical ray from far above still hits.
+        let hit = raycast_level(&level, Vec3::new(0.0, 50.0, 0.0), Vec3::DOWN, 1.0e8).unwrap();
+        approx(hit.point.y, 0.0);
+    }
+
+    /// F12: garbage bounds are rejected, huge spans clamp instead of panicking.
+    #[test]
+    fn rebuild_terrain_validates_bounds() {
+        let mut level = test_level(vec![BoxCollider::floor(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.1, 1.0),
+        )]);
+        level.bounds_min.x = f32::NAN;
+        level.rebuild_terrain();
+        assert!(level.terrain.is_none(), "NaN bounds must disable terrain");
+
+        level.bounds_min.x = -200.0;
+        level.bounds_max.x = 1.0e20;
+        level.rebuild_terrain(); // must not overflow/panic in debug
+        let field = level.terrain.as_ref().expect("clamped terrain");
+        assert!(field.heightfield().resolution <= 1025);
+        assert!(field.heightfield().cell_size.is_finite());
+    }
+
+    /// F13: rectangle painting must match per-sample brute force (min height).
+    #[test]
+    fn rasterized_terrain_matches_brute_force_sampling() {
+        let mut level = test_level(vec![
+            BoxCollider::floor(Vec3::new(0.0, 1.0, 0.0), Vec3::new(3.0, 0.2, 2.0)),
+            BoxCollider::floor(Vec3::new(1.5, 2.0, 0.5), Vec3::new(2.0, 0.2, 3.0)),
+            BoxCollider::floor(Vec3::new(-4.0, 0.5, -3.0), Vec3::new(1.0, 0.1, 1.0)),
+        ]);
+        level.rebuild_terrain();
+        let field = level.terrain.as_ref().unwrap();
+        let hf = field.heightfield();
+        for iz in 0..hf.resolution {
+            for ix in 0..hf.resolution {
+                let x = hf.origin.x + ix as f32 * hf.cell_size;
+                let z = hf.origin.z + iz as f32 * hf.cell_size;
+                let mut want: Option<f32> = None;
+                for c in &level.colliders {
+                    if c.tag != ColliderTag::Floor {
+                        continue;
+                    }
+                    let (cmin, cmax) = (c.min(), c.max());
+                    if x >= cmin.x && x <= cmax.x && z >= cmin.z && z <= cmax.z {
+                        want = Some(want.map_or(cmax.y, |b: f32| b.min(cmax.y)));
+                    }
+                }
+                assert_eq!(
+                    field.sample_covered(ix, iz),
+                    want.is_some(),
+                    "coverage at ({ix}, {iz})"
+                );
+                if let Some(w) = want {
+                    approx(hf.sample(ix, iz), w);
+                }
+            }
+        }
+    }
+
+    /// F14: non-finite stored heights become holes instead of poisoning queries.
+    #[test]
+    fn non_finite_terrain_is_sanitized() {
+        let mut hf = Heightfield::flat(Vec3::ZERO, 4, 2.0, 0.5);
+        hf.heights[5] = f32::NAN;
+        let field = GroundField::with_coverage(hf, vec![true; 16]);
+        assert!(field.heightfield().heights.iter().all(|h| h.is_finite()));
+        assert!(!field.sample_covered(1, 1));
+        assert_eq!(field.height_at(2.0, 2.0), None);
+        assert!(field.normal_at(2.0, 2.0).is_none());
+
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(field));
+        assert_eq!(level.terrain_height(2.0, 2.0), None);
+        assert!(level.ground_normal(2.0, 2.0).is_none());
     }
 }

@@ -277,14 +277,167 @@ pub struct Level {
     /// Walkable ground surface sampled from the level's floor geometry.
     ///
     /// `None` when the level has no floor colliders (or before
-    /// [`Level::rebuild_terrain`] has run). Mutate through
-    /// [`Level::set_terrain`] / [`Level::rebuild_terrain`] so
-    /// [`Level::terrain_revision`] stays accurate.
-    pub terrain: Option<Heightfield>,
-    /// Monotonic revision of [`Level::terrain`], mixed into the collision
-    /// index fingerprint so cached queries (and line-of-sight caches) notice
-    /// terrain changes.
+    /// [`Level::rebuild_terrain`] has run). The samples are encapsulated in a
+    /// [`GroundField`] whose signature covers every height and coverage flag,
+    /// so replacing it through this field is still detected by the collision
+    /// index fingerprint.
+    ///
+    /// A single-valued field cannot represent stacked floors: it stores the
+    /// *lowest* overlapping floor top (the base ground), while upper floors
+    /// remain in [`Level::colliders`] for capsule/ray queries.
+    pub terrain: Option<GroundField>,
+    /// Monotonic revision of [`Level::terrain`], bumped by [`Level::set_terrain`].
+    /// Kept alongside the content signature for callers that want a cheap
+    /// change counter.
     pub terrain_revision: u64,
+}
+
+/// A ground heightfield plus its per-sample validity mask and content hash.
+///
+/// Wraps [`Heightfield`] so the raw samples cannot be mutated behind the
+/// level's back: a `GroundField` is only built through [`GroundField::new`] /
+/// [`GroundField::with_coverage`], which sanitize non-finite heights into holes
+/// and hash every sample. [`Level::terrain`] stores this type, so cached
+/// collision state can be keyed on [`GroundField::signature`] in O(1).
+#[derive(Clone, Debug)]
+pub struct GroundField {
+    field: Heightfield,
+    /// `true` where floor geometry actually covers the sample. A cell is only
+    /// queryable when all four of its corners are covered, so floor edges do
+    /// not manufacture interpolated ramps over voids.
+    coverage: Vec<bool>,
+    signature: u64,
+}
+
+impl GroundField {
+    /// Wraps a heightfield whose samples are all considered covered.
+    pub fn new(field: Heightfield) -> Self {
+        let coverage = vec![true; field.heights.len()];
+        Self::with_coverage(field, coverage)
+    }
+
+    /// Wraps a heightfield with an explicit per-sample coverage mask.
+    ///
+    /// Non-finite heights are turned into holes (height 0, uncovered) rather
+    /// than poisoning interpolation and normals.
+    pub fn with_coverage(mut field: Heightfield, mut coverage: Vec<bool>) -> Self {
+        assert_eq!(
+            coverage.len(),
+            field.heights.len(),
+            "coverage must match the heightfield sample count"
+        );
+        for (h, covered) in field.heights.iter_mut().zip(coverage.iter_mut()) {
+            if !h.is_finite() {
+                *h = 0.0;
+                *covered = false;
+            }
+        }
+        let signature = Self::signature_of(&field, &coverage);
+        Self {
+            field,
+            coverage,
+            signature,
+        }
+    }
+
+    /// FNV-1a over every sample, the coverage mask and the grid shape.
+    fn signature_of(field: &Heightfield, coverage: &[bool]) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = FNV_OFFSET;
+        let mut mix = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        };
+        mix(field.resolution as u64);
+        mix(field.cell_size.to_bits() as u64);
+        mix(field.origin.x.to_bits() as u64);
+        mix(field.origin.z.to_bits() as u64);
+        for &h in &field.heights {
+            mix(h.to_bits() as u64);
+        }
+        for &c in coverage {
+            mix(u64::from(c));
+        }
+        hash
+    }
+
+    /// Content hash of the field; changes whenever any sample or coverage
+    /// flag changes.
+    pub fn signature(&self) -> u64 {
+        self.signature
+    }
+
+    /// The underlying heightfield (read-only; samples live behind this type).
+    pub fn heightfield(&self) -> &Heightfield {
+        &self.field
+    }
+
+    /// Width of the field along both axes, in metres.
+    pub fn extent(&self) -> f32 {
+        self.field.extent()
+    }
+
+    /// Coverage flag of one sample.
+    pub fn sample_covered(&self, ix: usize, iz: usize) -> bool {
+        let ix = ix.min(self.field.resolution - 1);
+        let iz = iz.min(self.field.resolution - 1);
+        self.coverage[iz * self.field.resolution + ix]
+    }
+
+    /// Cell index plus in-cell coordinates, matching the heightfield layout.
+    fn cell_coords(&self, x: f32, z: f32) -> Option<(usize, usize, f32, f32)> {
+        let extent = self.field.extent();
+        let lx = x - self.field.origin.x;
+        let lz = z - self.field.origin.z;
+        let epsilon = self.field.cell_size * 1.0e-3;
+        if !lx.is_finite()
+            || !lz.is_finite()
+            || lx < -epsilon
+            || lx > extent + epsilon
+            || lz < -epsilon
+            || lz > extent + epsilon
+        {
+            return None;
+        }
+        let lx = lx.clamp(0.0, extent);
+        let lz = lz.clamp(0.0, extent);
+        let last_cell = (self.field.resolution - 2) as f32;
+        let gx = lx / self.field.cell_size;
+        let gz = lz / self.field.cell_size;
+        let ix = gx.floor().min(last_cell) as usize;
+        let iz = gz.floor().min(last_cell) as usize;
+        Some((ix, iz, gx - ix as f32, gz - iz as f32))
+    }
+
+    /// Whether all four corners of a cell have real samples; mixed cells are
+    /// treated as holes so interpolation never bridges a gap.
+    pub fn cell_covered(&self, ix: usize, iz: usize) -> bool {
+        self.sample_covered(ix, iz)
+            && self.sample_covered(ix + 1, iz)
+            && self.sample_covered(ix, iz + 1)
+            && self.sample_covered(ix + 1, iz + 1)
+    }
+
+    /// Triangle-interpolated height at world XZ, or `None` over a hole.
+    pub fn height_at(&self, x: f32, z: f32) -> Option<f32> {
+        let (ix, iz, _, _) = self.cell_coords(x, z)?;
+        if !self.cell_covered(ix, iz) {
+            return None;
+        }
+        self.field.height_at(x, z).filter(|h| h.is_finite())
+    }
+
+    /// Surface normal at world XZ, or `None` over a hole.
+    pub fn normal_at(&self, x: f32, z: f32) -> Option<Vec3> {
+        let (ix, iz, _, _) = self.cell_coords(x, z)?;
+        if !self.cell_covered(ix, iz) {
+            return None;
+        }
+        self.field
+            .normal_at(x, z)
+            .filter(|n| n.x.is_finite() && n.y.is_finite() && n.z.is_finite())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +500,11 @@ impl Level {
     /// * `ground_height(point, max_step)` — the historical probe: the highest
     ///   collider *or* terrain surface at or below `point.y + max_step`.
     /// * `ground_height(x, z)` — the terrain surface height at world XZ.
+    ///
+    /// The forms answer different questions: `(point, max_step)` is
+    /// Y-filtered and sees every collider tag, while `(x, z)` reads only the
+    /// terrain surface. Prefer [`Level::terrain_height`] when the latter is
+    /// what you mean.
     pub fn ground_height<A, B>(&self, a: A, b: B) -> Option<f32>
     where
         (A, B): GroundProbe,
@@ -374,19 +532,33 @@ impl Level {
         best
     }
 
-    /// Height of the terrain surface at world XZ, when a heightfield exists
-    /// and the position is inside its footprint.
+    /// Height of the terrain surface at world XZ, when a heightfield exists,
+    /// the position is inside the level bounds and the sample cell is covered.
     pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
+        if x < self.bounds_min.x
+            || x > self.bounds_max.x
+            || z < self.bounds_min.z
+            || z > self.bounds_max.z
+        {
+            return None;
+        }
         self.terrain.as_ref()?.height_at(x, z)
     }
 
     /// Upward normal of the terrain surface at world XZ.
     pub fn ground_normal(&self, x: f32, z: f32) -> Option<Vec3> {
+        if x < self.bounds_min.x
+            || x > self.bounds_max.x
+            || z < self.bounds_min.z
+            || z > self.bounds_max.z
+        {
+            return None;
+        }
         self.terrain.as_ref()?.normal_at(x, z)
     }
 
     /// Replaces the ground heightfield and bumps [`Self::terrain_revision`].
-    pub fn set_terrain(&mut self, terrain: Option<Heightfield>) {
+    pub fn set_terrain(&mut self, terrain: Option<GroundField>) {
         self.terrain = terrain;
         self.terrain_revision = self.terrain_revision.wrapping_add(1);
     }
@@ -394,26 +566,45 @@ impl Level {
     /// Rebuilds the walkable ground heightfield from the level's floor
     /// colliders.
     ///
-    /// The field covers the level bounds on a ~1 m grid; each sample takes the
-    /// highest `Floor` collider top covering it (0 where nothing covers it).
-    /// Levels without floor colliders get no terrain, so every query falls
-    /// back to the collider set.
+    /// The field covers the level bounds on a ~1 m grid. Each sample keeps the
+    /// *lowest* `Floor` collider top covering it and is marked uncovered when
+    /// nothing covers it: the field is the base ground, upper floors stay in
+    /// the collider set, and voids are never mistaken for a y=0 plane. Levels
+    /// without floor colliders get no terrain, so every query falls back to
+    /// the collider set.
     pub fn rebuild_terrain(&mut self) {
         /// Preferred sample spacing in metres.
         const CELL: f32 = 1.0;
         /// Memory guard for pathological level bounds.
         const MAX_RESOLUTION: usize = 1025;
 
-        let span_x = (self.bounds_max.x - self.bounds_min.x).max(1.0);
-        let span_z = (self.bounds_max.z - self.bounds_min.z).max(1.0);
-        let span = span_x.max(span_z);
-        if !span.is_finite() {
+        let (min, max) = (self.bounds_min, self.bounds_max);
+        if !(min.x.is_finite() && min.z.is_finite() && max.x.is_finite() && max.z.is_finite())
+            || max.x <= min.x
+            || max.z <= min.z
+        {
+            eprintln!("[LEVEL] invalid terrain bounds {min:?}..{max:?}; terrain disabled");
             self.set_terrain(None);
             return;
         }
-        let resolution = ((span / CELL).ceil() as usize + 1).clamp(2, MAX_RESOLUTION);
+        let span = (max.x - min.x).max(max.z - min.z);
+        let wanted = (span / CELL).ceil();
+        if !wanted.is_finite() {
+            self.set_terrain(None);
+            return;
+        }
+        let resolution = (wanted as usize)
+            .saturating_add(1)
+            .clamp(2, MAX_RESOLUTION);
+        if wanted > (MAX_RESOLUTION - 1) as f32 {
+            eprintln!(
+                "[LEVEL] terrain span {span:.1} m exceeds the {MAX_RESOLUTION}-sample budget; \
+                 resolution clamped (cell ~{:.1} m)",
+                span / (MAX_RESOLUTION - 1) as f32
+            );
+        }
         let cell_size = span / (resolution - 1) as f32;
-        let origin = Vec3::new(self.bounds_min.x, 0.0, self.bounds_min.z);
+        let origin = Vec3::new(min.x, 0.0, min.z);
 
         let floors: Vec<&BoxCollider> = self
             .colliders
@@ -425,26 +616,49 @@ impl Level {
             return;
         }
 
-        let mut heights = Vec::with_capacity(resolution * resolution);
-        for iz in 0..resolution {
-            let z = origin.z + iz as f32 * cell_size;
-            for ix in 0..resolution {
-                let x = origin.x + ix as f32 * cell_size;
-                let mut h: Option<f32> = None;
-                for c in &floors {
-                    let (cmin, cmax) = (c.min(), c.max());
-                    if x >= cmin.x && x <= cmax.x && z >= cmin.z && z <= cmax.z {
-                        h = Some(h.map_or(cmax.y, |b: f32| b.max(cmax.y)));
+        // Paint each floor rectangle instead of testing every sample against
+        // every floor: O(samples + covered area) rather than O(samples × floors).
+        let cells = resolution * resolution;
+        let mut heights = vec![f32::INFINITY; cells];
+        let mut coverage = vec![false; cells];
+        let last = (resolution - 1) as f32;
+        for c in floors {
+            let (cmin, cmax) = (c.min(), c.max());
+            let top = cmax.y;
+            if !top.is_finite()
+                || !cmin.x.is_finite()
+                || !cmax.x.is_finite()
+                || !cmin.z.is_finite()
+                || !cmax.z.is_finite()
+            {
+                continue;
+            }
+            let lo_x = ((cmin.x - origin.x) / cell_size).ceil().max(0.0);
+            let hi_x = ((cmax.x - origin.x) / cell_size).floor().min(last);
+            let lo_z = ((cmin.z - origin.z) / cell_size).ceil().max(0.0);
+            let hi_z = ((cmax.z - origin.z) / cell_size).floor().min(last);
+            if lo_x > hi_x || lo_z > hi_z {
+                continue;
+            }
+            for iz in lo_z as usize..=hi_z as usize {
+                let row = iz * resolution;
+                for ix in lo_x as usize..=hi_x as usize {
+                    let i = row + ix;
+                    coverage[i] = true;
+                    if top < heights[i] {
+                        heights[i] = top;
                     }
                 }
-                heights.push(h.filter(|v| v.is_finite()).unwrap_or(0.0));
             }
         }
-        self.set_terrain(Some(Heightfield::new(
-            origin,
-            resolution,
-            cell_size,
-            heights,
+        for i in 0..cells {
+            if !coverage[i] {
+                heights[i] = 0.0;
+            }
+        }
+        self.set_terrain(Some(GroundField::with_coverage(
+            Heightfield::new(origin, resolution, cell_size, heights),
+            coverage,
         )));
     }
 
