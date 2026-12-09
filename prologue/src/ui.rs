@@ -161,13 +161,290 @@ impl Transition {
 
     /// Eased value between `from` and `to` (smoothstep).
     pub fn value(&self) -> f32 {
-        let t = self.progress();
-        let eased = t * t * (3.0 - 2.0 * t);
-        self.from + (self.to - self.from) * eased
+        self.from + (self.to - self.from) * Easing::Smoothstep.apply(self.progress())
     }
 
     pub fn is_done(&self) -> bool {
         self.duration <= 0.0 || self.elapsed >= self.duration
+    }
+}
+
+/// Easing curve applied to a [`Tween`]'s linear progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Easing {
+    Linear,
+    /// Flat at both ends; the curve [`Transition`] has always used.
+    #[default]
+    Smoothstep,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
+impl Easing {
+    /// Maps linear progress `t` (clamped to 0..=1) onto 0..=1.
+    ///
+    /// Every curve passes through the exact endpoints: `apply(0)` is 0 and
+    /// `apply(1)` is 1.
+    pub fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Easing::Linear => t,
+            Easing::Smoothstep => t * t * (3.0 - 2.0 * t),
+            Easing::EaseIn => t * t,
+            Easing::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            Easing::EaseInOut => {
+                if t < 0.5 {
+                    2.0 * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(2) * 0.5
+                }
+            }
+        }
+    }
+}
+
+/// A [`Transition`] paired with an [`Easing`] curve.
+///
+/// This is the reusable animation primitive: widget tweens and menu fades are
+/// both built from it. The endpoints are exact: [`Self::value`] returns
+/// `from` before the clock starts and `to` once it has finished.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tween {
+    pub transition: Transition,
+    pub easing: Easing,
+}
+
+impl Tween {
+    pub fn new(from: f32, to: f32, duration: f32, easing: Easing) -> Self {
+        Self {
+            transition: Transition::new(from, to, duration),
+            easing,
+        }
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        self.transition.advance(dt);
+    }
+
+    /// Eased value between the endpoints, clamped to the transition's span.
+    pub fn value(&self) -> f32 {
+        let progress = self.transition.progress();
+        if progress <= 0.0 {
+            return self.transition.from;
+        }
+        if progress >= 1.0 {
+            return self.transition.to;
+        }
+        self.transition.from
+            + (self.transition.to - self.transition.from) * self.easing.apply(progress)
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.transition.progress()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.transition.is_done()
+    }
+
+    /// Restarts toward `to` from the current value, keeping the easing curve.
+    pub fn retarget(&mut self, to: f32, duration: f32) {
+        self.transition = Transition::new(self.value(), to, duration);
+    }
+}
+
+/// Endpoints and timing for a [`WidgetTween`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TweenSpec {
+    /// Translation from -> to.
+    pub offset: (Vec2, Vec2),
+    /// Opacity from -> to.
+    pub opacity: (f32, f32),
+    /// Uniform scale from -> to.
+    pub scale: (f32, f32),
+    pub duration: f32,
+    pub easing: Easing,
+}
+
+impl Default for TweenSpec {
+    fn default() -> Self {
+        Self {
+            offset: (Vec2::ZERO, Vec2::ZERO),
+            opacity: (1.0, 1.0),
+            scale: (1.0, 1.0),
+            duration: 0.0,
+            easing: Easing::Smoothstep,
+        }
+    }
+}
+
+/// Position, opacity and scale tweens for one widget, ticked per frame.
+///
+/// Call [`Self::advance`] once per frame, then apply [`Self::transform`] to the
+/// widget's flattened commands (or use [`UiTree::layout_with_transform`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WidgetTween {
+    pub offset_x: Tween,
+    pub offset_y: Tween,
+    pub opacity: Tween,
+    pub scale: Tween,
+}
+
+impl WidgetTween {
+    pub fn new(spec: TweenSpec) -> Self {
+        let TweenSpec {
+            offset,
+            opacity,
+            scale,
+            duration,
+            easing,
+        } = spec;
+        Self {
+            offset_x: Tween::new(offset.0.x, offset.1.x, duration, easing),
+            offset_y: Tween::new(offset.0.y, offset.1.y, duration, easing),
+            opacity: Tween::new(opacity.0, opacity.1, duration, easing),
+            scale: Tween::new(scale.0, scale.1, duration, easing),
+        }
+    }
+
+    /// A pure fade tween.
+    pub fn fade(from: f32, to: f32, duration: f32, easing: Easing) -> Self {
+        Self::new(TweenSpec {
+            opacity: (from, to),
+            duration,
+            easing,
+            ..TweenSpec::default()
+        })
+    }
+
+    /// A pure slide tween.
+    pub fn slide(from: Vec2, to: Vec2, duration: f32, easing: Easing) -> Self {
+        Self::new(TweenSpec {
+            offset: (from, to),
+            duration,
+            easing,
+            ..TweenSpec::default()
+        })
+    }
+
+    /// Advances every channel; negative deltas are ignored by [`Transition`].
+    pub fn advance(&mut self, dt: f32) {
+        self.offset_x.advance(dt);
+        self.offset_y.advance(dt);
+        self.opacity.advance(dt);
+        self.scale.advance(dt);
+    }
+
+    pub fn offset(&self) -> Vec2 {
+        Vec2::new(self.offset_x.value(), self.offset_y.value())
+    }
+
+    /// Current opacity, clamped to 0..=1.
+    pub fn opacity(&self) -> f32 {
+        self.opacity.value().clamp(0.0, 1.0)
+    }
+
+    /// Current scale, never negative.
+    pub fn scale(&self) -> f32 {
+        self.scale.value().max(0.0)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.offset_x.is_done()
+            && self.offset_y.is_done()
+            && self.opacity.is_done()
+            && self.scale.is_done()
+    }
+
+    /// Restarts every channel toward new endpoints from its current value.
+    pub fn retarget(&mut self, offset: Vec2, opacity: f32, scale: f32, duration: f32) {
+        self.offset_x.retarget(offset.x, duration);
+        self.offset_y.retarget(offset.y, duration);
+        self.opacity.retarget(opacity, duration);
+        self.scale.retarget(scale, duration);
+    }
+
+    /// The transform this tween currently describes, scaling around `pivot`.
+    pub fn transform(&self, pivot: Vec2) -> CommandTransform {
+        CommandTransform {
+            offset: self.offset(),
+            opacity: self.opacity(),
+            scale: self.scale(),
+            pivot,
+        }
+    }
+}
+
+/// A uniform scale around `pivot`, a translation and an alpha multiplier for
+/// flattened draw commands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommandTransform {
+    pub offset: Vec2,
+    pub opacity: f32,
+    pub scale: f32,
+    pub pivot: Vec2,
+}
+
+impl CommandTransform {
+    pub fn identity() -> Self {
+        Self {
+            offset: Vec2::ZERO,
+            opacity: 1.0,
+            scale: 1.0,
+            pivot: Vec2::ZERO,
+        }
+    }
+
+    /// Applies scale (around the pivot), then offset, then opacity.
+    ///
+    /// Negative scales are clamped to zero and opacity is clamped to 0..=1 by
+    /// [`apply_opacity`], so a finished tween can never draw outside its range.
+    pub fn apply(&self, commands: &mut [UiCommand]) {
+        let scale = self.scale.max(0.0);
+        let map = |point: Vec2| self.pivot + (point - self.pivot) * scale + self.offset;
+        for command in commands.iter_mut() {
+            match command {
+                UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => {
+                    let origin = map(Vec2::new(rect.x, rect.y));
+                    rect.x = origin.x;
+                    rect.y = origin.y;
+                    rect.w = (rect.w * scale).max(0.0);
+                    rect.h = (rect.h * scale).max(0.0);
+                }
+                UiCommand::Text {
+                    position,
+                    scale: text_scale,
+                    ..
+                } => {
+                    *position = map(*position);
+                    *text_scale *= scale;
+                }
+                UiCommand::TextRight {
+                    right,
+                    y,
+                    scale: text_scale,
+                    ..
+                } => {
+                    let mapped = map(Vec2::new(*right, *y));
+                    *right = mapped.x;
+                    *y = mapped.y;
+                    *text_scale *= scale;
+                }
+                UiCommand::TextCentered {
+                    center_x,
+                    y,
+                    scale: text_scale,
+                    ..
+                } => {
+                    let mapped = map(Vec2::new(*center_x, *y));
+                    *center_x = mapped.x;
+                    *y = mapped.y;
+                    *text_scale *= scale;
+                }
+            }
+        }
+        apply_opacity(commands, self.opacity);
     }
 }
 
@@ -361,6 +638,92 @@ pub fn apply_opacity(commands: &mut [UiCommand], opacity: f32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Clipping
+// ---------------------------------------------------------------------------
+
+/// Intersection of two rectangles, or `None` when they do not overlap.
+pub fn clip_rect(rect: Rect, clip: Rect) -> Option<Rect> {
+    let x = rect.x.max(clip.x);
+    let y = rect.y.max(clip.y);
+    let right = (rect.x + rect.w).min(clip.x + clip.w);
+    let bottom = (rect.y + rect.h).min(clip.y + clip.h);
+    if right <= x || bottom <= y {
+        None
+    } else {
+        Some(Rect::new(x, y, right - x, bottom - y))
+    }
+}
+
+/// Bounding box of a text command, in the same space as its glyphs.
+fn text_box(command: &UiCommand) -> Option<Rect> {
+    match command {
+        UiCommand::Text {
+            text,
+            position,
+            scale,
+            ..
+        } => Some(Rect::new(
+            position.x,
+            position.y,
+            hud::text_width(text, *scale),
+            hud::CHAR_H * *scale,
+        )),
+        UiCommand::TextRight {
+            text,
+            right,
+            y,
+            scale,
+            ..
+        } => {
+            let width = hud::text_width(text, *scale);
+            Some(Rect::new(right - width, *y, width, hud::CHAR_H * *scale))
+        }
+        UiCommand::TextCentered {
+            text,
+            center_x,
+            y,
+            scale,
+            ..
+        } => {
+            let width = hud::text_width(text, *scale);
+            Some(Rect::new(
+                center_x - width * 0.5,
+                *y,
+                width,
+                hud::CHAR_H * *scale,
+            ))
+        }
+        UiCommand::Rect { .. } | UiCommand::Outline { .. } => None,
+    }
+}
+
+/// Clips flattened commands to `clip`.
+///
+/// Rectangles and outlines are intersected with the clip region. The bitmap
+/// font has no per-pixel clipping, so a text command is kept only when its
+/// whole box lies inside the region and dropped otherwise; a scrolling list
+/// therefore never draws text outside its viewport.
+pub fn clip_commands(commands: &mut Vec<UiCommand>, clip: Rect) {
+    commands.retain_mut(|command| match command {
+        UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => {
+            match clip_rect(*rect, clip) {
+                Some(clipped) => {
+                    *rect = clipped;
+                    true
+                }
+                None => false,
+            }
+        }
+        UiCommand::Text { .. } | UiCommand::TextRight { .. } | UiCommand::TextCentered { .. } => {
+            match text_box(command) {
+                Some(box_rect) => clip_rect(box_rect, clip) == Some(box_rect),
+                None => true,
+            }
+        }
+    });
+}
+
 /// A widget tree anchored in the viewport.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiTree {
@@ -396,15 +759,41 @@ impl UiTree {
         commands
     }
 
+    /// Lays the tree out and applies `transform` to every command.
+    pub fn layout_with_transform(
+        &self,
+        viewport: Vec2,
+        transform: &CommandTransform,
+    ) -> Vec<UiCommand> {
+        let mut commands = self.layout(viewport);
+        transform.apply(&mut commands);
+        commands
+    }
+
+    /// Replaces `out` with this tree's draw commands, reusing its capacity.
+    pub fn layout_into(&self, viewport: Vec2, out: &mut Vec<UiCommand>) {
+        out.clear();
+        self.layout_into_with_interactive(viewport, out, &mut Vec::new());
+    }
+
     /// Lays the tree out once, returning draw commands and interactive rects
     /// in draw order.
     fn layout_with_interactive(&self, viewport: Vec2) -> (Vec<UiCommand>, Vec<Rect>) {
         let mut commands = Vec::new();
         let mut interactive = Vec::new();
+        self.layout_into_with_interactive(viewport, &mut commands, &mut interactive);
+        (commands, interactive)
+    }
+
+    fn layout_into_with_interactive(
+        &self,
+        viewport: Vec2,
+        commands: &mut Vec<UiCommand>,
+        interactive: &mut Vec<Rect>,
+    ) {
         let size = self.root.measure(viewport);
         let rect = anchored_rect(viewport, self.anchor, self.offset, size);
-        place(&self.root, rect, &mut commands, &mut interactive);
-        (commands, interactive)
+        place(&self.root, rect, commands, interactive);
     }
 
     /// Rects of the interactive widgets in draw order.
@@ -415,6 +804,11 @@ impl UiTree {
     /// whether to act.
     pub fn interactive_rects(&self, viewport: Vec2) -> Vec<Rect> {
         self.layout_with_interactive(viewport).1
+    }
+
+    /// Focus navigation over this tree's interactive widgets.
+    pub fn focus_tree(&self, viewport: Vec2) -> FocusTree {
+        FocusTree::from_rects(self.interactive_rects(viewport))
     }
 
     /// Returns the rect of the top-most interactive widget containing `point`.
@@ -676,6 +1070,813 @@ impl FocusState {
             FocusKey::Down | FocusKey::Right => self.focus_next(),
             FocusKey::Activate => {}
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focus over a widget tree
+// ---------------------------------------------------------------------------
+
+/// Stable identity of a focusable node, used to remember focus across tree
+/// rebuilds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FocusId(pub String);
+
+impl FocusId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+}
+
+impl From<&str> for FocusId {
+    fn from(id: &str) -> Self {
+        Self(id.to_string())
+    }
+}
+
+/// One node of a focus tree.
+///
+/// A node without children is focusable; a node with children is a group (a
+/// panel, a page, a list) whose leaves are visited in draw order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FocusNode {
+    pub id: FocusId,
+    pub rect: Rect,
+    pub children: Vec<FocusNode>,
+}
+
+impl FocusNode {
+    pub fn leaf(id: impl Into<String>, rect: Rect) -> Self {
+        Self {
+            id: FocusId::new(id),
+            rect,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn group(id: impl Into<String>, rect: Rect, children: Vec<FocusNode>) -> Self {
+        Self {
+            id: FocusId::new(id),
+            rect,
+            children,
+        }
+    }
+
+    /// Leaves in draw order.
+    fn flatten<'a>(&'a self, out: &mut Vec<&'a FocusNode>) {
+        if self.children.is_empty() {
+            out.push(self);
+        } else {
+            for child in &self.children {
+                child.flatten(out);
+            }
+        }
+    }
+}
+
+fn rect_center(rect: Rect) -> Vec2 {
+    Vec2::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+}
+
+/// Picks the best candidate in `direction` from `origin`.
+///
+/// Candidates ahead of the origin win by `primary + 2 * perpendicular` (so a
+/// straight line beats a diagonal). With nothing ahead the navigation wraps:
+/// the farthest node behind is chosen, ties broken by the perpendicular
+/// distance, which lands on the opposite edge of the layout.
+fn directional_pick(
+    origin: Vec2,
+    candidates: &[(FocusId, Vec2)],
+    direction: Vec2,
+) -> Option<FocusId> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut ahead: Option<(FocusId, f32)> = None;
+    for (id, center) in candidates {
+        let delta = *center - origin;
+        let primary = delta.x * direction.x + delta.y * direction.y;
+        if primary <= 0.5 {
+            continue;
+        }
+        let perpendicular = (delta.x * direction.y - delta.y * direction.x).abs();
+        let score = primary + perpendicular * 2.0;
+        let better = match &ahead {
+            None => true,
+            Some((_, best)) => score < *best,
+        };
+        if better {
+            ahead = Some((id.clone(), score));
+        }
+    }
+    if let Some((id, _)) = ahead {
+        return Some(id);
+    }
+    let mut wrapped: Option<(FocusId, f32, f32)> = None;
+    for (id, center) in candidates {
+        let delta = *center - origin;
+        let primary = delta.x * direction.x + delta.y * direction.y;
+        let perpendicular = (delta.x * direction.y - delta.y * direction.x).abs();
+        let better = match &wrapped {
+            None => true,
+            Some((_, best_primary, best_perpendicular)) => {
+                primary < *best_primary - 0.5
+                    || ((primary - *best_primary).abs() <= 0.5
+                        && perpendicular < *best_perpendicular)
+            }
+        };
+        if better {
+            wrapped = Some((id.clone(), primary, perpendicular));
+        }
+    }
+    wrapped.map(|(id, _, _)| id)
+}
+
+/// Spatial focus over an arbitrary widget tree.
+///
+/// Directional keys move to the geometrically nearest leaf and wrap around the
+/// layout edges. Focus is remembered by [`FocusId`], so rebuilding the tree
+/// (a menu page change, a list reorder) keeps the cursor on the same widget
+/// when it still exists and falls back to the nearest remaining rect.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FocusTree {
+    nodes: Vec<FocusNode>,
+    focused: Option<FocusId>,
+    /// Last focused rect, used to restore focus after a rebuild.
+    last_rect: Option<Rect>,
+}
+
+impl FocusTree {
+    /// Builds a tree and focuses its first leaf.
+    pub fn new(nodes: Vec<FocusNode>) -> Self {
+        let mut tree = Self {
+            nodes,
+            focused: None,
+            last_rect: None,
+        };
+        tree.restore_focus();
+        tree
+    }
+
+    /// Builds a flat focus tree from interactive rects, using stable
+    /// index-based ids.
+    pub fn from_rects(rects: Vec<Rect>) -> Self {
+        Self::new(
+            rects
+                .into_iter()
+                .enumerate()
+                .map(|(index, rect)| FocusNode::leaf(format!("rect{index}"), rect))
+                .collect(),
+        )
+    }
+
+    pub fn nodes(&self) -> &[FocusNode] {
+        &self.nodes
+    }
+
+    /// Every focusable leaf in draw order.
+    pub fn focusable_nodes(&self) -> Vec<&FocusNode> {
+        let mut leaves = Vec::new();
+        for node in &self.nodes {
+            node.flatten(&mut leaves);
+        }
+        leaves
+    }
+
+    pub fn focused_id(&self) -> Option<&FocusId> {
+        self.focused.as_ref()
+    }
+
+    pub fn focused_rect(&self) -> Option<Rect> {
+        let id = self.focused.as_ref()?;
+        self.focusable_nodes()
+            .into_iter()
+            .find(|node| &node.id == id)
+            .map(|node| node.rect)
+    }
+
+    /// Replaces the geometry while remembering the focused widget.
+    pub fn set_nodes(&mut self, nodes: Vec<FocusNode>) {
+        self.nodes = nodes;
+        self.restore_focus();
+    }
+
+    /// Focuses the node with `id`; returns false when no such leaf exists.
+    pub fn focus(&mut self, id: &str) -> bool {
+        let found = self
+            .focusable_nodes()
+            .into_iter()
+            .find(|node| node.id.0 == id)
+            .map(|node| (node.id.clone(), node.rect));
+        match found {
+            Some((id, rect)) => {
+                self.focused = Some(id);
+                self.last_rect = Some(rect);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Moves focus for a directional key; returns whether it changed.
+    /// Activate never moves focus here.
+    pub fn handle_key(&mut self, key: FocusKey) -> bool {
+        let direction = match key {
+            FocusKey::Up => Vec2::new(0.0, -1.0),
+            FocusKey::Down => Vec2::new(0.0, 1.0),
+            FocusKey::Left => Vec2::new(-1.0, 0.0),
+            FocusKey::Right => Vec2::new(1.0, 0.0),
+            FocusKey::Activate => return false,
+        };
+        let Some(current) = self.focused_rect() else {
+            return false;
+        };
+        let origin = rect_center(current);
+        let current_id = self.focused.clone();
+        let candidates: Vec<(FocusId, Vec2)> = self
+            .focusable_nodes()
+            .into_iter()
+            .filter(|node| Some(&node.id) != current_id.as_ref())
+            .map(|node| (node.id.clone(), rect_center(node.rect)))
+            .collect();
+        let Some(next) = directional_pick(origin, &candidates, direction) else {
+            return false;
+        };
+        let next_rect = self
+            .focusable_nodes()
+            .into_iter()
+            .find(|node| node.id == next)
+            .map(|node| node.rect);
+        self.focused = Some(next);
+        self.last_rect = next_rect;
+        true
+    }
+
+    /// Keeps the focused id when it survives a rebuild, otherwise focuses the
+    /// leaf nearest to the last focused rect (or the first leaf).
+    fn restore_focus(&mut self) {
+        let kept = self
+            .focused
+            .as_ref()
+            .and_then(|id| self.focusable_nodes().into_iter().find(|node| &node.id == id))
+            .map(|node| node.rect);
+        if let Some(rect) = kept {
+            self.last_rect = Some(rect);
+            return;
+        }
+        let next = match self.last_rect {
+            Some(rect) => self.nearest(rect),
+            None => self.focusable_nodes().first().map(|node| node.id.clone()),
+        };
+        self.focused = next;
+        self.last_rect = self.focused_rect();
+    }
+
+    fn nearest(&self, rect: Rect) -> Option<FocusId> {
+        let center = rect_center(rect);
+        self.focusable_nodes()
+            .into_iter()
+            .min_by(|a, b| {
+                let da = (rect_center(a.rect) - center).length();
+                let db = (rect_center(b.rect) - center).length();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|node| node.id.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scrolling lists
+// ---------------------------------------------------------------------------
+
+/// A navigation key a [`ScrollList`] understands.
+///
+/// Gamepad d-pad and stick input map onto the same keys through
+/// [`scroll_key_from_axis`], so one handler serves keyboard and controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// Maps a vertical stick/d-pad axis (-1 up ..= 1 down) to a scroll key.
+pub fn scroll_key_from_axis(axis: f32, deadzone: f32) -> Option<ScrollKey> {
+    let deadzone = deadzone.max(0.0);
+    if axis < -deadzone {
+        Some(ScrollKey::Up)
+    } else if axis > deadzone {
+        Some(ScrollKey::Down)
+    } else {
+        None
+    }
+}
+
+/// Scrollbar geometry derived from a [`ScrollList`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarState {
+    pub track: Rect,
+    pub thumb: Rect,
+    /// Share of the content visible at once, 0..=1.
+    pub visible_fraction: f32,
+    /// Scroll position as a 0..=1 fraction of the maximum offset.
+    pub position: f32,
+}
+
+/// Colours for a scrollbar drawn next to a list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarStyle {
+    pub track: Rect,
+    pub track_color: [f32; 4],
+    pub thumb_color: [f32; 4],
+}
+
+/// Selection and scroll offset for a vertical list of fixed-height items.
+///
+/// The offset is always kept inside `0..=max_offset`, so it can never show
+/// empty space past either end of the content. Navigation wraps at both ends
+/// and keeps the selected item scrolled into view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollList {
+    pub item_height: f32,
+    pub viewport_height: f32,
+    pub item_count: usize,
+    offset: f32,
+    selected: usize,
+}
+
+impl ScrollList {
+    pub fn new(item_height: f32, viewport_height: f32, item_count: usize) -> Self {
+        Self {
+            item_height: item_height.max(0.0),
+            viewport_height: viewport_height.max(0.0),
+            item_count,
+            offset: 0.0,
+            selected: 0,
+        }
+    }
+
+    pub fn offset(&self) -> f32 {
+        self.offset
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn content_height(&self) -> f32 {
+        self.item_count as f32 * self.item_height
+    }
+
+    /// Largest legal offset: the content height minus the viewport (never
+    /// negative, so a short list does not scroll at all).
+    pub fn max_offset(&self) -> f32 {
+        (self.content_height() - self.viewport_height).max(0.0)
+    }
+
+    /// Clamps the current offset after the item count or viewport changed.
+    pub fn clamp_offset(&mut self) {
+        self.set_offset(self.offset);
+    }
+
+    /// Sets the offset, clamped to `0..=max_offset`; non-finite values are
+    /// ignored.
+    pub fn set_offset(&mut self, offset: f32) {
+        if offset.is_finite() {
+            self.offset = offset.clamp(0.0, self.max_offset());
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta: f32) {
+        self.set_offset(self.offset + delta);
+    }
+
+    /// Item indices that intersect the viewport, in order.
+    pub fn visible_range(&self) -> std::ops::Range<usize> {
+        if self.item_count == 0 || self.item_height <= 0.0 || self.viewport_height <= 0.0 {
+            return 0..0;
+        }
+        let first = ((self.offset / self.item_height).floor().max(0.0) as usize)
+            .min(self.item_count);
+        let last = ((self.offset + self.viewport_height) / self.item_height).ceil() as usize;
+        first..last.clamp(first, self.item_count)
+    }
+
+    /// Full rect of `index` inside `list_rect`, or `None` when the item is
+    /// completely outside the viewport.
+    ///
+    /// Partially visible items keep their full rect; draw them under a
+    /// [`clip_commands`] region so they never bleed past the viewport.
+    pub fn item_rect(&self, index: usize, list_rect: Rect) -> Option<Rect> {
+        if index >= self.item_count || self.item_height <= 0.0 {
+            return None;
+        }
+        let y = list_rect.y + index as f32 * self.item_height - self.offset;
+        if y + self.item_height <= list_rect.y || y >= list_rect.y + list_rect.h {
+            return None;
+        }
+        Some(Rect::new(list_rect.x, y, list_rect.w, self.item_height))
+    }
+
+    /// Scrolls the minimum amount that brings `index` fully into view.
+    pub fn ensure_visible(&mut self, index: usize) {
+        if index >= self.item_count || self.item_height <= 0.0 {
+            return;
+        }
+        let top = index as f32 * self.item_height;
+        let bottom = top + self.item_height;
+        if top < self.offset {
+            self.set_offset(top);
+        } else if bottom > self.offset + self.viewport_height {
+            self.set_offset(bottom - self.viewport_height);
+        }
+    }
+
+    /// Selects `index` (clamped), scrolls it into view and reports whether the
+    /// selection changed.
+    pub fn select(&mut self, index: usize) -> bool {
+        let index = index.min(self.item_count.saturating_sub(1));
+        let changed = index != self.selected;
+        self.selected = index;
+        self.ensure_visible(index);
+        changed
+    }
+
+    /// Moves to the next item, wrapping past the last one.
+    pub fn select_next(&mut self) -> bool {
+        if self.item_count == 0 {
+            return false;
+        }
+        self.select((self.selected + 1) % self.item_count)
+    }
+
+    /// Moves to the previous item, wrapping before the first one.
+    pub fn select_previous(&mut self) -> bool {
+        if self.item_count == 0 {
+            return false;
+        }
+        self.select((self.selected + self.item_count - 1) % self.item_count)
+    }
+
+    /// Items a page jump moves by (at least one).
+    pub fn page(&self) -> usize {
+        if self.item_height <= 0.0 {
+            return 1;
+        }
+        ((self.viewport_height / self.item_height).floor() as usize).max(1)
+    }
+
+    /// Applies one navigation key; returns whether selection or offset
+    /// changed.
+    pub fn handle_key(&mut self, key: ScrollKey) -> bool {
+        let before = (self.selected, self.offset.to_bits());
+        match key {
+            ScrollKey::Up => {
+                self.select_previous();
+            }
+            ScrollKey::Down => {
+                self.select_next();
+            }
+            ScrollKey::PageUp => {
+                let target = self.selected.saturating_sub(self.page());
+                self.select(target);
+            }
+            ScrollKey::PageDown => {
+                let target = (self.selected + self.page())
+                    .min(self.item_count.saturating_sub(1));
+                self.select(target);
+            }
+            ScrollKey::Home => {
+                self.select(0);
+            }
+            ScrollKey::End => {
+                self.select(self.item_count.saturating_sub(1));
+            }
+        }
+        before != (self.selected, self.offset.to_bits())
+    }
+
+    /// Scrollbar geometry for `track`.
+    pub fn scrollbar(&self, track: Rect) -> ScrollbarState {
+        let content = self.content_height();
+        let visible_fraction = if content > 0.0 {
+            (self.viewport_height / content).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let max_offset = self.max_offset();
+        let position = if max_offset > 0.0 {
+            self.offset / max_offset
+        } else {
+            0.0
+        };
+        let thumb_height = (track.h * visible_fraction).max(8.0_f32.min(track.h));
+        let thumb_y = track.y + (track.h - thumb_height) * position;
+        ScrollbarState {
+            track,
+            thumb: Rect::new(track.x, thumb_y, track.w, thumb_height),
+            visible_fraction,
+            position,
+        }
+    }
+
+    /// Flattens the visible items through `item` into clipped draw commands,
+    /// followed by the scrollbar when a style is given.
+    ///
+    /// `item` receives the item index, its full rect and whether it is
+    /// selected. Rectangles are clipped to `list_rect`; text that would cross
+    /// the edge is culled by [`clip_commands`].
+    pub fn commands(
+        &self,
+        list_rect: Rect,
+        scrollbar: Option<ScrollbarStyle>,
+        mut item: impl FnMut(usize, Rect, bool) -> Vec<UiCommand>,
+    ) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        for index in self.visible_range() {
+            let Some(rect) = self.item_rect(index, list_rect) else {
+                continue;
+            };
+            let mut row = item(index, rect, index == self.selected);
+            clip_commands(&mut row, list_rect);
+            commands.extend(row);
+        }
+        if let Some(style) = scrollbar {
+            let bar = self.scrollbar(style.track);
+            commands.push(UiCommand::Rect {
+                rect: bar.track,
+                color: style.track_color,
+            });
+            commands.push(UiCommand::Rect {
+                rect: bar.thumb,
+                color: style.thumb_color,
+            });
+        }
+        commands
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data binding
+// ---------------------------------------------------------------------------
+
+/// A live value a bound widget can show.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundValue {
+    Text(String),
+    Fraction(f32),
+}
+
+/// A widget slot bound to a value callback.
+///
+/// `path` is the chain of child indices from the tree root (through panels),
+/// so a binding survives tree rebuilds as long as the shape is stable.
+pub struct Binding {
+    path: Vec<usize>,
+    callback: Box<dyn FnMut() -> BoundValue>,
+    last: Option<BoundValue>,
+}
+
+impl std::fmt::Debug for Binding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Binding")
+            .field("path", &self.path)
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Refreshes bound widgets from their callbacks once per frame.
+///
+/// ```ignore
+/// bindings.bind_text([0, 1], move || format!("{} CREDITS", player.money()));
+/// bindings.refresh(&mut screen.tree.root);
+/// ```
+#[derive(Debug, Default)]
+pub struct BindingSet {
+    bindings: Vec<Binding>,
+}
+
+impl BindingSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.bindings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    /// Binds the label (or row value) at `path` to a text callback.
+    pub fn bind_text(
+        &mut self,
+        path: impl Into<Vec<usize>>,
+        mut callback: impl FnMut() -> String + 'static,
+    ) {
+        self.bindings.push(Binding {
+            path: path.into(),
+            callback: Box::new(move || BoundValue::Text(callback())),
+            last: None,
+        });
+    }
+
+    /// Binds the bar at `path` to a fraction callback; values are clamped to
+    /// 0..=1 when applied.
+    pub fn bind_fraction(
+        &mut self,
+        path: impl Into<Vec<usize>>,
+        mut callback: impl FnMut() -> f32 + 'static,
+    ) {
+        self.bindings.push(Binding {
+            path: path.into(),
+            callback: Box::new(move || BoundValue::Fraction(callback())),
+            last: None,
+        });
+    }
+
+    /// Refreshes every binding into `root`, returning how many widgets
+    /// changed. A callback whose value did not change is not re-applied.
+    pub fn refresh(&mut self, root: &mut Widget) -> usize {
+        let mut changed = 0;
+        for binding in &mut self.bindings {
+            let value = (binding.callback)();
+            if binding.last.as_ref() == Some(&value) {
+                continue;
+            }
+            if apply_bound_value(root, &binding.path, &value) {
+                binding.last = Some(value);
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// Reapplies every binding even when its callback value is unchanged;
+    /// use after replacing the widget tree. Returns how many bindings were
+    /// applied.
+    pub fn refresh_all(&mut self, root: &mut Widget) -> usize {
+        let mut applied = 0;
+        for binding in &mut self.bindings {
+            let value = (binding.callback)();
+            if apply_bound_value(root, &binding.path, &value) {
+                binding.last = Some(value);
+                applied += 1;
+            }
+        }
+        applied
+    }
+}
+
+/// Writes `value` into the target widget; returns whether the target accepted
+/// it (whether or not the stored value changed).
+fn apply_bound_value(root: &mut Widget, path: &[usize], value: &BoundValue) -> bool {
+    let mut node = root;
+    for &index in path {
+        let child = match node {
+            Widget::Panel { children, .. } => children.get_mut(index),
+            _ => None,
+        };
+        let Some(child) = child else {
+            return false;
+        };
+        node = child;
+    }
+    match (node, value) {
+        (Widget::Label { text, .. }, BoundValue::Text(new)) => {
+            *text = new.clone();
+            true
+        }
+        (Widget::Row { value: text, .. }, BoundValue::Text(new)) => {
+            *text = new.clone();
+            true
+        }
+        (Widget::Bar { fraction, .. }, BoundValue::Fraction(new)) => {
+            if !new.is_finite() {
+                return false;
+            }
+            *fraction = new.clamp(0.0, 1.0);
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tooltips
+// ---------------------------------------------------------------------------
+
+/// A tooltip / popover anchored to a focused row.
+///
+/// It prefers the space below the anchor, flips above when that would leave
+/// the viewport and is clamped inside the viewport on both axes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tooltip {
+    pub title: String,
+    pub body: String,
+    pub width: f32,
+    pub padding: f32,
+    /// Space between the anchor and the popover.
+    pub gap: f32,
+    pub background: [f32; 4],
+    pub border: [f32; 4],
+    pub title_color: [f32; 4],
+    pub body_color: [f32; 4],
+}
+
+impl Tooltip {
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            width: 240.0,
+            padding: 10.0,
+            gap: 8.0,
+            background: [0.03, 0.035, 0.045, 0.94],
+            border: [0.94, 0.78, 0.32, 1.0],
+            title_color: [0.94, 0.78, 0.32, 1.0],
+            body_color: [0.88, 0.90, 0.92, 1.0],
+        }
+    }
+
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = width.max(0.0);
+        self
+    }
+
+    pub fn inner_width(&self) -> f32 {
+        (self.width - self.padding * 2.0).max(0.0)
+    }
+
+    /// Total height: title line, gap and the wrapped body lines.
+    pub fn height(&self) -> f32 {
+        let lines = wrap_text(&self.body, 1.0, self.inner_width()).len();
+        self.padding * 2.0 + hud::CHAR_H + 4.0 + lines as f32 * hud::CHAR_H
+    }
+
+    /// Places the tooltip next to `anchor` inside `viewport`.
+    pub fn rect_for(&self, anchor: Rect, viewport: Vec2) -> Rect {
+        let height = self.height();
+        let width = self.width.min(viewport.x.max(0.0));
+        let x = (anchor.x + (anchor.w - width) * 0.5)
+            .clamp(0.0, (viewport.x - width).max(0.0));
+        let below = anchor.y + anchor.h + self.gap;
+        let above = anchor.y - self.gap - height;
+        let y = if below + height <= viewport.y {
+            below
+        } else if above >= 0.0 {
+            above
+        } else {
+            below.clamp(0.0, (viewport.y - height).max(0.0))
+        };
+        Rect::new(x, y, width, height)
+    }
+
+    /// The tooltip as a retained tree, anchored at its computed rect.
+    pub fn tree(&self, anchor: Rect, viewport: Vec2) -> UiTree {
+        let rect = self.rect_for(anchor, viewport);
+        let panel = Widget::Panel {
+            color: self.background,
+            accent: Some(self.border),
+            size: Some(rect.size()),
+            layout: StackLayout {
+                direction: Direction::Column,
+                gap: 4.0,
+                padding: self.padding,
+                align: Align::Start,
+            },
+            children: vec![
+                Widget::Label {
+                    text: self.title.clone(),
+                    scale: 1.2,
+                    color: self.title_color,
+                },
+                Widget::Paragraph {
+                    text: self.body.clone(),
+                    scale: 1.0,
+                    color: self.body_color,
+                    max_width: self.inner_width(),
+                },
+            ],
+        };
+        UiTree::new(panel).with_anchor(Anchor::TopLeft, Vec2::new(rect.x, rect.y))
+    }
+
+    /// Flattened draw commands for the tooltip.
+    pub fn commands(&self, anchor: Rect, viewport: Vec2) -> Vec<UiCommand> {
+        self.tree(anchor, viewport).layout(viewport)
+    }
+
+    /// Anchors the tooltip to the focused row of a flat focus state.
+    pub fn rect_for_focus(&self, focus: &FocusState, viewport: Vec2) -> Option<Rect> {
+        focus
+            .focused_rect()
+            .map(|anchor| self.rect_for(anchor, viewport))
     }
 }
 
@@ -1290,15 +2491,109 @@ pub fn hud_trees_for_viewport(h: &HudPanels, viewport: Vec2) -> Vec<UiTree> {
     ]
 }
 
+/// Cheap fingerprint of everything that shapes the retained HUD trees.
+///
+/// Strings are reduced to `(length, hash)` and floats to their bit patterns,
+/// so building a key allocates nothing while still changing whenever the
+/// visible output would.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HudPanelsKey {
+    objective: (usize, u64),
+    objective_sub: Option<(usize, u64)>,
+    money: u32,
+    money_required: u32,
+    health: u32,
+    max_health: u32,
+    weapon: (usize, u64),
+    ammo: u32,
+    magazine: u32,
+    wanted: u32,
+    cops_remaining: u32,
+    viewport_x: u32,
+    viewport_y: u32,
+}
+
+fn text_key(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    (text.len(), hasher.finish())
+}
+
+impl HudPanelsKey {
+    /// Fingerprints the panel data for `viewport`.
+    pub fn new(h: &HudPanels, viewport: Vec2) -> Self {
+        Self {
+            objective: text_key(&h.objective),
+            objective_sub: h.objective_sub.as_deref().map(text_key),
+            money: h.money,
+            money_required: h.money_required,
+            health: h.health.to_bits(),
+            max_health: h.max_health.to_bits(),
+            weapon: text_key(&h.weapon),
+            ammo: h.ammo,
+            magazine: h.magazine,
+            wanted: h.wanted,
+            cops_remaining: h.cops_remaining,
+            viewport_x: viewport.x.to_bits(),
+            viewport_y: viewport.y.to_bits(),
+        }
+    }
+}
+
+/// Caches the retained HUD trees between frames.
+///
+/// [`Self::trees`] rebuilds the widget trees only when the panel data or the
+/// viewport changes, so a steady HUD skips the ~15 widget allocations and the
+/// `format!` calls entirely. Pair it with [`layout_trees_into`] to also reuse
+/// the command buffer.
+#[derive(Debug, Default)]
+pub struct HudTreeCache {
+    key: Option<HudPanelsKey>,
+    trees: Vec<UiTree>,
+}
+
+impl HudTreeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the cached trees already match `h` and `viewport`.
+    pub fn is_cached(&self, h: &HudPanels, viewport: Vec2) -> bool {
+        self.key == Some(HudPanelsKey::new(h, viewport))
+    }
+
+    /// The HUD trees for `h`, rebuilding only when the inputs changed.
+    pub fn trees(&mut self, h: &HudPanels, viewport: Vec2) -> &[UiTree] {
+        let key = HudPanelsKey::new(h, viewport);
+        if self.key != Some(key) {
+            self.trees = hud_trees_for_viewport(h, viewport);
+            self.key = Some(key);
+        }
+        &self.trees
+    }
+
+    /// Forces the next [`Self::trees`] call to rebuild.
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+}
+
+/// Lays out several trees into one reused command buffer (cleared first).
+pub fn layout_trees_into(trees: &[UiTree], viewport: Vec2, commands: &mut Vec<UiCommand>) {
+    commands.clear();
+    for tree in trees {
+        tree.layout_into_with_interactive(viewport, commands, &mut Vec::new());
+    }
+}
+
 /// Lays out several trees and draws them in one 2D pass.
 ///
 /// # Safety
 /// Requires a current GL context; the caller owns the window lifetime.
 pub unsafe fn draw_trees(trees: &[UiTree], viewport: Vec2) {
     let mut commands = Vec::new();
-    for tree in trees {
-        commands.extend(tree.layout(viewport));
-    }
+    layout_trees_into(trees, viewport, &mut commands);
     draw_commands(&commands, viewport);
 }
 
@@ -3021,5 +4316,648 @@ mod tests {
         assert_eq!(empty.page_index(), 0);
         assert_eq!(empty.selected(), 0);
         assert_eq!(empty.row_count(), 0);
+    }
+
+    // -- Tweens and transforms --------------------------------------------
+
+    #[test]
+    fn easing_curves_hit_exact_endpoints_and_clamp() {
+        for easing in [
+            Easing::Linear,
+            Easing::Smoothstep,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+        ] {
+            assert_eq!(easing.apply(0.0), 0.0, "{easing:?}");
+            assert_eq!(easing.apply(1.0), 1.0, "{easing:?}");
+            assert_eq!(easing.apply(-1.0), 0.0, "{easing:?}");
+            assert_eq!(easing.apply(2.0), 1.0, "{easing:?}");
+            let mid = easing.apply(0.5);
+            assert!((0.0..=1.0).contains(&mid), "{easing:?} -> {mid}");
+        }
+        assert_eq!(Easing::Linear.apply(0.25), 0.25);
+        assert_eq!(Easing::EaseIn.apply(0.5), 0.25);
+        assert_eq!(Easing::EaseOut.apply(0.5), 0.75);
+        assert_eq!(Easing::EaseInOut.apply(0.5), 0.5);
+    }
+
+    #[test]
+    fn tween_endpoints_retarget_and_ignore_negative_dt() {
+        let mut tween = Tween::new(10.0, 20.0, 1.0, Easing::Linear);
+        assert_eq!(tween.value(), 10.0);
+        tween.advance(0.5);
+        assert!((tween.value() - 15.0).abs() < 1e-6);
+        tween.advance(10.0);
+        assert_eq!(tween.value(), 20.0, "the end is exact and never overshot");
+        assert!(tween.is_done());
+
+        tween.retarget(0.0, 1.0);
+        assert_eq!(tween.value(), 20.0, "retarget starts at the current value");
+        tween.advance(1.0);
+        assert_eq!(tween.value(), 0.0);
+
+        let mut back = Tween::new(0.0, 1.0, 1.0, Easing::Linear);
+        back.advance(0.25);
+        let before = back.value();
+        back.advance(-1.0);
+        assert_eq!(back.value(), before, "negative dt never moves backwards");
+    }
+
+    #[test]
+    fn widget_tween_animates_offset_opacity_and_scale() {
+        let spec = TweenSpec {
+            offset: (Vec2::new(10.0, -4.0), Vec2::ZERO),
+            opacity: (1.0, 0.0),
+            scale: (1.0, 0.5),
+            duration: 1.0,
+            easing: Easing::Linear,
+        };
+        let mut tween = WidgetTween::new(spec);
+        assert_eq!(tween.offset(), Vec2::new(10.0, -4.0));
+        assert_eq!(tween.opacity(), 1.0);
+        assert_eq!(tween.scale(), 1.0);
+        tween.advance(0.5);
+        assert!((tween.offset().x - 5.0).abs() < 1e-6);
+        assert!((tween.offset().y + 2.0).abs() < 1e-6);
+        assert!((tween.opacity() - 0.5).abs() < 1e-6);
+        assert!((tween.scale() - 0.75).abs() < 1e-6);
+        tween.advance(1.0);
+        assert_eq!(tween.offset(), Vec2::ZERO);
+        assert_eq!(tween.opacity(), 0.0);
+        assert_eq!(tween.scale(), 0.5);
+        assert!(tween.is_done());
+
+        // Out-of-range endpoints are clamped on read.
+        let mut overshoot = WidgetTween::new(TweenSpec {
+            opacity: (1.0, 2.0),
+            scale: (1.0, -3.0),
+            duration: 0.0,
+            ..TweenSpec::default()
+        });
+        overshoot.advance(0.0);
+        assert_eq!(overshoot.opacity(), 1.0);
+        assert_eq!(overshoot.scale(), 0.0);
+    }
+
+    #[test]
+    fn command_transform_moves_scales_and_fades_commands() {
+        let mut commands = vec![
+            UiCommand::Rect {
+                rect: Rect::new(10.0, 20.0, 100.0, 50.0),
+                color: [1.0; 4],
+            },
+            UiCommand::Text {
+                text: "A".into(),
+                position: Vec2::new(10.0, 20.0),
+                scale: 1.0,
+                color: [1.0; 4],
+            },
+        ];
+        let transform = CommandTransform {
+            offset: Vec2::new(5.0, 5.0),
+            opacity: 0.5,
+            scale: 2.0,
+            pivot: Vec2::new(10.0, 20.0),
+        };
+        transform.apply(&mut commands);
+        match &commands[0] {
+            UiCommand::Rect { rect, color } => {
+                assert_eq!(*rect, Rect::new(15.0, 25.0, 200.0, 100.0));
+                assert_eq!(color[3], 0.5);
+            }
+            other => panic!("expected a rect, got {other:?}"),
+        }
+        match &commands[1] {
+            UiCommand::Text {
+                position, scale, ..
+            } => {
+                assert_eq!(*position, Vec2::new(15.0, 25.0));
+                assert_eq!(*scale, 2.0);
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+
+        // Identity leaves commands untouched.
+        let original = commands.clone();
+        CommandTransform::identity().apply(&mut commands);
+        assert_eq!(commands, original);
+    }
+
+    // -- Clipping ---------------------------------------------------------
+
+    #[test]
+    fn clip_rect_intersects_and_rejects_non_overlapping_rects() {
+        let clip = Rect::new(0.0, 0.0, 100.0, 50.0);
+        assert_eq!(
+            clip_rect(Rect::new(10.0, 10.0, 20.0, 20.0), clip),
+            Some(Rect::new(10.0, 10.0, 20.0, 20.0))
+        );
+        assert_eq!(
+            clip_rect(Rect::new(-10.0, -10.0, 30.0, 30.0), clip),
+            Some(Rect::new(0.0, 0.0, 20.0, 20.0))
+        );
+        assert_eq!(clip_rect(Rect::new(120.0, 0.0, 10.0, 10.0), clip), None);
+        assert_eq!(clip_rect(Rect::new(0.0, 60.0, 10.0, 10.0), clip), None);
+    }
+
+    #[test]
+    fn clip_commands_clamps_rects_and_culls_bleeding_text() {
+        let clip = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let mut commands = vec![
+            UiCommand::Rect {
+                rect: Rect::new(-5.0, -5.0, 20.0, 20.0),
+                color: [1.0; 4],
+            },
+            UiCommand::Rect {
+                rect: Rect::new(200.0, 0.0, 10.0, 10.0),
+                color: [1.0; 4],
+            },
+            UiCommand::Text {
+                text: "OK".into(),
+                position: Vec2::new(10.0, 10.0),
+                scale: 1.0,
+                color: [1.0; 4],
+            },
+            // Starts inside but its glyphs run past the right edge.
+            UiCommand::Text {
+                text: "BLEED".into(),
+                position: Vec2::new(95.0, 10.0),
+                scale: 1.0,
+                color: [1.0; 4],
+            },
+        ];
+        clip_commands(&mut commands, clip);
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        match &commands[0] {
+            UiCommand::Rect { rect, .. } => assert_eq!(*rect, Rect::new(0.0, 0.0, 15.0, 15.0)),
+            other => panic!("expected a rect, got {other:?}"),
+        }
+        assert!(matches!(&commands[1], UiCommand::Text { text, .. } if text == "OK"));
+    }
+
+    // -- Scrolling lists --------------------------------------------------
+
+    #[test]
+    fn scroll_list_clamps_the_offset_to_the_content() {
+        let mut list = ScrollList::new(20.0, 100.0, 30);
+        assert_eq!(list.content_height(), 600.0);
+        assert_eq!(list.max_offset(), 500.0);
+        list.scroll_by(1000.0);
+        assert_eq!(list.offset(), 500.0);
+        list.scroll_by(-1000.0);
+        assert_eq!(list.offset(), 0.0);
+        list.scroll_by(f32::NAN);
+        assert_eq!(list.offset(), 0.0, "non-finite deltas are ignored");
+
+        list.select(20);
+        assert_eq!(list.offset(), 320.0, "selection scrolls into view");
+        list.select(0);
+        assert_eq!(list.offset(), 0.0);
+
+        // Growing the viewport re-clamps on demand.
+        list.set_offset(500.0);
+        list.viewport_height = 600.0;
+        list.clamp_offset();
+        assert_eq!(list.offset(), 0.0);
+        assert_eq!(list.max_offset(), 0.0);
+    }
+
+    #[test]
+    fn scroll_list_keys_wrap_and_keep_the_selection_visible() {
+        let mut list = ScrollList::new(20.0, 100.0, 30);
+        assert_eq!(list.page(), 5);
+        assert!(list.handle_key(ScrollKey::Down));
+        assert_eq!(list.selected(), 1);
+        assert!(list.handle_key(ScrollKey::Up));
+        assert_eq!(list.selected(), 0);
+        assert!(list.handle_key(ScrollKey::Up));
+        assert_eq!(list.selected(), 29, "up wraps to the end");
+        assert_eq!(list.offset(), 500.0);
+        assert!(list.handle_key(ScrollKey::Down));
+        assert_eq!(list.selected(), 0, "down wraps to the start");
+        assert_eq!(list.offset(), 0.0);
+
+        assert!(list.handle_key(ScrollKey::PageDown));
+        assert_eq!(list.selected(), 5);
+        assert!(list.handle_key(ScrollKey::End));
+        assert_eq!(list.selected(), 29);
+        assert!(list.handle_key(ScrollKey::Home));
+        assert_eq!(list.selected(), 0);
+        assert_eq!(list.offset(), 0.0);
+
+        // An empty list ignores every key.
+        let mut empty = ScrollList::new(10.0, 50.0, 0);
+        for key in [
+            ScrollKey::Up,
+            ScrollKey::Down,
+            ScrollKey::PageUp,
+            ScrollKey::PageDown,
+            ScrollKey::Home,
+            ScrollKey::End,
+        ] {
+            assert!(!empty.handle_key(key));
+        }
+        assert_eq!(empty.selected(), 0);
+
+        assert_eq!(scroll_key_from_axis(-0.8, 0.3), Some(ScrollKey::Up));
+        assert_eq!(scroll_key_from_axis(0.1, 0.3), None);
+        assert_eq!(scroll_key_from_axis(0.9, 0.3), Some(ScrollKey::Down));
+    }
+
+    #[test]
+    fn scroll_list_visible_range_and_item_rects_follow_the_offset() {
+        let mut list = ScrollList::new(20.0, 50.0, 10);
+        list.set_offset(10.0);
+        let area = Rect::new(0.0, 0.0, 100.0, 50.0);
+        assert_eq!(list.visible_range(), 0..3);
+        assert_eq!(
+            list.item_rect(0, area),
+            Some(Rect::new(0.0, -10.0, 100.0, 20.0))
+        );
+        assert_eq!(
+            list.item_rect(1, area),
+            Some(Rect::new(0.0, 10.0, 100.0, 20.0))
+        );
+        assert_eq!(list.item_rect(3, area), None, "starts at the bottom edge");
+        assert_eq!(list.item_rect(9, area), None);
+        assert_eq!(list.item_rect(10, area), None, "out of range");
+    }
+
+    #[test]
+    fn scroll_list_commands_clip_items_and_draw_the_scrollbar() {
+        let mut list = ScrollList::new(20.0, 50.0, 10);
+        list.set_offset(10.0);
+        let area = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let style = ScrollbarStyle {
+            track: Rect::new(94.0, 0.0, 6.0, 50.0),
+            track_color: [0.1, 0.1, 0.1, 1.0],
+            thumb_color: [0.9, 0.9, 0.9, 1.0],
+        };
+        let commands = list.commands(area, Some(style), |index, rect, selected| {
+            vec![
+                UiCommand::Rect {
+                    rect,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                },
+                UiCommand::Text {
+                    text: format!("ITEM {index}"),
+                    position: Vec2::new(rect.x + 2.0, rect.y + 2.0),
+                    scale: 1.0,
+                    color: if selected { [1.0; 4] } else { [0.5; 4] },
+                },
+            ]
+        });
+        let texts: Vec<String> = commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        // Item 0 is half above the viewport: its rect is clamped, its text is
+        // culled instead of bleeding over the edge.
+        assert_eq!(texts, vec!["ITEM 1".to_string(), "ITEM 2".to_string()]);
+        let rects: Vec<Rect> = commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Rect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 5, "3 item rects + track + thumb");
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 100.0, 10.0));
+        assert_eq!(rects[3], style.track);
+    }
+
+    #[test]
+    fn scrollbar_state_tracks_the_offset_and_visible_fraction() {
+        let track = Rect::new(0.0, 0.0, 8.0, 100.0);
+        let mut list = ScrollList::new(20.0, 100.0, 30);
+        let top = list.scrollbar(track);
+        assert_eq!(top.position, 0.0);
+        assert!((top.visible_fraction - 1.0 / 6.0).abs() < 1e-6);
+        assert!((top.thumb.h - 100.0 / 6.0).abs() < 1e-4);
+
+        list.set_offset(250.0);
+        let half = list.scrollbar(track);
+        assert!((half.position - 0.5).abs() < 1e-6);
+        assert!((half.thumb.y - (track.h - half.thumb.h) * 0.5).abs() < 1e-4);
+
+        list.set_offset(500.0);
+        let bottom = list.scrollbar(track);
+        assert!((bottom.position - 1.0).abs() < 1e-6);
+        assert!((bottom.thumb.y + bottom.thumb.h - track.h).abs() < 1e-4);
+
+        // A short list fills the track.
+        let short = ScrollList::new(20.0, 100.0, 2).scrollbar(track);
+        assert_eq!(short.thumb, track);
+        assert_eq!(short.visible_fraction, 1.0);
+    }
+
+    // -- Focus over a tree ------------------------------------------------
+
+    fn grid_focus_tree() -> FocusTree {
+        let mut nodes = Vec::new();
+        for row in 0..3 {
+            for col in 0..3 {
+                nodes.push(FocusNode::leaf(
+                    format!("r{row}c{col}"),
+                    Rect::new(col as f32 * 100.0, row as f32 * 100.0, 80.0, 40.0),
+                ));
+            }
+        }
+        FocusTree::new(nodes)
+    }
+
+    fn focused_id(tree: &FocusTree) -> Option<&str> {
+        tree.focused_id().map(|id| id.0.as_str())
+    }
+
+    #[test]
+    fn focus_tree_traverses_a_grid_and_wraps() {
+        let mut focus = grid_focus_tree();
+        assert_eq!(focused_id(&focus), Some("r0c0"));
+
+        assert!(focus.focus("r1c1"));
+        assert!(focus.handle_key(FocusKey::Down));
+        assert_eq!(focused_id(&focus), Some("r2c1"));
+        assert!(focus.handle_key(FocusKey::Down));
+        assert_eq!(focused_id(&focus), Some("r0c1"), "down wraps to the top");
+        assert!(focus.handle_key(FocusKey::Up));
+        assert_eq!(focused_id(&focus), Some("r2c1"), "up wraps to the bottom");
+
+        assert!(focus.focus("r1c2"));
+        assert!(focus.handle_key(FocusKey::Right));
+        assert_eq!(focused_id(&focus), Some("r1c0"), "right wraps to the left");
+        assert!(focus.handle_key(FocusKey::Left));
+        assert_eq!(focused_id(&focus), Some("r1c2"));
+
+        assert!(!focus.handle_key(FocusKey::Activate));
+        assert_eq!(focused_id(&focus), Some("r1c2"));
+        assert!(!focus.focus("missing"));
+    }
+
+    #[test]
+    fn focus_tree_remembers_focus_across_rebuilds() {
+        fn page(leaves: &[(&str, f32)]) -> Vec<FocusNode> {
+            vec![FocusNode::group(
+                "page",
+                Rect::new(0.0, 0.0, 400.0, 300.0),
+                leaves
+                    .iter()
+                    .map(|(id, y)| FocusNode::leaf(*id, Rect::new(0.0, *y, 100.0, 20.0)))
+                    .collect(),
+            )]
+        }
+        let mut focus = FocusTree::new(page(&[("a", 0.0), ("b", 40.0), ("c", 80.0)]));
+        assert_eq!(focused_id(&focus), Some("a"));
+        assert!(focus.focus("c"));
+
+        // c survives the rebuild: focus stays on it even though it moved.
+        focus.set_nodes(page(&[("a", 0.0), ("c", 200.0)]));
+        assert_eq!(focused_id(&focus), Some("c"));
+
+        // c is gone: the nearest leaf to its old rect wins.
+        focus.set_nodes(page(&[("a", 0.0), ("d", 210.0)]));
+        assert_eq!(focused_id(&focus), Some("d"));
+
+        // An empty tree clears focus without panicking.
+        focus.set_nodes(Vec::new());
+        assert_eq!(focus.focused_id(), None);
+        assert_eq!(focus.focused_rect(), None);
+        assert!(!focus.handle_key(FocusKey::Down));
+    }
+
+    #[test]
+    fn ui_tree_exposes_focus_over_its_menu_rows() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let tree = menu_model(3, 0).tree(viewport);
+        let rows = tree.interactive_rects(viewport);
+        let mut focus = tree.focus_tree(viewport);
+        assert_eq!(focus.focused_rect(), Some(rows[0]));
+        focus.handle_key(FocusKey::Down);
+        assert_eq!(focus.focused_rect(), Some(rows[1]));
+        focus.handle_key(FocusKey::Down);
+        focus.handle_key(FocusKey::Down);
+        assert_eq!(focus.focused_rect(), Some(rows[0]), "wraps past the last row");
+    }
+
+    // -- Data binding -----------------------------------------------------
+
+    #[test]
+    fn binding_set_refreshes_labels_and_bars_from_callbacks() {
+        let name = std::rc::Rc::new(std::cell::Cell::new(3u32));
+        let health = std::rc::Rc::new(std::cell::Cell::new(0.5f32));
+        let mut root = Widget::Panel {
+            color: [0.0; 4],
+            accent: None,
+            size: None,
+            layout: StackLayout::default(),
+            children: vec![
+                Widget::Label {
+                    text: "OLD".into(),
+                    scale: 1.0,
+                    color: [1.0; 4],
+                },
+                Widget::Bar {
+                    fraction: 0.0,
+                    fill: [1.0; 4],
+                    background: [0.0; 4],
+                    size: Vec2::new(10.0, 2.0),
+                },
+            ],
+        };
+        let mut bindings = BindingSet::new();
+        let name_source = name.clone();
+        bindings.bind_text([0], move || format!("COUNT {}", name_source.get()));
+        let health_source = health.clone();
+        bindings.bind_fraction([1], move || health_source.get());
+        assert_eq!(bindings.len(), 2);
+
+        assert_eq!(bindings.refresh(&mut root), 2);
+        match &root {
+            Widget::Panel { children, .. } => {
+                assert!(
+                    matches!(&children[0], Widget::Label { text, .. } if text == "COUNT 3")
+                );
+                assert!(matches!(&children[1], Widget::Bar { fraction, .. } if *fraction == 0.5));
+            }
+            other => panic!("expected a panel, got {other:?}"),
+        }
+
+        // Same values: nothing is re-applied.
+        assert_eq!(bindings.refresh(&mut root), 0);
+
+        name.set(4);
+        health.set(2.0);
+        assert_eq!(bindings.refresh(&mut root), 2);
+        match &root {
+            Widget::Panel { children, .. } => {
+                assert!(matches!(&children[0], Widget::Label { text, .. } if text == "COUNT 4"));
+                assert!(
+                    matches!(&children[1], Widget::Bar { fraction, .. } if *fraction == 1.0),
+                    "bar fractions clamp to 0..=1"
+                );
+            }
+            other => panic!("expected a panel, got {other:?}"),
+        }
+
+        // A missing path is reported as no change, not a panic.
+        let mut orphan = BindingSet::new();
+        orphan.bind_text([7, 9], || "X".to_string());
+        assert_eq!(orphan.refresh(&mut root), 0);
+
+        // refresh_all reapplies every binding, changed or not.
+        assert_eq!(bindings.refresh_all(&mut root), 2);
+    }
+
+    // -- Tooltips ---------------------------------------------------------
+
+    #[test]
+    fn tooltip_anchors_below_flips_above_and_clamps() {
+        let tooltip = Tooltip::new("TITLE", "BODY").with_width(200.0);
+        let viewport = Vec2::new(800.0, 600.0);
+        let anchor = Rect::new(300.0, 200.0, 120.0, 20.0);
+        let rect = tooltip.rect_for(anchor, viewport);
+        assert_eq!(rect.y, anchor.y + anchor.h + tooltip.gap);
+        assert_eq!(rect.x, anchor.x + (anchor.w - rect.w) * 0.5);
+        assert_eq!(rect.h, tooltip.height());
+
+        let low = Rect::new(300.0, 580.0, 120.0, 20.0);
+        let flipped = tooltip.rect_for(low, viewport);
+        assert_eq!(flipped.y, low.y - tooltip.gap - tooltip.height());
+
+        let right = Rect::new(790.0, 100.0, 10.0, 20.0);
+        let clamped = tooltip.rect_for(right, viewport);
+        assert_eq!(clamped.x + clamped.w, viewport.x);
+
+        let huge = Tooltip::new("T", "B").with_width(2000.0);
+        let squeezed = huge.rect_for(anchor, viewport);
+        assert_eq!(squeezed.w, viewport.x);
+        assert!(squeezed.y >= 0.0 && squeezed.y + squeezed.h <= viewport.y);
+    }
+
+    #[test]
+    fn tooltip_commands_draw_the_title_and_wrapped_body() {
+        let tooltip = Tooltip::new("HEALTH", "RESTORES HEALTH OVER TIME").with_width(160.0);
+        let commands = tooltip.commands(
+            Rect::new(10.0, 10.0, 100.0, 20.0),
+            Vec2::new(640.0, 480.0),
+        );
+        let texts: Vec<String> = commands
+            .into_iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. }
+                | UiCommand::TextRight { text, .. }
+                | UiCommand::TextCentered { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|text| text == "HEALTH"));
+        assert!(texts.iter().any(|text| text.contains("RESTORES")));
+        assert!(texts.len() > 2, "the body wraps: {texts:?}");
+    }
+
+    #[test]
+    fn tooltip_anchors_to_the_focused_row() {
+        let rows = vec![
+            Rect::new(0.0, 0.0, 100.0, 20.0),
+            Rect::new(0.0, 40.0, 100.0, 20.0),
+        ];
+        let mut focus = FocusState::new(rows.clone());
+        let tooltip = Tooltip::new("ROW", "DETAIL");
+        let viewport = Vec2::new(640.0, 480.0);
+        assert_eq!(
+            tooltip.rect_for_focus(&focus, viewport),
+            Some(tooltip.rect_for(rows[0], viewport))
+        );
+        focus.focus_next();
+        assert_eq!(
+            tooltip.rect_for_focus(&focus, viewport),
+            Some(tooltip.rect_for(rows[1], viewport))
+        );
+        assert_eq!(tooltip.rect_for_focus(&FocusState::default(), viewport), None);
+    }
+
+    // -- Command buffer reuse and HUD caching -----------------------------
+
+    #[test]
+    fn layout_into_reuses_the_buffer_and_matches_layout() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let tree = menu_model(3, 1).tree(viewport);
+        let expected = tree.layout(viewport);
+        let mut buffer = vec![UiCommand::Rect {
+            rect: Rect::new(1.0, 2.0, 3.0, 4.0),
+            color: [0.0; 4],
+        }];
+        tree.layout_into(viewport, &mut buffer);
+        assert_eq!(buffer, expected);
+        // A second call replaces, never appends.
+        tree.layout_into(viewport, &mut buffer);
+        assert_eq!(buffer, expected);
+
+        let other = menu_model(2, 0).tree(viewport);
+        let mut several = Vec::new();
+        layout_trees_into(&[tree, other.clone()], viewport, &mut several);
+        let mut manual = menu_model(3, 1).tree(viewport).layout(viewport);
+        manual.extend(other.layout(viewport));
+        assert_eq!(several, manual);
+    }
+
+    #[test]
+    fn hud_tree_cache_reuses_identical_trees_until_an_input_changes() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let panels = HudPanels {
+            objective: "PLANT THE C4".into(),
+            objective_sub: Some("REACH THE VAULT".into()),
+            money: 179_000,
+            money_required: 170_000,
+            health: 75.0,
+            max_health: 100.0,
+            weapon: "CARBINE".into(),
+            ammo: 120,
+            magazine: 24,
+            wanted: 3,
+            cops_remaining: 6,
+        };
+        let mut cache = HudTreeCache::new();
+        let fresh = hud_trees_for_viewport(&panels, viewport);
+        assert_eq!(cache.trees(&panels, viewport), fresh.as_slice());
+        assert!(cache.is_cached(&panels, viewport));
+
+        // Every visible input invalidates the cache.
+        let mutations: [fn(&mut HudPanels); 11] = [
+            |p| p.objective.push('!'),
+            |p| p.objective_sub = None,
+            |p| p.money += 1,
+            |p| p.money_required += 1,
+            |p| p.health += 0.5,
+            |p| p.max_health += 1.0,
+            |p| p.weapon = "PISTOL".into(),
+            |p| p.ammo += 1,
+            |p| p.magazine += 1,
+            |p| p.wanted += 1,
+            |p| p.cops_remaining += 1,
+        ];
+        for mutate in mutations {
+            let mut changed = panels.clone();
+            mutate(&mut changed);
+            assert!(!cache.is_cached(&changed, viewport), "{changed:?}");
+        }
+        assert!(
+            !cache.is_cached(&panels, Vec2::new(640.0, 360.0)),
+            "viewport"
+        );
+
+        // A changed input rebuilds exactly what the direct path produces.
+        let mut changed = panels.clone();
+        changed.health = 20.0;
+        assert_eq!(
+            cache.trees(&changed, viewport),
+            hud_trees_for_viewport(&changed, viewport).as_slice()
+        );
+        // Reverting rebuilds again rather than serving the stale trees.
+        assert_eq!(cache.trees(&panels, viewport), fresh.as_slice());
     }
 }

@@ -8,7 +8,7 @@
 use ow_platform::NativeWindow;
 
 use crate::ui::{
-    SettingsKind, SettingsPage, SettingsRouter, SettingsRow, SettingsSection, Transition,
+    Easing, SettingsKind, SettingsPage, SettingsRouter, SettingsRow, SettingsSection, Tween,
 };
 
 /// Seconds the pause menu takes to fade in or out.
@@ -90,11 +90,30 @@ pub struct PauseMenu {
     pub sensitivity: f32,
     prev: MenuKeys,
     dirty: bool,
-    fade: Transition,
+    fade: Tween,
     /// Whether the multi-page settings view replaces the main item list.
     settings_open: bool,
     settings_page: usize,
     settings_selected: usize,
+}
+
+/// Cheap equality fingerprint of the pause screen's inputs.
+///
+/// Two menus with equal fingerprints produce equal [`PauseMenu::model`]
+/// trees, so a caller can skip rebuilding and deep-comparing the retained
+/// screen every frame. Float fields compare by bit pattern, so there are no
+/// tolerance surprises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuFingerprint {
+    open: bool,
+    selected: usize,
+    settings_open: bool,
+    settings_page: usize,
+    settings_selected: usize,
+    master_volume: u32,
+    muted: bool,
+    sensitivity: u32,
+    restart_enabled: bool,
 }
 
 /// Page indices inside [`PauseMenu::settings_pages`].
@@ -110,7 +129,7 @@ impl PauseMenu {
             sensitivity: sensitivity.clamp(0.25, 3.0),
             prev: MenuKeys::default(),
             dirty: false,
-            fade: Transition::new(0.0, 0.0, 0.0),
+            fade: Tween::new(0.0, 0.0, 0.0, Easing::Smoothstep),
             settings_open: false,
             settings_page: AUDIO_PAGE,
             settings_selected: 0,
@@ -253,8 +272,8 @@ impl PauseMenu {
     /// alpha instead of snapping.
     pub fn advance_fade(&mut self, dt: f32) {
         let target = if self.open { 1.0 } else { 0.0 };
-        if self.fade.to != target {
-            self.fade = Transition::new(self.fade.value(), target, MENU_FADE_SECONDS);
+        if self.fade.transition.to != target {
+            self.fade.retarget(target, MENU_FADE_SECONDS);
         }
         self.fade.advance(dt);
     }
@@ -267,6 +286,25 @@ impl PauseMenu {
     /// True once the fade has settled on its target.
     pub fn fade_done(&self) -> bool {
         self.fade.is_done()
+    }
+
+    /// Cheap fingerprint of everything that shapes the retained pause screen.
+    ///
+    /// Compare it with the previous frame's value to skip rebuilding and
+    /// deep-comparing the UI tree:
+    /// `if menu.fingerprint(restart) != last { rebuild(); last = ...; }`
+    pub fn fingerprint(&self, restart_enabled: bool) -> MenuFingerprint {
+        MenuFingerprint {
+            open: self.open,
+            selected: self.selected,
+            settings_open: self.settings_open,
+            settings_page: self.settings_page,
+            settings_selected: self.settings_selected,
+            master_volume: self.master_volume.to_bits(),
+            muted: self.muted,
+            sensitivity: self.sensitivity.to_bits(),
+            restart_enabled,
+        }
     }
 
     /// Consumes one frame. Returns the action the app should perform.
@@ -712,5 +750,50 @@ mod tests {
         menu.handle(keys(false, false, false, true, false, false));
         menu.handle(MenuKeys::default());
         assert!((menu.sensitivity - 0.95).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fingerprint_matches_equal_state_and_tracks_every_field() {
+        let base_menu = PauseMenu::new(0.8, false, 1.0);
+        let base = base_menu.fingerprint(true);
+        assert_eq!(base, base_menu.fingerprint(true));
+        assert_eq!(base, PauseMenu::new(0.8, false, 1.0).fingerprint(true));
+        assert_ne!(base, base_menu.fingerprint(false), "restart availability");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        assert_ne!(base, menu.fingerprint(true), "open");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.selected = 3;
+        assert_ne!(base, menu.fingerprint(true), "selected");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.settings_open = true;
+        assert_ne!(base, menu.fingerprint(true), "settings_open");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.settings_page = 2;
+        assert_ne!(base, menu.fingerprint(true), "settings_page");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.settings_selected = 4;
+        assert_ne!(base, menu.fingerprint(true), "settings_selected");
+
+        assert_ne!(
+            base,
+            PauseMenu::new(0.9, false, 1.0).fingerprint(true),
+            "master volume"
+        );
+        assert_ne!(
+            base,
+            PauseMenu::new(0.8, true, 1.0).fingerprint(true),
+            "muted"
+        );
+        assert_ne!(
+            base,
+            PauseMenu::new(0.8, false, 2.0).fingerprint(true),
+            "sensitivity"
+        );
     }
 }

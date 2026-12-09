@@ -265,6 +265,14 @@ const DIM: [f32; 4] = [0.72, 0.74, 0.78, 1.0];
 const RED: [f32; 4] = [0.88, 0.24, 0.20, 1.0];
 const BLUE: [f32; 4] = [0.35, 0.62, 0.96, 1.0];
 
+thread_local! {
+    /// Retained HUD trees and their command buffer, reused across frames.
+    static RETAINED_HUD: std::cell::RefCell<(
+        crate::ui::HudTreeCache,
+        Vec<crate::ui::UiCommand>,
+    )> = std::cell::RefCell::new((crate::ui::HudTreeCache::new(), Vec::new()));
+}
+
 pub unsafe fn draw(h: &HudState) {
     // Retained-mode panels: objective, money/police, health and weapon.
     let panels = crate::ui::HudPanels {
@@ -281,7 +289,15 @@ pub unsafe fn draw(h: &HudState) {
         cops_remaining: h.cops_remaining,
     };
     let viewport = ow_math::Vec2::new(h.win_w, h.win_h);
-    crate::ui::draw_trees(&crate::ui::hud_trees(&panels), viewport);
+    // Rebuild the widget trees only when the data or viewport changed, and
+    // lay them out into the same command buffer every frame.
+    RETAINED_HUD.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let (cache, commands) = &mut *cell;
+        let trees = cache.trees(&panels, viewport);
+        crate::ui::layout_trees_into(trees, viewport, commands);
+        crate::ui::draw_commands(commands, viewport);
+    });
 
     // Specialised immediate-mode overlays that are not panels.
     begin_2d(h.win_w, h.win_h);
@@ -748,4 +764,36 @@ pub fn save_rgba_bmp(path: &std::path::Path, width: i32, height: i32, rgba: &[u8
 /// Mat4-based helper kept for symmetry with the 3D code.
 pub fn ortho2d(width: f32, height: f32) -> Mat4 {
     Mat4::orthographic(0.0, width, height, 0.0, -1.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_width_counts_characters_and_scales() {
+        assert_eq!(text_width("", 1.0), 0.0);
+        assert_eq!(text_width("ABC", 1.0), CHAR_W * 3.0);
+        assert_eq!(text_width("ABC", 2.0), CHAR_W * 6.0);
+    }
+
+    #[test]
+    fn money_and_time_formatting() {
+        assert_eq!(format_money(0), "0");
+        assert_eq!(format_money(999), "999");
+        assert_eq!(format_money(1000), "1,000");
+        assert_eq!(format_money(179_000), "179,000");
+        assert_eq!(format_money(1_234_567), "1,234,567");
+
+        assert_eq!(format_time(0.0), "00:00");
+        assert_eq!(format_time(95.0), "01:35");
+        assert_eq!(format_time(-5.0), "00:00");
+    }
+
+    #[test]
+    fn glyphs_are_case_insensitive_and_unknown_chars_draw_a_box() {
+        assert_eq!(glyph('a'), glyph('A'));
+        assert_eq!(glyph('?'), [0x02, 0x01, 0x51, 0x09, 0x06]);
+        assert_eq!(glyph('\u{2603}'), [0x7F, 0x41, 0x41, 0x41, 0x7F]);
+    }
 }
