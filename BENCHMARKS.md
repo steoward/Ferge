@@ -8,6 +8,8 @@
 
 This document provides **empirical benchmark figures** measured directly from **Ferge** (built with pure Rust), paired with an **honest, objective architectural comparison** against **Subject A** (`GTA5.exe` / Rockstar Advanced Game Engine), complete with **high-contrast vector charts, color-coded legends, and spacious comparative tables**.
 
+> **Subject-A figures are illustrative estimates, not measurements.** Ferge figures come from past runs of this repo's benchmark binary on the development machine. There is no in-repo methodology that can instrument GTA5.exe's internal vector-math, pool, ECS, suspension, RPF or RSC7 throughput, so every Subject-A value in the charts and side-by-side tables below — and every ratio derived from it — is an illustrative estimate for architectural context, not a measured head-to-head result or a measured fact about the original engine's internals.
+
 > **Origin of Name**: **Ferge** merges the chemical symbol of Iron (**Fe**, representing **Rust**) with **RAGE**, forming the acronym: **(Fe Rust Game Engine)**.
 
 ---
@@ -45,7 +47,7 @@ This document provides **empirical benchmark figures** measured directly from **
 
 ## 2. High-Contrast Side-by-Side Visual Comparison
 
-| Subsystem & Benchmark | Engine Comparison | Measured Value | Visual Comparison Bar | Performance Ratio |
+| Subsystem & Benchmark | Engine Comparison | Ferge Measured Value / Subject-A Illustrative Estimate | Visual Comparison Bar | Illustrative Ratio |
 |:----------------------|:------------------|:---------------|:----------------------|:------------------:|
 | **SIMD Vector Math**<br>*(Vec3 Dot/Cross/Normalize)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **285.3 M ops/s**<br>95.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **3.0x Faster** 🏆 |
 | **Generational Memory Pool**<br>*(Insert / Lookup / Recyle)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **61.3 M ops/s**<br>22.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **2.8x Faster** 🏆 |
@@ -205,7 +207,7 @@ Empirically audited against local GTA 5 game installation (`D:\Games\Grand Theft
 
 ## 5. Fair & Honest Comparative Analysis: Ferge vs RAGE (GTA 5)
 
-An honest engineering comparison recognizes both the architectural agility of Rust and the production maturity of Rockstar's 15+ years of engine development.
+An honest engineering comparison recognizes both the architectural agility of Rust and the production maturity of Rockstar's 15+ years of engine development. Subject-A figures in this section are qualitative or observable-behaviour estimates, not instrumented measurements of the original engine's internals (see the note at the top of this document).
 
 | Architectural Feature | Ferge (Rust Core) | Subject A: RAGE Original (C++) | Analysis & Winner |
 |:----------------------|:------------------|:-------------------------------|:------------------|
@@ -224,7 +226,7 @@ An honest engineering comparison recognizes both the architectural agility of Ru
 Ferge strictly follows the **OpenMW / ScummVM / OpenRCT2 clean-room paradigm**:
 1. **Zero Copyrighted Assets in Git**: The repository contains **only original source code**. No `.rpf` files, proprietary textures, audio, models, or decompiled Rockstar source code are stored or committed.
 2. **On-the-Fly Local Reading**: The engine reads user-owned local game files on the user's hard drive (`D:\Games\Grand Theft Auto V`) during runtime purely for educational and performance benchmarking.
-3. **Headless / CI Compatibility**: When run on machines without GTA 5 installed, the engine automatically uses an integrated synthetic RPF container generator, ensuring 100% test reproducibility.
+3. **Headless / CI Compatibility**: When run on machines without GTA 5 installed, the engine automatically uses an integrated synthetic RPF container generator so the suite can run headlessly without GTA 5. Results are not identical on every machine (see the machine-local test-count note in README **Tests**).
 
 ---
 
@@ -232,7 +234,7 @@ Ferge strictly follows the **OpenMW / ScummVM / OpenRCT2 clean-room paradigm**:
 
 Command: `cargo run --release --bin benchmark` on Windows x64 with the release
 profile. This is the raw output of the current tree; absolute numbers depend on
-the host and on disk-cache state. `372` workspace tests pass on the same tree.
+the host and on disk-cache state. For the current test suite run `cargo test --workspace` (the canonical count, with its machine-local caveats, is in README **Tests**).
 
 ```text
 Vec3 dot + cross + norm             :     7.43 ms |    269197120 ops/sec |    3.71 ns/op
@@ -279,7 +281,7 @@ Progressive Mip Streamed            :    57.9 MB total |  21098.2 MB/s effective
 | Parallel shadow and geometry row bands | 43.5 ms/frame (23.0 FPS) | **32.4 ms/frame (30.8 FPS)** |
 | Parallel bloom mip chain + reused post scratch buffers | 32.4 ms/frame (30.8 FPS) | **25.0 ms/frame (40.0 FPS)** |
 | Full GPU deferred pipeline (shadow, SSAO, bloom, FXAA) | 24.0 ms/frame (software, 41.7 FPS) | **6.2 ms/frame (161 FPS)** |
-| GPU lighting parity vs software GGX reference | - | **MAE 0.0065** over 104,402 pixels (tolerance 0.02) |
+| GPU lighting parity vs software GGX reference | - | **MAE 0.0065** over 104,402 pixels in the 2026-12-07 run above (tolerance 0.02 asserted by the benchmark binary, `cargo run --release --bin benchmark gpu`, not by `cargo test`) |
 
 The generic GJK/EPA path is still exercised by hull-hull pairs at **1.68 µs** per
 contact, and `gjk` alone takes 107-136 ns depending on the shape.
@@ -301,8 +303,11 @@ fog, a two-level bloom chain, tone mapping and FXAA over the same 81-object
 scene run in **7.7 ms/frame (129 FPS)** in the latest run, against the software
 reference's **24.0 ms/frame (41.7 FPS)** (**3x**). The GPU lighting buffer
 matches the software GGX reference (with the same point and spot lights) with a
-**mean absolute error of 0.0065** over 104,402 covered pixels (asserted
-tolerance 0.02), so the two paths shade equivalently. The earlier 0.1076
+**mean absolute error of 0.0065** over 104,402 covered pixels in the
+2026-12-07 run recorded above, so the two paths shaded equivalently in that
+run. The 0.02 tolerance is asserted by the benchmark binary
+(`cargo run --release --bin benchmark gpu`), not by `cargo test`; without a
+GL context that binary prints "unavailable" and returns before asserting. The earlier 0.1076
 residual was traced to 8-bit G-buffer attachments clamping world positions and
 quantising normals; position and normal now use RGBA16F, which brings the
 sampled geometry mismatch from 417/418 pixels to 0/418 and the flat-surface

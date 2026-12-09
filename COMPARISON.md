@@ -13,8 +13,9 @@
 
 This document compares the two on **architecture**, **subsystem decomposition**
 and **operational behaviour**. Only non-copyrightable architectural facts are
-used. No code, strings, identifiers, or asset data from Subject A were copied
-into Subject B.
+used. No proprietary code or asset data from Subject A were copied into
+Subject B; publicly derivable format facts and identifiers are documented
+(see `docs/RAGE_FORMAT_NOTES.md`).
 
 ---
 
@@ -26,13 +27,13 @@ All Subject B figures were measured from the Rust source code.
 
 | Measured Characteristic | Subject A (GTA5.exe / RAGE) | Subject B: Ferge Engine (Rust) |
 |:------------------------|:----------------------------|:-------------------------------|
-| Binary / source size | 54,386,152 bytes (54.4 MB) | 13,366 lines of Rust |
-| Source files | binary (monolithic image) | 79 `.rs` files |
-| Top-level units | 1 monolithic executable | 14 crates in workspace |
+| Binary / source size | 54,386,152 bytes (54.4 MB) | Rust source in this repo (no fixed line count stated here; count with `git ls-files '*.rs'`) |
+| Source files | binary (monolithic image) | `.rs` files tracked in git (count varies; see `git ls-files '*.rs'`) |
+| Top-level units | 1 monolithic executable | 14 `ow-*` crates under `crates/`, plus `prologue` and the root `ferge` package |
 | Discovered functions | **93,768** | 680+ public functions |
 | Memory blocks / segments | **13** (including dual `.text` regions) | heap + stack (Rust memory safety) |
 | External library deps | **33 DLLs, 445 symbols** | 1 (`parking_lot`) + std |
-| Test coverage | proprietary internal QA | **372 passing workspace tests** |
+| Test coverage | proprietary internal QA | Run `cargo test --workspace` for the current suite (canonical count in README) |
 | Memory safety | raw C++ pointers, manual heaps | safe Rust (generational handles, zero unsafe API) |
 
 ---
@@ -56,7 +57,7 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 | Skeletal Animation| multi-layer blend trees, 2-bone IK, rigs | `ow-animation` (bone hierarchies, 1D/2D blend trees, 2-bone IK, GPU skinning, humanoid retargeting); the Prologue plays GLB character clips through it with CPU linear-blend skinning, smoothstep cross-fades, layered upper/lower-body masks plus additive aim overlays, and retargets Mixamo clips onto the real GTA `SKEL_*` skeleton recovered from `.yft` |
 | Audio | in-house RAGE audio engine: 3D positional sounds, occlusion, reverb, radio | `ow-audio` (software mixer: multi-voice mixing, resampling, distance rolloff, stereo panning, WAV decoding) + `prologue::audio` streaming `waveOut` backend |
 | Navigation & Pathfinding | navmesh-driven pedestrian/vehicle AI | `ow-world::navigation` (walkable grid, A* with octile heuristic, traversal costs, path smoothing) |
-| Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, `.ytd` texture dictionaries decoding BC1/BC2/BC3 and uncompressed formats, glTF 2.0 / GLB) |
+| Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, `.ytd` texture dictionaries decoding BC1/BC2/BC3/BC7 and uncompressed formats, glTF 2.0 / GLB) |
 | Rendering & Output | Direct3D 11 deferred renderer | `ow-render` (software deferred reference plus OpenGL GPU deferred pipeline; the Prologue defaults to GPU deferred and `--forward` selects the forward PBR path; BMP/PPM frame export) |
 | Scripting VM | cooperative fibers running `.ysc` bytecode | `ow-gameplay::script` (cooperative ScriptFiber scheduler with wait conditions) |
 | Networking | session stack, cloud services, `CPacket*` world-state replication | `ow-net` (snapshot/delta replication, reliable sequenced transport, sessions and AEAD boundary) |
@@ -110,17 +111,19 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 
 ## 4. Verification & Test Metrics
 
-| Test Suite | File Path | Tests Passed | Status |
-|:---|:---|:---:|:---:|
-| World & Simulation | `tests/world_and_simulation_tests.rs` | 12 | PASS ✅ |
-| Animation System | `tests/animation_tests.rs` | 33 | PASS ✅ |
-| Physics & Collision | `tests/collision_tests.rs` | 20 | PASS ✅ |
-| GLTF Asset Pipeline | `tests/gltf_tests.rs` | 17 | PASS ✅ |
-| Engine Core Systems | `tests/engine_systems_tests.rs` | 23 | PASS ✅ |
-| Math & Algebra | `tests/engine_tests.rs` | 19 | PASS ✅ |
-| ECS Subsystem | `tests/systems_tests.rs` | 6 | PASS ✅ |
-| RSC7 & 3D Software Rasterizer | `tests/rsc7_and_rendering_tests.rs` | 3 | PASS ✅ |
-| **Total Workspace** | **Integration suites + crate unit tests** | **372** | **100% PASS** 🏆 |
+Run `cargo test --workspace` for the current suite. The canonical count (with its machine-local caveats) lives in README **Tests**; no fixed test/pass-count numbers are stated in this secondary document.
+
+| Test Suite | File Path | How to run |
+|:---|:---|:---|
+| World & Simulation | `tests/world_and_simulation_tests.rs` | `cargo test --test world_and_simulation_tests` |
+| Animation System | `tests/animation_tests.rs` | `cargo test --test animation_tests` |
+| Physics & Collision | `tests/collision_tests.rs` | `cargo test --test collision_tests` |
+| GLTF Asset Pipeline | `tests/gltf_tests.rs` | `cargo test --test gltf_tests` |
+| Engine Core Systems | `tests/engine_systems_tests.rs` | `cargo test --test engine_systems_tests` |
+| Math & Algebra | `tests/engine_tests.rs` | `cargo test --test engine_tests` |
+| ECS Subsystem | `tests/systems_tests.rs` | `cargo test --test systems_tests` |
+| RSC7 & 3D Software Rasterizer | `tests/rsc7_and_rendering_tests.rs` | `cargo test --test rsc7_and_rendering_tests` |
+| **Total Workspace** | **Integration suites + crate unit tests** | **`cargo test --workspace`** |
 
 - **Compiler Status**: Debug and Release builds compile with **0 warnings**.
 - **Linter Status**: `cargo clippy --workspace` passes with **0 warnings**.
@@ -131,6 +134,6 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 ## 5. Clean-Room Legal Compliance
 
 1. **Independent Implementation**: All code was written from scratch in Rust.
-2. **No Proprietary Assets**: Zero textures, models, sound files, strings, or decompiled C++ tokens exist in the codebase.
+2. **No Proprietary Assets**: No proprietary code or asset data (textures, models, sound files, or decompiled C++ tokens) exist in the codebase; publicly derivable format facts and identifiers are documented in `docs/RAGE_FORMAT_NOTES.md`.
 3. **Architectural Observation Only**: Binary inspection via REA and Ghidra was strictly confined to non-copyrightable physical and architectural facts (section sizes, DLL dependencies, entry point structure, and observable real-time simulation paradigms).
 4. **Clean Boundaries**: The engine compiles to a standalone, modern multi-crate Rust workspace with no link dependencies on proprietary game libraries.
