@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ow_audio::{wav, AudioConfig, AudioSystem, ChannelGroup, PlaybackMode, ReverbZone};
+use ow_audio::{
+    wav, AudioConfig, AudioSystem, ChannelGroup, CompressorSettings, EqBand, PlaybackMode,
+    ReverbZone,
+};
 use ow_math::Vec3;
 
 use crate::collision;
@@ -266,6 +269,206 @@ fn radio_loop(sample_rate: u32) -> ow_audio::Sound {
         .with_volume(0.5)
 }
 
+// ---------------------------------------------------------------------------
+// Master bus
+// ---------------------------------------------------------------------------
+
+/// Limiter threshold used by the prologue's master chain (about -1.9 dBFS).
+pub const DEFAULT_LIMITER_THRESHOLD: f32 = 0.8;
+
+/// EQ gain offsets (dB) added while the listener is inside the bank, on top
+/// of the outdoor profile: more low-mid, less highs. Indexed by
+/// [`EqBand::index`].
+const INTERIOR_EQ_DELTA_DB: [f32; 3] = [2.0, 3.0, -3.5];
+
+/// Outdoor EQ profile: a gentle low-shelf rumble cut, a touch less mud and a
+/// slightly open top end. `(frequency_hz, gain_db, q)` per band.
+const OUTDOOR_EQ: [(f32, f32, f32); 3] = [
+    (120.0, -2.5, std::f32::consts::FRAC_1_SQRT_2),
+    (450.0, -1.0, 1.0),
+    (6_000.0, 0.5, std::f32::consts::FRAC_1_SQRT_2),
+];
+
+/// Compressor tuned to keep explosions and gunfire from slamming the output.
+const GAME_COMPRESSOR: CompressorSettings = CompressorSettings {
+    enabled: true,
+    threshold_db: -14.0,
+    ratio: 3.0,
+    attack_seconds: 0.006,
+    release_seconds: 0.15,
+    knee_db: 6.0,
+    makeup_db: 0.0,
+};
+
+/// One EQ band as configured through [`Audio`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EqBandSettings {
+    pub frequency_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+    pub enabled: bool,
+}
+
+impl EqBandSettings {
+    /// Builds a band setting; `enabled` controls whether it processes audio.
+    pub const fn new(frequency_hz: f32, gain_db: f32, q: f32, enabled: bool) -> Self {
+        Self {
+            frequency_hz,
+            gain_db,
+            q,
+            enabled,
+        }
+    }
+}
+
+/// The three-band master EQ, mirroring what the mixer holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MasterEq {
+    bands: [EqBandSettings; 3],
+}
+
+impl Default for MasterEq {
+    fn default() -> Self {
+        Self {
+            bands: [
+                EqBandSettings::new(200.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, false),
+                EqBandSettings::new(1_000.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, false),
+                EqBandSettings::new(4_000.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, false),
+            ],
+        }
+    }
+}
+
+impl MasterEq {
+    /// Settings of one band.
+    pub fn band(&self, band: EqBand) -> EqBandSettings {
+        self.bands[band.index()]
+    }
+
+    /// Mutable access to one band.
+    pub fn band_mut(&mut self, band: EqBand) -> &mut EqBandSettings {
+        &mut self.bands[band.index()]
+    }
+
+    /// Replaces one band.
+    pub fn set_band(&mut self, band: EqBand, settings: EqBandSettings) {
+        self.bands[band.index()] = settings;
+    }
+
+    /// Whether every band is bypassed.
+    pub fn is_bypassed(&self) -> bool {
+        self.bands.iter().all(|band| !band.enabled)
+    }
+}
+
+/// Limiter state exposed to the menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimiterSettings {
+    /// Whether the limiter shapes peaks at all.
+    pub enabled: bool,
+    /// Soft-knee threshold in linear amplitude, clamped to `0.05..=0.99`.
+    pub threshold: f32,
+}
+
+impl Default for LimiterSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: DEFAULT_LIMITER_THRESHOLD,
+        }
+    }
+}
+
+impl LimiterSettings {
+    fn sanitized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            threshold: if self.threshold.is_finite() {
+                self.threshold.clamp(0.05, 0.99)
+            } else {
+                DEFAULT_LIMITER_THRESHOLD
+            },
+        }
+    }
+}
+
+/// The complete master-bus state the app and menu can read and write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MasterChainSettings {
+    /// Three-band EQ (the outdoor profile; the interior offsets are blended in
+    /// from the bank reverb zone).
+    pub eq: MasterEq,
+    /// Compressor settings; disabled by default.
+    pub compressor: CompressorSettings,
+    /// Limiter settings; disabled by default.
+    pub limiter: LimiterSettings,
+}
+
+impl Default for MasterChainSettings {
+    /// Fully bypassed, matching the audio crate's default bus: bit-identical
+    /// to the pre-master-bus mix.
+    fn default() -> Self {
+        Self {
+            eq: MasterEq::default(),
+            compressor: CompressorSettings::default(),
+            limiter: LimiterSettings::default(),
+        }
+    }
+}
+
+impl MasterChainSettings {
+    /// The prologue's tuned chain: outdoor EQ with an interior cross-fade, a
+    /// compressor for explosions/gunfire and an always-on limiter.
+    pub fn game_default() -> Self {
+        let mut eq = MasterEq::default();
+        for band in EqBand::ALL {
+            let (frequency_hz, gain_db, q) = OUTDOOR_EQ[band.index()];
+            eq.set_band(band, EqBandSettings::new(frequency_hz, gain_db, q, true));
+        }
+        Self {
+            eq,
+            compressor: GAME_COMPRESSOR,
+            limiter: LimiterSettings {
+                enabled: true,
+                threshold: DEFAULT_LIMITER_THRESHOLD,
+            },
+        }
+    }
+
+    /// Whether every section is bypassed.
+    pub fn is_bypassed(&self) -> bool {
+        self.eq.is_bypassed() && !self.compressor.enabled && !self.limiter.enabled
+    }
+}
+
+/// Clamps a band to the same ranges the audio crate applies.
+fn sanitize_eq_band(band: EqBand, settings: EqBandSettings, sample_rate: f32) -> EqBandSettings {
+    let max_frequency = (sample_rate * 0.45).max(10.0);
+    let default_frequency = match band {
+        EqBand::LowShelf => 200.0,
+        EqBand::Peak => 1_000.0,
+        EqBand::HighShelf => 4_000.0,
+    };
+    EqBandSettings {
+        frequency_hz: if settings.frequency_hz.is_finite() {
+            settings.frequency_hz.clamp(10.0, max_frequency)
+        } else {
+            default_frequency
+        },
+        gain_db: if settings.gain_db.is_finite() {
+            settings.gain_db.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        },
+        q: if settings.q.is_finite() {
+            settings.q.clamp(0.1, 20.0)
+        } else {
+            std::f32::consts::FRAC_1_SQRT_2
+        },
+        enabled: settings.enabled,
+    }
+}
+
 pub struct Audio {
     root: PathBuf,
     enabled: bool,
@@ -280,6 +483,10 @@ pub struct Audio {
     occlusion: OcclusionCache,
     /// Id of the bank interior reverb zone while it is registered.
     bank_zone: Option<u32>,
+    /// Live master-bus settings, mirrored so the menu can read them back.
+    master: MasterChainSettings,
+    /// Bank interior EQ cross-fade weight: `0` outdoors, `1` fully inside.
+    interior_blend: f32,
     /// Synthesized music loop and whether it is currently playing.
     radio_id: u32,
     radio_active: bool,
@@ -332,7 +539,7 @@ impl Audio {
             None
         };
 
-        Self {
+        let mut audio = Self {
             root: root.to_path_buf(),
             enabled,
             ids,
@@ -342,11 +549,17 @@ impl Audio {
             listener_position: Vec3::ZERO,
             occlusion: OcclusionCache::default(),
             bank_zone,
+            master: MasterChainSettings::default(),
+            interior_blend: 0.0,
             radio_id,
             radio_active: false,
             played: Vec::new(),
             loaded,
-        }
+        };
+        // Seed the interior cross-fade from the listener's starting spot; the
+        // chain itself stays bypassed until `apply_default_master_chain`.
+        audio.update_interior_profile();
+        audio
     }
 
     /// Audio root used by the launcher: `<assets>/audio`.
@@ -374,11 +587,13 @@ impl Audio {
         self.ids.contains_key(&s)
     }
 
-    /// Updates the listener used by every positional voice.
+    /// Updates the listener used by every positional voice. Also re-derives
+    /// the bank interior EQ cross-fade from the same reverb zone.
     pub fn set_listener(&mut self, position: Vec3, forward: Vec3) {
         self.listener_position = position;
         self.system.set_listener_position(position);
         self.system.set_listener_orientation(forward, Vec3::UP);
+        self.update_interior_profile();
     }
 
     /// Refreshes occlusion for positional sources from the listener.
@@ -408,6 +623,175 @@ impl Audio {
 
     pub fn set_master_volume(&mut self, volume: f32) {
         self.system.set_master_volume(volume);
+    }
+
+    // -- Master bus --------------------------------------------------------
+
+    /// Applies the prologue's tuned master chain (see
+    /// [`MasterChainSettings::game_default`]): outdoor EQ with an interior
+    /// cross-fade, a compressor for explosions/gunfire and an always-on
+    /// limiter.
+    pub fn apply_default_master_chain(&mut self) {
+        self.master = MasterChainSettings::game_default();
+        self.apply_master_chain();
+    }
+
+    /// Disables every master-bus section, restoring the pre-bus mix exactly.
+    pub fn bypass_master_chain(&mut self) {
+        self.master = MasterChainSettings::default();
+        self.apply_master_chain();
+    }
+
+    /// Live master-bus settings (the outdoor EQ, before the interior blend).
+    pub fn master_chain_settings(&self) -> MasterChainSettings {
+        self.master
+    }
+
+    /// Replaces the whole master-bus configuration.
+    pub fn set_master_chain_settings(&mut self, settings: MasterChainSettings) {
+        let sample_rate = self.system.config().sample_rate as f32;
+        let mut eq = MasterEq::default();
+        for band in EqBand::ALL {
+            eq.set_band(
+                band,
+                sanitize_eq_band(band, settings.eq.band(band), sample_rate),
+            );
+        }
+        self.master = MasterChainSettings {
+            eq,
+            compressor: settings.compressor.sanitized(),
+            limiter: settings.limiter.sanitized(),
+        };
+        self.apply_master_chain();
+    }
+
+    /// Whether any master-bus section is enabled.
+    pub fn master_chain_active(&self) -> bool {
+        !self.master.is_bypassed()
+    }
+
+    /// Configures one EQ band; `settings.enabled` also toggles it.
+    pub fn set_eq_band(&mut self, band: EqBand, settings: EqBandSettings) {
+        let sample_rate = self.system.config().sample_rate as f32;
+        self.master
+            .eq
+            .set_band(band, sanitize_eq_band(band, settings, sample_rate));
+        self.apply_eq();
+    }
+
+    /// The configured (outdoor) settings of one EQ band.
+    pub fn eq_band(&self, band: EqBand) -> EqBandSettings {
+        self.master.eq.band(band)
+    }
+
+    /// The EQ band as currently applied, including the interior cross-fade.
+    pub fn live_eq_band(&self, band: EqBand) -> EqBandSettings {
+        let mut settings = self.master.eq.band(band);
+        settings.gain_db = self.blended_eq_gain(band);
+        settings
+    }
+
+    pub fn set_eq_enabled(&mut self, band: EqBand, enabled: bool) {
+        self.master.eq.band_mut(band).enabled = enabled;
+        self.apply_eq();
+    }
+
+    /// Changes one band's gain without touching its frequency, Q or bypass.
+    pub fn set_eq_gain(&mut self, band: EqBand, gain_db: f32) {
+        let mut settings = self.master.eq.band(band);
+        settings.gain_db = gain_db;
+        self.set_eq_band(band, settings);
+    }
+
+    /// Replaces the compressor settings; hostile values are sanitised.
+    pub fn set_compressor(&mut self, settings: CompressorSettings) {
+        self.master.compressor = settings.sanitized();
+        self.apply_compressor();
+    }
+
+    /// Current compressor settings.
+    pub fn compressor(&self) -> CompressorSettings {
+        self.master.compressor
+    }
+
+    /// Current compressor gain reduction in dB (`0` means none).
+    pub fn compressor_gain_reduction_db(&self) -> f32 {
+        self.system.compressor_gain_reduction_db()
+    }
+
+    /// Enables or disables the limiter and sets its threshold.
+    pub fn set_limiter(&mut self, enabled: bool, threshold: f32) {
+        self.master.limiter = LimiterSettings { enabled, threshold }.sanitized();
+        self.apply_limiter();
+    }
+
+    /// Toggles the limiter, keeping its threshold.
+    pub fn set_limiter_enabled(&mut self, enabled: bool) {
+        self.set_limiter(enabled, self.master.limiter.threshold);
+    }
+
+    /// Sets the limiter threshold, keeping its enabled state.
+    pub fn set_limiter_threshold(&mut self, threshold: f32) {
+        self.set_limiter(self.master.limiter.enabled, threshold);
+    }
+
+    /// Current limiter settings.
+    pub fn limiter(&self) -> LimiterSettings {
+        self.master.limiter
+    }
+
+    /// Interior EQ cross-fade weight: `0` outdoors, `1` fully inside the bank.
+    pub fn interior_blend(&self) -> f32 {
+        self.interior_blend
+    }
+
+    fn blended_eq_gain(&self, band: EqBand) -> f32 {
+        let base = self.master.eq.band(band).gain_db;
+        (base + INTERIOR_EQ_DELTA_DB[band.index()] * self.interior_blend).clamp(-24.0, 24.0)
+    }
+
+    fn apply_eq(&self) {
+        for band in EqBand::ALL {
+            let settings = self.master.eq.band(band);
+            self.system.set_eq_section(
+                band,
+                settings.frequency_hz,
+                self.blended_eq_gain(band),
+                settings.q,
+            );
+            self.system.set_eq_enabled(band, settings.enabled);
+        }
+    }
+
+    fn apply_compressor(&self) {
+        self.system.set_compressor(self.master.compressor);
+    }
+
+    fn apply_limiter(&self) {
+        self.system.set_limiter_enabled(self.master.limiter.enabled);
+        self.system
+            .set_limiter_threshold(self.master.limiter.threshold);
+    }
+
+    fn apply_master_chain(&self) {
+        self.apply_eq();
+        self.apply_compressor();
+        self.apply_limiter();
+    }
+
+    /// Re-derives the interior cross-fade from the bank reverb zone. The same
+    /// zone that drives the reverb send drives the EQ profile, so the two can
+    /// never disagree about where the interior is.
+    fn update_interior_profile(&mut self) {
+        let target = if self.bank_zone.is_some() {
+            bank_interior_zone().weight_at(self.listener_position)
+        } else {
+            0.0
+        };
+        if (target - self.interior_blend).abs() > 1.0e-4 {
+            self.interior_blend = target;
+            self.apply_eq();
+        }
     }
 
     /// Plays a one-shot sound in 2D. Returns false when the file is missing.
@@ -506,29 +890,42 @@ impl Audio {
         self.system.add_reverb_zone(zone)
     }
 
-    /// Removes a reverb zone by id; returns whether it existed.
+    /// Removes a reverb zone by id; returns whether it existed. Removing the
+    /// bank zone also clears its interior EQ profile.
     pub fn remove_reverb_zone(&mut self, id: u32) -> bool {
-        self.system.remove_reverb_zone(id)
+        let removed = self.system.remove_reverb_zone(id);
+        if removed && self.bank_zone == Some(id) {
+            self.bank_zone = None;
+            self.update_interior_profile();
+        }
+        removed
     }
 
     /// Registers or removes the bank interior reverb zone.
     ///
     /// The prologue loads the bank interior with the level, so [`Audio::new`]
-    /// registers it up front; this stays idempotent for level reloads.
+    /// registers it up front; this stays idempotent for level reloads. The
+    /// interior EQ profile follows the same zone, so registering it also
+    /// re-derives the master EQ cross-fade.
     /// Returns whether the registered state changed.
     pub fn set_bank_interior_loaded(&mut self, loaded: bool) -> bool {
-        if loaded {
+        let changed = if loaded {
             if self.bank_zone.is_some() {
-                return false;
+                false
+            } else {
+                self.bank_zone = Some(self.system.add_reverb_zone(bank_interior_zone()));
+                true
             }
-            self.bank_zone = Some(self.system.add_reverb_zone(bank_interior_zone()));
-            true
         } else {
             match self.bank_zone.take() {
                 Some(id) => self.system.remove_reverb_zone(id),
                 None => false,
             }
+        };
+        if changed {
+            self.update_interior_profile();
         }
+        changed
     }
 
     /// Whether the bank interior reverb zone is currently registered.
@@ -601,8 +998,7 @@ struct AudioStream {
 
 impl Drop for AudioStream {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -903,5 +1299,156 @@ mod tests {
         assert!(audio.stop_radio());
         assert!(!audio.radio_playing());
         assert_eq!(audio.system.voice_count(), 0);
+    }
+
+    #[test]
+    fn bypass_default_is_bit_identical_to_the_old_mix() {
+        // A fresh Audio has the master chain fully bypassed, so it must render
+        // exactly what a bare AudioSystem rendered before the bus existed.
+        let mut audio = silent_audio(true);
+        assert!(!audio.master_chain_active());
+        audio.set_bank_interior_loaded(false);
+        assert!(audio.start_radio());
+
+        let reference = AudioSystem::new(AudioConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            buffer_size: 1024,
+            max_voices: 64,
+            ..AudioConfig::default()
+        });
+        let radio = reference.register_sound(radio_loop(48_000));
+        assert!(reference.play_looping_sound_on(radio, None, ChannelGroup::Music));
+
+        let mut old_mix = vec![0.0; 2048 * 2];
+        let mut new_mix = vec![0.0; 2048 * 2];
+        reference.mix_interleaved(&mut old_mix);
+        audio.system.mix_interleaved(&mut new_mix);
+        for (index, (old, new)) in old_mix.iter().zip(&new_mix).enumerate() {
+            assert_eq!(old.to_bits(), new.to_bits(), "sample {index} drifted");
+        }
+        assert!(old_mix.iter().any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn default_master_chain_matches_the_game_profile() {
+        let mut audio = silent_audio(false);
+        assert!(!audio.master_chain_active(), "the bus starts bypassed");
+
+        audio.apply_default_master_chain();
+        assert!(audio.master_chain_active());
+        assert!(audio.limiter().enabled, "the limiter is always on");
+        assert_eq!(audio.limiter().threshold, DEFAULT_LIMITER_THRESHOLD);
+        assert!(audio.compressor().enabled);
+        for band in EqBand::ALL {
+            assert!(audio.eq_band(band).enabled, "band {band:?} must be on");
+        }
+        // Outdoors: rumble cut, slightly open top end.
+        assert!(audio.eq_band(EqBand::LowShelf).gain_db < 0.0);
+        assert!(audio.eq_band(EqBand::HighShelf).gain_db > 0.0);
+
+        audio.bypass_master_chain();
+        assert!(!audio.master_chain_active());
+        assert!(!audio.limiter().enabled);
+    }
+
+    #[test]
+    fn default_compressor_tames_a_loud_mix() {
+        let mut audio = silent_audio(true);
+        audio.apply_default_master_chain();
+        let loud = ow_audio::Sound::new("loud", ow_audio::SoundFormat::PCM16, 48_000, 1)
+            .with_samples(vec![1.5; 4_096]);
+        let id = audio.system.register_sound(loud);
+        assert!(audio.system.play_sound(id, None));
+        let mut out = vec![0.0; 512 * 2];
+        audio.system.mix_interleaved(&mut out);
+        assert!(
+            audio.compressor_gain_reduction_db() > 3.0,
+            "the compressor must react to a loud mix, meter {}",
+            audio.compressor_gain_reduction_db()
+        );
+    }
+
+    #[test]
+    fn interior_profile_switches_with_the_bank_zone() {
+        let mut audio = silent_audio(false);
+        audio.apply_default_master_chain();
+
+        audio.set_listener(Vec3::new(0.0, 1.0, -30.0), Vec3::FORWARD);
+        assert_eq!(audio.interior_blend(), 0.0, "the street is outdoors");
+        let outdoor_low = audio.live_eq_band(EqBand::LowShelf).gain_db;
+        let outdoor_high = audio.live_eq_band(EqBand::HighShelf).gain_db;
+
+        audio.set_listener(Vec3::new(0.0, CEILING_Y * 0.5, 20.0), Vec3::FORWARD);
+        assert!((audio.interior_blend() - 1.0).abs() < 1.0e-6);
+        let interior_low = audio.live_eq_band(EqBand::LowShelf).gain_db;
+        let interior_high = audio.live_eq_band(EqBand::HighShelf).gain_db;
+        assert!(interior_low > outdoor_low, "the interior adds low-mid");
+        assert!(interior_high < outdoor_high, "the interior cuts highs");
+
+        // The entrance is inside the zone's cross-fade band.
+        audio.set_listener(Vec3::new(0.0, CEILING_Y * 0.5, 1.0), Vec3::FORWARD);
+        let fading = audio.interior_blend();
+        assert!(fading > 0.0 && fading < 1.0, "fade blend {fading}");
+
+        // Unloading the zone drops the profile even while standing inside:
+        // the reverb zone is the single source of truth.
+        audio.set_bank_interior_loaded(false);
+        assert_eq!(audio.interior_blend(), 0.0);
+        assert!((audio.live_eq_band(EqBand::HighShelf).gain_db - outdoor_high).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn limiter_bounds_a_loud_impulse_mix() {
+        fn peak_with_limiter(enabled: bool) -> f32 {
+            let mut audio = silent_audio(true);
+            audio.set_limiter(enabled, 0.7);
+            let loud = ow_audio::Sound::new("loud", ow_audio::SoundFormat::PCM16, 48_000, 1)
+                .with_samples(vec![1.5; 256]);
+            let id = audio.system.register_sound(loud);
+            assert!(audio.system.play_sound(id, None));
+            let mut out = vec![0.0; 1024 * 2];
+            audio.system.mix_interleaved(&mut out);
+            out.iter().fold(0.0f32, |peak, sample| {
+                assert!(sample.is_finite());
+                assert!(sample.abs() <= 1.0);
+                peak.max(sample.abs())
+            })
+        }
+
+        let limited = peak_with_limiter(true);
+        let clipped = peak_with_limiter(false);
+        assert!(limited > 0.7, "the limiter must pass audio, peak {limited}");
+        assert!(
+            limited < clipped,
+            "the soft knee must stay below the hard clamp: limited {limited}, clipped {clipped}"
+        );
+        assert!(limited < 1.0);
+        assert_eq!(clipped, 1.0, "without the limiter the hard clamp wins");
+    }
+
+    #[test]
+    fn eq_settings_round_trip() {
+        let mut audio = silent_audio(false);
+        let wanted = EqBandSettings::new(1_200.0, 4.5, 1.6, true);
+        audio.set_eq_band(EqBand::Peak, wanted);
+        assert_eq!(audio.eq_band(EqBand::Peak), wanted);
+        assert_eq!(
+            audio.master_chain_settings().eq.band(EqBand::Peak),
+            wanted,
+            "the mirror must survive a whole-settings read"
+        );
+
+        audio.set_eq_enabled(EqBand::Peak, false);
+        assert!(!audio.eq_band(EqBand::Peak).enabled);
+        audio.set_eq_gain(EqBand::Peak, -6.0);
+        assert_eq!(audio.eq_band(EqBand::Peak).gain_db, -6.0);
+
+        // Hostile values are clamped exactly like the bus clamps them.
+        audio.set_eq_band(EqBand::Peak, EqBandSettings::new(1.0e9, 100.0, 0.0, true));
+        let clamped = audio.eq_band(EqBand::Peak);
+        assert!(clamped.frequency_hz <= 48_000.0 * 0.45 + 1.0e-3);
+        assert_eq!(clamped.gain_db, 24.0);
+        assert_eq!(clamped.q, 0.1);
     }
 }
