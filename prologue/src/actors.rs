@@ -9,7 +9,7 @@ use crate::assets::AssetLibrary;
 use crate::collision::{self, Capsule};
 use crate::geom::MeshBuf;
 use crate::render::TexturedBatch;
-use crate::level::{Level, MarkerKind};
+use crate::level::{BoxCollider, ColliderTag, Level, MarkerKind};
 use crate::skinned::{clip_for_actor, AnimState, LayeredPose};
 use crate::weapons::{has_los, Rng};
 
@@ -500,8 +500,42 @@ pub enum CopState {
     Alert,
     Engage,
     Reposition,
+    /// Wounded: break off to cover for a short hold before re-engaging.
+    Retreat,
     Dead,
 }
+
+// -- Combat AI tuning -------------------------------------------------------
+
+/// Range at which a cop notices the player.
+const DETECT_RANGE: f32 = 34.0;
+/// Range at which a cop keeps shooting.
+const FIRE_RANGE: f32 = 30.0;
+/// Beyond this a cop prefers a lateral approach over a straight line.
+const FLANK_RANGE: f32 = 20.0;
+/// Suppression above this counts as pinned.
+const SUPPRESSED_LEVEL: f32 = 0.5;
+/// Suppression lost per second once incoming fire stops.
+const SUPPRESSION_DECAY: f32 = 0.35;
+/// Suppression added by one bullet hit.
+const HIT_SUPPRESSION: f32 = 0.6;
+/// Health fraction below which a cop retreats to cover.
+const RETREAT_HEALTH: f32 = 0.35;
+/// Delay between target acquisition and the first shot.
+const AIM_DELAY: f32 = 0.45;
+/// Time between shots inside one burst.
+const BURST_SHOT_INTERVAL: f32 = 0.13;
+const BURST_MIN_SHOTS: u32 = 2;
+const BURST_MAX_SHOTS: u32 = 4;
+/// Pause between bursts (stretched while suppressed).
+const BURST_SETTLE_MIN: f32 = 0.9;
+const BURST_SETTLE_MAX: f32 = 1.6;
+/// Search radius for usable cover colliders.
+const COVER_SEARCH_RADIUS: f32 = 16.0;
+/// Lateral offset of a flanking approach.
+const FLANK_OFFSET: f32 = 3.5;
+/// Minimum collider height above the feet to count as cover.
+const COVER_MIN_HEIGHT: f32 = 0.6;
 
 #[derive(Clone, Debug)]
 pub struct Cop {
@@ -511,6 +545,20 @@ pub struct Cop {
     pub fire_timer: f32,
     pub aim_timer: f32,
     pub reaction: f32,
+    /// Suppression 0..1 from hits and near misses; decays over time.
+    pub suppression: f32,
+    /// Score of the current `cover`, higher is better.
+    pub cover_score: f32,
+    /// Shots left in the current burst (0 between bursts).
+    burst_left: u32,
+    /// Deterministic flanking side, -1 or +1.
+    flank_sign: f32,
+    /// How long the current retreat hold lasts.
+    retreat_timer: f32,
+    /// Grace period before low health can trigger another retreat.
+    retreat_cooldown: f32,
+    /// Time until cover is re-evaluated.
+    cover_refresh: f32,
     /// Last line-of-sight answer, reused while the endpoints and the level
     /// collider set are unchanged.
     los_cache: Option<LosCache>,
@@ -538,6 +586,15 @@ impl Cop {
             fire_timer: 0.0,
             aim_timer: 0.0,
             reaction: 0.0,
+            suppression: 0.0,
+            cover_score: 0.0,
+            burst_left: 0,
+            // A stable side from the spawn position keeps mirror-image cops
+            // symmetrical and replays identical.
+            flank_sign: if pos.x + pos.z >= 0.0 { 1.0 } else { -1.0 },
+            retreat_timer: 0.0,
+            retreat_cooldown: 0.0,
+            cover_refresh: 0.0,
             los_cache: None,
         }
     }
@@ -570,21 +627,165 @@ impl Cop {
         visible
     }
 
+    /// Current combat pressure 0..1: suppression plus the flinch of a fresh
+    /// hit. Drives both accuracy loss and the urge to seek cover.
+    pub fn pressure(&self) -> f32 {
+        let flinch = (self.actor.flinch / 0.22).clamp(0.0, 1.0) * 0.6;
+        self.suppression.max(flinch)
+    }
+
+    /// Adds suppression from incoming fire, saturating at 1.
+    pub fn suppress(&mut self, amount: f32) {
+        if amount.is_finite() && amount > 0.0 {
+            self.suppression = (self.suppression + amount).min(1.0);
+        }
+    }
+
+    /// Records a round passing `miss_distance` metres from the chest. Close
+    /// rounds pin harder; anything past a few metres is just noise.
+    pub fn near_miss(&mut self, miss_distance: f32) {
+        if !miss_distance.is_finite() {
+            return;
+        }
+        let closeness = 1.0 - (miss_distance.max(0.0) / 3.0).clamp(0.0, 1.0);
+        self.suppress(0.4 * closeness);
+    }
+
+    /// Lateral approach point around `base`: perpendicular to the
+    /// threat->base line, on this cop's deterministic side.
+    fn flank_target(&self, threat: Vec3, base: Vec3) -> Vec3 {
+        let to_base = Vec3::new(base.x - threat.x, 0.0, base.z - threat.z);
+        let len = to_base.length();
+        if len < 1e-3 {
+            return base;
+        }
+        let dir = to_base / len;
+        let lateral = Vec3::new(dir.z, 0.0, -dir.x) * (FLANK_OFFSET * self.flank_sign);
+        base + lateral
+    }
+
+    /// Scores `collider` as cover from `threat_eye`. Returns the standing spot
+    /// and its score, or `None` when the collider is too low, too far, or does
+    /// not actually block the threat's line of fire.
+    fn cover_candidate(
+        &self,
+        level: &Level,
+        collider: &BoxCollider,
+        threat_eye: Vec3,
+    ) -> Option<(Vec3, f32)> {
+        if collider.tag != ColliderTag::Solid {
+            return None;
+        }
+        let feet = self.actor.feet;
+        let (cmin, cmax) = (collider.min(), collider.max());
+        if cmax.y < feet.y + COVER_MIN_HEIGHT {
+            return None;
+        }
+        let to_cop = Vec3::new(feet.x - threat_eye.x, 0.0, feet.z - threat_eye.z);
+        let len = to_cop.length();
+        if len < 1e-3 {
+            return None;
+        }
+        let away = to_cop / len;
+        // Far face of the box along the threat->cop line, plus a capsule
+        // radius and a margin so the cop stands beside it, not inside it.
+        let side_x = if away.x >= 0.0 { 1.0 } else { -1.0 };
+        let side_z = if away.z >= 0.0 { 1.0 } else { -1.0 };
+        let face = Vec3::new(
+            collider.center.x + side_x * collider.half.x,
+            feet.y,
+            collider.center.z + side_z * collider.half.z,
+        );
+        let mut spot = face + away * (PLAYER_RADIUS + 0.3);
+        let d_cop = collision::dist_xz(feet, spot);
+        if !(0.3..=COVER_SEARCH_RADIUS).contains(&d_cop) {
+            return None;
+        }
+        if let Some(ground) = level.ground_height(spot, 0.6) {
+            spot.y = ground;
+        } else if let Some(ground) =
+            collision::ground_below(level, spot + Vec3::new(0.0, 1.0, 0.0), 1.6)
+        {
+            spot.y = ground;
+        }
+        // The spot must be hidden from the threat's eye.
+        let chest = spot + Vec3::new(0.0, 1.2, 0.0);
+        let ray = chest - threat_eye;
+        let dist = ray.length();
+        if dist < 0.5
+            || collision::raycast_level(level, threat_eye, ray / dist, dist - 0.15).is_none()
+        {
+            return None;
+        }
+        // Closer cover is quicker to reach, taller cover hides more, and
+        // keeping the threat at a working distance beats a point-blank corner.
+        let d_threat = collision::dist_xz(threat_eye, spot);
+        let height = (cmax.y - cmin.y).min(3.0);
+        let score = 100.0 - d_cop * 2.2 - (d_threat - 12.0).abs() * 0.6 + height * 2.0;
+        Some((spot, score))
+    }
+
+    /// Best cover spot against `threat_eye`, with its score. Ties keep the
+    /// earlier collider, so the choice is deterministic.
+    fn best_cover(&self, level: &Level, threat_eye: Vec3) -> Option<(Vec3, f32)> {
+        let mut best: Option<(Vec3, f32)> = None;
+        for collider in &level.colliders {
+            if let Some((spot, score)) = self.cover_candidate(level, collider, threat_eye) {
+                if best.is_none_or(|(_, b)| score > b) {
+                    best = Some((spot, score));
+                }
+            }
+        }
+        best
+    }
+
+    /// Re-picks `cover` when a scored spot exists; otherwise keeps the old one.
+    fn refresh_cover(&mut self, level: &Level, threat_eye: Vec3) {
+        if let Some((spot, score)) = self.best_cover(level, threat_eye) {
+            self.cover = spot;
+            self.cover_score = score;
+        }
+    }
+
     /// Returns `Some((origin, dir, damage))` when the cop fires this frame.
-    pub fn update(&mut self, dt: f32, level: &Level, player_feet: Vec3, rng: &mut Rng) -> Option<(Vec3, Vec3, f32)> {
+    pub fn update(
+        &mut self,
+        dt: f32,
+        level: &Level,
+        player_feet: Vec3,
+        rng: &mut Rng,
+    ) -> Option<(Vec3, Vec3, f32)> {
         self.actor.tick(dt);
         if !self.actor.is_alive() {
             self.state = CopState::Dead;
             return None;
         }
 
+        // Suppression bleeds off when no fresh rounds come in, and a retreat
+        // has a cooldown so a wounded cop does not cower forever.
+        self.suppression = (self.suppression - dt * SUPPRESSION_DECAY).max(0.0);
+        self.retreat_cooldown = (self.retreat_cooldown - dt).max(0.0);
+
         let eye = self.actor.eye();
         let chest = player_feet + Vec3::new(0.0, 1.1, 0.0);
         let dist = collision::dist_xz(eye, player_feet);
+        let pressure = self.pressure();
+
+        if self.state != CopState::Retreat
+            && self.state != CopState::Dead
+            && self.retreat_cooldown <= 0.0
+            && self.actor.health <= self.actor.max_health * RETREAT_HEALTH
+        {
+            self.state = CopState::Retreat;
+            self.retreat_timer = rng.range(1.8, 3.2);
+            self.aim_timer = 0.0;
+            self.burst_left = 0;
+            self.cover_refresh = 0.0;
+        }
 
         match self.state {
             CopState::Idle => {
-                if dist < 34.0 && self.line_of_sight(level, eye, chest) {
+                if dist < DETECT_RANGE && self.line_of_sight(level, eye, chest) {
                     self.state = CopState::Alert;
                     self.reaction = rng.range(0.35, 0.8);
                     self.actor.alerted = true;
@@ -604,42 +805,107 @@ impl Cop {
                 self.actor.state = ActorState::Aim;
                 self.actor.yaw = approach_angle(self.actor.yaw, angle_to(eye, chest), 8.0 * dt);
                 self.aim_timer += dt;
-
-                // Fire in bursts, with a reaction delay on acquisition.
                 self.fire_timer -= dt;
-                if los && dist < 30.0 && self.aim_timer > 0.45 && self.fire_timer <= 0.0 {
-                    self.fire_timer = rng.range(0.62, 1.05);
+
+                // Aim, then a burst of N shots, then settle. The burst length
+                // and the settle pause come from the seeded RNG, so a fixed
+                // seed replays the exact cadence.
+                if los && dist < FIRE_RANGE && self.aim_timer > AIM_DELAY && self.fire_timer <= 0.0
+                {
+                    if self.burst_left == 0 {
+                        self.burst_left = BURST_MIN_SHOTS
+                            + rng.next_u32() % (BURST_MAX_SHOTS - BURST_MIN_SHOTS + 1);
+                    }
+                    self.burst_left -= 1;
+                    if self.burst_left > 0 {
+                        self.fire_timer = BURST_SHOT_INTERVAL;
+                    } else {
+                        self.fire_timer =
+                            rng.range(BURST_SETTLE_MIN, BURST_SETTLE_MAX) * (1.0 + pressure);
+                    }
                     self.actor.state = ActorState::Shoot;
                     self.actor.flash = 0.09;
                     let origin = eye + forward(self.actor.yaw) * 0.55;
-                    // 55% base accuracy, degrading with distance.
-                    let acc = (0.62 - dist * 0.0075).clamp(0.18, 0.62);
+                    // Base accuracy degrades with distance and further with
+                    // suppression from recent hits and near misses.
+                    let base = (0.62 - dist * 0.0075).clamp(0.18, 0.62);
+                    let acc = (base * (1.0 - 0.45 * pressure)).clamp(0.05, 0.62);
                     let aim = if rng.chance(acc) {
                         (chest - origin).normalize()
                     } else {
-                        let miss = Vec3::new(rng.range(-0.9, 0.9), rng.range(-0.35, 0.6), rng.range(-0.9, 0.9));
+                        let miss = Vec3::new(
+                            rng.range(-0.9, 0.9),
+                            rng.range(-0.35, 0.6),
+                            rng.range(-0.9, 0.9),
+                        );
                         (chest + miss - origin).normalize()
                     };
                     return Some((origin, aim, 11.0));
                 }
 
-                if !los || dist > 34.0 || rng.chance(dt * 0.18) {
+                // A pinned cop breaks for cover; otherwise the old
+                // restlessness applies. Never abandon a burst half-fired.
+                let pinned = pressure > SUPPRESSED_LEVEL && self.aim_timer > 0.8;
+                if !los
+                    || dist > DETECT_RANGE
+                    || (self.burst_left == 0
+                        && ((pinned && rng.chance(dt * 0.9)) || rng.chance(dt * 0.18)))
+                {
                     self.state = CopState::Reposition;
                     self.aim_timer = 0.0;
+                    self.burst_left = 0;
+                    self.fire_timer = 0.0;
+                    self.cover_refresh = 0.0;
                 }
             }
             CopState::Reposition => {
                 self.actor.state = ActorState::Run;
-                let arrived = self.actor.steer_to(level, self.cover, 3.6, dt);
+                self.aim_timer += dt;
+                self.cover_refresh -= dt;
+                if self.cover_refresh <= 0.0 {
+                    self.cover_refresh = 0.5;
+                    self.refresh_cover(level, chest);
+                }
+                // Suppressed or far cops swing wide instead of walking the
+                // straight line to cover.
+                let flanking = pressure > SUPPRESSED_LEVEL || dist > FLANK_RANGE;
+                let target = if flanking {
+                    self.flank_target(chest, self.cover)
+                } else {
+                    self.cover
+                };
+                let arrived = self.actor.steer_to(level, target, 3.6, dt);
                 if arrived || self.aim_timer > 2.6 {
                     self.state = CopState::Engage;
                     self.aim_timer = 0.0;
-                } else {
-                    self.aim_timer += dt;
                 }
                 if self.line_of_sight(level, eye, chest) && dist < 26.0 && rng.chance(dt * 0.5) {
                     self.state = CopState::Engage;
                     self.aim_timer = 0.0;
+                }
+            }
+            CopState::Retreat => {
+                self.retreat_timer -= dt;
+                self.cover_refresh -= dt;
+                if self.cover_refresh <= 0.0 {
+                    self.cover_refresh = 0.6;
+                    self.refresh_cover(level, chest);
+                }
+                let arrived = self.actor.steer_to(level, self.cover, 4.2, dt);
+                if arrived {
+                    // Hold cover until the hold timer runs out.
+                    self.actor.state = ActorState::Crouch;
+                    self.actor.vel = Vec3::ZERO;
+                    self.actor.yaw = approach_angle(self.actor.yaw, angle_to(eye, chest), 6.0 * dt);
+                } else {
+                    self.actor.state = ActorState::Run;
+                }
+                if self.retreat_timer <= 0.0 {
+                    self.state = CopState::Engage;
+                    self.retreat_cooldown = 6.0;
+                    self.aim_timer = 0.0;
+                    self.fire_timer = 0.0;
+                    self.burst_left = 0;
                 }
             }
             CopState::Dead => {}
@@ -650,7 +916,18 @@ impl Cop {
     pub fn damage(&mut self, amount: f32) -> bool {
         let killed = self.actor.damage(amount);
         if self.actor.is_alive() {
-            self.state = CopState::Engage;
+            self.suppress(HIT_SUPPRESSION);
+            self.state = if self.actor.health <= self.actor.max_health * RETREAT_HEALTH {
+                CopState::Retreat
+            } else {
+                CopState::Engage
+            };
+            if self.state == CopState::Retreat {
+                self.retreat_timer = 2.4;
+                self.retreat_cooldown = 0.0;
+                self.aim_timer = 0.0;
+                self.burst_left = 0;
+            }
             self.actor.alerted = true;
         }
         killed
@@ -1030,5 +1307,265 @@ mod tests {
                 "non-finite spawn {f:?}"
             );
         }
+    }
+
+    // -- Combat AI ---------------------------------------------------------
+
+    #[test]
+    fn cover_selection_prefers_the_better_collider() {
+        // Threat to the south, cop at the origin, two walls in the shot line.
+        let near = BoxCollider::solid(Vec3::new(0.0, 1.0, -3.0), Vec3::new(3.0, 1.5, 0.5));
+        let far = BoxCollider::solid(Vec3::new(0.0, 1.0, -6.0), Vec3::new(3.0, 1.5, 0.5));
+        let level = test_level(vec![far.clone(), near.clone()]);
+        let cop = Cop::new(Vec3::ZERO, 0.0, Vec3::new(0.0, 0.0, -2.0));
+        let threat_eye = Vec3::new(0.0, 1.66, -12.0);
+
+        let (near_spot, near_score) = cop
+            .cover_candidate(&level, &near, threat_eye)
+            .expect("near wall is cover");
+        let (far_spot, far_score) = cop
+            .cover_candidate(&level, &far, threat_eye)
+            .expect("far wall is cover");
+        assert!(
+            near_score > far_score,
+            "near cover should score higher: {near_score} vs {far_score}"
+        );
+
+        let (spot, score) = cop.best_cover(&level, threat_eye).expect("cover exists");
+        assert_eq!(score, near_score);
+        assert!(
+            collision::dist_xz(spot, near_spot) < collision::dist_xz(spot, far_spot),
+            "the higher scoring wall should win, got {spot:?}"
+        );
+
+        // A wall off to the side does not block the threat's line of fire.
+        let side = test_level(vec![BoxCollider::solid(
+            Vec3::ZERO,
+            Vec3::new(1.0, 1.5, 1.0),
+        )]);
+        let offset = Cop::new(Vec3::new(10.0, 0.0, 0.0), 0.0, Vec3::ZERO);
+        assert!(offset.best_cover(&side, threat_eye).is_none());
+    }
+
+    #[test]
+    fn flanking_offset_is_lateral_and_deterministic() {
+        let threat = Vec3::new(0.0, 1.1, 0.0);
+        let base = Vec3::new(4.0, 0.0, 6.0);
+        let cop = Cop::new(Vec3::new(5.0, 0.0, 0.0), 0.0, base);
+        let first = cop.flank_target(threat, base);
+        let second = cop.flank_target(threat, base);
+        assert_eq!(first, second, "the flank point must not depend on call order");
+
+        let offset = first - base;
+        let approach = base - threat;
+        assert!(
+            offset.dot(&approach).abs() < 1e-3,
+            "the offset must be purely lateral"
+        );
+        assert!((offset.length() - FLANK_OFFSET).abs() < 1e-3);
+        assert!(offset.x.abs() > 1e-3, "a Z approach must move along X");
+
+        // Mirrored spawns get mirrored sides.
+        let mirrored = Cop::new(Vec3::new(-5.0, 0.0, 0.0), 0.0, base);
+        let other = mirrored.flank_target(threat, base) - base;
+        assert!((other + offset).length() < 1e-3);
+    }
+
+    #[test]
+    fn far_cops_approach_laterally_instead_of_straight() {
+        let level = test_level(Vec::new());
+        let mut rng = Rng::new(7);
+
+        // Player far behind the cover: the approach swings wide.
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::new(0.0, 0.0, 10.0));
+        cop.state = CopState::Reposition;
+        cop.update(1.0 / 60.0, &level, Vec3::new(0.0, 0.0, 30.0), &mut rng);
+        assert!(
+            cop.actor.vel.x.abs() > 0.1,
+            "expected a lateral step, got {:?}",
+            cop.actor.vel
+        );
+
+        // Player close: walk the straight line to cover.
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::new(0.0, 0.0, 10.0));
+        cop.state = CopState::Reposition;
+        cop.update(1.0 / 60.0, &level, Vec3::new(0.0, 0.0, 8.0), &mut rng);
+        assert!(
+            cop.actor.vel.x.abs() < 1e-3,
+            "close approach should be straight, got {:?}",
+            cop.actor.vel
+        );
+    }
+
+    #[test]
+    fn burst_fire_cadence_is_seeded_and_clustered() {
+        let level = test_level(Vec::new());
+        let player = Vec3::new(0.0, 0.0, 10.0);
+
+        // (shot time, burst shots left after the shot, fire timer after it).
+        let run = || {
+            let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+            cop.state = CopState::Engage;
+            cop.aim_timer = 1.0;
+            let mut rng = Rng::new(0xB0A7);
+            let dt = 1.0 / 60.0;
+            let mut shots: Vec<(f32, u32, f32)> = Vec::new();
+            for frame in 0..900 {
+                if cop.update(dt, &level, player, &mut rng).is_some() {
+                    shots.push((frame as f32 * dt, cop.burst_left, cop.fire_timer));
+                }
+            }
+            shots
+        };
+        let shots = run();
+        assert_eq!(shots, run(), "a fixed seed must replay the same cadence");
+        assert!(shots.len() > 8, "expected several bursts, got {}", shots.len());
+
+        // Shots inside a burst are evenly spaced; a burst ends on a settle.
+        for (_, left, timer) in &shots {
+            if *left > 0 {
+                assert!((timer - BURST_SHOT_INTERVAL).abs() < 1e-6);
+            } else {
+                assert!(
+                    (BURST_SETTLE_MIN..=BURST_SETTLE_MAX).contains(timer),
+                    "settle timer {timer} outside the burst pause"
+                );
+            }
+        }
+
+        // Group shots into bursts and bound each one.
+        let mut bursts: Vec<Vec<f32>> = vec![vec![shots[0].0]];
+        for pair in shots.windows(2) {
+            if pair[1].0 - pair[0].0 > 0.3 {
+                bursts.push(vec![pair[1].0]);
+            } else {
+                bursts.last_mut().unwrap().push(pair[1].0);
+            }
+        }
+        bursts.pop(); // the last one may be cut by the simulation end
+        assert!(!bursts.is_empty());
+        for burst in &bursts {
+            assert!(
+                (BURST_MIN_SHOTS as usize..=BURST_MAX_SHOTS as usize).contains(&burst.len()),
+                "burst of {} shots: {burst:?}",
+                burst.len()
+            );
+        }
+    }
+
+    #[test]
+    fn suppression_decays_and_near_misses_scale_with_distance() {
+        let level = test_level(Vec::new());
+        let far = Vec3::new(0.0, 0.0, 120.0);
+        let mut rng = Rng::new(99);
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        cop.suppress(1.0);
+        assert!((cop.pressure() - 1.0).abs() < 1e-6);
+
+        let mut previous = cop.suppression;
+        for _ in 0..120 {
+            cop.update(1.0 / 60.0, &level, far, &mut rng);
+            assert!(cop.suppression < previous + 1e-6);
+            previous = cop.suppression;
+        }
+        let expected = 1.0 - 2.0 * SUPPRESSION_DECAY;
+        assert!(
+            (cop.suppression - expected).abs() < 0.02,
+            "after 2 s: {} vs {expected}",
+            cop.suppression
+        );
+        for _ in 0..300 {
+            cop.update(1.0 / 60.0, &level, far, &mut rng);
+        }
+        assert_eq!(cop.suppression, 0.0, "suppression bottoms out at zero");
+
+        // Near misses suppress by proximity; a far crack barely registers.
+        let mut close = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        let mut wide = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        close.near_miss(0.2);
+        wide.near_miss(2.9);
+        assert!(close.suppression > wide.suppression);
+        assert!(close.suppression > 0.3);
+        // Hostile values are ignored rather than poisoning the meter.
+        close.near_miss(f32::NAN);
+        assert!(close.suppression.is_finite());
+    }
+
+    #[test]
+    fn wounded_cops_retreat_then_re_engage() {
+        let level = test_level(Vec::new());
+        let player = Vec3::new(0.0, 0.0, 10.0);
+        let mut rng = Rng::new(5);
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::new(0.0, 0.0, -2.0));
+        cop.state = CopState::Engage;
+
+        cop.actor.health = 50.0;
+        cop.update(1.0 / 60.0, &level, player, &mut rng);
+        assert_ne!(cop.state, CopState::Retreat, "half health still fights");
+
+        cop.actor.health = 30.0;
+        cop.update(1.0 / 60.0, &level, player, &mut rng);
+        assert_eq!(cop.state, CopState::Retreat, "low health breaks off");
+
+        // The hold ends and the cop re-engages with a cooldown before the next
+        // retreat, so low health cannot pin it in cover forever.
+        let mut frames = 0;
+        while cop.state == CopState::Retreat && frames < 400 {
+            cop.update(1.0 / 60.0, &level, player, &mut rng);
+            frames += 1;
+        }
+        assert_eq!(cop.state, CopState::Engage);
+        assert!(cop.retreat_cooldown > 0.0);
+
+        // A hit both suppresses and can trigger the retreat directly.
+        let mut hit = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        hit.damage(70.0);
+        assert!(hit.suppression >= HIT_SUPPRESSION);
+        assert_eq!(hit.state, CopState::Retreat);
+    }
+
+    #[test]
+    fn old_alert_states_keep_their_reaction_and_aim_delay() {
+        let level = test_level(Vec::new());
+        let player = Vec3::new(0.0, 0.0, 10.0);
+        let mut rng = Rng::new(11);
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+
+        // Idle spots the player and arms a reaction delay in the old range.
+        cop.update(1.0 / 60.0, &level, player, &mut rng);
+        assert_eq!(cop.state, CopState::Alert);
+        assert!((0.35..=0.8).contains(&cop.reaction), "reaction {}", cop.reaction);
+        assert!(cop.actor.alerted);
+
+        // Alert turns to face and hands over to Engage once it elapses.
+        let mut elapsed = 0.0;
+        while cop.state == CopState::Alert && elapsed < 2.0 {
+            cop.update(1.0 / 60.0, &level, player, &mut rng);
+            elapsed += 1.0 / 60.0;
+        }
+        assert_eq!(cop.state, CopState::Engage);
+
+        // No shot before the aim delay, exactly like the old AI.
+        let mut shots = 0;
+        for _ in 0..((AIM_DELAY * 60.0) as usize - 1) {
+            if cop.update(1.0 / 60.0, &level, player, &mut rng).is_some() {
+                shots += 1;
+            }
+        }
+        assert_eq!(shots, 0, "fired before the aim delay");
+
+        // A blocked Idle cop stays unaware, as before; a dead one stays down.
+        let blocked = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 1.0, 5.0),
+            Vec3::new(4.0, 2.0, 0.5),
+        )]);
+        let mut blind = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        blind.update(1.0 / 60.0, &blocked, player, &mut rng);
+        assert_eq!(blind.state, CopState::Idle);
+
+        let mut dead = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        dead.actor.health = 0.0;
+        assert!(dead.update(1.0 / 60.0, &level, player, &mut rng).is_none());
+        assert_eq!(dead.state, CopState::Dead);
     }
 }
