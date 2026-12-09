@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::any::{Any, TypeId};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use parking_lot::RwLock;
 
 pub type ComponentStore = Arc<RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>>;
 
+/// Entity handle.
+///
+/// Entity ids are identifiers, not capabilities: they are predictable, so a
+/// forged id can refer to a real entity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntityId {
     pub id: u64,
@@ -17,6 +22,10 @@ impl EntityId {
     }
 }
 
+/// Cloning an `Entity` shares its component store with the original.
+/// `World::destroy_entity` clears that store, so retained clones become
+/// inert; a clone can still write to the shared store afterwards, so do not
+/// treat clones as owning a destroyed entity.
 #[derive(Clone)]
 pub struct Entity {
     pub id: EntityId,
@@ -60,6 +69,10 @@ impl Entity {
         boxed.downcast_ref::<T>().map(f)
     }
 
+    /// Runs `f` on a mutable borrow of the component.
+    ///
+    /// The closure runs while the store's write lock is held: calling back
+    /// into this entity (even a read like `get_component`) deadlocks.
     pub fn with_component_mut<T: Any + Send + Sync, R>(
         &self,
         f: impl FnOnce(&mut T) -> R,
@@ -81,6 +94,10 @@ impl Entity {
         self.components.read().len()
     }
 }
+
+/// Fallback ids for builders that were not given one: a global counter means
+/// two default builders never produce the same `EntityId`.
+static NEXT_BUILDER_ENTITY_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct EntityBuilder {
     entity_id: Option<EntityId>,
@@ -106,7 +123,9 @@ impl EntityBuilder {
     }
 
     pub fn build(self) -> (EntityId, Vec<Box<dyn Any + Send + Sync>>) {
-        let id = self.entity_id.unwrap_or_else(|| EntityId::new(0));
+        let id = self.entity_id.unwrap_or_else(|| {
+            EntityId::new(NEXT_BUILDER_ENTITY_ID.fetch_add(1, Ordering::Relaxed))
+        });
         (id, self.components)
     }
 }
@@ -202,8 +221,10 @@ mod tests {
         assert_eq!(built_id, id);
         assert_eq!(components.len(), 2);
 
-        let (default_id, empty) = EntityBuilder::default().build();
-        assert_eq!(default_id, EntityId::new(0));
+        let (first, empty) = EntityBuilder::default().build();
+        let (second, _) = EntityBuilder::new().build();
+        assert_ne!(first, second, "default builder ids must not collide");
+        assert_eq!(first.generation, 0);
         assert!(empty.is_empty());
     }
 }

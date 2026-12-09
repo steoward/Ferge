@@ -1,5 +1,9 @@
 use std::marker::PhantomData;
 
+/// Handle to a pooled item.
+///
+/// Handles are identifiers, not capabilities: index/generation are
+/// predictable, so a forged handle can refer to a real item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PoolHandle {
     pub index: u32,
@@ -42,17 +46,18 @@ impl<T> Pool<T> {
             }
         } else {
             let index = self.items.len();
+            let slot = u32::try_from(index).expect("Pool: slot index space exhausted");
             self.items.push(Some(item));
             self.generations.push(0);
             PoolHandle {
-                index: index as u32,
+                index: slot,
                 generation: 0,
             }
         }
     }
 
     pub fn get(&self, handle: PoolHandle) -> Option<&T> {
-        if handle.index >= self.items.len() as u32 {
+        if handle.index as usize >= self.items.len() {
             return None;
         }
         let index = handle.index as usize;
@@ -63,7 +68,7 @@ impl<T> Pool<T> {
     }
 
     pub fn get_mut(&mut self, handle: PoolHandle) -> Option<&mut T> {
-        if handle.index >= self.items.len() as u32 {
+        if handle.index as usize >= self.items.len() {
             return None;
         }
         let index = handle.index as usize;
@@ -74,7 +79,7 @@ impl<T> Pool<T> {
     }
 
     pub fn remove(&mut self, handle: PoolHandle) -> Option<T> {
-        if handle.index >= self.items.len() as u32 {
+        if handle.index as usize >= self.items.len() {
             return None;
         }
         let index = handle.index as usize;

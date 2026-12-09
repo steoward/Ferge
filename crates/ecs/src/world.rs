@@ -13,6 +13,9 @@ pub struct World {
     /// that slot must use. Kept separate from `entities` so a stale handle can
     /// never destroy (or read) a newer entity that reused its slot.
     free_entity_slots: RwLock<Vec<(u64, u32)>>,
+    /// Systems temporarily removed from `systems` while `run_systems` runs
+    /// them; lets `system_count` stay accurate during a run.
+    in_flight_systems: RwLock<usize>,
 }
 
 impl World {
@@ -22,6 +25,7 @@ impl World {
             systems: RwLock::new(Vec::new()),
             next_entity_id: RwLock::new(0),
             free_entity_slots: RwLock::new(Vec::new()),
+            in_flight_systems: RwLock::new(0),
         }
     }
 
@@ -35,7 +39,9 @@ impl World {
                     id: *next_id,
                     generation: 0,
                 };
-                *next_id += 1;
+                *next_id = next_id
+                    .checked_add(1)
+                    .expect("World: entity id space exhausted");
                 id
             }
         };
@@ -46,7 +52,10 @@ impl World {
 
     pub fn destroy_entity(&self, id: EntityId) {
         let removed = self.entities.write().remove(&id);
-        if removed.is_some() {
+        if let Some(entity) = removed {
+            // Retained `Entity` clones share this store; clearing it makes them
+            // inert instead of silently usable after the entity is gone.
+            entity.component_store().write().clear();
             // Retire the slot instead of wrapping the generation counter: a
             // wrapped generation would let stale handles alias new entities.
             if let Some(next_generation) = id.generation.checked_add(1) {
@@ -72,20 +81,36 @@ impl World {
     }
 
     pub fn run_systems(&mut self, stage: SystemStage, dt: f32) {
-        let mut systems = std::mem::take(&mut *self.systems.write());
+        let mut systems = {
+            let mut guard = self.systems.write();
+            let taken = std::mem::take(&mut *guard);
+            *self.in_flight_systems.write() = taken.len();
+            taken
+        };
         systems.sort_by_key(|(_, priority, _)| *priority);
 
-        for (system_stage, _, system) in systems.iter_mut() {
-            if *system_stage == stage {
-                system.run(self, dt);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for (system_stage, _, system) in systems.iter_mut() {
+                if *system_stage == stage {
+                    system.run(self, dt);
+                }
             }
+        }));
+
+        // Restore on both the normal and the unwinding path: a panicking
+        // system must not strip the world of its systems. Systems added while
+        // running stay *after* the existing ones so equal-priority systems
+        // keep their insertion order on later runs.
+        {
+            let mut current = self.systems.write();
+            *self.in_flight_systems.write() = 0;
+            systems.append(&mut *current);
+            *current = systems;
         }
 
-        // Systems added while running must stay *after* the existing ones so
-        // equal-priority systems keep their insertion order on later runs.
-        let mut current = self.systems.write();
-        systems.append(&mut *current);
-        *current = systems;
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     pub fn entity_count(&self) -> usize {
@@ -93,7 +118,9 @@ impl World {
     }
 
     pub fn system_count(&self) -> usize {
-        self.systems.read().len()
+        let systems = self.systems.read();
+        let in_flight = self.in_flight_systems.read();
+        systems.len() + *in_flight
     }
 }
 
@@ -298,6 +325,85 @@ mod tests {
         world.run_systems(SystemStage::Update, 0.016);
         assert_eq!(*log.lock().unwrap(), vec!["a", "spawner", "late"]);
         assert_eq!(world.system_count(), 3);
+    }
+
+    struct PanicSystem;
+
+    impl System for PanicSystem {
+        fn run(&self, _world: &mut World, _dt: f32) {
+            panic!("system boom");
+        }
+    }
+
+    #[test]
+    fn panicking_system_restores_the_system_list() {
+        let mut world = World::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        world.add_system(recorder("before", SystemPriority::HIGH, &log));
+        world.add_system(PanicSystem);
+        world.add_system(recorder("after", SystemPriority::LOW, &log));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            world.run_systems(SystemStage::Update, 0.016);
+        }));
+        assert!(result.is_err());
+        // The system after the panicking one did not run, but nothing was lost.
+        assert_eq!(*log.lock().unwrap(), vec!["before"]);
+        assert_eq!(world.system_count(), 3);
+    }
+
+    struct CountingSystem {
+        observed: Arc<Mutex<Vec<usize>>>,
+        added: Arc<Mutex<bool>>,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl System for CountingSystem {
+        fn run(&self, world: &mut World, _dt: f32) {
+            self.observed.lock().unwrap().push(world.system_count());
+            let mut added = self.added.lock().unwrap();
+            if !*added {
+                *added = true;
+                world.add_system(recorder("late", SystemPriority::NORMAL, &self.log));
+            }
+            drop(added);
+            self.observed.lock().unwrap().push(world.system_count());
+        }
+    }
+
+    #[test]
+    fn system_count_is_accurate_during_a_run() {
+        let mut world = World::new();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let added = Arc::new(Mutex::new(false));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        world.add_system(CountingSystem {
+            observed: Arc::clone(&observed),
+            added: Arc::clone(&added),
+            log: Arc::clone(&log),
+        });
+
+        world.run_systems(SystemStage::Update, 0.016);
+        // One system in flight, then one added mid-run.
+        assert_eq!(*observed.lock().unwrap(), vec![1, 2]);
+        assert_eq!(world.system_count(), 2);
+    }
+
+    #[test]
+    fn destroying_an_entity_clears_retained_clones() {
+        use crate::component::Health;
+
+        let world = World::new();
+        let id = world.create_entity();
+        let entity = world.get_entity(id).unwrap();
+        let clone = entity.clone();
+        entity.add_component(Health::new(42.0));
+        assert_eq!(clone.get_component::<Health>().unwrap().max, 42.0);
+
+        world.destroy_entity(id);
+        assert!(world.get_entity(id).is_none());
+        assert_eq!(clone.component_count(), 0);
+        assert!(clone.get_component::<Health>().is_none());
     }
 
     #[test]

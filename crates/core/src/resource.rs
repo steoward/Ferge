@@ -2,6 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use parking_lot::RwLock;
 
+/// Handle to a registered resource.
+///
+/// Handles are identifiers, not capabilities: ids are sequential and
+/// predictable, so a forged handle can refer to a real resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceHandle {
     pub id: u64,
@@ -42,7 +46,9 @@ impl ResourceManager {
         let id = {
             let mut next_id = self.next_id.write();
             let id = *next_id;
-            *next_id += 1;
+            *next_id = next_id
+                .checked_add(1)
+                .expect("ResourceManager: resource id space exhausted");
             id
         };
 
@@ -54,12 +60,22 @@ impl ResourceManager {
             registered_size: size,
         };
 
-        self.resources.write().insert(id, entry);
-        *self.total_memory.write() += size;
+        // Insert and account under one lock acquisition (resources -> total
+        // ordering, same as `unregister`/`unload_all`) so a concurrent
+        // `unload_all` can never zero the total after the entry was inserted.
+        let mut resources = self.resources.write();
+        let mut total_memory = self.total_memory.write();
+        resources.insert(id, entry);
+        *total_memory = total_memory.saturating_add(size);
 
         ResourceHandle { id, resource_type }
     }
 
+    /// Removes the resource and unloads it. Returns `false` (and leaves the
+    /// registry untouched) for stale handles or handles of the wrong type.
+    ///
+    /// The resource's own write lock is taken to run `unload`, so do not hold
+    /// a guard from [`Self::get`] for the same resource while calling this.
     pub fn unregister(&self, handle: ResourceHandle) -> bool {
         let entry = {
             let mut resources = self.resources.write();
@@ -84,6 +100,9 @@ impl ResourceManager {
 
     /// Returns the shared resource behind `handle`, or `None` when the handle
     /// is stale or refers to a different resource type.
+    ///
+    /// The returned guard is the resource's own lock: holding it while calling
+    /// back into the manager (e.g. [`Self::unregister`]) can deadlock.
     pub fn get(&self, handle: ResourceHandle) -> Option<Arc<RwLock<Box<dyn Resource>>>> {
         let resources = self.resources.read();
         let entry = resources.get(&handle.id)?;
@@ -97,6 +116,9 @@ impl ResourceManager {
     /// stored type-erased behind `Box<dyn Resource>` and an `Arc<RwLock<T>>`
     /// cannot be projected out of `Arc<RwLock<Box<dyn Resource>>>`. Use
     /// [`Self::get`] and downcast through the resource's own API instead.
+    #[deprecated(
+        note = "typed retrieval is unsupported by the untyped resource storage; use `get`"
+    )]
     pub fn get_typed<T: Resource + 'static>(&self, _handle: ResourceHandle) -> Option<Arc<RwLock<T>>> {
         None
     }
@@ -105,6 +127,9 @@ impl ResourceManager {
         self.resources.read().len()
     }
 
+    /// Bytes accounted at registration time (the size reported by
+    /// `size_in_bytes` when the resource was registered). It is a snapshot,
+    /// not current usage, and saturates at `usize::MAX` if the sum overflows.
     pub fn total_memory(&self) -> usize {
         *self.total_memory.read()
     }
@@ -123,6 +148,10 @@ impl ResourceManager {
         handles
     }
 
+    /// Unloads and removes everything registered at the time of the call.
+    /// Resources registered by an `unload` handler during the call (or
+    /// concurrently afterwards) remain registered: "all" is a snapshot, not a
+    /// barrier against new registrations.
     pub fn unload_all(&self) {
         // Drain first, then unload outside the lock so a slow `unload` cannot
         // block (or deadlock with) other registry users.
@@ -146,7 +175,7 @@ impl Default for ResourceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct TestResource {
         resource_type: &'static str,
@@ -348,9 +377,102 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn get_typed_is_documented_as_unsupported() {
         let manager = ResourceManager::new();
         let handle = manager.register(TestResource::new("texture", 1));
         assert!(manager.get_typed::<TestResource>(handle).is_none());
+    }
+
+    #[test]
+    fn huge_sizes_saturate_instead_of_panicking() {
+        let manager = ResourceManager::new();
+        let huge = usize::MAX / 2 + 1;
+        let a = manager.register(TestResource::new("huge", huge));
+        let b = manager.register(TestResource::new("huge", huge));
+        assert_eq!(manager.resource_count(), 2);
+        assert_eq!(manager.total_memory(), usize::MAX);
+
+        assert!(manager.unregister(a));
+        assert!(manager.unregister(b));
+        assert_eq!(manager.total_memory(), 0);
+    }
+
+    struct ReRegisteringResource {
+        manager: Arc<ResourceManager>,
+    }
+
+    impl Resource for ReRegisteringResource {
+        fn resource_type(&self) -> &'static str {
+            "re-registering"
+        }
+
+        fn size_in_bytes(&self) -> usize {
+            7
+        }
+
+        fn is_loaded(&self) -> bool {
+            true
+        }
+
+        fn unload(&mut self) {
+            self.manager.register(TestResource::new("spawned", 3));
+        }
+    }
+
+    #[test]
+    fn unload_all_is_a_snapshot_of_what_was_registered() {
+        let manager = Arc::new(ResourceManager::new());
+        let handle = manager.register(ReRegisteringResource {
+            manager: Arc::clone(&manager),
+        });
+
+        manager.unload_all();
+        assert!(manager.get(handle).is_none());
+        // The resource registered by the unload handler survives: `unload_all`
+        // is not a barrier against new registrations.
+        assert_eq!(manager.resource_count(), 1);
+        assert_eq!(manager.total_memory(), 3);
+
+        manager.unload_all();
+        assert_eq!(manager.resource_count(), 0);
+        assert_eq!(manager.total_memory(), 0);
+    }
+
+    #[test]
+    fn register_and_unload_all_keep_accounting_consistent() {
+        let manager = Arc::new(ResourceManager::new());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            let unload_manager = Arc::clone(&manager);
+            let unload_stop = Arc::clone(&stop);
+            scope.spawn(move || {
+                while !unload_stop.load(Ordering::Relaxed) {
+                    unload_manager.unload_all();
+                }
+            });
+
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let register_manager = Arc::clone(&manager);
+                workers.push(scope.spawn(move || {
+                    for _ in 0..1000 {
+                        register_manager.register(TestResource::new("tiny", 1));
+                    }
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+
+        // Invariant: the accounted bytes equal the sum of the registered sizes
+        // (all 1) for whatever survived the concurrent unloads.
+        assert_eq!(manager.total_memory(), manager.resource_count());
+        manager.unload_all();
+        assert_eq!(manager.resource_count(), 0);
+        assert_eq!(manager.total_memory(), 0);
     }
 }

@@ -1,8 +1,12 @@
-use std::collections::HashMap;
-use parking_lot::RwLock;
+use std::collections::{HashMap, HashSet};
+use parking_lot::{MappedRwLockWriteGuard, RwLock, RwLockWriteGuard};
 use ow_math::Transform;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Handle to a scene node.
+///
+/// Node ids are identifiers, not capabilities: they are predictable and a
+/// forged id can refer to a real node. Do not use them for authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u64);
 
 #[derive(Debug, Clone)]
@@ -82,93 +86,116 @@ impl SceneNode {
     }
 }
 
+/// All scene state lives behind one lock so every graph operation is atomic;
+/// `root_nodes` is derived from `nodes` instead of being a second source of
+/// truth that could drift out of sync.
+struct SceneInner {
+    nodes: HashMap<NodeId, SceneNode>,
+    next_node_id: u64,
+}
+
+impl SceneInner {
+    fn root_nodes(&self) -> Vec<NodeId> {
+        let mut roots: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|node| node.parent.is_none())
+            .map(|node| node.id)
+            .collect();
+        roots.sort_unstable();
+        roots
+    }
+}
+
 pub struct Scene {
     pub name: String,
-    nodes: RwLock<HashMap<NodeId, SceneNode>>,
-    root_nodes: RwLock<Vec<NodeId>>,
-    next_node_id: RwLock<u64>,
+    inner: RwLock<SceneInner>,
 }
 
 impl Scene {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            nodes: RwLock::new(HashMap::new()),
-            root_nodes: RwLock::new(Vec::new()),
-            next_node_id: RwLock::new(0),
+            inner: RwLock::new(SceneInner {
+                nodes: HashMap::new(),
+                next_node_id: 0,
+            }),
         }
     }
 
     pub fn create_node(&self, name: impl Into<String>) -> NodeId {
-        let id = {
-            let mut next_id = self.next_node_id.write();
-            let id = NodeId(*next_id);
-            *next_id += 1;
-            id
-        };
-
-        let node = SceneNode::new(id, name);
-        self.nodes.write().insert(id, node);
-        self.root_nodes.write().push(id);
+        let mut inner = self.inner.write();
+        let id = NodeId(inner.next_node_id);
+        inner.next_node_id = inner
+            .next_node_id
+            .checked_add(1)
+            .expect("Scene: node id space exhausted");
+        inner.nodes.insert(id, SceneNode::new(id, name));
         id
     }
 
     /// Destroys `id` and its whole subtree, detaching it from its parent.
+    /// Runs in time linear in the size of the destroyed subtree.
     pub fn destroy_node(&self, id: NodeId) {
-        // Collect the node and its descendants while only holding a read
-        // lock; recursing while holding the write lock would deadlock.
-        let doomed = {
-            let nodes = self.nodes.read();
-            if !nodes.contains_key(&id) {
-                return;
-            }
-            let mut doomed = Vec::new();
-            let mut stack = vec![id];
-            while let Some(current) = stack.pop() {
-                // Guard against pre-existing cycles instead of looping forever.
-                if doomed.contains(&current) {
-                    continue;
-                }
-                doomed.push(current);
-                if let Some(node) = nodes.get(&current) {
-                    stack.extend(node.children.iter().copied());
-                }
-            }
-            doomed
-        };
+        let mut inner = self.inner.write();
+        if !inner.nodes.contains_key(&id) {
+            return;
+        }
+        let parent = inner.nodes.get(&id).and_then(|node| node.parent);
 
-        let mut nodes = self.nodes.write();
-        if let Some(parent) = nodes.get(&id).and_then(|node| node.parent) {
-            if let Some(parent_node) = nodes.get_mut(&parent) {
+        // HashSet instead of Vec: the cycle guard must not make the walk
+        // quadratic on wide subtrees.
+        let mut doomed: HashSet<NodeId> = HashSet::new();
+        let mut stack = vec![id];
+        while let Some(current) = stack.pop() {
+            if !doomed.insert(current) {
+                continue;
+            }
+            if let Some(node) = inner.nodes.get(&current) {
+                stack.extend(node.children.iter().copied());
+            }
+        }
+
+        if let Some(parent) = parent {
+            if let Some(parent_node) = inner.nodes.get_mut(&parent) {
                 parent_node.remove_child(id);
             }
         }
         for node_id in &doomed {
-            nodes.remove(node_id);
+            inner.nodes.remove(node_id);
         }
-        drop(nodes);
-
-        self.root_nodes.write().retain(|root| !doomed.contains(root));
     }
 
     pub fn get_node(&self, id: NodeId) -> Option<SceneNode> {
-        self.nodes.read().get(&id).cloned()
+        self.inner.read().nodes.get(&id).cloned()
     }
 
-    pub fn get_node_mut(&self, id: NodeId) -> Option<SceneNode> {
-        self.nodes.write().get_mut(&id).cloned()
+    /// Returns a live write guard for the node, or `None` if it does not
+    /// exist. Mutations through the guard are visible to the scene.
+    ///
+    /// The guard holds the scene lock: do not call other `Scene` methods (or
+    /// take another guard) while holding it, and do not modify `parent` /
+    /// `children` through it (use [`Self::set_parent`] / [`Self::destroy_node`]).
+    pub fn get_node_mut(&self, id: NodeId) -> Option<MappedRwLockWriteGuard<'_, SceneNode>> {
+        let guard = self.inner.write();
+        if !guard.nodes.contains_key(&id) {
+            return None;
+        }
+        Some(RwLockWriteGuard::map(guard, |inner| {
+            inner.nodes.get_mut(&id).expect("presence checked above")
+        }))
     }
 
     /// Reparents `child`. Unknown nodes and requests that would create a cycle
     /// (including parenting a node to itself) are ignored, leaving the graph
     /// unchanged.
     pub fn set_parent(&self, child: NodeId, parent: Option<NodeId>) {
-        let mut nodes = self.nodes.write();
-        if !nodes.contains_key(&child) {
+        let mut inner = self.inner.write();
+        if !inner.nodes.contains_key(&child) {
             return;
         }
         if let Some(parent_id) = parent {
-            if parent_id == child || !nodes.contains_key(&parent_id) {
+            if parent_id == child || !inner.nodes.contains_key(&parent_id) {
                 return;
             }
             // Walk up from the prospective parent: if we meet `child`, the
@@ -180,79 +207,77 @@ impl Scene {
                     return;
                 }
                 steps += 1;
-                if steps > nodes.len() {
+                if steps > inner.nodes.len() {
                     // Pre-existing corruption elsewhere; refuse to make it worse.
                     return;
                 }
-                cursor = nodes.get(&current).and_then(|node| node.parent);
+                cursor = inner.nodes.get(&current).and_then(|node| node.parent);
             }
         }
 
-        if let Some(old_parent) = nodes.get(&child).and_then(|node| node.parent) {
-            if let Some(parent_node) = nodes.get_mut(&old_parent) {
+        if let Some(old_parent) = inner.nodes.get(&child).and_then(|node| node.parent) {
+            if let Some(parent_node) = inner.nodes.get_mut(&old_parent) {
                 parent_node.remove_child(child);
             }
         }
 
         if let Some(parent_id) = parent {
-            if let Some(parent_node) = nodes.get_mut(&parent_id) {
+            if let Some(parent_node) = inner.nodes.get_mut(&parent_id) {
                 parent_node.add_child(child);
             }
         }
 
-        if let Some(node) = nodes.get_mut(&child) {
+        if let Some(node) = inner.nodes.get_mut(&child) {
             node.parent = parent;
-        }
-        drop(nodes);
-
-        let mut roots = self.root_nodes.write();
-        match parent {
-            Some(_) => roots.retain(|&n| n != child),
-            None => {
-                if !roots.contains(&child) {
-                    roots.push(child);
-                }
-            }
         }
     }
 
     pub fn node_count(&self) -> usize {
-        self.nodes.read().len()
+        self.inner.read().nodes.len()
     }
 
     pub fn root_count(&self) -> usize {
-        self.root_nodes.read().len()
+        self.inner
+            .read()
+            .nodes
+            .values()
+            .filter(|node| node.parent.is_none())
+            .count()
     }
 
+    /// Root nodes sorted by id (creation order).
     pub fn get_root_nodes(&self) -> Vec<NodeId> {
-        self.root_nodes.read().clone()
+        self.inner.read().root_nodes()
     }
 
     pub fn get_children(&self, id: NodeId) -> Vec<NodeId> {
-        self.nodes
+        self.inner
             .read()
+            .nodes
             .get(&id)
             .map(|n| n.children.clone())
             .unwrap_or_default()
     }
 
     pub fn find_by_name(&self, name: &str) -> Option<NodeId> {
-        let nodes = self.nodes.read();
-        nodes
+        let inner = self.inner.read();
+        inner
+            .nodes
             .iter()
             .filter(|(_, node)| node.name == name)
             .map(|(id, _)| *id)
-            .min_by_key(|id| id.0)
+            .min()
     }
 
     pub fn find_by_tag(&self, tag: &str) -> Vec<NodeId> {
-        let nodes = self.nodes.read();
-        let mut found: Vec<NodeId> = nodes
+        let inner = self.inner.read();
+        let mut found: Vec<NodeId> = inner
+            .nodes
             .iter()
             .filter(|(_, node)| node.tags.iter().any(|node_tag| node_tag == tag))
             .map(|(id, _)| *id)
             .collect();
-        found.sort_unstable_by_key(|id| id.0);
+        found.sort_unstable();
         found
     }
 }
@@ -261,7 +286,8 @@ impl Scene {
 mod tests {
     use super::*;
     use crate::test_rng::Lcg;
-    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn create_get_and_query_nodes() {
@@ -281,6 +307,21 @@ mod tests {
         }
         let node = scene.get_node_mut(a).unwrap();
         assert_eq!(node.id, a);
+    }
+
+    #[test]
+    fn get_node_mut_returns_a_live_guard() {
+        let scene = Scene::new("s");
+        let id = scene.create_node("orig");
+        {
+            let mut node = scene.get_node_mut(id).unwrap();
+            node.name = "mutated".to_string();
+            node.layer = 3;
+        }
+        let node = scene.get_node(id).unwrap();
+        assert_eq!(node.name, "mutated");
+        assert_eq!(node.layer, 3);
+        assert!(scene.get_node_mut(NodeId(999)).is_none());
     }
 
     #[test]
@@ -369,34 +410,54 @@ mod tests {
         let b = scene.create_node("b");
         let c = scene.create_node("c");
         {
-            let mut nodes = scene.nodes.write();
-            nodes.get_mut(&a).unwrap().tags = vec!["enemy".to_string()];
-            nodes.get_mut(&c).unwrap().tags = vec!["enemy".to_string(), "boss".to_string()];
-            nodes.get_mut(&b).unwrap().tags = vec!["prop".to_string()];
+            let mut inner = scene.inner.write();
+            inner.nodes.get_mut(&a).unwrap().tags = vec!["enemy".to_string()];
+            inner.nodes.get_mut(&c).unwrap().tags =
+                vec!["enemy".to_string(), "boss".to_string()];
+            inner.nodes.get_mut(&b).unwrap().tags = vec!["prop".to_string()];
         }
         assert_eq!(scene.find_by_tag("enemy"), vec![a, c]);
         assert_eq!(scene.find_by_tag("boss"), vec![c]);
         assert!(scene.find_by_tag("missing").is_empty());
     }
 
-    fn check_invariants(scene: &Scene) {
-        let mut nodes = Vec::new();
-        for id in 0..4096u64 {
-            if let Some(node) = scene.get_node(NodeId(id)) {
-                nodes.push(node);
+    #[test]
+    fn destroying_a_wide_subtree_is_linear() {
+        let scene = Scene::new("wide");
+        let root = scene.create_node("root");
+        let children = 60_000u64;
+        {
+            let mut inner = scene.inner.write();
+            let ids: Vec<NodeId> = (0..children).map(|index| NodeId(index + 1)).collect();
+            for &id in &ids {
+                let mut node = SceneNode::new(id, "child");
+                node.parent = Some(root);
+                inner.nodes.insert(id, node);
             }
+            inner.nodes.get_mut(&root).unwrap().children = ids;
+            inner.next_node_id = children + 1;
         }
-        let ids: HashSet<u64> = nodes.iter().map(|node| node.id.0).collect();
-        assert_eq!(ids.len(), nodes.len());
-        assert_eq!(ids.len(), scene.node_count());
+
+        let started = Instant::now();
+        scene.destroy_node(root);
+        let elapsed = started.elapsed();
+        assert_eq!(scene.node_count(), 0);
+        // Quadratic behaviour took ~2.3 s for half this width; linear takes
+        // milliseconds. The bound is generous for slow machines.
+        assert!(elapsed < Duration::from_secs(3), "destroy took {elapsed:?}");
+    }
+
+    fn check_invariants(scene: &Scene) {
+        let inner = scene.inner.read();
+        let ids: HashSet<NodeId> = inner.nodes.keys().copied().collect();
 
         let mut roots = Vec::new();
-        for node in &nodes {
+        for node in inner.nodes.values() {
             match node.parent {
                 Some(parent) => {
-                    assert!(ids.contains(&parent.0), "parent must exist");
+                    assert!(ids.contains(&parent), "parent must exist");
                     assert!(
-                        scene.get_node(parent).unwrap().children.contains(&node.id),
+                        inner.nodes.get(&parent).unwrap().children.contains(&node.id),
                         "parent must list the child"
                     );
                 }
@@ -405,31 +466,30 @@ mod tests {
             let mut unique_children = HashSet::new();
             for &child in &node.children {
                 assert!(unique_children.insert(child), "children must not repeat");
-                assert!(ids.contains(&child.0), "child must exist");
+                assert!(ids.contains(&child), "child must exist");
                 assert_eq!(
-                    scene.get_node(child).unwrap().parent,
+                    inner.nodes.get(&child).unwrap().parent,
                     Some(node.id),
                     "child must point back at the parent"
                 );
             }
         }
 
-        for node in &nodes {
+        for node in inner.nodes.values() {
             let mut cursor = node.parent;
             let mut steps = 0;
             while let Some(parent) = cursor {
                 steps += 1;
                 assert!(steps <= ids.len(), "cycle detected");
-                cursor = scene.get_node(parent).and_then(|n| n.parent);
+                cursor = inner.nodes.get(&parent).and_then(|n| n.parent);
             }
         }
 
-        let mut actual_roots: Vec<u64> = scene.get_root_nodes().iter().map(|r| r.0).collect();
-        actual_roots.sort_unstable();
-        let mut expected_roots: Vec<u64> = roots.iter().map(|r| r.0).collect();
+        let mut expected_roots = roots;
         expected_roots.sort_unstable();
-        assert_eq!(actual_roots, expected_roots);
+        assert_eq!(scene.get_root_nodes(), expected_roots);
         assert_eq!(scene.root_count(), expected_roots.len());
+        assert_eq!(scene.node_count(), ids.len());
     }
 
     #[test]
@@ -472,6 +532,60 @@ mod tests {
                 check_invariants(&scene);
             }
         }
+        check_invariants(&scene);
+    }
+
+    #[test]
+    fn concurrent_mutation_preserves_graph_invariants() {
+        let scene = Scene::new("stress");
+        let shared: Mutex<Vec<NodeId>> = Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for thread_index in 0..8u64 {
+                let scene = &scene;
+                let shared = &shared;
+                scope.spawn(move || {
+                    let mut rng = Lcg::new(0xA11CE + thread_index);
+                    for _ in 0..150 {
+                        match rng.below(100) {
+                            0..=39 => {
+                                let id = scene.create_node(format!("t{thread_index}"));
+                                shared.lock().unwrap().push(id);
+                            }
+                            40..=79 => {
+                                let ids: Vec<NodeId> = shared
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .copied()
+                                    .filter(|&id| scene.get_node(id).is_some())
+                                    .collect();
+                                if ids.len() >= 2 {
+                                    let child = ids[rng.below(ids.len() as u32) as usize];
+                                    let parent = ids[rng.below(ids.len() as u32) as usize];
+                                    scene.set_parent(child, Some(parent));
+                                }
+                            }
+                            _ => {
+                                let victim = {
+                                    let mut ids = shared.lock().unwrap();
+                                    if ids.is_empty() {
+                                        None
+                                    } else {
+                                        let index = rng.below(ids.len() as u32) as usize;
+                                        Some(ids.swap_remove(index))
+                                    }
+                                };
+                                if let Some(id) = victim {
+                                    scene.destroy_node(id);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
         check_invariants(&scene);
     }
 }

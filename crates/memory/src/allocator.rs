@@ -1,11 +1,11 @@
 use std::alloc::{alloc, dealloc, Layout};
+use std::collections::HashMap;
 use std::ptr::NonNull;
 
 /// Layout used for the backing allocation. Arenas must be able to allocate
 /// zero bytes safely, and `std::alloc::alloc` requires a non-zero size.
-fn backing_layout(size: usize, what: &str) -> Layout {
-    Layout::from_size_align(size.max(1), 8)
-        .unwrap_or_else(|_| panic!("{what}: invalid backing allocation size {size}"))
+fn backing_layout(size: usize) -> Option<Layout> {
+    Layout::from_size_align(size.max(1), 8).ok()
 }
 
 pub struct BumpAllocator {
@@ -15,21 +15,28 @@ pub struct BumpAllocator {
 }
 
 impl BumpAllocator {
-    pub fn new(size: usize) -> Self {
-        let layout = backing_layout(size, "BumpAllocator");
+    /// Fallible constructor: returns `None` for sizes whose backing
+    /// allocation cannot be represented or satisfied.
+    pub fn try_new(size: usize) -> Option<Self> {
+        let layout = backing_layout(size)?;
         // SAFETY: `layout` has a non-zero size and a valid alignment.
         let start = unsafe { alloc(layout) };
         if start.is_null() {
-            panic!("BumpAllocator: failed to allocate memory");
+            return None;
         }
         // SAFETY: `start` points to at least `size.max(1)` bytes, so advancing
         // by `size` stays within (or exactly one past) the allocation.
         let end = unsafe { start.add(size) };
-        Self {
+        Some(Self {
             start,
             end,
             current: start,
-        }
+        })
+    }
+
+    pub fn new(size: usize) -> Self {
+        Self::try_new(size)
+            .unwrap_or_else(|| panic!("BumpAllocator: failed to allocate {size} bytes"))
     }
 
     pub fn alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
@@ -67,7 +74,7 @@ impl BumpAllocator {
 
 impl Drop for BumpAllocator {
     fn drop(&mut self) {
-        let layout = backing_layout(self.capacity(), "BumpAllocator");
+        let layout = backing_layout(self.capacity()).expect("valid backing layout");
         // SAFETY: `start` was allocated with exactly this layout in `new`.
         unsafe { dealloc(self.start, layout) };
     }
@@ -79,19 +86,35 @@ pub struct FreeBlock {
     pub next: Option<Box<FreeBlock>>,
 }
 
+impl Drop for FreeBlock {
+    fn drop(&mut self) {
+        // Dismantle the chain iteratively: dropping a long fragmented free
+        // list recursively through `Box::drop` overflows small thread stacks.
+        let mut next = self.next.take();
+        while let Some(mut block) = next {
+            next = block.next.take();
+        }
+    }
+}
+
 pub struct FreeListAllocator {
     head: Option<Box<FreeBlock>>,
     start: *mut u8,
     end: *mut u8,
+    /// Every live allocation handed out: address -> (size, align). Used to
+    /// validate `dealloc` so wrong-layout, middle and double frees are no-ops.
+    live: HashMap<usize, (usize, usize)>,
 }
 
 impl FreeListAllocator {
-    pub fn new(size: usize) -> Self {
-        let layout = backing_layout(size, "FreeListAllocator");
+    /// Fallible constructor: returns `None` for sizes whose backing
+    /// allocation cannot be represented or satisfied.
+    pub fn try_new(size: usize) -> Option<Self> {
+        let layout = backing_layout(size)?;
         // SAFETY: `layout` has a non-zero size and a valid alignment.
         let start = unsafe { alloc(layout) };
         if start.is_null() {
-            panic!("FreeListAllocator: failed to allocate memory");
+            return None;
         }
         // SAFETY: `start` points to at least `size.max(1)` bytes, so advancing
         // by `size` stays within (or exactly one past) the allocation.
@@ -101,11 +124,17 @@ impl FreeListAllocator {
             size,
             next: None,
         });
-        Self {
+        Some(Self {
             head: Some(head),
             start,
             end,
-        }
+            live: HashMap::new(),
+        })
+    }
+
+    pub fn new(size: usize) -> Self {
+        Self::try_new(size)
+            .unwrap_or_else(|| panic!("FreeListAllocator: failed to allocate {size} bytes"))
     }
 
     pub fn alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
@@ -129,40 +158,35 @@ impl FreeListAllocator {
         // Give the alignment padding and the tail back to the free list so
         // `used()` reflects exactly the bytes handed out.
         if padding > 0 {
-            self.insert_free_region(block_start as *mut u8, padding);
+            insert_free_region(&mut self.head, block_start as *mut u8, padding);
         }
         if alloc_end < block_end {
-            self.insert_free_region(alloc_end as *mut u8, block_end - alloc_end);
+            insert_free_region(&mut self.head, alloc_end as *mut u8, block_end - alloc_end);
         }
 
+        self.live.insert(aligned, (size, align));
         NonNull::new(aligned as *mut u8)
     }
 
+    /// Frees `ptr` only if `(ptr, layout)` matches a live allocation returned
+    /// by [`Self::alloc`] exactly (address, size and alignment), and it is
+    /// freed once. Anything else is ignored.
+    ///
+    /// Note: a stale pointer whose address was reused by a later allocation is
+    /// indistinguishable from that allocation; the caller must not free twice.
     pub fn dealloc(&mut self, ptr: NonNull<u8>, layout: Layout) {
         let size = layout.size();
         if size == 0 {
             return;
         }
         let start = ptr.as_ptr() as usize;
-        let end = match start.checked_add(size) {
-            Some(end) => end,
-            None => return,
-        };
-        if start < self.start as usize || end > self.end as usize {
-            return;
+        match self.live.get(&start) {
+            Some(&(live_size, live_align))
+                if live_size == size && live_align == layout.align() => {}
+            _ => return,
         }
-        // Ignore double frees (and any region overlapping an existing free
-        // block) instead of corrupting the free list.
-        let mut cursor = &self.head;
-        while let Some(block) = cursor {
-            let block_start = block.start as usize;
-            let block_end = block_start + block.size;
-            if start < block_end && block_start < end {
-                return;
-            }
-            cursor = &block.next;
-        }
-        self.insert_free_region(ptr.as_ptr(), size);
+        self.live.remove(&start);
+        insert_free_region(&mut self.head, ptr.as_ptr(), size);
     }
 
     pub fn used(&self) -> usize {
@@ -193,68 +217,114 @@ impl FreeListAllocator {
     }
 
     fn remove_block(&mut self, start: *mut u8) -> Option<usize> {
-        fn remove(head: &mut Option<Box<FreeBlock>>, start: *mut u8) -> Option<usize> {
-            let block = head.as_mut()?;
-            if block.start == start {
-                let size = block.size;
-                *head = block.next.take();
-                Some(size)
-            } else {
-                remove(&mut block.next, start)
-            }
-        }
-        remove(&mut self.head, start)
-    }
-
-    /// Inserts a free region, keeping the list address-ordered and coalescing
-    /// with adjacent blocks. Overlapping regions are ignored.
-    fn insert_free_region(&mut self, start: *mut u8, size: usize) {
-        fn insert(head: &mut Option<Box<FreeBlock>>, start: *mut u8, size: usize) {
-            let start_addr = start as usize;
-            let Some(block) = head else {
-                *head = Some(Box::new(FreeBlock {
-                    start,
-                    size,
-                    next: None,
-                }));
-                return;
-            };
-            let block_start = block.start as usize;
-            let block_end = block_start + block.size;
-
-            if start_addr + size < block_start {
-                let next = head.take();
-                *head = Some(Box::new(FreeBlock { start, size, next }));
-            } else if start_addr + size == block_start {
-                block.start = start;
-                block.size += size;
-            } else if start_addr == block_end {
-                block.size += size;
-                if let Some(next) = block.next.take() {
-                    if block.start as usize + block.size == next.start as usize {
-                        block.size += next.size;
-                        block.next = next.next;
-                    } else {
-                        block.next = Some(next);
-                    }
+        let mut cursor = &mut self.head;
+        loop {
+            match cursor.as_ref() {
+                None => return None,
+                Some(block) if block.start == start => {
+                    let mut block = cursor.take().expect("matched above");
+                    let size = block.size;
+                    *cursor = block.next.take();
+                    return Some(size);
                 }
-            } else if start_addr > block_end {
-                insert(&mut block.next, start, size);
+                Some(_) => {
+                    cursor = &mut cursor.as_mut().unwrap().next;
+                }
             }
-            // else: overlapping region, ignore.
-        }
-        if size > 0 {
-            insert(&mut self.head, start, size);
         }
     }
 }
 
 impl Drop for FreeListAllocator {
     fn drop(&mut self) {
-        let layout = backing_layout(self.capacity(), "FreeListAllocator");
+        let layout = backing_layout(self.capacity()).expect("valid backing layout");
         // SAFETY: `start` was allocated with exactly this layout in `new`.
         unsafe { dealloc(self.start, layout) };
     }
+}
+
+/// Inserts a free region, keeping the list address-ordered and coalescing
+/// with adjacent blocks. Overlapping regions are ignored.
+///
+/// Iterative on purpose: recursion depth would grow with fragmentation and
+/// overflow small worker-thread stacks.
+fn insert_free_region(head: &mut Option<Box<FreeBlock>>, start: *mut u8, size: usize) {
+    if size == 0 {
+        return;
+    }
+    let start_addr = start as usize;
+    let mut cursor = head;
+    loop {
+        // Inspect first, act second: holding a borrow of `cursor` across
+        // `take`/reassignment is what the borrow checker rejects.
+        let action = match cursor.as_ref() {
+            None => Action::Append,
+            Some(block) => {
+                let block_start = block.start as usize;
+                let block_end = block_start + block.size;
+                if start_addr + size < block_start {
+                    Action::InsertBefore
+                } else if start_addr + size == block_start {
+                    Action::MergeFront
+                } else if start_addr == block_end {
+                    Action::MergeBack
+                } else if start_addr > block_end {
+                    Action::Continue
+                } else {
+                    Action::Overlap
+                }
+            }
+        };
+
+        match action {
+            Action::Append => {
+                *cursor = Some(Box::new(FreeBlock {
+                    start,
+                    size,
+                    next: None,
+                }));
+                return;
+            }
+            Action::InsertBefore => {
+                let next = cursor.take();
+                *cursor = Some(Box::new(FreeBlock { start, size, next }));
+                return;
+            }
+            Action::MergeFront => {
+                let block = cursor.as_mut().expect("cursor is some");
+                block.start = start;
+                block.size += size;
+                return;
+            }
+            Action::MergeBack => {
+                let block = cursor.as_mut().expect("cursor is some");
+                block.size += size;
+                let merge_with_next = match block.next.as_ref() {
+                    Some(next) => block.start as usize + block.size == next.start as usize,
+                    None => false,
+                };
+                if merge_with_next {
+                    let mut next = block.next.take().expect("checked above");
+                    block.size += next.size;
+                    block.next = next.next.take();
+                }
+                return;
+            }
+            Action::Continue => {
+                cursor = &mut cursor.as_mut().expect("cursor is some").next;
+            }
+            Action::Overlap => return,
+        }
+    }
+}
+
+enum Action {
+    Append,
+    InsertBefore,
+    MergeFront,
+    MergeBack,
+    Continue,
+    Overlap,
 }
 
 #[cfg(test)]
@@ -264,6 +334,14 @@ mod tests {
 
     fn align_up(value: usize, align: usize) -> usize {
         (value + align - 1) & !(align - 1)
+    }
+
+    #[test]
+    fn try_new_reports_failure_instead_of_panicking() {
+        assert!(BumpAllocator::try_new(usize::MAX).is_none());
+        assert!(FreeListAllocator::try_new(usize::MAX).is_none());
+        assert!(BumpAllocator::try_new(0).is_some());
+        assert!(FreeListAllocator::try_new(0).is_some());
     }
 
     #[test]
@@ -407,11 +485,40 @@ mod tests {
     }
 
     #[test]
-    fn free_list_ignores_double_free_and_foreign_pointers() {
+    fn free_list_rejects_wrong_layout_and_middle_frees() {
+        let mut free_list = FreeListAllocator::new(128);
+        let eight = Layout::from_size_align(8, 8).unwrap();
+        let a = free_list.alloc(eight).unwrap();
+        let b = free_list.alloc(eight).unwrap();
+        assert_eq!(free_list.used(), 16);
+
+        // Oversized, undersized, misaligned and middle frees are all ignored.
+        free_list.dealloc(a, Layout::from_size_align(16, 8).unwrap());
+        free_list.dealloc(b, Layout::from_size_align(4, 8).unwrap());
+        free_list.dealloc(a, Layout::from_size_align(8, 16).unwrap());
+        free_list.dealloc(
+            NonNull::new(a.as_ptr().wrapping_add(4)).unwrap(),
+            Layout::from_size_align(4, 4).unwrap(),
+        );
+        assert_eq!(free_list.used(), 16);
+
+        free_list.dealloc(a, eight); // real free
+        free_list.dealloc(a, eight); // double free
+        assert_eq!(free_list.used(), 8);
+
+        // Reusing a's block must not alias the still-live b.
+        let c = free_list.alloc(eight).unwrap();
+        assert_eq!(c.as_ptr(), a.as_ptr());
+        let d = free_list.alloc(eight).unwrap();
+        assert_ne!(d.as_ptr(), b.as_ptr());
+        assert_eq!(free_list.used(), 24);
+    }
+
+    #[test]
+    fn free_list_ignores_foreign_pointers() {
         let mut free_list = FreeListAllocator::new(64);
         let layout = Layout::from_size_align(8, 8).unwrap();
         let ptr = free_list.alloc(layout).unwrap();
-        free_list.dealloc(ptr, layout);
         free_list.dealloc(ptr, layout);
         assert_eq!(free_list.used(), 0);
 
@@ -437,6 +544,41 @@ mod tests {
             .unwrap();
         assert_eq!(zero.as_ptr() as usize % 8, 0);
         assert_eq!(free_list.used(), 0);
+    }
+
+    #[test]
+    fn free_list_handles_deep_fragmentation_on_a_small_stack() {
+        // 256 KiB stack: recursive insert/remove overflowed here.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut free_list = FreeListAllocator::new(1 << 20);
+                let small = Layout::from_size_align(8, 8).unwrap();
+                let big = Layout::from_size_align(64, 8).unwrap();
+
+                let mut blocks = Vec::new();
+                for _ in 0..12_000 {
+                    blocks.push(free_list.alloc(small).unwrap());
+                }
+                let big_block = free_list.alloc(big).unwrap();
+
+                // Free every other block: the free list grows to ~6000
+                // entries, each insert walking it.
+                for (index, block) in blocks.iter().enumerate() {
+                    if index % 2 == 0 {
+                        free_list.dealloc(*block, small);
+                    }
+                }
+                free_list.dealloc(big_block, big);
+
+                // Only the trailing big block fits: first-fit scans the whole
+                // fragmented list and remove_block walks to its tail.
+                let reused = free_list.alloc(big).unwrap();
+                assert_eq!(reused.as_ptr(), big_block.as_ptr());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

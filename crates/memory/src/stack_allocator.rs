@@ -1,9 +1,8 @@
 use std::alloc::{alloc, dealloc, Layout};
 use std::ptr::NonNull;
 
-fn backing_layout(size: usize, what: &str) -> Layout {
-    Layout::from_size_align(size.max(1), 8)
-        .unwrap_or_else(|_| panic!("{what}: invalid backing allocation size {size}"))
+fn backing_layout(size: usize) -> Option<Layout> {
+    Layout::from_size_align(size.max(1), 8).ok()
 }
 
 pub struct StackAllocator {
@@ -13,21 +12,28 @@ pub struct StackAllocator {
 }
 
 impl StackAllocator {
-    pub fn new(size: usize) -> Self {
-        let layout = backing_layout(size, "StackAllocator");
+    /// Fallible constructor: returns `None` for sizes whose backing
+    /// allocation cannot be represented or satisfied.
+    pub fn try_new(size: usize) -> Option<Self> {
+        let layout = backing_layout(size)?;
         // SAFETY: `layout` has a non-zero size and a valid alignment.
         let start = unsafe { alloc(layout) };
         if start.is_null() {
-            panic!("StackAllocator: failed to allocate memory");
+            return None;
         }
         // SAFETY: `start` points to at least `size.max(1)` bytes, so advancing
         // by `size` stays within (or exactly one past) the allocation.
         let end = unsafe { start.add(size) };
-        Self {
+        Some(Self {
             start,
             end,
             current: start,
-        }
+        })
+    }
+
+    pub fn new(size: usize) -> Self {
+        Self::try_new(size)
+            .unwrap_or_else(|| panic!("StackAllocator: failed to allocate {size} bytes"))
     }
 
     pub fn alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
@@ -50,12 +56,17 @@ impl StackAllocator {
         NonNull::new((current + padding) as *mut u8)
     }
 
+    /// Returns an opaque marker for the current stack position. Markers are
+    /// single-use tokens: pass the value back to [`Self::free_to_marker`]
+    /// unmodified, never an arithmetic derivative of it.
     pub fn get_marker(&self) -> usize {
         self.current as usize
     }
 
     /// Rewinds to a marker previously returned by [`Self::get_marker`].
-    /// Markers outside the arena or ahead of the current position are ignored.
+    /// Markers outside the arena or ahead of the current position are
+    /// ignored; a forged in-range marker can still point into a live
+    /// allocation, so treat markers as opaque tokens.
     pub fn free_to_marker(&mut self, marker: usize) {
         if marker >= self.start as usize && marker <= self.current as usize {
             self.current = marker as *mut u8;
@@ -73,7 +84,7 @@ impl StackAllocator {
 
 impl Drop for StackAllocator {
     fn drop(&mut self) {
-        let layout = backing_layout(self.capacity(), "StackAllocator");
+        let layout = backing_layout(self.capacity()).expect("valid backing layout");
         // SAFETY: `start` was allocated with exactly this layout in `new`.
         unsafe { dealloc(self.start, layout) };
     }
@@ -86,6 +97,12 @@ mod tests {
 
     fn align_up(value: usize, align: usize) -> usize {
         (value + align - 1) & !(align - 1)
+    }
+
+    #[test]
+    fn try_new_reports_failure_instead_of_panicking() {
+        assert!(StackAllocator::try_new(usize::MAX).is_none());
+        assert!(StackAllocator::try_new(0).is_some());
     }
 
     #[test]
