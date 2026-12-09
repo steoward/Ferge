@@ -44,10 +44,18 @@ pub const MAX_TEXTURE_BONES: usize = 256;
 const BONE_TEXTURE_UNIT: u32 = 6;
 
 /// Frames in the TAA jitter pattern (Halton bases 2 and 3).
-const TAA_JITTER_FRAMES: u32 = 8;
+const TAA_JITTER_FRAMES: u32 = 16;
 
-/// Fraction of the resolved pixel kept from the clamped history.
+/// Frames over which the history weight ramps in after a reset, so the first
+/// cycle averages the jitter samples uniformly instead of favouring the tail.
+const TAA_ACCUMULATION_FRAMES: u32 = 16;
+
+/// Fraction of the resolved pixel kept from the clamped history once settled.
 const TAA_HISTORY_WEIGHT: f32 = 0.9;
+
+/// Upper bound written into the RGBA16F history (half-float saturates at
+/// 65504; leaving headroom keeps the EMA from ever storing Inf).
+const TAA_MAX_HDR: f32 = 60000.0;
 
 /// Point lights the lighting shader evaluates per frame.
 const MAX_POINT_LIGHTS: usize = 4;
@@ -161,6 +169,12 @@ uniform int u_has_normal;
 uniform int u_has_surface;
 uniform float u_roughness;
 uniform float u_metallic;
+// Zero-length vectors (degenerate triangles, opposite tangent frames) would
+// make GLSL normalize undefined; keep the G-buffer finite instead.
+vec3 safe_normalize(vec3 v) {
+    float len = length(v);
+    return len > 1.0e-5 ? v / len : vec3(0.0);
+}
 void main() {
     vec4 albedo = v_color;
     if (u_has_albedo == 1) {
@@ -169,11 +183,11 @@ void main() {
         sampled.rgb = pow(sampled.rgb, vec3(2.2));
         albedo *= sampled;
     }
-    vec3 normal = normalize(v_normal);
+    vec3 normal = safe_normalize(v_normal);
     if (u_has_normal == 1) {
         vec3 sampled = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
-        mat3 tbn = mat3(normalize(v_tangent), normalize(v_bitangent), normal);
-        normal = normalize(tbn * sampled);
+        mat3 tbn = mat3(safe_normalize(v_tangent), safe_normalize(v_bitangent), normal);
+        normal = safe_normalize(tbn * sampled);
     }
     float roughness = u_roughness;
     float metallic = u_metallic;
@@ -240,6 +254,13 @@ uniform float u_point_shadow_bias;
 uniform int u_point_shadow_index;
 out vec4 fragColor;
 
+// Zero-length vectors would make GLSL normalize undefined (NaN on some
+// drivers); return zero instead so downstream dots stay finite.
+vec3 safe_normalize(vec3 v) {
+    float len = length(v);
+    return len > 1.0e-5 ? v / len : vec3(0.0);
+}
+
 float spot_shadow_factor(vec3 world) {
     vec4 clip = u_spot_light_vp * vec4(world, 1.0);
     if (clip.w <= 0.0) {
@@ -265,7 +286,7 @@ vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float roughness, 
         return vec3(0.0);
     }
     float n_dot_v = max(dot(n, v), 1.0e-4);
-    vec3 h = normalize(l + v);
+    vec3 h = safe_normalize(l + v);
     float n_dot_h = max(dot(n, h), 0.0);
     float v_dot_h = max(dot(v, h), 0.0);
 
@@ -277,7 +298,9 @@ vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float roughness, 
     float geometry = (n_dot_l / (n_dot_l * (1.0 - k) + k))
         * (n_dot_v / (n_dot_v * (1.0 - k) + k));
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
-    vec3 fresnel = f0 + (vec3(1.0) - f0) * pow(1.0 - v_dot_h, 5.0);
+    // The base can round slightly below zero (or above one) for near-aligned
+    // vectors; pow(negative, 5) is undefined in GLSL, so clamp it.
+    vec3 fresnel = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - v_dot_h, 0.0, 1.0), 5.0);
     vec3 specular = fresnel * (distribution * geometry / max(4.0 * n_dot_l * n_dot_v, 1.0e-4));
     vec3 diffuse = albedo * ((1.0 - metallic) / 3.14159265);
     return (diffuse + specular) * n_dot_l * radiance;
@@ -298,19 +321,19 @@ int cube_face_index(vec3 direction) {
 // by u_point_shadow_index, so direction and face matrices use its position.
 float point_shadow_factor(vec3 world) {
     vec3 offset = world - u_point_shadow_pos;
-    vec3 direction = normalize(offset);
+    vec3 direction = safe_normalize(offset);
     vec4 clip = u_point_shadow_faces[cube_face_index(direction)] * vec4(world, 1.0);
     if (clip.w <= 0.0) {
         return 1.0;
     }
     float fragment_depth = (clip.z / clip.w) * 0.5 + 0.5;
     vec3 helper = abs(direction.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-    vec3 tangent = normalize(cross(helper, direction));
+    vec3 tangent = safe_normalize(cross(helper, direction));
     vec3 bitangent = cross(direction, tangent);
     float lit = 0.0;
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-            vec3 sample_dir = normalize(
+            vec3 sample_dir = safe_normalize(
                 direction + (tangent * float(x) + bitangent * float(y)) * 0.004);
             float stored = texture(u_point_shadow_cube, sample_dir).r;
             lit += (fragment_depth - u_point_shadow_bias <= stored) ? 1.0 : 0.0;
@@ -379,11 +402,11 @@ void main() {
     vec3 albedo = albedo4.rgb;
     float roughness = clamp(albedo4.a, 0.05, 1.0);
     vec4 normal4 = texture(u_normal, v_uv);
-    vec3 normal = normalize(normal4.xyz);
+    vec3 normal = length(normal4.xyz) > 1.0e-5 ? normalize(normal4.xyz) : vec3(0.0, 1.0, 0.0);
     float metallic = clamp(normal4.a, 0.0, 1.0);
     vec3 world = position.xyz;
-    vec3 l = normalize(-u_light_dir);
-    vec3 view = normalize(u_eye - world);
+    vec3 l = safe_normalize(-u_light_dir);
+    vec3 view = safe_normalize(u_eye - world);
 
     float shadow = shadow_factor(world + normal * 0.02);
     float ao = ambient_occlusion(world, normal);
@@ -417,7 +440,7 @@ void main() {
             continue;
         }
         vec3 to_light = delta / distance;
-        float cos_angle = dot(-to_light, normalize(u_spot_light_dir[i]));
+        float cos_angle = dot(-to_light, safe_normalize(u_spot_light_dir[i]));
         if (cos_angle <= u_spot_light_outer[i]) {
             continue;
         }
@@ -439,7 +462,7 @@ void main() {
         clamp(reflected.y * 0.5 + 0.5, 0.0, 1.0));
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
     float n_dot_v = max(dot(normal, view), 1.0e-4);
-    vec3 f_environment = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - n_dot_v, 5.0);
+    vec3 f_environment = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
     color += environment * f_environment * ao;
 
     color += albedo * vec3(0.04, 0.045, 0.055) * ao;
@@ -539,43 +562,88 @@ void main() {
 "#;
 
 /// Temporal resolve: reprojects last frame's colour through the previous
-/// view-projection and clamps it to the current 3x3 neighbourhood so
-/// disoccluded or moving pixels fall back to the current frame instead of
-/// ghosting. Runs only when TAA is enabled; the parity harness keeps it off.
+/// view-projection, rejects history whose previous world position no longer
+/// matches (moving objects, disocclusions), and clamps the rest to the
+/// current 3x3 neighbourhood so it cannot ghost. Non-finite colours are
+/// sanitised so one NaN can never enter the history. Runs only when TAA is
+/// enabled; the parity harness keeps it off.
+///
+/// Attachment 0 is the resolved HDR colour, attachment 1 the world position
+/// saved for next frame's rejection test.
 const TAA_FRAGMENT: &str = r#"#version 130
 in vec2 v_uv;
 uniform sampler2D u_current;
 uniform sampler2D u_history;
 uniform sampler2D u_position;
+uniform sampler2D u_prev_position;
 uniform mat4 u_prev_view_proj;
 uniform vec2 u_inv_resolution;
 uniform float u_history_weight;
-out vec4 fragColor;
+
+// GLSL 1.30 has no isnan; a value is finite when it equals itself and stays
+// far below the half-float ceiling.
+bool finite3(vec3 c) {
+    return all(equal(c, c)) && all(lessThan(abs(c), vec3(1.0e30)));
+}
+
+// Rejects NaN/Inf and clamps into the finite half-float range so the
+// RGBA16F history can neither poison nor saturate.
+vec3 sanitize3(vec3 c, vec3 fallback) {
+    return finite3(c) ? clamp(c, vec3(0.0), vec3(60000.0)) : fallback;
+}
+
 void main() {
-    vec4 current = texture(u_current, v_uv);
     vec4 position = texture(u_position, v_uv);
-    // Axis-aligned neighbourhood box of the current frame.
-    vec3 lo = current.rgb;
-    vec3 hi = current.rgb;
+    vec4 current4 = texture(u_current, v_uv);
+    vec3 current = sanitize3(current4.rgb, vec3(0.0));
+    // Axis-aligned neighbourhood box of the current frame. Non-finite
+    // neighbours are replaced by the centre so min/max stay defined.
+    vec3 lo = current;
+    vec3 hi = current;
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-            vec3 neighbor = texture(u_current, v_uv + vec2(x, y) * u_inv_resolution).rgb;
+            vec3 neighbor = sanitize3(
+                texture(u_current, v_uv + vec2(x, y) * u_inv_resolution).rgb, current);
             lo = min(lo, neighbor);
             hi = max(hi, neighbor);
         }
     }
-    vec3 resolved = current.rgb;
-    if (position.a >= 0.5 && u_history_weight > 0.0) {
+    vec3 resolved = current;
+    if (position.a >= 0.5 && u_history_weight > 0.0 && finite3(position.xyz)) {
         vec4 clip = u_prev_view_proj * vec4(position.xyz, 1.0);
         if (clip.w > 0.0) {
             vec2 prev_uv = clip.xy / clip.w * 0.5 + 0.5;
             if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
-                vec3 history = clamp(texture(u_history, prev_uv).rgb, lo, hi);
-                resolved = mix(current.rgb, history, u_history_weight);
+                // Depth-relative rejection: the previous frame's surface at the
+                // reprojected pixel must be the same world point. The tolerance
+                // covers one or two texel footprints (nearest-neighbour history
+                // lookup plus sub-pixel jitter), while moving objects and
+                // disocclusions are metres away. Full motion vectors would be
+                // needed for exact object motion; see the module docs.
+                vec4 previous = texture(u_prev_position, prev_uv);
+                float tolerance = max(0.05, 0.02 * clip.w);
+                if (previous.a >= 0.5
+                    && finite3(previous.xyz)
+                    && distance(previous.xyz, position.xyz) <= tolerance) {
+                    vec3 history = sanitize3(texture(u_history, prev_uv).rgb, current);
+                    resolved = mix(current, clamp(history, lo, hi), u_history_weight);
+                }
             }
         }
     }
-    fragColor = vec4(resolved, current.a);
+    gl_FragData[0] = vec4(sanitize3(resolved, current), current4.a);
+    gl_FragData[1] = vec4(sanitize3(position.xyz, vec3(0.0)), position.a);
+}
+"#;
+
+/// Pass-through of the LDR target when TAA already anti-aliased the image and
+/// FXAA would only blur it again.
+const COPY_FRAGMENT: &str = r#"#version 130
+in vec2 v_uv;
+uniform sampler2D u_source;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(u_source, v_uv);
 }
 "#;
 
@@ -926,6 +994,7 @@ struct TaaUniforms {
     current: UniformLocation,
     history: UniformLocation,
     position: UniformLocation,
+    prev_position: UniformLocation,
     prev_view_proj: UniformLocation,
     inv_resolution: UniformLocation,
     history_weight: UniformLocation,
@@ -937,11 +1006,23 @@ impl TaaUniforms {
             current: UniformLocation::resolve(program, "u_current"),
             history: UniformLocation::resolve(program, "u_history"),
             position: UniformLocation::resolve(program, "u_position"),
+            prev_position: UniformLocation::resolve(program, "u_prev_position"),
             prev_view_proj: UniformLocation::resolve(program, "u_prev_view_proj"),
             inv_resolution: UniformLocation::resolve(program, "u_inv_resolution"),
             history_weight: UniformLocation::resolve(program, "u_history_weight"),
         }
     }
+}
+
+/// GL objects for the TAA history ping-pong, allocated on first enable.
+///
+/// Each target is an MRT framebuffer: resolved HDR colour plus the world
+/// position that next frame's disocclusion test compares against.
+#[derive(Clone, Copy, Default)]
+struct TaaTargets {
+    framebuffers: [u32; 2],
+    colors: [u32; 2],
+    positions: [u32; 2],
 }
 
 /// Deferred GPU pipeline owning its framebuffers and programs.
@@ -984,6 +1065,7 @@ pub struct GpuDeferred {
     post: GlProgram,
     fxaa_program: GlProgram,
     taa_program: GlProgram,
+    copy_program: GlProgram,
     /// Locations cached per program so per-object and per-light sets never
     /// hash uniform name strings.
     geometry_uniforms: GeometryUniforms,
@@ -999,18 +1081,24 @@ pub struct GpuDeferred {
     post_bloom_quarter: UniformLocation,
     fxaa_source: UniformLocation,
     fxaa_inv_resolution: UniformLocation,
-    /// Ping-pong HDR targets holding the resolved TAA history.
-    taa_framebuffers: [u32; 2],
-    taa_textures: [u32; 2],
+    copy_source: UniformLocation,
+    /// TAA history ping-pong, allocated lazily on first enable.
+    taa_targets: Cell<TaaTargets>,
     /// TAA is opt-in: the parity harness renders whole frames without jitter.
     taa_enabled: Cell<bool>,
-    /// Index of `taa_textures` holding the previous resolved frame.
+    /// Index of `taa_targets.colors` holding the previous resolved frame.
     taa_history: Cell<usize>,
     taa_has_history: Cell<bool>,
-    /// Frame counter driving the Halton jitter sequence.
+    /// Frame counter driving the Halton jitter sequence and the weight ramp.
     taa_frame: Cell<u32>,
     /// Jittered view-projection of the previous TAA frame, for reprojection.
     taa_prev_view_projection: Cell<Mat4>,
+    /// Unjittered camera matrices of the previous TAA frame, for cut detection.
+    taa_prev_view: Cell<Mat4>,
+    taa_prev_projection: Cell<Mat4>,
+    /// View-projection used by the most recent frame (includes TAA jitter), so
+    /// forward overlays can align with the deferred image.
+    taa_last_view_projection: Cell<Mat4>,
     quad: [f32; 8],
 }
 
@@ -1063,6 +1151,9 @@ impl GpuDeferred {
         let taa_program =
             GlProgram::from_source_with_attribs(QUAD_VERTEX, TAA_FRAGMENT, &[(0, "in_position")])
                 .map_err(|e| format!("taa: {e}"))?;
+        let copy_program =
+            GlProgram::from_source_with_attribs(QUAD_VERTEX, COPY_FRAGMENT, &[(0, "in_position")])
+                .map_err(|e| format!("copy: {e}"))?;
         let geometry_uniforms = GeometryUniforms::resolve(&geometry);
         let shadow_uniforms = ShadowUniforms::resolve(&shadow_program);
         let point_shadow_uniforms = ShadowUniforms::resolve(&point_shadow_program);
@@ -1076,6 +1167,7 @@ impl GpuDeferred {
         let post_bloom_quarter = UniformLocation::resolve(&post, "u_bloom_quarter");
         let fxaa_source = UniformLocation::resolve(&fxaa_program, "u_source");
         let fxaa_inv_resolution = UniformLocation::resolve(&fxaa_program, "u_inv_resolution");
+        let copy_source = UniformLocation::resolve(&copy_program, "u_source");
 
         unsafe {
             let mut resources = GlResources::new();
@@ -1263,25 +1355,6 @@ impl GpuDeferred {
                 create_target(width / 4, height / 4, true, &mut resources)?;
             let (ldr_framebuffer, ldr) =
                 create_target(width, height, false, &mut resources)?;
-            let (taa_framebuffer_a, taa_texture_a) =
-                create_target(width, height, true, &mut resources)?;
-            let (taa_framebuffer_b, taa_texture_b) =
-                create_target(width, height, true, &mut resources)?;
-            // History is sampled at reprojected coordinates, so it wants
-            // bilinear filtering rather than the default nearest texel.
-            for taa_texture in [taa_texture_a, taa_texture_b] {
-                gl::glBindTexture(gl::GL_TEXTURE_2D, taa_texture);
-                gl::glTexParameteri(
-                    gl::GL_TEXTURE_2D,
-                    gl::GL_TEXTURE_MIN_FILTER,
-                    gl::GL_LINEAR as i32,
-                );
-                gl::glTexParameteri(
-                    gl::GL_TEXTURE_2D,
-                    gl::GL_TEXTURE_MAG_FILTER,
-                    gl::GL_LINEAR as i32,
-                );
-            }
 
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             resources.disarm();
@@ -1324,6 +1397,7 @@ impl GpuDeferred {
                 post,
                 fxaa_program,
                 taa_program,
+                copy_program,
                 geometry_uniforms,
                 shadow_uniforms,
                 point_shadow_uniforms,
@@ -1337,13 +1411,16 @@ impl GpuDeferred {
                 post_bloom_quarter,
                 fxaa_source,
                 fxaa_inv_resolution,
-                taa_framebuffers: [taa_framebuffer_a, taa_framebuffer_b],
-                taa_textures: [taa_texture_a, taa_texture_b],
+                copy_source,
+                taa_targets: Cell::new(TaaTargets::default()),
                 taa_enabled: Cell::new(false),
                 taa_history: Cell::new(0),
                 taa_has_history: Cell::new(false),
                 taa_frame: Cell::new(0),
                 taa_prev_view_projection: Cell::new(Mat4::IDENTITY),
+                taa_prev_view: Cell::new(Mat4::IDENTITY),
+                taa_prev_projection: Cell::new(Mat4::IDENTITY),
+                taa_last_view_projection: Cell::new(Mat4::IDENTITY),
                 // Full-screen triangle strip in clip space.
                 quad: [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
             })
@@ -1362,19 +1439,78 @@ impl GpuDeferred {
     ///
     /// TAA is off by default: it jitters the projection, so the GPU/software
     /// parity harness (which compares a single frame against the reference)
-    /// keeps it disabled. Toggling restarts the jitter sequence and drops the
-    /// history, so the first enabled frame resolves to the current image.
+    /// keeps it disabled. The history targets are allocated on first enable;
+    /// if allocation fails the call is a no-op and TAA stays disabled.
+    /// Toggling restarts the jitter sequence and drops the history, so the
+    /// first enabled frame resolves to the current image.
     pub fn set_taa_enabled(&self, enabled: bool) {
-        if self.taa_enabled.get() != enabled {
-            self.taa_enabled.set(enabled);
-            self.taa_has_history.set(false);
-            self.taa_frame.set(0);
+        if self.taa_enabled.get() == enabled {
+            return;
         }
+        if enabled && !self.allocate_taa() {
+            return;
+        }
+        self.taa_enabled.set(enabled);
+        self.reset_taa_history();
     }
 
     /// Whether temporal anti-aliasing is currently enabled.
     pub fn taa_enabled(&self) -> bool {
         self.taa_enabled.get()
+    }
+
+    /// Drops the temporal history: the next frame resolves at weight zero.
+    /// Call this on camera cuts, teleports, FOV changes or scene swaps.
+    pub fn reset_taa_history(&self) {
+        self.taa_has_history.set(false);
+        self.taa_history.set(0);
+        self.taa_frame.set(0);
+        self.taa_prev_view_projection.set(Mat4::IDENTITY);
+        self.taa_prev_view.set(Mat4::IDENTITY);
+        self.taa_prev_projection.set(Mat4::IDENTITY);
+    }
+
+    /// The view-projection used by the most recent frame, TAA jitter included.
+    /// Forward overlays can use it to stay aligned with the deferred image.
+    pub fn last_view_projection(&self) -> Mat4 {
+        self.taa_last_view_projection.get()
+    }
+
+    /// Allocates the TAA history targets on first use. Returns false (leaving
+    /// TAA disabled) when the framebuffers cannot be created.
+    fn allocate_taa(&self) -> bool {
+        if self.taa_targets.get().framebuffers[0] != 0 {
+            return true;
+        }
+        let mut resources = GlResources::new();
+        let mut targets = TaaTargets::default();
+        let mut complete = true;
+        unsafe {
+            for ((framebuffer, color), position) in targets
+                .framebuffers
+                .iter_mut()
+                .zip(targets.colors.iter_mut())
+                .zip(targets.positions.iter_mut())
+            {
+                match create_taa_target(self.width, self.height, &mut resources) {
+                    Ok((created_framebuffer, created_color, created_position)) => {
+                        *framebuffer = created_framebuffer;
+                        *color = created_color;
+                        *position = created_position;
+                    }
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        if complete {
+            resources.disarm();
+            self.taa_targets.set(targets);
+        }
+        complete
     }
 
     /// Runs the three deferred stages for one frame.
@@ -1411,6 +1547,19 @@ impl GpuDeferred {
         // TAA jitters the projection by a sub-pixel Halton offset; the parity
         // harness leaves it disabled and gets the plain projection back.
         let taa_active = self.taa_enabled.get();
+        // A teleport/FOV jump invalidates history before it is sampled.
+        if taa_active
+            && self.taa_has_history.get()
+            && camera_cut(
+                &self.taa_prev_view.get(),
+                &self.taa_prev_projection.get(),
+                view,
+                projection,
+            )
+        {
+            self.taa_has_history.set(false);
+            self.taa_frame.set(0);
+        }
         let jitter = if taa_active {
             taa_jitter(self.taa_frame.get())
         } else {
@@ -1418,6 +1567,7 @@ impl GpuDeferred {
         };
         let render_projection = jittered_projection(projection, jitter, self.width, self.height);
         let view_projection = render_projection * *view;
+        self.taa_last_view_projection.set(view_projection);
         // One shadow map per light type: the first casting light owns it.
         let spot_shadow_index = spot_shadow_light_index(spot_lights, lighting.spot_shadow_casters);
         let point_shadow_index = point_shadow_light_index(point_lights);
@@ -1824,18 +1974,31 @@ impl GpuDeferred {
             gl::glViewport(0, 0, self.width, self.height);
             gl::glEnable(gl::GL_BLEND);
             gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-            self.fxaa_program.bind();
-            bind_unit(0, self.ldr);
-            self.fxaa_source.set_1i(0);
-            self.fxaa_inv_resolution.set_2f(
-                1.0 / self.width as f32,
-                1.0 / self.height as f32,
-            );
+            if use_fxaa(taa_active) {
+                self.fxaa_program.bind();
+                bind_unit(0, self.ldr);
+                self.fxaa_source.set_1i(0);
+                self.fxaa_inv_resolution.set_2f(
+                    1.0 / self.width as f32,
+                    1.0 / self.height as f32,
+                );
+            } else {
+                // TAA already accumulated the image; re-blurring it with FXAA
+                // would only undo the temporal resolve. Composite the LDR
+                // target with the same blend state instead.
+                self.copy_program.bind();
+                bind_unit(0, self.ldr);
+                self.copy_source.set_1i(0);
+            }
             draw_quad(&self.quad);
             gl::glDisable(gl::GL_BLEND);
             gl::glEnable(gl::GL_DEPTH_TEST);
             gl::glDepthFunc(gl::GL_LEQUAL);
             stage("fxaa");
+        }
+        if taa_active {
+            self.taa_prev_view.set(*view);
+            self.taa_prev_projection.set(*projection);
         }
     }
 
@@ -1843,11 +2006,13 @@ impl GpuDeferred {
     /// texture holding the resolved frame. The history target ping-pongs, so
     /// the returned texture becomes the history of the next frame.
     fn resolve_taa(&self, view_projection: &Mat4) -> u32 {
+        let targets = self.taa_targets.get();
         let history = self.taa_history.get();
         let target = 1 - history;
         let has_history = self.taa_has_history.get();
+        let frame = self.taa_frame.get();
         unsafe {
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.taa_framebuffers[target]);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, targets.framebuffers[target]);
             gl::glViewport(0, 0, self.width, self.height);
             gl::glDisable(gl::GL_DEPTH_TEST);
             gl::glDisable(gl::GL_BLEND);
@@ -1856,27 +2021,66 @@ impl GpuDeferred {
             self.taa_program.bind();
             let uniforms = &self.taa_uniforms;
             bind_unit(0, self.lighting);
-            bind_unit(1, self.taa_textures[history]);
+            bind_unit(1, targets.colors[history]);
             bind_unit(2, self.position);
+            bind_unit(3, targets.positions[history]);
             uniforms.current.set_1i(0);
             uniforms.history.set_1i(1);
             uniforms.position.set_1i(2);
+            uniforms.prev_position.set_1i(3);
             let previous = self.taa_prev_view_projection.get();
             uniforms.prev_view_proj.set_mat4(&previous);
             uniforms.inv_resolution.set_2f(
                 1.0 / self.width as f32,
                 1.0 / self.height as f32,
             );
-            uniforms.history_weight.set_1f(
-                if has_history { TAA_HISTORY_WEIGHT } else { 0.0 },
-            );
+            uniforms.history_weight.set_1f(if has_history {
+                taa_history_weight(frame)
+            } else {
+                0.0
+            });
             draw_quad(&self.quad);
         }
         self.taa_history.set(target);
         self.taa_has_history.set(true);
         self.taa_prev_view_projection.set(*view_projection);
-        self.taa_frame.set(self.taa_frame.get().wrapping_add(1));
-        self.taa_textures[target]
+        self.taa_frame.set(frame.wrapping_add(1));
+        targets.colors[target]
+    }
+
+    /// Reads the last TAA-resolved HDR target as top-down RGBA rows, or `None`
+    /// when TAA has never been enabled (the history is allocated lazily).
+    pub fn read_taa_resolved(&self) -> Option<Vec<Vec4>> {
+        let targets = self.taa_targets.get();
+        if targets.framebuffers[0] == 0 {
+            return None;
+        }
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let mut raw = vec![0f32; width * height * 4];
+        unsafe {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, targets.framebuffers[self.taa_history.get()]);
+            gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
+            gl::glReadPixels(
+                0,
+                0,
+                self.width,
+                self.height,
+                gl::GL_RGBA,
+                GL_FLOAT,
+                raw.as_mut_ptr() as *mut _,
+            );
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        let mut out = vec![Vec4::ZERO; width * height];
+        for y in 0..height {
+            let source = (height - 1 - y) * width;
+            for x in 0..width {
+                let at = (source + x) * 4;
+                out[y * width + x] = Vec4::new(raw[at], raw[at + 1], raw[at + 2], raw[at + 3]);
+            }
+        }
+        Some(out)
     }
 
     /// Reads the HDR lighting target as top-down RGBA rows.
@@ -2138,6 +2342,13 @@ pub fn taa_jitter(frame: u32) -> Vec2 {
     Vec2::new(halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
 }
 
+/// History weight for `frame`: `n / (n + 1)` ramps in after a reset so the
+/// first jitter cycle averages uniformly, then caps at [`TAA_HISTORY_WEIGHT`].
+pub fn taa_history_weight(frame: u32) -> f32 {
+    let accumulated = frame.min(TAA_ACCUMULATION_FRAMES) as f32;
+    (accumulated / (accumulated + 1.0)).min(TAA_HISTORY_WEIGHT)
+}
+
 /// Applies a pixel-space jitter to a projection matrix.
 ///
 /// The offset is expressed in NDC and scaled by the projection's `w` row, so
@@ -2184,6 +2395,69 @@ pub fn clamp_history(history: Vec3, minimum: Vec3, maximum: Vec3) -> Vec3 {
         history.y.clamp(minimum.y, maximum.y),
         history.z.clamp(minimum.z, maximum.z),
     )
+}
+
+/// Rejects non-finite colours and clamps into the finite half-float range,
+/// mirroring the TAA resolve shader's `sanitize3`. A NaN or Inf component
+/// falls back wholesale so it can never enter the history.
+pub fn sanitize_color(color: Vec3, fallback: Vec3) -> Vec3 {
+    if !color.x.is_finite() || !color.y.is_finite() || !color.z.is_finite() {
+        return fallback;
+    }
+    Vec3::new(
+        color.x.clamp(0.0, TAA_MAX_HDR),
+        color.y.clamp(0.0, TAA_MAX_HDR),
+        color.z.clamp(0.0, TAA_MAX_HDR),
+    )
+}
+
+/// CPU mirror of the TAA resolve blend: sanitise both inputs, clamp the
+/// history to the current neighbourhood and blend. A non-finite history is
+/// replaced by the current colour, so it never survives into the next frame.
+pub fn resolve_history(
+    current: Vec3,
+    history: Vec3,
+    minimum: Vec3,
+    maximum: Vec3,
+    weight: f32,
+) -> Vec3 {
+    let current = sanitize_color(current, Vec3::ZERO);
+    let history = sanitize_color(history, current);
+    current.lerp(&clamp_history(history, minimum, maximum), weight.clamp(0.0, 1.0))
+}
+
+/// Whether the camera jumped enough to invalidate TAA history: a teleport
+/// (more than 2 m), a turn (more than 45 degrees) or a large FOV/aspect
+/// change. Small per-frame motion is *not* a cut - that is what reprojection
+/// is for.
+pub fn camera_cut(
+    previous_view: &Mat4,
+    previous_projection: &Mat4,
+    view: &Mat4,
+    projection: &Mat4,
+) -> bool {
+    // The view matrix is R * T(-eye), so the eye is -R^T * translation.
+    let eye = |m: &Mat4| {
+        Vec3::new(
+            -(m.m[0] * m.m[12] + m.m[1] * m.m[13] + m.m[2] * m.m[14]),
+            -(m.m[4] * m.m[12] + m.m[5] * m.m[13] + m.m[6] * m.m[14]),
+            -(m.m[8] * m.m[12] + m.m[9] * m.m[13] + m.m[10] * m.m[14]),
+        )
+    };
+    // The camera looks down view-space -Z: world forward = -row2.
+    let forward = |m: &Mat4| Vec3::new(-m.m[2], -m.m[6], -m.m[10]).normalize();
+    let moved = (eye(view) - eye(previous_view)).length() > 2.0;
+    let turned = forward(view).dot(&forward(previous_view)) < std::f32::consts::FRAC_1_SQRT_2;
+    let zoomed = (projection.m[0] - previous_projection.m[0]).abs()
+        > previous_projection.m[0].abs() * 0.5
+        || (projection.m[5] - previous_projection.m[5]).abs()
+            > previous_projection.m[5].abs() * 0.5;
+    moved || turned || zoomed
+}
+
+/// FXAA is skipped when TAA already accumulated the image.
+fn use_fxaa(taa_active: bool) -> bool {
+    !taa_active
 }
 
 /// CPU mirror of the lighting shader's point-light attenuation: squared
@@ -2564,6 +2838,83 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_colors_never_survive_the_history() {
+        let fallback = Vec3::new(1.0, 0.5, 0.25);
+        assert_eq!(
+            sanitize_color(Vec3::new(f32::NAN, 0.0, 0.0), fallback),
+            fallback
+        );
+        assert_eq!(sanitize_color(Vec3::splat(f32::INFINITY), fallback), fallback);
+        assert_eq!(
+            sanitize_color(Vec3::new(-2.0, 0.5, 1.0e9), fallback),
+            Vec3::new(0.0, 0.5, TAA_MAX_HDR)
+        );
+        let current = Vec3::new(0.2, 0.4, 0.6);
+        let (minimum, maximum) = (Vec3::ZERO, Vec3::ONE);
+        // A NaN history falls back to the current colour instead of spreading.
+        assert_eq!(
+            resolve_history(current, Vec3::splat(f32::NAN), minimum, maximum, 0.9),
+            current
+        );
+        // A NaN current is sanitised and cannot poison the next history.
+        let resolved =
+            resolve_history(Vec3::splat(f32::NAN), current, minimum, maximum, 0.9);
+        assert!(resolved.x.is_finite() && resolved.y.is_finite() && resolved.z.is_finite());
+        // Finite history is still clamped and blended normally.
+        let blended = resolve_history(current, Vec3::splat(5.0), minimum, maximum, 0.5);
+        assert!(
+            (blended - Vec3::new(0.6, 0.7, 0.8)).length() < 1.0e-5,
+            "unexpected blend {blended:?}"
+        );
+    }
+
+    #[test]
+    fn taa_history_weight_ramps_to_the_cap() {
+        assert_eq!(taa_history_weight(0), 0.0);
+        assert_eq!(taa_history_weight(1), 0.5);
+        for frame in 1..TAA_ACCUMULATION_FRAMES * 2 {
+            assert!(taa_history_weight(frame) >= taa_history_weight(frame - 1));
+            assert!(taa_history_weight(frame) <= TAA_HISTORY_WEIGHT);
+        }
+        assert_eq!(taa_history_weight(1000), TAA_HISTORY_WEIGHT);
+        // The 16-sample Halton cycle is better centred than the old 8.
+        let mean = |frames: u32| {
+            (0..frames).fold(Vec2::ZERO, |acc, frame| acc + taa_jitter(frame))
+                / frames as f32
+        };
+        assert!(mean(TAA_JITTER_FRAMES).length() < mean(8).length());
+    }
+
+    #[test]
+    fn camera_cut_detects_teleports_turns_and_zoom() {
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.5, 0.1, 100.0);
+        assert!(!camera_cut(&view, &projection, &view, &projection));
+        // Ordinary motion is not a cut: reprojection handles it.
+        let stepped = Mat4::look_at(Vec3::new(0.5, 0.0, 10.0), Vec3::ZERO, Vec3::UP);
+        assert!(!camera_cut(&view, &projection, &stepped, &projection));
+        // Teleport.
+        let teleported = Mat4::look_at(Vec3::new(50.0, 0.0, 10.0), Vec3::ZERO, Vec3::UP);
+        assert!(camera_cut(&view, &projection, &teleported, &projection));
+        // 180-degree turn.
+        let turned = Mat4::look_at(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, 20.0),
+            Vec3::UP,
+        );
+        assert!(camera_cut(&view, &projection, &turned, &projection));
+        // FOV jump.
+        let zoomed = Mat4::perspective(20f32.to_radians(), 1.5, 0.1, 100.0);
+        assert!(camera_cut(&view, &projection, &view, &zoomed));
+    }
+
+    #[test]
+    fn taa_replaces_fxaa() {
+        assert!(use_fxaa(false), "FXAA is the only spatial AA when TAA is off");
+        assert!(!use_fxaa(true), "FXAA must not re-blur a TAA-resolved frame");
+    }
+
+    #[test]
     fn light_direction_selects_the_face_that_contains_it() {
         let light = Vec3::new(-3.0, 2.0, 1.0);
         let faces = cube_face_view_projections(light, 0.1, 50.0);
@@ -2670,8 +3021,10 @@ mod tests {
         assert_eq!(spot_shadow_light_index(&[], &[true]), None);
     }
 
-    /// End-to-end check that the jittered projection, history ping-pong and
-    /// resolve shader run without a GL error and keep producing a frame.
+    /// End-to-end TAA check with resolved-texture readback: the weight-zero
+    /// first frame must equal the lighting buffer, a static camera must
+    /// converge, a camera cut must drop history, and a moved object must not
+    /// leave a ghost.
     #[test]
     #[ignore = "requires a GPU and a desktop session"]
     fn taa_resolves_jittered_frames() {
@@ -2686,47 +3039,214 @@ mod tests {
         window.init_gl_context().expect("GL context");
         let gpu = GpuDeferred::new(64, 64).expect("GPU deferred pipeline");
 
-        let vertices = [
-            Vertex::new(Vec3::new(-12.0, -1.0, -12.0)).with_normal(Vec3::UP),
-            Vertex::new(Vec3::new(12.0, -1.0, -12.0)).with_normal(Vec3::UP),
-            Vertex::new(Vec3::new(12.0, -1.0, 12.0)).with_normal(Vec3::UP),
-            Vertex::new(Vec3::new(-12.0, -1.0, 12.0)).with_normal(Vec3::UP),
+        // High-frequency checker back wall plus a purple front wall that
+        // moves aside; the checker makes every jitter phase a different
+        // sample, so accumulation is observable.
+        let mut back_vertices = Vec::new();
+        let mut back_indices = Vec::new();
+        let cells = 8u32;
+        let extent = 8.0f32;
+        for row in 0..cells {
+            for column in 0..cells {
+                let x0 = -extent + 2.0 * extent * column as f32 / cells as f32;
+                let x1 = -extent + 2.0 * extent * (column + 1) as f32 / cells as f32;
+                let y0 = -extent + 2.0 * extent * row as f32 / cells as f32;
+                let y1 = -extent + 2.0 * extent * (row + 1) as f32 / cells as f32;
+                let shade = if (row + column) % 2 == 0 { 0.8 } else { 0.1 };
+                let color = Vec4::new(shade, shade * 0.5, 1.0 - shade, 1.0);
+                let base = back_vertices.len() as u32;
+                for (x, y) in [(x0, y0), (x0, y1), (x1, y1), (x1, y0)] {
+                    back_vertices.push(
+                        Vertex::new(Vec3::new(x, y, -2.0))
+                            .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                            .with_color(color),
+                    );
+                }
+                back_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        let front_vertices = [
+            Vertex::new(Vec3::new(-2.0, -2.0, 0.0))
+                .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                .with_color(Vec4::new(0.45, 0.1, 0.45, 1.0)),
+            Vertex::new(Vec3::new(-2.0, 2.0, 0.0))
+                .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                .with_color(Vec4::new(0.45, 0.1, 0.45, 1.0)),
+            Vertex::new(Vec3::new(2.0, 2.0, 0.0))
+                .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                .with_color(Vec4::new(0.45, 0.1, 0.45, 1.0)),
+            Vertex::new(Vec3::new(2.0, -2.0, 0.0))
+                .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                .with_color(Vec4::new(0.45, 0.1, 0.45, 1.0)),
         ];
-        let indices = [0u32, 1, 2, 0, 2, 3];
-        let objects = [GpuObject {
-            vertices: &vertices,
-            indices: &indices,
-            model: Mat4::IDENTITY,
-            material: GpuMaterial::flat(0.8, 0.0),
-            bones: None,
-            bone_count: 0,
-        }];
-        let eye = Vec3::new(0.0, 2.5, 8.0);
-        let view = Mat4::look_at(eye, Vec3::new(0.0, -1.0, 0.0), Vec3::UP);
+        let front_indices = [0u32, 1, 2, 0, 2, 3];
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::UP);
         let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
-        let lighting =
-            GpuLighting::new(Vec3::new(0.0, -1.0, 0.0), Vec3::ONE, eye, Vec3::ZERO);
+        let lighting = GpuLighting::new(
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ONE,
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::ZERO,
+        );
+        let render = |front: Mat4, view: &Mat4| {
+            let objects = [
+                GpuObject {
+                    vertices: &back_vertices,
+                    indices: &back_indices,
+                    model: Mat4::IDENTITY,
+                    material: GpuMaterial::flat(0.9, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+                GpuObject {
+                    vertices: &front_vertices,
+                    indices: &front_indices,
+                    model: front,
+                    material: GpuMaterial::flat(0.9, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+            ];
+            gpu.render(&objects, view, &projection, &lighting);
+            gpu.finish();
+        };
+        let resolved = || gpu.read_taa_resolved().expect("TAA history target");
+        let max_diff = |a: &[Vec4], b: &[Vec4]| {
+            a.iter()
+                .zip(b)
+                .map(|(p, q)| {
+                    (p.x - q.x).abs().max((p.y - q.y).abs()).max((p.z - q.z).abs())
+                })
+                .fold(0.0f32, f32::max)
+        };
 
         assert!(!gpu.taa_enabled(), "TAA must be opt-in for the parity harness");
+        assert!(
+            gpu.read_taa_resolved().is_none(),
+            "TAA history must not be allocated before the first enable"
+        );
         gpu.set_taa_enabled(true);
         assert!(gpu.taa_enabled());
-        for frame in 0..6 {
-            gpu.render(&objects, &view, &projection, &lighting);
-            gpu.finish();
-            let pixel = gpu.read_pixel(32, 32);
-            assert!(
-                pixel.iter().any(|channel| *channel != 0),
-                "TAA frame {frame} is black"
-            );
+
+        // First frame resolves at weight zero: identical to the lighting buffer.
+        render(Mat4::IDENTITY, &view);
+        let lighting_first = gpu.read_lighting();
+        let first = resolved();
+        assert!(
+            max_diff(&first, &lighting_first) < 1.0e-3,
+            "weight-zero frame must equal the lighting buffer"
+        );
+        assert!(
+            first
+                .iter()
+                .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()),
+            "resolved frame contains non-finite colours"
+        );
+
+        // Static camera: the accumulation settles.
+        for _ in 0..24 {
+            render(Mat4::IDENTITY, &view);
         }
-        // Disabling drops the history; enabling again restarts the sequence.
+        let settled = resolved();
+        render(Mat4::IDENTITY, &view);
+        let converged = resolved();
+        let mean_diff = settled
+            .iter()
+            .zip(converged.iter())
+            .map(|(a, b)| {
+                ((a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()) / 3.0
+            })
+            .sum::<f32>()
+            / settled.len() as f32;
+        assert!(mean_diff < 0.01, "static TAA never converged: {mean_diff}");
+
+        // Accumulation parity: the resolved frame must beat the worst single
+        // jitter phase against the average of one full jitter cycle.
+        let mut sum = vec![Vec4::ZERO; settled.len()];
+        let mut frames = Vec::new();
+        for _ in 0..TAA_JITTER_FRAMES {
+            render(Mat4::IDENTITY, &view);
+            let frame = gpu.read_lighting();
+            for (accumulated, pixel) in sum.iter_mut().zip(frame.iter()) {
+                *accumulated += *pixel;
+            }
+            frames.push(frame);
+        }
+        let last_frame = frames.last().expect("one jitter cycle");
+        let inverse = 1.0 / TAA_JITTER_FRAMES as f32;
+        let average: Vec<Vec4> = sum.iter().map(|pixel| *pixel * inverse).collect();
+        let resolved_cycle = resolved();
+        let mean_error = |a: &[Vec4], b: &[Vec4]| {
+            a.iter()
+                .zip(b)
+                .map(|(p, q)| {
+                    ((p.x - q.x).abs() + (p.y - q.y).abs() + (p.z - q.z).abs()) / 3.0
+                })
+                .sum::<f32>()
+                / a.len() as f32
+        };
+        let resolved_error = mean_error(&resolved_cycle, &average);
+        let worst_single_error = frames
+            .iter()
+            .map(|frame| mean_error(frame, &average))
+            .fold(0.0f32, f32::max);
+        assert!(
+            resolved_error < 0.02,
+            "TAA diverges from the supersampled average: {resolved_error}"
+        );
+        assert!(
+            resolved_error < worst_single_error,
+            "TAA ({resolved_error}) is no better than the worst jitter phase ({worst_single_error})"
+        );
+        assert!(
+            max_diff(&resolved_cycle, last_frame) > 1.0e-3,
+            "TAA output equals a single frame, so nothing accumulated"
+        );
+
+        // Disocclusion: the front wall leaves the scene, so the pixels it
+        // covered now show the back wall. Depth rejection must drop the old
+        // history instead of keeping the purple wall.
+        render(Mat4::IDENTITY.translate(Vec3::new(0.0, 0.0, 100.0)), &view);
+        let moved_lighting = gpu.read_lighting();
+        let moved = resolved();
+        // Central window fully covered by the old front wall (the wall spans
+        // about 15 px at this distance).
+        let mut ghosted = 0usize;
+        for y in 26..38usize {
+            for x in 26..38usize {
+                let index = y * 64 + x;
+                let (a, b) = (moved[index], moved_lighting[index]);
+                let diff = (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs());
+                if diff > 1.0e-3 {
+                    ghosted += 1;
+                }
+            }
+        }
+        assert_eq!(ghosted, 0, "removed object left a ghost in {ghosted} pixels");
+
+        // Camera cut: history is dropped, so the resolved frame is the
+        // current lighting buffer again.
+        let cut_view = Mat4::look_at(Vec3::new(30.0, 0.0, 6.0), Vec3::ZERO, Vec3::UP);
+        render(Mat4::IDENTITY, &cut_view);
+        let cut_lighting = gpu.read_lighting();
+        let cut = resolved();
+        assert!(
+            max_diff(&cut, &cut_lighting) < 1.0e-3,
+            "camera cut must not blend stale history"
+        );
+
+        // Explicit reset keeps the same guarantees.
+        gpu.reset_taa_history();
+        render(Mat4::IDENTITY, &view);
+        let reset = resolved();
+        let reset_lighting = gpu.read_lighting();
+        assert!(max_diff(&reset, &reset_lighting) < 1.0e-3);
+
+        // Disabling keeps the toggle honest; enabling again restarts.
         gpu.set_taa_enabled(false);
         assert!(!gpu.taa_enabled());
         gpu.set_taa_enabled(true);
-        gpu.render(&objects, &view, &projection, &lighting);
-        gpu.finish();
-        let restarted = gpu.read_pixel(32, 32);
-        assert!(restarted.iter().any(|channel| *channel != 0));
+        assert!(gpu.taa_enabled());
     }
 
     /// End-to-end check that the lighting shader actually samples the point
@@ -2954,8 +3474,6 @@ impl Drop for GpuDeferred {
                 self.bloom_quarter,
                 self.ldr,
                 self.bone_texture,
-                self.taa_textures[0],
-                self.taa_textures[1],
             ] {
                 gl::glDeleteTextures(1, &texture);
             }
@@ -2968,13 +3486,61 @@ impl Drop for GpuDeferred {
                 self.bloom_half_framebuffer,
                 self.bloom_quarter_framebuffer,
                 self.ldr_framebuffer,
-                self.taa_framebuffers[0],
-                self.taa_framebuffers[1],
             ] {
                 gl::glDeleteFramebuffers(1, &framebuffer);
             }
+            // The TAA history is allocated lazily, so it may be absent.
+            let taa = self.taa_targets.get();
+            for texture in [taa.colors[0], taa.colors[1], taa.positions[0], taa.positions[1]] {
+                if texture != 0 {
+                    gl::glDeleteTextures(1, &texture);
+                }
+            }
+            for framebuffer in [taa.framebuffers[0], taa.framebuffers[1]] {
+                if framebuffer != 0 {
+                    gl::glDeleteFramebuffers(1, &framebuffer);
+                }
+            }
         }
     }
+}
+
+/// Creates one TAA history target: resolved HDR colour plus a world-position
+/// attachment used by the next frame's disocclusion test.
+unsafe fn create_taa_target(
+    width: i32,
+    height: i32,
+    resources: &mut GlResources,
+) -> Result<(u32, u32, u32), String> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let mut framebuffer = 0u32;
+    gl::glGenFramebuffers(1, &mut framebuffer);
+    resources.framebuffer(framebuffer);
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    let color = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
+    resources.texture(color);
+    let position = create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
+    resources.texture(position);
+    gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, color, 0);
+    gl::glFramebufferTexture2D(
+        GL_FRAMEBUFFER,
+        GL_COLOR_ATTACHMENT0 + 1,
+        gl::GL_TEXTURE_2D,
+        position,
+        0,
+    );
+    gl::glDrawBuffers(2, [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1].as_ptr());
+    // History is sampled at reprojected coordinates, so it wants bilinear
+    // filtering rather than the default nearest texel.
+    gl::glBindTexture(gl::GL_TEXTURE_2D, color);
+    gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_LINEAR as i32);
+    gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR as i32);
+    let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if status != GL_FRAMEBUFFER_COMPLETE {
+        return Err(format!("TAA framebuffer incomplete ({status:#x})"));
+    }
+    Ok((framebuffer, color, position))
 }
 
 /// Creates a color-only framebuffer with one texture.
