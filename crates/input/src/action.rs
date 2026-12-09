@@ -68,8 +68,23 @@ pub enum ActionState {
 pub struct ActionBinding {
     pub action: Action,
     pub key: Key,
+    /// Required keyboard modifiers for this binding.
+    ///
+    /// Only consulted for keyboard-driven bindings; an empty [`Modifiers`]
+    /// means "no modifier required".
     pub modifiers: Modifiers,
+    /// Analog activation threshold for trigger/stick keys.
+    ///
+    /// A trigger is active when its value exceeds this threshold; a stick is
+    /// active when its deflection exceeds it (falling back to the device's
+    /// own dead zone when this is `0.0`). Digital keys ignore it.
     pub dead_zone: f32,
+    /// Restricts the binding to a single device id. `None` accepts any device
+    /// of the type implied by [`ActionBinding::key`].
+    pub device_id: Option<u32>,
+    /// Set when the binding is first added so a key that is already held
+    /// reports `Pressed` once instead of `Held` forever.
+    pub(crate) fresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,6 +155,8 @@ impl ActionBinding {
             key,
             modifiers: Modifiers::default(),
             dead_zone: 0.0,
+            device_id: None,
+            fresh: true,
         }
     }
 
@@ -150,6 +167,11 @@ impl ActionBinding {
 
     pub fn with_dead_zone(mut self, dead_zone: f32) -> Self {
         self.dead_zone = dead_zone;
+        self
+    }
+
+    pub fn with_device_id(mut self, device_id: u32) -> Self {
+        self.device_id = Some(device_id);
         self
     }
 }
@@ -166,7 +188,8 @@ impl ActionMap {
         }
     }
 
-    pub fn bind(&mut self, binding: ActionBinding) {
+    pub fn bind(&mut self, mut binding: ActionBinding) {
+        binding.fresh = true;
         self.bindings
             .entry(binding.key.key_code())
             .or_default()
@@ -181,8 +204,36 @@ impl ActionMap {
         self.bindings.remove(&key.key_code());
     }
 
+    /// Removes every binding of `action` on `key`, leaving other actions on
+    /// the same key untouched. Returns whether anything was removed.
+    pub fn unbind_binding(&mut self, key: Key, action: Action) -> bool {
+        let key_code = key.key_code();
+        let Some(bindings) = self.bindings.get_mut(&key_code) else {
+            return false;
+        };
+        let before = bindings.len();
+        bindings.retain(|binding| binding.action != action);
+        let removed = bindings.len() != before;
+        let empty = bindings.is_empty();
+        if empty {
+            self.bindings.remove(&key_code);
+        }
+        removed
+    }
+
+    pub fn has_action(&self, action: Action) -> bool {
+        self.bindings
+            .values()
+            .flatten()
+            .any(|binding| binding.action == action)
+    }
+
     pub fn get_bindings(&self, key_code: u32) -> Option<&Vec<ActionBinding>> {
         self.bindings.get(&key_code)
+    }
+
+    pub fn get_bindings_mut(&mut self, key_code: u32) -> Option<&mut Vec<ActionBinding>> {
+        self.bindings.get_mut(&key_code)
     }
 
     pub fn binding_count(&self) -> usize {
@@ -303,12 +354,39 @@ mod tests {
                 ctrl: false,
                 alt: true,
             })
-            .with_dead_zone(0.25);
+            .with_dead_zone(0.25)
+            .with_device_id(3);
         assert_eq!(binding.action, Action::Aim);
         assert_eq!(binding.key, Key::MouseRight);
         assert!(binding.modifiers.shift);
         assert!(!binding.modifiers.ctrl);
         assert!(binding.modifiers.alt);
         assert_eq!(binding.dead_zone, 0.25);
+        assert_eq!(binding.device_id, Some(3));
+    }
+
+    #[test]
+    fn action_map_unbind_binding_only_removes_the_requested_action() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Interact, Key::Space));
+
+        assert!(map.unbind_binding(Key::Space, Action::Jump));
+        assert!(!map.unbind_binding(Key::Space, Action::Jump));
+        assert_eq!(map.binding_count(), 1);
+        assert!(map.has_action(Action::Interact));
+        assert!(!map.has_action(Action::Jump));
+
+        assert!(map.unbind_binding(Key::Space, Action::Interact));
+        assert!(map.get_bindings(Key::Space.key_code()).is_none());
+    }
+
+    #[test]
+    fn rebinding_marks_the_binding_fresh() {
+        let mut map = ActionMap::new();
+        let mut binding = ActionBinding::new(Action::Jump, Key::Space);
+        binding.fresh = false;
+        map.bind(binding);
+        assert!(map.get_bindings(Key::Space.key_code()).unwrap()[0].fresh);
     }
 }

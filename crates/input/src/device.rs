@@ -31,6 +31,9 @@ pub struct Keyboard {
     pub device: Device,
     pub keys: [bool; 256],
     pub prev_keys: [bool; 256],
+    /// A key that was down in the previous frame and is pressed again before
+    /// the next update (focus loss + re-press, release + re-press).
+    pub(crate) pending_press: [bool; 256],
 }
 
 impl Keyboard {
@@ -39,27 +42,45 @@ impl Keyboard {
             device: Device::new(DeviceType::Keyboard, id, "Keyboard"),
             keys: [false; 256],
             prev_keys: [false; 256],
+            pending_press: [false; 256],
         }
     }
 
     pub fn is_pressed(&self, key: u8) -> bool {
-        self.keys[key as usize]
+        self.keys.get(key as usize).copied().unwrap_or(false)
     }
 
     pub fn is_just_pressed(&self, key: u8) -> bool {
-        self.keys[key as usize] && !self.prev_keys[key as usize]
+        let index = key as usize;
+        self.keys.get(index).copied().unwrap_or(false)
+            && !self.prev_keys.get(index).copied().unwrap_or(false)
     }
 
     pub fn is_just_released(&self, key: u8) -> bool {
-        !self.keys[key as usize] && self.prev_keys[key as usize]
+        let index = key as usize;
+        !self.keys.get(index).copied().unwrap_or(false)
+            && self.prev_keys.get(index).copied().unwrap_or(false)
+    }
+
+    /// Whether a re-press was latched since the last update.
+    pub fn pending_press(&self, key: u8) -> bool {
+        self.pending_press
+            .get(key as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn update(&mut self) {
         self.prev_keys = self.keys;
+        self.pending_press = [false; 256];
     }
 
     pub fn set_key(&mut self, key: u8, pressed: bool) {
-        self.keys[key as usize] = pressed;
+        let index = key as usize;
+        if pressed && !self.keys[index] && self.prev_keys[index] {
+            self.pending_press[index] = true;
+        }
+        self.keys[index] = pressed;
     }
 
     /// Releases every key without touching the previous-frame snapshot.
@@ -68,6 +89,7 @@ impl Keyboard {
     /// as just released, which is what focus loss should look like.
     pub fn clear(&mut self) {
         self.keys = [false; 256];
+        self.pending_press = [false; 256];
     }
 
     pub fn any_pressed(&self) -> bool {
@@ -85,6 +107,22 @@ pub struct Mouse {
     pub prev_buttons: [bool; 8],
     pub wheel: f32,
     pub prev_wheel: f32,
+    /// Wheel accumulated during the frame that was just consumed by
+    /// [`Mouse::update`]. Kept so callers can still read it afterwards.
+    pub consumed_wheel: f32,
+    /// Button edges latched by the last [`Mouse::update`].
+    pub consumed_pressed: [bool; 8],
+    pub consumed_released: [bool; 8],
+    /// Whether an absolute position has ever been supplied. The first one
+    /// primes the delta origin instead of producing a jump from `(0, 0)`.
+    pub position_primed: bool,
+    /// A button that was down in the previous frame and is pressed again
+    /// before the next update.
+    pub(crate) pending_press: [bool; 8],
+}
+
+fn is_finite_vec2(value: Vec2) -> bool {
+    value.x.is_finite() && value.y.is_finite()
 }
 
 impl Mouse {
@@ -98,6 +136,11 @@ impl Mouse {
             prev_buttons: [false; 8],
             wheel: 0.0,
             prev_wheel: 0.0,
+            consumed_wheel: 0.0,
+            consumed_pressed: [false; 8],
+            consumed_released: [false; 8],
+            position_primed: false,
+            pending_press: [false; 8],
         }
     }
 
@@ -117,29 +160,132 @@ impl Mouse {
             && self.prev_buttons.get(index).copied().unwrap_or(false)
     }
 
+    /// Edge latched by the last update, still queryable afterwards.
+    pub fn consumed_just_pressed(&self, button: u8) -> bool {
+        self.consumed_pressed
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Edge latched by the last update, still queryable afterwards.
+    pub fn consumed_just_released(&self, button: u8) -> bool {
+        self.consumed_released
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether a re-press was latched since the last update.
+    pub fn pending_press(&self, button: u8) -> bool {
+        self.pending_press
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Wheel for the most recent input, whether or not an update consumed it.
+    pub fn wheel_value(&self) -> f32 {
+        let pending = if self.wheel.is_finite() { self.wheel } else { 0.0 };
+        let consumed = if self.consumed_wheel.is_finite() {
+            self.consumed_wheel
+        } else {
+            0.0
+        };
+        pending + consumed
+    }
+
     pub fn update(&mut self) {
-        // Delta must be computed from the previous frame before the snapshot
-        // is advanced, otherwise it is always zero.
-        self.delta = self.position - self.prev_position;
+        // Public fields can be written directly: repair non-finite poison
+        // before it can leak into `delta` (and from there into `prev_position`
+        // for another frame).
+        if !is_finite_vec2(self.position) {
+            self.position = if is_finite_vec2(self.prev_position) {
+                self.prev_position
+            } else {
+                Vec2::ZERO
+            };
+        }
+        if !is_finite_vec2(self.prev_position) {
+            self.prev_position = Vec2::ZERO;
+        }
+        if !self.wheel.is_finite() {
+            self.wheel = 0.0;
+        }
+        if !self.prev_wheel.is_finite() {
+            self.prev_wheel = 0.0;
+        }
+
+        if self.position_primed {
+            self.delta = self.position - self.prev_position;
+        } else {
+            // First frame: consume the initial placement instead of reporting
+            // the whole distance from the origin.
+            self.delta = Vec2::ZERO;
+            self.position_primed = true;
+        }
+        if !is_finite_vec2(self.delta) {
+            self.delta = Vec2::ZERO;
+        }
         self.prev_position = self.position;
+
+        for index in 0..self.buttons.len() {
+            self.consumed_pressed[index] = self.buttons[index] && !self.prev_buttons[index];
+            self.consumed_released[index] = !self.buttons[index] && self.prev_buttons[index];
+        }
+        self.consumed_wheel = self.wheel;
         self.prev_buttons = self.buttons;
         self.prev_wheel = self.wheel;
         self.wheel = 0.0;
+        self.pending_press = [false; 8];
     }
 
-    /// Sets an absolute cursor position.
+    /// Sets an absolute cursor position. Non-finite components are rejected.
+    ///
+    /// The first accepted position primes the delta origin, so it does not
+    /// produce a delta measured from `(0, 0)`.
     pub fn set_position(&mut self, x: f32, y: f32) {
-        self.position = Vec2::new(x, y);
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let next = Vec2::new(x, y);
+        if !self.position_primed {
+            self.prev_position = next;
+            self.position_primed = true;
+            self.delta = Vec2::ZERO;
+        }
+        self.position = next;
     }
 
     /// Moves the cursor relative to its current position.
+    ///
+    /// Non-finite components are ignored.
     pub fn move_by(&mut self, dx: f32, dy: f32) {
+        if !self.position_primed {
+            self.position = if is_finite_vec2(self.position) {
+                self.position
+            } else {
+                Vec2::ZERO
+            };
+            self.prev_position = self.position;
+            self.position_primed = true;
+        }
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
         self.position = Vec2::new(self.position.x + dx, self.position.y + dy);
     }
 
     pub fn set_button(&mut self, button: u8, pressed: bool) {
-        if let Some(slot) = self.buttons.get_mut(button as usize) {
-            *slot = pressed;
+        let index = button as usize;
+        if let Some(slot) = self.buttons.get_mut(index) {
+            if *slot != pressed {
+                if pressed && self.prev_buttons[index] {
+                    self.pending_press[index] = true;
+                }
+                *slot = pressed;
+                self.consumed_pressed[index] = false;
+                self.consumed_released[index] = false;
+            }
         }
     }
 
@@ -147,8 +293,37 @@ impl Mouse {
         self.buttons = [false; 8];
     }
 
+    /// Releases buttons and pending wheel, and re-primes the delta origin.
+    ///
+    /// `prev_buttons` is intentionally kept so the next update reports the
+    /// releases exactly once.
+    pub fn clear(&mut self) {
+        self.buttons = [false; 8];
+        self.consumed_pressed = [false; 8];
+        self.consumed_released = [false; 8];
+        self.pending_press = [false; 8];
+        self.wheel = 0.0;
+        self.consumed_wheel = 0.0;
+        self.delta = Vec2::ZERO;
+        self.position = if is_finite_vec2(self.position) {
+            self.position
+        } else {
+            Vec2::ZERO
+        };
+        self.prev_position = self.position;
+        self.position_primed = true;
+    }
+
     pub fn add_wheel(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
         self.wheel += delta;
+        if !self.wheel.is_finite() {
+            self.wheel = 0.0;
+        }
+        // New pending input supersedes the value consumed last frame.
+        self.consumed_wheel = 0.0;
     }
 }
 
@@ -163,16 +338,28 @@ pub struct Gamepad {
     pub right_trigger: f32,
     pub left_stick_dead_zone: f32,
     pub right_stick_dead_zone: f32,
+    pub prev_left_stick: Vec2,
+    pub prev_right_stick: Vec2,
+    pub prev_left_trigger: f32,
+    pub prev_right_trigger: f32,
+    /// Button edges latched by the last [`Gamepad::update`].
+    pub consumed_pressed: [bool; 16],
+    pub consumed_released: [bool; 16],
+    /// A button that was down in the previous frame and is pressed again
+    /// before the next update.
+    pub(crate) pending_press: [bool; 16],
 }
 
 /// Applies a radial dead zone and rescales the remaining range so that the
 /// output goes from 0 at the edge of the dead zone to 1 at full deflection.
+///
+/// A non-finite dead zone fails closed (zero output) rather than passing the
+/// raw stick through.
 fn apply_stick_dead_zone(stick: Vec2, dead_zone: f32) -> Vec2 {
-    let dead_zone = if dead_zone.is_finite() {
-        dead_zone.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    if !dead_zone.is_finite() || !stick.x.is_finite() || !stick.y.is_finite() {
+        return Vec2::ZERO;
+    }
+    let dead_zone = dead_zone.clamp(0.0, 1.0);
     let length = stick.length();
     if !length.is_finite() || length <= dead_zone {
         return Vec2::ZERO;
@@ -192,6 +379,14 @@ fn clamp_axis(value: f32) -> f32 {
     }
 }
 
+pub(crate) fn sanitize_trigger(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 impl Gamepad {
     pub fn new(id: u32) -> Self {
         Self {
@@ -204,6 +399,13 @@ impl Gamepad {
             right_trigger: 0.0,
             left_stick_dead_zone: 0.15,
             right_stick_dead_zone: 0.15,
+            prev_left_stick: Vec2::ZERO,
+            prev_right_stick: Vec2::ZERO,
+            prev_left_trigger: 0.0,
+            prev_right_trigger: 0.0,
+            consumed_pressed: [false; 16],
+            consumed_released: [false; 16],
+            pending_press: [false; 16],
         }
     }
 
@@ -223,6 +425,30 @@ impl Gamepad {
             && self.prev_buttons.get(index).copied().unwrap_or(false)
     }
 
+    /// Edge latched by the last update, still queryable afterwards.
+    pub fn consumed_just_pressed(&self, button: u8) -> bool {
+        self.consumed_pressed
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Edge latched by the last update, still queryable afterwards.
+    pub fn consumed_just_released(&self, button: u8) -> bool {
+        self.consumed_released
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether a re-press was latched since the last update.
+    pub fn pending_press(&self, button: u8) -> bool {
+        self.pending_press
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub fn get_left_stick(&self) -> Vec2 {
         apply_stick_dead_zone(self.left_stick, self.left_stick_dead_zone)
     }
@@ -231,28 +457,98 @@ impl Gamepad {
         apply_stick_dead_zone(self.right_stick, self.right_stick_dead_zone)
     }
 
+    pub fn left_trigger_value(&self) -> f32 {
+        sanitize_trigger(self.left_trigger)
+    }
+
+    pub fn right_trigger_value(&self) -> f32 {
+        sanitize_trigger(self.right_trigger)
+    }
+
     pub fn is_left_trigger_pressed(&self, threshold: f32) -> bool {
+        if !threshold.is_finite() {
+            return false;
+        }
         let threshold = threshold.clamp(0.0, 1.0);
-        self.left_trigger > 0.0 && self.left_trigger >= threshold
+        let value = self.left_trigger_value();
+        value > 0.0 && value >= threshold
     }
 
     pub fn is_right_trigger_pressed(&self, threshold: f32) -> bool {
+        if !threshold.is_finite() {
+            return false;
+        }
         let threshold = threshold.clamp(0.0, 1.0);
-        self.right_trigger > 0.0 && self.right_trigger >= threshold
+        let value = self.right_trigger_value();
+        value > 0.0 && value >= threshold
+    }
+
+    pub fn left_stick_click(&self) -> bool {
+        self.is_pressed(12)
+    }
+
+    pub fn right_stick_click(&self) -> bool {
+        self.is_pressed(13)
     }
 
     pub fn update(&mut self) {
+        // Repair direct field writes before latching anything.
+        self.left_stick = Vec2::new(clamp_axis(self.left_stick.x), clamp_axis(self.left_stick.y));
+        self.right_stick = Vec2::new(clamp_axis(self.right_stick.x), clamp_axis(self.right_stick.y));
+        self.left_trigger = sanitize_trigger(self.left_trigger);
+        self.right_trigger = sanitize_trigger(self.right_trigger);
+
+        for index in 0..self.buttons.len() {
+            self.consumed_pressed[index] = self.buttons[index] && !self.prev_buttons[index];
+            self.consumed_released[index] = !self.buttons[index] && self.prev_buttons[index];
+        }
         self.prev_buttons = self.buttons;
+        self.prev_left_stick = self.left_stick;
+        self.prev_right_stick = self.right_stick;
+        self.prev_left_trigger = self.left_trigger;
+        self.prev_right_trigger = self.right_trigger;
+        self.pending_press = [false; 16];
     }
 
     pub fn set_button(&mut self, button: u8, pressed: bool) {
-        if let Some(slot) = self.buttons.get_mut(button as usize) {
-            *slot = pressed;
+        let index = button as usize;
+        if let Some(slot) = self.buttons.get_mut(index) {
+            if *slot != pressed {
+                if pressed && self.prev_buttons[index] {
+                    self.pending_press[index] = true;
+                }
+                *slot = pressed;
+                self.consumed_pressed[index] = false;
+                self.consumed_released[index] = false;
+            }
         }
     }
 
     pub fn clear_buttons(&mut self) {
         self.buttons = [false; 16];
+    }
+
+    pub fn set_left_stick_click(&mut self, pressed: bool) {
+        self.set_button(12, pressed);
+    }
+
+    pub fn set_right_stick_click(&mut self, pressed: bool) {
+        self.set_button(13, pressed);
+    }
+
+    /// Releases buttons and zeroes sticks/triggers.
+    ///
+    /// `prev_*` is intentionally kept so the next update reports the
+    /// releases exactly once.
+    pub fn clear(&mut self) {
+        self.buttons = [false; 16];
+        self.consumed_pressed = [false; 16];
+        self.consumed_released = [false; 16];
+        self.pending_press = [false; 16];
+        self.left_stick = Vec2::ZERO;
+        self.right_stick = Vec2::ZERO;
+        self.left_trigger = 0.0;
+        self.right_trigger = 0.0;
     }
 
     pub fn set_left_stick(&mut self, x: f32, y: f32) {
@@ -264,19 +560,11 @@ impl Gamepad {
     }
 
     pub fn set_left_trigger(&mut self, value: f32) {
-        self.left_trigger = if value.is_nan() {
-            0.0
-        } else {
-            value.clamp(0.0, 1.0)
-        };
+        self.left_trigger = sanitize_trigger(value);
     }
 
     pub fn set_right_trigger(&mut self, value: f32) {
-        self.right_trigger = if value.is_nan() {
-            0.0
-        } else {
-            value.clamp(0.0, 1.0)
-        };
+        self.right_trigger = sanitize_trigger(value);
     }
 }
 
@@ -330,14 +618,15 @@ mod tests {
         let mut mouse = Mouse::new(0);
         mouse.set_position(10.0, 20.0);
         mouse.update();
-        assert_eq!(mouse.delta, Vec2::new(10.0, 20.0));
-
-        mouse.update();
+        // The first absolute placement primes the origin.
         assert_eq!(mouse.delta, Vec2::ZERO);
 
         mouse.move_by(5.0, -5.0);
         mouse.update();
         assert_eq!(mouse.delta, Vec2::new(5.0, -5.0));
+
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::ZERO);
     }
 
     #[test]
@@ -477,5 +766,168 @@ mod tests {
         gamepad.clear_buttons();
         assert!(!gamepad.is_pressed(0));
         assert!(!gamepad.is_pressed(15));
+    }
+
+    #[test]
+    fn mouse_first_absolute_placement_primes_the_delta_origin() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_position(960.0, 540.0);
+        assert_eq!(mouse.prev_position, Vec2::new(960.0, 540.0));
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::ZERO);
+
+        mouse.set_position(970.0, 550.0);
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::new(10.0, 10.0));
+    }
+
+    #[test]
+    fn mouse_rejects_non_finite_position_and_wheel_input() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_position(5.0, 6.0);
+        mouse.update();
+
+        mouse.set_position(f32::NAN, 0.0);
+        assert_eq!(mouse.position, Vec2::new(5.0, 6.0));
+        mouse.set_position(0.0, f32::INFINITY);
+        assert_eq!(mouse.position, Vec2::new(5.0, 6.0));
+
+        mouse.move_by(f32::NAN, 2.0);
+        assert_eq!(mouse.position, Vec2::new(5.0, 8.0));
+        mouse.move_by(f32::INFINITY, f32::NEG_INFINITY);
+        assert_eq!(mouse.position, Vec2::new(5.0, 8.0));
+
+        mouse.add_wheel(f32::NAN);
+        assert_eq!(mouse.wheel, 0.0);
+        mouse.add_wheel(f32::INFINITY);
+        assert_eq!(mouse.wheel, 0.0);
+    }
+
+    #[test]
+    fn mouse_repairs_poisoned_public_fields() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_position(5.0, 5.0);
+        mouse.update();
+
+        mouse.position = Vec2::new(f32::NAN, 0.0);
+        mouse.update();
+        assert!(mouse.delta.x.is_finite() && mouse.delta.y.is_finite());
+        assert!(mouse.prev_position.x.is_finite());
+
+        mouse.position = Vec2::new(8.0, 9.0);
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::new(3.0, 4.0));
+    }
+
+    #[test]
+    fn mouse_consumed_edges_are_readable_after_update() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_button(0, true);
+        mouse.update();
+        assert!(mouse.consumed_just_pressed(0));
+        assert!(!mouse.consumed_just_released(0));
+
+        mouse.set_button(0, false);
+        mouse.update();
+        assert!(mouse.consumed_just_released(0));
+    }
+
+    #[test]
+    fn mouse_wheel_value_survives_update_and_clears_when_new_input_arrives() {
+        let mut mouse = Mouse::new(0);
+        mouse.add_wheel(2.0);
+        assert_eq!(mouse.wheel_value(), 2.0);
+        mouse.update();
+        assert_eq!(mouse.wheel_value(), 2.0);
+
+        mouse.update();
+        assert_eq!(mouse.wheel_value(), 0.0);
+
+        mouse.update();
+        mouse.add_wheel(1.0);
+        assert_eq!(mouse.wheel_value(), 1.0);
+    }
+
+    #[test]
+    fn gamepad_consumed_edges_are_readable_after_update() {
+        let mut gamepad = Gamepad::new(0);
+        gamepad.set_button(1, true);
+        gamepad.update();
+        assert!(gamepad.consumed_just_pressed(1));
+
+        gamepad.set_button(1, false);
+        gamepad.update();
+        assert!(gamepad.consumed_just_released(1));
+    }
+
+    #[test]
+    fn gamepad_stick_click_slots_are_drivable() {
+        let mut gamepad = Gamepad::new(0);
+        gamepad.set_left_stick_click(true);
+        gamepad.set_right_stick_click(true);
+        assert!(gamepad.left_stick_click());
+        assert!(gamepad.right_stick_click());
+        gamepad.set_left_stick_click(false);
+        assert!(!gamepad.left_stick_click());
+    }
+
+    #[test]
+    fn gamepad_non_finite_dead_zone_fails_closed() {
+        let mut gamepad = Gamepad::new(0);
+        gamepad.set_left_stick(0.5, 0.0);
+        gamepad.left_stick_dead_zone = f32::NAN;
+        assert_eq!(gamepad.get_left_stick(), Vec2::ZERO);
+        gamepad.left_stick_dead_zone = f32::INFINITY;
+        assert_eq!(gamepad.get_left_stick(), Vec2::ZERO);
+    }
+
+    #[test]
+    fn gamepad_trigger_public_field_is_sanitized() {
+        let mut gamepad = Gamepad::new(0);
+        gamepad.left_trigger = f32::NAN;
+        assert_eq!(gamepad.left_trigger_value(), 0.0);
+        assert!(!gamepad.is_left_trigger_pressed(0.0));
+
+        gamepad.left_trigger = f32::INFINITY;
+        assert_eq!(gamepad.left_trigger_value(), 0.0);
+        assert!(!gamepad.is_left_trigger_pressed(1.0));
+
+        gamepad.left_trigger = 2.0;
+        assert_eq!(gamepad.left_trigger_value(), 1.0);
+        assert!(gamepad.is_left_trigger_pressed(1.0));
+        assert!(!gamepad.is_left_trigger_pressed(f32::NAN));
+    }
+
+    #[test]
+    fn gamepad_clear_zeroes_analog_state() {
+        let mut gamepad = Gamepad::new(0);
+        gamepad.set_left_stick(0.5, 0.5);
+        gamepad.set_left_trigger(0.8);
+        gamepad.set_button(0, true);
+        gamepad.clear();
+        assert_eq!(gamepad.left_stick, Vec2::ZERO);
+        assert_eq!(gamepad.left_trigger, 0.0);
+        assert!(!gamepad.is_pressed(0));
+    }
+
+    #[test]
+    fn repress_while_held_latches_pending_for_mouse_and_gamepad() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_button(0, true);
+        mouse.update();
+        mouse.set_button(0, false);
+        mouse.set_button(0, true);
+        assert!(mouse.pending_press(0));
+        mouse.update();
+        assert!(!mouse.pending_press(0));
+
+        let mut gamepad = Gamepad::new(0);
+        gamepad.set_button(1, true);
+        gamepad.update();
+        gamepad.set_button(1, false);
+        gamepad.set_button(1, true);
+        assert!(gamepad.pending_press(1));
+        gamepad.update();
+        assert!(!gamepad.pending_press(1));
     }
 }

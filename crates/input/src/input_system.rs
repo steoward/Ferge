@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use parking_lot::RwLock;
-use crate::action::{Action, ActionBinding, ActionMap, ActionState, Key};
-use crate::device::{Gamepad, Keyboard, Mouse};
+use crate::action::{Action, ActionBinding, ActionMap, ActionState, Key, Modifiers};
+use crate::device::{sanitize_trigger, Gamepad, Keyboard, Mouse};
 use ow_math::Vec2;
 
 pub struct InputSystem {
@@ -37,12 +37,123 @@ impl InputSystem {
         self.gamepads.write().push(gamepad);
     }
 
+    /// Snapshot of a registered keyboard, for inspection by callers.
+    pub fn keyboard(&self, id: u32) -> Option<Keyboard> {
+        self.keyboards
+            .read()
+            .iter()
+            .find(|keyboard| keyboard.device.id == id)
+            .cloned()
+    }
+
+    /// Snapshot of a registered mouse, for inspection by callers.
+    pub fn mouse(&self, id: u32) -> Option<Mouse> {
+        self.mice
+            .read()
+            .iter()
+            .find(|mouse| mouse.device.id == id)
+            .cloned()
+    }
+
+    /// Snapshot of a registered gamepad, for inspection by callers.
+    pub fn gamepad(&self, id: u32) -> Option<Gamepad> {
+        self.gamepads
+            .read()
+            .iter()
+            .find(|gamepad| gamepad.device.id == id)
+            .cloned()
+    }
+
+    /// Feeds a raw key code into the first keyboard.
+    pub fn set_key(&self, key: u8, pressed: bool) {
+        if let Some(keyboard) = self.keyboards.write().first_mut() {
+            keyboard.set_key(key, pressed);
+        }
+    }
+
+    /// Feeds a raw key code into a specific keyboard.
+    pub fn set_key_for(&self, keyboard_id: u32, key: u8, pressed: bool) {
+        if let Some(keyboard) = self
+            .keyboards
+            .write()
+            .iter_mut()
+            .find(|keyboard| keyboard.device.id == keyboard_id)
+        {
+            keyboard.set_key(key, pressed);
+        }
+    }
+
+    pub fn set_mouse_position(&self, x: f32, y: f32) {
+        if let Some(mouse) = self.mice.write().first_mut() {
+            mouse.set_position(x, y);
+        }
+    }
+
+    pub fn move_mouse(&self, dx: f32, dy: f32) {
+        if let Some(mouse) = self.mice.write().first_mut() {
+            mouse.move_by(dx, dy);
+        }
+    }
+
+    pub fn add_mouse_wheel(&self, delta: f32) {
+        if let Some(mouse) = self.mice.write().first_mut() {
+            mouse.add_wheel(delta);
+        }
+    }
+
+    pub fn set_mouse_button(&self, button: u8, pressed: bool) {
+        if let Some(mouse) = self.mice.write().first_mut() {
+            mouse.set_button(button, pressed);
+        }
+    }
+
+    pub fn set_gamepad_button(&self, gamepad_id: u32, button: u8, pressed: bool) {
+        self.with_gamepad(gamepad_id, |gamepad| gamepad.set_button(button, pressed));
+    }
+
+    pub fn set_gamepad_left_stick(&self, gamepad_id: u32, x: f32, y: f32) {
+        self.with_gamepad(gamepad_id, |gamepad| gamepad.set_left_stick(x, y));
+    }
+
+    pub fn set_gamepad_right_stick(&self, gamepad_id: u32, x: f32, y: f32) {
+        self.with_gamepad(gamepad_id, |gamepad| gamepad.set_right_stick(x, y));
+    }
+
+    pub fn set_gamepad_left_trigger(&self, gamepad_id: u32, value: f32) {
+        self.with_gamepad(gamepad_id, |gamepad| gamepad.set_left_trigger(value));
+    }
+
+    pub fn set_gamepad_right_trigger(&self, gamepad_id: u32, value: f32) {
+        self.with_gamepad(gamepad_id, |gamepad| gamepad.set_right_trigger(value));
+    }
+
+    fn with_gamepad(&self, gamepad_id: u32, f: impl FnOnce(&mut Gamepad)) {
+        if let Some(gamepad) = self
+            .gamepads
+            .write()
+            .iter_mut()
+            .find(|gamepad| gamepad.device.id == gamepad_id)
+        {
+            f(gamepad);
+        }
+    }
+
     pub fn bind_action(&self, binding: ActionBinding) {
         self.action_map.write().bind(binding);
     }
 
+    /// Removes every binding on `key`.
+    ///
+    /// Actions that were active because of those bindings report `Released`
+    /// on the next [`InputSystem::update`].
     pub fn unbind_action(&self, key: Key) {
         self.action_map.write().unbind_key(key);
+    }
+
+    /// Removes only `action` from `key`, leaving other actions bound to the
+    /// same key intact.
+    pub fn unbind_binding(&self, key: Key, action: Action) {
+        self.action_map.write().unbind_binding(key, action);
     }
 
     pub fn is_action_pressed(&self, action: Action) -> bool {
@@ -87,6 +198,8 @@ impl InputSystem {
     }
 
     /// Movement axis: x is left/right, y is backward/forward.
+    ///
+    /// Diagonals are not normalised (their length is `sqrt(2)`).
     pub fn get_movement_axis(&self) -> Vec2 {
         Vec2::new(
             self.get_action_axis(Action::MoveLeft, Action::MoveRight),
@@ -95,6 +208,8 @@ impl InputSystem {
     }
 
     /// Camera axis: x is left/right, y is down/up.
+    ///
+    /// Diagonals are not normalised (their length is `sqrt(2)`).
     pub fn get_camera_axis(&self) -> Vec2 {
         Vec2::new(
             self.get_action_axis(Action::CameraLeft, Action::CameraRight),
@@ -106,7 +221,7 @@ impl InputSystem {
         self.mice
             .read()
             .first()
-            .map(|m| m.position)
+            .map(|m| finite_vec2(m.position))
             .unwrap_or(Vec2::ZERO)
     }
 
@@ -114,7 +229,7 @@ impl InputSystem {
         self.mice
             .read()
             .first()
-            .map(|m| m.delta)
+            .map(|m| finite_vec2(m.delta))
             .unwrap_or(Vec2::ZERO)
     }
 
@@ -122,7 +237,7 @@ impl InputSystem {
         self.mice
             .read()
             .first()
-            .map(|m| m.wheel)
+            .map(|m| m.wheel_value())
             .unwrap_or(0.0)
     }
 
@@ -138,7 +253,15 @@ impl InputSystem {
         self.mice
             .read()
             .first()
-            .map(|m| m.is_just_pressed(button))
+            .map(|m| m.is_just_pressed(button) || m.consumed_just_pressed(button))
+            .unwrap_or(false)
+    }
+
+    pub fn is_mouse_button_just_released(&self, button: u8) -> bool {
+        self.mice
+            .read()
+            .first()
+            .map(|m| m.is_just_released(button) || m.consumed_just_released(button))
             .unwrap_or(false)
     }
 
@@ -165,7 +288,13 @@ impl InputSystem {
             .read()
             .iter()
             .find(|g| g.device.id == gamepad_id)
-            .map(|g| if right { g.right_trigger } else { g.left_trigger })
+            .map(|g| {
+                if right {
+                    g.right_trigger_value()
+                } else {
+                    g.left_trigger_value()
+                }
+            })
             .unwrap_or(0.0)
     }
 
@@ -183,7 +312,16 @@ impl InputSystem {
             .read()
             .iter()
             .find(|g| g.device.id == gamepad_id)
-            .map(|g| g.is_just_pressed(button))
+            .map(|g| g.is_just_pressed(button) || g.consumed_just_pressed(button))
+            .unwrap_or(false)
+    }
+
+    pub fn is_gamepad_button_just_released(&self, gamepad_id: u32, button: u8) -> bool {
+        self.gamepads
+            .read()
+            .iter()
+            .find(|g| g.device.id == gamepad_id)
+            .map(|g| g.is_just_released(button) || g.consumed_just_released(button))
             .unwrap_or(false)
     }
 
@@ -199,46 +337,81 @@ impl InputSystem {
         self.text_input.write().clear();
     }
 
-    /// Releases all keyboard keys and mouse buttons.
+    /// Releases keyboard keys, mouse buttons/wheel, and gamepad buttons,
+    /// sticks and triggers, clears text input and action states, and re-primes
+    /// the mouse delta origin.
     ///
-    /// The previous-frame snapshots are kept, so the next [`InputSystem::update`]
-    /// reports the released keys exactly once instead of leaving actions stuck.
+    /// Previous-frame snapshots are kept, so the next [`InputSystem::update`]
+    /// reports the released inputs exactly once instead of leaving actions
+    /// stuck.
     pub fn handle_focus_lost(&self) {
         for keyboard in self.keyboards.write().iter_mut() {
             keyboard.clear();
         }
         for mouse in self.mice.write().iter_mut() {
-            mouse.clear_buttons();
+            mouse.clear();
         }
+        for gamepad in self.gamepads.write().iter_mut() {
+            gamepad.clear();
+        }
+        self.action_states.write().clear();
+        self.text_input.write().clear();
     }
 
+    /// Resolves action states for this frame and then snapshots the devices.
+    ///
+    /// Polling contract: devices are sampled once per call, so a transition
+    /// that starts and ends entirely between two calls (a tap shorter than a
+    /// frame) collapses to the endpoint state and is not reported. Re-presses
+    /// that happen while the device snapshot still says "down" (focus loss +
+    /// re-press, release + re-press) are latched and reported as `Pressed`.
+    /// Use an event queue upstream if lossless sub-frame input is required.
     pub fn update(&self) {
+        let previous = self.action_states.read().clone();
+
         {
             let keyboards = self.keyboards.read();
             let mice = self.mice.read();
             let gamepads = self.gamepads.read();
-            let action_map = self.action_map.read();
+            let mut action_map = self.action_map.write();
 
             let mut action_states: HashMap<Action, ActionState> = HashMap::new();
-            // `key_codes` is sorted, so the resolution order does not depend on
-            // the internal HashMap iteration order.
+            // `key_codes` is sorted, so the resolution order does not depend
+            // on the internal HashMap iteration order.
             for key_code in action_map.key_codes() {
-                let Some(bindings) = action_map.get_bindings(key_code) else {
+                let Some(bindings) = action_map.get_bindings_mut(key_code) else {
                     continue;
                 };
-                let Some(state) = key_state(&keyboards, &mice, &gamepads, key_code) else {
-                    continue;
-                };
-                for binding in bindings {
+                for binding in bindings.iter_mut() {
+                    let was_fresh = binding.fresh;
+                    let Some(mut state) =
+                        binding_state(&keyboards, &mice, &gamepads, binding)
+                    else {
+                        continue;
+                    };
+                    binding.fresh = false;
+                    if was_fresh && is_active_state(state) {
+                        // A binding added while its key is already held must
+                        // still produce one Pressed edge.
+                        state = ActionState::Pressed;
+                    }
                     merge_action_state(&mut action_states, binding.action, state);
+                }
+            }
+
+            // Removing the last binding of a held action must not swallow the
+            // release edge.
+            for (action, state) in previous {
+                if is_active_state(state) && !action_states.contains_key(&action) {
+                    action_states.insert(action, ActionState::Released);
                 }
             }
 
             *self.action_states.write() = action_states;
         }
 
-        // Snapshot the devices only after the edge states for this frame have
-        // been resolved, otherwise just-pressed/just-released can never fire.
+        // Snapshot the devices only after this frame's edges have been
+        // resolved and the consumed values have been latched.
         for keyboard in self.keyboards.write().iter_mut() {
             keyboard.update();
         }
@@ -254,6 +427,14 @@ impl InputSystem {
 impl Default for InputSystem {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn finite_vec2(value: Vec2) -> Vec2 {
+    if value.x.is_finite() && value.y.is_finite() {
+        value
+    } else {
+        Vec2::ZERO
     }
 }
 
@@ -300,44 +481,171 @@ fn edge_state(pressed: bool, previous: bool) -> Option<ActionState> {
     }
 }
 
-fn key_state(
+fn device_matches(binding: &ActionBinding, device_id: u32) -> bool {
+    binding
+        .device_id
+        .is_none_or(|wanted| wanted == device_id)
+}
+
+fn modifiers_match(keyboards: &[Keyboard], modifiers: &Modifiers) -> bool {
+    if !modifiers.shift && !modifiers.ctrl && !modifiers.alt {
+        return true;
+    }
+    let mut shift = false;
+    let mut ctrl = false;
+    let mut alt = false;
+    for keyboard in keyboards {
+        shift |= keyboard.is_pressed(Key::ShiftLeft.key_code() as u8)
+            || keyboard.is_pressed(Key::ShiftRight.key_code() as u8);
+        ctrl |= keyboard.is_pressed(Key::ControlLeft.key_code() as u8)
+            || keyboard.is_pressed(Key::ControlRight.key_code() as u8);
+        alt |= keyboard.is_pressed(Key::AltLeft.key_code() as u8)
+            || keyboard.is_pressed(Key::AltRight.key_code() as u8);
+    }
+    (!modifiers.shift || shift) && (!modifiers.ctrl || ctrl) && (!modifiers.alt || alt)
+}
+
+fn keyboard_key_state(keyboard: &Keyboard, index: usize) -> Option<ActionState> {
+    if keyboard.pending_press(index as u8) {
+        return Some(ActionState::Pressed);
+    }
+    let pressed = keyboard.keys.get(index).copied().unwrap_or(false);
+    let previous = keyboard.prev_keys.get(index).copied().unwrap_or(false);
+    edge_state(pressed, previous)
+}
+
+fn mouse_key_state(mouse: &Mouse, button: usize) -> Option<ActionState> {
+    if mouse.pending_press(button as u8) {
+        return Some(ActionState::Pressed);
+    }
+    let pressed = mouse.buttons.get(button).copied().unwrap_or(false);
+    let previous = mouse.prev_buttons.get(button).copied().unwrap_or(false);
+    edge_state(pressed, previous)
+}
+
+fn analog_state(
+    current: f32,
+    previous: f32,
+    clicked: bool,
+    was_clicked: bool,
+    threshold: f32,
+) -> Option<ActionState> {
+    if !threshold.is_finite() {
+        return None;
+    }
+    let threshold = threshold.clamp(0.0, 1.0);
+    let current = sanitize_trigger(current);
+    let previous = sanitize_trigger(previous);
+    let pressed = clicked || current > threshold;
+    let was_pressed = was_clicked || previous > threshold;
+    edge_state(pressed, was_pressed)
+}
+
+fn gamepad_key_state(gamepad: &Gamepad, key_code: u32, dead_zone: f32) -> Option<ActionState> {
+    let first = Key::GamepadA.key_code();
+    let index = (key_code - first) as usize;
+    if gamepad.pending_press(index as u8) {
+        return Some(ActionState::Pressed);
+    }
+    let clicked = gamepad.buttons.get(index).copied().unwrap_or(false);
+    let was_clicked = gamepad.prev_buttons.get(index).copied().unwrap_or(false);
+
+    if key_code == Key::GamepadLeftTrigger.key_code()
+        || key_code == Key::GamepadRightTrigger.key_code()
+    {
+        let (current, previous) = if key_code == Key::GamepadLeftTrigger.key_code() {
+            (
+                gamepad.left_trigger_value(),
+                sanitize_trigger(gamepad.prev_left_trigger),
+            )
+        } else {
+            (
+                gamepad.right_trigger_value(),
+                sanitize_trigger(gamepad.prev_right_trigger),
+            )
+        };
+        return analog_state(current, previous, clicked, was_clicked, dead_zone);
+    }
+
+    if key_code == Key::GamepadLeftStick.key_code()
+        || key_code == Key::GamepadRightStick.key_code()
+    {
+        let (current, previous, device_dead_zone) =
+            if key_code == Key::GamepadLeftStick.key_code() {
+                (
+                    finite_length(gamepad.left_stick),
+                    finite_length(gamepad.prev_left_stick),
+                    gamepad.left_stick_dead_zone,
+                )
+            } else {
+                (
+                    finite_length(gamepad.right_stick),
+                    finite_length(gamepad.prev_right_stick),
+                    gamepad.right_stick_dead_zone,
+                )
+            };
+        let threshold = if dead_zone.is_finite() && dead_zone > 0.0 {
+            dead_zone
+        } else if device_dead_zone.is_finite() {
+            device_dead_zone.clamp(0.0, 1.0)
+        } else {
+            return None;
+        };
+        return analog_state(current, previous, clicked, was_clicked, threshold);
+    }
+
+    edge_state(clicked, was_clicked)
+}
+
+fn finite_length(value: Vec2) -> f32 {
+    if value.x.is_finite() && value.y.is_finite() {
+        value.length().min(1.0)
+    } else {
+        0.0
+    }
+}
+
+fn binding_state(
     keyboards: &[Keyboard],
     mice: &[Mouse],
     gamepads: &[Gamepad],
-    key_code: u32,
+    binding: &ActionBinding,
 ) -> Option<ActionState> {
+    if !modifiers_match(keyboards, &binding.modifiers) {
+        return None;
+    }
+
+    let key_code = binding.key.key_code();
     let mut state = None;
 
-    let index = key_code as usize;
-    for keyboard in keyboards {
-        if index < keyboard.keys.len() {
-            if let Some(next) = edge_state(keyboard.keys[index], keyboard.prev_keys[index]) {
+    if key_code <= Key::ArrowRight.key_code() {
+        // Keyboard namespace only: raw codes above this are never read from a
+        // keyboard, so VK codes cannot impersonate mouse/gamepad keys.
+        let index = key_code as usize;
+        for keyboard in keyboards {
+            if !device_matches(binding, keyboard.device.id) {
+                continue;
+            }
+            if let Some(next) = keyboard_key_state(keyboard, index) {
                 state = merge_state(state, next);
             }
         }
-    }
-
-    let mouse_first = Key::MouseLeft.key_code();
-    let mouse_last = Key::MouseButton5.key_code();
-    if (mouse_first..=mouse_last).contains(&key_code) {
-        let button = (key_code - mouse_first) as usize;
+    } else if (Key::MouseLeft.key_code()..=Key::MouseButton5.key_code()).contains(&key_code) {
+        let button = (key_code - Key::MouseLeft.key_code()) as usize;
         for mouse in mice {
-            let pressed = mouse.buttons.get(button).copied().unwrap_or(false);
-            let previous = mouse.prev_buttons.get(button).copied().unwrap_or(false);
-            if let Some(next) = edge_state(pressed, previous) {
+            if !device_matches(binding, mouse.device.id) {
+                continue;
+            }
+            if let Some(next) = mouse_key_state(mouse, button) {
                 state = merge_state(state, next);
             }
         }
-    }
-
-    let gamepad_first = Key::GamepadA.key_code();
-    let gamepad_last = Key::GamepadBack.key_code();
-    if (gamepad_first..=gamepad_last).contains(&key_code) {
-        let button = (key_code - gamepad_first) as usize;
+    } else if (Key::GamepadA.key_code()..=Key::GamepadBack.key_code()).contains(&key_code) {
         for gamepad in gamepads {
-            let pressed = gamepad.buttons.get(button).copied().unwrap_or(false);
-            let previous = gamepad.prev_buttons.get(button).copied().unwrap_or(false);
-            if let Some(next) = edge_state(pressed, previous) {
+            if !device_matches(binding, gamepad.device.id) {
+                continue;
+            }
+            if let Some(next) = gamepad_key_state(gamepad, key_code, binding.dead_zone) {
                 state = merge_state(state, next);
             }
         }
@@ -345,7 +653,6 @@ fn key_state(
 
     state
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,8 +665,7 @@ mod tests {
     }
 
     fn set_key(system: &InputSystem, key: Key, pressed: bool) {
-        let mut keyboards = system.keyboards.write();
-        keyboards[0].set_key(key.key_code() as u8, pressed);
+        system.set_key(key.key_code() as u8, pressed);
     }
 
     fn press(system: &InputSystem, key: Key) {
@@ -481,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn binding_removed_while_held_drops_the_action() {
+    fn binding_removed_while_held_reports_release() {
         let system = system_with_keyboard();
         system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
 
@@ -492,6 +798,9 @@ mod tests {
         system.unbind_action(Key::Space);
         system.update();
         assert!(!system.is_action_pressed(Action::Jump));
+        assert!(system.is_action_just_released(Action::Jump));
+
+        system.update();
         assert!(!system.is_action_just_released(Action::Jump));
     }
 
@@ -504,14 +813,14 @@ mod tests {
         system.bind_action(ActionBinding::new(Action::Attack, Key::MouseLeft));
 
         press(&system, Key::Space);
-        system.mice.write()[0].set_button(0, true);
+        system.set_mouse_button(0, true);
         system.update();
         assert!(system.is_action_pressed(Action::Jump));
         assert!(system.is_action_pressed(Action::Attack));
 
         system.handle_focus_lost();
-        assert!(!system.keyboards.read()[0].any_pressed());
-        assert!(!system.mice.read()[0].is_pressed(0));
+        assert!(!system.keyboard(0).unwrap().any_pressed());
+        assert!(!system.mouse(0).unwrap().is_pressed(0));
 
         system.update();
         assert!(!system.is_action_pressed(Action::Jump));
@@ -526,6 +835,7 @@ mod tests {
 
     #[test]
     fn press_and_release_within_one_frame_has_no_net_state() {
+        // Documented polling contract: sub-frame taps collapse.
         let system = system_with_keyboard();
         system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
 
@@ -539,12 +849,31 @@ mod tests {
     }
 
     #[test]
+    fn repress_after_focus_loss_reports_pressed() {
+        let system = system_with_keyboard();
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+
+        system.handle_focus_lost();
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_just_pressed(Action::Jump));
+
+        system.update();
+        assert!(!system.is_action_just_pressed(Action::Jump));
+        assert!(system.is_action_pressed(Action::Jump));
+    }
+
+    #[test]
     fn mouse_buttons_drive_actions() {
         let system = InputSystem::new();
         system.add_mouse(Mouse::new(0));
         system.bind_action(ActionBinding::new(Action::Attack, Key::MouseLeft));
 
-        system.mice.write()[0].set_button(0, true);
+        system.set_mouse_button(0, true);
         system.update();
         assert!(system.is_action_pressed(Action::Attack));
         assert!(system.is_action_just_pressed(Action::Attack));
@@ -553,7 +882,7 @@ mod tests {
         assert!(system.is_action_pressed(Action::Attack));
         assert!(!system.is_action_just_pressed(Action::Attack));
 
-        system.mice.write()[0].set_button(0, false);
+        system.set_mouse_button(0, false);
         system.update();
         assert!(system.is_action_just_released(Action::Attack));
     }
@@ -564,7 +893,7 @@ mod tests {
         system.add_gamepad(Gamepad::new(0));
         system.bind_action(ActionBinding::new(Action::Jump, Key::GamepadA));
 
-        system.gamepads.write()[0].set_button(0, true);
+        system.set_gamepad_button(0, 0, true);
         system.update();
         assert!(system.is_action_pressed(Action::Jump));
         assert!(system.is_action_just_pressed(Action::Jump));
@@ -572,7 +901,7 @@ mod tests {
         system.update();
         assert!(!system.is_action_just_pressed(Action::Jump));
 
-        system.gamepads.write()[0].set_button(0, false);
+        system.set_gamepad_button(0, 0, false);
         system.update();
         assert!(system.is_action_just_released(Action::Jump));
     }
@@ -584,31 +913,278 @@ mod tests {
         assert_eq!(system.get_mouse_delta(), Vec2::ZERO);
         assert_eq!(system.get_mouse_wheel(), 0.0);
         assert!(!system.is_mouse_button_pressed(0));
+        assert!(!system.is_mouse_button_just_pressed(0));
         assert_eq!(system.get_gamepad_left_stick(7), Vec2::ZERO);
         assert_eq!(system.get_gamepad_right_stick(7), Vec2::ZERO);
         assert_eq!(system.get_gamepad_trigger(7, true), 0.0);
         assert_eq!(system.get_gamepad_trigger(7, false), 0.0);
         assert!(!system.is_gamepad_button_pressed(7, 0));
+        assert!(!system.is_gamepad_button_just_pressed(7, 0));
 
         system.add_gamepad(Gamepad::new(1));
         assert_eq!(system.get_gamepad_left_stick(2), Vec2::ZERO);
         assert_eq!(system.get_gamepad_left_stick(1), Vec2::ZERO);
+        assert!(system.gamepad(1).is_some());
+        assert!(system.gamepad(2).is_none());
     }
 
     #[test]
-    fn mouse_delta_and_wheel_are_exposed_by_the_system() {
+    fn mouse_delta_and_wheel_are_exposed_after_update() {
         let system = InputSystem::new();
         system.add_mouse(Mouse::new(0));
 
-        system.mice.write()[0].set_position(4.0, 6.0);
-        system.mice.write()[0].add_wheel(2.0);
-        assert_eq!(system.get_mouse_wheel(), 2.0);
+        system.set_mouse_position(0.0, 0.0);
+        system.move_mouse(4.0, 6.0);
+        system.add_mouse_wheel(2.0);
 
         system.update();
         assert_eq!(system.get_mouse_delta(), Vec2::new(4.0, 6.0));
         assert_eq!(system.get_mouse_position(), Vec2::new(4.0, 6.0));
-        // Wheel is consumed by the frame update.
+        assert_eq!(system.get_mouse_wheel(), 2.0);
+
+        system.update();
         assert_eq!(system.get_mouse_wheel(), 0.0);
+    }
+
+    #[test]
+    fn mouse_button_and_wheel_queries_work_after_update() {
+        let system = InputSystem::new();
+        system.add_mouse(Mouse::new(0));
+
+        system.set_mouse_button(0, true);
+        system.add_mouse_wheel(2.0);
+        system.update();
+        assert!(system.is_mouse_button_just_pressed(0));
+        assert_eq!(system.get_mouse_wheel(), 2.0);
+
+        system.update();
+        assert!(!system.is_mouse_button_just_pressed(0));
+        assert_eq!(system.get_mouse_wheel(), 0.0);
+
+        system.set_mouse_button(0, false);
+        system.update();
+        assert!(system.is_mouse_button_just_released(0));
+    }
+
+    #[test]
+    fn gamepad_button_edges_work_after_update() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+
+        system.set_gamepad_button(0, 0, true);
+        system.update();
+        assert!(system.is_gamepad_button_just_pressed(0, 0));
+
+        system.update();
+        assert!(!system.is_gamepad_button_just_pressed(0, 0));
+
+        system.set_gamepad_button(0, 0, false);
+        system.update();
+        assert!(system.is_gamepad_button_just_released(0, 0));
+    }
+
+    #[test]
+    fn analog_trigger_binding_fires_from_trigger_setter() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+        system.bind_action(
+            ActionBinding::new(Action::VehicleAccelerate, Key::GamepadLeftTrigger)
+                .with_dead_zone(0.5),
+        );
+
+        system.set_gamepad_left_trigger(0, 0.4);
+        system.update();
+        assert!(!system.is_action_pressed(Action::VehicleAccelerate));
+
+        system.set_gamepad_left_trigger(0, 0.6);
+        system.update();
+        assert!(system.is_action_pressed(Action::VehicleAccelerate));
+        assert!(system.is_action_just_pressed(Action::VehicleAccelerate));
+
+        system.update();
+        assert!(system.is_action_pressed(Action::VehicleAccelerate));
+        assert!(!system.is_action_just_pressed(Action::VehicleAccelerate));
+
+        system.set_gamepad_left_trigger(0, 0.0);
+        system.update();
+        assert!(system.is_action_just_released(Action::VehicleAccelerate));
+    }
+
+    #[test]
+    fn analog_stick_binding_fires_from_deflection_and_click() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+        system.bind_action(ActionBinding::new(Action::MoveForward, Key::GamepadLeftStick));
+
+        system.set_gamepad_left_stick(0, 0.0, 0.5);
+        system.update();
+        assert!(system.is_action_pressed(Action::MoveForward));
+        assert!(system.is_action_just_pressed(Action::MoveForward));
+
+        system.set_gamepad_left_stick(0, 0.0, 0.0);
+        system.update();
+        assert!(system.is_action_just_released(Action::MoveForward));
+
+        system.set_gamepad_button(0, 12, true);
+        system.update();
+        assert!(system.is_action_just_pressed(Action::MoveForward));
+    }
+
+    #[test]
+    fn binding_modifiers_gate_keyboard_bindings() {
+        let system = system_with_keyboard();
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: false,
+            }),
+        );
+
+        press(&system, Key::Space);
+        system.update();
+        assert!(!system.is_action_pressed(Action::Jump));
+        release(&system, Key::Space);
+
+        press(&system, Key::ShiftLeft);
+        system.update();
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_just_pressed(Action::Jump));
+
+        release(&system, Key::ShiftLeft);
+        system.update();
+        assert!(system.is_action_just_released(Action::Jump));
+    }
+
+    #[test]
+    fn focus_loss_clears_gamepad_wheel_text_and_action_states() {
+        let system = InputSystem::new();
+        system.add_keyboard(Keyboard::new(0));
+        system.add_mouse(Mouse::new(0));
+        system.add_gamepad(Gamepad::new(0));
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+        system.bind_action(ActionBinding::new(Action::Attack, Key::MouseLeft));
+        system.bind_action(ActionBinding::new(Action::Sprint, Key::GamepadA));
+
+        press(&system, Key::Space);
+        system.set_mouse_button(0, true);
+        system.set_gamepad_button(0, 0, true);
+        system.set_gamepad_left_stick(0, 0.5, 0.5);
+        system.set_gamepad_left_trigger(0, 0.8);
+        system.add_mouse_wheel(3.0);
+        system.set_text_input("typing");
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(system.is_action_pressed(Action::Attack));
+        assert!(system.is_action_pressed(Action::Sprint));
+
+        system.handle_focus_lost();
+        assert!(!system.is_action_pressed(Action::Jump));
+        assert_eq!(system.get_text_input(), "");
+        assert_eq!(system.get_mouse_wheel(), 0.0);
+        let gamepad = system.gamepad(0).unwrap();
+        assert!(!gamepad.is_pressed(0));
+        assert_eq!(gamepad.left_stick, Vec2::ZERO);
+        assert_eq!(gamepad.left_trigger, 0.0);
+
+        system.update();
+        assert!(system.is_action_just_released(Action::Jump));
+        assert!(system.is_action_just_released(Action::Attack));
+        assert!(system.is_action_just_released(Action::Sprint));
+
+        system.update();
+        assert!(!system.is_action_just_released(Action::Jump));
+        assert!(!system.is_action_just_released(Action::Attack));
+        assert!(!system.is_action_just_released(Action::Sprint));
+    }
+
+    #[test]
+    fn keyboard_codes_do_not_leak_into_mouse_or_gamepad_actions() {
+        let system = system_with_keyboard();
+        system.bind_action(ActionBinding::new(Action::Jump, Key::GamepadA));
+        system.bind_action(ActionBinding::new(Action::Attack, Key::MouseLeft));
+        system.bind_action(ActionBinding::new(Action::Sprint, Key::GamepadLeftStick));
+
+        // Raw codes in the mouse/gamepad namespaces fed to a keyboard.
+        system.set_key(Key::GamepadA.key_code() as u8, true);
+        system.set_key(Key::MouseLeft.key_code() as u8, true);
+        system.set_key(Key::GamepadLeftStick.key_code() as u8, true);
+        system.update();
+
+        assert!(!system.is_action_pressed(Action::Jump));
+        assert!(!system.is_action_pressed(Action::Attack));
+        assert!(!system.is_action_pressed(Action::Sprint));
+    }
+
+    #[test]
+    fn binding_device_id_scopes_gamepad_actions() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+        system.add_gamepad(Gamepad::new(1));
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::GamepadA).with_device_id(1),
+        );
+
+        system.set_gamepad_button(0, 0, true);
+        system.update();
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        system.set_gamepad_button(1, 0, true);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(system.is_action_just_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn mouse_first_absolute_position_primes_delta() {
+        let system = InputSystem::new();
+        system.add_mouse(Mouse::new(0));
+
+        system.set_mouse_position(960.0, 540.0);
+        system.update();
+        assert_eq!(system.get_mouse_delta(), Vec2::ZERO);
+        assert_eq!(system.get_mouse_position(), Vec2::new(960.0, 540.0));
+
+        system.move_mouse(5.0, -3.0);
+        system.update();
+        assert_eq!(system.get_mouse_delta(), Vec2::new(5.0, -3.0));
+
+        system.set_mouse_position(f32::NAN, 0.0);
+        assert_eq!(system.get_mouse_position(), Vec2::new(965.0, 537.0));
+    }
+
+    #[test]
+    fn bind_while_held_reports_pressed_once() {
+        let system = system_with_keyboard();
+        press(&system, Key::Space);
+        system.update();
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+        system.update();
+        assert!(system.is_action_just_pressed(Action::Jump));
+
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(!system.is_action_just_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn unbind_binding_only_affects_one_action() {
+        let system = system_with_keyboard();
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+        system.bind_action(ActionBinding::new(Action::Interact, Key::Space));
+
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(system.is_action_pressed(Action::Interact));
+
+        system.unbind_binding(Key::Space, Action::Jump);
+        system.update();
+        assert!(system.is_action_just_released(Action::Jump));
+        assert!(system.is_action_pressed(Action::Interact));
     }
 
     #[test]
