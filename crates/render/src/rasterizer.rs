@@ -309,6 +309,80 @@ pub struct RasterizerStats {
     pub fragments_passed: u64,
 }
 
+/// Inclusive pixel rectangle a rasterization job may touch. The serial path
+/// uses the full framebuffer; the parallel path gives each worker one row strip
+/// so writes are disjoint and merging is a plain copy.
+#[derive(Debug, Clone, Copy)]
+struct TileBounds {
+    min_x: u32,
+    max_x: u32,
+    min_y: u32,
+    max_y: u32,
+}
+
+/// Minimum triangle count before a draw is split across workers; below this
+/// the per-stripe replay setup costs more than it saves.
+const PARALLEL_MIN_TRIANGLES: usize = 128;
+/// Minimum framebuffer area for the parallel path.
+const PARALLEL_MIN_PIXELS: u64 = 32 * 32;
+
+/// Number of row strips to use for a framebuffer of the given height.
+fn parallel_stripe_count(height: u32) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = height;
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        hw.min(height.max(1) as usize)
+    }
+}
+
+/// Creates a worker framebuffer for `tile`: full dimensions (projection and
+/// indexing must stay global) but only the tile's rows are initialized from
+/// `fb`, because rasterization never reads or writes outside the tile.
+fn tile_framebuffer(fb: &FrameBuffer, tile: TileBounds) -> FrameBuffer {
+    let mut local = FrameBuffer {
+        width: fb.width,
+        height: fb.height,
+        color_buffer: vec![0; fb.color_buffer.len()],
+        depth_buffer: vec![1.0; fb.depth_buffer.len()],
+        depth_test: fb.depth_test,
+    };
+    let width = fb.width as usize;
+    for y in tile.min_y..=tile.max_y {
+        let start = y as usize * width;
+        let end = start + width;
+        local.color_buffer[start..end].copy_from_slice(&fb.color_buffer[start..end]);
+        local.depth_buffer[start..end].copy_from_slice(&fb.depth_buffer[start..end]);
+    }
+    local
+}
+
+impl TileBounds {
+    fn full(width: u32, height: u32) -> Self {
+        Self {
+            min_x: 0,
+            max_x: width.saturating_sub(1),
+            min_y: 0,
+            max_y: height.saturating_sub(1),
+        }
+    }
+
+    fn row_strip(width: u32, y0: u32, y1: u32) -> Self {
+        Self {
+            min_x: 0,
+            max_x: width.saturating_sub(1),
+            min_y: y0,
+            max_y: y1,
+        }
+    }
+}
+
 /// High-performance 3D software rasterizer.
 #[derive(Debug, Clone)]
 pub struct Rasterizer {
@@ -322,6 +396,8 @@ pub struct Rasterizer {
     pub stats: RasterizerStats,
     pub active_texture: Option<Texture>,
     pub active_normal_map: Option<Texture>,
+    /// Whether large draws may be split across worker threads.
+    pub parallel: bool,
     /// Reused vertex-transform buffer so repeated meshes do not allocate.
     scratch: Vec<TransformedVertex>,
 }
@@ -346,6 +422,7 @@ impl Rasterizer {
             stats: RasterizerStats::default(),
             active_texture: None,
             active_normal_map: None,
+            parallel: true,
             scratch: Vec::new(),
         }
     }
@@ -436,7 +513,156 @@ impl Rasterizer {
         let texture = self.active_texture.take();
         let normal_map = self.active_normal_map.take();
 
-        if indices.is_empty() {
+        let mut stats = RasterizerStats::default();
+        let width = fb.width;
+        let height = fb.height;
+        let triangle_count = if indices.is_empty() {
+            transformed.len() / 3
+        } else {
+            indices.len() / 3
+        };
+
+        // Large meshes are split into row strips, each replayed in triangle
+        // order by one worker against its own framebuffer copy. Every pixel is
+        // therefore visited by exactly the same fragment sequence as in the
+        // serial path, and the strips are merged back with a plain copy.
+        let stripes = if !self.parallel
+            || self.wireframe
+            || self.shading_model == ShadingModel::Wireframe
+            || width == 0
+            || height == 0
+            || (width as u64 * height as u64) < PARALLEL_MIN_PIXELS
+            || triangle_count < PARALLEL_MIN_TRIANGLES
+        {
+            1
+        } else {
+            parallel_stripe_count(height)
+        };
+
+        if stripes > 1 {
+            let mut triangles: Vec<[usize; 3]> = Vec::with_capacity(triangle_count);
+            if indices.is_empty() {
+                for i in (0..transformed.len() - transformed.len() % 3).step_by(3) {
+                    triangles.push([i, i + 1, i + 2]);
+                }
+            } else {
+                for chunk in indices.chunks_exact(3) {
+                    let (i0, i1, i2) = (chunk[0] as usize, chunk[1] as usize, chunk[2] as usize);
+                    if i0 < transformed.len() && i1 < transformed.len() && i2 < transformed.len() {
+                        triangles.push([i0, i1, i2]);
+                    }
+                }
+            }
+
+            let rows_per_stripe = height.div_ceil(stripes as u32);
+            let tiles: Vec<TileBounds> = (0..stripes as u32)
+                .map(|s| {
+                    let y0 = (s * rows_per_stripe).min(height - 1);
+                    let y1 = ((s + 1) * rows_per_stripe - 1).min(height - 1);
+                    TileBounds::row_strip(width, y0, y1)
+                })
+                .filter(|t| t.min_y <= t.max_y)
+                .collect();
+
+            // Bucket triangles per stripe using a conservative screen-space Y
+            // bound, so a stripe only pays triangle setup for rows it can
+            // actually touch. Triangles that need near-plane clipping go to
+            // every stripe because clipping can move them anywhere.
+            let mut per_stripe: Vec<Vec<usize>> = vec![Vec::new(); tiles.len()];
+            for (ti, tri) in triangles.iter().enumerate() {
+                let [i0, i1, i2] = *tri;
+                let verts = [&transformed[i0], &transformed[i1], &transformed[i2]];
+                let mut y_min = f32::INFINITY;
+                let mut y_max = f32::NEG_INFINITY;
+                let mut needs_clip = false;
+                for v in verts {
+                    if v.clip_pos.w < 0.001 {
+                        needs_clip = true;
+                        break;
+                    }
+                    let sy = (1.0 - v.clip_pos.y / v.clip_pos.w) * 0.5 * height as f32;
+                    y_min = y_min.min(sy);
+                    y_max = y_max.max(sy);
+                }
+                if needs_clip || !y_min.is_finite() || !y_max.is_finite() {
+                    for list in &mut per_stripe {
+                        list.push(ti);
+                    }
+                    continue;
+                }
+                // One pixel of slack covers rounding and pixel-center
+                // sampling. Clamping (instead of intersecting) mirrors what
+                // the rasterizer's own bounding-box clamp does for triangles
+                // that fall completely off-screen.
+                let lo = (y_min.floor() as i64 - 1).clamp(0, height as i64 - 1);
+                let hi = (y_max.ceil() as i64 + 1).clamp(0, height as i64 - 1);
+                for (list, tile) in per_stripe.iter_mut().zip(&tiles) {
+                    if tile.min_y as i64 <= hi && tile.max_y as i64 >= lo {
+                        list.push(ti);
+                    }
+                }
+            }
+
+            let results: Vec<(TileBounds, FrameBuffer, RasterizerStats, Vec<u8>)> =
+                std::thread::scope(|scope| {
+                    let this: &Rasterizer = &*self;
+                    let fb_ref: &FrameBuffer = &*fb;
+                    let tri_ref: &[[usize; 3]] = &triangles;
+                    let verts: &[TransformedVertex] = &transformed;
+                    let tex = texture.as_ref();
+                    let nmap = normal_map.as_ref();
+                    let light = &light;
+                    let mut handles = Vec::with_capacity(tiles.len());
+                    for (tile, tri_list) in tiles.iter().zip(&per_stripe) {
+                        let tile = *tile;
+                        handles.push(scope.spawn(move || {
+                            let mut local_fb = tile_framebuffer(fb_ref, tile);
+                            let mut local_stats = RasterizerStats::default();
+                            let mut marks = vec![0u8; tri_ref.len()];
+                            for &ti in tri_list {
+                                let [i0, i1, i2] = tri_ref[ti];
+                                marks[ti] |= this.process_triangle(
+                                    &mut local_fb,
+                                    &verts[i0],
+                                    &verts[i1],
+                                    &verts[i2],
+                                    light,
+                                    cam_pos,
+                                    tex,
+                                    nmap,
+                                    &mut local_stats,
+                                    tile,
+                                );
+                            }
+                            (tile, local_fb, local_stats, marks)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("rasterizer tile panicked"))
+                        .collect()
+                });
+
+            let mut triangle_marks = vec![0u8; triangles.len()];
+            for (tile, local_fb, local_stats, marks) in results {
+                for y in tile.min_y..=tile.max_y {
+                    let start = (y * width) as usize;
+                    let end = start + width as usize;
+                    fb.color_buffer[start..end].copy_from_slice(&local_fb.color_buffer[start..end]);
+                    fb.depth_buffer[start..end].copy_from_slice(&local_fb.depth_buffer[start..end]);
+                }
+                stats.fragments_processed += local_stats.fragments_processed;
+                stats.fragments_passed += local_stats.fragments_passed;
+                for (merged, mark) in triangle_marks.iter_mut().zip(marks) {
+                    *merged |= mark;
+                }
+            }
+            stats.triangles_rendered = triangle_marks
+                .iter()
+                .map(|marks| marks.count_ones() as u64)
+                .sum();
+        } else if indices.is_empty() {
+            let tile = TileBounds::full(width, height);
             for chunk in transformed.chunks_exact(3) {
                 self.process_triangle(
                     fb,
@@ -447,9 +673,12 @@ impl Rasterizer {
                     cam_pos,
                     texture.as_ref(),
                     normal_map.as_ref(),
+                    &mut stats,
+                    tile,
                 );
             }
         } else {
+            let tile = TileBounds::full(width, height);
             for chunk in indices.chunks_exact(3) {
                 let (i0, i1, i2) = (chunk[0] as usize, chunk[1] as usize, chunk[2] as usize);
                 if i0 < transformed.len() && i1 < transformed.len() && i2 < transformed.len() {
@@ -462,11 +691,16 @@ impl Rasterizer {
                         cam_pos,
                         texture.as_ref(),
                         normal_map.as_ref(),
+                        &mut stats,
+                        tile,
                     );
                 }
             }
         }
 
+        self.stats.triangles_rendered += stats.triangles_rendered;
+        self.stats.fragments_processed += stats.fragments_processed;
+        self.stats.fragments_passed += stats.fragments_passed;
         self.active_texture = texture;
         self.active_normal_map = normal_map;
         self.scratch = transformed;
@@ -475,7 +709,7 @@ impl Rasterizer {
     /// Performs near-plane clipping against w >= epsilon and rasterizes resulting triangles.
     #[allow(clippy::too_many_arguments)]
     fn process_triangle(
-        &mut self,
+        &self,
         fb: &mut FrameBuffer,
         v0: &TransformedVertex,
         v1: &TransformedVertex,
@@ -484,20 +718,23 @@ impl Rasterizer {
         cam_pos: Vec3,
         texture: Option<&Texture>,
         normal_map: Option<&Texture>,
-    ) {
+        stats: &mut RasterizerStats,
+        tile: TileBounds,
+    ) -> u8 {
         let near_eps = 0.001f32;
         let in0 = v0.clip_pos.w >= near_eps;
         let in1 = v1.clip_pos.w >= near_eps;
         let in2 = v2.clip_pos.w >= near_eps;
         let in_count = (in0 as u8) + (in1 as u8) + (in2 as u8);
 
+        // Bit k is set when the k-th clipped sub-triangle of this input
+        // triangle was rasterized. Row-strip workers OR these marks together,
+        // which recovers the serial triangle count exactly.
         match in_count {
-            0 => {
-                // Completely behind near plane: cull
-            }
-            3 => {
-                self.rasterize_triangle(fb, v0, v1, v2, light, cam_pos, texture, normal_map);
-            }
+            0 => 0,
+            3 => self.rasterize_triangle(
+                fb, v0, v1, v2, light, cam_pos, texture, normal_map, stats, tile,
+            ) as u8,
             1 => {
                 // 1 vertex in front, 2 behind: produces 1 clipped triangle
                 let (v_in, v_out1, v_out2) = if in0 {
@@ -511,7 +748,9 @@ impl Rasterizer {
                 let t2 = (near_eps - v_in.clip_pos.w) / (v_out2.clip_pos.w - v_in.clip_pos.w);
                 let new_v1 = lerp_transformed(v_in, v_out1, t1);
                 let new_v2 = lerp_transformed(v_in, v_out2, t2);
-                self.rasterize_triangle(fb, v_in, &new_v1, &new_v2, light, cam_pos, texture, normal_map);
+                self.rasterize_triangle(
+                    fb, v_in, &new_v1, &new_v2, light, cam_pos, texture, normal_map, stats, tile,
+                ) as u8
             }
             2 => {
                 // 2 vertices in front, 1 behind: produces 2 clipped triangles (quad)
@@ -526,8 +765,22 @@ impl Rasterizer {
                 let t2 = (near_eps - v_in2.clip_pos.w) / (v_out.clip_pos.w - v_in2.clip_pos.w);
                 let new_v1 = lerp_transformed(v_in1, v_out, t1);
                 let new_v2 = lerp_transformed(v_in2, v_out, t2);
-                self.rasterize_triangle(fb, v_in1, v_in2, &new_v2, light, cam_pos, texture, normal_map);
-                self.rasterize_triangle(fb, v_in1, &new_v2, &new_v1, light, cam_pos, texture, normal_map);
+                let first = self.rasterize_triangle(
+                    fb, v_in1, v_in2, &new_v2, light, cam_pos, texture, normal_map, stats, tile,
+                ) as u8;
+                let second = self.rasterize_triangle(
+                    fb,
+                    v_in1,
+                    &new_v2,
+                    &new_v1,
+                    light,
+                    cam_pos,
+                    texture,
+                    normal_map,
+                    stats,
+                    tile,
+                ) as u8;
+                first | (second << 1)
             }
             _ => unreachable!(),
         }
@@ -557,7 +810,7 @@ impl Rasterizer {
     /// Triangle rasterization with sub-pixel barycentric edge functions and perspective-correct interpolation.
     #[allow(clippy::too_many_arguments)]
     fn rasterize_triangle(
-        &mut self,
+        &self,
         fb: &mut FrameBuffer,
         v0: &TransformedVertex,
         v1: &TransformedVertex,
@@ -566,10 +819,21 @@ impl Rasterizer {
         cam_pos: Vec3,
         texture: Option<&Texture>,
         normal_map: Option<&Texture>,
-    ) {
+        stats: &mut RasterizerStats,
+        tile: TileBounds,
+    ) -> bool {
         if self.shading_model != ShadingModel::Phong {
-            self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &NoTexturing);
-            return;
+            return self.rasterize_triangle_span(
+                fb,
+                v0,
+                v1,
+                v2,
+                light,
+                cam_pos,
+                &NoTexturing,
+                stats,
+                tile,
+            );
         }
 
         // Select the texturing path once per triangle so the fragment loop has
@@ -577,13 +841,39 @@ impl Rasterizer {
         let tex = texture.map(BilinearSampler::from_texture);
         let nmap = normal_map.map(BilinearSampler::from_texture);
         match (tex, nmap) {
-            (None, None) => self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &NoTexturing),
-            (Some(t), None) => {
-                self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &TextureOnly(t))
-            }
-            (None, Some(n)) => {
-                self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &NormalOnly(n))
-            }
+            (None, None) => self.rasterize_triangle_span(
+                fb,
+                v0,
+                v1,
+                v2,
+                light,
+                cam_pos,
+                &NoTexturing,
+                stats,
+                tile,
+            ),
+            (Some(t), None) => self.rasterize_triangle_span(
+                fb,
+                v0,
+                v1,
+                v2,
+                light,
+                cam_pos,
+                &TextureOnly(t),
+                stats,
+                tile,
+            ),
+            (None, Some(n)) => self.rasterize_triangle_span(
+                fb,
+                v0,
+                v1,
+                v2,
+                light,
+                cam_pos,
+                &NormalOnly(n),
+                stats,
+                tile,
+            ),
             (Some(t), Some(n)) => self.rasterize_triangle_span(
                 fb,
                 v0,
@@ -595,6 +885,8 @@ impl Rasterizer {
                     texture: t,
                     normal_map: n,
                 },
+                stats,
+                tile,
             ),
         }
     }
@@ -603,7 +895,7 @@ impl Rasterizer {
     /// the texturing configuration so the fragment loop is branch-free there.
     #[allow(clippy::too_many_arguments)]
     fn rasterize_triangle_span<T: PhongTexturing>(
-        &mut self,
+        &self,
         fb: &mut FrameBuffer,
         v0: &TransformedVertex,
         v1: &TransformedVertex,
@@ -611,7 +903,9 @@ impl Rasterizer {
         light: &LightSetup,
         cam_pos: Vec3,
         texturing: &T,
-    ) {
+        stats: &mut RasterizerStats,
+        tile: TileBounds,
+    ) -> bool {
         let sv0 = self.to_screen(v0, fb.width as f32, fb.height as f32);
         let mut sv1 = self.to_screen(v1, fb.width as f32, fb.height as f32);
         let mut sv2 = self.to_screen(v2, fb.width as f32, fb.height as f32);
@@ -620,19 +914,19 @@ impl Rasterizer {
             - (sv1.screen.y - sv0.screen.y) * (sv2.screen.x - sv0.screen.x);
 
         if area.abs() < 1e-6 {
-            return;
+            return false;
         }
 
         // Handle culling modes
         match self.cull_mode {
             CullMode::Back => {
                 if area <= 0.0 {
-                    return;
+                    return false;
                 }
             }
             CullMode::Front => {
                 if area >= 0.0 {
-                    return;
+                    return false;
                 }
                 std::mem::swap(&mut sv1, &mut sv2);
                 area = -area;
@@ -647,10 +941,10 @@ impl Rasterizer {
 
         let is_wireframe_only = self.shading_model == ShadingModel::Wireframe;
         if self.wireframe || is_wireframe_only {
-            self.draw_wireframe_triangle(fb, &sv0, &sv1, &sv2);
+            self.draw_wireframe_triangle(fb, &sv0, &sv1, &sv2, stats);
             if is_wireframe_only {
-                self.stats.triangles_rendered += 1;
-                return;
+                stats.triangles_rendered += 1;
+                return true;
             }
         }
 
@@ -668,8 +962,15 @@ impl Rasterizer {
             .max(0)
             .min(fb.height as i32 - 1) as u32;
 
+        // Restrict the bounding box to this job's tile. Tiles partition the
+        // framebuffer, so every pixel is still visited exactly once.
+        let min_x = min_x.max(tile.min_x);
+        let max_x = max_x.min(tile.max_x);
+        let min_y = min_y.max(tile.min_y);
+        let max_y = max_y.min(tile.max_y);
+
         if min_x > max_x || min_y > max_y {
-            return;
+            return false;
         }
 
         let inv_area = 1.0 / area;
@@ -713,22 +1014,119 @@ impl Rasterizer {
         let width = fb.width as usize;
         let depth_test = fb.depth_test;
 
+        // Per-triangle constants hoisted out of the fragment loop: perspective
+        // divisors, depth-over-w terms and the material parameters that would
+        // otherwise be reloaded for every fragment.
+        let iw0 = sv0.inv_w;
+        let iw1 = sv1.inv_w;
+        let iw2 = sv2.inv_w;
+        let z0iw = sv0.screen.z * iw0;
+        let z1iw = sv1.screen.z * iw1;
+        let z2iw = sv2.screen.z * iw2;
+        let n0 = sv0.world_normal;
+        let n1 = sv1.world_normal;
+        let n2 = sv2.world_normal;
+        let pos0 = sv0.world_pos;
+        let pos1 = sv1.world_pos;
+        let pos2 = sv2.world_pos;
+        let col0 = sv0.color;
+        let col1 = sv1.color;
+        let col2 = sv2.color;
+        let uv0 = sv0.uv;
+        let uv1 = sv1.uv;
+        let uv2 = sv2.uv;
+        let light = *light;
+        let specular_power = self.specular_power;
+        let specular_intensity = self.specular_intensity;
+
+        let min_x_i = min_x as i32;
+        let max_x_i = max_x as i32;
+
         for y in min_y..=max_y {
             let py = y as f32 + 0.5;
-            let px = min_x as f32 + 0.5;
 
-            // Edge functions at the start of the span. The x-dependent term is
-            // then incremented along the scanline; the exact f64 accumulator is
+            // Edge functions at the start of the row. The x-dependent term is
+            // incremented along the scanline; the exact f64 accumulator is
             // rounded to f32 per pixel so the result is bit-identical to direct
             // evaluation.
             let a0 = dx12 * (py - sv1.screen.y);
             let a1 = dx20 * (py - sv2.screen.y);
             let a2 = dx01 * (py - sv0.screen.y);
-            let mut d0 = px as f64 - sv1.screen.x as f64;
-            let mut d1 = px as f64 - sv2.screen.x as f64;
-            let mut d2 = px as f64 - sv0.screen.x as f64;
+            let base_d0 = (min_x as f32 + 0.5) as f64 - sv1.screen.x as f64;
+            let base_d1 = (min_x as f32 + 0.5) as f64 - sv2.screen.x as f64;
+            let base_d2 = (min_x as f32 + 0.5) as f64 - sv0.screen.x as f64;
 
-            for x in min_x..=max_x {
+            // Each edge function is monotonic along x (the f64 accumulator is
+            // exact for integer steps and f32 rounding is monotonic), so the
+            // set of pixels passing `w >= -1e-5` is an interval. Solve each
+            // edge conservatively in f64 with an explicit f32 rounding-error
+            // margin and only walk the intersection of the three intervals
+            // instead of testing every pixel of the bounding box. The exact
+            // per-pixel test below is kept, so the conservative interval may
+            // be wider than the true span but can never skip a passing pixel.
+            let mut x_lo = min_x_i;
+            let mut x_hi = max_x_i;
+            // Narrow rows barely benefit from span narrowing: the per-row
+            // solve costs about as much as the few pixels it can skip.
+            let eps = -1e-5f64;
+            if max_x_i - min_x_i >= 16 {
+                for &(a, dy, base_d) in &[
+                    (a0, dy12, base_d0),
+                    (a1, dy20, base_d1),
+                    (a2, dy01, base_d2),
+                ] {
+                    if dy == 0.0 {
+                        if (a as f64) < eps {
+                            x_lo = 1;
+                            x_hi = 0;
+                            break;
+                        }
+                        continue;
+                    }
+                    let q_lo = (base_d + (x_lo - min_x_i) as f64).abs();
+                    let q_hi = (base_d + (x_hi - min_x_i) as f64).abs();
+                    let q_max = q_lo.max(q_hi);
+                    // |w - (a - dy*q)| bounded by a few f32 roundings; using
+                    // f32::EPSILON (twice a half-ulp) keeps this margin generous.
+                    let margin = f32::EPSILON as f64
+                        * (3.0 * (dy.abs() as f64) * (q_max + 1.0) + (a.abs() as f64))
+                        + 1e-4;
+                    let q_star = (a as f64 - eps + margin) / dy as f64;
+                    let x_star = q_star - base_d + min_x_i as f64;
+                    if dy > 0.0 {
+                        // Decreasing edge: passing pixels form a prefix.
+                        let cutoff = x_star.floor();
+                        if cutoff < x_lo as f64 {
+                            x_lo = 1;
+                            x_hi = 0;
+                            break;
+                        }
+                        if cutoff < x_hi as f64 {
+                            x_hi = cutoff as i32;
+                        }
+                    } else {
+                        // Increasing edge: passing pixels form a suffix.
+                        let cutoff = x_star.ceil();
+                        if cutoff > x_hi as f64 {
+                            x_lo = 1;
+                            x_hi = 0;
+                            break;
+                        }
+                        if cutoff > x_lo as f64 {
+                            x_lo = cutoff as i32;
+                        }
+                    }
+                }
+            }
+            if x_lo > x_hi {
+                continue;
+            }
+
+            let mut d0 = base_d0 + (x_lo - min_x_i) as f64;
+            let mut d1 = base_d1 + (x_lo - min_x_i) as f64;
+            let mut d2 = base_d2 + (x_lo - min_x_i) as f64;
+
+            for x in x_lo..=x_hi {
                 // Barycentric edge functions, incremental along x.
                 let w0 = a0 - dy12 * (d0 as f32);
                 let w1 = a1 - dy20 * (d1 as f32);
@@ -742,23 +1140,26 @@ impl Rasterizer {
                     continue;
                 }
 
-                self.stats.fragments_processed += 1;
+                stats.fragments_processed += 1;
 
                 let lambda0 = w0 * inv_area;
                 let lambda1 = w1 * inv_area;
                 let lambda2 = w2 * inv_area;
 
+                // Perspective weights shared by every interpolant below.
+                let p0 = iw0 * lambda0;
+                let p1 = iw1 * lambda1;
+                let p2 = iw2 * lambda2;
+
                 // Perspective-correct interpolation: 1/w
-                let inv_w = lambda0 * sv0.inv_w + lambda1 * sv1.inv_w + lambda2 * sv2.inv_w;
+                let inv_w = p0 + p1 + p2;
                 if inv_w <= 0.0 {
                     continue;
                 }
                 let w = 1.0 / inv_w;
 
                 // Depth interpolation: (z / w) * w
-                let z_over_w = lambda0 * (sv0.screen.z * sv0.inv_w)
-                    + lambda1 * (sv1.screen.z * sv1.inv_w)
-                    + lambda2 * (sv2.screen.z * sv2.inv_w);
+                let z_over_w = lambda0 * z0iw + lambda1 * z1iw + lambda2 * z2iw;
                 let depth = z_over_w * w;
 
                 // Fused depth test and write: compare once against the raw depth
@@ -777,38 +1178,36 @@ impl Rasterizer {
                 let final_color = match self.shading_model {
                     ShadingModel::Flat => flat_color,
                     ShadingModel::Gouraud => {
-                        let c_over_w = color0 * (sv0.inv_w * lambda0)
-                            + color1 * (sv1.inv_w * lambda1)
-                            + color2 * (sv2.inv_w * lambda2);
+                        let c_over_w = color0 * p0 + color1 * p1 + color2 * p2;
                         c_over_w * w
                     }
                     ShadingModel::Phong => {
-                        let n_over_w = sv0.world_normal * (sv0.inv_w * lambda0)
-                            + sv1.world_normal * (sv1.inv_w * lambda1)
-                            + sv2.world_normal * (sv2.inv_w * lambda2);
+                        let n_over_w = n0 * p0 + n1 * p1 + n2 * p2;
                         let normal = (n_over_w * w).normalize();
 
-                        let p_over_w = sv0.world_pos * (sv0.inv_w * lambda0)
-                            + sv1.world_pos * (sv1.inv_w * lambda1)
-                            + sv2.world_pos * (sv2.inv_w * lambda2);
+                        let p_over_w = pos0 * p0 + pos1 * p1 + pos2 * p2;
                         let world_pos = p_over_w * w;
 
-                        let c_over_w = sv0.color * (sv0.inv_w * lambda0)
-                            + sv1.color * (sv1.inv_w * lambda1)
-                            + sv2.color * (sv2.inv_w * lambda2);
+                        let c_over_w = col0 * p0 + col1 * p1 + col2 * p2;
                         let base_color = c_over_w * w;
 
                         let (base_color, normal) = if T::ACTIVE {
-                            let uv_over_w = sv0.uv * (sv0.inv_w * lambda0)
-                                + sv1.uv * (sv1.inv_w * lambda1)
-                                + sv2.uv * (sv2.inv_w * lambda2);
+                            let uv_over_w = uv0 * p0 + uv1 * p1 + uv2 * p2;
                             let uv = uv_over_w * w;
                             texturing.apply(uv, normal, base_color)
                         } else {
                             (base_color, normal)
                         };
 
-                        self.shade_fragment(world_pos, normal, base_color, light, cam_pos)
+                        shade_fragment_with(
+                            world_pos,
+                            normal,
+                            base_color,
+                            &light,
+                            cam_pos,
+                            specular_power,
+                            specular_intensity,
+                        )
                     }
                     ShadingModel::Wireframe => unreachable!(),
                 };
@@ -818,11 +1217,12 @@ impl Rasterizer {
                 if depth_test != DepthTest::None {
                     fb.depth_buffer[idx] = depth;
                 }
-                self.stats.fragments_passed += 1;
+                stats.fragments_passed += 1;
             }
         }
 
-        self.stats.triangles_rendered += 1;
+        stats.triangles_rendered += 1;
+        true
     }
 
     /// Evaluates Blinn-Phong lighting: ambient + diffuse + specular.
@@ -835,66 +1235,91 @@ impl Rasterizer {
         light: &LightSetup,
         cam_pos: Vec3,
     ) -> Vec4 {
-        // Already-unit normals (interpolated or transformed per vertex) skip the
-        // square root; only normals that drifted are re-normalized.
-        let n = normalize_guarded(normal);
-
-        let l = light.dir;
-
-        let v = {
-            let diff = cam_pos - world_pos;
-            if diff.length_squared() > 1e-6 {
-                diff.normalize()
-            } else {
-                Vec3::new(0.0, 0.0, 1.0)
-            }
-        };
-
-        // Ambient component
-        let ambient = light.ambient;
-
-        // Diffuse component: (N · L)
-        let n_dot_l = n.dot(&l).max(0.0);
-        let diffuse = light.color * (n_dot_l * light.diffuse_scale);
-
-        // Specular component (Blinn-Phong): (N · H)^shininess
-        let mut specular = Vec3::ZERO;
-        if n_dot_l > 0.0 {
-            let h = (l + v).normalize();
-            let n_dot_h = n.dot(&h).max(0.0);
-            let spec_factor = n_dot_h.powf(self.specular_power) * self.specular_intensity;
-            specular = light.color * spec_factor;
-        }
-
-        let surf_rgb = base_color.xyz();
-        let r = (ambient.x + diffuse.x) * surf_rgb.x + specular.x;
-        let g = (ambient.y + diffuse.y) * surf_rgb.y + specular.y;
-        let b = (ambient.z + diffuse.z) * surf_rgb.z + specular.z;
-
-        Vec4::new(
-            r.clamp(0.0, 1.0),
-            g.clamp(0.0, 1.0),
-            b.clamp(0.0, 1.0),
-            base_color.w.clamp(0.0, 1.0),
+        shade_fragment_with(
+            world_pos,
+            normal,
+            base_color,
+            light,
+            cam_pos,
+            self.specular_power,
+            self.specular_intensity,
         )
     }
 
     /// Draws wireframe edges of a triangle using Bresenham line algorithm.
     fn draw_wireframe_triangle(
-        &mut self,
+        &self,
         fb: &mut FrameBuffer,
         sv0: &ScreenVertex,
         sv1: &ScreenVertex,
         sv2: &ScreenVertex,
+        stats: &mut RasterizerStats,
     ) {
         let p0 = (sv0.screen.x.round() as i32, sv0.screen.y.round() as i32, sv0.screen.z);
         let p1 = (sv1.screen.x.round() as i32, sv1.screen.y.round() as i32, sv1.screen.z);
         let p2 = (sv2.screen.x.round() as i32, sv2.screen.y.round() as i32, sv2.screen.z);
 
-        draw_bresenham_line(fb, p0.0, p0.1, p0.2, p1.0, p1.1, p1.2, self.wireframe_color, &mut self.stats);
-        draw_bresenham_line(fb, p1.0, p1.1, p1.2, p2.0, p2.1, p2.2, self.wireframe_color, &mut self.stats);
-        draw_bresenham_line(fb, p2.0, p2.1, p2.2, p0.0, p0.1, p0.2, self.wireframe_color, &mut self.stats);
+        draw_bresenham_line(fb, p0.0, p0.1, p0.2, p1.0, p1.1, p1.2, self.wireframe_color, stats);
+        draw_bresenham_line(fb, p1.0, p1.1, p1.2, p2.0, p2.1, p2.2, self.wireframe_color, stats);
+        draw_bresenham_line(fb, p2.0, p2.1, p2.2, p0.0, p0.1, p0.2, self.wireframe_color, stats);
     }
+}
+
+/// Evaluates Blinn-Phong lighting with the material parameters passed by value,
+/// so the fragment loop keeps them in registers instead of reloading them from
+/// the rasterizer for every pixel.
+#[inline]
+fn shade_fragment_with(
+    world_pos: Vec3,
+    normal: Vec3,
+    base_color: Vec4,
+    light: &LightSetup,
+    cam_pos: Vec3,
+    specular_power: f32,
+    specular_intensity: f32,
+) -> Vec4 {
+    // Already-unit normals (interpolated or transformed per vertex) skip the
+    // square root; only normals that drifted are re-normalized.
+    let n = normalize_guarded(normal);
+
+    let l = light.dir;
+
+    let v = {
+        let diff = cam_pos - world_pos;
+        if diff.length_squared() > 1e-6 {
+            diff.normalize()
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        }
+    };
+
+    // Ambient component
+    let ambient = light.ambient;
+
+    // Diffuse component: (N · L)
+    let n_dot_l = n.dot(&l).max(0.0);
+    let diffuse = light.color * (n_dot_l * light.diffuse_scale);
+
+    // Specular component (Blinn-Phong): (N · H)^shininess
+    let mut specular = Vec3::ZERO;
+    if n_dot_l > 0.0 {
+        let h = (l + v).normalize();
+        let n_dot_h = n.dot(&h).max(0.0);
+        let spec_factor = n_dot_h.powf(specular_power) * specular_intensity;
+        specular = light.color * spec_factor;
+    }
+
+    let surf_rgb = base_color.xyz();
+    let r = (ambient.x + diffuse.x) * surf_rgb.x + specular.x;
+    let g = (ambient.y + diffuse.y) * surf_rgb.y + specular.y;
+    let b = (ambient.z + diffuse.z) * surf_rgb.z + specular.z;
+
+    Vec4::new(
+        r.clamp(0.0, 1.0),
+        g.clamp(0.0, 1.0),
+        b.clamp(0.0, 1.0),
+        base_color.w.clamp(0.0, 1.0),
+    )
 }
 
 /// Helper struct for vertex during geometry clipping and coordinate transformation.
@@ -935,6 +1360,32 @@ fn normalize_guarded(v: Vec3) -> Vec3 {
     }
 }
 
+/// Texture dimensions precomputed in every representation the sampler needs,
+/// so the fragment loop does not repeat integer-to-float conversions.
+#[derive(Debug, Clone, Copy)]
+struct TexDims {
+    width: u32,
+    height: u32,
+    width_f: f32,
+    height_f: f32,
+    width_i: i64,
+    height_i: i64,
+}
+
+impl TexDims {
+    #[inline]
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            width_f: width as f32,
+            height_f: height as f32,
+            width_i: width as i64,
+            height_i: height as i64,
+        }
+    }
+}
+
 /// Bilinear texture sampler specialized to a texture's storage format, so the
 /// per-texel format match happens once when the sampler is built instead of
 /// once per texel fetch.
@@ -942,18 +1393,15 @@ fn normalize_guarded(v: Vec3) -> Vec3 {
 enum BilinearSampler<'a> {
     Rgba8 {
         data: &'a [u8],
-        width: u32,
-        height: u32,
+        dims: TexDims,
     },
     Rgb8 {
         data: &'a [u8],
-        width: u32,
-        height: u32,
+        dims: TexDims,
     },
     R8 {
         data: &'a [u8],
-        width: u32,
-        height: u32,
+        dims: TexDims,
     },
     /// Empty data or an unsupported format: always samples as opaque white.
     Constant,
@@ -964,21 +1412,19 @@ impl<'a> BilinearSampler<'a> {
         if tex.width == 0 || tex.height == 0 || tex.data.is_empty() {
             return Self::Constant;
         }
+        let dims = TexDims::new(tex.width, tex.height);
         match tex.format {
             TextureFormat::RGBA8 => Self::Rgba8 {
                 data: &tex.data,
-                width: tex.width,
-                height: tex.height,
+                dims,
             },
             TextureFormat::RGB8 => Self::Rgb8 {
                 data: &tex.data,
-                width: tex.width,
-                height: tex.height,
+                dims,
             },
             TextureFormat::R8 => Self::R8 {
                 data: &tex.data,
-                width: tex.width,
-                height: tex.height,
+                dims,
             },
             _ => Self::Constant,
         }
@@ -986,44 +1432,32 @@ impl<'a> BilinearSampler<'a> {
 
     /// Bilinear sample with repeat wrapping; identical results to
     /// `Texture::sample_bilinear`.
-    #[inline]
+    #[inline(always)]
     fn sample_bilinear(&self, u: f32, v: f32) -> Vec4 {
         match *self {
             Self::Constant => Vec4::ONE,
-            Self::Rgba8 {
-                data,
-                width,
-                height,
-            } => {
-                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, width, height);
-                let c00 = rgba8_texel(data, width, x0, y0);
-                let c10 = rgba8_texel(data, width, x1, y0);
-                let c01 = rgba8_texel(data, width, x0, y1);
-                let c11 = rgba8_texel(data, width, x1, y1);
+            Self::Rgba8 { data, dims } => {
+                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, dims);
+                let c00 = rgba8_texel(data, dims.width, x0, y0);
+                let c10 = rgba8_texel(data, dims.width, x1, y0);
+                let c01 = rgba8_texel(data, dims.width, x0, y1);
+                let c11 = rgba8_texel(data, dims.width, x1, y1);
                 bilinear_mix(c00, c10, c01, c11, frac_x, frac_y)
             }
-            Self::Rgb8 {
-                data,
-                width,
-                height,
-            } => {
-                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, width, height);
-                let c00 = rgb8_texel(data, width, x0, y0);
-                let c10 = rgb8_texel(data, width, x1, y0);
-                let c01 = rgb8_texel(data, width, x0, y1);
-                let c11 = rgb8_texel(data, width, x1, y1);
+            Self::Rgb8 { data, dims } => {
+                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, dims);
+                let c00 = rgb8_texel(data, dims.width, x0, y0);
+                let c10 = rgb8_texel(data, dims.width, x1, y0);
+                let c01 = rgb8_texel(data, dims.width, x0, y1);
+                let c11 = rgb8_texel(data, dims.width, x1, y1);
                 bilinear_mix(c00, c10, c01, c11, frac_x, frac_y)
             }
-            Self::R8 {
-                data,
-                width,
-                height,
-            } => {
-                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, width, height);
-                let c00 = r8_texel(data, width, x0, y0);
-                let c10 = r8_texel(data, width, x1, y0);
-                let c01 = r8_texel(data, width, x0, y1);
-                let c11 = r8_texel(data, width, x1, y1);
+            Self::R8 { data, dims } => {
+                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, dims);
+                let c00 = r8_texel(data, dims.width, x0, y0);
+                let c10 = r8_texel(data, dims.width, x1, y0);
+                let c01 = r8_texel(data, dims.width, x0, y1);
+                let c11 = r8_texel(data, dims.width, x1, y1);
                 bilinear_mix(c00, c10, c01, c11, frac_x, frac_y)
             }
         }
@@ -1031,18 +1465,22 @@ impl<'a> BilinearSampler<'a> {
 }
 
 /// Computes the four wrapped texel coordinates and the fractional weights.
-#[inline]
-fn bilinear_coords(u: f32, v: f32, width: u32, height: u32) -> (u32, u32, u32, u32, f32, f32) {
+#[inline(always)]
+fn bilinear_coords(u: f32, v: f32, dims: TexDims) -> (u32, u32, u32, u32, f32, f32) {
+    // Match `Texture::sample_bilinear`: non-finite coordinates sample at 0.
+    let u = if u.is_finite() { u } else { 0.0 };
+    let v = if v.is_finite() { v } else { 0.0 };
+
     let u_wrapped = u.rem_euclid(1.0);
     let v_wrapped = v.rem_euclid(1.0);
 
-    let fx = u_wrapped * (width as f32) - 0.5;
-    let fy = v_wrapped * (height as f32) - 0.5;
+    let fx = u_wrapped * dims.width_f - 0.5;
+    let fy = v_wrapped * dims.height_f - 0.5;
 
-    let x0 = (fx.floor() as i64).rem_euclid(width as i64) as u32;
-    let y0 = (fy.floor() as i64).rem_euclid(height as i64) as u32;
-    let x1 = (x0 + 1) % width;
-    let y1 = (y0 + 1) % height;
+    let x0 = (fx.floor() as i64).rem_euclid(dims.width_i) as u32;
+    let y0 = (fy.floor() as i64).rem_euclid(dims.height_i) as u32;
+    let x1 = (x0 + 1) % dims.width;
+    let y1 = (y0 + 1) % dims.height;
 
     let frac_x = fx - fx.floor();
     let frac_y = fy - fy.floor();
@@ -1051,7 +1489,7 @@ fn bilinear_coords(u: f32, v: f32, width: u32, height: u32) -> (u32, u32, u32, u
 }
 
 /// Reads one RGBA8 texel exactly like `Texture::get_pixel_vec4`.
-#[inline]
+#[inline(always)]
 fn rgba8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
     let idx = (y * width + x) as usize;
     let offset = idx * 4;
@@ -1068,7 +1506,7 @@ fn rgba8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
 }
 
 /// Reads one RGB8 texel exactly like `Texture::get_pixel_vec4`.
-#[inline]
+#[inline(always)]
 fn rgb8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
     let idx = (y * width + x) as usize;
     let offset = idx * 3;
@@ -1085,7 +1523,7 @@ fn rgb8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
 }
 
 /// Reads one R8 texel exactly like `Texture::get_pixel_vec4`.
-#[inline]
+#[inline(always)]
 fn r8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
     let idx = (y * width + x) as usize;
     if idx < data.len() {
@@ -1096,14 +1534,14 @@ fn r8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn bilinear_mix(c00: Vec4, c10: Vec4, c01: Vec4, c11: Vec4, frac_x: f32, frac_y: f32) -> Vec4 {
     let top = lerp_vec4(c00, c10, frac_x);
     let bottom = lerp_vec4(c01, c11, frac_x);
     lerp_vec4(top, bottom, frac_y)
 }
 
-#[inline]
+#[inline(always)]
 fn lerp_vec4(a: Vec4, b: Vec4, t: f32) -> Vec4 {
     Vec4::new(
         a.x + (b.x - a.x) * t,
@@ -2302,6 +2740,128 @@ mod tests {
         }
     }
 
+    // ---- Performance benchmark ----------------------------------------------
+
+    fn benchmark_texture(width: u32, height: u32, seed: u32) -> Texture {
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let checker = ((x / 4 + y / 4) & 1) as u8;
+                let wave = ((x * 13 + y * 7 + seed) & 0xFF) as u8;
+                data.extend_from_slice(&[checker * 255, wave, 255 - checker * 255, 255]);
+            }
+        }
+        Texture::new("bench", width, height, TextureFormat::RGBA8).with_data(data)
+    }
+
+    fn benchmark_mesh(grid: u32) -> (Vec<Vertex>, Vec<u32>) {
+        let mut vertices = Vec::new();
+        for gy in 0..=grid {
+            for gx in 0..=grid {
+                let x = gx as f32 / grid as f32 * 2.0 - 1.0;
+                let y = gy as f32 / grid as f32 * 2.0 - 1.0;
+                let z = 0.15 + 0.7 * (((gx * 7 + gy * 13) % 17) as f32 / 17.0);
+                vertices.push(
+                    Vertex::new(Vec3::new(x, y, z))
+                        .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                        .with_uv(Vec2::new(x * 2.0, y * 2.0))
+                        .with_color(Vec4::new(0.9, 0.8, 0.7, 1.0)),
+                );
+            }
+        }
+        let mut indices = Vec::new();
+        for gy in 0..grid {
+            for gx in 0..grid {
+                let i = gy * (grid + 1) + gx;
+                indices.extend_from_slice(&[
+                    i,
+                    i + 1,
+                    i + grid + 1,
+                    i + 1,
+                    i + grid + 2,
+                    i + grid + 1,
+                ]);
+            }
+        }
+        (vertices, indices)
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with --release --ignored --nocapture"]
+    fn bench_rasterizer_640x480() {
+        use std::time::Instant;
+
+        let (width, height) = (640u32, 480u32);
+        let (vertices, indices) = benchmark_mesh(48);
+        let tri_count = indices.len() / 3;
+
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.shading_model = ShadingModel::Phong;
+        rasterizer.cull_mode = CullMode::None;
+        rasterizer.active_texture = Some(benchmark_texture(64, 64, 1));
+        rasterizer.active_normal_map = Some(benchmark_texture(32, 32, 2));
+
+        let ortho = Mat4::orthographic(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+        let near_model = Mat4::translation(Vec3::new(0.0, 0.0, -0.2));
+        let light_dir = Vec3::new(0.3, 0.5, 1.0);
+        let mut fb = FrameBuffer::new(width, height);
+
+        let draw_frame = |rasterizer: &mut Rasterizer, fb: &mut FrameBuffer| {
+            fb.clear(rgba_to_u32(0, 0, 0, 255), 1.0);
+            for model in [Mat4::identity(), near_model] {
+                rasterizer.draw_mesh(
+                    fb,
+                    &vertices,
+                    &indices,
+                    &model,
+                    &Mat4::identity(),
+                    &ortho,
+                    light_dir,
+                    Vec3::ONE,
+                );
+            }
+        };
+
+        // Warm up caches and the scratch buffer.
+        for _ in 0..2 {
+            draw_frame(&mut rasterizer, &mut fb);
+        }
+
+        let frames = 10;
+        let start = Instant::now();
+        for _ in 0..frames {
+            draw_frame(&mut rasterizer, &mut fb);
+        }
+        let elapsed = start.elapsed();
+        let ms_per_frame = elapsed.as_secs_f64() * 1000.0 / frames as f64;
+        let stats = rasterizer.stats();
+        println!(
+            "bench 640x480: {} tris/frame ({} passes), {:.2} ms/frame parallel, {} fragments, {} passed",
+            tri_count * 2,
+            2,
+            ms_per_frame,
+            stats.fragments_processed / (frames as u64 + 2),
+            stats.fragments_passed / (frames as u64 + 2),
+        );
+
+        // Same workload with threading disabled, to separate the fragment-loop
+        // optimizations from the parallel speedup.
+        rasterizer.parallel = false;
+        rasterizer.reset_stats();
+        for _ in 0..2 {
+            draw_frame(&mut rasterizer, &mut fb);
+        }
+        let start = Instant::now();
+        for _ in 0..frames {
+            draw_frame(&mut rasterizer, &mut fb);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "bench 640x480: {:.2} ms/frame serial",
+            elapsed.as_secs_f64() * 1000.0 / frames as f64
+        );
+    }
+
     #[test]
     fn test_optimized_rasterizer_matches_reference_on_random_triangles() {
         let mut rng = Lcg::seeded(0x5EED_1234_ABCD_0001);
@@ -2362,7 +2922,7 @@ mod tests {
                     let v1 = random_vertex(&mut rng);
                     let v2 = random_vertex(&mut rng);
 
-                    rasterizer.reset_stats();
+                    let mut optimized_stats = RasterizerStats::default();
                     let mut reference_stats = RasterizerStats::default();
                     rasterize_triangle_reference(
                         &rasterizer,
@@ -2384,11 +2944,12 @@ mod tests {
                         cam_pos,
                         texture.as_ref(),
                         normal_map.as_ref(),
+                        &mut optimized_stats,
+                        TileBounds::full(width, height),
                     );
 
                     assert_eq!(
-                        rasterizer.stats(),
-                        reference_stats,
+                        optimized_stats, reference_stats,
                         "stats mismatch for {width}x{height}"
                     );
                 }
@@ -2400,6 +2961,178 @@ mod tests {
                 assert_eq!(
                     fb_reference.depth_buffer, fb_optimized.depth_buffer,
                     "depth buffer mismatch for {width}x{height}"
+                );
+            }
+        }
+    }
+
+    // ---- Parallel equivalence test ------------------------------------------
+
+    /// Random grid mesh with jittered positions so triangles overlap in depth.
+    fn random_mesh(rng: &mut Lcg, grid: u32) -> (Vec<Vertex>, Vec<u32>) {
+        let mut vertices = Vec::new();
+        for gy in 0..=grid {
+            for gx in 0..=grid {
+                vertices.push(
+                    Vertex::new(Vec3::new(
+                        gx as f32 / grid as f32 * 2.0 - 1.0 + rng.range(-0.05, 0.05),
+                        gy as f32 / grid as f32 * 2.0 - 1.0 + rng.range(-0.05, 0.05),
+                        rng.range(-0.8, 0.8),
+                    ))
+                    .with_normal(Vec3::new(
+                        rng.range(-1.0, 1.0),
+                        rng.range(-1.0, 1.0),
+                        rng.range(-1.0, 1.0),
+                    ))
+                    .with_uv(Vec2::new(rng.range(-2.0, 2.0), rng.range(-2.0, 2.0)))
+                    .with_color(Vec4::new(
+                        rng.range(0.0, 1.0),
+                        rng.range(0.0, 1.0),
+                        rng.range(0.0, 1.0),
+                        rng.range(0.0, 1.0),
+                    )),
+                );
+            }
+        }
+        let mut indices = Vec::new();
+        for gy in 0..grid {
+            for gx in 0..grid {
+                let i = gy * (grid + 1) + gx;
+                indices.extend_from_slice(&[
+                    i,
+                    i + 1,
+                    i + grid + 1,
+                    i + 1,
+                    i + grid + 2,
+                    i + grid + 1,
+                ]);
+            }
+        }
+        (vertices, indices)
+    }
+
+    #[test]
+    fn test_parallel_draw_mesh_matches_serial_on_random_meshes() {
+        let mut rng = Lcg::seeded(0xF00D_1234_5678_9ABC);
+        let shading_models = [
+            ShadingModel::Flat,
+            ShadingModel::Gouraud,
+            ShadingModel::Phong,
+        ];
+        let depth_tests = [
+            DepthTest::Less,
+            DepthTest::LessEqual,
+            DepthTest::Always,
+            DepthTest::None,
+        ];
+        let resolutions = [(96u32, 72u32), (160, 120)];
+
+        for &(width, height) in &resolutions {
+            for _ in 0..4 {
+                let (vertices, indices) = random_mesh(&mut rng, 10); // 200 triangles
+                let mut serial = Rasterizer::new();
+                serial.parallel = false;
+                serial.shading_model =
+                    shading_models[rng.below(shading_models.len() as u32) as usize];
+                serial.cull_mode =
+                    [CullMode::None, CullMode::Back, CullMode::Front][rng.below(3) as usize];
+                serial.ambient_intensity = rng.range(0.0, 0.8);
+                serial.specular_power = rng.range(1.0, 64.0);
+                serial.specular_intensity = rng.range(0.0, 1.0);
+                serial.active_texture = if rng.chance() {
+                    Some(random_texture(&mut rng, true))
+                } else {
+                    None
+                };
+                serial.active_normal_map = if rng.chance() {
+                    Some(random_texture(&mut rng, true))
+                } else {
+                    None
+                };
+                let mut parallel = serial.clone();
+                parallel.parallel = true;
+
+                let mut fb_serial = FrameBuffer::new(width, height);
+                fb_serial.clear(rng.next_u32(), rng.range(0.5, 1.5));
+                fb_serial.set_depth_test(depth_tests[rng.below(depth_tests.len() as u32) as usize]);
+                let mut fb_parallel = fb_serial.clone();
+
+                // Alternate orthographic (no clipping) with a perspective
+                // camera placed inside the mesh so triangles cross the near
+                // plane, exercising the multi-sub-triangle clipping path.
+                let (view, proj) = if rng.chance() {
+                    (
+                        Mat4::identity(),
+                        Mat4::orthographic(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0),
+                    )
+                } else {
+                    (
+                        Mat4::look_at(Vec3::new(0.0, 0.0, 0.3), Vec3::ZERO, Vec3::UP),
+                        Mat4::perspective(
+                            60.0f32.to_radians(),
+                            width as f32 / height as f32,
+                            0.5,
+                            100.0,
+                        ),
+                    )
+                };
+                let light_dir = Vec3::new(
+                    rng.range(-1.0, 1.0),
+                    rng.range(-1.0, 1.0),
+                    rng.range(-1.0, 1.0),
+                );
+                let light_color = Vec3::new(
+                    rng.range(0.0, 1.5),
+                    rng.range(0.0, 1.5),
+                    rng.range(0.0, 1.5),
+                );
+
+                // Two overlapping passes exercise depth ordering across passes.
+                for _ in 0..2 {
+                    let model = Mat4::translation(Vec3::new(
+                        rng.range(-0.1, 0.1),
+                        rng.range(-0.1, 0.1),
+                        rng.range(-0.1, 0.1),
+                    ));
+                    serial.draw_mesh(
+                        &mut fb_serial,
+                        &vertices,
+                        &indices,
+                        &model,
+                        &view,
+                        &proj,
+                        light_dir,
+                        light_color,
+                    );
+                    parallel.draw_mesh(
+                        &mut fb_parallel,
+                        &vertices,
+                        &indices,
+                        &model,
+                        &view,
+                        &proj,
+                        light_dir,
+                        light_color,
+                    );
+                }
+
+                assert_eq!(
+                    fb_serial.color_buffer, fb_parallel.color_buffer,
+                    "parallel color mismatch for {width}x{height} {:?}",
+                    serial.shading_model
+                );
+                assert_eq!(
+                    fb_serial.depth_buffer, fb_parallel.depth_buffer,
+                    "parallel depth mismatch for {width}x{height} {:?}",
+                    serial.shading_model
+                );
+                assert_eq!(
+                    serial.stats, parallel.stats,
+                    "parallel stats mismatch for {width}x{height} cull={:?} shading={:?} depth={:?} tris={}",
+                    serial.cull_mode,
+                    serial.shading_model,
+                    fb_serial.depth_test,
+                    indices.len() / 3
                 );
             }
         }
