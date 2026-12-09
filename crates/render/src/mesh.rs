@@ -256,6 +256,7 @@ pub fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::{align_of, offset_of, size_of, size_of_val};
 
     #[test]
     fn test_vertex_c_abi_layout() {
@@ -271,6 +272,85 @@ mod tests {
         assert_eq!(norm_offset, 12);
         assert_eq!(col_offset, 48);
         assert_eq!(uv0_offset, 64);
+    }
+
+    /// Pins every [`Vertex`] field to the offsets the GPU pipeline hands to
+    /// `glVertexAttribPointer`, and pins the stride to the size the draw calls
+    /// assume.
+    ///
+    /// The reference table below mirrors `bind_vertex_layout` in
+    /// `gpu_deferred.rs` (read-only: that function is private and needs a live
+    /// GL context, so it cannot be called from here). `gpu_mesh.rs` binds uv1
+    /// at attribute 6 on top of that. Keep the three files in lockstep: if
+    /// either side moves, this test fails.
+    #[test]
+    fn test_vertex_abi_matches_gpu_attribute_layout() {
+        // (attribute index, components, byte offset) exactly as bound by
+        // `gpu_deferred::bind_vertex_layout`.
+        const GPU_ATTRIBUTES: [(u32, i32, usize); 8] = [
+            (0, 3, 0),  // position
+            (1, 3, 12), // normal
+            (2, 4, 48), // color
+            (3, 2, 64), // uv0
+            (4, 3, 24), // tangent
+            (5, 3, 36), // bitangent
+            (7, 4, 80), // bone_weights
+            (8, 4, 96), // bone_indices
+        ];
+        // Stride passed to every `glVertexAttribPointer` call.
+        const GPU_STRIDE: usize = 112;
+        // uv1 is bound separately by `gpu_mesh.rs`.
+        const GPU_UV1: (u32, i32, usize) = (6, 2, 72);
+
+        // (attribute index, components, field offset) as laid out by `Vertex`.
+        let bound: [(u32, i32, usize); 8] = [
+            (0, 3, offset_of!(Vertex, position)),
+            (1, 3, offset_of!(Vertex, normal)),
+            (2, 4, offset_of!(Vertex, color)),
+            (3, 2, offset_of!(Vertex, uv0)),
+            (4, 3, offset_of!(Vertex, tangent)),
+            (5, 3, offset_of!(Vertex, bitangent)),
+            (7, 4, offset_of!(Vertex, bone_weights)),
+            (8, 4, offset_of!(Vertex, bone_indices)),
+        ];
+
+        for (gpu, cpu) in GPU_ATTRIBUTES.iter().zip(bound) {
+            assert_eq!(gpu.0, cpu.0, "attribute index");
+            assert_eq!(gpu.1, cpu.1, "attribute {} components", gpu.0);
+            assert_eq!(gpu.2, cpu.2, "attribute {} byte offset", gpu.0);
+        }
+
+        let v = Vertex::new(Vec3::ZERO);
+        assert_eq!(offset_of!(Vertex, uv1), GPU_UV1.2, "uv1 byte offset");
+        assert_eq!(
+            size_of_val(&v.uv1),
+            size_of::<f32>() * GPU_UV1.1 as usize,
+            "uv1 size"
+        );
+
+        assert_eq!(size_of::<Vertex>(), GPU_STRIDE, "vertex stride");
+        assert_eq!(align_of::<Vertex>(), 4);
+
+        // The fields must tile the struct exactly: no hidden padding and no
+        // overlap, which is what makes the offsets above a complete ABI.
+        let fields: [(usize, usize); 9] = [
+            (offset_of!(Vertex, position), size_of_val(&v.position)),
+            (offset_of!(Vertex, normal), size_of_val(&v.normal)),
+            (offset_of!(Vertex, tangent), size_of_val(&v.tangent)),
+            (offset_of!(Vertex, bitangent), size_of_val(&v.bitangent)),
+            (offset_of!(Vertex, color), size_of_val(&v.color)),
+            (offset_of!(Vertex, uv0), size_of_val(&v.uv0)),
+            (offset_of!(Vertex, uv1), size_of_val(&v.uv1)),
+            (offset_of!(Vertex, bone_weights), size_of_val(&v.bone_weights)),
+            (offset_of!(Vertex, bone_indices), size_of_val(&v.bone_indices)),
+        ];
+        let mut expected = 0;
+        for (offset, size) in fields {
+            assert_eq!(offset, expected, "fields must be contiguous");
+            expected += size;
+        }
+        assert_eq!(expected, size_of::<Vertex>());
+        assert_eq!(size_of::<Vec2>(), 8);
     }
 }
 

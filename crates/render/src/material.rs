@@ -235,10 +235,21 @@ impl Texture {
     }
 
     /// Samples texture at normalized UV coordinates using bilinear filtering with repeat wrapping.
+    ///
+    /// The texture format is dispatched once per call; the four texel fetches
+    /// then run through a decoder specialized for that layout instead of
+    /// re-matching the format for every fetch.
+    ///
+    /// Non-finite coordinates (NaN or infinities) are treated as `0.0`:
+    /// `rem_euclid` would otherwise propagate NaN into the interpolation
+    /// weights and every channel of the result.
     pub fn sample_bilinear(&self, u: f32, v: f32) -> Vec4 {
         if self.width == 0 || self.height == 0 || self.data.is_empty() {
             return Vec4::ONE;
         }
+
+        let u = if u.is_finite() { u } else { 0.0 };
+        let v = if v.is_finite() { v } else { 0.0 };
 
         let u_wrapped = u.rem_euclid(1.0);
         let v_wrapped = v.rem_euclid(1.0);
@@ -254,16 +265,99 @@ impl Texture {
         let frac_x = fx - fx.floor();
         let frac_y = fy - fy.floor();
 
-        let c00 = self.get_pixel_vec4(x0, y0);
-        let c10 = self.get_pixel_vec4(x1, y0);
-        let c01 = self.get_pixel_vec4(x0, y1);
-        let c11 = self.get_pixel_vec4(x1, y1);
-
-        let top = lerp_vec4(c00, c10, frac_x);
-        let bottom = lerp_vec4(c01, c11, frac_x);
-
-        lerp_vec4(top, bottom, frac_y)
+        match self.format {
+            TextureFormat::RGBA8 => bilinear_mix(
+                rgba8_texel(&self.data, self.width, x0, y0),
+                rgba8_texel(&self.data, self.width, x1, y0),
+                rgba8_texel(&self.data, self.width, x0, y1),
+                rgba8_texel(&self.data, self.width, x1, y1),
+                frac_x,
+                frac_y,
+            ),
+            TextureFormat::RGB8 => bilinear_mix(
+                rgb8_texel(&self.data, self.width, x0, y0),
+                rgb8_texel(&self.data, self.width, x1, y0),
+                rgb8_texel(&self.data, self.width, x0, y1),
+                rgb8_texel(&self.data, self.width, x1, y1),
+                frac_x,
+                frac_y,
+            ),
+            TextureFormat::R8 => bilinear_mix(
+                r8_texel(&self.data, self.width, x0, y0),
+                r8_texel(&self.data, self.width, x1, y0),
+                r8_texel(&self.data, self.width, x0, y1),
+                r8_texel(&self.data, self.width, x1, y1),
+                frac_x,
+                frac_y,
+            ),
+            // `get_pixel_vec4` returns opaque white for every other format;
+            // bilinear interpolation of a constant is that same constant.
+            _ => Vec4::ONE,
+        }
     }
+}
+
+/// Reads one RGBA8 texel, falling back to opaque white when it lies outside
+/// `data` (the same contract as [`Texture::get_pixel_vec4`]).
+#[inline]
+fn rgba8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
+    // usize math: `y * width + x` computed in u32 could overflow even though
+    // the resulting index fits in memory.
+    let index = y as usize * width as usize + x as usize;
+    let Some(texel) = index
+        .checked_mul(4)
+        .and_then(|offset| data.get(offset..))
+        .and_then(|tail| tail.get(..4))
+    else {
+        return Vec4::ONE;
+    };
+    Vec4::new(
+        texel[0] as f32 / 255.0,
+        texel[1] as f32 / 255.0,
+        texel[2] as f32 / 255.0,
+        texel[3] as f32 / 255.0,
+    )
+}
+
+/// Reads one RGB8 texel, falling back to opaque white when it lies outside
+/// `data` (the same contract as [`Texture::get_pixel_vec4`]).
+#[inline]
+fn rgb8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
+    let index = y as usize * width as usize + x as usize;
+    let Some(texel) = index
+        .checked_mul(3)
+        .and_then(|offset| data.get(offset..))
+        .and_then(|tail| tail.get(..3))
+    else {
+        return Vec4::ONE;
+    };
+    Vec4::new(
+        texel[0] as f32 / 255.0,
+        texel[1] as f32 / 255.0,
+        texel[2] as f32 / 255.0,
+        1.0,
+    )
+}
+
+/// Reads one R8 texel, falling back to opaque white when it lies outside
+/// `data` (the same contract as [`Texture::get_pixel_vec4`]).
+#[inline]
+fn r8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
+    let index = y as usize * width as usize + x as usize;
+    let Some(&value) = data.get(index) else {
+        return Vec4::ONE;
+    };
+    let value = value as f32 / 255.0;
+    Vec4::new(value, value, value, 1.0)
+}
+
+/// Bilinear blend of four texels: `c00`/`c10` on the top row, `c01`/`c11` on
+/// the bottom row.
+#[inline]
+fn bilinear_mix(c00: Vec4, c10: Vec4, c01: Vec4, c11: Vec4, frac_x: f32, frac_y: f32) -> Vec4 {
+    let top = lerp_vec4(c00, c10, frac_x);
+    let bottom = lerp_vec4(c01, c11, frac_x);
+    lerp_vec4(top, bottom, frac_y)
 }
 
 #[inline]
@@ -274,4 +368,200 @@ fn lerp_vec4(a: Vec4, b: Vec4, t: f32) -> Vec4 {
         a.z + (b.z - a.z) * t,
         a.w + (b.w - a.w) * t,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_FORMATS: [TextureFormat; 20] = [
+        TextureFormat::R8,
+        TextureFormat::RG8,
+        TextureFormat::RGB8,
+        TextureFormat::RGBA8,
+        TextureFormat::R16F,
+        TextureFormat::RG16F,
+        TextureFormat::RGB16F,
+        TextureFormat::RGBA16F,
+        TextureFormat::R32F,
+        TextureFormat::RG32F,
+        TextureFormat::RGB32F,
+        TextureFormat::RGBA32F,
+        TextureFormat::Depth16,
+        TextureFormat::Depth24,
+        TextureFormat::Depth32F,
+        TextureFormat::Depth24Stencil8,
+        TextureFormat::BC1,
+        TextureFormat::BC3,
+        TextureFormat::BC5,
+        TextureFormat::BC7,
+    ];
+
+    fn test_data(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 37 + 11) % 256) as u8).collect()
+    }
+
+    /// The pre-specialization implementation, kept verbatim as the oracle.
+    fn legacy_sample_bilinear(texture: &Texture, u: f32, v: f32) -> Vec4 {
+        if texture.width == 0 || texture.height == 0 || texture.data.is_empty() {
+            return Vec4::ONE;
+        }
+
+        let u_wrapped = u.rem_euclid(1.0);
+        let v_wrapped = v.rem_euclid(1.0);
+
+        let fx = u_wrapped * (texture.width as f32) - 0.5;
+        let fy = v_wrapped * (texture.height as f32) - 0.5;
+
+        let x0 = (fx.floor() as i64).rem_euclid(texture.width as i64) as u32;
+        let y0 = (fy.floor() as i64).rem_euclid(texture.height as i64) as u32;
+        let x1 = (x0 + 1) % texture.width;
+        let y1 = (y0 + 1) % texture.height;
+
+        let frac_x = fx - fx.floor();
+        let frac_y = fy - fy.floor();
+
+        let c00 = texture.get_pixel_vec4(x0, y0);
+        let c10 = texture.get_pixel_vec4(x1, y0);
+        let c01 = texture.get_pixel_vec4(x0, y1);
+        let c11 = texture.get_pixel_vec4(x1, y1);
+
+        let top = lerp_vec4(c00, c10, frac_x);
+        let bottom = lerp_vec4(c01, c11, frac_x);
+
+        lerp_vec4(top, bottom, frac_y)
+    }
+
+    /// UVs covering repeat wrapping in both directions, texel edges and
+    /// centres, and pathological finite magnitudes.
+    fn coordinate_grid(width: u32, height: u32) -> Vec<f32> {
+        let mut coords = vec![
+            -1.0e30, -2.75, -1.0, -0.5, -1.0e-6, 0.0, 1.0e-6, 0.25, 0.5, 0.75,
+            1.0 - 1.0e-6, 0.999, 1.0, 1.0 + 1.0e-6, 1.5, 2.5, 1.0e30,
+        ];
+        for edge in 0..=width {
+            coords.push(edge as f32 / width as f32);
+        }
+        for edge in 0..=height {
+            coords.push(edge as f32 / height as f32);
+        }
+        coords
+    }
+
+    fn data_len(format: TextureFormat, width: u32, height: u32) -> usize {
+        let texels = (width * height) as usize;
+        match format {
+            TextureFormat::R8 => texels,
+            TextureFormat::RGB8 => texels * 3,
+            _ => texels * 4,
+        }
+    }
+
+    #[test]
+    fn test_sample_bilinear_matches_legacy_for_all_formats() {
+        let dimensions = [(1u32, 1u32), (3, 2), (4, 3), (7, 5)];
+        for format in ALL_FORMATS {
+            for (width, height) in dimensions {
+                let texture = Texture::new("test", width, height, format)
+                    .with_data(test_data(data_len(format, width, height)));
+                let u_coords = coordinate_grid(width, height);
+                let v_coords = coordinate_grid(height, width);
+                for &u in &u_coords {
+                    for &v in &v_coords {
+                        assert_eq!(
+                            texture.sample_bilinear(u, v),
+                            legacy_sample_bilinear(&texture, u, v),
+                            "format {format:?} {width}x{height} at ({u}, {v})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sample_bilinear_repeat_wrapping_and_edges() {
+        let texture = Texture::new("wrap", 5, 3, TextureFormat::RGBA8)
+            .with_data(test_data(5 * 3 * 4));
+        // Binary fractions keep the +/-1 period shift exactly representable.
+        let coords = [-2.0f32, -1.0, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 2.0];
+        for u in coords {
+            for v in coords {
+                let base = texture.sample_bilinear(u, v);
+                assert_eq!(texture.sample_bilinear(u + 1.0, v), base, "u period ({u}, {v})");
+                assert_eq!(texture.sample_bilinear(u - 1.0, v), base, "u period ({u}, {v})");
+                assert_eq!(texture.sample_bilinear(u, v + 1.0), base, "v period ({u}, {v})");
+                assert_eq!(texture.sample_bilinear(u, v - 1.0), base, "v period ({u}, {v})");
+                assert_eq!(
+                    base,
+                    legacy_sample_bilinear(&texture, u, v),
+                    "legacy match ({u}, {v})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_sample_bilinear_non_finite_coordinates() {
+        let texture = Texture::new("nan", 4, 3, TextureFormat::RGBA8)
+            .with_data(test_data(4 * 3 * 4));
+        let origin = texture.sample_bilinear(0.0, 0.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (u, v) in [(bad, 0.25), (0.25, bad), (bad, bad)] {
+                let sampled = texture.sample_bilinear(u, v);
+                for channel in [sampled.x, sampled.y, sampled.z, sampled.w] {
+                    assert!(channel.is_finite(), "non-finite channel at ({u}, {v})");
+                }
+                let finite_u = if u.is_finite() { u } else { 0.0 };
+                let finite_v = if v.is_finite() { v } else { 0.0 };
+                assert_eq!(
+                    sampled,
+                    texture.sample_bilinear(finite_u, finite_v),
+                    "non-finite coordinate should sample as 0.0 at ({u}, {v})"
+                );
+            }
+        }
+        assert_eq!(texture.sample_bilinear(f32::NAN, f32::INFINITY), origin);
+    }
+
+    #[test]
+    fn test_sample_bilinear_bounds_checks() {
+        // Data shorter than width * height * bpp: out-of-range texels fall
+        // back to opaque white instead of panicking.
+        for format in [
+            TextureFormat::R8,
+            TextureFormat::RGB8,
+            TextureFormat::RGBA8,
+        ] {
+            let texture =
+                Texture::new("short", 4, 3, format).with_data(test_data(5));
+            for u in coordinate_grid(4, 3) {
+                for v in coordinate_grid(3, 4) {
+                    assert_eq!(
+                        texture.sample_bilinear(u, v),
+                        legacy_sample_bilinear(&texture, u, v),
+                        "truncated {format:?} at ({u}, {v})"
+                    );
+                }
+            }
+        }
+
+        // Empty payload and zero dimensions short-circuit to opaque white.
+        let empty = Texture::new("empty", 4, 4, TextureFormat::RGBA8);
+        assert_eq!(empty.sample_bilinear(0.3, 0.7), Vec4::ONE);
+        let zero_width =
+            Texture::new("zero-w", 0, 4, TextureFormat::RGBA8).with_data(vec![1, 2, 3, 4]);
+        assert_eq!(zero_width.sample_bilinear(0.3, 0.7), Vec4::ONE);
+        let zero_height =
+            Texture::new("zero-h", 4, 0, TextureFormat::R8).with_data(vec![1, 2, 3, 4]);
+        assert_eq!(zero_height.sample_bilinear(0.3, 0.7), Vec4::ONE);
+
+        // A one-texel texture samples that texel everywhere.
+        let one = Texture::new("one", 1, 1, TextureFormat::RGBA8)
+            .with_data(vec![10, 20, 30, 40]);
+        let expected = one.get_pixel_vec4(0, 0);
+        for u in [-3.5, 0.0, 0.25, 0.5, 1.0, 7.25] {
+            assert_eq!(one.sample_bilinear(u, u), expected);
+        }
+    }
 }
