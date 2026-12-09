@@ -17,11 +17,13 @@
 // free functions after it are GL wrappers that predate it.
 #![allow(clippy::items_after_test_module)]
 
-use ow_math::{Mat4, Vec3, Vec4};
+use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::gl;
 use ow_platform::GlProgram;
 
 use crate::mesh::Vertex;
+
+use std::cell::Cell;
 
 /// Maximum bone matrices a G-buffer draw can upload through the uniform array.
 ///
@@ -40,6 +42,18 @@ pub const MAX_TEXTURE_BONES: usize = 256;
 
 /// Texture unit the bone palette is bound to during the geometry pass.
 const BONE_TEXTURE_UNIT: u32 = 6;
+
+/// Frames in the TAA jitter pattern (Halton bases 2 and 3).
+const TAA_JITTER_FRAMES: u32 = 8;
+
+/// Fraction of the resolved pixel kept from the clamped history.
+const TAA_HISTORY_WEIGHT: f32 = 0.9;
+
+/// Point lights the lighting shader evaluates per frame.
+const MAX_POINT_LIGHTS: usize = 4;
+
+/// Spot lights the lighting shader evaluates per frame.
+const MAX_SPOT_LIGHTS: usize = 4;
 
 // Framebuffer / texture constants (core GL 3.x values).
 const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -216,11 +230,14 @@ uniform sampler2D u_spot_shadow_map;
 uniform mat4 u_spot_light_vp;
 uniform float u_spot_shadow_bias;
 uniform vec2 u_spot_shadow_inv_size;
+// Index of the spot light whose single shadow map was rendered (-1 = none).
+uniform int u_spot_shadow_index;
 uniform samplerCube u_point_shadow_cube;
 uniform vec3 u_point_shadow_pos;
 uniform mat4 u_point_shadow_faces[6];
 uniform float u_point_shadow_bias;
-uniform int u_point_shadow_enabled;
+// Index of the point light whose single cube shadow map was rendered (-1 = none).
+uniform int u_point_shadow_index;
 out vec4 fragColor;
 
 float spot_shadow_factor(vec3 world) {
@@ -277,6 +294,31 @@ int cube_face_index(vec3 direction) {
     return direction.z >= 0.0 ? 4 : 5;
 }
 
+// Samples the single cube shadow map. The map belongs to the light selected
+// by u_point_shadow_index, so direction and face matrices use its position.
+float point_shadow_factor(vec3 world) {
+    vec3 offset = world - u_point_shadow_pos;
+    vec3 direction = normalize(offset);
+    vec4 clip = u_point_shadow_faces[cube_face_index(direction)] * vec4(world, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+    float fragment_depth = (clip.z / clip.w) * 0.5 + 0.5;
+    vec3 helper = abs(direction.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    vec3 tangent = normalize(cross(helper, direction));
+    vec3 bitangent = cross(direction, tangent);
+    float lit = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec3 sample_dir = normalize(
+                direction + (tangent * float(x) + bitangent * float(y)) * 0.004);
+            float stored = texture(u_point_shadow_cube, sample_dir).r;
+            lit += (fragment_depth - u_point_shadow_bias <= stored) ? 1.0 : 0.0;
+        }
+    }
+    return (lit >= 5.0) ? 1.0 : 0.0;
+}
+
 float shadow_factor(vec3 world) {
     vec4 clip = u_light_view_proj * vec4(world, 1.0);
     if (clip.w <= 0.0) {
@@ -327,7 +369,7 @@ void main() {
     vec3 l = normalize(-u_light_dir);
     vec3 view = normalize(u_eye - world);
 
-    float shadow = shadow_factor(world);
+    float shadow = shadow_factor(world + normal * 0.02);
     float ao = ambient_occlusion(world, normal);
     vec3 color = shade(normal, view, l, u_light_color, albedo, roughness, metallic) * shadow * ao;
     for (int i = 0; i < 4; i++) {
@@ -340,25 +382,11 @@ void main() {
             continue;
         }
         float falloff = 1.0 - distance / u_point_light_radius[i];
+        // Only the light that owns the single cube map samples it; every
+        // other light keeps its own distance falloff.
         float point_shadow = 1.0;
-        if (i == 0 && u_point_shadow_enabled == 1) {
-            vec3 offset = world - u_point_shadow_pos;
-            vec3 direction = normalize(offset);
-            vec4 clip = u_point_shadow_faces[cube_face_index(direction)] * vec4(world, 1.0);
-            float fragment_depth = (clip.z / clip.w) * 0.5 + 0.5;
-            vec3 helper = abs(direction.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-            vec3 tangent = normalize(cross(helper, direction));
-            vec3 bitangent = cross(direction, tangent);
-            float lit = 0.0;
-            for (int y = -1; y <= 1; y++) {
-                for (int x = -1; x <= 1; x++) {
-                    vec3 sample_dir = normalize(
-                        direction + (tangent * float(x) + bitangent * float(y)) * 0.004);
-                    float stored = texture(u_point_shadow_cube, sample_dir).r;
-                    lit += (fragment_depth - u_point_shadow_bias <= stored) ? 1.0 : 0.0;
-                }
-            }
-            point_shadow = (lit >= 5.0) ? 1.0 : 0.0;
+        if (i == u_point_shadow_index) {
+            point_shadow = point_shadow_factor(world + normal * 0.02);
         }
         vec3 radiance = u_point_light_color[i] * u_point_light_intensity[i] * falloff * falloff * point_shadow;
         color += shade(normal, view, delta / distance, radiance, albedo, roughness, metallic) * ao;
@@ -383,7 +411,7 @@ void main() {
             0.0,
             1.0);
         float falloff = 1.0 - distance / u_spot_light_radius[i];
-        float spot_shadow = (i == 0) ? spot_shadow_factor(world + normal * 0.02) : 1.0;
+        float spot_shadow = (i == u_spot_shadow_index) ? spot_shadow_factor(world + normal * 0.02) : 1.0;
         vec3 radiance = u_spot_light_color[i] * u_spot_light_intensity[i] * falloff * falloff * cone * spot_shadow;
         color += shade(normal, view, to_light, radiance, albedo, roughness, metallic) * ao;
     }
@@ -493,6 +521,47 @@ void main() {
 }
 "#;
 
+/// Temporal resolve: reprojects last frame's colour through the previous
+/// view-projection and clamps it to the current 3x3 neighbourhood so
+/// disoccluded or moving pixels fall back to the current frame instead of
+/// ghosting. Runs only when TAA is enabled; the parity harness keeps it off.
+const TAA_FRAGMENT: &str = r#"#version 130
+in vec2 v_uv;
+uniform sampler2D u_current;
+uniform sampler2D u_history;
+uniform sampler2D u_position;
+uniform mat4 u_prev_view_proj;
+uniform vec2 u_inv_resolution;
+uniform float u_history_weight;
+out vec4 fragColor;
+void main() {
+    vec4 current = texture(u_current, v_uv);
+    vec4 position = texture(u_position, v_uv);
+    // Axis-aligned neighbourhood box of the current frame.
+    vec3 lo = current.rgb;
+    vec3 hi = current.rgb;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec3 neighbor = texture(u_current, v_uv + vec2(x, y) * u_inv_resolution).rgb;
+            lo = min(lo, neighbor);
+            hi = max(hi, neighbor);
+        }
+    }
+    vec3 resolved = current.rgb;
+    if (position.a >= 0.5 && u_history_weight > 0.0) {
+        vec4 clip = u_prev_view_proj * vec4(position.xyz, 1.0);
+        if (clip.w > 0.0) {
+            vec2 prev_uv = clip.xy / clip.w * 0.5 + 0.5;
+            if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+                vec3 history = clamp(texture(u_history, prev_uv).rgb, lo, hi);
+                resolved = mix(current.rgb, history, u_history_weight);
+            }
+        }
+    }
+    fragColor = vec4(resolved, current.a);
+}
+"#;
+
 /// Per-object material for the GPU deferred G-buffer.
 #[derive(Default, Clone, Copy)]
 pub struct GpuMaterial {
@@ -522,7 +591,8 @@ pub struct GpuPointLight {
     pub color: Vec3,
     pub intensity: f32,
     pub radius: f32,
-    /// Whether this light's cube shadow map is rendered and sampled.
+    /// Whether this light wants cube shadows. The GPU keeps a single cube
+    /// shadow map, so only the first casting point light is sampled.
     pub cast_shadows: bool,
 }
 
@@ -546,6 +616,15 @@ pub struct GpuLighting<'a> {
     pub background: Vec3,
     pub fog_color: Vec3,
     pub fog_density: f32,
+    /// Depth bias for the directional shadow lookup.
+    pub shadow_bias: f32,
+    /// Per-point-light depth bias; missing entries use [`Self::shadow_bias`].
+    pub point_shadow_bias: &'a [f32],
+    /// Per-spot-light depth bias; missing entries use [`Self::shadow_bias`].
+    pub spot_shadow_bias: &'a [f32],
+    /// Per-spot-light shadow casting. The GPU keeps a single spot shadow map,
+    /// so only the first casting spot light is sampled.
+    pub spot_shadow_casters: &'a [bool],
     pub point_lights: &'a [GpuPointLight],
     pub spot_lights: &'a [GpuSpotLight],
 }
@@ -559,6 +638,11 @@ impl<'a> GpuLighting<'a> {
             background,
             fog_color: Vec3::ZERO,
             fog_density: 0.0,
+            // Matches the software reference's DeferredLight default.
+            shadow_bias: 0.005,
+            point_shadow_bias: &[],
+            spot_shadow_bias: &[],
+            spot_shadow_casters: &[],
             point_lights: &[],
             spot_lights: &[],
         }
@@ -584,6 +668,263 @@ pub struct GpuObject<'a> {
     /// [`MAX_TEXTURE_BONES`] through the bone texture. Ignored when `bones`
     /// is `None`.
     pub bone_count: u32,
+}
+
+/// One uniform location resolved once at program creation, so per-draw and
+/// per-light sets skip the string-keyed lookup inside [`GlProgram`].
+#[derive(Clone, Copy)]
+struct UniformLocation(i32);
+
+impl UniformLocation {
+    fn resolve(program: &GlProgram, name: &str) -> Self {
+        Self(program.get_uniform_location(name))
+    }
+
+    fn set_1f(self, value: f32) {
+        if self.0 >= 0 {
+            unsafe { gl::glUniform1f(self.0, value) }
+        }
+    }
+
+    fn set_2f(self, x: f32, y: f32) {
+        if self.0 >= 0 {
+            unsafe { gl::glUniform2f(self.0, x, y) }
+        }
+    }
+
+    fn set_3f(self, x: f32, y: f32, z: f32) {
+        if self.0 >= 0 {
+            unsafe { gl::glUniform3f(self.0, x, y, z) }
+        }
+    }
+
+    fn set_1i(self, value: i32) {
+        if self.0 >= 0 {
+            unsafe { gl::glUniform1i(self.0, value) }
+        }
+    }
+
+    fn set_mat4(self, matrix: &Mat4) {
+        if self.0 >= 0 {
+            unsafe { gl::glUniformMatrix4fv(self.0, 1, false, matrix.m.as_ptr()) }
+        }
+    }
+
+    fn set_mat4_array(self, matrices: &[f32], count: i32) {
+        if self.0 >= 0 {
+            unsafe { gl::glUniformMatrix4fv(self.0, count, false, matrices.as_ptr()) }
+        }
+    }
+}
+
+/// Geometry-program locations (resolved once).
+struct GeometryUniforms {
+    albedo_map: UniformLocation,
+    normal_map: UniformLocation,
+    surface_map: UniformLocation,
+    bone_texture: UniformLocation,
+    mvp: UniformLocation,
+    model: UniformLocation,
+    normal_matrix: UniformLocation,
+    is_skinned: UniformLocation,
+    use_bone_texture: UniformLocation,
+    bones: UniformLocation,
+    has_albedo: UniformLocation,
+    has_normal: UniformLocation,
+    has_surface: UniformLocation,
+    roughness: UniformLocation,
+    metallic: UniformLocation,
+}
+
+impl GeometryUniforms {
+    fn resolve(program: &GlProgram) -> Self {
+        Self {
+            albedo_map: UniformLocation::resolve(program, "u_albedo_map"),
+            normal_map: UniformLocation::resolve(program, "u_normal_map"),
+            surface_map: UniformLocation::resolve(program, "u_surface_map"),
+            bone_texture: UniformLocation::resolve(program, "u_bone_texture"),
+            mvp: UniformLocation::resolve(program, "u_mvp"),
+            model: UniformLocation::resolve(program, "u_model"),
+            normal_matrix: UniformLocation::resolve(program, "u_normal_matrix"),
+            is_skinned: UniformLocation::resolve(program, "u_is_skinned"),
+            use_bone_texture: UniformLocation::resolve(program, "u_use_bone_texture"),
+            bones: UniformLocation::resolve(program, "u_bones[0]"),
+            has_albedo: UniformLocation::resolve(program, "u_has_albedo"),
+            has_normal: UniformLocation::resolve(program, "u_has_normal"),
+            has_surface: UniformLocation::resolve(program, "u_has_surface"),
+            roughness: UniformLocation::resolve(program, "u_roughness"),
+            metallic: UniformLocation::resolve(program, "u_metallic"),
+        }
+    }
+}
+
+/// Shadow-program locations (resolved once).
+struct ShadowUniforms {
+    light_mvp: UniformLocation,
+    model: UniformLocation,
+}
+
+impl ShadowUniforms {
+    fn resolve(program: &GlProgram) -> Self {
+        Self {
+            light_mvp: UniformLocation::resolve(program, "u_light_mvp"),
+            model: UniformLocation::resolve(program, "u_model"),
+        }
+    }
+}
+
+/// Per-point-light locations, resolved from `u_point_light_*[index]` once.
+struct PointLightUniforms {
+    position: UniformLocation,
+    color: UniformLocation,
+    intensity: UniformLocation,
+    radius: UniformLocation,
+}
+
+/// Per-spot-light locations, resolved from `u_spot_light_*[index]` once.
+struct SpotLightUniforms {
+    position: UniformLocation,
+    direction: UniformLocation,
+    color: UniformLocation,
+    intensity: UniformLocation,
+    radius: UniformLocation,
+    inner: UniformLocation,
+    outer: UniformLocation,
+}
+
+/// Lighting-program locations (resolved once).
+struct LightingUniforms {
+    albedo: UniformLocation,
+    normal: UniformLocation,
+    position: UniformLocation,
+    shadow_map: UniformLocation,
+    light_view_proj: UniformLocation,
+    shadow_bias: UniformLocation,
+    inv_resolution: UniformLocation,
+    shadow_inv_size: UniformLocation,
+    light_dir: UniformLocation,
+    light_color: UniformLocation,
+    eye: UniformLocation,
+    background: UniformLocation,
+    fog_color: UniformLocation,
+    fog_density: UniformLocation,
+    num_point_lights: UniformLocation,
+    point_lights: [PointLightUniforms; MAX_POINT_LIGHTS],
+    num_spot_lights: UniformLocation,
+    spot_lights: [SpotLightUniforms; MAX_SPOT_LIGHTS],
+    spot_shadow_map: UniformLocation,
+    spot_light_vp: UniformLocation,
+    spot_shadow_bias: UniformLocation,
+    spot_shadow_inv_size: UniformLocation,
+    spot_shadow_index: UniformLocation,
+    point_shadow_cube: UniformLocation,
+    point_shadow_pos: UniformLocation,
+    point_shadow_faces: [UniformLocation; 6],
+    point_shadow_bias: UniformLocation,
+    point_shadow_index: UniformLocation,
+}
+
+impl LightingUniforms {
+    fn resolve(program: &GlProgram) -> Self {
+        Self {
+            albedo: UniformLocation::resolve(program, "u_albedo"),
+            normal: UniformLocation::resolve(program, "u_normal"),
+            position: UniformLocation::resolve(program, "u_position"),
+            shadow_map: UniformLocation::resolve(program, "u_shadow_map"),
+            light_view_proj: UniformLocation::resolve(program, "u_light_view_proj"),
+            shadow_bias: UniformLocation::resolve(program, "u_shadow_bias"),
+            inv_resolution: UniformLocation::resolve(program, "u_inv_resolution"),
+            shadow_inv_size: UniformLocation::resolve(program, "u_shadow_inv_size"),
+            light_dir: UniformLocation::resolve(program, "u_light_dir"),
+            light_color: UniformLocation::resolve(program, "u_light_color"),
+            eye: UniformLocation::resolve(program, "u_eye"),
+            background: UniformLocation::resolve(program, "u_background"),
+            fog_color: UniformLocation::resolve(program, "u_fog_color"),
+            fog_density: UniformLocation::resolve(program, "u_fog_density"),
+            num_point_lights: UniformLocation::resolve(program, "u_num_point_lights"),
+            point_lights: std::array::from_fn(|index| PointLightUniforms {
+                position: UniformLocation::resolve(
+                    program,
+                    &format!("u_point_light_pos[{index}]"),
+                ),
+                color: UniformLocation::resolve(
+                    program,
+                    &format!("u_point_light_color[{index}]"),
+                ),
+                intensity: UniformLocation::resolve(
+                    program,
+                    &format!("u_point_light_intensity[{index}]"),
+                ),
+                radius: UniformLocation::resolve(
+                    program,
+                    &format!("u_point_light_radius[{index}]"),
+                ),
+            }),
+            num_spot_lights: UniformLocation::resolve(program, "u_num_spot_lights"),
+            spot_lights: std::array::from_fn(|index| SpotLightUniforms {
+                position: UniformLocation::resolve(
+                    program,
+                    &format!("u_spot_light_pos[{index}]"),
+                ),
+                direction: UniformLocation::resolve(
+                    program,
+                    &format!("u_spot_light_dir[{index}]"),
+                ),
+                color: UniformLocation::resolve(program, &format!("u_spot_light_color[{index}]")),
+                intensity: UniformLocation::resolve(
+                    program,
+                    &format!("u_spot_light_intensity[{index}]"),
+                ),
+                radius: UniformLocation::resolve(
+                    program,
+                    &format!("u_spot_light_radius[{index}]"),
+                ),
+                inner: UniformLocation::resolve(
+                    program,
+                    &format!("u_spot_light_inner[{index}]"),
+                ),
+                outer: UniformLocation::resolve(
+                    program,
+                    &format!("u_spot_light_outer[{index}]"),
+                ),
+            }),
+            spot_shadow_map: UniformLocation::resolve(program, "u_spot_shadow_map"),
+            spot_light_vp: UniformLocation::resolve(program, "u_spot_light_vp"),
+            spot_shadow_bias: UniformLocation::resolve(program, "u_spot_shadow_bias"),
+            spot_shadow_inv_size: UniformLocation::resolve(program, "u_spot_shadow_inv_size"),
+            spot_shadow_index: UniformLocation::resolve(program, "u_spot_shadow_index"),
+            point_shadow_cube: UniformLocation::resolve(program, "u_point_shadow_cube"),
+            point_shadow_pos: UniformLocation::resolve(program, "u_point_shadow_pos"),
+            point_shadow_faces: std::array::from_fn(|face| {
+                UniformLocation::resolve(program, &format!("u_point_shadow_faces[{face}]"))
+            }),
+            point_shadow_bias: UniformLocation::resolve(program, "u_point_shadow_bias"),
+            point_shadow_index: UniformLocation::resolve(program, "u_point_shadow_index"),
+        }
+    }
+}
+
+/// TAA-resolve locations (resolved once).
+struct TaaUniforms {
+    current: UniformLocation,
+    history: UniformLocation,
+    position: UniformLocation,
+    prev_view_proj: UniformLocation,
+    inv_resolution: UniformLocation,
+    history_weight: UniformLocation,
+}
+
+impl TaaUniforms {
+    fn resolve(program: &GlProgram) -> Self {
+        Self {
+            current: UniformLocation::resolve(program, "u_current"),
+            history: UniformLocation::resolve(program, "u_history"),
+            position: UniformLocation::resolve(program, "u_position"),
+            prev_view_proj: UniformLocation::resolve(program, "u_prev_view_proj"),
+            inv_resolution: UniformLocation::resolve(program, "u_inv_resolution"),
+            history_weight: UniformLocation::resolve(program, "u_history_weight"),
+        }
+    }
 }
 
 /// Deferred GPU pipeline owning its framebuffers and programs.
@@ -625,6 +966,34 @@ pub struct GpuDeferred {
     downsample_program: GlProgram,
     post: GlProgram,
     fxaa_program: GlProgram,
+    taa_program: GlProgram,
+    /// Locations cached per program so per-object and per-light sets never
+    /// hash uniform name strings.
+    geometry_uniforms: GeometryUniforms,
+    shadow_uniforms: ShadowUniforms,
+    point_shadow_uniforms: ShadowUniforms,
+    lighting_uniforms: LightingUniforms,
+    taa_uniforms: TaaUniforms,
+    bright_source: UniformLocation,
+    downsample_source: UniformLocation,
+    downsample_texel: UniformLocation,
+    post_hdr: UniformLocation,
+    post_bloom_half: UniformLocation,
+    post_bloom_quarter: UniformLocation,
+    fxaa_source: UniformLocation,
+    fxaa_inv_resolution: UniformLocation,
+    /// Ping-pong HDR targets holding the resolved TAA history.
+    taa_framebuffers: [u32; 2],
+    taa_textures: [u32; 2],
+    /// TAA is opt-in: the parity harness renders whole frames without jitter.
+    taa_enabled: Cell<bool>,
+    /// Index of `taa_textures` holding the previous resolved frame.
+    taa_history: Cell<usize>,
+    taa_has_history: Cell<bool>,
+    /// Frame counter driving the Halton jitter sequence.
+    taa_frame: Cell<u32>,
+    /// Jittered view-projection of the previous TAA frame, for reprojection.
+    taa_prev_view_projection: Cell<Mat4>,
     quad: [f32; 8],
 }
 
@@ -674,6 +1043,22 @@ impl GpuDeferred {
         let fxaa_program =
             GlProgram::from_source_with_attribs(QUAD_VERTEX, FXAA_FRAGMENT, &[(0, "in_position")])
                 .map_err(|e| format!("fxaa: {e}"))?;
+        let taa_program =
+            GlProgram::from_source_with_attribs(QUAD_VERTEX, TAA_FRAGMENT, &[(0, "in_position")])
+                .map_err(|e| format!("taa: {e}"))?;
+        let geometry_uniforms = GeometryUniforms::resolve(&geometry);
+        let shadow_uniforms = ShadowUniforms::resolve(&shadow_program);
+        let point_shadow_uniforms = ShadowUniforms::resolve(&point_shadow_program);
+        let lighting_uniforms = LightingUniforms::resolve(&lighting_program);
+        let taa_uniforms = TaaUniforms::resolve(&taa_program);
+        let bright_source = UniformLocation::resolve(&bright_program, "u_source");
+        let downsample_source = UniformLocation::resolve(&downsample_program, "u_source");
+        let downsample_texel = UniformLocation::resolve(&downsample_program, "u_texel");
+        let post_hdr = UniformLocation::resolve(&post, "u_hdr");
+        let post_bloom_half = UniformLocation::resolve(&post, "u_bloom_half");
+        let post_bloom_quarter = UniformLocation::resolve(&post, "u_bloom_quarter");
+        let fxaa_source = UniformLocation::resolve(&fxaa_program, "u_source");
+        let fxaa_inv_resolution = UniformLocation::resolve(&fxaa_program, "u_inv_resolution");
 
         unsafe {
             let mut resources = GlResources::new();
@@ -861,6 +1246,25 @@ impl GpuDeferred {
                 create_target(width / 4, height / 4, true, &mut resources)?;
             let (ldr_framebuffer, ldr) =
                 create_target(width, height, false, &mut resources)?;
+            let (taa_framebuffer_a, taa_texture_a) =
+                create_target(width, height, true, &mut resources)?;
+            let (taa_framebuffer_b, taa_texture_b) =
+                create_target(width, height, true, &mut resources)?;
+            // History is sampled at reprojected coordinates, so it wants
+            // bilinear filtering rather than the default nearest texel.
+            for taa_texture in [taa_texture_a, taa_texture_b] {
+                gl::glBindTexture(gl::GL_TEXTURE_2D, taa_texture);
+                gl::glTexParameteri(
+                    gl::GL_TEXTURE_2D,
+                    gl::GL_TEXTURE_MIN_FILTER,
+                    gl::GL_LINEAR as i32,
+                );
+                gl::glTexParameteri(
+                    gl::GL_TEXTURE_2D,
+                    gl::GL_TEXTURE_MAG_FILTER,
+                    gl::GL_LINEAR as i32,
+                );
+            }
 
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             resources.disarm();
@@ -902,6 +1306,27 @@ impl GpuDeferred {
                 downsample_program,
                 post,
                 fxaa_program,
+                taa_program,
+                geometry_uniforms,
+                shadow_uniforms,
+                point_shadow_uniforms,
+                lighting_uniforms,
+                taa_uniforms,
+                bright_source,
+                downsample_source,
+                downsample_texel,
+                post_hdr,
+                post_bloom_half,
+                post_bloom_quarter,
+                fxaa_source,
+                fxaa_inv_resolution,
+                taa_framebuffers: [taa_framebuffer_a, taa_framebuffer_b],
+                taa_textures: [taa_texture_a, taa_texture_b],
+                taa_enabled: Cell::new(false),
+                taa_history: Cell::new(0),
+                taa_has_history: Cell::new(false),
+                taa_frame: Cell::new(0),
+                taa_prev_view_projection: Cell::new(Mat4::IDENTITY),
                 // Full-screen triangle strip in clip space.
                 quad: [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
             })
@@ -914,6 +1339,25 @@ impl GpuDeferred {
 
     pub fn height(&self) -> u32 {
         self.height as u32
+    }
+
+    /// Enables or disables temporal anti-aliasing.
+    ///
+    /// TAA is off by default: it jitters the projection, so the GPU/software
+    /// parity harness (which compares a single frame against the reference)
+    /// keeps it disabled. Toggling restarts the jitter sequence and drops the
+    /// history, so the first enabled frame resolves to the current image.
+    pub fn set_taa_enabled(&self, enabled: bool) {
+        if self.taa_enabled.get() != enabled {
+            self.taa_enabled.set(enabled);
+            self.taa_has_history.set(false);
+            self.taa_frame.set(0);
+        }
+    }
+
+    /// Whether temporal anti-aliasing is currently enabled.
+    pub fn taa_enabled(&self) -> bool {
+        self.taa_enabled.get()
     }
 
     /// Runs the three deferred stages for one frame.
@@ -947,7 +1391,19 @@ impl GpuDeferred {
         let fog_density = lighting.fog_density;
         let point_lights = lighting.point_lights;
         let spot_lights = lighting.spot_lights;
-        let view_projection = *projection * *view;
+        // TAA jitters the projection by a sub-pixel Halton offset; the parity
+        // harness leaves it disabled and gets the plain projection back.
+        let taa_active = self.taa_enabled.get();
+        let jitter = if taa_active {
+            taa_jitter(self.taa_frame.get())
+        } else {
+            Vec2::ZERO
+        };
+        let render_projection = jittered_projection(projection, jitter, self.width, self.height);
+        let view_projection = render_projection * *view;
+        // One shadow map per light type: the first casting light owns it.
+        let spot_shadow_index = spot_shadow_light_index(spot_lights, lighting.spot_shadow_casters);
+        let point_shadow_index = point_shadow_light_index(point_lights);
         let trace = trace_enabled();
         let mut mark = std::time::Instant::now();
         let mut stage = |name: &str| {
@@ -975,8 +1431,8 @@ impl GpuDeferred {
                     continue;
                 }
                 let light_mvp = light_view_projection;
-                self.shadow_program.set_uniform_mat4("u_light_mvp", &light_mvp);
-                self.shadow_program.set_uniform_mat4("u_model", &object.model);
+                self.shadow_uniforms.light_mvp.set_mat4(&light_mvp);
+                self.shadow_uniforms.model.set_mat4(&object.model);
                 bind_vertex_layout(object.vertices);
                 gl::glDrawElements(
                     gl::GL_TRIANGLES,
@@ -990,7 +1446,8 @@ impl GpuDeferred {
             stage("shadow");
 
             // -- Spot shadow map (perspective from the cone apex) --
-            let spot_view_projection = spot_lights.first().map(|light| {
+            let spot_view_projection = spot_shadow_index.map(|index| {
+                let light = spot_lights[index];
                 let direction = light.direction.normalize();
                 let fov = (2.0 * light.outer_cone_cosine.acos()).clamp(0.1, 3.0);
                 let projection = Mat4::perspective(fov, 1.0, 0.1, light.radius.max(1.0));
@@ -1015,9 +1472,10 @@ impl GpuDeferred {
                     if object.vertices.is_empty() || object.indices.is_empty() {
                         continue;
                     }
-                    let mvp = spot_view_projection * object.model;
-                    self.shadow_program.set_uniform_mat4("u_light_mvp", &mvp);
-                    self.shadow_program.set_uniform_mat4("u_model", &object.model);
+                    // The vertex shader applies u_model itself; folding it into
+                    // the light matrix too would transform every vertex twice.
+                    self.shadow_uniforms.light_mvp.set_mat4(&spot_view_projection);
+                    self.shadow_uniforms.model.set_mat4(&object.model);
                     bind_vertex_layout(object.vertices);
                     gl::glDrawElements(
                         gl::GL_TRIANGLES,
@@ -1032,7 +1490,7 @@ impl GpuDeferred {
             stage("spot-shadow");
 
             // -- Point shadow map (cube, first shadow-casting point light) --
-            if let Some(point) = point_lights.iter().find(|light| light.cast_shadows) {
+            if let Some(point) = point_shadow_index.map(|index| point_lights[index]) {
                 let faces =
                     cube_face_view_projections(point.position, 0.1, point.radius.max(1.0));
                 gl::glBindFramebuffer(GL_FRAMEBUFFER, self.point_shadow_framebuffer);
@@ -1055,8 +1513,8 @@ impl GpuDeferred {
                         if object.vertices.is_empty() || object.indices.is_empty() {
                             continue;
                         }
-                        self.point_shadow_program.set_uniform_mat4("u_light_mvp", matrix);
-                        self.point_shadow_program.set_uniform_mat4("u_model", &object.model);
+                        self.point_shadow_uniforms.light_mvp.set_mat4(matrix);
+                        self.point_shadow_uniforms.model.set_mat4(&object.model);
                         bind_vertex_layout(object.vertices);
                         gl::glDrawElements(
                             gl::GL_TRIANGLES,
@@ -1082,11 +1540,11 @@ impl GpuDeferred {
             gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
 
             self.geometry.bind();
-            self.geometry.set_uniform_1i("u_albedo_map", 0);
-            self.geometry.set_uniform_1i("u_normal_map", 1);
-            self.geometry.set_uniform_1i("u_surface_map", 2);
-            self.geometry
-                .set_uniform_1i("u_bone_texture", BONE_TEXTURE_UNIT as i32);
+            let geometry = &self.geometry_uniforms;
+            geometry.albedo_map.set_1i(0);
+            geometry.normal_map.set_1i(1);
+            geometry.surface_map.set_1i(2);
+            geometry.bone_texture.set_1i(BONE_TEXTURE_UNIT as i32);
             bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
             let mut bone_palette: Vec<f32> = Vec::new();
             for object in objects {
@@ -1094,10 +1552,9 @@ impl GpuDeferred {
                     continue;
                 }
                 let mvp = view_projection * object.model;
-                self.geometry.set_uniform_mat4("u_mvp", &mvp);
-                self.geometry.set_uniform_mat4("u_model", &object.model);
-                self.geometry
-                    .set_uniform_mat4("u_normal_matrix", &normal_matrix(&object.model));
+                geometry.mvp.set_mat4(&mvp);
+                geometry.model.set_mat4(&object.model);
+                geometry.normal_matrix.set_mat4(&normal_matrix(&object.model));
                 let bone_count = match object.bones {
                     Some(bones) if object.bone_count > 0 => {
                         (object.bone_count as usize).min(bones.len())
@@ -1113,14 +1570,16 @@ impl GpuDeferred {
                 } else {
                     MAX_GPU_BONES
                 });
-                self.geometry
-                    .set_uniform_1i("u_is_skinned", i32::from(bone_count > 0));
-                self.geometry
-                    .set_uniform_1i("u_use_bone_texture", i32::from(use_bone_texture));
+                geometry.is_skinned.set_1i(i32::from(bone_count > 0));
+                geometry
+                    .use_bone_texture
+                    .set_1i(i32::from(use_bone_texture));
                 if bone_count > 0 {
                     let bones = &object.bones.unwrap_or(&[])[..bone_count];
+                    // One scratch buffer for both upload paths: the uniform
+                    // array and the palette texture share the same layout.
+                    pack_bone_palette_into(bones, &mut bone_palette);
                     if use_bone_texture {
-                        let palette = bone_palette_texels(bones);
                         bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
                         gl::glTexSubImage2D(
                             gl::GL_TEXTURE_2D,
@@ -1131,29 +1590,18 @@ impl GpuDeferred {
                             bone_count as i32,
                             gl::GL_RGBA,
                             GL_FLOAT,
-                            palette.as_ptr() as *const _,
+                            bone_palette.as_ptr() as *const _,
                         );
                     } else {
-                        bone_palette.clear();
-                        for matrix in bones {
-                            bone_palette.extend_from_slice(&matrix.m);
-                        }
-                        self.geometry.set_uniform_matrix4fv_array(
-                            "u_bones[0]",
-                            &bone_palette,
-                            bone_count as i32,
-                        );
+                        geometry.bones.set_mat4_array(&bone_palette, bone_count as i32);
                     }
                 }
                 let material = object.material;
-                self.geometry
-                    .set_uniform_1i("u_has_albedo", i32::from(material.albedo != 0));
-                self.geometry
-                    .set_uniform_1i("u_has_normal", i32::from(material.normal != 0));
-                self.geometry
-                    .set_uniform_1i("u_has_surface", i32::from(material.surface != 0));
-                self.geometry.set_uniform_1f("u_roughness", material.roughness);
-                self.geometry.set_uniform_1f("u_metallic", material.metallic);
+                geometry.has_albedo.set_1i(i32::from(material.albedo != 0));
+                geometry.has_normal.set_1i(i32::from(material.normal != 0));
+                geometry.has_surface.set_1i(i32::from(material.surface != 0));
+                geometry.roughness.set_1f(material.roughness);
+                geometry.metallic.set_1f(material.metallic);
                 bind_unit(0, material.albedo);
                 bind_unit(1, material.normal);
                 bind_unit(2, material.surface);
@@ -1175,117 +1623,105 @@ impl GpuDeferred {
             gl::glClear(gl::GL_COLOR_BUFFER_BIT);
 
             self.lighting_program.bind();
+            let lighting_uniforms = &self.lighting_uniforms;
             bind_unit(0, self.albedo);
             bind_unit(1, self.normal);
             bind_unit(2, self.position);
-            self.lighting_program.set_uniform_1i("u_albedo", 0);
-            self.lighting_program.set_uniform_1i("u_normal", 1);
-            self.lighting_program.set_uniform_1i("u_position", 2);
+            lighting_uniforms.albedo.set_1i(0);
+            lighting_uniforms.normal.set_1i(1);
+            lighting_uniforms.position.set_1i(2);
             bind_unit(3, self.shadow_depth);
-            self.lighting_program.set_uniform_1i("u_shadow_map", 3);
-            self.lighting_program
-                .set_uniform_mat4("u_light_view_proj", &light_view_projection);
-            self.lighting_program.set_uniform_1f("u_shadow_bias", 0.0025);
-            self.lighting_program.set_uniform_2f(
-                "u_inv_resolution",
+            lighting_uniforms.shadow_map.set_1i(3);
+            lighting_uniforms
+                .light_view_proj
+                .set_mat4(&light_view_projection);
+            lighting_uniforms.shadow_bias.set_1f(lighting.shadow_bias);
+            lighting_uniforms.inv_resolution.set_2f(
                 1.0 / self.width as f32,
                 1.0 / self.height as f32,
             );
-            self.lighting_program.set_uniform_2f(
-                "u_shadow_inv_size",
+            lighting_uniforms.shadow_inv_size.set_2f(
                 1.0 / self.shadow_size as f32,
                 1.0 / self.shadow_size as f32,
             );
-            self.lighting_program
-                .set_uniform_3f("u_light_dir", light_direction.x, light_direction.y, light_direction.z);
-            self.lighting_program
-                .set_uniform_3f("u_light_color", light_color.x, light_color.y, light_color.z);
-            self.lighting_program.set_uniform_3f("u_eye", eye.x, eye.y, eye.z);
-            self.lighting_program
-                .set_uniform_3f("u_background", background.x, background.y, background.z);
-            self.lighting_program
-                .set_uniform_3f("u_fog_color", fog_color.x, fog_color.y, fog_color.z);
-            self.lighting_program.set_uniform_1f("u_fog_density", fog_density);
-            self.lighting_program
-                .set_uniform_1i("u_num_point_lights", point_lights.len().min(4) as i32);
-            for (index, light) in point_lights.iter().take(4).enumerate() {
-                self.lighting_program.set_uniform_3f(
-                    &format!("u_point_light_pos[{index}]"),
-                    light.position.x,
-                    light.position.y,
-                    light.position.z,
-                );
-                self.lighting_program.set_uniform_3f(
-                    &format!("u_point_light_color[{index}]"),
-                    light.color.x,
-                    light.color.y,
-                    light.color.z,
-                );
-                self.lighting_program.set_uniform_1f(
-                    &format!("u_point_light_intensity[{index}]"),
-                    light.intensity,
-                );
-                self.lighting_program.set_uniform_1f(
-                    &format!("u_point_light_radius[{index}]"),
-                    light.radius,
-                );
+            lighting_uniforms
+                .light_dir
+                .set_3f(light_direction.x, light_direction.y, light_direction.z);
+            lighting_uniforms
+                .light_color
+                .set_3f(light_color.x, light_color.y, light_color.z);
+            lighting_uniforms.eye.set_3f(eye.x, eye.y, eye.z);
+            lighting_uniforms
+                .background
+                .set_3f(background.x, background.y, background.z);
+            lighting_uniforms
+                .fog_color
+                .set_3f(fog_color.x, fog_color.y, fog_color.z);
+            lighting_uniforms.fog_density.set_1f(fog_density);
+            lighting_uniforms
+                .num_point_lights
+                .set_1i(point_lights.len().min(MAX_POINT_LIGHTS) as i32);
+            for (index, light) in point_lights.iter().take(MAX_POINT_LIGHTS).enumerate() {
+                let uniforms = &lighting_uniforms.point_lights[index];
+                uniforms
+                    .position
+                    .set_3f(light.position.x, light.position.y, light.position.z);
+                uniforms
+                    .color
+                    .set_3f(light.color.x, light.color.y, light.color.z);
+                uniforms.intensity.set_1f(light.intensity);
+                uniforms.radius.set_1f(light.radius);
             }
-            self.lighting_program
-                .set_uniform_1i("u_num_spot_lights", spot_lights.len().min(4) as i32);
-            for (index, light) in spot_lights.iter().take(4).enumerate() {
-                self.lighting_program.set_uniform_3f(
-                    &format!("u_spot_light_pos[{index}]"),
-                    light.position.x,
-                    light.position.y,
-                    light.position.z,
-                );
-                self.lighting_program.set_uniform_3f(
-                    &format!("u_spot_light_dir[{index}]"),
-                    light.direction.x,
-                    light.direction.y,
-                    light.direction.z,
-                );
-                self.lighting_program.set_uniform_3f(
-                    &format!("u_spot_light_color[{index}]"),
-                    light.color.x,
-                    light.color.y,
-                    light.color.z,
-                );
-                self.lighting_program.set_uniform_1f(
-                    &format!("u_spot_light_intensity[{index}]"),
-                    light.intensity,
-                );
-                self.lighting_program.set_uniform_1f(
-                    &format!("u_spot_light_radius[{index}]"),
-                    light.radius,
-                );
-                self.lighting_program.set_uniform_1f(
-                    &format!("u_spot_light_inner[{index}]"),
-                    light.inner_cone_cosine,
-                );
-                self.lighting_program.set_uniform_1f(
-                    &format!("u_spot_light_outer[{index}]"),
-                    light.outer_cone_cosine,
-                );
+            lighting_uniforms
+                .num_spot_lights
+                .set_1i(spot_lights.len().min(MAX_SPOT_LIGHTS) as i32);
+            for (index, light) in spot_lights.iter().take(MAX_SPOT_LIGHTS).enumerate() {
+                let uniforms = &lighting_uniforms.spot_lights[index];
+                uniforms
+                    .position
+                    .set_3f(light.position.x, light.position.y, light.position.z);
+                uniforms
+                    .direction
+                    .set_3f(light.direction.x, light.direction.y, light.direction.z);
+                uniforms
+                    .color
+                    .set_3f(light.color.x, light.color.y, light.color.z);
+                uniforms.intensity.set_1f(light.intensity);
+                uniforms.radius.set_1f(light.radius);
+                uniforms.inner.set_1f(light.inner_cone_cosine);
+                uniforms.outer.set_1f(light.outer_cone_cosine);
             }
-            if let Some(spot_view_projection) = spot_view_projection {
+            lighting_uniforms
+                .spot_shadow_index
+                .set_1i(spot_shadow_index.map_or(-1, |index| index as i32));
+            if let (Some(index), Some(spot_view_projection)) = (spot_shadow_index, spot_view_projection) {
                 bind_unit(4, self.spot_shadow_depth);
-                self.lighting_program.set_uniform_1i("u_spot_shadow_map", 4);
-                self.lighting_program
-                    .set_uniform_mat4("u_spot_light_vp", &spot_view_projection);
-                self.lighting_program.set_uniform_1f("u_spot_shadow_bias", 0.005);
-                self.lighting_program.set_uniform_2f(
-                    "u_spot_shadow_inv_size",
+                lighting_uniforms.spot_shadow_map.set_1i(4);
+                lighting_uniforms
+                    .spot_light_vp
+                    .set_mat4(&spot_view_projection);
+                lighting_uniforms.spot_shadow_bias.set_1f(
+                    lighting
+                        .spot_shadow_bias
+                        .get(index)
+                        .copied()
+                        .unwrap_or(lighting.shadow_bias),
+                );
+                lighting_uniforms.spot_shadow_inv_size.set_2f(
                     1.0 / self.spot_shadow_size as f32,
                     1.0 / self.spot_shadow_size as f32,
                 );
             }
-            if let Some(point) = point_lights.iter().find(|light| light.cast_shadows) {
-                bind_unit(5, self.point_shadow_cube);
-                self.lighting_program.set_uniform_1i("u_point_shadow_cube", 5);
-                self.lighting_program.set_uniform_1i("u_point_shadow_enabled", 1);
-                self.lighting_program.set_uniform_3f(
-                    "u_point_shadow_pos",
+            lighting_uniforms
+                .point_shadow_index
+                .set_1i(point_shadow_index.map_or(-1, |index| index as i32));
+            if let Some(index) = point_shadow_index {
+                let point = point_lights[index];
+                // A cube map must be bound to GL_TEXTURE_CUBE_MAP; binding it
+                // as a 2D texture leaves the sampler reading unit 0's 2D target.
+                bind_cube_unit(5, self.point_shadow_cube);
+                lighting_uniforms.point_shadow_cube.set_1i(5);
+                lighting_uniforms.point_shadow_pos.set_3f(
                     point.position.x,
                     point.position.y,
                     point.position.z,
@@ -1293,15 +1729,27 @@ impl GpuDeferred {
                 let faces =
                     cube_face_view_projections(point.position, 0.1, point.radius.max(1.0));
                 for (face, matrix) in faces.iter().enumerate() {
-                    self.lighting_program
-                        .set_uniform_mat4(&format!("u_point_shadow_faces[{face}]"), matrix);
+                    lighting_uniforms.point_shadow_faces[face].set_mat4(matrix);
                 }
-                self.lighting_program.set_uniform_1f("u_point_shadow_bias", 0.005);
-            } else {
-                self.lighting_program.set_uniform_1i("u_point_shadow_enabled", 0);
+                lighting_uniforms.point_shadow_bias.set_1f(
+                    lighting
+                        .point_shadow_bias
+                        .get(index)
+                        .copied()
+                        .unwrap_or(lighting.shadow_bias),
+                );
             }
             draw_quad(&self.quad);
             stage("lighting");
+
+            // -- Temporal resolve (optional) --
+            let color_source = if taa_active {
+                let resolved = self.resolve_taa(&view_projection);
+                stage("taa");
+                resolved
+            } else {
+                self.lighting
+            };
 
             // -- Bloom: bright pass + downsample --
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_half_framebuffer);
@@ -1309,8 +1757,8 @@ impl GpuDeferred {
             gl::glClearColor(0.0, 0.0, 0.0, 1.0);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT);
             self.bright_program.bind();
-            bind_unit(0, self.lighting);
-            self.bright_program.set_uniform_1i("u_source", 0);
+            bind_unit(0, color_source);
+            self.bright_source.set_1i(0);
             draw_quad(&self.quad);
 
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_quarter_framebuffer);
@@ -1318,9 +1766,8 @@ impl GpuDeferred {
             gl::glClear(gl::GL_COLOR_BUFFER_BIT);
             self.downsample_program.bind();
             bind_unit(0, self.bloom_half);
-            self.downsample_program.set_uniform_1i("u_source", 0);
-            self.downsample_program.set_uniform_2f(
-                "u_texel",
+            self.downsample_source.set_1i(0);
+            self.downsample_texel.set_2f(
                 2.0 / self.width as f32,
                 2.0 / self.height as f32,
             );
@@ -1332,12 +1779,12 @@ impl GpuDeferred {
             gl::glViewport(0, 0, self.width, self.height);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT);
             self.post.bind();
-            bind_unit(0, self.lighting);
+            bind_unit(0, color_source);
             bind_unit(1, self.bloom_half);
             bind_unit(2, self.bloom_quarter);
-            self.post.set_uniform_1i("u_hdr", 0);
-            self.post.set_uniform_1i("u_bloom_half", 1);
-            self.post.set_uniform_1i("u_bloom_quarter", 2);
+            self.post_hdr.set_1i(0);
+            self.post_bloom_half.set_1i(1);
+            self.post_bloom_quarter.set_1i(2);
             draw_quad(&self.quad);
             stage("post");
 
@@ -1362,9 +1809,8 @@ impl GpuDeferred {
             gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
             self.fxaa_program.bind();
             bind_unit(0, self.ldr);
-            self.fxaa_program.set_uniform_1i("u_source", 0);
-            self.fxaa_program.set_uniform_2f(
-                "u_inv_resolution",
+            self.fxaa_source.set_1i(0);
+            self.fxaa_inv_resolution.set_2f(
                 1.0 / self.width as f32,
                 1.0 / self.height as f32,
             );
@@ -1374,6 +1820,46 @@ impl GpuDeferred {
             gl::glDepthFunc(gl::GL_LEQUAL);
             stage("fxaa");
         }
+    }
+
+    /// Resolves the lighting target against the TAA history and returns the
+    /// texture holding the resolved frame. The history target ping-pongs, so
+    /// the returned texture becomes the history of the next frame.
+    fn resolve_taa(&self, view_projection: &Mat4) -> u32 {
+        let history = self.taa_history.get();
+        let target = 1 - history;
+        let has_history = self.taa_has_history.get();
+        unsafe {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.taa_framebuffers[target]);
+            gl::glViewport(0, 0, self.width, self.height);
+            gl::glDisable(gl::GL_DEPTH_TEST);
+            gl::glDisable(gl::GL_BLEND);
+            gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+            self.taa_program.bind();
+            let uniforms = &self.taa_uniforms;
+            bind_unit(0, self.lighting);
+            bind_unit(1, self.taa_textures[history]);
+            bind_unit(2, self.position);
+            uniforms.current.set_1i(0);
+            uniforms.history.set_1i(1);
+            uniforms.position.set_1i(2);
+            let previous = self.taa_prev_view_projection.get();
+            uniforms.prev_view_proj.set_mat4(&previous);
+            uniforms.inv_resolution.set_2f(
+                1.0 / self.width as f32,
+                1.0 / self.height as f32,
+            );
+            uniforms.history_weight.set_1f(
+                if has_history { TAA_HISTORY_WEIGHT } else { 0.0 },
+            );
+            draw_quad(&self.quad);
+        }
+        self.taa_history.set(target);
+        self.taa_has_history.set(true);
+        self.taa_prev_view_projection.set(*view_projection);
+        self.taa_frame.set(self.taa_frame.get().wrapping_add(1));
+        self.taa_textures[target]
     }
 
     /// Reads the HDR lighting target as top-down RGBA rows.
@@ -1573,6 +2059,97 @@ pub fn cube_face_view_projections(position: Vec3, near: f32, far: f32) -> [Mat4;
         out[face] = projection * view;
     }
     out
+}
+
+/// Index of the point light that owns the single cube shadow map, if any.
+pub fn point_shadow_light_index(lights: &[GpuPointLight]) -> Option<usize> {
+    lights.iter().position(|light| light.cast_shadows)
+}
+
+/// Index of the spot light that owns the single spot shadow map, if any.
+pub fn spot_shadow_light_index(lights: &[GpuSpotLight], casters: &[bool]) -> Option<usize> {
+    (0..lights.len()).find(|index| casters.get(*index).copied().unwrap_or(false))
+}
+
+/// Radical inverse of `index` in `base`: the Halton low-discrepancy sample.
+pub fn halton(index: u32, base: u32) -> f32 {
+    let mut index = index;
+    let mut fraction = 1.0;
+    let mut result = 0.0;
+    while index > 0 {
+        fraction /= base as f32;
+        result += fraction * (index % base) as f32;
+        index /= base;
+    }
+    result
+}
+
+/// Sub-pixel TAA jitter in pixels for `frame`, centred on zero.
+///
+/// Two Halton sequences (bases 2 and 3) decorrelate the axis offsets; the
+/// `- 0.5` centres each sample in `[-0.5, 0.5)`, so the jitter never moves a
+/// sample more than half a pixel.
+pub fn taa_jitter(frame: u32) -> Vec2 {
+    let sample = frame % TAA_JITTER_FRAMES + 1;
+    Vec2::new(halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
+}
+
+/// Applies a pixel-space jitter to a projection matrix.
+///
+/// The offset is expressed in NDC and scaled by the projection's `w` row, so
+/// `clip.x += jitter.x * clip.w` holds for perspective and orthographic
+/// projections alike (a constant NDC shift at every depth).
+pub fn jittered_projection(projection: &Mat4, jitter: Vec2, width: i32, height: i32) -> Mat4 {
+    let mut out = *projection;
+    if width <= 0 || height <= 0 {
+        return out;
+    }
+    let ndc = Vec2::new(
+        jitter.x * 2.0 / width as f32,
+        jitter.y * 2.0 / height as f32,
+    );
+    for column in 0..4 {
+        let w = projection.m[column * 4 + 3];
+        out.m[column * 4] += ndc.x * w;
+        out.m[column * 4 + 1] += ndc.y * w;
+    }
+    out
+}
+
+/// Projects a world point into the previous frame's UV space, mirroring the
+/// TAA resolve shader. Returns `None` behind the camera or outside the view.
+pub fn reproject_previous(prev_view_projection: &Mat4, world: Vec3) -> Option<Vec2> {
+    let clip = *prev_view_projection * Vec4::new(world.x, world.y, world.z, 1.0);
+    if clip.w <= 0.0 {
+        return None;
+    }
+    let uv = Vec2::new(
+        clip.x / clip.w * 0.5 + 0.5,
+        clip.y / clip.w * 0.5 + 0.5,
+    );
+    if !(0.0..=1.0).contains(&uv.x) || !(0.0..=1.0).contains(&uv.y) {
+        return None;
+    }
+    Some(uv)
+}
+
+/// Clamps a history colour to the current frame's neighbourhood box.
+pub fn clamp_history(history: Vec3, minimum: Vec3, maximum: Vec3) -> Vec3 {
+    Vec3::new(
+        history.x.clamp(minimum.x, maximum.x),
+        history.y.clamp(minimum.y, maximum.y),
+        history.z.clamp(minimum.z, maximum.z),
+    )
+}
+
+/// CPU mirror of the lighting shader's point-light attenuation: squared
+/// distance falloff scaled by the light's shadow factor.
+pub fn point_light_attenuation(distance: f32, radius: f32, shadow: f32) -> f32 {
+    if radius <= 0.0 || distance >= radius {
+        return 0.0;
+    }
+    let falloff = (1.0 - distance / radius).max(0.0);
+    falloff * falloff * shadow
 }
 
 /// Deletes partially created GL objects when [`GpuDeferred::new`] fails.
@@ -1790,6 +2367,385 @@ mod tests {
         let clamped = skin_position(&bones[..MAX_GPU_BONES], [3, 42, 63, 63], weights, position);
         assert!((clamped - reference).length() > 1.0e-1);
     }
+
+    #[test]
+    fn pack_into_matches_the_allocating_bone_palette() {
+        let bones = synthetic_bones(80);
+        let mut scratch = vec![7.0f32; 3];
+        pack_bone_palette_into(&bones, &mut scratch);
+        assert_eq!(scratch, bone_palette_texels(&bones));
+        // Reusing the buffer clears the previous, longer contents.
+        pack_bone_palette_into(&bones[..5], &mut scratch);
+        assert_eq!(scratch.len(), 5 * 16);
+        assert_eq!(scratch, bone_palette_texels(&bones[..5]));
+    }
+
+    #[test]
+    fn taa_jitter_stays_sub_pixel_and_deterministic() {
+        let first: Vec<Vec2> = (0..TAA_JITTER_FRAMES).map(taa_jitter).collect();
+        let second: Vec<Vec2> = (0..TAA_JITTER_FRAMES).map(taa_jitter).collect();
+        assert_eq!(first, second, "the jitter sequence must be deterministic");
+        for (frame, jitter) in first.iter().enumerate() {
+            assert!(
+                jitter.x.abs() <= 0.5 && jitter.y.abs() <= 0.5,
+                "frame {frame} jitters more than half a pixel: {jitter:?}"
+            );
+            assert!(
+                jitter.x != 0.0 || jitter.y != 0.0,
+                "frame {frame} repeats the centre sample"
+            );
+        }
+        // Both axes move in both directions, and every sample is distinct.
+        assert!(first.iter().any(|j| j.x > 0.0) && first.iter().any(|j| j.x < 0.0));
+        assert!(first.iter().any(|j| j.y > 0.0) && first.iter().any(|j| j.y < 0.0));
+        for i in 0..first.len() {
+            for j in i + 1..first.len() {
+                assert_ne!(first[i], first[j], "frames {i} and {j} share a sample");
+            }
+        }
+        // The sequence is periodic.
+        assert_eq!(taa_jitter(0), taa_jitter(TAA_JITTER_FRAMES));
+        // Halton radical inverses stay in [0, 1).
+        for index in 0..64 {
+            for base in [2, 3] {
+                let value = halton(index, base);
+                assert!((0.0..1.0).contains(&value), "halton({index}, {base}) = {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn taa_jitter_shifts_the_projection_by_sub_pixel_amounts() {
+        fn ndc(matrix: &Mat4, point: Vec3) -> Vec2 {
+            let clip = *matrix * Vec4::new(point.x, point.y, point.z, 1.0);
+            Vec2::new(clip.x / clip.w, clip.y / clip.w)
+        }
+        let jitter = Vec2::new(0.25, -0.5);
+        let expected = Vec2::new(jitter.x * 2.0 / 800.0, jitter.y * 2.0 / 600.0);
+        for projection in [
+            Mat4::perspective(60f32.to_radians(), 4.0 / 3.0, 0.1, 100.0),
+            Mat4::orthographic(-5.0, 5.0, -5.0, 5.0, 0.1, 100.0),
+        ] {
+            let jittered = jittered_projection(&projection, jitter, 800, 600);
+            // The NDC shift is constant across depths for both projection
+            // kinds (the offset scales with clip.w).
+            for point in [Vec3::new(0.3, -0.2, -2.0), Vec3::new(-1.0, 0.5, -7.0)] {
+                let plain = ndc(&projection, point);
+                let shifted = ndc(&jittered, point);
+                assert!((shifted.x - plain.x - expected.x).abs() < 1.0e-5);
+                assert!((shifted.y - plain.y - expected.y).abs() < 1.0e-5);
+            }
+            // Zero jitter is the identity.
+            assert_eq!(jittered_projection(&projection, Vec2::ZERO, 800, 600), projection);
+        }
+    }
+
+    #[test]
+    fn taa_reprojects_a_synthetic_frame() {
+        let eye = Vec3::new(0.0, 0.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.5, 0.1, 100.0);
+        let previous = jittered_projection(&projection, taa_jitter(3), 320, 240) * view;
+        let current = jittered_projection(&projection, taa_jitter(4), 320, 240) * view;
+        let world = Vec3::new(0.4, -0.2, 0.0);
+
+        // Reprojection returns exactly where the previous frame drew the point.
+        let clip = previous * Vec4::new(world.x, world.y, world.z, 1.0);
+        let expected = Vec2::new(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5);
+        let reprojected = reproject_previous(&previous, world).expect("visible point");
+        assert!((reprojected.x - expected.x).abs() < 1.0e-5);
+        assert!((reprojected.y - expected.y).abs() < 1.0e-5);
+
+        // The jitter moves it relative to the unjittered frame, which is the
+        // whole point of jittered reprojection.
+        let unjittered = reproject_previous(&(projection * view), world).unwrap();
+        assert!(
+            (reprojected.x - unjittered.x).abs() > 1.0e-5
+                || (reprojected.y - unjittered.y).abs() > 1.0e-5
+        );
+        // The current frame's own projection is also in front of the camera.
+        assert!(reproject_previous(&current, world).is_some());
+
+        // Behind the camera and outside the frustum have no history.
+        assert!(reproject_previous(&previous, Vec3::new(0.0, 0.0, 20.0)).is_none());
+        assert!(reproject_previous(&previous, Vec3::new(500.0, 0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn taa_history_is_clamped_to_the_current_neighbourhood() {
+        let minimum = Vec3::new(0.1, 0.2, 0.3);
+        let maximum = Vec3::new(0.5, 0.6, 0.7);
+        // Ghosted history outside the box snaps to its nearest edge.
+        assert_eq!(
+            clamp_history(Vec3::new(0.9, 0.0, 0.4), minimum, maximum),
+            Vec3::new(0.5, 0.2, 0.4)
+        );
+        // In-range history passes through untouched.
+        let inside = Vec3::new(0.2, 0.3, 0.4);
+        assert_eq!(clamp_history(inside, minimum, maximum), inside);
+    }
+
+    #[test]
+    fn light_direction_selects_the_face_that_contains_it() {
+        let light = Vec3::new(-3.0, 2.0, 1.0);
+        let faces = cube_face_view_projections(light, 0.1, 50.0);
+        let probes = [
+            Vec3::new(1.0, 0.2, -0.1),
+            Vec3::new(-0.9, 0.1, 0.2),
+            Vec3::new(0.1, 0.8, 0.1),
+            Vec3::new(0.2, -0.7, 0.3),
+            Vec3::new(0.1, 0.2, 0.9),
+            Vec3::new(-0.2, 0.1, -0.8),
+            Vec3::new(0.5, -0.4, 0.2),
+        ];
+        for direction in probes {
+            let direction = direction.normalize();
+            let face = cube_face_for_direction(direction);
+            let point = light + direction * 4.0;
+            let clip = faces[face] * Vec4::new(point.x, point.y, point.z, 1.0);
+            assert!(clip.w > 0.0, "face {face} is behind the light");
+            let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+            assert!(
+                ndc.x.abs() <= 1.0 + 1.0e-4 && ndc.y.abs() <= 1.0 + 1.0e-4,
+                "direction {direction:?} falls outside face {face}: {ndc:?}"
+            );
+            assert!((-1.0..=1.0).contains(&ndc.z), "depth out of range: {ndc:?}");
+        }
+    }
+
+    fn point_light(position: Vec3, radius: f32, cast_shadows: bool) -> GpuPointLight {
+        GpuPointLight {
+            position,
+            color: Vec3::ONE,
+            intensity: 1.0,
+            radius,
+            cast_shadows,
+        }
+    }
+
+    fn spot_light(position: Vec3) -> GpuSpotLight {
+        GpuSpotLight {
+            position,
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 1.0,
+            radius: 10.0,
+            inner_cone_cosine: 20f32.to_radians().cos(),
+            outer_cone_cosine: 35f32.to_radians().cos(),
+        }
+    }
+
+    #[test]
+    fn every_point_light_keeps_its_own_attenuation_with_shadows() {
+        let lights = [
+            point_light(Vec3::new(0.0, 2.0, 0.0), 10.0, false),
+            point_light(Vec3::new(5.0, 2.0, 0.0), 10.0, true),
+            point_light(Vec3::new(0.0, 2.0, 5.0), 8.0, true),
+        ];
+        // The single cube map belongs to the first casting light, not to i == 0.
+        let selected = point_shadow_light_index(&lights);
+        assert_eq!(selected, Some(1));
+
+        let world = Vec3::ZERO;
+        let distances: Vec<f32> = lights
+            .iter()
+            .map(|light| (light.position - world).length())
+            .collect();
+        // Occluding the selected light zeroes only its attenuation; the other
+        // lights keep their own squared falloff.
+        let attenuated: Vec<f32> = lights
+            .iter()
+            .enumerate()
+            .map(|(index, light)| {
+                let shadow = if Some(index) == selected { 0.0 } else { 1.0 };
+                point_light_attenuation(distances[index], light.radius, shadow)
+            })
+            .collect();
+        assert_eq!(attenuated[1], 0.0);
+        assert!(attenuated[0] > 0.0);
+        assert!(attenuated[2] > 0.0);
+        // With the occluder removed every light is lit again.
+        let unshadowed: Vec<f32> = lights
+            .iter()
+            .enumerate()
+            .map(|(index, light)| {
+                point_light_attenuation(distances[index], light.radius, 1.0)
+            })
+            .collect();
+        assert!(unshadowed.iter().all(|value| *value > 0.0));
+
+        // Squared falloff and the radius cut-off.
+        assert!((point_light_attenuation(2.0, 10.0, 1.0) - 0.64).abs() < 1.0e-6);
+        assert_eq!(point_light_attenuation(10.0, 10.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn spot_shadow_map_belongs_to_the_first_casting_spot_light() {
+        let lights = [
+            spot_light(Vec3::new(0.0, 5.0, 0.0)),
+            spot_light(Vec3::new(2.0, 5.0, 0.0)),
+            spot_light(Vec3::new(4.0, 5.0, 0.0)),
+        ];
+        assert_eq!(spot_shadow_light_index(&lights, &[false, true, true]), Some(1));
+        assert_eq!(spot_shadow_light_index(&lights, &[false]), None);
+        assert_eq!(spot_shadow_light_index(&lights, &[]), None);
+        assert_eq!(spot_shadow_light_index(&[], &[true]), None);
+    }
+
+    /// End-to-end check that the jittered projection, history ping-pong and
+    /// resolve shader run without a GL error and keep producing a frame.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn taa_resolves_jittered_frames() {
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render TAA probe".to_string(),
+            width: 64,
+            height: 64,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(64, 64).expect("GPU deferred pipeline");
+
+        let vertices = [
+            Vertex::new(Vec3::new(-12.0, -1.0, -12.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(12.0, -1.0, -12.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(12.0, -1.0, 12.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(-12.0, -1.0, 12.0)).with_normal(Vec3::UP),
+        ];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        let objects = [GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model: Mat4::IDENTITY,
+            material: GpuMaterial::flat(0.8, 0.0),
+            bones: None,
+            bone_count: 0,
+        }];
+        let eye = Vec3::new(0.0, 2.5, 8.0);
+        let view = Mat4::look_at(eye, Vec3::new(0.0, -1.0, 0.0), Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let lighting =
+            GpuLighting::new(Vec3::new(0.0, -1.0, 0.0), Vec3::ONE, eye, Vec3::ZERO);
+
+        assert!(!gpu.taa_enabled(), "TAA must be opt-in for the parity harness");
+        gpu.set_taa_enabled(true);
+        assert!(gpu.taa_enabled());
+        for frame in 0..6 {
+            gpu.render(&objects, &view, &projection, &lighting);
+            gpu.finish();
+            let pixel = gpu.read_pixel(32, 32);
+            assert!(
+                pixel.iter().any(|channel| *channel != 0),
+                "TAA frame {frame} is black"
+            );
+        }
+        // Disabling drops the history; enabling again restarts the sequence.
+        gpu.set_taa_enabled(false);
+        assert!(!gpu.taa_enabled());
+        gpu.set_taa_enabled(true);
+        gpu.render(&objects, &view, &projection, &lighting);
+        gpu.finish();
+        let restarted = gpu.read_pixel(32, 32);
+        assert!(restarted.iter().any(|channel| *channel != 0));
+    }
+
+    /// End-to-end check that the lighting shader actually samples the point
+    /// cube map (not just that the shadow pass wrote its colour attachment):
+    /// a blocker between the light and the floor must darken covered pixels.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn lighting_samples_the_point_shadow_cube() {
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render point shadow probe".to_string(),
+            width: 96,
+            height: 96,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(96, 96).expect("GPU deferred pipeline");
+
+        // A large floor lit from above, plus a blocker between light and floor.
+        let floor_vertices = [
+            Vertex::new(Vec3::new(-12.0, -1.0, -12.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(12.0, -1.0, -12.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(12.0, -1.0, 12.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(-12.0, -1.0, 12.0)).with_normal(Vec3::UP),
+        ];
+        let floor_indices = [0u32, 1, 2, 0, 2, 3];
+        let blocker_vertices = [
+            Vertex::new(Vec3::new(-2.0, 1.0, -2.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(2.0, 1.0, -2.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(2.0, 1.0, 2.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(-2.0, 1.0, 2.0)).with_normal(Vec3::UP),
+        ];
+        let blocker_indices = [0u32, 1, 2, 0, 2, 3];
+        let objects = [
+            GpuObject {
+                vertices: &floor_vertices,
+                indices: &floor_indices,
+                model: Mat4::IDENTITY,
+                material: GpuMaterial::flat(0.9, 0.0),
+                bones: None,
+                bone_count: 0,
+            },
+            GpuObject {
+                vertices: &blocker_vertices,
+                indices: &blocker_indices,
+                model: Mat4::IDENTITY,
+                material: GpuMaterial::flat(0.9, 0.0),
+                bones: None,
+                bone_count: 0,
+            },
+        ];
+        let view = Mat4::look_at(
+            Vec3::new(0.0, 2.5, 8.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::UP,
+        );
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let eye = Vec3::new(0.0, 2.5, 8.0);
+        let mut light = point_light(Vec3::new(0.0, 4.0, 0.0), 20.0, false);
+        light.intensity = 4.0;
+
+        let mut render = |cast_shadows: bool| {
+            light.cast_shadows = cast_shadows;
+            let lights = [light];
+            let lighting = GpuLighting {
+                point_lights: &lights,
+                ..GpuLighting::new(Vec3::new(0.0, -1.0, 0.0), Vec3::ZERO, eye, Vec3::ZERO)
+            };
+            gpu.render(&objects, &view, &projection, &lighting);
+            gpu.finish();
+            gpu.read_lighting()
+        };
+        let unshadowed = render(false);
+        let shadowed = render(true);
+
+        let brightness = |pixel: &Vec4| pixel.x + pixel.y + pixel.z;
+        let mut darkened = 0usize;
+        let mut brightened = 0usize;
+        for (before, after) in unshadowed.iter().zip(shadowed.iter()) {
+            if before.w < 0.5 || after.w < 0.5 {
+                continue;
+            }
+            let (lit, occluded) = (brightness(before), brightness(after));
+            if lit > 0.2 && occluded < lit * 0.5 {
+                darkened += 1;
+            }
+            if occluded > lit + 0.05 {
+                brightened += 1;
+            }
+        }
+        assert!(
+            darkened > 0,
+            "the lighting shader never sampled the point shadow cube"
+        );
+        assert_eq!(brightened, 0, "enabling shadows brightened covered pixels");
+    }
 }
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
@@ -1855,6 +2811,8 @@ impl Drop for GpuDeferred {
                 self.bloom_quarter,
                 self.ldr,
                 self.bone_texture,
+                self.taa_textures[0],
+                self.taa_textures[1],
             ] {
                 gl::glDeleteTextures(1, &texture);
             }
@@ -1867,6 +2825,8 @@ impl Drop for GpuDeferred {
                 self.bloom_half_framebuffer,
                 self.bloom_quarter_framebuffer,
                 self.ldr_framebuffer,
+                self.taa_framebuffers[0],
+                self.taa_framebuffers[1],
             ] {
                 gl::glDeleteFramebuffers(1, &framebuffer);
             }
@@ -1983,23 +2943,38 @@ fn create_bone_texture() -> u32 {
     }
 }
 
-/// Packs a bone palette into the bone texture layout read by the vertex
-/// shader with `texelFetch(u_bone_texture, ivec2(column, bone), 0)`.
+/// Packs a bone palette into `out` in the bone texture layout read by the
+/// vertex shader with `texelFetch(u_bone_texture, ivec2(column, bone), 0)`.
 ///
 /// [`Mat4`] stores its columns contiguously, so each bone's 16 floats are
 /// exactly its four column texels and the flattened palette is already the
-/// texel stream in (column, bone) order.
-pub fn bone_palette_texels(bones: &[Mat4]) -> Vec<f32> {
-    let mut texels = Vec::with_capacity(bones.len() * 16);
+/// texel stream in (column, bone) order. Reuses the caller's buffer so the
+/// large-palette path allocates nothing per draw.
+pub fn pack_bone_palette_into(bones: &[Mat4], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(bones.len() * 16);
     for bone in bones {
-        texels.extend_from_slice(&bone.m);
+        out.extend_from_slice(&bone.m);
     }
+}
+
+/// Allocating wrapper around [`pack_bone_palette_into`].
+pub fn bone_palette_texels(bones: &[Mat4]) -> Vec<f32> {
+    let mut texels = Vec::new();
+    pack_bone_palette_into(bones, &mut texels);
     texels
 }
 
 unsafe fn bind_unit(unit: u32, texture: u32) {
     gl::glActiveTexture(GL_TEXTURE0 + unit);
     gl::glBindTexture(gl::GL_TEXTURE_2D, texture);
+}
+
+/// Binds a cube map to `unit`; cube samplers read `GL_TEXTURE_CUBE_MAP`, not
+/// the 2D target [`bind_unit`] sets.
+unsafe fn bind_cube_unit(unit: u32, texture: u32) {
+    gl::glActiveTexture(GL_TEXTURE0 + unit);
+    gl::glBindTexture(GL_TEXTURE_CUBE_MAP, texture);
 }
 
 /// Matches the engine's interleaved `Vertex`: position 0, normal 12,
