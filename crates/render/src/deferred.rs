@@ -7,13 +7,25 @@
 //!
 //! Everything is CPU-side and deterministic; the output can be inspected
 //! pixel by pixel, which is what the tests below do.
+//!
+//! # Limitations
+//!
+//! - Skinned meshes render in bind pose: [`RenderObject`] carries no bone
+//!   palette, so the software geometry pass ignores `bone_weights` and
+//!   `bone_indices` (see [`project_vertex`]). The GPU path skins them.
+//! - Particles are not consumed by these passes: only [`RenderObject`]s are
+//!   drawn, and the particle instancing API is data-only from this path's
+//!   point of view.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::RwLock;
 
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::light::{Light, LightType};
-use crate::material::{Material, MaterialProperty};
+use crate::material::{Material, MaterialProperty, Texture};
 use crate::mesh::Vertex;
 use crate::pass::PostProcessEffect;
 use crate::renderer::Renderer;
@@ -232,26 +244,61 @@ impl ShadowMap {
     }
 
     /// PCF shadow test: true when the world point is visible from the light.
+    ///
+    /// Binary `>= 5 of 9` majority, matching the GPU point/spot shaders. The
+    /// directional light uses [`ShadowMap::directional_factor`] instead.
     pub fn is_lit(&self, world: Vec3, bias: f32) -> bool {
         let Some((u, v, depth)) = self.project(world) else {
             return true;
         };
         let x = (u * self.size as f32) as i32;
         let y = (v * self.size as f32) as i32;
+        let last = self.size as i32 - 1;
         let mut lit_samples = 0;
         let mut total = 0;
         for dy in -1..=1 {
             for dx in -1..=1 {
-                let sx = x + dx;
-                let sy = y + dy;
-                let inside = sx >= 0 && sy >= 0 && sx < self.size as i32 && sy < self.size as i32;
-                if !inside || depth - bias <= self.get(sx as u32, sy as u32) {
+                // GL samples the shadow map with CLAMP_TO_EDGE: an
+                // out-of-range tap repeats the border texel.
+                let sx = (x + dx).clamp(0, last) as u32;
+                let sy = (y + dy).clamp(0, last) as u32;
+                if depth - bias <= self.get(sx, sy) {
                     lit_samples += 1;
                 }
                 total += 1;
             }
         }
         lit_samples * 2 >= total
+    }
+
+    /// Fractional 3x3 PCF for the directional light.
+    ///
+    /// Mirrors the GPU directional shader: the nine taps are spaced 1.5
+    /// texels apart and the result is the fraction that passed the depth
+    /// test (`lit / 9`), so penumbrae are soft instead of binary. Taps clamp
+    /// to the edge texel like `GL_CLAMP_TO_EDGE`.
+    pub fn directional_factor(&self, world: Vec3, bias: f32) -> f32 {
+        let Some((u, v, depth)) = self.project(world) else {
+            return 1.0;
+        };
+        let size = self.size as f32;
+        let x = u * size;
+        let y = v * size;
+        let mut lit = 0.0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let sx = (x + dx as f32 * 1.5)
+                    .floor()
+                    .clamp(0.0, size - 1.0) as u32;
+                let sy = (y + dy as f32 * 1.5)
+                    .floor()
+                    .clamp(0.0, size - 1.0) as u32;
+                if depth - bias <= self.get(sx, sy) {
+                    lit += 1.0;
+                }
+            }
+        }
+        lit / 9.0
     }
 }
 
@@ -288,14 +335,49 @@ impl CubeShadowMap {
         }
     }
 
-    /// PCF shadow test for a world point, using the face its direction selects.
+    /// PCF shadow test for a world point, mirroring the GPU cube shader: nine
+    /// taps offset in direction space by `0.004` along the face
+    /// tangent/bitangent, each compared against the cube depth its direction
+    /// hits, and a `>= 5 of 9` majority.
     pub fn is_lit(&self, world: Vec3, bias: f32) -> bool {
-        let relative = world - self.position;
-        if relative.length() >= self.far {
+        let offset = world - self.position;
+        let distance = offset.length();
+        if distance >= self.far || distance < 1.0e-5 {
             return true;
         }
-        let face = crate::gpu_deferred::cube_face_for_direction(relative);
-        self.faces[face].is_lit(world, bias)
+        let direction = offset / distance;
+        let face = crate::gpu_deferred::cube_face_for_direction(direction);
+        // Fragment depth comes straight from clip space like the shader:
+        // only a `w <= 0` guard, no uv/depth bounds rejection.
+        let clip = self.faces[face].light_view_proj * Vec4::new(world.x, world.y, world.z, 1.0);
+        if clip.w <= 0.0 {
+            return true;
+        }
+        let fragment_depth = (clip.z / clip.w) * 0.5 + 0.5;
+        let helper = if direction.y.abs() > 0.99 {
+            Vec3::new(0.0, 0.0, 1.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let tangent = helper.cross(direction).normalize();
+        let bitangent = direction.cross(tangent);
+        let mut lit = 0;
+        for y in -1..=1 {
+            for x in -1..=1 {
+                let sample_direction =
+                    (direction + (tangent * x as f32 + bitangent * y as f32) * 0.004).normalize();
+                let (sample_face, s, t) = cube_face_uv(sample_direction);
+                let map = &self.faces[sample_face];
+                // CPU face rows are stored top-down (`v = 1 - t`), the flip of
+                // the GL cube-map `t`; sample the same texel `texture()` would.
+                let tx = ((s * map.size as f32) as u32).min(map.size - 1);
+                let ty = (((1.0 - t) * map.size as f32) as u32).min(map.size - 1);
+                if fragment_depth - bias <= map.get(tx, ty) {
+                    lit += 1;
+                }
+            }
+        }
+        lit >= 5
     }
 
     /// Face, texture coordinates and normalised depth of a world point, used
@@ -308,6 +390,33 @@ impl CubeShadowMap {
         let face = crate::gpu_deferred::cube_face_for_direction(relative);
         let (u, v, depth) = self.faces[face].project(world)?;
         Some((face, u, v, depth))
+    }
+}
+
+/// OpenGL cube-map `(face, s, t)` for a direction.
+///
+/// Mirrors the GL `(sc, tc)` table (the same mapping as
+/// [`crate::gpu_deferred::cube_face_axes`]); `s` and `t` are ordinary texture
+/// coordinates in `0..=1`.
+pub fn cube_face_uv(direction: Vec3) -> (usize, f32, f32) {
+    let (x, y, z) = (direction.x, direction.y, direction.z);
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    if ax >= ay && ax >= az {
+        if x >= 0.0 {
+            (0, (-z / ax + 1.0) * 0.5, (-y / ax + 1.0) * 0.5)
+        } else {
+            (1, (z / ax + 1.0) * 0.5, (-y / ax + 1.0) * 0.5)
+        }
+    } else if ay >= az {
+        if y >= 0.0 {
+            (2, (x / ay + 1.0) * 0.5, (z / ay + 1.0) * 0.5)
+        } else {
+            (3, (x / ay + 1.0) * 0.5, (-z / ay + 1.0) * 0.5)
+        }
+    } else if z >= 0.0 {
+        (4, (x / az + 1.0) * 0.5, (-y / az + 1.0) * 0.5)
+    } else {
+        (5, (-x / az + 1.0) * 0.5, (-y / az + 1.0) * 0.5)
     }
 }
 
@@ -399,6 +508,80 @@ where
     });
 }
 
+/// Distance-fog parameters for the deferred lighting pass.
+///
+/// The formula matches the GPU lighting shader exactly:
+/// `fog = 1 - exp(-density * distance)` and
+/// `color = mix(color, fog_color, clamp(fog, 0, 1))`, where `distance` is
+/// `length(world_position - eye)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FogSettings {
+    /// Exponential falloff per world unit; `0` disables fog.
+    pub density: f32,
+    /// Linear HDR color the scene fades into with distance.
+    pub color: Vec3,
+}
+
+impl FogSettings {
+    /// Fog disabled: zero density.
+    pub const NONE: Self = Self {
+        density: 0.0,
+        color: Vec3::ZERO,
+    };
+
+    /// Sanitized constructor: a non-finite or non-positive density disables
+    /// fog, and non-finite color channels fall back to black.
+    pub fn new(density: f32, color: Vec3) -> Self {
+        if !density.is_finite() || density <= 0.0 {
+            return Self::NONE;
+        }
+        Self {
+            density,
+            color: Vec3::new(
+                finite_or(color.x, 0.0),
+                finite_or(color.y, 0.0),
+                finite_or(color.z, 0.0),
+            ),
+        }
+    }
+
+    /// Fraction of the fog color at `distance`, in `0..=1`.
+    ///
+    /// Non-finite density or a NaN distance never produce NaN: they degrade
+    /// to no fog. An infinite distance saturates to full fog.
+    #[inline]
+    pub fn amount(&self, distance: f32) -> f32 {
+        if !self.density.is_finite() || self.density <= 0.0 || distance.is_nan() {
+            return 0.0;
+        }
+        let distance = distance.max(0.0);
+        (1.0 - (-self.density * distance).exp()).clamp(0.0, 1.0)
+    }
+
+    /// Blends `color` towards the fog color for a point at `distance`.
+    #[inline]
+    pub fn apply(&self, color: Vec3, distance: f32) -> Vec3 {
+        let amount = self.amount(distance);
+        if amount <= 0.0 {
+            return color;
+        }
+        // Fields are public, so sanitize here too: a bad channel keeps the
+        // source color instead of poisoning the blend.
+        let target = Vec3::new(
+            finite_or(self.color.x, color.x),
+            finite_or(self.color.y, color.y),
+            finite_or(self.color.z, color.z),
+        );
+        color.lerp(&target, amount)
+    }
+}
+
+impl Default for FogSettings {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// All deferred targets for one renderer, shared by the four passes.
 pub struct DeferredFrame {
     pub width: u32,
@@ -411,6 +594,12 @@ pub struct DeferredFrame {
     pub gbuffer: RwLock<GBuffer>,
     pub lighting: RwLock<RenderTarget>,
     pub post: RwLock<PostTargets>,
+    /// Distance fog applied by [`DeferredFrame::render_lighting`].
+    pub fog: RwLock<FogSettings>,
+    /// CPU-side texture store for material properties that reference a
+    /// texture id (detail, wrinkle and surface maps).
+    pub textures: RwLock<HashMap<u32, Texture>>,
+    next_texture_id: AtomicU32,
 }
 
 impl std::fmt::Debug for DeferredFrame {
@@ -435,7 +624,38 @@ impl DeferredFrame {
             gbuffer: RwLock::new(GBuffer::new(width, height)),
             lighting: RwLock::new(RenderTarget::new(width, height, Vec4::ZERO)),
             post: RwLock::new(PostTargets::new(width, height)),
+            fog: RwLock::new(FogSettings::NONE),
+            textures: RwLock::new(HashMap::new()),
+            next_texture_id: AtomicU32::new(0),
         }
+    }
+
+    /// Registers a texture for material properties that carry a texture id
+    /// (`MaterialProperty::Texture`) and returns its id.
+    pub fn register_texture(&self, texture: Texture) -> u32 {
+        let id = self.next_texture_id.fetch_add(1, Ordering::Relaxed);
+        self.textures.write().insert(id, texture);
+        id
+    }
+
+    /// Clones a registered texture, if the id is live.
+    pub fn get_texture(&self, id: u32) -> Option<Texture> {
+        self.textures.read().get(&id).cloned()
+    }
+
+    /// Sets the distance fog applied by the lighting pass.
+    pub fn set_fog(&self, density: f32, color: Vec3) {
+        *self.fog.write() = FogSettings::new(density, color);
+    }
+
+    /// Current distance-fog settings.
+    pub fn fog(&self) -> FogSettings {
+        *self.fog.read()
+    }
+
+    /// Disables distance fog.
+    pub fn clear_fog(&self) {
+        *self.fog.write() = FogSettings::NONE;
     }
 
     // -- Shadow pass -------------------------------------------------------
@@ -445,22 +665,18 @@ impl DeferredFrame {
         // Copy out only the fields of the lights that own each shadow map; the
         // light list itself is visited by reference, never cloned.
         let (directional_direction, spot_light, point_light) = renderer.with_lights(|lights| {
-            let directional_direction = lights
+            let kept = capped_lights(lights);
+            let directional_direction = kept
                 .iter()
-                .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Directional)
-                .or_else(|| {
-                    lights
-                        .iter()
-                        .find(|l| l.enabled && l.light_type == LightType::Directional)
-                })
+                .find(|l| l.cast_shadows && l.light_type == LightType::Directional)
                 .map(|l| l.direction);
-            let spot_light = lights
+            let spot_light = kept
                 .iter()
-                .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Spot)
+                .find(|l| l.cast_shadows && l.light_type == LightType::Spot)
                 .map(|l| (l.position, l.direction, l.outer_cone_angle, l.range));
-            let point_light = lights
+            let point_light = kept
                 .iter()
-                .find(|l| l.enabled && l.cast_shadows && l.light_type == LightType::Point)
+                .find(|l| l.cast_shadows && l.light_type == LightType::Point)
                 .map(|l| (l.position, l.range));
             (directional_direction, spot_light, point_light)
         });
@@ -560,6 +776,10 @@ impl DeferredFrame {
                 });
             }
         });
+        } else {
+            // No casting directional light: clear the previous frame's map so
+            // stale depths cannot leak into direct `is_lit` reads.
+            self.shadow.write().ensure_size(requested_size);
         }
 
         // Spot-light shadow map: one perspective depth map from the cone apex.
@@ -630,6 +850,11 @@ impl DeferredFrame {
                     raster_depth_triangle(&mut spot_shadow.depth, size, 0, s0, s1, s2, [d0, d1, d2]);
                 }
             });
+        } else {
+            // No casting spot light: clear the previous frame's map.
+            self.spot_shadow
+                .write()
+                .ensure_size(requested_size.clamp(64, 512));
         }
 
         // Point-light cube shadow map: six perspective faces.
@@ -640,6 +865,11 @@ impl DeferredFrame {
             for face in 0..6 {
                 self.rasterize_shadow(renderer, &mut cube.faces[face]);
             }
+        } else {
+            // No casting point light: clear the previous frame's cube.
+            self.point_shadow
+                .write()
+                .ensure_size(requested_size.clamp(64, 256));
         }
     }
 
@@ -716,6 +946,8 @@ impl DeferredFrame {
         let chunk = height.div_ceil(bands);
 
         let gb: &mut GBuffer = &mut gbuffer;
+        let textures = self.textures.read();
+        let textures: &HashMap<u32, Texture> = &textures;
         let depth_parts = gb.depth.depth.chunks_mut(chunk * width);
         let albedo_parts = gb.albedo.pixels.chunks_mut(chunk * width);
         let normal_parts = gb.normal.pixels.chunks_mut(chunk * width);
@@ -732,8 +964,11 @@ impl DeferredFrame {
                 scope.spawn(move || {
                     renderer.for_each_object(|mesh, material, transform| {
                         let base_color = material.map_or(Vec4::ONE, |m| m.base_color);
-                        let roughness = material.map_or(0.5, |m| m.roughness);
-                        let metallic = material.map_or(0.0, |m| m.metallic);
+                        // Resolve the detail/wrinkle/surface inputs once per
+                        // object: the per-fragment path must not hash property
+                        // names for every covered pixel.
+                        let detail = DetailBinding::resolve(material, textures);
+                        let surface = SurfaceBinding::resolve(material, textures);
                         let mvp = view_proj * transform;
                         let normal_model = normal_matrix(&transform);
                         let vertices = &mesh.vertex_buffer.vertices;
@@ -801,16 +1036,18 @@ impl DeferredFrame {
                                         return;
                                     }
                                     depth_buf[index] = frag.depth;
-                                    let detail = sample_material_detail(material, frag.uv);
+                                    let detail = detail.sample(frag.uv);
+                                    let (roughness, metallic) = surface.sample(frag.uv);
                                     albedo_buf[index] = Vec4::new(
-                                        base_color.x * frag.color.x * detail.albedo.x,
-                                        base_color.y * frag.color.y * detail.albedo.y,
-                                        base_color.z * frag.color.z * detail.albedo.z,
+                                        finite_or(base_color.x * frag.color.x * detail.albedo.x, 0.0),
+                                        finite_or(base_color.y * frag.color.y * detail.albedo.y, 0.0),
+                                        finite_or(base_color.z * frag.color.z * detail.albedo.z, 0.0),
                                         roughness,
                                     );
                                     let normal = perturb_normal(
                                         frag.normal,
                                         frag.tangent,
+                                        frag.bitangent,
                                         detail.wrinkle,
                                         detail.wrinkle_strength,
                                     );
@@ -840,6 +1077,7 @@ impl DeferredFrame {
         out.clear(Vec4::ZERO);
 
         let eye = camera.as_ref().map(|c| c.position).unwrap_or(Vec3::ZERO);
+        let fog = *self.fog.read();
 
         let width = gbuffer.width as usize;
         let height = gbuffer.height as usize;
@@ -849,15 +1087,14 @@ impl DeferredFrame {
             let albedo4 = gb.albedo.pixels[index];
             let normal4 = gb.normal.pixels[index];
             let position4 = gb.position.pixels[index];
-            let albedo = albedo4.xyz();
-            let roughness = albedo4.w.clamp(0.05, 1.0);
-            let metallic = normal4.w.clamp(0.0, 1.0);
-            let mut normal = normal4.xyz();
-            if normal.length_squared() < 1.0e-6 {
-                normal = Vec3::UP;
-            } else {
-                normal = normal.normalize();
-            }
+            let albedo = Vec3::new(
+                finite_or(albedo4.x, 0.0),
+                finite_or(albedo4.y, 0.0),
+                finite_or(albedo4.z, 0.0),
+            );
+            let roughness = finite_or(albedo4.w, 0.5).clamp(0.05, 1.0);
+            let metallic = finite_or(normal4.w, 0.0).clamp(0.0, 1.0);
+            let normal = usable_normalize(normal4.xyz()).unwrap_or(Vec3::UP);
             let world = position4.xyz();
             let view = (eye - world).normalize();
 
@@ -924,11 +1161,7 @@ impl DeferredFrame {
                     && light.light_type == LightType::Directional
                     && light.shadow_owner
                 {
-                    if sh.is_lit(world + normal * 0.02, light.shadow_bias) {
-                        1.0
-                    } else {
-                        0.0
-                    }
+                    sh.directional_factor(world + normal * 0.02, light.shadow_bias)
                 } else {
                     1.0
                 };
@@ -968,7 +1201,11 @@ impl DeferredFrame {
                 );
             }
             if use_ssao {
-                color *= ssao(gb, x as u32, y as u32, normal);
+                color *= ssao(gb, x as u32, y as u32, normal, eye);
+            }
+            if fog.density > 0.0 {
+                // Same distance and blend as the GPU lighting shader.
+                color = fog.apply(color, (world - eye).length());
             }
             Vec4::new(color.x, color.y, color.z, 1.0)
         };
@@ -1167,31 +1404,65 @@ struct PreparedLight {
     shadow_bias: f32,
 }
 
+/// Maximum point lights the lighting pass shades, matching the GPU's
+/// `MAX_POINT_LIGHTS` array.
+pub const MAX_POINT_LIGHTS: usize = 4;
+
+/// Maximum spot lights the lighting pass shades, matching the GPU's
+/// `MAX_SPOT_LIGHTS` array.
+pub const MAX_SPOT_LIGHTS: usize = 4;
+
+/// The lights the lighting pass can actually shade.
+///
+/// The GPU shader has one directional light and arrays of four point and four
+/// spot lights, so only the first enabled light of each kind is kept, in
+/// enabled order. Shadow ownership and shadow-map rendering resolve over this
+/// same set: a casting light past the cap is never sampled, so its shadow map
+/// is not rendered either.
+fn capped_lights(lights: &[Light]) -> Vec<&Light> {
+    let mut kept = Vec::new();
+    let (mut directional, mut points, mut spots) = (0usize, 0usize, 0usize);
+    for light in lights.iter().filter(|light| light.enabled) {
+        match light.light_type {
+            LightType::Directional if directional == 0 => {
+                directional += 1;
+                kept.push(light);
+            }
+            LightType::Point if points < MAX_POINT_LIGHTS => {
+                points += 1;
+                kept.push(light);
+            }
+            LightType::Spot if spots < MAX_SPOT_LIGHTS => {
+                spots += 1;
+                kept.push(light);
+            }
+            _ => {}
+        }
+    }
+    kept
+}
+
 /// Prepares the enabled lights once per frame.
 ///
 /// There is exactly one shadow map per light type and [`DeferredFrame::render_shadows`]
 /// fills it from the first enabled shadow-casting light of that type. Only that
 /// light is allowed to sample the map (`shadow_owner`); every later casting
-/// light is treated as unshadowed, matching the GPU shader's `i == 0` checks.
+/// light is treated as unshadowed, matching the GPU shader's owner-index checks.
+/// The list is capped like the GPU's [directional; 4 point; 4 spot] uniforms.
 fn prepare_lights(lights: &[Light]) -> Vec<PreparedLight> {
+    let kept = capped_lights(lights);
     let owner = |kind: LightType| {
-        lights
-            .iter()
-            .position(|l| l.enabled && l.cast_shadows && l.light_type == kind)
+        kept.iter()
+            .position(|l| l.cast_shadows && l.light_type == kind)
     };
     let directional_owner = owner(LightType::Directional);
     let point_owner = owner(LightType::Point);
     let spot_owner = owner(LightType::Spot);
 
-    lights
-        .iter()
+    kept.iter()
         .enumerate()
-        .filter(|(_, light)| light.enabled)
-        .filter_map(|(index, light)| {
+        .map(|(index, light)| {
             let light_type = light.light_type;
-            if light_type == LightType::Area {
-                return None;
-            }
             let direction = match light_type {
                 LightType::Directional => (-light.direction).normalize(),
                 _ => light.direction.normalize(),
@@ -1202,18 +1473,23 @@ fn prepare_lights(lights: &[Light]) -> Vec<PreparedLight> {
                 LightType::Spot => spot_owner == Some(index),
                 LightType::Area => false,
             };
-            Some(PreparedLight {
+            let radiance = light.color * light.intensity;
+            PreparedLight {
                 light_type,
                 direction,
                 position: light.position,
-                radiance: light.color * light.intensity,
+                radiance: Vec3::new(
+                    finite_or(radiance.x, 0.0),
+                    finite_or(radiance.y, 0.0),
+                    finite_or(radiance.z, 0.0),
+                ),
                 range: light.range,
                 outer_cosine: light.outer_cone_angle.to_radians().cos(),
                 inner_cosine: light.inner_cone_angle.to_radians().cos(),
                 cast_shadows: light.cast_shadows,
                 shadow_owner,
                 shadow_bias: light.shadow_bias,
-            })
+            }
         })
         .collect()
 }
@@ -1222,25 +1498,34 @@ fn prepare_lights(lights: &[Light]) -> Vec<PreparedLight> {
 // Material detail maps
 // ---------------------------------------------------------------------------
 
-/// Material property holding the detail-albedo texel.
+/// Material property holding the detail-albedo source.
 ///
-/// `Material` has no dedicated detail-map slots, so the software shader reads
-/// them from the generic property map (see `material.rs`). The value is the
-/// sampled texel of the detail map: `Vec4` for RGBA, `Vec3` for RGB (alpha 1).
+/// `Vec4`/`Vec3` is a single texel (a constant multiplier); `Texture(id)` is a
+/// texture registered on the frame with [`DeferredFrame::register_texture`],
+/// sampled at `uv * detail_scale` with repeat wrapping. Absent leaves the
+/// albedo unmodulated.
 pub const DETAIL_ALBEDO_PROPERTY: &str = "detail_albedo";
 
 /// Material property holding the detail UV scale: `Vec2` or a uniform `Float`.
+///
+/// Only observable when the detail source is a texture larger than 1x1; a
+/// single-texel source is constant for every UV.
 pub const DETAIL_SCALE_PROPERTY: &str = "detail_scale";
 
-/// Material property holding the tangent-space wrinkle normal: `Vec3`
-/// (components in `-1..=1`) or `Vec4` (xyz used).
+/// Material property holding the tangent-space wrinkle normal source:
+/// `Vec3`/`Vec4` (components in `-1..=1`) or a registered `Texture(id)`.
 pub const WRINKLE_NORMAL_PROPERTY: &str = "wrinkle_normal";
 
 /// Material property holding the wrinkle blend weight: `Float`, clamped to
 /// `0..=1`. Defaults to `1.0` when a wrinkle normal is present.
 pub const WRINKLE_STRENGTH_PROPERTY: &str = "wrinkle_strength";
 
-/// One detail-map fetch: the albedo modulation and the wrinkle perturbation.
+/// Material property holding the packed surface map: `r` = roughness,
+/// `g` = metallic. `Vec4`/`Vec3` is a constant; `Texture(id)` is sampled at the
+/// surface UV, matching the GPU geometry shader's surface map.
+pub const SURFACE_MAP_PROPERTY: &str = "surface_map";
+
+/// One sampled detail-map fetch: the albedo modulation and wrinkle normal.
 #[derive(Clone, Copy, Debug)]
 struct DetailSample {
     /// Detail albedo multiplier, each channel in `0..=1`.
@@ -1249,32 +1534,6 @@ struct DetailSample {
     wrinkle: Vec3,
     /// Blend weight in `0..=1`.
     wrinkle_strength: f32,
-}
-
-impl Default for DetailSample {
-    fn default() -> Self {
-        Self {
-            albedo: Vec4::ONE,
-            wrinkle: Vec3::ZERO,
-            wrinkle_strength: 0.0,
-        }
-    }
-}
-
-fn material_vec4(material: &Material, name: &str) -> Option<Vec4> {
-    match material.get_property(name)? {
-        MaterialProperty::Vec4(value) => Some(*value),
-        MaterialProperty::Vec3(value) => Some(Vec4::new(value.x, value.y, value.z, 1.0)),
-        _ => None,
-    }
-}
-
-fn material_vec3(material: &Material, name: &str) -> Option<Vec3> {
-    match material.get_property(name)? {
-        MaterialProperty::Vec3(value) => Some(*value),
-        MaterialProperty::Vec4(value) => Some(value.xyz()),
-        _ => None,
-    }
 }
 
 fn material_vec2(material: &Material, name: &str) -> Option<Vec2> {
@@ -1293,96 +1552,207 @@ fn material_float(material: &Material, name: &str) -> Option<f32> {
     }
 }
 
-/// Nearest fetch from a texel grid with repeat wrapping, the software twin of
-/// a `sampler2D` read (see [`crate::material::Texture::sample_nearest`]).
-fn sample_texel_grid(texels: &[Vec4], width: u32, height: u32, uv: Vec2) -> Vec4 {
-    if texels.is_empty() || width == 0 || height == 0 {
-        return Vec4::ONE;
-    }
-    let u = uv.x.rem_euclid(1.0);
-    let v = uv.y.rem_euclid(1.0);
-    let x = ((u * width as f32).floor() as u32).min(width - 1);
-    let y = ((v * height as f32).floor() as u32).min(height - 1);
-    texels[(y * width + x) as usize]
-}
-
 #[inline]
 fn clamp01(value: f32) -> f32 {
     value.clamp(0.0, 1.0)
 }
 
-/// Fetches the per-material detail and wrinkle maps at `uv`.
-///
-/// The detail map is a single texel in the property map, so the wrapped UV
-/// always selects it; the scale still goes through the same repeat-wrapped
-/// fetch a real texture would. Absent properties leave the sample neutral.
-fn sample_material_detail(material: Option<&Material>, uv: Vec2) -> DetailSample {
-    let Some(material) = material else {
-        return DetailSample::default();
-    };
-    let scale = material_vec2(material, DETAIL_SCALE_PROPERTY).unwrap_or(Vec2::ONE);
-    let uv = Vec2::new(uv.x * scale.x, uv.y * scale.y);
-
-    let albedo = match material_vec4(material, DETAIL_ALBEDO_PROPERTY) {
-        Some(texel) => {
-            let sample = sample_texel_grid(&[texel], 1, 1, uv);
-            Vec4::new(
-                clamp01(sample.x),
-                clamp01(sample.y),
-                clamp01(sample.z),
-                clamp01(sample.w),
-            )
-        }
-        None => Vec4::ONE,
-    };
-    let wrinkle = material_vec3(material, WRINKLE_NORMAL_PROPERTY).unwrap_or(Vec3::ZERO);
-    let wrinkle_strength = material_float(material, WRINKLE_STRENGTH_PROPERTY)
-        .unwrap_or(1.0)
-        .clamp(0.0, 1.0);
-
-    DetailSample {
-        albedo,
-        wrinkle,
-        wrinkle_strength,
+/// Returns `value` when finite, `fallback` for NaN or infinities.
+#[inline]
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
     }
 }
 
-/// Applies the wrinkle normal to the interpolated surface normal and
-/// renormalizes, like the GPU normal-map path.
+/// Normalizes `value` only when it is finite and non-degenerate.
+#[inline]
+fn usable_normalize(value: Vec3) -> Option<Vec3> {
+    let length_squared = value.length_squared();
+    if length_squared.is_finite() && length_squared > 1.0e-10 {
+        Some(value / length_squared.sqrt())
+    } else {
+        None
+    }
+}
+
+/// A material input that is either a constant texel or a registered texture.
+#[derive(Clone, Copy)]
+enum TexelSource<'a> {
+    Constant(Vec4),
+    Texture(&'a Texture),
+}
+
+impl<'a> TexelSource<'a> {
+    /// Resolves a property into a texel source; a texture id missing from the
+    /// store resolves to `None` instead of a stale texture.
+    fn resolve(
+        property: Option<&MaterialProperty>,
+        textures: &'a HashMap<u32, Texture>,
+    ) -> Option<Self> {
+        match property? {
+            MaterialProperty::Texture(id) => textures.get(id).map(TexelSource::Texture),
+            MaterialProperty::Vec4(value) => Some(TexelSource::Constant(*value)),
+            MaterialProperty::Vec3(value) => {
+                Some(TexelSource::Constant(Vec4::new(value.x, value.y, value.z, 1.0)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Nearest sample with repeat wrapping, the software twin of a
+    /// `sampler2D` read.
+    fn sample(&self, uv: Vec2) -> Vec4 {
+        match self {
+            TexelSource::Constant(texel) => *texel,
+            TexelSource::Texture(texture) => texture.sample_nearest(uv.x, uv.y),
+        }
+    }
+}
+
+/// Per-object detail/wrinkle inputs.
+///
+/// Every property-map lookup happens once when the object is bound; the
+/// per-fragment work is only texel fetches and arithmetic.
+#[derive(Clone, Copy)]
+struct DetailBinding<'a> {
+    scale: Vec2,
+    albedo: Option<TexelSource<'a>>,
+    wrinkle: Option<TexelSource<'a>>,
+    wrinkle_strength: f32,
+}
+
+impl<'a> DetailBinding<'a> {
+    fn resolve(material: Option<&Material>, textures: &'a HashMap<u32, Texture>) -> Self {
+        let Some(material) = material else {
+            return Self {
+                scale: Vec2::ONE,
+                albedo: None,
+                wrinkle: None,
+                wrinkle_strength: 0.0,
+            };
+        };
+        let scale = material_vec2(material, DETAIL_SCALE_PROPERTY).unwrap_or(Vec2::ONE);
+        let wrinkle_strength = finite_or(
+            material_float(material, WRINKLE_STRENGTH_PROPERTY).unwrap_or(1.0),
+            0.0,
+        )
+        .clamp(0.0, 1.0);
+        Self {
+            scale: Vec2::new(finite_or(scale.x, 1.0), finite_or(scale.y, 1.0)),
+            albedo: TexelSource::resolve(material.get_property(DETAIL_ALBEDO_PROPERTY), textures),
+            wrinkle: TexelSource::resolve(material.get_property(WRINKLE_NORMAL_PROPERTY), textures),
+            wrinkle_strength,
+        }
+    }
+
+    fn sample(&self, uv: Vec2) -> DetailSample {
+        let uv = Vec2::new(
+            finite_or(uv.x, 0.0) * self.scale.x,
+            finite_or(uv.y, 0.0) * self.scale.y,
+        );
+        let albedo = self.albedo.map(|source| source.sample(uv)).unwrap_or(Vec4::ONE);
+        let albedo = Vec4::new(
+            clamp01(finite_or(albedo.x, 1.0)),
+            clamp01(finite_or(albedo.y, 1.0)),
+            clamp01(finite_or(albedo.z, 1.0)),
+            clamp01(finite_or(albedo.w, 1.0)),
+        );
+        let wrinkle = self
+            .wrinkle
+            .map(|source| source.sample(uv))
+            .unwrap_or(Vec4::ZERO)
+            .xyz();
+        DetailSample {
+            albedo,
+            wrinkle,
+            wrinkle_strength: self.wrinkle_strength,
+        }
+    }
+}
+
+/// Per-object roughness/metallic inputs, constant or sampled from the packed
+/// surface map (`r` = roughness, `g` = metallic) at the surface UV.
+#[derive(Clone, Copy)]
+struct SurfaceBinding<'a> {
+    roughness: f32,
+    metallic: f32,
+    map: Option<TexelSource<'a>>,
+}
+
+impl<'a> SurfaceBinding<'a> {
+    fn resolve(material: Option<&Material>, textures: &'a HashMap<u32, Texture>) -> Self {
+        let Some(material) = material else {
+            return Self {
+                roughness: 0.5,
+                metallic: 0.0,
+                map: None,
+            };
+        };
+        Self {
+            roughness: finite_or(material.roughness, 0.5).clamp(0.05, 1.0),
+            metallic: finite_or(material.metallic, 0.0).clamp(0.0, 1.0),
+            map: TexelSource::resolve(material.get_property(SURFACE_MAP_PROPERTY), textures),
+        }
+    }
+
+    fn sample(&self, uv: Vec2) -> (f32, f32) {
+        match self.map {
+            Some(map) => {
+                let texel = map.sample(uv);
+                (
+                    finite_or(texel.x, self.roughness).clamp(0.05, 1.0),
+                    finite_or(texel.y, self.metallic).clamp(0.0, 1.0),
+                )
+            }
+            None => (self.roughness, self.metallic),
+        }
+    }
+}
+
+/// Applies the wrinkle normal to the interpolated surface normal, mirroring
+/// the GPU normal-map path: the tangent frame is the raw normalized vertex
+/// tangent/bitangent (no Gram-Schmidt), so mirrored or skewed UV frames keep
+/// their authored orientation.
+///
+/// `strength` is a CPU-side blend extension: the GPU fully replaces the
+/// normal, which is exactly `strength == 1.0` (the default when a wrinkle is
+/// present). Degenerate frames fall back to an orthonormal basis around the
+/// surface normal.
 fn perturb_normal(
     base_normal: Vec3,
     tangent: Vec3,
+    bitangent: Vec3,
     wrinkle: Vec3,
     strength: f32,
 ) -> Vec3 {
-    let normal = if base_normal.length_squared() < 1.0e-6 {
-        Vec3::UP
-    } else {
-        base_normal.normalize()
-    };
+    let normal = usable_normalize(base_normal).unwrap_or(Vec3::UP);
+    let wrinkle = Vec3::new(
+        finite_or(wrinkle.x, 0.0).clamp(-1.0, 1.0),
+        finite_or(wrinkle.y, 0.0).clamp(-1.0, 1.0),
+        finite_or(wrinkle.z, 0.0).clamp(-1.0, 1.0),
+    );
+    let strength = finite_or(strength, 0.0).clamp(0.0, 1.0);
     if strength <= 0.0 || wrinkle.length_squared() < 1.0e-8 {
         return normal;
     }
-    // Gram-Schmidt TBN, matching the PBR fragment shader.
-    let tangent = tangent - normal * tangent.dot(&normal);
-    let tangent = if tangent.length_squared() < 1.0e-8 {
-        if normal.dot(&Vec3::RIGHT).abs() < 0.99 {
-            Vec3::RIGHT
-        } else {
-            Vec3::FORWARD
+    let (tangent, bitangent) = match (usable_normalize(tangent), usable_normalize(bitangent)) {
+        (Some(tangent), Some(bitangent)) => (tangent, bitangent),
+        _ => {
+            // Degenerate frame: orthogonalize a world axis against the normal
+            // rather than trusting a skewed tangent.
+            let axis = if normal.dot(&Vec3::RIGHT).abs() < 0.99 {
+                Vec3::RIGHT
+            } else {
+                Vec3::FORWARD
+            };
+            let tangent = (axis - normal * axis.dot(&normal)).normalize();
+            let bitangent = normal.cross(tangent).normalize();
+            (tangent, bitangent)
         }
-    } else {
-        tangent.normalize()
     };
-    let bitangent = normal.cross(tangent).normalize();
-    let wrinkle = Vec3::new(
-        wrinkle.x.clamp(-1.0, 1.0),
-        wrinkle.y.clamp(-1.0, 1.0),
-        wrinkle.z.clamp(-1.0, 1.0),
-    );
-    if wrinkle.length_squared() < 1.0e-8 {
-        return normal;
-    }
     let perturbed = (tangent * wrinkle.x + bitangent * wrinkle.y + normal * wrinkle.z).normalize();
     let blended = normal * (1.0 - strength) + perturbed * strength;
     if blended.length_squared() < 1.0e-8 {
@@ -1403,6 +1773,7 @@ struct Projected {
     world: Vec3,
     normal: Vec3,
     tangent: Vec3,
+    bitangent: Vec3,
     uv: Vec2,
     color: Vec4,
 }
@@ -1414,6 +1785,7 @@ struct Fragment {
     world: Vec3,
     normal: Vec3,
     tangent: Vec3,
+    bitangent: Vec3,
     uv: Vec2,
     color: Vec4,
 }
@@ -1453,6 +1825,10 @@ fn normal_matrix(model: &Mat4) -> Mat4 {
     out
 }
 
+/// Transforms one vertex to clip/world space for the geometry pass.
+///
+/// Skinning is not applied: `bone_weights`/`bone_indices` are ignored and the
+/// mesh renders in bind pose (see the module-level limitations).
 fn project_vertex(
     vertex: &Vertex,
     mvp: &Mat4,
@@ -1462,8 +1838,12 @@ fn project_vertex(
     height: f32,
 ) -> Option<Projected> {
     let world = model.transform_point(vertex.position);
-    let normal = normal_model.transform_vector(vertex.normal).normalize();
-    let tangent = normal_model.transform_vector(vertex.tangent).normalize();
+    // Raw normal-matrix results, like the GPU varyings: the fragment stage
+    // normalizes after perspective interpolation, so pre-normalizing here
+    // would change the interpolated direction under non-uniform scale.
+    let normal = normal_model.transform_vector(vertex.normal);
+    let tangent = normal_model.transform_vector(vertex.tangent);
+    let bitangent = normal_model.transform_vector(vertex.bitangent);
     let clip = *mvp * Vec4::new(vertex.position.x, vertex.position.y, vertex.position.z, 1.0);
     if clip.w <= 1.0e-5 {
         return None;
@@ -1483,6 +1863,7 @@ fn project_vertex(
         world,
         normal,
         tangent,
+        bitangent,
         uv: vertex.uv0,
         color: vertex.color,
     })
@@ -1576,6 +1957,10 @@ fn raster_triangle(
                 + b.tangent * (b1 * b.inv_w)
                 + c.tangent * (b2 * c.inv_w))
                 * denom;
+            let bitangent = (a.bitangent * (b0 * a.inv_w)
+                + b.bitangent * (b1 * b.inv_w)
+                + c.bitangent * (b2 * c.inv_w))
+                * denom;
             let uv = (a.uv * (b0 * a.inv_w) + b.uv * (b1 * b.inv_w) + c.uv * (b2 * c.inv_w)) * denom;
             let color =
                 (a.color * (b0 * a.inv_w) + b.color * (b1 * b.inv_w) + c.color * (b2 * c.inv_w))
@@ -1587,6 +1972,7 @@ fn raster_triangle(
                 world,
                 normal,
                 tangent,
+                bitangent,
                 uv,
                 color,
             });
@@ -1853,7 +2239,13 @@ fn shade_pbr(
         return Vec3::ZERO;
     }
     let n_dot_v = normal.dot(&view).max(1.0e-4);
-    let half = (light_dir + view).normalize();
+    let half = light_dir + view;
+    if half.length_squared() < 1.0e-8 {
+        // Light exactly opposite the view (double-sided geometry): the GLSL
+        // normalize(0) is undefined, so keep the finite diffuse term only.
+        return albedo * ((1.0 - metallic) / std::f32::consts::PI) * n_dot_l;
+    }
+    let half = half.normalize();
     let n_dot_h = normal.dot(&half).max(0.0);
     let v_dot_h = view.dot(&half).max(0.0);
 
@@ -1874,10 +2266,21 @@ fn shade_pbr(
 /// Position-based 8-tap ambient occlusion, mirroring the GPU lighting
 /// shader's `ambient_occlusion`: sample the world-position buffer on a ring of
 /// three-pixel offsets and darken neighbours that sit above the tangent plane.
-fn ssao(gbuffer: &GBuffer, x: u32, y: u32, normal: Vec3) -> f32 {
+///
+/// Taps are rejected like the GPU's: neighbours on a different surface along
+/// the view ray never contribute fake occlusion at silhouettes. The CPU
+/// G-buffer marks coverage with depth (uncovered texels keep alpha 1.0), so
+/// background taps are rejected by `depth >= 1.0` instead of the GPU's alpha.
+fn ssao(gbuffer: &GBuffer, x: u32, y: u32, normal: Vec3, eye: Vec3) -> f32 {
     let width = gbuffer.width as usize;
     let height = gbuffer.height as usize;
-    let origin = gbuffer.position.pixels[y as usize * width + x as usize].xyz();
+    let index = y as usize * width + x as usize;
+    let origin = gbuffer.position.pixels[index].xyz();
+    let to_eye = eye - origin;
+    let centre_depth = to_eye.length();
+    // Points from the eye towards the shaded surface, like the shader's view.
+    let view = -to_eye / centre_depth.max(1.0e-5);
+    let depth_tolerance = (centre_depth * 0.05).max(0.1);
     let mut occlusion = 0.0;
     for i in 0..8 {
         let angle = i as f32 / 8.0 * std::f32::consts::TAU;
@@ -1888,7 +2291,15 @@ fn ssao(gbuffer: &GBuffer, x: u32, y: u32, normal: Vec3) -> f32 {
         let sy = (y as f32 + angle.sin() * 3.0)
             .round()
             .clamp(0.0, height as f32 - 1.0) as usize;
-        let sample = gbuffer.position.pixels[sy * width + sx].xyz();
+        let sample_index = sy * width + sx;
+        if gbuffer.depth.depth[sample_index] >= 1.0 {
+            continue;
+        }
+        let sample = gbuffer.position.pixels[sample_index].xyz();
+        let sample_depth = (sample - eye).dot(&view);
+        if (sample_depth - centre_depth).abs() > depth_tolerance {
+            continue;
+        }
         let diff = sample - origin;
         let distance = diff.length();
         if distance > 0.001 && distance < 0.6 {
@@ -1903,7 +2314,7 @@ mod tests {
     use super::*;
     use crate::camera::Camera;
     use crate::light::Light;
-    use crate::material::Material;
+    use crate::material::{Material, TextureFormat};
     use crate::mesh::{Mesh, Vertex};
     use crate::pass::{GeometryPass, LightingPass, PostProcessPass, RenderPass, ShadowPass};
     use crate::renderer::{RenderConfig, RenderObject};
@@ -2254,21 +2665,104 @@ mod tests {
         assert!((normal.z - 1.0).abs() < 1.0e-3, "{normal:?}");
     }
 
+    /// Quad with 0..1 UVs so texture sampling is observable.
+    fn uv_quad_mesh(half: f32) -> Mesh {
+        let vertex = |x: f32, y: f32, u: f32, v: f32| {
+            Vertex::new(Vec3::new(x, y, 0.0))
+                .with_normal(Vec3::FORWARD)
+                .with_uv(Vec2::new(u, v))
+        };
+        Mesh::new("uv_quad")
+            .with_vertices(vec![
+                vertex(-half, -half, 0.0, 0.0),
+                vertex(half, -half, 1.0, 0.0),
+                vertex(half, half, 1.0, 1.0),
+                vertex(-half, half, 0.0, 1.0),
+            ])
+            .with_indices(vec![0, 1, 2, 0, 2, 3])
+    }
+
+    /// Renderer with a UV-mapped quad; callers register materials and objects.
+    fn uv_quad_renderer() -> Renderer {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        renderer
+    }
+
     #[test]
-    fn texel_grid_sampling_wraps() {
-        let texels = [
-            Vec4::new(0.0, 0.0, 0.0, 1.0),
-            Vec4::new(0.5, 0.0, 0.0, 1.0),
-            Vec4::new(0.0, 0.5, 0.0, 1.0),
-            Vec4::new(0.0, 0.0, 0.5, 1.0),
-        ];
-        assert_eq!(sample_texel_grid(&texels, 2, 2, Vec2::new(0.1, 0.1)).x, 0.0);
-        // u = 0.6 after wrapping selects the right texel.
-        assert_eq!(sample_texel_grid(&texels, 2, 2, Vec2::new(1.6, 0.1)).x, 0.5);
-        // u = 0.1, v = 0.6 after wrapping selects the lower-left texel.
-        assert_eq!(sample_texel_grid(&texels, 2, 2, Vec2::new(-0.9, 0.6)).y, 0.5);
-        assert_eq!(sample_texel_grid(&texels, 2, 2, Vec2::new(0.9, 0.9)).z, 0.5);
-        assert_eq!(sample_texel_grid(&[], 0, 0, Vec2::ZERO), Vec4::ONE);
+    fn detail_scale_selects_texels_from_a_registered_texture() {
+        // 2x2 grid: red, green / blue, white.
+        let texture = Texture::new("detail", 2, 2, TextureFormat::RGBA8).with_data(vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ]);
+        let render_with = |scale: Option<Vec2>| {
+            let renderer = uv_quad_renderer();
+            let frame = renderer.deferred_frame();
+            let texture_id = frame.register_texture(texture.clone());
+            let mut material = Material::new("detail");
+            material.set_property(DETAIL_ALBEDO_PROPERTY, MaterialProperty::Texture(texture_id));
+            if let Some(scale) = scale {
+                material.set_property(DETAIL_SCALE_PROPERTY, MaterialProperty::Vec2(scale));
+            }
+            let material_id = renderer.register_material(material);
+            let mesh_id = renderer.register_mesh(uv_quad_mesh(1.0));
+            renderer
+                .add_object(RenderObject::new(mesh_id, Mat4::identity()).with_material(material_id));
+            GeometryPass::new().execute(&renderer);
+            let gbuffer = frame.gbuffer.read();
+            let albedo = gbuffer.albedo.get(32, 32);
+            let world = gbuffer.position.get(32, 32).xyz();
+            (albedo, Vec2::new((world.x + 1.0) * 0.5, (world.y + 1.0) * 0.5))
+        };
+
+        let (unscaled, uv) = render_with(None);
+        let expected = texture.sample_nearest(uv.x, uv.y);
+        assert_eq!(unscaled.xyz(), expected.xyz(), "uv {uv:?}");
+        // Doubling the scale wraps the centre UV into a different texel.
+        let (scaled, _) = render_with(Some(Vec2::new(2.0, 2.0)));
+        let expected = texture.sample_nearest(uv.x * 2.0, uv.y * 2.0);
+        assert_eq!(scaled.xyz(), expected.xyz());
+        assert_ne!(scaled, unscaled, "detail_scale must be observable");
+    }
+
+    #[test]
+    fn surface_map_overrides_roughness_and_metallic() {
+        let render_with = |surface: MaterialProperty| {
+            let renderer = uv_quad_renderer();
+            let frame = renderer.deferred_frame();
+            let property = match surface {
+                MaterialProperty::Texture(_) => {
+                    // r = 0.2 roughness, g = 0.8 metallic.
+                    let texture = Texture::new("surface", 1, 1, TextureFormat::RGBA8)
+                        .with_data(vec![51, 204, 0, 255]);
+                    let texture_id = frame.register_texture(texture);
+                    MaterialProperty::Texture(texture_id)
+                }
+                other => other,
+            };
+            let mut material = Material::new("surface").with_roughness(0.9).with_metallic(0.1);
+            material.set_property(SURFACE_MAP_PROPERTY, property);
+            let material_id = renderer.register_material(material);
+            let mesh_id = renderer.register_mesh(uv_quad_mesh(1.0));
+            renderer
+                .add_object(RenderObject::new(mesh_id, Mat4::identity()).with_material(material_id));
+            GeometryPass::new().execute(&renderer);
+            let gbuffer = frame.gbuffer.read();
+            (gbuffer.albedo.get(32, 32).w, gbuffer.normal.get(32, 32).w)
+        };
+
+        let (roughness, metallic) = render_with(MaterialProperty::Vec4(Vec4::new(0.3, 0.6, 0.0, 0.0)));
+        assert!((roughness - 0.3).abs() < 1.0e-6, "{roughness}");
+        assert!((metallic - 0.6).abs() < 1.0e-6, "{metallic}");
+
+        let (roughness, metallic) = render_with(MaterialProperty::Texture(0));
+        assert!((roughness - 51.0 / 255.0).abs() < 1.0e-6, "{roughness}");
+        assert!((metallic - 204.0 / 255.0).abs() < 1.0e-6, "{metallic}");
     }
 
     // -- Normal transform --------------------------------------------------
@@ -2280,17 +2774,49 @@ mod tests {
         let projected =
             project_vertex(&vertex, &Mat4::identity(), &model, &normal_matrix(&model), 64.0, 64.0)
                 .expect("projects");
+        // Raw normal-matrix result: the fragment stage normalizes after
+        // interpolation, like the GPU varyings, so no per-vertex normalize.
+        let expected_raw = normal_matrix(&model).transform_vector(vertex.normal);
+        assert!(
+            (projected.normal - expected_raw).length() < 1.0e-6,
+            "got {:?} expected raw {expected_raw:?}",
+            projected.normal
+        );
+        assert!(
+            (projected.normal.length() - 1.0).abs() > 0.1,
+            "the normal must not be pre-normalized: {:?}",
+            projected.normal
+        );
         let expected = Vec3::new(0.25, 1.0, 0.0).normalize();
         assert!(
-            (projected.normal - expected).length() < 1.0e-5,
+            (projected.normal.normalize() - expected).length() < 1.0e-5,
             "got {:?} expected {expected:?}",
             projected.normal
         );
         let naive = model.transform_vector(vertex.normal).normalize();
         assert!(
-            (projected.normal - naive).length() > 0.1,
+            (projected.normal.normalize() - naive).length() > 0.1,
             "the naive transform must differ; got {naive:?}"
         );
+    }
+
+    #[test]
+    fn wrinkle_uses_the_vertex_bitangent_frame() {
+        let normal = Vec3::FORWARD;
+        let tangent = Vec3::RIGHT;
+        let wrinkle = Vec3::new(0.0, 1.0, 0.0);
+        // A mirrored UV frame flips the authored bitangent; the GPU reads it
+        // directly instead of synthesizing normal x tangent.
+        let regular = perturb_normal(normal, tangent, Vec3::UP, wrinkle, 1.0);
+        let mirrored = perturb_normal(normal, tangent, Vec3::DOWN, wrinkle, 1.0);
+        assert!((regular - Vec3::UP).length() < 1.0e-5, "{regular:?}");
+        assert!((mirrored - Vec3::DOWN).length() < 1.0e-5, "{mirrored:?}");
+
+        // Skewed authored tangents are kept (normalized only), not
+        // Gram-Schmidt re-orthogonalized.
+        let skewed = perturb_normal(normal, Vec3::new(1.0, 0.0, 1.0), Vec3::UP, Vec3::new(1.0, 0.0, 0.0), 1.0);
+        assert!((skewed.x - 0.5f32.sqrt()).abs() < 1.0e-5, "skew lost: {skewed:?}");
+        assert!((skewed.z - 0.5f32.sqrt()).abs() < 1.0e-5, "skew lost: {skewed:?}");
     }
 
     // -- Shadow selection --------------------------------------------------
@@ -2314,14 +2840,68 @@ mod tests {
             Light::new("spot2", LightType::Spot).with_shadows(true),
         ];
         let prepared = prepare_lights(&lights);
-        assert_eq!(prepared.len(), 4, "disabled lights are dropped");
+        assert_eq!(
+            prepared.len(),
+            3,
+            "disabled lights are dropped and only one directional is shaded"
+        );
         assert!((prepared[0].direction - Vec3::new(0.0, 0.0, 1.0)).length() < 1.0e-6);
         assert_eq!(prepared[0].radiance, Vec3::new(1.0, 0.5, 0.25));
         assert!(prepared[0].shadow_owner);
-        assert!(!prepared[1].shadow_owner, "only the first casting light owns the map");
-        assert!(prepared[2].shadow_owner);
-        assert!(!prepared[3].shadow_owner);
-        assert!((prepared[2].outer_cosine - 45f32.to_radians().cos()).abs() < 1.0e-6);
+        assert!(prepared[1].shadow_owner, "the first casting spot owns the map");
+        assert!(!prepared[2].shadow_owner);
+        assert!((prepared[1].outer_cosine - 45f32.to_radians().cos()).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn prepare_lights_matches_the_gpu_light_caps() {
+        let mut lights = Vec::new();
+        for index in 0..6 {
+            lights.push(
+                Light::new(format!("point{index}"), LightType::Point)
+                    .with_position(Vec3::new(index as f32, 0.0, 0.0))
+                    .with_shadows(index == 4),
+            );
+        }
+        for index in 0..5 {
+            lights.push(
+                Light::new(format!("spot{index}"), LightType::Spot)
+                    .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                    .with_shadows(index == 4),
+            );
+        }
+        lights.push(Light::new("sun0", LightType::Directional).with_shadows(true));
+        lights.push(Light::new("sun1", LightType::Directional).with_shadows(true));
+
+        let prepared = prepare_lights(&lights);
+        let count = |kind: LightType| prepared.iter().filter(|l| l.light_type == kind).count();
+        assert_eq!(count(LightType::Directional), 1, "one directional like the GPU");
+        assert_eq!(count(LightType::Point), MAX_POINT_LIGHTS);
+        assert_eq!(count(LightType::Spot), MAX_SPOT_LIGHTS);
+        // The kept point lights are the first four, in order.
+        let points: Vec<f32> = prepared
+            .iter()
+            .filter(|l| l.light_type == LightType::Point)
+            .map(|l| l.position.x)
+            .collect();
+        assert_eq!(points, vec![0.0, 1.0, 2.0, 3.0]);
+        // The only casting point/spot lights sit past the cap, so no map is
+        // sampled by them (the GPU shader never reaches those indices).
+        assert!(
+            prepared
+                .iter()
+                .filter(|l| l.light_type != LightType::Directional)
+                .all(|l| !l.shadow_owner),
+            "a light past the cap must not own a shadow map"
+        );
+        assert!(
+            prepared
+                .iter()
+                .find(|l| l.light_type == LightType::Directional)
+                .expect("one directional")
+                .shadow_owner,
+            "the first directional owns its map"
+        );
     }
 
     #[test]
@@ -2343,18 +2923,22 @@ mod tests {
             }
             renderer
         };
-        let key = Light::new("key", LightType::Directional)
-            .with_direction(Vec3::new(0.0, 0.0, -1.0))
+        let key = Light::new("key", LightType::Point)
+            .with_position(Vec3::new(0.0, 0.0, 5.0))
+            .with_range(50.0)
             .with_shadows(true);
-        let fill = Light::new("fill", LightType::Directional)
-            .with_direction(Vec3::new(0.0, 0.0, -1.0))
-            .with_shadows(true);
+        let fill = key.clone();
 
-        let both = build(&[key.clone(), fill.clone()]);
+        let both = build(&[key, fill.clone()]);
         let both_frame = both.deferred_frame();
         GeometryPass::new().execute(&both);
-        // Force the first light's single shadow map to shadow everything.
-        both_frame.shadow.write().depth.fill(0.0);
+        // Force the first light's single cube map to shadow everything.
+        both_frame
+            .point_shadow
+            .write()
+            .faces
+            .iter_mut()
+            .for_each(|face| face.depth.fill(0.0));
         LightingPass::new().execute(&both);
         let both_lit = both_frame.lighting.read().get(32, 32);
 
@@ -2389,14 +2973,337 @@ mod tests {
                 };
                 gbuffer.position.pixels[index] =
                     Vec4::new(position.x, position.y, position.z, 1.0);
+                gbuffer.depth.depth[index] = 0.5;
             }
         }
-        let corner = ssao(&gbuffer, 6, 16, Vec3::UP);
-        let open = ssao(&gbuffer, 20, 16, Vec3::UP);
+        // Far away along +Z: every tap stays within the view-depth tolerance.
+        let eye = Vec3::new(0.0, 0.0, 110.0);
+        let corner = ssao(&gbuffer, 6, 16, Vec3::UP, eye);
+        let open = ssao(&gbuffer, 20, 16, Vec3::UP, eye);
         assert!(open > 0.999, "open floor stays unoccluded: {open}");
         assert!(corner < 0.99, "the concave corner is darkened: {corner}");
         assert!(corner < open);
         assert!(corner >= 0.4, "matches the GPU clamp floor: {corner}");
+    }
+
+    #[test]
+    fn ssao_rejects_silhouette_and_empty_taps() {
+        let size = 16u32;
+        let mut gbuffer = GBuffer::new(size, size);
+        for y in 0..size {
+            for x in 0..size {
+                let index = (y * size + x) as usize;
+                let (position, depth) = match x {
+                    // A slightly sloped floor: same surface as the centre.
+                    0..=9 => (Vec3::new(x as f32 * 0.1, x as f32 * 0.02, 0.0), 0.5),
+                    // An overhang inside the 0.6 AO radius but on a surface
+                    // far closer to the eye: a silhouette tap.
+                    10 => (Vec3::new(0.8, 0.45, 0.35), 0.5),
+                    // Uncovered texels: depth 1.0 while alpha stays 1.0.
+                    _ => (Vec3::ZERO, 1.0),
+                };
+                gbuffer.position.pixels[index] =
+                    Vec4::new(position.x, position.y, position.z, 1.0);
+                gbuffer.depth.depth[index] = depth;
+            }
+        }
+        let eye = Vec3::new(2.0, 3.0, 6.0);
+        let (cx, cy) = (8u32, 8u32);
+        let origin = gbuffer.position.pixels[(cy * size + cx) as usize].xyz();
+        let normal = Vec3::UP;
+        let actual = ssao(&gbuffer, cx, cy, normal, eye);
+
+        // Independent expectation: the GPU's public tap mirror, fed the CPU
+        // coverage channel (depth) as alpha.
+        let mut expected_occlusion = 0.0;
+        let mut naive_occlusion = 0.0;
+        for i in 0..8 {
+            let angle = i as f32 / 8.0 * std::f32::consts::TAU;
+            let x = (cx as f32 + angle.cos() * 3.0)
+                .round()
+                .clamp(0.0, size as f32 - 1.0) as u32;
+            let y = (cy as f32 + angle.sin() * 3.0)
+                .round()
+                .clamp(0.0, size as f32 - 1.0) as u32;
+            let sample_index = (y * size + x) as usize;
+            let sample = gbuffer.position.pixels[sample_index].xyz();
+            let covered = gbuffer.depth.depth[sample_index] < 1.0;
+            expected_occlusion += crate::gpu_deferred::ao_tap_contribution(
+                origin,
+                normal,
+                eye,
+                sample,
+                if covered { 1.0 } else { 0.0 },
+            )
+            .unwrap_or(0.0);
+            // What an unguarded ring sum would have added.
+            let diff = sample - origin;
+            let distance = diff.length();
+            if distance > 0.001 && distance < 0.6 {
+                naive_occlusion += ((diff / distance).dot(&normal) - 0.1).max(0.0);
+            }
+        }
+        let expected = (1.0 - 0.12 * expected_occlusion).clamp(0.4, 1.0);
+        assert!(
+            (actual - expected).abs() < 1.0e-5,
+            "edge-aware AO {actual} vs GPU mirror {expected}"
+        );
+        assert!(
+            naive_occlusion > expected_occlusion + 1.0e-4,
+            "the scene must exercise rejection: naive {naive_occlusion} rejected {expected_occlusion}"
+        );
+    }
+
+    // -- Fog ---------------------------------------------------------------
+
+    #[test]
+    fn fog_matches_the_gpu_formula() {
+        let settings = FogSettings::new(0.05, Vec3::new(0.76, 0.80, 0.88));
+        let color = Vec3::new(0.2, 0.4, 0.6);
+        let distance = 12.0;
+        let fog = 1.0 - (-0.05f32 * distance).exp();
+        assert!((settings.amount(distance) - fog).abs() < 1.0e-6);
+        let blended = settings.apply(color, distance);
+        assert!((blended.x - (color.x + (settings.color.x - color.x) * fog)).abs() < 1.0e-6);
+        assert!((blended.y - (color.y + (settings.color.y - color.y) * fog)).abs() < 1.0e-6);
+        assert!((blended.z - (color.z + (settings.color.z - color.z) * fog)).abs() < 1.0e-6);
+        // Zero density is a no-op.
+        assert_eq!(FogSettings::NONE.apply(color, distance), color);
+    }
+
+    #[test]
+    fn lighting_pass_applies_distance_fog() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        ShadowPass::new(256, 1).execute(&renderer);
+        GeometryPass::new().execute(&renderer);
+        LightingPass::new().execute(&renderer);
+        let clear = frame.lighting.read().get(32, 32);
+
+        let fog_color = Vec3::new(0.76, 0.80, 0.88);
+        let density = 0.1f32;
+        frame.set_fog(density, fog_color);
+        assert_eq!(frame.fog(), FogSettings::new(density, fog_color));
+        LightingPass::new().execute(&renderer);
+        let fogged = frame.lighting.read().get(32, 32);
+
+        // The centre pixel's distance comes from the G-buffer world position.
+        let world = frame.gbuffer.read().position.get(32, 32).xyz();
+        let distance = (world - Vec3::new(0.0, 0.0, 5.0)).length();
+        let amount = 1.0 - (-density * distance).exp();
+        let expected = Vec3::new(
+            clear.x + (fog_color.x - clear.x) * amount,
+            clear.y + (fog_color.y - clear.y) * amount,
+            clear.z + (fog_color.z - clear.z) * amount,
+        );
+        assert!((fogged.x - expected.x).abs() < 1.0e-4, "{fogged:?} vs {expected:?}");
+        assert!((fogged.y - expected.y).abs() < 1.0e-4, "{fogged:?} vs {expected:?}");
+        assert!((fogged.z - expected.z).abs() < 1.0e-4, "{fogged:?} vs {expected:?}");
+
+        // Uncovered pixels stay empty: fog only touches shaded fragments.
+        assert_eq!(frame.lighting.read().get(0, 0).w, 0.0);
+
+        frame.clear_fog();
+        LightingPass::new().execute(&renderer);
+        assert_eq!(frame.lighting.read().get(32, 32), clear);
+    }
+
+    // -- Shadow filtering --------------------------------------------------
+
+    #[test]
+    fn directional_pcf_is_fractional_with_a_1_5_texel_step() {
+        let mut shadow = ShadowMap::new(9);
+        shadow.light_view_proj = Mat4::identity();
+        shadow.depth.fill(1.0);
+        // Identity light matrix: world origin -> u = v = 0.5, depth 0.5.
+        // 1.5-texel taps from 4.5 land on texels 3, 4 and 6.
+        shadow.depth[4 * 9 + 3] = 0.0;
+        let factor = shadow.directional_factor(Vec3::ZERO, 0.0);
+        assert!((factor - 8.0 / 9.0).abs() < 1.0e-6, "fractional PCF {factor}");
+        // Majority voting would have called this fully lit.
+        assert!(shadow.is_lit(Vec3::ZERO, 0.0));
+
+        // A texel the taps never visit has no effect.
+        shadow.depth[4 * 9 + 3] = 1.0;
+        shadow.depth[4 * 9 + 5] = 0.0;
+        assert_eq!(shadow.directional_factor(Vec3::ZERO, 0.0), 1.0);
+    }
+
+    #[test]
+    fn spot_and_point_pcf_require_five_of_nine_samples() {
+        let mut shadow = ShadowMap::new(3);
+        shadow.light_view_proj = Mat4::identity();
+        // u * 3 = 1.5 at the centre, so the taps cover the whole 3x3 map.
+        shadow.depth.fill(1.0);
+        shadow.depth[..4].fill(0.0);
+        assert!(shadow.is_lit(Vec3::ZERO, 0.0), "5 lit samples pass");
+
+        shadow.depth.fill(0.0);
+        shadow.depth[..4].fill(1.0);
+        assert!(!shadow.is_lit(Vec3::ZERO, 0.0), "4 lit samples fail");
+    }
+
+    #[test]
+    fn shadow_bias_is_applied_per_tap() {
+        let mut shadow = ShadowMap::new(3);
+        shadow.light_view_proj = Mat4::identity();
+        shadow.depth.fill(0.4);
+        // Centre depth is 0.5: without bias every tap is occluded...
+        assert!(!shadow.is_lit(Vec3::ZERO, 0.0));
+        // ...with 0.2 bias 0.3 <= 0.4 passes everywhere.
+        assert!(shadow.is_lit(Vec3::ZERO, 0.2));
+        assert_eq!(shadow.directional_factor(Vec3::ZERO, 0.0), 0.0);
+        assert_eq!(shadow.directional_factor(Vec3::ZERO, 0.2), 1.0);
+    }
+
+    #[test]
+    fn cube_pcf_samples_gl_direction_space_without_a_probe() {
+        let mut cube = CubeShadowMap::new(16);
+        cube.set_position(Vec3::ZERO, 0.1, 0.3);
+        for face in &mut cube.faces {
+            face.depth.fill(0.2);
+        }
+        // Diagonal taps put the old far*0.5 probe inside the near plane, so
+        // project() returned None and every tap counted as lit.
+        let world = Vec3::new(0.15, 0.15, 0.15);
+        assert_eq!(cube_face_uv(world).0, 0, "the probe direction is +X");
+        assert!(
+            !cube.is_lit(world, 0.001),
+            "all nine taps are occluded by the mapped depth"
+        );
+    }
+
+    #[test]
+    fn non_finite_material_inputs_degrade_to_neutral() {
+        let mut material = Material::new("nan");
+        material.set_property(
+            DETAIL_ALBEDO_PROPERTY,
+            MaterialProperty::Vec4(Vec4::new(f32::NAN, f32::INFINITY, 0.5, f32::NAN)),
+        );
+        material.set_property(
+            WRINKLE_NORMAL_PROPERTY,
+            MaterialProperty::Vec3(Vec3::new(f32::NAN, f32::INFINITY, 0.0)),
+        );
+        material.set_property(WRINKLE_STRENGTH_PROPERTY, MaterialProperty::Float(f32::NAN));
+        material.roughness = f32::NAN;
+        material.metallic = f32::INFINITY;
+        let (albedo, normal) = gbuffer_centre(&scene_with_material(material));
+
+        assert!(
+            albedo.x.is_finite() && albedo.y.is_finite() && albedo.z.is_finite() && albedo.w.is_finite(),
+            "{albedo:?}"
+        );
+        assert!(
+            normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite() && normal.w.is_finite(),
+            "{normal:?}"
+        );
+        // Non-finite detail channels fall back to the neutral 1, finite ones keep.
+        assert!((albedo.x - 1.0).abs() < 1.0e-6, "{albedo:?}");
+        assert!((albedo.z - 0.5).abs() < 1.0e-6, "{albedo:?}");
+        // Non-finite roughness/metallic fall back to 0.5 / 0.0.
+        assert!((albedo.w - 0.5).abs() < 1.0e-6, "{albedo:?}");
+        assert!(normal.w.abs() < 1.0e-6, "{normal:?}");
+        // A non-finite wrinkle (and strength) leaves the surface normal alone.
+        assert!((normal.z - 1.0).abs() < 1.0e-5, "{normal:?}");
+    }
+
+    #[test]
+    fn shade_pbr_handles_a_degenerate_half_vector() {
+        // A back-facing normal makes the half vector (light + view) zero.
+        let normal = Vec3::new(0.0, 0.0, -1.0);
+        let view = Vec3::new(0.0, 0.0, 1.0);
+        let light = Vec3::new(0.0, 0.0, -1.0);
+        let albedo = Vec3::new(0.5, 0.4, 0.3);
+        let shaded = shade_pbr(normal, view, light, albedo, 0.5, 0.0);
+        assert!(
+            shaded.x.is_finite() && shaded.y.is_finite() && shaded.z.is_finite(),
+            "{shaded:?}"
+        );
+        let expected = albedo * (1.0 / std::f32::consts::PI);
+        assert!((shaded - expected).length() < 1.0e-6, "{shaded:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn fog_settings_sanitize_non_finite_inputs() {
+        assert_eq!(FogSettings::new(f32::NAN, Vec3::ONE), FogSettings::NONE);
+        assert_eq!(FogSettings::new(-1.0, Vec3::ONE), FogSettings::NONE);
+        assert_eq!(FogSettings::new(f32::INFINITY, Vec3::ONE).density, 0.0);
+
+        let finite = FogSettings::new(0.5, Vec3::new(f32::NAN, 1.0, 0.0));
+        assert_eq!(finite.color.x, 0.0, "non-finite color channels fall back");
+        assert_eq!(finite.amount(f32::NAN), 0.0, "NaN distance is no fog");
+        assert_eq!(finite.amount(f32::INFINITY), 1.0, "infinite distance saturates");
+
+        // Public fields can still be poisoned after construction.
+        let poisoned = FogSettings {
+            density: f32::NAN,
+            color: Vec3::new(f32::NAN, f32::NAN, f32::NAN),
+        };
+        assert_eq!(poisoned.amount(3.0), 0.0);
+        let blended = poisoned.apply(Vec3::new(0.2, 0.4, 0.6), 3.0);
+        assert!(blended.x.is_finite() && blended.y.is_finite() && blended.z.is_finite());
+
+        let saturated = FogSettings {
+            density: f32::INFINITY,
+            color: Vec3::ONE,
+        };
+        assert_eq!(saturated.amount(0.0), 0.0, "infinite density stays neutral");
+    }
+
+    #[test]
+    fn shadow_maps_clear_when_no_casting_light_owns_them() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        let mesh = renderer.register_mesh(quad_mesh(1.0));
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()));
+        let frame = renderer.deferred_frame();
+        let sun = |cast_shadows| {
+            Light::new("sun", LightType::Directional)
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_shadows(cast_shadows)
+        };
+
+        // A non-casting light must not trigger a full shadow render.
+        renderer.add_light(sun(false));
+        ShadowPass::new(256, 1).execute(&renderer);
+        assert_eq!(frame.shadow.read().occluded_fraction(), 0.0);
+
+        // Render with a caster, then turn it off: the stale map clears.
+        renderer.remove_light(0);
+        renderer.add_light(sun(true));
+        ShadowPass::new(256, 1).execute(&renderer);
+        assert!(frame.shadow.read().occluded_fraction() > 0.0);
+        renderer.remove_light(0);
+        renderer.add_light(sun(false));
+        ShadowPass::new(256, 1).execute(&renderer);
+        assert_eq!(
+            frame.shadow.read().occluded_fraction(),
+            0.0,
+            "stale shadow depths must not survive a frame without a caster"
+        );
+    }
+
+    #[test]
+    fn skinned_vertices_render_in_bind_pose() {
+        let mut vertex = Vertex::new(Vec3::new(1.0, 2.0, 0.5)).with_normal(Vec3::FORWARD);
+        vertex.bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        vertex.bone_indices = [7, 0, 0, 0];
+        let projected = project_vertex(
+            &vertex,
+            &Mat4::identity(),
+            &Mat4::identity(),
+            &Mat4::identity(),
+            64.0,
+            64.0,
+        )
+        .expect("projects");
+        // No bone palette is carried, so the bind-pose position is used.
+        assert_eq!(projected.world, Vec3::new(1.0, 2.0, 0.5));
     }
 
     // -- Optimized math ----------------------------------------------------
@@ -2477,4 +3384,5 @@ mod tests {
             }
         }
     }
+
 }
