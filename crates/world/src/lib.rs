@@ -1,4 +1,6 @@
 pub mod streaming;
+pub mod terrain;
+pub mod water;
 pub mod environment;
 pub mod camera;
 pub mod navigation;
@@ -8,6 +10,8 @@ pub use streaming::{
     SectorId, ChunkLod, ChunkState, WorldChunk, StreamingBudget,
     StreamingConfig, StreamingManager,
 };
+pub use terrain::{TerrainChunk, TerrainStreamer};
+pub use water::{WaterBody, ShoreZone};
 pub use environment::{
     TimeOfDay, WeatherPreset, AtmosphereState, EnvironmentSystem,
 };

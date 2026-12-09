@@ -5,10 +5,12 @@ pub mod raycast;
 pub mod gjk;
 pub mod broadphase;
 pub mod cloth;
+pub mod heightfield;
 
 pub use body::{RigidBody, BodyType, BodyShape};
 pub use cloth::{Cloth, ClothConfig, ClothParticle, DistanceConstraint, Rope};
 pub use collider::{Collider, ColliderShape, AABB, Sphere, Capsule, Box};
+pub use heightfield::{Heightfield, HeightfieldContact};
 pub use world::{PhysicsWorld, PhysicsConfig, Contact, CollisionEvent};
 pub use raycast::{Ray, RaycastHit, RaycastResult};
 pub use gjk::{

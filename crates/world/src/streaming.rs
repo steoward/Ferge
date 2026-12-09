@@ -344,3 +344,96 @@ impl StreamingManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) {
+        assert!((a - b).abs() < 1.0e-4, "{a} != {b}");
+    }
+
+    fn manager(radius: f32, max_memory: usize) -> StreamingManager {
+        let config = StreamingConfig {
+            sector_size: 100.0,
+            high_lod_radius: radius,
+            medium_lod_radius: radius,
+            low_lod_radius: radius,
+            max_streaming_radius: radius,
+            velocity_anticipation_seconds: 0.0,
+        };
+        let budget = StreamingBudget {
+            max_memory_bytes: max_memory,
+            current_memory_bytes: 0,
+            max_loading_per_frame: 8,
+        };
+        StreamingManager::new(config, budget)
+    }
+
+    #[test]
+    fn sector_world_mapping_roundtrips() {
+        let id = SectorId::from_world_pos(Vec3::new(250.0, 0.0, -150.0), 100.0);
+        assert_eq!(id, SectorId::new(2, -2));
+        approx(id.to_world_center(100.0).x, 250.0);
+        approx(id.to_world_center(100.0).z, -150.0);
+        let bounds = id.to_bounds(100.0, -10.0, 10.0);
+        approx(bounds.min.x, 200.0);
+        approx(bounds.max.x, 300.0);
+    }
+
+    #[test]
+    fn lod_tiers_follow_distance() {
+        let mut m = manager(100.0, usize::MAX);
+        m.config.high_lod_radius = 100.0;
+        m.config.medium_lod_radius = 200.0;
+        m.config.low_lod_radius = 400.0;
+        m.config.max_streaming_radius = 800.0;
+        approx_lod(m.determine_lod(0.0), ChunkLod::High);
+        approx_lod(m.determine_lod(100.0), ChunkLod::High);
+        approx_lod(m.determine_lod(150.0), ChunkLod::Medium);
+        approx_lod(m.determine_lod(300.0), ChunkLod::Low);
+        approx_lod(m.determine_lod(700.0), ChunkLod::Impostor);
+        assert_eq!(m.determine_lod(900.0), None);
+    }
+
+    fn approx_lod(actual: Option<ChunkLod>, expected: ChunkLod) {
+        assert_eq!(actual, Some(expected));
+    }
+
+    #[test]
+    fn predictive_focus_point_leads_velocity() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.config.velocity_anticipation_seconds = 2.0;
+        let focus = m.predict_focus_point(Vec3::ZERO, Vec3::new(5.0, 0.0, -3.0));
+        approx(focus.x, 10.0);
+        approx(focus.z, -6.0);
+    }
+
+    #[test]
+    fn memory_budget_evicts_beyond_limit() {
+        let mut m = manager(10_000.0, 150);
+        for x in 0..3 {
+            m.register_chunk(WorldChunk::new(SectorId::new(x, 0), 100.0, -10.0, 10.0, 100));
+        }
+        m.update(Vec3::new(150.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.active_chunk_count(), 1);
+        assert!(m.budget.current_memory_bytes <= m.budget.max_memory_bytes);
+        assert_eq!(m.budget.current_memory_bytes, 100);
+    }
+
+    #[test]
+    fn leaving_streaming_radius_unloads_chunks() {
+        let mut m = manager(400.0, usize::MAX);
+        m.register_chunk(WorldChunk::new(SectorId::new(0, 0), 100.0, -10.0, 10.0, 100));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.active_chunk_count(), 1);
+
+        m.update(Vec3::new(10_000.0, 0.0, 10_000.0), Vec3::ZERO, 2);
+        assert_eq!(m.active_chunk_count(), 0);
+        assert_eq!(m.budget.current_memory_bytes, 0);
+        assert_eq!(
+            m.get_chunk(SectorId::new(0, 0)).unwrap().state,
+            ChunkState::Unloaded
+        );
+    }
+}

@@ -4,6 +4,7 @@
 //! roughly O(n) by bucketing bodies into cells of a fixed world size and only
 //! testing bodies that share a cell (or neighbour cells for swept shapes).
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use ow_math::Vec3;
 
@@ -15,6 +16,11 @@ pub struct SpatialHash {
     cells: HashMap<(i32, i32, i32), Vec<u32>>,
     body_cells: HashMap<u32, Vec<(i32, i32, i32)>>,
     stats: QueryStats,
+    /// Generation of the latest `query`, used to deduplicate ids that appear
+    /// in several neighbouring cells without a linear scan.
+    query_generation: Cell<u32>,
+    /// Last generation each body id was returned in.
+    query_marks: RefCell<HashMap<u32, u32>>,
 }
 
 /// Counters describing how much work the last query performed, used to measure
@@ -85,6 +91,8 @@ impl SpatialHash {
             cells: HashMap::new(),
             body_cells: HashMap::new(),
             stats: QueryStats::default(),
+            query_generation: Cell::new(0),
+            query_marks: RefCell::new(HashMap::new()),
         }
     }
 
@@ -155,20 +163,38 @@ impl SpatialHash {
         self.cells.clear();
         self.body_cells.clear();
         self.stats = QueryStats::default();
+        self.query_marks.borrow_mut().clear();
+        self.query_generation.set(0);
     }
 
     /// Returns every body whose stored AABB is in the queried cell or a
     /// neighbouring cell, deduplicated.
+    ///
+    /// De-duplication is amortized O(1): a monotonically increasing generation
+    /// stamp is recorded per body id, so an id is emitted only on the first
+    /// cell that sees it in this query.
     pub fn query(&self, center: Vec3) -> Vec<u32> {
+        let mut generation = self.query_generation.get().wrapping_add(1);
+        if generation == 0 {
+            // Wrapped around: stale marks from the previous cycle would be
+            // indistinguishable from fresh ones, so start over.
+            self.query_marks.borrow_mut().clear();
+            generation = 1;
+        }
+        self.query_generation.set(generation);
+
         let c = self.cell_of(center);
         let mut found: Vec<u32> = Vec::new();
+        let mut marks = self.query_marks.borrow_mut();
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     let key = (c.0 + dx, c.1 + dy, c.2 + dz);
                     if let Some(list) = self.cells.get(&key) {
                         for id in list {
-                            if !found.contains(id) {
+                            let mark = marks.entry(*id).or_insert(0);
+                            if *mark != generation {
+                                *mark = generation;
                                 found.push(*id);
                             }
                         }
@@ -259,4 +285,41 @@ pub fn brute_force_pairs(aabbs: &HashMap<u32, Aabb>) -> Vec<(u32, u32)> {
         }
     }
     pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_dedups_a_body_spanning_many_cells() {
+        let mut hash = SpatialHash::new(10.0);
+        hash.insert(
+            7,
+            Aabb::new(Vec3::splat(-15.0), Vec3::splat(15.0)),
+        );
+
+        let found = hash.query(Vec3::ZERO);
+        assert_eq!(found.iter().filter(|&&id| id == 7).count(), 1);
+
+        // Generation stamps must keep working across repeated queries.
+        assert_eq!(hash.query(Vec3::ZERO), found);
+        hash.insert(9, Aabb::new(Vec3::ZERO, Vec3::ONE));
+        let mut ids = hash.query(Vec3::ZERO);
+        ids.sort_unstable();
+        assert_eq!(ids, vec![7, 9]);
+    }
+
+    #[test]
+    fn query_after_remove_and_clear() {
+        let mut hash = SpatialHash::new(10.0);
+        hash.insert(3, Aabb::new(Vec3::ZERO, Vec3::ONE));
+        assert!(hash.query(Vec3::ZERO).contains(&3));
+        hash.remove(3);
+        assert!(!hash.query(Vec3::ZERO).contains(&3));
+
+        hash.insert(4, Aabb::new(Vec3::ZERO, Vec3::ONE));
+        hash.clear();
+        assert!(hash.query(Vec3::ZERO).is_empty());
+    }
 }
