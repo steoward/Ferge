@@ -10,10 +10,22 @@
 //! Supports reading directly from local Rockstar Package Format (RPF7) archives,
 //! decompressing RSC7 Fragment (.yft) and Texture (.ytd) containers, and exporting
 //! to standard GLB (.glb) and structured binary (.bin) formats.
+//!
+//! [`GtaVehicle`] is the fragment pipeline: it locates the `.yft` drawable,
+//! recovers the `chassis`-rooted skeleton, selects a LOD under a triangle
+//! budget, splits the geometry into named parts (`chassis`, `wheel_fl`, ...)
+//! using the dominant bone of every vertex, re-expresses each part in its
+//! bone's bind space, binds shader/material textures, and exports a multi-node
+//! GLB that the engine loader consumes.
 
 use std::fs;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use ow_math::{Vec2, Vec3, Vec4};
+use ow_math::{Quat, Transform, Vec2, Vec3, Vec4};
+use crate::rage::{
+    BoneChannelMask, RageBone, RageGeometry, RageImage, RageShader, RageTextureDictionary,
+    RageVertex,
+};
 use crate::rpf::RpfArchive;
 use crate::rsc7::decompress_rsc7;
 use crate::glb::{GLB_MAGIC, CHUNK_TYPE_JSON, CHUNK_TYPE_BIN};
@@ -412,6 +424,1676 @@ impl GtaAssetPipeline {
         }
 
         Ok((primary_adder, primary_police))
+    }
+}
+
+// =============================================================================
+// Vehicle fragment pipeline: assembly, materials, LOD selection, GLB export
+// =============================================================================
+
+/// Default triangle budget used by [`GtaVehicle::from_fragment`].
+///
+/// 50 000 triangles admits the high-detail LOD of a stock GTA V vehicle while
+/// keeping the assembled vehicle within a few megabytes of vertex data.
+pub const DEFAULT_VEHICLE_TRIANGLE_BUDGET: usize = 50_000;
+
+/// A wheel corner of a vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GtaWheelCorner {
+    FrontLeft,
+    FrontRight,
+    RearLeft,
+    RearRight,
+}
+
+impl GtaWheelCorner {
+    /// Every corner, in part-name order.
+    pub const ALL: [GtaWheelCorner; 4] = [
+        GtaWheelCorner::FrontLeft,
+        GtaWheelCorner::FrontRight,
+        GtaWheelCorner::RearLeft,
+        GtaWheelCorner::RearRight,
+    ];
+
+    /// Engine part name (`wheel_fl`, `wheel_fr`, `wheel_rl`, `wheel_rr`).
+    pub fn part_name(self) -> &'static str {
+        match self {
+            GtaWheelCorner::FrontLeft => "wheel_fl",
+            GtaWheelCorner::FrontRight => "wheel_fr",
+            GtaWheelCorner::RearLeft => "wheel_rl",
+            GtaWheelCorner::RearRight => "wheel_rr",
+        }
+    }
+
+    /// Canonical GTA V wheel bone (`wheel_lf`, `wheel_rf`, `wheel_lr`, `wheel_rr`).
+    pub fn bone_name(self) -> &'static str {
+        match self {
+            GtaWheelCorner::FrontLeft => "wheel_lf",
+            GtaWheelCorner::FrontRight => "wheel_rf",
+            GtaWheelCorner::RearLeft => "wheel_lr",
+            GtaWheelCorner::RearRight => "wheel_rr",
+        }
+    }
+
+    /// Maps a skeleton bone to a wheel corner.
+    ///
+    /// A wheel assembly is spread over the `wheel_*` bone, its `hub_*`
+    /// children and the `wheelmesh_*` deformation helpers; all of them carry
+    /// the corner in their name (`..._lf`). Other `_lf`-suffixed bones
+    /// (`suspension_lf`, `wing_lf`) are not part of the wheel.
+    pub fn from_bone_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        let is_wheel_family = lower.starts_with("wheel_")
+            || lower.starts_with("hub_")
+            || lower.starts_with("wheelmesh_");
+        if !is_wheel_family {
+            return None;
+        }
+        if lower.contains("_lf") {
+            Some(GtaWheelCorner::FrontLeft)
+        } else if lower.contains("_rf") {
+            Some(GtaWheelCorner::FrontRight)
+        } else if lower.contains("_lr") {
+            Some(GtaWheelCorner::RearLeft)
+        } else if lower.contains("_rr") {
+            Some(GtaWheelCorner::RearRight)
+        } else {
+            None
+        }
+    }
+}
+
+/// Slot an assembled vehicle part occupies.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GtaVehiclePartKind {
+    /// Body shell, paint and everything bound to the chassis root.
+    Chassis,
+    /// One wheel assembly.
+    Wheel(GtaWheelCorner),
+    /// Any other named component (door, bonnet, lights, sirens, ...).
+    Extra,
+}
+
+/// Texture map slot of a vehicle material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GtaTextureSlot {
+    Diffuse,
+    Normal,
+    Specular,
+}
+
+/// Material of one assembled vehicle part.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GtaVehicleMaterial {
+    /// Index into the drawable's shader group, when the fragment exposed one.
+    pub shader_index: Option<usize>,
+    /// Hash of the shader name.
+    pub shader_name_hash: u32,
+    /// Hash of the shader file name.
+    pub shader_file_name_hash: u32,
+    /// Shader name resolved from the verified name table, when known.
+    pub shader_name: Option<&'static str>,
+    /// Diffuse texture name in the vehicle's texture dictionary.
+    pub diffuse: Option<String>,
+    /// Normal map texture name.
+    pub normal: Option<String>,
+    /// Specular map texture name.
+    pub specular: Option<String>,
+}
+
+impl GtaVehicleMaterial {
+    /// Texture bound to a slot.
+    pub fn texture(&self, slot: GtaTextureSlot) -> Option<&str> {
+        match slot {
+            GtaTextureSlot::Diffuse => self.diffuse.as_deref(),
+            GtaTextureSlot::Normal => self.normal.as_deref(),
+            GtaTextureSlot::Specular => self.specular.as_deref(),
+        }
+    }
+}
+
+/// One assembled vehicle part: a named, transformed piece of the vehicle.
+#[derive(Debug, Clone)]
+pub struct GtaVehiclePart {
+    /// Engine part name (`chassis`, `wheel_fl`, `door_dside_f`, ...).
+    pub name: String,
+    /// Slot the part occupies.
+    pub kind: GtaVehiclePartKind,
+    /// Skeleton bone the part is attached to.
+    pub bone: Option<String>,
+    /// Transform of the part in vehicle space (the bone's bind transform).
+    /// Vertices are stored in the part's local space.
+    pub transform: Transform,
+    pub vertices: Vec<GtaVertex>,
+    pub indices: Vec<u32>,
+    pub material: GtaVehicleMaterial,
+}
+
+impl GtaVehiclePart {
+    /// Number of complete triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// True when the part carries no renderable geometry.
+    pub fn is_empty(&self) -> bool {
+        self.vertices.is_empty() || self.indices.is_empty()
+    }
+}
+
+/// A fully assembled GTA V vehicle.
+#[derive(Debug, Clone)]
+pub struct GtaVehicle {
+    pub name: String,
+    /// Assembled parts, ordered chassis, wheels (FL, FR, RL, RR), extras.
+    pub parts: Vec<GtaVehiclePart>,
+    /// LOD index that was assembled.
+    pub selected_lod: usize,
+    /// Triangle count of every LOD the fragment provided.
+    pub lod_triangle_counts: Vec<usize>,
+    /// LOD switch distances from the drawable (`LodDistHigh` ... `LodDistVlow`).
+    pub lod_switch_distances: [f32; 4],
+    /// Triangle budget the LOD was selected with.
+    pub triangle_budget: usize,
+    /// Required parts (`chassis`, `wheel_*`) that the fragment did not provide.
+    pub missing_parts: Vec<String>,
+    /// Number of skeleton bones recovered from the fragment.
+    pub bone_count: usize,
+    /// Where the fragment came from.
+    pub source_path: String,
+}
+
+/// Errors produced by the vehicle fragment pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GtaVehicleError {
+    /// The RSC7/RPF layer rejected the input.
+    Resource(String),
+    /// The fragment carries no drawable.
+    NoDrawable,
+    /// The drawable carries no geometry.
+    NoGeometry,
+    /// No vehicle skeleton could be recovered.
+    NoSkeleton,
+}
+
+impl std::fmt::Display for GtaVehicleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GtaVehicleError::Resource(message) => write!(f, "vehicle resource error: {message}"),
+            GtaVehicleError::NoDrawable => write!(f, "fragment carries no drawable"),
+            GtaVehicleError::NoGeometry => write!(f, "fragment carries no vehicle geometry"),
+            GtaVehicleError::NoSkeleton => write!(f, "fragment carries no vehicle skeleton"),
+        }
+    }
+}
+
+impl std::error::Error for GtaVehicleError {}
+
+impl GtaVehicle {
+    /// Assembles a vehicle from a decoded fragment image with no texture dictionary.
+    pub fn from_fragment(
+        name: &str,
+        image: &RageImage,
+        triangle_budget: usize,
+    ) -> Result<Self, GtaVehicleError> {
+        Self::from_fragment_with_textures(
+            name,
+            image,
+            &RageTextureDictionary::default(),
+            triangle_budget,
+        )
+    }
+
+    /// Assembles a vehicle from a decoded fragment image and a texture dictionary.
+    ///
+    /// The fragment must expose the `.yft` drawable, at least one LOD with
+    /// geometry, and a recoverable `chassis`-rooted skeleton.
+    pub fn from_fragment_with_textures(
+        name: &str,
+        image: &RageImage,
+        textures: &RageTextureDictionary,
+        triangle_budget: usize,
+    ) -> Result<Self, GtaVehicleError> {
+        let drawables = find_fragment_drawables(image)?;
+        // Merge every drawable's LOD list and shader group. Shader indices are
+        // per drawable, so they are rebased into one combined table.
+        let mut shaders: Vec<RageShader> = Vec::new();
+        let mut lods: Vec<Vec<FragmentGeometry>> = Vec::new();
+        for drawable in &drawables {
+            let shader_offset = shaders.len();
+            let drawable_shaders = read_vehicle_shaders(image, drawable.shader_group);
+            let shader_count = drawable_shaders.len();
+            shaders.extend(drawable_shaders);
+            for (index, mut lod) in parse_fragment_lods(image, drawable).into_iter().enumerate() {
+                if lods.len() <= index {
+                    lods.push(Vec::new());
+                }
+                for entry in &mut lod {
+                    entry.shader_index = if shader_count == 0 {
+                        None
+                    } else {
+                        entry.shader_index.map(|shader| shader + shader_offset)
+                    };
+                }
+                lods[index].append(&mut lod);
+            }
+        }
+        let lod_triangle_counts: Vec<usize> = lods
+            .iter()
+            .map(|lod| lod.iter().map(|entry| entry.geometry.indices.len() / 3).sum())
+            .collect();
+        if lod_triangle_counts.iter().all(|count| *count == 0) {
+            return Err(GtaVehicleError::NoGeometry);
+        }
+        let bones = recover_vehicle_bones(image);
+        if bones.is_empty() {
+            return Err(GtaVehicleError::NoSkeleton);
+        }
+
+        // Assemble the preferred LOD; a structurally present LOD can still
+        // yield nothing when every triangle is malformed, so fall through to
+        // the next LOD that assembles.
+        let mut selected_lod = Self::select_lod(&lod_triangle_counts, triangle_budget);
+        let mut parts = assemble_vehicle_parts(&lods[selected_lod], &bones, &shaders, textures);
+        if parts.is_empty() {
+            for (index, lod) in lods.iter().enumerate() {
+                if index == selected_lod {
+                    continue;
+                }
+                parts = assemble_vehicle_parts(lod, &bones, &shaders, textures);
+                if !parts.is_empty() {
+                    selected_lod = index;
+                    break;
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(GtaVehicleError::NoGeometry);
+        }
+
+        let mut lod_switch_distances = [0.0f32; 4];
+        for (slot, distance) in lod_switch_distances.iter_mut().enumerate() {
+            *distance = image
+                .f32_at(drawables[0].base + 0x68 + slot * 4)
+                .unwrap_or(0.0);
+        }
+        let missing_parts = missing_vehicle_parts(&parts);
+
+        Ok(GtaVehicle {
+            name: name.to_string(),
+            parts,
+            selected_lod,
+            lod_triangle_counts,
+            lod_switch_distances,
+            triangle_budget,
+            missing_parts,
+            bone_count: bones.len(),
+            source_path: "rsc7_image".to_string(),
+        })
+    }
+
+    /// Decodes a raw RSC7 fragment and assembles it.
+    pub fn from_fragment_bytes(
+        name: &str,
+        bytes: &[u8],
+        triangle_budget: usize,
+    ) -> Result<Self, GtaVehicleError> {
+        let image = RageImage::decode(bytes)
+            .map_err(|error| GtaVehicleError::Resource(error.to_string()))?;
+        Self::from_fragment(name, &image, triangle_budget)
+    }
+
+    /// Reads a `.yft` from disk, optionally with its `.ytd` texture dictionary.
+    pub fn from_loose_path(
+        name: &str,
+        yft_path: &Path,
+        ytd_path: Option<&Path>,
+        triangle_budget: usize,
+    ) -> Result<Self, GtaVehicleError> {
+        let bytes = fs::read(yft_path)
+            .map_err(|error| GtaVehicleError::Resource(format!("{}: {error}", yft_path.display())))?;
+        let image = RageImage::decode(&bytes)
+            .map_err(|error| GtaVehicleError::Resource(error.to_string()))?;
+        let textures = match ytd_path {
+            Some(path) => match fs::read(path) {
+                Ok(ytd_bytes) => RageImage::decode(&ytd_bytes)
+                    .ok()
+                    .and_then(|ytd_image| RageTextureDictionary::parse(&ytd_image).ok())
+                    .unwrap_or_default(),
+                Err(_) => RageTextureDictionary::default(),
+            },
+            None => RageTextureDictionary::default(),
+        };
+        let mut vehicle =
+            Self::from_fragment_with_textures(name, &image, &textures, triangle_budget)?;
+        vehicle.source_path = yft_path.display().to_string();
+        Ok(vehicle)
+    }
+
+    /// Reads a `.yft` (and optional `.ytd`) out of an RPF archive.
+    pub fn from_rpf_path<R: Read + Seek>(
+        name: &str,
+        archive: &mut RpfArchive<R>,
+        yft_path: &str,
+        ytd_path: Option<&str>,
+        triangle_budget: usize,
+    ) -> Result<Self, GtaVehicleError> {
+        let image = archive
+            .read_resource_image_by_path(yft_path)
+            .map_err(|error| GtaVehicleError::Resource(error.to_string()))?;
+        let textures = match ytd_path {
+            Some(path) => match archive.read_resource_image_by_path(path) {
+                Ok(ytd_image) => RageTextureDictionary::parse(&ytd_image).unwrap_or_default(),
+                Err(_) => RageTextureDictionary::default(),
+            },
+            None => RageTextureDictionary::default(),
+        };
+        let mut vehicle =
+            Self::from_fragment_with_textures(name, &image, &textures, triangle_budget)?;
+        vehicle.source_path = yft_path.to_string();
+        Ok(vehicle)
+    }
+
+    /// Chooses the highest-detail LOD that fits a triangle budget.
+    ///
+    /// Policy: LODs are ordered from highest detail (index 0) to lowest. The
+    /// first non-empty LOD whose triangle count is at most `budget` wins. When
+    /// no LOD fits, the cheapest non-empty LOD is returned instead (the budget
+    /// is a preference, not a hard failure, so a vehicle is never dropped).
+    /// Returns 0 for an all-empty chain.
+    pub fn select_lod(triangle_counts: &[usize], budget: usize) -> usize {
+        for (index, count) in triangle_counts.iter().enumerate() {
+            if *count > 0 && *count <= budget {
+                return index;
+            }
+        }
+        triangle_counts
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .min_by_key(|(_, count)| **count)
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    }
+
+    /// Total triangles of the assembled parts.
+    pub fn triangle_count(&self) -> usize {
+        self.parts.iter().map(GtaVehiclePart::triangle_count).sum()
+    }
+
+    /// Vertex count of the assembled parts.
+    pub fn vertex_count(&self) -> usize {
+        self.parts.iter().map(|part| part.vertices.len()).sum()
+    }
+
+    /// Looks a part up by engine name.
+    pub fn part(&self, name: &str) -> Option<&GtaVehiclePart> {
+        self.parts.iter().find(|part| part.name == name)
+    }
+
+    /// The four wheel parts that were assembled, in corner order.
+    pub fn wheels(&self) -> Vec<&GtaVehiclePart> {
+        self.parts
+            .iter()
+            .filter(|part| matches!(part.kind, GtaVehiclePartKind::Wheel(_)))
+            .collect()
+    }
+
+    /// True when chassis and all four wheels were assembled.
+    pub fn is_complete(&self) -> bool {
+        self.missing_parts.is_empty()
+    }
+
+    /// Axis-aligned bounds in vehicle space.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for part in &self.parts {
+            let matrix = part.transform.to_mat4();
+            for vertex in &part.vertices {
+                let position = matrix.transform_point(vertex.position);
+                if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+                    continue;
+                }
+                any = true;
+                min = Vec3::new(min.x.min(position.x), min.y.min(position.y), min.z.min(position.z));
+                max = Vec3::new(max.x.max(position.x), max.y.max(position.y), max.z.max(position.z));
+            }
+        }
+        any.then_some((min, max))
+    }
+
+    /// Merges all parts into a single engine binary mesh (`.bin`).
+    pub fn to_binary(&self) -> Vec<u8> {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for part in &self.parts {
+            let base = vertices.len() as u32;
+            let matrix = part.transform.to_mat4();
+            for vertex in &part.vertices {
+                let mut out = *vertex;
+                out.position = matrix.transform_point(vertex.position);
+                out.normal = part.transform.rotation.rotate_vector(vertex.normal).normalize();
+                vertices.push(out);
+            }
+            indices.extend(part.indices.iter().map(|index| index + base));
+        }
+        let (bounding_box_min, bounding_box_max) =
+            self.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        GtaVehicleModel {
+            name: self.name.clone(),
+            vertices,
+            indices,
+            bounding_box_min,
+            bounding_box_max,
+            raw_yft_size: 0,
+            decompressed_size: 0,
+            source_path: self.source_path.clone(),
+        }
+        .to_binary()
+    }
+
+    /// Writes the assembled vehicle as a GLB file.
+    pub fn export_glb(&self, path: &Path) -> Result<(), String> {
+        fs::write(path, self.to_glb()).map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Fragment discovery
+// -----------------------------------------------------------------------------
+
+/// The `.yft` fragment drawable located inside a decoded image.
+struct FragmentDrawable {
+    /// Start of the drawable record (the header's `+0x30` record plus 8).
+    base: usize,
+    shader_group: Option<usize>,
+    /// Model-list headers, LOD 0 first.
+    lod_headers: Vec<usize>,
+}
+
+/// One geometry of a fragment LOD with its shader-table index.
+struct FragmentGeometry {
+    geometry: RageGeometry,
+    shader_index: Option<usize>,
+}
+
+/// Locates every drawable of a `.yft` fragment.
+///
+/// A vehicle fragment points at a fragment record from `header+0x30`; the
+/// primary drawable starts 8 bytes into that record (the same `+8` shift a
+/// `.ydr` drawable has relative to its file header). Vehicles can carry more
+/// than one drawable (body, wheels, interior), so the image is also scanned
+/// for the drawable signature: the two `0x7F800001` sentinel words at `+0x34`
+/// and `+0x44` around a plausible bounding volume, followed by a valid LOD
+/// model list.
+fn find_fragment_drawables(image: &RageImage) -> Result<Vec<FragmentDrawable>, GtaVehicleError> {
+    let mut drawables = Vec::new();
+    if let Some(primary) = primary_fragment_drawable(image) {
+        drawables.push(primary);
+    }
+    let mut offset = 0usize;
+    while offset + 0x78 <= image.len() {
+        if drawable_sentinels_valid(image, offset)
+            && !drawables.iter().any(|drawable| drawable.base == offset)
+        {
+            let lod_headers = fragment_lod_headers(image, offset);
+            if !lod_headers.is_empty() {
+                drawables.push(FragmentDrawable {
+                    base: offset,
+                    shader_group: image
+                        .u64_at(offset + 0x08)
+                        .and_then(|pointer| image.resolve_any(pointer)),
+                    lod_headers,
+                });
+            }
+        }
+        offset += 4;
+    }
+    if drawables.is_empty() {
+        let has_record = image
+            .u64_at(0x30)
+            .and_then(|pointer| image.resolve_any(pointer))
+            .is_some();
+        return Err(if has_record {
+            GtaVehicleError::NoGeometry
+        } else {
+            GtaVehicleError::NoDrawable
+        });
+    }
+    Ok(drawables)
+}
+
+/// The drawable reached through the fragment header, when that path is valid.
+fn primary_fragment_drawable(image: &RageImage) -> Option<FragmentDrawable> {
+    let record = image
+        .u64_at(0x30)
+        .and_then(|pointer| image.resolve_any(pointer))?;
+    let base = record.checked_add(8)?;
+    if base + 0x70 > image.len() {
+        return None;
+    }
+    let lod_headers = fragment_lod_headers(image, base);
+    if lod_headers.is_empty() {
+        return None;
+    }
+    Some(FragmentDrawable {
+        base,
+        shader_group: image
+            .u64_at(base + 0x08)
+            .and_then(|pointer| image.resolve_any(pointer)),
+        lod_headers,
+    })
+}
+
+/// LOD model-list headers of a drawable, LOD 0 first.
+///
+/// `+0x48/+0x50/+0x58/+0x60` are the documented LOD slots; every pointer slot
+/// is probed as a fallback for fragments that lay the lists out differently.
+fn fragment_lod_headers(image: &RageImage, base: usize) -> Vec<usize> {
+    let mut lod_headers = Vec::new();
+    for field in [0x48usize, 0x50, 0x58, 0x60] {
+        if let Some(header) = image
+            .u64_at(base + field)
+            .and_then(|pointer| image.resolve_any(pointer))
+        {
+            if fragment_model_list_count(image, header) > 0 {
+                lod_headers.push(header);
+            }
+        }
+    }
+    if lod_headers.is_empty() {
+        for field in (0..0x80usize).step_by(8) {
+            if let Some(header) = image
+                .u64_at(base + field)
+                .and_then(|pointer| image.resolve_any(pointer))
+            {
+                if fragment_model_list_count(image, header) > 0 {
+                    lod_headers.push(header);
+                }
+            }
+        }
+    }
+    lod_headers
+}
+
+/// True when `base` carries a plausible drawable bounding volume.
+///
+/// The two unused `w` slots of the sphere and box-max vec4s hold the constant
+/// `0x7F800001` sentinel in every real drawable (`docs/re/format-gaps.md` §3);
+/// the remaining components must be finite and the box non-degenerate.
+fn drawable_sentinels_valid(image: &RageImage, base: usize) -> bool {
+    if base + 0x78 > image.len() {
+        return false;
+    }
+    if image.u32_at(base + 0x34) != Some(0x7F80_0001)
+        || image.u32_at(base + 0x44) != Some(0x7F80_0001)
+    {
+        return false;
+    }
+    let (Some(sphere), Some(radius), Some(min), Some(max)) = (
+        image.vec3_at(base + 0x18),
+        image.f32_at(base + 0x24),
+        image.vec3_at(base + 0x28),
+        image.vec3_at(base + 0x38),
+    ) else {
+        return false;
+    };
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    finite(sphere)
+        && radius.is_finite()
+        && (0.05..100.0).contains(&radius)
+        && finite(min)
+        && finite(max)
+        && max.x >= min.x
+        && max.y >= min.y
+        && max.z >= min.z
+        && (max.x - min.x) + (max.y - min.y) + (max.z - min.z) > 0.2
+}
+
+/// Validated model count of an `atArray<DrawableModel>` header, or 0.
+///
+/// A header is accepted only when its first model exposes a geometry list whose
+/// first geometry has a vertex buffer with a plausible vertex count, so random
+/// pointers are not mistaken for LOD lists.
+fn fragment_model_list_count(image: &RageImage, header: usize) -> usize {
+    let count = image.u16_at(header + 8).unwrap_or(0) as usize;
+    if count == 0 || count > 64 {
+        return 0;
+    }
+    let Some(array) = image
+        .u64_at(header)
+        .and_then(|pointer| image.resolve_any(pointer))
+    else {
+        return 0;
+    };
+    let Some(model) = image
+        .u64_at(array)
+        .and_then(|pointer| image.resolve_any(pointer))
+    else {
+        return 0;
+    };
+    let Some(geometry_list) = image
+        .u64_at(model + 0x08)
+        .and_then(|pointer| image.resolve_any(pointer))
+    else {
+        return 0;
+    };
+    let geometry_count = image.u16_at(model + 0x10).unwrap_or(0) as usize;
+    if geometry_count == 0 || geometry_count > 512 {
+        return 0;
+    }
+    let Some(geometry) = image
+        .u64_at(geometry_list)
+        .and_then(|pointer| image.resolve_any(pointer))
+    else {
+        return 0;
+    };
+    match image
+        .u64_at(geometry + 0x18)
+        .and_then(|pointer| image.resolve_any(pointer))
+        .and_then(|offset| image.u32_at(offset + 0x18))
+    {
+        Some(vertex_count) if vertex_count > 0 && vertex_count < 4_000_000 => count,
+        _ => 0,
+    }
+}
+
+/// Parses every LOD model list of a fragment drawable.
+fn parse_fragment_lods(
+    image: &RageImage,
+    drawable: &FragmentDrawable,
+) -> Vec<Vec<FragmentGeometry>> {
+    let mut lods = Vec::with_capacity(drawable.lod_headers.len());
+    for (lod_index, header) in drawable.lod_headers.iter().copied().enumerate() {
+        let mut geometries = Vec::new();
+        let mut seen: Vec<usize> = Vec::new();
+        let model_count = image.u16_at(header + 8).unwrap_or(0) as usize;
+        let Some(array) = image
+            .u64_at(header)
+            .and_then(|pointer| image.resolve_any(pointer))
+        else {
+            lods.push(geometries);
+            continue;
+        };
+        for model_index in 0..model_count.min(64) {
+            let Some(model) = image
+                .u64_at(array + model_index * 8)
+                .and_then(|pointer| image.resolve_any(pointer))
+            else {
+                break;
+            };
+            let Some(geometry_list) = image
+                .u64_at(model + 0x08)
+                .and_then(|pointer| image.resolve_any(pointer))
+            else {
+                continue;
+            };
+            let geometry_count = image.u16_at(model + 0x10).unwrap_or(0) as usize;
+            // Per-geometry shader indices follow four u16 header values.
+            let shader_table = model + 0x30;
+            for geometry_index in 0..geometry_count.min(512) {
+                let Some(offset) = image
+                    .u64_at(geometry_list + geometry_index * 8)
+                    .and_then(|pointer| image.resolve_any(pointer))
+                else {
+                    break;
+                };
+                if seen.contains(&offset) {
+                    continue;
+                }
+                seen.push(offset);
+                if let Some(geometry) =
+                    RageGeometry::parse_at(image, offset, lod_index, geometry_index)
+                {
+                    if geometry.vertices.is_empty() || geometry.indices.is_empty() {
+                        continue;
+                    }
+                    let shader_index = image
+                        .u16_at(shader_table + geometry_index * 2)
+                        .map(usize::from);
+                    geometries.push(FragmentGeometry {
+                        geometry,
+                        shader_index,
+                    });
+                }
+            }
+        }
+        lods.push(geometries);
+    }
+    lods
+}
+
+// -----------------------------------------------------------------------------
+// Vehicle skeleton
+// -----------------------------------------------------------------------------
+
+/// Locates and parses the vehicle skeleton (a `gr::Skeleton` rooted at a
+/// `chassis` bone).
+///
+/// The bone array is found by scanning for a pointer to the `chassis` name,
+/// then walking 0x50-byte bone records while they stay structurally valid. A
+/// candidate is accepted only when it contains a wheel bone, which rules out
+/// accidental arrays in unrelated data (the same validation idea as
+/// `rage::recover_bone_array`, but anchored on vehicle names instead of
+/// `SKEL_`).
+fn recover_vehicle_bones(image: &RageImage) -> Vec<RageBone> {
+    let mut best: Vec<RageBone> = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= image.len() {
+        if let Some(name_offset) = image
+            .u64_at(offset)
+            .and_then(|pointer| image.resolve_any(pointer))
+        {
+            if let Some(name) = image.cstr(name_offset) {
+                if name.eq_ignore_ascii_case("chassis") && offset >= 0x28 {
+                    let bones = walk_vehicle_bone_array(image, offset - 0x28);
+                    if bones.len() > best.len() {
+                        best = bones;
+                    }
+                }
+            }
+        }
+        offset += 8;
+    }
+    best
+}
+
+/// Upper bound for a vehicle bone array.
+const MAX_VEHICLE_BONES: usize = 1024;
+
+/// Reads consecutive 0x50-byte vehicle bone records while they remain valid.
+///
+/// Record layout matches [`crate::rage::RageBone`]: translation `Vec3` at
+/// `+0x00`, bind scale `Vec3` at `+0x10`, packed `parent<<16 | flags` at
+/// `+0x20`, name pointer at `+0x28`, tag at `+0x30`, local rotation at `+0x40`.
+fn walk_vehicle_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
+    let mut bones = Vec::new();
+    for index in 0..MAX_VEHICLE_BONES {
+        let base = start + index * 0x50;
+        let Some(packed) = image.u32_at(base + 0x20) else {
+            break;
+        };
+        let parent = (packed >> 16) as i16;
+        let Some(name) = image
+            .u64_at(base + 0x28)
+            .and_then(|pointer| image.cstr_at(pointer))
+        else {
+            break;
+        };
+        if name.is_empty() {
+            break;
+        }
+        let Some(rotation) = image.vec4_at(base + 0x40) else {
+            break;
+        };
+        let length = (rotation.x * rotation.x
+            + rotation.y * rotation.y
+            + rotation.z * rotation.z
+            + rotation.w * rotation.w)
+            .sqrt();
+        if (length - 1.0).abs() > 0.01 {
+            break;
+        }
+        let Some(translation) = image.vec3_at(base) else {
+            break;
+        };
+        if !translation.x.is_finite()
+            || !translation.y.is_finite()
+            || !translation.z.is_finite()
+        {
+            break;
+        }
+        let Some(scale) = image.vec3_at(base + 0x10) else {
+            break;
+        };
+        if !scale.x.is_finite() || !scale.y.is_finite() || !scale.z.is_finite() {
+            break;
+        }
+        if parent < -1 || (parent >= 0 && parent as usize >= index) {
+            break;
+        }
+        bones.push(RageBone {
+            name: Some(name.to_string()),
+            tag: image.u32_at(base + 0x30).unwrap_or(0),
+            index: index as u32,
+            parent_index: parent as i32,
+            sibling_index: -1,
+            channel_mask: BoneChannelMask(0),
+            translation,
+            rotation,
+            scale,
+        });
+    }
+    let has_wheel = bones.iter().any(|bone| {
+        bone.name
+            .as_deref()
+            .is_some_and(|name| GtaWheelCorner::from_bone_name(name).is_some())
+    });
+    if bones.len() >= 4 && has_wheel {
+        bones
+    } else {
+        Vec::new()
+    }
+}
+
+/// World bind transform of every bone, composing the parent chain.
+fn bone_world_transforms(bones: &[RageBone]) -> Vec<Transform> {
+    let mut worlds: Vec<Transform> = Vec::with_capacity(bones.len());
+    for bone in bones {
+        let rotation = Quat::new(
+            bone.rotation.x,
+            bone.rotation.y,
+            bone.rotation.z,
+            bone.rotation.w,
+        )
+        .normalize();
+        let scale = if bone.scale.length_squared() > 0.0 {
+            bone.scale
+        } else {
+            Vec3::ONE
+        };
+        let local = Transform::new(bone.translation, rotation, scale);
+        let world = if bone.parent_index >= 0 {
+            match worlds.get(bone.parent_index as usize) {
+                Some(parent) => parent.compose(&local),
+                None => local,
+            }
+        } else {
+            local
+        };
+        worlds.push(world);
+    }
+    worlds
+}
+
+/// True for the vehicle root bones.
+fn is_chassis_bone(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("chassis") || lower == "bodyshell"
+}
+
+// -----------------------------------------------------------------------------
+// Shaders, materials and textures
+// -----------------------------------------------------------------------------
+
+/// Byte size of one `gr::Shader` entry (same layout as `rage`).
+const VEHICLE_SHADER_ENTRY_SIZE: usize = 48;
+
+/// Reads the shader entries of a `gr::ShaderGroup`.
+///
+/// This mirrors `rage::parse_shader_group` (48-byte entries reached through
+/// the `+0x10` pointer array) but keeps entries whose parameter pointer is
+/// null: vehicle groups contain placeholders, and dropping them would shift
+/// every later shader index.
+fn read_vehicle_shaders(image: &RageImage, group_offset: Option<usize>) -> Vec<RageShader> {
+    let mut shaders = Vec::new();
+    let Some(group_offset) = group_offset else {
+        return shaders;
+    };
+    let Some(arrays) = image
+        .u64_at(group_offset + 0x10)
+        .and_then(|pointer| image.system_ptr(pointer))
+    else {
+        return shaders;
+    };
+    for slot in 0..16usize {
+        let Some(entry_pointer) = image.u64_at(arrays + slot * 8) else {
+            break;
+        };
+        if entry_pointer == 0 {
+            break;
+        }
+        let Some(entry) = image.system_ptr(entry_pointer) else {
+            break;
+        };
+        if entry + VEHICLE_SHADER_ENTRY_SIZE > image.len() {
+            break;
+        }
+        shaders.push(RageShader {
+            name: None,
+            name_hash: image.u32_at(entry + 0x08).unwrap_or(0),
+            file_name_hash: image.u32_at(entry + 0x18).unwrap_or(0),
+            flags: image.u32_at(entry + 0x0C).unwrap_or(0),
+            parameter_count: image.u8_at(entry + 0x10).unwrap_or(0) as u32,
+            texture_parameter_count: image.u8_at(entry + 0x27).unwrap_or(0) as u32,
+            bucket: image.u8_at(entry + 0x11).unwrap_or(0) as u16,
+            unknown_u16: image.u16_at(entry + 0x12).unwrap_or(0),
+        });
+    }
+    shaders
+}
+
+/// Vehicle shader names verified against real shader-name hashes with the
+/// Jenkins one-at-a-time hash (the same hash `ycd` uses).
+const KNOWN_VEHICLE_SHADER_NAMES: &[&str] = &[
+    "vehicle_tire",
+    "vehicle_mesh",
+    "vehicle_badges",
+    "vehicle_licenseplate",
+];
+
+/// Resolves a shader name hash against the verified name table.
+pub fn resolve_vehicle_shader_name(name_hash: u32) -> Option<&'static str> {
+    KNOWN_VEHICLE_SHADER_NAMES
+        .iter()
+        .copied()
+        .find(|name| crate::ycd::jenkins_one_at_a_time(name.as_bytes()) == name_hash)
+}
+
+/// Texture role inferred from a texture name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextureRole {
+    Diffuse,
+    Normal,
+    Specular,
+    Other,
+}
+
+/// Classifies a texture name by its map suffix.
+///
+/// `*_n`, `*_normal`, `*_bump` are normal maps; `*_s`, `*_spec`,
+/// `*_specular` are specular maps; `*_d`, `*_diff`, `*_diffuse` are diffuse
+/// maps. Anything else is unknown and may still serve as a diffuse fallback.
+fn texture_role(name: &str) -> TextureRole {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with("_n")
+        || lower.ends_with("_normal")
+        || lower.ends_with("_bump")
+        || lower.contains("_normal")
+        || lower.contains("_bump")
+    {
+        TextureRole::Normal
+    } else if lower.ends_with("_s")
+        || lower.ends_with("_spec")
+        || lower.contains("_specular")
+    {
+        TextureRole::Specular
+    } else if lower.ends_with("_d") || lower.ends_with("_diff") || lower.contains("diffuse") {
+        TextureRole::Diffuse
+    } else {
+        TextureRole::Other
+    }
+}
+
+/// Texture name without its map suffix, used to pair `snow` with `snow_n`.
+fn texture_base(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for suffix in ["_normal", "_specular", "_diffuse", "_bump", "_spec", "_diff", "_n", "_s", "_d"] {
+        if lower.ends_with(suffix) {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
+}
+
+/// Binds diffuse/normal/specular textures of one part.
+///
+/// Policy: pick a diffuse by part-kind tokens (`tyre` for wheels, `paint` for
+/// the chassis, `light`/`glass` for extras, then the bone stem), pair normal
+/// and specular maps only from the same texture base, and finally prefer a
+/// complete diffuse+normal+specular set when the dictionary has one. Without
+/// any dictionary entry the caller substitutes a named fallback.
+fn bind_vehicle_textures(
+    dictionary: &RageTextureDictionary,
+    kind: &GtaVehiclePartKind,
+    bone: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let names: Vec<&str> = dictionary
+        .textures
+        .iter()
+        .filter_map(|texture| texture.name.as_deref())
+        .collect();
+    if names.is_empty() {
+        return (None, None, None);
+    }
+
+    let candidates: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| matches!(texture_role(name), TextureRole::Diffuse | TextureRole::Other))
+        .collect();
+    let tokens: &[&str] = match kind {
+        GtaVehiclePartKind::Chassis => &["paint", "body", "livery", "badge"],
+        GtaVehiclePartKind::Wheel(_) => &["tyre", "tire", "wheel", "rim"],
+        GtaVehiclePartKind::Extra => &["light", "glass", "badge", "detail"],
+    };
+    let mut diffuse: Option<String> = None;
+    'tokens: for token in tokens {
+        for name in &candidates {
+            if name.to_ascii_lowercase().contains(token) {
+                diffuse = Some((*name).to_string());
+                break 'tokens;
+            }
+        }
+    }
+    if diffuse.is_none() {
+        if let Some(bone) = bone {
+            let stem = bone.to_ascii_lowercase();
+            diffuse = candidates
+                .iter()
+                .find(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    stem.contains(&lower) || lower.contains(stem.trim_end_matches(|c: char| c.is_ascii_digit()))
+                })
+                .map(|name| (*name).to_string());
+        }
+    }
+    if diffuse.is_none() {
+        diffuse = candidates.first().map(|name| (*name).to_string());
+    }
+    if diffuse.is_none() {
+        diffuse = names.first().map(|name| (*name).to_string());
+    }
+
+    let find_map = |base: &str, role: TextureRole| -> Option<String> {
+        names
+            .iter()
+            .find(|name| texture_role(name) == role && texture_base(name).eq_ignore_ascii_case(base))
+            .map(|name| (*name).to_string())
+    };
+
+    let mut normal = None;
+    let mut specular = None;
+    if let Some(base_name) = &diffuse {
+        let base = texture_base(base_name);
+        normal = find_map(base, TextureRole::Normal);
+        specular = find_map(base, TextureRole::Specular);
+    }
+    if normal.is_none() || specular.is_none() {
+        // Prefer a texture family that carries the full PBR set.
+        for name in &candidates {
+            let base = texture_base(name);
+            let candidate_normal = find_map(base, TextureRole::Normal);
+            let candidate_specular = find_map(base, TextureRole::Specular);
+            if candidate_normal.is_some() && candidate_specular.is_some() {
+                diffuse = Some((*name).to_string());
+                normal = candidate_normal;
+                specular = candidate_specular;
+                break;
+            }
+        }
+    }
+    if normal.is_none() {
+        let mut normals = names.iter().filter(|name| texture_role(name) == TextureRole::Normal);
+        if let (Some(only), None) = (normals.next(), normals.next()) {
+            normal = Some((*only).to_string());
+        }
+    }
+    if specular.is_none() {
+        let mut specs = names.iter().filter(|name| texture_role(name) == TextureRole::Specular);
+        if let (Some(only), None) = (specs.next(), specs.next()) {
+            specular = Some((*only).to_string());
+        }
+    }
+    (diffuse, normal, specular)
+}
+
+/// Named diffuse fallback when the texture dictionary has no usable entry.
+fn fallback_vehicle_texture(kind: &GtaVehiclePartKind) -> &'static str {
+    match kind {
+        GtaVehiclePartKind::Chassis => "vehicle_generic",
+        GtaVehiclePartKind::Wheel(_) => "vehicle_tyre",
+        GtaVehiclePartKind::Extra => "vehicle_detail",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Assembly
+// -----------------------------------------------------------------------------
+
+/// Grouping key of one assembled part.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum VehiclePartKey {
+    Chassis,
+    Wheel(GtaWheelCorner),
+    Extra(String),
+}
+
+impl VehiclePartKey {
+    fn kind(&self) -> GtaVehiclePartKind {
+        match self {
+            VehiclePartKey::Chassis => GtaVehiclePartKind::Chassis,
+            VehiclePartKey::Wheel(corner) => GtaVehiclePartKind::Wheel(*corner),
+            VehiclePartKey::Extra(_) => GtaVehiclePartKind::Extra,
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            VehiclePartKey::Chassis => "chassis".to_string(),
+            VehiclePartKey::Wheel(corner) => corner.part_name().to_string(),
+            VehiclePartKey::Extra(name) => name.clone(),
+        }
+    }
+}
+
+/// Accumulates one part while geometries are split triangle by triangle.
+struct VehiclePartAccumulator {
+    key: VehiclePartKey,
+    transform: Transform,
+    bone: Option<String>,
+    vertices: Vec<GtaVertex>,
+    indices: Vec<u32>,
+    shader_votes: std::collections::BTreeMap<usize, usize>,
+}
+
+impl VehiclePartAccumulator {
+    fn new(key: VehiclePartKey, transform: Transform, bone: Option<String>) -> Self {
+        Self {
+            key,
+            transform,
+            bone,
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            shader_votes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Appends one triangle, re-expressing its vertices in part-local space and
+    /// deduplicating by source vertex index.
+    fn push_triangle(
+        &mut self,
+        source: &[RageVertex],
+        triangle: [u32; 3],
+        map: &mut std::collections::HashMap<u32, u32>,
+    ) {
+        let inverse = self.transform.inverse();
+        let matrix = inverse.to_mat4();
+        for index in triangle {
+            let slot = *map.entry(index).or_insert_with(|| {
+                let vertex = &source[index as usize];
+                let position = matrix.transform_point(vertex.position);
+                let normal = inverse.rotation.rotate_vector(vertex.normal).normalize();
+                let color = Vec4::new(
+                    vertex.color[0],
+                    vertex.color[1],
+                    vertex.color[2],
+                    vertex.color[3],
+                );
+                self.vertices
+                    .push(GtaVertex::new(position, normal, vertex.uv0, color));
+                (self.vertices.len() - 1) as u32
+            });
+            self.indices.push(slot);
+        }
+    }
+
+    /// Majority shader plus the material textures of the part.
+    fn material(&self, shaders: &[RageShader], textures: &RageTextureDictionary) -> GtaVehicleMaterial {
+        let shader_index = self
+            .shader_votes
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(index, _)| *index);
+        let shader = shader_index.and_then(|index| shaders.get(index));
+        let (shader_name_hash, shader_file_name_hash, shader_name) = match shader {
+            Some(shader) => (
+                shader.name_hash,
+                shader.file_name_hash,
+                resolve_vehicle_shader_name(shader.name_hash),
+            ),
+            None => (0, 0, None),
+        };
+        let kind = self.key.kind();
+        let (diffuse, normal, specular) = bind_vehicle_textures(textures, &kind, self.bone.as_deref());
+        GtaVehicleMaterial {
+            shader_index,
+            shader_name_hash,
+            shader_file_name_hash,
+            shader_name,
+            diffuse: diffuse.or_else(|| Some(fallback_vehicle_texture(&kind).to_string())),
+            normal,
+            specular,
+        }
+    }
+}
+
+/// Dominant bone of a vertex (largest positive blend weight).
+fn dominant_bone(vertex: &RageVertex, bone_count: usize) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (slot, weight) in vertex.blend_weights.iter().enumerate() {
+        if !weight.is_finite() || *weight <= 0.0 {
+            continue;
+        }
+        let index = vertex.blend_indices[slot] as usize;
+        if index >= bone_count {
+            continue;
+        }
+        if best.is_none_or(|(_, best_weight)| *weight > best_weight) {
+            best = Some((index, *weight));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Part a bone belongs to.
+fn part_key_for_bone(bones: &[RageBone], bone_index: usize) -> VehiclePartKey {
+    let name = bones
+        .get(bone_index)
+        .and_then(|bone| bone.name.as_deref())
+        .unwrap_or("");
+    if let Some(corner) = GtaWheelCorner::from_bone_name(name) {
+        return VehiclePartKey::Wheel(corner);
+    }
+    if is_chassis_bone(name) {
+        return VehiclePartKey::Chassis;
+    }
+    if name.is_empty() {
+        return VehiclePartKey::Extra(format!("bone_{bone_index}"));
+    }
+    VehiclePartKey::Extra(name.to_string())
+}
+
+/// Major part of a triangle (ties resolve to the smallest part key so the
+/// result is deterministic).
+fn triangle_part_key(
+    vertex_keys: &[VehiclePartKey],
+    triangle: [u32; 3],
+) -> Option<VehiclePartKey> {
+    let mut counts: std::collections::BTreeMap<&VehiclePartKey, usize> =
+        std::collections::BTreeMap::new();
+    for index in triangle {
+        let key = vertex_keys.get(index as usize)?;
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let mut best: Option<(&VehiclePartKey, usize)> = None;
+    for (key, count) in counts {
+        if best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((key, count));
+        }
+    }
+    best.map(|(key, _)| key.clone())
+}
+
+/// Part transform (vehicle space) and owning bone.
+fn part_transform(
+    key: &VehiclePartKey,
+    bones: &[RageBone],
+    worlds: &[Transform],
+    chassis_world: Transform,
+) -> (Transform, Option<String>) {
+    let inverse_chassis = chassis_world.inverse();
+    match key {
+        VehiclePartKey::Chassis => (Transform::identity(), Some("chassis".to_string())),
+        VehiclePartKey::Wheel(corner) => match wheel_bone_index(bones, *corner) {
+            Some(index) => (
+                inverse_chassis.compose(&worlds[index]),
+                bones[index].name.clone(),
+            ),
+            None => (Transform::identity(), None),
+        },
+        VehiclePartKey::Extra(name) => {
+            match bones
+                .iter()
+                .position(|bone| bone.name.as_deref() == Some(name.as_str()))
+            {
+                Some(index) => (
+                    inverse_chassis.compose(&worlds[index]),
+                    bones[index].name.clone(),
+                ),
+                None => (Transform::identity(), Some(name.clone())),
+            }
+        }
+    }
+}
+
+/// Skeleton index of the bone that carries a wheel corner.
+///
+/// The canonical `wheel_*` bone is preferred; a `hub_*` or `wheelmesh_*`
+/// helper of the same corner is used when it is absent.
+fn wheel_bone_index(bones: &[RageBone], corner: GtaWheelCorner) -> Option<usize> {
+    bones
+        .iter()
+        .position(|bone| {
+            bone.name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(corner.bone_name()))
+        })
+        .or_else(|| {
+            bones.iter().position(|bone| {
+                bone.name
+                    .as_deref()
+                    .and_then(GtaWheelCorner::from_bone_name)
+                    == Some(corner)
+            })
+        })
+}
+
+/// Splits the geometries of one LOD into named parts.
+///
+/// Vertices are grouped by their dominant bone; a triangle goes to the part
+/// most of its vertices belong to. Every part stores its vertices in the local
+/// space of its bone transform, so a wheel part spins around its own axle
+/// instead of a hardcoded offset.
+fn assemble_vehicle_parts(
+    geometries: &[FragmentGeometry],
+    bones: &[RageBone],
+    shaders: &[RageShader],
+    textures: &RageTextureDictionary,
+) -> Vec<GtaVehiclePart> {
+    let worlds = bone_world_transforms(bones);
+    let chassis_world = bones
+        .iter()
+        .position(|bone| bone.name.as_deref().is_some_and(is_chassis_bone))
+        .and_then(|index| worlds.get(index))
+        .copied()
+        .unwrap_or_else(Transform::identity);
+
+    let mut accumulators: std::collections::BTreeMap<VehiclePartKey, VehiclePartAccumulator> =
+        std::collections::BTreeMap::new();
+
+    for entry in geometries {
+        let geometry = &entry.geometry;
+        let vertex_keys: Vec<VehiclePartKey> = geometry
+            .vertices
+            .iter()
+            .map(|vertex| {
+                dominant_bone(vertex, bones.len())
+                    .map(|index| part_key_for_bone(bones, index))
+                    .unwrap_or(VehiclePartKey::Chassis)
+            })
+            .collect();
+        let mut maps: std::collections::BTreeMap<
+            VehiclePartKey,
+            std::collections::HashMap<u32, u32>,
+        > = std::collections::BTreeMap::new();
+
+        for triangle in geometry.indices.chunks_exact(3) {
+            let triangle = [triangle[0], triangle[1], triangle[2]];
+            if triangle
+                .iter()
+                .any(|index| *index as usize >= geometry.vertices.len())
+            {
+                continue;
+            }
+            let Some(key) = triangle_part_key(&vertex_keys, triangle) else {
+                continue;
+            };
+            let accumulator = accumulators.entry(key.clone()).or_insert_with(|| {
+                let (transform, bone) = part_transform(&key, bones, &worlds, chassis_world);
+                VehiclePartAccumulator::new(key.clone(), transform, bone)
+            });
+            if let Some(shader_index) = entry.shader_index {
+                *accumulator.shader_votes.entry(shader_index).or_insert(0) += 1;
+            }
+            let map = maps.entry(key).or_default();
+            accumulator.push_triangle(&geometry.vertices, triangle, map);
+        }
+    }
+
+    accumulators
+        .into_iter()
+        .map(|(key, accumulator)| {
+            let material = accumulator.material(shaders, textures);
+            GtaVehiclePart {
+                name: key.name(),
+                kind: key.kind(),
+                bone: accumulator.bone,
+                transform: accumulator.transform,
+                vertices: accumulator.vertices,
+                indices: accumulator.indices,
+                material,
+            }
+        })
+        .collect()
+}
+
+/// Required parts (`chassis` + four wheels) absent from the assembly.
+fn missing_vehicle_parts(parts: &[GtaVehiclePart]) -> Vec<String> {
+    let mut missing = Vec::new();
+    if !parts
+        .iter()
+        .any(|part| part.kind == GtaVehiclePartKind::Chassis)
+    {
+        missing.push("chassis".to_string());
+    }
+    for corner in GtaWheelCorner::ALL {
+        if !parts
+            .iter()
+            .any(|part| part.kind == GtaVehiclePartKind::Wheel(corner))
+        {
+            missing.push(corner.part_name().to_string());
+        }
+    }
+    missing
+}
+
+// -----------------------------------------------------------------------------
+// GLB export
+// -----------------------------------------------------------------------------
+
+/// Escapes a string for the hand-written glTF JSON.
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if (other as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// JSON value of an optional string (`null` when absent).
+fn json_optional(value: Option<&str>) -> String {
+    value.map_or_else(|| "null".to_string(), json_string)
+}
+
+/// Fallback base colour of a part when no texture is bound.
+fn part_base_color(kind: &GtaVehiclePartKind) -> [f32; 4] {
+    match kind {
+        GtaVehiclePartKind::Chassis => [0.32, 0.36, 0.42, 1.0],
+        GtaVehiclePartKind::Wheel(_) => [0.07, 0.07, 0.08, 1.0],
+        GtaVehiclePartKind::Extra => [0.55, 0.55, 0.58, 1.0],
+    }
+}
+
+fn push_vec3(out: &mut Vec<u8>, value: Vec3) {
+    out.extend_from_slice(&value.x.to_le_bytes());
+    out.extend_from_slice(&value.y.to_le_bytes());
+    out.extend_from_slice(&value.z.to_le_bytes());
+}
+
+fn push_vec4(out: &mut Vec<u8>, value: Vec4) {
+    out.extend_from_slice(&value.x.to_le_bytes());
+    out.extend_from_slice(&value.y.to_le_bytes());
+    out.extend_from_slice(&value.z.to_le_bytes());
+    out.extend_from_slice(&value.w.to_le_bytes());
+}
+
+/// Position bounds of one part (local space), ignoring non-finite vertices.
+fn part_position_bounds(part: &GtaVehiclePart) -> (Vec3, Vec3) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for vertex in &part.vertices {
+        let position = vertex.position;
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+            continue;
+        }
+        any = true;
+        min = Vec3::new(min.x.min(position.x), min.y.min(position.y), min.z.min(position.z));
+        max = Vec3::new(max.x.max(position.x), max.y.max(position.y), max.z.max(position.z));
+    }
+    if any {
+        (min, max)
+    } else {
+        (Vec3::ZERO, Vec3::ZERO)
+    }
+}
+
+impl GtaVehicle {
+    /// Serialises the assembled parts as a GLB.
+    ///
+    /// Every part becomes one mesh and one node with the part name
+    /// (`chassis`, `wheel_fl`, ...), one material, and POSITION/NORMAL/
+    /// TEXCOORD_0/COLOR_0 attributes plus 32-bit indices. The node transform is
+    /// the part's bone transform, so the exported scene reassembles the vehicle
+    /// and each wheel stays a separately animatable node.
+    pub fn to_glb(&self) -> Vec<u8> {
+        let parts: Vec<&GtaVehiclePart> = self
+            .parts
+            .iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+
+        let mut bin: Vec<u8> = Vec::new();
+        // Per part: (offset, length) of positions, normals, uvs, colours, indices.
+        let mut ranges: Vec<[(usize, usize); 5]> = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let mut slots = [(0usize, 0usize); 5];
+            slots[0] = (bin.len(), part.vertices.len() * 12);
+            for vertex in &part.vertices {
+                push_vec3(&mut bin, vertex.position);
+            }
+            slots[1] = (bin.len(), part.vertices.len() * 12);
+            for vertex in &part.vertices {
+                push_vec3(&mut bin, vertex.normal);
+            }
+            slots[2] = (bin.len(), part.vertices.len() * 8);
+            for vertex in &part.vertices {
+                bin.extend_from_slice(&vertex.uv.x.to_le_bytes());
+                bin.extend_from_slice(&vertex.uv.y.to_le_bytes());
+            }
+            slots[3] = (bin.len(), part.vertices.len() * 16);
+            for vertex in &part.vertices {
+                push_vec4(&mut bin, vertex.color);
+            }
+            slots[4] = (bin.len(), part.indices.len() * 4);
+            for index in &part.indices {
+                bin.extend_from_slice(&index.to_le_bytes());
+            }
+            ranges.push(slots);
+        }
+
+        let mut accessors: Vec<String> = Vec::new();
+        let mut buffer_views: Vec<String> = Vec::new();
+        let mut meshes: Vec<String> = Vec::new();
+        let mut nodes: Vec<String> = Vec::new();
+        let mut materials: Vec<String> = Vec::new();
+
+        for (part_index, part) in parts.iter().enumerate() {
+            let slots = ranges[part_index];
+            let view_base = part_index * 5;
+            for (slot, (offset, length)) in slots.iter().enumerate() {
+                buffer_views.push(format!(
+                    r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{length}}}"#
+                ));
+                accessors.push(match slot {
+                    0 => {
+                        let (min, max) = part_position_bounds(part);
+                        format!(
+                            r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}}"#,
+                            view_base + slot,
+                            part.vertices.len(),
+                            min.x, min.y, min.z,
+                            max.x, max.y, max.z
+                        )
+                    }
+                    1 => format!(
+                        r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC3"}}"#,
+                        view_base + slot,
+                        part.vertices.len()
+                    ),
+                    2 => format!(
+                        r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC2"}}"#,
+                        view_base + slot,
+                        part.vertices.len()
+                    ),
+                    3 => format!(
+                        r#"{{"bufferView":{},"componentType":5126,"count":{},"type":"VEC4"}}"#,
+                        view_base + slot,
+                        part.vertices.len()
+                    ),
+                    _ => format!(
+                        r#"{{"bufferView":{},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
+                        view_base + slot,
+                        part.indices.len()
+                    ),
+                });
+            }
+
+            let material = &part.material;
+            let color = part_base_color(&part.kind);
+            let extras = format!(
+                r#""extras":{{"diffuse":{},"normal":{},"specular":{},"shader":{}}}"#,
+                json_optional(material.diffuse.as_deref()),
+                json_optional(material.normal.as_deref()),
+                json_optional(material.specular.as_deref()),
+                json_optional(material.shader_name),
+            );
+            materials.push(format!(
+                r#"{{"name":{},"doubleSided":false,"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":0.15,"roughnessFactor":0.75}},{}}}"#,
+                json_string(&format!("{}_material", part.name)),
+                color[0], color[1], color[2], color[3],
+                extras
+            ));
+
+            meshes.push(format!(
+                r#"{{"name":{},"primitives":[{{"attributes":{{"POSITION":{},"NORMAL":{},"TEXCOORD_0":{},"COLOR_0":{}}},"indices":{},"material":{}}}]}}"#,
+                json_string(&part.name),
+                view_base,
+                view_base + 1,
+                view_base + 2,
+                view_base + 3,
+                view_base + 4,
+                part_index
+            ));
+
+            let transform = &part.transform;
+            nodes.push(format!(
+                r#"{{"mesh":{part_index},"name":{},"translation":[{},{},{}],"rotation":[{},{},{},{}],"scale":[{},{},{}]}}"#,
+                json_string(&part.name),
+                transform.position.x, transform.position.y, transform.position.z,
+                transform.rotation.x, transform.rotation.y, transform.rotation.z, transform.rotation.w,
+                transform.scale.x, transform.scale.y, transform.scale.z
+            ));
+        }
+
+        let scene_nodes = (0..parts.len())
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0","generator":"Ferge-GTA-Vehicle-Pipeline"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"nodes":[{}],"meshes":[{}],"materials":[{}],"accessors":[{}],"bufferViews":[{}],"buffers":[{{"byteLength":{}}}]}}"#,
+            scene_nodes,
+            nodes.join(","),
+            meshes.join(","),
+            materials.join(","),
+            accessors.join(","),
+            buffer_views.join(","),
+            bin.len()
+        );
+
+        let json_bytes = json.as_bytes();
+        let json_padded = (json_bytes.len() + 3) & !3;
+        let bin_padded = (bin.len() + 3) & !3;
+        let total_size = 12 + 8 + json_padded + 8 + bin_padded;
+
+        let mut out = Vec::with_capacity(total_size);
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total_size as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
+        out.extend_from_slice(json_bytes);
+        out.extend(std::iter::repeat_n(b' ', json_padded - json_bytes.len()));
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out.extend(std::iter::repeat_n(0u8, bin_padded - bin.len()));
+        out
     }
 }
 
@@ -1134,6 +2816,578 @@ mod tests {
         let loaded_bin = GtaVehicleModel::from_binary("lspd_police_cruiser", &bin_bytes).unwrap();
         assert_eq!(loaded_bin.vertex_count(), model.vertex_count());
         assert_eq!(loaded_bin.triangle_count(), model.triangle_count());
+    }
+
+    // ------------------------------------------------------------------
+    // Vehicle fragment pipeline
+    // ------------------------------------------------------------------
+
+    fn put_u16(image: &mut [u8], offset: usize, value: u16) {
+        image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(image: &mut [u8], offset: usize, value: u32) {
+        image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(image: &mut [u8], offset: usize, value: u64) {
+        image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_f32(image: &mut [u8], offset: usize, value: f32) {
+        put_u32(image, offset, value.to_bits());
+    }
+
+    fn put_ptr(image: &mut [u8], offset: usize, target: usize) {
+        put_u64(
+            image,
+            offset,
+            crate::rage::RAGE_SYSTEM_BASE + target as u64,
+        );
+    }
+
+    fn put_name(image: &mut [u8], offset: usize, name: &str) -> usize {
+        image[offset..offset + name.len()].copy_from_slice(name.as_bytes());
+        image[offset + name.len()] = 0;
+        offset + name.len() + 1
+    }
+
+    /// Stride of the synthetic vehicle vertices: Position (Float3),
+    /// BlendWeights (UByte4Norm), BlendIndices (UByte4).
+    const TEST_VEHICLE_STRIDE: usize = 20;
+
+    fn write_vertex_declaration(image: &mut [u8], offset: usize) {
+        put_u32(image, offset, 0b111); // Position | BlendWeights | BlendIndices
+        put_u16(image, offset + 4, TEST_VEHICLE_STRIDE as u16);
+        put_u16(image, offset + 6, 3);
+        // Nibbles: bit0 Float3 (6), bit1 UByte4Norm (9), bit2 UByte4 (9).
+        put_u64(image, offset + 8, 0x996);
+    }
+
+    fn write_vertex_buffer(
+        image: &mut [u8],
+        buffer: usize,
+        data: usize,
+        declaration: usize,
+        vertices: &[(Vec3, u32)],
+    ) {
+        put_ptr(image, buffer + 0x10, data);
+        put_u32(image, buffer + 0x18, vertices.len() as u32);
+        put_u16(image, buffer + 0x08, TEST_VEHICLE_STRIDE as u16);
+        put_ptr(image, buffer + 0x30, declaration);
+        for (index, (position, bone)) in vertices.iter().enumerate() {
+            let at = data + index * TEST_VEHICLE_STRIDE;
+            put_f32(image, at, position.x);
+            put_f32(image, at + 4, position.y);
+            put_f32(image, at + 8, position.z);
+            image[at + 12..at + 16].copy_from_slice(&[255, 0, 0, 0]);
+            image[at + 16..at + 20].copy_from_slice(&[*bone as u8, 0, 0, 0]);
+        }
+    }
+
+    fn write_index_buffer(image: &mut [u8], buffer: usize, data: usize, indices: &[u16]) {
+        put_u32(image, buffer + 0x08, indices.len() as u32);
+        put_ptr(image, buffer + 0x10, data);
+        for (index, value) in indices.iter().enumerate() {
+            put_u16(image, data + index * 2, *value);
+        }
+    }
+
+    fn write_geometry(
+        image: &mut [u8],
+        offset: usize,
+        vertex_buffer: usize,
+        index_buffer: usize,
+        index_count: usize,
+        vertex_count: usize,
+    ) {
+        put_ptr(image, offset + 0x18, vertex_buffer);
+        put_ptr(image, offset + 0x38, index_buffer);
+        put_u32(image, offset + 0x58, index_count as u32);
+        put_u32(image, offset + 0x5C, vertex_count as u32);
+    }
+
+    fn write_model(
+        image: &mut [u8],
+        offset: usize,
+        geometry_list: usize,
+        shader_indices: &[u16],
+    ) {
+        put_ptr(image, offset + 0x08, geometry_list);
+        put_u16(image, offset + 0x10, shader_indices.len() as u16);
+        put_u16(image, offset + 0x12, shader_indices.len() as u16);
+        for (index, shader) in shader_indices.iter().enumerate() {
+            put_u16(image, offset + 0x30 + index * 2, *shader);
+        }
+    }
+
+    fn write_model_list(image: &mut [u8], offset: usize, array: usize, count: usize) {
+        put_ptr(image, offset, array);
+        put_u16(image, offset + 8, count as u16);
+        put_u16(image, offset + 10, count as u16);
+    }
+
+    fn write_shader(image: &mut [u8], offset: usize, name_hash: u32) {
+        put_u32(image, offset + 0x08, name_hash);
+        put_u32(image, offset + 0x18, 0xABCD_0001);
+        image[offset + 0x10] = 7; // parameter count
+        image[offset + 0x11] = 1; // bucket
+        put_u16(image, offset + 0x12, 0x8000);
+        image[offset + 0x27] = 4; // texture parameter count
+    }
+
+    fn write_bone(
+        image: &mut [u8],
+        offset: usize,
+        name: usize,
+        parent: i32,
+        translation: Vec3,
+    ) {
+        put_f32(image, offset, translation.x);
+        put_f32(image, offset + 4, translation.y);
+        put_f32(image, offset + 8, translation.z);
+        put_f32(image, offset + 0x10, 1.0);
+        put_f32(image, offset + 0x14, 1.0);
+        put_f32(image, offset + 0x18, 1.0);
+        put_u32(image, offset + 0x20, (parent as i16 as u16 as u32) << 16);
+        put_ptr(image, offset + 0x28, name);
+        // Identity bind rotation.
+        put_f32(image, offset + 0x40, 0.0);
+        put_f32(image, offset + 0x44, 0.0);
+        put_f32(image, offset + 0x48, 0.0);
+        put_f32(image, offset + 0x4C, 1.0);
+    }
+
+    /// Builds a minimal `.yft`-shaped image: one drawable with three LOD
+    /// model lists, a chassis and a wheel geometry, two shaders and a
+    /// chassis-rooted five-bone skeleton.
+    fn synthetic_vehicle_fragment() -> RageImage {
+        let mut bytes = vec![0u8; 0x4000];
+        // Fragment record -> drawable at record + 8.
+        put_ptr(&mut bytes, 0x30, 0x100);
+        let drawable = 0x108;
+        put_ptr(&mut bytes, drawable + 0x08, 0x200);
+        put_f32(&mut bytes, drawable + 0x18, 0.0);
+        put_f32(&mut bytes, drawable + 0x1C, 0.0);
+        put_f32(&mut bytes, drawable + 0x20, 0.5);
+        put_f32(&mut bytes, drawable + 0x24, 2.5);
+        put_f32(&mut bytes, drawable + 0x28, -1.0);
+        put_f32(&mut bytes, drawable + 0x2C, -2.0);
+        put_f32(&mut bytes, drawable + 0x30, -0.5);
+        put_u32(&mut bytes, drawable + 0x34, 0x7F80_0001);
+        put_f32(&mut bytes, drawable + 0x38, 1.0);
+        put_f32(&mut bytes, drawable + 0x3C, 2.0);
+        put_f32(&mut bytes, drawable + 0x40, 1.5);
+        put_u32(&mut bytes, drawable + 0x44, 0x7F80_0001);
+        for (slot, distance) in [500.0f32, 200.0, 80.0, 30.0].iter().enumerate() {
+            put_f32(&mut bytes, drawable + 0x68 + slot * 4, *distance);
+        }
+        for (lod, header) in [0x400usize, 0x410, 0x420].iter().enumerate() {
+            put_ptr(&mut bytes, drawable + 0x48 + lod * 8, *header);
+        }
+
+        // Shader group: two 48-byte entries reached through +0x10.
+        put_ptr(&mut bytes, 0x200 + 0x10, 0x240);
+        put_ptr(&mut bytes, 0x240, 0x300);
+        put_ptr(&mut bytes, 0x248, 0x340);
+        write_shader(
+            &mut bytes,
+            0x300,
+            crate::ycd::jenkins_one_at_a_time(b"vehicle_tire"),
+        );
+        write_shader(
+            &mut bytes,
+            0x340,
+            crate::ycd::jenkins_one_at_a_time(b"vehicle_mesh"),
+        );
+
+        // LOD0: chassis quad (2 triangles) + one wheel triangle.
+        write_model_list(&mut bytes, 0x400, 0x500, 1);
+        put_ptr(&mut bytes, 0x500, 0x600);
+        write_model(&mut bytes, 0x600, 0x780, &[1, 0]);
+        put_ptr(&mut bytes, 0x780, 0x800);
+        put_ptr(&mut bytes, 0x788, 0x880);
+
+        // LOD1: one quad (2 triangles).
+        write_model_list(&mut bytes, 0x410, 0x510, 1);
+        put_ptr(&mut bytes, 0x510, 0x680);
+        write_model(&mut bytes, 0x680, 0x790, &[1]);
+        put_ptr(&mut bytes, 0x790, 0x900);
+
+        // LOD2: one triangle.
+        write_model_list(&mut bytes, 0x420, 0x520, 1);
+        put_ptr(&mut bytes, 0x520, 0x700);
+        write_model(&mut bytes, 0x700, 0x7A0, &[1]);
+        put_ptr(&mut bytes, 0x7A0, 0x980);
+
+        // Shared vertex declaration.
+        write_vertex_declaration(&mut bytes, 0x1400);
+
+        let quad = [
+            (Vec3::new(-1.0, 0.0, 0.0), 0u32),
+            (Vec3::new(1.0, 0.0, 0.0), 0),
+            (Vec3::new(1.0, 0.0, 1.0), 0),
+            (Vec3::new(-1.0, 0.0, 1.0), 0),
+        ];
+        let wheel = [
+            (Vec3::new(-0.9, 1.4, -0.3), 1u32),
+            (Vec3::new(-0.7, 1.4, -0.3), 1),
+            (Vec3::new(-0.8, 1.6, -0.3), 1),
+        ];
+        let triangle = [
+            (Vec3::new(0.0, 0.0, 0.0), 0u32),
+            (Vec3::new(1.0, 0.0, 0.0), 0),
+            (Vec3::new(0.0, 0.0, 1.0), 0),
+        ];
+
+        // LOD0 chassis.
+        write_vertex_buffer(&mut bytes, 0x1000, 0x1800, 0x1400, &quad);
+        write_index_buffer(&mut bytes, 0x1A00, 0x1C00, &[0, 1, 2, 0, 2, 3]);
+        write_geometry(&mut bytes, 0x800, 0x1000, 0x1A00, 6, quad.len());
+        // LOD0 wheel.
+        write_vertex_buffer(&mut bytes, 0x1040, 0x1880, 0x1400, &wheel);
+        write_index_buffer(&mut bytes, 0x1A40, 0x1C40, &[0, 1, 2]);
+        write_geometry(&mut bytes, 0x880, 0x1040, 0x1A40, 3, wheel.len());
+        // LOD1 quad.
+        write_vertex_buffer(&mut bytes, 0x1080, 0x18C0, 0x1400, &quad);
+        write_index_buffer(&mut bytes, 0x1A80, 0x1C80, &[0, 1, 2, 0, 2, 3]);
+        write_geometry(&mut bytes, 0x900, 0x1080, 0x1A80, 6, quad.len());
+        // LOD2 triangle.
+        write_vertex_buffer(&mut bytes, 0x10C0, 0x1900, 0x1400, &triangle);
+        write_index_buffer(&mut bytes, 0x1AC0, 0x1CC0, &[0, 1, 2]);
+        write_geometry(&mut bytes, 0x980, 0x10C0, 0x1AC0, 3, triangle.len());
+
+        // Skeleton: chassis root, then the four wheel bones.
+        let mut name_cursor = 0x3000;
+        let mut bone_names = Vec::new();
+        for name in ["chassis", "wheel_lf", "wheel_rf", "wheel_lr", "wheel_rr"] {
+            bone_names.push(name_cursor);
+            name_cursor = put_name(&mut bytes, name_cursor, name);
+        }
+        let wheels = [
+            Vec3::new(-0.8, 1.5, -0.3),
+            Vec3::new(0.8, 1.5, -0.3),
+            Vec3::new(-0.8, -1.5, -0.3),
+            Vec3::new(0.8, -1.5, -0.3),
+        ];
+        for index in 0..5usize {
+            let (name, parent, translation) = if index == 0 {
+                (bone_names[0], -1, Vec3::ZERO)
+            } else {
+                (bone_names[index], 0, wheels[index - 1])
+            };
+            write_bone(&mut bytes, 0x2000 + index * 0x50, name, parent, translation);
+        }
+
+        RageImage {
+            header: crate::rage::RageHeader {
+                magic: crate::rage::RSC7_MAGIC,
+                version: crate::rage::RSC7_VERSION_FRAGMENT,
+                system_flags: 0,
+                graphics_flags: 0,
+            },
+            image: bytes,
+        }
+    }
+
+    #[test]
+    fn vehicle_lod_selection_policy() {
+        assert_eq!(GtaVehicle::select_lod(&[300, 120, 40, 10], 500), 0);
+        assert_eq!(GtaVehicle::select_lod(&[300, 120, 40, 10], 150), 1);
+        assert_eq!(GtaVehicle::select_lod(&[300, 120, 40, 10], 50), 2);
+        assert_eq!(GtaVehicle::select_lod(&[300, 120, 40, 10], 5), 3);
+        // Budget below every LOD: the cheapest LOD wins instead of failing.
+        assert_eq!(GtaVehicle::select_lod(&[300, 120, 40, 10], 0), 3);
+        // Empty LOD entries are ignored.
+        assert_eq!(GtaVehicle::select_lod(&[0, 80, 0], 100), 1);
+        assert_eq!(GtaVehicle::select_lod(&[], 100), 0);
+    }
+
+    #[test]
+    fn vehicle_texture_roles_follow_map_suffixes() {
+        assert_eq!(texture_role("snow"), TextureRole::Other);
+        assert_eq!(texture_role("snow_n"), TextureRole::Normal);
+        assert_eq!(texture_role("snow_s"), TextureRole::Specular);
+        assert_eq!(texture_role("adder_diffuse"), TextureRole::Diffuse);
+        assert_eq!(texture_role("tyre_bump"), TextureRole::Normal);
+        assert_eq!(texture_base("snow_n"), "snow");
+        assert_eq!(texture_base("snow_s"), "snow");
+    }
+
+    #[test]
+    fn vehicle_texture_binding_pairs_maps_and_falls_back() {
+        let texture = |name: &str| crate::rage::RageTexture {
+            name: Some(name.to_string()),
+            width: 4,
+            height: 4,
+            levels: 1,
+            stride: 16,
+            format: 0,
+            data: Vec::new(),
+        };
+        let dictionary = RageTextureDictionary {
+            textures: vec![
+                texture("body_livery"),
+                texture("snow"),
+                texture("snow_n"),
+                texture("snow_s"),
+            ],
+        };
+        // The wheel preference (`tyre`) has no match, and `body_livery` has no
+        // paired maps, so the complete snow/snow_n/snow_s set wins.
+        let (diffuse, normal, specular) = bind_vehicle_textures(
+            &dictionary,
+            &GtaVehiclePartKind::Wheel(GtaWheelCorner::FrontLeft),
+            Some("wheel_lf"),
+        );
+        assert_eq!(diffuse.as_deref(), Some("snow"));
+        assert_eq!(normal.as_deref(), Some("snow_n"));
+        assert_eq!(specular.as_deref(), Some("snow_s"));
+
+        let empty = RageTextureDictionary::default();
+        assert_eq!(
+            bind_vehicle_textures(&empty, &GtaVehiclePartKind::Chassis, None),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn synthetic_fragment_assembles_parts_and_lods() {
+        let image = synthetic_vehicle_fragment();
+        let vehicle = GtaVehicle::from_fragment("synthetic", &image, 3).expect("assemble");
+        assert_eq!(vehicle.lod_triangle_counts, vec![3, 2, 1]);
+        assert_eq!(vehicle.selected_lod, 0);
+        assert_eq!(vehicle.bone_count, 5);
+        assert!(vehicle.part("chassis").is_some());
+        let wheel = vehicle
+            .part("wheel_fl")
+            .expect("wheel_fl assembled from the wheel_lf bone");
+        assert!(wheel.triangle_count() >= 1);
+        // Shader-table indices are rebound to the merged shader list.
+        assert_eq!(
+            vehicle.part("chassis").unwrap().material.shader_name,
+            Some("vehicle_mesh")
+        );
+        assert_eq!(
+            wheel.material.shader_name,
+            Some("vehicle_tire"),
+            "wheel material: {:?}",
+            wheel.material
+        );
+        // Without a texture dictionary the named fallback is substituted.
+        assert_eq!(wheel.material.diffuse.as_deref(), Some("vehicle_tyre"));
+        // The wheel is re-expressed in its bone space: the node carries the
+        // skeleton translation instead of a hardcoded offset.
+        assert!((wheel.transform.position.x - (-0.8)).abs() < 1e-5);
+        assert!((wheel.transform.position.y - 1.5).abs() < 1e-5);
+        assert_eq!(
+            vehicle.missing_parts,
+            vec!["wheel_fr", "wheel_rl", "wheel_rr"]
+        );
+        assert!(!vehicle.is_complete());
+
+        let low = GtaVehicle::from_fragment("synthetic", &image, 2).expect("assemble LOD1");
+        assert_eq!(low.selected_lod, 1);
+        let lowest = GtaVehicle::from_fragment("synthetic", &image, 0).expect("assemble cheapest");
+        assert_eq!(lowest.selected_lod, 2);
+    }
+
+    #[test]
+    fn synthetic_fragment_glb_round_trips_with_part_names() {
+        let image = synthetic_vehicle_fragment();
+        let vehicle = GtaVehicle::from_fragment("synthetic", &image, 3).expect("assemble");
+        let glb = vehicle.to_glb();
+        let loaded = load_glb(&glb).expect("exported vehicle GLB parses");
+        assert_eq!(loaded.document.asset.version, "2.0");
+        let names: Vec<&str> = loaded
+            .document
+            .nodes
+            .iter()
+            .filter_map(|node| node.name.as_deref())
+            .collect();
+        assert!(names.contains(&"chassis"));
+        assert!(names.contains(&"wheel_fl"));
+        assert_eq!(loaded.document.meshes.len(), names.len());
+        assert_eq!(loaded.document.materials.len(), names.len());
+        assert_eq!(
+            loaded.document.meshes[0].name.as_deref(),
+            Some("chassis")
+        );
+
+        // The binary engine path merges the same parts.
+        let merged =
+            GtaVehicleModel::from_binary("synthetic", &vehicle.to_binary()).expect("binary mesh");
+        assert_eq!(merged.triangle_count(), vehicle.triangle_count());
+    }
+
+    #[test]
+    fn fragment_without_drawable_reports_no_drawable() {
+        let image = RageImage {
+            header: crate::rage::RageHeader {
+                magic: crate::rage::RSC7_MAGIC,
+                version: crate::rage::RSC7_VERSION_FRAGMENT,
+                system_flags: 0,
+                graphics_flags: 0,
+            },
+            image: vec![0u8; 0x1000],
+        };
+        assert_eq!(
+            GtaVehicle::from_fragment("empty", &image, 1000).unwrap_err(),
+            GtaVehicleError::NoDrawable
+        );
+    }
+
+    #[test]
+    fn real_vehicle_fragment_assembles_if_available() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let loose = root.join("game/assets/extracted/vehicles_loose/policeold1.yft");
+        if !loose.exists() {
+            eprintln!(
+                "SKIP real_vehicle_fragment_assembles_if_available: {} not present",
+                loose.display()
+            );
+            return;
+        }
+        let ytd = loose.with_extension("ytd");
+        let vehicle = GtaVehicle::from_loose_path(
+            "policeold1",
+            &loose,
+            ytd.exists().then_some(ytd.as_path()),
+            DEFAULT_VEHICLE_TRIANGLE_BUDGET,
+        )
+        .expect("assemble policeold1");
+        eprintln!(
+            "policeold1: {} parts, {} tris, lod {}, lods {:?}, lod distances {:?}, bones {}, missing {:?}",
+            vehicle.parts.len(),
+            vehicle.triangle_count(),
+            vehicle.selected_lod,
+            vehicle.lod_triangle_counts,
+            vehicle.lod_switch_distances,
+            vehicle.bone_count,
+            vehicle.missing_parts
+        );
+        assert!(vehicle.part("chassis").is_some());
+        assert!(vehicle.bone_count >= 50);
+        assert!(vehicle.lod_triangle_counts.len() >= 2);
+        let wheels = vehicle.wheels();
+        eprintln!(
+            "wheels: {:?}",
+            wheels
+                .iter()
+                .map(|part| (&part.name, part.triangle_count(), part.transform.position))
+                .collect::<Vec<_>>()
+        );
+        assert!(!wheels.is_empty(), "wheel bones must own wheel geometry");
+        let loaded = load_glb(&vehicle.to_glb()).expect("vehicle GLB parses");
+        assert!(loaded.document.nodes.len() >= 2);
+    }
+
+    /// Bounded read-only view over a region of a file, so the ~700 MiB inner
+    /// `vehicles.rpf` can be parsed and read without materialising it.
+    struct BoundedFile {
+        file: std::fs::File,
+        start: u64,
+        len: u64,
+        position: u64,
+    }
+
+    impl BoundedFile {
+        fn open(path: &Path, start: u64, len: u64) -> std::io::Result<Self> {
+            let mut file = std::fs::File::open(path)?;
+            file.seek(std::io::SeekFrom::Start(start))?;
+            Ok(BoundedFile {
+                file,
+                start,
+                len,
+                position: 0,
+            })
+        }
+    }
+
+    impl Read for BoundedFile {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.len.saturating_sub(self.position);
+            if remaining == 0 || buffer.is_empty() {
+                return Ok(0);
+            }
+            let wanted = buffer.len().min(remaining as usize);
+            let read = self.file.read(&mut buffer[..wanted])?;
+            self.position += read as u64;
+            Ok(read)
+        }
+    }
+
+    impl Seek for BoundedFile {
+        fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+            let target: i128 = match from {
+                std::io::SeekFrom::Start(offset) => i128::from(offset),
+                std::io::SeekFrom::Current(delta) => i128::from(self.position) + i128::from(delta),
+                std::io::SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+            };
+            if target < 0 || target > i128::from(self.len) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek outside the bounded RPF region",
+                ));
+            }
+            self.position = target as u64;
+            self.file
+                .seek(std::io::SeekFrom::Start(self.start + self.position))?;
+            Ok(self.position)
+        }
+    }
+
+    #[test]
+    fn real_vehicles_rpf_adder_assembles_if_available() {
+        use crate::rpf::RpfEntry;
+
+        let path = Path::new(r"D:\Games\Grand Theft Auto V\mods\x64e.rpf");
+        if !path.exists() {
+            eprintln!("SKIP real_vehicles_rpf_adder_assembles_if_available: {} not present", path.display());
+            return;
+        }
+        let outer = RpfArchive::open(path).expect("open x64e.rpf");
+        let Some(RpfEntry::BinaryFile(file)) = outer.get_entry("levels/gta5/vehicles.rpf").cloned() else {
+            eprintln!("SKIP real_vehicles_rpf_adder_assembles_if_available: vehicles.rpf missing");
+            return;
+        };
+        if file.is_compressed() {
+            eprintln!("SKIP real_vehicles_rpf_adder_assembles_if_available: vehicles.rpf is compressed");
+            return;
+        }
+        let reader = BoundedFile::open(path, file.file_offset, file.on_disk_size())
+            .expect("open the vehicles.rpf region");
+        let mut inner = RpfArchive::from_reader(reader).expect("parse inner vehicles.rpf");
+        if !inner.encryption().is_unencrypted() {
+            eprintln!("SKIP real_vehicles_rpf_adder_assembles_if_available: vehicles.rpf is encrypted");
+            return;
+        }
+        if inner.get_entry("adder.yft").is_none() {
+            eprintln!("SKIP real_vehicles_rpf_adder_assembles_if_available: adder.yft missing");
+            return;
+        }
+        let vehicle = GtaVehicle::from_rpf_path(
+            "adder",
+            &mut inner,
+            "adder.yft",
+            Some("adder.ytd"),
+            DEFAULT_VEHICLE_TRIANGLE_BUDGET,
+        )
+        .expect("assemble adder");
+        eprintln!(
+            "adder: {} parts, {} tris, lod {}, lods {:?}, bones {}, missing {:?}",
+            vehicle.parts.len(),
+            vehicle.triangle_count(),
+            vehicle.selected_lod,
+            vehicle.lod_triangle_counts,
+            vehicle.bone_count,
+            vehicle.missing_parts
+        );
+        assert!(vehicle.part("chassis").is_some());
+        assert_eq!(vehicle.wheels().len(), 4, "all four wheels must assemble");
+        assert!(vehicle.bone_count >= 50);
+        let loaded = load_glb(&vehicle.to_glb()).expect("adder GLB parses");
+        assert!(loaded.document.nodes.len() >= 5);
     }
 
     #[test]
