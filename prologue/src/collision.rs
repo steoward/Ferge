@@ -14,6 +14,7 @@
 use std::cell::{Cell, RefCell};
 
 use ow_math::Vec3;
+use ow_physics::Heightfield;
 
 use crate::level::{BoxCollider, ColliderTag, Level};
 
@@ -337,8 +338,9 @@ thread_local! {
 }
 
 /// FNV-1a over everything that can affect collision: collider order, count,
-/// geometry, tags and ids. Equal fingerprints guarantee an identical grid and
-/// identical raycast/capsule results.
+/// geometry, tags and ids, plus the terrain revision and a cheap terrain
+/// signature. Equal fingerprints guarantee an identical grid and identical
+/// raycast/capsule/ground results.
 fn collider_fingerprint(level: &Level) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -354,6 +356,27 @@ fn collider_fingerprint(level: &Level) -> u64 {
         }
         mix(c.tag as u64);
         mix(c.id as u64);
+    }
+    // The heightfield feeds ground probes and raycasts, so it is part of the
+    // collision state. `terrain_revision` changes whenever it is replaced
+    // through the Level API; the shape/samples guard against a stale revision
+    // after a direct field write.
+    mix(level.terrain_revision);
+    match &level.terrain {
+        Some(t) => {
+            mix(1);
+            mix(t.origin.x.to_bits() as u64);
+            mix(t.origin.z.to_bits() as u64);
+            mix(t.resolution as u64);
+            mix(t.cell_size.to_bits() as u64);
+            if !t.heights.is_empty() {
+                let last = t.heights.len() - 1;
+                for i in [0, last / 2, last] {
+                    mix(t.heights[i].to_bits() as u64);
+                }
+            }
+        }
+        None => mix(0),
     }
     hash
 }
@@ -541,6 +564,18 @@ fn resolve_axes(
         }
     }
 
+    // --- Heightfield ---
+    // The terrain is the ground surface; resolve the capsule up onto it like a
+    // floor so slopes carry the actor instead of letting it sink in.
+    if let Some(h) = level.terrain_height(capsule.feet.x, capsule.feet.z) {
+        if capsule.feet.y < h {
+            capsule.feet.y = h;
+            if delta.y <= 0.0 {
+                res.grounded = true;
+            }
+        }
+    }
+
     // --- X ---
     capsule.feet.x += delta.x;
     span.observe(capsule);
@@ -643,6 +678,13 @@ fn ground_height(level: &Level, candidates: &[u32], from: Vec3, step: f32) -> Op
             best = Some(best.map_or(cmax.y, |b: f32| b.max(cmax.y)));
         }
     }
+    // The heightfield carries ground where no collider does (slopes, terrain
+    // outside the collider set); it never hides a higher collider floor.
+    if let Some(h) = level.terrain_height(from.x, from.z) {
+        if h <= from.y + step {
+            best = Some(best.map_or(h, |b: f32| b.max(h)));
+        }
+    }
     best
 }
 
@@ -657,12 +699,80 @@ pub struct RayHit {
     pub normal: Vec3,
 }
 
-/// Slab test against every solid/floor collider.
+/// Slab test against every solid/floor collider, plus the terrain surface.
 pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit> {
     with_index(level, |grid, candidates| {
         grid.collect_ray(origin, dir, max_dist, candidates);
-        raycast_candidates(level, candidates, origin, dir, max_dist)
+        let mut best = raycast_candidates(level, candidates, origin, dir, max_dist);
+        if let Some(terrain) = &level.terrain {
+            if let Some(hit) = raycast_terrain(terrain, origin, dir, max_dist) {
+                if best.is_none_or(|b| hit.t < b.t) {
+                    best = Some(hit);
+                }
+            }
+        }
+        best
     })
+}
+
+/// First terrain crossing along the ray, found by marching at half-cell steps
+/// and bisecting the crossing.
+///
+/// This deliberately avoids [`Heightfield::raycast`]: that recomputes the
+/// field's full AABB (a scan over every sample) per ray, which is too costly
+/// for per-frame line-of-sight queries. Marching costs O(distance / step)
+/// constant-time height lookups instead.
+fn raycast_terrain(
+    terrain: &Heightfield,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+) -> Option<RayHit> {
+    let len = dir.length();
+    if !len.is_finite() || len < 1.0e-9 {
+        return None;
+    }
+    let dir = dir / len;
+    // Finite ranges are the norm (weapon range, camera distance, LOS span).
+    // For an unbounded ray, clip to the field's AABB first; `bounds` is a full
+    // scan, so it is only paid on that rare path.
+    let limit = if max_dist.is_finite() {
+        max_dist
+    } else {
+        let bounds = terrain.bounds();
+        // `ray_aabb` reports entry + normal; the diagonal past entry is a safe
+        // upper bound for leaving the field.
+        ray_aabb(origin, dir, bounds.min, bounds.max, f32::MAX)?.0
+            + (bounds.max - bounds.min).length()
+    };
+    let step = (terrain.cell_size * 0.5).clamp(0.1, 1.0);
+    let inside = |p: Vec3| terrain.height_at(p.x, p.z).is_some_and(|h| p.y <= h);
+
+    let mut prev = 0.0f32;
+    let mut t = 0.0f32;
+    while t <= limit {
+        if inside(origin + dir * t) {
+            let mut lo = prev;
+            let mut hi = t;
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5;
+                if inside(origin + dir * mid) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let point = origin + dir * hi;
+            let mut normal = terrain.normal_at(point.x, point.z).unwrap_or(Vec3::UP);
+            if normal.dot(&dir) > 0.0 {
+                normal = -normal;
+            }
+            return Some(RayHit { t: hi, point, normal });
+        }
+        prev = t;
+        t += step;
+    }
+    None
 }
 
 /// [`raycast_level`] over an already-collected candidate set. Candidates are
@@ -805,15 +915,19 @@ pub fn ray_capsule(origin: Vec3, dir: Vec3, feet: Vec3, radius: f32, height: f32
     best
 }
 
-/// True when `point` is inside any solid collider.
+/// True when `point` is inside any solid collider or below the terrain.
 pub fn point_in_solid(level: &Level, point: Vec3) -> bool {
     level
         .colliders
         .iter()
         .any(|c| c.tag == ColliderTag::Solid && c.contains(point, 0.0))
+        || level
+            .terrain_height(point.x, point.z)
+            .is_some_and(|h| point.y < h)
 }
 
-/// Pushes a point out of the nearest solid, if any. Used for actor spawns.
+/// Pushes a point out of the nearest solid (or up out of the terrain).
+/// Used for actor spawns.
 pub fn resolve_spawn(level: &Level, mut p: Vec3) -> Vec3 {
     for _ in 0..4 {
         let mut moved = false;
@@ -841,6 +955,11 @@ pub fn resolve_spawn(level: &Level, mut p: Vec3) -> Vec3 {
         }
         if !moved {
             break;
+        }
+    }
+    if let Some(h) = level.terrain_height(p.x, p.z) {
+        if p.y < h {
+            p.y = h;
         }
     }
     p
@@ -871,6 +990,8 @@ mod tests {
             companion_route: Vec::new(),
             bounds_min: Vec3::new(-200.0, -20.0, -200.0),
             bounds_max: Vec3::new(200.0, 40.0, 200.0),
+            terrain: None,
+            terrain_revision: 0,
         }
     }
 
@@ -1222,5 +1343,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    // -- terrain ------------------------------------------------------------
+
+    /// A ramp rising 0.5 m per metre towards +X over [-10, 10]².
+    fn ramp_level() -> Level {
+        use ow_physics::Heightfield;
+        let res = 21usize;
+        let origin = Vec3::new(-10.0, 0.0, -10.0);
+        let mut heights = Vec::with_capacity(res * res);
+        for _z in 0..res {
+            for ix in 0..res {
+                heights.push(ix as f32 * 0.5);
+            }
+        }
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(Heightfield::new(origin, res, 1.0, heights)));
+        level
+    }
+
+    fn approx(a: f32, b: f32) {
+        assert!((a - b).abs() < 1.0e-4, "{a} != {b}");
+    }
+
+    #[test]
+    fn heightfield_matches_collider_floor_on_flat_ground() {
+        let level = Level::procedural();
+        assert!(level.terrain.is_some(), "procedural level has no terrain");
+        // Collider-only reference: highest floor/solid top under the point.
+        let collider_floor = |p: Vec3| -> Option<f32> {
+            let mut best: Option<f32> = None;
+            for c in &level.colliders {
+                if !matches!(c.tag, ColliderTag::Floor | ColliderTag::Solid) {
+                    continue;
+                }
+                let (cmin, cmax) = (c.min(), c.max());
+                if p.x < cmin.x || p.x > cmax.x || p.z < cmin.z || p.z > cmax.z {
+                    continue;
+                }
+                if cmax.y <= p.y + 1.0 {
+                    best = Some(best.map_or(cmax.y, |b: f32| b.max(cmax.y)));
+                }
+            }
+            best
+        };
+        for (x, z) in [
+            (0.0, 6.0),
+            (0.0, 20.0),
+            (-4.0, 30.0),
+            (0.0, -120.0),
+            (10.0, -60.0),
+            (-8.0, -300.0),
+        ] {
+            let p = Vec3::new(x, 0.0, z);
+            let terrain = level.terrain_height(x, z).expect("terrain covers the level");
+            let collider = collider_floor(p).expect("collider floor");
+            approx(terrain, collider);
+        }
+    }
+
+    #[test]
+    fn slope_is_walkable_and_has_a_tilted_normal() {
+        let level = ramp_level();
+        // h(0, 0) = 5.0: sample 10 of the ramp.
+        approx(level.ground_height(0.0f32, 0.0f32).unwrap(), 5.0);
+        approx(level.terrain_height(2.0, 0.0).unwrap(), 6.0);
+
+        let n = level.ground_normal(0.0, 0.0).unwrap();
+        approx(n.x, -0.5 / (1.25f32).sqrt());
+        approx(n.y, 1.0 / (1.25f32).sqrt());
+        approx(n.z, 0.0);
+        assert!(n.y > 0.8, "slope normal should stay mostly up: {n:?}");
+
+        // A capsule at the surface walking uphill gets the next height back.
+        let mut cap = Capsule::new(Vec3::new(0.0, 5.0, 0.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::new(0.5, -0.1, 0.0));
+        assert!(res.grounded, "slope should count as ground");
+        approx(res.ground.expect("ground reported"), 5.25);
+        approx(cap.feet.y, 5.0);
+    }
+
+    #[test]
+    fn terrain_carries_a_capsule_without_any_collider() {
+        use ow_physics::Heightfield;
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(Heightfield::flat(Vec3::ZERO, 11, 1.0, 2.0)));
+
+        // Dropping onto the field lands on its surface.
+        let mut cap = Capsule::new(Vec3::new(1.0, 4.0, 1.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::new(0.0, -3.0, 0.0));
+        assert!(res.grounded, "terrain should ground the capsule");
+        approx(cap.feet.y, 2.0);
+        approx(res.ground.unwrap(), 2.0);
+        approx(ground_below(&level, Vec3::new(1.0, 4.0, 1.0), 3.0).unwrap(), 2.0);
+    }
+
+    #[test]
+    fn terrain_raycast_blocks_on_a_hill() {
+        use ow_physics::Heightfield;
+        let res = 21usize;
+        let origin = Vec3::new(-10.0, 0.0, -10.0);
+        let mut heights = Vec::with_capacity(res * res);
+        for _z in 0..res {
+            for ix in 0..res {
+                heights.push(if ix >= 10 { 3.0 } else { 0.0 });
+            }
+        }
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(Heightfield::new(origin, res, 1.0, heights)));
+
+        let hit = raycast_level(&level, Vec3::new(-5.0, 1.0, 0.5), Vec3::RIGHT, 20.0)
+            .expect("the hill should block the ray");
+        assert!(hit.t > 3.5 && hit.t < 5.0, "hit at {}", hit.t);
+        assert!(hit.normal.x < 0.0, "hill face should point back: {:?}", hit.normal);
+
+        // Flattening the field clears the shot.
+        level.set_terrain(Some(Heightfield::flat(origin, res, 1.0, 0.0)));
+        assert!(raycast_level(&level, Vec3::new(-5.0, 1.0, 0.5), Vec3::RIGHT, 20.0).is_none());
+    }
+
+    #[test]
+    fn terrain_replacement_invalidates_the_index_revision() {
+        use ow_physics::Heightfield;
+        let mut level = test_level(Vec::new());
+        let before = level_collision_revision(&level);
+        level.set_terrain(Some(Heightfield::flat(Vec3::ZERO, 4, 2.0, 1.0)));
+        let after = level_collision_revision(&level);
+        assert_ne!(before, after, "terrain change must bump the revision");
+        approx(level.ground_height(1.0f32, 1.0f32).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn vault_door_tag_flip_invalidates_the_index_revision() {
+        let mut level = Level::procedural();
+        let before = level_collision_revision(&level);
+        let mut flipped = 0;
+        for c in &mut level.colliders {
+            if c.tag == ColliderTag::Door {
+                c.tag = ColliderTag::Floor;
+                flipped += 1;
+            }
+        }
+        assert!(flipped > 0, "procedural level has no door collider");
+        let after = level_collision_revision(&level);
+        assert_ne!(before, after, "door tag flip must invalidate the index");
     }
 }

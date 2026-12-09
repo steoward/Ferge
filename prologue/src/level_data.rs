@@ -93,6 +93,10 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, String> {
         }
     }
 
+    // The ground heightfield follows the final collider set (procedural or
+    // Blender-authored), so collision queries see the same floor everywhere.
+    level.rebuild_terrain();
+
     // ---- markers ----
     if let Some(ms) = root.get_array("markers") {
         let mut v = Vec::with_capacity(ms.len());

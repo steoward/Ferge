@@ -824,6 +824,11 @@ pub fn spawn_cops(level: &Level) -> Vec<Cop> {
             // Slight per-cop jitter so the line is not perfectly regular.
             c.actor.feet.x += ((i as f32) * 1.7).sin() * 0.35;
             c.actor.feet.z += ((i as f32) * 2.3).cos() * 0.35;
+            // Stand on the terrain surface rather than the marker's flat Y.
+            c.actor.feet = collision::resolve_spawn(level, c.actor.feet);
+            if let Some(h) = level.ground_height(c.actor.feet.x, c.actor.feet.z) {
+                c.actor.feet.y = h;
+            }
             c.actor.health = 100.0;
             c
         })
@@ -860,6 +865,8 @@ mod tests {
             companion_route: Vec::new(),
             bounds_min: Vec3::new(-200.0, -20.0, -200.0),
             bounds_max: Vec3::new(200.0, 40.0, 200.0),
+            terrain: None,
+            terrain_revision: 0,
         }
     }
 
@@ -894,5 +901,81 @@ mod tests {
         // Tag changes are part of the fingerprint as well.
         level.colliders[0].tag = ColliderTag::Door;
         assert!(collision::ground_below(&level, Vec3::new(0.0, 5.0, 5.0), 0.5).is_none());
+    }
+
+    #[test]
+    fn cops_spawn_on_solid_ground() {
+        let level = Level::procedural();
+        let cops = spawn_cops(&level);
+        assert!(!cops.is_empty(), "no cops spawned");
+        for cop in &cops {
+            let expected = level
+                .terrain_height(cop.actor.feet.x, cop.actor.feet.z)
+                .expect("terrain covers the street");
+            assert!(
+                (cop.actor.feet.y - expected).abs() < 1.0e-3,
+                "cop at {:?} floats above terrain {expected}",
+                cop.actor.feet
+            );
+            assert!(
+                !collision::point_in_solid(&level, cop.actor.feet + Vec3::new(0.0, 0.9, 0.0)),
+                "cop spawned inside solid geometry at {:?}",
+                cop.actor.feet
+            );
+        }
+    }
+
+    #[test]
+    fn actor_integrates_onto_a_terrain_slope() {
+        use ow_physics::Heightfield;
+        // Ramp rising 0.5 m per metre towards +X over [-10, 10]².
+        let res = 21usize;
+        let mut heights = Vec::with_capacity(res * res);
+        for _z in 0..res {
+            for ix in 0..res {
+                heights.push(ix as f32 * 0.5);
+            }
+        }
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(Heightfield::new(
+            Vec3::new(-10.0, 0.0, -10.0),
+            res,
+            1.0,
+            heights,
+        )));
+
+        let mut actor = Actor::new(
+            "TEST",
+            Faction::Player,
+            Vec3::new(0.0, 5.0, 0.0),
+            0.0,
+            "michael",
+        );
+        actor.vel = Vec3::new(2.0, 0.0, 0.0);
+        actor.integrate(&level, 0.5);
+        // x = 1.0, where the ramp is 5.5 m high.
+        assert!((actor.feet.y - 5.5).abs() < 1.0e-3, "feet at {}", actor.feet.y);
+    }
+
+    #[test]
+    fn cop_los_cache_tracks_terrain_changes() {
+        use ow_physics::Heightfield;
+        let res = 11usize;
+        let origin = Vec3::new(-5.0, 0.0, -5.0);
+        let hill: Vec<f32> = (0..res * res)
+            .map(|i| if i / res >= 5 { 3.0 } else { 0.0 })
+            .collect();
+
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(Heightfield::new(origin, res, 1.0, hill)));
+
+        let mut cop = Cop::new(Vec3::new(0.0, 0.0, -3.0), 0.0, Vec3::ZERO);
+        let eye = cop.actor.eye();
+        let chest = Vec3::new(0.0, 1.1, 10.0);
+        assert!(!cop.line_of_sight(&level, eye, chest), "the hill should block");
+
+        // Replacing the terrain bumps the revision, so the cached answer dies.
+        level.set_terrain(Some(Heightfield::flat(origin, res, 1.0, 0.0)));
+        assert!(cop.line_of_sight(&level, eye, chest), "flat ground should clear");
     }
 }

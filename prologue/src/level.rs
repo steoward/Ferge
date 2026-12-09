@@ -25,6 +25,7 @@
 //! mission script only touches part of it.
 
 use ow_math::{Vec2, Vec3, Vec4};
+use ow_physics::Heightfield;
 
 use crate::geom::{self, MeshBuf};
 
@@ -273,6 +274,17 @@ pub struct Level {
     pub companion_route: Vec<Vec3>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
+    /// Walkable ground surface sampled from the level's floor geometry.
+    ///
+    /// `None` when the level has no floor colliders (or before
+    /// [`Level::rebuild_terrain`] has run). Mutate through
+    /// [`Level::set_terrain`] / [`Level::rebuild_terrain`] so
+    /// [`Level::terrain_revision`] stays accurate.
+    pub terrain: Option<Heightfield>,
+    /// Monotonic revision of [`Level::terrain`], mixed into the collision
+    /// index fingerprint so cached queries (and line-of-sight caches) notice
+    /// terrain changes.
+    pub terrain_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,8 +341,21 @@ impl Level {
         self.batches.iter().map(|b| b.mesh.tri_count()).sum()
     }
 
-    /// Highest solid surface under `p` (for on-foot grounding).
-    pub fn ground_height(&self, p: Vec3, max_step: f32) -> Option<f32> {
+    /// Highest walkable surface under a probe.
+    ///
+    /// Two call forms are accepted (see [`GroundProbe`]):
+    /// * `ground_height(point, max_step)` — the historical probe: the highest
+    ///   collider *or* terrain surface at or below `point.y + max_step`.
+    /// * `ground_height(x, z)` — the terrain surface height at world XZ.
+    pub fn ground_height<A, B>(&self, a: A, b: B) -> Option<f32>
+    where
+        (A, B): GroundProbe,
+    {
+        (a, b).ground(self)
+    }
+
+    /// Collider + terrain probe behind `ground_height(point, max_step)`.
+    fn ground_height_with_step(&self, p: Vec3, max_step: f32) -> Option<f32> {
         let mut best: Option<f32> = None;
         for c in &self.colliders {
             if !c.contains(Vec3::new(p.x, c.center.y, p.z), 0.0) {
@@ -341,7 +366,86 @@ impl Level {
                 best = Some(best.map_or(top, |b: f32| b.max(top)));
             }
         }
+        if let Some(h) = self.terrain_height(p.x, p.z) {
+            if h <= p.y + max_step {
+                best = Some(best.map_or(h, |b: f32| b.max(h)));
+            }
+        }
         best
+    }
+
+    /// Height of the terrain surface at world XZ, when a heightfield exists
+    /// and the position is inside its footprint.
+    pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.terrain.as_ref()?.height_at(x, z)
+    }
+
+    /// Upward normal of the terrain surface at world XZ.
+    pub fn ground_normal(&self, x: f32, z: f32) -> Option<Vec3> {
+        self.terrain.as_ref()?.normal_at(x, z)
+    }
+
+    /// Replaces the ground heightfield and bumps [`Self::terrain_revision`].
+    pub fn set_terrain(&mut self, terrain: Option<Heightfield>) {
+        self.terrain = terrain;
+        self.terrain_revision = self.terrain_revision.wrapping_add(1);
+    }
+
+    /// Rebuilds the walkable ground heightfield from the level's floor
+    /// colliders.
+    ///
+    /// The field covers the level bounds on a ~1 m grid; each sample takes the
+    /// highest `Floor` collider top covering it (0 where nothing covers it).
+    /// Levels without floor colliders get no terrain, so every query falls
+    /// back to the collider set.
+    pub fn rebuild_terrain(&mut self) {
+        /// Preferred sample spacing in metres.
+        const CELL: f32 = 1.0;
+        /// Memory guard for pathological level bounds.
+        const MAX_RESOLUTION: usize = 1025;
+
+        let span_x = (self.bounds_max.x - self.bounds_min.x).max(1.0);
+        let span_z = (self.bounds_max.z - self.bounds_min.z).max(1.0);
+        let span = span_x.max(span_z);
+        if !span.is_finite() {
+            self.set_terrain(None);
+            return;
+        }
+        let resolution = ((span / CELL).ceil() as usize + 1).clamp(2, MAX_RESOLUTION);
+        let cell_size = span / (resolution - 1) as f32;
+        let origin = Vec3::new(self.bounds_min.x, 0.0, self.bounds_min.z);
+
+        let floors: Vec<&BoxCollider> = self
+            .colliders
+            .iter()
+            .filter(|c| c.tag == ColliderTag::Floor)
+            .collect();
+        if floors.is_empty() {
+            self.set_terrain(None);
+            return;
+        }
+
+        let mut heights = Vec::with_capacity(resolution * resolution);
+        for iz in 0..resolution {
+            let z = origin.z + iz as f32 * cell_size;
+            for ix in 0..resolution {
+                let x = origin.x + ix as f32 * cell_size;
+                let mut h: Option<f32> = None;
+                for c in &floors {
+                    let (cmin, cmax) = (c.min(), c.max());
+                    if x >= cmin.x && x <= cmax.x && z >= cmin.z && z <= cmax.z {
+                        h = Some(h.map_or(cmax.y, |b: f32| b.max(cmax.y)));
+                    }
+                }
+                heights.push(h.filter(|v| v.is_finite()).unwrap_or(0.0));
+            }
+        }
+        self.set_terrain(Some(Heightfield::new(
+            origin,
+            resolution,
+            cell_size,
+            heights,
+        )));
     }
 
     // -----------------------------------------------------------------------
@@ -360,6 +464,8 @@ impl Level {
             companion_route: Vec::new(),
             bounds_min: Vec3::new(-200.0, -2.0, -400.0),
             bounds_max: Vec3::new(200.0, 40.0, 60.0),
+            terrain: None,
+            terrain_revision: 0,
         };
 
         let mut bank = MeshBuf::new();
@@ -448,7 +554,33 @@ impl Level {
             Vec3::new(-2.4, 0.0, 38.0),
         ];
 
+        // Ground surface for collision and actor grounding, sampled from the
+        // floor geometry that was just built.
+        level.rebuild_terrain();
+
         level
+    }
+}
+
+/// Argument forms accepted by [`Level::ground_height`].
+///
+/// Implemented for `(point, max_step)` (the historical collider probe) and
+/// `(x, z)` (a direct terrain surface lookup) so both spellings stay
+/// available without overloading.
+pub trait GroundProbe {
+    /// Resolves the probe against `level`.
+    fn ground(self, level: &Level) -> Option<f32>;
+}
+
+impl GroundProbe for (Vec3, f32) {
+    fn ground(self, level: &Level) -> Option<f32> {
+        level.ground_height_with_step(self.0, self.1)
+    }
+}
+
+impl GroundProbe for (f32, f32) {
+    fn ground(self, level: &Level) -> Option<f32> {
+        level.terrain_height(self.0, self.1)
     }
 }
 
