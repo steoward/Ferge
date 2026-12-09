@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use ow_math::{Mat4, Quat, Transform, Vec3};
+use ow_math::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
 use ow_memory::pool::Pool;
 use ow_ecs::world::World;
 use ow_ecs::entity::EntityId;
@@ -35,6 +35,11 @@ use ow_render::pass::{
 use ow_render::renderer::{
     RenderConfig as DeferredConfig, RenderObject, Renderer as DeferredRenderer,
 };
+use ow_render::material::MaterialProperty;
+use ow_render::gpu_deferred::{
+    GpuDeferred, GpuLighting, GpuMaterial, GpuObject, GpuPointLight, GpuSpotLight,
+};
+use ow_platform::gl;
 
 struct PositionIntegrator;
 impl System for PositionIntegrator {
@@ -875,17 +880,7 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
     );
 
     // -- Tolerance-based lighting parity against the software reference --
-    let reference = DeferredRenderer::new(DeferredConfig {
-        width: 640,
-        height: 480,
-        shadow_map_size: 1024,
-        ..DeferredConfig::default()
-    });
-    let mut reference_camera =
-        DeferredCamera::new_perspective(eye, 60f32.to_radians(), 0.1, 200.0);
-    reference_camera.view_matrix = view;
-    reference_camera.projection_matrix = projection;
-    reference.add_camera(reference_camera);
+    let reference = parity_reference(eye, view, projection);
 
     let reference_mesh = DeferredMesh::new("parity")
         .with_vertices(vertices.clone())
@@ -1225,6 +1220,11 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
             "point-shadow cube depth diverges at {world:?}: gpu {gpu_depth:.4} software {software_depth:.4}"
         );
     }
+
+    // -- Focused parity scenes (render-parity finding 1.4) ------------------
+    // Each scene isolates one feature the base cube grid never exercises and
+    // asserts the same coverage/p95/edge/MAE checks independently.
+    check_focused_scenes(&gpu);
 }
 
 /// GPU/software lighting parity as a discoverable test. It needs a working
@@ -1234,6 +1234,1161 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
 #[ignore = "requires a working OpenGL context"]
 fn gpu_deferred_parity() {
     bench_deferred_gpu(0.0, true);
+}
+
+// ---------------------------------------------------------------------------
+// Focused GPU/software parity scenes (render-parity finding 1.4)
+// ---------------------------------------------------------------------------
+//
+// The base scene exercises a flat, uniformly scaled cube grid with no texture
+// maps, zero fog and one shadow caster per light type, so it cannot catch
+// divergences in those paths. Every scene below isolates one feature, runs the
+// same coverage/p95/edge/MAE checks as the base scene, and is asserted
+// independently. A diverging scene fails the run with its exact metric instead
+// of being weakened until it passes.
+
+const PARITY_WIDTH: u32 = 640;
+const PARITY_HEIGHT: u32 = 480;
+
+// GL constants the platform binding does not expose (core GL 3.x values).
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_RGBA8: i32 = 0x8058;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_LINEAR: u32 = 0x2601;
+const GL_REPEAT: u32 = 0x2901;
+
+fn parity_projection() -> Mat4 {
+    Mat4::perspective(
+        60f32.to_radians(),
+        PARITY_WIDTH as f32 / PARITY_HEIGHT as f32,
+        0.1,
+        200.0,
+    )
+}
+
+/// Software reference renderer with a camera matching the GPU submission.
+fn parity_reference(eye: Vec3, view: Mat4, projection: Mat4) -> DeferredRenderer {
+    let reference = DeferredRenderer::new(DeferredConfig {
+        width: PARITY_WIDTH,
+        height: PARITY_HEIGHT,
+        shadow_map_size: 1024,
+        ..DeferredConfig::default()
+    });
+    let mut camera = DeferredCamera::new_perspective(eye, 60f32.to_radians(), 0.1, 200.0);
+    camera.view_matrix = view;
+    camera.projection_matrix = projection;
+    reference.add_camera(camera);
+    reference
+}
+
+/// Every metric one GPU/software comparison produces.
+struct ParityMetrics {
+    scene: &'static str,
+    mae: f64,
+    p95: f32,
+    compared: usize,
+    software_occupied: usize,
+    gpu_occupied: usize,
+    missing_on_gpu: usize,
+    extra_on_gpu: usize,
+    software_alpha_mismatch: usize,
+    edge_mae: f64,
+    edge_count: usize,
+    interior_mae: f64,
+    interior_count: usize,
+    interior_max_diff: f64,
+    interior_max_at: usize,
+}
+
+impl ParityMetrics {
+    /// The base scene's asserts as messages, so all focused scenes can report
+    /// before the run fails once with the complete list.
+    fn failures(&self) -> Vec<String> {
+        let scene = self.scene;
+        let coverage_slack = (self.software_occupied / 100).max(64);
+        let mut failures = Vec::new();
+        if self.software_alpha_mismatch != 0 {
+            failures.push(format!(
+                "[{scene}] software lighting alpha disagrees with its depth coverage on {} px",
+                self.software_alpha_mismatch
+            ));
+        }
+        if self.software_occupied <= 10_000 {
+            failures.push(format!(
+                "[{scene}] not enough software-covered pixels to compare: {}",
+                self.software_occupied
+            ));
+        }
+        if self.compared + coverage_slack < self.software_occupied {
+            failures.push(format!(
+                "[{scene}] compared-pixel count {} is not close to software-occupied {} (missing {} px on the GPU)",
+                self.compared, self.software_occupied, self.missing_on_gpu
+            ));
+        }
+        if self.missing_on_gpu > coverage_slack {
+            failures.push(format!(
+                "[{scene}] GPU left {} software-occupied pixels empty (tolerance {coverage_slack})",
+                self.missing_on_gpu
+            ));
+        }
+        let extra_slack = (self.gpu_occupied / 100).max(coverage_slack);
+        if self.extra_on_gpu > extra_slack {
+            failures.push(format!(
+                "[{scene}] GPU covered {} pixels the software reference left empty (tolerance {extra_slack})",
+                self.extra_on_gpu
+            ));
+        }
+        if self.p95 >= 0.02 {
+            failures.push(format!(
+                "[{scene}] 95th percentile per-pixel diff {:.4} exceeds 0.02",
+                self.p95
+            ));
+        }
+        if self.mae >= 0.02 {
+            failures.push(format!(
+                "[{scene}] GPU lighting diverges from the software reference: MAE {:.4}",
+                self.mae
+            ));
+        }
+        if self.edge_mae >= 0.01 {
+            failures.push(format!(
+                "[{scene}] edge-region lighting diverges: edge MAE {:.4} over {} px",
+                self.edge_mae, self.edge_count
+            ));
+        }
+        if self.interior_mae >= 0.005 {
+            failures.push(format!(
+                "[{scene}] interior lighting diverges: interior MAE {:.4} over {} px",
+                self.interior_mae, self.interior_count
+            ));
+        }
+        if self.interior_max_diff >= 0.1 {
+            failures.push(format!(
+                "[{scene}] interior max diff {:.4} at ({}, {}) exceeds 0.1",
+                self.interior_max_diff,
+                self.interior_max_at % PARITY_WIDTH as usize,
+                self.interior_max_at / PARITY_WIDTH as usize
+            ));
+        }
+        failures
+    }
+}
+
+/// Compares a GPU lighting readback against a software lighting readback and
+/// prints the full diagnostic block (MAE, percentiles, coverage, max-diff
+/// pixel, histogram, interior/edge split and geometry cross-check).
+fn parity_metrics(
+    scene: &'static str,
+    gpu: &ow_render::gpu_deferred::GpuDeferred,
+    reference: &DeferredRenderer,
+    gpu_lighting: &[Vec4],
+    software: &[Vec4],
+    software_depth: &[f32],
+) -> ParityMetrics {
+    let width = PARITY_WIDTH as usize;
+    let height = PARITY_HEIGHT as usize;
+    let mut error = 0.0f64;
+    let mut compared = 0usize;
+    let mut software_occupied = 0usize;
+    let mut gpu_occupied = 0usize;
+    let mut missing_on_gpu = 0usize;
+    let mut extra_on_gpu = 0usize;
+    let mut software_alpha_mismatch = 0usize;
+    let mut diffs: Vec<f32> = Vec::with_capacity(gpu_lighting.len());
+    let mut max_diff = 0.0f32;
+    let mut max_at = 0usize;
+    for (index, (software_pixel, gpu_pixel)) in software.iter().zip(gpu_lighting.iter()).enumerate() {
+        let software_covered = software_depth[index] < 1.0;
+        let gpu_covered = gpu_pixel.w >= 0.5;
+        if software_covered {
+            software_occupied += 1;
+        }
+        if (software_pixel.w >= 0.5) != software_covered {
+            software_alpha_mismatch += 1;
+        }
+        if gpu_covered {
+            gpu_occupied += 1;
+        }
+        match (software_covered, gpu_covered) {
+            (true, true) => {
+                let diff = (software_pixel.x - gpu_pixel.x)
+                    .abs()
+                    .max((software_pixel.y - gpu_pixel.y).abs())
+                    .max((software_pixel.z - gpu_pixel.z).abs());
+                error += ((software_pixel.x - gpu_pixel.x).abs()
+                    + (software_pixel.y - gpu_pixel.y).abs()
+                    + (software_pixel.z - gpu_pixel.z).abs()) as f64
+                    / 3.0;
+                compared += 1;
+                if diff > max_diff {
+                    max_diff = diff;
+                    max_at = index;
+                }
+                diffs.push(diff);
+            }
+            (true, false) => missing_on_gpu += 1,
+            (false, true) => extra_on_gpu += 1,
+            (false, false) => {}
+        }
+    }
+    diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let percentile = |p: f64| -> f32 {
+        if diffs.is_empty() {
+            0.0
+        } else {
+            diffs[(((diffs.len() - 1) as f64 * p).round() as usize).min(diffs.len() - 1)]
+        }
+    };
+    let p95 = percentile(0.95);
+    let p99 = percentile(0.99);
+    let mae = error / compared.max(1) as f64;
+    println!(
+        "  [{scene}] lighting parity (GPU vs software): MAE {mae:.4} over {compared} covered pixels | p95 {p95:.4} p99 {p99:.4}"
+    );
+    println!(
+        "  [{scene}] coverage: software {software_occupied} px | gpu {gpu_occupied} px | missing on gpu {missing_on_gpu} | extra on gpu {extra_on_gpu} | alpha mismatches {software_alpha_mismatch}"
+    );
+    {
+        let s = software[max_at];
+        let g = gpu_lighting[max_at];
+        println!(
+            "  [{scene}] max diff {max_diff:.4} at ({}, {}): software ({:.4},{:.4},{:.4}) gpu ({:.4},{:.4},{:.4})",
+            max_at % width,
+            max_at / width,
+            s.x,
+            s.y,
+            s.z,
+            g.x,
+            g.y,
+            g.z
+        );
+        let x = (max_at % width) as u32;
+        let y = (max_at / width) as u32;
+        {
+            let frame = reference.deferred_frame();
+            let reads = frame.gbuffer.read();
+            println!(
+                "  [{scene}] gbuffer software albedo={:?} normal={:?} world={:?} depth={:.4}",
+                reads.albedo.get(x, y),
+                reads.normal.get(x, y),
+                reads.position.get(x, y),
+                reads.depth.get(x, y)
+            );
+        }
+        let gpu_gbuffer = gpu.read_gbuffer_pixel(x as i32, height as i32 - 1 - y as i32);
+        println!(
+            "  [{scene}] gbuffer gpu      albedo={:?} normal={:?} world={:?}",
+            gpu_gbuffer[0], gpu_gbuffer[1], gpu_gbuffer[2]
+        );
+    }
+
+    // Difference histogram split by surface interior vs depth edges.
+    let (mut interior_error, mut interior_count) = (0.0f64, 0usize);
+    let (mut edge_error, mut edge_count) = (0.0f64, 0usize);
+    let (mut max_interior_diff, mut max_interior_at) = (0.0f64, 0usize);
+    let mut buckets = [0usize; 5];
+    for y in 2..height - 2 {
+        for x in 2..width - 2 {
+            let index = y * width + x;
+            if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
+                continue;
+            }
+            let depth = software_depth[index];
+            let flat = [index - 2, index + 2, index - 2 * width, index + 2 * width]
+                .iter()
+                .all(|neighbor| (software_depth[*neighbor] - depth).abs() < 1.0e-4);
+            let diff = ((software[index].x - gpu_lighting[index].x).abs()
+                + (software[index].y - gpu_lighting[index].y).abs()
+                + (software[index].z - gpu_lighting[index].z).abs()) as f64
+                / 3.0;
+            if flat {
+                interior_error += diff;
+                interior_count += 1;
+                if diff > max_interior_diff {
+                    max_interior_diff = diff;
+                    max_interior_at = index;
+                }
+            } else {
+                edge_error += diff;
+                edge_count += 1;
+            }
+            let bucket = if diff < 0.02 {
+                0
+            } else if diff < 0.05 {
+                1
+            } else if diff < 0.1 {
+                2
+            } else if diff < 0.2 {
+                3
+            } else {
+                4
+            };
+            buckets[bucket] += 1;
+        }
+    }
+    let interior_mae = interior_error / interior_count.max(1) as f64;
+    let edge_mae = edge_error / edge_count.max(1) as f64;
+    println!(
+        "  [{scene}] interior MAE {interior_mae:.4} ({interior_count} px) | edge MAE {edge_mae:.4} ({edge_count} px) | interior max diff {max_interior_diff:.4} at ({}, {})",
+        max_interior_at % width,
+        max_interior_at / width
+    );
+    println!(
+        "  [{scene}] diff histogram: <0.02 {} | <0.05 {} | <0.1 {} | <0.2 {} | >=0.2 {}",
+        buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]
+    );
+
+    // Does the two paths' geometry even agree? Sample a grid and compare world positions.
+    let (mut geometry_mismatched, mut geometry_sampled) = (0usize, 0usize);
+    {
+        let frame = reference.deferred_frame();
+        let gbuffer = frame.gbuffer.read();
+        for y in (8..height - 8).step_by(16) {
+            for x in (8..width - 8).step_by(16) {
+                let index = y * width + x;
+                if gbuffer.depth.depth[index] >= 1.0 {
+                    continue;
+                }
+                let gpu_pixel = gpu.read_gbuffer_pixel(x as i32, height as i32 - 1 - y as i32);
+                if gpu_pixel[2].w < 0.5 {
+                    continue;
+                }
+                geometry_sampled += 1;
+                let software_position = gbuffer.position.pixels[index];
+                let delta = Vec3::new(
+                    software_position.x - gpu_pixel[2].x,
+                    software_position.y - gpu_pixel[2].y,
+                    software_position.z - gpu_pixel[2].z,
+                )
+                .length();
+                if delta > 0.1 {
+                    geometry_mismatched += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "  [{scene}] geometry mismatch (sampled grid): {geometry_mismatched}/{geometry_sampled} pixels differ by >0.1 m"
+    );
+
+    ParityMetrics {
+        scene,
+        mae,
+        p95,
+        compared,
+        software_occupied,
+        gpu_occupied,
+        missing_on_gpu,
+        extra_on_gpu,
+        software_alpha_mismatch,
+        edge_mae,
+        edge_count,
+        interior_mae,
+        interior_count,
+        interior_max_diff: max_interior_diff,
+        interior_max_at: max_interior_at,
+    }
+}
+
+/// Runs the software deferred passes for one frame and returns the lighting
+/// buffer plus the depth buffer.
+fn software_lighting(
+    reference: &DeferredRenderer,
+    use_ssao: bool,
+) -> (Vec<Vec4>, Vec<f32>) {
+    ShadowPass::new(1024, 1).execute(reference);
+    GeometryPass::new().execute(reference);
+    let mut lighting_pass = LightingPass::new();
+    lighting_pass.set_ssao(use_ssao);
+    lighting_pass.execute(reference);
+    let frame = reference.deferred_frame();
+    let lighting = frame.lighting.read().pixels.clone();
+    let depth = frame.gbuffer.read().depth.depth.clone();
+    (lighting, depth)
+}
+
+/// Renders one scene in both paths and compares their lighting buffers.
+#[allow(clippy::too_many_arguments)]
+fn run_parity(
+    scene: &'static str,
+    gpu: &ow_render::gpu_deferred::GpuDeferred,
+    reference: &DeferredRenderer,
+    view: &Mat4,
+    projection: &Mat4,
+    objects: &[ow_render::gpu_deferred::GpuObject],
+    lighting: &ow_render::gpu_deferred::GpuLighting,
+    use_ssao: bool,
+) -> ParityMetrics {
+    gpu.render(objects, view, projection, lighting);
+    gpu.finish();
+    let (software, software_depth) = software_lighting(reference, use_ssao);
+    let gpu_lighting = gpu.read_lighting();
+    parity_metrics(scene, gpu, reference, &gpu_lighting, &software, &software_depth)
+}
+
+/// Applies the GPU lighting shader's fog formula to a software lighting
+/// buffer. The software deferred path has no fog at all, so this is the
+/// independent CPU reference the fog scene asserts against:
+/// `mix(color, fog_color, 1 - exp(-density * distance))`.
+fn apply_reference_fog(
+    lighting: &[Vec4],
+    positions: &[Vec4],
+    eye: Vec3,
+    density: f32,
+    fog_color: Vec3,
+) -> Vec<Vec4> {
+    lighting
+        .iter()
+        .zip(positions.iter())
+        .map(|(color, position)| {
+            if color.w < 0.5 {
+                return *color;
+            }
+            let distance = (position.xyz() - eye).length();
+            let fog = (1.0 - (-density * distance).exp()).clamp(0.0, 1.0);
+            Vec4::new(
+                color.x + (fog_color.x - color.x) * fog,
+                color.y + (fog_color.y - color.y) * fog,
+                color.z + (fog_color.z - color.z) * fog,
+                color.w,
+            )
+        })
+        .collect()
+}
+
+/// Like [`run_parity`], but fogs the software lighting buffer on the CPU first.
+fn run_parity_with_reference_fog(
+    scene: &'static str,
+    gpu: &ow_render::gpu_deferred::GpuDeferred,
+    reference: &DeferredRenderer,
+    view: &Mat4,
+    projection: &Mat4,
+    objects: &[ow_render::gpu_deferred::GpuObject],
+    lighting: &ow_render::gpu_deferred::GpuLighting,
+) -> ParityMetrics {
+    gpu.render(objects, view, projection, lighting);
+    gpu.finish();
+    let (software, software_depth) = software_lighting(reference, true);
+    let positions = reference.deferred_frame().gbuffer.read().position.pixels.clone();
+    let fogged_reference = apply_reference_fog(
+        &software,
+        &positions,
+        lighting.eye,
+        lighting.fog_density,
+        lighting.fog_color,
+    );
+    let gpu_lighting = gpu.read_lighting();
+    parity_metrics(
+        scene,
+        gpu,
+        reference,
+        &gpu_lighting,
+        &fogged_reference,
+        &software_depth,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Focused parity scenes
+// ---------------------------------------------------------------------------
+
+/// Uploads a 1x1 RGBA8 texture for the GPU material slots.
+///
+/// # Safety
+/// Requires a current OpenGL context.
+unsafe fn parity_texture(texel: [u8; 4]) -> u32 {
+    let mut texture = 0u32;
+    gl::glGenTextures(1, &mut texture);
+    gl::glBindTexture(GL_TEXTURE_2D, texture);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT as i32);
+    gl::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT as i32);
+    gl::glTexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA8,
+        1,
+        1,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        texel.as_ptr() as *const _,
+    );
+    texture
+}
+
+fn bench_cube_buffers() -> (Vec<Vertex>, Vec<u32>) {
+    let mesh = bench_cube_mesh();
+    (mesh.vertex_buffer.vertices, mesh.index_buffer.indices)
+}
+
+/// Camera-facing quad with a full tangent frame and UVs, for texture-map parity.
+fn bench_plane_mesh(half: f32) -> (Vec<Vertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(4);
+    for (x, y, u, v) in [
+        (-half, -half, 0.0, 0.0),
+        (half, -half, 1.0, 0.0),
+        (half, half, 1.0, 1.0),
+        (-half, half, 0.0, 1.0),
+    ] {
+        let mut vertex = Vertex::new(Vec3::new(x, y, 0.0))
+            .with_normal(Vec3::FORWARD)
+            .with_uv(Vec2::new(u, v));
+        vertex.tangent = Vec3::RIGHT;
+        vertex.bitangent = Vec3::UP;
+        vertices.push(vertex);
+    }
+    (vertices, vec![0, 1, 2, 0, 2, 3])
+}
+
+/// Unit UV sphere with smooth normals, used to expose normal transforms.
+fn bench_uv_sphere(rings: u32, segments: u32) -> (Vec<Vertex>, Vec<u32>) {
+    let mut vertices = Vec::new();
+    for ring in 0..=rings {
+        let v = ring as f32 / rings as f32;
+        let theta = v * std::f32::consts::PI;
+        let (sin_theta, cos_theta) = theta.sin_cos();
+        for segment in 0..=segments {
+            let u = segment as f32 / segments as f32;
+            let phi = u * std::f32::consts::TAU;
+            let (sin_phi, cos_phi) = phi.sin_cos();
+            let normal = Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi);
+            let mut vertex = Vertex::new(normal)
+                .with_normal(normal)
+                .with_uv(Vec2::new(u, v));
+            vertex.tangent = Vec3::new(-sin_phi, 0.0, cos_phi);
+            vertex.bitangent = normal.cross(vertex.tangent);
+            vertices.push(vertex);
+        }
+    }
+    let stride = segments + 1;
+    let mut indices = Vec::new();
+    for ring in 0..rings {
+        for segment in 0..segments {
+            let a = ring * stride + segment;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    (vertices, indices)
+}
+
+/// Scene 1: textured material with a normal map.
+///
+/// The GPU samples an sRGB albedo map (decoded with `pow 2.2`) and a
+/// tangent-space normal map through the TBN basis. The software shader has no
+/// texture path, so its equivalent inputs are the detail-albedo and
+/// wrinkle-normal material properties; both paths are fed the same texel
+/// values, which asserts the GPU decode/TBN math against the software
+/// implementation instead of skipping the feature.
+fn parity_scene_textured_normal_map(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let eye = Vec3::new(0.0, 0.0, 6.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(-0.4, -1.0, -0.3).normalize();
+    let (plane_vertices, plane_indices) = bench_plane_mesh(4.0);
+
+    // sRGB albedo texel and the linear value the GPU shader decodes it to.
+    let albedo_srgb = [128u8, 153, 179, 255];
+    let srgb_to_linear = |byte: u8| (byte as f32 / 255.0).powf(2.2);
+    let albedo_linear = Vec3::new(
+        srgb_to_linear(albedo_srgb[0]),
+        srgb_to_linear(albedo_srgb[1]),
+        srgb_to_linear(albedo_srgb[2]),
+    );
+
+    // Tangent-space normal, quantized to 8 bits so the software property and
+    // the GPU texture decode exactly the same vector.
+    let encode_normal = |value: f32| ((value * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let decode_normal = |byte: u8| byte as f32 / 255.0 * 2.0 - 1.0;
+    let normal_texel = [encode_normal(0.25), encode_normal(-0.15), encode_normal(0.9), 255];
+    let normal_tangent = Vec3::new(
+        decode_normal(normal_texel[0]),
+        decode_normal(normal_texel[1]),
+        decode_normal(normal_texel[2]),
+    );
+
+    let albedo_texture = unsafe { parity_texture(albedo_srgb) };
+    let normal_texture = unsafe { parity_texture(normal_texel) };
+    let objects = [GpuObject {
+        vertices: &plane_vertices,
+        indices: &plane_indices,
+        model: Mat4::identity(),
+        material: GpuMaterial {
+            albedo: albedo_texture,
+            normal: normal_texture,
+            ..GpuMaterial::flat(0.5, 0.0)
+        },
+        bones: None,
+        bone_count: 0,
+    }];
+    let lighting = GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO);
+
+    let reference = parity_reference(eye, view, projection);
+    let mesh_id = reference.register_mesh(
+        DeferredMesh::new("textured")
+            .with_vertices(plane_vertices.clone())
+            .with_indices(plane_indices.clone()),
+    );
+    let mut material = DeferredMaterial::new("textured")
+        .with_base_color(Vec4::ONE)
+        .with_roughness(0.5)
+        .with_metallic(0.0);
+    material.set_property(
+        ow_render::deferred::DETAIL_ALBEDO_PROPERTY,
+        MaterialProperty::Vec4(Vec4::new(
+            albedo_linear.x,
+            albedo_linear.y,
+            albedo_linear.z,
+            1.0,
+        )),
+    );
+    material.set_property(
+        ow_render::deferred::WRINKLE_NORMAL_PROPERTY,
+        MaterialProperty::Vec3(normal_tangent),
+    );
+    material.set_property(
+        ow_render::deferred::WRINKLE_STRENGTH_PROPERTY,
+        MaterialProperty::Float(1.0),
+    );
+    let material_id = reference.register_material(material);
+    reference.add_object(RenderObject::new(mesh_id, Mat4::identity()).with_material(material_id));
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+
+    let metrics = run_parity(
+        "textured + normal map",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &lighting,
+        true,
+    );
+    unsafe {
+        gl::glDeleteTextures(1, &albedo_texture);
+        gl::glDeleteTextures(1, &normal_texture);
+    }
+    vec![metrics]
+}
+
+/// Scene 2: non-uniform scale on a rotated object.
+///
+/// A smooth-normal sphere under an anisotropic scale is the case where the
+/// model matrix and the inverse-transpose disagree on normal direction, so a
+/// path that transforms normals with the model matrix shows up immediately.
+fn parity_scene_non_uniform_scale(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let eye = Vec3::new(0.0, 1.5, 8.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(-0.5, -1.0, -0.4).normalize();
+    let (sphere_vertices, sphere_indices) = bench_uv_sphere(24, 32);
+    let model = Mat4::rotation_y(0.7)
+        .rotate(Quat::from_axis_angle(Vec3::RIGHT, 0.4))
+        .scale(Vec3::new(2.5, 1.6, 2.0));
+
+    let objects = [GpuObject {
+        vertices: &sphere_vertices,
+        indices: &sphere_indices,
+        model,
+        material: GpuMaterial::flat(0.45, 0.1),
+        bones: None,
+        bone_count: 0,
+    }];
+    let lighting = GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO);
+
+    let reference = parity_reference(eye, view, projection);
+    let mesh_id = reference.register_mesh(
+        DeferredMesh::new("sphere")
+            .with_vertices(sphere_vertices.clone())
+            .with_indices(sphere_indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("sphere")
+            .with_base_color(Vec4::ONE)
+            .with_roughness(0.45)
+            .with_metallic(0.1),
+    );
+    reference.add_object(RenderObject::new(mesh_id, model).with_material(material_id));
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+
+    vec![run_parity(
+        "non-uniform scale",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &lighting,
+        true,
+    )]
+}
+
+/// Scene 3: concave corner for SSAO.
+///
+/// Three boxes form an inside corner, where both ambient-occlusion
+/// implementations (GPU ring taps vs software ring taps on the position
+/// buffer) accumulate real occlusion instead of returning 1.0 on flat faces.
+fn parity_scene_concave_ssao(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let eye = Vec3::new(4.0, 3.0, 6.0);
+    let target = Vec3::new(-0.5, -0.5, -0.5);
+    let view = Mat4::look_at(eye, target, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(0.3, -1.0, 0.2).normalize();
+    let (cube_vertices, cube_indices) = bench_cube_buffers();
+    let transforms = [
+        Mat4::identity()
+            .translate(Vec3::new(0.0, -2.0, 0.0))
+            .scale(Vec3::new(6.0, 0.5, 6.0)),
+        Mat4::identity()
+            .translate(Vec3::new(0.0, 0.5, -3.0))
+            .scale(Vec3::new(6.0, 2.0, 0.5)),
+        Mat4::identity()
+            .translate(Vec3::new(-3.0, 0.5, 0.0))
+            .scale(Vec3::new(0.5, 2.0, 6.0)),
+        Mat4::identity()
+            .translate(Vec3::new(1.5, -1.0, 1.5))
+            .scale(Vec3::splat(0.5)),
+    ];
+
+    let objects: Vec<GpuObject> = transforms
+        .iter()
+        .map(|transform| GpuObject {
+            vertices: &cube_vertices,
+            indices: &cube_indices,
+            model: *transform,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        })
+        .collect();
+
+    let point_lights = [GpuPointLight {
+        position: Vec3::new(2.0, 2.0, 3.0),
+        color: Vec3::new(1.0, 0.9, 0.8),
+        intensity: 1.2,
+        radius: 12.0,
+        cast_shadows: false,
+    }];
+    let lighting = GpuLighting {
+        point_lights: &point_lights,
+        ..GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO)
+    };
+
+    let reference = parity_reference(eye, view, projection);
+    let mesh_id = reference.register_mesh(
+        DeferredMesh::new("corner")
+            .with_vertices(cube_vertices.clone())
+            .with_indices(cube_indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("corner")
+            .with_base_color(Vec4::ONE)
+            .with_roughness(0.5),
+    );
+    for transform in &transforms {
+        reference.add_object(RenderObject::new(mesh_id, *transform).with_material(material_id));
+    }
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+    reference.add_light(
+        DeferredLight::new("point", DeferredLightType::Point)
+            .with_position(point_lights[0].position)
+            .with_color(point_lights[0].color)
+            .with_intensity(point_lights[0].intensity)
+            .with_range(point_lights[0].radius)
+            .with_shadows(false),
+    );
+
+    // The corner must actually exercise AO: if both paths returned 1.0 the
+    // scene would trivially agree like the flat cube grid does.
+    let (with_ao, _) = software_lighting(&reference, true);
+    let (without_ao, _) = software_lighting(&reference, false);
+    let (mut ao_mean, mut ao_max) = (0.0f32, 0.0f32);
+    for (a, b) in with_ao.iter().zip(without_ao.iter()) {
+        let delta = ((a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()) / 3.0;
+        ao_mean += delta;
+        ao_max = ao_max.max(delta);
+    }
+    let ao_mean = ao_mean / with_ao.len().max(1) as f32;
+    println!(
+        "  [concave SSAO corner] software SSAO darkening: mean {ao_mean:.4} | max {ao_max:.4}"
+    );
+    assert!(
+        ao_max > 0.01,
+        "SSAO scene does not actually exercise ambient occlusion (max delta {ao_max:.4})"
+    );
+
+    vec![run_parity(
+        "concave SSAO corner",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &lighting,
+        true,
+    )]
+}
+
+/// Scene 4: second casting spot/point light with a non-casting first light.
+///
+/// Both paths keep a single shadow map per light type, so the owner must be
+/// the first *casting* light (index 1 here). A path that samples index 0
+/// regardless of `cast_shadows` produces visibly different shadows.
+fn parity_scene_second_casting_light(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let eye = Vec3::new(0.0, 6.0, 10.0);
+    let target = Vec3::ZERO;
+    let view = Mat4::look_at(eye, target, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(-0.3, -1.0, -0.2).normalize();
+    let (cube_vertices, cube_indices) = bench_cube_buffers();
+    let transforms = [
+        Mat4::identity()
+            .translate(Vec3::new(0.0, -1.5, 0.0))
+            .scale(Vec3::new(10.0, 0.3, 10.0)),
+        Mat4::identity()
+            .translate(Vec3::new(1.5, 0.3, 1.5))
+            .scale(Vec3::new(0.8, 1.2, 0.8)),
+        Mat4::identity()
+            .translate(Vec3::new(-1.2, 0.0, -1.0))
+            .scale(Vec3::new(0.6, 1.0, 0.6)),
+    ];
+
+    let point_lights = [
+        // First point light does not cast: the second must own the cube map.
+        GpuPointLight {
+            position: Vec3::new(-4.0, 3.5, -2.0),
+            color: Vec3::new(1.0, 0.4, 0.2),
+            intensity: 2.0,
+            radius: 12.0,
+            cast_shadows: false,
+        },
+        GpuPointLight {
+            position: Vec3::new(3.0, 4.5, 3.0),
+            color: Vec3::new(0.2, 0.5, 1.0),
+            intensity: 2.5,
+            radius: 12.0,
+            cast_shadows: true,
+        },
+    ];
+    let spot_lights = [
+        GpuSpotLight {
+            position: Vec3::new(0.0, 7.0, 2.0),
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: Vec3::new(1.0, 0.5, 0.2),
+            intensity: 2.0,
+            radius: 14.0,
+            inner_cone_cosine: 18f32.to_radians().cos(),
+            outer_cone_cosine: 30f32.to_radians().cos(),
+        },
+        GpuSpotLight {
+            position: Vec3::new(-6.0, 6.0, 3.0),
+            direction: (target - Vec3::new(-6.0, 6.0, 3.0)).normalize(),
+            color: Vec3::new(0.3, 0.8, 1.0),
+            intensity: 2.5,
+            radius: 16.0,
+            inner_cone_cosine: 16f32.to_radians().cos(),
+            outer_cone_cosine: 28f32.to_radians().cos(),
+        },
+    ];
+    // First spot does not cast either; only index 1 owns the spot map.
+    let spot_casters = [false, true];
+    // The first point/spot light does not cast, so index 1 must own each map.
+    assert_eq!(
+        ow_render::gpu_deferred::point_shadow_light_index(&point_lights),
+        Some(1),
+        "first casting point light should own the cube shadow map"
+    );
+    assert_eq!(
+        ow_render::gpu_deferred::spot_shadow_light_index(&spot_lights, &spot_casters),
+        Some(1),
+        "first casting spot light should own the spot shadow map"
+    );
+    println!(
+        "  [second casting light] shadow owners: point 1, spot 1 (index 0 has cast_shadows=false)"
+    );
+    let lighting = GpuLighting {
+        point_lights: &point_lights,
+        spot_lights: &spot_lights,
+        spot_shadow_casters: &spot_casters,
+        ..GpuLighting::new(light_dir, Vec3::new(0.9, 0.9, 1.0), eye, Vec3::ZERO)
+    };
+
+    let objects: Vec<GpuObject> = transforms
+        .iter()
+        .map(|transform| GpuObject {
+            vertices: &cube_vertices,
+            indices: &cube_indices,
+            model: *transform,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        })
+        .collect();
+
+    let reference = parity_reference(eye, view, projection);
+    let mesh_id = reference.register_mesh(
+        DeferredMesh::new("occluders")
+            .with_vertices(cube_vertices.clone())
+            .with_indices(cube_indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("occluders")
+            .with_base_color(Vec4::ONE)
+            .with_roughness(0.5),
+    );
+    for transform in &transforms {
+        reference.add_object(RenderObject::new(mesh_id, *transform).with_material(material_id));
+    }
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::new(0.9, 0.9, 1.0))
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+    for light in &point_lights {
+        reference.add_light(
+            DeferredLight::new("point", DeferredLightType::Point)
+                .with_position(light.position)
+                .with_color(light.color)
+                .with_intensity(light.intensity)
+                .with_range(light.radius)
+                .with_shadows(light.cast_shadows),
+        );
+    }
+    reference.add_light(
+        DeferredLight::new("spot", DeferredLightType::Spot)
+            .with_position(spot_lights[0].position)
+            .with_direction(spot_lights[0].direction)
+            .with_color(spot_lights[0].color)
+            .with_intensity(spot_lights[0].intensity)
+            .with_range(spot_lights[0].radius)
+            .with_cone_angles(18.0, 30.0)
+            .with_shadows(false),
+    );
+    reference.add_light(
+        DeferredLight::new("spot", DeferredLightType::Spot)
+            .with_position(spot_lights[1].position)
+            .with_direction(spot_lights[1].direction)
+            .with_color(spot_lights[1].color)
+            .with_intensity(spot_lights[1].intensity)
+            .with_range(spot_lights[1].radius)
+            .with_cone_angles(16.0, 28.0)
+            .with_shadows(true),
+    );
+
+    vec![run_parity(
+        "second casting light",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &lighting,
+        true,
+    )]
+}
+
+/// Scene 5: fog density > 0.
+///
+/// The GPU lighting shader applies distance fog; the software deferred path
+/// has no fog at all. The scene therefore runs three comparisons:
+/// a fog-off control (asserted against software), the direct fogged comparison
+/// (printed as the known gap, not asserted), and the fogged GPU frame against
+/// the shader's fog formula applied to the software lighting buffer (asserted).
+fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    const FOG_DENSITY: f32 = 0.006;
+    let fog_color = Vec3::new(0.76, 0.80, 0.88);
+    let eye = Vec3::new(0.0, 2.0, 6.0);
+    let target = Vec3::new(0.0, 0.0, -20.0);
+    let view = Mat4::look_at(eye, target, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(-0.4, -1.0, -0.3).normalize();
+    let (cube_vertices, cube_indices) = bench_cube_buffers();
+
+    let mut transforms = Vec::new();
+    for i in 0..12 {
+        let z = 2.0 - i as f32 * 5.0;
+        let x = if i % 2 == 0 { -2.5 } else { 2.5 };
+        transforms.push(
+            Mat4::identity()
+                .translate(Vec3::new(x, -0.5, z))
+                .scale(Vec3::splat(0.6)),
+        );
+    }
+    // Long floor and a far wall so fog accumulates over the full corridor.
+    transforms.push(
+        Mat4::identity()
+            .translate(Vec3::new(0.0, -2.0, -20.0))
+            .scale(Vec3::new(6.0, 0.5, 26.0)),
+    );
+    transforms.push(
+        Mat4::identity()
+            .translate(Vec3::new(0.0, 0.0, -26.0))
+            .scale(Vec3::new(6.0, 3.0, 0.5)),
+    );
+
+    let objects: Vec<GpuObject> = transforms
+        .iter()
+        .map(|transform| GpuObject {
+            vertices: &cube_vertices,
+            indices: &cube_indices,
+            model: *transform,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        })
+        .collect();
+
+    let point_lights = [GpuPointLight {
+        position: Vec3::new(0.0, 4.0, 0.0),
+        color: Vec3::new(1.0, 0.9, 0.8),
+        intensity: 1.5,
+        radius: 20.0,
+        cast_shadows: false,
+    }];
+    let clear = GpuLighting {
+        point_lights: &point_lights,
+        ..GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO)
+    };
+    let fogged = GpuLighting {
+        point_lights: &point_lights,
+        fog_density: FOG_DENSITY,
+        fog_color,
+        ..GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO)
+    };
+
+    let reference = parity_reference(eye, view, projection);
+    let mesh_id = reference.register_mesh(
+        DeferredMesh::new("fog")
+            .with_vertices(cube_vertices.clone())
+            .with_indices(cube_indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("fog")
+            .with_base_color(Vec4::ONE)
+            .with_roughness(0.5),
+    );
+    for transform in &transforms {
+        reference.add_object(RenderObject::new(mesh_id, *transform).with_material(material_id));
+    }
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+    reference.add_light(
+        DeferredLight::new("point", DeferredLightType::Point)
+            .with_position(point_lights[0].position)
+            .with_color(point_lights[0].color)
+            .with_intensity(point_lights[0].intensity)
+            .with_range(point_lights[0].radius)
+            .with_shadows(false),
+    );
+
+    let control = run_parity(
+        "fog control (density 0)",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &clear,
+        true,
+    );
+    let direct = run_parity(
+        "fog vs unfogged software (gap, not asserted)",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &fogged,
+        true,
+    );
+    println!(
+        "  [fog] software deferred has no fog path: direct MAE {:.4} at density {FOG_DENSITY} (reported, not asserted)",
+        direct.mae
+    );
+    let scoped = run_parity_with_reference_fog(
+        "fog (density 0.006, CPU fog reference)",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &fogged,
+    );
+    vec![control, scoped]
+}
+
+/// Scene 6: skinned geometry.
+///
+/// The GPU G-buffer skins vertices through `GpuObject::bones`, but the
+/// software deferred path has no skinning at all: `RenderObject` carries no
+/// bone palette and `project_vertex` ignores `bone_weights`/`bone_indices`.
+/// Comparing would only measure the bind pose against a skinned pose, so this
+/// is documented as skipped instead of asserted.
+fn parity_scene_skinned() {
+    println!(
+        "  [skinned geometry] SKIPPED: software deferred has no skinning path (RenderObject carries no bone palette)"
+    );
+}
+
+fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let mut metrics = Vec::new();
+    metrics.extend(parity_scene_textured_normal_map(gpu));
+    metrics.extend(parity_scene_non_uniform_scale(gpu));
+    metrics.extend(parity_scene_concave_ssao(gpu));
+    metrics.extend(parity_scene_second_casting_light(gpu));
+    metrics.extend(parity_scene_fog(gpu));
+    parity_scene_skinned();
+    metrics
+}
+
+/// Runs every focused scene and fails once with the complete list of checks
+/// that diverged, after all scenes have printed their metrics.
+fn check_focused_scenes(gpu: &GpuDeferred) {
+    let mut failures = Vec::new();
+    for metrics in focused_parity_scenes(gpu) {
+        failures.extend(metrics.failures());
+    }
+    if !failures.is_empty() {
+        panic!(
+            "GPU/software parity failed {} focused-scene check(s):\n  {}",
+            failures.len(),
+            failures.join("\n  ")
+        );
+    }
 }
 
 fn bench_cube_mesh() -> DeferredMesh {
