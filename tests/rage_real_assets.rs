@@ -16,7 +16,8 @@
 use std::path::PathBuf;
 
 use ow_asset::rage::{
-    BoneFamily, RageDrawable, RageImage, VertexDeclaration, VertexSemantic,
+    BoneFamily, RageDrawable, RageImage, VertexDeclaration, VertexSemantic, RSC7_HEADER_SIZE,
+    RSC7_MAGIC,
 };
 
 /// Repository root: integration tests live in the root package, so the
@@ -29,6 +30,49 @@ fn repo_root() -> PathBuf {
 fn asset(relative: &str) -> Option<PathBuf> {
     let path = repo_root().join(relative);
     path.exists().then_some(path)
+}
+
+/// Records the assets a test could not exercise and prints one explicit `SKIP`
+/// line per missing asset when it goes out of scope.
+///
+/// A skipped test still passes (the crate must stay CI-friendly), but the log
+/// makes the difference between "verified against real bytes" and "nothing ran"
+/// visible instead of silently counting the test as a pass.
+struct SkipLog {
+    test: &'static str,
+    missing: Vec<PathBuf>,
+}
+
+impl SkipLog {
+    fn new(test: &'static str) -> Self {
+        Self {
+            test,
+            missing: Vec::new(),
+        }
+    }
+
+    /// Returns the asset path, recording it as skipped when it is absent.
+    fn asset(&mut self, relative: &str) -> Option<PathBuf> {
+        match asset(relative) {
+            Some(path) => Some(path),
+            None => {
+                self.missing.push(repo_root().join(relative));
+                None
+            }
+        }
+    }
+}
+
+impl Drop for SkipLog {
+    fn drop(&mut self) {
+        for path in &self.missing {
+            eprintln!(
+                "SKIP [{}]: required asset not present: {}",
+                self.test,
+                path.display()
+            );
+        }
+    }
 }
 
 /// The weapon drawable used for the bounding-volume cross-check.
@@ -47,8 +91,8 @@ const PED_DRAWABLE: &str =
 
 #[test]
 fn real_drawable_decodes_to_a_page_aligned_image() {
-    let Some(path) = asset(CARBINE) else {
-        eprintln!("skipping: {CARBINE} not present");
+    let mut skip = SkipLog::new("real_drawable_decodes_to_a_page_aligned_image");
+    let Some(path) = skip.asset(CARBINE) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read drawable");
@@ -65,8 +109,8 @@ fn real_drawable_decodes_to_a_page_aligned_image() {
 
 #[test]
 fn real_drawable_bounding_volume_matches_the_codewalker_dump() {
-    let Some(path) = asset(CARBINE) else {
-        eprintln!("skipping: {CARBINE} not present");
+    let mut skip = SkipLog::new("real_drawable_bounding_volume_matches_the_codewalker_dump");
+    let Some(path) = skip.asset(CARBINE) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read drawable");
@@ -106,8 +150,8 @@ fn real_drawable_bounding_volume_matches_the_codewalker_dump() {
 
 #[test]
 fn real_drawable_exposes_its_shader_group() {
-    let Some(path) = asset(CARBINE) else {
-        eprintln!("skipping: {CARBINE} not present");
+    let mut skip = SkipLog::new("real_drawable_exposes_its_shader_group");
+    let Some(path) = skip.asset(CARBINE) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read drawable");
@@ -140,8 +184,8 @@ fn real_drawable_exposes_its_shader_group() {
 
 #[test]
 fn real_character_fragment_exposes_bones_and_morph_targets() {
-    let Some(path) = asset(PLAYER_ZERO) else {
-        eprintln!("skipping: {PLAYER_ZERO} not present");
+    let mut skip = SkipLog::new("real_character_fragment_exposes_bones_and_morph_targets");
+    let Some(path) = skip.asset(PLAYER_ZERO) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read fragment");
@@ -183,7 +227,8 @@ fn real_character_fragment_exposes_bones_and_morph_targets() {
 }
 
 #[test]
-fn gta_v1_vertex_layout_matches_the_observed_resource_bytes() {    let declaration = VertexDeclaration::gta_v1();
+fn gta_v1_vertex_layout_matches_the_observed_resource_bytes() {
+    let declaration = VertexDeclaration::gta_v1();
     assert_eq!(declaration.stride, 60);
     assert_eq!(declaration.channels.len(), 7);
 
@@ -219,8 +264,8 @@ fn gta_v1_vertex_layout_matches_the_observed_resource_bytes() {    let declarati
 
 #[test]
 fn real_character_skeleton_binds_into_the_engine_animation_system() {
-    let Some(path) = asset(PLAYER_ZERO) else {
-        eprintln!("skipping: {PLAYER_ZERO} not present");
+    let mut skip = SkipLog::new("real_character_skeleton_binds_into_the_engine_animation_system");
+    let Some(path) = skip.asset(PLAYER_ZERO) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read fragment");
@@ -262,8 +307,8 @@ fn real_character_skeleton_binds_into_the_engine_animation_system() {
 
 #[test]
 fn real_character_fragment_recovers_the_full_bone_hierarchy() {
-    let Some(path) = asset(PLAYER_ZERO) else {
-        eprintln!("skipping: {PLAYER_ZERO} not present");
+    let mut skip = SkipLog::new("real_character_fragment_recovers_the_full_bone_hierarchy");
+    let Some(path) = skip.asset(PLAYER_ZERO) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read fragment");
@@ -311,8 +356,8 @@ fn real_character_fragment_recovers_the_full_bone_hierarchy() {
 
 #[test]
 fn real_ped_drawable_embeds_material_textures() {
-    let Some(path) = asset(PED_DRAWABLE) else {
-        eprintln!("skipping: {PED_DRAWABLE} not present");
+    let mut skip = SkipLog::new("real_ped_drawable_embeds_material_textures");
+    let Some(path) = skip.asset(PED_DRAWABLE) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read ydd");
@@ -347,8 +392,8 @@ fn real_ped_drawable_embeds_material_textures() {
 
 #[test]
 fn real_ped_texture_dictionary_decodes_to_rgba() {
-    let Some(path) = asset(PED_TEXTURE) else {
-        eprintln!("skipping: {PED_TEXTURE} not present");
+    let mut skip = SkipLog::new("real_ped_texture_dictionary_decodes_to_rgba");
+    let Some(path) = skip.asset(PED_TEXTURE) else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read ytd");
@@ -386,4 +431,85 @@ fn real_ped_texture_dictionary_decodes_to_rgba() {
     // Alpha of an opaque ped diffuse is mostly 255.
     let opaque = rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
     assert!(opaque > rgba.len() / 4 / 2);
+}
+
+/// Reports which real-asset inputs exist, so a run made entirely of skips is
+/// distinguishable from a run that actually verified something.
+#[test]
+fn asset_inventory_reports_which_inputs_are_present() {
+    const INVENTORY: &[(&str, &str)] = &[
+        ("weapon drawable", CARBINE),
+        ("character fragment", PLAYER_ZERO),
+        ("ped texture dictionary", PED_TEXTURE),
+        ("ped drawable dictionary", PED_DRAWABLE),
+    ];
+
+    let mut present = 0;
+    for &(label, relative) in INVENTORY {
+        match asset(relative) {
+            Some(path) => {
+                assert!(path.is_file(), "[{label}] {relative} is a file");
+                println!("PRESENT [{label}] {relative}");
+                present += 1;
+            }
+            None => eprintln!("SKIP [asset inventory]: [{label}] {relative} not present"),
+        }
+    }
+    println!(
+        "asset inventory: {present}/{} present; tests whose asset is missing are SKIPPED, not verified",
+        INVENTORY.len()
+    );
+}
+
+/// Builds a synthetic RSC7 container: the 16-byte header followed by `body`.
+fn rsc7_bytes(version: u32, body: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(RSC7_HEADER_SIZE + body.len());
+    bytes.extend_from_slice(&RSC7_MAGIC.to_le_bytes());
+    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// A truncated or corrupt RSC7 payload must be reported as an error, never
+/// panic. Every byte here is synthetic, so this runs without GTA V assets.
+#[test]
+fn corrupt_rsc7_payload_is_rejected_instead_of_panicking() {
+    assert!(
+        RageImage::decode(&[]).is_err(),
+        "empty input is rejected as truncated"
+    );
+    assert!(
+        RageImage::decode(&rsc7_bytes(165, &[])).is_err(),
+        "a header without a body is rejected"
+    );
+
+    // A well-formed header followed by bytes that are not a DEFLATE stream.
+    let garbage = rsc7_bytes(165, &[0xFF; 64]);
+    let outcome = std::panic::catch_unwind(|| RageImage::decode(&garbage));
+    assert!(
+        matches!(&outcome, Ok(Err(_))),
+        "garbage body must return an error, not panic: {outcome:?}"
+    );
+
+    // A valid raw-DEFLATE end-of-block marker inflates to zero bytes, which the
+    // decoder rejects because a RAGE image is never empty.
+    assert!(
+        RageImage::decode(&rsc7_bytes(165, &[0x03, 0x00])).is_err(),
+        "an empty DEFLATE stream is rejected"
+    );
+
+    // A truncated header and a foreign magic are rejected as well.
+    let header_only = rsc7_bytes(165, &[]);
+    assert!(RageImage::decode(&header_only[..RSC7_HEADER_SIZE - 1]).is_err());
+    let mut bad_magic = header_only;
+    bad_magic[..4].copy_from_slice(&0u32.to_le_bytes());
+    assert!(
+        matches!(
+            RageImage::decode(&bad_magic),
+            Err(ow_asset::rage::RageError::BadMagic(0))
+        ),
+        "a non-RSC7 magic is rejected"
+    );
 }
