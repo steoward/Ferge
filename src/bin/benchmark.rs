@@ -100,7 +100,15 @@ fn main() {
     if want("transport") { bench_transport(); }
     let mut deferred_cpu_ms = 0.0;
     if want("deferred") { deferred_cpu_ms = bench_deferred(); }
-    if want("gpu") || want("deferred") { bench_deferred_gpu(deferred_cpu_ms); }
+    if want("gpu") || want("deferred") {
+        // An explicit `gpu`/`deferred` filter makes a missing GL context a hard
+        // error; the unfiltered full run only warns so the non-GPU suites
+        // still complete on headless machines.
+        let require_gpu = only
+            .as_deref()
+            .map_or(false, |filter| filter.contains("gpu") || filter.contains("deferred"));
+        bench_deferred_gpu(deferred_cpu_ms, require_gpu);
+    }
     if want("audio") { bench_audio(); }
     if want("navigation") { bench_navigation(); }
     if want("texture") { bench_texture_streaming(); }
@@ -736,8 +744,17 @@ fn bench_deferred() -> f64 {
     total / frames * 1000.0
 }
 
-fn bench_deferred_gpu(cpu_total_ms: f64) {
+fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
     bench_section("Deferred Render Pipeline - GPU (ow-render / OpenGL)");
+
+    let unavailable = |what: &str, error: &str| {
+        if require_gpu {
+            panic!("GPU benchmark was requested but {what} is unavailable: {error}");
+        }
+        println!(
+            "  {what} unavailable: {error} (skipping GPU suite; run `benchmark gpu` to make this an error)"
+        );
+    };
 
     let window = match ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
         title: "Ferge GPU benchmark".to_string(),
@@ -748,18 +765,18 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
     }) {
         Ok(window) => window,
         Err(e) => {
-            println!("  GPU context unavailable: {e}");
+            unavailable("GPU context", &e.to_string());
             return;
         }
     };
     if let Err(e) = window.init_gl_context() {
-        println!("  GPU context unavailable: {e}");
+        unavailable("GPU context", &e.to_string());
         return;
     }
     let gpu = match ow_render::gpu_deferred::GpuDeferred::new(640, 480) {
         Ok(gpu) => gpu,
         Err(e) => {
-            println!("  GPU pipeline unavailable: {e}");
+            unavailable("GPU pipeline", &e);
             return;
         }
     };
@@ -924,38 +941,66 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
     let gpu_lighting = gpu.read_lighting();
     let mut error = 0.0f64;
     let mut compared = 0usize;
+    let mut software_occupied = 0usize;
+    let mut gpu_occupied = 0usize;
+    let mut missing_on_gpu = 0usize;
+    let mut extra_on_gpu = 0usize;
+    let mut software_alpha_mismatch = 0usize;
+    let mut diffs: Vec<f32> = Vec::with_capacity(gpu_lighting.len());
+    let mut max_diff = 0.0f32;
+    let mut max_at = 0usize;
     for (index, (software_pixel, gpu_pixel)) in software.iter().zip(gpu_lighting.iter()).enumerate() {
-        if software_depth[index] >= 1.0 || gpu_pixel.w < 0.5 {
-            continue;
+        let software_covered = software_depth[index] < 1.0;
+        let gpu_covered = gpu_pixel.w >= 0.5;
+        if software_covered {
+            software_occupied += 1;
         }
-        error += ((software_pixel.x - gpu_pixel.x).abs()
-            + (software_pixel.y - gpu_pixel.y).abs()
-            + (software_pixel.z - gpu_pixel.z).abs()) as f64
-            / 3.0;
-        compared += 1;
+        if (software_pixel.w >= 0.5) != software_covered {
+            software_alpha_mismatch += 1;
+        }
+        if gpu_covered {
+            gpu_occupied += 1;
+        }
+        match (software_covered, gpu_covered) {
+            (true, true) => {
+                let diff = (software_pixel.x - gpu_pixel.x)
+                    .abs()
+                    .max((software_pixel.y - gpu_pixel.y).abs())
+                    .max((software_pixel.z - gpu_pixel.z).abs());
+                error += ((software_pixel.x - gpu_pixel.x).abs()
+                    + (software_pixel.y - gpu_pixel.y).abs()
+                    + (software_pixel.z - gpu_pixel.z).abs()) as f64
+                    / 3.0;
+                compared += 1;
+                if diff > max_diff {
+                    max_diff = diff;
+                    max_at = index;
+                }
+                diffs.push(diff);
+            }
+            (true, false) => missing_on_gpu += 1,
+            (false, true) => extra_on_gpu += 1,
+            (false, false) => {}
+        }
     }
+    diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let percentile = |p: f64| -> f32 {
+        if diffs.is_empty() {
+            0.0
+        } else {
+            diffs[(((diffs.len() - 1) as f64 * p).round() as usize).min(diffs.len() - 1)]
+        }
+    };
+    let p95 = percentile(0.95);
+    let p99 = percentile(0.99);
     let mae = error / compared.max(1) as f64;
     println!(
-        "  lighting parity (GPU vs software): MAE {mae:.4} over {compared} covered pixels"
+        "  lighting parity (GPU vs software): MAE {mae:.4} over {compared} covered pixels | p95 {p95:.4} p99 {p99:.4}"
+    );
+    println!(
+        "  coverage: software {software_occupied} px | gpu {gpu_occupied} px | missing on gpu {missing_on_gpu} | extra on gpu {extra_on_gpu} | alpha mismatches {software_alpha_mismatch}"
     );
     {
-        let mut max_diff = 0.0f32;
-        let mut max_at = 0usize;
-        for (index, (software_pixel, gpu_pixel)) in
-            software.iter().zip(gpu_lighting.iter()).enumerate()
-        {
-            if software_depth[index] >= 1.0 || gpu_pixel.w < 0.5 {
-                continue;
-            }
-            let diff = (software_pixel.x - gpu_pixel.x)
-                .abs()
-                .max((software_pixel.y - gpu_pixel.y).abs())
-                .max((software_pixel.z - gpu_pixel.z).abs());
-            if diff > max_diff {
-                max_diff = diff;
-                max_at = index;
-            }
-        }
         let s = software[max_at];
         let g = gpu_lighting[max_at];
         println!(
@@ -993,6 +1038,7 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
     {
         let (mut interior_error, mut interior_count) = (0.0f64, 0usize);
         let (mut edge_error, mut edge_count) = (0.0f64, 0usize);
+        let (mut max_interior_diff, mut max_interior_at) = (0.0f64, 0usize);
         let mut buckets = [0usize; 5];
         for y in 2..478usize {
             for x in 2..638usize {
@@ -1012,6 +1058,10 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
                 if flat {
                     interior_error += diff;
                     interior_count += 1;
+                    if diff > max_interior_diff {
+                        max_interior_diff = diff;
+                        max_interior_at = index;
+                    }
                 } else {
                     edge_error += diff;
                     edge_count += 1;
@@ -1030,16 +1080,32 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
                 buckets[bucket] += 1;
             }
         }
+        let interior_mae = interior_error / interior_count.max(1) as f64;
+        let edge_mae = edge_error / edge_count.max(1) as f64;
         println!(
-            "  interior MAE {:.4} ({} px) | edge MAE {:.4} ({} px)",
-            interior_error / interior_count.max(1) as f64,
+            "  interior MAE {interior_mae:.4} ({} px) | edge MAE {edge_mae:.4} ({} px) | interior max diff {max_interior_diff:.4} at ({}, {})",
             interior_count,
-            edge_error / edge_count.max(1) as f64,
-            edge_count
+            edge_count,
+            max_interior_at % 640,
+            max_interior_at / 640
         );
         println!(
             "  diff histogram: <0.02 {} | <0.05 {} | <0.1 {} | <0.2 {} | >=0.2 {}",
             buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]
+        );
+        assert!(
+            edge_mae < 0.01,
+            "edge-region lighting diverges: edge MAE {edge_mae:.4} over {edge_count} px"
+        );
+        assert!(
+            interior_mae < 0.005,
+            "interior lighting diverges: interior MAE {interior_mae:.4} over {interior_count} px"
+        );
+        assert!(
+            max_interior_diff < 0.1,
+            "interior max diff {max_interior_diff:.4} at ({}, {}) exceeds 0.1",
+            max_interior_at % 640,
+            max_interior_at / 640
         );
     }
 
@@ -1075,9 +1141,31 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
             "  geometry mismatch (sampled grid): {mismatched}/{sampled} pixels differ by >0.1 m"
         );
     }
+    let coverage_slack = (software_occupied / 100).max(64);
+    assert_eq!(
+        software_alpha_mismatch, 0,
+        "software lighting alpha disagrees with its depth coverage"
+    );
     assert!(
-        compared > 10_000,
-        "not enough covered pixels to compare: {compared}"
+        software_occupied > 10_000,
+        "not enough software-covered pixels to compare: {software_occupied}"
+    );
+    assert!(
+        compared + coverage_slack >= software_occupied,
+        "compared-pixel count {compared} is not close to software-occupied {software_occupied} (missing {missing_on_gpu} px on the GPU)"
+    );
+    assert!(
+        missing_on_gpu <= coverage_slack,
+        "GPU left {missing_on_gpu} software-occupied pixels empty (tolerance {coverage_slack})"
+    );
+    assert!(
+        extra_on_gpu <= (gpu_occupied / 100).max(coverage_slack),
+        "GPU covered {extra_on_gpu} pixels the software reference left empty (tolerance {})",
+        (gpu_occupied / 100).max(coverage_slack)
+    );
+    assert!(
+        p95 < 0.02,
+        "95th percentile per-pixel diff {p95:.4} exceeds 0.02"
     );
     assert!(
         mae < 0.02,
@@ -1130,7 +1218,22 @@ fn bench_deferred_gpu(cpu_total_ms: f64) {
         println!(
             "  cube depth at {world:?}: gpu {gpu_depth:.4} software {software_depth:?} (face {face}, px {px}, py {py})"
         );
+        let software_depth =
+            software_depth.expect("software point-shadow projection should cover the probe point");
+        assert!(
+            (gpu_depth - software_depth).abs() < 0.01,
+            "point-shadow cube depth diverges at {world:?}: gpu {gpu_depth:.4} software {software_depth:.4}"
+        );
     }
+}
+
+/// GPU/software lighting parity as a discoverable test. It needs a working
+/// OpenGL context, so it is ignored by default:
+/// `cargo test --bin benchmark -- --ignored gpu_deferred_parity`
+#[test]
+#[ignore = "requires a working OpenGL context"]
+fn gpu_deferred_parity() {
+    bench_deferred_gpu(0.0, true);
 }
 
 fn bench_cube_mesh() -> DeferredMesh {
