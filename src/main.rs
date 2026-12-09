@@ -61,16 +61,22 @@ fn main() {
     {
         let scene = scene.write();
         let cam_id = scene.create_node("MainCamera");
-        if let Some(mut node) = scene.get_node_mut(cam_id) {
-            node.transform = Transform::new(
-                Vec3::new(0.0, 5.0, 10.0),
-                Quat::from_euler(0.0, 0.0, 0.0),
-                Vec3::ONE,
-            );
+        {
+            let mut node = scene.get_node_mut(cam_id);
+            if let Some(node) = node.as_mut() {
+                node.transform = Transform::new(
+                    Vec3::new(0.0, 5.0, 10.0),
+                    Quat::from_euler(0.0, 0.0, 0.0),
+                    Vec3::ONE,
+                );
+            }
         }
         let player_id = scene.create_node("Player");
-        if let Some(mut node) = scene.get_node_mut(player_id) {
-            node.transform = Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE);
+        {
+            let mut node = scene.get_node_mut(player_id);
+            if let Some(node) = node.as_mut() {
+                node.transform = Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE);
+            }
         }
     }
 
