@@ -175,6 +175,7 @@ impl App {
             settings.input.mouse_sensitivity,
         );
         menu.taa = settings.video.taa;
+        menu.invert_y = settings.input.invert_y;
         renderer.set_taa_enabled(settings.video.taa);
 
         let mut input = InputState::new();
@@ -269,7 +270,7 @@ impl App {
         }
 
         if !opts.smoke {
-            let _ = self.settings.save(&self.settings_path);
+            self.persist_settings();
         }
 
         // One final frame so a screenshot requested on the last simulated frame
@@ -329,9 +330,11 @@ impl App {
             self.settings.audio.master_volume = self.menu.master_volume;
             self.settings.audio.muted = self.menu.muted;
             self.settings.input.mouse_sensitivity = self.menu.sensitivity;
+            self.settings.input.invert_y = self.menu.invert_y;
             self.settings.video.taa = self.menu.taa;
             self.renderer.set_taa_enabled(self.menu.taa);
-            let _ = self.settings.save(&self.settings_path);
+            self.input.set_invert_y(self.menu.invert_y);
+            self.persist_settings();
         }
         let master = self.menu.effective_volume();
         self.audio.set_master_volume(master);
@@ -640,16 +643,8 @@ impl App {
             magazine: self.mission.weapon.in_magazine,
             weapon: self.mission.hud_weapon(),
             cops_remaining: self.mission.cops_remaining(),
-            wanted: match self.mission.stage {
-                Stage::ColdOpen
-                | Stage::FollowTrevor
-                | Stage::HostageControl
-                | Stage::PlantC4
-                | Stage::BlowVault
-                | Stage::CollectCash
-                | Stage::Passed => 0,
-                _ => 3,
-            },
+            // The scripted beat owns the wanted level; end screens show none.
+            wanted: hud::wanted_stars(self.mission.stage.is_playing(), self.mission.wanted),
             speed_kmh: self.mission.car.speed_kmh(),
             in_vehicle,
             fps: if self.frames > 0 {
@@ -691,6 +686,16 @@ impl App {
                 MissionEvent::Flash(f) => self.fx.flash = (self.fx.flash + f).min(1.0),
                 MissionEvent::LevelDirty => self.renderer.upload_level(&self.level),
             }
+        }
+    }
+
+    /// Writes the settings file, reporting a failure instead of dropping it.
+    fn persist_settings(&self) {
+        if let Err(err) = self.settings.save(&self.settings_path) {
+            eprintln!(
+                "[SETTINGS] failed to save {}: {err}",
+                self.settings_path.display()
+            );
         }
     }
 

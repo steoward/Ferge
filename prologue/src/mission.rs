@@ -134,6 +134,10 @@ pub struct Checkpoint {
     pub in_vehicle: bool,
     pub car_pos: Vec3,
     pub car_yaw: f32,
+    /// Wanted level at save time. Checkpoints are saved on stage entry only,
+    /// so a PoliceArrival checkpoint predates its beat and restarts it via
+    /// `enter_stage`, while later stages restore the level the beat left.
+    pub wanted: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +421,7 @@ impl Mission {
             in_vehicle: self.in_vehicle,
             car_pos: self.car.pos(),
             car_yaw: self.car.yaw,
+            wanted: self.wanted,
         });
     }
 
@@ -437,6 +442,7 @@ impl Mission {
             in_vehicle: false,
             car_pos: SUV_SPAWN,
             car_yaw: SUV_SPAWN_YAW,
+            wanted: 0,
         });
 
         self.player = Player::new(cp.pos, cp.yaw);
@@ -467,7 +473,7 @@ impl Mission {
         self.time_scale = 1.0;
         self.crash_done = false;
         self.aim_hold = 0.0;
-        self.wanted = 0;
+        self.wanted = cp.wanted;
         self.script_beat = None;
         self.failed_reason.clear();
         self.fade = 1.0;
@@ -501,6 +507,9 @@ impl Mission {
         self.failed_reason = reason.to_string();
         self.stage = Stage::Failed;
         self.script_beat = None;
+        // The fail screen shows no wanted stars; a checkpoint restart restores
+        // the level captured with the checkpoint.
+        self.wanted = 0;
         self.objective = "MISSION FAILED".into();
         self.stage_log.push(Stage::Failed);
         println!("[MISSION] stage -> Failed ({})", reason);
@@ -1607,18 +1616,90 @@ mod tests {
     }
 
     #[test]
-    fn tick_script_stops_the_beat_when_the_mission_ends() {
+    fn failing_the_mission_tears_down_the_beat_and_clears_wanted() {
         let level = Level::procedural();
         let mut mission = Mission::new(&level);
         mission.enter_stage(Stage::PoliceArrival);
 
         let mut events = Vec::new();
-        mission.tick_script(DT, &mut events);
+        let mut ticks = 0;
+        while mission.wanted == 0 && ticks < 600 {
+            mission.tick_script(DT, &mut events);
+            ticks += 1;
+        }
+        assert_eq!(mission.wanted, 3, "the beat must escalate before failing");
         assert!(mission.script_beat.is_some());
 
-        mission.enter_stage(Stage::Failed);
-        mission.tick_script(DT, &mut events);
+        // Real failure path: a dead player detected by check_death.
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        assert_eq!(mission.stage, Stage::Failed);
         assert!(mission.script_beat.is_none());
         assert_eq!(mission.wanted, 0);
+
+        // Further ticks cannot bring the beat or the wanted level back.
+        for _ in 0..60 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert!(mission.script_beat.is_none());
+        assert_eq!(mission.wanted, 0);
+    }
+
+    #[test]
+    fn checkpoint_restores_the_scripted_wanted_level() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut events = Vec::new();
+
+        mission.enter_stage(Stage::PoliceArrival);
+        for _ in 0..180 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 4);
+
+        // Entering the shootout saves a checkpoint that carries the level.
+        mission.enter_stage(Stage::StreetShootout);
+        assert_eq!(mission.wanted, 4);
+
+        // Dying must not silently drop the restored mission back to zero stars.
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        assert_eq!(mission.stage, Stage::Failed);
+        assert_eq!(mission.wanted, 0);
+
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(mission.stage, Stage::StreetShootout);
+        assert_eq!(mission.wanted, 4);
+        assert!(
+            mission.script_beat.is_none(),
+            "a post-beat checkpoint must not respawn the beat"
+        );
+    }
+
+    #[test]
+    fn police_arrival_checkpoint_restarts_the_beat() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut events = Vec::new();
+
+        mission.enter_stage(Stage::PoliceArrival);
+        // The checkpoint is saved before the beat runs, so it carries no stars.
+        let cp = mission.checkpoint.clone().expect("checkpoint");
+        assert_eq!(cp.stage, Stage::PoliceArrival);
+        assert_eq!(cp.wanted, 0);
+
+        for _ in 0..180 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 4);
+
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(mission.stage, Stage::PoliceArrival);
+        assert!(mission.script_beat.is_some());
+
+        for _ in 0..180 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 4);
     }
 }

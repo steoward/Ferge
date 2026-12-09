@@ -225,6 +225,16 @@ pub fn format_time(secs: f32) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+/// Wanted stars the HUD should show: the live scripted level while the
+/// mission is running (clamped to the five star slots), none on end screens.
+pub fn wanted_stars(playing: bool, wanted: u32) -> u32 {
+    if playing {
+        wanted.min(5)
+    } else {
+        0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HUD
 // ---------------------------------------------------------------------------
@@ -788,6 +798,15 @@ mod tests {
         assert_eq!(format_time(0.0), "00:00");
         assert_eq!(format_time(95.0), "01:35");
         assert_eq!(format_time(-5.0), "00:00");
+    }
+
+    #[test]
+    fn wanted_stars_follow_the_live_level_and_hide_on_end_screens() {
+        assert_eq!(wanted_stars(true, 0), 0);
+        assert_eq!(wanted_stars(true, 3), 3);
+        assert_eq!(wanted_stars(true, 4), 4);
+        assert_eq!(wanted_stars(true, 9), 5);
+        assert_eq!(wanted_stars(false, 4), 0);
     }
 
     #[test]

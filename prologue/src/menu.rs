@@ -32,6 +32,8 @@ pub enum MenuItem {
     Quit,
     /// Settings-page-only toggle; never part of the main item list.
     TemporalAa,
+    /// Settings-page-only toggle for the persisted Y-axis inversion.
+    InvertY,
 }
 
 pub const MENU_ITEMS: [MenuItem; 6] = [
@@ -53,6 +55,7 @@ impl MenuItem {
             MenuItem::Restart => "RESTART CHECKPOINT",
             MenuItem::Quit => "QUIT TO DESKTOP",
             MenuItem::TemporalAa => "TEMPORAL AA",
+            MenuItem::InvertY => "INVERT Y",
         }
     }
 }
@@ -93,6 +96,8 @@ pub struct PauseMenu {
     pub sensitivity: f32,
     /// Temporal anti-aliasing toggle, mirrored into the engine settings.
     pub taa: bool,
+    /// Inverted Y-axis toggle, mirrored into the engine settings.
+    pub invert_y: bool,
     prev: MenuKeys,
     dirty: bool,
     fade: Tween,
@@ -119,6 +124,7 @@ pub struct MenuFingerprint {
     muted: bool,
     sensitivity: u32,
     taa: bool,
+    invert_y: bool,
     restart_enabled: bool,
 }
 
@@ -134,6 +140,7 @@ impl PauseMenu {
             muted,
             sensitivity: sensitivity.clamp(0.25, 3.0),
             taa: false,
+            invert_y: false,
             prev: MenuKeys::default(),
             dirty: false,
             fade: Tween::new(0.0, 0.0, 0.0, Easing::Smoothstep),
@@ -163,6 +170,17 @@ impl PauseMenu {
     /// Whether the settings pages are showing instead of the main items.
     pub fn settings_open(&self) -> bool {
         self.settings_open
+    }
+
+    /// Closes the pause menu and clears the settings view.
+    ///
+    /// Leaving `settings_open` set would make the next Escape press close a
+    /// stale settings page instead of reopening the pause menu.
+    fn close_menu(&mut self) {
+        self.open = false;
+        self.settings_open = false;
+        self.settings_page = AUDIO_PAGE;
+        self.settings_selected = 0;
     }
 
     /// The settings pages, rebuilt from the live option values.
@@ -222,33 +240,27 @@ impl PauseMenu {
             },
             SettingsPage {
                 title: "INPUT".to_string(),
-                sections: vec![
-                    SettingsSection {
-                        header: "MOUSE".to_string(),
-                        rows: vec![
-                            SettingsRow {
-                                label: "MOUSE SENSITIVITY".to_string(),
-                                value: format!("{:.2}X", self.sensitivity),
-                                kind: SettingsKind::Slider {
-                                    value: sensitivity_fraction,
-                                },
+                sections: vec![SettingsSection {
+                    header: "MOUSE".to_string(),
+                    rows: vec![
+                        SettingsRow {
+                            label: "MOUSE SENSITIVITY".to_string(),
+                            value: format!("{:.2}X", self.sensitivity),
+                            kind: SettingsKind::Slider {
+                                value: sensitivity_fraction,
                             },
-                            SettingsRow {
-                                label: "INVERT Y".to_string(),
-                                value: "OFF".to_string(),
-                                kind: SettingsKind::Toggle,
+                        },
+                        SettingsRow {
+                            label: "INVERT Y".to_string(),
+                            value: if self.invert_y {
+                                "ON".to_string()
+                            } else {
+                                "OFF".to_string()
                             },
-                        ],
-                    },
-                    SettingsSection {
-                        header: "KEYBOARD".to_string(),
-                        rows: vec![SettingsRow {
-                            label: "BINDINGS".to_string(),
-                            value: "DEFAULT".to_string(),
-                            kind: SettingsKind::Action,
-                        }],
-                    },
-                ],
+                            kind: SettingsKind::Toggle,
+                        },
+                    ],
+                }],
             },
             SettingsPage {
                 title: "GAME".to_string(),
@@ -286,7 +298,7 @@ impl PauseMenu {
         MENU_ITEMS
             .iter()
             .copied()
-            .chain(std::iter::once(MenuItem::TemporalAa))
+            .chain([MenuItem::TemporalAa, MenuItem::InvertY])
             .find(|item| item.label() == label)
     }
 
@@ -330,6 +342,7 @@ impl PauseMenu {
             muted: self.muted,
             sensitivity: self.sensitivity.to_bits(),
             taa: self.taa,
+            invert_y: self.invert_y,
             restart_enabled,
         }
     }
@@ -425,7 +438,7 @@ impl PauseMenu {
         match item {
             MenuItem::Resume => {
                 if enter {
-                    self.open = false;
+                    self.close_menu();
                     return MenuAction::Resume;
                 }
             }
@@ -455,18 +468,25 @@ impl PauseMenu {
             }
             MenuItem::Restart => {
                 if enter {
-                    self.open = false;
+                    self.close_menu();
                     return MenuAction::RestartCheckpoint;
                 }
             }
             MenuItem::Quit => {
                 if enter {
+                    self.close_menu();
                     return MenuAction::Quit;
                 }
             }
             MenuItem::TemporalAa => {
                 if enter || left || right {
                     self.taa = !self.taa;
+                    self.dirty = true;
+                }
+            }
+            MenuItem::InvertY => {
+                if enter || left || right {
+                    self.invert_y = !self.invert_y;
                     self.dirty = true;
                 }
             }
@@ -799,6 +819,65 @@ mod tests {
     }
 
     #[test]
+    fn input_settings_page_reflects_and_toggles_invert_y() {
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.invert_y = true;
+        menu.open = true;
+        for _ in 0..3 {
+            menu.handle(tab_keys(false)); // AUDIO -> VIDEO -> INPUT
+            menu.handle(MenuKeys::default());
+        }
+
+        let page = texts(&menu, viewport);
+        for expected in ["INPUT", "MOUSE", "INVERT Y", "ON"] {
+            assert!(
+                page.iter().any(|text| text == expected),
+                "missing {expected}: {page:?}"
+            );
+        }
+
+        // Row 1 is INVERT Y; Right toggles it off.
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        let before = menu.fingerprint(true);
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!(!menu.invert_y, "Right must toggle invert Y off");
+        assert!(menu.take_dirty(), "toggling invert Y must flag the settings dirty");
+        assert_ne!(before, menu.fingerprint(true), "fingerprint tracks invert Y");
+    }
+
+    #[test]
+    fn restart_from_settings_closes_the_settings_view() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        for _ in 0..4 {
+            menu.handle(tab_keys(false)); // AUDIO -> VIDEO -> INPUT -> GAME
+            menu.handle(MenuKeys::default());
+        }
+        assert_eq!(menu.settings().page_index(), 3, "GAME page");
+        assert_eq!(
+            menu.handle(keys(false, false, false, false, false, true)),
+            MenuAction::RestartCheckpoint
+        );
+        assert!(!menu.open);
+        assert!(
+            !menu.settings_open(),
+            "restart must clear the settings view"
+        );
+
+        // The next Escape reopens the pause menu instead of being swallowed
+        // by the stale settings page.
+        menu.handle(MenuKeys::default());
+        assert_eq!(
+            menu.handle(keys(true, false, false, false, false, false)),
+            MenuAction::None
+        );
+        assert!(menu.open);
+    }
+
+    #[test]
     fn settings_rows_edit_the_same_options_as_the_main_items() {
         let mut menu = PauseMenu::new(0.5, false, 1.0);
         menu.open = true;
@@ -853,6 +932,10 @@ mod tests {
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.taa = true;
         assert_ne!(base, menu.fingerprint(true), "taa");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.invert_y = true;
+        assert_ne!(base, menu.fingerprint(true), "invert_y");
 
         assert_ne!(
             base,

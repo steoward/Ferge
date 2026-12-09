@@ -503,11 +503,9 @@ impl Renderer {
             return;
         }
         match GpuDeferred::new(width, height) {
-            Ok(gpu) => {
-                // A fresh pipeline starts with TAA off; restore the setting.
-                gpu.set_taa_enabled(self.taa);
-                self.gpu_deferred = Some(gpu);
-            }
+            // A fresh pipeline starts with TAA off, but `render` re-applies
+            // `self.taa` before every frame, so no restore is needed here.
+            Ok(gpu) => self.gpu_deferred = Some(gpu),
             Err(e) => {
                 eprintln!("[RENDER] GPU deferred resize failed: {e}");
                 self.gpu_deferred = None;

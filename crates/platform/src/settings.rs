@@ -212,8 +212,14 @@ impl EngineSettings {
         out
     }
 
-    /// Parses the INI subset. Missing or malformed entries keep their defaults.
+    /// Parses the INI subset.
+    ///
+    /// Missing entries keep their defaults. A value that fails to parse is
+    /// ignored, so an earlier well-formed duplicate still applies; numeric
+    /// values are then clamped by [`Self::sanitized`]. A leading UTF-8 BOM is
+    /// stripped before the first section header.
     pub fn from_ini(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut settings = EngineSettings::default();
         let mut section = String::new();
 
@@ -464,9 +470,28 @@ last_slot=0
         assert!(parsed.video.taa);
         assert_eq!(parsed, settings);
 
-        // A malformed value keeps the default instead of failing the file.
+        // A malformed value is ignored instead of failing the file.
         assert!(!EngineSettings::from_ini("[video]\ntaa=maybe\n").video.taa);
         assert!(EngineSettings::from_ini("[video]\ntaa=yes\n").video.taa);
+    }
+
+    #[test]
+    fn malformed_duplicates_keep_the_last_valid_value() {
+        // An unparseable value never overrides an earlier well-formed
+        // assignment: the last *valid* duplicate wins.
+        assert!(EngineSettings::from_ini("[video]\ntaa=1\ntaa=maybe\n").video.taa);
+        assert!(EngineSettings::from_ini("[video]\ntaa=maybe\ntaa=1\n").video.taa);
+        assert!(!EngineSettings::from_ini("[video]\ntaa=1\ntaa=0\n").video.taa);
+        assert!(EngineSettings::from_ini("[audio]\nmuted=1\nmuted=nonsense\n").audio.muted);
+    }
+
+    #[test]
+    fn utf8_bom_does_not_drop_the_first_section() {
+        let text = "\u{feff}[video]\ntaa=1\nwidth=1600\n[audio]\nmuted=1\n";
+        let settings = EngineSettings::from_ini(text);
+        assert!(settings.video.taa);
+        assert_eq!(settings.video.width, 1600);
+        assert!(settings.audio.muted);
     }
 
     #[test]
