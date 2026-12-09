@@ -18,18 +18,29 @@ const COMB_FEEDBACK: f32 = 0.84;
 const COMB_DAMPING: f32 = 0.2;
 /// Allpass coefficient.
 const ALLPASS_GAIN: f32 = 0.5;
+/// Seconds the tail keeps ringing after the last input; after that it is
+/// inaudible and the zero-wet advance can stop.
+const TAIL_SECONDS: f32 = 2.0;
+/// Upper bound for the sampling rate used to size the delay buffers.
+const MAX_SAMPLE_RATE: u32 = 768_000;
 
 /// Stereo Schroeder reverb with a dry/wet control.
 pub struct Reverb {
     wet: f32,
     combs: [[Comb; COMB_COUNT]; 2],
     allpasses: [[Allpass; ALLPASS_COUNT]; 2],
+    /// Frames the tail can still ring. While `wet == 0` the tail is advanced
+    /// with zero input so it decays in real time and cannot resurface stale
+    /// when the wet control returns.
+    tail_frames: usize,
+    /// Length of the decay window in frames.
+    tail_len: usize,
 }
 
 impl Reverb {
     /// Builds a reverb sized for `sample_rate`; the wet mix starts at zero.
     pub fn new(sample_rate: u32) -> Self {
-        let rate = sample_rate.max(1) as f32;
+        let rate = sample_rate.clamp(1, MAX_SAMPLE_RATE) as f32;
         let samples = |ms: f32| ((rate * ms / 1000.0) as usize).max(1);
         let combs = std::array::from_fn(|channel| {
             let spread = if channel == 0 { 0.0 } else { STEREO_SPREAD_MS };
@@ -51,6 +62,8 @@ impl Reverb {
             wet: 0.0,
             combs,
             allpasses,
+            tail_frames: 0,
+            tail_len: (rate * TAIL_SECONDS).ceil() as usize,
         }
     }
 
@@ -78,16 +91,32 @@ impl Reverb {
     /// The send scales both the signal fed into the reverb and the wet mix,
     /// so `0` passes the dry signal untouched while still letting an existing
     /// tail decay, and `1` matches [`Self::process`].
+    ///
+    /// With `wet == 0` the dry signal is returned, but an existing tail keeps
+    /// decaying: the delay lines are advanced with silence instead of being
+    /// frozen, so restoring the wet control cannot resurrect old audio.
     pub fn process_with_send(&mut self, left: f32, right: f32, send: f32) -> (f32, f32) {
-        if self.wet <= 0.0 {
-            return (left, right);
-        }
+        let left = if left.is_finite() { left } else { 0.0 };
+        let right = if right.is_finite() { right } else { 0.0 };
         let send = if send.is_finite() {
             send.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        if self.wet <= 0.0 {
+            if self.tail_frames > 0 {
+                let _ = self.reverberate(0.0, 0.0);
+                self.tail_frames -= 1;
+            }
+            return (left, right);
+        }
+        if send > 0.0 && (left != 0.0 || right != 0.0) {
+            self.tail_frames = self.tail_len;
+        }
         let (wet_left, wet_right) = self.reverberate(left * send, right * send);
+        if self.tail_frames > 0 {
+            self.tail_frames -= 1;
+        }
         let wet = self.wet * send;
         let dry = 1.0 - wet;
         (left * dry + wet_left * wet, right * dry + wet_right * wet)
@@ -132,9 +161,15 @@ impl Comb {
     }
 
     fn process(&mut self, input: f32) -> f32 {
+        let input = if input.is_finite() { input } else { 0.0 };
         let output = self.buffer[self.index];
-        self.low_pass = output * (1.0 - self.damping) + self.low_pass * self.damping;
-        self.buffer[self.index] = input + self.low_pass * self.feedback;
+        // One bad sample used to recirculate through the feedback line
+        // forever; sanitising here lets the delay line recover on its own.
+        let output = if output.is_finite() { output } else { 0.0 };
+        let filtered = output * (1.0 - self.damping) + self.low_pass * self.damping;
+        self.low_pass = if filtered.is_finite() { filtered } else { 0.0 };
+        let stored = input + self.low_pass * self.feedback;
+        self.buffer[self.index] = if stored.is_finite() { stored } else { 0.0 };
         self.index = (self.index + 1) % self.buffer.len();
         output
     }
@@ -157,9 +192,12 @@ impl Allpass {
     }
 
     fn process(&mut self, input: f32) -> f32 {
+        let input = if input.is_finite() { input } else { 0.0 };
         let delayed = self.buffer[self.index];
+        let delayed = if delayed.is_finite() { delayed } else { 0.0 };
         let output = delayed - self.gain * input;
-        self.buffer[self.index] = input + self.gain * output;
+        let stored = input + self.gain * output;
+        self.buffer[self.index] = if stored.is_finite() { stored } else { 0.0 };
         self.index = (self.index + 1) % self.buffer.len();
         output
     }
@@ -269,6 +307,39 @@ mod tests {
         assert_eq!(reverb.wet(), 0.25);
         reverb.set_wet(f32::NAN);
         assert_eq!(reverb.wet(), 0.0);
+    }
+
+    #[test]
+    fn a_non_finite_sample_does_not_poison_the_reverb() {
+        let mut reverb = Reverb::new(RATE);
+        reverb.set_wet(1.0);
+        reverb.process(f32::NAN, f32::INFINITY);
+        reverb.process(f32::NEG_INFINITY, f32::NAN);
+        for _ in 0..RATE {
+            let (l, r) = reverb.process(0.0, 0.0);
+            assert!(l.is_finite() && r.is_finite(), "poisoned output ({l}, {r})");
+        }
+    }
+
+    #[test]
+    fn a_frozen_tail_does_not_resurface_when_wet_returns() {
+        let mut reverb = Reverb::new(RATE);
+        reverb.set_wet(1.0);
+        reverb.process(1.0, 1.0);
+        reverb.set_wet(0.0);
+        // More silence than the decay window: the tail must keep decaying
+        // while inaudible instead of being frozen.
+        for _ in 0..(RATE as f32 * (TAIL_SECONDS + 1.0)) as usize {
+            reverb.process(0.0, 0.0);
+        }
+        reverb.set_wet(1.0);
+        let mut peak = 0.0f32;
+        for _ in 0..RATE {
+            let (l, r) = reverb.process(0.0, 0.0);
+            assert!(l.is_finite() && r.is_finite());
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        assert!(peak < 1.0e-3, "a stale tail resurfaced, peak {peak}");
     }
 
     #[test]

@@ -67,8 +67,29 @@ impl Sound {
         }
     }
 
+    /// Lowest pitch the mixer accepts; a zero pitch would freeze the cursor.
+    pub const MIN_PITCH: f32 = 0.01;
+    /// Highest pitch the mixer accepts.
+    pub const MAX_PITCH: f32 = 8.0;
+
+    /// Sanitises a pitch to a finite, positive playback rate.
+    ///
+    /// Non-finite values become `1.0`; finite ones are clamped to
+    /// [`Self::MIN_PITCH`]`..=`[`Self::MAX_PITCH`].
+    pub fn sanitize_pitch(pitch: f32) -> f32 {
+        if pitch.is_finite() {
+            pitch.clamp(Self::MIN_PITCH, Self::MAX_PITCH)
+        } else {
+            1.0
+        }
+    }
+
     pub fn with_samples(mut self, samples: Vec<f32>) -> Self {
-        self.duration = samples.len() as f32 / (self.sample_rate as f32 * self.channels as f32);
+        // A zero rate or channel count would make the duration infinite and
+        // the playback step zero; `frame_count` already treats channels as 1.
+        let rate = self.sample_rate.max(1) as f32;
+        let channels = self.channels.max(1) as f32;
+        self.duration = samples.len() as f32 / (rate * channels);
         self.samples = samples;
         self
     }
@@ -79,12 +100,16 @@ impl Sound {
     }
 
     pub fn with_volume(mut self, volume: f32) -> Self {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self
     }
 
     pub fn with_pitch(mut self, pitch: f32) -> Self {
-        self.pitch = pitch.max(0.0);
+        self.pitch = Self::sanitize_pitch(pitch);
         self
     }
 

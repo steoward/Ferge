@@ -35,12 +35,12 @@ impl AudioChannel {
     }
 
     pub fn with_volume(mut self, volume: f32) -> Self {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.set_volume(volume);
         self
     }
 
     pub fn with_pitch(mut self, pitch: f32) -> Self {
-        self.pitch = pitch.max(0.0);
+        self.set_pitch(pitch);
         self
     }
 
@@ -55,16 +55,22 @@ impl AudioChannel {
     }
 
     pub fn with_pan(mut self, pan: f32) -> Self {
-        self.pan = pan.clamp(-1.0, 1.0);
+        self.pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
         self
     }
 
+    /// Clamps to `0..=1`; non-finite values silence the channel.
     pub fn set_volume(&mut self, volume: f32) {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
+    /// Sanitises to a finite, positive pitch (see [`crate::Sound::sanitize_pitch`]).
     pub fn set_pitch(&mut self, pitch: f32) {
-        self.pitch = pitch.max(0.0);
+        self.pitch = crate::sound::Sound::sanitize_pitch(pitch);
     }
 
     pub fn mute(&mut self) {

@@ -102,8 +102,20 @@ impl Voice {
 
 /// Distance rolloff: full volume inside `min_distance`, then an
 /// inverse-distance curve faded smoothly to silence at `max_distance`.
+///
+/// Non-finite distances are silent. A non-positive `min_distance` uses a one
+/// metre reference distance for the inverse term, so it does not silence every
+/// point away from the listener.
 pub fn distance_attenuation(distance: f32, min_distance: f32, max_distance: f32) -> f32 {
-    let min = min_distance.max(0.0);
+    if !distance.is_finite() {
+        return 0.0;
+    }
+    let distance = distance.max(0.0);
+    let min = if min_distance.is_finite() {
+        min_distance.max(0.0)
+    } else {
+        1.0
+    };
     let max = max_distance.max(min + 1.0e-3);
     if distance <= min {
         return 1.0;
@@ -112,27 +124,58 @@ pub fn distance_attenuation(distance: f32, min_distance: f32, max_distance: f32)
         return 0.0;
     }
     let t = (distance - min) / (max - min);
-    let inverse = (min / distance.max(1.0e-3)).clamp(0.0, 1.0);
+    let reference = min.max(1.0);
+    let inverse = (reference / distance.max(1.0e-3)).clamp(0.0, 1.0);
     inverse * (1.0 - t * t)
+}
+
+/// Returns `value` when every component is finite, else `fallback`.
+pub(crate) fn sanitize_vec3(value: Vec3, fallback: Vec3) -> Vec3 {
+    if value.x.is_finite() && value.y.is_finite() && value.z.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// A usable unit direction: sanitized, normalized, or `fallback` when it
+/// degenerates.
+pub(crate) fn sanitize_direction(value: Vec3, fallback: Vec3) -> Vec3 {
+    let value = sanitize_vec3(value, fallback);
+    let length_squared = value.length_squared();
+    if length_squared > 1.0e-12 {
+        value / length_squared.sqrt()
+    } else {
+        fallback
+    }
 }
 
 /// Stereo pan in `-1..=1` from the listener's right vector.
 pub fn spatial_pan(relative: Vec3, listener_right: Vec3) -> f32 {
+    let relative = sanitize_vec3(relative, Vec3::ZERO);
+    let listener_right = sanitize_vec3(listener_right, Vec3::ZERO);
     if relative.length_squared() < 1.0e-6 || listener_right.length_squared() < 1.0e-6 {
         return 0.0;
     }
-    relative.normalize().dot(&listener_right.normalize()).clamp(-1.0, 1.0)
+    relative
+        .normalize()
+        .dot(&listener_right.normalize())
+        .clamp(-1.0, 1.0)
 }
 
 /// Constant-power left/right gains for a pan value.
 pub fn pan_gains(pan: f32) -> (f32, f32) {
-    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+    let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
     (angle.cos(), angle.sin())
 }
 
 /// Pitch multiplier from the relative radial velocity between a source and
 /// the listener. A source moving away is lowered, one approaching is raised,
 /// and a stationary pair returns exactly `1.0`.
+///
+/// Non-finite inputs are neutral (`1.0`). The denominator is floored so a
+/// supersonic approach cannot flip the shift to the *lower* clamp at Mach 1.
 pub fn doppler_pitch(
     source_position: Vec3,
     source_velocity: Vec3,
@@ -141,15 +184,32 @@ pub fn doppler_pitch(
     speed_of_sound: f32,
     doppler_factor: f32,
 ) -> f32 {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !finite(source_position)
+        || !finite(source_velocity)
+        || !finite(listener_position)
+        || !finite(listener_velocity)
+        || !speed_of_sound.is_finite()
+        || !doppler_factor.is_finite()
+        || speed_of_sound <= 0.0
+    {
+        return 1.0;
+    }
     let to_source = source_position - listener_position;
     let distance = to_source.length();
-    if distance < 1.0e-4 || speed_of_sound <= 0.0 {
+    if distance < 1.0e-4 {
         return 1.0;
     }
     let direction = to_source / distance;
     // Positive when the source and listener separate.
     let radial = (source_velocity - listener_velocity).dot(&direction);
-    (speed_of_sound / (speed_of_sound + radial * doppler_factor.max(0.0))).clamp(0.5, 2.0)
+    let denominator = speed_of_sound + radial * doppler_factor.max(0.0);
+    if denominator <= speed_of_sound * 1.0e-3 {
+        // Approaching at or beyond Mach 1: saturate at the upper clamp rather
+        // than letting the sign flip jump to the lower one.
+        return 2.0;
+    }
+    (speed_of_sound / denominator).clamp(0.5, 2.0)
 }
 
 /// One-pole low-pass filter memory for a stereo voice.
@@ -162,6 +222,10 @@ impl LowPass {
     /// Processes one stereo frame. A cutoff at or above Nyquist bypasses the
     /// filter while keeping its state tracking the signal, so toggling the
     /// cutoff does not click.
+    ///
+    /// Non-finite samples are treated as silence and a non-finite cutoff as
+    /// "bypass"; the filter state is reset if it ever becomes non-finite, so a
+    /// single bad sample cannot poison every later frame.
     pub fn process(
         &mut self,
         cutoff_hz: f32,
@@ -169,15 +233,28 @@ impl LowPass {
         left: f32,
         right: f32,
     ) -> (f32, f32) {
-        let nyquist = sample_rate.max(1.0) * 0.45;
-        if cutoff_hz >= nyquist {
+        let left = if left.is_finite() { left } else { 0.0 };
+        let right = if right.is_finite() { right } else { 0.0 };
+        let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
+        let nyquist = sample_rate * 0.45;
+        if !cutoff_hz.is_finite() || cutoff_hz >= nyquist {
             self.state = [left, right];
             return (left, right);
         }
         let cutoff = cutoff_hz.clamp(5.0, nyquist);
-        let alpha = 1.0 - (-std::f32::consts::TAU * cutoff / sample_rate.max(1.0)).exp();
+        let alpha = 1.0 - (-std::f32::consts::TAU * cutoff / sample_rate).exp();
         self.state[0] += alpha * (left - self.state[0]);
         self.state[1] += alpha * (right - self.state[1]);
+        if !self.state[0].is_finite() {
+            self.state[0] = 0.0;
+        }
+        if !self.state[1].is_finite() {
+            self.state[1] = 0.0;
+        }
         (self.state[0], self.state[1])
     }
 }
@@ -284,5 +361,53 @@ mod tests {
             peak = peak.max(l.abs());
         }
         assert!(peak < 0.2, "10 kHz through a 300 Hz one-pole must be tiny, got {peak}");
+    }
+
+    #[test]
+    fn a_non_finite_sample_does_not_poison_the_low_pass() {
+        let mut filter = LowPass::default();
+        let _ = filter.process(300.0, 48_000.0, f32::NAN, f32::INFINITY);
+        let _ = filter.process(f32::NAN, f32::NAN, 1.0, 1.0);
+        let mut last = (0.0f32, 0.0f32);
+        for _ in 0..4_800 {
+            last = filter.process(300.0, 48_000.0, 1.0, 1.0);
+            assert!(last.0.is_finite() && last.1.is_finite(), "state poisoned: {last:?}");
+        }
+        assert!((last.0 - 1.0).abs() < 1.0e-3, "filter must recover toward the input: {last:?}");
+    }
+
+    #[test]
+    fn zero_min_distance_stays_audible() {
+        assert_eq!(distance_attenuation(0.0, 0.0, 100.0), 1.0);
+        let near = distance_attenuation(1.0, 0.0, 100.0);
+        let far = distance_attenuation(50.0, 0.0, 100.0);
+        assert!(near > 0.0 && far > 0.0, "near {near} far {far}");
+        assert!(far < near);
+    }
+
+    #[test]
+    fn non_finite_distance_inputs_are_sanitised() {
+        assert_eq!(distance_attenuation(f32::NAN, 1.0, 100.0), 0.0);
+        assert_eq!(distance_attenuation(f32::INFINITY, 1.0, 100.0), 0.0);
+        assert_eq!(distance_attenuation(10.0, f32::NAN, 100.0), distance_attenuation(10.0, 1.0, 100.0));
+        assert_eq!(spatial_pan(Vec3::splat(f32::NAN), Vec3::RIGHT), 0.0);
+        assert_eq!(pan_gains(f32::NAN), pan_gains(0.0));
+    }
+
+    #[test]
+    fn mach_one_does_not_flip_the_doppler_shift() {
+        let source = Vec3::new(10.0, 0.0, 0.0);
+        let approaching = |speed: f32| {
+            doppler_pitch(source, Vec3::new(-speed, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO, 343.0, 1.0)
+        };
+        assert_eq!(approaching(343.0), 2.0);
+        assert_eq!(approaching(344.0), 2.0);
+        assert_eq!(approaching(1_000.0), 2.0);
+        let receding = doppler_pitch(source, Vec3::new(1_000.0, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO, 343.0, 1.0);
+        assert_eq!(receding, 0.5, "the opposite direction still saturates at the bottom clamp");
+        assert_eq!(
+            doppler_pitch(source, Vec3::splat(f32::NAN), Vec3::ZERO, Vec3::ZERO, 343.0, 1.0),
+            1.0
+        );
     }
 }

@@ -6,6 +6,9 @@
 
 use ow_math::Vec3;
 
+/// Upper bound for the cross-fade width so `2 * fade` stays finite.
+const MAX_FADE_DISTANCE: f32 = 1.0e6;
+
 /// Shape of a reverb zone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZoneShape {
@@ -54,10 +57,13 @@ impl ReverbZone {
         }
     }
 
-    /// Sets the cross-fade width in world units (clamped at zero).
+    /// Sets the cross-fade width in world units (clamped to `0..=1e6`).
+    ///
+    /// The upper bound keeps `2 * fade` finite, so a huge fade cannot
+    /// collapse the cross-fade weight to zero.
     pub fn with_fade(mut self, fade_distance: f32) -> Self {
         self.fade_distance = if fade_distance.is_finite() {
-            fade_distance.max(0.0)
+            fade_distance.clamp(0.0, MAX_FADE_DISTANCE)
         } else {
             0.0
         };
@@ -100,14 +106,19 @@ impl ReverbZone {
     pub fn weight_at(&self, position: Vec3) -> f32 {
         let distance = self.signed_distance(position);
         let fade = if self.fade_distance.is_finite() {
-            self.fade_distance.max(0.0)
+            self.fade_distance.clamp(0.0, MAX_FADE_DISTANCE)
         } else {
             0.0
         };
         if fade <= 0.0 {
             return if distance >= 0.0 { 1.0 } else { 0.0 };
         }
-        let t = ((distance + fade) / (2.0 * fade)).clamp(0.0, 1.0);
+        // `0.5 + distance / (2 * fade)` cannot overflow even at the maximum
+        // fade, unlike `(distance + fade) / (2 * fade)`.
+        let t = (0.5 + distance / (2.0 * fade)).clamp(0.0, 1.0);
+        if !t.is_finite() {
+            return 0.0;
+        }
         t * t * (3.0 - 2.0 * t)
     }
 }
@@ -222,6 +233,19 @@ mod tests {
         assert_eq!(blend_reverb_send([&zone], Vec3::ZERO), 0.0);
         let empty: [&ReverbZone; 0] = [];
         assert_eq!(blend_reverb_send(empty, Vec3::ZERO), 0.0);
+    }
+
+    #[test]
+    fn huge_fades_do_not_collapse_the_weight() {
+        let zone = ReverbZone::sphere(Vec3::ZERO, 5.0, 1.0).with_fade(f32::MAX);
+        assert_eq!(zone.fade_distance, MAX_FADE_DISTANCE);
+        assert!(zone.weight_at(Vec3::ZERO) > 0.4, "centre: {}", zone.weight_at(Vec3::ZERO));
+        assert!(zone.weight_at(Vec3::new(4.0, 0.0, 0.0)) > 0.4);
+
+        // A raw field write cannot bypass the clamp either.
+        let mut raw = ReverbZone::sphere(Vec3::ZERO, 5.0, 1.0);
+        raw.fade_distance = f32::MAX;
+        assert!(raw.weight_at(Vec3::ZERO) > 0.4);
     }
 
     #[test]

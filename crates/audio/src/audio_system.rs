@@ -8,7 +8,8 @@ use ow_math::Vec3;
 use crate::channel::ChannelGroup;
 use crate::listener::AudioListener;
 use crate::mixer::{
-    distance_attenuation, doppler_pitch, pan_gains, spatial_pan, LowPass, OcclusionParams, Voice,
+    distance_attenuation, doppler_pitch, pan_gains, sanitize_direction, sanitize_vec3, spatial_pan,
+    LowPass, OcclusionParams, Voice,
 };
 use crate::reverb::Reverb;
 use crate::reverb_zone::{blend_reverb_send, ReverbZone};
@@ -17,6 +18,9 @@ use crate::sound::{PlaybackMode, Sound, SoundState};
 #[derive(Debug, Clone)]
 pub struct AudioConfig {
     pub sample_rate: u32,
+    /// Output channel count. Panned voices fill channels 0 (left) and
+    /// 1 (right); any further channels receive the centre (mono) mix, so
+    /// surround layouts are not silent.
     pub channels: u16,
     pub buffer_size: u32,
     pub max_voices: usize,
@@ -107,9 +111,20 @@ fn sanitize_priority(priority: f32) -> f32 {
     }
 }
 
+/// Playback pitch: finite and strictly positive, otherwise the mixer would
+/// freeze the voice cursor. Non-finite values are neutral.
+fn sanitize_pitch(pitch: f32) -> f32 {
+    Sound::sanitize_pitch(pitch)
+}
+
+/// Test-only count of audibility snapshots, proving the map is only built
+/// when a steal is actually possible.
+#[cfg(test)]
+static AUDIBILITY_SNAPSHOTS: AtomicUsize = AtomicUsize::new(0);
+
 impl AudioSystem {
     pub fn new(config: AudioConfig) -> Self {
-        let master = config.master_volume;
+        let master = sanitize_unit(config.master_volume);
         let reverb = Reverb::new(config.sample_rate);
         let voice_cap = config.max_voices;
         Self {
@@ -202,43 +217,102 @@ impl AudioSystem {
             return false;
         }
 
-        let (playback_mode, audibility) = {
+        let position = position.and_then(|p| {
+            if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                Some(p)
+            } else {
+                None
+            }
+        });
+
+        let (playback_mode, sound_audibility) = {
             let sounds = self.sounds.read();
             let Some(sound) = sounds.get(&id) else {
                 return false;
             };
-            if sound.samples.is_empty() {
+            // A zero sample rate would make the playback step zero and freeze
+            // the voice forever.
+            if sound.samples.is_empty() || sound.sample_rate == 0 {
                 return false;
             }
-            let audibility = sounds
-                .iter()
-                .map(|(sound_id, sound)| {
-                    (
-                        *sound_id,
-                        Audibility {
-                            volume: sound.volume,
-                            min_distance: sound.min_distance,
-                            max_distance: sound.max_distance,
-                        },
-                    )
-                })
-                .collect();
-            (sound.playback_mode, audibility)
+            (
+                sound.playback_mode,
+                Audibility {
+                    volume: sound.volume,
+                    min_distance: sound.min_distance,
+                    max_distance: sound.max_distance,
+                },
+            )
         };
 
-        // Snapshot the shared state before taking the voice lock so no thread
-        // ever waits for it while holding another lock.
-        let listener_position = self.listener.read().position;
-        let groups = self.groups.read().clone();
-
         let mut voices = self.voices.write();
-        while voices.len() >= cap {
-            let Some(index) =
-                Self::least_audible_voice(&voices, &audibility, listener_position, &groups)
-            else {
-                break;
+        if voices.len() >= cap {
+            // Only pay for the audibility snapshot when a steal is possible.
+            #[cfg(test)]
+            AUDIBILITY_SNAPSHOTS.fetch_add(1, Ordering::SeqCst);
+            let audibility: HashMap<u32, Audibility> = {
+                let sounds = self.sounds.read();
+                sounds
+                    .iter()
+                    .map(|(sound_id, sound)| {
+                        (
+                            *sound_id,
+                            Audibility {
+                                volume: sound.volume,
+                                min_distance: sound.min_distance,
+                                max_distance: sound.max_distance,
+                            },
+                        )
+                    })
+                    .collect()
             };
-            voices.remove(index);
+            let listener_position = self.listener.read().position;
+            let groups = self.groups.read().clone();
+
+            // The newcomer is scored exactly like an incumbent: a silent far
+            // voice must not evict an audible near one.
+            let candidate = Self::audibility_score(
+                1.0,
+                Some(&sound_audibility),
+                position,
+                0.0,
+                1.0,
+                group,
+                listener_position,
+                &groups,
+            );
+
+            // Admission: only steal when the newcomer would be missed at
+            // least as much as the least audible incumbent.
+            let victim_score = Self::least_audible_voice(
+                &voices,
+                &audibility,
+                listener_position,
+                &groups,
+            )
+            .map(|index| {
+                let victim = &voices[index];
+                Self::voice_audibility(
+                    victim,
+                    audibility.get(&victim.sound_id),
+                    listener_position,
+                    &groups,
+                )
+            })
+            .unwrap_or(0.0);
+            if candidate < victim_score {
+                return false;
+            }
+
+            // Enforce the cap (it may have been lowered since the last mix).
+            while voices.len() >= cap {
+                let Some(index) =
+                    Self::least_audible_voice(&voices, &audibility, listener_position, &groups)
+                else {
+                    break;
+                };
+                voices.remove(index);
+            }
         }
 
         let voice_id = {
@@ -267,8 +341,47 @@ impl AudioSystem {
         true
     }
 
-    /// Audibility used for voice stealing: distance attenuation, mixer gains,
-    /// occlusion and priority all scale it. Non-playing voices score zero.
+    /// Audibility shared by incumbents and new candidates: distance
+    /// attenuation, mixer gains, occlusion and priority all scale it.
+    #[allow(clippy::too_many_arguments)]
+    fn audibility_score(
+        volume: f32,
+        sound: Option<&Audibility>,
+        position: Option<Vec3>,
+        priority: f32,
+        occlusion_gain: f32,
+        group: ChannelGroup,
+        listener_position: Vec3,
+        groups: &HashMap<ChannelGroup, GroupState>,
+    ) -> f32 {
+        let Some(sound) = sound else {
+            return 0.0;
+        };
+        let volume = if volume.is_finite() { volume } else { 0.0 };
+        let sound_volume = if sound.volume.is_finite() {
+            sound.volume
+        } else {
+            0.0
+        };
+        let mut score = volume * sound_volume * Self::group_gain(groups, group);
+        if let Some(position) = position {
+            let distance = (position - listener_position).length();
+            score *= distance_attenuation(distance, sound.min_distance, sound.max_distance);
+        }
+        score *= if occlusion_gain.is_finite() {
+            occlusion_gain.max(0.0)
+        } else {
+            0.0
+        };
+        score *= 1.0 + priority.max(0.0);
+        if score.is_finite() {
+            score.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Audibility used for voice stealing. Non-playing voices score zero.
     fn voice_audibility(
         voice: &Voice,
         sound: Option<&Audibility>,
@@ -278,21 +391,16 @@ impl AudioSystem {
         if !voice.is_playing() {
             return 0.0;
         }
-        let Some(sound) = sound else {
-            return 0.0;
-        };
-        let mut score = voice.volume * sound.volume * Self::group_gain(groups, voice.group);
-        if let Some(position) = voice.position {
-            let distance = (position - listener_position).length();
-            score *= distance_attenuation(distance, sound.min_distance, sound.max_distance);
-        }
-        score *= voice.occlusion_gain_and_cutoff().0;
-        score *= 1.0 + voice.priority.max(0.0);
-        if score.is_finite() {
-            score.max(0.0)
-        } else {
-            0.0
-        }
+        Self::audibility_score(
+            voice.volume,
+            sound,
+            voice.position,
+            voice.priority,
+            voice.occlusion_gain_and_cutoff().0,
+            voice.group,
+            listener_position,
+            groups,
+        )
     }
 
     /// Index of the voice that would be missed least. Ties break on priority
@@ -343,8 +451,9 @@ impl AudioSystem {
         }
     }
 
+    /// Sets the per-sound volume; non-finite values silence it.
     pub fn set_sound_volume(&self, id: u32, volume: f32) {
-        let volume = volume.clamp(0.0, 1.0);
+        let volume = sanitize_unit(volume);
         for voice in self.voices.write().iter_mut() {
             if voice.sound_id == id {
                 voice.volume = volume;
@@ -352,8 +461,9 @@ impl AudioSystem {
         }
     }
 
+    /// Sets the playback pitch, clamped to a finite positive range.
     pub fn set_sound_pitch(&self, id: u32, pitch: f32) {
-        let pitch = pitch.max(0.0);
+        let pitch = sanitize_pitch(pitch);
         for voice in self.voices.write().iter_mut() {
             if voice.sound_id == id {
                 voice.pitch = pitch;
@@ -362,16 +472,26 @@ impl AudioSystem {
     }
 
     /// Moves every live voice of `id`; `None` turns them back into 2D beds.
+    /// Non-finite positions are ignored.
     pub fn set_sound_position(&self, id: u32, position: Option<Vec3>) {
         for voice in self.voices.write().iter_mut() {
-            if voice.sound_id == id {
-                voice.position = position;
+            if voice.sound_id != id {
+                continue;
+            }
+            match position {
+                Some(p) if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() => {
+                    voice.position = Some(p)
+                }
+                Some(_) => {}
+                None => voice.position = None,
             }
         }
     }
 
-    /// Sets the world velocity used by the Doppler shift.
+    /// Sets the world velocity used by the Doppler shift; non-finite values
+    /// become zero.
     pub fn set_sound_velocity(&self, id: u32, velocity: Vec3) {
+        let velocity = sanitize_vec3(velocity, Vec3::ZERO);
         for voice in self.voices.write().iter_mut() {
             if voice.sound_id == id {
                 voice.velocity = velocity;
@@ -458,21 +578,31 @@ impl AudioSystem {
         self.voices.read().iter().map(|v| v.id).collect()
     }
 
-    /// Current voice cap; `0` means no new voice can start.
+    /// Current voice cap; `0` means no new voice can start and existing ones
+    /// are stopped (see [`Self::set_voice_cap`]).
     pub fn voice_cap(&self) -> usize {
         self.voice_cap.load(Ordering::Relaxed)
     }
 
     /// Changes the voice cap at runtime. Excess voices are stolen, least
     /// audible first, when the next voice starts.
+    ///
+    /// A cap of `0` stops every existing voice immediately (they are dropped
+    /// from the list on the next mix) instead of leaving them mixing forever.
     pub fn set_voice_cap(&self, cap: usize) {
         self.voice_cap.store(cap, Ordering::Relaxed);
+        if cap == 0 {
+            for voice in self.voices.write().iter_mut() {
+                voice.state = SoundState::Stopped;
+            }
+        }
     }
 
     // -- Mixer buses -------------------------------------------------------
 
+    /// Sets a bus volume; non-finite values mute the bus.
     pub fn set_group_volume(&self, group: ChannelGroup, volume: f32) {
-        self.groups.write().entry(group).or_default().volume = volume.clamp(0.0, 1.0);
+        self.groups.write().entry(group).or_default().volume = sanitize_unit(volume);
     }
 
     pub fn set_group_muted(&self, group: ChannelGroup, muted: bool) {
@@ -509,26 +639,31 @@ impl AudioSystem {
 
     // -- Listener ----------------------------------------------------------
 
+    /// Moves the listener; non-finite positions are ignored.
     pub fn set_listener_position(&self, position: Vec3) {
-        self.listener.write().position = position;
+        let mut listener = self.listener.write();
+        listener.position = sanitize_vec3(position, listener.position);
     }
 
+    /// Re-orients the listener; degenerate directions keep the previous ones.
     pub fn set_listener_orientation(&self, forward: Vec3, up: Vec3) {
         let mut listener = self.listener.write();
-        listener.forward = forward.normalize();
-        listener.up = up.normalize();
+        listener.forward = sanitize_direction(forward, listener.forward);
+        listener.up = sanitize_direction(up, listener.up);
     }
 
+    /// Sets the listener velocity for Doppler; non-finite values become zero.
     pub fn set_listener_velocity(&self, velocity: Vec3) {
-        self.listener.write().velocity = velocity;
+        self.listener.write().velocity = sanitize_vec3(velocity, Vec3::ZERO);
     }
 
     pub fn get_listener(&self) -> AudioListener {
         self.listener.read().clone()
     }
 
+    /// Sets the master volume; non-finite values mute the output.
     pub fn set_master_volume(&self, volume: f32) {
-        *self.master_volume.write() = volume.clamp(0.0, 1.0);
+        *self.master_volume.write() = sanitize_unit(volume);
     }
 
     pub fn master_volume(&self) -> f32 {
@@ -603,7 +738,8 @@ impl AudioSystem {
 
         let listener = self.listener.read().clone();
         let right = listener.get_right();
-        let master = *self.master_volume.read() * listener.volume;
+        // Fields are public, so sanitize again at the point of use.
+        let master = sanitize_unit(*self.master_volume.read()) * sanitize_unit(listener.volume);
         let groups = self.groups.read();
 
         let mut voices = self.voices.write();
@@ -647,11 +783,22 @@ impl AudioSystem {
                 );
             }
 
-            let step = sound.sample_rate as f64
+            // The pitch is sanitized again here: `Voice` fields are public and
+            // a zero/NaN pitch would freeze the cursor forever.
+            let step = sound.sample_rate.max(1) as f64
                 / self.config.sample_rate.max(1) as f64
-                * (voice.pitch * doppler) as f64;
+                * (sanitize_pitch(voice.pitch) * doppler) as f64;
+            let step = if step.is_finite() && step > 0.0 {
+                step
+            } else {
+                1.0
+            };
+            if !gain.is_finite() {
+                gain = 0.0;
+            }
 
-            if gain <= 1.0e-6 {
+            // NaN must take the silent path too.
+            if gain.is_nan() || gain <= 1.0e-6 {
                 // Still advance the cursor so a paused-until-audible source
                 // does not restart from the beginning every frame.
                 voice.cursor += step * frames as f64;
@@ -704,8 +851,16 @@ impl AudioSystem {
                 if channels == 1 {
                     out[frame] += (left + right_sample) * 0.5 * gain;
                 } else {
-                    out[frame * channels] += left * gain * gain_left;
-                    out[frame * channels + 1] += right_sample * gain * gain_right;
+                    let base = frame * channels;
+                    out[base] += left * gain * gain_left;
+                    out[base + 1] += right_sample * gain * gain_right;
+                    // Surround/multichannel layouts still get the programme:
+                    // the centre content is mirrored into the extra channels
+                    // instead of leaving them silent.
+                    let centre = (left + right_sample) * 0.5 * gain;
+                    for channel in out[base + 2..base + channels].iter_mut() {
+                        *channel += centre;
+                    }
                 }
                 voice.cursor += step;
             }
@@ -719,28 +874,36 @@ impl AudioSystem {
         // reverb; with no zones the master wet control is the whole story.
         let zone_send = self.reverb_send_at(listener.position);
 
+        // Always called: with `wet == 0` the reverb itself is a no-op unless a
+        // tail is still decaying, which it advances so the tail cannot
+        // resurface stale when the wet control returns.
         let mut reverb = self.reverb.write();
-        if reverb.wet() > 0.0 {
-            if channels == 1 {
-                for sample in out.iter_mut() {
-                    let (left, right) = reverb.process_with_send(*sample, *sample, zone_send);
-                    *sample = (left + right) * 0.5;
+        if channels == 1 {
+            for sample in out.iter_mut() {
+                let (left, right) = reverb.process_with_send(*sample, *sample, zone_send);
+                *sample = (left + right) * 0.5;
+            }
+        } else {
+            for frame in out.chunks_mut(channels) {
+                if frame.len() < 2 {
+                    break;
                 }
-            } else {
-                for frame in out.chunks_mut(channels) {
-                    if frame.len() < 2 {
-                        break;
-                    }
-                    let (left, right) = reverb.process_with_send(frame[0], frame[1], zone_send);
-                    frame[0] = left;
-                    frame[1] = right;
+                let (left, right) = reverb.process_with_send(frame[0], frame[1], zone_send);
+                frame[0] = left;
+                frame[1] = right;
+                for channel in frame.iter_mut().skip(2) {
+                    *channel = (left + right) * 0.5;
                 }
             }
         }
         drop(reverb);
 
         for sample in out.iter_mut() {
-            *sample = sample.clamp(-1.0, 1.0);
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
         frames
     }
@@ -1183,6 +1346,169 @@ mod tests {
             "receding {} vs still {}",
             crossings(&receding),
             crossings(&still)
+        );
+    }
+
+    #[test]
+    fn non_finite_controls_never_poison_the_mix() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+
+        system.set_sound_volume(id, f32::NAN);
+        system.set_group_volume(ChannelGroup::Master, f32::NAN);
+        system.set_master_volume(f32::NAN);
+        system.set_sound_position(id, Some(Vec3::new(f32::NAN, 0.0, 0.0)));
+        system.set_sound_velocity(id, Vec3::splat(f32::NAN));
+        system.set_listener_position(Vec3::new(f32::NAN, 0.0, 0.0));
+        system.set_listener_velocity(Vec3::splat(f32::NAN));
+        system.set_listener_orientation(Vec3::splat(f32::NAN), Vec3::ZERO);
+
+        let mut out = vec![0.0; 480 * 2];
+        system.mix_interleaved(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()), "the mix must stay finite");
+
+        // Recovery: sane values must produce sound again.
+        system.set_master_volume(1.0);
+        system.set_group_volume(ChannelGroup::Master, 1.0);
+        system.set_sound_volume(id, 1.0);
+        system.play_sound(id, None);
+        system.mix_interleaved(&mut out);
+        assert!(rms(&out) > 0.01, "the mix must recover after the garbage is replaced");
+    }
+
+    #[test]
+    fn a_nan_config_master_volume_is_sanitised() {
+        let system = AudioSystem::new(AudioConfig {
+            master_volume: f32::NAN,
+            ..Default::default()
+        });
+        assert_eq!(system.master_volume(), 0.0);
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+        let mut out = vec![0.0; 480 * 2];
+        system.mix_interleaved(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn non_finite_source_samples_are_filtered_out() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(
+            Sound::new("bad", SoundFormat::PCM16, 48000, 1)
+                .with_samples(vec![f32::NAN, 1.0, f32::NAN, 0.5]),
+        );
+        assert!(system.play_sound(id, None));
+        let mut out = vec![0.0; 480 * 2];
+        system.mix_interleaved(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()), "bad samples must not reach the output");
+    }
+
+    #[test]
+    fn a_less_audible_newcomer_does_not_evict_an_audible_voice() {
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 1,
+            ..Default::default()
+        });
+        let near = system.register_sound(tone(48000, 1.0, 440.0));
+        let far = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(near, Some(Vec3::new(2.0, 0.0, 0.0))));
+        assert!(
+            !system.play_sound(far, Some(Vec3::new(5000.0, 0.0, 0.0))),
+            "a fully attenuated newcomer must not steal the only voice"
+        );
+        assert_eq!(system.voice_ids(), vec![0]);
+    }
+
+    #[test]
+    fn a_zero_voice_cap_stops_existing_voices() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+        system.set_voice_cap(0);
+        let mut out = vec![0.0; 480 * 2];
+        system.mix_interleaved(&mut out);
+        assert_eq!(rms(&out), 0.0, "cap 0 must silence the existing voices");
+        assert_eq!(system.voice_count(), 0);
+    }
+
+    #[test]
+    fn degenerate_pitch_cannot_freeze_a_voice() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 0.01, 440.0));
+        assert!(system.play_sound(id, None));
+        system.set_sound_pitch(id, f32::NAN);
+        let mut out = vec![0.0; 481 * 2];
+        system.mix_interleaved(&mut out);
+        assert_eq!(system.voice_count(), 0, "NaN pitch must fall back to 1.0 and finish");
+
+        assert!(system.play_sound(id, None));
+        system.set_sound_pitch(id, 0.0);
+        let mut out = vec![0.0; 4800 * 2];
+        system.mix_interleaved(&mut out);
+        let first = out[0];
+        assert!(
+            out.iter().any(|s| (*s - first).abs() > 1.0e-4),
+            "a zero pitch must not freeze on one sample"
+        );
+    }
+
+    #[test]
+    fn a_zero_sample_rate_sound_is_rejected() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(
+            Sound::new("bad", SoundFormat::PCM16, 0, 1).with_samples(vec![0.5; 64]),
+        );
+        assert!(!system.play_sound(id, None));
+        assert_eq!(system.voice_count(), 0);
+    }
+
+    #[test]
+    fn four_channel_output_gets_audible_extra_channels() {
+        let system = AudioSystem::new(AudioConfig {
+            channels: 4,
+            ..Default::default()
+        });
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+        let mut out = vec![0.0; 480 * 4];
+        system.mix_interleaved(&mut out);
+        let channel_rms = |channel: usize| {
+            rms(&out.iter().skip(channel).step_by(4).copied().collect::<Vec<_>>())
+        };
+        for channel in 0..4 {
+            assert!(
+                channel_rms(channel) > 0.05,
+                "channel {channel} is silent: {}",
+                channel_rms(channel)
+            );
+        }
+    }
+
+    #[test]
+    fn audibility_snapshot_is_only_built_when_stealing_is_possible() {
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 4,
+            ..Default::default()
+        });
+        for _ in 0..64 {
+            system.register_sound(tone(48000, 1.0, 440.0));
+        }
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+
+        AUDIBILITY_SNAPSHOTS.store(0, Ordering::SeqCst);
+        assert!(system.play_sound(id, Some(Vec3::new(1.0, 0.0, 0.0))));
+        assert_eq!(
+            AUDIBILITY_SNAPSHOTS.load(Ordering::SeqCst),
+            0,
+            "no steal is possible below the cap, so no snapshot may be built"
+        );
+
+        system.set_voice_cap(1);
+        assert!(system.play_sound(id, Some(Vec3::new(1.0, 0.0, 0.0))));
+        assert!(
+            AUDIBILITY_SNAPSHOTS.load(Ordering::SeqCst) > 0,
+            "stealing needs the audibility snapshot"
         );
     }
 }
