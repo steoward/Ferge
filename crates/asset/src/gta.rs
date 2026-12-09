@@ -114,57 +114,88 @@ impl GtaVehicleModel {
     }
 
     /// Deserializes a model from structured binary format (.bin).
+    ///
+    /// The header is 44 bytes. Every count is validated against the remaining
+    /// bytes before a buffer is allocated, the format version must be 1, every
+    /// index must reference an existing vertex and every float must be finite,
+    /// so a truncated or crafted cache file is rejected instead of panicking
+    /// or allocating gigabytes.
     pub fn from_binary(name: &str, bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 40 || &bytes[0..8] != b"FERGEMSH" {
+        const HEADER_SIZE: usize = 44;
+        const VERTEX_SIZE: usize = 48;
+        const INDEX_SIZE: usize = 4;
+        if bytes.len() < HEADER_SIZE || &bytes[0..8] != b"FERGEMSH" {
             return Err("Invalid binary mesh magic".into());
         }
-        let vert_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
-        let index_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        let read_u32 = |offset: usize| {
+            u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ])
+        };
+        let read_f32 = |offset: usize| f32::from_bits(read_u32(offset));
+        let finite = |value: f32| value.is_finite();
 
-        let bmin = Vec3::new(
-            f32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
-            f32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
-            f32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
-        );
-        let bmax = Vec3::new(
-            f32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
-            f32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
-            f32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
-        );
+        let version = read_u32(8);
+        if version != 1 {
+            return Err(format!("Unsupported binary mesh version {version}"));
+        }
+        let vert_count = read_u32(12) as usize;
+        let index_count = read_u32(16) as usize;
+        let bmin = Vec3::new(read_f32(20), read_f32(24), read_f32(28));
+        let bmax = Vec3::new(read_f32(32), read_f32(36), read_f32(40));
+        if ![bmin.x, bmin.y, bmin.z, bmax.x, bmax.y, bmax.z]
+            .iter()
+            .all(|value| finite(*value))
+        {
+            return Err("Non-finite bounding box in binary mesh".into());
+        }
 
-        let vstart = 44;
-        let vend = vstart + vert_count * 48;
-        if bytes.len() < vend + index_count * 4 {
+        // Validate both counts against the actual bytes before allocating.
+        let vend = HEADER_SIZE
+            .checked_add(
+                vert_count
+                    .checked_mul(VERTEX_SIZE)
+                    .ok_or("Binary mesh vertex count overflows")?,
+            )
+            .ok_or("Binary mesh vertex count overflows")?;
+        let data_end = vend
+            .checked_add(
+                index_count
+                    .checked_mul(INDEX_SIZE)
+                    .ok_or("Binary mesh index count overflows")?,
+            )
+            .ok_or("Binary mesh index count overflows")?;
+        if bytes.len() < data_end {
             return Err("Unexpected EOF in binary mesh".into());
         }
 
         let mut vertices = Vec::with_capacity(vert_count);
         for i in 0..vert_count {
-            let o = vstart + i * 48;
-            let px = f32::from_le_bytes([bytes[o], bytes[o+1], bytes[o+2], bytes[o+3]]);
-            let py = f32::from_le_bytes([bytes[o+4], bytes[o+5], bytes[o+6], bytes[o+7]]);
-            let pz = f32::from_le_bytes([bytes[o+8], bytes[o+9], bytes[o+10], bytes[o+11]]);
-            let nx = f32::from_le_bytes([bytes[o+12], bytes[o+13], bytes[o+14], bytes[o+15]]);
-            let ny = f32::from_le_bytes([bytes[o+16], bytes[o+17], bytes[o+18], bytes[o+19]]);
-            let nz = f32::from_le_bytes([bytes[o+20], bytes[o+21], bytes[o+22], bytes[o+23]]);
-            let u = f32::from_le_bytes([bytes[o+24], bytes[o+25], bytes[o+26], bytes[o+27]]);
-            let v = f32::from_le_bytes([bytes[o+28], bytes[o+29], bytes[o+30], bytes[o+31]]);
-            let cr = f32::from_le_bytes([bytes[o+32], bytes[o+33], bytes[o+34], bytes[o+35]]);
-            let cg = f32::from_le_bytes([bytes[o+36], bytes[o+37], bytes[o+38], bytes[o+39]]);
-            let cb = f32::from_le_bytes([bytes[o+40], bytes[o+41], bytes[o+42], bytes[o+43]]);
-            let ca = f32::from_le_bytes([bytes[o+44], bytes[o+45], bytes[o+46], bytes[o+47]]);
+            let o = HEADER_SIZE + i * VERTEX_SIZE;
+            let values: [f32; 12] = std::array::from_fn(|slot| read_f32(o + slot * 4));
+            if !values.iter().all(|value| finite(*value)) {
+                return Err(format!("Non-finite vertex {i} in binary mesh"));
+            }
             vertices.push(GtaVertex::new(
-                Vec3::new(px, py, pz),
-                Vec3::new(nx, ny, nz),
-                Vec2::new(u, v),
-                Vec4::new(cr, cg, cb, ca),
+                Vec3::new(values[0], values[1], values[2]),
+                Vec3::new(values[3], values[4], values[5]),
+                Vec2::new(values[6], values[7]),
+                Vec4::new(values[8], values[9], values[10], values[11]),
             ));
         }
 
         let mut indices = Vec::with_capacity(index_count);
         for i in 0..index_count {
-            let o = vend + i * 4;
-            let idx = u32::from_le_bytes([bytes[o], bytes[o+1], bytes[o+2], bytes[o+3]]);
+            let o = vend + i * INDEX_SIZE;
+            let idx = read_u32(o);
+            if idx as usize >= vert_count {
+                return Err(format!(
+                    "Binary mesh index {idx} out of range for {vert_count} vertices"
+                ));
+            }
             indices.push(idx);
         }
 
@@ -230,11 +261,11 @@ impl GtaVehicleModel {
         let o_idx = o_col + col_bytes_len;
 
         let json = format!(
-            r#"{{"asset":{{"version":"2.0","generator":"Ferge-RSC7-Extractor"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"{}"}}],"meshes":[{{"name":"{}","primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":3}},"indices":4}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":1,"componentType":5126,"count":{},"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":{},"type":"VEC2"}},{{"bufferView":3,"componentType":5126,"count":{},"type":"VEC4"}},{{"bufferView":4,"componentType":5125,"count":{},"type":"SCALAR"}}],"bufferViews":[{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"buffers":[{{"byteLength":{}}}]}}"#,
-            self.name, self.name,
+            r#"{{"asset":{{"version":"2.0","generator":"Ferge-RSC7-Extractor"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{}}}],"meshes":[{{"name":{},"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":3}},"indices":4}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":1,"componentType":5126,"count":{},"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":{},"type":"VEC2"}},{{"bufferView":3,"componentType":5126,"count":{},"type":"VEC4"}},{{"bufferView":4,"componentType":5125,"count":{},"type":"SCALAR"}}],"bufferViews":[{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"buffers":[{{"byteLength":{}}}]}}"#,
+            json_string(&self.name), json_string(&self.name),
             vert_count,
-            self.bounding_box_min.x, self.bounding_box_min.y, self.bounding_box_min.z,
-            self.bounding_box_max.x, self.bounding_box_max.y, self.bounding_box_max.z,
+            json_number(self.bounding_box_min.x), json_number(self.bounding_box_min.y), json_number(self.bounding_box_min.z),
+            json_number(self.bounding_box_max.x), json_number(self.bounding_box_max.y), json_number(self.bounding_box_max.z),
             vert_count, vert_count, vert_count, index_count,
             o_pos, pos_bytes_len,
             o_norm, norm_bytes_len,
@@ -254,14 +285,14 @@ impl GtaVehicleModel {
         out.extend_from_slice(&2u32.to_le_bytes()); // Version 2
         out.extend_from_slice(&(total_size as u32).to_le_bytes());
 
-        // JSON Chunk
-        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        // JSON Chunk: chunkLength includes the padding (GLB spec 2.0 §4.4.3).
+        out.extend_from_slice(&(json_padded as u32).to_le_bytes());
         out.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
         out.extend_from_slice(json_bytes);
         out.extend(std::iter::repeat_n(b' ', json_padded - json_bytes.len()));
 
         // BIN Chunk
-        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(bin_padded as u32).to_le_bytes());
         out.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
         out.extend_from_slice(&bin);
         out.extend(std::iter::repeat_n(0u8, bin_padded - bin.len()));
@@ -659,28 +690,44 @@ impl GtaVehicle {
         // per drawable, so they are rebased into one combined table.
         let mut shaders: Vec<RageShader> = Vec::new();
         let mut lods: Vec<Vec<FragmentGeometry>> = Vec::new();
+        let mut seen_headers: Vec<usize> = Vec::new();
         for drawable in &drawables {
             let shader_offset = shaders.len();
             let drawable_shaders = read_vehicle_shaders(image, drawable.shader_group);
             let shader_count = drawable_shaders.len();
             shaders.extend(drawable_shaders);
-            for (index, mut lod) in parse_fragment_lods(image, drawable).into_iter().enumerate() {
-                if lods.len() <= index {
+            for (slot, header) in drawable.lod_headers.iter().enumerate() {
+                let Some(header) = *header else {
+                    continue;
+                };
+                if seen_headers.contains(&header) {
+                    continue;
+                }
+                seen_headers.push(header);
+                while lods.len() <= slot {
                     lods.push(Vec::new());
                 }
-                for entry in &mut lod {
+                let mut entries = parse_model_list(image, header, slot);
+                for entry in &mut entries {
+                    // Rebase into the merged table and drop indices the
+                    // drawable's table cannot name.
                     entry.shader_index = if shader_count == 0 {
                         None
                     } else {
-                        entry.shader_index.map(|shader| shader + shader_offset)
+                        entry
+                            .shader_index
+                            .filter(|index| *index < shader_count)
+                            .map(|index| index + shader_offset)
                     };
                 }
-                lods[index].append(&mut lod);
+                lods[slot].append(&mut entries);
             }
         }
+        // Count only triangles the assembly will actually keep, so a LOD full
+        // of out-of-range indices does not masquerade as high detail.
         let lod_triangle_counts: Vec<usize> = lods
             .iter()
-            .map(|lod| lod.iter().map(|entry| entry.geometry.indices.len() / 3).sum())
+            .map(|lod| lod.iter().map(|entry| valid_triangle_count(&entry.geometry)).sum())
             .collect();
         if lod_triangle_counts.iter().all(|count| *count == 0) {
             return Err(GtaVehicleError::NoGeometry);
@@ -691,20 +738,18 @@ impl GtaVehicle {
         }
 
         // Assemble the preferred LOD; a structurally present LOD can still
-        // yield nothing when every triangle is malformed, so fall through to
-        // the next LOD that assembles.
+        // yield nothing when every triangle is malformed, so retry in budget
+        // preference order (never jumping to a higher-detail LOD just because
+        // it has a lower index). Completeness is reported through
+        // `missing_parts` but is deliberately not a selection criterion: the
+        // budget decides the detail level.
         let mut selected_lod = Self::select_lod(&lod_triangle_counts, triangle_budget);
-        let mut parts = assemble_vehicle_parts(&lods[selected_lod], &bones, &shaders, textures);
-        if parts.is_empty() {
-            for (index, lod) in lods.iter().enumerate() {
-                if index == selected_lod {
-                    continue;
-                }
-                parts = assemble_vehicle_parts(lod, &bones, &shaders, textures);
-                if !parts.is_empty() {
-                    selected_lod = index;
-                    break;
-                }
+        let mut parts = Vec::new();
+        for index in lod_preference_order(&lod_triangle_counts, triangle_budget, selected_lod) {
+            parts = assemble_vehicle_parts(&lods[index], &bones, &shaders, textures);
+            if !parts.is_empty() {
+                selected_lod = index;
+                break;
             }
         }
         if parts.is_empty() {
@@ -909,8 +954,9 @@ struct FragmentDrawable {
     /// Start of the drawable record (the header's `+0x30` record plus 8).
     base: usize,
     shader_group: Option<usize>,
-    /// Model-list headers, LOD 0 first.
-    lod_headers: Vec<usize>,
+    /// Model-list header per LOD slot (0..3); absent slots stay `None` so
+    /// detail levels keep their identity across drawables.
+    lod_headers: [Option<usize>; 4],
 }
 
 /// One geometry of a fragment LOD with its shader-table index.
@@ -933,13 +979,24 @@ fn find_fragment_drawables(image: &RageImage) -> Result<Vec<FragmentDrawable>, G
     if let Some(primary) = primary_fragment_drawable(image) {
         drawables.push(primary);
     }
+    let primary_box = drawables.first().and_then(|drawable| drawable_box(image, drawable.base));
     let mut offset = 0usize;
     while offset + 0x78 <= image.len() {
         if drawable_sentinels_valid(image, offset)
             && !drawables.iter().any(|drawable| drawable.base == offset)
         {
+            // A scanned drawable must overlap the header drawable: this rejects
+            // phantom records that only share the sentinel words.
+            if let (Some((pmin, pmax)), Some((cmin, cmax))) =
+                (primary_box, drawable_box(image, offset))
+            {
+                if !boxes_overlap(pmin, pmax, cmin, cmax, 0.1) {
+                    offset += 4;
+                    continue;
+                }
+            }
             let lod_headers = fragment_lod_headers(image, offset);
-            if !lod_headers.is_empty() {
+            if lod_headers.iter().any(Option::is_some) {
                 drawables.push(FragmentDrawable {
                     base: offset,
                     shader_group: image
@@ -965,17 +1022,20 @@ fn find_fragment_drawables(image: &RageImage) -> Result<Vec<FragmentDrawable>, G
     Ok(drawables)
 }
 
-/// The drawable reached through the fragment header, when that path is valid.
+/// The drawable reached through the fragment header, when that path validates.
+///
+/// The header path is held to the same standard as the scan: a plausible
+/// bounding volume (sentinels) and at least one valid LOD model list.
 fn primary_fragment_drawable(image: &RageImage) -> Option<FragmentDrawable> {
     let record = image
         .u64_at(0x30)
         .and_then(|pointer| image.resolve_any(pointer))?;
     let base = record.checked_add(8)?;
-    if base + 0x70 > image.len() {
+    if !drawable_sentinels_valid(image, base) {
         return None;
     }
     let lod_headers = fragment_lod_headers(image, base);
-    if lod_headers.is_empty() {
+    if !lod_headers.iter().any(Option::is_some) {
         return None;
     }
     Some(FragmentDrawable {
@@ -987,35 +1047,67 @@ fn primary_fragment_drawable(image: &RageImage) -> Option<FragmentDrawable> {
     })
 }
 
-/// LOD model-list headers of a drawable, LOD 0 first.
+/// LOD model-list headers of a drawable, indexed by LOD slot.
 ///
 /// `+0x48/+0x50/+0x58/+0x60` are the documented LOD slots; every pointer slot
 /// is probed as a fallback for fragments that lay the lists out differently.
-fn fragment_lod_headers(image: &RageImage, base: usize) -> Vec<usize> {
-    let mut lod_headers = Vec::new();
-    for field in [0x48usize, 0x50, 0x58, 0x60] {
+/// Headers are deduplicated, and the fallback keeps documented field offsets in
+/// their slot instead of compacting hits into fabricated detail levels.
+fn fragment_lod_headers(image: &RageImage, base: usize) -> [Option<usize>; 4] {
+    let mut lod_headers = [None; 4];
+    let mut assigned: Vec<usize> = Vec::new();
+    for (slot, field) in [0x48usize, 0x50, 0x58, 0x60].into_iter().enumerate() {
         if let Some(header) = image
             .u64_at(base + field)
             .and_then(|pointer| image.resolve_any(pointer))
         {
-            if fragment_model_list_count(image, header) > 0 {
-                lod_headers.push(header);
+            if fragment_model_list_count(image, header) > 0 && !assigned.contains(&header) {
+                assigned.push(header);
+                lod_headers[slot] = Some(header);
             }
         }
     }
-    if lod_headers.is_empty() {
+    if lod_headers.iter().all(Option::is_none) {
         for field in (0..0x80usize).step_by(8) {
-            if let Some(header) = image
+            let Some(header) = image
                 .u64_at(base + field)
                 .and_then(|pointer| image.resolve_any(pointer))
-            {
-                if fragment_model_list_count(image, header) > 0 {
-                    lod_headers.push(header);
+            else {
+                continue;
+            };
+            if fragment_model_list_count(image, header) == 0 || assigned.contains(&header) {
+                continue;
+            }
+            assigned.push(header);
+            let documented = [0x48usize, 0x50, 0x58, 0x60]
+                .iter()
+                .position(|offset| *offset == field);
+            let slot = documented.or_else(|| lod_headers.iter().position(Option::is_none));
+            if let Some(slot) = slot {
+                if lod_headers[slot].is_none() {
+                    lod_headers[slot] = Some(header);
                 }
             }
         }
     }
     lod_headers
+}
+
+/// Bounding box stored in a drawable record.
+fn drawable_box(image: &RageImage, base: usize) -> Option<(Vec3, Vec3)> {
+    let min = image.vec3_at(base + 0x28)?;
+    let max = image.vec3_at(base + 0x38)?;
+    Some((min, max))
+}
+
+/// True when two axis-aligned boxes overlap (with a tolerance margin).
+fn boxes_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3, margin: f32) -> bool {
+    a_min.x - margin <= b_max.x
+        && b_min.x - margin <= a_max.x
+        && a_min.y - margin <= b_max.y
+        && b_min.y - margin <= a_max.y
+        && a_min.z - margin <= b_max.z
+        && b_min.z - margin <= a_max.z
 }
 
 /// True when `base` carries a plausible drawable bounding volume.
@@ -1054,9 +1146,10 @@ fn drawable_sentinels_valid(image: &RageImage, base: usize) -> bool {
 
 /// Validated model count of an `atArray<DrawableModel>` header, or 0.
 ///
-/// A header is accepted only when its first model exposes a geometry list whose
-/// first geometry has a vertex buffer with a plausible vertex count, so random
-/// pointers are not mistaken for LOD lists.
+/// Every model is inspected (holes are tolerated, matching the parser) and the
+/// header is accepted only when at least one model exposes a geometry list
+/// whose first geometry has counts that fit the image, so random pointers are
+/// not mistaken for LOD lists and one null slot cannot invalidate a real list.
 fn fragment_model_list_count(image: &RageImage, header: usize) -> usize {
     let count = image.u16_at(header + 8).unwrap_or(0) as usize;
     if count == 0 || count > 64 {
@@ -1068,101 +1161,157 @@ fn fragment_model_list_count(image: &RageImage, header: usize) -> usize {
     else {
         return 0;
     };
-    let Some(model) = image
-        .u64_at(array)
-        .and_then(|pointer| image.resolve_any(pointer))
-    else {
-        return 0;
-    };
-    let Some(geometry_list) = image
-        .u64_at(model + 0x08)
-        .and_then(|pointer| image.resolve_any(pointer))
-    else {
-        return 0;
-    };
-    let geometry_count = image.u16_at(model + 0x10).unwrap_or(0) as usize;
-    if geometry_count == 0 || geometry_count > 512 {
-        return 0;
+    let mut valid = 0usize;
+    for model_index in 0..count {
+        let Some(model) = image
+            .u64_at(array + model_index * 8)
+            .and_then(|pointer| image.resolve_any(pointer))
+        else {
+            continue;
+        };
+        let Some(geometry_list) = image
+            .u64_at(model + 0x08)
+            .and_then(|pointer| image.resolve_any(pointer))
+        else {
+            continue;
+        };
+        let geometry_count = image.u16_at(model + 0x10).unwrap_or(0) as usize;
+        if geometry_count == 0 || geometry_count > 512 {
+            continue;
+        }
+        let Some(geometry) = image
+            .u64_at(geometry_list)
+            .and_then(|pointer| image.resolve_any(pointer))
+        else {
+            continue;
+        };
+        if geometry_counts_fit(image, geometry) {
+            valid += 1;
+        }
     }
-    let Some(geometry) = image
-        .u64_at(geometry_list)
-        .and_then(|pointer| image.resolve_any(pointer))
-    else {
-        return 0;
-    };
-    match image
-        .u64_at(geometry + 0x18)
-        .and_then(|pointer| image.resolve_any(pointer))
-        .and_then(|offset| image.u32_at(offset + 0x18))
-    {
-        Some(vertex_count) if vertex_count > 0 && vertex_count < 4_000_000 => count,
-        _ => 0,
+    if valid > 0 {
+        count
+    } else {
+        0
     }
 }
 
-/// Parses every LOD model list of a fragment drawable.
-fn parse_fragment_lods(
-    image: &RageImage,
-    drawable: &FragmentDrawable,
-) -> Vec<Vec<FragmentGeometry>> {
-    let mut lods = Vec::with_capacity(drawable.lod_headers.len());
-    for (lod_index, header) in drawable.lod_headers.iter().copied().enumerate() {
-        let mut geometries = Vec::new();
-        let mut seen: Vec<usize> = Vec::new();
-        let model_count = image.u16_at(header + 8).unwrap_or(0) as usize;
-        let Some(array) = image
-            .u64_at(header)
-            .and_then(|pointer| image.resolve_any(pointer))
-        else {
-            lods.push(geometries);
+/// Absolute cap for the vertices of one decoded geometry.
+///
+/// Real GTA V vehicle geometries hold a few thousand vertices; the cap keeps a
+/// crafted header from forcing a multi-hundred-megabyte `RageVertex` buffer.
+const MAX_VEHICLE_GEOMETRY_VERTICES: usize = 1_000_000;
+
+/// Absolute cap for the indices of one decoded geometry.
+const MAX_VEHICLE_GEOMETRY_INDICES: usize = 4_000_000;
+
+/// True when a geometry record's counts can actually fit the image.
+///
+/// `RageGeometry::parse_at` trusts the header counts and allocates for them
+/// before checking that the data exists, so a crafted fragment could request
+/// gigabytes. The authoritative count sources (vertex buffer `+0x18`, index
+/// buffer `+0x08`) are bounded here by the image size and hard caps first.
+fn geometry_counts_fit(image: &RageImage, geometry_offset: usize) -> bool {
+    let vertex_buffer = image
+        .u64_at(geometry_offset + 0x18)
+        .and_then(|pointer| image.resolve_any(pointer));
+    let index_buffer = image
+        .u64_at(geometry_offset + 0x38)
+        .and_then(|pointer| image.resolve_any(pointer));
+    let declared_vertices = image.u32_at(geometry_offset + 0x5C).unwrap_or(0) as usize;
+    let declared_indices = image.u32_at(geometry_offset + 0x58).unwrap_or(0) as usize;
+    let vertex_count = vertex_buffer
+        .and_then(|offset| image.u32_at(offset + 0x18))
+        .map(|count| count as usize)
+        .filter(|count| *count > 0)
+        .unwrap_or(declared_vertices);
+    let index_count = index_buffer
+        .and_then(|offset| image.u32_at(offset + 0x08))
+        .map(|count| count as usize)
+        .filter(|count| *count > 0)
+        .unwrap_or(declared_indices);
+    // Every vertex consumes at least one byte per declared channel; the
+    // buffer stride (4 as a floor) bounds how many can exist in the image.
+    let stride = vertex_buffer
+        .and_then(|offset| image.u16_at(offset + 0x08))
+        .map(usize::from)
+        .filter(|stride| *stride > 0)
+        .unwrap_or(4);
+    let index_size = if vertex_count > 0xFFFF { 4 } else { 2 };
+    vertex_count <= MAX_VEHICLE_GEOMETRY_VERTICES
+        && index_count <= MAX_VEHICLE_GEOMETRY_INDICES
+        && vertex_count
+            .checked_mul(stride)
+            .is_some_and(|bytes| bytes <= image.len())
+        && index_count
+            .checked_mul(index_size)
+            .is_some_and(|bytes| bytes <= image.len())
+}
+
+/// Parses one LOD model list.
+///
+/// A null or unresolvable model/geometry entry is skipped individually - only
+/// running past the image ends the list - so one hole cannot truncate the rest
+/// of the LOD. Duplicate `(geometry, shader)` pairs are dropped, and geometries
+/// whose header counts cannot fit the image are rejected before
+/// `RageGeometry::parse_at` can allocate for them.
+fn parse_model_list(image: &RageImage, header: usize, lod_index: usize) -> Vec<FragmentGeometry> {
+    let mut geometries = Vec::new();
+    let mut seen: Vec<(usize, Option<usize>)> = Vec::new();
+    let model_count = image.u16_at(header + 8).unwrap_or(0) as usize;
+    let Some(array) = image
+        .u64_at(header)
+        .and_then(|pointer| image.resolve_any(pointer))
+    else {
+        return geometries;
+    };
+    for model_index in 0..model_count.min(64) {
+        let Some(model_pointer) = image.u64_at(array + model_index * 8) else {
+            break;
+        };
+        let Some(model) = image.resolve_any(model_pointer) else {
             continue;
         };
-        for model_index in 0..model_count.min(64) {
-            let Some(model) = image
-                .u64_at(array + model_index * 8)
-                .and_then(|pointer| image.resolve_any(pointer))
-            else {
+        let Some(geometry_list) = image
+            .u64_at(model + 0x08)
+            .and_then(|pointer| image.resolve_any(pointer))
+        else {
+            continue;
+        };
+        let geometry_count = image.u16_at(model + 0x10).unwrap_or(0) as usize;
+        // Per-geometry shader indices follow four u16 header values.
+        let shader_table = model + 0x30;
+        for geometry_index in 0..geometry_count.min(512) {
+            let Some(geometry_pointer) = image.u64_at(geometry_list + geometry_index * 8) else {
                 break;
             };
-            let Some(geometry_list) = image
-                .u64_at(model + 0x08)
-                .and_then(|pointer| image.resolve_any(pointer))
-            else {
+            let Some(offset) = image.resolve_any(geometry_pointer) else {
                 continue;
             };
-            let geometry_count = image.u16_at(model + 0x10).unwrap_or(0) as usize;
-            // Per-geometry shader indices follow four u16 header values.
-            let shader_table = model + 0x30;
-            for geometry_index in 0..geometry_count.min(512) {
-                let Some(offset) = image
-                    .u64_at(geometry_list + geometry_index * 8)
-                    .and_then(|pointer| image.resolve_any(pointer))
-                else {
-                    break;
-                };
-                if seen.contains(&offset) {
+            let shader_index = image
+                .u16_at(shader_table + geometry_index * 2)
+                .map(usize::from);
+            if seen.contains(&(offset, shader_index)) {
+                continue;
+            }
+            seen.push((offset, shader_index));
+            if !geometry_counts_fit(image, offset) {
+                continue;
+            }
+            if let Some(geometry) =
+                RageGeometry::parse_at(image, offset, lod_index, geometry_index)
+            {
+                if geometry.vertices.is_empty() || geometry.indices.is_empty() {
                     continue;
                 }
-                seen.push(offset);
-                if let Some(geometry) =
-                    RageGeometry::parse_at(image, offset, lod_index, geometry_index)
-                {
-                    if geometry.vertices.is_empty() || geometry.indices.is_empty() {
-                        continue;
-                    }
-                    let shader_index = image
-                        .u16_at(shader_table + geometry_index * 2)
-                        .map(usize::from);
-                    geometries.push(FragmentGeometry {
-                        geometry,
-                        shader_index,
-                    });
-                }
+                geometries.push(FragmentGeometry {
+                    geometry,
+                    shader_index,
+                });
             }
         }
-        lods.push(geometries);
     }
-    lods
+    geometries
 }
 
 // -----------------------------------------------------------------------------
@@ -1228,12 +1377,21 @@ fn walk_vehicle_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
         let Some(rotation) = image.vec4_at(base + 0x40) else {
             break;
         };
+        // Finiteness must be checked before the length: a NaN component makes
+        // every comparison false and would slip through as a "unit" quaternion.
+        if !rotation.x.is_finite()
+            || !rotation.y.is_finite()
+            || !rotation.z.is_finite()
+            || !rotation.w.is_finite()
+        {
+            break;
+        }
         let length = (rotation.x * rotation.x
             + rotation.y * rotation.y
             + rotation.z * rotation.z
             + rotation.w * rotation.w)
             .sqrt();
-        if (length - 1.0).abs() > 0.01 {
+        if !(0.99..=1.01).contains(&length) {
             break;
         }
         let Some(translation) = image.vec3_at(base) else {
@@ -1248,7 +1406,16 @@ fn walk_vehicle_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
         let Some(scale) = image.vec3_at(base + 0x10) else {
             break;
         };
-        if !scale.x.is_finite() || !scale.y.is_finite() || !scale.z.is_finite() {
+        // A zero axis flattens every part on the bone and a negative one
+        // mirrors it; the engine Transform cannot represent either faithfully,
+        // so such a bone (and everything after it) is rejected.
+        if !scale.x.is_finite()
+            || !scale.y.is_finite()
+            || !scale.z.is_finite()
+            || scale.x <= 0.0
+            || scale.y <= 0.0
+            || scale.z <= 0.0
+        {
             break;
         }
         if parent < -1 || (parent >= 0 && parent as usize >= index) {
@@ -1279,6 +1446,12 @@ fn walk_vehicle_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
 }
 
 /// World bind transform of every bone, composing the parent chain.
+///
+/// The composition is exact for uniform bind scale. Under a rotated
+/// non-uniform parent scale a true TRS chain can shear, which [`Transform`]
+/// cannot represent; the composed value is then an approximation. Part export
+/// stays self-consistent regardless because each node's local vertices are
+/// mapped with the true matrix inverse of that same node transform.
 fn bone_world_transforms(bones: &[RageBone]) -> Vec<Transform> {
     let mut worlds: Vec<Transform> = Vec::with_capacity(bones.len());
     for bone in bones {
@@ -1345,12 +1518,24 @@ fn read_vehicle_shaders(image: &RageImage, group_offset: Option<usize>) -> Vec<R
         if entry_pointer == 0 {
             break;
         }
-        let Some(entry) = image.system_ptr(entry_pointer) else {
-            break;
+        // A present but unresolvable entry keeps its slot as a placeholder:
+        // later shader indices must stay aligned with the model's table.
+        let entry = image
+            .system_ptr(entry_pointer)
+            .filter(|offset| offset + VEHICLE_SHADER_ENTRY_SIZE <= image.len());
+        let Some(entry) = entry else {
+            shaders.push(RageShader {
+                name: None,
+                name_hash: 0,
+                file_name_hash: 0,
+                flags: 0,
+                parameter_count: 0,
+                texture_parameter_count: 0,
+                bucket: 0,
+                unknown_u16: 0,
+            });
+            continue;
         };
-        if entry + VEHICLE_SHADER_ENTRY_SIZE > image.len() {
-            break;
-        }
         shaders.push(RageShader {
             name: None,
             name_hash: image.u32_at(entry + 0x08).unwrap_or(0),
@@ -1449,6 +1634,8 @@ fn bind_vehicle_textures(
         return (None, None, None);
     }
 
+    // Only Diffuse/Other textures are eligible as a diffuse: a normal or
+    // specular map must never be promoted just because it comes first.
     let candidates: Vec<&str> = names
         .iter()
         .copied()
@@ -1460,10 +1647,14 @@ fn bind_vehicle_textures(
         GtaVehiclePartKind::Extra => &["light", "glass", "badge", "detail"],
     };
     let mut diffuse: Option<String> = None;
+    // Provenance: a token/bone match is authoritative and is never replaced by
+    // an unrelated complete texture family.
+    let mut matched = false;
     'tokens: for token in tokens {
         for name in &candidates {
             if name.to_ascii_lowercase().contains(token) {
                 diffuse = Some((*name).to_string());
+                matched = true;
                 break 'tokens;
             }
         }
@@ -1471,20 +1662,18 @@ fn bind_vehicle_textures(
     if diffuse.is_none() {
         if let Some(bone) = bone {
             let stem = bone.to_ascii_lowercase();
-            diffuse = candidates
-                .iter()
-                .find(|name| {
-                    let lower = name.to_ascii_lowercase();
-                    stem.contains(&lower) || lower.contains(stem.trim_end_matches(|c: char| c.is_ascii_digit()))
-                })
-                .map(|name| (*name).to_string());
+            let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+            if let Some(name) = candidates.iter().find(|name| {
+                let lower = name.to_ascii_lowercase();
+                stem.contains(&lower) || lower.contains(stem)
+            }) {
+                diffuse = Some((*name).to_string());
+                matched = true;
+            }
         }
     }
     if diffuse.is_none() {
         diffuse = candidates.first().map(|name| (*name).to_string());
-    }
-    if diffuse.is_none() {
-        diffuse = names.first().map(|name| (*name).to_string());
     }
 
     let find_map = |base: &str, role: TextureRole| -> Option<String> {
@@ -1501,8 +1690,9 @@ fn bind_vehicle_textures(
         normal = find_map(base, TextureRole::Normal);
         specular = find_map(base, TextureRole::Specular);
     }
-    if normal.is_none() || specular.is_none() {
-        // Prefer a texture family that carries the full PBR set.
+    if !matched && (normal.is_none() || specular.is_none()) {
+        // A generic diffuse (no token/bone match) may be replaced by a texture
+        // family that carries the full PBR set.
         for name in &candidates {
             let base = texture_base(name);
             let candidate_normal = find_map(base, TextureRole::Normal);
@@ -1515,18 +1705,8 @@ fn bind_vehicle_textures(
             }
         }
     }
-    if normal.is_none() {
-        let mut normals = names.iter().filter(|name| texture_role(name) == TextureRole::Normal);
-        if let (Some(only), None) = (normals.next(), normals.next()) {
-            normal = Some((*only).to_string());
-        }
-    }
-    if specular.is_none() {
-        let mut specs = names.iter().filter(|name| texture_role(name) == TextureRole::Specular);
-        if let (Some(only), None) = (specs.next(), specs.next()) {
-            specular = Some((*only).to_string());
-        }
-    }
+    // No sole-map fallback: a lone normal/specular map has no base to prove it
+    // belongs to this part, so it is left unbound (and never cross-assigned).
     (diffuse, normal, specular)
 }
 
@@ -1593,31 +1773,41 @@ impl VehiclePartAccumulator {
 
     /// Appends one triangle, re-expressing its vertices in part-local space and
     /// deduplicating by source vertex index.
+    ///
+    /// Positions are mapped with the true matrix inverse of the part transform
+    /// (not the TRS inverse, which only agrees under uniform scale) and normals
+    /// with its inverse transpose. Returns `false` - writing nothing - when the
+    /// transform is not invertible.
     fn push_triangle(
         &mut self,
         source: &[RageVertex],
         triangle: [u32; 3],
         map: &mut std::collections::HashMap<u32, u32>,
-    ) {
-        let inverse = self.transform.inverse();
-        let matrix = inverse.to_mat4();
+    ) -> bool {
+        let matrix = self.transform.to_mat4();
+        let Some(inverse) = matrix.inverse() else {
+            return false;
+        };
+        let normal_matrix = matrix.transpose();
         for index in triangle {
             let slot = *map.entry(index).or_insert_with(|| {
                 let vertex = &source[index as usize];
-                let position = matrix.transform_point(vertex.position);
-                let normal = inverse.rotation.rotate_vector(vertex.normal).normalize();
+                let position = inverse.transform_point(vertex.position);
+                let normal = normal_matrix.transform_vector(vertex.normal).normalize();
+                let uv = Vec2::new(sanitize_f32(vertex.uv0.x), sanitize_f32(vertex.uv0.y));
                 let color = Vec4::new(
-                    vertex.color[0],
-                    vertex.color[1],
-                    vertex.color[2],
-                    vertex.color[3],
+                    sanitize_f32(vertex.color[0]),
+                    sanitize_f32(vertex.color[1]),
+                    sanitize_f32(vertex.color[2]),
+                    sanitize_f32(vertex.color[3]),
                 );
                 self.vertices
-                    .push(GtaVertex::new(position, normal, vertex.uv0, color));
+                    .push(GtaVertex::new(position, normal, uv, color));
                 (self.vertices.len() - 1) as u32
             });
             self.indices.push(slot);
         }
+        true
     }
 
     /// Majority shader plus the material textures of the part.
@@ -1626,7 +1816,9 @@ impl VehiclePartAccumulator {
             .shader_votes
             .iter()
             .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-            .map(|(index, _)| *index);
+            .map(|(index, _)| *index)
+            // A vote may only name an entry the merged table actually has.
+            .filter(|index| *index < shaders.len());
         let shader = shader_index.and_then(|index| shaders.get(index));
         let (shader_name_hash, shader_file_name_hash, shader_name) = match shader {
             Some(shader) => (
@@ -1648,6 +1840,72 @@ impl VehiclePartAccumulator {
             specular,
         }
     }
+}
+
+/// Replaces a non-finite float with zero so JSON and binary output stay valid.
+fn sanitize_f32(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// True when a triangle has three distinct in-range indices with finite
+/// position and normal data.
+fn triangle_is_usable(vertices: &[RageVertex], triangle: [u32; 3]) -> bool {
+    if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[0] == triangle[2] {
+        return false;
+    }
+    triangle.iter().all(|index| {
+        let Some(vertex) = vertices.get(*index as usize) else {
+            return false;
+        };
+        let position = vertex.position;
+        let normal = vertex.normal;
+        position.x.is_finite()
+            && position.y.is_finite()
+            && position.z.is_finite()
+            && normal.x.is_finite()
+            && normal.y.is_finite()
+            && normal.z.is_finite()
+    })
+}
+
+/// Triangles of a geometry that the assembly will keep.
+fn valid_triangle_count(geometry: &RageGeometry) -> usize {
+    geometry
+        .indices
+        .chunks_exact(3)
+        .filter(|triangle| {
+            triangle_is_usable(&geometry.vertices, [triangle[0], triangle[1], triangle[2]])
+        })
+        .count()
+}
+
+/// Preference order of LODs under the budget policy, `first` moved to front.
+///
+/// Remaining LODs are ranked exactly like [`GtaVehicle::select_lod`]: fitting
+/// LODs by ascending index (detail), then non-fitting LODs by ascending cost,
+/// with empty LODs last.
+fn lod_preference_order(triangle_counts: &[usize], budget: usize, first: usize) -> Vec<usize> {
+    let rank = |index: usize| {
+        let count = triangle_counts[index];
+        if count == 0 {
+            (2usize, 0usize, index)
+        } else if count <= budget {
+            (0, index, index)
+        } else {
+            (1, count, index)
+        }
+    };
+    let mut order: Vec<usize> = (0..triangle_counts.len())
+        .filter(|index| *index != first)
+        .collect();
+    order.sort_by_key(|index| rank(*index));
+    let mut result = vec![first];
+    result.append(&mut order);
+    result
 }
 
 /// Dominant bone of a vertex (largest positive blend weight).
@@ -1688,14 +1946,18 @@ fn part_key_for_bone(bones: &[RageBone], bone_index: usize) -> VehiclePartKey {
 
 /// Major part of a triangle (ties resolve to the smallest part key so the
 /// result is deterministic).
+///
+/// A triangle with any unclassified vertex (no usable blend weight, or every
+/// blend index out of range) is dropped rather than silently welded to the
+/// chassis.
 fn triangle_part_key(
-    vertex_keys: &[VehiclePartKey],
+    vertex_keys: &[Option<VehiclePartKey>],
     triangle: [u32; 3],
 ) -> Option<VehiclePartKey> {
     let mut counts: std::collections::BTreeMap<&VehiclePartKey, usize> =
         std::collections::BTreeMap::new();
     for index in triangle {
-        let key = vertex_keys.get(index as usize)?;
+        let key = vertex_keys.get(index as usize)?.as_ref()?;
         *counts.entry(key).or_insert(0) += 1;
     }
     let mut best: Option<(&VehiclePartKey, usize)> = None;
@@ -1707,21 +1969,23 @@ fn triangle_part_key(
     best.map(|(key, _)| key.clone())
 }
 
-/// Part transform (vehicle space) and owning bone.
+/// Part transform in model space and owning bone.
+///
+/// Every part - chassis included - uses the absolute world bind transform of
+/// its bone, so local vertices are true bone-space coordinates and
+/// `transform * local == source` for every part. Relativising some parts
+/// against the chassis while leaving the chassis absolute would mix two spaces
+/// whenever the chassis root is not identity.
 fn part_transform(
     key: &VehiclePartKey,
     bones: &[RageBone],
     worlds: &[Transform],
     chassis_world: Transform,
 ) -> (Transform, Option<String>) {
-    let inverse_chassis = chassis_world.inverse();
     match key {
-        VehiclePartKey::Chassis => (Transform::identity(), Some("chassis".to_string())),
+        VehiclePartKey::Chassis => (chassis_world, Some("chassis".to_string())),
         VehiclePartKey::Wheel(corner) => match wheel_bone_index(bones, *corner) {
-            Some(index) => (
-                inverse_chassis.compose(&worlds[index]),
-                bones[index].name.clone(),
-            ),
+            Some(index) => (worlds[index], bones[index].name.clone()),
             None => (Transform::identity(), None),
         },
         VehiclePartKey::Extra(name) => {
@@ -1729,10 +1993,7 @@ fn part_transform(
                 .iter()
                 .position(|bone| bone.name.as_deref() == Some(name.as_str()))
             {
-                Some(index) => (
-                    inverse_chassis.compose(&worlds[index]),
-                    bones[index].name.clone(),
-                ),
+                Some(index) => (worlds[index], bones[index].name.clone()),
                 None => (Transform::identity(), Some(name.clone())),
             }
         }
@@ -1786,13 +2047,11 @@ fn assemble_vehicle_parts(
 
     for entry in geometries {
         let geometry = &entry.geometry;
-        let vertex_keys: Vec<VehiclePartKey> = geometry
+        let vertex_keys: Vec<Option<VehiclePartKey>> = geometry
             .vertices
             .iter()
             .map(|vertex| {
-                dominant_bone(vertex, bones.len())
-                    .map(|index| part_key_for_bone(bones, index))
-                    .unwrap_or(VehiclePartKey::Chassis)
+                dominant_bone(vertex, bones.len()).map(|index| part_key_for_bone(bones, index))
             })
             .collect();
         let mut maps: std::collections::BTreeMap<
@@ -1802,10 +2061,7 @@ fn assemble_vehicle_parts(
 
         for triangle in geometry.indices.chunks_exact(3) {
             let triangle = [triangle[0], triangle[1], triangle[2]];
-            if triangle
-                .iter()
-                .any(|index| *index as usize >= geometry.vertices.len())
-            {
+            if !triangle_is_usable(&geometry.vertices, triangle) {
                 continue;
             }
             let Some(key) = triangle_part_key(&vertex_keys, triangle) else {
@@ -1815,11 +2071,13 @@ fn assemble_vehicle_parts(
                 let (transform, bone) = part_transform(&key, bones, &worlds, chassis_world);
                 VehiclePartAccumulator::new(key.clone(), transform, bone)
             });
+            let map = maps.entry(key).or_default();
+            if !accumulator.push_triangle(&geometry.vertices, triangle, map) {
+                continue;
+            }
             if let Some(shader_index) = entry.shader_index {
                 *accumulator.shader_votes.entry(shader_index).or_insert(0) += 1;
             }
-            let map = maps.entry(key).or_default();
-            accumulator.push_triangle(&geometry.vertices, triangle, map);
         }
     }
 
@@ -1890,6 +2148,16 @@ fn json_optional(value: Option<&str>) -> String {
     value.map_or_else(|| "null".to_string(), json_string)
 }
 
+/// Formats a float as a JSON number: Rust spells non-finite values as bare
+/// `NaN`/`inf` tokens, which no strict JSON reader accepts.
+fn json_number(value: f32) -> String {
+    if value.is_finite() {
+        value.to_string()
+    } else {
+        "0".to_string()
+    }
+}
+
 /// Fallback base colour of a part when no texture is bound.
 fn part_base_color(kind: &GtaVehiclePartKind) -> [f32; 4] {
     match kind {
@@ -1941,6 +2209,10 @@ impl GtaVehicle {
     /// TEXCOORD_0/COLOR_0 attributes plus 32-bit indices. The node transform is
     /// the part's bone transform, so the exported scene reassembles the vehicle
     /// and each wheel stays a separately animatable node.
+    ///
+    /// Texture names are carried in the material's `extras` (the loader has no
+    /// image payload to bind them to); the material itself uses the part-kind
+    /// base colour.
     pub fn to_glb(&self) -> Vec<u8> {
         let parts: Vec<&GtaVehiclePart> = self
             .parts
@@ -2055,9 +2327,9 @@ impl GtaVehicle {
             nodes.push(format!(
                 r#"{{"mesh":{part_index},"name":{},"translation":[{},{},{}],"rotation":[{},{},{},{}],"scale":[{},{},{}]}}"#,
                 json_string(&part.name),
-                transform.position.x, transform.position.y, transform.position.z,
-                transform.rotation.x, transform.rotation.y, transform.rotation.z, transform.rotation.w,
-                transform.scale.x, transform.scale.y, transform.scale.z
+                json_number(transform.position.x), json_number(transform.position.y), json_number(transform.position.z),
+                json_number(transform.rotation.x), json_number(transform.rotation.y), json_number(transform.rotation.z), json_number(transform.rotation.w),
+                json_number(transform.scale.x), json_number(transform.scale.y), json_number(transform.scale.z)
             ));
         }
 
@@ -2079,20 +2351,24 @@ impl GtaVehicle {
         let json_bytes = json.as_bytes();
         let json_padded = (json_bytes.len() + 3) & !3;
         let bin_padded = (bin.len() + 3) & !3;
-        let total_size = 12 + 8 + json_padded + 8 + bin_padded;
+        let has_bin = !bin.is_empty();
+        let total_size = 12 + 8 + json_padded + if has_bin { 8 + bin_padded } else { 0 };
 
         let mut out = Vec::with_capacity(total_size);
         out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
         out.extend_from_slice(&2u32.to_le_bytes());
         out.extend_from_slice(&(total_size as u32).to_le_bytes());
-        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        // chunkLength includes the padding (GLB spec 2.0 §4.4.3).
+        out.extend_from_slice(&(json_padded as u32).to_le_bytes());
         out.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
         out.extend_from_slice(json_bytes);
         out.extend(std::iter::repeat_n(b' ', json_padded - json_bytes.len()));
-        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-        out.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
-        out.extend_from_slice(&bin);
-        out.extend(std::iter::repeat_n(0u8, bin_padded - bin.len()));
+        if has_bin {
+            out.extend_from_slice(&(bin_padded as u32).to_le_bytes());
+            out.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
+            out.extend_from_slice(&bin);
+            out.extend(std::iter::repeat_n(0u8, bin_padded - bin.len()));
+        }
         out
     }
 }
@@ -3388,6 +3664,489 @@ mod tests {
         assert!(vehicle.bone_count >= 50);
         let loaded = load_glb(&vehicle.to_glb()).expect("adder GLB parses");
         assert!(loaded.document.nodes.len() >= 5);
+    }
+
+    fn test_rage_image(image: Vec<u8>) -> RageImage {
+        RageImage {
+            header: crate::rage::RageHeader {
+                magic: crate::rage::RSC7_MAGIC,
+                version: crate::rage::RSC7_VERSION_FRAGMENT,
+                system_flags: 0,
+                graphics_flags: 0,
+            },
+            image,
+        }
+    }
+
+    // --- QA-GTA-01: binary cache validation -------------------------------
+
+    #[test]
+    fn binary_round_trip_rejects_truncated_and_malformed_files() {
+        let model = GtaAssetPipeline::get_adder_model();
+        let valid = model.to_binary();
+
+        // Every truncation of a valid file must return Err, never panic.
+        for length in 0..valid.len().min(60) {
+            let result = std::panic::catch_unwind(|| {
+                GtaVehicleModel::from_binary("truncated", &valid[..length])
+            });
+            assert!(result.is_ok(), "from_binary panicked at length {length}");
+            assert!(
+                result.unwrap().is_err(),
+                "length {length} must be rejected"
+            );
+        }
+
+        // Unsupported format version.
+        let mut bad_version = valid.clone();
+        bad_version[8..12].copy_from_slice(&7u32.to_le_bytes());
+        assert!(GtaVehicleModel::from_binary("version", &bad_version).is_err());
+
+        // Count pair that cannot fit the file.
+        let mut overflow = valid[..44].to_vec();
+        overflow[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(GtaVehicleModel::from_binary("overflow", &overflow).is_err());
+
+        // Index referencing a missing vertex.
+        let vert_count =
+            u32::from_le_bytes([valid[12], valid[13], valid[14], valid[15]]) as usize;
+        let mut bad_index = valid.clone();
+        let index_offset = 44 + vert_count * 48;
+        bad_index[index_offset..index_offset + 4]
+            .copy_from_slice(&(vert_count as u32).to_le_bytes());
+        assert!(GtaVehicleModel::from_binary("index", &bad_index).is_err());
+
+        // Non-finite vertex data.
+        let mut nan_vertex = valid.clone();
+        nan_vertex[44..48].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(GtaVehicleModel::from_binary("nan", &nan_vertex).is_err());
+
+        // The intact file still round-trips.
+        assert!(GtaVehicleModel::from_binary("ok", &valid).is_ok());
+    }
+
+    // --- QA-GTA-02: allocation caps ---------------------------------------
+
+    #[test]
+    fn geometry_counts_are_bounded_by_the_image() {
+        // A small image whose geometry claims a huge index buffer count.
+        let mut bytes = vec![0u8; 0x4000];
+        put_ptr(&mut bytes, 0x100 + 0x18, 0x200);
+        put_ptr(&mut bytes, 0x100 + 0x38, 0x300);
+        put_u32(&mut bytes, 0x200 + 0x18, 1); // one vertex
+        put_u16(&mut bytes, 0x200 + 0x08, 20); // stride
+        put_u32(&mut bytes, 0x300 + 0x08, u32::MAX); // enormous index count
+        let image = test_rage_image(bytes);
+        assert!(!geometry_counts_fit(&image, 0x100));
+
+        // A plausible vertex count that cannot fit the image is also rejected.
+        let mut bytes = vec![0u8; 0x4000];
+        put_ptr(&mut bytes, 0x100 + 0x18, 0x200);
+        put_ptr(&mut bytes, 0x100 + 0x38, 0x300);
+        put_u32(&mut bytes, 0x200 + 0x18, 3_999_999);
+        put_u16(&mut bytes, 0x200 + 0x08, 60);
+        put_u32(&mut bytes, 0x300 + 0x08, 3);
+        let image = test_rage_image(bytes);
+        assert!(!geometry_counts_fit(&image, 0x100));
+
+        // Counts that fit the image are accepted.
+        let mut bytes = vec![0u8; 0x4000];
+        put_ptr(&mut bytes, 0x100 + 0x18, 0x200);
+        put_ptr(&mut bytes, 0x100 + 0x38, 0x300);
+        put_u32(&mut bytes, 0x200 + 0x18, 16);
+        put_u16(&mut bytes, 0x200 + 0x08, 20);
+        put_u32(&mut bytes, 0x300 + 0x08, 48);
+        let image = test_rage_image(bytes);
+        assert!(geometry_counts_fit(&image, 0x100));
+    }
+
+    // --- QA-GTA-03: NaN bone quaternions ----------------------------------
+
+    #[test]
+    fn nan_bone_rotation_is_rejected_and_never_reaches_json() {
+        let mut image = synthetic_vehicle_fragment();
+        put_f32(&mut image.image, 0x2000 + 0x50 + 0x40, f32::NAN);
+        assert!(recover_vehicle_bones(&image).is_empty());
+        assert_eq!(
+            GtaVehicle::from_fragment("nan", &image, 3).unwrap_err(),
+            GtaVehicleError::NoSkeleton
+        );
+        assert_eq!(json_number(f32::NAN), "0");
+        assert_eq!(json_number(f32::INFINITY), "0");
+        assert_eq!(json_number(1.5), "1.5");
+    }
+
+    // --- QA-GTA-04/05: bone-space math ------------------------------------
+
+    #[test]
+    fn non_identity_chassis_root_preserves_source_positions() {
+        let mut image = synthetic_vehicle_fragment();
+        let root = 0x2000usize;
+        put_f32(&mut image.image, root, 3.0);
+        put_f32(&mut image.image, root + 4, 1.0);
+        put_f32(&mut image.image, root + 8, -2.0);
+        let half = std::f32::consts::FRAC_PI_4; // half of a 90 degree Y rotation
+        put_f32(&mut image.image, root + 0x40, 0.0);
+        put_f32(&mut image.image, root + 0x44, half.sin());
+        put_f32(&mut image.image, root + 0x48, 0.0);
+        put_f32(&mut image.image, root + 0x4C, half.cos());
+
+        let vehicle = GtaVehicle::from_fragment("rotated", &image, 3).expect("assemble");
+        let chassis = vehicle.part("chassis").expect("chassis");
+        let wheel = vehicle.part("wheel_fl").expect("wheel");
+
+        let quad = [
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, 1.0),
+        ];
+        let wheel_source = [
+            Vec3::new(-0.9, 1.4, -0.3),
+            Vec3::new(-0.7, 1.4, -0.3),
+            Vec3::new(-0.8, 1.6, -0.3),
+        ];
+        let reassembled = |part: &GtaVehiclePart| -> Vec<Vec3> {
+            let matrix = part.transform.to_mat4();
+            part.vertices
+                .iter()
+                .map(|vertex| matrix.transform_point(vertex.position))
+                .collect()
+        };
+        for position in reassembled(chassis) {
+            assert!(
+                quad.iter().any(|expected| (position - *expected).length() < 1e-4),
+                "chassis vertex {position:?} does not reassemble"
+            );
+        }
+        for position in reassembled(wheel) {
+            assert!(
+                wheel_source
+                    .iter()
+                    .any(|expected| (position - *expected).length() < 1e-4),
+                "wheel vertex {position:?} does not reassemble"
+            );
+        }
+
+        // The wheel node sits on the axle, not displaced by the chassis root.
+        let chassis_world = Transform::new(
+            Vec3::new(3.0, 1.0, -2.0),
+            Quat::new(0.0, half.sin(), 0.0, half.cos()),
+            Vec3::ONE,
+        );
+        let expected_axle = chassis_world
+            .compose(&Transform::new(
+                Vec3::new(-0.8, 1.5, -0.3),
+                Quat::IDENTITY,
+                Vec3::ONE,
+            ))
+            .position;
+        assert!(
+            (wheel.transform.position - expected_axle).length() < 1e-4,
+            "wheel origin {:?} is not the axle {:?}",
+            wheel.transform.position,
+            expected_axle
+        );
+        // Reassembly under the rotated root is rigid: pairwise vertex
+        // distances are preserved, so the wheel cannot be sheared by the
+        // chassis factor.
+        let world: Vec<Vec3> = wheel
+            .vertices
+            .iter()
+            .map(|vertex| wheel.transform.to_mat4().transform_point(vertex.position))
+            .collect();
+        assert_eq!(world.len(), 3);
+        let mut source_distances = [
+            (wheel_source[0] - wheel_source[1]).length(),
+            (wheel_source[1] - wheel_source[2]).length(),
+            (wheel_source[0] - wheel_source[2]).length(),
+        ];
+        source_distances.sort_by(f32::total_cmp);
+        let mut world_distances = [
+            (world[0] - world[1]).length(),
+            (world[1] - world[2]).length(),
+            (world[0] - world[2]).length(),
+        ];
+        world_distances.sort_by(f32::total_cmp);
+        for (source, assembled) in source_distances.iter().zip(&world_distances) {
+            assert!((source - assembled).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn non_uniform_bone_scale_reassembles_and_zero_scale_is_rejected() {
+        let wheel_bone = 0x2000 + 0x50;
+        let mut image = synthetic_vehicle_fragment();
+        put_f32(&mut image.image, wheel_bone + 0x10, 2.0);
+        put_f32(&mut image.image, wheel_bone + 0x14, 0.5);
+        let vehicle = GtaVehicle::from_fragment("scaled", &image, 3).expect("assemble");
+        let wheel = vehicle.part("wheel_fl").expect("wheel");
+        let matrix = wheel.transform.to_mat4();
+        let source = [
+            Vec3::new(-0.9, 1.4, -0.3),
+            Vec3::new(-0.7, 1.4, -0.3),
+            Vec3::new(-0.8, 1.6, -0.3),
+        ];
+        for vertex in &wheel.vertices {
+            let position = matrix.transform_point(vertex.position);
+            assert!(
+                source.iter().any(|expected| (position - *expected).length() < 1e-3),
+                "{position:?} does not reassemble under non-uniform scale"
+            );
+            assert!((vertex.normal.length() - 1.0).abs() < 1e-3);
+        }
+
+        // A zero axis is rejected instead of flattening the part.
+        let mut zero = synthetic_vehicle_fragment();
+        put_f32(&mut zero.image, wheel_bone + 0x10, 0.0);
+        assert_eq!(
+            GtaVehicle::from_fragment("zero", &zero, 3).unwrap_err(),
+            GtaVehicleError::NoSkeleton
+        );
+    }
+
+    // --- QA-GTA-06: LOD slot identity -------------------------------------
+
+    /// Adds a second drawable that only provides LOD slot 2.
+    fn add_secondary_drawable(image: &mut RageImage) {
+        let bytes = &mut image.image;
+        let base = 0x2200usize;
+        put_f32(bytes, base + 0x18, 0.0);
+        put_f32(bytes, base + 0x1C, 0.0);
+        put_f32(bytes, base + 0x20, 0.5);
+        put_f32(bytes, base + 0x24, 2.0);
+        put_f32(bytes, base + 0x28, -1.0);
+        put_f32(bytes, base + 0x2C, -2.0);
+        put_f32(bytes, base + 0x30, -0.5);
+        put_u32(bytes, base + 0x34, 0x7F80_0001);
+        put_f32(bytes, base + 0x38, 1.0);
+        put_f32(bytes, base + 0x3C, 2.0);
+        put_f32(bytes, base + 0x40, 1.5);
+        put_u32(bytes, base + 0x44, 0x7F80_0001);
+        put_ptr(bytes, base + 0x08, 0x200);
+        put_ptr(bytes, base + 0x58, 0x2400); // only LOD slot 2
+
+        write_model_list(bytes, 0x2400, 0x2410, 1);
+        put_ptr(bytes, 0x2410, 0x2420);
+        write_model(bytes, 0x2420, 0x2480, &[0]);
+        put_ptr(bytes, 0x2480, 0x900); // existing LOD1 quad, two triangles
+    }
+
+    #[test]
+    fn lod_slots_keep_identity_across_drawables() {
+        let base_image = synthetic_vehicle_fragment();
+        let base = GtaVehicle::from_fragment("base", &base_image, 100_000).unwrap();
+        let mut image = synthetic_vehicle_fragment();
+        add_secondary_drawable(&mut image);
+        let merged = GtaVehicle::from_fragment("merged", &image, 100_000).unwrap();
+        assert_eq!(merged.lod_triangle_counts.len(), 3);
+        assert_eq!(merged.lod_triangle_counts[0], base.lod_triangle_counts[0]);
+        assert_eq!(merged.lod_triangle_counts[1], base.lod_triangle_counts[1]);
+        assert_eq!(
+            merged.lod_triangle_counts[2],
+            base.lod_triangle_counts[2] + 2,
+            "a slot-2-only drawable must merge into LOD 2 (base {:?}, merged {:?})",
+            base.lod_triangle_counts,
+            merged.lod_triangle_counts
+        );
+    }
+
+    #[test]
+    fn scanned_drawables_must_overlap_the_primary() {
+        let base_image = synthetic_vehicle_fragment();
+        let base = GtaVehicle::from_fragment("base", &base_image, 100_000).unwrap();
+        let mut image = synthetic_vehicle_fragment();
+        add_secondary_drawable(&mut image);
+        // Move the secondary drawable's bounding box far outside the primary.
+        let secondary = 0x2200usize;
+        for (slot, value) in [
+            (0x28, 100.0f32),
+            (0x2C, 100.0),
+            (0x30, 100.0),
+            (0x38, 101.0),
+            (0x3C, 101.0),
+            (0x40, 101.0),
+        ] {
+            put_f32(&mut image.image, secondary + slot, value);
+        }
+        let vehicle = GtaVehicle::from_fragment("phantom", &image, 100_000).unwrap();
+        assert_eq!(
+            vehicle.lod_triangle_counts, base.lod_triangle_counts,
+            "a drawable outside the primary bounds must not be merged"
+        );
+    }
+
+    // --- QA-GTA-07: LOD fallback order and effective counts ----------------
+
+    #[test]
+    fn lod_fallback_prefers_budget_order_and_counts_usable_triangles() {
+        // Budget 50 selects LOD 2; when it fails to assemble the retry must
+        // not jump to the 1000-triangle LOD 0.
+        assert_eq!(GtaVehicle::select_lod(&[1000, 100, 10], 50), 2);
+        let order = lod_preference_order(&[1000, 100, 10], 50, 2);
+        assert_eq!(order, vec![2, 1, 0]);
+        assert_eq!(order[0], 2);
+
+        // Counts ignore out-of-range and degenerate triangles.
+        let vertices = vec![RageVertex::default(); 3];
+        let geometry = RageGeometry {
+            lod_index: 0,
+            geometry_index: 0,
+            declaration: crate::rage::VertexDeclaration::gta_v1(),
+            vertices,
+            indices: vec![0, 1, 2, 0, 1, 9, 0, 0, 2],
+        };
+        assert_eq!(valid_triangle_count(&geometry), 1);
+    }
+
+    // --- QA-GTA-08: pointer holes ------------------------------------------
+
+    #[test]
+    fn null_pointer_holes_do_not_truncate_a_lod() {
+        let mut image = synthetic_vehicle_fragment();
+        // Model array: a null model in front of the real one.
+        put_u16(&mut image.image, 0x400 + 8, 2);
+        put_u16(&mut image.image, 0x400 + 10, 2);
+        put_u64(&mut image.image, 0x500, 0);
+        put_ptr(&mut image.image, 0x508, 0x600);
+        // Geometry list: a null geometry between the chassis and the wheel.
+        put_ptr(&mut image.image, 0x600 + 0x08, 0x7B0);
+        put_u16(&mut image.image, 0x600 + 0x10, 3);
+        put_u16(&mut image.image, 0x600 + 0x12, 3);
+        put_ptr(&mut image.image, 0x7B0, 0x800);
+        put_u64(&mut image.image, 0x7B8, 0);
+        put_ptr(&mut image.image, 0x7C0, 0x880);
+        put_u16(&mut image.image, 0x634, 0);
+
+        let vehicle = GtaVehicle::from_fragment("holes", &image, 3).expect("assemble");
+        assert!(vehicle.part("chassis").is_some());
+        assert!(vehicle.part("wheel_fl").is_some());
+    }
+
+    // --- QA-GTA-09: shader index bounds ------------------------------------
+
+    #[test]
+    fn shader_indices_outside_the_merged_table_are_dropped() {
+        let mut image = synthetic_vehicle_fragment();
+        put_u16(&mut image.image, 0x630, 99); // chassis geometry shader index
+        let vehicle = GtaVehicle::from_fragment("bogus", &image, 3).unwrap();
+        let chassis = vehicle.part("chassis").unwrap();
+        assert_eq!(chassis.material.shader_index, None);
+        assert_eq!(chassis.material.shader_name, None);
+        // The wheel keeps its valid shader.
+        assert_eq!(
+            vehicle.part("wheel_fl").unwrap().material.shader_name,
+            Some("vehicle_tire")
+        );
+    }
+
+    // --- QA-GTA-10: texture provenance ------------------------------------
+
+    fn named_texture(name: &str) -> crate::rage::RageTexture {
+        crate::rage::RageTexture {
+            name: Some(name.to_string()),
+            width: 4,
+            height: 4,
+            levels: 1,
+            stride: 16,
+            format: 0,
+            data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn texture_binding_keeps_token_matches_and_never_promotes_normal_maps() {
+        // A token-matched diffuse with only a normal map must not be replaced
+        // by an unrelated complete set.
+        let dictionary = RageTextureDictionary {
+            textures: vec![
+                named_texture("paint"),
+                named_texture("paint_n"),
+                named_texture("snow"),
+                named_texture("snow_n"),
+                named_texture("snow_s"),
+            ],
+        };
+        let (diffuse, normal, specular) =
+            bind_vehicle_textures(&dictionary, &GtaVehiclePartKind::Chassis, None);
+        assert_eq!(diffuse.as_deref(), Some("paint"));
+        assert_eq!(normal.as_deref(), Some("paint_n"));
+        assert_eq!(specular, None);
+
+        // A lone normal map is neither promoted to diffuse nor cross-assigned.
+        let dictionary = RageTextureDictionary {
+            textures: vec![named_texture("tyre_n")],
+        };
+        let (diffuse, normal, specular) = bind_vehicle_textures(
+            &dictionary,
+            &GtaVehiclePartKind::Wheel(GtaWheelCorner::FrontLeft),
+            Some("wheel_lf"),
+        );
+        assert_eq!(diffuse, None);
+        assert_eq!(normal, None);
+        assert_eq!(specular, None);
+    }
+
+    // --- QA-GTA-11/12: discovery + GLB conformance ------------------------
+
+    #[test]
+    fn glb_chunks_are_padded_and_names_escaped() {
+        let mut legacy = GtaAssetPipeline::get_adder_model();
+        legacy.name = "car\"\\name".to_string();
+        let glb = legacy.to_glb();
+        let (_, chunks) = crate::glb::read_glb_chunks(&glb).expect("legacy GLB chunks");
+        for chunk in &chunks {
+            assert_eq!(
+                chunk.length % 4,
+                0,
+                "chunkLength must include padding (got {})",
+                chunk.length
+            );
+        }
+        let loaded = load_glb(&glb).expect("legacy GLB parses");
+        assert_eq!(
+            loaded.document.nodes[0].name.as_deref(),
+            Some("car\"\\name")
+        );
+
+        let image = synthetic_vehicle_fragment();
+        let vehicle = GtaVehicle::from_fragment("glb", &image, 3).unwrap();
+        let glb = vehicle.to_glb();
+        let (_, chunks) = crate::glb::read_glb_chunks(&glb).expect("vehicle GLB chunks");
+        assert!(!chunks.is_empty());
+        for chunk in &chunks {
+            assert_eq!(chunk.length % 4, 0);
+        }
+        assert!(load_glb(&glb).is_ok());
+    }
+
+    // --- QA-GTA-13: splitting edges ---------------------------------------
+
+    #[test]
+    fn degenerate_and_non_finite_triangles_are_dropped() {
+        // Wheel triangle with a repeated index.
+        let mut image = synthetic_vehicle_fragment();
+        put_u16(&mut image.image, 0x1C40, 0);
+        put_u16(&mut image.image, 0x1C42, 0);
+        let vehicle = GtaVehicle::from_fragment("degenerate", &image, 3).unwrap();
+        assert!(vehicle.missing_parts.contains(&"wheel_fl".to_string()));
+        assert_eq!(vehicle.lod_triangle_counts[0], 2);
+
+        // Wheel vertex with a NaN position.
+        let mut image = synthetic_vehicle_fragment();
+        put_f32(&mut image.image, 0x1880, f32::NAN);
+        let vehicle = GtaVehicle::from_fragment("nan-vertex", &image, 3).unwrap();
+        assert!(vehicle.missing_parts.contains(&"wheel_fl".to_string()));
+    }
+
+    #[test]
+    fn vehicle_assembly_is_deterministic() {
+        let image = synthetic_vehicle_fragment();
+        let first = GtaVehicle::from_fragment("det", &image, 3).unwrap();
+        let second = GtaVehicle::from_fragment("det", &image, 3).unwrap();
+        assert_eq!(first.to_glb(), second.to_glb());
+        assert_eq!(first.to_binary(), second.to_binary());
     }
 
     #[test]
