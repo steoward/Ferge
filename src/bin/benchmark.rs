@@ -1167,6 +1167,20 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
         "GPU lighting diverges from the software reference: MAE {mae:.4}"
     );
 
+    // -- TAA-enabled parity variant (jitter + history accumulation) ---------
+    // Runs on the same scene and software reference before any later probe
+    // mutates them, and leaves TAA disabled again.
+    check_taa_parity(
+        &gpu,
+        &objects,
+        &view,
+        &projection,
+        &lighting,
+        &reference,
+        &software,
+        &software_depth,
+    );
+
     // -- Cube face depth cross-check (point shadows enabled just for this probe) --
     {
         let mut shadowed_lights = point_lights;
@@ -1228,6 +1242,233 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
     // Each scene isolates one feature the base cube grid never exercises and
     // asserts the same coverage/p95/edge/MAE checks independently.
     check_focused_scenes(&gpu);
+}
+
+/// Largest per-component absolute difference between two readbacks.
+fn max_abs_difference(a: &[Vec4], b: &[Vec4]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| {
+            (p.x - q.x)
+                .abs()
+                .max((p.y - q.y).abs())
+                .max((p.z - q.z).abs())
+                .max((p.w - q.w).abs())
+        })
+        .fold(0.0f32, f32::max)
+}
+
+/// Mean absolute RGB difference between two readbacks.
+fn mean_abs_difference(a: &[Vec4], b: &[Vec4]) -> f64 {
+    let total: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(p, q)| {
+            ((p.x - q.x).abs() + (p.y - q.y).abs() + (p.z - q.z).abs()) as f64 / 3.0
+        })
+        .sum();
+    total / a.len().max(1) as f64
+}
+
+/// Pixels with any non-finite component (NaN or Inf), including alpha.
+fn non_finite_pixels(buffer: &[Vec4]) -> usize {
+    buffer
+        .iter()
+        .filter(|p| {
+            !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && p.w.is_finite())
+        })
+        .count()
+}
+
+/// TAA-enabled parity variant for the base scene.
+///
+/// Enables TAA, drives a moving camera through several frames so the Halton
+/// jitter and history reprojection are exercised, then asserts that the first
+/// enabled frame equals the lighting buffer, that a static camera converges to
+/// a stable image, that no non-finite pixel survives any resolve, and that an
+/// explicit [`GpuDeferred::reset_taa_history`] and an automatic camera cut both
+/// drop the history. Finally it re-checks the GPU/software MAE bound on the
+/// converged image and disables TAA again so later scenes stay unjittered.
+fn check_taa_parity(
+    gpu: &GpuDeferred,
+    objects: &[GpuObject<'_>],
+    view: &Mat4,
+    projection: &Mat4,
+    lighting: &GpuLighting<'_>,
+    reference: &DeferredRenderer,
+    software: &[Vec4],
+    software_depth: &[f32],
+) {
+    println!("\n  -- TAA-enabled parity variant --");
+    assert!(
+        !gpu.taa_enabled(),
+        "TAA must be off when the parity variant starts"
+    );
+    gpu.set_taa_enabled(true);
+    assert!(
+        gpu.taa_enabled(),
+        "TAA history targets could not be allocated"
+    );
+
+    let base_eye = lighting.eye;
+    let render_at = |eye: Vec3| {
+        let frame_view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let frame_lighting = GpuLighting { eye, ..*lighting };
+        gpu.render(objects, &frame_view, projection, &frame_lighting);
+        gpu.finish();
+    };
+    let resolved = || {
+        gpu.read_taa_resolved()
+            .expect("TAA targets are allocated after the first enable")
+    };
+    let mut non_finite = 0usize;
+
+    // (b) The first enabled frame resolves at weight zero: it must equal the
+    // lighting buffer up to half-float quantization.
+    render_at(base_eye);
+    let first = resolved();
+    non_finite += non_finite_pixels(&first);
+    let first_lighting = gpu.read_lighting();
+    let first_max = max_abs_difference(&first, &first_lighting);
+    println!("  [TAA] first enabled frame vs lighting: max diff {first_max:.6}");
+    assert!(
+        first_max < 1.0e-3,
+        "first TAA frame must equal the lighting buffer: max diff {first_max:.6}"
+    );
+
+    // Moving camera: small steps stay below the cut threshold, so each frame
+    // reprojects history instead of dropping it while the jitter changes phase.
+    let mut previous_view = Mat4::look_at(base_eye, Vec3::ZERO, Vec3::UP);
+    let mut motion_history_max = 0.0f32;
+    for frame in 0..8u32 {
+        let angle = (frame as f32 - 3.5) * 0.02;
+        let eye = Vec3::new(
+            base_eye.x + angle * base_eye.z,
+            base_eye.y + (frame as f32 * 0.7).sin() * 0.15,
+            base_eye.z,
+        );
+        let moved_view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        assert!(
+            !ow_render::gpu_deferred::camera_cut(
+                &previous_view,
+                projection,
+                &moved_view,
+                projection
+            ),
+            "moving-camera step {frame} must not count as a camera cut"
+        );
+        previous_view = moved_view;
+        render_at(eye);
+        let frame_resolved = resolved();
+        non_finite += non_finite_pixels(&frame_resolved);
+        let frame_lighting = gpu.read_lighting();
+        motion_history_max =
+            motion_history_max.max(max_abs_difference(&frame_resolved, &frame_lighting));
+    }
+    println!(
+        "  [TAA] moving-camera history blend vs single frame: max diff {motion_history_max:.6}"
+    );
+    assert!(
+        motion_history_max > 1.0e-3,
+        "moving camera never blended history into the resolved frame: max diff {motion_history_max:.6}"
+    );
+
+    // (a) Static camera: the accumulation must settle.
+    for _ in 0..24 {
+        render_at(base_eye);
+    }
+    let settled = resolved();
+    render_at(base_eye);
+    let converged = resolved();
+    non_finite += non_finite_pixels(&converged);
+    let convergence_mean = mean_abs_difference(&settled, &converged);
+    let convergence_max = max_abs_difference(&settled, &converged);
+    println!(
+        "  [TAA] static-camera convergence: mean diff {convergence_mean:.6} | max diff {convergence_max:.6}"
+    );
+    assert!(
+        convergence_mean < 0.01,
+        "static TAA never converged: mean diff {convergence_mean:.6}"
+    );
+
+    // The settled image must differ from any single jittered frame, i.e. the
+    // result really is an accumulation and not the last frame passed through.
+    let single = gpu.read_lighting();
+    let accumulation = max_abs_difference(&converged, &single);
+    println!("  [TAA] settled vs single jittered frame: max diff {accumulation:.6}");
+    assert!(
+        accumulation > 1.0e-3,
+        "TAA output equals a single frame, so nothing accumulated: max diff {accumulation:.6}"
+    );
+
+    // (d) Explicit history reset: the next frame resolves at weight zero.
+    gpu.reset_taa_history();
+    render_at(base_eye);
+    let reset_frame = resolved();
+    non_finite += non_finite_pixels(&reset_frame);
+    let reset_lighting = gpu.read_lighting();
+    let reset_max = max_abs_difference(&reset_frame, &reset_lighting);
+    println!("  [TAA] reset_taa_history frame vs lighting: max diff {reset_max:.6}");
+    assert!(
+        reset_max < 1.0e-3,
+        "reset_taa_history must drop all history: max diff {reset_max:.6}"
+    );
+
+    // (d) Camera cut: a teleport is detected inside render() and drops history.
+    render_at(base_eye);
+    let cut_eye = Vec3::new(30.0, 8.0, 12.0);
+    let cut_view = Mat4::look_at(cut_eye, Vec3::ZERO, Vec3::UP);
+    assert!(
+        ow_render::gpu_deferred::camera_cut(view, projection, &cut_view, projection),
+        "the camera-cut variant must actually be a cut"
+    );
+    render_at(cut_eye);
+    let cut_frame = resolved();
+    non_finite += non_finite_pixels(&cut_frame);
+    let cut_lighting = gpu.read_lighting();
+    let cut_max = max_abs_difference(&cut_frame, &cut_lighting);
+    println!("  [TAA] camera-cut frame vs lighting: max diff {cut_max:.6}");
+    assert!(
+        cut_max < 1.0e-3,
+        "a camera cut must not blend stale history: max diff {cut_max:.6}"
+    );
+
+    // (c) No non-finite pixel may survive the resolve.
+    println!("  [TAA] non-finite pixels in every resolved readback: {non_finite}");
+    assert_eq!(
+        non_finite, 0,
+        "resolved TAA output contains non-finite pixels"
+    );
+
+    // Parity against the software reference once the static camera has
+    // converged again (the cut above restarted the accumulation).
+    for _ in 0..32 {
+        render_at(base_eye);
+    }
+    let resolved_final = resolved();
+    let metrics = parity_metrics(
+        "TAA resolved",
+        gpu,
+        reference,
+        &resolved_final,
+        software,
+        software_depth,
+    );
+    println!(
+        "  [TAA] resolved parity MAE {:.4} (threshold 0.02) | p95 {:.4} | interior MAE {:.4} | edge MAE {:.4}",
+        metrics.mae, metrics.p95, metrics.interior_mae, metrics.edge_mae
+    );
+    assert!(
+        metrics.mae < 0.02,
+        "TAA-resolved lighting diverges from the software reference: MAE {:.4}",
+        metrics.mae
+    );
+
+    gpu.set_taa_enabled(false);
+    assert!(
+        !gpu.taa_enabled(),
+        "TAA must be off again for the remaining scenes"
+    );
 }
 
 /// Readback probe for the point-shadow cube orientation.
