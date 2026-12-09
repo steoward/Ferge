@@ -6,16 +6,46 @@
 //! cutting, supports per-cell traversal cost, and pulls the resulting cell
 //! corridor into a short list of line-of-sight waypoints.
 //!
+//! Beyond the basics the module supports:
+//!
+//! * **Bounded smoothing** - string pulling stops after a fixed number of
+//!   line-of-sight probes per anchor, which keeps the worst case linear in the
+//!   corridor length. Normal corridors are shorter than the cap and smooth
+//!   exactly as before.
+//! * **Off-mesh links** - [`NavGrid::add_portal`] connects walkable cells that
+//!   are separated by walls (doors, stairs, lifts) with an explicit traversal
+//!   cost that A* consumes like any other edge.
+//! * **Hierarchical search** - on large grids a coarse 8x8-cell cluster graph is
+//!   built (and cached in [`NavScratch`]) to supply an admissible, consistent
+//!   lower-bound heuristic. A* remains exact; small grids and grids with
+//!   portals use the plain heuristic.
+//! * **Reusable scratch** - the convenience wrappers ([`NavGrid::find_path`],
+//!   [`NavGrid::find_path_cells`]) share a thread-local [`NavScratch`], so
+//!   repeated queries do not reallocate the full-grid arrays.
+//!
 //! Coordinates are XZ-plane cells; `Vec3::y` is carried through from the grid
 //! origin so callers can attach a ground height.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use ow_math::Vec3;
 
 const SQRT2: f32 = std::f32::consts::SQRT_2;
 const DIAGONAL_COST: f32 = SQRT2;
+
+/// Maximum number of line-of-sight probes per smoothing anchor. Bounding this
+/// keeps string pulling O(n) in the worst case; corridors shorter than the cap
+/// smooth exactly like an unbounded pass.
+const SMOOTH_PROBE_CAP: usize = 64;
+
+/// Side length (in cells) of a hierarchy cluster.
+const CLUSTER_SIZE: usize = 8;
+
+/// Grids at least this large use the hierarchical heuristic.
+const HIERARCHY_MIN_CELLS: usize = 64 * 64;
 
 /// Eight-connected neighbour offsets, orthogonals first for determinism.
 const NEIGHBOURS: [(isize, isize, bool); 8] = [
@@ -29,7 +59,17 @@ const NEIGHBOURS: [(isize, isize, bool); 8] = [
     (-1, -1, true),
 ];
 
-/// A walkable-cell grid with traversal costs.
+/// Monotonic stamp so cached cluster graphs in a [`NavScratch`] can be keyed to
+/// an exact grid state, even across clones and reused scratch objects.
+static NEXT_GRID_VERSION: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Shared scratch for the convenience wrappers. One per thread keeps
+    /// repeated queries allocation-free without forcing callers to pass state.
+    static NAV_SCRATCH: RefCell<NavScratch> = RefCell::new(NavScratch::default());
+}
+
+/// A walkable-cell grid with traversal costs and off-mesh links.
 #[derive(Clone, Debug)]
 pub struct NavGrid {
     width: usize,
@@ -38,6 +78,17 @@ pub struct NavGrid {
     origin: Vec3,
     blocked: Vec<bool>,
     cost: Vec<f32>,
+    /// Directed off-mesh links keyed by source cell index.
+    portals: HashMap<usize, Vec<PortalLink>>,
+    /// Changes whenever anything that affects pathfinding changes.
+    version: u64,
+}
+
+/// A directed off-mesh link.
+#[derive(Clone, Copy, Debug)]
+struct PortalLink {
+    to: usize,
+    cost: f32,
 }
 
 impl NavGrid {
@@ -58,6 +109,8 @@ impl NavGrid {
             origin,
             blocked: vec![false; count],
             cost: vec![1.0; count],
+            portals: HashMap::new(),
+            version: NEXT_GRID_VERSION.fetch_add(1, AtomicOrdering::Relaxed),
         }
     }
 
@@ -100,6 +153,10 @@ impl NavGrid {
         z * self.width + x
     }
 
+    fn touch(&mut self) {
+        self.version = NEXT_GRID_VERSION.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
     pub fn in_bounds(&self, x: usize, z: usize) -> bool {
         x < self.width && z < self.height
     }
@@ -115,7 +172,10 @@ impl NavGrid {
     pub fn set_blocked(&mut self, x: usize, z: usize, blocked: bool) {
         if self.in_bounds(x, z) {
             let i = self.index(x, z);
-            self.blocked[i] = blocked;
+            if self.blocked[i] != blocked {
+                self.blocked[i] = blocked;
+                self.touch();
+            }
         }
     }
 
@@ -124,7 +184,15 @@ impl NavGrid {
     pub fn set_cost(&mut self, x: usize, z: usize, cost: f32) {
         if self.in_bounds(x, z) {
             let i = self.index(x, z);
-            self.cost[i] = if cost.is_finite() { cost.clamp(1.0, 8.0) } else { 1.0 };
+            let cost = if cost.is_finite() {
+                cost.clamp(1.0, 8.0)
+            } else {
+                1.0
+            };
+            if self.cost[i] != cost {
+                self.cost[i] = cost;
+                self.touch();
+            }
         }
     }
 
@@ -191,11 +259,84 @@ impl NavGrid {
         None
     }
 
+    // ---------------------------------------------------------------------
+    // Off-mesh links (portals)
+    // ---------------------------------------------------------------------
+
+    /// Adds a bidirectional off-mesh link between two walkable cells, for
+    /// example the two sides of a door or the bottom and top of a staircase.
+    ///
+    /// `cost` is the traversal cost in world units. It is clamped to at least
+    /// the octile distance between the cells so A*'s heuristic stays
+    /// consistent and the search stays optimal. Invalid endpoints (out of
+    /// bounds, blocked, or identical) are ignored.
+    pub fn add_portal(&mut self, from: (usize, usize), to: (usize, usize), cost: f32) {
+        let Some(cost) = self.portal_cost(from, to, cost) else {
+            return;
+        };
+        self.insert_portal(from, to, cost);
+        self.insert_portal(to, from, cost);
+        self.touch();
+    }
+
+    /// Adds a single-direction off-mesh link (a drop-down ledge, for example).
+    pub fn add_portal_one_way(&mut self, from: (usize, usize), to: (usize, usize), cost: f32) {
+        let Some(cost) = self.portal_cost(from, to, cost) else {
+            return;
+        };
+        self.insert_portal(from, to, cost);
+        self.touch();
+    }
+
+    /// Removes every off-mesh link.
+    pub fn clear_portals(&mut self) {
+        if !self.portals.is_empty() {
+            self.portals.clear();
+            self.touch();
+        }
+    }
+
+    /// Number of directed off-mesh links currently registered.
+    pub fn portal_count(&self) -> usize {
+        self.portals.values().map(Vec::len).sum()
+    }
+
+    fn portal_cost(&self, from: (usize, usize), to: (usize, usize), cost: f32) -> Option<f32> {
+        if from == to
+            || !self.is_walkable(from.0, from.1)
+            || !self.is_walkable(to.0, to.1)
+        {
+            return None;
+        }
+        let min_cost = self.heuristic(from.0, from.1, to.0, to.1);
+        let cost = if cost.is_finite() && cost > 0.0 {
+            cost.max(min_cost)
+        } else {
+            min_cost.max(self.cell_size)
+        };
+        Some(cost)
+    }
+
+    fn insert_portal(&mut self, from: (usize, usize), to: (usize, usize), cost: f32) {
+        let from_i = self.index(from.0, from.1);
+        let to_i = self.index(to.0, to.1);
+        let links = self.portals.entry(from_i).or_default();
+        if let Some(link) = links.iter_mut().find(|link| link.to == to_i) {
+            link.cost = link.cost.min(cost);
+        } else {
+            links.push(PortalLink { to: to_i, cost });
+            links.sort_by_key(|link| link.to);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Pathfinding entry points
+    // ---------------------------------------------------------------------
+
     /// Plans a path between two world positions. Blocked endpoints are
-    /// snapped up to four cells away.
+    /// snapped up to four cells away. Uses the thread-local scratch.
     pub fn find_path(&self, start: Vec3, goal: Vec3) -> Option<NavPath> {
-        let mut scratch = NavScratch::default();
-        self.find_path_with(start, goal, &mut scratch)
+        NAV_SCRATCH.with(|scratch| self.find_path_with(start, goal, &mut scratch.borrow_mut()))
     }
 
     /// [`Self::find_path`] reusing caller-owned scratch buffers, so repeated
@@ -229,14 +370,16 @@ impl NavGrid {
         Some(path)
     }
 
-    /// A* over cells, returning the smoothed corridor.
+    /// A* over cells, returning the smoothed corridor. Uses the thread-local
+    /// scratch.
     pub fn find_path_cells(
         &self,
         start: (usize, usize),
         goal: (usize, usize),
     ) -> Option<NavPath> {
-        let mut scratch = NavScratch::default();
-        self.find_path_cells_with(start, goal, &mut scratch)
+        NAV_SCRATCH.with(|scratch| {
+            self.find_path_cells_with(start, goal, &mut scratch.borrow_mut())
+        })
     }
 
     /// A* over cells with reusable scratch storage.
@@ -246,25 +389,58 @@ impl NavGrid {
         goal: (usize, usize),
         scratch: &mut NavScratch,
     ) -> Option<NavPath> {
+        self.find_path_cells_impl(start, goal, scratch, self.use_hierarchy())
+    }
+
+    /// Large grids without portals use the cluster heuristic. Portals bypass
+    /// the hierarchy because the coarse graph does not model them.
+    fn use_hierarchy(&self) -> bool {
+        self.portals.is_empty() && self.cell_count() >= HIERARCHY_MIN_CELLS
+    }
+
+    fn find_path_cells_impl(
+        &self,
+        start: (usize, usize),
+        goal: (usize, usize),
+        scratch: &mut NavScratch,
+        hierarchical: bool,
+    ) -> Option<NavPath> {
         if !self.is_walkable(start.0, start.1) || !self.is_walkable(goal.0, goal.1) {
             return None;
         }
         let start_i = self.index(start.0, start.1);
         let goal_i = self.index(goal.0, goal.1);
         let generation = scratch.begin(self.cell_count());
+
+        let mut hierarchical = hierarchical;
+        if hierarchical {
+            self.prepare_cluster_heuristic(goal, scratch);
+            // If the coarse graph cannot see the start cluster, fall back
+            // instead of trusting an infinite heuristic.
+            if !scratch.cluster_dist[self.cluster_index(start.0, start.1)].is_finite() {
+                hierarchical = false;
+            }
+        }
+
         let NavScratch {
             g,
             came,
             seen,
             closed,
             heap,
+            cluster_dist,
             ..
         } = scratch;
+        let cluster_h: Option<&[f32]> = if hierarchical {
+            Some(cluster_dist.as_slice())
+        } else {
+            None
+        };
 
         g[start_i] = 0.0;
         seen[start_i] = generation;
         heap.push(Open {
-            f: self.heuristic(start.0, start.1, goal.0, goal.1),
+            f: self.heuristic_with(start.0, start.1, goal.0, goal.1, cluster_h),
             index: start_i,
         });
 
@@ -273,8 +449,9 @@ impl NavGrid {
                 continue;
             }
             if index == goal_i {
+                let cost = g[index];
                 let cells = self.reconstruct(came, start_i, goal_i);
-                return Some(self.build_path(&cells));
+                return Some(self.build_path(&cells, cost));
             }
             closed[index] = generation;
             let current_g = g[index];
@@ -310,8 +487,31 @@ impl NavGrid {
                     g[ni] = tentative;
                     came[ni] = index;
                     seen[ni] = generation;
-                    let f = tentative + self.heuristic(nx, nz, goal.0, goal.1);
+                    let f = tentative + self.heuristic_with(nx, nz, goal.0, goal.1, cluster_h);
                     heap.push(Open { f, index: ni });
+                }
+            }
+
+            // Off-mesh links are regular A* edges with an explicit cost.
+            if let Some(links) = self.portals.get(&index) {
+                for link in links {
+                    let (px, pz) = (link.to % self.width, link.to / self.width);
+                    if self.is_blocked(px, pz) {
+                        continue;
+                    }
+                    let tentative = current_g + link.cost;
+                    let known = seen[link.to] == generation;
+                    if !known || tentative + 1.0e-5 < g[link.to] {
+                        g[link.to] = tentative;
+                        came[link.to] = index;
+                        seen[link.to] = generation;
+                        let f = tentative
+                            + self.heuristic_with(px, pz, goal.0, goal.1, cluster_h);
+                        heap.push(Open {
+                            f,
+                            index: link.to,
+                        });
+                    }
                 }
             }
         }
@@ -323,6 +523,31 @@ impl NavGrid {
         let dz = (z as isize - gz as isize).unsigned_abs() as f32;
         let (max, min) = (dx.max(dz), dx.min(dz));
         (max + (SQRT2 - 1.0) * min) * self.cell_size
+    }
+
+    /// Octile heuristic, optionally raised by the admissible cluster-graph
+    /// distance. Taking the maximum of two consistent heuristics stays
+    /// consistent, so A* remains optimal.
+    fn heuristic_with(
+        &self,
+        x: usize,
+        z: usize,
+        gx: usize,
+        gz: usize,
+        cluster_h: Option<&[f32]>,
+    ) -> f32 {
+        let base = self.heuristic(x, z, gx, gz);
+        match cluster_h {
+            Some(h) => {
+                let d = h[self.cluster_index(x, z)];
+                if d.is_finite() {
+                    base.max(d)
+                } else {
+                    base
+                }
+            }
+            None => base,
+        }
     }
 
     fn reconstruct(&self, came: &[usize], start: usize, goal: usize) -> Vec<(usize, usize)> {
@@ -340,24 +565,168 @@ impl NavGrid {
         cells
     }
 
-    fn build_path(&self, cells: &[(usize, usize)]) -> NavPath {
+    // ---------------------------------------------------------------------
+    // Hierarchical (cluster) graph
+    // ---------------------------------------------------------------------
+
+    fn cluster_dims(&self) -> (usize, usize) {
+        (
+            self.width.div_ceil(CLUSTER_SIZE),
+            self.height.div_ceil(CLUSTER_SIZE),
+        )
+    }
+
+    fn cluster_index(&self, x: usize, z: usize) -> usize {
+        let (cw, _) = self.cluster_dims();
+        (z / CLUSTER_SIZE) * cw + x / CLUSTER_SIZE
+    }
+
+    /// Builds (or reuses) the coarse graph and runs Dijkstra from the goal
+    /// cluster. The resulting distances are a lower bound on remaining cost.
+    fn prepare_cluster_heuristic(&self, goal: (usize, usize), scratch: &mut NavScratch) {
+        let (cw, ch) = self.cluster_dims();
+        let count = cw * ch;
+        let key = (self.version, self.width, self.height);
+        if scratch.cluster_key != Some(key) {
+            self.rebuild_cluster_graph(scratch, count);
+            scratch.cluster_key = Some(key);
+        }
+
+        let NavScratch {
+            cluster_dist,
+            cluster_heap,
+            cluster_edges,
+            ..
+        } = scratch;
+
+        cluster_dist.clear();
+        cluster_dist.resize(count, f32::INFINITY);
+        cluster_heap.clear();
+
+        let goal_cluster = self.cluster_index(goal.0, goal.1);
+        cluster_dist[goal_cluster] = 0.0;
+        cluster_heap.push(Open {
+            f: 0.0,
+            index: goal_cluster,
+        });
+
+        while let Some(Open { f, index }) = cluster_heap.pop() {
+            if f > cluster_dist[index] {
+                continue;
+            }
+            for &(to, weight) in &cluster_edges[index] {
+                let to = to as usize;
+                let next = f + weight;
+                if next + 1.0e-6 < cluster_dist[to] {
+                    cluster_dist[to] = next;
+                    cluster_heap.push(Open {
+                        f: next,
+                        index: to,
+                    });
+                }
+            }
+        }
+    }
+
+    fn rebuild_cluster_graph(&self, scratch: &mut NavScratch, count: usize) {
+        for edges in &mut scratch.cluster_edges {
+            edges.clear();
+        }
+        scratch.cluster_edges.resize_with(count, Vec::new);
+
+        let mut push_edge = |from: usize, to: usize, cost: f32| {
+            let list = &mut scratch.cluster_edges[from];
+            if let Some(edge) = list.iter_mut().find(|(target, _)| *target == to as u32) {
+                edge.1 = edge.1.min(cost);
+            } else {
+                list.push((to as u32, cost));
+            }
+        };
+
+        for z in 0..self.height {
+            for x in 0..self.width {
+                if self.is_blocked(x, z) {
+                    continue;
+                }
+                let from = self.cluster_index(x, z);
+                for (dx, dz, diagonal) in NEIGHBOURS {
+                    let nx = x as isize + dx;
+                    let nz = z as isize + dz;
+                    if nx < 0 || nz < 0 {
+                        continue;
+                    }
+                    let (nx, nz) = (nx as usize, nz as usize);
+                    if self.is_blocked(nx, nz) {
+                        continue;
+                    }
+                    if diagonal {
+                        let sx = (x as isize + dx) as usize;
+                        let sz = z;
+                        let tx = x;
+                        let tz = (z as isize + dz) as usize;
+                        if self.is_blocked(sx, sz) || self.is_blocked(tx, tz) {
+                            continue;
+                        }
+                    }
+                    let to = self.cluster_index(nx, nz);
+                    if to == from {
+                        continue;
+                    }
+                    let step = if diagonal { DIAGONAL_COST } else { 1.0 }
+                        * self.cost[self.index(nx, nz)]
+                        * self.cell_size;
+                    // Symmetric minimum: the cheapest crossing in either
+                    // direction is still a lower bound for both directions.
+                    push_edge(from, to, step);
+                    push_edge(to, from, step);
+                }
+            }
+        }
+
+        for edges in &mut scratch.cluster_edges {
+            edges.sort_by_key(|&(target, _)| target);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Smoothing
+    // ---------------------------------------------------------------------
+
+    fn build_path(&self, cells: &[(usize, usize)], cost: f32) -> NavPath {
         if cells.is_empty() {
             return NavPath {
                 points: Vec::new(),
                 cells: Vec::new(),
                 length: 0.0,
+                cost,
             };
         }
-        let raw: Vec<Vec3> = cells.iter().map(|&(x, z)| self.world_of(x, z)).collect();
+        let keep = self.smooth_indices(cells, SMOOTH_PROBE_CAP);
+        let points: Vec<Vec3> = keep.iter().map(|&i| self.world_of(cells[i].0, cells[i].1)).collect();
+        let length = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        NavPath {
+            points,
+            cells: cells.to_vec(),
+            length,
+            cost,
+        }
+    }
 
-        // Greedy string pulling: from the anchor, keep the farthest cell that
-        // is still reachable in a straight walkable line.
+    /// Greedy string pulling. Each anchor performs at most `probe_cap`
+    /// line-of-sight probes, so total work is linear for a fixed cap. A cap of
+    /// [`usize::MAX`] is the original unbounded behaviour.
+    fn smooth_indices(&self, cells: &[(usize, usize)], probe_cap: usize) -> Vec<usize> {
+        if cells.is_empty() {
+            return Vec::new();
+        }
         let mut keep = vec![0usize];
         let mut anchor = 0usize;
         while anchor + 1 < cells.len() {
             let mut reach = anchor + 1;
             let mut probe = anchor + 2;
-            while probe < cells.len() {
+            let mut probes = 0usize;
+            while probe < cells.len() && probes < probe_cap {
+                probes += 1;
                 if self.line_walkable(cells[anchor], cells[probe]) {
                     reach = probe;
                     probe += 1;
@@ -368,14 +737,7 @@ impl NavGrid {
             keep.push(reach);
             anchor = reach;
         }
-
-        let points: Vec<Vec3> = keep.iter().map(|&i| raw[i]).collect();
-        let length = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
-        NavPath {
-            points,
-            cells: cells.to_vec(),
-            length,
-        }
+        keep
     }
 
     /// Supercover walk between two cell centres; a diagonal step also requires
@@ -427,6 +789,9 @@ pub struct NavPath {
     pub cells: Vec<(usize, usize)>,
     /// Total length of the smoothed polyline.
     pub length: f32,
+    /// Traversal cost accumulated by A*, including cell costs, diagonals and
+    /// off-mesh links.
+    pub cost: f32,
 }
 
 impl NavPath {
@@ -440,7 +805,8 @@ impl NavPath {
 }
 
 /// Reusable A* storage. One `NavScratch` per pathfinding agent or thread
-/// removes the per-query allocation of the cost/visited arrays.
+/// removes the per-query allocation of the cost/visited arrays and caches the
+/// coarse cluster graph between queries on an unchanged grid.
 #[derive(Default)]
 pub struct NavScratch {
     g: Vec<f32>,
@@ -449,6 +815,11 @@ pub struct NavScratch {
     closed: Vec<u32>,
     generation: u32,
     heap: BinaryHeap<Open>,
+    /// Grid state the cached cluster graph was built for.
+    cluster_key: Option<(u64, usize, usize)>,
+    cluster_edges: Vec<Vec<(u32, f32)>>,
+    cluster_dist: Vec<f32>,
+    cluster_heap: BinaryHeap<Open>,
 }
 
 impl NavScratch {
@@ -601,5 +972,171 @@ mod tests {
         assert!(!g.line_walkable((0, 1), (9, 1)));
         assert!(g.line_walkable((0, 0), (9, 0)));
     }
-}
 
+    // -----------------------------------------------------------------
+    // Smoothing cap
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn smoothing_cap_matches_uncapped_for_normal_paths() {
+        let g = grid(16, 16);
+        let cells = [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (3, 2), (4, 2), (4, 3)];
+        let capped = g.smooth_indices(&cells, SMOOTH_PROBE_CAP);
+        let uncapped = g.smooth_indices(&cells, usize::MAX);
+        assert_eq!(capped, uncapped);
+    }
+
+    #[test]
+    fn smoothing_cap_bounds_long_paths_but_stays_on_corridor() {
+        let g = grid(300, 1);
+        let cells: Vec<(usize, usize)> = (0..200).map(|x| (x, 0)).collect();
+        let capped = g.smooth_indices(&cells, SMOOTH_PROBE_CAP);
+        let uncapped = g.smooth_indices(&cells, usize::MAX);
+        assert_eq!(uncapped, vec![0, cells.len() - 1]);
+        assert!(capped.len() > 2);
+        // Every accepted jump is bounded by the probe cap (plus the cell that
+        // was already known reachable).
+        for pair in capped.windows(2) {
+            assert!(pair[1] - pair[0] <= SMOOTH_PROBE_CAP + 1);
+        }
+        assert_eq!(capped.first(), Some(&0));
+        assert_eq!(capped.last(), Some(&(cells.len() - 1)));
+    }
+
+    // -----------------------------------------------------------------
+    // Off-mesh links
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn portal_routes_through_a_wall_gap() {
+        let mut g = grid(10, 10);
+        for z in 0..10 {
+            g.set_blocked(5, z, true);
+        }
+        assert!(g.find_path_cells((2, 5), (8, 5)).is_none());
+
+        g.add_portal((4, 5), (6, 5), 1.0);
+        assert_eq!(g.portal_count(), 2);
+
+        let path = g.find_path_cells((2, 5), (8, 5)).unwrap();
+        let i = path
+            .cells
+            .iter()
+            .position(|&cell| cell == (4, 5))
+            .expect("portal source must be on the path");
+        assert_eq!(path.cells[i + 1], (6, 5));
+        // 2 cells in, portal (clamped to the octile distance of 2), 2 cells out.
+        assert!((path.cost - 6.0).abs() < 1.0e-3, "cost {}", path.cost);
+    }
+
+    #[test]
+    fn portal_cost_is_respected() {
+        let mut g = grid(10, 10);
+        for z in 0..10 {
+            g.set_blocked(5, z, true);
+        }
+        g.add_portal((4, 5), (6, 5), 5.0);
+        let path = g.find_path_cells((2, 5), (8, 5)).unwrap();
+        assert!((path.cost - 9.0).abs() < 1.0e-3, "cost {}", path.cost);
+    }
+
+    #[test]
+    fn portal_smoothing_keeps_both_endpoints() {
+        let mut g = grid(10, 10);
+        for z in 0..10 {
+            g.set_blocked(5, z, true);
+        }
+        g.add_portal((4, 5), (6, 5), 2.0);
+        let path = g.find_path_cells((2, 5), (8, 5)).unwrap();
+        assert!(path.cells.contains(&(4, 5)) && path.cells.contains(&(6, 5)));
+        // The smoothed polyline cannot cut through the wall between them.
+        assert!(!g.line_walkable((4, 5), (6, 5)));
+    }
+
+    // -----------------------------------------------------------------
+    // Hierarchical search
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn hierarchical_cost_matches_plain_astar() {
+        let mut g = NavGrid::new(120, 120, 1.0, Vec3::ZERO);
+        for z in 0..100 {
+            if z != 40 {
+                g.set_blocked(60, z, true);
+            }
+        }
+        for x in 20..90 {
+            if x != 55 {
+                g.set_blocked(x, 80, true);
+            }
+        }
+        assert!(g.use_hierarchy());
+
+        let mut plain_scratch = NavScratch::default();
+        let plain = g
+            .find_path_cells_impl((1, 1), (118, 118), &mut plain_scratch, false)
+            .unwrap();
+
+        let mut hier_scratch = NavScratch::default();
+        let hier = g
+            .find_path_cells_impl((1, 1), (118, 118), &mut hier_scratch, true)
+            .unwrap();
+
+        assert!(
+            (plain.cost - hier.cost).abs() < 1.0e-3,
+            "plain {} vs hierarchical {}",
+            plain.cost,
+            hier.cost
+        );
+        assert!(hier_scratch.cluster_key.is_some());
+        assert!(!hier_scratch.cluster_edges.is_empty());
+    }
+
+    #[test]
+    fn hierarchy_is_skipped_for_small_grids_and_portals() {
+        let small = grid(16, 16);
+        assert!(!small.use_hierarchy());
+
+        let mut large = grid(100, 100);
+        assert!(large.use_hierarchy());
+        large.add_portal((10, 10), (11, 10), 2.0);
+        assert!(!large.use_hierarchy());
+    }
+
+    // -----------------------------------------------------------------
+    // Scratch reuse
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn scratch_buffers_are_reused_across_queries() {
+        let g = grid(40, 40);
+        let mut scratch = NavScratch::default();
+        g.find_path_cells_with((0, 0), (39, 39), &mut scratch)
+            .unwrap();
+        let g_cap = scratch.g.capacity();
+        let heap_cap = scratch.heap.capacity();
+
+        g.find_path_cells_with((0, 0), (39, 39), &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.g.capacity(), g_cap);
+        assert_eq!(scratch.heap.capacity(), heap_cap);
+    }
+
+    #[test]
+    fn convenience_wrappers_share_thread_local_scratch() {
+        let g = grid(30, 30);
+        g.find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(29.5, 0.0, 29.5))
+            .unwrap();
+        let first = NAV_SCRATCH.with(|s| {
+            let s = s.borrow();
+            (s.g.capacity(), s.heap.capacity())
+        });
+        g.find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(29.5, 0.0, 29.5))
+            .unwrap();
+        let second = NAV_SCRATCH.with(|s| {
+            let s = s.borrow();
+            (s.g.capacity(), s.heap.capacity())
+        });
+        assert_eq!(first, second);
+    }
+}
