@@ -23,7 +23,7 @@ use ow_platform::GlProgram;
 
 use crate::mesh::Vertex;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// Maximum bone matrices a G-buffer draw can upload through the uniform array.
 ///
@@ -63,6 +63,13 @@ const MAX_POINT_LIGHTS: usize = 4;
 /// Spot lights the lighting shader evaluates per frame.
 const MAX_SPOT_LIGHTS: usize = 4;
 
+/// Cascades the GPU directional shadow array can hold.
+///
+/// Matches [`crate::deferred::MAX_SHADOW_CASCADES`] so the GPU and software
+/// paths agree on the cap; each layer is one full `shadow_size` square depth
+/// slice of a `GL_TEXTURE_2D_ARRAY`.
+pub const MAX_GPU_CASCADES: usize = 8;
+
 // Framebuffer / texture constants (core GL 3.x values).
 const GL_FRAMEBUFFER: u32 = 0x8D40;
 const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
@@ -79,6 +86,8 @@ const GL_TEXTURE0: u32 = 0x84C0;
 const GL_TEXTURE_CUBE_MAP: u32 = 0x8513;
 const GL_TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
 const GL_TEXTURE_WRAP_R: u32 = 0x8072;
+const GL_TEXTURE_2D_ARRAY: u32 = 0x8C1A;
+const GL_NONE: u32 = 0;
 
 const GEOMETRY_VERTEX: &str = r#"#version 130
 in vec3 in_position;
@@ -472,6 +481,53 @@ void main() {
 }
 "#;
 
+/// Builds the cascade lighting variant from [`LIGHTING_FRAGMENT`].
+///
+/// Only the directional shadow lookup changes: the layer is selected from the
+/// fragment's camera-space view depth and the PCF taps read the matching slice
+/// of the depth array. Everything else (PBR, point/spot lights, fog) stays
+/// byte-for-byte the single-map shader, which is also why the legacy path keeps
+/// sampling `u_shadow_map` with `u_light_view_proj` unchanged.
+fn cascade_lighting_fragment() -> String {
+    let declarations = format!(
+        r#"uniform sampler2DArray u_cascade_shadow_map;
+uniform mat4 u_cascade_light_vp[{max}];
+uniform float u_cascade_splits[{max}];
+uniform int u_cascade_count;
+uniform vec3 u_cascade_view_dir;
+// Layer of the cascade whose split range contains a camera-space view depth:
+// the last cascade whose far boundary is below it (0 before the first).
+int cascade_layer(float view_depth) {{
+    int layer = 0;
+    for (int i = 0; i < {max}; i++) {{
+        if (i >= u_cascade_count) {{
+            break;
+        }}
+        if (view_depth >= u_cascade_splits[i]) {{
+            layer = i + 1;
+        }}
+    }}
+    return min(layer, max(u_cascade_count - 1, 0));
+}}
+"#,
+        max = MAX_GPU_CASCADES
+    );
+    LIGHTING_FRAGMENT
+        .replace(
+            "uniform sampler2D u_shadow_map;",
+            &format!("uniform sampler2D u_shadow_map;\n{declarations}"),
+        )
+        .replace(
+            "    vec4 clip = u_light_view_proj * vec4(world, 1.0);",
+            "    int layer = cascade_layer(dot(world - u_eye, u_cascade_view_dir));\n    \
+             vec4 clip = u_cascade_light_vp[layer] * vec4(world, 1.0);",
+        )
+        .replace(
+            "float stored = texture(u_shadow_map, proj.xy + vec2(x, y) * u_shadow_inv_size * 1.5).r;",
+            "float stored = texture(u_cascade_shadow_map, vec3(proj.xy + vec2(x, y) * u_shadow_inv_size * 1.5, float(layer))).r;",
+        )
+}
+
 const POST_FRAGMENT: &str = r#"#version 130
 in vec2 v_uv;
 uniform sampler2D u_hdr;
@@ -693,6 +749,57 @@ pub struct GpuSpotLight {
     pub outer_cone_cosine: f32,
 }
 
+/// One directional shadow cascade handed to the GPU.
+///
+/// `view_projection` is the light matrix that renders casters into (and
+/// projects receivers out of) this cascade's depth layer; `split_far` is the
+/// camera-space view depth where the next cascade starts. Build the slice with
+/// [`GpuCascade::from_shadow_pass`] after fitting a
+/// [`crate::pass::ShadowPass`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuCascade {
+    pub view_projection: Mat4,
+    pub split_far: f32,
+}
+
+impl GpuCascade {
+    /// Converts a fitted [`crate::pass::ShadowPass`] into GPU cascade inputs.
+    ///
+    /// [`crate::pass::ShadowPass::cascade_view_projections`] supplies the
+    /// matrices and [`crate::pass::ShadowPass::cascade_splits`] the `N + 1`
+    /// split boundaries; each cascade keeps its far boundary. The result is
+    /// empty until the pass has fitted at least one cascade.
+    pub fn from_shadow_pass(pass: &crate::pass::ShadowPass) -> Vec<Self> {
+        let matrices = pass.cascade_view_projections();
+        let splits = pass.cascade_splits();
+        matrices
+            .iter()
+            .enumerate()
+            .map(|(index, view_projection)| Self {
+                view_projection: *view_projection,
+                split_far: splits.get(index + 1).copied().unwrap_or(f32::MAX),
+            })
+            .collect()
+    }
+}
+
+/// Index of the cascade containing a camera-space `view_depth`, mirroring the
+/// lighting shader's layer selection.
+///
+/// `split_fars` holds one far boundary per cascade, in increasing order. The
+/// result is the last cascade whose boundary is at or below `view_depth`
+/// (cascade `0` before the first boundary), clamped to the available layers.
+/// An empty slice selects layer `0`.
+pub fn select_cascade_layer(view_depth: f32, split_fars: &[f32]) -> usize {
+    // A boundary starts the next cascade: count the boundaries at or below
+    // the depth, then clamp to the last available layer.
+    let layer = split_fars
+        .iter()
+        .filter(|split| view_depth >= **split)
+        .count();
+    layer.min(split_fars.len().saturating_sub(1))
+}
+
 /// Lighting inputs for one GPU deferred frame.
 pub struct GpuLighting<'a> {
     pub direction: Vec3,
@@ -710,6 +817,11 @@ pub struct GpuLighting<'a> {
     /// Per-spot-light shadow casting. The GPU keeps a single spot shadow map,
     /// so only the first casting spot light is sampled.
     pub spot_shadow_casters: &'a [bool],
+    /// Fitted directional cascades, nearest first (capped at
+    /// [`MAX_GPU_CASCADES`]). Empty (the default) or a single entry keeps the
+    /// legacy single-shadow-map path; two or more render and sample the
+    /// `GL_TEXTURE_2D_ARRAY` cascade path.
+    pub cascades: &'a [GpuCascade],
     pub point_lights: &'a [GpuPointLight],
     pub spot_lights: &'a [GpuSpotLight],
 }
@@ -728,9 +840,17 @@ impl<'a> GpuLighting<'a> {
             point_shadow_bias: &[],
             spot_shadow_bias: &[],
             spot_shadow_casters: &[],
+            cascades: &[],
             point_lights: &[],
             spot_lights: &[],
         }
+    }
+
+    /// Supplies fitted directional cascades, enabling the cascade path when
+    /// two or more are given.
+    pub fn with_cascades(mut self, cascades: &'a [GpuCascade]) -> Self {
+        self.cascades = cascades;
+        self
     }
 }
 
@@ -989,6 +1109,51 @@ impl LightingUniforms {
     }
 }
 
+/// Locations unique to the cascade lighting variant. The common uniforms are
+/// resolved through [`LightingUniforms`] on the same program.
+struct CascadeLightingUniforms {
+    shadow_map: UniformLocation,
+    light_vp: [UniformLocation; MAX_GPU_CASCADES],
+    splits: [UniformLocation; MAX_GPU_CASCADES],
+    count: UniformLocation,
+    view_dir: UniformLocation,
+}
+
+impl CascadeLightingUniforms {
+    fn resolve(program: &GlProgram) -> Self {
+        Self {
+            shadow_map: UniformLocation::resolve(program, "u_cascade_shadow_map"),
+            light_vp: std::array::from_fn(|index| {
+                UniformLocation::resolve(program, &format!("u_cascade_light_vp[{index}]"))
+            }),
+            splits: std::array::from_fn(|index| {
+                UniformLocation::resolve(program, &format!("u_cascade_splits[{index}]"))
+            }),
+            count: UniformLocation::resolve(program, "u_cascade_count"),
+            view_dir: UniformLocation::resolve(program, "u_cascade_view_dir"),
+        }
+    }
+}
+
+/// Values shared by the single-map and cascade lighting programs, collected
+/// once per frame so both paths upload through the same code.
+struct LightingUpload<'a> {
+    shadow_bias: f32,
+    point_shadow_bias: &'a [f32],
+    spot_shadow_bias: &'a [f32],
+    point_lights: &'a [GpuPointLight],
+    spot_lights: &'a [GpuSpotLight],
+    light_direction: Vec3,
+    light_color: Vec3,
+    eye: Vec3,
+    background: Vec3,
+    fog_color: Vec3,
+    fog_density: f32,
+    spot_shadow_index: Option<usize>,
+    spot_view_projection: Option<Mat4>,
+    point_shadow_index: Option<usize>,
+}
+
 /// TAA-resolve locations (resolved once).
 struct TaaUniforms {
     current: UniformLocation,
@@ -1012,6 +1177,18 @@ impl TaaUniforms {
             history_weight: UniformLocation::resolve(program, "u_history_weight"),
         }
     }
+}
+
+/// GL objects backing the cascade directional shadow array, allocated on the
+/// first multi-cascade frame and replaced whenever the cascade count changes.
+///
+/// `framebuffers[layer]` has `texture`'s layer `layer` attached as its depth
+/// attachment, so each cascade renders into its own FBO.
+#[derive(Default)]
+struct CascadeTargets {
+    texture: u32,
+    layers: u32,
+    framebuffers: Vec<u32>,
 }
 
 /// GL objects for the TAA history ping-pong, allocated on first enable.
@@ -1040,6 +1217,9 @@ pub struct GpuDeferred {
     shadow_color: u32,
     shadow_depth: u32,
     shadow_size: i32,
+    /// Depth-array targets for the cascade path, allocated lazily on the first
+    /// frame with two or more cascades.
+    cascade_targets: RefCell<CascadeTargets>,
     spot_shadow_framebuffer: u32,
     spot_shadow_color: u32,
     spot_shadow_depth: u32,
@@ -1060,6 +1240,8 @@ pub struct GpuDeferred {
     geometry: GlProgram,
     shadow_program: GlProgram,
     lighting_program: GlProgram,
+    /// Lighting variant that selects a cascade layer by view depth.
+    cascade_lighting_program: GlProgram,
     bright_program: GlProgram,
     downsample_program: GlProgram,
     post: GlProgram,
@@ -1072,6 +1254,8 @@ pub struct GpuDeferred {
     shadow_uniforms: ShadowUniforms,
     point_shadow_uniforms: ShadowUniforms,
     lighting_uniforms: LightingUniforms,
+    cascade_lighting_uniforms: LightingUniforms,
+    cascade_uniforms: CascadeLightingUniforms,
     taa_uniforms: TaaUniforms,
     bright_source: UniformLocation,
     downsample_source: UniformLocation,
@@ -1131,6 +1315,14 @@ impl GpuDeferred {
             &[(0, "in_position")],
         )
         .map_err(|e| format!("lighting: {e}"))?;
+        // The cascade variant is derived from the same source, so it compiles
+        // exactly when the single-map shader does.
+        let cascade_lighting_program = GlProgram::from_source_with_attribs(
+            QUAD_VERTEX,
+            &cascade_lighting_fragment(),
+            &[(0, "in_position")],
+        )
+        .map_err(|e| format!("cascade lighting: {e}"))?;
         let bright_program = GlProgram::from_source_with_attribs(
             QUAD_VERTEX,
             BRIGHT_FRAGMENT,
@@ -1158,6 +1350,8 @@ impl GpuDeferred {
         let shadow_uniforms = ShadowUniforms::resolve(&shadow_program);
         let point_shadow_uniforms = ShadowUniforms::resolve(&point_shadow_program);
         let lighting_uniforms = LightingUniforms::resolve(&lighting_program);
+        let cascade_lighting_uniforms = LightingUniforms::resolve(&cascade_lighting_program);
+        let cascade_uniforms = CascadeLightingUniforms::resolve(&cascade_lighting_program);
         let taa_uniforms = TaaUniforms::resolve(&taa_program);
         let bright_source = UniformLocation::resolve(&bright_program, "u_source");
         let downsample_source = UniformLocation::resolve(&downsample_program, "u_source");
@@ -1373,6 +1567,7 @@ impl GpuDeferred {
                 shadow_color,
                 shadow_depth,
                 shadow_size,
+                cascade_targets: RefCell::new(CascadeTargets::default()),
                 spot_shadow_framebuffer,
                 spot_shadow_color,
                 spot_shadow_depth,
@@ -1392,6 +1587,7 @@ impl GpuDeferred {
                 geometry,
                 shadow_program,
                 lighting_program,
+                cascade_lighting_program,
                 bright_program,
                 downsample_program,
                 post,
@@ -1402,6 +1598,8 @@ impl GpuDeferred {
                 shadow_uniforms,
                 point_shadow_uniforms,
                 lighting_uniforms,
+                cascade_lighting_uniforms,
+                cascade_uniforms,
                 taa_uniforms,
                 bright_source,
                 downsample_source,
@@ -1580,36 +1778,45 @@ impl GpuDeferred {
             mark = std::time::Instant::now();
         };
         let light_view_projection = light_view_projection(bounds, light_direction);
+        // Cascades past the array cap are dropped; one cascade (or none)
+        // keeps the legacy single-map path untouched.
+        let cascade_count = lighting.cascades.len().min(MAX_GPU_CASCADES);
+        let cascades_active =
+            cascade_count >= 2 && self.ensure_cascade_targets(cascade_count as u32);
         stage("light-volume");
         unsafe {
-            // -- Shadow map --
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.shadow_framebuffer);
-            gl::glViewport(0, 0, self.shadow_size, self.shadow_size);
-            gl::glEnable(gl::GL_DEPTH_TEST);
-            gl::glDisable(gl::GL_BLEND);
-            gl::glDisable(gl::GL_CULL_FACE);
-            gl::glColorMask(0, 0, 0, 0);
-            gl::glClearColor(0.0, 0.0, 0.0, 1.0);
-            gl::glClearDepth(1.0);
-            gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
-            self.shadow_program.bind();
-            for object in objects {
-                if object.vertices.is_empty() || object.indices.is_empty() {
-                    continue;
+            // -- Directional shadow map(s) --
+            if cascades_active {
+                self.render_cascade_shadows(objects, lighting.cascades);
+            } else {
+                gl::glBindFramebuffer(GL_FRAMEBUFFER, self.shadow_framebuffer);
+                gl::glViewport(0, 0, self.shadow_size, self.shadow_size);
+                gl::glEnable(gl::GL_DEPTH_TEST);
+                gl::glDisable(gl::GL_BLEND);
+                gl::glDisable(gl::GL_CULL_FACE);
+                gl::glColorMask(0, 0, 0, 0);
+                gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+                gl::glClearDepth(1.0);
+                gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
+                self.shadow_program.bind();
+                for object in objects {
+                    if object.vertices.is_empty() || object.indices.is_empty() {
+                        continue;
+                    }
+                    let light_mvp = light_view_projection;
+                    self.shadow_uniforms.light_mvp.set_mat4(&light_mvp);
+                    self.shadow_uniforms.model.set_mat4(&object.model);
+                    bind_vertex_layout(object.vertices);
+                    gl::glDrawElements(
+                        gl::GL_TRIANGLES,
+                        object.indices.len() as i32,
+                        gl::GL_UNSIGNED_INT,
+                        object.indices.as_ptr() as *const _,
+                    );
                 }
-                let light_mvp = light_view_projection;
-                self.shadow_uniforms.light_mvp.set_mat4(&light_mvp);
-                self.shadow_uniforms.model.set_mat4(&object.model);
-                bind_vertex_layout(object.vertices);
-                gl::glDrawElements(
-                    gl::GL_TRIANGLES,
-                    object.indices.len() as i32,
-                    gl::GL_UNSIGNED_INT,
-                    object.indices.as_ptr() as *const _,
-                );
+                disable_vertex_layout();
+                gl::glColorMask(1, 1, 1, 1);
             }
-            disable_vertex_layout();
-            gl::glColorMask(1, 1, 1, 1);
             stage("shadow");
 
             // -- Spot shadow map (perspective from the cone apex) --
@@ -1789,122 +1996,51 @@ impl GpuDeferred {
             gl::glClearColor(0.0, 0.0, 0.0, 1.0);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT);
 
-            self.lighting_program.bind();
-            let lighting_uniforms = &self.lighting_uniforms;
-            bind_unit(0, self.albedo);
-            bind_unit(1, self.normal);
-            bind_unit(2, self.position);
-            lighting_uniforms.albedo.set_1i(0);
-            lighting_uniforms.normal.set_1i(1);
-            lighting_uniforms.position.set_1i(2);
-            bind_unit(3, self.shadow_depth);
-            lighting_uniforms.shadow_map.set_1i(3);
-            lighting_uniforms
-                .light_view_proj
-                .set_mat4(&light_view_projection);
-            lighting_uniforms.shadow_bias.set_1f(lighting.shadow_bias);
-            lighting_uniforms.inv_resolution.set_2f(
-                1.0 / self.width as f32,
-                1.0 / self.height as f32,
-            );
-            lighting_uniforms.shadow_inv_size.set_2f(
-                1.0 / self.shadow_size as f32,
-                1.0 / self.shadow_size as f32,
-            );
-            lighting_uniforms
-                .light_dir
-                .set_3f(light_direction.x, light_direction.y, light_direction.z);
-            lighting_uniforms
-                .light_color
-                .set_3f(light_color.x, light_color.y, light_color.z);
-            lighting_uniforms.eye.set_3f(eye.x, eye.y, eye.z);
-            lighting_uniforms
-                .background
-                .set_3f(background.x, background.y, background.z);
-            lighting_uniforms
-                .fog_color
-                .set_3f(fog_color.x, fog_color.y, fog_color.z);
-            lighting_uniforms.fog_density.set_1f(fog_density);
-            lighting_uniforms
-                .num_point_lights
-                .set_1i(point_lights.len().min(MAX_POINT_LIGHTS) as i32);
-            for (index, light) in point_lights.iter().take(MAX_POINT_LIGHTS).enumerate() {
-                let uniforms = &lighting_uniforms.point_lights[index];
-                uniforms
-                    .position
-                    .set_3f(light.position.x, light.position.y, light.position.z);
-                uniforms
-                    .color
-                    .set_3f(light.color.x, light.color.y, light.color.z);
-                uniforms.intensity.set_1f(light.intensity);
-                uniforms.radius.set_1f(light.radius);
-            }
-            lighting_uniforms
-                .num_spot_lights
-                .set_1i(spot_lights.len().min(MAX_SPOT_LIGHTS) as i32);
-            for (index, light) in spot_lights.iter().take(MAX_SPOT_LIGHTS).enumerate() {
-                let uniforms = &lighting_uniforms.spot_lights[index];
-                uniforms
-                    .position
-                    .set_3f(light.position.x, light.position.y, light.position.z);
-                uniforms
-                    .direction
-                    .set_3f(light.direction.x, light.direction.y, light.direction.z);
-                uniforms
-                    .color
-                    .set_3f(light.color.x, light.color.y, light.color.z);
-                uniforms.intensity.set_1f(light.intensity);
-                uniforms.radius.set_1f(light.radius);
-                uniforms.inner.set_1f(light.inner_cone_cosine);
-                uniforms.outer.set_1f(light.outer_cone_cosine);
-            }
-            lighting_uniforms
-                .spot_shadow_index
-                .set_1i(spot_shadow_index.map_or(-1, |index| index as i32));
-            if let (Some(index), Some(spot_view_projection)) = (spot_shadow_index, spot_view_projection) {
-                bind_unit(4, self.spot_shadow_depth);
-                lighting_uniforms.spot_shadow_map.set_1i(4);
-                lighting_uniforms
-                    .spot_light_vp
-                    .set_mat4(&spot_view_projection);
-                lighting_uniforms.spot_shadow_bias.set_1f(
-                    lighting
-                        .spot_shadow_bias
-                        .get(index)
-                        .copied()
-                        .unwrap_or(lighting.shadow_bias),
-                );
-                lighting_uniforms.spot_shadow_inv_size.set_2f(
-                    1.0 / self.spot_shadow_size as f32,
-                    1.0 / self.spot_shadow_size as f32,
-                );
-            }
-            lighting_uniforms
-                .point_shadow_index
-                .set_1i(point_shadow_index.map_or(-1, |index| index as i32));
-            if let Some(index) = point_shadow_index {
-                let point = point_lights[index];
-                // A cube map must be bound to GL_TEXTURE_CUBE_MAP; binding it
-                // as a 2D texture leaves the sampler reading unit 0's 2D target.
-                bind_cube_unit(5, self.point_shadow_cube);
-                lighting_uniforms.point_shadow_cube.set_1i(5);
-                lighting_uniforms.point_shadow_pos.set_3f(
-                    point.position.x,
-                    point.position.y,
-                    point.position.z,
-                );
-                let faces =
-                    cube_face_view_projections(point.position, 0.1, point.radius.max(1.0));
-                for (face, matrix) in faces.iter().enumerate() {
-                    lighting_uniforms.point_shadow_faces[face].set_mat4(matrix);
+            let upload = LightingUpload {
+                shadow_bias: lighting.shadow_bias,
+                point_shadow_bias: lighting.point_shadow_bias,
+                spot_shadow_bias: lighting.spot_shadow_bias,
+                point_lights,
+                spot_lights,
+                light_direction,
+                light_color,
+                eye,
+                background,
+                fog_color,
+                fog_density,
+                spot_shadow_index,
+                spot_view_projection,
+                point_shadow_index,
+            };
+            if cascades_active {
+                self.cascade_lighting_program.bind();
+                self.upload_lighting(&self.cascade_lighting_uniforms, &upload);
+                bind_array_unit(3, self.cascade_targets.borrow().texture);
+                self.cascade_uniforms.shadow_map.set_1i(3);
+                for (layer, cascade) in lighting.cascades.iter().take(cascade_count).enumerate() {
+                    self.cascade_uniforms.light_vp[layer]
+                        .set_mat4(&cascade.view_projection);
+                    self.cascade_uniforms.splits[layer].set_1f(cascade.split_far);
                 }
-                lighting_uniforms.point_shadow_bias.set_1f(
-                    lighting
-                        .point_shadow_bias
-                        .get(index)
-                        .copied()
-                        .unwrap_or(lighting.shadow_bias),
-                );
+                self.cascade_uniforms.count.set_1i(cascade_count as i32);
+                // Row 2 of the view matrix is the negated camera forward.
+                let forward = Vec3::new(-view.m[2], -view.m[6], -view.m[10]);
+                let forward = if forward.length_squared() > 1.0e-12 {
+                    forward.normalize()
+                } else {
+                    Vec3::FORWARD
+                };
+                self.cascade_uniforms
+                    .view_dir
+                    .set_3f(forward.x, forward.y, forward.z);
+            } else {
+                self.lighting_program.bind();
+                bind_unit(3, self.shadow_depth);
+                self.lighting_uniforms.shadow_map.set_1i(3);
+                self.lighting_uniforms
+                    .light_view_proj
+                    .set_mat4(&light_view_projection);
+                self.upload_lighting(&self.lighting_uniforms, &upload);
             }
             draw_quad(&self.quad);
             stage("lighting");
@@ -2000,6 +2136,282 @@ impl GpuDeferred {
             self.taa_prev_view.set(*view);
             self.taa_prev_projection.set(*projection);
         }
+    }
+
+    /// Uploads the uniforms shared by the single-map and cascade lighting
+    /// programs: G-buffer samplers, sun, fog, point/spot lights and their
+    /// shadow maps. Both shaders use the same names for these, so one
+    /// implementation keeps them in lockstep.
+    unsafe fn upload_lighting(&self, uniforms: &LightingUniforms, upload: &LightingUpload<'_>) {
+        bind_unit(0, self.albedo);
+        bind_unit(1, self.normal);
+        bind_unit(2, self.position);
+        uniforms.albedo.set_1i(0);
+        uniforms.normal.set_1i(1);
+        uniforms.position.set_1i(2);
+        uniforms.shadow_bias.set_1f(upload.shadow_bias);
+        uniforms
+            .inv_resolution
+            .set_2f(1.0 / self.width as f32, 1.0 / self.height as f32);
+        uniforms.shadow_inv_size.set_2f(
+            1.0 / self.shadow_size as f32,
+            1.0 / self.shadow_size as f32,
+        );
+        uniforms.light_dir.set_3f(
+            upload.light_direction.x,
+            upload.light_direction.y,
+            upload.light_direction.z,
+        );
+        uniforms.light_color.set_3f(
+            upload.light_color.x,
+            upload.light_color.y,
+            upload.light_color.z,
+        );
+        uniforms.eye.set_3f(upload.eye.x, upload.eye.y, upload.eye.z);
+        uniforms.background.set_3f(
+            upload.background.x,
+            upload.background.y,
+            upload.background.z,
+        );
+        uniforms.fog_color.set_3f(
+            upload.fog_color.x,
+            upload.fog_color.y,
+            upload.fog_color.z,
+        );
+        uniforms.fog_density.set_1f(upload.fog_density);
+        uniforms
+            .num_point_lights
+            .set_1i(upload.point_lights.len().min(MAX_POINT_LIGHTS) as i32);
+        for (index, light) in upload
+            .point_lights
+            .iter()
+            .take(MAX_POINT_LIGHTS)
+            .enumerate()
+        {
+            let point = &uniforms.point_lights[index];
+            point
+                .position
+                .set_3f(light.position.x, light.position.y, light.position.z);
+            point
+                .color
+                .set_3f(light.color.x, light.color.y, light.color.z);
+            point.intensity.set_1f(light.intensity);
+            point.radius.set_1f(light.radius);
+        }
+        uniforms
+            .num_spot_lights
+            .set_1i(upload.spot_lights.len().min(MAX_SPOT_LIGHTS) as i32);
+        for (index, light) in upload.spot_lights.iter().take(MAX_SPOT_LIGHTS).enumerate() {
+            let spot = &uniforms.spot_lights[index];
+            spot.position
+                .set_3f(light.position.x, light.position.y, light.position.z);
+            spot.direction
+                .set_3f(light.direction.x, light.direction.y, light.direction.z);
+            spot.color
+                .set_3f(light.color.x, light.color.y, light.color.z);
+            spot.intensity.set_1f(light.intensity);
+            spot.radius.set_1f(light.radius);
+            spot.inner.set_1f(light.inner_cone_cosine);
+            spot.outer.set_1f(light.outer_cone_cosine);
+        }
+        uniforms
+            .spot_shadow_index
+            .set_1i(upload.spot_shadow_index.map_or(-1, |index| index as i32));
+        if let (Some(index), Some(spot_view_projection)) =
+            (upload.spot_shadow_index, upload.spot_view_projection)
+        {
+            bind_unit(4, self.spot_shadow_depth);
+            uniforms.spot_shadow_map.set_1i(4);
+            uniforms.spot_light_vp.set_mat4(&spot_view_projection);
+            uniforms.spot_shadow_bias.set_1f(
+                upload
+                    .spot_shadow_bias
+                    .get(index)
+                    .copied()
+                    .unwrap_or(upload.shadow_bias),
+            );
+            uniforms.spot_shadow_inv_size.set_2f(
+                1.0 / self.spot_shadow_size as f32,
+                1.0 / self.spot_shadow_size as f32,
+            );
+        }
+        uniforms
+            .point_shadow_index
+            .set_1i(upload.point_shadow_index.map_or(-1, |index| index as i32));
+        if let Some(index) = upload.point_shadow_index {
+            let point = upload.point_lights[index];
+            // A cube map must be bound to GL_TEXTURE_CUBE_MAP; binding it as a
+            // 2D texture leaves the sampler reading unit 0's 2D target.
+            bind_cube_unit(5, self.point_shadow_cube);
+            uniforms.point_shadow_cube.set_1i(5);
+            uniforms.point_shadow_pos.set_3f(
+                point.position.x,
+                point.position.y,
+                point.position.z,
+            );
+            let faces = cube_face_view_projections(point.position, 0.1, point.radius.max(1.0));
+            for (face, matrix) in faces.iter().enumerate() {
+                uniforms.point_shadow_faces[face].set_mat4(matrix);
+            }
+            uniforms.point_shadow_bias.set_1f(
+                upload
+                    .point_shadow_bias
+                    .get(index)
+                    .copied()
+                    .unwrap_or(upload.shadow_bias),
+            );
+        }
+    }
+
+    /// Rasterises every object once per cascade layer into its depth-array
+    /// slice. Each layer's framebuffer has that slice attached, so layers can
+    /// never alias each other.
+    unsafe fn render_cascade_shadows(&self, objects: &[GpuObject], cascades: &[GpuCascade]) {
+        let targets = self.cascade_targets.borrow();
+        gl::glEnable(gl::GL_DEPTH_TEST);
+        gl::glDisable(gl::GL_BLEND);
+        gl::glDisable(gl::GL_CULL_FACE);
+        gl::glColorMask(0, 0, 0, 0);
+        gl::glClearDepth(1.0);
+        self.shadow_program.bind();
+        for (layer, framebuffer) in targets.framebuffers.iter().enumerate() {
+            let Some(cascade) = cascades.get(layer) else {
+                break;
+            };
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, *framebuffer);
+            gl::glViewport(0, 0, self.shadow_size, self.shadow_size);
+            gl::glClear(gl::GL_DEPTH_BUFFER_BIT);
+            for object in objects {
+                if object.vertices.is_empty() || object.indices.is_empty() {
+                    continue;
+                }
+                self.shadow_uniforms
+                    .light_mvp
+                    .set_mat4(&cascade.view_projection);
+                self.shadow_uniforms.model.set_mat4(&object.model);
+                bind_vertex_layout(object.vertices);
+                gl::glDrawElements(
+                    gl::GL_TRIANGLES,
+                    object.indices.len() as i32,
+                    gl::GL_UNSIGNED_INT,
+                    object.indices.as_ptr() as *const _,
+                );
+            }
+            disable_vertex_layout();
+        }
+        gl::glColorMask(1, 1, 1, 1);
+    }
+
+    /// Makes the cascade depth array hold `layers` slices, recreating it when
+    /// the count changed.
+    ///
+    /// The new array and its per-layer framebuffers are built and checked
+    /// completely before the old ones are swapped out and deleted, so a failed
+    /// allocation leaves the previous cascade set usable (and the caller falls
+    /// back to the single-map path). Returns false when the GL entry points or
+    /// the framebuffer are unavailable.
+    fn ensure_cascade_targets(&self, layers: u32) -> bool {
+        let layers = layers.clamp(1, MAX_GPU_CASCADES as u32);
+        let current = self.cascade_targets.borrow();
+        let allocated = current.texture != 0 && current.layers == layers;
+        drop(current);
+        if allocated {
+            return true;
+        }
+        let (Some(tex_image_3d), Some(framebuffer_texture_layer)) =
+            (tex_image_3d(), framebuffer_texture_layer())
+        else {
+            return false;
+        };
+        let mut resources = GlResources::new();
+        let mut targets = CascadeTargets {
+            layers,
+            ..CascadeTargets::default()
+        };
+        let mut complete = true;
+        unsafe {
+            let mut texture = 0u32;
+            gl::glGenTextures(1, &mut texture);
+            resources.texture(texture);
+            gl::glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+            for (parameter, value) in [
+                (gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32),
+                (gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32),
+                (gl::GL_TEXTURE_WRAP_S, gl::GL_CLAMP_TO_EDGE as i32),
+                (gl::GL_TEXTURE_WRAP_T, gl::GL_CLAMP_TO_EDGE as i32),
+            ] {
+                gl::glTexParameteri(GL_TEXTURE_2D_ARRAY, parameter, value);
+            }
+            tex_image_3d(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_DEPTH_COMPONENT24,
+                self.shadow_size,
+                self.shadow_size,
+                layers as i32,
+                0,
+                GL_DEPTH_COMPONENT,
+                gl::GL_UNSIGNED_INT,
+                std::ptr::null(),
+            );
+            for layer in 0..layers {
+                let mut framebuffer = 0u32;
+                gl::glGenFramebuffers(1, &mut framebuffer);
+                resources.framebuffer(framebuffer);
+                gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+                framebuffer_texture_layer(
+                    GL_FRAMEBUFFER,
+                    GL_DEPTH_ATTACHMENT,
+                    texture,
+                    0,
+                    layer as i32,
+                );
+                gl::glDrawBuffers(1, [GL_NONE].as_ptr());
+                if gl::glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                    complete = false;
+                    break;
+                }
+                targets.framebuffers.push(framebuffer);
+            }
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            targets.texture = texture;
+        }
+        if !complete {
+            return false;
+        }
+        resources.disarm();
+        let previous = self.cascade_targets.replace(targets);
+        unsafe { delete_cascade_targets(&previous) };
+        true
+    }
+
+    /// Layers currently allocated in the cascade shadow array (`0` until the
+    /// first multi-cascade frame).
+    pub fn cascade_layer_count(&self) -> u32 {
+        self.cascade_targets.borrow().layers
+    }
+
+    /// Reads one depth texel from a cascade layer (`1.0` = nothing rendered).
+    pub fn read_cascade_depth(&self, layer: usize, x: i32, y: i32) -> f32 {
+        let targets = self.cascade_targets.borrow();
+        let Some(framebuffer) = targets.framebuffers.get(layer).copied() else {
+            return 1.0;
+        };
+        let mut depth = 0f32;
+        unsafe {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            gl::glReadPixels(
+                x,
+                y,
+                1,
+                1,
+                GL_DEPTH_COMPONENT,
+                GL_FLOAT,
+                &mut depth as *mut f32 as *mut _,
+            );
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        depth
     }
 
     /// Resolves the lighting target against the TAA history and returns the
@@ -3345,6 +3757,324 @@ mod tests {
         assert_eq!(brightened, 0, "enabling shadows brightened covered pixels");
     }
 
+    #[test]
+    fn split_to_layer_selection_follows_the_split_boundaries() {
+        // Before the first boundary everything selects layer 0.
+        assert_eq!(select_cascade_layer(-5.0, &[10.0, 30.0]), 0);
+        assert_eq!(select_cascade_layer(9.999, &[10.0, 30.0]), 0);
+        // A boundary belongs to the next cascade, exactly like select_cascade.
+        assert_eq!(select_cascade_layer(10.0, &[10.0, 30.0]), 1);
+        assert_eq!(select_cascade_layer(29.999, &[10.0, 30.0]), 1);
+        assert_eq!(select_cascade_layer(30.0, &[10.0, 30.0]), 1);
+        assert_eq!(select_cascade_layer(1.0e9, &[10.0, 30.0]), 1);
+        // Without boundaries (or with one layer) layer 0 is the only answer.
+        assert_eq!(select_cascade_layer(42.0, &[]), 0);
+        assert_eq!(select_cascade_layer(42.0, &[10.0]), 0);
+        assert_eq!(select_cascade_layer(f32::NAN, &[10.0]), 0);
+    }
+
+    #[test]
+    fn layer_selection_agrees_with_the_cpu_cascade_selector() {
+        let view = Mat4::look_at(Vec3::new(0.0, 4.0, 12.0), Vec3::ZERO, Vec3::UP);
+        let cascades = crate::shadow_map::fit_cascades(
+            &crate::shadow_map::CascadeParams {
+                view,
+                fov_y: 60f32.to_radians(),
+                aspect: 16.0 / 9.0,
+                near: 0.1,
+                far: 120.0,
+                light_direction: Vec3::new(-0.4, -1.0, -0.2),
+                scene_bounds: None,
+            },
+            &crate::shadow_map::CascadeConfig {
+                cascade_count: 4,
+                ..Default::default()
+            },
+        );
+        let split_fars: Vec<f32> = cascades.iter().map(|cascade| cascade.split_far).collect();
+        for step in 0..=1200 {
+            let depth = step as f32 * 0.1;
+            let expected =
+                crate::shadow_map::select_cascade(&cascades, depth).unwrap().index as usize;
+            assert_eq!(
+                select_cascade_layer(depth, &split_fars),
+                expected,
+                "depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_pass_converts_to_gpu_cascades() {
+        use crate::camera::{Camera, Viewport};
+        use crate::pass::ShadowPass;
+
+        let mut camera =
+            Camera::new_perspective(Vec3::new(0.0, 5.0, 15.0), 60f32.to_radians(), 0.1, 200.0);
+        camera.set_viewport(Viewport::new(0, 0, 1280, 720));
+        camera.update();
+        let mut pass = ShadowPass::new(512, 3);
+        // Nothing fitted yet: the GPU gets no cascades and keeps the legacy map.
+        assert!(GpuCascade::from_shadow_pass(&pass).is_empty());
+        pass.update_from_camera(&camera, Vec3::new(-0.3, -1.0, -0.2));
+        let converted = GpuCascade::from_shadow_pass(&pass);
+        assert_eq!(converted.len(), 3);
+        let matrices = pass.cascade_view_projections();
+        for (index, cascade) in converted.iter().enumerate() {
+            assert_eq!(cascade.view_projection, matrices[index]);
+            assert_eq!(cascade.split_far, pass.cascade_splits()[index + 1]);
+        }
+    }
+
+    #[test]
+    fn cascade_lighting_shader_is_valid_and_declares_its_uniforms() {
+        use crate::shader::{audit_uniforms, validate_glsl, ShaderStage};
+
+        let source = cascade_lighting_fragment();
+        let interface = validate_glsl(&source, ShaderStage::Fragment).expect("valid GLSL");
+        let base = validate_glsl(LIGHTING_FRAGMENT, ShaderStage::Fragment).unwrap();
+        let mut added: Vec<&str> = interface
+            .uniforms
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !base.uniforms.iter().any(|base| base == name))
+            .collect();
+        added.sort_unstable();
+        assert_eq!(
+            added,
+            vec![
+                "u_cascade_count",
+                "u_cascade_light_vp",
+                "u_cascade_shadow_map",
+                "u_cascade_splits",
+                "u_cascade_view_dir",
+            ]
+        );
+        // The variant really samples the array through the selected layer and
+        // keeps the shared 1.5-texel PCF kernel.
+        assert!(source.contains("texture(u_cascade_shadow_map"));
+        assert!(source.contains("float(layer)"));
+        assert!(source.contains("* u_shadow_inv_size * 1.5"));
+        assert!(!source.contains("vec4 clip = u_light_view_proj * vec4(world, 1.0);"));
+        // Every new uniform has a resolved location.
+        let audit = audit_uniforms(
+            interface.uniforms.clone(),
+            &[
+                "u_cascade_shadow_map",
+                "u_cascade_light_vp",
+                "u_cascade_splits",
+                "u_cascade_count",
+                "u_cascade_view_dir",
+            ],
+        );
+        assert!(audit.set_not_declared.is_empty(), "{audit:?}");
+    }
+
+    /// End-to-end cascade check with depth-array readback: an occluder in the
+    /// far cascade must only shadow far receivers and must only appear in the
+    /// far cascade's layer. The single-cascade path must stay on the legacy
+    /// framebuffer, and a cascade-count change must recreate the array.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn cascade_layers_shadow_only_their_own_depth_range() {
+        use crate::pass::ShadowPass;
+
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render cascade shadow probe".to_string(),
+            width: 128,
+            height: 128,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(128, 128).expect("GPU deferred pipeline");
+        assert_eq!(gpu.cascade_layer_count(), 0, "the array is allocated lazily");
+
+        // Ground plane plus a horizontal occluder far down -Z.
+        let floor_vertices = [
+            Vertex::new(Vec3::new(-80.0, -1.0, -80.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(80.0, -1.0, -80.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(80.0, -1.0, 80.0)).with_normal(Vec3::UP),
+            Vertex::new(Vec3::new(-80.0, -1.0, 80.0)).with_normal(Vec3::UP),
+        ];
+        let floor_indices = [0u32, 1, 2, 0, 2, 3];
+        let occluder_center = Vec3::new(0.0, 2.0, -30.0);
+        let occluder_vertices = [
+            Vertex::new(occluder_center + Vec3::new(-4.0, 0.0, -4.0)).with_normal(Vec3::UP),
+            Vertex::new(occluder_center + Vec3::new(4.0, 0.0, -4.0)).with_normal(Vec3::UP),
+            Vertex::new(occluder_center + Vec3::new(4.0, 0.0, 4.0)).with_normal(Vec3::UP),
+            Vertex::new(occluder_center + Vec3::new(-4.0, 0.0, 4.0)).with_normal(Vec3::UP),
+        ];
+        let occluder_indices = [0u32, 1, 2, 0, 2, 3];
+
+        let eye = Vec3::new(0.0, 3.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::new(0.0, 0.0, -30.0), Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 120.0);
+        let light_direction = Vec3::new(-0.3, -1.0, -0.2);
+        let mut pass = ShadowPass::new(1024, 2);
+        pass.update_cascades(&view, 60f32.to_radians(), 1.0, 0.1, 120.0, light_direction);
+        let cascades = GpuCascade::from_shadow_pass(&pass);
+        assert_eq!(cascades.len(), 2);
+        // The occluder (~37 units out) is well past the first split.
+        assert!(pass.cascade_splits()[1] < 30.0);
+
+        let render = |with_occluder: bool, cascades: &[GpuCascade]| {
+            let objects = [
+                GpuObject {
+                    vertices: &floor_vertices,
+                    indices: &floor_indices,
+                    model: Mat4::IDENTITY,
+                    material: GpuMaterial::flat(0.9, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+                GpuObject {
+                    vertices: &occluder_vertices,
+                    indices: if with_occluder { &occluder_indices[..] } else { &[] },
+                    model: Mat4::IDENTITY,
+                    material: GpuMaterial::flat(0.9, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+            ];
+            let lighting = GpuLighting {
+                cascades,
+                shadow_bias: 0.002,
+                ..GpuLighting::new(light_direction, Vec3::ONE, eye, Vec3::ZERO)
+            };
+            gpu.render(&objects, &view, &projection, &lighting);
+            gpu.finish();
+            gpu.read_lighting()
+        };
+
+        // Per-layer readback: the occluder is outside cascade 0's volume and
+        // inside cascade 1's, so it may only change layer 1's stored depth.
+        // (The floor covers both layers, so compare the same texel before and
+        // after removing the occluder rather than expecting an empty texel.)
+        let texel_of = |cascade: &GpuCascade, world: Vec3| -> (i32, i32) {
+            let clip = cascade.view_projection * Vec4::new(world.x, world.y, world.z, 1.0);
+            let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+            (
+                (((ndc.x * 0.5 + 0.5) * 1024.0) as i32).clamp(0, 1023),
+                (((ndc.y * 0.5 + 0.5) * 1024.0) as i32).clamp(0, 1023),
+            )
+        };
+        let (near_x, near_y) = texel_of(&cascades[0], occluder_center);
+        let (far_x, far_y) = texel_of(&cascades[1], occluder_center);
+        let shadowed = render(true, &cascades);
+        assert_eq!(gpu.cascade_layer_count(), 2);
+        let near_with = gpu.read_cascade_depth(0, near_x, near_y);
+        let far_with = gpu.read_cascade_depth(1, far_x, far_y);
+        let unshadowed = render(false, &cascades);
+        let near_without = gpu.read_cascade_depth(0, near_x, near_y);
+        let far_without = gpu.read_cascade_depth(1, far_x, far_y);
+        // The occluder is outside cascade 0's ortho volume...
+        let near_clip = cascades[0].view_projection * Vec4::new(
+            occluder_center.x,
+            occluder_center.y,
+            occluder_center.z,
+            1.0,
+        );
+        let near_ndc = Vec3::new(
+            near_clip.x / near_clip.w,
+            near_clip.y / near_clip.w,
+            near_clip.z / near_clip.w,
+        );
+        assert!(
+            near_ndc.x.abs() > 1.0
+                || near_ndc.y.abs() > 1.0
+                || !(-1.0..=1.0).contains(&near_ndc.z),
+            "the occluder must not fit in cascade 0: {near_ndc:?}"
+        );
+        // ...so layer 0 is untouched, while layer 1 stores it nearer than the
+        // floor behind it.
+        assert!(
+            (near_with - near_without).abs() < 1.0e-6,
+            "occluder leaked into cascade 0's layer: {near_with} vs {near_without}"
+        );
+        assert!(
+            far_with < far_without - 1.0e-3,
+            "occluder missing from cascade 1's layer: {far_with} vs floor {far_without}"
+        );
+        let far_clip = cascades[1].view_projection * Vec4::new(
+            occluder_center.x,
+            occluder_center.y,
+            occluder_center.z,
+            1.0,
+        );
+        let expected_far = far_clip.z / far_clip.w * 0.5 + 0.5;
+        assert!(
+            (far_with - expected_far).abs() < 0.01,
+            "cascade 1 stores the occluder at {far_with}, expected {expected_far}"
+        );
+        println!(
+            "[cascade] occluder depth | layer 0 {near_with:.4} (floor {near_without:.4}) | layer 1 {far_with:.4} (floor {far_without:.4}, expected {expected_far:.4})"
+        );
+
+        let pixel_of = |image: &[Vec4], world: Vec3| -> Vec4 {
+            let clip = projection * view * Vec4::new(world.x, world.y, world.z, 1.0);
+            let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+            let x = (((ndc.x * 0.5 + 0.5) * 128.0) as i32).clamp(0, 127) as usize;
+            let y = (((0.5 - ndc.y * 0.5) * 128.0) as i32).clamp(0, 127) as usize;
+            image[y * 128 + x]
+        };
+        let brightness = |pixel: Vec4| pixel.x + pixel.y + pixel.z;
+
+        // The far receiver is the floor point under the occluder along the sun.
+        let direction = light_direction.normalize();
+        let travel = (occluder_center.y + 1.0) / -direction.y;
+        let far_receiver = occluder_center + direction * travel;
+        let near_receiver = Vec3::new(2.0, -1.0, 5.0);
+
+        let far_lit = brightness(pixel_of(&unshadowed, far_receiver));
+        let far_shadowed = brightness(pixel_of(&shadowed, far_receiver));
+        assert!(
+            far_lit > 0.2,
+            "far receiver must be lit without the occluder: {far_lit}"
+        );
+        assert!(
+            far_shadowed < far_lit * 0.6,
+            "far receiver not shadowed by the far cascade: {far_shadowed} vs {far_lit}"
+        );
+        let near_lit = brightness(pixel_of(&unshadowed, near_receiver));
+        let near_shadowed = brightness(pixel_of(&shadowed, near_receiver));
+        assert!(near_lit > 0.2, "near receiver must be lit: {near_lit}");
+        assert!(
+            (near_shadowed - near_lit).abs() < 0.02,
+            "the far occluder leaked into the near cascade: {near_shadowed} vs {near_lit}"
+        );
+        println!(
+            "[cascade] far receiver {far_lit:.4} -> {far_shadowed:.4} | near receiver {near_lit:.4} -> {near_shadowed:.4}"
+        );
+
+        // A single cascade keeps the legacy path: the array is untouched.
+        render(true, &cascades[..1]);
+        assert_eq!(
+            gpu.cascade_layer_count(),
+            2,
+            "one cascade must not recreate or clear the array"
+        );
+
+        // Changing the count recreates the array.
+        let mut three_pass = ShadowPass::new(1024, 3);
+        three_pass.update_cascades(
+            &view,
+            60f32.to_radians(),
+            1.0,
+            0.1,
+            120.0,
+            light_direction,
+        );
+        let three = GpuCascade::from_shadow_pass(&three_pass);
+        assert_eq!(three.len(), 3);
+        render(true, &three);
+        assert_eq!(gpu.cascade_layer_count(), 3);
+        // Shrinking recreates it too instead of leaving stale layers bound.
+        render(true, &cascades);
+        assert_eq!(gpu.cascade_layer_count(), 2);
+    }
+
     /// Edge-aware AO taps over a synthetic position buffer: floor taps
     /// contribute, while silhouette taps (a different surface that is close
     /// in world space, and background texels) are rejected.
@@ -3489,6 +4219,9 @@ impl Drop for GpuDeferred {
             ] {
                 gl::glDeleteFramebuffers(1, &framebuffer);
             }
+            // The cascade array is allocated lazily, so it may be absent.
+            let cascades = self.cascade_targets.replace(CascadeTargets::default());
+            delete_cascade_targets(&cascades);
             // The TAA history is allocated lazily, so it may be absent.
             let taa = self.taa_targets.get();
             for texture in [taa.colors[0], taa.colors[1], taa.positions[0], taa.positions[1]] {
@@ -3674,9 +4407,64 @@ pub fn bone_palette_texels(bones: &[Mat4]) -> Vec<f32> {
     texels
 }
 
+/// GL entry points the platform binding does not expose, loaded on first use
+/// for the cascade depth array. The context must be current when they run.
+type GlTexImage3D = unsafe extern "system" fn(
+    target: u32,
+    level: i32,
+    internal_format: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    border: i32,
+    format: u32,
+    type_: u32,
+    pixels: *const std::ffi::c_void,
+);
+type GlFramebufferTextureLayer =
+    unsafe extern "system" fn(target: u32, attachment: u32, texture: u32, level: i32, layer: i32);
+
+/// Loads one GL entry point once; `None` on platforms or drivers without it.
+fn gl_proc<T>(name: &str) -> Option<T> {
+    let pointer = gl::get_proc_address(name);
+    if pointer.is_null() {
+        return None;
+    }
+    // Every supported target uses the platform's C ABI for GL entry points.
+    Some(unsafe { std::mem::transmute_copy::<*const std::ffi::c_void, T>(&pointer) })
+}
+
+fn tex_image_3d() -> Option<GlTexImage3D> {
+    use std::sync::OnceLock;
+    static PROC: OnceLock<Option<GlTexImage3D>> = OnceLock::new();
+    *PROC.get_or_init(|| gl_proc("glTexImage3D"))
+}
+
+fn framebuffer_texture_layer() -> Option<GlFramebufferTextureLayer> {
+    use std::sync::OnceLock;
+    static PROC: OnceLock<Option<GlFramebufferTextureLayer>> = OnceLock::new();
+    *PROC.get_or_init(|| gl_proc("glFramebufferTextureLayer"))
+}
+
+/// Deletes a cascade array and its per-layer framebuffers.
+unsafe fn delete_cascade_targets(targets: &CascadeTargets) {
+    if targets.texture != 0 {
+        gl::glDeleteTextures(1, &targets.texture);
+    }
+    for framebuffer in &targets.framebuffers {
+        gl::glDeleteFramebuffers(1, framebuffer);
+    }
+}
+
 unsafe fn bind_unit(unit: u32, texture: u32) {
     gl::glActiveTexture(GL_TEXTURE0 + unit);
     gl::glBindTexture(gl::GL_TEXTURE_2D, texture);
+}
+
+/// Binds a 2D texture array to `unit`; `sampler2DArray` reads this target.
+unsafe fn bind_array_unit(unit: u32, texture: u32) {
+    gl::glActiveTexture(GL_TEXTURE0 + unit);
+    gl::glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
 }
 
 /// Binds a cube map to `unit`; cube samplers read `GL_TEXTURE_CUBE_MAP`, not
