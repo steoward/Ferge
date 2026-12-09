@@ -30,6 +30,8 @@ pub enum MenuItem {
     Sensitivity,
     Restart,
     Quit,
+    /// Settings-page-only toggle; never part of the main item list.
+    TemporalAa,
 }
 
 pub const MENU_ITEMS: [MenuItem; 6] = [
@@ -50,6 +52,7 @@ impl MenuItem {
             MenuItem::Sensitivity => "MOUSE SENSITIVITY",
             MenuItem::Restart => "RESTART CHECKPOINT",
             MenuItem::Quit => "QUIT TO DESKTOP",
+            MenuItem::TemporalAa => "TEMPORAL AA",
         }
     }
 }
@@ -88,6 +91,8 @@ pub struct PauseMenu {
     pub master_volume: f32,
     pub muted: bool,
     pub sensitivity: f32,
+    /// Temporal anti-aliasing toggle, mirrored into the engine settings.
+    pub taa: bool,
     prev: MenuKeys,
     dirty: bool,
     fade: Tween,
@@ -113,6 +118,7 @@ pub struct MenuFingerprint {
     master_volume: u32,
     muted: bool,
     sensitivity: u32,
+    taa: bool,
     restart_enabled: bool,
 }
 
@@ -127,6 +133,7 @@ impl PauseMenu {
             master_volume: master_volume.clamp(0.0, 1.0),
             muted,
             sensitivity: sensitivity.clamp(0.25, 3.0),
+            taa: false,
             prev: MenuKeys::default(),
             dirty: false,
             fade: Tween::new(0.0, 0.0, 0.0, Easing::Smoothstep),
@@ -199,6 +206,21 @@ impl PauseMenu {
                 }],
             },
             SettingsPage {
+                title: "VIDEO".to_string(),
+                sections: vec![SettingsSection {
+                    header: "RENDERING".to_string(),
+                    rows: vec![SettingsRow {
+                        label: "TEMPORAL AA".to_string(),
+                        value: if self.taa {
+                            "ON".to_string()
+                        } else {
+                            "OFF".to_string()
+                        },
+                        kind: SettingsKind::Toggle,
+                    }],
+                }],
+            },
+            SettingsPage {
                 title: "INPUT".to_string(),
                 sections: vec![
                     SettingsSection {
@@ -261,7 +283,11 @@ impl PauseMenu {
     /// Menu item edited by a settings row, if the row is backed by one.
     fn settings_item(&self, router: &SettingsRouter) -> Option<MenuItem> {
         let label = router.current()?.rows().nth(router.selected())?.label.clone();
-        MENU_ITEMS.iter().copied().find(|item| item.label() == label)
+        MENU_ITEMS
+            .iter()
+            .copied()
+            .chain(std::iter::once(MenuItem::TemporalAa))
+            .find(|item| item.label() == label)
     }
 
     /// Advances the open/close fade; call once per frame with the frame time.
@@ -303,6 +329,7 @@ impl PauseMenu {
             master_volume: self.master_volume.to_bits(),
             muted: self.muted,
             sensitivity: self.sensitivity.to_bits(),
+            taa: self.taa,
             restart_enabled,
         }
     }
@@ -435,6 +462,12 @@ impl PauseMenu {
             MenuItem::Quit => {
                 if enter {
                     return MenuAction::Quit;
+                }
+            }
+            MenuItem::TemporalAa => {
+                if enter || left || right {
+                    self.taa = !self.taa;
+                    self.dirty = true;
                 }
             }
         }
@@ -683,11 +716,14 @@ mod tests {
         assert_eq!(menu.settings().page_index(), 2);
         menu.handle(MenuKeys::default());
         menu.handle(tab_keys(false));
+        assert_eq!(menu.settings().page_index(), 3);
+        menu.handle(MenuKeys::default());
+        menu.handle(tab_keys(false));
         assert_eq!(menu.settings().page_index(), 0, "Tab wraps");
 
         menu.handle(MenuKeys::default());
         menu.handle(tab_keys(true));
-        assert_eq!(menu.settings().page_index(), 2, "Shift-Tab wraps backwards");
+        assert_eq!(menu.settings().page_index(), 3, "Shift-Tab wraps backwards");
 
         // Escape closes the settings view but leaves the pause menu open.
         menu.handle(MenuKeys::default());
@@ -726,6 +762,40 @@ mod tests {
                 "missing {expected}: {page:?}"
             );
         }
+    }
+
+    #[test]
+    fn video_settings_page_toggles_temporal_aa() {
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        menu.handle(tab_keys(false)); // open settings on AUDIO
+        menu.handle(MenuKeys::default());
+        menu.handle(tab_keys(false)); // AUDIO -> VIDEO
+        menu.handle(MenuKeys::default());
+
+        let page = texts(&menu, viewport);
+        for expected in ["VIDEO", "RENDERING", "TEMPORAL AA", "OFF"] {
+            assert!(
+                page.iter().any(|text| text == expected),
+                "missing {expected}: {page:?}"
+            );
+        }
+
+        let before = menu.fingerprint(true);
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!(menu.taa, "Right must toggle TAA on");
+        assert!(menu.take_dirty(), "toggling TAA must flag the settings dirty");
+        assert_ne!(before, menu.fingerprint(true), "fingerprint tracks TAA");
+
+        let page = texts(&menu, viewport);
+        assert!(page.iter().any(|text| text == "ON"), "missing ON: {page:?}");
+
+        // Enter toggles it back exactly like the MUTE row.
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        assert!(!menu.taa);
     }
 
     #[test]
@@ -779,6 +849,10 @@ mod tests {
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.settings_selected = 4;
         assert_ne!(base, menu.fingerprint(true), "settings_selected");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.taa = true;
+        assert_ne!(base, menu.fingerprint(true), "taa");
 
         assert_ne!(
             base,

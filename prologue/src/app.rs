@@ -20,7 +20,7 @@ use crate::{
     hud::{self, HudState},
     input::{InputState, PlayerInput},
     level::{Level, CASH_REQUIRED},
-    menu::{MenuAction, PauseMenu},
+    menu::{MenuAction, MenuFingerprint, PauseMenu},
     mission::{Mission, MissionEvent, Stage},
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
@@ -106,6 +106,9 @@ pub struct App {
     menu_cursor: Option<Vec2>,
     /// Previous left-button state, for edge-triggered menu clicks.
     menu_click_held: bool,
+    /// Inputs of the retained pause screen currently on the stack, so the
+    /// screen is only rebuilt when something that shapes it changes.
+    pause_key: Option<(MenuFingerprint, Vec2)>,
     ui: ui::ScreenStack,
     settings: EngineSettings,
     settings_path: PathBuf,
@@ -166,11 +169,13 @@ impl App {
         } else {
             settings.audio.master_volume
         });
-        let menu = PauseMenu::new(
+        let mut menu = PauseMenu::new(
             settings.audio.master_volume,
             settings.audio.muted,
             settings.input.mouse_sensitivity,
         );
+        menu.taa = settings.video.taa;
+        renderer.set_taa_enabled(settings.video.taa);
 
         let mut input = InputState::new();
         input.set_sensitivity(0.0022 * settings.input.mouse_sensitivity);
@@ -210,6 +215,7 @@ impl App {
             menu,
             menu_cursor: None,
             menu_click_held: false,
+            pause_key: None,
             ui: ui::ScreenStack::new(),
             settings,
             settings_path,
@@ -323,6 +329,8 @@ impl App {
             self.settings.audio.master_volume = self.menu.master_volume;
             self.settings.audio.muted = self.menu.muted;
             self.settings.input.mouse_sensitivity = self.menu.sensitivity;
+            self.settings.video.taa = self.menu.taa;
+            self.renderer.set_taa_enabled(self.menu.taa);
             let _ = self.settings.save(&self.settings_path);
         }
         let master = self.menu.effective_volume();
@@ -460,19 +468,21 @@ impl App {
             if self.ui.current().is_some_and(|screen| screen.name == "pause") {
                 self.ui.pop();
             }
+            self.pause_key = None;
             return;
         }
-        let model = self
-            .menu
-            .model(self.mission.stage.is_playing() || self.mission.is_failed());
+        let restart_enabled = self.mission.stage.is_playing() || self.mission.is_failed();
+        let fingerprint = self.menu.fingerprint(restart_enabled);
+        if self.pause_key == Some((fingerprint, viewport)) {
+            return;
+        }
+        let model = self.menu.model(restart_enabled);
         let screen = ui::pause_menu_screen(model, viewport);
-        if self.ui.current() == Some(&screen) {
-            return;
-        }
         if self.ui.current().is_some_and(|current| current.name == "pause") {
             self.ui.pop();
         }
         self.ui.push(screen);
+        self.pause_key = Some((fingerprint, viewport));
     }
 
     /// Drives a virtual menu cursor from the mouse and focuses the hovered row.
@@ -688,6 +698,7 @@ impl App {
     fn update_audio(&mut self) {
         let forward = (self.camera.look - self.camera.pos).normalize();
         self.audio.set_listener(self.camera.pos, forward);
+        self.audio.update_occlusion(&self.level);
 
         if let Some(p) = self.nearest_pursuit() {
             self.audio.set_loop_position(Sound::Siren, p);

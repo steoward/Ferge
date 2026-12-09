@@ -371,6 +371,8 @@ pub struct Renderer {
     /// Submit skinned meshes as bind-pose vertices plus a bone palette
     /// instead of CPU-deformed vertices (only valid with the deferred path).
     pub use_gpu_skinning: bool,
+    /// Temporal anti-aliasing requested for the deferred path.
+    taa: bool,
     /// World bounds of the loaded level, used to fit the GPU light volume.
     scene_bounds: (Vec3, Vec3),
 
@@ -441,6 +443,7 @@ impl Renderer {
             },
             use_gpu_deferred: false,
             use_gpu_skinning: false,
+            taa: false,
             scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
             water,
             water_normal_tex,
@@ -500,11 +503,27 @@ impl Renderer {
             return;
         }
         match GpuDeferred::new(width, height) {
-            Ok(gpu) => self.gpu_deferred = Some(gpu),
+            Ok(gpu) => {
+                // A fresh pipeline starts with TAA off; restore the setting.
+                gpu.set_taa_enabled(self.taa);
+                self.gpu_deferred = Some(gpu);
+            }
             Err(e) => {
                 eprintln!("[RENDER] GPU deferred resize failed: {e}");
                 self.gpu_deferred = None;
             }
+        }
+    }
+
+    /// Enables temporal anti-aliasing on the deferred path.
+    ///
+    /// The pipeline restarts its jitter sequence and drops the history when
+    /// the value changes, so a toggle resolves to the current image instead of
+    /// ghosting; calling it with the current value is a no-op.
+    pub fn set_taa_enabled(&mut self, enabled: bool) {
+        self.taa = enabled;
+        if let Some(gpu) = self.gpu_deferred.as_ref() {
+            gpu.set_taa_enabled(enabled);
         }
     }
 
@@ -549,6 +568,13 @@ impl Renderer {
         snow_tex: u32,
         realbank_tex: u32,
     ) {
+        // Keep the deferred pipeline in sync with the TAA setting. The setter
+        // is idempotent and only drops history when the value actually
+        // changes, so applying it every frame is cheap.
+        if let Some(gpu) = self.gpu_deferred.as_ref() {
+            gpu.set_taa_enabled(self.taa);
+        }
+
         let p = env.params();
         let proj = Mat4::perspective(
             camera.fov_deg.to_radians(),

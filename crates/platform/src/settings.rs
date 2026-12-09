@@ -25,6 +25,8 @@ pub struct VideoSettings {
     pub frame_cap: FrameCap,
     /// Internal render scale (`0.5` = half resolution upscaled by the presenter).
     pub render_scale: f32,
+    /// Temporal anti-aliasing on the deferred path (off for parity captures).
+    pub taa: bool,
 }
 
 impl Default for VideoSettings {
@@ -36,6 +38,7 @@ impl Default for VideoSettings {
             vsync: true,
             frame_cap: FrameCap::Fps60,
             render_scale: 1.0,
+            taa: false,
         }
     }
 }
@@ -185,6 +188,7 @@ impl EngineSettings {
         let _ = writeln!(out, "vsync={}", u8::from(self.video.vsync));
         let _ = writeln!(out, "frame_cap={}", self.video.frame_cap.as_str());
         let _ = writeln!(out, "render_scale={:.2}", self.video.render_scale);
+        let _ = writeln!(out, "taa={}", u8::from(self.video.taa));
 
         out.push_str("\n[audio]\n");
         let _ = writeln!(out, "master_volume={:.2}", self.audio.master_volume);
@@ -273,6 +277,9 @@ impl EngineSettings {
                     if let Ok(v) = value.parse::<f32>() {
                         settings.video.render_scale = v;
                     }
+                }
+                ("video", "taa") => {
+                    settings.video.taa = parse_bool(value).unwrap_or(settings.video.taa);
                 }
                 ("audio", "master_volume") => {
                     if let Ok(v) = value.parse::<f32>() {
@@ -445,6 +452,21 @@ last_slot=0
         assert_eq!(settings.audio.master_volume, 0.0);
         assert_eq!(settings.input.gamepad_dead_zone, 0.9);
         assert_eq!(settings.last_slot, 1);
+    }
+
+    #[test]
+    fn temporal_aa_round_trips_through_ini() {
+        let mut settings = EngineSettings::default();
+        assert!(!settings.video.taa, "TAA must stay opt-in by default");
+        settings.video.taa = true;
+
+        let parsed = EngineSettings::from_ini(&settings.to_ini());
+        assert!(parsed.video.taa);
+        assert_eq!(parsed, settings);
+
+        // A malformed value keeps the default instead of failing the file.
+        assert!(!EngineSettings::from_ini("[video]\ntaa=maybe\n").video.taa);
+        assert!(EngineSettings::from_ini("[video]\ntaa=yes\n").video.taa);
     }
 
     #[test]
