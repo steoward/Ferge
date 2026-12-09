@@ -3,12 +3,15 @@
 //! [`AsyncStreamer`] owns a pool of named worker threads that pull requests
 //! from a shared priority queue (highest priority first, FIFO within the same
 //! priority) and read whole files with [`std::fs::read`]. Completed reads are
-//! buffered until the caller drains them with [`AsyncStreamer::poll`].
+//! buffered in a channel until the caller drains them with
+//! [`AsyncStreamer::poll`], blocks for them with [`AsyncStreamer::wait`], or
+//! waits with a timeout via [`AsyncStreamer::wait_timeout`].
 //!
-//! Synchronization uses only [`std::sync::Mutex`] and [`std::sync::Condvar`],
-//! so the module needs no `unsafe` and no extra dependencies. Archive-aware
-//! reads (opening RPF/RSC7 containers per worker) can be layered on top later;
-//! this version is intentionally file-based.
+//! Work distribution uses [`std::sync::Mutex`] and [`std::sync::Condvar`];
+//! finished reads travel to the handle over a [`std::sync::mpsc`] channel, so
+//! the module needs no `unsafe` and no extra dependencies. Archive-aware reads
+//! (opening RPF/RSC7 containers per worker) can be layered on top later; this
+//! version is intentionally file-based.
 //!
 //! [`AsyncStreamer::shutdown`] is graceful: workers finish everything already
 //! in the queue before exiting, then the worker threads are joined. [`Drop`]
@@ -17,8 +20,10 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 /// Coarse priority levels for read requests.
 ///
@@ -124,27 +129,37 @@ impl Ord for QueuedRequest {
 
 /// State shared between the streamer handle and its workers.
 struct Shared {
-    state: Mutex<State>,
+    /// Pending work and worker bookkeeping, signalled through `work_available`.
+    queue: Mutex<QueueState>,
+    /// Wakes parked workers when work arrives or the streamer shuts down.
     work_available: Condvar,
+    /// Completed reads flow from the workers to the handle over this channel.
+    /// The receiver lives behind a mutex so `poll`/`wait` can take `&self`.
+    completions: Mutex<Receiver<CompletedRead>>,
 }
 
 #[derive(Default)]
-struct State {
+struct QueueState {
     queue: BinaryHeap<QueuedRequest>,
-    completed: Vec<CompletedRead>,
     in_flight: usize,
     next_sequence: u64,
+    /// Workers currently parked on `work_available` (or waking up from it).
+    idle_workers: usize,
+    /// Wakeups delivered to parked workers that have not reacquired the lock
+    /// yet. Burst submissions use it to avoid signalling the same worker while
+    /// another one is still asleep.
+    wake_pending: usize,
     shutdown: bool,
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().expect("async asset streamer lock poisoned")
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("async asset streamer lock poisoned")
 }
 
-fn worker_loop(shared: Arc<Shared>) {
+fn worker_loop(shared: Arc<Shared>, completions: Sender<CompletedRead>) {
     loop {
         let request = {
-            let mut state = lock(&shared.state);
+            let mut state = lock(&shared.queue);
             loop {
                 if let Some(queued) = state.queue.pop() {
                     state.in_flight += 1;
@@ -153,18 +168,26 @@ fn worker_loop(shared: Arc<Shared>) {
                 if state.shutdown {
                     return;
                 }
+                state.idle_workers += 1;
                 state = shared
                     .work_available
                     .wait(state)
                     .expect("async asset streamer condvar poisoned");
+                state.idle_workers -= 1;
+                state.wake_pending = state.wake_pending.saturating_sub(1);
             }
         };
 
+        // The read happens outside every lock; only the bookkeeping is guarded.
         let result = std::fs::read(&request.path).map_err(|error| error.to_string());
 
-        let mut state = lock(&shared.state);
-        state.in_flight -= 1;
-        state.completed.push(CompletedRead {
+        {
+            let mut state = lock(&shared.queue);
+            state.in_flight -= 1;
+        }
+        // The channel is unbounded and the receiver outlives the workers, so a
+        // send can only fail if the handle was dropped mid-shutdown.
+        let _ = completions.send(CompletedRead {
             id: request.id,
             path: request.path,
             result,
@@ -174,8 +197,9 @@ fn worker_loop(shared: Arc<Shared>) {
 
 /// Multi-threaded, priority-ordered file read queue.
 ///
-/// Requests are read by `worker_count` named worker threads. Results are
-/// collected with [`poll`](Self::poll); [`shutdown`](Self::shutdown) drains the
+/// Requests are read by `worker_count` named worker threads. Results can be
+/// drained with [`poll`](Self::poll) or awaited with [`wait`](Self::wait) /
+/// [`wait_timeout`](Self::wait_timeout); [`shutdown`](Self::shutdown) drains the
 /// queue, joins the workers, and is also invoked by [`Drop`].
 pub struct AsyncStreamer {
     shared: Arc<Shared>,
@@ -185,60 +209,101 @@ pub struct AsyncStreamer {
 impl AsyncStreamer {
     /// Spawns `worker_count` named worker threads (at least one).
     pub fn new(worker_count: usize) -> Self {
+        let (completions, completed) = mpsc::channel();
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
+            queue: Mutex::new(QueueState::default()),
             work_available: Condvar::new(),
+            completions: Mutex::new(completed),
         });
 
         let worker_count = worker_count.max(1);
         let mut workers = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
             let shared = Arc::clone(&shared);
+            let completions = completions.clone();
             let worker = thread::Builder::new()
                 .name(format!("ow-asset-streamer-{index}"))
-                .spawn(move || worker_loop(shared))
+                .spawn(move || worker_loop(shared, completions))
                 .expect("failed to spawn async asset streamer worker");
             workers.push(worker);
         }
+        // Only the workers keep senders alive; dropping ours lets the channel
+        // disconnect once every worker has exited.
+        drop(completions);
 
         Self { shared, workers }
     }
 
     /// Queues a request. Returns `false` when the streamer has been shut down.
     pub fn submit(&self, request: ReadRequest) -> bool {
-        let mut state = lock(&self.shared.state);
+        let mut state = lock(&self.shared.queue);
         if state.shutdown {
             return false;
         }
         let sequence = state.next_sequence;
         state.next_sequence += 1;
         state.queue.push(QueuedRequest { request, sequence });
-        drop(state);
-        self.shared.work_available.notify_one();
+
+        // Wake at most one parked worker per queued item, and never more than
+        // the workers that are actually parked. A woken worker drains the queue
+        // before parking again, so no wakeup can be lost: a worker only parks
+        // after seeing the queue empty under this same lock, and a submission
+        // that finds it empty afterwards signals a worker that is still parked.
+        let parked = state.idle_workers.saturating_sub(state.wake_pending);
+        let to_wake = parked.min(state.queue.len());
+        for _ in 0..to_wake {
+            self.shared.work_available.notify_one();
+        }
+        state.wake_pending += to_wake;
         true
     }
 
     /// Drains every read that has completed since the last call.
     pub fn poll(&self) -> Vec<CompletedRead> {
-        std::mem::take(&mut lock(&self.shared.state).completed)
+        let completions = lock(&self.shared.completions);
+        let mut drained = Vec::new();
+        while let Ok(read) = completions.try_recv() {
+            drained.push(read);
+        }
+        drained
+    }
+
+    /// Blocks until one read completes and returns it.
+    ///
+    /// Returns `None` once the streamer has been shut down and every completed
+    /// read has already been drained. While this call is blocked the completion
+    /// receiver is held, so other drains on the same streamer must wait.
+    pub fn wait(&self) -> Option<CompletedRead> {
+        lock(&self.shared.completions).recv().ok()
+    }
+
+    /// Like [`wait`](Self::wait), but gives up after `timeout`.
+    ///
+    /// `None` means the timeout elapsed, or the streamer was shut down and
+    /// every completion has already been drained.
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<CompletedRead> {
+        lock(&self.shared.completions)
+            .recv_timeout(timeout)
+            .ok()
     }
 
     /// Requests queued but not yet picked up by a worker.
     pub fn pending(&self) -> usize {
-        lock(&self.shared.state).queue.len()
+        lock(&self.shared.queue).queue.len()
     }
 
     /// Requests currently being read by a worker.
     pub fn in_flight(&self) -> usize {
-        lock(&self.shared.state).in_flight
+        lock(&self.shared.queue).in_flight
     }
 
     /// Stops accepting requests, lets workers drain the queue, and joins them.
     ///
-    /// Idempotent. Completed reads remain available through [`poll`](Self::poll).
+    /// Idempotent. Completed reads remain available through [`poll`](Self::poll)
+    /// and [`wait`](Self::wait) until drained.
     pub fn shutdown(&mut self) {
         {
-            let mut state = lock(&self.shared.state);
+            let mut state = lock(&self.shared.queue);
             state.shutdown = true;
         }
         self.shared.work_available.notify_all();
@@ -424,5 +489,122 @@ mod tests {
             .map(|queued| queued.request.id)
             .collect();
         assert_eq!(order, vec![2, 4, 1, 3]);
+    }
+
+    /// A burst bigger than any plausible worker pool: every request must come
+    /// back exactly once even though submitters race the workers' wakeups.
+    #[test]
+    fn burst_submission_of_1000_requests_completes_exactly_once_each() {
+        let dir = TempDir::new();
+        let mut streamer = AsyncStreamer::new(8);
+        let mut expected = HashMap::new();
+
+        for id in 0..1000u64 {
+            let path = dir.path().join(format!("burst-{id}.bin"));
+            let data = format!("burst-payload-{id}").into_bytes();
+            std::fs::write(&path, &data).unwrap();
+            expected.insert(id, (path.clone(), data));
+            assert!(streamer.submit(ReadRequest::new(id, path, (id % 4) as f32)));
+        }
+
+        let mut seen = HashSet::new();
+        while seen.len() < expected.len() {
+            let read = streamer
+                .wait_timeout(Duration::from_secs(30))
+                .expect("all burst reads should complete");
+            assert!(
+                seen.insert(read.id),
+                "id {} completed more than once",
+                read.id
+            );
+            let (path, data) = expected.get(&read.id).expect("unknown id");
+            assert_eq!(&read.path, path);
+            assert_eq!(read.result.unwrap(), *data);
+        }
+
+        streamer.shutdown();
+        assert!(
+            streamer.poll().is_empty(),
+            "no completion may be left behind after the burst"
+        );
+    }
+
+    /// A caller parked on the completion wait must be woken by a worker, not
+    /// by a polling loop.
+    #[test]
+    fn parked_caller_is_woken_by_a_completion() {
+        let dir = TempDir::new();
+        let path = dir.path().join("parked.bin");
+        std::fs::write(&path, b"parked").unwrap();
+        let mut streamer = AsyncStreamer::new(1);
+
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| streamer.wait_timeout(Duration::from_secs(10)));
+            // Let the waiter actually park before submitting; without the
+            // pause the completion would merely be buffered, not a wakeup.
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(streamer.submit(ReadRequest::new(42, path, ReadPriority::High)));
+
+            let read = waiter
+                .join()
+                .expect("waiter panicked")
+                .expect("completion within timeout");
+            assert_eq!(read.id, 42);
+            assert_eq!(read.result.unwrap(), b"parked".to_vec());
+        });
+
+        streamer.shutdown();
+    }
+
+    /// The blocking wait returns as soon as a read finishes and times out (not
+    /// hangs) when there is nothing left to deliver.
+    #[test]
+    fn wait_timeout_returns_promptly_then_times_out_when_idle() {
+        let dir = TempDir::new();
+        let path = dir.path().join("timed.bin");
+        std::fs::write(&path, b"timed").unwrap();
+        let mut streamer = AsyncStreamer::new(2);
+        assert!(streamer.submit(ReadRequest::new(5, path, ReadPriority::Normal)));
+
+        let started = Instant::now();
+        let read = streamer
+            .wait_timeout(Duration::from_secs(10))
+            .expect("completion");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "blocking wait should return as soon as the read completes"
+        );
+        assert_eq!(read.id, 5);
+
+        assert!(
+            streamer.wait_timeout(Duration::from_millis(10)).is_none(),
+            "an idle streamer must time out instead of returning a read"
+        );
+        streamer.shutdown();
+    }
+
+    /// After shutdown the channel is closed: buffered completions drain first,
+    /// then `wait` returns `None` forever instead of blocking.
+    #[test]
+    fn wait_drains_completions_after_shutdown_then_returns_none() {
+        let dir = TempDir::new();
+        let mut streamer = AsyncStreamer::new(3);
+        for id in 0..32 {
+            let path = dir.path().join(format!("wait-drain-{id}.bin"));
+            std::fs::write(&path, format!("{id}")).unwrap();
+            assert!(streamer.submit(ReadRequest::new(id, path, id as f32)));
+        }
+
+        streamer.shutdown();
+        let mut seen = HashSet::new();
+        while let Some(read) = streamer.wait() {
+            assert!(seen.insert(read.id));
+            assert!(read.result.is_ok());
+        }
+        assert_eq!(seen.len(), 32);
+        assert!(
+            streamer.wait().is_none(),
+            "a closed and drained streamer keeps returning None"
+        );
     }
 }
