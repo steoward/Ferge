@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 
@@ -6,8 +7,11 @@ use ow_math::Vec3;
 
 use crate::channel::ChannelGroup;
 use crate::listener::AudioListener;
-use crate::mixer::{distance_attenuation, doppler_pitch, pan_gains, spatial_pan, LowPass, Voice};
+use crate::mixer::{
+    distance_attenuation, doppler_pitch, pan_gains, spatial_pan, LowPass, OcclusionParams, Voice,
+};
 use crate::reverb::Reverb;
+use crate::reverb_zone::{blend_reverb_send, ReverbZone};
 use crate::sound::{PlaybackMode, Sound, SoundState};
 
 #[derive(Debug, Clone)]
@@ -51,8 +55,12 @@ pub struct AudioSystem {
     groups: RwLock<HashMap<ChannelGroup, GroupState>>,
     master_volume: RwLock<f32>,
     reverb: RwLock<Reverb>,
+    reverb_zones: RwLock<Vec<(u32, ReverbZone)>>,
     next_sound_id: RwLock<u32>,
     next_voice_id: RwLock<u32>,
+    next_zone_id: RwLock<u32>,
+    /// Live voice cap; starts at [`AudioConfig::max_voices`].
+    voice_cap: AtomicUsize,
     is_initialized: RwLock<bool>,
 }
 
@@ -61,6 +69,14 @@ struct GroupState {
     volume: f32,
     muted: bool,
     solo: bool,
+}
+
+/// The sound properties that matter when ranking voices for stealing.
+#[derive(Debug, Clone, Copy)]
+struct Audibility {
+    volume: f32,
+    min_distance: f32,
+    max_distance: f32,
 }
 
 impl Default for GroupState {
@@ -73,10 +89,29 @@ impl Default for GroupState {
     }
 }
 
+/// Clamps a caller-supplied factor to `0..=1`; non-finite values are clear.
+fn sanitize_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Priority is a non-negative weight; garbage becomes neutral.
+fn sanitize_priority(priority: f32) -> f32 {
+    if priority.is_finite() {
+        priority.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl AudioSystem {
     pub fn new(config: AudioConfig) -> Self {
         let master = config.master_volume;
         let reverb = Reverb::new(config.sample_rate);
+        let voice_cap = config.max_voices;
         Self {
             config,
             sounds: RwLock::new(HashMap::new()),
@@ -85,8 +120,11 @@ impl AudioSystem {
             groups: RwLock::new(HashMap::new()),
             master_volume: RwLock::new(master),
             reverb: RwLock::new(reverb),
+            reverb_zones: RwLock::new(Vec::new()),
             next_sound_id: RwLock::new(0),
             next_voice_id: RwLock::new(0),
+            next_zone_id: RwLock::new(0),
+            voice_cap: AtomicUsize::new(voice_cap),
             is_initialized: RwLock::new(false),
         }
     }
@@ -159,19 +197,48 @@ impl AudioSystem {
         force_loop: Option<bool>,
         group: ChannelGroup,
     ) -> bool {
-        let mut voices = self.voices.write();
-        let sounds = self.sounds.read();
-        let Some(sound) = sounds.get(&id) else {
-            return false;
-        };
-        if sound.samples.is_empty() {
+        let cap = self.voice_cap();
+        if cap == 0 {
             return false;
         }
 
-        if voices.len() >= self.config.max_voices {
-            // Steal the oldest voice; looping beds are re-created by the game
-            // when needed, and dropping the oldest keeps the newest audible.
-            voices.remove(0);
+        let (playback_mode, audibility) = {
+            let sounds = self.sounds.read();
+            let Some(sound) = sounds.get(&id) else {
+                return false;
+            };
+            if sound.samples.is_empty() {
+                return false;
+            }
+            let audibility = sounds
+                .iter()
+                .map(|(sound_id, sound)| {
+                    (
+                        *sound_id,
+                        Audibility {
+                            volume: sound.volume,
+                            min_distance: sound.min_distance,
+                            max_distance: sound.max_distance,
+                        },
+                    )
+                })
+                .collect();
+            (sound.playback_mode, audibility)
+        };
+
+        // Snapshot the shared state before taking the voice lock so no thread
+        // ever waits for it while holding another lock.
+        let listener_position = self.listener.read().position;
+        let groups = self.groups.read().clone();
+
+        let mut voices = self.voices.write();
+        while voices.len() >= cap {
+            let Some(index) =
+                Self::least_audible_voice(&voices, &audibility, listener_position, &groups)
+            else {
+                break;
+            };
+            voices.remove(index);
         }
 
         let voice_id = {
@@ -187,14 +254,69 @@ impl AudioSystem {
             cursor: 0.0,
             volume: 1.0,
             pitch: 1.0,
-            looping: force_loop.unwrap_or(sound.playback_mode == PlaybackMode::Loop),
+            looping: force_loop.unwrap_or(playback_mode == PlaybackMode::Loop),
             position,
             velocity: Vec3::ZERO,
             group,
             low_pass_hz: 20_000.0,
+            occlusion: 0.0,
+            occlusion_params: OcclusionParams::default(),
+            priority: 0.0,
             filter: LowPass::default(),
         });
         true
+    }
+
+    /// Audibility used for voice stealing: distance attenuation, mixer gains,
+    /// occlusion and priority all scale it. Non-playing voices score zero.
+    fn voice_audibility(
+        voice: &Voice,
+        sound: Option<&Audibility>,
+        listener_position: Vec3,
+        groups: &HashMap<ChannelGroup, GroupState>,
+    ) -> f32 {
+        if !voice.is_playing() {
+            return 0.0;
+        }
+        let Some(sound) = sound else {
+            return 0.0;
+        };
+        let mut score = voice.volume * sound.volume * Self::group_gain(groups, voice.group);
+        if let Some(position) = voice.position {
+            let distance = (position - listener_position).length();
+            score *= distance_attenuation(distance, sound.min_distance, sound.max_distance);
+        }
+        score *= voice.occlusion_gain_and_cutoff().0;
+        score *= 1.0 + voice.priority.max(0.0);
+        if score.is_finite() {
+            score.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Index of the voice that would be missed least. Ties break on priority
+    /// and then on the lower (older) voice id, so stealing is deterministic.
+    fn least_audible_voice(
+        voices: &[Voice],
+        sounds: &HashMap<u32, Audibility>,
+        listener_position: Vec3,
+        groups: &HashMap<ChannelGroup, GroupState>,
+    ) -> Option<usize> {
+        voices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let score_a =
+                    Self::voice_audibility(a, sounds.get(&a.sound_id), listener_position, groups);
+                let score_b =
+                    Self::voice_audibility(b, sounds.get(&b.sound_id), listener_position, groups);
+                score_a
+                    .total_cmp(&score_b)
+                    .then(a.priority.total_cmp(&b.priority))
+                    .then(a.id.cmp(&b.id))
+            })
+            .map(|(index, _)| index)
     }
 
     pub fn stop_sound(&self, id: u32) {
@@ -280,6 +402,73 @@ impl AudioSystem {
         }
     }
 
+    /// Sets the caller-supplied occlusion factor for every voice of `id`
+    /// (`0` clear, `1` fully blocked).
+    pub fn set_sound_occlusion(&self, id: u32, factor: f32) {
+        let factor = sanitize_unit(factor);
+        for voice in self.voices.write().iter_mut() {
+            if voice.sound_id == id {
+                voice.occlusion = factor;
+            }
+        }
+    }
+
+    /// Sets the occlusion mapping for every voice of `id`.
+    pub fn set_sound_occlusion_params(&self, id: u32, params: OcclusionParams) {
+        for voice in self.voices.write().iter_mut() {
+            if voice.sound_id == id {
+                voice.occlusion_params = params;
+            }
+        }
+    }
+
+    /// Sets the occlusion factor of a single voice (see [`Self::voice_ids`]).
+    pub fn set_voice_occlusion(&self, voice_id: u32, factor: f32) {
+        let factor = sanitize_unit(factor);
+        for voice in self.voices.write().iter_mut() {
+            if voice.id == voice_id {
+                voice.occlusion = factor;
+            }
+        }
+    }
+
+    /// Sets the stealing priority for every voice of `id`; higher survives
+    /// longer when the voice cap is reached.
+    pub fn set_sound_priority(&self, id: u32, priority: f32) {
+        let priority = sanitize_priority(priority);
+        for voice in self.voices.write().iter_mut() {
+            if voice.sound_id == id {
+                voice.priority = priority;
+            }
+        }
+    }
+
+    /// Sets the stealing priority of a single voice.
+    pub fn set_voice_priority(&self, voice_id: u32, priority: f32) {
+        let priority = sanitize_priority(priority);
+        for voice in self.voices.write().iter_mut() {
+            if voice.id == voice_id {
+                voice.priority = priority;
+            }
+        }
+    }
+
+    /// Live voice ids in creation order (oldest first).
+    pub fn voice_ids(&self) -> Vec<u32> {
+        self.voices.read().iter().map(|v| v.id).collect()
+    }
+
+    /// Current voice cap; `0` means no new voice can start.
+    pub fn voice_cap(&self) -> usize {
+        self.voice_cap.load(Ordering::Relaxed)
+    }
+
+    /// Changes the voice cap at runtime. Excess voices are stolen, least
+    /// audible first, when the next voice starts.
+    pub fn set_voice_cap(&self, cap: usize) {
+        self.voice_cap.store(cap, Ordering::Relaxed);
+    }
+
     // -- Mixer buses -------------------------------------------------------
 
     pub fn set_group_volume(&self, group: ChannelGroup, volume: f32) {
@@ -351,6 +540,47 @@ impl AudioSystem {
         self.reverb.write().set_wet(wet);
     }
 
+    // -- Reverb zones ------------------------------------------------------
+
+    /// Adds a reverb zone and returns its id.
+    pub fn add_reverb_zone(&self, zone: ReverbZone) -> u32 {
+        let id = {
+            let mut next = self.next_zone_id.write();
+            let id = *next;
+            *next += 1;
+            id
+        };
+        self.reverb_zones.write().push((id, zone));
+        id
+    }
+
+    /// Removes a zone by id; returns whether it existed.
+    pub fn remove_reverb_zone(&self, id: u32) -> bool {
+        let mut zones = self.reverb_zones.write();
+        let before = zones.len();
+        zones.retain(|(zone_id, _)| *zone_id != id);
+        zones.len() != before
+    }
+
+    pub fn clear_reverb_zones(&self) {
+        self.reverb_zones.write().clear();
+    }
+
+    pub fn reverb_zone_count(&self) -> usize {
+        self.reverb_zones.read().len()
+    }
+
+    /// Reverb send at a world position: `1` when no zones are registered (the
+    /// master wet control alone), otherwise the cross-faded zone blend.
+    pub fn reverb_send_at(&self, position: Vec3) -> f32 {
+        let zones = self.reverb_zones.read();
+        if zones.is_empty() {
+            1.0
+        } else {
+            blend_reverb_send(zones.iter().map(|(_, zone)| zone), position)
+        }
+    }
+
     pub fn sound_count(&self) -> usize {
         self.sounds.read().len()
     }
@@ -395,6 +625,9 @@ impl AudioSystem {
 
             let mut gain = voice.volume * sound.volume * master;
             gain *= Self::group_gain(&groups, voice.group);
+            let (occlusion_gain, occlusion_cutoff) = voice.occlusion_gain_and_cutoff();
+            gain *= occlusion_gain;
+            let cutoff_hz = voice.low_pass_hz.min(occlusion_cutoff);
             let (mut gain_left, mut gain_right) = (1.0f32, 1.0f32);
             let mut doppler = 1.0f32;
             if let Some(position) = voice.position {
@@ -462,7 +695,7 @@ impl AudioSystem {
                     left
                 };
                 let (left, right_sample) = voice.filter.process(
-                    voice.low_pass_hz,
+                    cutoff_hz,
                     self.config.sample_rate as f32,
                     left,
                     right_sample,
@@ -482,11 +715,15 @@ impl AudioSystem {
         drop(sounds);
         drop(voices);
 
+        // The listener's position selects how much of the mix feeds the
+        // reverb; with no zones the master wet control is the whole story.
+        let zone_send = self.reverb_send_at(listener.position);
+
         let mut reverb = self.reverb.write();
         if reverb.wet() > 0.0 {
             if channels == 1 {
                 for sample in out.iter_mut() {
-                    let (left, right) = reverb.process(*sample, *sample);
+                    let (left, right) = reverb.process_with_send(*sample, *sample, zone_send);
                     *sample = (left + right) * 0.5;
                 }
             } else {
@@ -494,7 +731,7 @@ impl AudioSystem {
                     if frame.len() < 2 {
                         break;
                     }
-                    let (left, right) = reverb.process(frame[0], frame[1]);
+                    let (left, right) = reverb.process_with_send(frame[0], frame[1], zone_send);
                     frame[0] = left;
                     frame[1] = right;
                 }
@@ -715,6 +952,204 @@ mod tests {
             "wet tail ends at {last_wet}, dry at {last_dry}"
         );
         assert_ne!(dry, wet);
+    }
+
+    #[test]
+    fn occlusion_attenuates_and_darkens_only_its_voice() {
+        fn render(occlusion: f32) -> (Vec<f32>, Vec<f32>) {
+            let system = AudioSystem::new(AudioConfig {
+                sample_rate: 48000,
+                channels: 2,
+                ..Default::default()
+            });
+            system.set_listener_orientation(Vec3::FORWARD, Vec3::UP);
+            let clear = system.register_sound(tone(48000, 0.5, 440.0));
+            let blocked = system.register_sound(tone(48000, 0.5, 10_000.0));
+            // This orientation's right vector is -X, so +X pans hard left
+            // and -X hard right; each voice owns one channel.
+            assert!(system.play_sound(clear, Some(Vec3::new(2.0, 0.0, 0.0))));
+            assert!(system.play_sound(blocked, Some(Vec3::new(-2.0, 0.0, 0.0))));
+            system.set_sound_occlusion(blocked, occlusion);
+            let mut out = vec![0.0; 4800 * 2];
+            system.mix_interleaved(&mut out);
+            (
+                out.iter().step_by(2).copied().collect(),
+                out.iter().skip(1).step_by(2).copied().collect(),
+            )
+        }
+
+        let (clear_dry, blocked_dry) = render(0.0);
+        let (clear_occluded, blocked_occluded) = render(1.0);
+
+        let drift = clear_dry
+            .iter()
+            .zip(&clear_occluded)
+            .map(|(dry, occluded)| (dry - occluded).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            drift < 1.0e-5,
+            "occluding one voice must not change another (drift {drift})"
+        );
+        assert!(rms(&blocked_dry) > 0.05);
+        assert!(
+            rms(&blocked_occluded) < rms(&blocked_dry) * 0.5,
+            "occluded {} vs clear {}",
+            rms(&blocked_occluded),
+            rms(&blocked_dry)
+        );
+    }
+
+    #[test]
+    fn occlusion_darkens_high_frequencies_more_than_low_ones() {
+        fn attenuation(frequency: f32) -> f32 {
+            fn render(frequency: f32, occlusion: f32) -> f32 {
+                let system = AudioSystem::default();
+                let id = system.register_sound(tone(48000, 0.5, frequency));
+                assert!(system.play_sound(id, None));
+                system.set_sound_occlusion(id, occlusion);
+                let mut out = vec![0.0; 4800 * 2];
+                system.mix_interleaved(&mut out);
+                rms(&out)
+            }
+            render(frequency, 1.0) / render(frequency, 0.0)
+        }
+
+        let low = attenuation(300.0);
+        let high = attenuation(10_000.0);
+        assert!(
+            high < low * 0.5,
+            "the high tone must lose more than the low one: high {high}, low {low}"
+        );
+    }
+
+    #[test]
+    fn reverb_zones_cross_fade_with_the_listener() {
+        use crate::reverb_zone::ReverbZone;
+
+        let system = AudioSystem::default();
+        assert_eq!(system.reverb_send_at(Vec3::ZERO), 1.0);
+
+        let a = system.add_reverb_zone(
+            ReverbZone::aabb(
+                Vec3::new(-10.0, -1.0, -10.0),
+                Vec3::new(0.0, 1.0, 10.0),
+                0.2,
+            )
+            .with_fade(1.0),
+        );
+        let b = system.add_reverb_zone(
+            ReverbZone::aabb(Vec3::new(0.0, -1.0, -10.0), Vec3::new(10.0, 1.0, 10.0), 0.8)
+                .with_fade(1.0),
+        );
+        assert_eq!((a, b), (0, 1));
+        assert_eq!(system.reverb_zone_count(), 2);
+
+        assert!((system.reverb_send_at(Vec3::new(-5.0, 0.0, 0.0)) - 0.2).abs() < 1.0e-5);
+        assert!((system.reverb_send_at(Vec3::new(5.0, 0.0, 0.0)) - 0.8).abs() < 1.0e-5);
+        let boundary = system.reverb_send_at(Vec3::ZERO);
+        assert!((boundary - 0.5).abs() < 1.0e-5, "boundary {boundary}");
+        assert_eq!(system.reverb_send_at(Vec3::new(50.0, 0.0, 0.0)), 0.0);
+
+        assert!(system.remove_reverb_zone(b));
+        assert!(!system.remove_reverb_zone(b));
+        assert_eq!(system.reverb_zone_count(), 1);
+
+        system.clear_reverb_zones();
+        assert_eq!(system.reverb_send_at(Vec3::new(50.0, 0.0, 0.0)), 1.0);
+    }
+
+    #[test]
+    fn reverb_zone_send_scales_the_tail() {
+        use crate::reverb_zone::ReverbZone;
+
+        fn tail(send: f32) -> usize {
+            let system = AudioSystem::default();
+            system.set_reverb_wet(1.0);
+            system.add_reverb_zone(ReverbZone::sphere(Vec3::ZERO, 5.0, send).with_fade(0.0));
+            let id = system.register_sound(impulse(48000));
+            assert!(system.play_sound(id, None));
+            let mut out = vec![0.0; 8192 * 2];
+            system.mix_interleaved(&mut out);
+            out.iter().rposition(|s| *s != 0.0).unwrap_or(0)
+        }
+
+        let full = tail(1.0);
+        let muted = tail(0.0);
+        assert!(full > muted + 1000, "full {full}, muted {muted}");
+    }
+
+    #[test]
+    fn voice_cap_steals_the_least_audible_voice() {
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 2,
+            ..Default::default()
+        });
+        let near = system.register_sound(tone(48000, 1.0, 440.0));
+        let far = system.register_sound(tone(48000, 1.0, 440.0));
+        let mid = system.register_sound(tone(48000, 1.0, 440.0));
+
+        assert!(system.play_sound(near, Some(Vec3::new(2.0, 0.0, 0.0))));
+        assert!(system.play_sound(far, Some(Vec3::new(90.0, 0.0, 0.0))));
+        assert_eq!(system.voice_ids(), vec![0, 1]);
+
+        assert!(system.play_sound(mid, Some(Vec3::new(10.0, 0.0, 0.0))));
+        assert_eq!(
+            system.voice_ids(),
+            vec![0, 2],
+            "the far voice is the least audible and must be stolen"
+        );
+    }
+
+    #[test]
+    fn priority_protects_a_voice_from_stealing() {
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 2,
+            ..Default::default()
+        });
+        let low = system.register_sound(tone(48000, 1.0, 440.0));
+        let high = system.register_sound(tone(48000, 1.0, 440.0));
+        let extra = system.register_sound(tone(48000, 1.0, 440.0));
+
+        // The high-priority voice is the older one, so stealing by age would
+        // drop the wrong voice.
+        assert!(system.play_sound(high, Some(Vec3::new(10.0, 0.0, 0.0))));
+        assert!(system.play_sound(low, Some(Vec3::new(10.0, 0.0, 0.0))));
+        system.set_sound_priority(high, 5.0);
+
+        assert!(system.play_sound(extra, Some(Vec3::new(10.0, 0.0, 0.0))));
+        assert_eq!(
+            system.voice_ids(),
+            vec![0, 2],
+            "the low-priority voice must be stolen first"
+        );
+    }
+
+    #[test]
+    fn equal_voices_steal_the_oldest_deterministically() {
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 2,
+            ..Default::default()
+        });
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        for _ in 0..3 {
+            assert!(system.play_sound(id, Some(Vec3::new(10.0, 0.0, 0.0))));
+        }
+        assert_eq!(system.voice_ids(), vec![1, 2]);
+    }
+
+    #[test]
+    fn voice_cap_is_adjustable_at_runtime() {
+        let system = AudioSystem::default();
+        assert_eq!(system.voice_cap(), 256);
+        system.set_voice_cap(1);
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+        assert!(system.play_sound(id, None));
+        assert_eq!(system.voice_count(), 1);
+
+        system.set_voice_cap(0);
+        assert!(!system.play_sound(id, None));
+        assert_eq!(system.voice_count(), 1);
     }
 
     #[test]

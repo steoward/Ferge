@@ -70,15 +70,27 @@ impl Reverb {
 
     /// Processes one stereo frame, returning the dry/wet mix.
     pub fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        self.process_with_send(left, right, 1.0)
+    }
+
+    /// Processes one stereo frame with an extra send amount in `0..=1`.
+    ///
+    /// The send scales both the signal fed into the reverb and the wet mix,
+    /// so `0` passes the dry signal untouched while still letting an existing
+    /// tail decay, and `1` matches [`Self::process`].
+    pub fn process_with_send(&mut self, left: f32, right: f32, send: f32) -> (f32, f32) {
         if self.wet <= 0.0 {
             return (left, right);
         }
-        let (wet_left, wet_right) = self.reverberate(left, right);
-        let dry = 1.0 - self.wet;
-        (
-            left * dry + wet_left * self.wet,
-            right * dry + wet_right * self.wet,
-        )
+        let send = if send.is_finite() {
+            send.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (wet_left, wet_right) = self.reverberate(left * send, right * send);
+        let wet = self.wet * send;
+        let dry = 1.0 - wet;
+        (left * dry + wet_left * wet, right * dry + wet_right * wet)
     }
 
     fn reverberate(&mut self, left: f32, right: f32) -> (f32, f32) {
@@ -220,6 +232,30 @@ mod tests {
             let right = noise(&mut state);
             assert_eq!(reverb.process(left, right), (left, right));
         }
+    }
+
+    #[test]
+    fn send_zero_is_dry_and_send_one_matches_process() {
+        let mut dry = Reverb::new(RATE);
+        dry.set_wet(0.75);
+        let mut full = Reverb::new(RATE);
+        full.set_wet(0.75);
+        let mut reference = Reverb::new(RATE);
+        reference.set_wet(0.75);
+
+        let mut state = 0xCAFE_F00D;
+        for _ in 0..1_000 {
+            let left = noise(&mut state);
+            let right = noise(&mut state);
+            assert_eq!(dry.process_with_send(left, right, 0.0), (left, right));
+            assert_eq!(
+                full.process_with_send(left, right, 1.0),
+                reference.process(left, right)
+            );
+        }
+
+        // A non-finite send is treated as fully dry rather than poisoning the state.
+        assert_eq!(dry.process_with_send(0.25, -0.25, f32::NAN), (0.25, -0.25));
     }
 
     #[test]

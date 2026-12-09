@@ -5,6 +5,54 @@ use ow_math::Vec3;
 use crate::channel::ChannelGroup;
 use crate::sound::SoundState;
 
+/// Mapping from an occlusion factor to a gain multiplier and low-pass cutoff.
+///
+/// The factor itself is supplied by the caller (for example from a physics
+/// ray cast); the audio crate never computes occlusion on its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OcclusionParams {
+    /// Linear gain at full occlusion. `0` silences a fully blocked voice,
+    /// `1` leaves its level untouched.
+    pub max_attenuation: f32,
+    /// Low-pass cutoff in Hz at full occlusion.
+    pub min_cutoff_hz: f32,
+}
+
+impl Default for OcclusionParams {
+    fn default() -> Self {
+        Self {
+            max_attenuation: 0.1,
+            min_cutoff_hz: 500.0,
+        }
+    }
+}
+
+/// Gain multiplier and low-pass cutoff for an occlusion factor in `0..=1`.
+///
+/// `0` is clear (unity gain, no filtering) and `1` is fully blocked (the
+/// attenuation floor and cutoff from `params`). The cutoff sweeps
+/// geometrically, so every step darkens by a similar amount.
+pub fn occlusion_effect(factor: f32, params: OcclusionParams) -> (f32, f32) {
+    let factor = if factor.is_finite() {
+        factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let floor = if params.max_attenuation.is_finite() {
+        params.max_attenuation.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let min_cutoff = if params.min_cutoff_hz.is_finite() {
+        params.min_cutoff_hz.clamp(20.0, 20_000.0)
+    } else {
+        20_000.0
+    };
+    let gain = 1.0 - (1.0 - floor) * factor;
+    let cutoff = 20_000.0 * (min_cutoff / 20_000.0).powf(factor);
+    (gain, cutoff)
+}
+
 /// One playing instance of a registered sound.
 #[derive(Debug, Clone)]
 pub struct Voice {
@@ -25,6 +73,13 @@ pub struct Voice {
     pub group: ChannelGroup,
     /// One-pole low-pass cutoff in Hz (`20_000` or more = bypass).
     pub low_pass_hz: f32,
+    /// Obstruction/occlusion factor in `0..=1` supplied by the caller
+    /// (`0` clear, `1` fully blocked).
+    pub occlusion: f32,
+    /// How the occlusion factor maps onto gain and cutoff.
+    pub occlusion_params: OcclusionParams,
+    /// Relative importance when the voice cap forces a steal.
+    pub priority: f32,
     /// Filter memory, per output channel.
     pub(crate) filter: LowPass,
 }
@@ -32,6 +87,16 @@ pub struct Voice {
 impl Voice {
     pub fn is_playing(&self) -> bool {
         self.state == SoundState::Playing
+    }
+
+    /// Gain multiplier and low-pass cutoff contributed by occlusion.
+    pub fn occlusion_gain_and_cutoff(&self) -> (f32, f32) {
+        occlusion_effect(self.occlusion, self.occlusion_params)
+    }
+
+    /// Low-pass cutoff after combining the explicit cutoff with occlusion.
+    pub fn effective_low_pass_hz(&self) -> f32 {
+        self.low_pass_hz.min(self.occlusion_gain_and_cutoff().1)
     }
 }
 
@@ -161,6 +226,51 @@ mod tests {
         assert!(away < 1.0, "receding source must drop: {away}");
         assert!(toward > 1.0, "approaching source must rise: {toward}");
         assert!((still - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn occlusion_maps_clear_to_unity_and_blocked_to_the_floor() {
+        let params = OcclusionParams::default();
+        let (gain, cutoff) = occlusion_effect(0.0, params);
+        assert_eq!(gain, 1.0);
+        assert_eq!(cutoff, 20_000.0);
+
+        let (gain, cutoff) = occlusion_effect(1.0, params);
+        assert!((gain - params.max_attenuation).abs() < 1.0e-6);
+        assert!((cutoff - params.min_cutoff_hz).abs() < 1.0e-3);
+
+        let (mid_gain, mid_cutoff) = occlusion_effect(0.5, params);
+        assert!(mid_gain < 1.0 && mid_gain > params.max_attenuation);
+        assert!(mid_cutoff < 20_000.0 && mid_cutoff > params.min_cutoff_hz);
+    }
+
+    #[test]
+    fn occlusion_is_clamped_and_sanitised() {
+        let params = OcclusionParams::default();
+        assert_eq!(
+            occlusion_effect(-1.0, params),
+            occlusion_effect(0.0, params)
+        );
+        assert_eq!(occlusion_effect(2.0, params), occlusion_effect(1.0, params));
+        assert_eq!(
+            occlusion_effect(f32::NAN, params),
+            (1.0, 20_000.0),
+            "a non-finite factor must behave like a clear voice"
+        );
+
+        let silent = OcclusionParams {
+            max_attenuation: 0.0,
+            min_cutoff_hz: 500.0,
+        };
+        assert_eq!(occlusion_effect(1.0, silent).0, 0.0);
+
+        let garbage = OcclusionParams {
+            max_attenuation: f32::NAN,
+            min_cutoff_hz: -10.0,
+        };
+        let (gain, cutoff) = occlusion_effect(1.0, garbage);
+        assert_eq!(gain, 0.0);
+        assert_eq!(cutoff, 20.0);
     }
 
     #[test]
