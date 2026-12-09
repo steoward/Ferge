@@ -25,12 +25,14 @@
 //!   doubled underscore, and either contains an underscore or is at least four
 //!   characters long. PTFX names look like `ped_foot_dust` or `smoke`; short
 //!   arbitrary ASCII runs are far more common in binary data than long ones.
+//!   Binary chunks and over-long chunks are additionally searched for maximal
+//!   name runs, so a length/pointer prefix byte does not hide an embedded name.
 //! - **Name roles.** A recovered name is classified by tokens:
 //!   [`PtfxChannel::from_rule_name`] recognises particle channel words
 //!   (`lifetime`, `velocity`, `size`, `colour`, `emission`, `rotation` and
-//!   common synonyms), names containing `emitter` are emitter names, and every
-//!   other name opens an effect. This is a naming convention, not a decoded
-//!   type tag.
+//!   common synonyms), names containing `emitter` are emitter names (this wins
+//!   over channel words), and every other name opens an effect. This is a
+//!   naming convention, not a decoded type tag.
 //! - **Scalar keyframe runs.** An aligned sequence of `f32` pairs is reported
 //!   when it has at least three pairs, the first time is zero (within `1e-3`),
 //!   times are strictly increasing, bounded (at most 3600 s total, 600 s per
@@ -40,15 +42,18 @@
 //! - **Vector keyframe runs.** A channel name that expects more than one
 //!   component (velocity and size: 3, colour: 4) anchors a scan for
 //!   `(time, v0..vN)` records in the window between that name and the next one.
-//!   The record shape is validated exactly like scalar runs. Scalar runs that
-//!   overlap an accepted vector run are dropped so the same bytes are not
-//!   reported twice. The component count comes from the rule name, not from
+//!   All four alignment phases are tried, and the accepted run cannot read past
+//!   the window. The record shape is validated exactly like scalar runs. Scalar
+//!   runs that overlap an accepted vector run are dropped so the same bytes are
+//!   not reported twice. The component count comes from the rule name, not from
 //!   the binary layout.
 //! - **Hierarchy.** Names, runs and curves are merged in address order. A
 //!   channel name opens a [`PtfxRule`] on the current emitter, an emitter name
 //!   opens a [`PtfxEmitter`] on the current effect, and any other name opens a
-//!   [`PtfxEffect`]. The effect/emitter/rule nesting is therefore a
-//!   convention of the data model, not decoded record nesting.
+//!   [`PtfxEffect`]. A rule holds at most one scalar run; further runs open new
+//!   unnamed rules, and a vector curve replaces the scalar samples attached to
+//!   its rule. The effect/emitter/rule nesting is therefore a convention of the
+//!   data model, not decoded record nesting.
 //!
 //! Anything that does not pass these checks is left out rather than guessed.
 
@@ -79,35 +84,52 @@ const CHANNEL_ANCHOR_WINDOW: usize = 1024;
 
 /// Classifies one lower-case name token.
 ///
-/// Exact short aliases are matched first; longer keywords are then matched as
-/// substrings so CamelCase compounds such as `SizeXY` are recognised too.
+/// All keywords are located inside the token and the one occurring earliest
+/// wins; a longer keyword wins a tie at the same position. This makes
+/// `sizecolour` a size channel and `coloursize` a colour channel instead of
+/// applying a fixed priority list.
 fn channel_for_token(token: &str) -> Option<PtfxChannel> {
-    let channel = match token {
-        "lt" | "life" | "lifetime" => PtfxChannel::Lifetime,
-        "vel" | "speed" | "velocity" => PtfxChannel::Velocity,
-        "scl" | "scale" | "size" => PtfxChannel::Size,
-        "col" | "color" | "colour" | "tint" => PtfxChannel::Color,
-        "emit" | "emission" | "emissionrate" | "rate" | "spawn" => PtfxChannel::EmissionRate,
-        "rot" | "angle" | "spin" | "rotation" => PtfxChannel::Rotation,
-        _ => {
-            if token.contains("lifetime") {
-                PtfxChannel::Lifetime
-            } else if token.contains("velocity") {
-                PtfxChannel::Velocity
-            } else if token.contains("emission") {
-                PtfxChannel::EmissionRate
-            } else if token.contains("colour") || token.contains("color") {
-                PtfxChannel::Color
-            } else if token.contains("scale") || token.contains("size") {
-                PtfxChannel::Size
-            } else if token.contains("rotation") {
-                PtfxChannel::Rotation
-            } else {
-                return None;
+    const KEYWORDS: [(&str, PtfxChannel); 21] = [
+        ("lifetime", PtfxChannel::Lifetime),
+        ("life", PtfxChannel::Lifetime),
+        ("lt", PtfxChannel::Lifetime),
+        ("velocity", PtfxChannel::Velocity),
+        ("speed", PtfxChannel::Velocity),
+        ("vel", PtfxChannel::Velocity),
+        ("emission", PtfxChannel::EmissionRate),
+        ("emit", PtfxChannel::EmissionRate),
+        ("rate", PtfxChannel::EmissionRate),
+        ("spawn", PtfxChannel::EmissionRate),
+        ("colour", PtfxChannel::Color),
+        ("color", PtfxChannel::Color),
+        ("tint", PtfxChannel::Color),
+        ("col", PtfxChannel::Color),
+        ("scale", PtfxChannel::Size),
+        ("size", PtfxChannel::Size),
+        ("scl", PtfxChannel::Size),
+        ("rotation", PtfxChannel::Rotation),
+        ("angle", PtfxChannel::Rotation),
+        ("spin", PtfxChannel::Rotation),
+        ("rot", PtfxChannel::Rotation),
+    ];
+
+    let mut best: Option<(usize, usize, PtfxChannel)> = None;
+    for (keyword, channel) in KEYWORDS {
+        let Some(position) = token.find(keyword) else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((best_position, best_length, _)) => {
+                position < best_position
+                    || (position == best_position && keyword.len() > best_length)
             }
+        };
+        if better {
+            best = Some((position, keyword.len(), channel));
         }
-    };
-    Some(channel)
+    }
+    best.map(|(_, _, channel)| channel)
 }
 
 /// Semantic particle channel a rule name refers to.
@@ -200,15 +222,16 @@ pub enum PtfxNameKind {
 
 /// Classifies a recovered name by naming convention.
 ///
-/// Channel words win over the emitter marker, and everything else is treated
-/// as an effect name. See the module documentation for the limits.
+/// An emitter marker wins over channel words, so `velocity_emitter` opens an
+/// emitter rather than a rule. Otherwise channel words win and everything else
+/// is treated as an effect name. See the module documentation for the limits.
 pub fn classify_ptfx_name(name: &str) -> PtfxNameKind {
+    if is_emitter_name(name) {
+        return PtfxNameKind::Emitter;
+    }
     let channel = PtfxChannel::from_rule_name(name);
     if channel.is_known() {
         return PtfxNameKind::Rule(channel);
-    }
-    if is_emitter_name(name) {
-        return PtfxNameKind::Emitter;
     }
     PtfxNameKind::Effect
 }
@@ -255,9 +278,13 @@ impl PtfxCurve {
     }
 
     /// Number of image bytes the curve occupies when stored as
-    /// `(time, values...)` records.
+    /// `(time, values...)` records. Saturates instead of overflowing for
+    /// hand-built curves that violate the decoder's component/record limits.
     pub fn byte_len(&self) -> usize {
-        self.keyframes.len() * (1 + self.components as usize) * 4
+        self.keyframes
+            .len()
+            .saturating_mul(1 + self.components as usize)
+            .saturating_mul(4)
     }
 }
 
@@ -312,6 +339,10 @@ pub struct PtfxRule {
     /// Rule name, when one could be recovered.
     pub name: Option<String>,
     /// Scalar keyframe samples recovered for this rule.
+    ///
+    /// At most one run is stored per rule, so the times are strictly
+    /// increasing and the first time is zero within `1e-3`. A vector curve for
+    /// the same window replaces these samples.
     pub keyframes: Vec<PtfxKeyframe>,
     /// Multi-component curves recovered for this rule.
     pub curves: Vec<PtfxCurve>,
@@ -367,7 +398,7 @@ impl PtfxDictionary {
     /// Explores an already decoded RAGE image.
     pub fn from_image(image: &RageImage) -> Self {
         let names = scan_names_with_offsets(&image.image);
-        let curves = decode_channel_curves(&image.image, &names);
+        let curves = dedup_curves(decode_channel_curves(&image.image, &names));
         let claimed: Vec<(usize, usize)> = curves
             .iter()
             .map(|(offset, curve)| (*offset, curve.byte_len()))
@@ -485,7 +516,7 @@ pub fn detect_vector_keyframe_runs(
     }
     let mut offset = 0usize;
     while offset + record_size <= bytes.len() {
-        if let Some(run) = vector_run_at(bytes, offset, components) {
+        if let Some(run) = vector_run_at(bytes, offset, components, bytes.len()) {
             offset += run.len() * record_size;
             out.push(run);
         } else {
@@ -532,6 +563,11 @@ fn is_ptfx_name(candidate: &[u8]) -> bool {
 }
 
 /// Scans for name candidates, keeping their offset in the image.
+///
+/// Each NUL-delimited chunk is first tested as a whole. When the chunk is
+/// binary (contains a non-printable byte) or longer than [`MAX_NAME_LEN`], its
+/// maximal `[A-Za-z0-9_]` runs are tested individually so a length/pointer
+/// prefix byte or an over-long blob cannot hide an embedded name.
 fn scan_names_with_offsets(bytes: &[u8]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
@@ -540,20 +576,68 @@ fn scan_names_with_offsets(bytes: &[u8]) -> Vec<(usize, String)> {
         let Some(end) = rest.iter().position(|&byte| byte == 0) else {
             break;
         };
-        let candidate = &rest[..end];
-        if is_ptfx_name(candidate) {
-            if let Ok(name) = std::str::from_utf8(candidate) {
+        let chunk = &rest[..end];
+        if is_ptfx_name(chunk) {
+            if let Ok(name) = std::str::from_utf8(chunk) {
                 out.push((cursor, name.to_owned()));
             }
+        } else if chunk.len() > MAX_NAME_LEN
+            || chunk.iter().any(|byte| !(0x20..=0x7E).contains(byte))
+        {
+            scan_name_runs(chunk, cursor, &mut out);
         }
         cursor += end + 1;
     }
     out
 }
 
+/// True for bytes that may appear inside a PTFX name.
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Tests the maximal name runs of one NUL-delimited chunk.
+fn scan_name_runs(chunk: &[u8], base_offset: usize, out: &mut Vec<(usize, String)>) {
+    let mut cursor = 0usize;
+    while cursor < chunk.len() {
+        if !is_name_byte(chunk[cursor]) {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        while cursor < chunk.len() && is_name_byte(chunk[cursor]) {
+            cursor += 1;
+        }
+        let run = &chunk[start..cursor];
+        if run.len() < MIN_NAME_LEN {
+            continue;
+        }
+        if run.len() <= MAX_NAME_LEN {
+            if is_ptfx_name(run) {
+                if let Ok(name) = std::str::from_utf8(run) {
+                    out.push((base_offset + start, name.to_owned()));
+                }
+            }
+            continue;
+        }
+        // Longest suffix first: the tail of an over-long run is the most
+        // likely name, and shorter suffixes are more likely to be noise.
+        for len in (MIN_NAME_LEN..=MAX_NAME_LEN).rev() {
+            let suffix = &run[run.len() - len..];
+            if is_ptfx_name(suffix) {
+                if let Ok(name) = std::str::from_utf8(suffix) {
+                    out.push((base_offset + start + run.len() - len, name.to_owned()));
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// Reads a little-endian `f32` at `offset`.
 fn f32_at(bytes: &[u8], offset: usize) -> Option<f32> {
-    let raw = bytes.get(offset..offset + 4)?;
+    let end = offset.checked_add(4)?;
+    let raw = bytes.get(offset..end)?;
     Some(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
@@ -617,13 +701,21 @@ fn scan_keyframe_runs_with_offsets(bytes: &[u8]) -> Vec<(usize, Vec<PtfxKeyframe
 }
 
 /// Attempts to read a `(time, v0..vN)` run starting at `start`.
+///
+/// The run never reads at or beyond `end`, so an anchored scan cannot consume
+/// bytes that belong to a following name or structure.
 fn vector_run_at(
     bytes: &[u8],
     start: usize,
     components: usize,
+    end: usize,
 ) -> Option<Vec<PtfxVectorKeyframe>> {
     let record_size = vector_record_size(components);
     if record_size == 0 {
+        return None;
+    }
+    let end = end.min(bytes.len());
+    if start.checked_add(record_size)? > end {
         return None;
     }
     let first_time = f32_at(bytes, start)?;
@@ -633,7 +725,7 @@ fn vector_run_at(
 
     let mut run: Vec<PtfxVectorKeyframe> = Vec::new();
     let mut offset = start;
-    while offset + record_size <= bytes.len() && run.len() < KEYFRAME_MAX_PAIRS {
+    while offset + record_size <= end && run.len() < KEYFRAME_MAX_PAIRS {
         let Some(time) = f32_at(bytes, offset) else {
             break;
         };
@@ -670,23 +762,39 @@ fn vector_run_at(
     (run.len() >= KEYFRAME_MIN_PAIRS).then_some(run)
 }
 
-/// Aligns `offset` up to the next 4-byte boundary.
-fn align4(offset: usize) -> usize {
-    offset.div_ceil(4) * 4
-}
-
 /// True when `[start, start + len)` overlaps any of `ranges`.
 fn overlaps_any(start: usize, len: usize, ranges: &[(usize, usize)]) -> bool {
-    let end = start + len;
-    ranges
-        .iter()
-        .any(|(other_start, other_len)| start < other_start + other_len && *other_start < end)
+    let end = start.saturating_add(len);
+    ranges.iter().any(|(other_start, other_len)| {
+        start < other_start.saturating_add(*other_len) && *other_start < end
+    })
+}
+
+/// Drops curves that overlap an earlier accepted curve.
+///
+/// Anchored windows are disjoint by construction, so this only guards
+/// against future changes to the anchoring rule.
+fn dedup_curves(curves: Vec<(usize, PtfxCurve)>) -> Vec<(usize, PtfxCurve)> {
+    let mut accepted: Vec<(usize, PtfxCurve)> = Vec::new();
+    let mut claimed: Vec<(usize, usize)> = Vec::new();
+    for (offset, curve) in curves {
+        let len = curve.byte_len();
+        if overlaps_any(offset, len, &claimed) {
+            continue;
+        }
+        claimed.push((offset, len));
+        accepted.push((offset, curve));
+    }
+    accepted
 }
 
 /// Anchors vector keyframe scans at channel names recovered from the image.
 ///
 /// Only channels that expect more than one component are scanned; the search
-/// stops at the next recovered name or after [`CHANNEL_ANCHOR_WINDOW`] bytes.
+/// is bounded by the next recovered name (or [`CHANNEL_ANCHOR_WINDOW`]) and
+/// the accepted run cannot read past that bound either. All four alignment
+/// phases are tried, because records may be packed directly behind the name's
+/// NUL terminator without padding.
 fn decode_channel_curves(
     bytes: &[u8],
     names: &[(usize, String)],
@@ -698,7 +806,7 @@ fn decode_channel_curves(
         if components < 2 {
             continue;
         }
-        let name_end = offset + name.len() + 1;
+        let name_end = *offset + name.len() + 1;
         let next_name = names
             .get(index + 1)
             .map(|(next, _)| *next)
@@ -707,20 +815,32 @@ fn decode_channel_curves(
             .min(name_end.saturating_add(CHANNEL_ANCHOR_WINDOW))
             .min(bytes.len());
         let record_size = vector_record_size(components);
-        let mut cursor = align4(name_end);
-        while cursor + record_size <= window_end {
-            if let Some(keyframes) = vector_run_at(bytes, cursor, components) {
-                out.push((
-                    cursor,
-                    PtfxCurve {
-                        channel,
-                        components: components as u8,
-                        keyframes,
-                    },
-                ));
-                break;
+        if record_size == 0 {
+            continue;
+        }
+
+        let mut found: Option<(usize, Vec<PtfxVectorKeyframe>)> = None;
+        // First phase with a valid run wins, keeping the result deterministic.
+        'phases: for phase in 0..4 {
+            let mut cursor = name_end + phase;
+            while cursor + record_size <= window_end {
+                if let Some(keyframes) = vector_run_at(bytes, cursor, components, window_end) {
+                    found = Some((cursor, keyframes));
+                    break 'phases;
+                }
+                cursor += 4;
             }
-            cursor += 4;
+        }
+
+        if let Some((cursor, keyframes)) = found {
+            out.push((
+                cursor,
+                PtfxCurve {
+                    channel,
+                    components: components as u8,
+                    keyframes,
+                },
+            ));
         }
     }
     out
@@ -768,10 +888,13 @@ fn push_rule(
 /// Merges names, scalar runs and vector curves in address order.
 ///
 /// Each name opens the structure its naming convention suggests
-/// ([`classify_ptfx_name`]). A run is attached to the most recently opened
-/// rule, or to a fresh unnamed rule on the current emitter. Runs before the
-/// first name are kept under an unnamed effect. This grouping is a
-/// convenience, not decoded nesting.
+/// ([`classify_ptfx_name`]). A scalar run is attached to the most recently
+/// opened rule only while that rule is still empty; every further run becomes
+/// a fresh unnamed rule, so one rule never holds two runs whose time restarts
+/// at zero. A vector curve replaces scalar samples previously attached to its
+/// rule (they are the scalar interpretation of the same anchor window) and
+/// closes the rule. Runs before the first name are kept under an unnamed
+/// effect. This grouping is a convenience, not decoded nesting.
 fn assemble_effects(
     names: Vec<(usize, String)>,
     runs: Vec<(usize, Vec<PtfxKeyframe>)>,
@@ -825,23 +948,25 @@ fn assemble_effects(
             }
             Some(1) => {
                 let (_, keyframes) = runs[run_index].clone();
-                match pending {
+                let reusable = pending.filter(|&(effect, emitter, rule)| {
+                    let target = &effects[effect].emitters[emitter].rules[rule];
+                    target.keyframes.is_empty() && target.curves.is_empty()
+                });
+                match reusable {
                     Some((effect, emitter, rule)) => {
-                        effects[effect].emitters[emitter].rules[rule]
-                            .keyframes
-                            .extend(keyframes);
+                        effects[effect].emitters[emitter].rules[rule].keyframes = keyframes;
                     }
                     None => {
                         let effect = ensure_effect(&mut effects);
                         let emitter = ensure_emitter(&mut effects, effect);
-                        pending = Some(push_rule(
+                        push_rule(
                             &mut effects,
                             effect,
                             emitter,
                             None,
                             keyframes,
                             Vec::new(),
-                        ));
+                        );
                     }
                 }
                 run_index += 1;
@@ -850,19 +975,26 @@ fn assemble_effects(
                 let (_, curve) = curves[curve_index].clone();
                 match pending {
                     Some((effect, emitter, rule)) => {
-                        effects[effect].emitters[emitter].rules[rule].curves.push(curve);
+                        let target = &mut effects[effect].emitters[emitter].rules[rule];
+                        if target.curves.is_empty() {
+                            // Scalar samples in the same window are another
+                            // interpretation of the same neighbourhood data.
+                            target.keyframes.clear();
+                        }
+                        target.curves.push(curve);
+                        pending = None;
                     }
                     None => {
                         let effect = ensure_effect(&mut effects);
                         let emitter = ensure_emitter(&mut effects, effect);
-                        pending = Some(push_rule(
+                        push_rule(
                             &mut effects,
                             effect,
                             emitter,
                             None,
                             Vec::new(),
                             vec![curve],
-                        ));
+                        );
                     }
                 }
                 curve_index += 1;
@@ -897,6 +1029,11 @@ fn earliest_offset(
 mod tests {
     use super::*;
 
+    /// Aligns `offset` up to the next 4-byte boundary.
+    fn align4(offset: usize) -> usize {
+        offset.div_ceil(4) * 4
+    }
+
     fn push_name(bytes: &mut Vec<u8>, name: &str) {
         bytes.extend_from_slice(name.as_bytes());
         bytes.push(0);
@@ -928,6 +1065,10 @@ mod tests {
             },
             image,
         }
+    }
+
+    fn kf(time: f32, value: f32) -> PtfxKeyframe {
+        PtfxKeyframe { time, value }
     }
 
     fn velocity_records() -> Vec<(f32, &'static [f32])> {
@@ -1466,6 +1607,157 @@ mod tests {
         };
         assert_eq!(curve.record_count(), 2);
         assert_eq!(curve.byte_len(), 2 * 4 * 4);
+    }
+
+    #[test]
+    fn channel_curve_scan_stops_at_the_next_name() {
+        let mut bytes = Vec::new();
+        push_name(&mut bytes, "velocity");
+        bytes.resize(align4(bytes.len()), 0);
+        push_vector_records(&mut bytes, &velocity_records());
+
+        // The second name starts inside the record data: the run must stop
+        // before it, leaving fewer than the three records a curve needs.
+        let names = vec![
+            (0usize, "velocity".to_string()),
+            (32usize, "ABcD".to_string()),
+        ];
+        assert!(decode_channel_curves(&bytes, &names).is_empty());
+
+        // Without the second name the same bytes decode as a full curve.
+        let names = vec![(0usize, "velocity".to_string())];
+        let curves = decode_channel_curves(&bytes, &names);
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].1.record_count(), 3);
+    }
+
+    #[test]
+    fn assembly_keeps_scalar_runs_in_separate_rules() {
+        let names = vec![(0usize, "ped_foot_dust".to_string())];
+        let runs = vec![
+            (16usize, vec![kf(0.0, 1.0), kf(0.5, 1.0), kf(1.0, 1.0)]),
+            (40usize, vec![kf(0.0, 0.5), kf(0.5, 0.5), kf(1.0, 0.5)]),
+        ];
+
+        let effects = assemble_effects(names, runs, Vec::new());
+        let rules = &effects[0].emitters[0].rules;
+        assert_eq!(rules.len(), 2);
+        for rule in rules {
+            assert_eq!(rule.keyframes.len(), 3);
+            for pair in rule.keyframes.windows(2) {
+                assert!(pair[0].time < pair[1].time, "time reset inside a rule");
+            }
+        }
+    }
+
+    #[test]
+    fn a_vector_curve_replaces_the_scalar_run_in_its_window() {
+        let names = vec![(0usize, "velocity".to_string())];
+        let runs = vec![(
+            16usize,
+            vec![kf(0.0, 1.0), kf(0.5, 1.0), kf(1.0, 1.0)],
+        )];
+        let curves = vec![(
+            40usize,
+            PtfxCurve {
+                channel: PtfxChannel::Velocity,
+                components: 3,
+                keyframes: vec![PtfxVectorKeyframe {
+                    time: 0.0,
+                    values: vec![0.0, 1.0, 0.0],
+                }],
+            },
+        )];
+
+        let effects = assemble_effects(names, runs, curves);
+        let rules = &effects[0].emitters[0].rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name.as_deref(), Some("velocity"));
+        assert!(rules[0].keyframes.is_empty());
+        assert_eq!(rules[0].curves.len(), 1);
+    }
+
+    #[test]
+    fn channel_curves_are_found_without_alignment_padding() {
+        let mut image = Vec::new();
+        push_name(&mut image, "velocity"); // records start at offset 9
+        push_vector_records(&mut image, &velocity_records());
+
+        let dictionary = PtfxDictionary::from_image(&synthetic_image(image));
+        let rule = &dictionary.effects[0].emitters[0].rules[0];
+        assert_eq!(rule.name.as_deref(), Some("velocity"));
+        assert_eq!(rule.curves.len(), 1);
+        assert_eq!(rule.curves[0].record_count(), 3);
+    }
+
+    #[test]
+    fn name_pool_scan_recovers_names_behind_prefix_bytes_and_long_chunks() {
+        let mut bytes = vec![0x01];
+        push_name(&mut bytes, "velocity");
+        let long = format!("{}{}", "a".repeat(70), "velocity");
+        bytes.extend_from_slice(long.as_bytes());
+        bytes.push(0);
+
+        let names = scan_ptfx_name_pool(&bytes);
+        assert!(names.contains(&"velocity".to_string()), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|name| name.len() <= MAX_NAME_LEN && name.ends_with("velocity")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn classification_prefers_the_emitter_marker_and_earliest_keyword() {
+        assert_eq!(
+            classify_ptfx_name("velocity_emitter"),
+            PtfxNameKind::Emitter
+        );
+        assert_eq!(PtfxChannel::from_rule_name("sizecolour"), PtfxChannel::Size);
+        assert_eq!(PtfxChannel::from_rule_name("coloursize"), PtfxChannel::Color);
+        assert_eq!(
+            PtfxChannel::from_rule_name("emissionvelocity"),
+            PtfxChannel::EmissionRate
+        );
+    }
+
+    #[test]
+    fn dedup_curves_drops_overlapping_entries() {
+        let curve = |channel| PtfxCurve {
+            channel,
+            components: 1,
+            keyframes: vec![PtfxVectorKeyframe {
+                time: 0.0,
+                values: vec![1.0],
+            }],
+        };
+        let curves = vec![
+            (0usize, curve(PtfxChannel::Lifetime)),
+            (2usize, curve(PtfxChannel::Velocity)),
+            (8usize, curve(PtfxChannel::Color)),
+        ];
+        let deduped = dedup_curves(curves);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].0, 0);
+        assert_eq!(deduped[1].0, 8);
+    }
+
+    #[test]
+    fn hardening_arithmetic_on_hostile_values_does_not_overflow() {
+        assert_eq!(f32_at(&[0u8; 4], usize::MAX), None);
+        assert!(!overlaps_any(usize::MAX, 4, &[(usize::MAX - 2, 8)]));
+        assert!(overlaps_any(usize::MAX - 3, 4, &[(usize::MAX - 2, 8)]));
+
+        let curve = PtfxCurve {
+            channel: PtfxChannel::Color,
+            components: u8::MAX,
+            keyframes: vec![PtfxVectorKeyframe {
+                time: 0.0,
+                values: vec![0.0; 2],
+            }],
+        };
+        assert_eq!(curve.byte_len(), (1 + u8::MAX as usize) * 4);
     }
 
     #[test]

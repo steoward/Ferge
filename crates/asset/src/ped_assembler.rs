@@ -168,6 +168,10 @@ pub struct PedMaterialBinding {
     /// UV sub-rectangle of the part in the composite atlas.
     pub uv_rect: [f32; 4],
     /// First index written for this slot into the assembled index buffer.
+    ///
+    /// Material-only bindings have a zero `index_count` and share this offset
+    /// with the next slot, so bindings partition the buffer but their
+    /// `first_index` values are not strictly increasing.
     pub first_index: u32,
     /// Number of indices written for this slot.
     pub index_count: u32,
@@ -249,9 +253,22 @@ impl PedPartMesh {
         }
     }
 
-    /// True when the part carries neither vertices nor indices.
+    /// True when the part has no renderable triangle.
+    ///
+    /// A part with vertices but with an incomplete triangle, or whose every
+    /// triangle references a missing vertex, counts as empty so the assembly
+    /// can fall back instead of reporting a slot that renders nothing.
     pub fn is_empty(&self) -> bool {
-        self.vertices.is_empty() || self.indices.is_empty()
+        self.vertices.is_empty() || !self.has_valid_triangle()
+    }
+
+    /// True when at least one complete triangle references existing vertices.
+    pub fn has_valid_triangle(&self) -> bool {
+        self.indices.chunks_exact(3).any(|triangle| {
+            triangle
+                .iter()
+                .all(|index| (*index as usize) < self.vertices.len())
+        })
     }
 
     /// Number of complete triangles in the part.
@@ -294,19 +311,27 @@ impl AssembledPed {
     }
 
     /// Axis-aligned bounds of the assembled vertices.
+    ///
+    /// Non-finite positions are skipped; `None` is returned when no vertex has
+    /// a finite position.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        let first = self.vertices.first()?;
-        let mut min = first.position;
-        let mut max = first.position;
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
         for vertex in &self.vertices {
-            min.x = min.x.min(vertex.position.x);
-            min.y = min.y.min(vertex.position.y);
-            min.z = min.z.min(vertex.position.z);
-            max.x = max.x.max(vertex.position.x);
-            max.y = max.y.max(vertex.position.y);
-            max.z = max.z.max(vertex.position.z);
+            let position = vertex.position;
+            if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+                continue;
+            }
+            any = true;
+            min.x = min.x.min(position.x);
+            min.y = min.y.min(position.y);
+            min.z = min.z.min(position.z);
+            max.x = max.x.max(position.x);
+            max.y = max.y.max(position.y);
+            max.z = max.z.max(position.z);
         }
-        Some((min, max))
+        any.then_some((min, max))
     }
 
     /// Exports the assembled ped to the Ferge binary mesh format (`.bin`).
@@ -351,7 +376,10 @@ impl PedAssembler {
         &self.parts
     }
 
-    /// Effective part of a slot. Later parts override earlier ones.
+    /// Raw last part of a slot, including an empty override.
+    ///
+    /// Later parts override earlier ones even when they carry no geometry.
+    /// See [`PedAssembler::effective_part`] for the last renderable part.
     pub fn part(&self, comp_type: PedComponentType) -> Option<&PedPartMesh> {
         self.parts
             .iter()
@@ -389,12 +417,18 @@ impl PedAssembler {
         }
     }
 
-    /// Assembles all added components into a single stitched vertex and index
-    /// buffer, in insertion order and without fallbacks.
+    /// Stitches every renderable added part into one vertex and index buffer,
+    /// in insertion order and without fallbacks.
+    ///
+    /// Duplicate slots are all included and no fallback is generated. Use
+    /// [`PedAssembler::assemble_complete`] for a coherent one-part-per-slot ped;
+    /// this method is the low-level "concatenate what was added" path. Parts
+    /// without a renderable triangle are skipped so no orphan vertices leak
+    /// into the output.
     pub fn assemble(&self) -> (Vec<GtaVertex>, Vec<u32>) {
         let mut out_verts = Vec::new();
         let mut out_indices = Vec::new();
-        for part in &self.parts {
+        for part in self.parts.iter().filter(|part| !part.is_empty()) {
             append_part(
                 &mut out_verts,
                 &mut out_indices,
@@ -405,9 +439,13 @@ impl PedAssembler {
         (out_verts, out_indices)
     }
 
-    /// Assembles a complete ped: one part per slot (last one wins), material
-    /// bindings for every slot, and procedural fallbacks for missing required
-    /// components.
+    /// Assembles a complete ped: one part per slot (last non-empty part wins),
+    /// material bindings for every slot, and procedural fallbacks for missing
+    /// required components.
+    ///
+    /// [`PedAssembler::part`] still returns the raw last part of a slot,
+    /// including an empty override; this method uses
+    /// [`PedAssembler::effective_part`].
     pub fn assemble_complete(&self) -> AssembledPed {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
@@ -442,10 +480,10 @@ impl PedAssembler {
                     .unwrap_or_else(|| comp_type.fallback_texture().to_string());
                 materials.push(PedMaterialBinding {
                     comp_type,
-                    drawable: format!("{}_{}_fallback", self.character_name, comp_type.component_name()),
+                    drawable: format!("{}_fallback", comp_type.component_name()),
                     texture,
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    first_index: indices.len() as u32,
+                    first_index: u32::try_from(indices.len()).unwrap_or(u32::MAX),
                     index_count: 0,
                     source: PedPartSource::Fallback,
                 });
@@ -475,10 +513,12 @@ impl PedAssembler {
         }
     }
 
-    /// Exports assembled character to Ferge Binary format (`.bin`).
+    /// Exports the complete ped assembly to the Ferge binary format (`.bin`).
+    ///
+    /// This uses [`PedAssembler::assemble_complete`], so it always matches
+    /// [`AssembledPed::export_ferge_bin`] for the same assembler.
     pub fn export_ferge_bin(&self, path: &Path) -> Result<(), String> {
-        let (verts, indices) = self.assemble();
-        write_ferge_mesh(path, &verts, &indices)
+        self.assemble_complete().export_ferge_bin(path)
     }
 }
 
@@ -493,9 +533,27 @@ fn wrap_uv(value: f32) -> f32 {
     }
 }
 
+/// Normalizes an atlas UV rectangle.
+///
+/// Non-finite components collapse the whole rectangle to the full `[0, 1]`
+/// range; otherwise the corners are ordered min/max and clamped to `[0, 1]`.
+/// The returned rectangle is what both the remapped vertices and the material
+/// binding use.
+fn sanitize_uv_rect(rect: [f32; 4]) -> [f32; 4] {
+    if rect.iter().any(|value| !value.is_finite()) {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let u_min = rect[0].min(rect[2]).clamp(0.0, 1.0);
+    let u_max = rect[0].max(rect[2]).clamp(0.0, 1.0);
+    let v_min = rect[1].min(rect[3]).clamp(0.0, 1.0);
+    let v_max = rect[1].max(rect[3]).clamp(0.0, 1.0);
+    [u_min, v_min, u_max, v_max]
+}
+
 /// Appends one part to the output buffers and returns its material binding.
 ///
-/// UVs are wrapped into `[0, 1)` and remapped into the part's atlas rectangle.
+/// The atlas rectangle is sanitized first (see [`sanitize_uv_rect`]); UVs are
+/// wrapped into `[0, 1)` and remapped into that rectangle, then clamped to it.
 /// Triangles that reference vertices outside the part are dropped so a
 /// malformed part cannot corrupt the assembled index buffer.
 fn append_part(
@@ -504,17 +562,33 @@ fn append_part(
     part: &PedPartMesh,
     source: PedPartSource,
 ) -> PedMaterialBinding {
-    let base_idx = out_verts.len() as u32;
-    let first_index = out_indices.len() as u32;
-    let [u_min, v_min, u_max, v_max] = part.atlas_uv_rect;
-    let u_span = (u_max - u_min).abs().max(1e-5);
-    let v_span = (v_max - v_min).abs().max(1e-5);
+    let uv_rect = sanitize_uv_rect(part.atlas_uv_rect);
+    let [u_min, v_min, u_max, v_max] = uv_rect;
+    let u_span = u_max - u_min;
+    let v_span = v_max - v_min;
+    let first_index = u32::try_from(out_indices.len()).unwrap_or(u32::MAX);
+    let binding = |index_count| PedMaterialBinding {
+        comp_type: part.comp_type,
+        drawable: part.name.clone(),
+        texture: part.texture().to_string(),
+        uv_rect,
+        first_index,
+        index_count,
+        source,
+    };
+
+    let Ok(base_idx) = u32::try_from(out_verts.len()) else {
+        return binding(0);
+    };
 
     for v in &part.vertices {
         let mut remapped = *v;
         let raw_u = wrap_uv(remapped.uv.x);
         let raw_v = wrap_uv(remapped.uv.y);
-        remapped.uv = Vec2::new(u_min + raw_u * u_span, v_min + raw_v * v_span);
+        remapped.uv = Vec2::new(
+            (u_min + raw_u * u_span).clamp(u_min, u_max),
+            (v_min + raw_v * v_span).clamp(v_min, v_max),
+        );
         out_verts.push(remapped);
     }
 
@@ -524,48 +598,62 @@ fn append_part(
             .iter()
             .all(|index| (*index as usize) < part.vertices.len())
         {
-            out_indices.push(base_idx + triangle[0]);
-            out_indices.push(base_idx + triangle[1]);
-            out_indices.push(base_idx + triangle[2]);
-            written += 3;
+            let (Some(a), Some(b), Some(c)) = (
+                base_idx.checked_add(triangle[0]),
+                base_idx.checked_add(triangle[1]),
+                base_idx.checked_add(triangle[2]),
+            ) else {
+                continue;
+            };
+            out_indices.extend_from_slice(&[a, b, c]);
+            written = written.saturating_add(3);
         }
     }
 
-    PedMaterialBinding {
-        comp_type: part.comp_type,
-        drawable: part.name.clone(),
-        texture: part.texture().to_string(),
-        uv_rect: part.atlas_uv_rect,
-        first_index,
-        index_count: written,
-        source,
-    }
+    binding(written)
 }
 
-/// Writes a Ferge binary mesh (`.bin`) and returns its header counts.
+/// Writes a Ferge binary mesh (`.bin`).
 fn write_ferge_mesh(path: &Path, verts: &[GtaVertex], indices: &[u32]) -> Result<(), String> {
     if verts.is_empty() || indices.is_empty() {
         return Err("Cannot export empty ped assembly".to_string());
     }
+    if !indices.len().is_multiple_of(3) {
+        return Err("Cannot export ped assembly: index count is not a multiple of 3".to_string());
+    }
+    if indices.iter().any(|index| (*index as usize) >= verts.len()) {
+        return Err("Cannot export ped assembly: index out of range".to_string());
+    }
+    let vertex_count = u32::try_from(verts.len())
+        .map_err(|_| "Cannot export ped assembly: too many vertices".to_string())?;
+    let index_count = u32::try_from(indices.len())
+        .map_err(|_| "Cannot export ped assembly: too many indices".to_string())?;
 
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
 
     for v in verts {
-        bmin.x = bmin.x.min(v.position.x);
-        bmin.y = bmin.y.min(v.position.y);
-        bmin.z = bmin.z.min(v.position.z);
-        bmax.x = bmax.x.max(v.position.x);
-        bmax.y = bmax.y.max(v.position.y);
-        bmax.z = bmax.z.max(v.position.z);
+        let position = v.position;
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+            return Err("Cannot export ped assembly: non-finite vertex position".to_string());
+        }
+        bmin.x = bmin.x.min(position.x);
+        bmin.y = bmin.y.min(position.y);
+        bmin.z = bmin.z.min(position.z);
+        bmax.x = bmax.x.max(position.x);
+        bmax.y = bmax.y.max(position.y);
+        bmax.z = bmax.z.max(position.z);
+    }
+    if bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z {
+        return Err("Cannot export ped assembly: degenerate bounds".to_string());
     }
 
     let mut bytes = Vec::new();
     // 1. Header (44 bytes)
     bytes.extend_from_slice(b"FERGEMSH");
     bytes.extend_from_slice(&1u32.to_le_bytes()); // Version
-    bytes.extend_from_slice(&(verts.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(indices.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&vertex_count.to_le_bytes());
+    bytes.extend_from_slice(&index_count.to_le_bytes());
     bytes.extend_from_slice(&bmin.x.to_le_bytes());
     bytes.extend_from_slice(&bmin.y.to_le_bytes());
     bytes.extend_from_slice(&bmin.z.to_le_bytes());
@@ -1054,20 +1142,23 @@ mod tests {
     #[test]
     fn assemble_sanitizes_non_finite_uvs() {
         let mut assembler = PedAssembler::new("nan_ped");
+        let nan_vertex = GtaVertex::new(
+            Vec3::ZERO,
+            Vec3::UP,
+            Vec2::new(f32::NAN, f32::INFINITY),
+            Vec4::ONE,
+        );
         assembler.add_part(PedPartMesh::new(
             PedComponentType::Head,
             "nan_uv",
-            vec![GtaVertex::new(
-                Vec3::ZERO,
-                Vec3::UP,
-                Vec2::new(f32::NAN, f32::INFINITY),
-                Vec4::ONE,
-            )],
-            vec![0],
+            vec![nan_vertex, nan_vertex, nan_vertex],
+            vec![0, 1, 2],
             [0.0, 0.0, 1.0, 1.0],
         ));
-        let (vertices, _) = assembler.assemble();
-        assert_eq!(vertices[0].uv, Vec2::ZERO);
+        let (vertices, indices) = assembler.assemble();
+        assert_eq!(vertices.len(), 3);
+        assert_eq!(indices.len(), 3);
+        assert!(vertices.iter().all(|v| v.uv == Vec2::ZERO));
     }
 
     #[test]
@@ -1118,7 +1209,7 @@ mod tests {
             }
             let part = fallback_part(comp_type).expect("required fallback");
             assert!(!part.is_empty());
-            assert_eq!(part.indices.len() % 3, 0);
+            assert!(part.indices.len().is_multiple_of(3));
             for index in &part.indices {
                 assert!((*index as usize) < part.vertices.len());
             }
@@ -1210,10 +1301,252 @@ mod tests {
     #[test]
     fn export_rejects_an_empty_assembly() {
         let path = std::env::temp_dir().join("ow_asset_ped_export_empty.bin");
-        let error = PedAssembler::new("empty")
-            .export_ferge_bin(&path)
-            .unwrap_err();
+        let empty = AssembledPed {
+            name: "empty".to_string(),
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            materials: Vec::new(),
+            missing: Vec::new(),
+        };
+        let error = empty.export_ferge_bin(&path).unwrap_err();
         assert!(error.contains("empty"));
         assert!(!path.exists());
+
+        // An assembler without parts now exports its fallback skeleton.
+        PedAssembler::new("empty").export_ferge_bin(&path).unwrap();
+        assert!(path.exists());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn assemble_complete_treats_unrenderable_parts_as_missing() {
+        for bad_indices in [vec![0], vec![0, 1], vec![9, 9, 9]] {
+            let mut assembler = PedAssembler::new("partial_ped");
+            for comp_type in PedComponentType::REQUIRED {
+                if comp_type != PedComponentType::Head {
+                    assembler.add_part(quad_part(comp_type, [0.0, 0.0, 0.5, 0.5]));
+                }
+            }
+            assembler.add_part(PedPartMesh::new(
+                PedComponentType::Head,
+                "bad_head",
+                vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(1.0, 1.0)],
+                bad_indices.clone(),
+                [0.0, 0.0, 1.0, 1.0],
+            ));
+
+            let assembled = assembler.assemble_complete();
+            assert!(
+                assembled.missing.contains(&PedComponentType::Head),
+                "{bad_indices:?}"
+            );
+            let binding = assembled.material_for(PedComponentType::Head).unwrap();
+            assert_eq!(binding.source, PedPartSource::Fallback, "{bad_indices:?}");
+            assert!(binding.index_count > 0, "{bad_indices:?}");
+        }
+    }
+
+    #[test]
+    fn assemble_skips_parts_without_renderable_triangles() {
+        let mut assembler = PedAssembler::new("orphan_ped");
+        assembler.add_part(PedPartMesh::new(
+            PedComponentType::Head,
+            "only_vertices",
+            vec![vertex(0.0, 0.0)],
+            Vec::new(),
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+        assembler.add_part(PedPartMesh::new(
+            PedComponentType::Upper,
+            "incomplete_triangle",
+            vec![vertex(0.0, 0.0), vertex(1.0, 0.0)],
+            vec![0, 1],
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+        let (vertices, indices) = assembler.assemble();
+        assert!(vertices.is_empty());
+        assert!(indices.is_empty());
+    }
+
+    #[test]
+    fn assemble_orders_and_clamps_inverted_atlas_rects() {
+        let mut assembler = complete_assembler();
+        assembler.add_part(quad_part(PedComponentType::Head, [0.75, 0.5, 0.25, 1.0]));
+
+        let assembled = assembler.assemble_complete();
+        let binding = assembled.material_for(PedComponentType::Head).unwrap();
+        assert_eq!(binding.uv_rect, [0.25, 0.5, 0.75, 1.0]);
+        for vertex in &assembled.vertices {
+            assert!((0.0..=1.0).contains(&vertex.uv.x));
+            assert!((0.0..=1.0).contains(&vertex.uv.y));
+        }
+        // The head is the first slot: its UVs stay inside the normalized rect.
+        for vertex in &assembled.vertices[..4] {
+            assert!((0.25..=0.75).contains(&vertex.uv.x));
+            assert!((0.5..=1.0).contains(&vertex.uv.y));
+        }
+    }
+
+    #[test]
+    fn assemble_replaces_non_finite_atlas_rects() {
+        let bad_rects = [
+            [f32::NAN, 0.0, 0.5, 0.5],
+            [0.0, 0.0, f32::INFINITY, 0.5],
+            [0.0, 0.0, 0.5, f32::NAN],
+        ];
+        for rect in bad_rects {
+            let mut assembler = complete_assembler();
+            assembler.add_part(quad_part(PedComponentType::Head, rect));
+            let assembled = assembler.assemble_complete();
+            assert_eq!(
+                assembled.material_for(PedComponentType::Head).unwrap().uv_rect,
+                [0.0, 0.0, 1.0, 1.0],
+                "{rect:?}"
+            );
+            assert!(assembled
+                .vertices
+                .iter()
+                .all(|vertex| vertex.uv.x.is_finite() && vertex.uv.y.is_finite()));
+        }
+    }
+
+    #[test]
+    fn assemble_clamps_atlas_rects_to_the_unit_square() {
+        let mut assembler = complete_assembler();
+        assembler.add_part(quad_part(PedComponentType::Head, [-0.5, 0.25, 2.0, 0.75]));
+        let assembled = assembler.assemble_complete();
+        assert_eq!(
+            assembled.material_for(PedComponentType::Head).unwrap().uv_rect,
+            [0.0, 0.25, 1.0, 0.75]
+        );
+    }
+
+    #[test]
+    fn assemble_handles_degenerate_atlas_rects() {
+        let mut assembler = complete_assembler();
+        assembler.add_part(quad_part(PedComponentType::Head, [0.5, 0.5, 0.5, 0.5]));
+        let assembled = assembler.assemble_complete();
+        assert_eq!(
+            assembled.material_for(PedComponentType::Head).unwrap().uv_rect,
+            [0.5, 0.5, 0.5, 0.5]
+        );
+        for vertex in &assembled.vertices[..4] {
+            assert_eq!(vertex.uv, Vec2::new(0.5, 0.5));
+        }
+    }
+
+    #[test]
+    fn bounds_skip_non_finite_positions() {
+        let nan_vertex = GtaVertex::new(
+            Vec3::new(f32::NAN, f32::NAN, f32::NAN),
+            Vec3::UP,
+            Vec2::ZERO,
+            Vec4::ONE,
+        );
+        let finite = GtaVertex::new(
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::UP,
+            Vec2::ZERO,
+            Vec4::ONE,
+        );
+        let mixed = AssembledPed {
+            name: "mixed".to_string(),
+            vertices: vec![nan_vertex, finite],
+            indices: Vec::new(),
+            materials: Vec::new(),
+            missing: Vec::new(),
+        };
+        assert_eq!(mixed.bounds(), Some((finite.position, finite.position)));
+
+        let all_nan = AssembledPed {
+            name: "nan".to_string(),
+            vertices: vec![nan_vertex],
+            indices: Vec::new(),
+            materials: Vec::new(),
+            missing: Vec::new(),
+        };
+        assert_eq!(all_nan.bounds(), None);
+    }
+
+    #[test]
+    fn export_rejects_non_finite_positions() {
+        let path = std::env::temp_dir().join("ow_asset_ped_export_nan.bin");
+        let nan_vertex = GtaVertex::new(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::UP,
+            Vec2::ZERO,
+            Vec4::ONE,
+        );
+        let assembled = AssembledPed {
+            name: "nan".to_string(),
+            vertices: vec![nan_vertex, nan_vertex, nan_vertex],
+            indices: vec![0, 1, 2],
+            materials: Vec::new(),
+            missing: Vec::new(),
+        };
+        let error = assembled.export_ferge_bin(&path).unwrap_err();
+        assert!(error.contains("non-finite"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn export_rejects_malformed_index_buffers() {
+        let path = std::env::temp_dir().join("ow_asset_ped_export_bad_indices.bin");
+        for bad_indices in [vec![0, 1], vec![0, 1, 9]] {
+            let assembled = AssembledPed {
+                name: "bad".to_string(),
+                vertices: vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(1.0, 1.0)],
+                indices: bad_indices.clone(),
+                materials: Vec::new(),
+                missing: Vec::new(),
+            };
+            let error = assembled.export_ferge_bin(&path).unwrap_err();
+            assert!(error.contains("index"), "{bad_indices:?}: {error}");
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn decl_fallback_shares_the_next_slot_offset_and_uses_consistent_naming() {
+        let assembled = PedAssembler::new("decl_ped").assemble_complete();
+        let decl = assembled.material_for(PedComponentType::Decl).unwrap();
+        let teeth = assembled.material_for(PedComponentType::Teeth).unwrap();
+        assert_eq!(decl.drawable, "decl_fallback");
+        assert_eq!(decl.index_count, 0);
+        assert_eq!(decl.first_index, teeth.first_index);
+
+        // Zero-count bindings partition the index buffer even though their
+        // first_index values are not strictly increasing.
+        for pair in assembled.materials.windows(2) {
+            assert!(pair[0].first_index + pair[0].index_count <= pair[1].first_index);
+        }
+    }
+
+    #[test]
+    fn assembler_export_matches_complete_export() {
+        let dir = std::env::temp_dir();
+        let assembler_path = dir.join("ow_asset_ped_export_assembler.bin");
+        let complete_path = dir.join("ow_asset_ped_export_complete.bin");
+        let mut assembler = complete_assembler();
+        assembler.add_part(quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0]));
+
+        assembler.export_ferge_bin(&assembler_path).unwrap();
+        assembler
+            .assemble_complete()
+            .export_ferge_bin(&complete_path)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&assembler_path).unwrap(),
+            std::fs::read(&complete_path).unwrap()
+        );
+
+        // The legacy path still stitches every renderable part (32 vertices),
+        // while the complete path keeps one part per slot (28).
+        let (all_vertices, _) = assembler.assemble();
+        assert_eq!(all_vertices.len(), 8 * 4);
+        assert_eq!(assembler.assemble_complete().vertices.len(), 7 * 4);
+
+        std::fs::remove_file(&assembler_path).ok();
+        std::fs::remove_file(&complete_path).ok();
     }
 }
