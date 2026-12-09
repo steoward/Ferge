@@ -106,7 +106,7 @@ impl Particle {
 }
 
 /// A billboard-ready particle vertex.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParticleVertex {
     pub position: Vec3,
     pub color: Vec4,
@@ -135,6 +135,31 @@ pub struct ParticleQuadVertex {
     pub size: f32,
 }
 
+/// Orthonormal, camera-facing billboard basis.
+///
+/// `right` and `up` are the camera's world-space axes. They are normalized and
+/// `up` is re-orthogonalized against `right` so the quad stays square even for
+/// a slightly skewed input basis. A zero-length, parallel or non-finite basis
+/// is degenerate, so the world XY basis is returned instead: the legacy quad
+/// orientation, kept as the documented fallback.
+fn billboard_basis(right: Vec3, up: Vec3) -> (Vec3, Vec3) {
+    const MIN_LENGTH_SQUARED: f32 = 1.0e-8;
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !finite(right)
+        || !finite(up)
+        || right.length_squared() <= MIN_LENGTH_SQUARED
+        || up.length_squared() <= MIN_LENGTH_SQUARED
+    {
+        return (Vec3::RIGHT, Vec3::UP);
+    }
+    let right = right.normalize();
+    let up = (up - right * up.dot(&right)).normalize();
+    if up.length_squared() <= MIN_LENGTH_SQUARED {
+        return (Vec3::RIGHT, Vec3::UP);
+    }
+    (right, up)
+}
+
 impl ParticleInstance {
     /// Corner offsets in quad order: bottom-left, bottom-right, top-left, top-right.
     pub const QUAD_OFFSETS: [Vec2; 4] = [
@@ -152,13 +177,21 @@ impl ParticleInstance {
         Vec2::new(1.0, 1.0),
     ];
 
-    /// Expands the instance into its four quad corners.
-    pub fn expand(&self) -> [ParticleQuadVertex; 4] {
+    /// Expands the instance into its four quad corners on the billboard plane
+    /// spanned by the camera's `right` and `up` axes.
+    ///
+    /// The basis is normalized and orthogonalized first. If it is degenerate
+    /// (zero length, parallel axes, or non-finite values), the quad falls back
+    /// to the world XY plane (`right = +X`, `up = +Y`), the legacy orientation.
+    pub fn expand(&self, right: Vec3, up: Vec3) -> [ParticleQuadVertex; 4] {
+        let (right, up) = billboard_basis(right, up);
         std::array::from_fn(|corner| {
             let offset = Self::QUAD_OFFSETS[corner];
             let uv = Self::QUAD_UVS[corner];
             ParticleQuadVertex {
-                position: self.position + Vec3::new(offset.x * self.size, offset.y * self.size, 0.0),
+                position: self.position
+                    + right * (offset.x * self.size)
+                    + up * (offset.y * self.size),
                 uv: Vec2::new(self.uv.x + uv.x, self.uv.y + uv.y),
                 color: self.color,
                 size: self.size,
@@ -234,8 +267,12 @@ impl ParticleSystem {
         &self.particles
     }
 
+    /// Number of live particles in the pool.
+    ///
+    /// Expired entries that have not been retained away yet are not counted,
+    /// matching [`Self::live_particles`] and the vertex/instance builders.
     pub fn alive_count(&self) -> usize {
-        self.particles.len()
+        self.live_particles().count()
     }
 
     pub fn capacity(&self) -> usize {
@@ -337,16 +374,27 @@ impl ParticleSystem {
         self.particles.retain(|p| p.is_alive());
     }
 
+    /// Writes one vertex per live particle into `out`, reusing its allocation.
+    ///
+    /// `out` is cleared first. Expired particles are skipped exactly like
+    /// [`Self::live_particles`], so the result matches [`Self::alive_count`].
+    pub fn build_vertices_into(&self, out: &mut Vec<ParticleVertex>) {
+        out.clear();
+        out.extend(self.live_particles().map(|p| ParticleVertex {
+            position: p.position,
+            color: p.color,
+            size: p.size,
+        }));
+    }
+
     /// Snapshot for a renderer, one vertex per live particle.
+    ///
+    /// Allocating convenience wrapper around [`Self::build_vertices_into`];
+    /// hot paths should pass their own buffer instead.
     pub fn build_vertices(&self) -> Vec<ParticleVertex> {
-        self.particles
-            .iter()
-            .map(|p| ParticleVertex {
-                position: p.position,
-                color: p.color,
-                size: p.size,
-            })
-            .collect()
+        let mut vertices = Vec::with_capacity(self.alive_count());
+        self.build_vertices_into(&mut vertices);
+        vertices
     }
 
     /// Live particles in pool order; expired entries are skipped.
@@ -375,10 +423,10 @@ impl ParticleSystem {
     }
 
     /// Non-instanced reference output: four quad vertices per live particle,
-    /// in pool order.
-    pub fn build_quad_vertices(&self) -> Vec<ParticleQuadVertex> {
+    /// in pool order, expanded on the billboard plane spanned by `right`/`up`.
+    pub fn build_quad_vertices(&self, right: Vec3, up: Vec3) -> Vec<ParticleQuadVertex> {
         self.live_particles()
-            .flat_map(|p| instance_from_particle(p).expand())
+            .flat_map(|p| instance_from_particle(p).expand(right, up))
             .collect()
     }
 
@@ -559,7 +607,7 @@ mod tests {
             color: Vec4::new(1.0, 0.5, 0.25, 1.0),
             size: 2.0,
         };
-        let corners = instance.expand();
+        let corners = instance.expand(Vec3::RIGHT, Vec3::UP);
         assert_eq!(corners[0].position, Vec3::new(0.0, 1.0, 3.0));
         assert_eq!(corners[3].position, Vec3::new(2.0, 3.0, 3.0));
         assert_eq!(corners[0].uv, Vec2::new(0.25, 0.5));
@@ -571,27 +619,139 @@ mod tests {
     }
 
     #[test]
-    fn instanced_output_matches_non_instanced_vertices() {
+    fn instanced_output_equals_non_instanced_vertices_exactly() {
         let mut system = ParticleSystem::with_seed(config(), 11);
         system.set_direction(Vec3::new(0.3, 1.0, -0.2));
         system.emit(Vec3::ZERO, 16);
         system.advance(0.2);
 
-        let mut reference = system.build_quad_vertices();
-        assert_eq!(reference.len(), system.alive_count() * 4);
-        for instance in system.build_instances(7, Vec3::new(0.0, 0.0, 5.0)) {
-            for corner in instance.expand() {
-                let index = reference
-                    .iter()
-                    .position(|vertex| *vertex == corner)
-                    .expect("instanced corner missing from the non-instanced output");
-                reference.remove(index);
-            }
+        // Equal depth for every particle: the stable depth sort keeps pool
+        // order, so the two outputs can be compared element by element.
+        for particle in &mut system.particles {
+            particle.position = Vec3::new(0.0, 0.0, 2.0);
         }
-        assert!(
-            reference.is_empty(),
-            "{} non-instanced corners left over",
-            reference.len()
+
+        let right = Vec3::new(0.0, 1.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let expected = system.build_quad_vertices(right, up);
+        let actual: Vec<ParticleQuadVertex> = system
+            .build_instances(7, Vec3::new(0.0, 0.0, 5.0))
+            .into_iter()
+            .flat_map(|instance| instance.expand(right, up))
+            .collect();
+
+        assert_eq!(actual.len(), system.alive_count() * 4);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn expand_billboards_on_the_camera_plane() {
+        let instance = ParticleInstance {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+            size: 2.0,
+        };
+        // Camera looking down -X: right = +Z, up = +Y.
+        let right = Vec3::new(0.0, 0.0, 1.0);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let corners = instance.expand(right, up);
+        assert_eq!(corners[0].position, Vec3::new(1.0, 1.0, 2.0));
+        assert_eq!(corners[1].position, Vec3::new(1.0, 1.0, 4.0));
+        assert_eq!(corners[2].position, Vec3::new(1.0, 3.0, 2.0));
+        assert_eq!(corners[3].position, Vec3::new(1.0, 3.0, 4.0));
+        // Every corner lies on the billboard plane through the centre.
+        let normal = right.cross(up);
+        for corner in corners {
+            assert!((corner.position - instance.position).dot(&normal).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn expand_falls_back_to_xy_for_a_degenerate_basis() {
+        let instance = ParticleInstance {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+            size: 2.0,
+        };
+        let xy = instance.expand(Vec3::RIGHT, Vec3::UP);
+        for (right, up) in [
+            (Vec3::ZERO, Vec3::ZERO),
+            (Vec3::ZERO, Vec3::UP),
+            (Vec3::RIGHT, Vec3::ZERO),
+            (Vec3::RIGHT, Vec3::RIGHT),
+            (Vec3::new(f32::NAN, 0.0, 0.0), Vec3::UP),
+        ] {
+            assert_eq!(
+                instance.expand(right, up),
+                xy,
+                "degenerate basis ({right:?}, {up:?}) must fall back to XY"
+            );
+        }
+    }
+
+    #[test]
+    fn build_vertices_skips_expired_particles_and_reuses_buffers() {
+        let mut system = ParticleSystem::new(config());
+        push_particle(&mut system, Vec3::new(1.0, 0.0, 0.0), 1.0, 0.5);
+        push_particle(&mut system, Vec3::new(2.0, 0.0, 0.0), 1.0, 2.0);
+        push_particle(&mut system, Vec3::new(3.0, 0.0, 0.0), 1.0, 0.0);
+
+        assert_eq!(system.alive_count(), 2, "expired entries are not alive");
+
+        let mut buffer = Vec::with_capacity(16);
+        system.build_vertices_into(&mut buffer);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer[0].position, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(buffer[1].position, Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(buffer, system.build_vertices());
+
+        // Reusing the buffer replaces its contents instead of appending, and
+        // never needs to grow it.
+        let capacity = buffer.capacity();
+        system.build_vertices_into(&mut buffer);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.capacity(), capacity);
+    }
+
+    #[test]
+    fn pool_and_vertex_buffers_stay_bounded_and_deterministic() {
+        let mut system = ParticleSystem::with_seed(
+            ParticleEmitterConfig {
+                max_particles: 8,
+                spawn_rate: 60.0,
+                lifetime: (0.1, 0.3),
+                speed: (0.0, 5.0),
+                ..config()
+            },
+            3,
+        );
+        let mut vertices = Vec::new();
+        for frame in 0..240 {
+            system.update(1.0 / 60.0, Vec3::new(frame as f32 * 0.01, 0.0, 0.0));
+            assert!(system.alive_count() <= system.capacity());
+            assert!(system.particles().len() <= system.capacity());
+            system.build_vertices_into(&mut vertices);
+            assert_eq!(vertices.len(), system.alive_count());
+            assert!(
+                system.build_instances(0, Vec3::new(0.0, 0.0, 5.0)).len() <= system.capacity()
+            );
+        }
+        assert!(system.emitted_total() > 0);
+
+        // A warmed buffer keeps its allocation instead of growing per frame.
+        let vertex_capacity = vertices.capacity();
+        for _ in 0..10 {
+            system.build_vertices_into(&mut vertices);
+        }
+        assert_eq!(vertices.capacity(), vertex_capacity);
+
+        // Identical state produces identical output in a deterministic order.
+        assert_eq!(system.build_vertices(), system.build_vertices());
+        assert_eq!(
+            system.build_instances(0, Vec3::new(0.0, 0.0, 5.0)),
+            system.build_instances(0, Vec3::new(0.0, 0.0, 5.0))
         );
     }
 
@@ -617,9 +777,10 @@ mod tests {
         let mut system = ParticleSystem::new(config());
         push_particle(&mut system, Vec3::ZERO, 1.0, 2.0);
         push_particle(&mut system, Vec3::ZERO, 1.0, 0.5);
+        assert_eq!(system.alive_count(), 1);
         assert_eq!(system.live_particles().count(), 1);
         assert_eq!(system.build_instances(0, Vec3::ZERO).len(), 1);
-        assert_eq!(system.build_quad_vertices().len(), 4);
+        assert_eq!(system.build_quad_vertices(Vec3::RIGHT, Vec3::UP).len(), 4);
     }
 
     #[test]
