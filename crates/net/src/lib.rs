@@ -30,9 +30,9 @@ pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
 pub use serialize::{NetError, Reader, Writer};
 pub use session::{
     ReplayWindow, Session, SessionConfig, SessionOutput, SessionRole, SessionTable,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, REKEY_HIGH_WATER,
 };
-pub use snapshot::{BaselineHistory, Delta, EntityDelta, Snapshot};
+pub use snapshot::{BaselineHistory, Delta, EntityDelta, Snapshot, MAX_DELTA_ENTRIES};
 pub use transport::{
     Direction, LinkConfig, LinkStats, Loopback, PacketHeader, ReliableChannel,
     ReliableChannelConfig, SimulatedLink, TransportError, TransportStats, UdpEndpoint, UdpLink,

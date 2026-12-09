@@ -38,9 +38,13 @@ impl NetMessage {
                 let rest = r.read_raw(r.remaining())?;
                 Ok(NetMessage::Delta(Delta::from_bytes(rest)?))
             }
-            MESSAGE_PING => Ok(NetMessage::Ping {
-                id: r.read_varint()?,
-            }),
+            MESSAGE_PING => {
+                let id = r.read_varint()?;
+                if !r.is_empty() {
+                    return Err(NetError::InvalidField("trailing bytes"));
+                }
+                Ok(NetMessage::Ping { id })
+            }
             _ => Err(NetError::InvalidField("message tag")),
         }
     }
@@ -67,6 +71,17 @@ mod tests {
         };
         let message = NetMessage::Delta(delta);
         assert_eq!(NetMessage::decode(&message.encode()).unwrap(), message);
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut ping = NetMessage::Ping { id: 3 }.encode();
+        ping.push(0);
+        assert!(NetMessage::decode(&ping).is_err());
+
+        let mut delta = NetMessage::Delta(Delta::default()).encode();
+        delta.push(0);
+        assert!(NetMessage::decode(&delta).is_err());
     }
 
     #[test]

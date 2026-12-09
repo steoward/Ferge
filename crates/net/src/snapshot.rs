@@ -8,6 +8,35 @@ use crate::state::{EntityState, FIELD_ALL};
 const DELTA_MAGIC: &[u8; 4] = b"FGD1";
 const DELTA_VERSION: u8 = 1;
 
+/// Hard cap on entries per delta section accepted by [`Delta::from_bytes`].
+pub const MAX_DELTA_ENTRIES: usize = 65_536;
+
+/// Smallest encoded size of one added entry: id varint plus a full
+/// [`EntityState`] (kind, model varint, 3x i32 position, 3x i16 velocity,
+/// heading, health and flags).
+const MIN_ADDED_ENTRY_BYTES: usize = 1 + 1 + 12 + 6 + 2 + 2 + 2;
+/// Smallest encoded size of one updated entry: id varint plus a u16 mask.
+const MIN_UPDATED_ENTRY_BYTES: usize = 1 + 2;
+/// Smallest encoded size of one removed entry: id varint.
+const MIN_REMOVED_ENTRY_BYTES: usize = 1;
+
+/// Reserves room for `count` entries only after proving the count is both
+/// under the protocol cap and plausibly fits in the bytes that remain.
+fn reserve_entries<T>(
+    count: usize,
+    remaining: usize,
+    min_entry_bytes: usize,
+) -> Result<Vec<T>, NetError> {
+    if count > MAX_DELTA_ENTRIES || count > remaining / min_entry_bytes.max(1) {
+        return Err(NetError::InvalidField("delta entry count"));
+    }
+    let mut entries = Vec::new();
+    entries
+        .try_reserve(count)
+        .map_err(|_| NetError::InvalidField("delta allocation"))?;
+    Ok(entries)
+}
+
 /// Complete state of every replicated entity at one tick.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
@@ -87,16 +116,30 @@ impl Snapshot {
         }
     }
 
-    /// Applies a delta in place.
+    /// Applies a delta in place, atomically.
+    ///
+    /// The whole delta is validated before anything is committed: on error the
+    /// snapshot (including its tick) is left exactly as it was.
     pub fn apply_delta(&mut self, delta: &Delta) -> Result<(), NetError> {
+        // `added` is applied before `updated`, so an update may target an
+        // entity introduced by this same delta.
+        let introduced: std::collections::BTreeSet<u32> =
+            delta.added.iter().map(|(id, _)| *id).collect();
+        for change in &delta.updated {
+            if change.mask & !FIELD_ALL != 0 {
+                return Err(NetError::InvalidField("delta mask"));
+            }
+            if !introduced.contains(&change.id) && !self.entities.contains_key(&change.id) {
+                return Err(NetError::UnknownEntity(change.id));
+            }
+        }
         for &(id, state) in &delta.added {
             self.entities.insert(id, state);
         }
         for change in &delta.updated {
-            let Some(target) = self.entities.get_mut(&change.id) else {
-                return Err(NetError::UnknownEntity(change.id));
-            };
-            target.merge_fields(&change.state, change.mask);
+            if let Some(target) = self.entities.get_mut(&change.id) {
+                target.merge_fields(&change.state, change.mask);
+            }
         }
         for id in &delta.removed {
             self.entities.remove(id);
@@ -180,14 +223,14 @@ impl Delta {
         let baseline_tick = r.read_varint()?;
 
         let added_count = r.read_varint()? as usize;
-        let mut added = Vec::with_capacity(added_count.min(65_536));
+        let mut added = reserve_entries(added_count, r.remaining(), MIN_ADDED_ENTRY_BYTES)?;
         for _ in 0..added_count {
             let id = r.read_varint()?;
             added.push((id, EntityState::decode(&mut r)?));
         }
 
         let updated_count = r.read_varint()? as usize;
-        let mut updated = Vec::with_capacity(updated_count.min(65_536));
+        let mut updated = reserve_entries(updated_count, r.remaining(), MIN_UPDATED_ENTRY_BYTES)?;
         for _ in 0..updated_count {
             let id = r.read_varint()?;
             let mask = r.read_u16()?;
@@ -202,9 +245,13 @@ impl Delta {
         }
 
         let removed_count = r.read_varint()? as usize;
-        let mut removed = Vec::with_capacity(removed_count.min(65_536));
+        let mut removed = reserve_entries(removed_count, r.remaining(), MIN_REMOVED_ENTRY_BYTES)?;
         for _ in 0..removed_count {
             removed.push(r.read_varint()?);
+        }
+
+        if !r.is_empty() {
+            return Err(NetError::InvalidField("trailing bytes"));
         }
 
         Ok(Self {
@@ -370,6 +417,119 @@ mod tests {
         assert!(delta.is_empty());
         let decoded = Delta::from_bytes(&delta.to_bytes()).unwrap();
         assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn apply_delta_is_atomic() {
+        let mut snapshot = baseline();
+        let before = snapshot.clone();
+        let delta = Delta {
+            tick: 99,
+            baseline_tick: 10,
+            added: vec![(7, entity(70, 7.0))],
+            updated: vec![
+                EntityDelta {
+                    id: 1,
+                    mask: FIELD_HEALTH,
+                    state: EntityState { health: 5, ..entity(10, 1.0) },
+                },
+                EntityDelta {
+                    id: 42,
+                    mask: FIELD_HEALTH,
+                    state: EntityState::default(),
+                },
+            ],
+            removed: vec![2],
+        };
+        assert_eq!(snapshot.apply_delta(&delta), Err(NetError::UnknownEntity(42)));
+        assert_eq!(snapshot, before, "a rejected delta must not partially apply");
+
+        let bad_mask = Delta {
+            updated: vec![EntityDelta {
+                id: 1,
+                mask: FIELD_ALL | (1 << 15),
+                state: EntityState::default(),
+            }],
+            tick: 5,
+            ..Delta::default()
+        };
+        assert!(matches!(
+            snapshot.apply_delta(&bad_mask),
+            Err(NetError::InvalidField(_))
+        ));
+        assert_eq!(snapshot, before);
+    }
+
+    #[test]
+    fn apply_delta_can_update_an_entity_it_adds() {
+        let mut snapshot = Snapshot::new(0);
+        let delta = Delta {
+            tick: 1,
+            baseline_tick: 0,
+            added: vec![(5, entity(50, 5.0))],
+            updated: vec![EntityDelta {
+                id: 5,
+                mask: FIELD_HEALTH,
+                state: EntityState { health: 9, ..EntityState::default() },
+            }],
+            removed: Vec::new(),
+        };
+        snapshot.apply_delta(&delta).unwrap();
+        assert_eq!(snapshot.get(5).unwrap().health, 9);
+        assert_eq!(snapshot.tick, 1);
+    }
+
+    #[test]
+    fn delta_entry_counts_cannot_force_large_allocations() {
+        fn header() -> Writer {
+            let mut w = Writer::new();
+            w.write_raw(DELTA_MAGIC);
+            w.write_u8(DELTA_VERSION);
+            w.write_varint(1);
+            w.write_varint(0);
+            w
+        }
+
+        // A tiny packet claiming 65,536 entries in each section.
+        for section in 0..3 {
+            let mut w = header();
+            for index in 0..3 {
+                w.write_varint(if index == section {
+                    MAX_DELTA_ENTRIES as u32
+                } else {
+                    0
+                });
+            }
+            assert!(
+                matches!(Delta::from_bytes(w.as_slice()), Err(NetError::InvalidField(_))),
+                "section {section} accepted a count larger than the remaining bytes"
+            );
+        }
+
+        // A count over the hard cap is refused even when bytes are available.
+        let mut w = header();
+        w.write_varint(0);
+        w.write_varint(0);
+        w.write_varint((MAX_DELTA_ENTRIES + 1) as u32);
+        w.write_raw(&vec![0u8; MAX_DELTA_ENTRIES + 1]);
+        assert!(matches!(
+            Delta::from_bytes(w.as_slice()),
+            Err(NetError::InvalidField(_))
+        ));
+    }
+
+    #[test]
+    fn delta_rejects_trailing_bytes() {
+        let delta = Delta {
+            tick: 3,
+            ..Delta::default()
+        };
+        let mut bytes = delta.to_bytes();
+        bytes.push(0);
+        assert_eq!(
+            Delta::from_bytes(&bytes),
+            Err(NetError::InvalidField("trailing bytes"))
+        );
     }
 
     #[test]

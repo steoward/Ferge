@@ -45,6 +45,9 @@ const TAG_CLOSE: u8 = 6;
 const TAG_REKEY: u8 = 7;
 /// Domain label for epoch key derivation.
 const REKEY_LABEL: &[u8] = b"ferge-net-rekey-v1";
+/// Sequence at which an established session proactively rotates its key,
+/// leaving room for the REKEY frame and in-flight frames before `u32::MAX`.
+pub const REKEY_HIGH_WATER: u32 = u32::MAX - 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
@@ -377,7 +380,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 let Ok(public) = reader.read_raw(length as usize) else {
                     return out;
                 };
-                if !self.valid_peer_public(public) {
+                if !self.valid_peer_public(public) || !reader.is_empty() {
                     return out;
                 }
                 self.remote_nonce.copy_from_slice(nonce);
@@ -412,7 +415,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 let Ok(public) = reader.read_raw(length as usize) else {
                     return out;
                 };
-                if !self.valid_peer_public(public) {
+                if !self.valid_peer_public(public) || !reader.is_empty() {
                     return out;
                 }
                 self.remote_nonce.copy_from_slice(nonce);
@@ -484,8 +487,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                             out.push(SessionOutput::Established);
                         }
                     }
-                    TAG_DATA => out.push(SessionOutput::Payload(body.to_vec())),
-                    TAG_PING => {
+                    TAG_DATA if self.state == State::Established => {
+                        out.push(SessionOutput::Payload(body.to_vec()));
+                    }
+                    TAG_PING if self.state == State::Established => {
                         if let Some(pong) = self.seal_frame(TAG_PONG, &[]) {
                             self.last_sent = now;
                             out.push(SessionOutput::Send(pong));
@@ -499,7 +504,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                             self.rotate();
                         }
                     }
-                    TAG_CLOSE => {
+                    TAG_CLOSE if self.state == State::Established => {
                         self.state = State::Closed;
                         out.push(SessionOutput::Closed);
                     }
@@ -591,6 +596,16 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 if now - self.last_received > self.config.timeout {
                     self.state = State::Closed;
                     out.push(SessionOutput::TimedOut);
+                } else if self.send_sequence >= REKEY_HIGH_WATER {
+                    // Rotate well before the u32 sequence space runs out; if no
+                    // next key can be announced, close instead of stalling.
+                    match self.rekey(now) {
+                        Some(message) => out.push(SessionOutput::Send(message)),
+                        None => {
+                            self.state = State::Closed;
+                            out.push(SessionOutput::Closed);
+                        }
+                    }
                 } else if now - self.last_sent >= self.config.ping_interval {
                     if let Some(ping) = self.seal_frame(TAG_PING, &[]) {
                         self.last_sent = now;
@@ -1512,5 +1527,128 @@ mod tests {
         server.receive(&first, now);
         server.receive(&second, now);
         assert_eq!(server.epoch(), 1);
+    }
+
+    /// Runs the handshake up to (but not including) the final CONFIRM: both
+    /// sides hold the session key but are not established yet.
+    fn partial_handshake() -> (
+        Session<TestAead, TestKeyExchange>,
+        Session<TestAead, TestKeyExchange>,
+    ) {
+        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
+        let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = server
+            .receive(&hello, 0.0)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("welcome");
+        let _confirm = client
+            .receive(&welcome, 0.0)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("confirm");
+        assert_eq!(client.state, State::Handshaking);
+        assert_eq!(server.state, State::WelcomeSent);
+        assert!(!client.key.is_empty() && !server.key.is_empty());
+        (client, server)
+    }
+
+    #[test]
+    fn data_ping_and_close_are_ignored_before_establishment() {
+        let (mut client, mut server) = partial_handshake();
+        let now = 1.0;
+        let cases: [(u8, &[u8]); 3] =
+            [(TAG_DATA, b"early"), (TAG_PING, &[]), (TAG_CLOSE, &[])];
+
+        for (tag, body) in cases {
+            let frame = client.seal_frame(tag, body).unwrap();
+            let outputs = server.receive(&frame, now);
+            assert!(
+                outputs.is_empty(),
+                "server reacted to pre-establishment tag {tag}: {outputs:?}"
+            );
+        }
+        assert!(!server.is_established());
+        assert!(!server.is_closed());
+
+        for (tag, body) in cases {
+            let frame = server.seal_frame(tag, body).unwrap();
+            let outputs = client.receive(&frame, now);
+            assert!(
+                outputs.is_empty(),
+                "client reacted to pre-establishment tag {tag}: {outputs:?}"
+            );
+        }
+        assert!(!client.is_established());
+        assert!(!client.is_closed());
+    }
+
+    #[test]
+    fn hello_and_welcome_with_trailing_bytes_are_rejected() {
+        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
+        let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let hello = client.start(0.0).pop().unwrap();
+
+        let mut padded = hello.clone();
+        padded.push(0xAA);
+        assert!(server.receive(&padded, 0.0).is_empty());
+        assert_eq!(server.state, State::Idle, "padded HELLO must not be accepted");
+        assert_eq!(server.session_id(), None);
+
+        let welcome = server
+            .receive(&hello, 0.0)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("welcome");
+        assert_eq!(server.state, State::WelcomeSent);
+
+        let mut padded = welcome;
+        padded.push(0xAA);
+        assert!(client.receive(&padded, 0.0).is_empty());
+        assert_eq!(
+            client.state,
+            State::HelloSent,
+            "padded WELCOME must not be accepted"
+        );
+        assert!(client.key.is_empty());
+    }
+
+    #[test]
+    fn tick_rekeys_at_the_high_water_mark() {
+        let (_loopback, mut client, mut server, now) = establish();
+        client.send_sequence = REKEY_HIGH_WATER;
+        let outputs = client.tick(now);
+        let rekey = outputs
+            .iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message.clone()),
+                _ => None,
+            })
+            .expect("high-water tick must announce a rekey");
+        assert_eq!(client.epoch(), 1);
+        assert_eq!(client.send_sequence, 0, "a rekey resets the sequence");
+
+        server.receive(&rekey, now);
+        assert_eq!(server.epoch(), 1, "the peer adopts the announced epoch");
+    }
+
+    #[test]
+    fn sequence_exhaustion_closes_instead_of_stalling() {
+        let (_loopback, mut client, _server, now) = establish();
+        client.send_sequence = u32::MAX;
+        let outputs = client.tick(now);
+        assert!(outputs.contains(&SessionOutput::Closed));
+        assert!(client.is_closed());
+        assert!(client.seal(b"never sent", now).is_none());
     }
 }
