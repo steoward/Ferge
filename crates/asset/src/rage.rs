@@ -259,13 +259,13 @@ impl RageImage {
 
     /// Reads a little-endian `u16` at `offset`.
     pub fn u16_at(&self, offset: usize) -> Option<u16> {
-        let b = self.image.get(offset..offset + 2)?;
+        let b = self.image.get(offset..)?.get(..2)?;
         Some(u16::from_le_bytes([b[0], b[1]]))
     }
 
     /// Reads a little-endian `u32` at `offset`.
     pub fn u32_at(&self, offset: usize) -> Option<u32> {
-        let b = self.image.get(offset..offset + 4)?;
+        let b = self.image.get(offset..)?.get(..4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
@@ -276,7 +276,7 @@ impl RageImage {
 
     /// Reads a little-endian `u64` at `offset`.
     pub fn u64_at(&self, offset: usize) -> Option<u64> {
-        let b = self.image.get(offset..offset + 8)?;
+        let b = self.image.get(offset..)?.get(..8)?;
         Some(u64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
@@ -908,13 +908,20 @@ pub mod texture_format {
 
 impl RageTexture {
     /// Decodes mip 0 into tightly packed RGBA8.
+    ///
+    /// Returns `None` for an unknown format, a zero-sized texture, or one
+    /// whose RGBA output would exceed [`MAX_DECODED_TEXTURE_BYTES`].
     pub fn decode_rgba(&self) -> Option<Vec<u8>> {
         let width = self.width as usize;
         let height = self.height as usize;
         if width == 0 || height == 0 {
             return None;
         }
-        let mut out = vec![0u8; width * height * 4];
+        let byte_len = width.checked_mul(height)?.checked_mul(4)?;
+        if byte_len > MAX_DECODED_TEXTURE_BYTES {
+            return None;
+        }
+        let mut out = vec![0u8; byte_len];
         match self.format {
             texture_format::DXT1 => decode_bc1(&self.data, width, height, &mut out, false),
             texture_format::DXT3 => decode_bc2(&self.data, width, height, &mut out),
@@ -959,6 +966,14 @@ impl RageTexture {
     }
 }
 
+/// Largest RGBA8 output accepted by [`RageTexture::decode_rgba`].
+///
+/// Width and height come from an untrusted resource record, so a corrupt
+/// header could otherwise request a multi-gigabyte allocation (65535x65535
+/// would need ~16 GiB). Real GTA V textures top out at 4096x4096 (64 MiB);
+/// 256 MiB leaves headroom for 8192x8192 while keeping decode memory bounded.
+pub const MAX_DECODED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+
 /// A `.ytd` texture dictionary (`pgDictionary<grcTexture>`).
 #[derive(Debug, Clone, Default)]
 pub struct RageTextureDictionary {
@@ -1002,18 +1017,17 @@ impl RageTextureDictionary {
             else {
                 continue;
             };
-            // Mip chain size: stride*height, quartered per level.
-            let mut length = stride as usize * height as usize;
+            // Mip chain size: stride*height for level 0, quartered per level.
+            // Clamp to the bytes actually present so a truncated resource keeps
+            // its partial last block instead of losing every mip.
+            let mut length = (stride as usize).saturating_mul(height as usize);
             let mut total = 0usize;
             for _ in 0..levels {
-                total += length;
+                total = total.saturating_add(length);
                 length /= 4;
             }
-            let data = image
-                .image
-                .get(data_offset..data_offset + total)
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default();
+            let available = image.image.len().saturating_sub(data_offset);
+            let data = image.image[data_offset..data_offset + total.min(available)].to_vec();
             textures.push(RageTexture {
                 name,
                 width,
@@ -1028,14 +1042,20 @@ impl RageTextureDictionary {
     }
 }
 
+/// Expands a 16-bit RGB565 colour to RGBA8.
+///
+/// The 5- and 6-bit components are widened by bit replication, as the D3D
+/// BC1 specification defines: `(v << n) | (v >> (bits - n))`. This is not the
+/// same as rounding `v * 255 / max` for every value, and the difference is
+/// observable in known-vector tests, so the spec formula is used.
 fn rgba565(color: u16) -> [u8; 4] {
     let r = ((color >> 11) & 0x1F) as u32;
     let g = ((color >> 5) & 0x3F) as u32;
     let b = (color & 0x1F) as u32;
     [
-        ((r * 255 + 15) / 31) as u8,
-        ((g * 255 + 31) / 63) as u8,
-        ((b * 255 + 15) / 31) as u8,
+        ((r << 3) | (r >> 2)) as u8,
+        ((g << 2) | (g >> 4)) as u8,
+        ((b << 3) | (b >> 2)) as u8,
         255,
     ]
 }
@@ -3264,5 +3284,682 @@ mod tests {
                 bone.scale
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Texture decoding: known vectors, mip sizing and fuzz robustness
+    // ------------------------------------------------------------------
+
+    fn texture(format: u32, width: u16, height: u16, data: Vec<u8>) -> RageTexture {
+        RageTexture {
+            name: None,
+            width,
+            height,
+            levels: 1,
+            stride: 0,
+            format,
+            data,
+        }
+    }
+
+    fn texel(rgba: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let at = (y * width + x) * 4;
+        [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+    }
+
+    /// Builds one BC1 colour block with per-texel 2-bit selectors.
+    fn bc1_block(c0: u16, c1: u16, selectors: [u8; 16]) -> [u8; 8] {
+        let mut block = [0u8; 8];
+        block[..2].copy_from_slice(&c0.to_le_bytes());
+        block[2..4].copy_from_slice(&c1.to_le_bytes());
+        let mut bits = 0u32;
+        for (pixel, selector) in selectors.iter().enumerate() {
+            bits |= ((*selector as u32) & 0x3) << (2 * pixel);
+        }
+        block[4..].copy_from_slice(&bits.to_le_bytes());
+        block
+    }
+
+    /// Selectors that cycle through all four palette entries in raster order.
+    fn cycling_selectors() -> [u8; 16] {
+        let mut selectors = [0u8; 16];
+        for (pixel, selector) in selectors.iter_mut().enumerate() {
+            *selector = (pixel % 4) as u8;
+        }
+        selectors
+    }
+
+    #[test]
+    fn bc1_solid_colours_expand_565_by_bit_replication() {
+        // c0 == c1 with selector 0 is a solid colour. 0x29DC pins the bit
+        // replication formula: rounding v*255/max instead would give
+        // [41, 57, 230] rather than [41, 56, 231].
+        let cases: [(u16, [u8; 4]); 6] = [
+            (0xFFFF, [255, 255, 255, 255]),
+            (0x0000, [0, 0, 0, 255]),
+            (0xF800, [255, 0, 0, 255]),
+            (0x07E0, [0, 255, 0, 255]),
+            (0x001F, [0, 0, 255, 255]),
+            (0x29DC, [41, 56, 231, 255]),
+        ];
+        for (color, expected) in cases {
+            let rgba = texture(
+                texture_format::DXT1,
+                4,
+                4,
+                bc1_block(color, color, [0; 16]).to_vec(),
+            )
+            .decode_rgba()
+            .expect("dxt1 decodes");
+            for pixel in 0..16 {
+                assert_eq!(
+                    texel(&rgba, 4, pixel % 4, pixel / 4),
+                    expected,
+                    "colour 0x{color:04X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bc1_gradient_selects_all_four_palette_entries() {
+        let rgba = texture(
+            texture_format::DXT1,
+            4,
+            4,
+            bc1_block(0xFFFF, 0x0000, cycling_selectors()).to_vec(),
+        )
+        .decode_rgba()
+        .expect("dxt1 decodes");
+        let palette = [
+            [255u8, 255, 255, 255],
+            [0, 0, 0, 255],
+            [170, 170, 170, 255],
+            [85, 85, 85, 255],
+        ];
+        for pixel in 0..16 {
+            assert_eq!(texel(&rgba, 4, pixel % 4, pixel / 4), palette[pixel % 4]);
+        }
+    }
+
+    #[test]
+    fn bc1_three_colour_mode_ends_in_transparent_black() {
+        // c0 <= c1 selects the three-colour mode; the fourth entry is
+        // transparent black, not opaque.
+        let rgba = texture(
+            texture_format::DXT1,
+            4,
+            4,
+            bc1_block(0x0000, 0xFFFF, cycling_selectors()).to_vec(),
+        )
+        .decode_rgba()
+        .expect("dxt1 decodes");
+        let palette = [
+            [0u8, 0, 0, 255],
+            [255, 255, 255, 255],
+            [127, 127, 127, 255],
+            [0, 0, 0, 0],
+        ];
+        for pixel in 0..16 {
+            assert_eq!(texel(&rgba, 4, pixel % 4, pixel / 4), palette[pixel % 4]);
+        }
+    }
+
+    #[test]
+    fn bc1_mixed_endpoints_interpolate() {
+        let rgba = texture(
+            texture_format::DXT1,
+            4,
+            4,
+            bc1_block(0xF800, 0x001F, cycling_selectors()).to_vec(),
+        )
+        .decode_rgba()
+        .expect("dxt1 decodes");
+        let palette = [
+            [255u8, 0, 0, 255],
+            [0, 0, 255, 255],
+            [170, 0, 85, 255],
+            [85, 0, 170, 255],
+        ];
+        for pixel in 0..16 {
+            assert_eq!(texel(&rgba, 4, pixel % 4, pixel / 4), palette[pixel % 4]);
+        }
+    }
+
+    #[test]
+    fn bc2_explicit_alpha_and_forced_four_colour_mode() {
+        // One alpha nibble per texel: 0x0 .. 0xF in raster order.
+        let mut alpha = 0u64;
+        for pixel in 0..16u32 {
+            alpha |= u64::from(pixel) << (4 * pixel);
+        }
+        let mut block = [0u8; 16];
+        block[..8].copy_from_slice(&alpha.to_le_bytes());
+        block[8..].copy_from_slice(&bc1_block(0x0000, 0xFFFF, [3; 16]));
+        let rgba = texture(texture_format::DXT3, 4, 4, block.to_vec())
+            .decode_rgba()
+            .expect("dxt3 decodes");
+        for pixel in 0..16usize {
+            let decoded = texel(&rgba, 4, pixel % 4, pixel / 4);
+            // Even with c0 < c1, BC2 always uses the four-colour palette:
+            // selector 3 is opaque (2*c1 + c0)/3 = 170, not the BC1
+            // transparent entry.
+            assert_eq!(&decoded[..3], &[170, 170, 170], "pixel {pixel}");
+            assert_eq!(decoded[3], pixel as u8 * 17, "alpha of pixel {pixel}");
+        }
+    }
+
+    #[test]
+    fn bc3_alpha_interpolation_modes() {
+        // Eight-value mode: a0 > a1.
+        let mut block = [0u8; 16];
+        block[0] = 200;
+        block[1] = 100;
+        let mut indices = 0u64;
+        for pixel in 0..16u32 {
+            indices |= u64::from(pixel % 8) << (3 * pixel);
+        }
+        block[2..8].copy_from_slice(&indices.to_le_bytes()[..6]);
+        block[8..].copy_from_slice(&bc1_block(0xF800, 0xF800, [0; 16]));
+        let rgba = texture(texture_format::DXT5, 4, 4, block.to_vec())
+            .decode_rgba()
+            .expect("dxt5 decodes");
+        // 200, 100, then (6*a0+a1)/7 .. (a0+6*a1)/7 truncated.
+        let eight = [200u8, 100, 185, 171, 157, 142, 128, 114];
+        for pixel in 0..16usize {
+            let decoded = texel(&rgba, 4, pixel % 4, pixel / 4);
+            assert_eq!(&decoded[..3], &[255, 0, 0]);
+            assert_eq!(decoded[3], eight[pixel % 8], "eight-value alpha {pixel}");
+        }
+
+        // Six-value mode plus the forced 0 and 255 entries: a0 <= a1.
+        block[0] = 0;
+        block[1] = 255;
+        let rgba = texture(texture_format::DXT5, 4, 4, block.to_vec())
+            .decode_rgba()
+            .expect("dxt5 decodes");
+        let six = [0u8, 255, 51, 102, 153, 204, 0, 255];
+        for pixel in 0..16usize {
+            assert_eq!(
+                texel(&rgba, 4, pixel % 4, pixel / 4)[3],
+                six[pixel % 8],
+                "six-value alpha {pixel}"
+            );
+        }
+    }
+
+    #[test]
+    fn bc3_interpolates_colour_and_alpha_together() {
+        let mut block = [0u8; 16];
+        block[0] = 200;
+        block[1] = 100;
+        let mut alpha = 0u64;
+        for pixel in 0..16u32 {
+            alpha |= u64::from(pixel % 8) << (3 * pixel);
+        }
+        block[2..8].copy_from_slice(&alpha.to_le_bytes()[..6]);
+        block[8..16].copy_from_slice(&bc1_block(0xF800, 0x001F, cycling_selectors()));
+        let rgba = texture(texture_format::DXT5, 4, 4, block.to_vec())
+            .decode_rgba()
+            .expect("dxt5 decodes");
+        let colour_palette = [
+            [255u8, 0, 0],
+            [0, 0, 255],
+            [170, 0, 85],
+            [85, 0, 170],
+        ];
+        let alpha_palette = [200u8, 100, 185, 171, 157, 142, 128, 114];
+        for pixel in 0..16usize {
+            let decoded = texel(&rgba, 4, pixel % 4, pixel / 4);
+            assert_eq!(&decoded[..3], &colour_palette[pixel % 4]);
+            assert_eq!(decoded[3], alpha_palette[pixel % 8]);
+        }
+    }
+
+    #[test]
+    fn compressed_decoders_skip_a_partial_last_block() {
+        let mut dxt3 = [0u8; 16];
+        dxt3[..8].fill(0xFF);
+        dxt3[8..].copy_from_slice(&bc1_block(0xF800, 0xF800, [0; 16]));
+        let mut dxt5 = [0u8; 16];
+        dxt5[0] = 255;
+        dxt5[1] = 255;
+        dxt5[8..].copy_from_slice(&bc1_block(0xF800, 0xF800, [0; 16]));
+        let bc7 = write_bc7_mode6(
+            [0xFE, 0xFE, 0xFE, 0xFE],
+            [0xFE, 0xFE, 0xFE, 0xFE],
+            [0; 16],
+        );
+        let cases: [(u32, Vec<u8>, [u8; 4]); 4] = [
+            (
+                texture_format::DXT1,
+                bc1_block(0xF800, 0xF800, [0; 16]).to_vec(),
+                [255, 0, 0, 255],
+            ),
+            (texture_format::DXT3, dxt3.to_vec(), [255, 0, 0, 255]),
+            (texture_format::DXT5, dxt5.to_vec(), [255, 0, 0, 255]),
+            (texture_format::BC7, bc7.to_vec(), [254, 254, 254, 254]),
+        ];
+        for (format, data, first_block) in cases {
+            // 8x4 needs two blocks; only the first one is present.
+            let rgba = texture(format, 8, 4, data).decode_rgba().expect("decodes");
+            for y in 0..4 {
+                for x in 0..8 {
+                    let expected = if x < 4 { first_block } else { [0, 0, 0, 0] };
+                    assert_eq!(
+                        texel(&rgba, 8, x, y),
+                        expected,
+                        "format 0x{format:08X} at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bc7_alpha_reaches_zero_and_full() {
+        // Mode 5 stores an independent 8-bit alpha endpoint pair; 2-bit alpha
+        // indices 0..3 must hit alpha 0 and 255 exactly at the ends.
+        let mut alpha_indices = [0u8; 16];
+        for (pixel, index) in alpha_indices.iter_mut().enumerate() {
+            *index = (pixel % 4) as u8;
+        }
+        let block = write_bc7_mode5(
+            [0, 0, 0],
+            [0, 0, 0],
+            0,
+            255,
+            0,
+            [0; 16],
+            alpha_indices,
+        );
+        let rgba = bc7_texture(4, 4, block.to_vec())
+            .decode_rgba()
+            .expect("bc7 decodes");
+        let expected = [0u8, 84, 171, 255];
+        for pixel in 0..16usize {
+            assert_eq!(
+                texel(&rgba, 4, pixel % 4, pixel / 4)[3],
+                expected[pixel % 4],
+                "alpha of pixel {pixel}"
+            );
+        }
+    }
+
+    #[test]
+    fn bc7_solid_colours_decode_uniformly() {
+        // Mode 0: every subset endpoint pair holds the same colour, so the
+        // partition cannot change the result.
+        let block = write_bc7_mode0(0, [[31, 1, 1]; 6]);
+        let rgba = bc7_texture(4, 4, block.to_vec())
+            .decode_rgba()
+            .expect("bc7 decodes");
+        for pixel in 0..16 {
+            assert_eq!(texel(&rgba, 4, pixel % 4, pixel / 4), [255, 8, 8, 255]);
+        }
+
+        // Mode 5: equal 7-bit colour endpoints and 8-bit alpha endpoints.
+        let block = write_bc7_mode5([30, 40, 50], [30, 40, 50], 128, 128, 0, [0; 16], [0; 16]);
+        let rgba = bc7_texture(4, 4, block.to_vec())
+            .decode_rgba()
+            .expect("bc7 decodes");
+        for pixel in 0..16 {
+            assert_eq!(texel(&rgba, 4, pixel % 4, pixel / 4), [30, 40, 50, 128]);
+        }
+    }
+
+    #[test]
+    fn uncompressed_formats_decode_known_vectors() {
+        // A8R8G8B8 / X8R8G8B8 are stored as BGRA bytes in memory.
+        let bgra = vec![0x10, 0x20, 0x30, 0x40, 0xFF, 0x00, 0x80, 0x7F];
+        let argb = texture(texture_format::A8R8G8B8, 2, 1, bgra.clone())
+            .decode_rgba()
+            .expect("a8r8g8b8 decodes");
+        assert_eq!(argb, vec![0x30, 0x20, 0x10, 0x40, 0x80, 0x00, 0xFF, 0x7F]);
+        let xrgb = texture(texture_format::X8R8G8B8, 2, 1, bgra)
+            .decode_rgba()
+            .expect("x8r8g8b8 decodes");
+        assert_eq!(xrgb, vec![0x30, 0x20, 0x10, 0xFF, 0x80, 0x00, 0xFF, 0xFF]);
+
+        // A8B8G8R8 is already in memory order (R, G, B, A).
+        let abgr = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let decoded = texture(texture_format::A8B8G8R8, 2, 1, abgr.clone())
+            .decode_rgba()
+            .expect("a8b8g8r8 decodes");
+        assert_eq!(decoded, abgr);
+    }
+
+    #[test]
+    fn luminance_and_alpha_formats_expand_to_rgba() {
+        let l8 = texture(texture_format::L8, 3, 1, vec![0, 128, 255])
+            .decode_rgba()
+            .expect("l8 decodes");
+        assert_eq!(
+            l8,
+            vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]
+        );
+        let a8 = texture(texture_format::A8, 3, 1, vec![0, 128, 255])
+            .decode_rgba()
+            .expect("a8 decodes");
+        assert_eq!(
+            a8,
+            vec![255, 255, 255, 0, 255, 255, 255, 128, 255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn truncated_uncompressed_data_leaves_the_tail_zeroed() {
+        let rgba = texture(
+            texture_format::A8R8G8B8,
+            2,
+            1,
+            vec![0x10, 0x20, 0x30, 0x40],
+        )
+        .decode_rgba()
+        .expect("decodes the available prefix");
+        assert_eq!(rgba, vec![0x30, 0x20, 0x10, 0x40, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn unsupported_or_empty_textures_do_not_decode() {
+        assert!(texture(texture_format::ATI2, 4, 4, vec![0; 64])
+            .decode_rgba()
+            .is_none());
+        assert!(texture(texture_format::A1R5G5B5, 4, 4, vec![0; 32])
+            .decode_rgba()
+            .is_none());
+        assert!(texture(texture_format::DXT1, 0, 4, vec![0; 8])
+            .decode_rgba()
+            .is_none());
+        assert!(texture(texture_format::DXT1, 4, 0, vec![0; 8])
+            .decode_rgba()
+            .is_none());
+    }
+
+    #[test]
+    fn absurd_dimensions_are_rejected_before_allocating() {
+        // 65535x65535 RGBA would be ~16 GiB.
+        assert!(texture(texture_format::BC7, 0xFFFF, 0xFFFF, Vec::new())
+            .decode_rgba()
+            .is_none());
+        assert!(texture(texture_format::L8, 16384, 16384, Vec::new())
+            .decode_rgba()
+            .is_none());
+        // One row past the 256 MiB cap: 8193 * 8192 * 4 bytes.
+        assert!(texture(texture_format::A8, 8193, 8192, Vec::new())
+            .decode_rgba()
+            .is_none());
+    }
+
+    #[test]
+    fn npot_and_one_pixel_textures_decode_every_texel() {
+        let block = bc1_block(0xF800, 0xF800, [0; 16]);
+        let one = texture(texture_format::DXT1, 1, 1, block.to_vec())
+            .decode_rgba()
+            .expect("1x1 dxt1 decodes");
+        assert_eq!(one, vec![255, 0, 0, 255]);
+
+        // 6x10 needs 2x3 blocks; every texel, including the clipped edges of
+        // the last block row and column, must be written.
+        let mut data = Vec::new();
+        for _ in 0..6 {
+            data.extend_from_slice(&block);
+        }
+        let rgba = texture(texture_format::DXT1, 6, 10, data)
+            .decode_rgba()
+            .expect("npot dxt1 decodes");
+        assert_eq!(rgba.len(), 6 * 10 * 4);
+        assert!(rgba.chunks_exact(4).all(|pixel| pixel == [255, 0, 0, 255]));
+    }
+
+    /// Lays out a one-texture dictionary whose mip data pointer is at 0x400.
+    fn dictionary_with_texture(
+        width: u16,
+        height: u16,
+        stride: u16,
+        format: u32,
+        levels: u8,
+    ) -> RageImage {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x30, system_pointer(0x100));
+        put_u16(&mut image, 0x38, 1);
+        put_u64(&mut image, 0x100, system_pointer(0x200));
+        put_u16(&mut image, 0x250, width);
+        put_u16(&mut image, 0x252, height);
+        put_u16(&mut image, 0x256, stride);
+        put_u32(&mut image, 0x258, format);
+        image.image[0x25D] = levels;
+        put_u64(&mut image, 0x270, system_pointer(0x400));
+        image
+    }
+
+    #[test]
+    fn texture_dictionary_sizes_the_mip_chain_by_stride_height_quartered() {
+        let image = dictionary_with_texture(64, 16, 32, texture_format::DXT1, 3);
+        let dictionary = RageTextureDictionary::parse(&image).expect("parses");
+        assert_eq!(dictionary.textures.len(), 1);
+        let texture = &dictionary.textures[0];
+        assert_eq!(texture.width, 64);
+        assert_eq!(texture.height, 16);
+        assert_eq!(texture.stride, 32);
+        assert_eq!(texture.levels, 3);
+        // level0 = 32*16 = 512, level1 = 128, level2 = 32.
+        assert_eq!(texture.data.len(), 512 + 128 + 32);
+    }
+
+    #[test]
+    fn texture_dictionary_clamps_a_truncated_mip_chain() {
+        // stride*height (512*64) alone exceeds the image bytes after 0x400,
+        // so the chain is clamped to what the resource actually holds.
+        let image = dictionary_with_texture(64, 64, 512, texture_format::DXT1, 9);
+        let dictionary = RageTextureDictionary::parse(&image).expect("parses");
+        assert_eq!(dictionary.textures[0].data.len(), RAGE_PAGE_SIZE - 0x400);
+        // The clamped chain still decodes mip 0 without panicking.
+        assert!(dictionary.textures[0].decode_rgba().is_some());
+    }
+
+    #[test]
+    fn texture_dictionary_handles_zero_sized_1x1_and_excess_levels() {
+        // Zero-sized texture: no mip bytes and no decoded image.
+        let image = dictionary_with_texture(0, 0, 0, texture_format::DXT1, 1);
+        let dictionary = RageTextureDictionary::parse(&image).expect("parses");
+        assert!(dictionary.textures[0].data.is_empty());
+        assert!(dictionary.textures[0].decode_rgba().is_none());
+
+        // 1x1 DXT1: exactly one 8-byte block.
+        let mut image = dictionary_with_texture(1, 1, 8, texture_format::DXT1, 1);
+        image.image[0x400..0x408].copy_from_slice(&bc1_block(0xF800, 0xF800, [0; 16]));
+        let dictionary = RageTextureDictionary::parse(&image).expect("parses");
+        assert_eq!(dictionary.textures[0].data.len(), 8);
+        assert_eq!(
+            dictionary.textures[0].decode_rgba(),
+            Some(vec![255, 0, 0, 255])
+        );
+
+        // Levels far beyond the chain: the per-level size reaches zero and
+        // the total stops growing instead of looping or overflowing.
+        let image = dictionary_with_texture(4, 4, 8, texture_format::DXT1, 40);
+        let dictionary = RageTextureDictionary::parse(&image).expect("parses");
+        assert_eq!(dictionary.textures[0].data.len(), 32 + 8 + 2);
+    }
+
+    /// Deterministic xorshift64 RNG so fuzz failures reproduce exactly.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            FuzzRng(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u64() % bound as u64) as usize
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next_u64() as u8
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic_in_any_texture_decoder() {
+        const FORMATS: [u32; 9] = [
+            texture_format::DXT1,
+            texture_format::DXT3,
+            texture_format::DXT5,
+            texture_format::BC7,
+            texture_format::A8R8G8B8,
+            texture_format::X8R8G8B8,
+            texture_format::A8B8G8R8,
+            texture_format::L8,
+            texture_format::A8,
+        ];
+        let mut rng = FuzzRng::new(0x5EED_2026_1209);
+        for _ in 0..512 {
+            let format = FORMATS[rng.below(FORMATS.len())];
+            let width = 1 + rng.below(32) as u16;
+            let height = 1 + rng.below(32) as u16;
+            let data: Vec<u8> = (0..rng.below(512)).map(|_| rng.byte()).collect();
+            let decoded = texture(format, width, height, data)
+                .decode_rgba()
+                .expect("every supported format decodes");
+            assert_eq!(decoded.len(), width as usize * height as usize * 4);
+        }
+        // Random BC7 blocks always produce exactly 16 texels.
+        for _ in 0..512 {
+            let mut block = [0u8; 16];
+            for byte in &mut block {
+                *byte = rng.byte();
+            }
+            assert_eq!(decode_bc7_block(&block).len(), 16);
+        }
+        // Absurd dimensions are rejected without allocating.
+        for _ in 0..64 {
+            let format = FORMATS[rng.below(FORMATS.len())];
+            assert!(texture(format, 0xFFFF, 0xFFFF, Vec::new())
+                .decode_rgba()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn random_images_never_panic_the_texture_dictionary_parser() {
+        let mut rng = FuzzRng::new(0x00DD_BA11);
+        for _ in 0..256 {
+            let len = rng.below(512);
+            let image = RageImage {
+                image: (0..len).map(|_| rng.byte()).collect(),
+                ..synthetic_image(0)
+            };
+            let offset = rng.below(len + 1);
+            let _ = RageTextureDictionary::parse_at(&image, offset);
+        }
+    }
+
+    /// Collects `.ytd` files under `dir`, recursively.
+    fn collect_ytd(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_ytd(&path, out);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("ytd"))
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn real_texture_dictionary_decodes_to_rgba() {
+        let Some(path) = repo_asset(
+            "game/assets/extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad/head_diff_000_a_whi.ytd",
+        ) else {
+            eprintln!("SKIP: texture dictionary asset not present");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read texture dictionary");
+        let image = RageImage::decode(&bytes).expect("decode texture dictionary");
+        let dictionary = RageTextureDictionary::parse(&image).expect("parse texture dictionary");
+        assert!(!dictionary.textures.is_empty(), "the dictionary holds textures");
+        let mut decoded_any = false;
+        for texture in &dictionary.textures {
+            assert!(
+                texture.width > 0 && texture.height > 0,
+                "{} has zero dimensions",
+                texture.name.as_deref().unwrap_or("<unnamed>")
+            );
+            assert!(
+                !texture.data.is_empty(),
+                "{} has no mip data",
+                texture.name.as_deref().unwrap_or("<unnamed>")
+            );
+            if let Some(rgba) = texture.decode_rgba() {
+                decoded_any = true;
+                assert_eq!(
+                    rgba.len(),
+                    texture.width as usize * texture.height as usize * 4
+                );
+            }
+        }
+        assert!(decoded_any, "at least one texture decodes");
+    }
+
+    #[test]
+    fn real_bc7_texture_decodes_if_present() {
+        let Some(root) = repo_asset("game/assets") else {
+            eprintln!("SKIP: local GTA V asset tree not present");
+            return;
+        };
+        let mut paths = Vec::new();
+        collect_ytd(&root, &mut paths);
+        paths.sort();
+        // Sample evenly so the search stays cheap on installs without BC7.
+        let step = (paths.len() / 16).max(1);
+        for path in paths.iter().step_by(step) {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(image) = RageImage::decode(&bytes) else {
+                continue;
+            };
+            let Ok(dictionary) = RageTextureDictionary::parse(&image) else {
+                continue;
+            };
+            let Some(texture) = dictionary
+                .textures
+                .iter()
+                .find(|texture| texture.format == texture_format::BC7)
+            else {
+                continue;
+            };
+            let rgba = texture.decode_rgba().expect("a BC7 texture decodes");
+            assert_eq!(
+                rgba.len(),
+                texture.width as usize * texture.height as usize * 4
+            );
+            let first = &rgba[..4];
+            assert!(
+                rgba.chunks_exact(4).any(|texel| texel != first),
+                "the decoded BC7 texture is uniform, which suggests a broken decode"
+            );
+            return;
+        }
+        eprintln!(
+            "SKIP: no readable BC7 texture in the sampled local .ytd resources ({} files sampled)",
+            paths.iter().step_by(step).count()
+        );
     }
 }
