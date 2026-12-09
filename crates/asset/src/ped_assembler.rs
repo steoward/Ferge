@@ -1,25 +1,181 @@
 //! Automated GTA 5 Multi-Component Ped Assembler & Rigging Pipeline.
 //!
-//! Assembles modular GTA 5 Ped components (`head`, `hair`, `teeth`, `uppr`,
-//! `lowr`, `hand`, `feet`, `accs`) into unified, anatomically complete meshes.
-//! Ensures that characters never suffer from missing hands, amputated feet,
-//! or hollow eye sockets.
+//! Assembles modular GTA 5 Ped components (`head`, `decl`, `teef`, `uppr`,
+//! `lowr`, `hand`, `feet`, `hair`, `accs`) into unified, anatomically complete
+//! meshes. Ensures that characters never suffer from missing hands, amputated
+//! feet, or hollow eye sockets.
+//!
+//! [`PedAssembler::assemble_complete`] walks the canonical component order,
+//! remaps every part's UVs into its atlas sub-rectangle, records one
+//! [`PedMaterialBinding`] per assembled slot, and substitutes a procedural
+//! fallback for every missing *required* component. A `decl` part carries no
+//! geometry of its own: when it is missing it is bound to the head material so
+//! the face overlay still has a texture. Optional slots (`hair`, `accs`) are
+//! simply skipped when absent.
 
-use ow_math::{Vec2, Vec3};
+use std::path::Path;
+
 use crate::gta::GtaVertex;
+use ow_math::{Vec2, Vec3, Vec4};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A modular ped component slot.
+///
+/// The order of [`PedComponentType::ALL`] is the canonical assembly order and
+/// follows the anatomical hierarchy from head to feet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PedComponentType {
     Head,
-    Hair,
+    Decl,
     Teeth,
     Upper,
     Lower,
     Hands,
     Feet,
+    Hair,
     Accessories,
 }
 
+impl PedComponentType {
+    /// Every component slot, in canonical assembly order.
+    pub const ALL: [PedComponentType; 9] = [
+        PedComponentType::Head,
+        PedComponentType::Decl,
+        PedComponentType::Teeth,
+        PedComponentType::Upper,
+        PedComponentType::Lower,
+        PedComponentType::Hands,
+        PedComponentType::Feet,
+        PedComponentType::Hair,
+        PedComponentType::Accessories,
+    ];
+
+    /// Slots a complete ped must provide (directly or through a fallback).
+    pub const REQUIRED: [PedComponentType; 7] = [
+        PedComponentType::Head,
+        PedComponentType::Decl,
+        PedComponentType::Teeth,
+        PedComponentType::Upper,
+        PedComponentType::Lower,
+        PedComponentType::Hands,
+        PedComponentType::Feet,
+    ];
+
+    /// GTA component-folder name of the slot (`head`, `uppr`, ...).
+    pub fn component_name(self) -> &'static str {
+        match self {
+            PedComponentType::Head => "head",
+            PedComponentType::Decl => "decl",
+            PedComponentType::Teeth => "teef",
+            PedComponentType::Upper => "uppr",
+            PedComponentType::Lower => "lowr",
+            PedComponentType::Hands => "hand",
+            PedComponentType::Feet => "feet",
+            PedComponentType::Hair => "hair",
+            PedComponentType::Accessories => "accs",
+        }
+    }
+
+    /// Resolves a loose component name (case-insensitive) to a slot.
+    ///
+    /// Accepts the GTA folder names as well as common long forms
+    /// (`teeth`, `hands`, `upper`, `lower`, `shoes`, `accessories`, ...).
+    pub fn from_component_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "head" | "face" => Some(PedComponentType::Head),
+            "decl" | "head_decl" | "face_decl" => Some(PedComponentType::Decl),
+            "teef" | "teeth" => Some(PedComponentType::Teeth),
+            "uppr" | "upper" | "torso" => Some(PedComponentType::Upper),
+            "lowr" | "lower" | "legs" => Some(PedComponentType::Lower),
+            "hand" | "hands" => Some(PedComponentType::Hands),
+            "feet" | "foot" | "shoes" => Some(PedComponentType::Feet),
+            "hair" => Some(PedComponentType::Hair),
+            "accs" | "accessories" | "props" => Some(PedComponentType::Accessories),
+            _ => None,
+        }
+    }
+
+    /// True when a complete ped needs this slot.
+    pub fn is_required(self) -> bool {
+        Self::REQUIRED.contains(&self)
+    }
+
+    /// Texture used when a part provides no explicit material.
+    pub fn default_texture(self) -> &'static str {
+        match self {
+            PedComponentType::Head => "ped_head_diffuse",
+            PedComponentType::Decl => "ped_decl_diffuse",
+            PedComponentType::Teeth => "ped_teef_diffuse",
+            PedComponentType::Upper => "ped_uppr_diffuse",
+            PedComponentType::Lower => "ped_lowr_diffuse",
+            PedComponentType::Hands => "ped_hand_diffuse",
+            PedComponentType::Feet => "ped_feet_diffuse",
+            PedComponentType::Hair => "ped_hair_diffuse",
+            PedComponentType::Accessories => "ped_accs_diffuse",
+        }
+    }
+
+    /// Texture used by a procedural fallback for this slot.
+    pub fn fallback_texture(self) -> &'static str {
+        match self {
+            PedComponentType::Head => "ped_head_fallback",
+            PedComponentType::Decl => "ped_decl_fallback",
+            PedComponentType::Teeth => "ped_teef_fallback",
+            PedComponentType::Upper => "ped_uppr_fallback",
+            PedComponentType::Lower => "ped_lowr_fallback",
+            PedComponentType::Hands => "ped_hand_fallback",
+            PedComponentType::Feet => "ped_feet_fallback",
+            PedComponentType::Hair => "ped_hair_fallback",
+            PedComponentType::Accessories => "ped_accs_fallback",
+        }
+    }
+}
+
+/// Diffuse material of a ped part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PedMaterial {
+    /// Diffuse texture name in the ped's texture dictionary.
+    pub texture: String,
+}
+
+impl PedMaterial {
+    /// Creates a material bound to `texture`.
+    pub fn new(texture: impl Into<String>) -> Self {
+        Self {
+            texture: texture.into(),
+        }
+    }
+}
+
+/// Where an assembled slot came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PedPartSource {
+    /// The caller supplied the part.
+    Provided,
+    /// A procedural or material-only fallback was substituted.
+    Fallback,
+}
+
+/// Material binding of one assembled component slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PedMaterialBinding {
+    /// Slot the binding belongs to.
+    pub comp_type: PedComponentType,
+    /// Drawable name the geometry came from.
+    pub drawable: String,
+    /// Diffuse texture name.
+    pub texture: String,
+    /// UV sub-rectangle of the part in the composite atlas.
+    pub uv_rect: [f32; 4],
+    /// First index written for this slot into the assembled index buffer.
+    pub first_index: u32,
+    /// Number of indices written for this slot.
+    pub index_count: u32,
+    /// Whether the geometry was provided or generated.
+    pub source: PedPartSource,
+}
+
+/// One loose ped component mesh.
 #[derive(Debug, Clone)]
 pub struct PedPartMesh {
     pub comp_type: PedComponentType,
@@ -28,6 +184,8 @@ pub struct PedPartMesh {
     pub indices: Vec<u32>,
     /// UV mapping sub-rectangle inside the composite texture atlas: `[u_min, v_min, u_max, v_max]`.
     pub atlas_uv_rect: [f32; 4],
+    /// Diffuse material, when the part declares one.
+    pub material: Option<PedMaterial>,
 }
 
 impl PedPartMesh {
@@ -44,7 +202,116 @@ impl PedPartMesh {
             vertices,
             indices,
             atlas_uv_rect,
+            material: None,
         }
+    }
+
+    /// Creates a part from a loose component name (`head`, `uppr`, `teef`, ...).
+    ///
+    /// Returns `None` for an unknown component name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_component(
+        component_name: &str,
+        drawable: impl Into<String>,
+        vertices: Vec<GtaVertex>,
+        indices: Vec<u32>,
+        atlas_uv_rect: [f32; 4],
+        texture: Option<String>,
+    ) -> Option<Self> {
+        let comp_type = PedComponentType::from_component_name(component_name)?;
+        Some(Self {
+            comp_type,
+            name: drawable.into(),
+            vertices,
+            indices,
+            atlas_uv_rect,
+            material: texture.map(PedMaterial::new),
+        })
+    }
+
+    /// Binds an explicit material to the part.
+    pub fn with_material(mut self, material: PedMaterial) -> Self {
+        self.material = Some(material);
+        self
+    }
+
+    /// Binds an explicit diffuse texture to the part.
+    pub fn with_texture(mut self, texture: impl Into<String>) -> Self {
+        self.material = Some(PedMaterial::new(texture));
+        self
+    }
+
+    /// Diffuse texture of the part, falling back to the slot default.
+    pub fn texture(&self) -> &str {
+        match &self.material {
+            Some(material) => &material.texture,
+            None => self.comp_type.default_texture(),
+        }
+    }
+
+    /// True when the part carries neither vertices nor indices.
+    pub fn is_empty(&self) -> bool {
+        self.vertices.is_empty() || self.indices.is_empty()
+    }
+
+    /// Number of complete triangles in the part.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+}
+
+/// Result of assembling a complete ped with fallbacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssembledPed {
+    /// Character name the assembly was created for.
+    pub name: String,
+    /// Stitched vertex buffer.
+    pub vertices: Vec<GtaVertex>,
+    /// Stitched index buffer, relative to `vertices`.
+    pub indices: Vec<u32>,
+    /// One material binding per assembled slot, in canonical order.
+    pub materials: Vec<PedMaterialBinding>,
+    /// Required slots that had to be filled by a fallback.
+    pub missing: Vec<PedComponentType>,
+}
+
+impl AssembledPed {
+    /// True when every required slot was provided by the caller.
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    /// Number of triangles in the assembled mesh.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Material binding of a slot, when the slot was assembled.
+    pub fn material_for(&self, comp_type: PedComponentType) -> Option<&PedMaterialBinding> {
+        self.materials
+            .iter()
+            .find(|binding| binding.comp_type == comp_type)
+    }
+
+    /// Axis-aligned bounds of the assembled vertices.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let first = self.vertices.first()?;
+        let mut min = first.position;
+        let mut max = first.position;
+        for vertex in &self.vertices {
+            min.x = min.x.min(vertex.position.x);
+            min.y = min.y.min(vertex.position.y);
+            min.z = min.z.min(vertex.position.z);
+            max.x = max.x.max(vertex.position.x);
+            max.y = max.y.max(vertex.position.y);
+            max.z = max.z.max(vertex.position.z);
+        }
+        Some((min, max))
+    }
+
+    /// Exports the assembled ped to the Ferge binary mesh format (`.bin`).
+    pub fn export_ferge_bin(&self, path: &Path) -> Result<(), String> {
+        write_ferge_mesh(path, &self.vertices, &self.indices)
     }
 }
 
@@ -62,25 +329,55 @@ impl PedAssembler {
         }
     }
 
+    /// Creates an assembler from an iterator of loose components.
+    pub fn from_components(
+        character_name: impl Into<String>,
+        parts: impl IntoIterator<Item = PedPartMesh>,
+    ) -> Self {
+        let mut assembler = Self::new(character_name);
+        for part in parts {
+            assembler.add_part(part);
+        }
+        assembler
+    }
+
     pub fn add_part(&mut self, part: PedPartMesh) -> &mut Self {
         self.parts.push(part);
         self
     }
 
+    /// All added parts, in insertion order.
+    pub fn parts(&self) -> &[PedPartMesh] {
+        &self.parts
+    }
+
+    /// Effective part of a slot. Later parts override earlier ones.
+    pub fn part(&self, comp_type: PedComponentType) -> Option<&PedPartMesh> {
+        self.parts
+            .iter()
+            .rev()
+            .find(|part| part.comp_type == comp_type)
+    }
+
+    /// Last non-empty part of a slot.
+    ///
+    /// An empty part carries no geometry, so it never shadows a usable part of
+    /// the same slot.
+    pub fn effective_part(&self, comp_type: PedComponentType) -> Option<&PedPartMesh> {
+        self.parts
+            .iter()
+            .rev()
+            .find(|part| part.comp_type == comp_type && !part.is_empty())
+    }
+
     /// Validates that character contains all required anatomical components.
     pub fn validate_anatomy(&self) -> Result<(), String> {
-        let has_head = self.parts.iter().any(|p| p.comp_type == PedComponentType::Head);
-        let has_upper = self.parts.iter().any(|p| p.comp_type == PedComponentType::Upper);
-        let has_lower = self.parts.iter().any(|p| p.comp_type == PedComponentType::Lower);
-        let has_hands = self.parts.iter().any(|p| p.comp_type == PedComponentType::Hands);
-        let has_feet = self.parts.iter().any(|p| p.comp_type == PedComponentType::Feet);
-
         let mut missing = Vec::new();
-        if !has_head { missing.push("Head/Face"); }
-        if !has_upper { missing.push("Upper Torso"); }
-        if !has_lower { missing.push("Lower Legs"); }
-        if !has_hands { missing.push("Hands & Fingers"); }
-        if !has_feet { missing.push("Shoes & Feet"); }
+        for comp_type in PedComponentType::REQUIRED {
+            if self.effective_part(comp_type).is_none() {
+                missing.push(comp_type.component_name());
+            }
+        }
 
         if !missing.is_empty() {
             Err(format!(
@@ -92,96 +389,831 @@ impl PedAssembler {
         }
     }
 
-    /// Assembles all components into a single stitched vertex and index buffer.
+    /// Assembles all added components into a single stitched vertex and index
+    /// buffer, in insertion order and without fallbacks.
     pub fn assemble(&self) -> (Vec<GtaVertex>, Vec<u32>) {
-        let total_verts: usize = self.parts.iter().map(|p| p.vertices.len()).sum();
-        let total_indices: usize = self.parts.iter().map(|p| p.indices.len()).sum();
-
-        let mut out_verts = Vec::with_capacity(total_verts);
-        let mut out_indices = Vec::with_capacity(total_indices);
-
+        let mut out_verts = Vec::new();
+        let mut out_indices = Vec::new();
         for part in &self.parts {
-            let base_idx = out_verts.len() as u32;
-            let [u_min, v_min, u_max, v_max] = part.atlas_uv_rect;
-            let u_span = (u_max - u_min).abs().max(1e-5);
-            let v_span = (v_max - v_min).abs().max(1e-5);
-
-            for v in &part.vertices {
-                let mut remapped = *v;
-                let raw_u = remapped.uv.x.rem_euclid(1.0);
-                let raw_v = remapped.uv.y.rem_euclid(1.0);
-                remapped.uv = Vec2::new(u_min + raw_u * u_span, v_min + raw_v * v_span);
-                out_verts.push(remapped);
-            }
-
-            for idx in &part.indices {
-                out_indices.push(base_idx + idx);
-            }
+            append_part(
+                &mut out_verts,
+                &mut out_indices,
+                part,
+                PedPartSource::Provided,
+            );
         }
-
         (out_verts, out_indices)
     }
 
+    /// Assembles a complete ped: one part per slot (last one wins), material
+    /// bindings for every slot, and procedural fallbacks for missing required
+    /// components.
+    pub fn assemble_complete(&self) -> AssembledPed {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut materials = Vec::new();
+        let mut missing = Vec::new();
+        let mut head_texture: Option<String> = None;
+
+        for comp_type in PedComponentType::ALL {
+            if let Some(part) = self.effective_part(comp_type) {
+                let binding = append_part(
+                    &mut vertices,
+                    &mut indices,
+                    part,
+                    PedPartSource::Provided,
+                );
+                if comp_type == PedComponentType::Head {
+                    head_texture = Some(binding.texture.clone());
+                }
+                materials.push(binding);
+                continue;
+            }
+
+            if !comp_type.is_required() {
+                continue;
+            }
+            missing.push(comp_type);
+
+            if comp_type == PedComponentType::Decl {
+                // A decl has no geometry of its own; it overlays the head material.
+                let texture = head_texture
+                    .clone()
+                    .unwrap_or_else(|| comp_type.fallback_texture().to_string());
+                materials.push(PedMaterialBinding {
+                    comp_type,
+                    drawable: format!("{}_{}_fallback", self.character_name, comp_type.component_name()),
+                    texture,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    first_index: indices.len() as u32,
+                    index_count: 0,
+                    source: PedPartSource::Fallback,
+                });
+                continue;
+            }
+
+            if let Some(fallback) = fallback_part(comp_type) {
+                let binding = append_part(
+                    &mut vertices,
+                    &mut indices,
+                    &fallback,
+                    PedPartSource::Fallback,
+                );
+                if comp_type == PedComponentType::Head {
+                    head_texture = Some(binding.texture.clone());
+                }
+                materials.push(binding);
+            }
+        }
+
+        AssembledPed {
+            name: self.character_name.clone(),
+            vertices,
+            indices,
+            materials,
+            missing,
+        }
+    }
+
     /// Exports assembled character to Ferge Binary format (`.bin`).
-    pub fn export_ferge_bin(&self, path: &std::path::Path) -> Result<(), String> {
+    pub fn export_ferge_bin(&self, path: &Path) -> Result<(), String> {
         let (verts, indices) = self.assemble();
-        if verts.is_empty() || indices.is_empty() {
-            return Err("Cannot export empty ped assembly".to_string());
+        write_ferge_mesh(path, &verts, &indices)
+    }
+}
+
+/// Wraps a tiling UV coordinate into `[0, 1]`, preserving the exact upper edge.
+fn wrap_uv(value: f32) -> f32 {
+    if value == 1.0 {
+        1.0
+    } else if value.is_finite() {
+        value.rem_euclid(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Appends one part to the output buffers and returns its material binding.
+///
+/// UVs are wrapped into `[0, 1)` and remapped into the part's atlas rectangle.
+/// Triangles that reference vertices outside the part are dropped so a
+/// malformed part cannot corrupt the assembled index buffer.
+fn append_part(
+    out_verts: &mut Vec<GtaVertex>,
+    out_indices: &mut Vec<u32>,
+    part: &PedPartMesh,
+    source: PedPartSource,
+) -> PedMaterialBinding {
+    let base_idx = out_verts.len() as u32;
+    let first_index = out_indices.len() as u32;
+    let [u_min, v_min, u_max, v_max] = part.atlas_uv_rect;
+    let u_span = (u_max - u_min).abs().max(1e-5);
+    let v_span = (v_max - v_min).abs().max(1e-5);
+
+    for v in &part.vertices {
+        let mut remapped = *v;
+        let raw_u = wrap_uv(remapped.uv.x);
+        let raw_v = wrap_uv(remapped.uv.y);
+        remapped.uv = Vec2::new(u_min + raw_u * u_span, v_min + raw_v * v_span);
+        out_verts.push(remapped);
+    }
+
+    let mut written = 0u32;
+    for triangle in part.indices.chunks_exact(3) {
+        if triangle
+            .iter()
+            .all(|index| (*index as usize) < part.vertices.len())
+        {
+            out_indices.push(base_idx + triangle[0]);
+            out_indices.push(base_idx + triangle[1]);
+            out_indices.push(base_idx + triangle[2]);
+            written += 3;
+        }
+    }
+
+    PedMaterialBinding {
+        comp_type: part.comp_type,
+        drawable: part.name.clone(),
+        texture: part.texture().to_string(),
+        uv_rect: part.atlas_uv_rect,
+        first_index,
+        index_count: written,
+        source,
+    }
+}
+
+/// Writes a Ferge binary mesh (`.bin`) and returns its header counts.
+fn write_ferge_mesh(path: &Path, verts: &[GtaVertex], indices: &[u32]) -> Result<(), String> {
+    if verts.is_empty() || indices.is_empty() {
+        return Err("Cannot export empty ped assembly".to_string());
+    }
+
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+
+    for v in verts {
+        bmin.x = bmin.x.min(v.position.x);
+        bmin.y = bmin.y.min(v.position.y);
+        bmin.z = bmin.z.min(v.position.z);
+        bmax.x = bmax.x.max(v.position.x);
+        bmax.y = bmax.y.max(v.position.y);
+        bmax.z = bmax.z.max(v.position.z);
+    }
+
+    let mut bytes = Vec::new();
+    // 1. Header (44 bytes)
+    bytes.extend_from_slice(b"FERGEMSH");
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // Version
+    bytes.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(indices.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&bmin.x.to_le_bytes());
+    bytes.extend_from_slice(&bmin.y.to_le_bytes());
+    bytes.extend_from_slice(&bmin.z.to_le_bytes());
+    bytes.extend_from_slice(&bmax.x.to_le_bytes());
+    bytes.extend_from_slice(&bmax.y.to_le_bytes());
+    bytes.extend_from_slice(&bmax.z.to_le_bytes());
+
+    // 2. Vertex Buffer (48 bytes per vertex)
+    for v in verts {
+        bytes.extend_from_slice(&v.position.x.to_le_bytes());
+        bytes.extend_from_slice(&v.position.y.to_le_bytes());
+        bytes.extend_from_slice(&v.position.z.to_le_bytes());
+
+        bytes.extend_from_slice(&v.normal.x.to_le_bytes());
+        bytes.extend_from_slice(&v.normal.y.to_le_bytes());
+        bytes.extend_from_slice(&v.normal.z.to_le_bytes());
+
+        bytes.extend_from_slice(&v.uv.x.to_le_bytes());
+        bytes.extend_from_slice(&v.uv.y.to_le_bytes());
+
+        bytes.extend_from_slice(&v.color.x.to_le_bytes());
+        bytes.extend_from_slice(&v.color.y.to_le_bytes());
+        bytes.extend_from_slice(&v.color.z.to_le_bytes());
+        bytes.extend_from_slice(&v.color.w.to_le_bytes());
+    }
+
+    // 3. Index Buffer (4 bytes per index)
+    for idx in indices {
+        bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Builds a procedural fallback for a required slot.
+///
+/// `decl` is material-only (handled by the caller) and the optional slots
+/// return `None`.
+fn fallback_part(comp_type: PedComponentType) -> Option<PedPartMesh> {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+
+    match comp_type {
+        PedComponentType::Head => {
+            append_uv_sphere(
+                &mut vertices,
+                &mut indices,
+                Vec3::new(0.0, 1.60, 0.0),
+                Vec3::new(0.10, 0.12, 0.10),
+                6,
+                8,
+            );
+        }
+        PedComponentType::Teeth => {
+            append_cube(
+                &mut vertices,
+                &mut indices,
+                Vec3::new(0.0, 1.565, 0.095),
+                Vec3::new(0.045, 0.015, 0.012),
+            );
+        }
+        PedComponentType::Upper => {
+            append_cube(
+                &mut vertices,
+                &mut indices,
+                Vec3::new(0.0, 1.25, 0.0),
+                Vec3::new(0.18, 0.25, 0.10),
+            );
+        }
+        PedComponentType::Lower => {
+            append_cube(
+                &mut vertices,
+                &mut indices,
+                Vec3::new(0.0, 0.98, 0.0),
+                Vec3::new(0.17, 0.10, 0.11),
+            );
+            for side in [-1.0f32, 1.0] {
+                append_cube(
+                    &mut vertices,
+                    &mut indices,
+                    Vec3::new(side * 0.09, 0.55, 0.0),
+                    Vec3::new(0.075, 0.35, 0.09),
+                );
+            }
+        }
+        PedComponentType::Hands => {
+            for side in [-1.0f32, 1.0] {
+                append_cube(
+                    &mut vertices,
+                    &mut indices,
+                    Vec3::new(side * 0.26, 1.02, 0.0),
+                    Vec3::new(0.05, 0.10, 0.06),
+                );
+            }
+        }
+        PedComponentType::Feet => {
+            for side in [-1.0f32, 1.0] {
+                append_cube(
+                    &mut vertices,
+                    &mut indices,
+                    Vec3::new(side * 0.09, 0.05, 0.05),
+                    Vec3::new(0.07, 0.05, 0.12),
+                );
+            }
+        }
+        PedComponentType::Decl | PedComponentType::Hair | PedComponentType::Accessories => {
+            return None;
+        }
+    }
+
+    Some(PedPartMesh {
+        comp_type,
+        name: format!("{}_fallback", comp_type.component_name()),
+        vertices,
+        indices,
+        atlas_uv_rect: [0.0, 0.0, 1.0, 1.0],
+        material: Some(PedMaterial::new(comp_type.fallback_texture())),
+    })
+}
+
+/// Appends an axis-aligned box as six quads with per-face normals and UVs.
+fn append_cube(
+    vertices: &mut Vec<GtaVertex>,
+    indices: &mut Vec<u32>,
+    center: Vec3,
+    half: Vec3,
+) {
+    let color = Vec4::new(0.8, 0.8, 0.8, 1.0);
+    // (normal, u direction, v direction) with u x v == normal.
+    let faces = [
+        (Vec3::RIGHT, Vec3::UP, Vec3::FORWARD),
+        (Vec3::LEFT, Vec3::UP, Vec3::BACKWARD),
+        (Vec3::UP, Vec3::FORWARD, Vec3::RIGHT),
+        (Vec3::DOWN, Vec3::BACKWARD, Vec3::RIGHT),
+        (Vec3::FORWARD, Vec3::RIGHT, Vec3::UP),
+        (Vec3::BACKWARD, Vec3::LEFT, Vec3::UP),
+    ];
+
+    for (normal, u_dir, v_dir) in faces {
+        let half_normal = half_extent(half, normal);
+        let half_u = half_extent(half, u_dir);
+        let half_v = half_extent(half, v_dir);
+        let face_center = center + normal * half_normal;
+        let base = vertices.len() as u32;
+        let corners = [
+            (face_center - u_dir * half_u - v_dir * half_v, Vec2::new(0.0, 0.0)),
+            (face_center + u_dir * half_u - v_dir * half_v, Vec2::new(1.0, 0.0)),
+            (face_center + u_dir * half_u + v_dir * half_v, Vec2::new(1.0, 1.0)),
+            (face_center - u_dir * half_u + v_dir * half_v, Vec2::new(0.0, 1.0)),
+        ];
+        for (position, uv) in corners {
+            vertices.push(GtaVertex::new(position, normal, uv, color));
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Extent of a box along an axis-aligned unit direction.
+fn half_extent(half: Vec3, direction: Vec3) -> f32 {
+    direction.x.abs() * half.x + direction.y.abs() * half.y + direction.z.abs() * half.z
+}
+
+/// Appends a UV sphere with outward-facing winding.
+fn append_uv_sphere(
+    vertices: &mut Vec<GtaVertex>,
+    indices: &mut Vec<u32>,
+    center: Vec3,
+    radii: Vec3,
+    rings: usize,
+    segments: usize,
+) {
+    if rings < 2 || segments < 3 {
+        return;
+    }
+    let color = Vec4::new(0.8, 0.8, 0.8, 1.0);
+    for ring in 0..=rings {
+        let v = ring as f32 / rings as f32;
+        let theta = v * std::f32::consts::PI;
+        let (sin_theta, cos_theta) = theta.sin_cos();
+        for segment in 0..=segments {
+            let u = segment as f32 / segments as f32;
+            let phi = u * std::f32::consts::TAU;
+            let (sin_phi, cos_phi) = phi.sin_cos();
+            let normal = Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi);
+            let position = center
+                + Vec3::new(
+                    normal.x * radii.x,
+                    normal.y * radii.y,
+                    normal.z * radii.z,
+                );
+            vertices.push(GtaVertex::new(position, normal, Vec2::new(u, v), color));
+        }
+    }
+    let stride = segments + 1;
+    for ring in 0..rings {
+        for segment in 0..segments {
+            let a = (ring * stride + segment) as u32;
+            let b = a + stride as u32;
+            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vertex(u: f32, v: f32) -> GtaVertex {
+        GtaVertex::new(
+            Vec3::new(u, v, 0.0),
+            Vec3::UP,
+            Vec2::new(u, v),
+            Vec4::new(1.0, 1.0, 1.0, 1.0),
+        )
+    }
+
+    /// A four-vertex quad which uses the full `[0, 1]` UV range.
+    fn quad_part(comp_type: PedComponentType, rect: [f32; 4]) -> PedPartMesh {
+        PedPartMesh::new(
+            comp_type,
+            format!("{}-drawable", comp_type.component_name()),
+            vec![
+                vertex(0.0, 0.0),
+                vertex(1.0, 0.0),
+                vertex(1.0, 1.0),
+                vertex(0.0, 1.0),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+            rect,
+        )
+    }
+
+    fn complete_assembler() -> PedAssembler {
+        let mut assembler = PedAssembler::new("test_ped");
+        for comp_type in PedComponentType::REQUIRED {
+            assembler.add_part(quad_part(comp_type, [0.0, 0.0, 0.5, 0.5]));
+        }
+        assembler
+    }
+
+    #[test]
+    fn component_names_round_trip() {
+        for comp_type in PedComponentType::ALL {
+            assert_eq!(
+                PedComponentType::from_component_name(comp_type.component_name()),
+                Some(comp_type)
+            );
+        }
+    }
+
+    #[test]
+    fn component_name_aliases_are_accepted() {
+        let cases = [
+            ("UPPR", PedComponentType::Upper),
+            ("torso", PedComponentType::Upper),
+            ("teeth", PedComponentType::Teeth),
+            ("hand", PedComponentType::Hands),
+            ("hands", PedComponentType::Hands),
+            ("shoes", PedComponentType::Feet),
+            ("face_decl", PedComponentType::Decl),
+            ("props", PedComponentType::Accessories),
+            (" head ", PedComponentType::Head),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(PedComponentType::from_component_name(name), Some(expected), "{name}");
+        }
+        assert_eq!(PedComponentType::from_component_name("elbow"), None);
+        assert_eq!(PedComponentType::from_component_name(""), None);
+    }
+
+    #[test]
+    fn required_components_are_the_complete_ped_set() {
+        assert_eq!(PedComponentType::REQUIRED.len(), 7);
+        for comp_type in PedComponentType::REQUIRED {
+            assert!(comp_type.is_required());
+        }
+        assert!(!PedComponentType::Hair.is_required());
+        assert!(!PedComponentType::Accessories.is_required());
+    }
+
+    #[test]
+    fn assemble_complete_uses_provided_parts() {
+        let assembled = complete_assembler().assemble_complete();
+        assert!(assembled.is_complete());
+        assert!(assembled.missing.is_empty());
+        assert_eq!(assembled.vertices.len(), 7 * 4);
+        assert_eq!(assembled.indices.len(), 7 * 6);
+        assert_eq!(assembled.triangle_count(), 14);
+        assert_eq!(assembled.materials.len(), 7);
+        for binding in &assembled.materials {
+            assert_eq!(binding.source, PedPartSource::Provided);
+            assert_eq!(binding.index_count, 6);
+        }
+    }
+
+    #[test]
+    fn assemble_complete_prefers_explicit_material_textures() {
+        let mut assembler = complete_assembler();
+        assembler.add_part(
+            quad_part(PedComponentType::Upper, [0.0, 0.0, 0.5, 0.5])
+                .with_texture("custom_uppr_texture"),
+        );
+        let assembled = assembler.assemble_complete();
+        let binding = assembled.material_for(PedComponentType::Upper).unwrap();
+        assert_eq!(binding.texture, "custom_uppr_texture");
+    }
+
+    #[test]
+    fn assemble_complete_fills_missing_slots_with_fallbacks() {
+        let mut assembler = PedAssembler::new("partial_ped");
+        assembler.add_part(quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0]));
+
+        let assembled = assembler.assemble_complete();
+        assert!(!assembled.is_complete());
+        assert_eq!(
+            assembled.missing,
+            vec![
+                PedComponentType::Decl,
+                PedComponentType::Teeth,
+                PedComponentType::Upper,
+                PedComponentType::Lower,
+                PedComponentType::Hands,
+                PedComponentType::Feet,
+            ]
+        );
+        assert_eq!(assembled.materials.len(), 7);
+        assert!(!assembled.vertices.is_empty());
+        assert!(!assembled.indices.is_empty());
+
+        for &comp_type in &assembled.missing {
+            let binding = assembled.material_for(comp_type).unwrap();
+            assert_eq!(binding.source, PedPartSource::Fallback);
         }
 
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-
-        for v in &verts {
-            bmin.x = bmin.x.min(v.position.x);
-            bmin.y = bmin.y.min(v.position.y);
-            bmin.z = bmin.z.min(v.position.z);
-            bmax.x = bmax.x.max(v.position.x);
-            bmax.y = bmax.y.max(v.position.y);
-            bmax.z = bmax.z.max(v.position.z);
+        // The decl is material-only; every other fallback has geometry.
+        assert_eq!(
+            assembled
+                .material_for(PedComponentType::Decl)
+                .unwrap()
+                .index_count,
+            0
+        );
+        for comp_type in PedComponentType::REQUIRED {
+            if comp_type == PedComponentType::Decl {
+                continue;
+            }
+            assert!(
+                assembled.material_for(comp_type).unwrap().index_count > 0,
+                "{comp_type:?} fallback has no geometry"
+            );
         }
+    }
 
-        let mut bytes = Vec::new();
-        // 1. Header (32 bytes)
-        bytes.extend_from_slice(b"FERGEMSH");
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // Version
-        bytes.extend_from_slice(&(verts.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(indices.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&bmin.x.to_le_bytes());
-        bytes.extend_from_slice(&bmin.y.to_le_bytes());
-        bytes.extend_from_slice(&bmin.z.to_le_bytes());
-        bytes.extend_from_slice(&bmax.x.to_le_bytes());
-        bytes.extend_from_slice(&bmax.y.to_le_bytes());
-        bytes.extend_from_slice(&bmax.z.to_le_bytes());
+    #[test]
+    fn assemble_complete_binds_decl_to_the_head_texture() {
+        let mut assembler = PedAssembler::new("decl_ped");
+        assembler.add_part(
+            quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0])
+                .with_texture("custom_head_face"),
+        );
+        let assembled = assembler.assemble_complete();
+        assert_eq!(
+            assembled.material_for(PedComponentType::Decl).unwrap().texture,
+            "custom_head_face"
+        );
+    }
 
-        // 2. Vertex Buffer (48 bytes per vertex)
-        for v in &verts {
-            bytes.extend_from_slice(&v.position.x.to_le_bytes());
-            bytes.extend_from_slice(&v.position.y.to_le_bytes());
-            bytes.extend_from_slice(&v.position.z.to_le_bytes());
+    #[test]
+    fn assemble_complete_binds_decl_to_the_head_fallback_texture() {
+        let assembled = PedAssembler::new("empty_ped").assemble_complete();
+        assert_eq!(
+            assembled.material_for(PedComponentType::Head).unwrap().texture,
+            PedComponentType::Head.fallback_texture()
+        );
+        assert_eq!(
+            assembled.material_for(PedComponentType::Decl).unwrap().texture,
+            PedComponentType::Head.fallback_texture()
+        );
+    }
 
-            bytes.extend_from_slice(&v.normal.x.to_le_bytes());
-            bytes.extend_from_slice(&v.normal.y.to_le_bytes());
-            bytes.extend_from_slice(&v.normal.z.to_le_bytes());
+    #[test]
+    fn assemble_complete_skips_absent_optional_slots() {
+        let assembled = complete_assembler().assemble_complete();
+        assert!(assembled.material_for(PedComponentType::Hair).is_none());
+        assert!(assembled
+            .material_for(PedComponentType::Accessories)
+            .is_none());
+    }
 
-            bytes.extend_from_slice(&v.uv.x.to_le_bytes());
-            bytes.extend_from_slice(&v.uv.y.to_le_bytes());
+    #[test]
+    fn assemble_complete_treats_empty_parts_as_missing() {
+        let mut assembler = PedAssembler::new("empty_part_ped");
+        assembler.add_part(PedPartMesh::new(
+            PedComponentType::Head,
+            "empty_head",
+            Vec::new(),
+            Vec::new(),
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+        let assembled = assembler.assemble_complete();
+        assert!(assembled.missing.contains(&PedComponentType::Head));
+        assert_eq!(
+            assembled.material_for(PedComponentType::Head).unwrap().source,
+            PedPartSource::Fallback
+        );
+    }
 
-            bytes.extend_from_slice(&v.color.x.to_le_bytes());
-            bytes.extend_from_slice(&v.color.y.to_le_bytes());
-            bytes.extend_from_slice(&v.color.z.to_le_bytes());
-            bytes.extend_from_slice(&v.color.w.to_le_bytes());
+    #[test]
+    fn assemble_complete_skips_empty_overrides() {
+        let mut assembler = PedAssembler::new("override_ped");
+        assembler.add_part(quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0]));
+        assembler.add_part(PedPartMesh::new(
+            PedComponentType::Head,
+            "empty_head",
+            Vec::new(),
+            Vec::new(),
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+
+        let assembled = assembler.assemble_complete();
+        assert!(!assembled.missing.contains(&PedComponentType::Head));
+        let binding = assembled.material_for(PedComponentType::Head).unwrap();
+        assert_eq!(binding.source, PedPartSource::Provided);
+        assert_eq!(binding.drawable, "head-drawable");
+
+        // `part` still exposes the raw last override.
+        assert_eq!(assembler.part(PedComponentType::Head).unwrap().name, "empty_head");
+        assert!(assembler.effective_part(PedComponentType::Head).is_some());
+    }
+
+    #[test]
+    fn assemble_complete_last_part_wins() {
+        let mut assembler = complete_assembler();
+        assembler.add_part(
+            quad_part(PedComponentType::Upper, [0.0, 0.0, 0.5, 0.5]).with_texture("first"),
+        );
+        assembler.add_part(
+            quad_part(PedComponentType::Upper, [0.0, 0.0, 0.5, 0.5]).with_texture("second"),
+        );
+        let assembled = assembler.assemble_complete();
+        assert_eq!(
+            assembled.material_for(PedComponentType::Upper).unwrap().texture,
+            "second"
+        );
+        // Only one Upper part contributes geometry.
+        assert_eq!(assembled.vertices.len(), 7 * 4);
+    }
+
+    #[test]
+    fn assemble_complete_drops_out_of_range_triangles() {
+        let mut assembler = complete_assembler();
+        assembler.add_part(PedPartMesh::new(
+            PedComponentType::Head,
+            "bad_indices",
+            vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(1.0, 1.0)],
+            vec![0, 1, 2, 0, 1, 9],
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+        let assembled = assembler.assemble_complete();
+        let binding = assembled.material_for(PedComponentType::Head).unwrap();
+        assert_eq!(binding.index_count, 3);
+        // Head is assembled first; only its valid triangle is written.
+        assert_eq!(&assembled.indices[..3], &[0, 1, 2]);
+        assert_eq!(assembled.indices.len(), 3 + 6 * 6);
+    }
+
+    #[test]
+    fn assemble_remaps_uvs_into_each_atlas_rect() {
+        let rect = [0.25, 0.5, 0.75, 1.0];
+        let mut assembler = PedAssembler::new("uv_ped");
+        assembler.add_part(quad_part(PedComponentType::Head, rect));
+        let (vertices, _) = assembler.assemble();
+        for vertex in &vertices {
+            assert!((rect[0]..=rect[2]).contains(&vertex.uv.x));
+            assert!((rect[1]..=rect[3]).contains(&vertex.uv.y));
         }
+        // (0,0) maps to the rect minimum and (1,1) to its maximum.
+        assert_eq!(vertices[0].uv, Vec2::new(rect[0], rect[1]));
+        assert_eq!(vertices[2].uv, Vec2::new(rect[2], rect[3]));
+    }
 
-        // 3. Index Buffer (4 bytes per index)
-        for idx in &indices {
-            bytes.extend_from_slice(&idx.to_le_bytes());
+    #[test]
+    fn assemble_sanitizes_non_finite_uvs() {
+        let mut assembler = PedAssembler::new("nan_ped");
+        assembler.add_part(PedPartMesh::new(
+            PedComponentType::Head,
+            "nan_uv",
+            vec![GtaVertex::new(
+                Vec3::ZERO,
+                Vec3::UP,
+                Vec2::new(f32::NAN, f32::INFINITY),
+                Vec4::ONE,
+            )],
+            vec![0],
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+        let (vertices, _) = assembler.assemble();
+        assert_eq!(vertices[0].uv, Vec2::ZERO);
+    }
+
+    #[test]
+    fn assemble_offsets_indices_per_part() {
+        let mut assembler = PedAssembler::new("offset_ped");
+        assembler.add_part(quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0]));
+        assembler.add_part(quad_part(PedComponentType::Upper, [0.0, 0.0, 1.0, 1.0]));
+        let (vertices, indices) = assembler.assemble();
+        assert_eq!(vertices.len(), 8);
+        assert_eq!(indices.len(), 12);
+        assert_eq!(&indices[6..], &[4, 5, 6, 4, 6, 7]);
+    }
+
+    #[test]
+    fn validate_anatomy_reports_missing_components() {
+        let empty = PedAssembler::new("nobody");
+        let error = empty.validate_anatomy().unwrap_err();
+        assert!(error.contains("nobody"));
+        assert!(error.contains("head"));
+
+        let mut partial = PedAssembler::new("partial");
+        partial.add_part(quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0]));
+        assert!(partial.validate_anatomy().is_err());
+
+        assert!(complete_assembler().validate_anatomy().is_ok());
+    }
+
+    #[test]
+    fn validate_anatomy_treats_empty_parts_as_missing() {
+        let mut assembler = PedAssembler::new("empty_parts");
+        assembler.add_part(PedPartMesh::new(
+            PedComponentType::Head,
+            "empty_head",
+            Vec::new(),
+            Vec::new(),
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+        let error = assembler.validate_anatomy().unwrap_err();
+        assert!(error.contains("head"));
+    }
+
+    #[test]
+    fn fallback_geometry_is_well_formed() {
+        for comp_type in PedComponentType::REQUIRED {
+            if comp_type == PedComponentType::Decl {
+                assert!(fallback_part(comp_type).is_none());
+                continue;
+            }
+            let part = fallback_part(comp_type).expect("required fallback");
+            assert!(!part.is_empty());
+            assert_eq!(part.indices.len() % 3, 0);
+            for index in &part.indices {
+                assert!((*index as usize) < part.vertices.len());
+            }
+            for vertex in &part.vertices {
+                assert!(vertex.position.x.is_finite());
+                assert!(vertex.position.y.is_finite());
+                assert!(vertex.position.z.is_finite());
+                assert!(vertex.normal.length() > 0.9 && vertex.normal.length() < 1.1);
+            }
         }
+        assert!(fallback_part(PedComponentType::Hair).is_none());
+        assert!(fallback_part(PedComponentType::Accessories).is_none());
+    }
 
-        std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))
-            .map_err(|e| e.to_string())?;
-        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    #[test]
+    fn assembled_bounds_cover_the_fallback_skeleton() {
+        let assembled = PedAssembler::new("bounds_ped").assemble_complete();
+        let (min, max) = assembled.bounds().unwrap();
+        assert!(min.y >= -0.01, "min y {}", min.y);
+        assert!(max.y > 1.6, "max y {}", max.y);
+        assert!(max.x > 0.2, "max x {}", max.x);
+        assert!(min.x < -0.2, "min x {}", min.x);
+    }
 
-        Ok(())
+    #[test]
+    fn for_component_maps_names_and_textures() {
+        let part = PedPartMesh::for_component(
+            "uppr",
+            "mp_m_uppr",
+            vec![vertex(0.0, 0.0)],
+            vec![0],
+            [0.0, 0.0, 1.0, 1.0],
+            Some("uppr_tex".to_string()),
+        )
+        .unwrap();
+        assert_eq!(part.comp_type, PedComponentType::Upper);
+        assert_eq!(part.texture(), "uppr_tex");
+
+        assert!(PedPartMesh::for_component(
+            "elbow",
+            "nope",
+            Vec::new(),
+            Vec::new(),
+            [0.0, 0.0, 1.0, 1.0],
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn from_components_collects_parts() {
+        let assembler = PedAssembler::from_components(
+            "collected",
+            vec![
+                quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0]),
+                quad_part(PedComponentType::Upper, [0.0, 0.0, 1.0, 1.0]),
+            ],
+        );
+        assert_eq!(assembler.parts().len(), 2);
+        assert_eq!(
+            assembler.part(PedComponentType::Upper).unwrap().comp_type,
+            PedComponentType::Upper
+        );
+        assert!(assembler.part(PedComponentType::Lower).is_none());
+    }
+
+    #[test]
+    fn export_writes_a_ferge_mesh_header() {
+        let path = std::env::temp_dir().join("ow_asset_ped_export_test.bin");
+        let assembled = complete_assembler().assemble_complete();
+        assembled.export_ferge_bin(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"FERGEMSH");
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize,
+            assembled.vertices.len()
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize,
+            assembled.indices.len()
+        );
+        assert_eq!(bytes.len(), 44 + assembled.vertices.len() * 48 + assembled.indices.len() * 4);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn export_rejects_an_empty_assembly() {
+        let path = std::env::temp_dir().join("ow_asset_ped_export_empty.bin");
+        let error = PedAssembler::new("empty")
+            .export_ferge_bin(&path)
+            .unwrap_err();
+        assert!(error.contains("empty"));
+        assert!(!path.exists());
     }
 }

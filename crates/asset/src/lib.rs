@@ -63,8 +63,13 @@ pub use rage::{
 };
 pub use rage_bridge::{rage_skeleton, rage_skin, skin_is_normalised, skin_weight_total};
 pub use ptfx::{
-    detect_keyframe_runs, scan_ptfx_name_pool, PtfxDictionary, PtfxEffect, PtfxEmitter,
-    PtfxError, PtfxKeyframe, PtfxRule,
+    classify_ptfx_name, detect_keyframe_runs, detect_vector_keyframe_runs, scan_ptfx_name_pool,
+    PtfxChannel, PtfxCurve, PtfxDictionary, PtfxEffect, PtfxEmitter, PtfxError, PtfxKeyframe,
+    PtfxNameKind, PtfxRule, PtfxVectorKeyframe,
+};
+pub use ped_assembler::{
+    AssembledPed, PedAssembler, PedComponentType, PedMaterial, PedMaterialBinding, PedPartMesh,
+    PedPartSource,
 };
 pub use texture::{
     TextureRgba, generate_and_save_all_textures,
