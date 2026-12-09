@@ -179,6 +179,146 @@ impl MorphSet {
     }
 }
 
+/// A name-keyed set of morph-target weights, carried by clip samples and
+/// poses.
+///
+/// Weights are sanitised on assignment: NaN collapses to zero and values are
+/// clamped to `0..=1`, matching [`MorphSet`]. Entries keep insertion order so
+/// blending is deterministic.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MorphWeights {
+    entries: Vec<(String, f32)>,
+}
+
+impl MorphWeights {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a set from `(target name, weight)` pairs. Later pairs win.
+    pub fn from_pairs<I, K>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, f32)>,
+        K: Into<String>,
+    {
+        let mut weights = Self::new();
+        for (name, weight) in pairs {
+            let name = name.into();
+            weights.set(&name, weight);
+        }
+        weights
+    }
+
+    /// Sets a target's weight, clamped to `0..=1`.
+    pub fn set(&mut self, name: &str, weight: f32) {
+        let weight = sanitize_weight(weight);
+        if let Some(entry) = self.entries.iter_mut().find(|(n, _)| n == name) {
+            entry.1 = weight;
+        } else {
+            self.entries.push((name.to_owned(), weight));
+        }
+    }
+
+    /// Adds `delta` to a target's weight, creating it at zero first.
+    pub fn add(&mut self, name: &str, delta: f32) {
+        self.set(name, self.get(name) + delta);
+    }
+
+    /// A target's weight, or `0.0` when it has no entry.
+    pub fn get(&self, name: &str) -> f32 {
+        self.entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0.0, |(_, weight)| *weight)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.iter().any(|(n, _)| n == name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Target names in insertion order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// `(target, weight)` pairs in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.entries
+            .iter()
+            .map(|(name, weight)| (name.as_str(), *weight))
+    }
+
+    /// Linear blend of two weight sets.
+    ///
+    /// A target missing from one side is treated as weight zero, exactly how a
+    /// pose treats a morph it does not author.
+    pub fn blend(&self, other: &Self, t: f32) -> Self {
+        let mut out = Self::new();
+        for (name, a) in &self.entries {
+            out.set(name, a + (other.get(name) - a) * t);
+        }
+        for (name, b) in &other.entries {
+            if !self.contains(name) {
+                out.set(name, b * t);
+            }
+        }
+        out
+    }
+
+    /// Additive overlay: `base + delta * weight`, clamped to `0..=1`.
+    pub fn additive(&self, delta: &Self, weight: f32) -> Self {
+        let mut out = self.clone();
+        for (name, d) in &delta.entries {
+            out.set(name, out.get(name) + d * weight);
+        }
+        out
+    }
+
+    /// Blends every weight toward `reference` by `1 - weight_for(name)`.
+    ///
+    /// This is the morph-side counterpart of the per-bone blend mask: a weight
+    /// of zero leaves the target exactly at `reference`, a weight of one leaves
+    /// it untouched.
+    pub fn apply_mask(&mut self, reference: &Self, weight_for: impl Fn(&str) -> f32) {
+        for entry in &mut self.entries {
+            let w = weight_for(&entry.0).clamp(0.0, 1.0);
+            if w < 1.0 {
+                let r = reference.get(&entry.0);
+                entry.1 = sanitize_weight(r + (entry.1 - r) * w);
+            }
+        }
+        // Targets the reference authors but the pose does not: the pose side
+        // is zero, so a masked weight pulls in `reference * w`.
+        for (name, reference_weight) in &reference.entries {
+            if self.contains(name) {
+                continue;
+            }
+            let w = weight_for(name).clamp(0.0, 1.0);
+            if w < 1.0 {
+                self.entries
+                    .push((name.clone(), sanitize_weight(reference_weight * w)));
+            }
+        }
+    }
+}
+
+/// NaN-safe clamp shared by every weight assignment.
+fn sanitize_weight(weight: f32) -> f32 {
+    if weight.is_nan() {
+        0.0
+    } else {
+        weight.clamp(0.0, 1.0)
+    }
+}
+
 /// Maps phoneme keys to facial morph target names.
 ///
 /// The conventional viseme set is `AA`, `E`, `IH`, `OH` and `U`, but any key
@@ -397,6 +537,45 @@ mod tests {
 
         assert_eq!(base, original);
         assert_ne!(out[0], base[0]);
+    }
+
+    #[test]
+    fn morph_weights_sanitize_and_accumulate() {
+        let mut weights = MorphWeights::new();
+        assert!(weights.is_empty());
+
+        weights.set("FACIAL_JAW", 2.5);
+        assert_eq!(weights.get("FACIAL_JAW"), 1.0);
+
+        weights.set("FACIAL_JAW", -3.0);
+        assert_eq!(weights.get("FACIAL_JAW"), 0.0);
+
+        weights.set("FACIAL_JAW", f32::NAN);
+        assert_eq!(weights.get("FACIAL_JAW"), 0.0);
+
+        weights.set("FACIAL_JAW", 0.25);
+        weights.add("FACIAL_JAW", 0.5);
+        assert!((weights.get("FACIAL_JAW") - 0.75).abs() < 1e-6);
+
+        // Adding to an unknown target creates it at zero first.
+        weights.add("FACIAL_SMILE", 0.5);
+        assert_eq!(weights.get("FACIAL_SMILE"), 0.5);
+
+        assert_eq!(weights.len(), 2);
+        assert!(!weights.is_empty());
+        assert_eq!(
+            weights.names().collect::<Vec<_>>(),
+            vec!["FACIAL_JAW", "FACIAL_SMILE"]
+        );
+        assert_eq!(weights.get("FACIAL_UNKNOWN"), 0.0);
+    }
+
+    #[test]
+    fn morph_weights_from_pairs_later_pairs_win() {
+        let weights = MorphWeights::from_pairs([("A", 0.25), ("B", 0.5), ("A", 0.75)]);
+        assert_eq!(weights.get("A"), 0.75);
+        assert_eq!(weights.get("B"), 0.5);
+        assert_eq!(weights.len(), 2);
     }
 
     #[test]

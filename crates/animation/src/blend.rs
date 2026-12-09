@@ -4,26 +4,30 @@
 //! to carry: which bones are actually authored by a clip, so that additive
 //! layers only affect the bones the layer touched.
 
+use crate::morph::MorphWeights;
 use crate::skeleton::Skeleton;
 use crate::clip::ClipSample;
 use ow_math::{Quat, Transform, Vec3};
 
-/// A local-space pose: one transform per bone.
+/// A local-space pose: one transform per bone plus morph-target weights.
 #[derive(Debug, Clone)]
 pub struct Pose {
     pub locals: Vec<Transform>,
+    pub morphs: MorphWeights,
 }
 
 impl Pose {
     pub fn identity(bone_count: usize) -> Self {
         Self {
             locals: vec![Transform::identity(); bone_count],
+            morphs: MorphWeights::new(),
         }
     }
 
     pub fn from_clip(sample: &ClipSample) -> Self {
         Self {
             locals: sample.locals.clone(),
+            morphs: sample.morphs.clone(),
         }
     }
 
@@ -31,8 +35,9 @@ impl Pose {
         self.locals.len()
     }
 
-    /// Linear blend of two poses, bone by bone. Translation and scale are
-    /// lerped; rotation is slerped.
+    /// Linear blend of two poses, bone by bone and morph by morph.
+    /// Translation and scale are lerped; rotation is slerped; morph weights
+    /// are lerped with missing targets treated as zero.
     pub fn blend(&self, other: &Self, t: f32) -> Self {
         let locals = self
             .locals
@@ -46,7 +51,10 @@ impl Pose {
                 )
             })
             .collect();
-        Self { locals }
+        Self {
+            locals,
+            morphs: self.morphs.blend(&other.morphs, t),
+        }
     }
 }
 
@@ -95,7 +103,10 @@ pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
         })
         .collect();
 
-    Pose { locals }
+    Pose {
+        locals,
+        morphs: base.morphs.additive(&delta.morphs, weight),
+    }
 }
 
 /// Cross-fades between two poses using a smoothstep falloff, which avoids the
@@ -106,10 +117,14 @@ pub fn cross_fade(a: &Pose, b: &Pose, t: f32) -> Pose {
     a.blend(b, smooth)
 }
 
-/// Weight mask: per-bone blend weights, used to restrict a blend to a subtree.
+/// Weight mask: per-bone and per-morph blend weights, used to restrict a
+/// blend to a subtree or a set of facial targets.
 #[derive(Debug, Clone)]
 pub struct BlendMask {
     weights: Vec<f32>,
+    /// Per-target overrides; absent targets use `default_morph_weight`.
+    morph_weights: Vec<(String, f32)>,
+    default_morph_weight: f32,
 }
 
 impl BlendMask {
@@ -117,6 +132,8 @@ impl BlendMask {
     pub fn all(bone_count: usize) -> Self {
         Self {
             weights: vec![1.0; bone_count],
+            morph_weights: Vec::new(),
+            default_morph_weight: 1.0,
         }
     }
 
@@ -124,6 +141,8 @@ impl BlendMask {
     pub fn filled(bone_count: usize, value: f32) -> Self {
         Self {
             weights: vec![value.clamp(0.0, 1.0); bone_count],
+            morph_weights: Vec::new(),
+            default_morph_weight: value.clamp(0.0, 1.0),
         }
     }
 
@@ -149,7 +168,11 @@ impl BlendMask {
             };
         }
 
-        Self { weights }
+        Self {
+            weights,
+            morph_weights: Vec::new(),
+            default_morph_weight: 1.0,
+        }
     }
 
     pub fn weight(&self, bone: usize) -> f32 {
@@ -159,6 +182,25 @@ impl BlendMask {
     pub fn set_weight(&mut self, bone: usize, value: f32) {
         if bone < self.weights.len() {
             self.weights[bone] = value.clamp(0.0, 1.0);
+        }
+    }
+
+    /// The mask weight for a morph target: its override, or the mask default.
+    pub fn morph_weight(&self, target: &str) -> f32 {
+        self.morph_weights
+            .iter()
+            .find(|(name, _)| name == target)
+            .map_or(self.default_morph_weight, |(_, weight)| *weight)
+    }
+
+    /// Overrides the mask weight for one morph target.
+    pub fn set_morph_weight(&mut self, target: impl Into<String>, value: f32) {
+        let target = target.into();
+        let value = value.clamp(0.0, 1.0);
+        if let Some(entry) = self.morph_weights.iter_mut().find(|(name, _)| *name == target) {
+            entry.1 = value;
+        } else {
+            self.morph_weights.push((target, value));
         }
     }
 
@@ -177,6 +219,8 @@ impl BlendMask {
             }
             pose.locals[i] = reference.locals[i].lerp(&pose.locals[i], w);
         }
+        pose.morphs
+            .apply_mask(&reference.morphs, |target| self.morph_weight(target));
     }
 }
 
@@ -192,5 +236,95 @@ fn is_descendant_of(skeleton: &Skeleton, node: usize, ancestor: usize) -> bool {
             return false;
         }
         current = parent as usize;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::AnimationClip;
+    use crate::track::{Interpolation, Keyframe, MorphTrack};
+
+    #[test]
+    fn pose_blend_midpoint_blends_morphs() {
+        let mut a = Pose::identity(1);
+        a.morphs = MorphWeights::from_pairs([("FACIAL_JAW", 0.0), ("FACIAL_SMILE", 1.0)]);
+        let mut b = Pose::identity(1);
+        b.morphs = MorphWeights::from_pairs([
+            ("FACIAL_JAW", 1.0),
+            ("FACIAL_SMILE", 0.0),
+            ("FACIAL_BROW", 0.5),
+        ]);
+
+        let mid = pose_blend(&a, &b, 0.5);
+        assert!((mid.morphs.get("FACIAL_JAW") - 0.5).abs() < 1e-6);
+        assert!((mid.morphs.get("FACIAL_SMILE") - 0.5).abs() < 1e-6);
+        // Targets only authored on one side blend from/to zero.
+        assert!((mid.morphs.get("FACIAL_BROW") - 0.25).abs() < 1e-6);
+
+        // smoothstep(0.5) is exactly 0.5, so a cross-fade agrees at the middle.
+        let faded = cross_fade(&a, &b, 0.5);
+        assert!((faded.morphs.get("FACIAL_JAW") - 0.5).abs() < 1e-6);
+        assert!((faded.morphs.get("FACIAL_BROW") - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blend_mask_isolates_morph_targets() {
+        let mut mask = BlendMask::all(1);
+        mask.set_morph_weight("FACIAL_JAW", 0.0);
+        mask.set_morph_weight("FACIAL_SMILE", 0.5);
+
+        let mut pose = Pose::identity(1);
+        pose.morphs =
+            MorphWeights::from_pairs([("FACIAL_JAW", 1.0), ("FACIAL_SMILE", 1.0), ("FACIAL_BROW", 1.0)]);
+        let mut reference = Pose::identity(1);
+        reference.morphs = MorphWeights::from_pairs([
+            ("FACIAL_JAW", 0.2),
+            ("FACIAL_SMILE", 0.0),
+            ("FACIAL_BROW", 0.25),
+        ]);
+
+        mask.apply(&mut pose, &reference);
+
+        // Mask weight 0 falls fully back to the reference.
+        assert!((pose.morphs.get("FACIAL_JAW") - 0.2).abs() < 1e-6);
+        // Mask weight 0.5 lands halfway between reference and pose.
+        assert!((pose.morphs.get("FACIAL_SMILE") - 0.5).abs() < 1e-6);
+        // Unmentioned targets keep their pose weight.
+        assert_eq!(pose.morphs.get("FACIAL_BROW"), 1.0);
+    }
+
+    #[test]
+    fn additive_overlay_scales_morph_delta() {
+        let mut base = Pose::identity(1);
+        base.morphs = MorphWeights::from_pairs([("FACIAL_JAW", 0.2), ("FACIAL_SMILE", 0.5)]);
+        let mut delta = Pose::identity(1);
+        delta.morphs = MorphWeights::from_pairs([("FACIAL_JAW", 0.6), ("FACIAL_BROW", 0.8)]);
+
+        let half = pose_additive(&base, &delta, 0.5);
+        assert!((half.morphs.get("FACIAL_JAW") - 0.5).abs() < 1e-6);
+        assert!((half.morphs.get("FACIAL_SMILE") - 0.5).abs() < 1e-6);
+        assert!((half.morphs.get("FACIAL_BROW") - 0.4).abs() < 1e-6);
+
+        // Zero weight is the identity overlay; large weights clamp at one.
+        let none = pose_additive(&base, &delta, 0.0);
+        assert!((none.morphs.get("FACIAL_JAW") - 0.2).abs() < 1e-6);
+        let over = pose_additive(&base, &delta, 2.0);
+        assert_eq!(over.morphs.get("FACIAL_JAW"), 1.0);
+    }
+
+    #[test]
+    fn pose_from_clip_carries_morph_weights() {
+        let mut clip = AnimationClip::new("facial");
+        clip.add_morph_channel(
+            MorphTrack::new("FACIAL_JAW", Interpolation::Linear).with_keys(vec![
+                Keyframe::new(0.0, 0.0),
+                Keyframe::new(1.0, 1.0),
+            ]),
+        );
+
+        let pose = Pose::from_clip(&clip.sample(0.25, 0));
+        assert!((pose.morphs.get("FACIAL_JAW") - 0.25).abs() < 1e-6);
+        assert_eq!(pose.bone_count(), 0);
     }
 }

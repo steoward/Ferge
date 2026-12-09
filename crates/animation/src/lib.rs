@@ -20,8 +20,10 @@ pub mod blend_tree;
 pub mod retarget;
 pub mod morph;
 
-pub use skeleton::{local_to_model, Skeleton, Bone, BoneFlags, NO_PARENT};
-pub use track::{Keyframe, VectorTrack, QuaternionTrack, TransformTrack, Interpolation};
+pub use skeleton::{local_to_model, local_to_model_into, Skeleton, Bone, BoneFlags, NO_PARENT};
+pub use track::{
+    Keyframe, VectorTrack, QuaternionTrack, TransformTrack, Interpolation, MorphTrack, VisemeTrack,
+};
 pub use clip::{AnimationClip, ClipSample};
 pub use blend::{Pose, pose_blend, pose_additive, cross_fade};
 pub use ik::{solve_two_bone_ik, aim_constraint};
@@ -31,4 +33,4 @@ pub use skinning::{
 };
 pub use blend_tree::{BlendNode, BlendTree, Blend1D, Blend2D, evaluate};
 pub use retarget::{canonical_bone, retarget_pose, BoneMapping, HumanoidBone};
-pub use morph::{MorphTarget, MorphSet, MorphError, VisemeMap};
+pub use morph::{MorphTarget, MorphSet, MorphError, MorphWeights, VisemeMap};

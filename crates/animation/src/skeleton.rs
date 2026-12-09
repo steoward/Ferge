@@ -218,16 +218,28 @@ impl Default for Skeleton {
 /// model-space transforms.
 pub fn local_to_model(skeleton: &Skeleton, locals: &[Transform]) -> Vec<Transform> {
     let mut model: Vec<Transform> = Vec::with_capacity(locals.len());
+    local_to_model_into(skeleton, locals, &mut model);
+    model
+}
+
+/// Allocation-free variant of [`local_to_model`]: clears `out` and refills it
+/// with model-space transforms, reusing its capacity across frames.
+pub fn local_to_model_into(
+    skeleton: &Skeleton,
+    locals: &[Transform],
+    out: &mut Vec<Transform>,
+) {
+    out.clear();
+    out.reserve(locals.len());
     for (i, local) in locals.iter().enumerate() {
         let parent = skeleton.bones[i].parent;
         let m = if parent == NO_PARENT {
             *local
         } else {
-            model[parent as usize] * *local
+            out[parent as usize] * *local
         };
-        model.push(m);
+        out.push(m);
     }
-    model
 }
 
 /// Quaternion-only forward kinematics, for when scale is known to be uniform.
@@ -256,4 +268,34 @@ pub fn local_to_model_quat(
         out_rot.push(r);
     }
     (out_pos, out_rot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_math::{Quat, Vec3};
+
+    #[test]
+    fn local_to_model_into_matches_allocating_version() {
+        let mut skeleton = Skeleton::new();
+        let root = skeleton.add_root("root");
+        let child = skeleton.add_child("child", root);
+        let _hand = skeleton.add_child("hand", child);
+
+        let locals = vec![
+            Transform::new(Vec3::new(1.0, 2.0, 3.0), Quat::from_euler(0.1, 0.2, 0.3), Vec3::ONE),
+            Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::from_euler(-0.4, 0.5, 0.6), Vec3::ONE),
+            Transform::new(Vec3::new(0.0, 0.0, 2.0), Quat::from_euler(0.7, -0.8, 0.9), Vec3::ONE),
+        ];
+
+        let expected = local_to_model(&skeleton, &locals);
+
+        // Pretend a previous, longer frame left stale data in the buffer.
+        let mut buffer = vec![Transform::identity(); 8];
+        let capacity = buffer.capacity();
+        local_to_model_into(&skeleton, &locals, &mut buffer);
+
+        assert_eq!(buffer, expected);
+        assert_eq!(buffer.capacity(), capacity, "caller capacity should be reused");
+    }
 }

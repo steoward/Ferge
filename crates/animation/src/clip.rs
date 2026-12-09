@@ -1,9 +1,12 @@
-//! Animation clips: a set of bone tracks plus playback state.
+//! Animation clips: a set of bone tracks plus morph-target tracks.
 //!
 //! A clip owns one track per animated bone, indexed to match the skeleton.
-//! Bones without a track simply hold their bind pose.
+//! Bones without a track simply hold their bind pose. Morph (blend shape)
+//! tracks are keyed by target name and sampled alongside the bones, so one
+//! clip can drive both a body and a face.
 
-use crate::track::{Interpolation, TransformTrack};
+use crate::morph::MorphWeights;
+use crate::track::{Interpolation, MorphTrack, TransformTrack};
 use ow_math::Transform;
 
 /// One channel of animated bone transforms, indexed by skeleton bone index.
@@ -19,6 +22,8 @@ pub struct ClipSample {
     /// Local-space transform per bone. Bones with no channel keep
     /// `Transform::identity()`.
     pub locals: Vec<Transform>,
+    /// Morph-target weights keyed by target name.
+    pub morphs: MorphWeights,
     /// The sampled time, in seconds, after looping/clamping.
     pub normalized_time: f32,
 }
@@ -34,11 +39,13 @@ pub enum WrapMode {
     PingPong,
 }
 
-/// A source animation: bone tracks plus timing metadata.
+/// A source animation: bone tracks, morph tracks, and timing metadata.
 #[derive(Debug, Clone)]
 pub struct AnimationClip {
     pub name: String,
     pub channels: Vec<ClipChannel>,
+    /// Facial / blend-shape channels, keyed by morph target name.
+    pub morph_channels: Vec<MorphTrack>,
     pub duration: f32,
     pub interpolation: Interpolation,
     pub wrap_mode: WrapMode,
@@ -51,6 +58,7 @@ impl AnimationClip {
         Self {
             name: name.into(),
             channels: Vec::new(),
+            morph_channels: Vec::new(),
             duration: 0.0,
             interpolation: Interpolation::Linear,
             wrap_mode: WrapMode::Loop,
@@ -66,6 +74,15 @@ impl AnimationClip {
             track: channel_track,
         });
         self.duration = self.duration.max(duration);
+    }
+
+    /// Adds a morph-target channel.
+    ///
+    /// A later channel for the same target wins when sampled, matching how a
+    /// later bone channel for the same bone wins.
+    pub fn add_morph_channel(&mut self, track: MorphTrack) {
+        self.duration = self.duration.max(track.duration());
+        self.morph_channels.push(track);
     }
 
     pub fn with_wrap_mode(mut self, mode: WrapMode) -> Self {
@@ -84,6 +101,10 @@ impl AnimationClip {
 
     pub fn bone_count(&self) -> usize {
         self.channels.len()
+    }
+
+    pub fn morph_channel_count(&self) -> usize {
+        self.morph_channels.len()
     }
 
     /// Maps a raw playback time into the clip's time domain, honouring the
@@ -109,25 +130,173 @@ impl AnimationClip {
         }
     }
 
-    /// Samples the clip at raw playback `time`, filling an output buffer sized
-    /// to `bone_count`.
-    pub fn sample(&self, time: f32, bone_count: usize) -> ClipSample {
+    /// Samples the clip at raw playback `time` into an existing buffer,
+    /// returning the morph weights.
+    ///
+    /// The first `bone_count` entries of `out` are overwritten (fewer when
+    /// `out` is shorter); entries past `bone_count` are left untouched. This
+    /// is the allocation-free sampling path for per-frame playback.
+    pub fn sample_into(
+        &self,
+        time: f32,
+        bone_count: usize,
+        out: &mut [Transform],
+    ) -> MorphWeights {
         let sampled = self.map_time(time);
-        let mut locals = vec![Transform::identity(); bone_count];
+        let count = bone_count.min(out.len());
 
+        for local in out.iter_mut().take(count) {
+            *local = Transform::identity();
+        }
         for channel in &self.channels {
-            if channel.bone < bone_count {
-                locals[channel.bone] = channel.track.sample(sampled);
+            if channel.bone < count {
+                out[channel.bone] = channel.track.sample(sampled);
             }
         }
 
+        let mut morphs = MorphWeights::new();
+        for track in &self.morph_channels {
+            morphs.set(&track.target, track.sample(sampled));
+        }
+        morphs
+    }
+
+    /// Samples the clip at raw playback `time`, allocating a buffer sized to
+    /// `bone_count`.
+    pub fn sample(&self, time: f32, bone_count: usize) -> ClipSample {
+        let mut locals = vec![Transform::identity(); bone_count];
+        let morphs = self.sample_into(time, bone_count, &mut locals);
+
+        let sampled = self.map_time(time);
         ClipSample {
             locals,
+            morphs,
             normalized_time: if self.duration > 0.0 {
                 sampled / self.duration
             } else {
                 0.0
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track::Keyframe;
+    use ow_math::Vec3;
+
+    fn bone_track(translation: Vec3, end: f32) -> TransformTrack {
+        TransformTrack::new(Interpolation::Linear).with_translation_keys(vec![
+            Keyframe::new(0.0, Vec3::ZERO),
+            Keyframe::new(end, translation),
+        ])
+    }
+
+    #[test]
+    fn clip_samples_bone_and_morph_channels() {
+        let mut clip = AnimationClip::new("mixed");
+        clip.add_channel(0, bone_track(Vec3::new(10.0, 0.0, 0.0), 2.0));
+        clip.add_morph_channel(
+            MorphTrack::new("FACIAL_JAW_OPEN", Interpolation::Linear).with_keys(vec![
+                Keyframe::new(0.0, 0.0),
+                Keyframe::new(1.0, 1.0),
+            ]),
+        );
+
+        assert_eq!(clip.channel_count(), 1);
+        assert_eq!(clip.morph_channel_count(), 1);
+        assert_eq!(clip.duration, 2.0, "duration covers the longest channel");
+
+        let sample = clip.sample(0.5, 2);
+        assert!((sample.locals[0].position.x - 2.5).abs() < 1e-5);
+        assert_eq!(sample.locals[1], Transform::identity(), "unkeyed bone stays at identity");
+        assert!((sample.morphs.get("FACIAL_JAW_OPEN") - 0.5).abs() < 1e-5);
+        assert_eq!(sample.morphs.get("FACIAL_UNKNOWN"), 0.0);
+    }
+
+    #[test]
+    fn morph_channel_extends_clip_duration() {
+        let mut clip = AnimationClip::new("morph_only");
+        clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 1.0));
+        clip.add_morph_channel(MorphTrack::new("FACIAL_BROW", Interpolation::Step).with_keys(vec![
+            Keyframe::new(0.0, 0.0),
+            Keyframe::new(3.0, 1.0),
+        ]));
+        assert_eq!(clip.duration, 3.0);
+
+        // A morph-only clip still samples without any bones.
+        let morph_only = {
+            let mut c = AnimationClip::new("morph_only");
+            c.add_morph_channel(MorphTrack::constant("FACIAL_SMILE", 0.25));
+            c
+        };
+        let sample = morph_only.sample(0.0, 0);
+        assert!(sample.locals.is_empty());
+        assert_eq!(sample.morphs.get("FACIAL_SMILE"), 0.25);
+    }
+
+    #[test]
+    fn clip_wrap_applies_to_morph_sampling() {
+        let mut clip = AnimationClip::new("loop_morph");
+        clip.add_morph_channel(MorphTrack::new("FACIAL_JAW", Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, 0.0),
+            Keyframe::new(2.0, 1.0),
+        ]));
+
+        // Loop: t = 3 wraps to 1, the midpoint of the track.
+        assert!((clip.sample(3.0, 0).morphs.get("FACIAL_JAW") - 0.5).abs() < 1e-5);
+
+        clip.wrap_mode = WrapMode::Once;
+        assert_eq!(clip.sample(3.0, 0).morphs.get("FACIAL_JAW"), 1.0);
+    }
+
+    #[test]
+    fn later_morph_channel_for_the_same_target_wins() {
+        let mut clip = AnimationClip::new("duplicate");
+        clip.add_morph_channel(MorphTrack::constant("FACIAL_JAW", 0.25));
+        clip.add_morph_channel(MorphTrack::constant("FACIAL_JAW", 0.75));
+        assert_eq!(clip.sample(0.0, 0).morphs.get("FACIAL_JAW"), 0.75);
+    }
+
+    #[test]
+    fn sample_into_matches_sample_exactly() {
+        let mut clip = AnimationClip::new("compare");
+        clip.add_channel(0, bone_track(Vec3::new(4.0, 0.0, 0.0), 1.0));
+        clip.add_channel(2, bone_track(Vec3::new(0.0, -2.0, 0.0), 2.0));
+        clip.add_morph_channel(MorphTrack::new("FACIAL_JAW", Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, 0.0),
+            Keyframe::new(1.0, 0.8),
+        ]));
+
+        for time in [-0.5, 0.0, 0.25, 1.0, 2.75] {
+            let expected = clip.sample(time, 3);
+            let mut buffer = vec![Transform::identity(); 3];
+            let morphs = clip.sample_into(time, 3, &mut buffer);
+
+            assert_eq!(buffer, expected.locals, "locals differ at {time}");
+            assert_eq!(morphs, expected.morphs, "morphs differ at {time}");
+        }
+    }
+
+    #[test]
+    fn sample_into_respects_short_buffers_and_leaves_extra_entries() {
+        let mut clip = AnimationClip::new("short").with_wrap_mode(WrapMode::Once);
+        clip.add_channel(0, bone_track(Vec3::new(2.0, 0.0, 0.0), 1.0));
+        clip.add_channel(2, bone_track(Vec3::new(3.0, 0.0, 0.0), 1.0));
+
+        // Short buffer: only the first two bones fit; bone 2 is skipped.
+        let mut short = vec![Transform::identity(); 2];
+        clip.sample_into(1.0, 3, &mut short);
+        assert_eq!(short[0].position, Vec3::new(2.0, 0.0, 0.0));
+        assert_eq!(short[1], Transform::identity());
+
+        // Long buffer: entries past bone_count are untouched.
+        let sentinel = Transform::new(Vec3::new(9.0, 9.0, 9.0), ow_math::Quat::IDENTITY, Vec3::ONE);
+        let mut long = vec![sentinel; 4];
+        clip.sample_into(1.0, 2, &mut long);
+        assert_eq!(long[0].position, Vec3::new(2.0, 0.0, 0.0));
+        assert_eq!(long[2], sentinel);
+        assert_eq!(long[3], sentinel);
     }
 }
