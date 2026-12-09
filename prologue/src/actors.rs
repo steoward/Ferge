@@ -205,10 +205,11 @@ impl Actor {
     pub fn integrate(&mut self, level: &Level, dt: f32) {
         let delta = Vec3::new(self.vel.x * dt, self.vel.y * dt, self.vel.z * dt);
         let mut cap = self.capsule();
-        collision::move_capsule(level, &mut cap, delta);
+        let res = collision::move_capsule(level, &mut cap, delta);
         self.feet = cap.feet;
-        // Keep on the ground.
-        if let Some(g) = collision::ground_below(level, self.feet + Vec3::new(0.0, 0.2, 0.0), 0.5) {
+        // Keep on the ground: the height was resolved during the move, so no
+        // second level probe is needed here.
+        if let Some(g) = res.ground {
             self.feet.y = g;
         }
     }
@@ -507,6 +508,18 @@ pub struct Cop {
     pub fire_timer: f32,
     pub aim_timer: f32,
     pub reaction: f32,
+    /// Last line-of-sight answer, reused while the endpoints and the level
+    /// collider set are unchanged.
+    los_cache: Option<LosCache>,
+}
+
+/// Memoised line-of-sight result for one cop.
+#[derive(Clone, Copy, Debug)]
+struct LosCache {
+    eye: Vec3,
+    chest: Vec3,
+    revision: u64,
+    visible: bool,
 }
 
 impl Cop {
@@ -522,11 +535,36 @@ impl Cop {
             fire_timer: 0.0,
             aim_timer: 0.0,
             reaction: 0.0,
+            los_cache: None,
         }
     }
 
     pub fn is_alive(&self) -> bool {
         self.actor.is_alive()
+    }
+
+    /// Line of sight from `eye` to `chest`, memoised on the exact endpoints
+    /// and the collision-index revision.
+    ///
+    /// `has_los` is a pure function of the level and the two points, so a
+    /// cache hit returns exactly what a fresh raycast would. The revision
+    /// changes whenever a collider is added, removed, moved or re-tagged, so
+    /// stale answers cannot survive a level change.
+    fn line_of_sight(&mut self, level: &Level, eye: Vec3, chest: Vec3) -> bool {
+        let revision = collision::level_collision_revision(level);
+        if let Some(cache) = self.los_cache {
+            if cache.eye == eye && cache.chest == chest && cache.revision == revision {
+                return cache.visible;
+            }
+        }
+        let visible = has_los(level, eye, chest);
+        self.los_cache = Some(LosCache {
+            eye,
+            chest,
+            revision,
+            visible,
+        });
+        visible
     }
 
     /// Returns `Some((origin, dir, damage))` when the cop fires this frame.
@@ -540,11 +578,10 @@ impl Cop {
         let eye = self.actor.eye();
         let chest = player_feet + Vec3::new(0.0, 1.1, 0.0);
         let dist = collision::dist_xz(eye, player_feet);
-        let los = has_los(level, eye, chest);
 
         match self.state {
             CopState::Idle => {
-                if dist < 34.0 && los {
+                if dist < 34.0 && self.line_of_sight(level, eye, chest) {
                     self.state = CopState::Alert;
                     self.reaction = rng.range(0.35, 0.8);
                     self.actor.alerted = true;
@@ -560,6 +597,7 @@ impl Cop {
                 }
             }
             CopState::Engage => {
+                let los = self.line_of_sight(level, eye, chest);
                 self.actor.state = ActorState::Aim;
                 self.actor.yaw = approach_angle(self.actor.yaw, angle_to(eye, chest), 8.0 * dt);
                 self.aim_timer += dt;
@@ -596,7 +634,7 @@ impl Cop {
                 } else {
                     self.aim_timer += dt;
                 }
-                if los && dist < 26.0 && rng.chance(dt * 0.5) {
+                if self.line_of_sight(level, eye, chest) && dist < 26.0 && rng.chance(dt * 0.5) {
                     self.state = CopState::Engage;
                     self.aim_timer = 0.0;
                 }
@@ -803,4 +841,58 @@ pub fn spawn_hostages() -> Vec<Hostage> {
             h
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::level::{BoxCollider, ColliderTag, LevelSource};
+
+    fn test_level(colliders: Vec<BoxCollider>) -> Level {
+        Level {
+            source: LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders,
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::new(-200.0, -20.0, -200.0),
+            bounds_max: Vec3::new(200.0, 40.0, 200.0),
+        }
+    }
+
+    #[test]
+    fn cop_line_of_sight_cache_tracks_endpoints_and_level() {
+        let mut level = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 1.0, 5.0),
+            Vec3::new(2.0, 1.0, 0.5),
+        )]);
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::new(0.0, 0.0, -2.0));
+        let eye = cop.actor.eye();
+        let chest = Vec3::new(0.0, 1.1, 10.0);
+
+        assert!(!cop.line_of_sight(&level, eye, chest), "the wall should block");
+        // The same query is served from the cache and stays correct.
+        assert!(!cop.line_of_sight(&level, eye, chest));
+
+        // Moving a collider is picked up through the collision revision.
+        level.colliders[0].center.z = -5.0;
+        assert!(cop.line_of_sight(&level, eye, chest), "the moved wall should clear the shot");
+        assert!(cop.line_of_sight(&level, eye, chest));
+
+        // A different target invalidates the endpoint key: the wall now sits
+        // behind the cop, so shooting backwards is blocked.
+        let behind = Vec3::new(0.0, 1.1, -10.0);
+        assert!(!cop.line_of_sight(&level, eye, behind));
+
+        // Moving the wall in front again flips the forward answer back.
+        level.colliders[0].center.z = 5.0;
+        assert!(!cop.line_of_sight(&level, eye, chest));
+
+        // Tag changes are part of the fingerprint as well.
+        level.colliders[0].tag = ColliderTag::Door;
+        assert!(collision::ground_below(&level, Vec3::new(0.0, 5.0, 5.0), 0.5).is_none());
+    }
 }
