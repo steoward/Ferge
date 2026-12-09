@@ -117,36 +117,7 @@ impl AnimationClip {
     /// `0` for the wrapping modes. Ping-pong handles negative times by
     /// bouncing (`rem_euclid`) rather than mirroring below zero.
     pub fn map_time(&self, time: f32) -> f32 {
-        let d = self.duration;
-        if !d.is_finite() || d <= 0.0 {
-            return 0.0;
-        }
-        let t = time * self.speed;
-        if t.is_nan() {
-            return 0.0;
-        }
-        match self.wrap_mode {
-            WrapMode::Once => t.clamp(0.0, d),
-            WrapMode::Loop => {
-                if !t.is_finite() {
-                    return 0.0;
-                }
-                ((t % d) + d) % d
-            }
-            WrapMode::PingPong => {
-                if !t.is_finite() {
-                    return 0.0;
-                }
-                // Work in f64 so `2 * d` cannot overflow for huge durations.
-                let d = d as f64;
-                let m = (t as f64).rem_euclid(2.0 * d);
-                if m <= d {
-                    m as f32
-                } else {
-                    (2.0 * d - m) as f32
-                }
-            }
-        }
+        map_playback_time(self.duration, self.speed, self.wrap_mode, time)
     }
 
     /// Samples the clip at raw playback `time` into an existing buffer,
@@ -195,6 +166,48 @@ impl AnimationClip {
             } else {
                 0.0
             },
+        }
+    }
+}
+
+/// Maps a raw playback time into `0..=duration` for an explicit wrap mode and
+/// speed.
+///
+/// [`AnimationClip::map_time`] is the method form using the clip's own
+/// settings; state machines use this directly to override looping per state.
+/// Degenerate inputs follow the same rules as the method: a non-finite, zero
+/// or negative duration has no time domain and maps to `0`; a NaN time or
+/// speed maps to `0`; infinite times map to the end for [`WrapMode::Once`] and
+/// to `0` for the wrapping modes.
+pub fn map_playback_time(duration: f32, speed: f32, wrap_mode: WrapMode, time: f32) -> f32 {
+    let d = duration;
+    if !d.is_finite() || d <= 0.0 {
+        return 0.0;
+    }
+    let t = time * speed;
+    if t.is_nan() {
+        return 0.0;
+    }
+    match wrap_mode {
+        WrapMode::Once => t.clamp(0.0, d),
+        WrapMode::Loop => {
+            if !t.is_finite() {
+                return 0.0;
+            }
+            ((t % d) + d) % d
+        }
+        WrapMode::PingPong => {
+            if !t.is_finite() {
+                return 0.0;
+            }
+            // Work in f64 so `2 * d` cannot overflow for huge durations.
+            let d = d as f64;
+            let m = (t as f64).rem_euclid(2.0 * d);
+            if m <= d {
+                m as f32
+            } else {
+                (2.0 * d - m) as f32
+            }
         }
     }
 }

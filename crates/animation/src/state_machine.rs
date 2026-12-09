@@ -1,0 +1,1309 @@
+//! Layered animation state machines.
+//!
+//! A state machine is a graph of named states, each playing one clip, joined
+//! by conditional transitions. Every update advances the active state's
+//! clock, fires due events, selects at most one transition, and samples the
+//! result into a [`Pose`].
+//!
+//! Selection is deterministic: among transitions whose source matches the
+//! active state and whose conditions all pass, the highest priority wins;
+//! ties go to the earliest declaration. A transition starts a cross-fade of
+//! its `duration` from the pose at the moment of the switch.
+//!
+//! # Interruption and re-entry semantics
+//!
+//! - A transition may fire while a cross-fade is running. The current blended
+//!   pose is snapshotted as the source of the new fade, so the output is
+//!   continuous; the previous fade is discarded.
+//! - A transition back into the active state is a re-entry: the state's clock
+//!   resets to zero, its events become eligible again, and (with a non-zero
+//!   duration) it cross-fades from the pose captured on entry.
+//! - Events are tested against the state that was active during the update,
+//!   before any transition. A state entered by a transition starts firing its
+//!   events on the next update.
+//! - Each event fires at most once per state entry, even if the state loops.
+//!
+//! Layers stack in declaration order: layer 0 is the base, and every later
+//! layer is blended over the accumulated pose through its [`BlendMask`].
+
+use crate::blend::{cross_fade, BlendMask, Pose};
+use crate::clip::{map_playback_time, AnimationClip, WrapMode};
+
+/// A global set of named animation parameters shared by every layer.
+///
+/// Flags are just parameters whose value is `0.0` or `1.0`; a missing
+/// parameter reads as `0.0`, so unset flags are off and unset numeric
+/// parameters compare against zero.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParameterSet {
+    values: Vec<(String, f32)>,
+}
+
+impl ParameterSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a set from `(name, value)` pairs. Later pairs win.
+    pub fn from_pairs<I, K>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, f32)>,
+        K: Into<String>,
+    {
+        let mut set = Self::new();
+        for (name, value) in pairs {
+            set.set(name, value);
+        }
+        set
+    }
+
+    /// Sets a parameter, replacing any previous value.
+    pub fn set(&mut self, name: impl Into<String>, value: f32) {
+        let name = name.into();
+        if let Some(entry) = self.values.iter_mut().find(|(n, _)| *n == name) {
+            entry.1 = value;
+        } else {
+            self.values.push((name, value));
+        }
+    }
+
+    /// Sets a flag to `1.0` (on) or `0.0` (off).
+    pub fn set_flag(&mut self, name: impl Into<String>, on: bool) {
+        self.set(name, if on { 1.0 } else { 0.0 });
+    }
+
+    /// A parameter's value, or `0.0` when it is missing.
+    pub fn get(&self, name: &str) -> f32 {
+        self.values
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0.0, |(_, value)| *value)
+    }
+
+    /// Whether a flag is on (non-zero). Missing flags are off.
+    pub fn flag(&self, name: &str) -> bool {
+        self.get(name) != 0.0
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.values.iter().any(|(n, _)| n == name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+/// One condition guarding a [`Transition`]; every condition on a transition
+/// must pass for it to be considered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    /// Parameter is strictly greater than the threshold.
+    Greater { parameter: String, threshold: f32 },
+    /// Parameter is strictly less than the threshold.
+    Less { parameter: String, threshold: f32 },
+    /// Parameter is non-zero (a flag is on).
+    Flag { parameter: String },
+    /// Parameter is zero (a flag is off).
+    NotFlag { parameter: String },
+}
+
+impl Condition {
+    pub fn greater(parameter: impl Into<String>, threshold: f32) -> Self {
+        Self::Greater {
+            parameter: parameter.into(),
+            threshold,
+        }
+    }
+
+    pub fn less(parameter: impl Into<String>, threshold: f32) -> Self {
+        Self::Less {
+            parameter: parameter.into(),
+            threshold,
+        }
+    }
+
+    pub fn flag(parameter: impl Into<String>) -> Self {
+        Self::Flag {
+            parameter: parameter.into(),
+        }
+    }
+
+    pub fn not_flag(parameter: impl Into<String>) -> Self {
+        Self::NotFlag {
+            parameter: parameter.into(),
+        }
+    }
+
+    /// Evaluates against a parameter set; missing parameters read as zero.
+    pub fn evaluate(&self, params: &ParameterSet) -> bool {
+        match self {
+            Condition::Greater {
+                parameter,
+                threshold,
+            } => params.get(parameter) > *threshold,
+            Condition::Less {
+                parameter,
+                threshold,
+            } => params.get(parameter) < *threshold,
+            Condition::Flag { parameter } => params.flag(parameter),
+            Condition::NotFlag { parameter } => !params.flag(parameter),
+        }
+    }
+}
+
+/// An event keyed to a normalized time inside a state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateEventDef {
+    pub name: String,
+    /// Normalized time in the state's playback, where `0.0` is entry and
+    /// `1.0` is one full clip duration.
+    pub normalized_time: f32,
+}
+
+impl StateEventDef {
+    pub fn new(name: impl Into<String>, normalized_time: f32) -> Self {
+        Self {
+            name: name.into(),
+            normalized_time,
+        }
+    }
+}
+
+/// A named state: one clip plus looping, speed and event overrides.
+#[derive(Debug, Clone)]
+pub struct AnimState {
+    pub name: String,
+    /// Index into the machine's clip slice.
+    pub clip: usize,
+    /// Per-state wrap override; `None` uses the clip's own wrap mode.
+    pub wrap_mode: Option<WrapMode>,
+    /// Playback speed multiplier (composes with the clip's speed).
+    pub speed: f32,
+    /// Events fired at normalized times, once per state entry.
+    pub events: Vec<StateEventDef>,
+}
+
+impl AnimState {
+    pub fn new(name: impl Into<String>, clip: usize) -> Self {
+        Self {
+            name: name.into(),
+            clip,
+            wrap_mode: None,
+            speed: 1.0,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn with_wrap_mode(mut self, mode: WrapMode) -> Self {
+        self.wrap_mode = Some(mode);
+        self
+    }
+
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    pub fn with_event(mut self, name: impl Into<String>, normalized_time: f32) -> Self {
+        self.events
+            .push(StateEventDef::new(name, normalized_time));
+        self
+    }
+}
+
+/// A directed transition between states.
+///
+/// `from: None` matches any active state. Conditions are ANDed; priority is
+/// compared first and declaration order breaks ties.
+#[derive(Debug, Clone)]
+pub struct Transition {
+    pub from: Option<usize>,
+    pub to: usize,
+    /// Cross-fade length in seconds. Zero (or a non-finite value) is a cut.
+    pub duration: f32,
+    /// Higher wins. Ties go to the earlier-declared transition.
+    pub priority: i32,
+    pub conditions: Vec<Condition>,
+}
+
+impl Transition {
+    /// A transition that only fires from `from`.
+    pub fn new(from: usize, to: usize) -> Self {
+        Self {
+            from: Some(from),
+            to,
+            duration: 0.0,
+            priority: 0,
+            conditions: Vec::new(),
+        }
+    }
+
+    /// A transition that fires from any state.
+    pub fn any(to: usize) -> Self {
+        Self {
+            from: None,
+            to,
+            duration: 0.0,
+            priority: 0,
+            conditions: Vec::new(),
+        }
+    }
+
+    pub fn with_duration(mut self, duration: f32) -> Self {
+        self.duration = duration;
+        self
+    }
+
+    pub fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    pub fn with_condition(mut self, condition: Condition) -> Self {
+        self.conditions.push(condition);
+        self
+    }
+}
+
+/// An event emitted by a state machine update.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateEvent {
+    pub state: String,
+    pub event: String,
+    /// The declared normalized time, not the (possibly overshot) progress.
+    pub normalized_time: f32,
+}
+
+/// The output of one [`StateMachine::update`].
+#[derive(Debug, Clone)]
+pub struct StateMachineUpdate {
+    pub pose: Pose,
+    pub events: Vec<StateEvent>,
+}
+
+/// A running cross-fade from a captured pose into the active state.
+#[derive(Debug, Clone)]
+struct Fade {
+    from_pose: Pose,
+    elapsed: f32,
+    duration: f32,
+}
+
+impl Fade {
+    fn progress(&self) -> f32 {
+        if self.duration > 0.0 {
+            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// A state machine over a borrowed clip bank.
+///
+/// Clips are referenced by index so the machine itself stays cheap to copy
+/// around; the host owns the actual clip data.
+#[derive(Debug, Clone)]
+pub struct StateMachine<'a> {
+    clips: &'a [AnimationClip],
+    bone_count: usize,
+    states: Vec<AnimState>,
+    transitions: Vec<Transition>,
+    initial: usize,
+    current: Option<usize>,
+    /// Seconds of playback in the current state, in clip-time (already
+    /// scaled by state and clip speed).
+    state_time: f32,
+    /// Per-event "already fired this entry" flags for the current state.
+    fired: Vec<bool>,
+    fade: Option<Fade>,
+}
+
+impl<'a> StateMachine<'a> {
+    pub fn new(clips: &'a [AnimationClip], bone_count: usize) -> Self {
+        Self {
+            clips,
+            bone_count,
+            states: Vec::new(),
+            transitions: Vec::new(),
+            initial: 0,
+            current: None,
+            state_time: 0.0,
+            fired: Vec::new(),
+            fade: None,
+        }
+    }
+
+    /// Sets the state entered on the first update (default 0).
+    pub fn with_initial_state(mut self, state: usize) -> Self {
+        self.initial = state;
+        self
+    }
+
+    /// Adds a state and returns its index.
+    pub fn add_state(&mut self, state: AnimState) -> usize {
+        self.states.push(state);
+        self.states.len() - 1
+    }
+
+    /// Adds a transition and returns its declaration index.
+    pub fn add_transition(&mut self, transition: Transition) -> usize {
+        self.transitions.push(transition);
+        self.transitions.len() - 1
+    }
+
+    pub fn bone_count(&self) -> usize {
+        self.bone_count
+    }
+
+    pub fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
+    pub fn transition_count(&self) -> usize {
+        self.transitions.len()
+    }
+
+    pub fn state(&self, index: usize) -> Option<&AnimState> {
+        self.states.get(index)
+    }
+
+    pub fn current_state(&self) -> Option<usize> {
+        self.current
+    }
+
+    pub fn current_state_name(&self) -> Option<&str> {
+        self.current
+            .and_then(|index| self.states.get(index))
+            .map(|state| state.name.as_str())
+    }
+
+    /// Seconds of playback in the current state, including speed scaling.
+    pub fn state_time(&self) -> f32 {
+        self.state_time
+    }
+
+    pub fn is_fading(&self) -> bool {
+        self.fade.is_some()
+    }
+
+    /// Progress of the running cross-fade in `0..=1` (`1.0` when idle).
+    pub fn fade_progress(&self) -> f32 {
+        self.fade.as_ref().map_or(1.0, Fade::progress)
+    }
+
+    /// Immediately switches to `state`, resetting its clock and events.
+    ///
+    /// This is a hard cut, not a transition: no cross-fade is started. An
+    /// out-of-range index is ignored.
+    pub fn enter(&mut self, state: usize) {
+        if state >= self.states.len() {
+            return;
+        }
+        self.current = Some(state);
+        self.state_time = 0.0;
+        self.fired = vec![false; self.states[state].events.len()];
+        self.fade = None;
+    }
+
+    /// Advances the machine by `dt` seconds and returns the blended pose plus
+    /// any events that fired.
+    ///
+    /// Non-finite or negative `dt` is treated as zero. Speeds that are
+    /// non-finite are treated as zero; negative speeds play backwards (events
+    /// then only fire while progress is advancing through their time).
+    pub fn update(&mut self, dt: f32, params: &ParameterSet) -> StateMachineUpdate {
+        let dt = sanitize_dt(dt);
+        if self.states.is_empty() {
+            return StateMachineUpdate {
+                pose: Pose::identity(self.bone_count),
+                events: Vec::new(),
+            };
+        }
+        if self.current.is_none() {
+            let initial = self.initial.min(self.states.len() - 1);
+            self.enter(initial);
+        }
+        let current = match self.current {
+            Some(index) => index,
+            None => {
+                return StateMachineUpdate {
+                    pose: Pose::identity(self.bone_count),
+                    events: Vec::new(),
+                }
+            }
+        };
+
+        self.advance(dt, current);
+        let events = self.collect_events(current);
+        let active = self.sample_state(current, self.state_time);
+        let blended = self.blend_with_fade(&active, dt);
+
+        if let Some(index) = self.select_transition(current, params) {
+            let target = self.transitions[index].to;
+            let duration = sanitize_duration(self.transitions[index].duration);
+            self.current = Some(target);
+            self.state_time = 0.0;
+            self.fired = vec![false; self.states[target].events.len()];
+            if duration > 0.0 {
+                self.fade = Some(Fade {
+                    from_pose: blended.clone(),
+                    elapsed: 0.0,
+                    duration,
+                });
+                // The fade starts at progress zero, so this update still
+                // shows the captured pose: no pop on the switch.
+                return StateMachineUpdate {
+                    pose: blended,
+                    events,
+                };
+            }
+            self.fade = None;
+            let pose = self.sample_state(target, 0.0);
+            return StateMachineUpdate { pose, events };
+        }
+
+        StateMachineUpdate {
+            pose: blended,
+            events,
+        }
+    }
+
+    fn advance(&mut self, dt: f32, state_index: usize) {
+        let state_speed = sanitize_speed(self.states[state_index].speed);
+        let clip_speed = self
+            .clips
+            .get(self.states[state_index].clip)
+            .map_or(1.0, |clip| sanitize_speed(clip.speed));
+        self.state_time += dt * state_speed * clip_speed;
+    }
+
+    fn collect_events(&mut self, state_index: usize) -> Vec<StateEvent> {
+        let duration = self
+            .clips
+            .get(self.states[state_index].clip)
+            .map_or(0.0, |clip| clip.duration);
+        let progress = if duration.is_finite() && duration > 0.0 {
+            (self.state_time / duration).max(0.0)
+        } else {
+            1.0
+        };
+
+        let state = &self.states[state_index];
+        let mut events = Vec::new();
+        for (index, def) in state.events.iter().enumerate() {
+            let already_fired = self.fired.get(index).copied().unwrap_or(false);
+            if !already_fired && progress >= def.normalized_time {
+                events.push(StateEvent {
+                    state: state.name.clone(),
+                    event: def.name.clone(),
+                    normalized_time: def.normalized_time,
+                });
+                if let Some(fired) = self.fired.get_mut(index) {
+                    *fired = true;
+                }
+            }
+        }
+        events
+    }
+
+    fn sample_state(&self, state_index: usize, time: f32) -> Pose {
+        let Some(state) = self.states.get(state_index) else {
+            return Pose::identity(self.bone_count);
+        };
+        let Some(clip) = self.clips.get(state.clip) else {
+            return Pose::identity(self.bone_count);
+        };
+        let wrap_mode = state.wrap_mode.unwrap_or(clip.wrap_mode);
+        // Speed is already folded into `state_time`, so map with speed 1.
+        let mapped = map_playback_time(clip.duration, 1.0, wrap_mode, time);
+
+        let mut pose = Pose::identity(self.bone_count);
+        for channel in &clip.channels {
+            if channel.bone < self.bone_count {
+                pose.locals[channel.bone] = channel.track.sample(mapped);
+            }
+        }
+        for track in &clip.morph_channels {
+            pose.morphs.set(&track.target, track.sample(mapped));
+        }
+        pose
+    }
+
+    fn blend_with_fade(&mut self, active: &Pose, dt: f32) -> Pose {
+        let Some(fade) = self.fade.as_mut() else {
+            return active.clone();
+        };
+        fade.elapsed += dt;
+        let progress = fade.progress();
+        let pose = cross_fade(&fade.from_pose, active, progress);
+        if progress >= 1.0 {
+            self.fade = None;
+        }
+        pose
+    }
+
+    fn select_transition(&self, current: usize, params: &ParameterSet) -> Option<usize> {
+        let mut best: Option<(i32, usize)> = None;
+        for (index, transition) in self.transitions.iter().enumerate() {
+            if transition.to >= self.states.len() {
+                continue;
+            }
+            if transition.from.is_some_and(|from| from != current) {
+                continue;
+            }
+            if !transition
+                .conditions
+                .iter()
+                .all(|condition| condition.evaluate(params))
+            {
+                continue;
+            }
+            match best {
+                // `>=` keeps the earlier declaration on a tie.
+                Some((priority, _)) if priority >= transition.priority => {}
+                _ => best = Some((transition.priority, index)),
+            }
+        }
+        best.map(|(_, index)| index)
+    }
+}
+
+/// One named layer: a machine plus the mask used when compositing it over the
+/// layers below.
+#[derive(Debug, Clone)]
+pub struct StateLayer<'a> {
+    pub name: String,
+    pub machine: StateMachine<'a>,
+    pub mask: BlendMask,
+}
+
+impl<'a> StateLayer<'a> {
+    /// Creates a layer with an all-ones (no-op) mask.
+    pub fn new(name: impl Into<String>, machine: StateMachine<'a>) -> Self {
+        let mask = BlendMask::all(machine.bone_count());
+        Self {
+            name: name.into(),
+            machine,
+            mask,
+        }
+    }
+
+    pub fn with_mask(mut self, mask: BlendMask) -> Self {
+        self.mask = mask;
+        self
+    }
+}
+
+/// An event from a layered update, tagged with the layer that produced it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayeredEvent {
+    pub layer: usize,
+    pub event: StateEvent,
+}
+
+/// The output of one [`LayeredStateMachine::update`].
+#[derive(Debug, Clone)]
+pub struct LayeredUpdate {
+    pub pose: Pose,
+    pub events: Vec<LayeredEvent>,
+}
+
+/// A stack of state machines, one per body region, composited with masks.
+///
+/// Layer 0 is the base pose. Each later layer's pose is blended over the
+/// accumulated result through its mask: mask weight 0 keeps the lower pose,
+/// weight 1 takes the layer's pose. The base layer's mask is not used.
+#[derive(Debug, Clone)]
+pub struct LayeredStateMachine<'a> {
+    layers: Vec<StateLayer<'a>>,
+}
+
+impl<'a> LayeredStateMachine<'a> {
+    pub fn new(layers: Vec<StateLayer<'a>>) -> Self {
+        Self { layers }
+    }
+
+    pub fn add_layer(&mut self, layer: StateLayer<'a>) -> usize {
+        self.layers.push(layer);
+        self.layers.len() - 1
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn layer(&self, index: usize) -> Option<&StateLayer<'a>> {
+        self.layers.get(index)
+    }
+
+    pub fn layer_mut(&mut self, index: usize) -> Option<&mut StateLayer<'a>> {
+        self.layers.get_mut(index)
+    }
+
+    /// Bone count of the base layer (zero when there are no layers).
+    pub fn bone_count(&self) -> usize {
+        self.layers
+            .first()
+            .map_or(0, |layer| layer.machine.bone_count())
+    }
+
+    /// Updates every layer with the same `dt` and global parameters, then
+    /// composites the poses bottom-up.
+    ///
+    /// Events are returned layer by layer, and within a layer in declaration
+    /// order. Layers are expected to share a bone count; mismatched poses
+    /// truncate to the shorter one while blending.
+    pub fn update(&mut self, dt: f32, params: &ParameterSet) -> LayeredUpdate {
+        let mut pose = Pose::identity(self.bone_count());
+        let mut events = Vec::new();
+
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let update = layer.machine.update(dt, params);
+            for event in update.events {
+                events.push(LayeredEvent {
+                    layer: index,
+                    event,
+                });
+            }
+            if index == 0 {
+                pose = update.pose;
+            } else {
+                let mut layer_pose = update.pose;
+                layer.mask.apply(&mut layer_pose, &pose);
+                pose = layer_pose;
+            }
+        }
+
+        LayeredUpdate { pose, events }
+    }
+}
+
+fn sanitize_dt(dt: f32) -> f32 {
+    if dt.is_finite() && dt > 0.0 {
+        dt
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_duration(duration: f32) -> f32 {
+    if duration.is_finite() && duration > 0.0 {
+        duration
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track::{Interpolation, Keyframe, TransformTrack};
+    use ow_math::{Transform, Vec3};
+
+    /// One bone held at a constant position (zero-duration clip).
+    fn constant_clip(name: &str, bone: usize, position: Vec3) -> AnimationClip {
+        let mut clip = AnimationClip::new(name);
+        clip.add_channel(
+            bone,
+            TransformTrack::new(Interpolation::Step)
+                .with_translation_keys(vec![Keyframe::new(0.0, position)]),
+        );
+        clip
+    }
+
+    /// One bone ramping linearly from zero to `end` over `duration`.
+    fn ramp_clip(name: &str, bone: usize, end: Vec3, duration: f32) -> AnimationClip {
+        let mut clip = AnimationClip::new(name);
+        clip.add_channel(
+            bone,
+            TransformTrack::new(Interpolation::Linear).with_translation_keys(vec![
+                Keyframe::new(0.0, Vec3::ZERO),
+                Keyframe::new(duration, end),
+            ]),
+        );
+        clip
+    }
+
+    fn two_bone_clip(name: &str, first: (usize, Vec3), second: (usize, Vec3)) -> AnimationClip {
+        let mut clip = AnimationClip::new(name);
+        for (bone, position) in [first, second] {
+            clip.add_channel(
+                bone,
+                TransformTrack::new(Interpolation::Step)
+                    .with_translation_keys(vec![Keyframe::new(0.0, position)]),
+            );
+        }
+        clip
+    }
+
+    fn machine_with<'a>(
+        clips: &'a [AnimationClip],
+        bone_count: usize,
+        states: Vec<AnimState>,
+        transitions: Vec<Transition>,
+    ) -> StateMachine<'a> {
+        let mut machine = StateMachine::new(clips, bone_count);
+        for state in states {
+            machine.add_state(state);
+        }
+        for transition in transitions {
+            machine.add_transition(transition);
+        }
+        machine
+    }
+
+    #[test]
+    fn transition_selection_prefers_priority() {
+        let clips = vec![
+            constant_clip("idle", 0, Vec3::ZERO),
+            constant_clip("walk", 0, Vec3::new(1.0, 0.0, 0.0)),
+            constant_clip("run", 0, Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![
+                AnimState::new("idle", 0),
+                AnimState::new("walk", 1),
+                AnimState::new("run", 2),
+            ],
+            vec![
+                Transition::new(0, 1)
+                    .with_priority(1)
+                    .with_condition(Condition::flag("moving")),
+                Transition::new(0, 2)
+                    .with_priority(5)
+                    .with_condition(Condition::flag("moving")),
+                // Highest priority of all, but its condition is false.
+                Transition::new(0, 0)
+                    .with_priority(9)
+                    .with_condition(Condition::flag("never")),
+            ],
+        );
+        let mut params = ParameterSet::new();
+        params.set_flag("moving", true);
+
+        machine.update(0.0, &params);
+        assert_eq!(machine.current_state(), Some(2), "priority 5 beats priority 1");
+    }
+
+    #[test]
+    fn equal_priority_uses_declaration_order() {
+        let clips = vec![
+            constant_clip("idle", 0, Vec3::ZERO),
+            constant_clip("first", 0, Vec3::new(1.0, 0.0, 0.0)),
+            constant_clip("second", 0, Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![
+                AnimState::new("idle", 0),
+                AnimState::new("first", 1),
+                AnimState::new("second", 2),
+            ],
+            vec![Transition::new(0, 1), Transition::new(0, 2)],
+        );
+
+        machine.update(0.0, &ParameterSet::new());
+        assert_eq!(
+            machine.current_state(),
+            Some(1),
+            "the earlier declaration wins a priority tie"
+        );
+    }
+
+    #[test]
+    fn transition_conditions_are_anded() {
+        let clips = vec![
+            constant_clip("a", 0, Vec3::ZERO),
+            constant_clip("b", 0, Vec3::new(1.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("a", 0), AnimState::new("b", 1)],
+            vec![Transition::new(0, 1)
+                .with_condition(Condition::flag("armed"))
+                .with_condition(Condition::greater("speed", 1.0))],
+        );
+        let mut params = ParameterSet::new();
+        params.set_flag("armed", true);
+        params.set("speed", 0.5);
+
+        machine.update(0.0, &params);
+        assert_eq!(machine.current_state(), Some(0), "one failing condition blocks it");
+
+        params.set("speed", 1.5);
+        machine.update(0.0, &params);
+        assert_eq!(machine.current_state(), Some(1), "all conditions pass");
+    }
+
+    #[test]
+    fn parameters_and_conditions() {
+        let mut params = ParameterSet::new();
+        assert_eq!(params.get("speed"), 0.0, "missing parameters read as zero");
+        assert!(!params.flag("aiming"), "missing flags are off");
+        assert!(params.is_empty());
+
+        params.set("speed", 1.5);
+        params.set_flag("aiming", true);
+        assert_eq!(params.get("speed"), 1.5);
+        assert!(params.flag("aiming"));
+        assert_eq!(params.len(), 2);
+
+        params.set("speed", 2.5);
+        assert_eq!(params.get("speed"), 2.5, "later values replace");
+        assert_eq!(params.len(), 2);
+
+        assert!(Condition::greater("speed", 2.0).evaluate(&params));
+        assert!(!Condition::greater("speed", 3.0).evaluate(&params));
+        assert!(Condition::less("speed", 3.0).evaluate(&params));
+        assert!(!Condition::less("speed", 2.0).evaluate(&params));
+        assert!(Condition::flag("aiming").evaluate(&params));
+        assert!(!Condition::not_flag("aiming").evaluate(&params));
+        assert!(!Condition::flag("missing").evaluate(&params));
+        assert!(Condition::not_flag("missing").evaluate(&params));
+    }
+
+    #[test]
+    fn cross_fade_reaches_half_way_at_half_duration() {
+        let clips = vec![
+            constant_clip("a", 0, Vec3::ZERO),
+            constant_clip("b", 0, Vec3::new(10.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("a", 0), AnimState::new("b", 1)],
+            vec![Transition::new(0, 1)
+                .with_duration(1.0)
+                .with_condition(Condition::flag("go"))],
+        );
+        let mut params = ParameterSet::new();
+        params.set_flag("go", true);
+
+        let start = machine.update(0.0, &params);
+        assert_eq!(
+            start.pose.locals[0].position,
+            Vec3::ZERO,
+            "the fade starts on the source pose"
+        );
+        assert!(machine.is_fading());
+        assert_eq!(machine.fade_progress(), 0.0);
+
+        let mid = machine.update(0.5, &params);
+        assert!(
+            (mid.pose.locals[0].position.x - 5.0).abs() < 1e-5,
+            "smoothstep(0.5) is exactly 0.5, got {}",
+            mid.pose.locals[0].position.x
+        );
+        assert!((machine.fade_progress() - 0.5).abs() < 1e-5);
+
+        let end = machine.update(0.5, &params);
+        assert_eq!(end.pose.locals[0].position, Vec3::new(10.0, 0.0, 0.0));
+        assert!(!machine.is_fading(), "the fade completes at its duration");
+    }
+
+    #[test]
+    fn state_events_fire_once_per_entry() {
+        let clips = vec![ramp_clip("walk", 0, Vec3::new(1.0, 0.0, 0.0), 2.0)];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("walk", 0).with_event("footstep", 0.5)],
+            vec![Transition::new(0, 0).with_condition(Condition::flag("restart"))],
+        );
+        let params = ParameterSet::new();
+
+        let mut fired = 0;
+        // Two seconds is a full loop: the event crosses 0.5 exactly once.
+        for _ in 0..8 {
+            fired += machine.update(0.25, &params).events.len();
+        }
+        assert_eq!(fired, 1, "event fires once per entry even across loops");
+
+        // Another full loop must not repeat it for the same entry.
+        for _ in 0..8 {
+            fired += machine.update(0.25, &params).events.len();
+        }
+        assert_eq!(fired, 1);
+
+        // Re-entry resets the entry, making the event eligible again.
+        let mut restart = ParameterSet::new();
+        restart.set_flag("restart", true);
+        machine.update(0.0, &restart);
+        assert_eq!(machine.state_time(), 0.0, "re-entry restarts the clock");
+        restart.set_flag("restart", false);
+        let mut refired = 0;
+        for _ in 0..8 {
+            refired += machine.update(0.25, &restart).events.len();
+        }
+        assert_eq!(refired, 1, "re-entry fires the event once more");
+    }
+
+    #[test]
+    fn events_keep_declaration_order() {
+        let clips = vec![ramp_clip("clip", 0, Vec3::new(1.0, 0.0, 0.0), 1.0)];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("s", 0)
+                .with_event("first", 0.0)
+                .with_event("second", 0.5)],
+            vec![],
+        );
+
+        let events = machine.update(1.0, &ParameterSet::new()).events;
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.event.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        assert!(events.iter().all(|event| event.state == "s"));
+    }
+
+    #[test]
+    fn layer_masks_isolate_bones() {
+        let clips = vec![
+            constant_clip("lower", 0, Vec3::new(5.0, 0.0, 0.0)),
+            two_bone_clip(
+                "upper",
+                (0, Vec3::new(9.0, 0.0, 0.0)),
+                (1, Vec3::new(7.0, 0.0, 0.0)),
+            ),
+        ];
+        let lower = machine_with(&clips, 2, vec![AnimState::new("lower", 0)], vec![]);
+        let upper = machine_with(&clips, 2, vec![AnimState::new("upper", 1)], vec![]);
+
+        let mut mask = BlendMask::filled(2, 0.0);
+        mask.set_weight(1, 1.0);
+        let mut layered = LayeredStateMachine::new(vec![
+            StateLayer::new("lower", lower),
+            StateLayer::new("upper", upper).with_mask(mask),
+        ]);
+
+        let out = layered.update(0.0, &ParameterSet::new());
+        assert_eq!(
+            out.pose.locals[0].position,
+            Vec3::new(5.0, 0.0, 0.0),
+            "bone 0 is masked out of the upper layer"
+        );
+        assert_eq!(
+            out.pose.locals[1].position,
+            Vec3::new(7.0, 0.0, 0.0),
+            "bone 1 is fully owned by the upper layer"
+        );
+
+        // A half-weight mask lands halfway between the lower and upper poses.
+        layered.layer_mut(1).unwrap().mask.set_weight(1, 0.5);
+        let half = layered.update(0.0, &ParameterSet::new());
+        assert!(
+            (half.pose.locals[1].position.x - 3.5).abs() < 1e-5,
+            "expected 3.5, got {}",
+            half.pose.locals[1].position.x
+        );
+    }
+
+    #[test]
+    fn interruption_snapshots_the_current_blend() {
+        let clips = vec![
+            constant_clip("a", 0, Vec3::ZERO),
+            constant_clip("b", 0, Vec3::new(10.0, 0.0, 0.0)),
+            constant_clip("c", 0, Vec3::new(20.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![
+                AnimState::new("a", 0),
+                AnimState::new("b", 1),
+                AnimState::new("c", 2),
+            ],
+            vec![
+                Transition::new(0, 1)
+                    .with_duration(1.0)
+                    .with_condition(Condition::flag("to_b")),
+                Transition::new(1, 2)
+                    .with_duration(1.0)
+                    .with_condition(Condition::flag("to_c")),
+            ],
+        );
+        let mut params = ParameterSet::new();
+        params.set_flag("to_b", true);
+        machine.update(0.0, &params);
+        params.set_flag("to_b", false);
+
+        let before = machine.update(0.5, &params).pose.locals[0].position;
+        assert!((before.x - 5.0).abs() < 1e-5, "mid-fade pose is 5, got {before:?}");
+
+        params.set_flag("to_c", true);
+        let interrupted = machine.update(0.0, &params).pose.locals[0].position;
+        assert!(
+            (interrupted.x - before.x).abs() < 1e-5,
+            "interrupting must not pop: {} vs {}",
+            interrupted.x,
+            before.x
+        );
+
+        let mid = machine.update(0.5, &params).pose.locals[0].position;
+        assert!(
+            (mid.x - 12.5).abs() < 1e-5,
+            "the new fade runs from the snapshot to c, got {}",
+            mid.x
+        );
+
+        let end = machine.update(0.5, &params).pose.locals[0].position;
+        assert!((end.x - 20.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn state_wrap_override_controls_looping() {
+        let clips = vec![ramp_clip("ramp", 0, Vec3::new(4.0, 0.0, 0.0), 2.0)];
+
+        let mut once = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("once", 0).with_wrap_mode(WrapMode::Once)],
+            vec![],
+        );
+        let clamped = once.update(2.5, &ParameterSet::new()).pose;
+        assert!(
+            (clamped.locals[0].position.x - 4.0).abs() < 1e-5,
+            "Once clamps at the end, got {:?}",
+            clamped.locals[0].position
+        );
+
+        let mut looping = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("loop", 0).with_wrap_mode(WrapMode::Loop)],
+            vec![],
+        );
+        let wrapped = looping.update(2.5, &ParameterSet::new()).pose;
+        assert!(
+            (wrapped.locals[0].position.x - 1.0).abs() < 1e-5,
+            "Loop wraps 2.5s onto the quarter point, got {:?}",
+            wrapped.locals[0].position
+        );
+    }
+
+    #[test]
+    fn state_and_clip_speed_compose() {
+        let mut clip = ramp_clip("ramp", 0, Vec3::new(1.0, 0.0, 0.0), 1.0);
+        clip.speed = 2.0;
+        let clips = vec![clip];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("fast", 0)
+                .with_speed(2.0)
+                .with_event("half", 0.5)],
+            vec![],
+        );
+
+        // dt 0.25 * state 2x * clip 2x = 1.0s of playback.
+        let out = machine.update(0.25, &ParameterSet::new());
+        assert!((machine.state_time() - 1.0).abs() < 1e-6);
+        assert_eq!(out.events.len(), 1, "the event crosses 0.5 normalized");
+    }
+
+    #[test]
+    fn initial_state_and_enter_select_states() {
+        let clips = vec![
+            constant_clip("a", 0, Vec3::ZERO),
+            constant_clip("b", 0, Vec3::new(3.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("a", 0), AnimState::new("b", 1)],
+            vec![],
+        )
+        .with_initial_state(1);
+
+        let out = machine.update(0.0, &ParameterSet::new());
+        assert_eq!(machine.current_state(), Some(1));
+        assert_eq!(out.pose.locals[0].position, Vec3::new(3.0, 0.0, 0.0));
+
+        machine.enter(0);
+        assert_eq!(machine.current_state(), Some(0));
+        assert_eq!(machine.state_time(), 0.0);
+        machine.enter(99);
+        assert_eq!(machine.current_state(), Some(0), "out-of-range enter is ignored");
+    }
+
+    #[test]
+    fn any_source_transition_matches_every_state() {
+        let clips = vec![
+            constant_clip("a", 0, Vec3::ZERO),
+            constant_clip("b", 0, Vec3::new(1.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("a", 0), AnimState::new("b", 1)],
+            vec![Transition::any(0).with_condition(Condition::flag("go"))],
+        );
+        machine.enter(1);
+        let mut params = ParameterSet::new();
+        params.set_flag("go", true);
+
+        machine.update(0.0, &params);
+        assert_eq!(
+            machine.current_state(),
+            Some(0),
+            "a from-any transition matches the active state"
+        );
+    }
+
+    #[test]
+    fn missing_clips_and_invalid_targets_degrade_gracefully() {
+        let clips = vec![constant_clip("only", 0, Vec3::ZERO)];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("ghost", 99), AnimState::new("real", 0)],
+            vec![Transition::new(0, 99)],
+        );
+
+        let out = machine.update(0.0, &ParameterSet::new());
+        assert_eq!(out.pose.locals.len(), 1);
+        assert_eq!(out.pose.locals[0], Transform::identity());
+        assert_eq!(
+            machine.current_state(),
+            Some(0),
+            "a transition to a missing state is ignored"
+        );
+
+        let mut valid = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("a", 0), AnimState::new("b", 0)],
+            vec![Transition::new(0, 1)],
+        );
+        valid.update(0.0, &ParameterSet::new());
+        assert_eq!(valid.current_state(), Some(1));
+    }
+
+    #[test]
+    fn non_finite_and_negative_dt_do_not_advance() {
+        let clips = vec![ramp_clip("ramp", 0, Vec3::new(1.0, 0.0, 0.0), 1.0)];
+        let mut machine = machine_with(&clips, 1, vec![AnimState::new("s", 0)], vec![]);
+        let params = ParameterSet::new();
+
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            machine.update(dt, &params);
+            assert_eq!(machine.state_time(), 0.0, "dt {dt} must not advance");
+        }
+        machine.update(0.5, &params);
+        assert!((machine.state_time() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn empty_machine_returns_identity() {
+        let clips: Vec<AnimationClip> = Vec::new();
+        let mut machine = StateMachine::new(&clips, 4);
+        let out = machine.update(1.0, &ParameterSet::new());
+        assert_eq!(out.pose.locals.len(), 4);
+        assert!(out.pose.locals.iter().all(|local| *local == Transform::identity()));
+        assert!(out.events.is_empty());
+    }
+
+    #[test]
+    fn upper_body_aim_layers_over_locomotion() {
+        // Bone 0: hips, bone 1: spine, bone 2: arm.
+        let clips = vec![
+            ramp_clip("walk", 0, Vec3::new(1.0, 0.0, 0.0), 1.0),
+            two_bone_clip(
+                "aim",
+                (1, Vec3::new(0.0, 0.5, 0.0)),
+                (2, Vec3::new(0.0, 1.0, 0.0)),
+            ),
+        ];
+        let lower = machine_with(&clips, 3, vec![AnimState::new("walk", 0)], vec![]);
+        let upper = machine_with(&clips, 3, vec![AnimState::new("aim", 1)], vec![]);
+
+        let mut mask = BlendMask::filled(3, 0.0);
+        mask.set_weight(1, 0.5);
+        mask.set_weight(2, 1.0);
+        let mut layered = LayeredStateMachine::new(vec![
+            StateLayer::new("lower", lower),
+            StateLayer::new("upper", upper).with_mask(mask),
+        ]);
+
+        let out = layered.update(0.5, &ParameterSet::new());
+        assert!(
+            (out.pose.locals[0].position.x - 0.5).abs() < 1e-5,
+            "hips follow locomotion, got {:?}",
+            out.pose.locals[0].position
+        );
+        assert!(
+            (out.pose.locals[1].position.y - 0.25).abs() < 1e-5,
+            "spine takes half of the aim pose, got {:?}",
+            out.pose.locals[1].position
+        );
+        assert_eq!(
+            out.pose.locals[2].position,
+            Vec3::new(0.0, 1.0, 0.0),
+            "arm follows the aim layer"
+        );
+    }
+
+    #[test]
+    fn layered_events_are_tagged_and_ordered_by_layer() {
+        let clips = vec![
+            constant_clip("a", 0, Vec3::ZERO),
+            constant_clip("b", 1, Vec3::ZERO),
+        ];
+        let lower = machine_with(
+            &clips,
+            2,
+            vec![AnimState::new("a", 0).with_event("low", 0.0)],
+            vec![],
+        );
+        let upper = machine_with(
+            &clips,
+            2,
+            vec![AnimState::new("b", 1).with_event("high", 0.0)],
+            vec![],
+        );
+        let mut layered = LayeredStateMachine::new(vec![
+            StateLayer::new("lower", lower),
+            StateLayer::new("upper", upper),
+        ]);
+
+        let out = layered.update(0.0, &ParameterSet::new());
+        assert_eq!(out.events.len(), 2);
+        assert_eq!(out.events[0].layer, 0);
+        assert_eq!(out.events[0].event.event, "low");
+        assert_eq!(out.events[1].layer, 1);
+        assert_eq!(out.events[1].event.event, "high");
+    }
+
+    #[test]
+    fn layered_machine_without_layers_is_empty() {
+        let mut layered = LayeredStateMachine::new(Vec::new());
+        let out = layered.update(1.0, &ParameterSet::new());
+        assert!(out.pose.locals.is_empty());
+        assert!(out.events.is_empty());
+        assert_eq!(layered.bone_count(), 0);
+    }
+}
+

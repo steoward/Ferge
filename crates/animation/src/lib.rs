@@ -19,6 +19,7 @@ pub mod skinning;
 pub mod blend_tree;
 pub mod retarget;
 pub mod morph;
+pub mod state_machine;
 
 pub use skeleton::{local_to_model, local_to_model_into, Skeleton, Bone, BoneFlags, NO_PARENT};
 pub use track::{
@@ -34,3 +35,7 @@ pub use skinning::{
 pub use blend_tree::{BlendNode, BlendTree, Blend1D, Blend2D, evaluate};
 pub use retarget::{canonical_bone, retarget_pose, BoneMapping, HumanoidBone};
 pub use morph::{MorphTarget, MorphSet, MorphError, MorphWeights, VisemeMap};
+pub use state_machine::{
+    AnimState, Condition, LayeredEvent, LayeredStateMachine, LayeredUpdate, ParameterSet,
+    StateEvent, StateEventDef, StateLayer, StateMachine, StateMachineUpdate, Transition,
+};
