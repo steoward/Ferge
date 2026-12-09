@@ -259,24 +259,40 @@ impl MorphWeights {
     /// Linear blend of two weight sets.
     ///
     /// A target missing from one side is treated as weight zero, exactly how a
-    /// pose treats a morph it does not author.
+    /// pose treats a morph it does not author. The result is the union of both
+    /// entry sets.
+    ///
+    /// The factor is not clamped to `0..=1`: finite factors extrapolate, but
+    /// every result is still clamped to `0..=1`. NaN is treated as zero, and
+    /// targets whose weights are identical on both sides are preserved for
+    /// every factor (including infinities, where `(b - a) * t` would be NaN).
     pub fn blend(&self, other: &Self, t: f32) -> Self {
+        let t = if t.is_nan() { 0.0 } else { t };
         let mut out = Self::new();
         for (name, a) in &self.entries {
-            out.set(name, a + (other.get(name) - a) * t);
+            let b = other.get(name);
+            out.set(name, if *a == b { *a } else { a + (b - a) * t });
         }
         for (name, b) in &other.entries {
             if !self.contains(name) {
-                out.set(name, b * t);
+                let value = if *b == 0.0 { 0.0 } else { b * t };
+                out.set(name, value);
             }
         }
         out
     }
 
     /// Additive overlay: `base + delta * weight`, clamped to `0..=1`.
+    ///
+    /// A NaN weight is treated as zero (the identity overlay); zero deltas are
+    /// skipped so an infinite weight cannot turn them into NaN.
     pub fn additive(&self, delta: &Self, weight: f32) -> Self {
+        let weight = if weight.is_nan() { 0.0 } else { weight };
         let mut out = self.clone();
         for (name, d) in &delta.entries {
+            if *d == 0.0 {
+                continue;
+            }
             out.set(name, out.get(name) + d * weight);
         }
         out
@@ -286,25 +302,28 @@ impl MorphWeights {
     ///
     /// This is the morph-side counterpart of the per-bone blend mask: a weight
     /// of zero leaves the target exactly at `reference`, a weight of one leaves
-    /// it untouched.
+    /// it untouched. A NaN mask weight is treated as one (no-op), matching
+    /// [`crate::blend::BlendMask`].
     pub fn apply_mask(&mut self, reference: &Self, weight_for: impl Fn(&str) -> f32) {
         for entry in &mut self.entries {
-            let w = weight_for(&entry.0).clamp(0.0, 1.0);
+            let w = sanitize_mask_weight(weight_for(&entry.0));
             if w < 1.0 {
                 let r = reference.get(&entry.0);
                 entry.1 = sanitize_weight(r + (entry.1 - r) * w);
             }
         }
         // Targets the reference authors but the pose does not: the pose side
-        // is zero, so a masked weight pulls in `reference * w`.
+        // is implicitly zero, so the blend is `r + (0 - r) * w = r * (1 - w)`.
         for (name, reference_weight) in &reference.entries {
             if self.contains(name) {
                 continue;
             }
-            let w = weight_for(name).clamp(0.0, 1.0);
+            let w = sanitize_mask_weight(weight_for(name));
             if w < 1.0 {
-                self.entries
-                    .push((name.clone(), sanitize_weight(reference_weight * w)));
+                self.entries.push((
+                    name.clone(),
+                    sanitize_weight(reference_weight * (1.0 - w)),
+                ));
             }
         }
     }
@@ -314,6 +333,16 @@ impl MorphWeights {
 fn sanitize_weight(weight: f32) -> f32 {
     if weight.is_nan() {
         0.0
+    } else {
+        weight.clamp(0.0, 1.0)
+    }
+}
+
+/// Mask weights clamp to `0..=1`; NaN means "no mask" (one) so an invalid
+/// entry cannot poison a pose or silently flip a channel.
+pub(crate) fn sanitize_mask_weight(weight: f32) -> f32 {
+    if weight.is_nan() {
+        1.0
     } else {
         weight.clamp(0.0, 1.0)
     }
@@ -576,6 +605,72 @@ mod tests {
         assert_eq!(weights.get("A"), 0.75);
         assert_eq!(weights.get("B"), 0.5);
         assert_eq!(weights.len(), 2);
+    }
+
+    #[test]
+    fn apply_mask_blends_reference_only_targets_the_right_way() {
+        let pose = MorphWeights::from_pairs([("BOTH", 1.0), ("POSEONLY", 1.0)]);
+        let reference = MorphWeights::from_pairs([("BOTH", 0.2), ("REFONLY", 0.8)]);
+
+        for (mask, expected_ref_only) in
+            [(0.0, 0.8), (0.25, 0.6), (0.5, 0.4), (0.75, 0.2), (1.0, 0.0)]
+        {
+            let mut weights = pose.clone();
+            weights.apply_mask(&reference, |_| mask);
+
+            let expected_both = 0.2 + (1.0 - 0.2) * mask;
+            assert!((weights.get("BOTH") - expected_both).abs() < 1e-6, "mask {mask}");
+            assert!(
+                (weights.get("REFONLY") - expected_ref_only).abs() < 1e-6,
+                "reference-only target at mask {mask}: got {}, want {expected_ref_only}",
+                weights.get("REFONLY")
+            );
+        }
+    }
+
+    #[test]
+    fn apply_mask_is_idempotent() {
+        let reference = MorphWeights::from_pairs([("REFONLY", 0.8)]);
+        let mut weights = MorphWeights::from_pairs([("POSEONLY", 1.0)]);
+
+        weights.apply_mask(&reference, |_| 0.0);
+        assert_eq!(weights.get("REFONLY"), 0.8);
+        assert_eq!(weights.get("POSEONLY"), 0.0);
+
+        let once = weights.clone();
+        weights.apply_mask(&reference, |_| 0.0);
+        assert_eq!(weights, once);
+    }
+
+    #[test]
+    fn morph_blend_sanitizes_non_finite_factors() {
+        let a = MorphWeights::from_pairs([("SAME", 0.5), ("A", 0.0)]);
+        let b = MorphWeights::from_pairs([("SAME", 0.5), ("A", 1.0)]);
+
+        // Identical targets survive an infinite factor; differing ones
+        // saturate instead of turning into NaN.
+        let infinite = a.blend(&b, f32::INFINITY);
+        assert_eq!(infinite.get("SAME"), 0.5);
+        assert_eq!(infinite.get("A"), 1.0);
+
+        // NaN is treated as zero, and identical targets still survive.
+        let nan = a.blend(&b, f32::NAN);
+        assert_eq!(nan.get("SAME"), 0.5);
+        assert_eq!(nan.get("A"), 0.0);
+    }
+
+    #[test]
+    fn morph_additive_nan_weight_is_identity() {
+        let base = MorphWeights::from_pairs([("A", 0.3)]);
+        let delta = MorphWeights::from_pairs([("A", 0.5), ("ZERO", 0.0)]);
+
+        let result = base.additive(&delta, f32::NAN);
+        assert_eq!(result.get("A"), 0.3);
+
+        // A zero delta is skipped even at an infinite weight (0 * inf is NaN).
+        let infinite = base.additive(&delta, f32::INFINITY);
+        assert_eq!(infinite.get("A"), 1.0);
+        assert_eq!(infinite.get("ZERO"), 0.0);
     }
 
     #[test]

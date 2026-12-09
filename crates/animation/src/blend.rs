@@ -4,7 +4,7 @@
 //! to carry: which bones are actually authored by a clip, so that additive
 //! layers only affect the bones the layer touched.
 
-use crate::morph::MorphWeights;
+use crate::morph::{sanitize_mask_weight, MorphWeights};
 use crate::skeleton::Skeleton;
 use crate::clip::ClipSample;
 use ow_math::{Quat, Transform, Vec3};
@@ -36,9 +36,16 @@ impl Pose {
     }
 
     /// Linear blend of two poses, bone by bone and morph by morph.
-    /// Translation and scale are lerped; rotation is slerped; morph weights
-    /// are lerped with missing targets treated as zero.
+    ///
+    /// Translation and scale are lerped, rotation is slerped, and morph
+    /// weights are lerped with missing targets treated as zero. The factor is
+    /// clamped to `0..=1` (NaN becomes 0) so the bone and morph halves obey
+    /// one contract; [`cross_fade`] applies its own smoothstep on top.
+    ///
+    /// Bone locals truncate to the shorter pose; morphs are the union of both
+    /// entry sets.
     pub fn blend(&self, other: &Self, t: f32) -> Self {
+        let t = sanitize_factor(t);
         let locals = self
             .locals
             .iter()
@@ -58,6 +65,16 @@ impl Pose {
     }
 }
 
+/// Clamps a blend/additive factor to `0..=1`; NaN collapses to 0 so a bad
+/// parameter cannot poison a frame.
+fn sanitize_factor(t: f32) -> f32 {
+    if t.is_nan() {
+        0.0
+    } else {
+        t.clamp(0.0, 1.0)
+    }
+}
+
 /// Free-function form of `Pose::blend`, for pipelines that keep poses in
 /// separate buffers.
 pub fn pose_blend(a: &Pose, b: &Pose, t: f32) -> Pose {
@@ -70,7 +87,15 @@ pub fn pose_blend(a: &Pose, b: &Pose, t: f32) -> Pose {
 /// Only bones authored in `delta` receive the change; the rest of `base`
 /// passes through untouched. This is how an engine layers a "look around"
 /// additive animation over a locomotion clip without disturbing the legs.
+///
+/// The weight is sanitised when non-finite (NaN and `-inf` become 0, `+inf`
+/// becomes 1); finite weights are not clamped, so bone transforms extrapolate
+/// for weights outside `0..=1` while morph weights saturate in their
+/// `0..=1` domain. Weight 0 is the identity overlay for bones, scale and
+/// morphs alike. Bone locals truncate to the shorter pose; morphs are the
+/// union of both entry sets.
 pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
+    let weight = sanitize_additive_weight(weight);
     let locals = base
         .locals
         .iter()
@@ -95,9 +120,9 @@ pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
                 ),
                 (scaled_rot * b.rotation).normalize(),
                 Vec3::new(
-                    b.scale.x * d.scale.x.max(0.0001),
-                    b.scale.y * d.scale.y.max(0.0001),
-                    b.scale.z * d.scale.z.max(0.0001),
+                    additive_scale(b.scale.x, d.scale.x, weight),
+                    additive_scale(b.scale.y, d.scale.y, weight),
+                    additive_scale(b.scale.z, d.scale.z, weight),
                 ),
             )
         })
@@ -106,6 +131,26 @@ pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
     Pose {
         locals,
         morphs: base.morphs.additive(&delta.morphs, weight),
+    }
+}
+
+/// Scale is multiplicative, so its additive delta is `delta - 1`: at weight 0
+/// the base is untouched, at weight 1 the layer's scale applies.
+fn additive_scale(base: f32, delta: f32, weight: f32) -> f32 {
+    base * (1.0 + (delta - 1.0) * weight).max(0.0001)
+}
+
+/// Keeps additive weights finite without changing finite extrapolation:
+/// NaN and `-inf` mean "no overlay", `+inf` means "full overlay".
+fn sanitize_additive_weight(weight: f32) -> f32 {
+    if weight.is_nan() {
+        0.0
+    } else if weight == f32::INFINITY {
+        1.0
+    } else if weight == f32::NEG_INFINITY {
+        0.0
+    } else {
+        weight
     }
 }
 
@@ -122,6 +167,9 @@ pub fn cross_fade(a: &Pose, b: &Pose, t: f32) -> Pose {
 #[derive(Debug, Clone)]
 pub struct BlendMask {
     weights: Vec<f32>,
+    /// Weight used for bones beyond `weights`; `filled` carries its value so a
+    /// short mask means the same thing for every bone index.
+    default_bone_weight: f32,
     /// Per-target overrides; absent targets use `default_morph_weight`.
     morph_weights: Vec<(String, f32)>,
     default_morph_weight: f32,
@@ -132,23 +180,35 @@ impl BlendMask {
     pub fn all(bone_count: usize) -> Self {
         Self {
             weights: vec![1.0; bone_count],
+            default_bone_weight: 1.0,
             morph_weights: Vec::new(),
             default_morph_weight: 1.0,
         }
     }
 
     /// A mask filled with `value`.
+    ///
+    /// The value (clamped to `0..=1`, NaN treated as 1) also becomes the
+    /// default for bones and morphs beyond the stored entries.
     pub fn filled(bone_count: usize, value: f32) -> Self {
+        let value = sanitize_mask_weight(value);
         Self {
-            weights: vec![value.clamp(0.0, 1.0); bone_count],
+            weights: vec![value; bone_count],
+            default_bone_weight: value,
             morph_weights: Vec::new(),
-            default_morph_weight: value.clamp(0.0, 1.0),
+            default_morph_weight: value,
         }
     }
 
     /// Builds a mask from a skeleton where only `bone` and its descendants are
     /// affected, with smooth falloff over `falloff` levels.
+    ///
+    /// An out-of-range `bone` yields an all-ones (no-op) mask instead of
+    /// panicking.
     pub fn from_subtree(skeleton: &Skeleton, bone: usize, falloff: usize) -> Self {
+        if bone >= skeleton.len() {
+            return Self::all(skeleton.len());
+        }
         let mut weights = vec![0.0; skeleton.len()];
 
         let depths = skeleton.depths();
@@ -170,18 +230,25 @@ impl BlendMask {
 
         Self {
             weights,
+            default_bone_weight: 1.0,
             morph_weights: Vec::new(),
             default_morph_weight: 1.0,
         }
     }
 
+    /// The mask weight for a bone: its stored value, or the mask default
+    /// (1.0 for `all`/`from_subtree`, the filled value for `filled`).
     pub fn weight(&self, bone: usize) -> f32 {
-        self.weights.get(bone).copied().unwrap_or(1.0)
+        self.weights
+            .get(bone)
+            .copied()
+            .unwrap_or(self.default_bone_weight)
     }
 
+    /// Sets a bone's mask weight (clamped to `0..=1`, NaN treated as 1).
     pub fn set_weight(&mut self, bone: usize, value: f32) {
         if bone < self.weights.len() {
-            self.weights[bone] = value.clamp(0.0, 1.0);
+            self.weights[bone] = sanitize_mask_weight(value);
         }
     }
 
@@ -193,10 +260,11 @@ impl BlendMask {
             .map_or(self.default_morph_weight, |(_, weight)| *weight)
     }
 
-    /// Overrides the mask weight for one morph target.
+    /// Overrides the mask weight for one morph target (clamped to `0..=1`,
+    /// NaN treated as 1).
     pub fn set_morph_weight(&mut self, target: impl Into<String>, value: f32) {
         let target = target.into();
-        let value = value.clamp(0.0, 1.0);
+        let value = sanitize_mask_weight(value);
         if let Some(entry) = self.morph_weights.iter_mut().find(|(name, _)| *name == target) {
             entry.1 = value;
         } else {
@@ -204,16 +272,20 @@ impl BlendMask {
         }
     }
 
-    /// Blends the pose toward `reference` by `1 - weight` for each bone.
+    /// Blends the pose toward `reference` by `1 - weight` for each bone and
+    /// morph target.
     ///
     /// This is the standard blend-mask semantics: a weight of 0 leaves the bone
     /// exactly at `reference` (commonly the bind pose or the clip being masked
     /// out), and a weight of 1 leaves it untouched. Scaling the absolute
     /// transform instead would collapse masked-out bones to the origin.
+    ///
+    /// Out-of-range indices use [`weight`](Self::weight), so a mask shorter or
+    /// longer than the pose never panics: missing entries default to no-op.
     pub fn apply(&self, pose: &mut Pose, reference: &Pose) {
         let n = pose.locals.len().min(reference.locals.len());
         for i in 0..n {
-            let w = self.weights[i];
+            let w = self.weight(i);
             if w >= 1.0 {
                 continue;
             }
@@ -326,5 +398,123 @@ mod tests {
         let pose = Pose::from_clip(&clip.sample(0.25, 0));
         assert!((pose.morphs.get("FACIAL_JAW") - 0.25).abs() < 1e-6);
         assert_eq!(pose.bone_count(), 0);
+    }
+
+    #[test]
+    fn fully_masked_out_pose_keeps_reference_morphs() {
+        let mut pose = Pose::identity(1);
+        pose.morphs = MorphWeights::from_pairs([("POSEONLY", 1.0)]);
+        let mut reference = Pose::identity(1);
+        reference.morphs = MorphWeights::from_pairs([("REFONLY", 0.8)]);
+
+        BlendMask::filled(1, 0.0).apply(&mut pose, &reference);
+
+        assert_eq!(pose.morphs.get("REFONLY"), 0.8);
+        assert_eq!(pose.morphs.get("POSEONLY"), 0.0);
+    }
+
+    #[test]
+    fn pose_blend_clamps_factor_for_bones_and_morphs() {
+        let mut a = Pose::identity(1);
+        a.morphs = MorphWeights::from_pairs([("A", 0.0)]);
+        let mut b = Pose::identity(1);
+        b.locals[0].position = Vec3::new(10.0, 0.0, 0.0);
+        b.morphs = MorphWeights::from_pairs([("A", 1.0)]);
+
+        // Overshoot is clamped: both halves land exactly on `b`.
+        let over = pose_blend(&a, &b, 2.0);
+        assert_eq!(over.locals[0].position, Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(over.morphs.get("A"), 1.0);
+
+        // Undershoot is clamped to `a`.
+        let under = pose_blend(&a, &b, -0.5);
+        assert_eq!(under.locals[0].position, Vec3::ZERO);
+        assert_eq!(under.morphs.get("A"), 0.0);
+
+        // NaN collapses to 0 for both halves instead of poisoning one.
+        let nan = pose_blend(&a, &b, f32::NAN);
+        assert_eq!(nan.locals[0].position, Vec3::ZERO);
+        assert_eq!(nan.morphs.get("A"), 0.0);
+    }
+
+    #[test]
+    fn additive_weight_scales_bone_scale_and_saturates_morphs() {
+        let mut base = Pose::identity(1);
+        base.locals[0].scale = Vec3::new(2.0, 2.0, 2.0);
+        base.morphs = MorphWeights::from_pairs([("A", 0.2)]);
+        let mut layer = Pose::identity(1);
+        layer.locals[0].scale = Vec3::new(3.0, 3.0, 3.0);
+        layer.morphs = MorphWeights::from_pairs([("A", 0.6)]);
+
+        // Weight 0 is the identity overlay for scale and morphs alike.
+        let none = pose_additive(&base, &layer, 0.0);
+        assert_eq!(none.locals[0].scale, Vec3::new(2.0, 2.0, 2.0));
+        assert!((none.morphs.get("A") - 0.2).abs() < 1e-6);
+
+        // Half the delta.
+        let half = pose_additive(&base, &layer, 0.5);
+        assert_eq!(half.locals[0].scale, Vec3::new(4.0, 4.0, 4.0));
+        assert!((half.morphs.get("A") - 0.5).abs() < 1e-6);
+
+        // Finite weights above one extrapolate bones; morphs saturate at 1.
+        let over = pose_additive(&base, &layer, 2.0);
+        assert_eq!(over.locals[0].scale, Vec3::new(10.0, 10.0, 10.0));
+        assert_eq!(over.morphs.get("A"), 1.0);
+
+        // Non-finite weights are sanitised: NaN is the identity overlay.
+        let nan = pose_additive(&base, &layer, f32::NAN);
+        assert_eq!(nan.locals[0].scale, Vec3::new(2.0, 2.0, 2.0));
+        assert!((nan.morphs.get("A") - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blend_mask_sanitizes_nan_weights() {
+        let mask = BlendMask::filled(1, f32::NAN);
+        assert_eq!(mask.weight(0), 1.0);
+        assert_eq!(mask.morph_weight("UNKNOWN"), 1.0);
+
+        let mut mask = BlendMask::all(1);
+        mask.set_weight(0, f32::NAN);
+        mask.set_morph_weight("FACIAL_X", f32::NAN);
+        assert_eq!(mask.weight(0), 1.0);
+        assert_eq!(mask.morph_weight("FACIAL_X"), 1.0);
+
+        // Applying it must leave bones and morphs untouched, not poison them.
+        let mut pose = Pose::identity(1);
+        pose.locals[0].position = Vec3::new(3.0, 4.0, 5.0);
+        pose.morphs = MorphWeights::from_pairs([("FACIAL_X", 0.5)]);
+        let before = pose.locals.clone();
+        mask.apply(&mut pose, &Pose::identity(1));
+        assert_eq!(pose.locals, before);
+        assert_eq!(pose.morphs.get("FACIAL_X"), 0.5);
+    }
+
+    #[test]
+    fn blend_mask_size_mismatches_do_not_panic() {
+        // A mask shorter than the pose: missing bones are no-ops.
+        let mut pose = Pose::identity(3);
+        for (i, local) in pose.locals.iter_mut().enumerate() {
+            local.position = Vec3::new(i as f32 + 1.0, 0.0, 0.0);
+        }
+        let before = pose.locals.clone();
+        BlendMask::all(1).apply(&mut pose, &Pose::identity(3));
+        assert_eq!(pose.locals, before);
+
+        // `filled` applies its value to bones beyond the stored weights too.
+        let mut pose = Pose::identity(3);
+        for local in &mut pose.locals {
+            local.position = Vec3::new(1.0, 0.0, 0.0);
+        }
+        BlendMask::filled(1, 0.0).apply(&mut pose, &Pose::identity(3));
+        assert_eq!(pose.locals[2].position, Vec3::ZERO);
+
+        // A mask longer than the pose is harmless.
+        BlendMask::all(8).apply(&mut Pose::identity(2), &Pose::identity(2));
+
+        // An out-of-range subtree bone yields a no-op mask instead of panicking.
+        let mut skeleton = Skeleton::new();
+        skeleton.add_root("root");
+        let mask = BlendMask::from_subtree(&skeleton, 99, 1);
+        assert_eq!(mask.weight(0), 1.0);
     }
 }

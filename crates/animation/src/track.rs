@@ -50,21 +50,66 @@ impl<T: Default + Copy> Keyframe<T> {
 ///
 /// Searches the keys in place: sampling runs per bone per clip per frame, so
 /// materialising a separate time array here would allocate on the hot path.
+///
+/// Total for every `f32`: NaN resolves to the last key (+ and − NaN alike),
+/// and duplicate timestamps resolve to the last key at or before `time`.
+/// Construction de-duplicates; duplicates can only appear if callers push
+/// into the public `keys` field directly.
 fn find_segment<T>(keys: &[Keyframe<T>], time: f32) -> Option<usize> {
     if keys.is_empty() {
         return None;
     }
-    if time <= keys[0].time {
-        return Some(0);
+    if time.is_nan() {
+        return Some(keys.len() - 1);
     }
-    let last = keys.len() - 1;
-    if time >= keys[last].time {
-        return Some(last);
+    let after = keys.partition_point(|k| k.time <= time);
+    Some(after.saturating_sub(1))
+}
+
+/// Sorts keys by time and collapses duplicate timestamps, keeping the last
+/// key authored for each time.
+///
+/// Every track type shares this one rule: for a repeated timestamp the last
+/// key wins, both in [`with_keys`](ScalarTrack::with_keys) input order and in
+/// [`add`](ScalarTrack::add) call order.
+fn sort_and_dedup<T>(keys: &mut Vec<Keyframe<T>>) {
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    keys.dedup_by(|later, earlier| {
+        if later.time == earlier.time {
+            // `dedup_by` drops `later`; move its value into the kept slot so
+            // the last authored key wins.
+            std::mem::swap(earlier, later);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Inserts a key at its sorted position, replacing any key at the same time.
+fn insert_key<T>(keys: &mut Vec<Keyframe<T>>, key: Keyframe<T>) {
+    keys.retain(|k| k.time != key.time);
+    let pos = keys
+        .partition_point(|k| k.time.total_cmp(&key.time).is_lt());
+    keys.insert(pos, key);
+}
+
+/// Non-finite cubic tangents are treated as zero so they cannot poison a
+/// segment (including its endpoints via `0 * NaN`).
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
     }
-    match keys.binary_search_by(|k| k.time.total_cmp(&time)) {
-        Ok(i) => Some(i),
-        Err(i) => Some(i - 1),
-    }
+}
+
+fn finite_vec3(value: Vec3) -> Vec3 {
+    Vec3::new(
+        finite_or_zero(value.x),
+        finite_or_zero(value.y),
+        finite_or_zero(value.z),
+    )
 }
 
 /// Cubic Hermite basis evaluation: given endpoint values `p0`/`p1` and
@@ -114,18 +159,17 @@ impl ScalarTrack {
         }
     }
 
+    /// Replaces the keys, sorting them and keeping the last key for any
+    /// duplicated timestamp.
     pub fn with_keys(mut self, keys: Vec<Keyframe<f32>>) -> Self {
         self.keys = keys;
-        self.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        sort_and_dedup(&mut self.keys);
         self
     }
 
+    /// Inserts a key, replacing any existing key at the same time.
     pub fn add(&mut self, key: Keyframe<f32>) {
-        let pos = self
-            .keys
-            .binary_search_by(|k| k.time.total_cmp(&key.time))
-            .unwrap_or_else(|i| i);
-        self.keys.insert(pos, key);
+        insert_key(&mut self.keys, key);
     }
 
     pub fn duration(&self) -> f32 {
@@ -140,6 +184,7 @@ impl ScalarTrack {
         self.keys.is_empty()
     }
 
+    /// Samples at `time`; an empty track yields `0.0`.
     pub fn sample(&self, time: f32) -> f32 {
         sample_scalar(&self.keys, self.interpolation, time)
     }
@@ -162,8 +207,22 @@ fn sample_scalar(keys: &[Keyframe<f32>], interpolation: Interpolation, time: f32
         Interpolation::Step => a.value,
         Interpolation::Linear => a.value + (b.value - a.value) * t,
         Interpolation::Cubic => {
+            // Exact endpoints must return the key value: the Hermite basis is
+            // zero for both tangents there, but `0 * NaN`/`0 * inf` is NaN.
+            if t == 0.0 {
+                return a.value;
+            }
+            if t == 1.0 {
+                return b.value;
+            }
             let span = b.time - a.time;
-            hermite(a.value, b.value, a.out_tangent * span, b.in_tangent * span, t)
+            hermite(
+                a.value,
+                b.value,
+                finite_or_zero(a.out_tangent) * span,
+                finite_or_zero(b.in_tangent) * span,
+                t,
+            )
         }
     }
 }
@@ -195,18 +254,17 @@ impl MorphTrack {
         Self::new(target, Interpolation::Step).with_keys(vec![Keyframe::new(0.0, value)])
     }
 
+    /// Replaces the keys, sorting them and keeping the last key for any
+    /// duplicated timestamp.
     pub fn with_keys(mut self, keys: Vec<Keyframe<f32>>) -> Self {
         self.keys = keys;
-        self.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        sort_and_dedup(&mut self.keys);
         self
     }
 
+    /// Inserts a key, replacing any existing key at the same time.
     pub fn add(&mut self, key: Keyframe<f32>) {
-        let pos = self
-            .keys
-            .binary_search_by(|k| k.time.total_cmp(&key.time))
-            .unwrap_or_else(|i| i);
-        self.keys.insert(pos, key);
+        insert_key(&mut self.keys, key);
     }
 
     pub fn duration(&self) -> f32 {
@@ -222,7 +280,7 @@ impl MorphTrack {
     }
 
     /// Samples the weight, clamping to `0..=1` (cubic interpolation can
-    /// overshoot) and collapsing NaN to zero.
+    /// overshoot) and collapsing NaN to zero. An empty track yields `0.0`.
     pub fn sample(&self, time: f32) -> f32 {
         let value = sample_scalar(&self.keys, self.interpolation, time);
         if value.is_nan() {
@@ -250,14 +308,29 @@ impl VisemeTrack {
         }
     }
 
+    /// Replaces the phoneme tracks; a later track for the same phoneme wins.
     pub fn with_phonemes(mut self, phonemes: Vec<MorphTrack>) -> Self {
-        self.phonemes = phonemes;
+        for track in phonemes {
+            self.add_phoneme(track);
+        }
         self
     }
 
     /// Adds a phoneme weight track. Its `target` is the phoneme key.
+    ///
+    /// There is one track per phoneme: adding a second track for an existing
+    /// phoneme replaces the first, matching how a later clip morph channel
+    /// wins for the same target.
     pub fn add_phoneme(&mut self, track: MorphTrack) {
-        self.phonemes.push(track);
+        if let Some(existing) = self
+            .phonemes
+            .iter_mut()
+            .find(|existing| existing.target == track.target)
+        {
+            *existing = track;
+        } else {
+            self.phonemes.push(track);
+        }
     }
 
     pub fn duration(&self) -> f32 {
@@ -269,17 +342,15 @@ impl VisemeTrack {
 
     /// Resolves every phoneme track at `time` into morph-target weights.
     ///
-    /// Unmapped phonemes are ignored. Contributions to the same target are
-    /// summed and clamped to `0..=1`.
+    /// Unmapped phonemes are ignored. Mapped phonemes always create their
+    /// target entry, even at weight zero, so presence matches clip morph
+    /// channels. Contributions to the same target are summed and clamped to
+    /// `0..=1`.
     pub fn sample(&self, time: f32) -> MorphWeights {
         let mut weights = MorphWeights::new();
         for track in &self.phonemes {
-            let weight = track.sample(time);
-            if weight == 0.0 {
-                continue;
-            }
             if let Some(target) = self.visemes.target(&track.target) {
-                weights.add(target, weight);
+                weights.add(target, track.sample(time));
             }
         }
         weights
@@ -306,24 +377,24 @@ impl VectorTrack {
         Self::new(Interpolation::Step).with_keys(vec![Keyframe::new(0.0, value)])
     }
 
+    /// Replaces the keys, sorting them and keeping the last key for any
+    /// duplicated timestamp.
     pub fn with_keys(mut self, keys: Vec<Keyframe<Vec3>>) -> Self {
         self.keys = keys;
-        self.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        sort_and_dedup(&mut self.keys);
         self
     }
 
+    /// Inserts a key, replacing any existing key at the same time.
     pub fn add(&mut self, key: Keyframe<Vec3>) {
-        let pos = self
-            .keys
-            .binary_search_by(|k| k.time.total_cmp(&key.time))
-            .unwrap_or_else(|i| i);
-        self.keys.insert(pos, key);
+        insert_key(&mut self.keys, key);
     }
 
     pub fn duration(&self) -> f32 {
         self.keys.last().map(|k| k.time).unwrap_or(0.0)
     }
 
+    /// Samples at `time`; an empty track yields `Vec3::ZERO`.
     pub fn sample(&self, time: f32) -> Vec3 {
         let i = match find_segment(&self.keys, time) {
             Some(i) => i,
@@ -340,8 +411,20 @@ impl VectorTrack {
             Interpolation::Step => a.value,
             Interpolation::Linear => a.value.lerp(&b.value, t),
             Interpolation::Cubic => {
+                if t == 0.0 {
+                    return a.value;
+                }
+                if t == 1.0 {
+                    return b.value;
+                }
                 let span = b.time - a.time;
-                hermite_vec3(a.value, b.value, a.out_tangent * span, b.in_tangent * span, t)
+                hermite_vec3(
+                    a.value,
+                    b.value,
+                    finite_vec3(a.out_tangent) * span,
+                    finite_vec3(b.in_tangent) * span,
+                    t,
+                )
             }
         }
     }
@@ -367,24 +450,24 @@ impl QuaternionTrack {
         Self::new(Interpolation::Step).with_keys(vec![Keyframe::new(0.0, value)])
     }
 
+    /// Replaces the keys, sorting them and keeping the last key for any
+    /// duplicated timestamp.
     pub fn with_keys(mut self, keys: Vec<Keyframe<Quat>>) -> Self {
         self.keys = keys;
-        self.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        sort_and_dedup(&mut self.keys);
         self
     }
 
+    /// Inserts a key, replacing any existing key at the same time.
     pub fn add(&mut self, key: Keyframe<Quat>) {
-        let pos = self
-            .keys
-            .binary_search_by(|k| k.time.total_cmp(&key.time))
-            .unwrap_or_else(|i| i);
-        self.keys.insert(pos, key);
+        insert_key(&mut self.keys, key);
     }
 
     pub fn duration(&self) -> f32 {
         self.keys.last().map(|k| k.time).unwrap_or(0.0)
     }
 
+    /// Samples at `time`; an empty track yields `Quat::IDENTITY`.
     pub fn sample(&self, time: f32) -> Quat {
         let i = match find_segment(&self.keys, time) {
             Some(i) => i,
@@ -438,11 +521,20 @@ impl TransformTrack {
             .max(self.scale.duration())
     }
 
+    /// Samples translation, rotation and scale.
+    ///
+    /// An empty scale sub-track means "unauthored" and yields `Vec3::ONE`
+    /// (identity) rather than `Vec3::ZERO`, which would flatten the bone.
     pub fn sample(&self, time: f32) -> Transform {
+        let scale = if self.scale.keys.is_empty() {
+            Vec3::ONE
+        } else {
+            self.scale.sample(time)
+        };
         Transform::new(
             self.translation.sample(time),
             self.rotation.sample(time),
-            self.scale.sample(time),
+            scale,
         )
     }
 }
@@ -450,6 +542,138 @@ impl TransformTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracks_are_total_for_nan_times() {
+        let scalar = ScalarTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, 0.0),
+            Keyframe::new(1.0, 10.0),
+        ]);
+        let vector = VectorTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, Vec3::ZERO),
+            Keyframe::new(1.0, Vec3::new(3.0, 0.0, 0.0)),
+        ]);
+        let last_quat = Quat::from_axis_angle(Vec3::UP, 1.0);
+        let quaternion = QuaternionTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, Quat::IDENTITY),
+            Keyframe::new(1.0, last_quat),
+        ]);
+        let morph = MorphTrack::new("FACIAL_X", Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, 0.0),
+            Keyframe::new(1.0, 0.75),
+        ]);
+
+        for time in [f32::NAN, -f32::NAN] {
+            // Both NaN signs resolve to the last key instead of panicking.
+            assert_eq!(scalar.sample(time), 10.0);
+            assert_eq!(vector.sample(time), Vec3::new(3.0, 0.0, 0.0));
+            assert!(quaternion.sample(time).dot(&last_quat).abs() > 0.9999);
+            assert_eq!(morph.sample(time), 0.75);
+        }
+    }
+
+    #[test]
+    fn duplicate_key_times_resolve_last_wins() {
+        // with_keys: the last key in input order wins for a repeated time.
+        let linear = ScalarTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(1.0, 10.0),
+            Keyframe::new(1.0, 20.0),
+            Keyframe::new(1.0, 30.0),
+            Keyframe::new(0.0, 0.0),
+            Keyframe::new(2.0, 40.0),
+        ]);
+        assert_eq!(linear.keys.len(), 3, "duplicate timestamps are collapsed");
+        assert!((linear.sample(0.999) - 30.0 * 0.999).abs() < 1e-4);
+        assert_eq!(linear.sample(1.0), 30.0);
+
+        // Step mode follows the same rule.
+        let step = ScalarTrack::new(Interpolation::Step).with_keys(vec![
+            Keyframe::new(1.0, 10.0),
+            Keyframe::new(1.0, 30.0),
+        ]);
+        assert_eq!(step.keys.len(), 1);
+        assert_eq!(step.sample(1.0), 30.0);
+
+        // add(): a later insertion replaces the earlier key, so both
+        // construction paths agree.
+        let mut added = ScalarTrack::new(Interpolation::Linear);
+        added.add(Keyframe::new(1.0, 10.0));
+        added.add(Keyframe::new(1.0, 20.0));
+        added.add(Keyframe::new(1.0, 30.0));
+        assert_eq!(added.keys.len(), 1);
+        assert_eq!(added.sample(1.0), 30.0);
+
+        // -0.0 and +0.0 are the same time: the later key wins.
+        let signed = ScalarTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(-0.0, 10.0),
+            Keyframe::new(0.0, 20.0),
+            Keyframe::new(1.0, 30.0),
+        ]);
+        assert_eq!(signed.keys.len(), 2);
+        assert_eq!(signed.sample(0.0), 20.0);
+        assert_eq!(signed.sample(-0.0), 20.0);
+    }
+
+    #[test]
+    fn cubic_tracks_ignore_non_finite_tangents() {
+        let scalar = ScalarTrack::new(Interpolation::Cubic).with_keys(vec![
+            Keyframe::new(0.0, 0.0).with_tangents(0.0, f32::NAN),
+            Keyframe::new(1.0, 1.0).with_tangents(f32::INFINITY, 0.0),
+        ]);
+        assert_eq!(scalar.sample(0.0), 0.0);
+        assert_eq!(scalar.sample(1.0), 1.0);
+        assert!(scalar.sample(0.5).is_finite());
+
+        let morph = MorphTrack::new("FACIAL_X", Interpolation::Cubic).with_keys(vec![
+            Keyframe::new(0.0, 0.0).with_tangents(0.0, f32::NEG_INFINITY),
+            Keyframe::new(1.0, 1.0).with_tangents(f32::NAN, 0.0),
+        ]);
+        assert_eq!(morph.sample(0.0), 0.0);
+        assert_eq!(morph.sample(1.0), 1.0);
+        assert!(morph.sample(0.5).is_finite());
+
+        let vector = VectorTrack::new(Interpolation::Cubic).with_keys(vec![
+            Keyframe::new(0.0, Vec3::ZERO).with_tangents(Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0)),
+            Keyframe::new(1.0, Vec3::new(1.0, 0.0, 0.0))
+                .with_tangents(Vec3::new(f32::INFINITY, 0.0, 0.0), Vec3::ZERO),
+        ]);
+        assert_eq!(vector.sample(0.0), Vec3::ZERO);
+        assert_eq!(vector.sample(1.0), Vec3::new(1.0, 0.0, 0.0));
+        let mid = vector.sample(0.5);
+        assert!(mid.x.is_finite() && mid.y.is_finite() && mid.z.is_finite());
+    }
+
+    #[test]
+    fn transform_track_treats_empty_scale_as_identity() {
+        let mut track = TransformTrack::new(Interpolation::Linear);
+        track.scale = VectorTrack::new(Interpolation::Linear);
+        assert_eq!(track.sample(0.0).scale, Vec3::ONE);
+    }
+
+    #[test]
+    fn viseme_track_keeps_mapped_zero_weights_and_replaces_duplicates() {
+        let map = VisemeMap::from_pairs([("AA", "FACIAL_MOUTH_AA")]);
+
+        // Duplicate phoneme tracks replace rather than double-count.
+        let mut track = VisemeTrack::new(map.clone());
+        track.add_phoneme(MorphTrack::constant("AA", 0.4));
+        track.add_phoneme(MorphTrack::constant("AA", 0.4));
+        assert_eq!(track.phonemes.len(), 1);
+        let weights = track.sample(0.0);
+        assert!(weights.contains("FACIAL_MOUTH_AA"));
+        assert_eq!(weights.get("FACIAL_MOUTH_AA"), 0.4);
+
+        // A mapped phoneme at weight zero still creates its target entry.
+        let zero = VisemeTrack::new(map).with_phonemes(vec![MorphTrack::constant("AA", 0.0)]);
+        let weights = zero.sample(0.0);
+        assert!(weights.contains("FACIAL_MOUTH_AA"));
+        assert_eq!(weights.get("FACIAL_MOUTH_AA"), 0.0);
+
+        // Unmapped phonemes still vanish.
+        let unmapped =
+            VisemeTrack::new(VisemeMap::new()).with_phonemes(vec![MorphTrack::constant("OH", 0.5)]);
+        assert!(unmapped.sample(0.0).is_empty());
+    }
 
     #[test]
     fn scalar_and_morph_tracks_share_sampling() {

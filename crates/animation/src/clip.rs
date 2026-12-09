@@ -108,23 +108,42 @@ impl AnimationClip {
     }
 
     /// Maps a raw playback time into the clip's time domain, honouring the
-    /// wrap mode. Returns the effective time to sample at.
+    /// wrap mode. Returns the effective time to sample at, always in
+    /// `0..=duration` for a usable duration.
+    ///
+    /// Degenerate inputs are sanitised: a non-finite, zero or negative
+    /// duration has no time domain and maps to `0`; a NaN time or speed maps
+    /// to `0`; infinite times map to the end for [`WrapMode::Once`] and to
+    /// `0` for the wrapping modes. Ping-pong handles negative times by
+    /// bouncing (`rem_euclid`) rather than mirroring below zero.
     pub fn map_time(&self, time: f32) -> f32 {
         let d = self.duration;
-        if d <= 0.0 {
+        if !d.is_finite() || d <= 0.0 {
             return 0.0;
         }
         let t = time * self.speed;
+        if t.is_nan() {
+            return 0.0;
+        }
         match self.wrap_mode {
             WrapMode::Once => t.clamp(0.0, d),
-            WrapMode::Loop => ((t % d) + d) % d,
+            WrapMode::Loop => {
+                if !t.is_finite() {
+                    return 0.0;
+                }
+                ((t % d) + d) % d
+            }
             WrapMode::PingPong => {
-                let cycle = (t % (2.0 * d)) / d;
-                // 0..1 forward, 1..2 backward.
-                if cycle <= 1.0 {
-                    cycle * d
+                if !t.is_finite() {
+                    return 0.0;
+                }
+                // Work in f64 so `2 * d` cannot overflow for huge durations.
+                let d = d as f64;
+                let m = (t as f64).rem_euclid(2.0 * d);
+                if m <= d {
+                    m as f32
                 } else {
-                    (2.0 - cycle) * d
+                    (2.0 * d - m) as f32
                 }
             }
         }
@@ -298,5 +317,73 @@ mod tests {
         assert_eq!(long[0].position, Vec3::new(2.0, 0.0, 0.0));
         assert_eq!(long[2], sentinel);
         assert_eq!(long[3], sentinel);
+    }
+
+    #[test]
+    fn ping_pong_bounces_negative_times() {
+        let mut clip = AnimationClip::new("pp");
+        clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 2.0));
+        clip.wrap_mode = WrapMode::PingPong;
+
+        // Duration 2 -> 4-second cycle, mirrored on the way back.
+        for (time, expected) in [(-0.5, 0.5), (-1.0, 1.0), (-2.0, 2.0), (-3.0, 1.0), (-5.0, 1.0)] {
+            assert!(
+                (clip.map_time(time) - expected).abs() < 1e-5,
+                "t={time}: got {}, want {expected}",
+                clip.map_time(time)
+            );
+        }
+        assert!((clip.map_time(5.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn map_time_sanitizes_non_finite_inputs() {
+        let mut clip = AnimationClip::new("sanitize");
+        clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 2.0));
+
+        for mode in [WrapMode::Once, WrapMode::Loop, WrapMode::PingPong] {
+            clip.wrap_mode = mode;
+            for time in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mapped = clip.map_time(time);
+                assert!(mapped.is_finite(), "{mode:?} at {time} mapped to {mapped}");
+                assert!((0.0..=clip.duration).contains(&mapped), "{mode:?} at {time}");
+            }
+            for speed in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                clip.speed = speed;
+                assert!(clip.map_time(1.0).is_finite(), "{mode:?} speed {speed}");
+            }
+            clip.speed = 1.0;
+        }
+
+        // A non-finite duration has no time domain: always the first frame.
+        for duration in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            clip.duration = duration;
+            for mode in [WrapMode::Once, WrapMode::Loop, WrapMode::PingPong] {
+                clip.wrap_mode = mode;
+                assert_eq!(clip.map_time(1.0), 0.0, "{mode:?} duration {duration}");
+            }
+        }
+    }
+
+    #[test]
+    fn clip_samples_non_finite_times_without_panicking() {
+        let mut clip = AnimationClip::new("inf");
+        clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 1.0));
+        clip.add_morph_channel(
+            MorphTrack::new("FACIAL_X", Interpolation::Linear).with_keys(vec![
+                Keyframe::new(0.0, 0.0),
+                Keyframe::new(1.0, 0.5),
+            ]),
+        );
+
+        for mode in [WrapMode::Once, WrapMode::Loop, WrapMode::PingPong] {
+            clip.wrap_mode = mode;
+            for time in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN] {
+                let sample = clip.sample(time, 1);
+                assert!(sample.normalized_time.is_finite(), "{mode:?} at {time}");
+                assert!((0.0..=1.0).contains(&sample.normalized_time));
+                assert!(sample.morphs.get("FACIAL_X").is_finite());
+            }
+        }
     }
 }
