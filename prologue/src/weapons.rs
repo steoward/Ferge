@@ -6,11 +6,13 @@
 //!
 //! Feel is layered on top of the raw numbers:
 //! - [`Recoil`] is a deterministic spring-damper fed by a per-shot impulse, so
-//!   aim punch recovers smoothly instead of snapping back.
+//!   aim punch recovers smoothly instead of snapping back. It is integrated in
+//!   closed form, so the result depends on elapsed time, not on tick size.
 //! - Bloom grows while the trigger is down and decays over time, widening the
-//!   cone between shots while the first shot keeps full base accuracy.
-//! - [`WeaponEvent`] turns shots and impacts into a small enum the mission and
-//!   FX layer can consume without knowing about the weapon internals.
+//!   cone between shots. Only the first shot from a fully settled weapon (bloom
+//!   exactly zero) keeps full base accuracy.
+//! - [`WeaponEvent`] turns shots, reloads and (via [`Weapon::record_hit`]) hits
+//!   into a small enum the mission and FX layer can consume.
 
 use ow_math::Vec3;
 
@@ -132,13 +134,29 @@ impl WeaponSpec {
 
     /// Damage after distance falloff: full damage up close, then a linear
     /// drop to 45% at maximum range.
+    ///
+    /// Hostile values are contained: non-finite damage returns zero, an
+    /// unusable range disables falloff, and a non-finite distance counts as
+    /// point blank.
     pub fn damage_at(&self, distance: f32) -> f32 {
-        let d = distance.max(0.0);
-        let start = self.range * 0.4;
-        if d <= start || self.range <= start {
+        if !self.damage.is_finite() {
+            return 0.0;
+        }
+        let range = if self.range.is_finite() && self.range > 0.0 {
+            self.range
+        } else {
+            return self.damage;
+        };
+        let d = if distance.is_finite() {
+            distance.max(0.0)
+        } else {
+            0.0
+        };
+        let start = range * 0.4;
+        if d <= start {
             return self.damage;
         }
-        let t = ((d - start) / (self.range - start)).clamp(0.0, 1.0);
+        let t = ((d - start) / (range - start)).clamp(0.0, 1.0);
         self.damage * (1.0 - 0.55 * t)
     }
 }
@@ -172,35 +190,52 @@ impl Recoil {
     pub const STIFFNESS: f32 = 170.0;
     /// Damping (rad/s per rad).
     pub const DAMPING: f32 = 19.0;
-    /// Largest integration step; keeps the spring stable on long frames.
-    const MAX_STEP: f32 = 1.0 / 30.0;
+    /// Largest frame time integrated in one call. Recovery is exponential, so
+    /// anything past this is already at rest; clamping keeps a clock jump or a
+    /// hostile `dt` from producing absurd angles or non-finite intermediates.
+    const MAX_DT: f32 = 0.25;
 
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Adds one shot's angular impulse (radians per second).
+    ///
+    /// Non-finite or non-positive components are ignored, and the horizontal
+    /// alternation only advances when a yaw impulse is actually applied, so a
+    /// zero-yaw kick cannot desync the deterministic pattern.
     pub fn kick(&mut self, pitch: f32, yaw: f32) {
-        self.pitch_vel += pitch.max(0.0);
-        self.swing = -self.swing;
-        self.yaw_vel += yaw.max(0.0) * self.swing;
+        if pitch.is_finite() && pitch > 0.0 {
+            self.pitch_vel += pitch;
+        }
+        if yaw.is_finite() && yaw > 0.0 {
+            self.swing = -self.swing;
+            self.yaw_vel += yaw * self.swing;
+        }
     }
 
     /// Advances the spring-damper recovery.
+    ///
+    /// The underdamped solution is integrated in closed form, so the result is
+    /// independent of how elapsed time is split into ticks. `dt` is sanitized:
+    /// non-finite input is ignored and large frames are clamped, so the cost is
+    /// O(1) no matter what the caller passes.
     pub fn tick(&mut self, dt: f32) {
-        let mut left = dt.max(0.0);
-        while left > 1e-6 {
-            let step = left.min(Self::MAX_STEP);
-            left -= step;
-
-            let pitch_accel = -Self::STIFFNESS * self.pitch - Self::DAMPING * self.pitch_vel;
-            self.pitch_vel += pitch_accel * step;
-            self.pitch += self.pitch_vel * step;
-
-            let yaw_accel = -Self::STIFFNESS * self.yaw - Self::DAMPING * self.yaw_vel;
-            self.yaw_vel += yaw_accel * step;
-            self.yaw += self.yaw_vel * step;
+        if !dt.is_finite() {
+            return;
         }
+        let dt = dt.clamp(0.0, Self::MAX_DT);
+        if dt <= 0.0 {
+            return;
+        }
+        let alpha = Self::DAMPING * 0.5;
+        let omega_d = (Self::STIFFNESS - alpha * alpha).max(0.0).sqrt();
+        if omega_d <= 0.0 {
+            return;
+        }
+        integrate_axis(&mut self.pitch, &mut self.pitch_vel, dt, alpha, omega_d);
+        integrate_axis(&mut self.yaw, &mut self.yaw_vel, dt, alpha, omega_d);
+
         // Snap tiny residuals so a long session never accumulates drift.
         if self.pitch.abs() < 1e-5 && self.pitch_vel.abs() < 1e-4 {
             self.pitch = 0.0;
@@ -214,8 +249,30 @@ impl Recoil {
 
     /// Whether the spring has fully settled back to the rest pose.
     pub fn is_settled(&self) -> bool {
-        self.pitch == 0.0 && self.yaw == 0.0
+        self.pitch.abs() < 1e-5
+            && self.yaw.abs() < 1e-5
+            && self.pitch_vel.abs() < 1e-4
+            && self.yaw_vel.abs() < 1e-4
     }
+}
+
+/// Exact solution of `x'' + 2·alpha·x' + omega²·x = 0` over `dt` (underdamped).
+///
+/// Position and velocity are updated together from the same closed form, which
+/// makes the integration partition-independent and unconditionally stable.
+fn integrate_axis(pos: &mut f32, vel: &mut f32, dt: f32, alpha: f32, omega_d: f32) {
+    let x0 = *pos;
+    let v0 = *vel;
+    if !x0.is_finite() || !v0.is_finite() {
+        // A poisoned spring resets to rest instead of staying NaN forever.
+        *pos = 0.0;
+        *vel = 0.0;
+        return;
+    }
+    let decay = (-alpha * dt).exp();
+    let (sin, cos) = (omega_d * dt).sin_cos();
+    *pos = decay * (x0 * cos + ((v0 + alpha * x0) / omega_d) * sin);
+    *vel = decay * (v0 * cos - ((Recoil::STIFFNESS * x0 + alpha * v0) / omega_d) * sin);
 }
 
 impl Default for Recoil {
@@ -290,9 +347,9 @@ pub struct Weapon {
     pub kind: WeaponKind,
     pub in_magazine: u32,
     pub reserve: u32,
-    /// Time accumulated toward the next shot. At most one interval is stored
-    /// while idle; the remainder after each shot is kept so sustained fire
-    /// matches the exact RPM.
+    /// Time accumulated toward the next shot. While the trigger is held the
+    /// full debt is carried so a long frame is paid back over later shots;
+    /// once released, at most one interval is banked.
     fire_accum: f32,
     reload_left: f32,
     /// Bloom from sustained fire, 0..1.
@@ -303,14 +360,20 @@ pub struct Weapon {
     pub mode: FireMode,
     /// Trigger state last frame, used for semi-auto edge detection.
     trigger_latch: bool,
+    /// One press made while the weapon could not fire yet, spent when ready.
+    queued_press: bool,
+    /// Whether a dry click was already reported for this trigger hold.
+    dry_reported: bool,
     events: Vec<WeaponEvent>,
+    /// Events evicted from the bounded queue since construction.
+    events_dropped: u32,
     pub shots_fired: u32,
     pub shots_hit: u32,
 }
 
 impl Weapon {
-    /// Upper bound on queued events, so a session that never drains the queue
-    /// cannot grow it without limit.
+    /// Upper bound on queued events. When full, the oldest event is dropped and
+    /// [`Self::events_dropped`] is incremented; the newest events are kept.
     const MAX_QUEUED_EVENTS: usize = 32;
 
     pub fn new(kind: WeaponKind) -> Self {
@@ -325,7 +388,10 @@ impl Weapon {
             recoil: Recoil::new(),
             mode: kind.default_fire_mode(),
             trigger_latch: false,
+            queued_press: false,
+            dry_reported: false,
             events: Vec::new(),
+            events_dropped: 0,
             shots_fired: 0,
             shots_hit: 0,
         }
@@ -367,13 +433,19 @@ impl Weapon {
     }
 
     pub fn tick(&mut self, dt: f32) {
-        let dt = dt.max(0.0);
-        // Keep at most one interval of stored credit while idle, then add the
-        // frame time. The overshoot past the interval survives the shot in
-        // `consume_shot`, which is what keeps sustained fire at the exact RPM.
+        // A non-finite frame time is a broken clock, not an instruction to
+        // jump the simulation forward.
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let interval = self.fire_interval();
-        self.fire_accum = self.fire_accum.min(interval) + dt;
-        self.bloom = (self.bloom - dt * self.kind.bloom_decay()).max(0.0);
+        self.fire_accum += dt;
+        // While the trigger is held, keep every bit of accumulated time so a
+        // hitch is paid back over the following shots. Once released, bank at
+        // most one shot so idling cannot turn into a burst.
+        if !self.trigger_latch {
+            self.fire_accum = self.fire_accum.min(interval);
+        }
+        let bloom = if self.bloom.is_finite() { self.bloom } else { 0.0 };
+        self.bloom = (bloom - dt * self.kind.bloom_decay()).max(0.0);
         self.recoil.tick(dt);
         if self.reload_left > 0.0 {
             self.reload_left -= dt;
@@ -395,11 +467,15 @@ impl Weapon {
             return None;
         }
         self.in_magazine -= 1;
-        self.fire_accum = (self.fire_accum - self.fire_interval()).max(0.0);
-        // Spread is sampled before the shot's bloom is added: the first shot
-        // out of a settled weapon is exactly base accuracy.
+        // The subtraction is deliberately not clamped: a slightly negative
+        // remainder is debt the next shot has to earn back, which keeps the
+        // long-run rate exact.
+        self.fire_accum -= self.fire_interval();
+        // Spread is sampled before the shot's bloom is added: a shot from a
+        // settled weapon (bloom exactly zero) is exactly base accuracy.
         let spread = self.current_spread(aiming);
-        self.bloom = (self.bloom + self.kind.bloom_per_shot()).min(1.0);
+        let bloom = if self.bloom.is_finite() { self.bloom } else { 0.0 };
+        self.bloom = (bloom + self.kind.bloom_per_shot()).min(1.0);
         self.shots_fired += 1;
         let (pitch, yaw) = self.kind.recoil_impulse();
         self.recoil.kick(pitch, yaw);
@@ -412,21 +488,51 @@ impl Weapon {
 
     /// Fires respecting the selected [`FireMode`]. `trigger` is the held state:
     /// semi-auto needs a fresh press, automatic keeps firing while held.
+    ///
+    /// One press is buffered: a semi-auto press made while the weapon is on
+    /// cooldown or reloading fires as soon as it is ready. A failed attempt
+    /// only emits [`WeaponEvent::DryFire`] when the magazine is empty and there
+    /// is no reserve, at most once per trigger hold; an empty weapon with
+    /// reserve starts a reload instead.
     pub fn try_fire(&mut self, aiming: bool, trigger: bool) -> Option<f32> {
         let pressed = trigger && !self.trigger_latch;
+        self.trigger_latch = trigger;
+        if pressed {
+            self.queued_press = true;
+        }
+        if !trigger {
+            self.dry_reported = false;
+        }
         let wants = match self.mode {
-            FireMode::Semi => pressed,
+            FireMode::Semi => self.queued_press,
             FireMode::Auto => trigger,
         };
-        self.trigger_latch = trigger;
+        if self.mode == FireMode::Auto && !trigger {
+            // Auto is hold-to-fire: a buffered tap must not fire on release.
+            self.queued_press = false;
+        }
         if !wants {
             return None;
         }
-        let shot = self.consume_shot(aiming);
-        if shot.is_none() && pressed {
-            self.push_event(WeaponEvent::DryFire);
+        if let Some(shot) = self.consume_shot(aiming) {
+            self.queued_press = false;
+            self.dry_reported = false;
+            return Some(shot);
         }
-        shot
+        if self.in_magazine == 0 {
+            if self.reserve > 0 {
+                // Keep the buffered press: it fires when the reload completes.
+                self.begin_reload();
+            } else {
+                if !self.dry_reported {
+                    self.push_event(WeaponEvent::DryFire);
+                    self.dry_reported = true;
+                }
+                self.queued_press = false;
+            }
+        }
+        // Cooldown or reload: the buffered press survives until it can fire.
+        None
     }
 
     /// Instantaneous recoil magnitudes derived from bloom. Kept for callers
@@ -456,7 +562,11 @@ impl Weapon {
     /// Current cone half-angle including bloom, clamped to the weapon cap.
     pub fn current_spread(&self, aiming: bool) -> f32 {
         let base = self.first_shot_spread(aiming);
-        let bloom = self.bloom.clamp(0.0, 1.0);
+        let bloom = if self.bloom.is_finite() {
+            self.bloom.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mult = 1.0 + bloom * (self.kind.max_bloom_mult() - 1.0);
         (base * mult).min(base * self.kind.max_bloom_mult())
     }
@@ -466,14 +576,32 @@ impl Weapon {
         &self.events
     }
 
+    /// Events evicted by the bounded queue since construction. A non-zero
+    /// value means a consumer is draining too slowly and lost the oldest
+    /// events; the newest are always kept.
+    pub fn events_dropped(&self) -> u32 {
+        self.events_dropped
+    }
+
     /// Removes and returns the queued events.
     pub fn take_events(&mut self) -> Vec<WeaponEvent> {
         std::mem::take(&mut self.events)
     }
 
+    /// Queues the event for a resolved [`Hit`], so the same stream carries
+    /// muzzle flashes and impacts. A clean miss (`None`) queues nothing.
+    pub fn record_hit(&mut self, hit: Option<Hit>) {
+        if let Some(hit) = hit {
+            self.push_event(hit.event());
+        }
+    }
+
     fn push_event(&mut self, event: WeaponEvent) {
         if self.events.len() >= Self::MAX_QUEUED_EVENTS {
+            // Drop-oldest overflow policy: keep the newest events and make the
+            // loss observable through `events_dropped`.
             self.events.remove(0);
+            self.events_dropped = self.events_dropped.saturating_add(1);
         }
         self.events.push(event);
     }
@@ -500,6 +628,10 @@ pub trait Damageable {
 
 /// Legacy shot summary. Kept for existing callers; [`hitscan`] returns the
 /// richer typed [`Hit`].
+///
+/// Note: [`fire`] deliberately keeps the pre-merge damage model (full damage,
+/// no distance falloff). Use [`hitscan`] when falloff is wanted; migrating
+/// silently changes long-range damage by up to 55%.
 #[derive(Clone, Copy, Debug)]
 pub struct ShotOutcome {
     pub end: Vec3,
@@ -518,6 +650,36 @@ struct NearestHit {
     headshot: bool,
 }
 
+fn is_finite_vec(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Validates a shot ray and normalizes its direction.
+///
+/// The direction is normalized so `range` is always in metres regardless of
+/// what the caller passes; non-finite components, a zero direction or an
+/// unusable range reject the shot outright.
+fn sanitized_ray(origin: Vec3, dir: Vec3, range: f32) -> Option<(Vec3, f32)> {
+    if !is_finite_vec(origin) || !is_finite_vec(dir) || !range.is_finite() || range <= 0.0 {
+        return None;
+    }
+    let len = dir.length();
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    Some((dir / len, range))
+}
+
+/// End point for a shot that resolved nothing, without ever producing a
+/// non-finite tracer.
+fn miss_end(origin: Vec3, dir: Vec3, range: f32) -> Vec3 {
+    match sanitized_ray(origin, dir, range) {
+        Some((dir, range)) => origin + dir * range,
+        None if is_finite_vec(origin) => origin,
+        None => Vec3::ZERO,
+    }
+}
+
 /// Ray against level colliders plus every live actor capsule, keeping only
 /// the nearest hit. Actors behind a wall are never considered.
 fn nearest_hit(
@@ -527,6 +689,7 @@ fn nearest_hit(
     max_range: f32,
     targets: &[(Vec3, f32, f32, bool)],
 ) -> Option<NearestHit> {
+    let (dir, max_range) = sanitized_ray(origin, dir, max_range)?;
     let world_hit = raycast_level(level, origin, dir, max_range);
     let world_t = world_hit.map(|h| h.t).unwrap_or(max_range);
     let mut best = world_hit.map(|h| NearestHit {
@@ -538,7 +701,13 @@ fn nearest_hit(
     });
 
     for (i, (feet, radius, height, alive)) in targets.iter().enumerate() {
-        if !*alive {
+        if !*alive
+            || !is_finite_vec(*feet)
+            || !radius.is_finite()
+            || !height.is_finite()
+            || *radius <= 0.0
+            || *height <= 0.0
+        {
             continue;
         }
         if let Some(t) = ray_capsule(origin, dir, *feet, *radius, *height, world_t) {
@@ -559,17 +728,34 @@ fn nearest_hit(
     best
 }
 
-/// Outward normal of a capsule at `point`, falling back to the reverse ray
-/// direction for degenerate (axis-aligned) hits.
+/// Outward normal of a capsule at `point`.
+///
+/// Side hits use the radial direction and cap hits the axis direction. A hit
+/// exactly on the axis (point-blank exits) still resolves outward instead of
+/// pointing back into the capsule.
 fn capsule_normal(point: Vec3, feet: Vec3, radius: f32, height: f32, dir: Vec3) -> Vec3 {
     let bottom = feet.y + radius;
     let top = (feet.y + height - radius).max(bottom);
     let axis = Vec3::new(feet.x, point.y.clamp(bottom, top), feet.z);
     let n = point - axis;
-    if n.length() > 1e-4 {
-        n.normalize()
+    let eps = (radius.abs() * 1e-3).max(1e-6);
+    if n.length() > eps {
+        return n.normalize();
+    }
+    if point.y > top {
+        return Vec3::UP;
+    }
+    if point.y < bottom {
+        return Vec3::DOWN;
+    }
+    let radial = Vec3::new(point.x - feet.x, 0.0, point.z - feet.z);
+    if radial.length() > eps {
+        radial.normalize()
+    } else if dir.length_squared() > 1e-12 {
+        // Last resort: face the shooter, assuming the ray came from outside.
+        -dir.normalize()
     } else {
-        -dir
+        Vec3::UP
     }
 }
 
@@ -577,6 +763,10 @@ fn capsule_normal(point: Vec3, feet: Vec3, radius: f32, height: f32, dir: Vec3) 
 ///
 /// `targets` is indexed so the caller can apply damage itself; this function
 /// only reports what was hit and where the tracer should end.
+///
+/// This is the legacy path: damage is full at any distance (no falloff), see
+/// [`hitscan`] for the falloff-aware variant. Unusable rays (non-finite or zero
+/// direction, invalid range) resolve as a clean miss.
 pub fn fire(
     level: &Level,
     origin: Vec3,
@@ -590,14 +780,14 @@ pub fn fire(
             hit_actor: hit.actor,
             headshot: hit.headshot,
             damage: if hit.actor.is_some() {
-                spec.damage * if hit.headshot { spec.headshot_mult } else { 1.0 }
+                shot_damage(spec, hit.headshot)
             } else {
                 0.0
             },
             hit_world: hit.actor.is_none(),
         },
         None => ShotOutcome {
-            end: origin + dir * spec.range,
+            end: miss_end(origin, dir, spec.range),
             hit_actor: None,
             headshot: false,
             damage: 0.0,
@@ -606,11 +796,30 @@ pub fn fire(
     }
 }
 
+/// Damage for a resolved actor hit, with hostile spec values contained.
+fn shot_damage(spec: &WeaponSpec, headshot: bool) -> f32 {
+    let mult = if headshot {
+        if spec.headshot_mult.is_finite() {
+            spec.headshot_mult.max(0.0)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let damage = spec.damage * mult;
+    if damage.is_finite() {
+        damage.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Resolves one hitscan shot into a typed [`Hit`] with distance falloff.
 ///
 /// Only the nearest hit is returned. `damage` is non-zero only for actor hits
 /// and already includes falloff and the headshot multiplier, so the caller can
-/// apply it exactly once.
+/// apply it exactly once. Unusable rays resolve to `None`.
 pub fn hitscan(
     level: &Level,
     origin: Vec3,
@@ -622,7 +831,21 @@ pub fn hitscan(
     let damage = match hit.actor {
         Some(_) => {
             let falloff = spec.damage_at(hit.distance);
-            falloff * if hit.headshot { spec.headshot_mult } else { 1.0 }
+            let mult = if hit.headshot {
+                if spec.headshot_mult.is_finite() {
+                    spec.headshot_mult.max(0.0)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let damage = falloff * mult;
+            if damage.is_finite() {
+                damage.max(0.0)
+            } else {
+                0.0
+            }
         }
         None => 0.0,
     };
@@ -637,8 +860,14 @@ pub fn hitscan(
 }
 
 /// Builds a direction inside a cone around `forward`.
+///
+/// A non-finite or non-positive `spread` returns `forward` unchanged, and a
+/// non-finite `forward` returns the zero vector.
 pub fn spread_dir(forward: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
-    if spread <= 0.0 {
+    if !is_finite_vec(forward) {
+        return Vec3::ZERO;
+    }
+    if !spread.is_finite() || spread <= 0.0 {
         return forward;
     }
     let up = if forward.y.abs() > 0.95 { Vec3::RIGHT } else { Vec3::UP };
@@ -971,5 +1200,354 @@ mod tests {
         let reload = w.spec().reload_time;
         w.tick(reload + 0.01);
         assert!(w.take_events().contains(&WeaponEvent::ReloadFinished));
+    }
+
+    // -- QA regressions ----------------------------------------------------
+
+    fn dry_fires(w: &mut Weapon) -> usize {
+        w.take_events()
+            .iter()
+            .filter(|e| **e == WeaponEvent::DryFire)
+            .count()
+    }
+
+    #[test]
+    fn recoil_tick_terminates_for_hostile_dt() {
+        let mut r = Recoil::new();
+        r.kick(0.42, 0.14);
+        for dt in [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            1e6,
+            f32::NAN,
+            -1.0,
+            0.0,
+        ] {
+            r.tick(dt);
+            assert!(r.pitch.is_finite() && r.yaw.is_finite());
+            assert!(r.pitch_vel.is_finite() && r.yaw_vel.is_finite());
+        }
+        // A finite but absurd frame is clamped, not stepped through.
+        r.kick(0.42, 0.14);
+        r.tick(1e30);
+        assert!(r.pitch.is_finite() && r.yaw.is_finite());
+
+        // The same hostile frame time must not poison the weapon tick.
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.tick(f32::INFINITY);
+        w.tick(f32::NAN);
+        assert!(w.can_fire(), "a broken clock should not consume the ready shot");
+        assert!(w.recoil_offset().0.is_finite());
+    }
+
+    #[test]
+    fn recoil_integration_is_partition_independent() {
+        let sample = |dt: f32| {
+            let mut r = Recoil::new();
+            r.kick(0.42, 0.14);
+            let steps = (0.1 / dt).round() as u32;
+            for _ in 0..steps {
+                r.tick(dt);
+            }
+            (r.pitch, r.yaw)
+        };
+        let reference = sample(0.1);
+        for dt in [1.0 / 30.0, 1.0 / 60.0, 1.0 / 120.0, 1.0 / 240.0] {
+            let got = sample(dt);
+            assert!(
+                (got.0 - reference.0).abs() < 1e-5,
+                "pitch depends on the tick partition at dt={dt}: {} vs {}",
+                got.0,
+                reference.0
+            );
+            assert!(
+                (got.1 - reference.1).abs() < 1e-5,
+                "yaw depends on the tick partition at dt={dt}: {} vs {}",
+                got.1,
+                reference.1
+            );
+        }
+    }
+
+    #[test]
+    fn large_dt_frames_carry_fire_debt() {
+        let count = |frame: f32| {
+            let mut w = Weapon::new(WeaponKind::Rifle);
+            w.in_magazine = 10_000;
+            w.reserve = 0;
+            let mut shots = if w.try_fire(false, true).is_some() { 1 } else { 0 };
+            let frames = (3.5 / frame).round() as u32;
+            for _ in 0..frames {
+                w.tick(frame);
+                while w.try_fire(false, true).is_some() {
+                    shots += 1;
+                }
+            }
+            shots
+        };
+        let reference = count(1.0 / 240.0);
+        assert_eq!(reference, 37, "3.5 s at carbine RPM is 37 shots");
+        for frame in [1.0 / 60.0, 1.0 / 30.0, 0.25, 0.5] {
+            assert_eq!(
+                count(frame),
+                reference,
+                "a frame of {frame} s must not discard fire time"
+            );
+        }
+    }
+
+    #[test]
+    fn fire_debt_survives_until_spent() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.in_magazine = 10_000;
+        w.reserve = 0;
+        let interval = w.fire_interval();
+        assert!(w.try_fire(false, true).is_some(), "initial ready shot");
+        w.tick(0.25);
+        assert!(w.try_fire(false, true).is_some());
+        assert!(
+            w.fire_accum > interval,
+            "leftover debt should be kept, got {}",
+            w.fire_accum
+        );
+        let debt = w.fire_accum;
+        w.tick(0.0);
+        assert!(
+            w.fire_accum >= debt,
+            "a held tick must not discard carried debt"
+        );
+        assert!(w.try_fire(false, false).is_none());
+        w.tick(0.0);
+        assert!(
+            w.fire_accum <= interval + 1e-6,
+            "releasing the trigger clamps the bank"
+        );
+    }
+
+    #[test]
+    fn semi_press_during_reload_is_buffered() {
+        let mut w = Weapon::new(WeaponKind::Pistol);
+        assert!(w.try_fire(false, true).is_some());
+        assert!(w.try_fire(false, false).is_none());
+        w.begin_reload();
+        let interval = w.fire_interval();
+        w.tick(interval);
+        assert!(w.try_fire(false, true).is_none(), "reload still blocks");
+        let reload = w.spec().reload_time;
+        w.tick(reload);
+        assert!(
+            w.try_fire(false, true).is_some(),
+            "the buffered press fires once the reload completes"
+        );
+    }
+
+    #[test]
+    fn semi_press_during_cooldown_is_buffered() {
+        let mut w = Weapon::new(WeaponKind::Pistol);
+        assert!(w.try_fire(false, true).is_some());
+        assert!(w.try_fire(false, false).is_none());
+        assert!(w.try_fire(false, true).is_none(), "cooldown blocks the shot");
+        assert!(
+            !w.take_events().contains(&WeaponEvent::DryFire),
+            "a cooldown wait is not a dry fire"
+        );
+        let interval = w.fire_interval();
+        w.tick(interval);
+        assert!(
+            w.try_fire(false, true).is_some(),
+            "the buffered press fires after the cooldown"
+        );
+    }
+
+    #[test]
+    fn auto_held_through_empty_reloads_and_keeps_firing() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.in_magazine = 1;
+        assert!(w.try_fire(false, true).is_some(), "last round");
+        assert!(w.is_reloading(), "an empty magazine auto-reloads when reserve lasts");
+        let reload = w.spec().reload_time;
+        w.tick(reload);
+        assert!(
+            w.try_fire(false, true).is_some(),
+            "held auto resumes after the reload"
+        );
+    }
+
+    #[test]
+    fn empty_auto_attempt_reloads_when_reserve_remains() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.in_magazine = 0;
+        let interval = w.fire_interval();
+        w.tick(interval);
+        assert!(w.try_fire(false, true).is_none());
+        assert!(w.is_reloading(), "held auto starts the reload");
+    }
+
+    #[test]
+    fn dry_fire_only_when_empty_and_once_per_hold() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.in_magazine = 0;
+        w.reserve = 0;
+        let interval = w.fire_interval();
+        w.tick(interval);
+        assert!(w.try_fire(false, true).is_none());
+        assert_eq!(dry_fires(&mut w), 1);
+        w.tick(interval);
+        assert!(w.try_fire(false, true).is_none());
+        assert_eq!(dry_fires(&mut w), 0, "holding must not click every frame");
+        assert!(w.try_fire(false, false).is_none());
+        assert!(w.try_fire(false, true).is_none());
+        assert_eq!(dry_fires(&mut w), 1, "a new press clicks again");
+    }
+
+    #[test]
+    fn hostile_inputs_are_sanitized() {
+        let level = test_level(Vec::new());
+        let targets = [(Vec3::new(0.0, 0.0, 2.0), 0.35, 1.8, true)];
+        let mut spec = WeaponKind::Rifle.spec();
+        let origin = Vec3::new(0.0, 1.0, 0.0);
+        let forward = Vec3::new(0.0, 0.0, 1.0);
+
+        // Zero and non-finite directions are a miss, not a spurious t=0 hit.
+        assert!(hitscan(&level, origin, Vec3::ZERO, &spec, &targets).is_none());
+        assert!(hitscan(&level, origin, Vec3::new(f32::NAN, 0.0, 0.0), &spec, &targets).is_none());
+        let miss = fire(&level, origin, Vec3::ZERO, &spec, &targets);
+        assert!(miss.hit_actor.is_none());
+        assert!(miss.end.x.is_finite() && miss.end.y.is_finite() && miss.end.z.is_finite());
+
+        // Non-unit directions are normalized, so range stays in metres.
+        let unit = hitscan(&level, origin, forward, &spec, &targets).expect("unit hit");
+        let doubled = hitscan(&level, origin, forward * 2.0, &spec, &targets).expect("doubled hit");
+        assert!((unit.distance - doubled.distance).abs() < 1e-4);
+
+        // Invalid range means the shot cannot resolve.
+        spec.range = f32::INFINITY;
+        assert!(hitscan(&level, origin, forward, &spec, &targets).is_none());
+        spec.range = -5.0;
+        assert!(hitscan(&level, origin, forward, &spec, &targets).is_none());
+
+        // Non-finite or negative damage is contained to zero.
+        spec.range = 140.0;
+        spec.damage = f32::NAN;
+        let hit = hitscan(&level, origin, forward, &spec, &targets).expect("hit");
+        assert_eq!(hit.damage, 0.0);
+        spec.damage = -10.0;
+        let hit = hitscan(&level, origin, forward, &spec, &targets).expect("hit");
+        assert_eq!(hit.damage, 0.0);
+
+        // Hostile bloom cannot widen the cone to NaN.
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.bloom = f32::NAN;
+        assert!(w.current_spread(false).is_finite());
+
+        // Non-finite spread falls back to the forward direction.
+        let mut rng = Rng::default();
+        assert_eq!(spread_dir(forward, f32::NAN, &mut rng), forward);
+    }
+
+    #[test]
+    fn capsule_normal_points_outward_on_degenerate_hits() {
+        let feet = Vec3::ZERO;
+        let (radius, height) = (0.35, 1.8);
+
+        // On-axis point past the top segment: the normal must point up.
+        let n = capsule_normal(Vec3::new(0.0, height, 0.0), feet, radius, height, Vec3::UP);
+        assert!(n.y > 0.9, "top pole should face up, got {n:?}");
+
+        // On-axis point below the bottom segment: the normal must point down.
+        let n = capsule_normal(Vec3::new(0.0, 0.0, 0.0), feet, radius, height, Vec3::DOWN);
+        assert!(n.y < -0.9, "bottom pole should face down, got {n:?}");
+
+        // Mid-axis fallback faces the shooter instead of into the capsule.
+        let n = capsule_normal(Vec3::new(0.0, 0.9, 0.0), feet, radius, height, Vec3::UP);
+        assert!(n.y < -0.9, "mid-axis fallback should reverse the ray, got {n:?}");
+
+        // A legitimate side hit on a hair-thin capsule still resolves radially.
+        let n = capsule_normal(Vec3::new(0.001, 0.9, 0.0), feet, 1e-4, height, Vec3::UP);
+        assert!(n.x > 0.9, "thin capsule should use the radial normal, got {n:?}");
+    }
+
+    #[test]
+    fn event_queue_drops_oldest_and_counts_drops() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        let total = Weapon::MAX_QUEUED_EVENTS + 8;
+        for actor in 0..total {
+            w.record_hit(Some(Hit {
+                actor: Some(actor),
+                point: Vec3::new(actor as f32, 1.0, 0.0),
+                normal: Vec3::UP,
+                distance: actor as f32,
+                headshot: false,
+                damage: 1.0,
+            }));
+        }
+        assert_eq!(w.events().len(), Weapon::MAX_QUEUED_EVENTS);
+        assert_eq!(w.events_dropped(), 8);
+        let events = w.take_events();
+        assert!(
+            matches!(events.first(), Some(WeaponEvent::ActorHit { actor: 8, .. })),
+            "the oldest events are the ones dropped"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(WeaponEvent::ActorHit { actor: 39, .. })
+        ));
+        assert!(w.take_events().is_empty());
+    }
+
+    #[test]
+    fn recoil_settle_requires_zero_velocity() {
+        let mut r = Recoil::new();
+        r.pitch = 0.0;
+        r.pitch_vel = 1.0;
+        assert!(!r.is_settled(), "a moving spring is not settled");
+        r.tick(1.0 / 60.0);
+        assert!(r.pitch > 0.0, "the spring should start moving");
+    }
+
+    #[test]
+    fn zero_yaw_kick_does_not_consume_alternation() {
+        let mut r = Recoil::new();
+        r.kick(0.2, 0.0);
+        r.kick(0.2, 0.0);
+        r.kick(0.0, 0.1);
+        r.tick(1.0 / 240.0);
+        assert!(
+            r.yaw < 0.0,
+            "the first real yaw kick should use the initial swing side, got {}",
+            r.yaw
+        );
+    }
+
+    #[test]
+    fn first_shot_accuracy_only_from_zero_bloom() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        assert_eq!(w.bloom, 0.0);
+        assert!((w.current_spread(false) - w.first_shot_spread(false)).abs() < 1e-6);
+        assert!(w.consume_shot(false).is_some());
+        w.tick(0.05);
+        assert!(w.bloom > 0.0);
+        assert!(
+            w.current_spread(false) > w.first_shot_spread(false),
+            "residual bloom widens the next tap"
+        );
+    }
+
+    #[test]
+    fn legacy_fire_keeps_full_damage_while_hitscan_falls_off() {
+        let level = test_level(Vec::new());
+        let spec = WeaponKind::Rifle.spec();
+        let origin = Vec3::new(0.0, 1.0, 0.0);
+        let dir = Vec3::new(0.0, 0.0, 1.0);
+        let targets = [(Vec3::new(0.0, 0.0, 120.0), 0.35, 1.8, true)];
+        let legacy = fire(&level, origin, dir, &spec, &targets);
+        let hit = hitscan(&level, origin, dir, &spec, &targets).expect("actor hit");
+        assert_eq!(legacy.hit_actor, Some(0));
+        assert!(
+            (legacy.damage - spec.damage).abs() < 1e-6,
+            "fire() has no falloff by contract"
+        );
+        assert!(hit.damage < legacy.damage, "hitscan() applies falloff");
     }
 }
