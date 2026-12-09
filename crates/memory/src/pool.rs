@@ -27,7 +27,7 @@ impl<T> Pool<T> {
         Self {
             items: Vec::with_capacity(capacity),
             generations: Vec::with_capacity(capacity),
-            free_list: Vec::new(),
+            free_list: Vec::with_capacity(capacity),
             _phantom: PhantomData,
         }
     }
@@ -83,8 +83,15 @@ impl<T> Pool<T> {
         }
         let item = self.items[index].take();
         if item.is_some() {
-            self.generations[index] += 1;
-            self.free_list.push(handle.index);
+            // A slot whose generation counter is exhausted is retired instead of
+            // wrapping around: reuse after a wrap would let stale handles alias
+            // brand-new items (ABA).
+            if let Some(next_generation) = self.generations[index].checked_add(1) {
+                self.generations[index] = next_generation;
+                self.free_list.push(handle.index);
+            } else {
+                self.generations[index] = u32::MAX;
+            }
         }
         item
     }
@@ -109,15 +116,176 @@ impl<T> Pool<T> {
         self.items.iter_mut().filter_map(|i| i.as_mut())
     }
 
+    /// Removes every item while keeping the slot table (and therefore the
+    /// generation counters) alive, so handles handed out before the clear can
+    /// never resolve to items inserted afterwards.
     pub fn clear(&mut self) {
-        self.items.clear();
-        self.generations.clear();
+        for index in 0..self.items.len() {
+            if self.items[index].take().is_some() {
+                if let Some(next_generation) = self.generations[index].checked_add(1) {
+                    self.generations[index] = next_generation;
+                }
+            }
+        }
         self.free_list.clear();
+        // Push in reverse so the pop order hands out the lowest slot first.
+        for index in (0..self.items.len()).rev() {
+            if self.generations[index] != u32::MAX {
+                self.free_list.push(index as u32);
+            }
+        }
     }
 }
 
 impl<T> Default for Pool<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_rng::Lcg;
+
+    #[test]
+    fn insert_get_remove_reuses_slot_with_new_generation() {
+        let mut pool = Pool::new();
+        let a = pool.insert("a");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.get(a), Some(&"a"));
+
+        assert_eq!(pool.remove(a), Some("a"));
+        assert_eq!(pool.remove(a), None);
+        assert!(pool.get(a).is_none());
+
+        let b = pool.insert("b");
+        assert_eq!(b.index, a.index);
+        assert_eq!(b.generation, a.generation + 1);
+        assert!(pool.get(a).is_none());
+        assert_eq!(pool.get(b), Some(&"b"));
+    }
+
+    #[test]
+    fn get_mut_mutates_in_place() {
+        let mut pool = Pool::new();
+        let handle = pool.insert(10u32);
+        *pool.get_mut(handle).unwrap() += 5;
+        assert_eq!(pool.get(handle), Some(&15));
+    }
+
+    #[test]
+    fn out_of_range_and_forged_handles_are_rejected() {
+        let mut pool = Pool::new();
+        let handle = pool.insert(1u32);
+        assert!(pool.get(PoolHandle { index: 99, generation: 0 }).is_none());
+        assert!(pool
+            .get(PoolHandle {
+                index: handle.index,
+                generation: handle.generation.wrapping_add(1),
+            })
+            .is_none());
+        assert!(pool
+            .get_mut(PoolHandle {
+                index: handle.index,
+                generation: handle.generation.wrapping_add(1),
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn clear_invalidates_old_handles_permanently() {
+        let mut pool = Pool::new();
+        let a = pool.insert(1u32);
+        let b = pool.insert(2u32);
+        pool.clear();
+        assert!(pool.is_empty());
+        assert_eq!(pool.len(), 0);
+        assert!(pool.get(a).is_none());
+        assert!(pool.get(b).is_none());
+
+        let c = pool.insert(3u32);
+        // The slot may be recycled, but never with the old generation.
+        assert_eq!(c.index, 0);
+        assert_ne!(c.generation, a.generation);
+        assert!(pool.get(a).is_none());
+        assert!(pool.get(b).is_none());
+        assert_eq!(pool.get(c), Some(&3));
+    }
+
+    #[test]
+    fn iter_skips_free_slots_and_iter_mut_visits_every_live_item() {
+        let mut pool = Pool::new();
+        let a = pool.insert(1u32);
+        let _b = pool.insert(2u32);
+        let c = pool.insert(3u32);
+        pool.remove(a);
+        pool.remove(c);
+
+        let values: Vec<u32> = pool.iter().copied().collect();
+        assert_eq!(values, vec![2]);
+
+        for value in pool.iter_mut() {
+            *value *= 10;
+        }
+        assert_eq!(pool.iter().copied().collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[test]
+    fn with_capacity_and_capacity_reporting() {
+        let mut pool: Pool<u32> = Pool::with_capacity(16);
+        assert!(pool.capacity() >= 16);
+        assert!(pool.is_empty());
+        let handle = pool.insert(1);
+        assert_eq!(pool.get(handle), Some(&1));
+    }
+
+    #[test]
+    fn randomized_operations_match_a_model() {
+        let mut pool: Pool<u32> = Pool::new();
+        let mut rng = Lcg::new(0x5EED);
+        let mut live: Vec<(PoolHandle, u32)> = Vec::new();
+        let mut next_value = 0u32;
+
+        for _ in 0..4000 {
+            match rng.below(100) {
+                0..=49 => {
+                    let value = next_value;
+                    next_value += 1;
+                    let handle = pool.insert(value);
+                    assert_eq!(pool.get(handle), Some(&value));
+                    live.push((handle, value));
+                }
+                50..=89 if !live.is_empty() => {
+                    let index = rng.below(live.len() as u32) as usize;
+                    let (handle, value) = live.swap_remove(index);
+                    assert_eq!(pool.remove(handle), Some(value));
+                    assert_eq!(pool.remove(handle), None);
+                    assert!(pool.get(handle).is_none());
+                }
+                90..=94 => {
+                    if let Some(&(handle, _)) = live.first() {
+                        let forged = PoolHandle {
+                            index: handle.index,
+                            generation: handle.generation.wrapping_add(1),
+                        };
+                        assert!(pool.get(forged).is_none());
+                    }
+                }
+                _ => {
+                    pool.clear();
+                    for (handle, _) in live.drain(..) {
+                        assert!(pool.get(handle).is_none());
+                    }
+                }
+            }
+
+            assert_eq!(pool.len(), live.len());
+            let mut actual: Vec<u32> = pool.iter().copied().collect();
+            let mut expected: Vec<u32> = live.iter().map(|&(_, value)| value).collect();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
     }
 }

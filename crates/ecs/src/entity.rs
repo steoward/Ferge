@@ -116,3 +116,94 @@ impl Default for EntityBuilder {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::{Health, Name};
+
+    #[test]
+    fn components_roundtrip_overwrite_and_remove() {
+        let entity = Entity::new(EntityId::new(1));
+        assert_eq!(entity.component_count(), 0);
+
+        entity.add_component(Health::new(50.0));
+        assert!(entity.has_component::<Health>());
+        assert_eq!(entity.get_component::<Health>().unwrap().max, 50.0);
+
+        // Same type replaces the previous value.
+        entity.add_component(Health::new(80.0));
+        assert_eq!(entity.component_count(), 1);
+        assert_eq!(entity.get_component::<Health>().unwrap().max, 80.0);
+
+        assert!(entity.remove_component::<Health>());
+        assert!(!entity.remove_component::<Health>());
+        assert!(!entity.has_component::<Health>());
+        assert_eq!(entity.component_count(), 0);
+    }
+
+    #[test]
+    fn with_component_variants_expose_borrows() {
+        let entity = Entity::new(EntityId::new(2));
+        entity.add_component(Name("hero".to_string()));
+
+        assert_eq!(
+            entity.with_component::<Name, _>(|name| name.0.clone()),
+            Some("hero".to_string())
+        );
+        entity.with_component_mut::<Name, _>(|name| name.0.push('!'));
+        assert_eq!(entity.get_component::<Name>().unwrap().0, "hero!");
+
+        // Missing components yield None.
+        assert_eq!(entity.with_component::<Health, _>(|h| h.max), None);
+        assert_eq!(entity.with_component_mut::<Health, _>(|h| h.max = 1.0), None);
+    }
+
+    #[test]
+    fn wrong_type_downcast_returns_none() {
+        let entity = Entity::new(EntityId::new(3));
+        entity.add_component(42u32);
+        assert!(entity.get_component::<i64>().is_none());
+        assert!(entity.get_component::<u32>().is_some());
+    }
+
+    #[test]
+    fn clones_share_the_component_store() {
+        let entity = Entity::new(EntityId::new(4));
+        let clone = entity.clone();
+        entity.add_component(Health::new(10.0));
+        assert_eq!(clone.get_component::<Health>().unwrap().max, 10.0);
+        assert!(Arc::ptr_eq(
+            &entity.component_store(),
+            &clone.component_store()
+        ));
+    }
+
+    #[test]
+    fn from_components_adopts_an_existing_store() {
+        let id = EntityId::new(5);
+        let store: ComponentStore = Arc::new(RwLock::new(HashMap::new()));
+        store
+            .write()
+            .insert(TypeId::of::<u32>(), Box::new(7u32));
+        let entity = Entity::from_components(id, Arc::clone(&store));
+        assert_eq!(entity.get_component::<u32>(), Some(7));
+        assert_eq!(entity.id, id);
+    }
+
+    #[test]
+    fn builder_collects_components_and_id() {
+        let id = EntityId { id: 9, generation: 3 };
+        let (built_id, components) = EntityBuilder::new()
+            .with_id(id)
+            .with_component(Health::new(1.0))
+            .with_component(Name("n".to_string()))
+            .build();
+        assert_eq!(built_id, id);
+        assert_eq!(components.len(), 2);
+
+        let (default_id, empty) = EntityBuilder::default().build();
+        assert_eq!(default_id, EntityId::new(0));
+        assert!(empty.is_empty());
+    }
+}

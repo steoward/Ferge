@@ -89,7 +89,6 @@ impl Engine {
             let dt = self.delta_time.read().clamp(0.001, 0.1);
             self.update(dt);
             self.render();
-            *self.frame_count.write() += 1;
             *self.elapsed_time.write() += dt;
         }
 
@@ -141,5 +140,70 @@ impl Engine {
         } else {
             0.0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::Event;
+    use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct Ping;
+
+    impl Event for Ping {
+        fn event_type(&self) -> &'static str {
+            "Ping"
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn lifecycle_and_frame_accounting() {
+        let engine = Engine::new(EngineConfig::default());
+        assert!(!engine.is_running());
+        assert_eq!(engine.get_frame_count(), 0);
+        assert_eq!(engine.get_fps(), 0.0);
+
+        assert!(engine.initialize());
+        assert!(engine.is_running());
+
+        engine.update(0.05);
+        assert_eq!(engine.get_frame_count(), 1);
+        assert_eq!(engine.get_delta_time(), 0.05);
+        assert!((engine.get_fps() - 20.0).abs() < 1e-6);
+
+        engine.shutdown();
+        assert!(!engine.is_running());
+    }
+
+    #[test]
+    fn update_dispatches_queued_events() {
+        let engine = Engine::new(EngineConfig::default());
+        let bus = engine.get_event_bus();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_listener = Arc::clone(&hits);
+        bus.subscribe(move |_| {
+            hits_for_listener.fetch_add(1, Ordering::SeqCst);
+        });
+
+        bus.emit(Ping);
+        assert_eq!(bus.pending_events(), 1);
+        engine.update(0.016);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(bus.pending_events(), 0);
+    }
+
+    #[test]
+    fn config_defaults_are_sane() {
+        let config = EngineConfig::default();
+        assert_eq!(config.window_width, 1920);
+        assert_eq!(config.window_height, 1080);
+        assert_eq!(config.log_level, LogLevel::Info);
     }
 }
