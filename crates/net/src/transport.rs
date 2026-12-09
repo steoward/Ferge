@@ -194,13 +194,33 @@ pub struct ReliableChannel {
     pacing_tokens: f64,
     /// Timestamp of the previous `poll_outgoing`, for the token refill.
     last_poll: f64,
+    /// Running byte total of the send queue (kept in sync with `queued`).
+    queued_byte_count: usize,
+    /// Running byte total of in-flight packets (kept in sync with `pending`).
+    pending_byte_count: usize,
+    /// Latched after pending data expires: the channel is dead and must be
+    /// discarded and recreated.
+    failed: bool,
     /// Last pressure or disconnect condition, drained with [`Self::take_error`].
     error: Option<TransportError>,
     stats: TransportStats,
 }
 
 impl ReliableChannel {
-    pub fn new(config: ReliableChannelConfig) -> Self {
+    /// Builds a channel, clamping degenerate configuration to values that can
+    /// still make progress.
+    pub fn new(mut config: ReliableChannelConfig) -> Self {
+        config.receive_window = config.receive_window.max(1);
+        config.max_outgoing_per_poll = config.max_outgoing_per_poll.max(1);
+        config.max_queued_datagrams = config.max_queued_datagrams.max(1);
+        config.max_pending_datagrams = config.max_pending_datagrams.max(1);
+        config.max_delivered = config.max_delivered.max(1);
+        config.max_datagrams_per_receive = config.max_datagrams_per_receive.max(1);
+        // A NaN or non-positive lifetime would never expire or expire
+        // instantly; fall back to the documented default.
+        if !config.max_pending_lifetime.is_finite() || config.max_pending_lifetime <= 0.0 {
+            config.max_pending_lifetime = ReliableChannelConfig::default().max_pending_lifetime;
+        }
         Self {
             config,
             next_sequence: 0,
@@ -221,6 +241,9 @@ impl ReliableChannel {
             recovery_point: 0,
             pacing_tokens: INITIAL_PACING_TOKENS,
             last_poll: 0.0,
+            queued_byte_count: 0,
+            pending_byte_count: 0,
+            failed: false,
             error: None,
             stats: TransportStats::default(),
         }
@@ -232,14 +255,23 @@ impl ReliableChannel {
 
     /// Queues a payload for reliable delivery.
     ///
-    /// Returns [`TransportError::QueueFull`] when the configured queued
-    /// datagram or byte bound is reached; the caller must drain with
-    /// [`Self::poll_outgoing`] before retrying.
+    /// Returns [`TransportError::PayloadTooLarge`] for a payload that can
+    /// never fit in flight ([`ReliableChannelConfig::max_pending_bytes`]) or
+    /// exceeds the datagram budget, and [`TransportError::QueueFull`] when the
+    /// configured queued datagram or byte bound is reached; the caller must
+    /// drain with [`Self::poll_outgoing`] before retrying. A channel that has
+    /// failed (see [`Self::take_error`]) refuses everything with
+    /// [`TransportError::PeerUnresponsive`].
     pub fn queue(&mut self, payload: Vec<u8>) -> Result<(), TransportError> {
-        if payload.len() > self.config.max_payload {
+        if self.failed {
+            return Err(TransportError::PeerUnresponsive);
+        }
+        if payload.len() > self.config.max_payload
+            || payload.len() > self.config.max_pending_bytes
+        {
             return Err(TransportError::PayloadTooLarge {
                 size: payload.len(),
-                max: self.config.max_payload,
+                max: self.config.max_payload.min(self.config.max_pending_bytes),
             });
         }
         if self.queued.len() >= self.config.max_queued_datagrams {
@@ -248,13 +280,13 @@ impl ReliableChannel {
                 max: self.config.max_queued_datagrams,
             });
         }
-        let queued_bytes = self.queued_bytes();
-        if queued_bytes + payload.len() > self.config.max_queued_bytes {
+        if self.queued_byte_count + payload.len() > self.config.max_queued_bytes {
             return Err(TransportError::QueueFull {
-                queued: queued_bytes,
+                queued: self.queued_byte_count,
                 max: self.config.max_queued_bytes,
             });
         }
+        self.queued_byte_count += payload.len();
         self.queued.push_back(payload);
         Ok(())
     }
@@ -266,12 +298,17 @@ impl ReliableChannel {
 
     /// Payload bytes waiting in the send queue.
     pub fn queued_bytes(&self) -> usize {
-        self.queued.iter().map(Vec::len).sum()
+        self.queued_byte_count
     }
 
     /// Unacknowledged payload bytes in flight.
     pub fn pending_bytes(&self) -> usize {
-        self.pending.values().map(|packet| packet.payload.len()).sum()
+        self.pending_byte_count
+    }
+
+    /// Whether the channel has failed and must be discarded and recreated.
+    pub fn is_failed(&self) -> bool {
+        self.failed
     }
 
     /// Last pressure or disconnect condition, if any. Taking it clears it.
@@ -329,6 +366,8 @@ impl ReliableChannel {
 
         // Drop in-flight datagrams that outlived the pending lifetime: an
         // unresponsive peer must not pin memory or wedge the channel forever.
+        // Expiry latches the channel dead: the dropped sequence is a permanent
+        // hole, so continuing to send would only buffer undeliverable data.
         let expired: Vec<u32> = self
             .pending
             .iter()
@@ -337,14 +376,25 @@ impl ReliableChannel {
             .collect();
         if !expired.is_empty() {
             for sequence in expired {
-                if self.pending.remove(&sequence).is_some() {
+                if self.remove_pending(sequence).is_some() {
                     self.stats.dropped += 1;
                 }
             }
             self.in_fast_recovery = false;
+            self.failed = true;
             if self.error.is_none() {
                 self.error = Some(TransportError::PeerUnresponsive);
             }
+        }
+
+        if self.failed {
+            // A failed channel only ever emits a final acknowledgement so the
+            // peer's own sends can still retire; no new payload is sent.
+            if self.ack_dirty {
+                self.ack_dirty = false;
+                return vec![self.datagram(self.next_sequence, &[])];
+            }
+            return Vec::new();
         }
 
         let budget = self.refill_pacing(now);
@@ -401,7 +451,7 @@ impl ReliableChannel {
                 }
             }
             if give_up {
-                self.pending.remove(&sequence);
+                self.remove_pending(sequence);
                 self.stats.dropped += 1;
                 continue;
             }
@@ -413,25 +463,26 @@ impl ReliableChannel {
 
         // New payloads, bounded by the pacing budget, the congestion window and
         // the configured in-flight caps.
-        let mut pending_bytes = self.pending_bytes();
         while sent < budget {
             if self.pending.len() as f64 >= self.cwnd {
                 break;
             }
             if self.pending.len() >= self.config.max_pending_datagrams
-                || pending_bytes >= self.config.max_pending_bytes
+                || self.pending_byte_count >= self.config.max_pending_bytes
             {
                 break;
             }
             let Some(payload) = self.queued.pop_front() else {
                 break;
             };
-            if pending_bytes + payload.len() > self.config.max_pending_bytes {
+            self.queued_byte_count -= payload.len();
+            if self.pending_byte_count + payload.len() > self.config.max_pending_bytes {
                 // No room in flight for this one: leave the queue intact.
+                self.queued_byte_count += payload.len();
                 self.queued.push_front(payload);
                 break;
             }
-            pending_bytes += payload.len();
+            self.pending_byte_count += payload.len();
             let sequence = self.next_sequence;
             self.next_sequence = self.next_sequence.wrapping_add(1);
             self.pending.insert(
@@ -519,15 +570,17 @@ impl ReliableChannel {
         let (header, payload) = decode_datagram(datagram)?;
         self.stats.received += 1;
 
+        // Process the ACK before validating the payload: an oversized payload
+        // must not discard the delivery progress its header reports.
+        if header.ack != NO_ACK {
+            self.process_ack(&header, now);
+        }
+
         if payload.len() > self.config.max_payload {
             return Err(TransportError::PayloadTooLarge {
                 size: payload.len(),
                 max: self.config.max_payload,
             });
-        }
-
-        if header.ack != NO_ACK {
-            self.process_ack(&header, now);
         }
 
         if !payload.is_empty() {
@@ -536,23 +589,27 @@ impl ReliableChannel {
             if sequence >= self.next_expected {
                 let window_end = self.next_expected.wrapping_add(self.config.receive_window as u32);
                 if sequence < window_end {
-                    if self.delivered.len() >= self.config.max_delivered {
-                        // The application is behind: refuse the datagram so the
-                        // sender retransmits instead of growing the queue.
-                        return Err(TransportError::DeliveredFull {
-                            delivered: self.delivered.len(),
-                            max: self.config.max_delivered,
-                        });
-                    }
                     match self.received.entry(sequence) {
                         std::collections::btree_map::Entry::Occupied(_) => {
+                            // A buffered duplicate needs no retransmission: ack
+                            // it even when the delivered queue is full.
                             self.stats.duplicates += 1;
+                            acknowledged = true;
                         }
                         std::collections::btree_map::Entry::Vacant(slot) => {
+                            if self.delivered.len() >= self.config.max_delivered {
+                                // The application is behind: refuse the datagram
+                                // so the sender retransmits instead of growing
+                                // the queue.
+                                return Err(TransportError::DeliveredFull {
+                                    delivered: self.delivered.len(),
+                                    max: self.config.max_delivered,
+                                });
+                            }
                             slot.insert(payload.to_vec());
+                            acknowledged = true;
                         }
                     }
-                    acknowledged = true;
                 }
                 // Outside the window: drop silently and do NOT ack, otherwise
                 // the sender would retire a packet we never buffered.
@@ -621,7 +678,7 @@ impl ReliableChannel {
         let acked_count = acked.len();
         let highest_acked = acked.iter().copied().max();
         for sequence in acked {
-            if let Some(packet) = self.pending.remove(&sequence) {
+            if let Some(packet) = self.remove_pending(sequence) {
                 self.stats.acked += 1;
                 // Karn: never sample RTT from a retransmitted packet.
                 if packet.attempts == 1
@@ -672,6 +729,13 @@ impl ReliableChannel {
                 self.srtt = Some(0.875 * srtt + 0.125 * rtt);
             }
         }
+    }
+
+    /// Removes an in-flight packet, keeping the running byte total exact.
+    fn remove_pending(&mut self, sequence: u32) -> Option<SentPacket> {
+        let packet = self.pending.remove(&sequence)?;
+        self.pending_byte_count -= packet.payload.len();
+        Some(packet)
     }
 
     fn advance_delivery(&mut self) {
@@ -823,6 +887,14 @@ impl UdpLink {
         &mut self.channel
     }
 
+    /// Last pressure or disconnect condition from the channel, if any.
+    ///
+    /// Callers should drain this after [`Self::poll`]: it reports queue
+    /// backpressure, delivered-queue pressure and peer-unresponsive failures.
+    pub fn take_error(&mut self) -> Option<TransportError> {
+        self.channel.take_error()
+    }
+
     pub fn take_delivered(&mut self) -> Vec<Vec<u8>> {
         self.channel.take_delivered()
     }
@@ -839,7 +911,8 @@ impl UdpLink {
 
     /// Drains the socket into the channel, ignoring datagrams from others.
     ///
-    /// At most `max_datagrams_per_receive` datagrams are processed per call;
+    /// At most `max_datagrams_per_receive` datagrams are read per call
+    /// (foreign datagrams count too, so a flood cannot spin one call forever);
     /// the rest stay in the socket buffer for the next call.
     pub fn receive(&mut self, now: f64) -> std::io::Result<usize> {
         let mut buffer = [0u8; 2048];
@@ -848,12 +921,12 @@ impl UdpLink {
         while count < limit {
             match self.endpoint.recv_from(&mut buffer) {
                 Ok((length, from)) => {
+                    count += 1;
                     if from != self.peer {
                         continue;
                     }
                     // A malformed datagram is dropped exactly like UDP would.
                     let _ = self.channel.receive(&buffer[..length], now);
-                    count += 1;
                 }
                 Err(error)
                     if matches!(
@@ -1062,6 +1135,9 @@ pub struct Loopback {
     pub client: ReliableChannel,
     pub server: ReliableChannel,
     pub link: SimulatedLink,
+    /// Transport errors collected by [`Loopback::step`], drained with
+    /// [`Loopback::take_errors`].
+    errors: Vec<(Direction, TransportError)>,
 }
 
 impl Loopback {
@@ -1074,6 +1150,7 @@ impl Loopback {
             client: ReliableChannel::new(channel.clone()),
             server: ReliableChannel::new(channel),
             link: SimulatedLink::new(link, seed),
+            errors: Vec::new(),
         }
     }
 
@@ -1093,11 +1170,25 @@ impl Loopback {
                 Direction::AtoB => self.server.receive(&bytes, now),
                 Direction::BtoA => self.client.receive(&bytes, now),
             };
-            if result.is_err() {
-                // A malformed datagram is dropped exactly like UDP would.
-                continue;
+            if let Err(error) = result {
+                // A malformed datagram is dropped exactly like UDP would, but
+                // pressure/disconnect errors are kept for the caller.
+                self.errors.push((direction, error));
             }
         }
+    }
+
+    /// Errors raised since the last call: datagrams the receiving channel
+    /// rejected plus any latched channel conditions (e.g. peer unresponsive).
+    pub fn take_errors(&mut self) -> Vec<(Direction, TransportError)> {
+        let mut out = std::mem::take(&mut self.errors);
+        if let Some(error) = self.client.take_error() {
+            out.push((Direction::AtoB, error));
+        }
+        if let Some(error) = self.server.take_error() {
+            out.push((Direction::BtoA, error));
+        }
+        out
     }
 }
 
@@ -1357,6 +1448,114 @@ mod tests {
     }
 
     #[test]
+    fn pending_expiry_latches_the_channel_dead() {
+        let mut channel = ReliableChannel::new(ReliableChannelConfig {
+            max_pending_lifetime: 1.0,
+            ..channel()
+        });
+        channel.queue(b"stuck".to_vec()).unwrap();
+        assert_eq!(channel.poll_outgoing(0.0).len(), 1);
+        assert!(channel.poll_outgoing(2.0).is_empty());
+
+        assert!(channel.is_failed());
+        assert_eq!(channel.pending_bytes(), 0, "accounting follows the drop");
+        assert_eq!(
+            channel.queue(b"more".to_vec()),
+            Err(TransportError::PeerUnresponsive)
+        );
+        // Even if the caller ignores the error, the channel stays quiet.
+        assert!(channel.poll_outgoing(3.0).is_empty());
+    }
+
+    #[test]
+    fn payloads_that_can_never_fit_in_flight_are_rejected_at_queue_time() {
+        let mut channel = ReliableChannel::new(ReliableChannelConfig {
+            max_pending_bytes: 2,
+            ..channel()
+        });
+        assert_eq!(
+            channel.queue(vec![0; 3]),
+            Err(TransportError::PayloadTooLarge { size: 3, max: 2 })
+        );
+        channel.queue(vec![0; 2]).unwrap();
+        assert_eq!(channel.poll_outgoing(0.0).len(), 1);
+    }
+
+    #[test]
+    fn byte_accounting_follows_queue_and_pending() {
+        let mut sender = ReliableChannel::new(channel());
+        let mut receiver = ReliableChannel::new(channel());
+        sender.queue(vec![0; 10]).unwrap();
+        assert_eq!(sender.queued_bytes(), 10);
+
+        let datagrams = sender.poll_outgoing(0.0);
+        assert_eq!(sender.queued_bytes(), 0);
+        assert_eq!(sender.pending_bytes(), 10);
+
+        receiver.receive(&datagrams[0], 0.01).unwrap();
+        let ack = receiver.poll_outgoing(0.01);
+        sender.receive(&ack[0], 0.02).unwrap();
+        assert_eq!(sender.pending_bytes(), 0);
+        assert_eq!(sender.pending_count(), 0);
+    }
+
+    #[test]
+    fn buffered_duplicates_are_acked_even_when_delivered_is_full() {
+        let mut sender = ReliableChannel::new(channel());
+        let mut receiver = ReliableChannel::new(ReliableChannelConfig {
+            max_delivered: 1,
+            ..channel()
+        });
+        sender.queue(vec![0]).unwrap();
+        sender.queue(vec![1]).unwrap();
+        let datagrams = sender.poll_outgoing(0.0);
+        assert_eq!(datagrams.len(), 2);
+
+        // Sequence 1 arrives first and is buffered out of order.
+        receiver.receive(&datagrams[1], 0.0).unwrap();
+        // Sequence 0 fills the single delivered slot.
+        receiver.receive(&datagrams[0], 0.0).unwrap();
+        assert_eq!(receiver.delivered_count(), 1);
+
+        // A retransmitted duplicate of the buffered packet is ACKed, not
+        // refused by the delivered cap.
+        receiver.receive(&datagrams[1], 0.0).unwrap();
+        assert_eq!(receiver.stats().duplicates, 1);
+        let ack = receiver.poll_outgoing(0.1);
+        let (header, _) = decode_datagram(&ack[0]).unwrap();
+        assert_eq!(header.ack, 1, "the duplicate must update the ACK");
+    }
+
+    #[test]
+    fn degenerate_configs_are_clamped_to_progress() {
+        let default = ReliableChannelConfig::default();
+        let clamped = ReliableChannel::new(ReliableChannelConfig {
+            receive_window: 0,
+            max_outgoing_per_poll: 0,
+            max_queued_datagrams: 0,
+            max_pending_datagrams: 0,
+            max_delivered: 0,
+            max_datagrams_per_receive: 0,
+            max_pending_lifetime: f64::NAN,
+            ..channel()
+        });
+        let config = clamped.config();
+        assert_eq!(config.receive_window, 1);
+        assert_eq!(config.max_outgoing_per_poll, 1);
+        assert_eq!(config.max_queued_datagrams, 1);
+        assert_eq!(config.max_pending_datagrams, 1);
+        assert_eq!(config.max_delivered, 1);
+        assert_eq!(config.max_datagrams_per_receive, 1);
+        assert_eq!(config.max_pending_lifetime, default.max_pending_lifetime);
+
+        let negative = ReliableChannel::new(ReliableChannelConfig {
+            max_pending_lifetime: -1.0,
+            ..channel()
+        });
+        assert_eq!(negative.config().max_pending_lifetime, default.max_pending_lifetime);
+    }
+
+    #[test]
     fn delivered_payloads_are_capped_until_the_application_drains() {
         let mut sender = ReliableChannel::new(channel());
         let mut receiver = ReliableChannel::new(ReliableChannelConfig {
@@ -1406,6 +1605,84 @@ mod tests {
             Err(TransportError::PayloadTooLarge { size: 32, max: 8 })
         );
         assert!(receiver.take_delivered().is_empty());
+    }
+
+    #[test]
+    fn oversized_datagrams_still_process_their_ack() {
+        let mut sender = ReliableChannel::new(ReliableChannelConfig {
+            max_payload: 8,
+            ..channel()
+        });
+        let mut receiver = ReliableChannel::new(channel());
+        sender.queue(b"data".to_vec()).unwrap();
+        let data = sender.poll_outgoing(0.0).pop().unwrap();
+        receiver.receive(&data, 0.01).unwrap();
+        let ack = receiver.poll_outgoing(0.01).pop().unwrap();
+        assert_eq!(sender.pending_count(), 1);
+
+        // Same ACK header, padded with a payload the sender must refuse.
+        let mut oversized = ack[..HEADER_BYTES].to_vec();
+        oversized.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            sender.receive(&oversized, 0.02),
+            Err(TransportError::PayloadTooLarge { size: 32, max: 8 })
+        );
+        assert_eq!(
+            sender.pending_count(),
+            0,
+            "the ACK must retire the packet even when the payload is refused"
+        );
+    }
+
+    #[test]
+    fn udp_link_exposes_channel_errors() {
+        let local = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let peer = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mut link = UdpLink::from_endpoint(
+            local,
+            peer_addr,
+            ReliableChannelConfig {
+                max_pending_lifetime: 1.0,
+                ..channel()
+            },
+        );
+        link.queue(b"stuck".to_vec()).unwrap();
+        link.poll(0.0).unwrap();
+        link.poll(2.0).unwrap();
+        assert_eq!(link.take_error(), Some(TransportError::PeerUnresponsive));
+        assert_eq!(link.take_error(), None);
+    }
+
+    #[test]
+    fn loopback_surfaces_receive_pressure() {
+        let mut loopback = Loopback::new(
+            ReliableChannelConfig {
+                max_delivered: 1,
+                ..channel()
+            },
+            LinkConfig::default(),
+            0x11,
+        );
+        for i in 0..4u8 {
+            loopback.client.queue(vec![i]).unwrap();
+        }
+        let mut reported = Vec::new();
+        for _ in 0..200 {
+            loopback.step(1.0 / 120.0);
+            reported.extend(loopback.take_errors());
+            if reported
+                .iter()
+                .any(|(_, error)| matches!(error, TransportError::DeliveredFull { .. }))
+            {
+                break;
+            }
+        }
+        assert!(
+            reported.iter().any(|(direction, error)| *direction == Direction::AtoB
+                && matches!(error, TransportError::DeliveredFull { .. })),
+            "step must surface the receiver's pressure: {reported:?}"
+        );
     }
 
     #[test]
@@ -1483,7 +1760,7 @@ mod tests {
         for packet in &plan.packets {
             loopback
                 .client
-                .queue(NetMessage::Delta(packet.clone()).encode())
+                .queue(NetMessage::Delta(packet.clone()).encode().unwrap())
                 .unwrap();
         }
 

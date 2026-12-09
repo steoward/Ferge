@@ -77,34 +77,48 @@ pub fn plan_packets(
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    let max = config.max_entities_per_packet.max(1);
+    // Clamp both ends: at least one change per packet, and never more than the
+    // decoder's per-section cap.
+    let max = config
+        .max_entities_per_packet
+        .clamp(1, crate::snapshot::MAX_DELTA_ENTRIES);
     let mut packets = Vec::new();
     let mut index = 0usize;
-    let mut first = true;
-    while first || index < changes.len() {
+    let mut removed_index = 0usize;
+    loop {
         let end = (index + max).min(changes.len());
         let mut delta = Delta {
             tick: target.tick,
             baseline_tick: known.tick,
             ..Delta::default()
         };
-        if first {
-            delta.removed = full.removed.clone();
-        }
         for (_, _, change) in &changes[index..end] {
             match change {
                 Change::Add(id, state) => delta.added.push((*id, *state)),
                 Change::Update(change) => delta.updated.push(*change),
             }
         }
+        // Removals ride along in deterministic chunks so no section can
+        // exceed what the decoder accepts.
+        let removed_end =
+            (removed_index + crate::snapshot::MAX_DELTA_ENTRIES).min(full.removed.len());
+        delta
+            .removed
+            .extend_from_slice(&full.removed[removed_index..removed_end]);
+        removed_index = removed_end;
+        index = end;
         if !delta.is_empty() {
             packets.push(delta);
         }
-        index = end;
-        first = false;
+        if index >= changes.len() && removed_index >= full.removed.len() {
+            break;
+        }
     }
 
-    let bytes = packets.iter().map(|p| p.to_bytes().len()).sum();
+    let bytes = packets
+        .iter()
+        .map(|p| p.to_bytes().map_or(0, |bytes| bytes.len()))
+        .sum();
     PacketPlan {
         entities_sent: full.added.len() + full.updated.len(),
         bytes,
@@ -217,9 +231,41 @@ mod tests {
         let plan = plan_packets(&known, &current, Vec3::ZERO, &config(2));
         let mut client = known;
         for packet in &plan.packets {
-            let decoded = Delta::from_bytes(&packet.to_bytes()).unwrap();
+            let decoded = Delta::from_bytes(&packet.to_bytes().unwrap()).unwrap();
             client.apply_delta(&decoded).unwrap();
         }
         assert_eq!(client.len(), 5);
+    }
+
+    #[test]
+    fn huge_removals_are_split_under_the_decoder_cap() {
+        use crate::snapshot::MAX_DELTA_ENTRIES;
+
+        let known = Snapshot::from_entities(
+            1,
+            (0..MAX_DELTA_ENTRIES as u32 + 1).map(|id| (id, entity(id as f32, 100))),
+        );
+        let current = Snapshot::new(2);
+        let plan = plan_packets(&known, &current, Vec3::ZERO, &config(usize::MAX));
+
+        assert!(plan.packets.len() >= 2, "removals must be split");
+        assert_eq!(plan.removed, MAX_DELTA_ENTRIES + 1);
+        assert!(plan
+            .packets
+            .iter()
+            .all(|packet| packet.removed.len() <= MAX_DELTA_ENTRIES));
+        for packet in &plan.packets {
+            assert!(
+                packet.to_bytes().is_ok(),
+                "the planner must only emit encodable packets"
+            );
+        }
+
+        let mut client = known;
+        for packet in &plan.packets {
+            client.apply_delta(packet).unwrap();
+        }
+        assert!(client.is_empty());
+        assert_eq!(client.tick, 2);
     }
 }

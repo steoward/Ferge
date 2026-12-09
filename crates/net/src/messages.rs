@@ -16,19 +16,21 @@ pub enum NetMessage {
 }
 
 impl NetMessage {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Encodes the message, refusing a delta section larger than
+    /// [`crate::snapshot::MAX_DELTA_ENTRIES`].
+    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
         let mut w = Writer::new();
         match self {
             NetMessage::Delta(delta) => {
                 w.write_u8(MESSAGE_DELTA);
-                w.write_raw(&delta.to_bytes());
+                w.write_raw(&delta.to_bytes()?);
             }
             NetMessage::Ping { id } => {
                 w.write_u8(MESSAGE_PING);
                 w.write_varint(*id);
             }
         }
-        w.into_inner()
+        Ok(w.into_inner())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
@@ -58,7 +60,7 @@ mod tests {
     #[test]
     fn ping_roundtrips() {
         let message = NetMessage::Ping { id: 42 };
-        assert_eq!(NetMessage::decode(&message.encode()).unwrap(), message);
+        assert_eq!(NetMessage::decode(&message.encode().unwrap()).unwrap(), message);
     }
 
     #[test]
@@ -70,18 +72,27 @@ mod tests {
             ..Delta::default()
         };
         let message = NetMessage::Delta(delta);
-        assert_eq!(NetMessage::decode(&message.encode()).unwrap(), message);
+        assert_eq!(NetMessage::decode(&message.encode().unwrap()).unwrap(), message);
     }
 
     #[test]
     fn trailing_bytes_are_rejected() {
-        let mut ping = NetMessage::Ping { id: 3 }.encode();
+        let mut ping = NetMessage::Ping { id: 3 }.encode().unwrap();
         ping.push(0);
         assert!(NetMessage::decode(&ping).is_err());
 
-        let mut delta = NetMessage::Delta(Delta::default()).encode();
+        let mut delta = NetMessage::Delta(Delta::default()).encode().unwrap();
         delta.push(0);
         assert!(NetMessage::decode(&delta).is_err());
+    }
+
+    #[test]
+    fn oversized_delta_sections_are_refused() {
+        let message = NetMessage::Delta(Delta {
+            removed: vec![0; crate::snapshot::MAX_DELTA_ENTRIES + 1],
+            ..Delta::default()
+        });
+        assert!(matches!(message.encode(), Err(NetError::InvalidField(_))));
     }
 
     #[test]

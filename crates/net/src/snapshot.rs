@@ -8,13 +8,16 @@ use crate::state::{EntityState, FIELD_ALL};
 const DELTA_MAGIC: &[u8; 4] = b"FGD1";
 const DELTA_VERSION: u8 = 1;
 
-/// Hard cap on entries per delta section accepted by [`Delta::from_bytes`].
+/// Hard cap on entries per delta section: enforced by [`Delta::from_bytes`]
+/// on decode and by [`Delta::to_bytes`] on encode, so locally produced deltas
+/// always round-trip. [`crate::replication::plan_packets`] splits work under
+/// this cap.
 pub const MAX_DELTA_ENTRIES: usize = 65_536;
 
 /// Smallest encoded size of one added entry: id varint plus a full
 /// [`EntityState`] (kind, model varint, 3x i32 position, 3x i16 velocity,
 /// heading, health and flags).
-const MIN_ADDED_ENTRY_BYTES: usize = 1 + 1 + 12 + 6 + 2 + 2 + 2;
+const MIN_ADDED_ENTRY_BYTES: usize = 1 + 1 + 1 + 12 + 6 + 2 + 2 + 2;
 /// Smallest encoded size of one updated entry: id varint plus a u16 mask.
 const MIN_UPDATED_ENTRY_BYTES: usize = 1 + 2;
 /// Smallest encoded size of one removed entry: id varint.
@@ -119,7 +122,12 @@ impl Snapshot {
     /// Applies a delta in place, atomically.
     ///
     /// The whole delta is validated before anything is committed: on error the
-    /// snapshot (including its tick) is left exactly as it was.
+    /// snapshot (including its tick) is left exactly as it was. Sections apply
+    /// in order `added`, `updated`, `removed`: an update may target an entity
+    /// added by the same delta, duplicate ids within a section follow
+    /// last-wins order, and a removal wins over both. `delta_from` never
+    /// produces overlapping sections, so these semantics only matter for
+    /// hand-built or future-version deltas.
     pub fn apply_delta(&mut self, delta: &Delta) -> Result<(), NetError> {
         // `added` is applied before `updated`, so an update may target an
         // entity introduced by this same delta.
@@ -177,15 +185,24 @@ impl Delta {
         self.added.len() + self.updated.len() + self.removed.len()
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Encodes the delta, refusing sections larger than [`MAX_DELTA_ENTRIES`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>, NetError> {
         let mut w = Writer::with_capacity(
             16 + self.added.len() * 32 + self.updated.len() * 12 + self.removed.len() * 3,
         );
-        self.encode_into(&mut w);
-        w.into_inner()
+        self.encode_into(&mut w)?;
+        Ok(w.into_inner())
     }
 
-    pub fn encode_into(&self, w: &mut Writer) {
+    /// Writes the delta, refusing sections larger than [`MAX_DELTA_ENTRIES`]
+    /// before writing anything.
+    pub fn encode_into(&self, w: &mut Writer) -> Result<(), NetError> {
+        if self.added.len() > MAX_DELTA_ENTRIES
+            || self.updated.len() > MAX_DELTA_ENTRIES
+            || self.removed.len() > MAX_DELTA_ENTRIES
+        {
+            return Err(NetError::InvalidField("delta entry count"));
+        }
         w.write_raw(DELTA_MAGIC);
         w.write_u8(DELTA_VERSION);
         w.write_varint(self.tick);
@@ -208,6 +225,7 @@ impl Delta {
         for id in &self.removed {
             w.write_varint(*id);
         }
+        Ok(())
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NetError> {
@@ -396,12 +414,12 @@ mod tests {
         new.insert(9, entity(90, 9.0));
         let delta = new.delta_from(&old);
 
-        let bytes = delta.to_bytes();
+        let bytes = delta.to_bytes().unwrap();
         let decoded = Delta::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.tick, 21);
         assert_eq!(decoded.baseline_tick, 10);
         assert_eq!(decoded.change_count(), delta.change_count());
-        assert_eq!(decoded.to_bytes(), bytes, "encoding is deterministic");
+        assert_eq!(decoded.to_bytes().unwrap(), bytes, "encoding is deterministic");
 
         let mut client = old;
         client.apply_delta(&decoded).unwrap();
@@ -415,7 +433,7 @@ mod tests {
         let a = baseline();
         let delta = a.delta_from(&a);
         assert!(delta.is_empty());
-        let decoded = Delta::from_bytes(&delta.to_bytes()).unwrap();
+        let decoded = Delta::from_bytes(&delta.to_bytes().unwrap()).unwrap();
         assert!(decoded.is_empty());
     }
 
@@ -519,12 +537,99 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_delta_sections_apply_in_order() {
+        let mut snapshot = baseline();
+        let delta = Delta {
+            tick: 5,
+            baseline_tick: 10,
+            added: vec![(9, entity(90, 9.0))],
+            updated: vec![EntityDelta {
+                id: 9,
+                mask: FIELD_HEALTH,
+                state: EntityState { health: 3, ..EntityState::default() },
+            }],
+            removed: vec![9, 1],
+        };
+        snapshot.apply_delta(&delta).unwrap();
+        // added -> updated -> removed: the removal wins for id 9.
+        assert!(snapshot.get(9).is_none());
+        assert!(snapshot.get(1).is_none());
+        assert_eq!(snapshot.tick, 5);
+    }
+
+    #[test]
+    fn added_entry_minimum_size_is_exact() {
+        fn packet(entry: &[u8]) -> Vec<u8> {
+            let mut w = Writer::new();
+            w.write_raw(DELTA_MAGIC);
+            w.write_u8(DELTA_VERSION);
+            w.write_varint(0);
+            w.write_varint(0);
+            w.write_varint(1); // one added entry
+            w.write_varint(0); // updated
+            w.write_varint(0); // removed
+            w.write_raw(entry);
+            w.into_inner()
+        }
+
+        // The smallest full entity: kind, model varint, position, velocity,
+        // heading, health, flags -- 26 bytes plus the id varint.
+        let mut entry = vec![0u8];
+        entry.extend_from_slice(&[0u8; 26]);
+        assert_eq!(entry.len(), 27);
+        assert!(Delta::from_bytes(&packet(&entry)).is_ok());
+
+        // 24 entry bytes leave 26 bytes after the count: only possible if a
+        // minimum entry is assumed to be <= 26 bytes.
+        assert!(matches!(
+            Delta::from_bytes(&packet(&entry[..24])),
+            Err(NetError::InvalidField(_))
+        ));
+    }
+
+    #[test]
+    fn delta_encoder_refuses_oversized_sections() {
+        let oversized = Delta {
+            removed: vec![0; MAX_DELTA_ENTRIES + 1],
+            ..Delta::default()
+        };
+        assert!(matches!(
+            oversized.to_bytes(),
+            Err(NetError::InvalidField(_))
+        ));
+
+        let oversized = Delta {
+            updated: vec![
+                EntityDelta {
+                    id: 0,
+                    mask: 0,
+                    state: EntityState::default(),
+                };
+                MAX_DELTA_ENTRIES + 1
+            ],
+            ..Delta::default()
+        };
+        assert!(matches!(
+            oversized.to_bytes(),
+            Err(NetError::InvalidField(_))
+        ));
+
+        // Exactly at the cap still encodes and decodes.
+        let at_cap = Delta {
+            removed: vec![0; MAX_DELTA_ENTRIES],
+            ..Delta::default()
+        };
+        let bytes = at_cap.to_bytes().unwrap();
+        assert_eq!(Delta::from_bytes(&bytes).unwrap().removed.len(), MAX_DELTA_ENTRIES);
+    }
+
+    #[test]
     fn delta_rejects_trailing_bytes() {
         let delta = Delta {
             tick: 3,
             ..Delta::default()
         };
-        let mut bytes = delta.to_bytes();
+        let mut bytes = delta.to_bytes().unwrap();
         bytes.push(0);
         assert_eq!(
             Delta::from_bytes(&bytes),
@@ -552,7 +657,7 @@ mod tests {
     #[test]
     fn corrupt_packets_are_rejected() {
         assert_eq!(Delta::from_bytes(b"nope").unwrap_err(), NetError::BadMagic);
-        let mut bytes = Delta::default().to_bytes();
+        let mut bytes = Delta::default().to_bytes().unwrap();
         bytes[4] = 99;
         assert_eq!(Delta::from_bytes(&bytes).unwrap_err(), NetError::BadVersion(99));
         assert!(Delta::from_bytes(&bytes[..6]).is_err());

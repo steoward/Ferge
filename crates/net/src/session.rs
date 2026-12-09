@@ -466,10 +466,26 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     return out;
                 };
                 window.mark(sequence as u64);
-                self.last_received = now;
                 let Some((&tag, body)) = plaintext.split_first() else {
                     return out;
                 };
+                // Only a frame that is meaningful in the current state keeps
+                // the session alive; gated frames still consume their sequence.
+                let meaningful = match tag {
+                    TAG_CONFIRM => {
+                        self.role == SessionRole::Server && self.state == State::WelcomeSent
+                    }
+                    TAG_CONFIRM_ACK => {
+                        self.role == SessionRole::Client && self.state == State::Handshaking
+                    }
+                    TAG_DATA | TAG_PING | TAG_PONG | TAG_REKEY | TAG_CLOSE => {
+                        self.state == State::Established
+                    }
+                    _ => false,
+                };
+                if meaningful {
+                    self.last_received = now;
+                }
                 match tag {
                     TAG_CONFIRM => {
                         if self.role == SessionRole::Server && self.state == State::WelcomeSent {
@@ -516,9 +532,15 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         out
     }
 
-    /// Encrypts an application payload, or `None` before establishment.
+    /// Encrypts an application payload, or `None` before establishment or once
+    /// the sequence is at [`REKEY_HIGH_WATER`].
+    ///
+    /// The last sequences before `u32::MAX` are reserved for the REKEY
+    /// announcement: at the high-water mark this refuses so the caller's
+    /// [`Self::tick`] can rotate the key first. A burst of seals therefore
+    /// cannot burn the announcement window.
     pub fn seal(&mut self, payload: &[u8], now: f64) -> Option<Vec<u8>> {
-        if self.state != State::Established {
+        if self.state != State::Established || self.send_sequence >= REKEY_HIGH_WATER {
             return None;
         }
         let message = self.seal_frame(TAG_DATA, payload)?;
@@ -527,14 +549,17 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     }
 
     /// Announces a clean close and moves to the closed state.
+    ///
+    /// The local state always ends closed, even when no CLOSE frame could be
+    /// sealed because the sequence space is exhausted.
     pub fn close(&mut self, now: f64) -> Option<Vec<u8>> {
         if self.state != State::Established {
             return None;
         }
-        let message = self.seal_frame(TAG_CLOSE, &[])?;
+        let message = self.seal_frame(TAG_CLOSE, &[]);
         self.last_sent = now;
         self.state = State::Closed;
-        Some(message)
+        message
     }
 
     /// Current key epoch.
@@ -563,6 +588,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
 
     /// Switches to the next key epoch if one can be derived.
     fn rotate(&mut self) -> bool {
+        // Never wrap the epoch: a repeated epoch would reuse the nonce domain.
+        if self.epoch == u16::MAX {
+            return false;
+        }
         match self.next_key() {
             Some(next) => {
                 self.install_next_epoch(next);
@@ -575,8 +604,14 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     /// Announces a key rotation inside the sealed channel, then switches the
     /// sender to the new epoch. Because the channel is ordered, the peer sees
     /// the REKEY frame before any frame sealed with the new key.
+    ///
+    /// At the epoch limit the session closes instead of wrapping.
     pub fn rekey(&mut self, now: f64) -> Option<Vec<u8>> {
         if self.state != State::Established {
+            return None;
+        }
+        if self.epoch == u16::MAX {
+            self.state = State::Closed;
             return None;
         }
         // Derive before announcing: if no next key exists both sides must stay
@@ -593,6 +628,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let mut out = Vec::new();
         match self.state {
             State::Established => {
+                // Timeout takes precedence: a silent peer is reported as
+                // TimedOut even when the sequence space is also exhausted.
                 if now - self.last_received > self.config.timeout {
                     self.state = State::Closed;
                     out.push(SessionOutput::TimedOut);
@@ -766,9 +803,15 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
 
     /// Announces a clean close for one session.
     pub fn close(&mut self, session_id: u32, now: f64) -> Option<Vec<u8>> {
-        let message = self.sessions.get_mut(&session_id)?.close(now)?;
-        self.sessions.remove(&session_id);
-        Some(message)
+        let (message, closed) = {
+            let session = self.sessions.get_mut(&session_id)?;
+            let message = session.close(now);
+            (message, session.is_closed())
+        };
+        if closed {
+            self.sessions.remove(&session_id);
+        }
+        message
     }
 }
 
@@ -1530,10 +1573,12 @@ mod tests {
     }
 
     /// Runs the handshake up to (but not including) the final CONFIRM: both
-    /// sides hold the session key but are not established yet.
+    /// sides hold the session key but are not established yet. The pending
+    /// CONFIRM frame is returned so a test can finish the handshake.
     fn partial_handshake() -> (
         Session<TestAead, TestKeyExchange>,
         Session<TestAead, TestKeyExchange>,
+        Vec<u8>,
     ) {
         let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
         let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
@@ -1546,7 +1591,7 @@ mod tests {
                 _ => None,
             })
             .expect("welcome");
-        let _confirm = client
+        let confirm = client
             .receive(&welcome, 0.0)
             .into_iter()
             .find_map(|output| match output {
@@ -1557,18 +1602,22 @@ mod tests {
         assert_eq!(client.state, State::Handshaking);
         assert_eq!(server.state, State::WelcomeSent);
         assert!(!client.key.is_empty() && !server.key.is_empty());
-        (client, server)
+        (client, server, confirm)
     }
 
     #[test]
     fn data_ping_and_close_are_ignored_before_establishment() {
-        let (mut client, mut server) = partial_handshake();
+        let (mut client, mut server, confirm) = partial_handshake();
         let now = 1.0;
         let cases: [(u8, &[u8]); 3] =
             [(TAG_DATA, b"early"), (TAG_PING, &[]), (TAG_CLOSE, &[])];
 
+        let mut early_data = Vec::new();
         for (tag, body) in cases {
             let frame = client.seal_frame(tag, body).unwrap();
+            if tag == TAG_DATA {
+                early_data = frame.clone();
+            }
             let outputs = server.receive(&frame, now);
             assert!(
                 outputs.is_empty(),
@@ -1588,6 +1637,28 @@ mod tests {
         }
         assert!(!client.is_established());
         assert!(!client.is_closed());
+
+        // The gated frames consumed their sequences but not establishment:
+        // the held CONFIRM still completes the handshake afterwards.
+        let ack = server
+            .receive(&confirm, now)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("confirm ack");
+        assert!(server.is_established());
+        client.receive(&ack, now);
+        assert!(client.is_established());
+
+        // Established traffic flows...
+        let frame = client.seal(b"after", now).unwrap();
+        assert!(server
+            .receive(&frame, now)
+            .contains(&SessionOutput::Payload(b"after".to_vec())));
+        // ...and the early DATA stays rejected: its sequence was consumed.
+        assert!(server.receive(&early_data, now).is_empty());
     }
 
     #[test]
@@ -1650,5 +1721,64 @@ mod tests {
         assert!(outputs.contains(&SessionOutput::Closed));
         assert!(client.is_closed());
         assert!(client.seal(b"never sent", now).is_none());
+    }
+
+    #[test]
+    fn seal_reserves_the_high_water_window_for_rekey() {
+        let (_loopback, mut client, _server, now) = establish();
+        client.send_sequence = REKEY_HIGH_WATER - 1;
+        assert!(client.seal(b"last data", now).is_some());
+        assert_eq!(client.send_sequence, REKEY_HIGH_WATER);
+
+        // A seal burst cannot consume the announcement window.
+        assert!(client.seal(b"past the mark", now).is_none());
+        assert_eq!(
+            client.send_sequence, REKEY_HIGH_WATER,
+            "a refused seal must not consume a sequence"
+        );
+
+        // The reserved window still allows the REKEY announcement.
+        assert!(client.rekey(now).is_some());
+        assert_eq!(client.epoch(), 1);
+        assert!(client.seal(b"new epoch", now).is_some());
+    }
+
+    #[test]
+    fn close_at_sequence_exhaustion_still_closes() {
+        let (_loopback, mut client, _server, now) = establish();
+        client.send_sequence = u32::MAX;
+        assert!(
+            client.close(now).is_none(),
+            "no CLOSE frame can be sealed at the limit"
+        );
+        assert!(client.is_closed(), "the local session must still close");
+    }
+
+    #[test]
+    fn rekey_at_the_epoch_limit_closes_instead_of_wrapping() {
+        let (_loopback, mut client, _server, now) = establish();
+        client.epoch = u16::MAX;
+        assert!(client.rekey(now).is_none());
+        assert!(client.is_closed());
+    }
+
+    #[test]
+    fn session_table_close_at_exhaustion_evicts_the_session() {
+        let (_loopback, _client, server, now) = establish();
+        let id = server.session_id().unwrap();
+        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
+        table.sessions.insert(id, server);
+        table.sessions.get_mut(&id).unwrap().send_sequence = u32::MAX;
+        assert!(table.close(id, now).is_none());
+        assert!(table.is_empty(), "a locally closed session must be dropped");
+    }
+
+    #[test]
+    fn timeout_takes_precedence_over_sequence_exhaustion() {
+        let (_loopback, mut client, _server, now) = establish();
+        client.send_sequence = u32::MAX;
+        let outputs = client.tick(now + config().timeout + 1.0);
+        assert!(outputs.contains(&SessionOutput::TimedOut));
+        assert!(client.is_closed());
     }
 }
