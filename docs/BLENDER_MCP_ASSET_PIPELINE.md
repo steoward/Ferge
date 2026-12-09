@@ -4,11 +4,18 @@ A complete, evidence-based procedure for creating GTA 5 / RAGE conformant
 3D models, characters, vehicles, weapons, props, textures and animations with
 Blender driven over the Model Context Protocol.
 
-Every numeric constant, name and layout in this document was recovered by
-reverse engineering real GTA 5 resources on this machine and is recorded in
-[`RAGE_FORMAT_NOTES.md`](RAGE_FORMAT_NOTES.md). The engine reader that
-consumes the result is `crates/asset/src/rage.rs`; the Blender side is
-`tools/blender_mcp/`.
+Statements below are tagged where their evidence differs:
+`[verified]` means recovered from a named real GTA 5 resource and recorded
+in [`RAGE_FORMAT_NOTES.md`](RAGE_FORMAT_NOTES.md) (which makes the finer
+test-verified / observed-once distinction); `[inference]` means a pipeline
+convention or interpretation in the addon or this guide, not directly
+established. In particular, the per-bone channel-mask location, the claim
+that such a mask is how RAGE keeps clip data small, the completeness of
+the reduced core bone list in §2.2, and the reading of LOD distance `9998`
+as "never switch" are **[inference]** unless a section says otherwise.
+The engine reader that consumes the result is
+`crates/asset/src/rage.rs` (its skeleton parser leaves the channel mask
+at zero — §2.3); the Blender side is `tools/blender_mcp/`.
 
 ---
 
@@ -23,7 +30,7 @@ five layers, all of which have to hold at the same time:
 | **LOD discipline** | four LODs whose *screen-space* error is bounded | one mesh reused for every distance |
 | **Texture budget** | a small number of atlases, tightly packed, with mips | per-material 2K maps, no atlas |
 | **Skinning** | four influences per vertex, hand-weighted, no shear | automatic weights, mirrored seams |
-| **Motion** | authored clips with per-joint channel masks, 30 Hz | baked physics instead of keyframes |
+| **Motion** | authored clips with per-joint channel masks **[inference]** (§2.3), 30 Hz | baked physics instead of keyframes |
 
 The engine side of this repository already implements the **skinning**, the
 **LOD chain** and the **animation blend** layers (`ow-animation`). What it was
@@ -109,7 +116,8 @@ all checks passed
 
 ## 2. The RAGE cheat sheet
 
-Read this once; every rule below is enforced by the tooling.
+Read this once; rules below are tooling conventions unless tagged
+`[verified]`.
 
 ### 2.1 Vertex layout — "GTAV1", 60-byte stride
 
@@ -138,7 +146,15 @@ effectively zero. Never rely on a fifth influence.
 | `FACIAL_` | morph targets (shape keys) | via morph weights |
 | `Trap_` / `FX_` / `Bag*` / `Harness_*` | accessories | mostly no |
 
-The core skeleton, exactly as it appears in a real character fragment:
+The tree below is the **reduced core subset this pipeline ships**
+(`GTA_HUMANOID_BONES` in the addon): the names are observed in
+`player_zero.yft` **[verified]**, but presenting this subset as a complete
+real-character skeleton is **[inference]** — it is not exactly as a real
+character fragment appears. `RAGE_FORMAT_NOTES.md` §6 records 353 bone
+records in `player_zero.yft` (the recovery test asserts at least 300 when
+the assets are present), and its finger chains run
+`00–02, 10–12, 20–22, 30–32, 40–42` per hand, where the reduced list
+below keeps only `Finger00 → 01 → 02` per hand:
 
 ```
 SKEL_ROOT
@@ -156,27 +172,38 @@ SKEL_ROOT
 plus `IK_Root`, `IK_Head`, `IK_L_Hand`, `IK_R_Hand`, `IK_L_Foot`, `IK_R_Foot`,
 `PH_L_Hand`, `PH_R_Hand`, `PH_L_Foot`, `PH_R_Foot`.
 
-### 2.3 Per-joint animation channel mask
+### 2.3 Per-joint animation channel mask **[inference]**
 
-Each bone stores a bitmask saying which of the six transform channels the
-animation data drives:
+This bit table is the Blender pipeline's own convention (`BoneChannelMask`
+in `crates/asset/src/rage.rs` and `BONE_CHANNEL_BITS` in the addon):
 
 ```
 RotX=1  RotY=2  RotZ=4  TransX=8  TransY=16  TransZ=32  Unk0=64
 ```
 
-A bone whose mask is `RotX|RotY|RotZ` is rotated but never translated. This
-is how RAGE keeps clip data small: the clip only stores the channels a joint
-actually uses.
+In this pipeline's convention, a bone tagged `RotX|RotY|RotZ` is treated
+as rotation-driven. **[inference]** It is **not established** where, or
+whether, such a mask is stored inside the 80-byte `gr::Skeleton` bone
+record: `RAGE_FORMAT_NOTES.md` §6/§9 record the location as unknown (an
+earlier `+0x70` claim lay beyond the record and is withdrawn), and the
+recovered parser (`walk_bone_array` in `rage.rs`) hardcodes
+`BoneChannelMask(0)`. Likewise, the claim that such a mask is how RAGE
+keeps clip data small — that a clip stores only the channels a joint
+uses — is **[inference]**, not a recovered fact: the per-frame packed
+clip encoding is still listed as unknown in `RAGE_FORMAT_NOTES.md` §9.
 
 ### 2.4 LOD chain
 
-Four levels: **high / medium / low / very low**. The default switch distance
-is `9998` for every level, which means "never switch" — used by weapons and
-props. Characters and vehicles override the first three entries with real
-distances (a street at 30 m, a block at 120 m, a district at 400 m).
-
-The high LOD is flagged (`flags = 5`); the lower three are `0`.
+Four levels: **high / medium / low / very low**. **[verified]** For the
+carbine drawable, all four recorded switch distances are `9998` and the
+high LOD is flagged (`flags = 5`) while the lower three are `0`
+(test-verified against the CodeWalker dump; `RAGE_FORMAT_NOTES.md` §3).
+**[inference]** Reading `9998` as "never switch", and generalising it as
+the default for weapons and props in general, is an interpretation — the
+carbine observation alone does not establish that semantics. Characters
+and vehicles override the first three entries with real distances (the
+30 m / 120 m / 400 m figures elsewhere in this guide are pipeline
+guidance, not recovered constants).
 
 ### 2.5 Textures
 
@@ -321,7 +348,8 @@ consistently so it can spin and steer them.
 
 ### 5.3 Vehicle LODs
 
-Vehicles need a real distance ramp; the `9998` default is for props only:
+Vehicles need a real distance ramp; the `9998` value observed on the
+carbine (§2.4) is not evidence for a vehicle ramp:
 
 | LOD | Distance | Typical budget |
 | --- | --- | --- |
@@ -341,15 +369,18 @@ most completely.
 * The `GTAV1` layout includes blend weights and indices, so weapons can be
   attached to a hand bone and follow the animation.
 * Texture set: `NAME`, `NAME_n`, `NAME_s`, `NAME_dpal`.
-* LOD distances all `9998`; the weapon never switches LOD.
+* LOD distances all `9998` **[verified]** on the observed carbine; "the
+  weapon never switches LOD" is **[inference]** (§2.4).
 * The weapon's own bone set (`Gun_Root`, `Gun_GripL`, `Gun_GripR`,
   `Gun_Breach`, `Gun_Cock1`, `WAPClip`, `WAPGrip`, `WAPScop`, `WAPSupp`)
   belongs to the weapon, not to the character: it is parented to the
-  character's hand bone at runtime.
+  character's hand bone at runtime. **[inference]** This list is a
+  pipeline convention; `RAGE_FORMAT_NOTES.md` records no carbine
+  skeleton entry count corroborating it.
 
-The real `w_ar_carbinerifle.ydr` has a 12-entry skeleton with exactly that
-naming, and its shader binds six samplers with the parameter count of `6`
-that the reader recovers from the file.
+For `w_ar_carbinerifle.ydr`, the reader recovers a **texture-parameter
+count of `6`** **[verified]** (the parameter count at shader-entry
+`+0x10` is 16 for that entry), matching its six sampler bindings.
 
 ---
 
@@ -357,7 +388,8 @@ that the reader recovers from the file.
 
 * One mesh, one material, no skeleton.
 * LOD distances all `9998` unless the prop is large (a building gets a real
-  ramp).
+  ramp). **[inference]** `9998` here is this pipeline's default carried
+  over from the carbine observation (§2.4), not a recovered prop constant.
 * Bounds are computed with `mesh.bounds`; they feed the streaming system,
   so an incorrect bound means the prop pops in late or never.
 
@@ -388,7 +420,11 @@ exactly this.
 ### 8.3 Channel masks
 
 Use `anim.export` after keying a clip. It reports, for every bone the clip
-touches, the RAGE channel mask and the keyframe count:
+touches, a channel mask and the keyframe count. **[verified]** Deriving
+that report from Blender f-curves (a location curve adds all three
+`Trans*` channels, a rotation curve all three `Rot*` channels) is this
+addon's tool behaviour (`export_animation_clip`); **[inference]** that
+RAGE stores or uses such a mask is not established (§2.3):
 
 ```json
 {
@@ -405,8 +441,10 @@ touches, the RAGE channel mask and the keyframe count:
 Rules:
 
 * A joint that is only rotated must have **no** translation curves. The
-  channel mask is derived from the curves, so a stray location key on a
-  wrist adds `TransX|TransY|TransZ` to the mask and inflates the clip.
+  Blender report's mask is derived from the curves, so a stray location
+  key on a wrist adds `TransX|TransY|TransZ` to that report **[verified
+  tool behaviour]**; whether it inflates a real RAGE clip is
+  **[inference]** (§2.3).
 * Use one action per clip, and keep the action range tight. An action that
   runs from frame 1 to frame 250 but only has keys in 20–70 wastes clip
   memory and breaks the blend windows.
@@ -488,7 +526,10 @@ parses skins, joints and weights.
 ### 10.2 The drawable descriptor
 
 `export.rage_descriptor` writes the JSON that mirrors a `gr::Drawable`
-record:
+record. The `9998` distances and `[5, 0, 0, 0]` flags in this example are
+**[verified]** for the observed carbine; as a general default they are
+this pipeline's (`GTA_DEFAULT_LOD_DISTANCES` / `GTA_DEFAULT_LOD_FLAGS`)
+**[inference]**:
 
 ```json
 {
@@ -533,7 +574,8 @@ blender_prepare_vertex_data { "name": "carbine" }
 # 3. weight the weapon to the hand bone
 #    (vertex group "SKEL_R_Hand" created in Blender, weights authored)
 
-# 4. the weapon never switches LOD
+# 4. weapon LOD distances 9998 (observed on the carbine; "never switch"
+#    is [inference], §2.4)
 blender_build_lods { "name": "carbine",
                      "distances": [9998, 9998, 9998, 9998] }
 
@@ -544,7 +586,8 @@ blender_compute_bounds { "name": "carbine" }
 blender_build_clip { "name": "a_reload", "frame_start": 1,
                      "frame_end": 45, "fps": 30 }
 
-# 7. verify the per-joint channel masks
+# 7. verify the Blender-side per-joint channel report (§8.3; RAGE
+#    storage of the mask is [inference], §2.3)
 blender_export_animation { "armature": "SKEL_ROOT", "action": "a_reload" }
 
 # 8. export
@@ -568,7 +611,8 @@ blender_export_glb { "objects": ["carbine"],
 
 ### Rigging
 - [ ] Every bone named with the correct family prefix
-- [ ] `SKEL_*` hierarchy exactly as in §2.2
+- [ ] `SKEL_*` hierarchy as in the reduced §2.2 subset shipped by the addon
+  (not a complete real-character skeleton — §2.2)
 - [ ] `IK_*` and `PH_*` bones present
 - [ ] Four influences maximum, weights normalised
 - [ ] Joints pinned, root not influencing the head
