@@ -395,3 +395,132 @@ impl Default for FramePacer {
         Self::new(FrameCap::Unlimited)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_cap_round_trips_through_parse_and_str() {
+        for cap in FrameCap::ALL {
+            assert_eq!(FrameCap::parse(cap.as_str()), Some(cap), "{cap:?}");
+        }
+        assert_eq!(FrameCap::parse("60fps"), Some(FrameCap::Fps60));
+        assert_eq!(FrameCap::parse(" off "), Some(FrameCap::Unlimited));
+        assert_eq!(FrameCap::parse("bogus"), None);
+        assert_eq!(FrameCap::parse(""), None);
+    }
+
+    #[test]
+    fn frame_cap_next_cycles_through_all_values() {
+        let mut cap = FrameCap::Fps24;
+        for _ in 0..FrameCap::ALL.len() {
+            cap = cap.next();
+        }
+        assert_eq!(cap, FrameCap::Fps24);
+    }
+
+    #[test]
+    fn frame_cap_durations_and_fps() {
+        let budget = FrameCap::Fps60.duration().unwrap();
+        assert!((budget.as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
+        assert_eq!(FrameCap::Unlimited.duration(), None);
+        assert_eq!(FrameCap::Fps144.fps(), 144);
+        assert_eq!(FrameCap::Unlimited.fps(), 0);
+    }
+
+    #[test]
+    fn advance_splits_time_into_fixed_steps() {
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            simulation_hz: 60,
+            cap: FrameCap::Unlimited,
+            ..Default::default()
+        });
+        let dt = Duration::from_secs_f64(1.0 / 60.0);
+
+        let first = pacer.advance(dt);
+        assert_eq!(first.steps, 1);
+        assert!(first.alpha.abs() < 1e-4);
+        assert_eq!(first.dropped_time, 0.0);
+        assert!((first.fixed_dt - 1.0 / 60.0).abs() < 1e-6);
+
+        let half = dt / 2;
+        let first_half = pacer.advance(half);
+        assert_eq!(first_half.steps, 0);
+        assert!((first_half.alpha - 0.5).abs() < 1e-3);
+
+        // The two halves add up to exactly one step (no Duration truncation).
+        let completed = pacer.advance(dt - half);
+        assert_eq!(completed.steps, 1);
+        assert!(completed.alpha.abs() < 1e-4);
+    }
+
+    #[test]
+    fn advance_drops_backlog_beyond_the_step_budget() {
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            simulation_hz: 60,
+            max_steps_per_frame: 5,
+            cap: FrameCap::Unlimited,
+            ..Default::default()
+        });
+        let dt = Duration::from_secs_f64(1.0 / 60.0);
+        let timing = pacer.advance(dt * 7);
+        assert_eq!(timing.steps, 5);
+        // Seven steps arrived, five ran, the remaining two are dropped.
+        assert!((timing.dropped_time - 2.0 * dt.as_secs_f32()).abs() < 1e-4);
+        // The accumulator is empty afterwards, so the next frame is normal.
+        let next = pacer.advance(dt);
+        assert_eq!(next.steps, 1);
+        assert_eq!(next.dropped_time, 0.0);
+    }
+
+    #[test]
+    fn simulation_hz_is_clamped() {
+        let low = FramePacer::with_config(PacerConfig {
+            simulation_hz: 1,
+            ..Default::default()
+        });
+        assert_eq!(low.simulation_hz(), 10);
+
+        let high = FramePacer::with_config(PacerConfig {
+            simulation_hz: 10_000,
+            ..Default::default()
+        });
+        assert_eq!(high.simulation_hz(), 480);
+
+        let mut pacer = FramePacer::new(FrameCap::Fps60);
+        pacer.set_simulation_hz(120);
+        assert_eq!(pacer.simulation_hz(), 120);
+        assert!((pacer.fixed_dt() - 1.0 / 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stats_track_frames_and_steps() {
+        let mut pacer = FramePacer::new(FrameCap::Unlimited);
+        let dt = Duration::from_secs_f64(1.0 / 60.0);
+        pacer.advance(dt);
+        pacer.advance(dt);
+
+        let stats = pacer.stats();
+        assert_eq!(stats.frames, 2);
+        assert_eq!(stats.simulation_steps, 2);
+        assert!(stats.average_frame_ms > 0.0);
+        assert!(stats.one_percent_low_fps > 0.0);
+        assert_eq!(stats.worst_frame_ms, stats.average_frame_ms);
+        assert_eq!(stats.late_frames, 0);
+
+        pacer.reset();
+        assert_eq!(pacer.stats(), PacerStats::default());
+    }
+
+    #[test]
+    fn late_frames_count_only_with_a_cap() {
+        let mut capped = FramePacer::new(FrameCap::Fps60);
+        capped.advance(Duration::from_millis(100));
+        assert_eq!(capped.stats().late_frames, 1);
+
+        let mut uncapped = FramePacer::new(FrameCap::Unlimited);
+        uncapped.advance(Duration::from_millis(100));
+        assert_eq!(uncapped.stats().late_frames, 0);
+    }
+}

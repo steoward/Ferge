@@ -17,13 +17,19 @@ thread_local! {
     /// True while this thread participates in a `parallel_for`. Nested calls
     /// run sequentially instead of queueing work that could never be scheduled.
     static IN_PARALLEL_FOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True while this thread executes a job for a pool worker. Such a thread
+    /// must never block on work queued to the pool it is part of: with a
+    /// single worker that work could only run after the wait returns.
+    static IS_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct ParallelScope;
 
 impl ParallelScope {
     fn enter() -> Option<Self> {
-        if IN_PARALLEL_FOR.with(|flag| flag.get()) {
+        let nested = IN_PARALLEL_FOR.with(|flag| flag.get())
+            || IS_POOL_WORKER.with(|flag| flag.get());
+        if nested {
             None
         } else {
             IN_PARALLEL_FOR.with(|flag| flag.set(true));
@@ -35,6 +41,26 @@ impl ParallelScope {
 impl Drop for ParallelScope {
     fn drop(&mut self) {
         IN_PARALLEL_FOR.with(|flag| flag.set(false));
+    }
+}
+
+/// Restores the worker flag on drop, so a job running on a pool thread can
+/// never leave the marker behind.
+struct WorkerScope {
+    previous: bool,
+}
+
+impl WorkerScope {
+    fn enter() -> Self {
+        let previous = IS_POOL_WORKER.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+
+impl Drop for WorkerScope {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        IS_POOL_WORKER.with(|flag| flag.set(previous));
     }
 }
 
@@ -95,7 +121,10 @@ impl ThreadPool {
                     rx.recv()
                 };
                 match task {
-                    Ok(job) => job(),
+                    Ok(job) => {
+                        let _worker = WorkerScope::enter();
+                        job()
+                    }
                     Err(_) => break,
                 }
             });
@@ -273,5 +302,90 @@ mod tests {
             counter.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(ran.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn single_worker_pool_processes_everything() {
+        let pool = ThreadPool::new(1);
+        assert_eq!(pool.worker_count(), 1);
+        let seen: Arc<Vec<AtomicU64>> = Arc::new((0..64).map(|_| AtomicU64::new(0)).collect());
+        let hits = Arc::clone(&seen);
+        pool.parallel_for(64, move |i| {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(seen.iter().all(|slot| slot.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn zero_workers_is_clamped_to_one() {
+        let pool = ThreadPool::new(0);
+        assert_eq!(pool.worker_count(), 1);
+        let ran = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&ran);
+        pool.parallel_for(8, move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(ran.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn parallel_for_from_a_submitted_job_does_not_deadlock() {
+        // Regression: on a one-worker pool the job runs on the only worker.
+        // If `parallel_for` queued helper jobs and waited for them, nothing
+        // could ever run them.
+        let pool = Arc::new(ThreadPool::new(1));
+        let inner = Arc::clone(&pool);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = pool.submit(move || {
+            let hits = Arc::new(AtomicU64::new(0));
+            let counter = Arc::clone(&hits);
+            inner.parallel_for(64, move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+            sender.send(hits.load(Ordering::Relaxed)).unwrap();
+        });
+        let hits = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("parallel_for from a worker deadlocked");
+        handle.wait();
+        assert_eq!(hits, 64);
+    }
+
+    #[test]
+    fn parallel_for_can_be_reused_and_handles_one_item() {
+        let pool = ThreadPool::new(2);
+        let total = Arc::new(AtomicU64::new(0));
+        for _ in 0..5 {
+            let acc = Arc::clone(&total);
+            pool.parallel_for(1, move |i| {
+                acc.fetch_add(i as u64 + 1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(total.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn many_submitted_jobs_all_complete() {
+        let pool = ThreadPool::new(3);
+        let total = Arc::new(AtomicU64::new(0));
+        let handles: Vec<_> = (0..32)
+            .map(|_| {
+                let acc = Arc::clone(&total);
+                pool.submit(move || {
+                    acc.fetch_add(1, Ordering::Relaxed);
+                })
+            })
+            .collect();
+        for handle in &handles {
+            handle.wait();
+        }
+        assert!(handles.iter().all(JobHandle::is_done));
+        assert_eq!(total.load(Ordering::Relaxed), 32);
+    }
+
+    #[test]
+    fn available_parallelism_pool_has_a_worker() {
+        let pool = ThreadPool::with_available_parallelism();
+        assert!(pool.worker_count() >= 1);
     }
 }

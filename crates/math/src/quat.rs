@@ -38,6 +38,36 @@ impl Quat {
         )
     }
 
+    /// Extracts `(roll, pitch, yaw)` in radians; the inverse of [`Self::from_euler`].
+    ///
+    /// Uses the same convention as `from_euler`: `roll` rotates about X,
+    /// `pitch` about Y and `yaw` about Z, composed as `yaw * pitch * roll`.
+    /// `pitch` is always in `-π/2..=π/2`. At the poles (gimbal lock) `roll` is
+    /// reported as zero and the remaining twist is folded into `yaw`, so the
+    /// returned triple still reconstructs the original rotation.
+    pub fn to_euler(&self) -> (f32, f32, f32) {
+        let q = self.normalize();
+        let (x, y, z, w) = (q.x, q.y, q.z, q.w);
+
+        // R[2][0] = -sin(pitch), read from the column-major matrix.
+        let sin_pitch = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
+        let pitch = sin_pitch.asin();
+        let cos_pitch = (1.0 - sin_pitch * sin_pitch).sqrt();
+
+        // Near the poles the roll/yaw split is ill-conditioned, so fold the
+        // remaining twist into yaw as soon as it stops being meaningful.
+        if cos_pitch > 1e-3 {
+            let roll = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
+            let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
+            (roll, pitch, yaw)
+        } else {
+            // Gimbal lock: only yaw ± roll is observable. Report it all as yaw.
+            // -R[0][1] and R[1][1] are the sine and cosine of that combination.
+            let yaw = (2.0 * (w * z - x * y)).atan2(1.0 - 2.0 * (x * x + z * z));
+            (0.0, pitch, yaw)
+        }
+    }
+
     pub fn length(&self) -> f32 {
         (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt()
     }
@@ -173,5 +203,142 @@ impl std::ops::Sub for Quat {
             self.z - other.z,
             self.w - other.w,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(a: Vec3, b: Vec3) {
+        assert!((a - b).length() < 1e-5, "expected {b:?}, got {a:?}");
+    }
+
+    fn assert_mat3_close(a: [f32; 9], b: [f32; 9]) {
+        for (index, (lhs, rhs)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(
+                (lhs - rhs).abs() < 1e-5,
+                "element {index} differs: {lhs} vs {rhs}"
+            );
+        }
+    }
+
+    #[test]
+    fn axis_angle_rotates_vectors() {
+        let quarter_turn = Quat::from_axis_angle(Vec3::UP, std::f32::consts::FRAC_PI_2);
+        assert_close(quarter_turn.rotate_vector(Vec3::FORWARD), Vec3::RIGHT);
+        assert_close(quarter_turn.rotate_vector(Vec3::RIGHT), Vec3::BACKWARD);
+
+        let full_turn = Quat::from_axis_angle(Vec3::UP, std::f32::consts::TAU);
+        assert_close(full_turn.rotate_vector(Vec3::FORWARD), Vec3::FORWARD);
+    }
+
+    #[test]
+    fn rotate_vector_matches_rotation_matrix() {
+        let q = Quat::from_euler(0.3, -0.6, 1.2);
+        let v = Vec3::new(0.4, -1.3, 2.1);
+        // `to_mat3` is row-major: m[row * 3 + col].
+        let m = q.to_mat3();
+        let expected = Vec3::new(
+            m[0] * v.x + m[1] * v.y + m[2] * v.z,
+            m[3] * v.x + m[4] * v.y + m[5] * v.z,
+            m[6] * v.x + m[7] * v.y + m[8] * v.z,
+        );
+        assert_close(q.rotate_vector(v), expected);
+    }
+
+    #[test]
+    fn multiplication_composes_in_application_order() {
+        let first = Quat::from_axis_angle(Vec3::UP, 0.4);
+        let second = Quat::from_axis_angle(Vec3::RIGHT, -0.9);
+        let v = Vec3::new(1.0, 2.0, 3.0);
+        // `second * first` applies `first` first, then `second`.
+        assert_close(
+            (second * first).rotate_vector(v),
+            second.rotate_vector(first.rotate_vector(v)),
+        );
+    }
+
+    #[test]
+    fn conjugate_undoes_rotation() {
+        let q = Quat::from_euler(0.2, 0.5, -0.7);
+        let v = Vec3::new(-1.0, 0.5, 2.0);
+        assert_close(q.conjugate().rotate_vector(q.rotate_vector(v)), v);
+    }
+
+    #[test]
+    fn normalize_zero_quaternion_is_unchanged() {
+        let zero = Quat::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(zero.normalize(), zero);
+        assert!((Quat::from_euler(1.0, 2.0, 3.0).normalize().length() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn slerp_interpolates_the_short_arc() {
+        let start = Quat::IDENTITY;
+        let end = Quat::from_axis_angle(Vec3::UP, std::f32::consts::FRAC_PI_2);
+        let mid = start.slerp(&end, 0.5);
+        assert!((mid.length() - 1.0).abs() < 1e-5);
+        assert_close(mid.rotate_vector(Vec3::FORWARD), Vec3::new(0.70710677, 0.0, 0.70710677));
+
+        // Endpoints are exact.
+        assert_close(start.slerp(&end, 0.0).rotate_vector(Vec3::FORWARD), Vec3::FORWARD);
+        assert_close(end.slerp(&start, 0.0).rotate_vector(Vec3::FORWARD), Vec3::RIGHT);
+    }
+
+    #[test]
+    fn slerp_takes_the_short_way_for_opposite_hemispheres() {
+        let start = Quat::from_axis_angle(Vec3::UP, 0.2);
+        let end = Quat::from_axis_angle(Vec3::UP, 0.6) * -1.0;
+        let mid = start.slerp(&end, 0.5);
+        let expected = Quat::from_axis_angle(Vec3::UP, 0.4);
+        assert!((mid.dot(&expected).abs() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn euler_round_trips_through_from_euler() {
+        for (roll, pitch, yaw) in [
+            (0.0, 0.0, 0.0),
+            (0.3, 0.7, -1.1),
+            (-1.2, 0.4, 2.0),
+            (2.5, -0.8, -0.2),
+        ] {
+            let (r, p, y) = Quat::from_euler(roll, pitch, yaw).to_euler();
+            assert_mat3_close(
+                Quat::from_euler(r, p, y).to_mat3(),
+                Quat::from_euler(roll, pitch, yaw).to_mat3(),
+            );
+        }
+    }
+
+    #[test]
+    fn to_euler_recovers_single_axis_rotations() {
+        let (roll, pitch, yaw) =
+            Quat::from_axis_angle(Vec3::RIGHT, 0.9).to_euler();
+        assert!((roll - 0.9).abs() < 1e-5);
+        assert!(pitch.abs() < 1e-5);
+        assert!(yaw.abs() < 1e-5);
+
+        let (roll, pitch, yaw) = Quat::from_axis_angle(Vec3::UP, -0.4).to_euler();
+        assert!(roll.abs() < 1e-5);
+        assert!((pitch + 0.4).abs() < 1e-5);
+        assert!(yaw.abs() < 1e-5);
+
+        let (roll, pitch, yaw) = Quat::from_axis_angle(Vec3::FORWARD, 1.7).to_euler();
+        assert!(roll.abs() < 1e-5);
+        assert!(pitch.abs() < 1e-5);
+        assert!((yaw - 1.7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn to_euler_is_stable_at_gimbal_lock() {
+        for pitch in [std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+            let original = Quat::from_euler(0.8, pitch, -0.5);
+            let (roll, recovered_pitch, yaw) = original.to_euler();
+            assert_mat3_close(
+                Quat::from_euler(roll, recovered_pitch, yaw).to_mat3(),
+                original.to_mat3(),
+            );
+        }
     }
 }

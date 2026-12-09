@@ -150,6 +150,70 @@ impl Mat4 {
         Self { m: result }
     }
 
+    /// Inverts a general 4x4 matrix.
+    ///
+    /// Returns `None` when the matrix is singular (or so close to it that the
+    /// result would be meaningless). The elimination runs in `f64` to keep the
+    /// error low for the long transform chains skeletons and cameras build up.
+    pub fn inverse(&self) -> Option<Self> {
+        // Row-major working copy: `a[row][col]`.
+        let mut a = [[0.0f64; 4]; 4];
+        for (row, values) in a.iter_mut().enumerate() {
+            for (col, value) in values.iter_mut().enumerate() {
+                *value = self.m[col * 4 + row] as f64;
+            }
+        }
+        let mut inv = [[0.0f64; 4]; 4];
+        for (i, row) in inv.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+
+        for col in 0..4 {
+            // Partial pivoting keeps the elimination stable without any
+            // knowledge about the matrix's structure.
+            let mut pivot = col;
+            for row in (col + 1)..4 {
+                if a[row][col].abs() > a[pivot][col].abs() {
+                    pivot = row;
+                }
+            }
+            if a[pivot][col].abs() < 1e-12 {
+                return None;
+            }
+            if pivot != col {
+                a.swap(pivot, col);
+                inv.swap(pivot, col);
+            }
+
+            let diag = a[col][col];
+            for k in 0..4 {
+                a[col][k] /= diag;
+                inv[col][k] /= diag;
+            }
+
+            for row in 0..4 {
+                if row == col {
+                    continue;
+                }
+                let factor = a[row][col];
+                if factor != 0.0 {
+                    for k in 0..4 {
+                        a[row][k] -= factor * a[col][k];
+                        inv[row][k] -= factor * inv[col][k];
+                    }
+                }
+            }
+        }
+
+        let mut m = [0.0f32; 16];
+        for row in 0..4 {
+            for col in 0..4 {
+                m[col * 4 + row] = inv[row][col] as f32;
+            }
+        }
+        Some(Self { m })
+    }
+
     pub fn transpose(&self) -> Self {
         let mut m = [0.0f32; 16];
         for i in 0..4 {
@@ -252,5 +316,98 @@ mod tests {
         assert!((res1.x - 5.0).abs() < 1e-5);
         assert!((res1.y - 8.0).abs() < 1e-5);
         assert!((res1.z - 11.0).abs() < 1e-5);
+    }
+
+    fn assert_mat4_close(actual: Mat4, expected: Mat4, epsilon: f32) {
+        for (index, (lhs, rhs)) in actual.m.iter().zip(expected.m.iter()).enumerate() {
+            assert!(
+                (lhs - rhs).abs() <= epsilon,
+                "element {index}: {lhs} vs {rhs}"
+            );
+        }
+    }
+
+    /// Deterministic pseudo-random floats in `-1.5..1.5`.
+    fn next_random(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let unit = ((*state >> 40) as f32) / ((1u64 << 24) as f32);
+        unit * 3.0 - 1.5
+    }
+
+    #[test]
+    fn inverse_of_identity_and_translation() {
+        assert_mat4_close(Mat4::IDENTITY.inverse().unwrap(), Mat4::IDENTITY, 1e-6);
+
+        let translation = Mat4::translation(Vec3::new(3.0, -4.0, 5.0));
+        let inverse = translation.inverse().unwrap();
+        assert_mat4_close(translation * inverse, Mat4::IDENTITY, 1e-5);
+
+        let point = Vec3::new(1.0, 2.0, 3.0);
+        let round_trip = inverse.transform_point(translation.transform_point(point));
+        assert!((round_trip - point).length() < 1e-5);
+    }
+
+    #[test]
+    fn inverse_of_composed_transform_round_trips_points() {
+        let model = Mat4::translation(Vec3::new(2.0, -1.0, 0.5))
+            .rotate(Quat::from_euler(0.3, -1.1, 0.7))
+            .scale(Vec3::new(2.0, 0.5, -3.0));
+        let inverse = model.inverse().unwrap();
+        assert_mat4_close(model * inverse, Mat4::IDENTITY, 1e-4);
+
+        let point = Vec3::new(-0.25, 4.0, 1.75);
+        let round_trip = inverse.transform_point(model.transform_point(point));
+        assert!(
+            (round_trip - point).length() < 1e-4,
+            "round trip drifted: {round_trip:?}"
+        );
+    }
+
+    #[test]
+    fn inverse_times_original_is_identity_for_random_invertible_matrices() {
+        let mut state = 0x5eed_1234_abcd_ef01u64;
+        for sample in 0..12 {
+            let mut m = [0.0f32; 16];
+            for value in &mut m {
+                *value = next_random(&mut state);
+            }
+            // Keep the diagonal dominant so every sample is comfortably
+            // invertible and the f32 product can be checked tightly.
+            for row in 0..4 {
+                m[row * 4 + row] += 4.0;
+            }
+            let matrix = Mat4 { m };
+            let inverse = matrix
+                .inverse()
+                .unwrap_or_else(|| panic!("sample {sample} should be invertible"));
+            assert_mat4_close(matrix * inverse, Mat4::IDENTITY, 1e-4);
+            assert_mat4_close(inverse * matrix, Mat4::IDENTITY, 1e-4);
+        }
+    }
+
+    #[test]
+    fn inverse_rejects_singular_matrices() {
+        assert_eq!(Mat4 { m: [0.0; 16] }.inverse(), None);
+        assert_eq!(Mat4::scaling(Vec3::new(1.0, 0.0, 1.0)).inverse(), None);
+
+        // A matrix with two identical columns has no inverse.
+        let mut duplicate = Mat4::IDENTITY;
+        duplicate.m[4] = duplicate.m[0];
+        duplicate.m[5] = duplicate.m[1];
+        duplicate.m[6] = duplicate.m[2];
+        duplicate.m[7] = duplicate.m[3];
+        assert_eq!(duplicate.inverse(), None);
+    }
+
+    #[test]
+    fn matrix_vector_product_matches_transform_point() {
+        let matrix = Mat4::translation(Vec3::new(1.0, 2.0, 3.0))
+            .rotate(Quat::from_euler(0.2, 0.4, -0.6));
+        let point = Vec3::new(-2.0, 0.5, 1.0);
+        let via_vec4 = matrix * Vec4::new(point.x, point.y, point.z, 1.0);
+        let via_point = matrix.transform_point(point);
+        assert!((via_vec4.xyz() - via_point).length() < 1e-6);
     }
 }

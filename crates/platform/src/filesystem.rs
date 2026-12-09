@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileMode {
@@ -163,5 +164,214 @@ impl FileSystem {
 
     pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
         std::fs::rename(from, to)
+    }
+
+    /// Writes `contents` through a sibling temporary file and renames it into
+    /// place, so an interrupted write can never leave a half-written file at
+    /// `path` (readers see either the old or the new contents, never a mix).
+    ///
+    /// The temporary file lives in the same directory as `path`, keeping the
+    /// rename on one volume. The parent directory must already exist.
+    pub fn write_bytes_atomic(path: impl AsRef<Path>, contents: &[u8]) -> io::Result<()> {
+        let path = path.as_ref();
+        let tmp = atomic_temp_path(path);
+        let result = (|| {
+            let mut file = File::create(&tmp)?;
+            file.write_all(contents)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// [`Self::write_bytes_atomic`] for text.
+    pub fn write_string_atomic(
+        path: impl AsRef<Path>,
+        contents: impl AsRef<str>,
+    ) -> io::Result<()> {
+        Self::write_bytes_atomic(path, contents.as_ref().as_bytes())
+    }
+}
+
+/// A unique sibling path for the atomic write. The process id and a counter
+/// keep two writers (or two threads) from sharing one temporary file.
+fn atomic_temp_path(path: &Path) -> PathBuf {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "atomic".into());
+    name.push(format!(".{}.{}.tmp", std::process::id(), id));
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ow_platform_{label}_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_and_read_round_trip() {
+        let dir = temp_dir("round_trip");
+        let text_path = dir.join("hello.txt");
+        FileSystem::write_string(&text_path, "hello world").unwrap();
+        assert!(FileSystem::exists(&text_path));
+        assert!(FileSystem::is_file(&text_path));
+        assert_eq!(FileSystem::file_size(&text_path).unwrap(), 11);
+        assert_eq!(FileSystem::read_to_string(&text_path).unwrap(), "hello world");
+
+        let bytes_path = dir.join("bytes.bin");
+        FileSystem::write_bytes(&bytes_path, &[0, 1, 2, 255]).unwrap();
+        assert_eq!(FileSystem::read_to_bytes(&bytes_path).unwrap(), vec![0, 1, 2, 255]);
+
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_creates_then_replaces_the_file() {
+        let dir = temp_dir("atomic_replace");
+        let path = dir.join("settings.ini");
+
+        FileSystem::write_string_atomic(&path, "first").unwrap();
+        assert_eq!(FileSystem::read_to_string(&path).unwrap(), "first");
+
+        // Replacing an existing file must work on Windows too.
+        FileSystem::write_string_atomic(&path, "second").unwrap();
+        assert_eq!(FileSystem::read_to_string(&path).unwrap(), "second");
+
+        // No temporary files are left behind.
+        let leftovers: Vec<PathBuf> = FileSystem::list_dir(&dir)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_when_the_rename_fails() {
+        let dir = temp_dir("atomic_failure");
+        let target = dir.join("occupied");
+        FileSystem::create_dir(&target).unwrap();
+
+        // Renaming a file over a directory fails; the temp file must go away.
+        let result = FileSystem::write_bytes_atomic(&target, b"data");
+        assert!(result.is_err());
+        assert!(FileSystem::is_dir(&target));
+
+        let entries = FileSystem::list_dir(&dir).unwrap();
+        assert_eq!(entries, vec![target]);
+
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_requires_the_parent_directory() {
+        let dir = temp_dir("atomic_missing_parent");
+        let path = dir.join("missing").join("file.txt");
+        assert!(FileSystem::write_bytes_atomic(&path, b"data").is_err());
+        assert!(!FileSystem::exists(&path));
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_handle_seeks_reads_and_appends() {
+        let dir = temp_dir("file_handle");
+        let path = dir.join("data.bin");
+
+        {
+            let mut file = FileHandle::open(&path, FileMode::ReadWrite).unwrap();
+            file.write_all(b"abcdef").unwrap();
+            assert_eq!(file.position().unwrap(), 6);
+            assert_eq!(file.size().unwrap(), 6);
+            file.seek(SeekOrigin::Start, 2).unwrap();
+            let mut buf = [0u8; 3];
+            file.read(&mut buf).unwrap();
+            assert_eq!(&buf, b"cde");
+            file.seek(SeekOrigin::End, 0).unwrap();
+            file.write_all(b"gh").unwrap();
+            file.flush().unwrap();
+            file.close().unwrap();
+        }
+
+        {
+            let mut append = FileHandle::open(&path, FileMode::Append).unwrap();
+            append.write_all(b"ij").unwrap();
+        }
+
+        assert_eq!(FileSystem::read_to_bytes(&path).unwrap(), b"abcdefghij");
+        assert_eq!(
+            FileHandle::open(&path, FileMode::Read).unwrap().path(),
+            path.as_path()
+        );
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn directory_helpers_list_copy_rename_and_remove() {
+        let dir = temp_dir("dir_helpers");
+        let nested = dir.join("a").join("b");
+        FileSystem::create_dir_all(&nested).unwrap();
+        assert!(FileSystem::is_dir(&nested));
+
+        let source = nested.join("source.txt");
+        FileSystem::write_string(&source, "payload").unwrap();
+        assert_eq!(FileSystem::list_dir(&nested).unwrap(), vec![source.clone()]);
+
+        let copy = dir.join("copy.txt");
+        assert_eq!(FileSystem::copy(&source, &copy).unwrap(), 7);
+        let renamed = dir.join("renamed.txt");
+        FileSystem::rename(&copy, &renamed).unwrap();
+        assert!(!FileSystem::exists(&copy));
+        assert_eq!(FileSystem::read_to_string(&renamed).unwrap(), "payload");
+
+        FileSystem::remove_file(&renamed).unwrap();
+        FileSystem::remove_file(&source).unwrap();
+        FileSystem::remove_dir(&nested).unwrap();
+        FileSystem::remove_dir_all(&dir).unwrap();
+        assert!(!FileSystem::exists(&dir));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_with_backslashes_spaces_and_unicode() {
+        let dir = temp_dir("windows_paths");
+        // A relative path whose components use the native separator.
+        let relative = Path::new(r"sub folder\nested");
+        let unicode_name = "üñïçødé 文件.txt";
+        let full = dir.join(relative).join(unicode_name);
+
+        FileSystem::create_dir_all(full.parent().unwrap()).unwrap();
+        FileSystem::write_string_atomic(&full, "unicode payload").unwrap();
+
+        assert!(FileSystem::exists(&full));
+        assert!(full.to_string_lossy().contains("文件"));
+        assert_eq!(FileSystem::read_to_string(&full).unwrap(), "unicode payload");
+
+        let listing = FileSystem::list_dir(full.parent().unwrap()).unwrap();
+        assert_eq!(listing, vec![full.clone()]);
+
+        // `Path` joins keep the native separator on Windows.
+        assert!(dir.join("a").join("b").to_string_lossy().contains('\\'));
+
+        FileSystem::remove_dir_all(&dir).unwrap();
     }
 }

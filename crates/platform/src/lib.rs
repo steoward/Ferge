@@ -16,7 +16,7 @@ pub use window::{
 pub use window::vkeys::*;
 pub use filesystem::{FileSystem, FileHandle, FileMode, SeekOrigin};
 pub use thread::{JobHandle, ThreadPool};
-pub use time::Timer;
+pub use time::{Stopwatch, Timer};
 pub use pacing::{FrameCap, FramePacer, FrameTiming, PacerConfig, PacerStats};
 pub use settings::{
     default_settings_path, user_data_dir, AudioSettings, EngineSettings, GameModePreference,

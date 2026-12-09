@@ -164,7 +164,8 @@ impl EngineSettings {
             }
         }
         let text = self.clone().sanitized().to_ini();
-        write_atomically(path, text.as_bytes()).map_err(SettingsError::Io)
+        crate::filesystem::FileSystem::write_bytes_atomic(path, text.as_bytes())
+            .map_err(SettingsError::Io)
     }
 
     /// Serializes the settings to the INI subset understood by [`Self::from_ini`].
@@ -332,25 +333,6 @@ fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Writes through a sibling temp file and renames, so readers never see a
-/// half-written config or save.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(err)
-        }
-    }
-}
-
 /// Per-user directory for settings and saves.
 ///
 /// `%APPDATA%\Ferge` on Windows, the XDG data directory elsewhere, and a
@@ -395,5 +377,114 @@ impl std::error::Error for SettingsError {
         match self {
             SettingsError::Io(err) => Some(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir() -> PathBuf {
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ow_settings_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults_round_trip_through_ini() {
+        let default = EngineSettings::default();
+        assert_eq!(EngineSettings::from_ini(&default.to_ini()), default);
+    }
+
+    #[test]
+    fn ini_parses_known_values_and_ignores_unknown_ones() {
+        let text = "\
+[engine]
+last_mode=sandbox
+last_slot=3
+show_performance=0
+[input]
+invert_y=yes
+mouse_sensitivity=2.5
+[unknown]
+whatever=1
+";
+        let settings = EngineSettings::from_ini(text);
+        assert_eq!(settings.last_mode, GameModePreference::Sandbox);
+        assert_eq!(settings.last_slot, 3);
+        assert!(!settings.show_performance);
+        assert!(settings.input.invert_y);
+        assert_eq!(settings.input.mouse_sensitivity, 2.5);
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let text = "\
+[video]
+width=1
+height=99999
+render_scale=99
+[audio]
+master_volume=-3
+[input]
+gamepad_dead_zone=5
+[engine]
+last_slot=0
+";
+        let settings = EngineSettings::from_ini(text);
+        assert_eq!(settings.video.width, 320);
+        assert_eq!(settings.video.height, 4320);
+        assert_eq!(settings.video.render_scale, 2.0);
+        assert_eq!(settings.audio.master_volume, 0.0);
+        assert_eq!(settings.input.gamepad_dead_zone, 0.9);
+        assert_eq!(settings.last_slot, 1);
+    }
+
+    #[test]
+    fn non_finite_values_fall_back_to_defaults() {
+        let text = "[audio]\nmaster_volume=NaN\n[video]\nrender_scale=inf\n";
+        let settings = EngineSettings::from_ini(text);
+        assert_eq!(settings.audio.master_volume, 0.8);
+        assert_eq!(settings.video.render_scale, 1.0);
+    }
+
+    #[test]
+    fn save_and_load_round_trip_through_the_atomic_writer() {
+        let dir = temp_dir();
+        let path = dir.join("nested").join("settings.ini");
+
+        let mut settings = EngineSettings::default();
+        settings.video.width = 1920;
+        settings.video.height = 1080;
+        settings.video.frame_cap = FrameCap::Fps144;
+        settings.audio.master_volume = 0.42;
+        settings.last_mode = GameModePreference::Sandbox;
+        settings.last_slot = 4;
+
+        settings.save(&path).unwrap();
+        assert!(path.is_file());
+        assert_eq!(EngineSettings::load(&path).unwrap(), settings);
+
+        // Missing files degrade to defaults instead of failing.
+        assert_eq!(
+            EngineSettings::load_or_default(&dir.join("missing.ini")),
+            EngineSettings::default()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn user_data_paths_end_with_the_app_and_file_name() {
+        let dir = user_data_dir("Ferge");
+        assert!(dir.ends_with("Ferge"), "{dir:?}");
+        assert!(default_settings_path("Ferge").ends_with("settings.ini"));
     }
 }

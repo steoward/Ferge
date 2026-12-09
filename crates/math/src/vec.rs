@@ -117,6 +117,48 @@ impl Vec3 {
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         *self + (*other - *self) * t
     }
+
+    /// Mirrors this vector about the plane whose normal is `normal`.
+    ///
+    /// Matches the GLSL `reflect` convention: `self` points *towards* the
+    /// surface and `normal` is the normalized surface normal.
+    pub fn reflect(&self, normal: &Self) -> Self {
+        *self - *normal * (2.0 * self.dot(normal))
+    }
+
+    /// Refracts this vector through a surface with the given normal.
+    ///
+    /// `eta` is the ratio of the incident to the transmitted index of
+    /// refraction. Returns [`Vec3::ZERO`] on total internal reflection, like
+    /// GLSL's `refract`.
+    pub fn refract(&self, normal: &Self, eta: f32) -> Self {
+        let cos_i = self.dot(normal);
+        let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+        if k < 0.0 {
+            Self::ZERO
+        } else {
+            *self * eta - *normal * (eta * cos_i + k.sqrt())
+        }
+    }
+
+    /// Projects this vector onto the plane through the origin with the given
+    /// normal (the normal is assumed to be normalized).
+    pub fn project_on_plane(&self, normal: &Self) -> Self {
+        *self - *normal * self.dot(normal)
+    }
+
+    /// Clamps this vector's length to at most `max`, preserving direction.
+    ///
+    /// A negative `max` is treated as zero.
+    pub fn clamp_length(&self, max: f32) -> Self {
+        let max = max.max(0.0);
+        let length_squared = self.length_squared();
+        if length_squared > max * max && length_squared > 0.0 {
+            *self * (max / length_squared.sqrt())
+        } else {
+            *self
+        }
+    }
 }
 
 impl Default for Vec3 {
@@ -287,6 +329,115 @@ impl std::ops::SubAssign for Vec4 {
         self.y -= other.y;
         self.z -= other.z;
         self.w -= other.w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(actual: Vec3, expected: Vec3) {
+        assert!(
+            (actual - expected).length() < 1e-5,
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn cross_follows_right_hand_rule() {
+        assert_eq!(Vec3::RIGHT.cross(Vec3::UP), Vec3::FORWARD);
+        assert_eq!(Vec3::UP.cross(Vec3::FORWARD), Vec3::RIGHT);
+        assert_eq!(Vec3::FORWARD.cross(Vec3::RIGHT), Vec3::UP);
+    }
+
+    #[test]
+    fn normalize_zero_is_zero() {
+        assert_eq!(Vec3::ZERO.normalize(), Vec3::ZERO);
+        assert!((Vec3::new(3.0, 4.0, 0.0).normalize().length() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lerp_hits_both_endpoints() {
+        let a = Vec3::new(1.0, 2.0, 3.0);
+        let b = Vec3::new(5.0, -2.0, 0.0);
+        assert_close(a.lerp(&b, 0.0), a);
+        assert_close(a.lerp(&b, 1.0), b);
+        assert_close(a.lerp(&b, 0.5), Vec3::new(3.0, 0.0, 1.5));
+    }
+
+    #[test]
+    fn reflect_bounces_off_each_axis() {
+        let incident = Vec3::new(1.0, -1.0, 0.0).normalize();
+        assert_close(incident.reflect(&Vec3::UP), Vec3::new(1.0, 1.0, 0.0).normalize());
+        assert_close(
+            Vec3::new(0.0, 0.0, -1.0).reflect(&Vec3::FORWARD),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // Reflecting a vector lying in the plane is a no-op.
+        assert_close(Vec3::RIGHT.reflect(&Vec3::UP), Vec3::RIGHT);
+    }
+
+    #[test]
+    fn reflect_twice_returns_the_original() {
+        let v = Vec3::new(0.3, -0.7, 0.2).normalize();
+        let normal = Vec3::new(1.0, 2.0, -0.5).normalize();
+        assert_close(v.reflect(&normal).reflect(&normal), v);
+    }
+
+    #[test]
+    fn refract_straight_through_is_unchanged() {
+        let incident = Vec3::new(0.0, -1.0, 0.0);
+        let transmitted = incident.refract(&Vec3::UP, 0.5);
+        assert_close(transmitted, incident);
+    }
+
+    #[test]
+    fn refract_with_equal_ior_preserves_direction() {
+        let incident = Vec3::new(1.0, -1.0, 0.0).normalize();
+        assert_close(incident.refract(&Vec3::UP, 1.0), incident);
+    }
+
+    #[test]
+    fn refract_reports_total_internal_reflection_as_zero() {
+        let incident = Vec3::new(1.0, -1.0, 0.0).normalize();
+        assert_eq!(incident.refract(&Vec3::UP, 2.0), Vec3::ZERO);
+    }
+
+    #[test]
+    fn project_on_plane_drops_the_normal_component() {
+        let v = Vec3::new(1.0, 2.0, 3.0);
+        assert_close(v.project_on_plane(&Vec3::UP), Vec3::new(1.0, 0.0, 3.0));
+        // Projecting a vector already in the plane changes nothing.
+        assert_close(Vec3::RIGHT.project_on_plane(&Vec3::UP), Vec3::RIGHT);
+        // The normal component is exactly what is removed.
+        let projected = v.project_on_plane(&Vec3::UP);
+        assert_close(projected + Vec3::UP * v.dot(&Vec3::UP), v);
+    }
+
+    #[test]
+    fn clamp_length_only_shrinks() {
+        let long = Vec3::new(3.0, 4.0, 0.0);
+        let clamped = long.clamp_length(2.0);
+        assert!((clamped.length() - 2.0).abs() < 1e-6);
+        assert_close(clamped.normalize(), long.normalize());
+
+        let short = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(short.clamp_length(2.0), short);
+        assert_eq!(Vec3::ZERO.clamp_length(2.0), Vec3::ZERO);
+        assert_eq!(long.clamp_length(-1.0), Vec3::ZERO);
+    }
+
+    #[test]
+    fn vec2_dot_and_length() {
+        let v = Vec2::new(3.0, 4.0);
+        assert_eq!(v.length(), 5.0);
+        assert_eq!(v.dot(&Vec2::new(1.0, 2.0)), 11.0);
+        assert_eq!(v.normalize().length(), 1.0);
+    }
+
+    #[test]
+    fn vec4_xyz_truncates() {
+        assert_eq!(Vec4::new(1.0, 2.0, 3.0, 4.0).xyz(), Vec3::new(1.0, 2.0, 3.0));
     }
 }
 
