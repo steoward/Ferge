@@ -46,11 +46,39 @@ and two RAGE explorers.
 
 ## Next (ranked)
 
-1. Terrain and water systems in the streaming world.
-2. YSC script bytecode VM and native dispatch.
-3. PTFX rule decoding validated against a real effect asset.
-4. GPU particle instancing and per-material wrinkle/detail maps.
-5. Temporal AA and point-light cube shadows in the Prologue scene.
+1. **Asset/RAGE reader correctness** (`crates/asset/src/rage.rs`): read the
+   vertex declaration from vertex-buffer+0x30, nibble indexed by semantic bit,
+   real GTAV1 flags 0x405F, one 48-byte shader entry per LOD pointer, skeleton
+   scale at +0x10; extend `tests/rage_real_assets.rs` (blend sums, unit
+   normal/tangent). Evidence: `docs/re/format-gaps.md`.
+2. **RPF-resident resource decoding** (`rpf.rs`): decode resource entries via
+   TOC sys/gfx flags and inflate from entry+16; validate against a loose file.
+   OPEN archives only (AES/NG blocked).
+3. **Wire terrain/water/heightfield into the Prologue**: `level.rs` exterior
+   ground via `Heightfield`/`TerrainChunk`, capsule/vehicle ground queries, and
+   `render.rs` water surface fed by `WaterBody`/`ShoreZone` (libraries exist).
+4. **Wire the script VM into one mission beat**: `ScriptManager::spawn_vm`
+   bytecode with natives bridged to Mission state (synthetic subset; real YSC
+   is blocked by the packed GTA5.exe `.text`).
+5. **Wire audio occlusion/reverb zones into the Prologue** (`prologue/src/audio.rs`
+   + positions): occlusion from rate-limited collision raycasts, bank-interior
+   reverb zone, looping radio voice.
+6. **Enable TAA end-to-end**: `video.taa` setting, menu toggle, call
+   `set_taa_enabled` in the Prologue render path (TAA exists in gpu_deferred).
+7. **GPU wrinkle/detail maps end-to-end**: `GpuMaterial` detail/wrinkle
+   textures, `PedMaterial` extra maps, embedded `head_wrinkle_*`/`_n`
+   classification in the Prologue.
+8. **`.ycd` vehicle-clip header parser** (new `crates/asset/src/ycd.rs`):
+   dictionary root, hashed entries, clip/hierarchy/chunk headers validated on
+   the 12 readable vehicle clips (per-frame packing stays unknown).
+9. **Minimal 2-peer multiplayer in the Prologue** (after net hardening):
+   host/join, ped position/yaw + vehicle occupancy over the session table.
+10. **Parity harness hardening** (`src/bin/benchmark.rs`): assert coverage,
+    max-diff/p95, edge MAE and cube-depth tolerance; fail loudly when a GPU run
+    has no GL context; keep MAE < 0.02 (`docs/reviews/render-parity.md`).
+11. **Docs residuals**: `docs/review` items still open (see
+    `docs/reviews/clean-room.md`), including extraction-tool headers and
+    `docs/render_frame.bmp` provenance.
 
 ## Blocked or out of scope
 
