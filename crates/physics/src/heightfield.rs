@@ -5,11 +5,17 @@
 //! penetration depth. The grid layout matches the terrain chunks used by the
 //! world crate: `heights[iz * resolution + ix]` is the Y at
 //! `origin + (ix, 0, iz) * cell_size`.
+//!
+//! Every query (height, normal, raycast, sphere and box contact) evaluates the
+//! same triangle surface: each cell is split along the `p10-p01` diagonal.
 
 use ow_math::Vec3;
 
 use crate::collider::{Box as ColliderBox, Collider, ColliderShape, AABB};
 use crate::raycast::{Ray, RaycastHit};
+
+/// Tolerance used for barycentric coordinates and axis projections.
+const TRIANGLE_EPSILON: f32 = 1.0e-5;
 
 /// A resolved contact between a shape and a heightfield.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,6 +51,10 @@ impl Heightfield {
             "heightfield heights must match resolution^2"
         );
         assert!(cell_size > 0.0, "heightfield cell size must be positive");
+        assert!(
+            heights.iter().all(|h| h.is_finite()),
+            "heightfield heights must be finite"
+        );
         Self {
             origin,
             resolution,
@@ -73,51 +83,63 @@ impl Heightfield {
         self.heights[iz * self.resolution + ix]
     }
 
-    /// Bilinearly interpolated height at a world XZ position.
-    pub fn height_at(&self, x: f32, z: f32) -> Option<f32> {
+    /// Cell index and in-cell coordinates for a world XZ position.
+    fn cell_coords(&self, x: f32, z: f32) -> Option<(usize, usize, f32, f32)> {
         let extent = self.extent();
         let lx = x - self.origin.x;
         let lz = z - self.origin.z;
-        if lx < 0.0 || lx > extent || lz < 0.0 || lz > extent {
+        let epsilon = self.cell_size * 1.0e-3;
+        if !lx.is_finite()
+            || !lz.is_finite()
+            || lx < -epsilon
+            || lx > extent + epsilon
+            || lz < -epsilon
+            || lz > extent + epsilon
+        {
             return None;
         }
+        let lx = lx.clamp(0.0, extent);
+        let lz = lz.clamp(0.0, extent);
 
         let last_cell = (self.resolution - 2) as f32;
-        let gx = (lx / self.cell_size).min(last_cell);
-        let gz = (lz / self.cell_size).min(last_cell);
-        let ix = gx.floor() as usize;
-        let iz = gz.floor() as usize;
-        let fx = lx / self.cell_size - ix as f32;
-        let fz = lz / self.cell_size - iz as f32;
+        let gx = lx / self.cell_size;
+        let gz = lz / self.cell_size;
+        let ix = gx.floor().min(last_cell) as usize;
+        let iz = gz.floor().min(last_cell) as usize;
+        Some((ix, iz, gx - ix as f32, gz - iz as f32))
+    }
 
+    /// Triangle-surface interpolation inside one cell. The two triangles are
+    /// `(p00, p01, p10)` and `(p10, p01, p11)`.
+    fn interpolate(&self, ix: usize, iz: usize, fx: f32, fz: f32) -> f32 {
         let h00 = self.sample(ix, iz);
         let h10 = self.sample(ix + 1, iz);
         let h01 = self.sample(ix, iz + 1);
         let h11 = self.sample(ix + 1, iz + 1);
-        let near = h00 + (h10 - h00) * fx;
-        let far = h01 + (h11 - h01) * fx;
-        Some(near + (far - near) * fz)
+        if fx + fz <= 1.0 {
+            h00 + fx * (h10 - h00) + fz * (h01 - h00)
+        } else {
+            let a = 1.0 - fx;
+            let b = 1.0 - fz;
+            h11 + a * (h01 - h11) + b * (h10 - h11)
+        }
     }
 
-    /// Surface normal at a world XZ position.
+    /// Triangle-interpolated height at a world XZ position.
+    pub fn height_at(&self, x: f32, z: f32) -> Option<f32> {
+        let (ix, iz, fx, fz) = self.cell_coords(x, z)?;
+        Some(self.interpolate(ix, iz, fx, fz))
+    }
+
+    /// Face normal of the triangle under a world XZ position.
     pub fn normal_at(&self, x: f32, z: f32) -> Option<Vec3> {
-        self.height_at(x, z)?;
-        let e = self.cell_size;
-        let x0 = (x - e).max(self.origin.x);
-        let x1 = (x + e).min(self.origin.x + self.extent());
-        let z0 = (z - e).max(self.origin.z);
-        let z1 = (z + e).min(self.origin.z + self.extent());
-        let dx = if x1 > x0 {
-            (self.height_at(x1, z)? - self.height_at(x0, z)?) / (x1 - x0)
+        let (ix, iz, fx, fz) = self.cell_coords(x, z)?;
+        let (p00, p10, p01, p11) = self.cell_corners(ix, iz);
+        if fx + fz <= 1.0 {
+            Some(triangle_normal(p00, p01, p10))
         } else {
-            0.0
-        };
-        let dz = if z1 > z0 {
-            (self.height_at(x, z1)? - self.height_at(x, z0)?) / (z1 - z0)
-        } else {
-            0.0
-        };
-        Some(Vec3::new(-dx, 1.0, -dz).normalize())
+            Some(triangle_normal(p10, p01, p11))
+        }
     }
 
     /// World-space bounds including the height range.
@@ -163,14 +185,36 @@ impl Heightfield {
     }
 
     /// Casts a ray against every triangle it can reach, returning the closest
-    /// hit. `Ray::max_distance` is honoured.
+    /// hit. `Ray::max_distance` is honoured and the direction is normalised
+    /// internally, so literal `Ray` values with non-unit directions still
+    /// report distances in world units.
+    ///
+    /// Rays exactly coplanar with a triangle (for example a horizontal ray at
+    /// the height of flat ground) are treated as grazing and may miss.
     pub fn raycast(&self, ray: &Ray) -> Option<RaycastHit> {
         self.raycast_with_body(ray, 0)
     }
 
     /// Raycast variant tagging hits with a caller-provided body id.
     pub fn raycast_with_body(&self, ray: &Ray, body_id: u32) -> Option<RaycastHit> {
-        let bounds = self.bounds();
+        let dir_len = ray.direction.length();
+        if !dir_len.is_finite() || dir_len < 1.0e-12 {
+            return None;
+        }
+        let local = Ray {
+            origin: ray.origin,
+            direction: ray.direction / dir_len,
+            max_distance: ray.max_distance,
+        };
+        self.raycast_dda(&local, body_id)
+    }
+
+    fn raycast_dda(&self, ray: &Ray, body_id: u32) -> Option<RaycastHit> {
+        // Expand by a fraction of a cell so rays exactly on the footprint edge
+        // (within f32 rounding) are not rejected by the slab test.
+        let epsilon = self.cell_size * 1.0e-3;
+        let raw = self.bounds();
+        let bounds = AABB::new(raw.min - Vec3::splat(epsilon), raw.max + Vec3::splat(epsilon));
         let (t_enter, t_exit) = ray_aabb(ray, &bounds)?;
         let max_t = ray.max_distance.min(t_exit);
         if t_enter > max_t {
@@ -227,9 +271,13 @@ impl Heightfield {
         };
 
         let mut best: Option<RaycastHit> = None;
+        // The slab exit can coincide with the hit (e.g. a ray starting above a
+        // flat field whose bounds are a zero-thickness slab), so compare with
+        // a small tolerance rather than rejecting the hit on rounding noise.
+        let max_t_epsilon = 1.0e-5 * max_t.abs().max(1.0);
         loop {
             if let Some(hit) = self.raycast_cell(ray, ix as usize, iz as usize, body_id) {
-                if hit.distance <= max_t
+                if hit.distance <= max_t + max_t_epsilon
                     && best
                         .as_ref()
                         .map(|b| hit.distance < b.distance)
@@ -317,7 +365,7 @@ impl Heightfield {
     /// Sphere vs heightfield contact. Returns the deepest overlap found.
     pub fn sphere_contact(&self, center: Vec3, radius: f32) -> Option<HeightfieldContact> {
         let radius = radius.abs();
-        if radius <= 0.0 {
+        if !radius.is_finite() || radius <= 0.0 {
             return None;
         }
         let (ix0, ix1, iz0, iz1) =
@@ -334,12 +382,22 @@ impl Heightfield {
                         continue;
                     }
                     let dist = dist_sq.sqrt();
-                    let normal = if dist > 1.0e-6 {
+                    let tri_normal = triangle_normal(a, b, c);
+                    let mut normal = if dist > 1.0e-6 {
                         delta / dist
                     } else {
-                        triangle_normal(a, b, c)
+                        tri_normal
                     };
-                    let penetration = radius - dist;
+                    // Keep the normal on the outside hemisphere: a centre that
+                    // tunnelled below the surface must still be pushed up.
+                    if normal.dot(&tri_normal) < 0.0 {
+                        normal = -normal;
+                    }
+                    let signed = (center - closest).dot(&normal);
+                    let penetration = radius - signed;
+                    if penetration <= 0.0 {
+                        continue;
+                    }
                     if best.map(|b| penetration > b.penetration).unwrap_or(true) {
                         best = Some(HeightfieldContact {
                             point: closest,
@@ -355,9 +413,9 @@ impl Heightfield {
 
     /// Axis-aligned box vs heightfield contact.
     ///
-    /// The box's lower face is tested against the heightfield surface sampled
-    /// across the overlapping footprint. Penetration is measured along the
-    /// local surface normal.
+    /// Each triangle under the box footprint is tested with the separating-axis
+    /// theorem, so side contacts on steep slopes and peaks on the last sample
+    /// row/column are handled exactly like any other triangle.
     pub fn box_contact(&self, box_shape: &ColliderBox) -> Option<HeightfieldContact> {
         let half = Vec3::new(
             box_shape.half_extents.x.abs(),
@@ -365,73 +423,57 @@ impl Heightfield {
             box_shape.half_extents.z.abs(),
         );
         let center = box_shape.center;
-        let bottom = center.y - half.y;
-        let min_x = center.x - half.x;
-        let max_x = center.x + half.x;
-        let min_z = center.z - half.z;
-        let max_z = center.z + half.z;
-        let (ix0, ix1, iz0, iz1) = self.cell_span(min_x, max_x, min_z, max_z)?;
-
-        let extent = self.extent();
-        let clip_min_x = min_x.max(self.origin.x);
-        let clip_max_x = max_x.min(self.origin.x + extent);
-        let clip_min_z = min_z.max(self.origin.z);
-        let clip_max_z = max_z.min(self.origin.z + extent);
+        let (ix0, ix1, iz0, iz1) = self.cell_span(
+            center.x - half.x,
+            center.x + half.x,
+            center.z - half.z,
+            center.z + half.z,
+        )?;
 
         let mut best: Option<HeightfieldContact> = None;
-
-        // Corners of the clipped footprint capture the maximum of the
-        // bilinear surface over the rectangle.
-        for &(x, z) in &[
-            (clip_min_x, clip_min_z),
-            (clip_max_x, clip_min_z),
-            (clip_min_x, clip_max_z),
-            (clip_max_x, clip_max_z),
-        ] {
-            self.consider_box_sample(x, z, bottom, &mut best);
-        }
-
-        // Grid vertices inside the footprint as well, so narrow boxes over
-        // coarse grids still see every sample of their cell.
         for iz in iz0..=iz1 {
             for ix in ix0..=ix1 {
-                let x = self.origin.x + ix as f32 * self.cell_size;
-                let z = self.origin.z + iz as f32 * self.cell_size;
-                if x >= clip_min_x && x <= clip_max_x && z >= clip_min_z && z <= clip_max_z {
-                    self.consider_box_sample(x, z, bottom, &mut best);
+                for (a, b, c) in self.cell_triangles(ix, iz) {
+                    if let Some(contact) = box_triangle_contact(center, half, a, b, c) {
+                        if best.map(|b| contact.penetration > b.penetration).unwrap_or(true) {
+                            best = Some(contact);
+                        }
+                    }
                 }
             }
         }
-        best
-    }
 
-    fn consider_box_sample(
-        &self,
-        x: f32,
-        z: f32,
-        bottom: f32,
-        best: &mut Option<HeightfieldContact>,
-    ) {
-        let Some(height) = self.height_at(x, z) else {
-            return;
-        };
-        let vertical = height - bottom;
-        if vertical <= 0.0 {
-            return;
+        if best.is_none() {
+            // A box entirely below the surface never intersects a triangle but
+            // is still inside the heightfield solid. Resolve it upwards by the
+            // largest vertical overlap under the footprint.
+            let bottom = center.y - half.y;
+            let mut highest = f32::NEG_INFINITY;
+            for iz in iz0..=iz1.min(self.resolution - 1) {
+                for ix in ix0..=ix1.min(self.resolution - 1) {
+                    highest = highest.max(self.sample(ix, iz));
+                }
+            }
+            for &(x, z) in &[
+                (center.x - half.x, center.z - half.z),
+                (center.x + half.x, center.z - half.z),
+                (center.x - half.x, center.z + half.z),
+                (center.x + half.x, center.z + half.z),
+            ] {
+                if let Some(h) = self.height_at(x, z) {
+                    highest = highest.max(h);
+                }
+            }
+            let vertical = highest - bottom;
+            if vertical > 0.0 {
+                best = Some(HeightfieldContact {
+                    point: Vec3::new(center.x, highest, center.z),
+                    normal: Vec3::UP,
+                    penetration: vertical,
+                });
+            }
         }
-        let normal = self.normal_at(x, z).unwrap_or(Vec3::UP);
-        let ny = normal.y.max(0.0);
-        if ny <= 1.0e-4 {
-            return;
-        }
-        let penetration = vertical * ny;
-        if best.map(|b| penetration > b.penetration).unwrap_or(true) {
-            *best = Some(HeightfieldContact {
-                point: Vec3::new(x, height, z),
-                normal,
-                penetration,
-            });
-        }
+        best
     }
 
     /// Contact query for the sphere/box variants of [`Collider`]. The
@@ -493,18 +535,20 @@ fn ray_triangle(ray: &Ray, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, Vec3)> {
     let edge2 = c - a;
     let pvec = ray.direction.cross(edge2);
     let det = edge1.dot(&pvec);
-    if det.abs() < 1.0e-9 {
+    // Scale-relative epsilon: an absolute one rejects tiny cells entirely.
+    let det_epsilon = 1.0e-12 * edge1.length() * edge2.length();
+    if det.abs() <= det_epsilon {
         return None;
     }
     let inv_det = 1.0 / det;
     let tvec = ray.origin - a;
     let u = tvec.dot(&pvec) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
+    if !(-TRIANGLE_EPSILON..=1.0 + TRIANGLE_EPSILON).contains(&u) {
         return None;
     }
     let qvec = tvec.cross(edge1);
     let v = ray.direction.dot(&qvec) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    if v < -TRIANGLE_EPSILON || u + v > 1.0 + TRIANGLE_EPSILON {
         return None;
     }
     let t = edge2.dot(&qvec) * inv_det;
@@ -517,6 +561,92 @@ fn ray_triangle(ray: &Ray, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, Vec3)> {
         normal = -normal;
     }
     Some((t, normal))
+}
+
+/// Separating-axis test between an axis-aligned box and a triangle.
+fn box_triangle_contact(
+    center: Vec3,
+    half: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+) -> Option<HeightfieldContact> {
+    let triangle = [a, b, c];
+    let mut best: Option<(f32, Vec3)> = None;
+
+    for axis in [Vec3::RIGHT, Vec3::UP, Vec3::FORWARD] {
+        if !test_sat_axis(axis, &triangle, center, half, &mut best) {
+            return None;
+        }
+    }
+
+    let tri_normal = (b - a).cross(c - a);
+    if !test_sat_axis(tri_normal, &triangle, center, half, &mut best) {
+        return None;
+    }
+
+    for edge in [b - a, c - b, a - c] {
+        for axis in [Vec3::RIGHT, Vec3::UP, Vec3::FORWARD] {
+            if !test_sat_axis(axis.cross(edge), &triangle, center, half, &mut best) {
+                return None;
+            }
+        }
+    }
+
+    let (penetration, normal) = best?;
+    Some(HeightfieldContact {
+        point: closest_point_on_triangle(center, a, b, c),
+        normal,
+        penetration,
+    })
+}
+
+/// Projects the triangle and box onto `axis`. Returns false when the axis
+/// separates them; otherwise records the overlap if it is the smallest so far.
+fn test_sat_axis(
+    axis: Vec3,
+    triangle: &[Vec3; 3],
+    center: Vec3,
+    half: Vec3,
+    best: &mut Option<(f32, Vec3)>,
+) -> bool {
+    let len = axis.length();
+    if len < 1.0e-8 {
+        return true;
+    }
+    let n = axis / len;
+
+    let mut tri_min = f32::INFINITY;
+    let mut tri_max = f32::NEG_INFINITY;
+    for p in triangle {
+        let d = p.dot(&n);
+        tri_min = tri_min.min(d);
+        tri_max = tri_max.max(d);
+    }
+
+    let box_center = center.dot(&n);
+    let box_radius =
+        half.x * n.x.abs() + half.y * n.y.abs() + half.z * n.z.abs();
+    let box_min = box_center - box_radius;
+    let box_max = box_center + box_radius;
+    // Minimum translation along this axis (also correct when one interval
+    // contains the other, which a zero-thickness triangle always triggers).
+    let overlap = (tri_max - box_min).min(box_max - tri_min);
+    if overlap <= 0.0 {
+        return false;
+    }
+
+    // Orient the normal from the triangle towards the box.
+    let tri_center = (tri_min + tri_max) * 0.5;
+    let oriented = if box_center >= tri_center { n } else { -n };
+    let better = match best {
+        Some((depth, _)) => overlap < *depth,
+        None => true,
+    };
+    if better {
+        *best = Some((overlap, oriented));
+    }
+    true
 }
 
 fn triangle_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
@@ -593,17 +723,37 @@ mod tests {
     }
 
     #[test]
-    fn bilinear_height_query() {
-        let field = Heightfield::new(
-            Vec3::ZERO,
-            2,
-            1.0,
-            vec![0.0, 10.0, 20.0, 30.0],
-        );
-        approx(field.height_at(0.0, 0.0).unwrap(), 0.0, 1e-4);
-        approx(field.height_at(0.5, 0.5).unwrap(), 15.0, 1e-4);
-        approx(field.height_at(1.0, 1.0).unwrap(), 30.0, 1e-4);
+    fn height_query_is_triangle_surface() {
+        let field = Heightfield::new(Vec3::ZERO, 2, 1.0, vec![0.0, 0.0, 0.0, 100.0]);
+        // Inside the first triangle (p00, p01, p10) the spike does not reach.
+        approx(field.height_at(0.25, 0.25).unwrap(), 0.0, 1e-4);
+        approx(field.height_at(0.5, 0.5).unwrap(), 0.0, 1e-4);
+        // Inside the second triangle (p10, p01, p11) it does.
+        approx(field.height_at(0.75, 0.75).unwrap(), 50.0, 1e-4);
         assert_eq!(field.height_at(2.0, 0.0), None);
+    }
+
+    #[test]
+    fn raycast_matches_height_query() {
+        let mut lcg = 12345u32;
+        let mut rand = |min: f32, max: f32| {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            min + (lcg as f32 / u32::MAX as f32) * (max - min)
+        };
+        let mut heights = Vec::new();
+        for _ in 0..36 {
+            heights.push(rand(0.0, 5.0));
+        }
+        let field = Heightfield::new(Vec3::ZERO, 6, 1.0, heights);
+
+        for _ in 0..200 {
+            let x = rand(0.0, 5.0);
+            let z = rand(0.0, 5.0);
+            let expected = field.height_at(x, z).unwrap();
+            let ray = Ray::new(Vec3::new(x, 100.0, z), Vec3::DOWN);
+            let hit = field.raycast(&ray).unwrap();
+            approx(hit.point.y, expected, 1.0e-3);
+        }
     }
 
     #[test]
@@ -654,6 +804,130 @@ mod tests {
     }
 
     #[test]
+    fn raycast_normalizes_literal_direction() {
+        let field = Heightfield::flat(Vec3::ZERO, 4, 2.0, 0.0);
+        let ray = Ray {
+            origin: Vec3::new(2.0, 10.0, 2.0),
+            direction: Vec3::new(0.0, -2.0, 0.0),
+            max_distance: 15.0,
+        };
+        let hit = field.raycast(&ray).unwrap();
+        approx(hit.distance, 10.0, 1e-4);
+    }
+
+    #[test]
+    fn raycast_on_grid_lines_and_sample_points() {
+        let field = Heightfield::flat(Vec3::ZERO, 8, 0.1, 0.0);
+        let mut misses = 0;
+        let mut total = 0;
+        for k in 0..7 {
+            for j in 0..7 {
+                for offset in [0.0f32, 0.2] {
+                    let x = k as f32 * 0.1 + offset;
+                    let z = j as f32 * 0.1 + offset;
+                    if x > field.extent() || z > field.extent() {
+                        continue;
+                    }
+                    let ray = Ray::new(Vec3::new(x, 5.0, z), Vec3::DOWN);
+                    total += 1;
+                    if field.raycast(&ray).is_none() {
+                        misses += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(misses, 0, "{misses}/{total} grid-line rays missed");
+    }
+
+    /// Test-only brute force over every triangle, independent of the DDA.
+    fn brute_force_raycast(field: &Heightfield, ray: &Ray) -> Option<f32> {
+        let dir_len = ray.direction.length();
+        let local = Ray {
+            origin: ray.origin,
+            direction: ray.direction / dir_len,
+            max_distance: ray.max_distance,
+        };
+        let mut best = f32::INFINITY;
+        for iz in 0..field.resolution - 1 {
+            for ix in 0..field.resolution - 1 {
+                for (a, b, c) in field.cell_triangles(ix, iz) {
+                    if let Some((t, _)) = ray_triangle(&local, a, b, c) {
+                        best = best.min(t);
+                    }
+                }
+            }
+        }
+        best.is_finite().then_some(best)
+    }
+
+    #[test]
+    fn raycast_fuzz_matches_brute_force() {
+        let mut heights = Vec::new();
+        let mut lcg = 999u32;
+        for _ in 0..64 {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            heights.push((lcg % 1000) as f32 / 100.0);
+        }
+        let field = Heightfield::new(Vec3::ZERO, 8, 1.0, heights);
+
+        let mut lcg = 7u32;
+        let mut rand = |min: f32, max: f32| {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            min + (lcg as f32 / u32::MAX as f32) * (max - min)
+        };
+
+        for trial in 0..1000 {
+            let origin = Vec3::new(rand(-1.0, 8.0), rand(-2.0, 12.0), rand(-1.0, 8.0));
+            let direction = if trial % 3 == 0 {
+                Vec3::DOWN
+            } else {
+                Vec3::new(rand(-1.0, 1.0), rand(-1.0, 1.0), rand(-1.0, 1.0))
+            };
+            if direction.length() < 1.0e-3 {
+                continue;
+            }
+            let ray = Ray::new(origin, direction).with_max_distance(50.0);
+            let fast = field.raycast(&ray).map(|h| h.distance);
+            let slow = brute_force_raycast(&field, &ray);
+            match (fast, slow) {
+                (Some(a), Some(b)) => approx(a, b, 1.0e-3),
+                (None, None) => {}
+                other => panic!("trial {trial}: DDA/brute mismatch {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn raycast_at_reported_grid_line_origin() {
+        // Exact origin from the QA report: every sample-point ray missed.
+        let origin = Vec3::new(-3.0921936, 0.0, 3.8927479);
+        let field = Heightfield::flat(origin, 3, 0.1, 0.0);
+        for kx in 0..3 {
+            for kz in 0..3 {
+                let p = Vec3::new(
+                    origin.x + kx as f32 * 0.1,
+                    5.0,
+                    origin.z + kz as f32 * 0.1,
+                );
+                let ray = Ray::new(p, Vec3::DOWN);
+                let fast = field.raycast(&ray);
+                assert!(
+                    fast.is_some(),
+                    "miss at sample ({kx}, {kz}): fast={fast:?} brute={:?}",
+                    brute_force_raycast(&field, &ray)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raycast_hits_tiny_cells() {
+        let field = Heightfield::flat(Vec3::ZERO, 4, 1.0e-6, 0.0);
+        let ray = Ray::new(Vec3::new(1.5e-6, 1.0, 1.5e-6), Vec3::DOWN);
+        assert!(field.raycast(&ray).is_some());
+    }
+
+    #[test]
     fn sphere_contact_on_flat_ground() {
         let field = Heightfield::flat(Vec3::ZERO, 4, 2.0, 0.0);
         let contact = field
@@ -664,6 +938,16 @@ mod tests {
         approx(contact.point.y, 0.0, 1e-4);
 
         assert!(field.sphere_contact(Vec3::new(2.0, 2.0, 2.0), 1.0).is_none());
+    }
+
+    #[test]
+    fn sphere_below_surface_still_points_up() {
+        let field = Heightfield::flat(Vec3::ZERO, 4, 2.0, 0.0);
+        let contact = field
+            .sphere_contact(Vec3::new(2.0, -0.5, 2.0), 1.0)
+            .expect("buried sphere should still contact");
+        approx(contact.normal.y, 1.0, 1e-4);
+        approx(contact.penetration, 1.5, 1e-4);
     }
 
     #[test]
@@ -689,12 +973,37 @@ mod tests {
     }
 
     #[test]
-    fn box_contact_on_slope_uses_surface_normal() {
-        let field = slope();
-        let b = ColliderBox::new(Vec3::new(2.5, 3.0, 2.5), Vec3::splat(0.5));
-        let contact = field.box_contact(&b).expect("box should touch the slope");
-        assert!(contact.normal.y > 0.5 && contact.normal.y < 1.0, "{:?}", contact.normal);
+    fn box_contact_sees_peak_on_last_row_and_column() {
+        let mut heights = vec![0.0; 9];
+        heights[3 + 2] = 10.0; // sample (ix=2, iz=1), last column
+        let field = Heightfield::new(Vec3::ZERO, 3, 1.0, heights);
+        let b = ColliderBox::new(Vec3::new(1.0, 4.0, 1.0), Vec3::splat(1.0));
+        let contact = field.box_contact(&b).expect("box should hit the peak");
         assert!(contact.penetration > 0.0);
+        assert!(contact.normal.y > 0.0);
+
+        let mut heights = vec![0.0; 9];
+        heights[6 + 1] = 10.0; // sample (ix=1, iz=2), last row
+        let field = Heightfield::new(Vec3::ZERO, 3, 1.0, heights);
+        let b = ColliderBox::new(Vec3::new(1.0, 4.0, 1.0), Vec3::splat(1.0));
+        assert!(field.box_contact(&b).is_some());
+    }
+
+    #[test]
+    fn box_contact_on_steep_slope() {
+        // A near-vertical wall of triangles: 1000 units of rise per cell.
+        let mut heights = Vec::new();
+        for _z in 0..4 {
+            for x in 0..4 {
+                heights.push(x as f32 * 1000.0);
+            }
+        }
+        let field = Heightfield::new(Vec3::ZERO, 4, 1.0, heights);
+        let b = ColliderBox::new(Vec3::new(1.0, 400.0, 1.0), Vec3::splat(0.5));
+        let contact = field
+            .box_contact(&b)
+            .expect("box should contact the steep slope");
+        assert!(contact.penetration > 100.0, "{contact:?}");
     }
 
     #[test]
@@ -724,5 +1033,11 @@ mod tests {
         let p = closest_point_on_triangle(Vec3::new(2.0, 0.0, 0.0), a, b, c);
         approx(p.x, 1.0, 1e-4);
         approx(p.z, 0.0, 1e-4);
+    }
+
+    #[test]
+    #[should_panic(expected = "finite")]
+    fn non_finite_heights_rejected() {
+        Heightfield::new(Vec3::ZERO, 2, 1.0, vec![f32::NAN, 0.0, 0.0, 0.0]);
     }
 }

@@ -9,6 +9,10 @@ use crate::gjk::{
     self, BoxSupport, CapsuleSupport, Primitive, SphereSupport, SupportGeometry,
 };
 
+/// Upper bound on adaptive substeps per `step`, so pathological speeds cannot
+/// stall the frame.
+const MAX_SUBSTEPS: usize = 512;
+
 #[derive(Debug, Clone)]
 pub struct PhysicsConfig {
     pub gravity: Vec3,
@@ -140,6 +144,11 @@ impl PhysicsWorld {
     }
 
     pub fn create_body(&mut self, body_type: BodyType) -> u32 {
+        assert!(
+            self.bodies.len() < self.config.max_bodies,
+            "max_bodies ({}) exceeded",
+            self.config.max_bodies
+        );
         let id = self.next_body_id;
         self.next_body_id += 1;
         self.bodies.insert(RigidBody::new(id, body_type));
@@ -166,10 +175,30 @@ impl PhysicsWorld {
     }
 
     pub fn step(&mut self, dt: f32) {
-        let sub_steps = (dt / self.config.time_step).ceil() as usize;
+        // Reject non-finite or non-positive frames; an infinite dt used to
+        // saturate the substep count and loop forever.
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let time_step = if self.config.time_step.is_finite() && self.config.time_step > 0.0 {
+            self.config.time_step
+        } else {
+            1.0 / 60.0
+        };
+
+        let mut sub_steps = ((dt / time_step).ceil() as usize).max(1);
+        // Adaptive substepping keeps per-substep displacement below the
+        // smallest collider extent, which prevents fast bodies from tunnelling
+        // through thin geometry without a full CCD implementation.
+        if let Some(min_extent) = self.min_collider_extent() {
+            let displacement = self.max_dynamic_speed() * dt;
+            let needed = (displacement / min_extent).ceil() as usize;
+            sub_steps = sub_steps.max(needed).max(1);
+        }
+        let sub_steps = sub_steps.min(MAX_SUBSTEPS);
+        let sub_dt = dt / sub_steps as f32;
 
         for _ in 0..sub_steps {
-            let sub_dt = dt / sub_steps as f32;
             self.integrate(sub_dt);
             self.broad_phase();
             self.narrow_phase();
@@ -186,6 +215,34 @@ impl PhysicsWorld {
         self.collision_events.clear();
     }
 
+    /// Smallest positive collider extent in the world, used to bound
+    /// per-substep displacement.
+    fn min_collider_extent(&self) -> Option<f32> {
+        let mut smallest: Option<f32> = None;
+        for body in self.bodies.iter() {
+            let extent = match body.collider_shape.as_ref() {
+                Some(ColliderShape::Sphere(radius)) => radius.abs(),
+                Some(ColliderShape::Box(half)) => {
+                    half.x.abs().min(half.y.abs()).min(half.z.abs())
+                }
+                Some(ColliderShape::Capsule(radius, _)) => radius.abs(),
+                _ => continue,
+            };
+            if extent > 0.0 && extent.is_finite() {
+                smallest = Some(smallest.map_or(extent, |s: f32| s.min(extent)));
+            }
+        }
+        smallest
+    }
+
+    fn max_dynamic_speed(&self) -> f32 {
+        self.bodies
+            .iter()
+            .filter(|b| b.body_type == BodyType::Dynamic && !b.is_sleeping)
+            .map(|b| b.velocity.length())
+            .fold(0.0f32, f32::max)
+    }
+
     fn integrate(&mut self, dt: f32) {
         for body in self.bodies.iter_mut() {
             body.integrate(dt, self.config.gravity);
@@ -193,12 +250,21 @@ impl PhysicsWorld {
     }
 
     /// Rebuilds the spatial hash from the bodies' world AABBs and collects the
-    /// overlapping candidate pairs for the narrowphase.
+    /// overlapping candidate pairs for the narrowphase. Infinite planes are
+    /// paired with every non-plane body instead of being squeezed into a fake
+    /// finite AABB.
     fn broad_phase(&mut self) {
         let mut aabbs: HashMap<u32, Aabb> = HashMap::new();
+        let mut planes: Vec<u32> = Vec::new();
         for body in self.bodies.iter() {
-            if let Some((min, max)) = body.get_aabb() {
-                aabbs.insert(body.id, Aabb::new(min, max));
+            match body.collider_shape.as_ref() {
+                Some(ColliderShape::Plane(..)) => planes.push(body.id),
+                Some(_) => {
+                    if let Some((min, max)) = body.get_aabb() {
+                        aabbs.insert(body.id, Aabb::new(min, max));
+                    }
+                }
+                None => {}
             }
         }
 
@@ -206,7 +272,20 @@ impl PhysicsWorld {
         for (&id, &aabb) in &aabbs {
             self.broadphase.insert(id, aabb);
         }
-        self.candidate_pairs = self.broadphase.candidate_pairs(&aabbs);
+        let mut pairs = self.broadphase.candidate_pairs(&aabbs);
+        for plane_id in planes {
+            for &other in aabbs.keys() {
+                let (lo, hi) = if plane_id < other {
+                    (plane_id, other)
+                } else {
+                    (other, plane_id)
+                };
+                pairs.push((lo, hi));
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        self.candidate_pairs = pairs;
     }
 
     fn narrow_phase(&mut self) {
@@ -233,38 +312,97 @@ impl PhysicsWorld {
     }
 
     fn resolve_contacts(&mut self) {
-        for i in 0..self.contacts.len() {
-            let contact = self.contacts[i].clone();
-            let normal = contact.normal;
-            let (body_a, body_b) = (contact.body_a, contact.body_b);
-
-            let (vel_a, vel_b, inv_a, inv_b) =
-                match (self.bodies.get(body_a), self.bodies.get(body_b)) {
-                    (Some(a), Some(b)) => (a.velocity, b.velocity, a.inv_mass, b.inv_mass),
-                    _ => continue,
-                };
-            let inv_sum = inv_a + inv_b;
-            if inv_sum <= 0.0 {
-                continue;
+        for _ in 0..self.config.velocity_iterations.max(1) {
+            for i in 0..self.contacts.len() {
+                self.solve_velocity_contact(i);
             }
-
-            // `normal` points from B towards A, so a closing pair has a
-            // negative relative velocity along it.
-            let vel_along_normal = (vel_a - vel_b).dot(&normal);
-            if vel_along_normal > 0.0 {
-                continue;
+        }
+        for _ in 0..self.config.position_iterations.max(1) {
+            for i in 0..self.contacts.len() {
+                self.solve_position_contact(i);
             }
+        }
+    }
 
-            let j = -(1.0 + contact.restitution) * vel_along_normal / inv_sum;
-            let impulse = normal * j;
-            let correction = normal * (contact.penetration - 0.01).max(0.0) * 0.2;
+    fn solve_velocity_contact(&mut self, index: usize) {
+        let contact = self.contacts[index].clone();
+        let normal = contact.normal;
+        let (body_a, body_b) = (contact.body_a, contact.body_b);
 
+        let (vel_a, vel_b, inv_a, inv_b) =
+            match (self.bodies.get(body_a), self.bodies.get(body_b)) {
+                (Some(a), Some(b)) => (
+                    a.velocity,
+                    b.velocity,
+                    effective_inv_mass(a),
+                    effective_inv_mass(b),
+                ),
+                _ => return,
+            };
+        let inv_sum = inv_a + inv_b;
+        if inv_sum <= 0.0 {
+            return;
+        }
+
+        let relative = vel_a - vel_b;
+        let normal_velocity = relative.dot(&normal);
+        if normal_velocity > 0.0 {
+            return;
+        }
+
+        let j = -(1.0 + contact.restitution) * normal_velocity / inv_sum;
+        if j <= 0.0 {
+            return;
+        }
+        let impulse = normal * j;
+        if let Some(a) = self.bodies.get_mut(body_a) {
+            a.apply_impulse(impulse);
+        }
+        if let Some(b) = self.bodies.get_mut(body_b) {
+            b.apply_impulse(-impulse);
+        }
+
+        // Coulomb friction along the contact tangent, clamped by mu * j.
+        let tangent_velocity = relative - normal * normal_velocity;
+        let tangent_length = tangent_velocity.length();
+        if tangent_length > 1.0e-6 {
+            let tangent = tangent_velocity / tangent_length;
+            let jt = (tangent_length / inv_sum).min(contact.friction.abs() * j);
+            if jt > 0.0 {
+                let friction_impulse = -tangent * jt;
+                if let Some(a) = self.bodies.get_mut(body_a) {
+                    a.apply_impulse(friction_impulse);
+                }
+                if let Some(b) = self.bodies.get_mut(body_b) {
+                    b.apply_impulse(-friction_impulse);
+                }
+            }
+        }
+    }
+
+    fn solve_position_contact(&mut self, index: usize) {
+        let contact = self.contacts[index].clone();
+        let (body_a, body_b) = (contact.body_a, contact.body_b);
+
+        let (inv_a, inv_b) = match (self.bodies.get(body_a), self.bodies.get(body_b)) {
+            (Some(a), Some(b)) => (effective_inv_mass(a), effective_inv_mass(b)),
+            _ => return,
+        };
+        let inv_sum = inv_a + inv_b;
+        if inv_sum <= 0.0 {
+            return;
+        }
+
+        // Positional correction is applied even when the bodies are already
+        // separating: a spawned overlap must still be pushed apart.
+        let correction = contact.normal * (contact.penetration - 0.01).max(0.0) * 0.2;
+        if inv_a > 0.0 {
             if let Some(a) = self.bodies.get_mut(body_a) {
-                a.apply_impulse(impulse);
                 a.position += correction * (inv_a / inv_sum);
             }
+        }
+        if inv_b > 0.0 {
             if let Some(b) = self.bodies.get_mut(body_b) {
-                b.apply_impulse(-impulse);
                 b.position -= correction * (inv_b / inv_sum);
             }
         }
@@ -280,6 +418,16 @@ impl PhysicsWorld {
 
     pub fn body_count(&self) -> usize {
         self.bodies.len()
+    }
+}
+
+/// Inverse mass the solver may actually use: kinematic/static and sleeping
+/// bodies are immovable regardless of their raw `inv_mass` field.
+fn effective_inv_mass(body: &RigidBody) -> f32 {
+    if body.body_type == BodyType::Dynamic && !body.is_sleeping {
+        body.inv_mass
+    } else {
+        0.0
     }
 }
 
@@ -592,5 +740,265 @@ mod tests {
 
         world.step(1.0 / 60.0);
         assert!(hits.load(Ordering::Relaxed) > 0);
+    }
+
+    fn plane_scene(
+        plane_normal: Vec3,
+        plane_distance: f32,
+        sphere_center: Vec3,
+        sphere_radius: f32,
+    ) -> PhysicsWorld {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(plane_normal, plane_distance));
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(sphere_radius));
+            body.position = sphere_center;
+            body.gravity_scale = 0.0;
+        }
+        world
+    }
+
+    #[test]
+    fn plane_broadphase_pairs_far_from_the_plane_origin() {
+        let scenes = [
+            // Fully below the plane.
+            (Vec3::UP, 0.0, Vec3::new(0.0, -5.0, 0.0), 0.5),
+            // Far outside the old fake 2000-wide slab.
+            (Vec3::UP, 0.0, Vec3::new(2000.0, -0.5, 0.0), 1.0),
+            // Tilted plane, far along the plane and at y = 100.
+            (Vec3::new(1.0, 0.0, 0.0), 0.0, Vec3::new(-0.5, 100.0, 0.0), 1.0),
+            (Vec3::new(1.0, 0.0, 0.0), 0.0, Vec3::new(-0.5, 5000.0, 5000.0), 1.0),
+        ];
+        for (normal, distance, center, radius) in scenes {
+            let mut world = plane_scene(normal, distance, center, radius);
+            world.broad_phase();
+            world.narrow_phase();
+            assert!(
+                !world.contacts.is_empty(),
+                "plane contact missed for {normal:?} at {center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_body_with_mass_is_not_moved() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let fixed = world.create_body(BodyType::Static);
+        {
+            let body = world.get_body_mut(fixed).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.set_mass(1.0);
+        }
+        let moving = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(moving).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(1.5, 0.0, 0.0);
+        }
+
+        world.step(1.0 / 60.0);
+        assert_eq!(
+            world.get_body(fixed).unwrap().position,
+            Vec3::ZERO,
+            "static body must never be moved by the solver"
+        );
+    }
+
+    #[test]
+    fn sleeping_body_is_not_moved_positionally() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, -0.5, 0.0);
+            body.is_sleeping = true;
+            body.velocity = Vec3::ZERO;
+        }
+
+        world.step(1.0 / 60.0);
+        assert_eq!(
+            world.get_body(sphere).unwrap().position,
+            Vec3::new(0.0, -0.5, 0.0)
+        );
+        assert!(world.get_body(sphere).unwrap().is_sleeping);
+    }
+
+    #[test]
+    fn separating_overlap_is_still_depenetrated() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 0.1, 0.0);
+            body.velocity = Vec3::new(0.0, 2.0, 0.0);
+            body.gravity_scale = 0.0;
+        }
+
+        for _ in 0..3 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(
+            world.get_body(sphere).unwrap().position.y > 0.5,
+            "separating penetrator must still be pushed out"
+        );
+    }
+
+    #[test]
+    fn fast_body_does_not_tunnel_through_wall() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        world.add_collision_callback(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let wall = world.create_body(BodyType::Static);
+        {
+            let body = world.get_body_mut(wall).unwrap();
+            body.collider_shape = Some(ColliderShape::Box(Vec3::new(0.05, 5.0, 5.0)));
+            body.position = Vec3::new(5.0, 0.0, 0.0);
+        }
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(0.1));
+            body.position = Vec3::ZERO;
+            body.velocity = Vec3::new(600.0, 0.0, 0.0);
+            body.gravity_scale = 0.0;
+        }
+
+        world.step(1.0 / 60.0);
+
+        assert!(hits.load(Ordering::Relaxed) > 0, "no collision detected");
+        assert!(
+            world.get_body(sphere).unwrap().position.x < 6.0,
+            "sphere tunnelled through the wall"
+        );
+    }
+
+    #[test]
+    fn friction_slows_tangential_motion() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        {
+            let body = world.get_body_mut(plane).unwrap();
+            body.collider_shape = Some(ColliderShape::Plane(Vec3::UP, 0.0));
+            body.friction = 1.0;
+        }
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 0.5, 0.0);
+            body.velocity = Vec3::new(10.0, -5.0, 0.0);
+            body.friction = 1.0;
+            body.gravity_scale = 0.0;
+        }
+
+        world.step(1.0 / 60.0);
+        let vx = world.get_body(sphere).unwrap().velocity.x;
+        assert!(vx < 6.0, "friction should slow the sphere, vx = {vx}");
+    }
+
+    #[test]
+    fn iteration_counts_drive_resolution() {
+        let build = |position_iterations: usize| {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            world.config.position_iterations = position_iterations;
+            let plane = world.create_body(BodyType::Static);
+            world.get_body_mut(plane).unwrap().collider_shape =
+                Some(ColliderShape::Plane(Vec3::UP, 0.0));
+            let sphere = world.create_body(BodyType::Dynamic);
+            {
+                let body = world.get_body_mut(sphere).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(1.0));
+                body.position = Vec3::new(0.0, 0.1, 0.0);
+                body.velocity = Vec3::new(0.0, -5.0, 0.0);
+                body.gravity_scale = 0.0;
+            }
+            (world, sphere)
+        };
+
+        let (mut one, one_sphere) = build(1);
+        let (mut three, three_sphere) = build(3);
+        one.step(1.0 / 60.0);
+        three.step(1.0 / 60.0);
+        let one_y = one.get_body(one_sphere).unwrap().position.y;
+        let three_y = three.get_body(three_sphere).unwrap().position.y;
+        assert!(three_y > one_y, "one={one_y} three={three_y}");
+    }
+
+    #[test]
+    fn step_ignores_invalid_dt_and_time_step() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let body = world.create_body(BodyType::Dynamic);
+        {
+            let b = world.get_body_mut(body).unwrap();
+            b.position = Vec3::new(0.0, 10.0, 0.0);
+            b.velocity = Vec3::new(1.0, 0.0, 0.0);
+        }
+
+        for dt in [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.0,
+            -1.0,
+        ] {
+            world.step(dt);
+        }
+        assert_eq!(
+            world.get_body(body).unwrap().position,
+            Vec3::new(0.0, 10.0, 0.0)
+        );
+
+        // A zero time_step falls back to 1/60 instead of dividing by zero.
+        world.config.time_step = 0.0;
+        world.step(1.0 / 60.0);
+        assert!(world.get_body(body).unwrap().position.y < 10.0);
+    }
+
+    #[test]
+    fn contact_order_is_deterministic() {
+        let mut orders = Vec::new();
+        for _ in 0..20 {
+            let mut world = random_scene(42, 20);
+            world.broad_phase();
+            world.narrow_phase();
+            orders.push(
+                world
+                    .contacts
+                    .iter()
+                    .map(|c| (c.body_a, c.body_b))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for pair in orders.windows(2) {
+            assert_eq!(pair[0], pair[1]);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "max_bodies")]
+    fn max_bodies_is_enforced() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        world.config.max_bodies = 1;
+        world.create_body(BodyType::Dynamic);
+        world.create_body(BodyType::Dynamic);
     }
 }

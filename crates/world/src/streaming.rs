@@ -155,6 +155,22 @@ pub struct StreamingManager {
     active_sectors: HashSet<SectorId>,
     load_queue: VecDeque<SectorId>,
     current_frame: u64,
+    /// Sectors requested by the latest update, used to cancel stale loads.
+    desired_sectors: HashSet<SectorId>,
+    /// Distance from the latest focus point to each desired sector, kept for
+    /// deterministic budget eviction.
+    focus_distances: HashMap<SectorId, f32>,
+    last_focus_point: Vec3,
+}
+
+/// Shortest distance from `point` to an AABB (zero when inside).
+fn distance_to_bounds(bounds: &AABB, point: Vec3) -> f32 {
+    let closest = Vec3::new(
+        point.x.clamp(bounds.min.x, bounds.max.x),
+        point.y.clamp(bounds.min.y, bounds.max.y),
+        point.z.clamp(bounds.min.z, bounds.max.z),
+    );
+    (point - closest).length()
 }
 
 impl StreamingManager {
@@ -166,11 +182,20 @@ impl StreamingManager {
             active_sectors: HashSet::new(),
             load_queue: VecDeque::new(),
             current_frame: 0,
+            desired_sectors: HashSet::new(),
+            focus_distances: HashMap::new(),
+            last_focus_point: Vec3::ZERO,
         }
     }
 
     /// Registers a chunk definition into the world grid.
+    ///
+    /// Replacing a resident chunk releases its memory accounting first, so
+    /// hot-reloading cannot leak or double-count budget bytes.
     pub fn register_chunk(&mut self, chunk: WorldChunk) {
+        if self.chunks.contains_key(&chunk.id) {
+            self.unload_chunk(chunk.id);
+        }
         self.chunks.insert(chunk.id, chunk);
     }
 
@@ -214,21 +239,28 @@ impl StreamingManager {
     pub fn update(&mut self, camera_pos: Vec3, velocity: Vec3, frame: u64) {
         self.current_frame = frame;
         let focus_point = self.predict_focus_point(camera_pos, velocity);
+        self.last_focus_point = focus_point;
 
         let mut desired_sectors: HashMap<SectorId, (ChunkLod, f32)> = HashMap::new();
 
-        // Evaluate all registered chunks
+        // Evaluate all registered chunks against their actual bounds, so a
+        // chunk containing the camera is desired even when its centre is far
+        // outside the streaming radius.
         for (&id, chunk) in &self.chunks {
-            let center = chunk.bounds.center();
-            // Distance to current camera and to predicted focus point
-            let dist_camera = (center - camera_pos).length();
-            let dist_focus = (center - focus_point).length();
+            let dist_camera = distance_to_bounds(&chunk.bounds, camera_pos);
+            let dist_focus = distance_to_bounds(&chunk.bounds, focus_point);
             let effective_dist = dist_camera.min(dist_focus);
 
             if let Some(target_lod) = self.determine_lod(effective_dist) {
                 desired_sectors.insert(id, (target_lod, effective_dist));
             }
         }
+
+        self.focus_distances = desired_sectors
+            .iter()
+            .map(|(&id, &(_, distance))| (id, distance))
+            .collect();
+        self.desired_sectors = desired_sectors.keys().copied().collect();
 
         // Process newly requested or LOD-changed chunks
         let mut sorted_requests: Vec<(SectorId, ChunkLod, f32)> = desired_sectors
@@ -262,15 +294,15 @@ impl StreamingManager {
             }
         }
 
-        // Identify out-of-range active chunks to unload
-        let mut to_unload = Vec::new();
-        for &active_id in &self.active_sectors {
-            if !desired_sectors.contains_key(&active_id) {
-                to_unload.push(active_id);
+        // Cancel anything that left the desired set: active chunks, but also
+        // chunks still queued or loading after a teleport.
+        let mut stale = Vec::new();
+        for (&id, chunk) in &self.chunks {
+            if chunk.state != ChunkState::Unloaded && !desired_sectors.contains_key(&id) {
+                stale.push(id);
             }
         }
-
-        for id in to_unload {
+        for id in stale {
             self.unload_chunk(id);
         }
 
@@ -287,6 +319,15 @@ impl StreamingManager {
 
         while loaded_this_frame < self.budget.max_loading_per_frame {
             if let Some(id) = self.load_queue.pop_front() {
+                if !self.desired_sectors.contains(&id) {
+                    // The camera moved away after this load was queued.
+                    if let Some(chunk) = self.chunks.get_mut(&id) {
+                        if chunk.state == ChunkState::Queued {
+                            chunk.state = ChunkState::Unloaded;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(chunk) = self.chunks.get_mut(&id) {
                     if chunk.state == ChunkState::Queued {
                         chunk.state = ChunkState::Loaded;
@@ -302,8 +343,10 @@ impl StreamingManager {
         }
     }
 
-    /// Unloads an individual chunk, releasing its resident memory.
+    /// Unloads an individual chunk, releasing its resident memory and
+    /// cancelling any queued load.
     pub fn unload_chunk(&mut self, id: SectorId) {
+        self.load_queue.retain(|queued| *queued != id);
         if let Some(chunk) = self.chunks.get_mut(&id) {
             if chunk.is_resident() {
                 self.budget.current_memory_bytes = self
@@ -317,26 +360,40 @@ impl StreamingManager {
         }
     }
 
-    /// Enforces the memory budget by evicting least-recently-accessed chunks furthest from focus.
+    /// Enforces the memory budget by evicting the least valuable chunks first:
+    /// chunks not containing the focus point, then oldest access, then
+    /// furthest from the focus.
     fn enforce_memory_budget(&mut self) {
         if self.budget.current_memory_bytes <= self.budget.max_memory_bytes {
             return;
         }
 
-        // Gather resident candidates sorted by oldest access frame
-        let mut candidates: Vec<(SectorId, u64)> = self
+        let mut candidates: Vec<(SectorId, u64, f32, bool)> = self
             .active_sectors
             .iter()
             .filter_map(|&id| {
-                self.chunks
-                    .get(&id)
-                    .map(|c| (id, c.last_accessed_frame))
+                self.chunks.get(&id).map(|c| {
+                    (
+                        id,
+                        c.last_accessed_frame,
+                        self.focus_distances
+                            .get(&id)
+                            .copied()
+                            .unwrap_or(f32::INFINITY),
+                        c.bounds.contains_point(self.last_focus_point),
+                    )
+                })
             })
             .collect();
 
-        candidates.sort_by_key(|&(_, frame)| frame);
+        candidates.sort_by(|a, b| {
+            a.3.cmp(&b.3)
+                .then(a.1.cmp(&b.1))
+                .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then(a.0.cmp(&b.0))
+        });
 
-        for (id, _) in candidates {
+        for (id, _, _, _) in candidates {
             if self.budget.current_memory_bytes <= self.budget.max_memory_bytes {
                 break;
             }
@@ -435,5 +492,88 @@ mod tests {
             m.get_chunk(SectorId::new(0, 0)).unwrap().state,
             ChunkState::Unloaded
         );
+    }
+
+    #[test]
+    fn teleport_cancels_queued_chunks() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.budget.max_loading_per_frame = 1;
+        m.register_chunk(WorldChunk::new(SectorId::new(0, 0), 100.0, -10.0, 10.0, 100));
+        m.register_chunk(WorldChunk::new(SectorId::new(1, 0), 100.0, -10.0, 10.0, 100));
+
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.active_chunk_count(), 1);
+        assert_eq!(
+            m.get_chunk(SectorId::new(1, 0)).unwrap().state,
+            ChunkState::Queued
+        );
+
+        m.update(Vec3::new(100_000.0, 0.0, 0.0), Vec3::ZERO, 2);
+        assert_eq!(m.active_chunk_count(), 0);
+        assert_eq!(m.budget.current_memory_bytes, 0);
+        assert_eq!(
+            m.get_chunk(SectorId::new(1, 0)).unwrap().state,
+            ChunkState::Unloaded,
+            "queued chunk must not load after a teleport"
+        );
+    }
+
+    #[test]
+    fn re_registering_resident_chunk_does_not_leak_memory() {
+        let mut m = manager(10_000.0, usize::MAX);
+        let make = || WorldChunk::new(SectorId::new(0, 0), 100.0, -10.0, 10.0, 92);
+
+        m.register_chunk(make());
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, 92);
+
+        m.register_chunk(make());
+        assert_eq!(m.budget.current_memory_bytes, 0, "old residency released");
+
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 2);
+        assert_eq!(m.budget.current_memory_bytes, 92, "exactly one chunk charged");
+
+        m.update(Vec3::new(100_000.0, 0.0, 0.0), Vec3::ZERO, 3);
+        assert_eq!(m.budget.current_memory_bytes, 0);
+    }
+
+    #[test]
+    fn budget_eviction_keeps_chunk_under_camera() {
+        for trial in 0..30 {
+            let mut m = manager(10_000.0, 150);
+            for x in 0..3 {
+                m.register_chunk(WorldChunk::new(SectorId::new(x, 0), 100.0, -10.0, 10.0, 100));
+            }
+            m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+            assert_eq!(m.active_chunk_count(), 1);
+            let survivor = (0..3)
+                .find(|&x| m.get_chunk(SectorId::new(x, 0)).unwrap().is_resident())
+                .unwrap();
+            assert_eq!(survivor, 0, "trial {trial}: camera chunk must survive");
+        }
+    }
+
+    #[test]
+    fn camera_inside_large_chunk_keeps_it_resident() {
+        let config = StreamingConfig {
+            sector_size: 2000.0,
+            high_lod_radius: 1400.0,
+            medium_lod_radius: 1400.0,
+            low_lod_radius: 1400.0,
+            max_streaming_radius: 1400.0,
+            velocity_anticipation_seconds: 0.0,
+        };
+        let budget = StreamingBudget {
+            max_memory_bytes: usize::MAX,
+            current_memory_bytes: 0,
+            max_loading_per_frame: 4,
+        };
+        let mut m = StreamingManager::new(config, budget);
+        m.register_chunk(WorldChunk::new(SectorId::new(0, 0), 2000.0, -100.0, 100.0, 100));
+
+        // Inside the sector: the centre is 1400.1 away, but the chunk itself
+        // contains the camera, so it must stream in.
+        m.update(Vec3::new(10.0, 10.0, 10.0), Vec3::ZERO, 1);
+        assert_eq!(m.active_chunk_count(), 1);
     }
 }

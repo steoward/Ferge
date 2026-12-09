@@ -86,8 +86,12 @@ impl RigidBody {
 
         let gravity_force = gravity * self.gravity_scale;
         self.velocity += gravity_force * dt;
-        self.velocity *= 1.0 - self.linear_damping;
-        self.angular_velocity *= 1.0 - self.angular_damping;
+        // Frame-rate independent damping: at dt = 1/60 this is exactly the
+        // configured factor, and substepping no longer compounds it.
+        let linear = (1.0 - self.linear_damping.clamp(0.0, 1.0)).powf((dt * 60.0).max(0.0));
+        let angular = (1.0 - self.angular_damping.clamp(0.0, 1.0)).powf((dt * 60.0).max(0.0));
+        self.velocity *= linear;
+        self.angular_velocity *= angular;
 
         self.position += self.velocity * dt;
 

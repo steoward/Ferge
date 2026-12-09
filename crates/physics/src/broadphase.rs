@@ -2,19 +2,26 @@
 //!
 //! Uniform-grid hashing reduces narrowphase candidate pairs from O(n²) to
 //! roughly O(n) by bucketing bodies into cells of a fixed world size and only
-//! testing bodies that share a cell (or neighbour cells for swept shapes).
+//! testing bodies that share a cell. Oversized bodies live in a separate
+//! large-object list instead of being inserted into millions of cells.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+
 use ow_math::Vec3;
 
-/// A spatial hash with a fixed cell size and 3D wrapping keys.
+/// Bodies covering more cells than this are kept in the large-object list.
+const MAX_CELLS_PER_BODY: i128 = 1024;
+
+/// A spatial hash with a fixed cell size and 64-bit 3D keys.
 #[derive(Debug, Clone)]
 pub struct SpatialHash {
     cell_size: f32,
     inverse_cell_size: f32,
-    cells: HashMap<(i32, i32, i32), Vec<u32>>,
-    body_cells: HashMap<u32, Vec<(i32, i32, i32)>>,
+    cells: HashMap<(i64, i64, i64), Vec<u32>>,
+    body_cells: HashMap<u32, Vec<(i64, i64, i64)>>,
+    /// Bodies too large to enumerate cell-by-cell.
+    large_bodies: HashMap<u32, Aabb>,
     stats: QueryStats,
     /// Generation of the latest `query`, used to deduplicate ids that appear
     /// in several neighbouring cells without a linear scan.
@@ -48,7 +55,10 @@ impl Aabb {
         }
     }
 
+    /// Builds an AABB from a centre and half extents. Negative half extents
+    /// are treated as their magnitude rather than producing an inverted box.
     pub fn from_center_half(center: Vec3, half: Vec3) -> Self {
+        let half = Vec3::new(half.x.abs(), half.y.abs(), half.z.abs());
         Self {
             min: center - half,
             max: center + half,
@@ -80,6 +90,28 @@ impl Aabb {
     pub fn half_extents(&self) -> Vec3 {
         (self.max - self.min) * 0.5
     }
+
+    fn is_finite(&self) -> bool {
+        self.min.x.is_finite()
+            && self.min.y.is_finite()
+            && self.min.z.is_finite()
+            && self.max.x.is_finite()
+            && self.max.y.is_finite()
+            && self.max.z.is_finite()
+    }
+}
+
+fn mark_seen(
+    marks: &mut HashMap<u32, u32>,
+    generation: u32,
+    id: u32,
+    found: &mut Vec<u32>,
+) {
+    let mark = marks.entry(id).or_insert(0);
+    if *mark != generation {
+        *mark = generation;
+        found.push(id);
+    }
 }
 
 impl SpatialHash {
@@ -90,6 +122,7 @@ impl SpatialHash {
             inverse_cell_size: 1.0 / cell_size,
             cells: HashMap::new(),
             body_cells: HashMap::new(),
+            large_bodies: HashMap::new(),
             stats: QueryStats::default(),
             query_generation: Cell::new(0),
             query_marks: RefCell::new(HashMap::new()),
@@ -101,45 +134,63 @@ impl SpatialHash {
     }
 
     pub fn body_count(&self) -> usize {
-        self.body_cells.len()
+        self.body_cells.len() + self.large_bodies.len()
     }
 
     pub fn occupied_cell_count(&self) -> usize {
         self.cells.len()
     }
 
+    /// Maps a world coordinate to its cell coordinate, saturating instead of
+    /// overflowing at extreme values.
+    fn cell_axis(&self, value: f32) -> i64 {
+        if !value.is_finite() {
+            return 0;
+        }
+        let scaled = value as f64 * self.inverse_cell_size as f64;
+        if scaled <= i64::MIN as f64 {
+            i64::MIN
+        } else if scaled >= i64::MAX as f64 {
+            i64::MAX
+        } else {
+            scaled.floor() as i64
+        }
+    }
+
     /// Maps a world position to its integer cell coordinate.
-    fn cell_of(&self, p: Vec3) -> (i32, i32, i32) {
+    fn cell_of(&self, p: Vec3) -> (i64, i64, i64) {
         (
-            (p.x * self.inverse_cell_size).floor() as i32,
-            (p.y * self.inverse_cell_size).floor() as i32,
-            (p.z * self.inverse_cell_size).floor() as i32,
+            self.cell_axis(p.x),
+            self.cell_axis(p.y),
+            self.cell_axis(p.z),
         )
     }
 
-    /// Inserts or replaces the AABB for `body_id`.
+    /// Inserts or replaces the AABB for `body_id`. Inverted boxes are
+    /// normalised and non-finite boxes are ignored.
     pub fn insert(&mut self, body_id: u32, bounds: Aabb) {
-        if let Some(old) = self.body_cells.remove(&body_id) {
-            for c in old {
-                if let Some(list) = self.cells.get_mut(&c) {
-                    list.retain(|&id| id != body_id);
-                    if list.is_empty() {
-                        self.cells.remove(&c);
-                    }
-                }
-            }
+        self.remove(body_id);
+        if !bounds.is_finite() {
+            return;
         }
-
+        let bounds = Aabb::new(bounds.min, bounds.max);
         let min = self.cell_of(bounds.min);
         let max = self.cell_of(bounds.max);
+
+        let span = |a: i64, b: i64| b as i128 - a as i128 + 1;
+        let cell_count = span(min.0, max.0) * span(min.1, max.1) * span(min.2, max.2);
+        if cell_count > MAX_CELLS_PER_BODY {
+            self.large_bodies.insert(body_id, bounds);
+            return;
+        }
 
         let mut cells = Vec::new();
         for x in min.0..=max.0 {
             for y in min.1..=max.1 {
                 for z in min.2..=max.2 {
-                    let c = (x, y, z);
-                    self.cells.entry(c).or_default().push(body_id);
-                    cells.push(c);
+                    let key = (x, y, z);
+                    self.cells.entry(key).or_default().push(body_id);
+                    cells.push(key);
                 }
             }
         }
@@ -157,11 +208,14 @@ impl SpatialHash {
                 }
             }
         }
+        self.large_bodies.remove(&body_id);
+        self.query_marks.borrow_mut().remove(&body_id);
     }
 
     pub fn clear(&mut self) {
         self.cells.clear();
         self.body_cells.clear();
+        self.large_bodies.clear();
         self.stats = QueryStats::default();
         self.query_marks.borrow_mut().clear();
         self.query_generation.set(0);
@@ -174,6 +228,10 @@ impl SpatialHash {
     /// stamp is recorded per body id, so an id is emitted only on the first
     /// cell that sees it in this query.
     pub fn query(&self, center: Vec3) -> Vec<u32> {
+        if !center.x.is_finite() || !center.y.is_finite() || !center.z.is_finite() {
+            return Vec::new();
+        }
+
         let mut generation = self.query_generation.get().wrapping_add(1);
         if generation == 0 {
             // Wrapped around: stale marks from the previous cycle would be
@@ -184,22 +242,41 @@ impl SpatialHash {
         self.query_generation.set(generation);
 
         let c = self.cell_of(center);
+        let block_min = (c.0.saturating_sub(1), c.1.saturating_sub(1), c.2.saturating_sub(1));
+        let block_max = (c.0.saturating_add(1), c.1.saturating_add(1), c.2.saturating_add(1));
+
         let mut found: Vec<u32> = Vec::new();
         let mut marks = self.query_marks.borrow_mut();
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    let key = (c.0 + dx, c.1 + dy, c.2 + dz);
+                    let key = (
+                        c.0.saturating_add(dx),
+                        c.1.saturating_add(dy),
+                        c.2.saturating_add(dz),
+                    );
                     if let Some(list) = self.cells.get(&key) {
                         for id in list {
-                            let mark = marks.entry(*id).or_insert(0);
-                            if *mark != generation {
-                                *mark = generation;
-                                found.push(*id);
-                            }
+                            mark_seen(&mut marks, generation, *id, &mut found);
                         }
                     }
                 }
+            }
+        }
+
+        // Large bodies are not in the cell map; include those whose extent
+        // intersects the same 3x3 cell block.
+        for (&id, aabb) in &self.large_bodies {
+            let body_min = self.cell_of(aabb.min);
+            let body_max = self.cell_of(aabb.max);
+            let intersects = body_min.0 <= block_max.0
+                && body_max.0 >= block_min.0
+                && body_min.1 <= block_max.1
+                && body_max.1 >= block_min.1
+                && body_min.2 <= block_max.2
+                && body_max.2 >= block_min.2;
+            if intersects {
+                mark_seen(&mut marks, generation, id, &mut found);
             }
         }
         found
@@ -209,8 +286,8 @@ impl SpatialHash {
     /// with the smaller id first. Pairs whose AABBs no longer overlap are
     /// filtered here so the caller only sees genuine candidates.
     ///
-    /// Uses a `HashSet` for de-duplication: with tens of thousands of bodies a
-    /// linear scan over the growing pair list is itself quadratic.
+    /// The returned pairs are sorted, making downstream contact order
+    /// deterministic regardless of hash-map iteration order.
     pub fn candidate_pairs(&mut self, aabbs: &HashMap<u32, Aabb>) -> Vec<(u32, u32)> {
         use std::collections::HashSet;
 
@@ -218,13 +295,10 @@ impl SpatialHash {
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         let mut checked = 0u32;
 
-        let keys: Vec<(i32, i32, i32)> = self.cells.keys().copied().collect();
-        for key in keys {
-            let list = match self.cells.get(&key) {
-                Some(l) if l.len() > 1 => l,
-                _ => continue,
-            };
-
+        for list in self.cells.values() {
+            if list.len() < 2 {
+                continue;
+            }
             for i in 0..list.len() {
                 for j in (i + 1)..list.len() {
                     let (a, b) = (list[i], list[j]);
@@ -233,12 +307,11 @@ impl SpatialHash {
                     }
                     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
 
-                    checked += 1;
                     if !seen.insert((lo, hi)) {
                         continue;
                     }
+                    checked = checked.saturating_add(1);
 
-                    // Confirm the AABBs actually overlap before reporting.
                     let overlap = aabbs
                         .get(&lo)
                         .zip(aabbs.get(&hi))
@@ -251,9 +324,32 @@ impl SpatialHash {
             }
         }
 
+        // Oversized bodies are paired against every other body.
+        for (&large_id, large) in &self.large_bodies {
+            for (&other_id, other) in aabbs {
+                if large_id == other_id {
+                    continue;
+                }
+                let (lo, hi) = if large_id < other_id {
+                    (large_id, other_id)
+                } else {
+                    (other_id, large_id)
+                };
+                if !seen.insert((lo, hi)) {
+                    continue;
+                }
+                checked = checked.saturating_add(1);
+                if large.overlaps(other) {
+                    pairs.push((lo, hi));
+                }
+            }
+        }
+
+        pairs.sort_unstable();
+
         self.stats.queries += 1;
-        self.stats.candidates_checked += checked;
-        self.stats.pairs_found += pairs.len() as u32;
+        self.stats.candidates_checked = self.stats.candidates_checked.saturating_add(checked);
+        self.stats.pairs_found = self.stats.pairs_found.saturating_add(pairs.len() as u32);
         pairs
     }
 
@@ -294,10 +390,7 @@ mod tests {
     #[test]
     fn query_dedups_a_body_spanning_many_cells() {
         let mut hash = SpatialHash::new(10.0);
-        hash.insert(
-            7,
-            Aabb::new(Vec3::splat(-15.0), Vec3::splat(15.0)),
-        );
+        hash.insert(7, Aabb::new(Vec3::splat(-15.0), Vec3::splat(15.0)));
 
         let found = hash.query(Vec3::ZERO);
         assert_eq!(found.iter().filter(|&&id| id == 7).count(), 1);
@@ -317,9 +410,83 @@ mod tests {
         assert!(hash.query(Vec3::ZERO).contains(&3));
         hash.remove(3);
         assert!(!hash.query(Vec3::ZERO).contains(&3));
+        assert!(!hash.query_marks.borrow().contains_key(&3), "mark should be freed");
 
         hash.insert(4, Aabb::new(Vec3::ZERO, Vec3::ONE));
         hash.clear();
         assert!(hash.query(Vec3::ZERO).is_empty());
+    }
+
+    #[test]
+    fn huge_coordinates_do_not_overflow() {
+        let mut hash = SpatialHash::new(1.0);
+        let mut aabbs = HashMap::new();
+        for (id, x) in [(1u32, 1.0e11f32), (2, -1.0e12), (3, 3.0e9)] {
+            let aabb = Aabb::new(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0));
+            hash.insert(id, aabb);
+            aabbs.insert(id, aabb);
+            assert!(hash.query(Vec3::new(x, 0.0, 0.0)).contains(&id));
+        }
+        // No panics, no bogus pairs.
+        assert!(hash.candidate_pairs(&aabbs).is_empty());
+
+        // Extreme f32 coordinate saturates the cell index but query must not
+        // overflow when adding neighbours.
+        hash.insert(4, Aabb::new(Vec3::splat(f32::MAX), Vec3::splat(f32::MAX)));
+        let _ = hash.query(Vec3::new(f32::MAX, 0.0, 0.0));
+    }
+
+    #[test]
+    fn huge_aabb_uses_large_object_path() {
+        let mut hash = SpatialHash::new(1.0);
+        let huge = Aabb::new(Vec3::splat(-1.0e9), Vec3::splat(1.0e9));
+        hash.insert(1, huge);
+        assert!(
+            hash.occupied_cell_count() < 10,
+            "huge AABB must not enumerate its cells"
+        );
+        assert!(hash.query(Vec3::ZERO).contains(&1));
+
+        let mut aabbs = HashMap::new();
+        aabbs.insert(1, huge);
+        aabbs.insert(2, Aabb::new(Vec3::ZERO, Vec3::ONE));
+        aabbs.insert(3, Aabb::new(Vec3::splat(2.0e9), Vec3::splat(2.0e9 + 1.0)));
+        assert_eq!(hash.candidate_pairs(&aabbs), vec![(1, 2)]);
+    }
+
+    #[test]
+    fn inverted_and_non_finite_aabbs() {
+        let mut hash = SpatialHash::new(10.0);
+        let inverted = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(-2.0));
+        assert!(inverted.min.x <= inverted.max.x);
+        hash.insert(1, inverted);
+        assert!(hash.query(Vec3::ZERO).contains(&1));
+
+        hash.insert(
+            2,
+            Aabb {
+                min: Vec3::new(f32::NAN, 0.0, 0.0),
+                max: Vec3::ONE,
+            },
+        );
+        assert!(!hash.query(Vec3::ZERO).contains(&2));
+        assert_eq!(hash.body_count(), 1);
+    }
+
+    #[test]
+    fn candidates_checked_counts_unique_pairs() {
+        let mut hash = SpatialHash::new(10.0);
+        let bounds = Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0));
+        hash.insert(1, bounds);
+        hash.insert(2, bounds);
+
+        let mut aabbs = HashMap::new();
+        aabbs.insert(1, bounds);
+        aabbs.insert(2, bounds);
+        let pairs = hash.candidate_pairs(&aabbs);
+
+        assert_eq!(pairs, vec![(1, 2)]);
+        assert_eq!(hash.stats().pairs_found, 1);
+        assert_eq!(hash.stats().candidates_checked, 1);
     }
 }

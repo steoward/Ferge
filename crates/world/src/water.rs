@@ -4,6 +4,9 @@ use std::f32::consts::TAU;
 
 use ow_math::Vec3;
 
+/// Smallest wave length that still produces a meaningful spatial wave.
+const MIN_WAVE_LENGTH: f32 = 1.0e-3;
+
 /// How a point sits relative to a water body's shoreline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShoreZone {
@@ -15,6 +18,15 @@ pub enum ShoreZone {
     Beach,
     /// Terrain beyond the beach band.
     Inland,
+}
+
+/// Validated wave parameters shared by the height and normal queries.
+struct WaveParams {
+    level: f32,
+    amplitude: f32,
+    length: f32,
+    speed: f32,
+    direction: Vec3,
 }
 
 /// A body of water with a base level, directional flow and a simple wave field.
@@ -87,29 +99,83 @@ impl WaterBody {
         }
     }
 
-    /// Phase of the wave field at `pos` and `time`.
-    fn wave_phase(&self, pos: Vec3, time: f32) -> f32 {
-        let dir = self.wave_direction.normalize();
-        let along = pos.x * dir.x + pos.z * dir.z;
-        along / self.wave_length.max(1.0e-4) * TAU - time * self.wave_speed * TAU
+    /// Sanitized wave parameters. Non-finite or degenerate inputs fall back to
+    /// calm water instead of silently aliasing at a 1e-4 wavelength.
+    fn wave_params(&self) -> WaveParams {
+        let level = if self.level.is_finite() { self.level } else { 0.0 };
+        let direction = Vec3::new(self.wave_direction.x, 0.0, self.wave_direction.z);
+        let dir_len = direction.length();
+        let length_ok = self.wave_length.is_finite() && self.wave_length >= MIN_WAVE_LENGTH;
+        let mut amplitude = if self.wave_amplitude.is_finite() {
+            self.wave_amplitude.abs()
+        } else {
+            0.0
+        };
+        if dir_len < 1.0e-6 || !length_ok {
+            amplitude = 0.0;
+        }
+        WaveParams {
+            level,
+            amplitude,
+            length: if length_ok {
+                self.wave_length
+            } else {
+                MIN_WAVE_LENGTH
+            },
+            speed: if self.wave_speed.is_finite() {
+                self.wave_speed
+            } else {
+                0.0
+            },
+            direction: if dir_len < 1.0e-6 {
+                Vec3::ZERO
+            } else {
+                direction / dir_len
+            },
+        }
+    }
+
+    /// Phase in radians, computed in `f64` and wrapped with `fract` so the
+    /// wave field stays precise after hours of play.
+    fn wave_phase(&self, params: &WaveParams, pos: Vec3, time: f32) -> f32 {
+        let time = if time.is_finite() { time } else { 0.0 };
+        let along = pos.x as f64 * params.direction.x as f64
+            + pos.z as f64 * params.direction.z as f64;
+        let cycles = along / params.length as f64 - time as f64 * params.speed as f64;
+        (cycles.fract() * std::f64::consts::TAU) as f32
     }
 
     /// Height of the water surface at `pos` for the given time.
     pub fn surface_height(&self, pos: Vec3, time: f32) -> f32 {
-        self.level + self.wave_amplitude * self.wave_phase(pos, time).sin()
+        let params = self.wave_params();
+        params.level + params.amplitude * self.wave_phase(&params, pos, time).sin()
     }
 
     /// Unit normal of the water surface at `pos`.
     pub fn surface_normal(&self, pos: Vec3, time: f32) -> Vec3 {
-        let dir = self.wave_direction.normalize();
-        let phase = self.wave_phase(pos, time);
-        let slope = self.wave_amplitude * phase.cos() * TAU / self.wave_length.max(1.0e-4);
-        Vec3::new(-slope * dir.x, 1.0, -slope * dir.z).normalize()
+        let params = self.wave_params();
+        if params.amplitude == 0.0 {
+            return Vec3::UP;
+        }
+        let phase = self.wave_phase(&params, pos, time);
+        let slope = params.amplitude * phase.cos() * TAU / params.length;
+        Vec3::new(-slope * params.direction.x, 1.0, -slope * params.direction.z).normalize()
     }
 
-    /// Horizontal velocity of the current.
+    /// Horizontal velocity of the current. Vertical direction components are
+    /// discarded.
     pub fn flow_velocity(&self) -> Vec3 {
-        self.flow_direction.normalize() * self.flow_speed
+        let direction = Vec3::new(self.flow_direction.x, 0.0, self.flow_direction.z);
+        let speed = if self.flow_speed.is_finite() {
+            self.flow_speed
+        } else {
+            0.0
+        };
+        if direction.length() < 1.0e-6 {
+            Vec3::ZERO
+        } else {
+            direction.normalize() * speed
+        }
     }
 
     /// Water depth above `terrain_height`; positive when submerged.
@@ -123,29 +189,39 @@ impl WaterBody {
     }
 
     /// Fraction (0..=1) of a sphere of `radius` centred at `center` that is
-    /// below the water surface. A fully submerged body returns 1, one floating
-    /// exactly at the waterline returns 0.5, one clear of the water returns 0.
+    /// below the water surface, using the spherical-cap volume fraction. A
+    /// fully submerged body returns 1, one floating exactly at the waterline
+    /// returns 0.5, one clear of the water returns 0. Non-finite radii fall
+    /// back to a point test rather than panicking.
     pub fn buoyancy_factor(&self, center: Vec3, radius: f32, time: f32) -> f32 {
-        let radius = radius.abs();
         let surface = self.surface_height(center, time);
-        if radius <= 1.0e-6 {
+        let radius = radius.abs();
+        if !radius.is_finite() || radius <= 0.0 {
             return if center.y < surface { 1.0 } else { 0.0 };
         }
-        let bottom = center.y - radius;
-        let submerged = (surface - bottom).clamp(0.0, 2.0 * radius);
-        submerged / (2.0 * radius)
+        let h = (surface - (center.y - radius)).clamp(0.0, 2.0 * radius);
+        // Volume of a spherical cap of height h over the full sphere volume.
+        h * h * (3.0 * radius - h) / (4.0 * radius * radius * radius)
     }
 
     /// Classifies a terrain point against the water surface using
     /// `shoreline_width` as the shallow-water band on both sides of the
-    /// waterline.
+    /// waterline. Non-finite or negative widths collapse to zero.
+    ///
+    /// Boundaries are inclusive on the water side: `depth == width` is
+    /// `Shoreline`, `depth == 0` and `depth == -width` are `Beach`.
     pub fn classify_shore(&self, pos: Vec3, terrain_height: f32, time: f32) -> ShoreZone {
+        let width = if self.shoreline_width.is_finite() && self.shoreline_width > 0.0 {
+            self.shoreline_width
+        } else {
+            0.0
+        };
         let depth = self.water_depth(pos, terrain_height, time);
-        if depth > self.shoreline_width {
+        if depth > width {
             ShoreZone::Underwater
         } else if depth > 0.0 {
             ShoreZone::Shoreline
-        } else if depth > -self.shoreline_width {
+        } else if depth >= -width {
             ShoreZone::Beach
         } else {
             ShoreZone::Inland
@@ -241,5 +317,116 @@ mod tests {
         assert_eq!(water.classify_shore(pos, 10.0, 0.0), ShoreZone::Inland);
         assert!(water.is_submerged(pos, -0.5, 0.0));
         assert!(!water.is_submerged(pos, 0.5, 0.0));
+    }
+
+    #[test]
+    fn buoyancy_is_spherical_cap_volume() {
+        let water = WaterBody::calm(0.0);
+        // Reference cap fractions for r=1, surface y=0.
+        approx(water.buoyancy_factor(Vec3::new(0.0, -0.5, 0.0), 1.0, 0.0), 0.84375);
+        approx(water.buoyancy_factor(Vec3::new(0.0, 0.5, 0.0), 1.0, 0.0), 0.15625);
+
+        // Non-finite radii must not panic or return NaN.
+        for radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let above = water.buoyancy_factor(Vec3::new(0.0, 2.0, 0.0), radius, 0.0);
+            let below = water.buoyancy_factor(Vec3::new(0.0, -2.0, 0.0), radius, 0.0);
+            assert!(above.is_finite() && below.is_finite());
+            approx(above, 0.0);
+            approx(below, 1.0);
+        }
+    }
+
+    #[test]
+    fn shoreline_boundaries_and_invalid_widths() {
+        let pos = Vec3::ZERO;
+        for width in [0.0f32, 2.0, -1.0, f32::NAN, f32::INFINITY] {
+            let water = WaterBody {
+                level: 0.0,
+                wave_amplitude: 0.0,
+                shoreline_width: width,
+                ..WaterBody::default()
+            };
+            let effective = if width.is_finite() && width > 0.0 { width } else { 0.0 };
+            if effective > 0.0 {
+                assert_eq!(water.classify_shore(pos, -effective, 0.0), ShoreZone::Shoreline);
+            } else {
+                assert_eq!(water.classify_shore(pos, -1.0, 0.0), ShoreZone::Underwater);
+            }
+            assert_eq!(water.classify_shore(pos, 0.0, 0.0), ShoreZone::Beach);
+            if effective > 0.0 {
+                assert_eq!(water.classify_shore(pos, effective, 0.0), ShoreZone::Beach);
+            } else {
+                assert_eq!(water.classify_shore(pos, 1.0, 0.0), ShoreZone::Inland);
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_wave_parameters_are_calm() {
+        for length in [0.0f32, -5.0, 1.0e-9, f32::NAN, f32::INFINITY] {
+            let water = WaterBody {
+                wave_length: length,
+                wave_amplitude: 1.0,
+                ..WaterBody::default()
+            };
+            let pos = Vec3::new(1.0, 0.0, 2.0);
+            approx(water.surface_height(pos, 3.0), 0.0);
+            let n = water.surface_normal(pos, 3.0);
+            assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite());
+            approx(n.y, 1.0);
+        }
+    }
+
+    #[test]
+    fn non_finite_amplitude_is_sanitized() {
+        for amplitude in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let water = WaterBody {
+                wave_amplitude: amplitude,
+                ..WaterBody::default()
+            };
+            let pos = Vec3::new(0.3, 0.0, -0.7);
+            assert!(water.surface_height(pos, 1.0).is_finite());
+            let n = water.surface_normal(pos, 1.0);
+            assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite());
+            approx(n.length(), 1.0);
+        }
+    }
+
+    #[test]
+    fn wave_and_flow_directions_are_horizontal() {
+        let up_wave = WaterBody {
+            wave_direction: Vec3::UP,
+            wave_amplitude: 1.0,
+            ..WaterBody::default()
+        };
+        // No horizontal propagation: treat as calm instead of pumping the
+        // whole surface up and down.
+        approx(up_wave.surface_height(Vec3::new(1.0, 0.0, 2.0), 1.0), 0.0);
+
+        let up_flow = WaterBody::river(0.0, Vec3::UP, 3.0);
+        approx(up_flow.flow_velocity().length(), 0.0);
+
+        let diagonal = WaterBody::river(0.0, Vec3::new(1.0, 1.0, 0.0), 3.0);
+        let v = diagonal.flow_velocity();
+        approx(v.y, 0.0);
+        approx(v.length(), 3.0);
+    }
+
+    #[test]
+    fn phase_stays_precise_at_large_time() {
+        let water = WaterBody {
+            wave_amplitude: 0.5,
+            wave_length: 8.0,
+            wave_speed: 1.0,
+            wave_direction: Vec3::RIGHT,
+            ..WaterBody::default()
+        };
+        let t = 1.0e7;
+        let h0 = water.surface_height(Vec3::ZERO, t);
+        let h1 = water.surface_height(Vec3::new(0.4, 0.0, 0.0), t);
+        assert!(h0.is_finite() && h1.is_finite());
+        let delta = (h1 - h0).abs();
+        assert!(delta > 1.0e-3, "wave collapsed to a constant: {delta}");
+        assert!(delta < 0.25, "phase noise: {delta}");
     }
 }

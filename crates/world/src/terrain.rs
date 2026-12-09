@@ -48,6 +48,10 @@ impl TerrainChunk {
             "terrain heights must match resolution^2"
         );
         assert!(cell_size > 0.0, "terrain cell size must be positive");
+        assert!(
+            heights.iter().all(|h| h.is_finite()),
+            "terrain heights must be finite"
+        );
         Self {
             id,
             origin,
@@ -92,28 +96,35 @@ impl TerrainChunk {
             && pos.z <= self.origin.z + extent
     }
 
-    /// Bilinearly interpolated height at a local offset from `origin`.
+    /// Triangle-surface interpolation inside one cell. The two triangles are
+    /// `(p00, p01, p10)` and `(p10, p01, p11)`, matching the heightfield
+    /// collision surface in `ow-physics`.
+    fn interpolate(&self, ix: usize, iz: usize, fx: f32, fz: f32) -> f32 {
+        let h00 = self.sample(ix, iz);
+        let h10 = self.sample(ix + 1, iz);
+        let h01 = self.sample(ix, iz + 1);
+        let h11 = self.sample(ix + 1, iz + 1);
+        if fx + fz <= 1.0 {
+            h00 + fx * (h10 - h00) + fz * (h01 - h00)
+        } else {
+            let a = 1.0 - fx;
+            let b = 1.0 - fz;
+            h11 + a * (h01 - h11) + b * (h10 - h11)
+        }
+    }
+
+    /// Height at a local offset from `origin` on the triangle surface.
     pub fn height_at_local(&self, local_x: f32, local_z: f32) -> f32 {
         let extent = self.extent();
         let x = local_x.clamp(0.0, extent);
         let z = local_z.clamp(0.0, extent);
 
         let last_cell = (self.resolution - 2) as f32;
-        let gx = (x / self.cell_size).min(last_cell);
-        let gz = (z / self.cell_size).min(last_cell);
-        let ix = gx.floor() as usize;
-        let iz = gz.floor() as usize;
-        let fx = x / self.cell_size - ix as f32;
-        let fz = z / self.cell_size - iz as f32;
-
-        let h00 = self.sample(ix, iz);
-        let h10 = self.sample(ix + 1, iz);
-        let h01 = self.sample(ix, iz + 1);
-        let h11 = self.sample(ix + 1, iz + 1);
-
-        let near = h00 + (h10 - h00) * fx;
-        let far = h01 + (h11 - h01) * fx;
-        near + (far - near) * fz
+        let gx = x / self.cell_size;
+        let gz = z / self.cell_size;
+        let ix = gx.floor().min(last_cell) as usize;
+        let iz = gz.floor().min(last_cell) as usize;
+        self.interpolate(ix, iz, gx - ix as f32, gz - iz as f32)
     }
 
     /// Bilinearly interpolated height at a world-space position, or `None`
@@ -190,7 +201,41 @@ impl TerrainChunk {
         stride.clamp(1, self.resolution - 1)
     }
 
-    /// Height query evaluated on the decimated grid for `lod`.
+    /// Maps a local coordinate onto the decimated sample grid. Returns the two
+    /// bracketing sample indices and the interpolation factor, interpolating
+    /// over the *actual* width of the last partial interval when
+    /// `(resolution - 1) % stride != 0`.
+    fn lod_axis(&self, local: f32, stride: usize) -> (usize, usize, f32) {
+        let last = self.resolution - 1;
+        let max_index = last / stride;
+
+        if max_index == 0 {
+            let t = (local / self.extent()).clamp(0.0, 1.0);
+            return (0, last, t);
+        }
+
+        let step = stride as f32 * self.cell_size;
+        let g = (local / step).max(0.0);
+        if g >= max_index as f32 {
+            let i0 = max_index * stride;
+            if i0 >= last {
+                return (last, last, 0.0);
+            }
+            let t = ((local - i0 as f32 * self.cell_size)
+                / ((last - i0) as f32 * self.cell_size))
+                .clamp(0.0, 1.0);
+            (i0, last, t)
+        } else {
+            let i = g.floor() as usize;
+            (i * stride, (i + 1) * stride, g - i as f32)
+        }
+    }
+
+    /// Height query evaluated on the decimated triangle surface for `lod`.
+    ///
+    /// This is a rendering/streaming helper: collision and gameplay should use
+    /// [`Self::height_at`] (full resolution). LOD transitions are not
+    /// morph-blended, so adjacent tiers can differ by metres at a spike.
     pub fn height_at_lod(&self, world_pos: Vec3, lod: ChunkLod) -> Option<f32> {
         if !self.contains_xz(world_pos) {
             return None;
@@ -200,31 +245,20 @@ impl TerrainChunk {
             return self.height_at(world_pos);
         }
 
-        let step = self.cell_size * stride as f32;
-        let max_sample = (self.resolution - 1) / stride;
-        let extent = self.extent();
-        let x = (world_pos.x - self.origin.x).clamp(0.0, extent);
-        let z = (world_pos.z - self.origin.z).clamp(0.0, extent);
-        let gx = (x / step).min(max_sample as f32);
-        let gz = (z / step).min(max_sample as f32);
-        let ix = gx.floor() as usize;
-        let iz = gz.floor() as usize;
-        let fx = gx - ix as f32;
-        let fz = gz - iz as f32;
-
-        let ix0 = ix * stride;
-        let iz0 = iz * stride;
-        let ix1 = ((ix + 1) * stride).min(self.resolution - 1);
-        let iz1 = ((iz + 1) * stride).min(self.resolution - 1);
-
+        let (ix0, ix1, fx) = self.lod_axis(world_pos.x - self.origin.x, stride);
+        let (iz0, iz1, fz) = self.lod_axis(world_pos.z - self.origin.z, stride);
         let h00 = self.sample(ix0, iz0);
         let h10 = self.sample(ix1, iz0);
         let h01 = self.sample(ix0, iz1);
         let h11 = self.sample(ix1, iz1);
 
-        let near = h00 + (h10 - h00) * fx;
-        let far = h01 + (h11 - h01) * fx;
-        Some(near + (far - near) * fz)
+        Some(if fx + fz <= 1.0 {
+            h00 + fx * (h10 - h00) + fz * (h01 - h00)
+        } else {
+            let a = 1.0 - fx;
+            let b = 1.0 - fz;
+            h11 + a * (h01 - h11) + b * (h10 - h11)
+        })
     }
 }
 
@@ -306,10 +340,52 @@ impl TerrainStreamer {
     }
 
     /// Surface normal query across resident terrain chunks.
+    ///
+    /// Uses a central-difference stencil that reaches into neighbouring chunks,
+    /// so chunk borders produce the same normal on both sides instead of two
+    /// one-sided values.
     pub fn normal_at(&self, world_pos: Vec3) -> Option<Vec3> {
+        let chunk = self
+            .chunks
+            .values()
+            .find(|c| c.contains_xz(world_pos) && self.is_resident(c.id))?;
+        let e = chunk.cell_size;
+        let h_center = self.height_at(world_pos)?;
+
+        let x0 = world_pos.x - e;
+        let x1 = world_pos.x + e;
+        let z0 = world_pos.z - e;
+        let z1 = world_pos.z + e;
+        let dx = match (
+            self.height_at(Vec3::new(x0, 0.0, world_pos.z)),
+            self.height_at(Vec3::new(x1, 0.0, world_pos.z)),
+        ) {
+            (Some(l), Some(r)) => (r - l) / (x1 - x0),
+            (Some(l), None) => (h_center - l) / e,
+            (None, Some(r)) => (r - h_center) / e,
+            (None, None) => 0.0,
+        };
+        let dz = match (
+            self.height_at(Vec3::new(world_pos.x, 0.0, z0)),
+            self.height_at(Vec3::new(world_pos.x, 0.0, z1)),
+        ) {
+            (Some(l), Some(r)) => (r - l) / (z1 - z0),
+            (Some(l), None) => (h_center - l) / e,
+            (None, Some(r)) => (r - h_center) / e,
+            (None, None) => 0.0,
+        };
+
+        Some(Vec3::new(-dx, 1.0, -dz).normalize())
+    }
+
+    /// Height at the chunk's *current* streamed LOD, rather than a
+    /// caller-supplied one. Gameplay queries near LOD boundaries should prefer
+    /// this over [`Self::height_at_lod`].
+    pub fn height_at_current_lod(&self, world_pos: Vec3) -> Option<f32> {
         self.chunks.values().find_map(|chunk| {
-            let normal = chunk.normal_at(world_pos)?;
-            self.is_resident(chunk.id).then_some(normal)
+            let lod = self.lod_of(chunk.id)?;
+            let height = chunk.height_at_lod(world_pos, lod)?;
+            Some(height)
         })
     }
 
@@ -334,6 +410,7 @@ impl TerrainStreamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ow_physics::{Heightfield, Ray};
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1.0e-4, "{a} != {b}");
@@ -342,7 +419,7 @@ mod tests {
     fn streamer() -> TerrainStreamer {
         let config = StreamingConfig {
             sector_size: 200.0,
-            high_lod_radius: 150.0,
+            high_lod_radius: 50.0,
             medium_lod_radius: 400.0,
             low_lod_radius: 800.0,
             max_streaming_radius: 2000.0,
@@ -484,5 +561,137 @@ mod tests {
         s.update(Vec3::new(100_000.0, 5.0, 100_000.0), Vec3::ZERO, 2);
         assert!(s.resident_chunk_ids().is_empty());
         assert_eq!(s.manager.budget.current_memory_bytes, 0);
+    }
+
+    #[test]
+    fn lod_reproduces_linear_slope_for_every_resolution() {
+        for resolution in 2..=17 {
+            let mut heights = Vec::new();
+            for _z in 0..resolution {
+                for x in 0..resolution {
+                    heights.push(x as f32);
+                }
+            }
+            let chunk =
+                TerrainChunk::new(SectorId::new(0, 0), Vec3::ZERO, resolution, 1.0, heights);
+            for lod in [
+                ChunkLod::High,
+                ChunkLod::Medium,
+                ChunkLod::Low,
+                ChunkLod::Impostor,
+            ] {
+                for k in 0..resolution {
+                    let x = k as f32;
+                    let edge_z = (resolution - 1) as f32;
+                    approx(
+                        chunk.height_at_lod(Vec3::new(x, 0.0, 0.0), lod).unwrap(),
+                        x,
+                    );
+                    approx(
+                        chunk
+                            .height_at_lod(Vec3::new(x, 0.0, edge_z), lod)
+                            .unwrap(),
+                        x,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_and_heightfield_share_a_surface() {
+        let mut lcg = 4242u32;
+        let mut rand = |min: f32, max: f32| {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            min + (lcg as f32 / u32::MAX as f32) * (max - min)
+        };
+        let mut heights = Vec::new();
+        for _ in 0..36 {
+            heights.push(rand(0.0, 8.0));
+        }
+        let chunk = TerrainChunk::new(
+            SectorId::new(0, 0),
+            Vec3::ZERO,
+            6,
+            1.0,
+            heights.clone(),
+        );
+        let field = Heightfield::new(Vec3::ZERO, 6, 1.0, heights);
+
+        for _ in 0..100 {
+            let x = rand(0.0, 5.0);
+            let z = rand(0.0, 5.0);
+            let expected = chunk.height_at(Vec3::new(x, 0.0, z)).unwrap();
+            let hit = field
+                .raycast(&Ray::new(Vec3::new(x, 50.0, z), Vec3::DOWN))
+                .unwrap();
+            approx(hit.point.y, expected);
+        }
+    }
+
+    #[test]
+    fn border_normals_agree_across_chunks() {
+        let mut s = streamer();
+        let heights_a: Vec<f32> = (0..5)
+            .flat_map(|_z| (0..5).map(|x| (x * x) as f32))
+            .collect();
+        let heights_b: Vec<f32> = (0..5)
+            .flat_map(|_z| (0..5).map(|x| ((4 + x) * (4 + x)) as f32))
+            .collect();
+        s.register_chunk(TerrainChunk::new(
+            SectorId::new(0, 0),
+            Vec3::ZERO,
+            5,
+            1.0,
+            heights_a,
+        ));
+        s.register_chunk(TerrainChunk::new(
+            SectorId::new(1, 0),
+            Vec3::new(4.0, 0.0, 0.0),
+            5,
+            1.0,
+            heights_b,
+        ));
+        s.update(Vec3::new(4.0, 1.0, 2.0), Vec3::ZERO, 1);
+
+        let n = s.normal_at(Vec3::new(4.0, 0.0, 2.0)).unwrap();
+        // h = x^2 has slope 8 at x = 4.
+        let expected = Vec3::new(-8.0, 1.0, 0.0).normalize();
+        approx(n.x, expected.x);
+        approx(n.y, expected.y);
+        approx(n.z, expected.z);
+    }
+
+    #[test]
+    fn height_at_current_lod_uses_streamed_lod() {
+        let mut s = streamer();
+        let mut heights = vec![0.0; 81];
+        heights[2 * 9 + 2] = 10.0; // spike missed by stride 4
+        s.register_chunk(TerrainChunk::new(
+            SectorId::new(0, 0),
+            Vec3::ZERO,
+            9,
+            1.0,
+            heights,
+        ));
+        // ~492 m from the chunk: the Low tier (400..800).
+        s.update(Vec3::new(500.0, 0.0, 4.0), Vec3::ZERO, 1);
+        assert_eq!(s.lod_of(SectorId::new(0, 0)), Some(ChunkLod::Low));
+
+        let spike = Vec3::new(2.0, 0.0, 2.0);
+        approx(s.height_at_current_lod(spike).unwrap(), 0.0);
+        approx(s.height_at_lod(spike, ChunkLod::High).unwrap(), 10.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "finite")]
+    fn non_finite_heights_rejected() {
+        TerrainChunk::new(
+            SectorId::new(0, 0),
+            Vec3::ZERO,
+            2,
+            1.0,
+            vec![f32::NAN, 0.0, 0.0, 0.0],
+        );
     }
 }
