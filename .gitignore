@@ -24,3 +24,23 @@ crates/asset/game/
 test_p0.yft
 test_p0_standalone.yft
 test_carbine.xml
+
+# --- GTA V derived artifacts: never tracked ---
+*.rpf
+*.ydr
+*.ydd
+*.ytd
+*.yft
+*.ybn
+*.ymt
+*.awc
+GTA5.exe
+**/extracted/
+mods/
+game/*.glb
+prologue/assets/*.glb
+crates/asset/*.glb
+.claude/
+.cloud-attachments/
+prologue/docs/*.png
+docs/aaa_gameplay_frame.*

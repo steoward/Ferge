@@ -34,7 +34,9 @@ and two RAGE explorers.
 
 ## Session baseline (2026-12-09)
 
-- HEAD `c6b4afc`, clean tree; `cargo test --workspace` = **502 passing tests**
+- Baseline at `c6b4afc` (wave-1 start), docs commit `243f812`;
+  `cargo test --workspace` = **502 passing tests on this machine (501 tracked,
+  plus the local gitignored gta_extract test)**
   (2 ignored: GPU smoke); `cargo clippy --workspace --all-targets -- -D warnings`
   clean. README updated from the stale 469/372 counts.
 - Model resolution in this environment: `opencode/muse-ember-1.1-free` and
