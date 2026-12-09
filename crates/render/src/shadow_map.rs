@@ -3,6 +3,23 @@
 //! Generates high-resolution depth textures for directional sun lighting,
 //! using hardware Percentage-Closer Filtering (PCF) and front-face culling
 //! to eliminate shadow acne and peter-panning.
+//!
+//! # Cascade API
+//!
+//! The CPU-side cascade math lives in this module and is independent of any
+//! graphics API, so it can be unit-tested without a GL context:
+//!
+//! - [`compute_cascade_splits`] builds the practical split scheme
+//!   (uniform/logarithmic blend) for a camera range.
+//! - [`fit_cascades`] turns a camera ([`CascadeParams`]) into one
+//!   [`Cascade`] per split, each carrying a texel-snapped light-space
+//!   orthographic view-projection.
+//! - [`frustum_slice_corners`] exposes the eight corners of a frustum slice.
+//!
+//! Render passes consume the result through [`Cascade::view_projection`],
+//! [`Cascade::split_far`] and [`Cascade::texel_world`]. See the `ShadowPass`
+//! documentation in `pass.rs` for the wiring the deferred and GPU passes
+//! must provide.
 
 use ow_math::{Mat4, Vec3};
 use ow_platform::gl;
@@ -136,3 +153,749 @@ impl Drop for ShadowMapFbo {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cascade math
+// ---------------------------------------------------------------------------
+
+/// Default weight between the uniform and logarithmic split schemes.
+pub const DEFAULT_SPLIT_LAMBDA: f32 = 0.75;
+
+/// Tuning for [`fit_cascades`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CascadeConfig {
+    /// Number of cascades. `0` produces an empty cascade list.
+    pub cascade_count: u32,
+    /// Practical split weight: `0` is uniform, `1` is logarithmic.
+    pub split_lambda: f32,
+    /// Resolution of one cascade's square shadow map, in texels.
+    pub shadow_map_size: u32,
+    /// Extra world-space padding on both ends of each cascade's depth range.
+    pub depth_padding: f32,
+    /// Snap the light-space origin to whole texels to suppress shimmer.
+    pub stabilize: bool,
+}
+
+impl Default for CascadeConfig {
+    fn default() -> Self {
+        Self {
+            cascade_count: 3,
+            split_lambda: DEFAULT_SPLIT_LAMBDA,
+            shadow_map_size: 2048,
+            depth_padding: 1.0,
+            stabilize: true,
+        }
+    }
+}
+
+/// Camera description used to fit cascades.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CascadeParams {
+    /// Camera world-to-view matrix (`Mat4::look_at` convention).
+    pub view: Mat4,
+    /// Vertical field of view, in radians.
+    pub fov_y: f32,
+    /// Viewport width divided by height.
+    pub aspect: f32,
+    /// Camera near plane distance.
+    pub near: f32,
+    /// Camera far plane distance.
+    pub far: f32,
+    /// Direction the sunlight travels, from the sun towards the scene.
+    pub light_direction: Vec3,
+    /// Optional world-space scene AABB `(min, max)` used to clip cascades.
+    pub scene_bounds: Option<(Vec3, Vec3)>,
+}
+
+impl CascadeParams {
+    /// Builds parameters from the camera's current matrices and viewport.
+    pub fn from_camera(camera: &crate::camera::Camera, light_direction: Vec3) -> Self {
+        Self {
+            view: camera.view_matrix,
+            fov_y: camera.fov_y,
+            aspect: camera.viewport.aspect_ratio(),
+            near: camera.near,
+            far: camera.far,
+            light_direction,
+            scene_bounds: None,
+        }
+    }
+}
+
+/// One fitted cascade of a cascaded shadow map.
+///
+/// `view_projection` is the matrix a shadow pass uses to render casters and a
+/// lighting shader uses to project receivers; the remaining fields describe
+/// the volume for culling and debugging.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cascade {
+    /// Cascade index, `0` being the closest to the camera.
+    pub index: u32,
+    /// Camera-space distance where this cascade starts.
+    pub split_near: f32,
+    /// Camera-space distance where this cascade ends.
+    pub split_far: f32,
+    /// World-space center of the fitted volume (after texel snapping).
+    pub center: Vec3,
+    /// Half-size of the square light-space ortho volume, in world units.
+    pub radius: f32,
+    /// Orthographic near distance, measured from the light.
+    pub near: f32,
+    /// Orthographic far distance, measured from the light.
+    pub far: f32,
+    /// Light world-to-view matrix.
+    pub view: Mat4,
+    /// Light orthographic projection matrix.
+    pub projection: Mat4,
+    /// `projection * view`, ready for the shadow vertex shader.
+    pub view_projection: Mat4,
+    /// World units covered by one shadow texel.
+    pub texel_world: f32,
+}
+
+/// Practical split scheme: `lambda` blends the logarithmic and uniform
+/// distributions.
+///
+/// Returns `cascade_count + 1` boundaries. The first is exactly `near`, the
+/// last exactly `far`, and the sequence is monotonically non-decreasing (all
+/// equal when `near == far`). Interior boundaries are rounded to `1e-4` of the
+/// range so a slowly changing far plane does not reshuffle cascades every
+/// frame. Invalid input is sanitized: non-finite distances become `0`, a far
+/// plane below the near plane is raised to it, and an out-of-range `lambda`
+/// falls back to [`DEFAULT_SPLIT_LAMBDA`].
+pub fn compute_cascade_splits(
+    near: f32,
+    far: f32,
+    cascade_count: u32,
+    lambda: f32,
+) -> Vec<f32> {
+    if cascade_count == 0 {
+        return Vec::new();
+    }
+
+    let near = (if near.is_finite() { near.max(0.0) } else { 0.0 }) as f64;
+    let far = (if far.is_finite() {
+        far.max(near as f32)
+    } else {
+        near as f32
+    }) as f64;
+    let lambda = (if lambda.is_finite() {
+        lambda.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_SPLIT_LAMBDA
+    }) as f64;
+    let count = cascade_count as usize;
+    let range = far - near;
+    let quantum = range * 1.0e-4;
+
+    let mut splits = Vec::with_capacity(count + 1);
+    splits.push(near as f32);
+    for index in 1..count {
+        let t = index as f64 / count as f64;
+        let uniform = near + range * t;
+        let logarithmic = if near > 0.0 {
+            near * (far / near).powf(t)
+        } else {
+            uniform
+        };
+        let mut distance = lambda * logarithmic + (1.0 - lambda) * uniform;
+        if quantum > 0.0 {
+            distance = (distance / quantum).round() * quantum;
+        }
+        // Keep the sequence ordered even after f32 rounding or when a
+        // quantized split lands on its predecessor.
+        let previous = splits[index - 1] as f64;
+        if distance <= previous && range > 0.0 {
+            distance = previous + quantum.max(f64::EPSILON * far.max(1.0));
+        }
+        splits.push(distance.min(far) as f32);
+    }
+    splits.push(far as f32);
+    splits
+}
+
+/// Returns the eight world-space corners of the camera frustum slice between
+/// `slice_near` and `slice_far`: four on the near plane, then four on the far
+/// plane, each ordered `(-x,-y)`, `(+x,-y)`, `(+x,+y)`, `(-x,+y)`.
+///
+/// `view` is the camera world-to-view matrix; a non-invertible view falls back
+/// to identity. Non-finite or out-of-range lens parameters are clamped.
+pub fn frustum_slice_corners(
+    view: &Mat4,
+    fov_y: f32,
+    aspect: f32,
+    slice_near: f32,
+    slice_far: f32,
+) -> [Vec3; 8] {
+    let inverse_view = view.inverse().unwrap_or(Mat4::IDENTITY);
+    let fov = if fov_y.is_finite() {
+        fov_y.clamp(1.0e-3, std::f32::consts::PI - 1.0e-3)
+    } else {
+        std::f32::consts::FRAC_PI_3
+    };
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        1.0
+    };
+    let near = if slice_near.is_finite() { slice_near.max(0.0) } else { 0.0 };
+    let far = if slice_far.is_finite() { slice_far.max(near) } else { near };
+    let tan_half = (fov * 0.5).tan();
+
+    let mut corners = [Vec3::ZERO; 8];
+    for (plane, distance) in [near, far].into_iter().enumerate() {
+        let half_height = distance * tan_half;
+        let half_width = half_height * aspect;
+        let base = plane * 4;
+        corners[base] = inverse_view.transform_point(Vec3::new(-half_width, -half_height, -distance));
+        corners[base + 1] =
+            inverse_view.transform_point(Vec3::new(half_width, -half_height, -distance));
+        corners[base + 2] =
+            inverse_view.transform_point(Vec3::new(half_width, half_height, -distance));
+        corners[base + 3] =
+            inverse_view.transform_point(Vec3::new(-half_width, half_height, -distance));
+    }
+    corners
+}
+
+/// Fits one light-space orthographic volume per cascade.
+///
+/// For every split the frustum slice is bounded by a sphere (stable under
+/// camera motion), the sphere center is snapped to the shadow texel grid, and
+/// the depth range is fitted to the slice clipped by `scene_bounds`. The
+/// resulting [`Cascade::view_projection`] matrices can be uploaded directly to
+/// per-cascade shadow uniforms.
+pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Cascade> {
+    if config.cascade_count == 0 {
+        return Vec::new();
+    }
+
+    let map_size = config.shadow_map_size.max(1) as f32;
+    let direction = sanitized_light_direction(params.light_direction);
+    let up = light_up(direction);
+    let splits = compute_cascade_splits(
+        params.near,
+        params.far,
+        config.cascade_count,
+        config.split_lambda,
+    );
+    let scene_bounds = valid_scene_bounds(params.scene_bounds);
+    // Fixed-orientation basis. Its translation along the light direction does
+    // not affect the x/y light-space coordinates that get snapped.
+    let base_view = Mat4::look_at(-direction, Vec3::ZERO, up);
+    let base_view_inverse = base_view.inverse().unwrap_or(Mat4::IDENTITY);
+
+    let mut cascades = Vec::with_capacity(config.cascade_count as usize);
+    for index in 0..config.cascade_count as usize {
+        let split_near = splits[index];
+        let split_far = splits[index + 1];
+        let corners = frustum_slice_corners(
+            &params.view,
+            params.fov_y,
+            params.aspect,
+            split_near,
+            split_far,
+        );
+        let (sphere_center, sphere_radius) = bounding_sphere(&corners);
+        let sphere_radius = sphere_radius.max(1.0e-3);
+        // Enlarge by half a texel so snapping the center can never push a
+        // slice corner outside the ortho box.
+        let radius = if config.stabilize && map_size > 1.0 {
+            sphere_radius / (1.0 - 1.0 / map_size)
+        } else {
+            sphere_radius
+        };
+        let texel = 2.0 * radius / map_size;
+
+        let mut light_center = base_view.transform_point(sphere_center);
+        if config.stabilize && texel.is_finite() && texel > 0.0 {
+            light_center.x = (light_center.x / texel).round() * texel;
+            light_center.y = (light_center.y / texel).round() * texel;
+        }
+        let center = base_view_inverse.transform_point(light_center);
+
+        let eye_distance = split_far.max(0.0) + sphere_radius * 2.0 + 1.0;
+        let view = Mat4::look_at(center - direction * eye_distance, center, up);
+
+        let mut z_min = f32::INFINITY;
+        let mut z_max = f32::NEG_INFINITY;
+        for corner in corners {
+            let z = view.transform_point(corner).z;
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        if let Some(bounds) = scene_bounds {
+            if let Some(clipped) = intersect_bounds(bounds_of(&corners), bounds) {
+                let mut clipped_z_min = f32::INFINITY;
+                let mut clipped_z_max = f32::NEG_INFINITY;
+                for corner in aabb_corners(clipped.0, clipped.1) {
+                    let z = view.transform_point(corner).z;
+                    clipped_z_min = clipped_z_min.min(z);
+                    clipped_z_max = clipped_z_max.max(z);
+                }
+                // The intersection is a subset of both volumes, so its depth
+                // range is the overlap of the two ranges.
+                let low = z_min.max(clipped_z_min);
+                let high = z_max.min(clipped_z_max);
+                if low <= high {
+                    z_min = low;
+                    z_max = high;
+                }
+            }
+        }
+
+        let padding = config.depth_padding.max(0.0);
+        let mut near = (-z_max - padding).max(1.0e-4);
+        let mut far = -z_min + padding;
+        if !near.is_finite() {
+            near = 0.1;
+        }
+        if !far.is_finite() || far <= near {
+            far = near + (split_far - split_near).abs().max(1.0e-3);
+        }
+
+        let projection = Mat4::orthographic(-radius, radius, -radius, radius, near, far);
+        cascades.push(Cascade {
+            index: index as u32,
+            split_near,
+            split_far,
+            center,
+            radius,
+            near,
+            far,
+            view,
+            projection,
+            view_projection: projection * view,
+            texel_world: texel,
+        });
+    }
+    cascades
+}
+
+/// Picks the cascade whose `[split_near, split_far)` contains `view_depth`.
+///
+/// Distances before the first split select cascade `0`; distances at or past
+/// the last split select the final cascade. An empty slice returns `None`.
+pub fn select_cascade(cascades: &[Cascade], view_depth: f32) -> Option<&Cascade> {
+    if cascades.is_empty() {
+        return None;
+    }
+    let mut selected = &cascades[0];
+    for cascade in cascades {
+        if view_depth >= cascade.split_near {
+            selected = cascade;
+        }
+        if view_depth < cascade.split_far {
+            break;
+        }
+    }
+    Some(selected)
+}
+
+fn sanitized_light_direction(direction: Vec3) -> Vec3 {
+    if direction.length_squared() > 1.0e-8 {
+        direction.normalize()
+    } else {
+        Vec3::new(0.5, 0.8, 0.3).normalize()
+    }
+}
+
+fn light_up(direction: Vec3) -> Vec3 {
+    if direction.dot(&Vec3::UP).abs() > 0.99 {
+        Vec3::FORWARD
+    } else {
+        Vec3::UP
+    }
+}
+
+fn bounding_sphere(points: &[Vec3]) -> (Vec3, f32) {
+    let mut center = Vec3::ZERO;
+    for point in points {
+        center += *point;
+    }
+    center = center / points.len().max(1) as f32;
+    let mut radius: f32 = 0.0;
+    for point in points {
+        radius = radius.max((*point - center).length());
+    }
+    (center, radius)
+}
+
+fn bounds_of(points: &[Vec3]) -> (Vec3, Vec3) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for point in points {
+        min = Vec3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
+        max = Vec3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
+    }
+    (min, max)
+}
+
+fn valid_scene_bounds(bounds: Option<(Vec3, Vec3)>) -> Option<(Vec3, Vec3)> {
+    let (min, max) = bounds?;
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if finite(min) && finite(max) && min.x <= max.x && min.y <= max.y && min.z <= max.z {
+        Some((min, max))
+    } else {
+        None
+    }
+}
+
+fn intersect_bounds(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> Option<(Vec3, Vec3)> {
+    let min = Vec3::new(a.0.x.max(b.0.x), a.0.y.max(b.0.y), a.0.z.max(b.0.z));
+    let max = Vec3::new(a.1.x.min(b.1.x), a.1.y.min(b.1.y), a.1.z.min(b.1.z));
+    if min.x <= max.x && min.y <= max.y && min.z <= max.z {
+        Some((min, max))
+    } else {
+        None
+    }
+}
+
+fn aabb_corners(min: Vec3, max: Vec3) -> [Vec3; 8] {
+    [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_math::Vec4;
+
+    const FOV: f32 = std::f32::consts::FRAC_PI_3;
+    const ASPECT: f32 = 16.0 / 9.0;
+
+    fn view_at(position: Vec3, target: Vec3) -> Mat4 {
+        Mat4::look_at(position, target, Vec3::UP)
+    }
+
+    fn fit(
+        view: Mat4,
+        near: f32,
+        far: f32,
+        light: Vec3,
+        bounds: Option<(Vec3, Vec3)>,
+        count: u32,
+        size: u32,
+    ) -> Vec<Cascade> {
+        fit_cascades(
+            &CascadeParams {
+                view,
+                fov_y: FOV,
+                aspect: ASPECT,
+                near,
+                far,
+                light_direction: light,
+                scene_bounds: bounds,
+            },
+            &CascadeConfig {
+                cascade_count: count,
+                shadow_map_size: size,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn ndc(cascade: &Cascade, point: Vec3) -> Vec3 {
+        let clip = cascade.view_projection * Vec4::new(point.x, point.y, point.z, 1.0);
+        assert!(clip.w > 0.0, "point {point:?} fell behind the light");
+        Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
+    }
+
+    fn texel_coordinates(cascade: &Cascade, point: Vec3, map_size: f32) -> [f32; 2] {
+        let ndc = ndc(cascade, point);
+        [
+            (ndc.x * 0.5 + 0.5) * map_size,
+            (ndc.y * 0.5 + 0.5) * map_size,
+        ]
+    }
+
+    fn assert_contains(cascade: &Cascade, point: Vec3, tolerance: f32) {
+        let ndc = ndc(cascade, point);
+        let range = (-1.0 - tolerance)..=(1.0 + tolerance);
+        assert!(
+            range.contains(&ndc.x),
+            "cascade {} clips x of {point:?}: {ndc:?}",
+            cascade.index
+        );
+        assert!(
+            range.contains(&ndc.y),
+            "cascade {} clips y of {point:?}: {ndc:?}",
+            cascade.index
+        );
+        assert!(
+            range.contains(&ndc.z),
+            "cascade {} clips depth of {point:?}: {ndc:?}",
+            cascade.index
+        );
+    }
+
+    #[test]
+    fn splits_are_monotonic_and_cover_the_camera_range() {
+        for (near, far) in [(0.1f32, 100.0f32), (1.0, 10.0), (0.05, 1.0e6)] {
+            for count in 1..=4u32 {
+                for lambda in [0.0f32, 0.5, 0.75, 1.0] {
+                    let splits = compute_cascade_splits(near, far, count, lambda);
+                    assert_eq!(splits.len(), count as usize + 1);
+                    assert_eq!(splits[0], near);
+                    assert_eq!(*splits.last().unwrap(), far);
+                    for pair in splits.windows(2) {
+                        assert!(
+                            pair[0] <= pair[1],
+                            "splits not monotonic for {near}..{far} x{count} lambda {lambda}: {splits:?}"
+                        );
+                        assert!(pair[0] >= near && pair[1] <= far, "split outside range: {splits:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lambda_selects_uniform_or_logarithmic_distribution() {
+        let (near, far, count) = (1.0f32, 100.0f32, 4u32);
+        let uniform = compute_cascade_splits(near, far, count, 0.0);
+        for (index, split) in uniform.iter().enumerate() {
+            let expected = near + (far - near) * index as f32 / count as f32;
+            assert!(
+                (split - expected).abs() <= (far - near) * 2.0e-4,
+                "uniform split {index}: {split} vs {expected}"
+            );
+        }
+
+        let logarithmic = compute_cascade_splits(near, far, count, 1.0);
+        let ratio = (far / near).powf(1.0 / count as f32);
+        for (index, split) in logarithmic.iter().enumerate().skip(1) {
+            let expected = near * ratio.powi(index as i32);
+            assert!(
+                (split - expected).abs() <= (far - near) * 2.0e-4,
+                "logarithmic split {index}: {split} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn splits_are_quantized_so_small_range_changes_do_not_reshuffle() {
+        let base = compute_cascade_splits(0.1, 1000.0, 4, 0.75);
+        let nudged = compute_cascade_splits(0.1, 1000.0001, 4, 0.75);
+        assert_eq!(base[0], nudged[0]);
+        for (a, b) in base[1..base.len() - 1]
+            .iter()
+            .zip(&nudged[1..nudged.len() - 1])
+        {
+            assert!((a - b).abs() <= 1.0e-3, "split moved: {a} -> {b}");
+        }
+    }
+
+    #[test]
+    fn near_equals_far_produces_flat_splits() {
+        assert_eq!(compute_cascade_splits(7.5, 7.5, 4, 0.75), vec![7.5; 5]);
+        assert_eq!(compute_cascade_splits(10.0, 1.0, 2, 0.5), vec![10.0; 3]);
+        assert!(compute_cascade_splits(0.1, 10.0, 0, 0.5).is_empty());
+    }
+
+    #[test]
+    fn non_finite_parameters_are_sanitized() {
+        let splits = compute_cascade_splits(f32::NAN, f32::INFINITY, 3, f32::NAN);
+        assert_eq!(splits.len(), 4);
+        assert!(splits.iter().all(|split| split.is_finite()));
+
+        let params = CascadeParams {
+            view: Mat4::IDENTITY,
+            fov_y: f32::NAN,
+            aspect: 0.0,
+            near: f32::NAN,
+            far: f32::NEG_INFINITY,
+            light_direction: Vec3::ZERO,
+            scene_bounds: Some((Vec3::splat(f32::NAN), Vec3::splat(1.0))),
+        };
+        let cascades = fit_cascades(
+            &params,
+            &CascadeConfig {
+                cascade_count: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cascades.len(), 2);
+        for cascade in &cascades {
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn frustum_slice_corners_lie_on_their_planes() {
+        let view = view_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+        let corners = frustum_slice_corners(&view, FOV, ASPECT, 1.0, 10.0);
+        let half_width = |distance: f32| distance * (FOV * 0.5).tan() * ASPECT;
+        for (index, corner) in corners.iter().enumerate() {
+            let view_space = view.transform_point(*corner);
+            let plane = if index < 4 { 1.0 } else { 10.0 };
+            assert!((view_space.z + plane).abs() < 1.0e-4, "corner {index}: {view_space:?}");
+            assert!(
+                view_space.x.abs() <= half_width(plane) + 1.0e-4,
+                "corner {index} outside the horizontal plane: {view_space:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_cascade_ortho_volume_encloses_its_frustum_slice() {
+        let view = view_at(Vec3::new(3.0, 4.0, -5.0), Vec3::new(0.0, 1.0, 2.0));
+        let cascades = fit(view, 0.1, 500.0, Vec3::new(0.3, -1.0, 0.2), None, 4, 1024);
+        assert_eq!(cascades.len(), 4);
+        for cascade in &cascades {
+            assert!(cascade.split_near <= cascade.split_far);
+            let corners = frustum_slice_corners(
+                &view,
+                FOV,
+                ASPECT,
+                cascade.split_near,
+                cascade.split_far,
+            );
+            for corner in corners {
+                assert_contains(cascade, corner, 2.0e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn huge_scenes_stay_finite_and_enclose_the_slice() {
+        let view = view_at(Vec3::new(0.0, 100.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+        // Bounds large enough to contain the whole slice keep the enclosure
+        // guarantee while the numbers themselves are huge.
+        let bounds = Some((Vec3::splat(-2.0e7), Vec3::splat(2.0e7)));
+        let cascades = fit(view, 0.1, 1.0e7, Vec3::new(0.0, -1.0, 0.0), bounds, 4, 2048);
+        assert_eq!(cascades.len(), 4);
+        for cascade in &cascades {
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+            assert!(cascade.radius.is_finite() && cascade.radius > 0.0);
+            assert!(cascade.near.is_finite() && cascade.far.is_finite() && cascade.far > cascade.near);
+            let corners = frustum_slice_corners(
+                &view,
+                FOV,
+                ASPECT,
+                cascade.split_near,
+                cascade.split_far,
+            );
+            for corner in corners {
+                assert_contains(cascade, corner, 2.0e-2);
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_near_equals_far_fits_finite_cascades() {
+        let view = view_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO);
+        let cascades = fit(view, 10.0, 10.0, Vec3::new(0.5, -1.0, 0.2), None, 2, 512);
+        assert_eq!(cascades.len(), 2);
+        for cascade in &cascades {
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+            assert!(cascade.far > cascade.near);
+            assert!(cascade.radius > 0.0);
+        }
+    }
+
+    #[test]
+    fn scene_bounds_tighten_the_depth_range() {
+        let view = view_at(Vec3::new(0.0, 30.0, 30.0), Vec3::ZERO);
+        let light = Vec3::new(0.0, -1.0, 0.0);
+        let open = fit(view, 0.1, 300.0, light, None, 3, 1024);
+        let clipped = fit(
+            view,
+            0.1,
+            300.0,
+            light,
+            Some((Vec3::splat(-5.0), Vec3::splat(5.0))),
+            3,
+            1024,
+        );
+        for (open, clipped) in open.iter().zip(clipped.iter()) {
+            let open_range = open.far - open.near;
+            let clipped_range = clipped.far - clipped.near;
+            assert!(
+                clipped_range <= open_range + 1.0e-3,
+                "cascade {} grew: {} -> {}",
+                open.index,
+                open_range,
+                clipped_range
+            );
+        }
+    }
+
+    #[test]
+    fn texel_snapping_is_stable_under_sub_texel_camera_motion() {
+        let base_position = Vec3::new(10.0, 5.0, 20.0);
+        let target = Vec3::new(-2.0, 1.0, -4.0);
+        let light = Vec3::new(0.4, -1.0, 0.2);
+        let map_size = 1024u32;
+        let fit_at = |offset: Vec3| {
+            let view = view_at(base_position + offset, target + offset);
+            fit(view, 0.1, 200.0, light, None, 3, map_size)
+        };
+        let base = fit_at(Vec3::ZERO);
+        let smallest_texel = base
+            .iter()
+            .map(|cascade| cascade.texel_world)
+            .fold(f32::INFINITY, f32::min);
+        let sample_points = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(5.0, 2.0, -3.0),
+            Vec3::new(-8.0, 1.0, 4.0),
+        ];
+
+        for step in [0.1f32, 0.25, 0.4] {
+            let offset = Vec3::new(
+                smallest_texel * step,
+                -smallest_texel * step * 0.5,
+                smallest_texel * step * 0.25,
+            );
+            let moved = fit_at(offset);
+            for (before, after) in base.iter().zip(moved.iter()) {
+                assert_eq!(before.split_near, after.split_near);
+                assert!(
+                    (before.radius - after.radius).abs() <= before.radius * 1.0e-5,
+                    "radius changed with the camera: {} -> {}",
+                    before.radius,
+                    after.radius
+                );
+                for point in sample_points {
+                    let a = texel_coordinates(before, point, map_size as f32);
+                    let b = texel_coordinates(after, point, map_size as f32);
+                    for (axis, (a, b)) in a.iter().zip(b.iter()).enumerate() {
+                        let delta = (a - b).abs();
+                        assert!(
+                            (delta - delta.round()).abs() < 5.0e-3,
+                            "cascade {} axis {axis} drifted {delta} texels for {point:?}",
+                            before.index
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_cascade_follows_split_boundaries() {
+        let view = view_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO);
+        let cascades = fit(view, 0.1, 100.0, Vec3::new(0.0, -1.0, 0.0), None, 3, 1024);
+        assert_eq!(select_cascade(&cascades, -5.0).unwrap().index, 0);
+        assert_eq!(
+            select_cascade(&cascades, cascades[0].split_far + 0.001).unwrap().index,
+            1
+        );
+        assert_eq!(
+            select_cascade(&cascades, cascades[1].split_far + 0.001).unwrap().index,
+            2
+        );
+        assert_eq!(select_cascade(&cascades, 1.0e9).unwrap().index, 2);
+        assert!(select_cascade(&[], 1.0).is_none());
+    }
+}
+

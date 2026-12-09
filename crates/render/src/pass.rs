@@ -1,4 +1,11 @@
+use ow_math::{Mat4, Vec3};
+
+use crate::camera::Camera;
 use crate::renderer::Renderer;
+use crate::shadow_map::{
+    compute_cascade_splits, fit_cascades, Cascade, CascadeConfig, CascadeParams,
+    DEFAULT_SPLIT_LAMBDA,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderPassType {
@@ -18,21 +25,96 @@ pub trait RenderPass: Send + Sync {
     fn set_enabled(&mut self, enabled: bool);
 }
 
+/// Shadow pass with optional cascaded shadow map fitting.
+///
+/// `ShadowPass::new(size, 1)` keeps the original single-cascade behaviour:
+/// [`RenderPass::execute`] renders one directional shadow map through the
+/// deferred frame. Multi-cascade rendering needs the deferred/GPU passes to
+/// consume the fitted volumes explicitly:
+///
+/// 1. Once per frame, call [`ShadowPass::update_from_camera`] (or
+///    [`ShadowPass::update_cascades`]) with the active camera and the sun
+///    direction.
+/// 2. For each [`Cascade`] render casters with `cascade.view_projection` into
+///    its own depth target (texture array slice or atlas tile of
+///    `shadow_map_size`).
+/// 3. Upload every `cascade.view_projection`, `cascade.split_far` and
+///    `cascade.texel_world` to the lighting shader. The shader picks a cascade
+///    with [`crate::shadow_map::select_cascade`] semantics (view-space depth
+///    against the split distances) and samples the matching depth target.
+/// 4. Keep per-cascade light uniforms in sync with the same split list so the
+///    shadow-receiver test and the caster pass use identical matrices.
 pub struct ShadowPass {
     enabled: bool,
     shadow_map_size: u32,
     cascade_count: u32,
     cascade_splits: Vec<f32>,
+    split_lambda: f32,
+    scene_bounds: Option<(Vec3, Vec3)>,
+    depth_padding: f32,
+    stabilize: bool,
+    near: f32,
+    far: f32,
+    cascades: Vec<Cascade>,
 }
+
+/// Camera range used until [`ShadowPass::set_camera_range`] or an update is
+/// called.
+const DEFAULT_CAMERA_NEAR: f32 = 0.1;
+const DEFAULT_CAMERA_FAR: f32 = 100.0;
 
 impl ShadowPass {
     pub fn new(shadow_map_size: u32, cascade_count: u32) -> Self {
-        Self {
+        let mut pass = Self {
             enabled: true,
             shadow_map_size,
             cascade_count,
-            cascade_splits: vec![0.0; cascade_count as usize],
-        }
+            cascade_splits: Vec::new(),
+            split_lambda: DEFAULT_SPLIT_LAMBDA,
+            scene_bounds: None,
+            depth_padding: 1.0,
+            stabilize: true,
+            near: DEFAULT_CAMERA_NEAR,
+            far: DEFAULT_CAMERA_FAR,
+            cascades: Vec::new(),
+        };
+        pass.refresh_splits();
+        pass
+    }
+
+    /// Sets the practical split weight (`0` uniform, `1` logarithmic).
+    pub fn with_split_lambda(mut self, lambda: f32) -> Self {
+        self.split_lambda = sanitized_lambda(lambda);
+        self.refresh_splits();
+        self
+    }
+
+    /// Restricts cascade fitting to a world-space scene AABB.
+    pub fn with_scene_bounds(mut self, min: Vec3, max: Vec3) -> Self {
+        self.scene_bounds = Some((min, max));
+        self
+    }
+
+    /// Clears scene bounds and fits cascades to the full frustum slice.
+    pub fn without_scene_bounds(mut self) -> Self {
+        self.scene_bounds = None;
+        self
+    }
+
+    /// Extra world-space padding on both ends of each cascade depth range.
+    pub fn with_depth_padding(mut self, padding: f32) -> Self {
+        self.depth_padding = if padding.is_finite() {
+            padding.max(0.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Enables or disables texel snapping of the light-space origin.
+    pub fn with_stabilization(mut self, enabled: bool) -> Self {
+        self.stabilize = enabled;
+        self
     }
 
     pub fn shadow_map_size(&self) -> u32 {
@@ -45,6 +127,119 @@ impl ShadowPass {
 
     pub fn cascade_splits(&self) -> &[f32] {
         &self.cascade_splits
+    }
+
+    /// Cascades fitted by the last update; empty until one runs.
+    pub fn cascades(&self) -> &[Cascade] {
+        &self.cascades
+    }
+
+    /// One fitted cascade, `0` being closest to the camera.
+    pub fn cascade(&self, index: usize) -> Option<&Cascade> {
+        self.cascades.get(index)
+    }
+
+    /// Light view-projection matrices of the last update, one per cascade.
+    ///
+    /// This is the array the GPU shadow and lighting passes upload.
+    pub fn cascade_view_projections(&self) -> Vec<Mat4> {
+        self.cascades.iter().map(|cascade| cascade.view_projection).collect()
+    }
+
+    pub fn split_lambda(&self) -> f32 {
+        self.split_lambda
+    }
+
+    /// Camera near/far range used for the split scheme.
+    pub fn camera_range(&self) -> (f32, f32) {
+        (self.near, self.far)
+    }
+
+    pub fn scene_bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.scene_bounds
+    }
+
+    pub fn set_cascade_count(&mut self, cascade_count: u32) {
+        self.cascade_count = cascade_count;
+        self.cascades.clear();
+        self.refresh_splits();
+    }
+
+    pub fn set_shadow_map_size(&mut self, shadow_map_size: u32) {
+        self.shadow_map_size = shadow_map_size;
+    }
+
+    /// Updates the camera range and recomputes split distances.
+    pub fn set_camera_range(&mut self, near: f32, far: f32) {
+        self.near = if near.is_finite() { near.max(0.0) } else { DEFAULT_CAMERA_NEAR };
+        self.far = if far.is_finite() { far.max(self.near) } else { DEFAULT_CAMERA_FAR.max(self.near) };
+        self.refresh_splits();
+    }
+
+    /// Fits every cascade for the given camera and light direction.
+    ///
+    /// Returns the fitted cascades, which are also cached for later
+    /// [`ShadowPass::cascades`] access.
+    pub fn update_cascades(
+        &mut self,
+        view: &Mat4,
+        fov_y: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+        light_direction: Vec3,
+    ) -> &[Cascade] {
+        self.set_camera_range(near, far);
+        let params = CascadeParams {
+            view: *view,
+            fov_y,
+            aspect,
+            near: self.near,
+            far: self.far,
+            light_direction,
+            scene_bounds: self.scene_bounds,
+        };
+        self.cascades = fit_cascades(&params, &self.config());
+        &self.cascades
+    }
+
+    /// Fits every cascade from a camera's current matrices and viewport.
+    pub fn update_from_camera(&mut self, camera: &Camera, light_direction: Vec3) -> &[Cascade] {
+        self.update_cascades(
+            &camera.view_matrix,
+            camera.fov_y,
+            camera.viewport.aspect_ratio(),
+            camera.near,
+            camera.far,
+            light_direction,
+        )
+    }
+
+    fn refresh_splits(&mut self) {
+        self.cascade_splits = compute_cascade_splits(
+            self.near,
+            self.far,
+            self.cascade_count,
+            self.split_lambda,
+        );
+    }
+
+    fn config(&self) -> CascadeConfig {
+        CascadeConfig {
+            cascade_count: self.cascade_count,
+            split_lambda: self.split_lambda,
+            shadow_map_size: self.shadow_map_size,
+            depth_padding: self.depth_padding,
+            stabilize: self.stabilize,
+        }
+    }
+}
+
+fn sanitized_lambda(lambda: f32) -> f32 {
+    if lambda.is_finite() {
+        lambda.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_SPLIT_LAMBDA
     }
 }
 
@@ -285,5 +480,109 @@ impl RenderPass for PostProcessPass {
 
     fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Viewport;
+    use crate::shadow_map::select_cascade;
+
+    fn camera() -> Camera {
+        let mut camera = Camera::new_perspective(
+            Vec3::new(4.0, 6.0, 20.0),
+            60f32.to_radians(),
+            0.1,
+            500.0,
+        );
+        camera.set_viewport(Viewport::new(0, 0, 1920, 1080));
+        camera.update();
+        camera
+    }
+
+    #[test]
+    fn new_initializes_splits_for_the_default_range() {
+        let pass = ShadowPass::new(2048, 4);
+        assert_eq!(pass.cascade_splits().len(), 5);
+        assert_eq!(pass.cascade_splits()[0], pass.camera_range().0);
+        assert_eq!(*pass.cascade_splits().last().unwrap(), pass.camera_range().1);
+        assert!(pass.cascades().is_empty());
+    }
+
+    #[test]
+    fn update_from_camera_fits_one_cascade_per_split() {
+        let mut pass = ShadowPass::new(1024, 3);
+        let camera = camera();
+        pass.update_from_camera(&camera, Vec3::new(-0.4, -1.0, -0.2));
+
+        assert_eq!(pass.cascades().len(), 3);
+        for (index, cascade) in pass.cascades().iter().enumerate() {
+            assert_eq!(cascade.index, index as u32);
+            assert_eq!(cascade.split_near, pass.cascade_splits()[index]);
+            assert_eq!(cascade.split_far, pass.cascade_splits()[index + 1]);
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+        }
+        assert_eq!(pass.cascade_view_projections().len(), 3);
+        assert_eq!(
+            pass.cascade_view_projections()[1],
+            pass.cascade(1).unwrap().view_projection
+        );
+    }
+
+    #[test]
+    fn single_cascade_keeps_the_legacy_behavior() {
+        let mut pass = ShadowPass::new(256, 1);
+        let camera = camera();
+        pass.update_from_camera(&camera, Vec3::new(0.0, -1.0, 0.0));
+
+        assert_eq!(
+            pass.cascade_splits().to_vec(),
+            vec![camera.near, camera.far]
+        );
+        assert_eq!(pass.cascades().len(), 1);
+        let cascade = pass.cascade(0).unwrap();
+        assert_eq!(select_cascade(pass.cascades(), 0.0).unwrap().index, 0);
+        assert_eq!(select_cascade(pass.cascades(), 1.0e9).unwrap().index, 0);
+        assert!(cascade.far > cascade.near);
+    }
+
+    #[test]
+    fn set_cascade_count_recomputes_splits() {
+        let mut pass = ShadowPass::new(512, 2);
+        pass.set_cascade_count(4);
+        assert_eq!(pass.cascade_splits().len(), 5);
+        assert_eq!(pass.cascade_count(), 4);
+        assert!(pass.cascades().is_empty());
+    }
+
+    #[test]
+    fn degenerate_camera_range_still_fits() {
+        let mut pass = ShadowPass::new(512, 2);
+        let mut camera = camera();
+        camera.near = 10.0;
+        camera.far = 10.0;
+        camera.update();
+        pass.update_from_camera(&camera, Vec3::new(0.0, -1.0, 0.0));
+
+        assert_eq!(pass.cascades().len(), 2);
+        for cascade in pass.cascades() {
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+            assert!(cascade.far > cascade.near);
+        }
+    }
+
+    #[test]
+    fn scene_bounds_are_forwarded_to_the_fit() {
+        let bounds = (Vec3::splat(-5.0), Vec3::splat(5.0));
+        let mut pass = ShadowPass::new(512, 2).with_scene_bounds(bounds.0, bounds.1);
+        assert_eq!(pass.scene_bounds(), Some(bounds));
+
+        let camera = camera();
+        pass.update_from_camera(&camera, Vec3::new(0.0, -1.0, 0.0));
+        assert_eq!(pass.cascades().len(), 2);
+
+        pass = pass.without_scene_bounds();
+        assert_eq!(pass.scene_bounds(), None);
     }
 }
