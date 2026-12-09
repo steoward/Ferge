@@ -926,7 +926,18 @@ impl RageTexture {
             texture_format::DXT1 => decode_bc1(&self.data, width, height, &mut out, false),
             texture_format::DXT3 => decode_bc2(&self.data, width, height, &mut out),
             texture_format::DXT5 => decode_bc3(&self.data, width, height, &mut out),
+            texture_format::ATI1 => decode_bc4(&self.data, width, height, &mut out),
+            texture_format::ATI2 => decode_bc5(&self.data, width, height, &mut out),
             texture_format::BC7 => decode_bc7(&self.data, width, height, &mut out),
+            texture_format::A1R5G5B5 => {
+                for (source, target) in self.data.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+                    let color = u16::from_le_bytes([source[0], source[1]]);
+                    target[0] = expand5(u32::from((color >> 10) & 0x1F));
+                    target[1] = expand5(u32::from((color >> 5) & 0x1F));
+                    target[2] = expand5(u32::from(color & 0x1F));
+                    target[3] = if color & 0x8000 != 0 { 255 } else { 0 };
+                }
+            }
             texture_format::A8R8G8B8 | texture_format::X8R8G8B8 => {
                 // Stored as BGRA bytes.
                 for (source, target) in self.data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
@@ -1042,22 +1053,23 @@ impl RageTextureDictionary {
     }
 }
 
+/// Widens a 5-bit channel to eight bits by bit replication.
+///
+/// This is not the same as rounding `v * 255 / 31`, and the difference is
+/// observable in known-vector tests, so the spec formula is used.
+fn expand5(value: u32) -> u8 {
+    ((value << 3) | (value >> 2)) as u8
+}
+
 /// Expands a 16-bit RGB565 colour to RGBA8.
 ///
 /// The 5- and 6-bit components are widened by bit replication, as the D3D
-/// BC1 specification defines: `(v << n) | (v >> (bits - n))`. This is not the
-/// same as rounding `v * 255 / max` for every value, and the difference is
-/// observable in known-vector tests, so the spec formula is used.
+/// BC1 specification defines: `(v << n) | (v >> (bits - n))`.
 fn rgba565(color: u16) -> [u8; 4] {
     let r = ((color >> 11) & 0x1F) as u32;
     let g = ((color >> 5) & 0x3F) as u32;
     let b = (color & 0x1F) as u32;
-    [
-        ((r << 3) | (r >> 2)) as u8,
-        ((g << 2) | (g >> 4)) as u8,
-        ((b << 3) | (b >> 2)) as u8,
-        255,
-    ]
+    [expand5(r), ((g << 2) | (g >> 4)) as u8, expand5(b), 255]
 }
 
 fn decode_bc1(data: &[u8], width: usize, height: usize, out: &mut [u8], force_four: bool) {
@@ -1145,6 +1157,30 @@ fn decode_bc2(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
     }
 }
 
+/// Builds the eight-entry palette shared by BC3 alpha and BC4 blocks.
+///
+/// With `a0 > a1` the six interior entries interpolate in sevenths; otherwise
+/// four entries interpolate in fifths and the last two are 0 and 255.
+fn bc_alpha_palette(a0: u8, a1: u8) -> [u8; 8] {
+    let a0 = a0 as u16;
+    let a1 = a1 as u16;
+    let mut alpha = [0u8; 8];
+    alpha[0] = a0 as u8;
+    alpha[1] = a1 as u8;
+    if a0 > a1 {
+        for i in 0..6 {
+            alpha[i + 2] = (((6 - i) as u16 * a0 + (i + 1) as u16 * a1) / 7) as u8;
+        }
+    } else {
+        for i in 0..4 {
+            alpha[i + 2] = (((4 - i) as u16 * a0 + (i + 1) as u16 * a1) / 5) as u8;
+        }
+        alpha[6] = 0;
+        alpha[7] = 255;
+    }
+    alpha
+}
+
 fn decode_bc3(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
     let block_width = width.div_ceil(4);
     let block_height = height.div_ceil(4);
@@ -1154,22 +1190,7 @@ fn decode_bc3(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
             let Some(block) = data.get(offset..offset + 16) else {
                 return;
             };
-            let a0 = block[0] as u16;
-            let a1 = block[1] as u16;
-            let mut alpha = [0u8; 8];
-            alpha[0] = a0 as u8;
-            alpha[1] = a1 as u8;
-            if a0 > a1 {
-                for i in 0..6 {
-                    alpha[i + 2] = (((6 - i) as u16 * a0 + (i + 1) as u16 * a1) / 7) as u8;
-                }
-            } else {
-                for i in 0..4 {
-                    alpha[i + 2] = (((4 - i) as u16 * a0 + (i + 1) as u16 * a1) / 5) as u8;
-                }
-                alpha[6] = 0;
-                alpha[7] = 255;
-            }
+            let alpha = bc_alpha_palette(block[0], block[1]);
             let bits = u64::from_le_bytes([
                 block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
             ]);
@@ -1187,6 +1208,87 @@ fn decode_bc3(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
                     let source = (py * 4 + px) * 4;
                     out[target..target + 3].copy_from_slice(&color[source..source + 3]);
                     out[target + 3] = alpha[selector];
+                }
+            }
+        }
+    }
+}
+
+/// Decodes one BC4 (ATI1) block into 16 single-channel values in raster order.
+fn decode_bc4_block(block: &[u8]) -> [u8; 16] {
+    let palette = bc_alpha_palette(block[0], block[1]);
+    let bits = u64::from_le_bytes([
+        block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
+    ]);
+    let mut values = [0u8; 16];
+    for (pixel, value) in values.iter_mut().enumerate() {
+        *value = palette[((bits >> (3 * pixel)) & 0x7) as usize];
+    }
+    values
+}
+
+/// Decodes BC4 (ATI1) blocks into RGBA8.
+///
+/// The single stored channel is written to red; green and blue are zero and
+/// alpha is opaque. A truncated final block leaves the remaining texels zeroed.
+fn decode_bc4(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let block_width = width.div_ceil(4);
+    let block_height = height.div_ceil(4);
+    for by in 0..block_height {
+        for bx in 0..block_width {
+            let offset = (by * block_width + bx) * 8;
+            let Some(block) = data.get(offset..offset + 8) else {
+                return;
+            };
+            let values = decode_bc4_block(block);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let target = (y * width + x) * 4;
+                    out[target] = values[py * 4 + px];
+                    out[target + 1] = 0;
+                    out[target + 2] = 0;
+                    out[target + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Decodes BC5 (ATI2) blocks into RGBA8.
+///
+/// Each block is two BC4 blocks: the first is the red (X) channel and the
+/// second is the green (Y) channel. Blue is zero and alpha is opaque; the
+/// consuming shader reconstructs Z for tangent-space normal maps. A truncated
+/// final block leaves the remaining texels zeroed.
+fn decode_bc5(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let block_width = width.div_ceil(4);
+    let block_height = height.div_ceil(4);
+    for by in 0..block_height {
+        for bx in 0..block_width {
+            let offset = (by * block_width + bx) * 16;
+            let Some(block) = data.get(offset..offset + 16) else {
+                return;
+            };
+            let red = decode_bc4_block(&block[..8]);
+            let green = decode_bc4_block(&block[8..]);
+            for py in 0..4 {
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    let y = by * 4 + py;
+                    if x >= width || y >= height {
+                        continue;
+                    }
+                    let pixel = py * 4 + px;
+                    let target = (y * width + x) * 4;
+                    out[target] = red[pixel];
+                    out[target + 1] = green[pixel];
+                    out[target + 2] = 0;
+                    out[target + 3] = 255;
                 }
             }
         }
@@ -3329,6 +3431,28 @@ mod tests {
         selectors
     }
 
+    /// Builds one BC4/BC5 channel block with per-texel 3-bit selectors.
+    fn bc4_block(a0: u8, a1: u8, selectors: [u8; 16]) -> [u8; 8] {
+        let mut block = [0u8; 8];
+        block[0] = a0;
+        block[1] = a1;
+        let mut bits = 0u64;
+        for (pixel, selector) in selectors.iter().enumerate() {
+            bits |= u64::from(*selector & 0x7) << (3 * pixel);
+        }
+        block[2..].copy_from_slice(&bits.to_le_bytes()[..6]);
+        block
+    }
+
+    /// Selectors that cycle through all eight BC4/BC3-alpha palette entries.
+    fn cycling_alpha_selectors() -> [u8; 16] {
+        let mut selectors = [0u8; 16];
+        for (pixel, selector) in selectors.iter_mut().enumerate() {
+            *selector = (pixel % 8) as u8;
+        }
+        selectors
+    }
+
     #[test]
     fn bc1_solid_colours_expand_565_by_bit_replication() {
         // c0 == c1 with selector 0 is a solid colour. 0x29DC pins the bit
@@ -3530,7 +3654,10 @@ mod tests {
             [0xFE, 0xFE, 0xFE, 0xFE],
             [0; 16],
         );
-        let cases: [(u32, Vec<u8>, [u8; 4]); 4] = [
+        let mut ati2 = [0u8; 16];
+        ati2[..8].copy_from_slice(&bc4_block(0x40, 0x40, [0; 16]));
+        ati2[8..].copy_from_slice(&bc4_block(0x80, 0x80, [0; 16]));
+        let cases: [(u32, Vec<u8>, [u8; 4]); 6] = [
             (
                 texture_format::DXT1,
                 bc1_block(0xF800, 0xF800, [0; 16]).to_vec(),
@@ -3538,6 +3665,12 @@ mod tests {
             ),
             (texture_format::DXT3, dxt3.to_vec(), [255, 0, 0, 255]),
             (texture_format::DXT5, dxt5.to_vec(), [255, 0, 0, 255]),
+            (
+                texture_format::ATI1,
+                bc4_block(0x40, 0x40, [0; 16]).to_vec(),
+                [0x40, 0, 0, 255],
+            ),
+            (texture_format::ATI2, ati2.to_vec(), [0x40, 0x80, 0, 255]),
             (texture_format::BC7, bc7.to_vec(), [254, 254, 254, 254]),
         ];
         for (format, data, first_block) in cases {
@@ -3553,6 +3686,176 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bc4_solid_value_fills_red_with_opaque_alpha() {
+        // a0 == a1 with selector 0 is a solid value. The channel is data, so
+        // green/blue stay zero and alpha is opaque rather than the value.
+        let rgba = texture(
+            texture_format::ATI1,
+            4,
+            4,
+            bc4_block(0x9C, 0x9C, [0; 16]).to_vec(),
+        )
+        .decode_rgba()
+        .expect("ati1 decodes");
+        for pixel in 0..16 {
+            assert_eq!(texel(&rgba, 4, pixel % 4, pixel / 4), [0x9C, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn bc4_eight_value_gradient_matches_the_bc3_alpha_palette() {
+        let rgba = texture(
+            texture_format::ATI1,
+            4,
+            4,
+            bc4_block(200, 100, cycling_alpha_selectors()).to_vec(),
+        )
+        .decode_rgba()
+        .expect("ati1 decodes");
+        let palette = [200u8, 100, 185, 171, 157, 142, 128, 114];
+        for pixel in 0..16 {
+            assert_eq!(
+                texel(&rgba, 4, pixel % 4, pixel / 4),
+                [palette[pixel % 8], 0, 0, 255],
+                "pixel {pixel}"
+            );
+        }
+    }
+
+    #[test]
+    fn bc4_six_value_mode_hits_zero_and_full_edges() {
+        // a0 <= a1 selects the six-value mode with the forced 0 and 255
+        // entries; selectors 6 and 7 must reach both edges.
+        let rgba = texture(
+            texture_format::ATI1,
+            4,
+            4,
+            bc4_block(0, 255, cycling_alpha_selectors()).to_vec(),
+        )
+        .decode_rgba()
+        .expect("ati1 decodes");
+        let palette = [0u8, 255, 51, 102, 153, 204, 0, 255];
+        for pixel in 0..16 {
+            assert_eq!(
+                texel(&rgba, 4, pixel % 4, pixel / 4),
+                [palette[pixel % 8], 0, 0, 255],
+                "pixel {pixel}"
+            );
+        }
+    }
+
+    #[test]
+    fn bc5_solid_values_fill_red_and_green() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&bc4_block(0x40, 0x40, [0; 16]));
+        block.extend_from_slice(&bc4_block(0x80, 0x80, [0; 16]));
+        let rgba = texture(texture_format::ATI2, 4, 4, block)
+            .decode_rgba()
+            .expect("ati2 decodes");
+        for pixel in 0..16 {
+            assert_eq!(
+                texel(&rgba, 4, pixel % 4, pixel / 4),
+                [0x40, 0x80, 0, 255]
+            );
+        }
+    }
+
+    #[test]
+    fn bc5_gradient_tracks_each_channel_independently() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&bc4_block(200, 100, cycling_alpha_selectors()));
+        block.extend_from_slice(&bc4_block(0, 255, cycling_alpha_selectors()));
+        let rgba = texture(texture_format::ATI2, 4, 4, block)
+            .decode_rgba()
+            .expect("ati2 decodes");
+        let red = [200u8, 100, 185, 171, 157, 142, 128, 114];
+        let green = [0u8, 255, 51, 102, 153, 204, 0, 255];
+        for pixel in 0..16 {
+            assert_eq!(
+                texel(&rgba, 4, pixel % 4, pixel / 4),
+                [red[pixel % 8], green[pixel % 8], 0, 255],
+                "pixel {pixel}"
+            );
+        }
+    }
+
+    #[test]
+    fn bc5_alpha_edges_stay_opaque() {
+        // Selector 6 is the forced zero entry of the six-value mode in both
+        // channels; alpha must still be opaque because BC5 carries no alpha.
+        let mut block = Vec::new();
+        block.extend_from_slice(&bc4_block(0, 255, [6; 16]));
+        block.extend_from_slice(&bc4_block(0, 255, [7; 16]));
+        let rgba = texture(texture_format::ATI2, 4, 4, block)
+            .decode_rgba()
+            .expect("ati2 decodes");
+        for pixel in 0..16 {
+            assert_eq!(texel(&rgba, 4, pixel % 4, pixel / 4), [0, 255, 0, 255]);
+        }
+    }
+
+    /// Packs an A1R5G5B5 texel.
+    fn a1r5g5b5(alpha: bool, r: u16, g: u16, b: u16) -> u16 {
+        (u16::from(alpha) << 15) | ((r & 0x1F) << 10) | ((g & 0x1F) << 5) | (b & 0x1F)
+    }
+
+    #[test]
+    fn a1r5g5b5_decodes_solid_colours_with_their_alpha_bit() {
+        let cases: [(u16, [u8; 4]); 5] = [
+            (0xFFFF, [255, 255, 255, 255]),
+            (0x0000, [0, 0, 0, 0]),
+            (0xFC00, [255, 0, 0, 255]),
+            (0x83E0, [0, 255, 0, 255]),
+            (0x801F, [0, 0, 255, 255]),
+        ];
+        for (packed, expected) in cases {
+            let rgba = texture(
+                texture_format::A1R5G5B5,
+                1,
+                1,
+                packed.to_le_bytes().to_vec(),
+            )
+            .decode_rgba()
+            .expect("a1r5g5b5 decodes");
+            assert_eq!(texel(&rgba, 1, 0, 0), expected, "packed 0x{packed:04X}");
+        }
+    }
+
+    #[test]
+    fn a1r5g5b5_five_bit_gradient_uses_bit_replication() {
+        // 5-bit values 0, 8, 16, 31 widen to 0, 66, 132, 255. Rounding
+        // v*255/31 would give 0, 66, 132, 255 here except at 8 (65.8), so
+        // 8 pins the bit-replication formula.
+        let values = [0u16, 8, 16, 31];
+        let expected = [0u8, 66, 132, 255];
+        let data: Vec<u8> = values
+            .iter()
+            .flat_map(|value| a1r5g5b5(true, *value, 0, 0).to_le_bytes())
+            .collect();
+        let rgba = texture(texture_format::A1R5G5B5, 4, 1, data)
+            .decode_rgba()
+            .expect("a1r5g5b5 decodes");
+        for (pixel, value) in expected.iter().enumerate() {
+            assert_eq!(texel(&rgba, 4, pixel, 0), [*value, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn a1r5g5b5_alpha_bit_maps_to_zero_or_full() {
+        for (alpha, expected) in [(false, 0u8), (true, 255)] {
+            let rgba = texture(
+                texture_format::A1R5G5B5,
+                1,
+                1,
+                a1r5g5b5(alpha, 31, 31, 31).to_le_bytes().to_vec(),
+            )
+            .decode_rgba()
+            .expect("a1r5g5b5 decodes");
+            assert_eq!(texel(&rgba, 1, 0, 0), [255, 255, 255, expected]);
         }
     }
 
@@ -3658,14 +3961,23 @@ mod tests {
         .decode_rgba()
         .expect("decodes the available prefix");
         assert_eq!(rgba, vec![0x30, 0x20, 0x10, 0x40, 0, 0, 0, 0]);
+
+        // One A1R5G5B5 texel is two bytes; the second texel is missing.
+        let rgba = texture(
+            texture_format::A1R5G5B5,
+            2,
+            1,
+            a1r5g5b5(true, 31, 0, 0).to_le_bytes().to_vec(),
+        )
+        .decode_rgba()
+        .expect("decodes the available prefix");
+        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 0, 0, 0]);
     }
 
     #[test]
     fn unsupported_or_empty_textures_do_not_decode() {
-        assert!(texture(texture_format::ATI2, 4, 4, vec![0; 64])
-            .decode_rgba()
-            .is_none());
-        assert!(texture(texture_format::A1R5G5B5, 4, 4, vec![0; 32])
+        // A format code no decoder claims (0x12345678 is not a D3D/BC fourcc).
+        assert!(texture(0x1234_5678, 4, 4, vec![0; 64])
             .decode_rgba()
             .is_none());
         assert!(texture(texture_format::DXT1, 0, 4, vec![0; 8])
@@ -3811,11 +4123,14 @@ mod tests {
 
     #[test]
     fn random_bytes_never_panic_in_any_texture_decoder() {
-        const FORMATS: [u32; 9] = [
+        const FORMATS: [u32; 12] = [
             texture_format::DXT1,
             texture_format::DXT3,
             texture_format::DXT5,
+            texture_format::ATI1,
+            texture_format::ATI2,
             texture_format::BC7,
+            texture_format::A1R5G5B5,
             texture_format::A8R8G8B8,
             texture_format::X8R8G8B8,
             texture_format::A8B8G8R8,
@@ -3961,5 +4276,60 @@ mod tests {
             "SKIP: no readable BC7 texture in the sampled local .ytd resources ({} files sampled)",
             paths.iter().step_by(step).count()
         );
+    }
+
+    /// The two ATI2 (BC5) textures in the local asset tree: a 4x4 ped map and
+    /// a 256x256 vehicle normal map.
+    const ATI2_ASSETS: &[(&str, &str, u16, u16)] = &[
+        (
+            "game/assets/extracted/player_zero_tex/models/cdimages/streamedpeds_players.rpf/player_zero/lowr_diff_024_a_whi.ytd",
+            "lowr_diff_024_a_whi",
+            4,
+            4,
+        ),
+        (
+            "game/assets/extracted/vehicles_loose/policeold2.ytd",
+            "generic_leather2_n",
+            256,
+            256,
+        ),
+    ];
+
+    #[test]
+    fn real_ati2_textures_decode_two_channels() {
+        let mut checked = 0usize;
+        for (relative, expected_name, width, height) in ATI2_ASSETS {
+            let Some(path) = repo_asset(relative) else {
+                eprintln!("SKIP: ATI2 asset {relative} not present");
+                continue;
+            };
+            let bytes = std::fs::read(&path).expect("read texture dictionary");
+            let image = RageImage::decode(&bytes).expect("decode texture dictionary");
+            let dictionary =
+                RageTextureDictionary::parse(&image).expect("parse texture dictionary");
+            let texture = dictionary
+                .textures
+                .iter()
+                .find(|texture| texture.format == texture_format::ATI2 && texture.decode_rgba().is_some())
+                .unwrap_or_else(|| panic!("{relative} no longer holds a decodable ATI2 texture"));
+            let rgba = texture.decode_rgba().expect("ATI2 decodes");
+            assert_eq!(texture.name.as_deref(), Some(*expected_name));
+            assert_eq!((texture.width, texture.height), (*width, *height));
+            assert_eq!(rgba.len(), *width as usize * *height as usize * 4);
+            // BC5 carries red and green; blue is zero and alpha stays opaque.
+            for (pixel, texel) in rgba.chunks_exact(4).enumerate() {
+                assert_eq!((texel[2], texel[3]), (0, 255), "pixel {pixel}");
+            }
+            // A real texture is not one flat value.
+            let first = [rgba[0], rgba[1]];
+            assert!(
+                rgba.chunks_exact(4).any(|texel| texel[..2] != first),
+                "{relative} decodes uniformly, which suggests a broken decode"
+            );
+            checked += 1;
+        }
+        if checked == 0 {
+            eprintln!("SKIP: no ATI2 texture asset present");
+        }
     }
 }
