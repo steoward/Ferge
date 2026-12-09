@@ -4,10 +4,12 @@
 //! `smoke` is reused as a test driver so the tests exercise exactly the same
 //! path a real playthrough takes.
 
+use ferge_prologue::actors::Cop;
 use ferge_prologue::camera::CameraRig;
+use ferge_prologue::input::PlayerInput;
 use ferge_prologue::level::{ColliderTag, Level, VAULT_DOOR_Z};
-use ferge_prologue::mission::{Mission, MissionEvent, Stage};
-use ferge_prologue::smoke::SmokeRun;
+use ferge_prologue::mission::{Checkpoint, Mission, MissionEvent, Stage};
+use ferge_prologue::smoke::{SmokeReport, SmokeRun};
 use ferge_prologue::FIXED_DT;
 use ow_math::Vec3;
 
@@ -218,4 +220,330 @@ fn events_are_emitted_for_audio_and_fx() {
 
     assert!(sounds > 0, "the mission never asked for a sound");
     assert!(shakes > 0, "the mission never asked for screen shake");
+}
+
+// ---------------------------------------------------------------------------
+// Full-mission integration driver
+// ---------------------------------------------------------------------------
+
+/// Headless driver that mirrors the app loop: one fixed mission step followed
+/// by the OWSC police beat, per frame. `SmokeRun` supplies the input.
+struct Harness {
+    level: Level,
+    mission: Mission,
+    camera: CameraRig,
+    run: SmokeRun,
+    events: Vec<MissionEvent>,
+    frames: u64,
+    /// Wanted level after every frame that changed it.
+    wanted_log: Vec<u32>,
+}
+
+impl Harness {
+    fn new(limit: u64) -> Self {
+        Self::with_level(level(), limit)
+    }
+
+    fn with_level(level: Level, limit: u64) -> Self {
+        let mission = Mission::new(&level);
+        Self {
+            wanted_log: vec![mission.wanted],
+            level,
+            mission,
+            camera: CameraRig::new(),
+            run: SmokeRun::new(limit, None),
+            events: Vec::new(),
+            frames: 0,
+        }
+    }
+
+    fn step(&mut self) {
+        let input = self.run.input(&self.mission, &self.level, &self.camera);
+        self.mission
+            .update(FIXED_DT, &input, &mut self.level, &mut self.camera, &mut self.events);
+        self.mission.tick_script(FIXED_DT, &mut self.events);
+        if self.wanted_log.last().copied() != Some(self.mission.wanted) {
+            self.wanted_log.push(self.mission.wanted);
+        }
+        self.events.clear();
+        self.run.tick();
+        self.run.observe(&self.mission);
+        self.frames += 1;
+    }
+
+    /// Steps with the player kept alive, so stage flow can be tested without
+    /// depending on the shootout's combat balance.
+    fn step_immortal(&mut self) {
+        self.step();
+        if self.mission.stage.is_playing() {
+            self.mission.player.alive = true;
+            self.mission.player.health = 100.0;
+            self.mission.player.actor.health = 100.0;
+        }
+    }
+
+    fn run_until_immortal(&mut self, limit: u64, stop: impl FnMut(&Mission) -> bool) -> bool {
+        let mut stop = stop;
+        while self.frames < limit {
+            if stop(&self.mission) {
+                return true;
+            }
+            self.step_immortal();
+        }
+        stop(&self.mission)
+    }
+
+    /// Steps until `stop` holds (checked before each step) or `limit` frames
+    /// were simulated. Returns whether `stop` was reached.
+    fn run_until(&mut self, limit: u64, mut stop: impl FnMut(&Mission) -> bool) -> bool {
+        while self.frames < limit {
+            if stop(&self.mission) {
+                return true;
+            }
+            self.step();
+        }
+        stop(&self.mission)
+    }
+}
+
+#[test]
+fn full_playthrough_reaches_every_stage_with_the_scripted_police_beat() {
+    // The player is kept alive on purpose: this test owns stage sequencing and
+    // the script beat, while combat survivability is the smoke test's job.
+    let mut h = Harness::new(4_000);
+    assert!(
+        h.run_until_immortal(4_000, |m| m.stage == Stage::Passed),
+        "mission stopped at {:?} after {} frames",
+        h.mission.stage,
+        h.frames
+    );
+
+    // Every canonical stage happened, in order.
+    let mut it = h.mission.stage_log.iter();
+    for stage in SmokeReport::EXPECTED {
+        assert!(
+            it.any(|s| *s == stage),
+            "stage {stage:?} never happened; log = {:?}",
+            h.mission.stage_log
+        );
+    }
+
+    // The script-VM police beat escalates the wanted level 0 -> 3 -> 4.
+    assert_eq!(h.mission.wanted, 4, "the police beat left wanted at {}", h.mission.wanted);
+    let escalations: Vec<u32> = h
+        .wanted_log
+        .windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| w[1])
+        .collect();
+    assert_eq!(escalations, vec![3, 4], "wanted changes = {:?}", h.wanted_log);
+}
+
+#[test]
+fn wanted_resets_on_failure_and_the_checkpoint_restores_the_run() {
+    let mut h = Harness::new(4_000);
+
+    // Police arrival: the checkpoint is saved before the beat runs.
+    assert!(
+        h.run_until(4_000, |m| m.stage == Stage::PoliceArrival),
+        "never reached the police arrival: {:?} after {} frames",
+        h.mission.stage,
+        h.frames
+    );
+    let arrival = h.mission.checkpoint.clone().expect("arrival checkpoint");
+    assert_eq!(arrival.stage, Stage::PoliceArrival);
+    assert_eq!(arrival.wanted, 0, "the arrival checkpoint predates the beat");
+
+    for _ in 0..180 {
+        h.step();
+    }
+    assert_eq!(h.mission.stage, Stage::PoliceArrival);
+    assert_eq!(h.mission.wanted, 4, "the beat did not escalate");
+
+    // Death drops the stars; restarting at the arrival checkpoint resets the
+    // wanted level to the checkpoint's zero and re-runs the beat from the top.
+    h.mission.player.alive = false;
+    h.mission.player.health = 0.0;
+    h.step();
+    assert_eq!(h.mission.stage, Stage::Failed);
+    assert_eq!(h.mission.wanted, 0);
+    let _ = h.mission.restart_from_checkpoint(&mut h.level);
+    assert_eq!(h.mission.stage, Stage::PoliceArrival);
+    assert_eq!(h.mission.wanted, 0, "the checkpoint must reset the wanted level");
+    for _ in 0..150 {
+        h.step();
+    }
+    assert_eq!(h.mission.wanted, 4, "the beat did not re-run after the restart");
+
+    // Continue to the street checkpoint: it carries the beat's result.
+    assert!(
+        h.run_until(4_000, |m| m.stage == Stage::StreetShootout),
+        "never reached the shootout: {:?} after {} frames",
+        h.mission.stage,
+        h.frames
+    );
+    let checkpoint = h.mission.checkpoint.clone().expect("street checkpoint");
+    assert_eq!(checkpoint.stage, Stage::StreetShootout);
+    assert_eq!(checkpoint.wanted, 4);
+    assert!(checkpoint.vault_open, "the vault was already blown before the street");
+    assert_eq!(h.mission.wanted, 4);
+
+    // Death zeroes the stars for the fail screen and tears the beat down.
+    h.mission.player.health = 0.0;
+    h.mission.player.alive = false;
+    h.step();
+    assert_eq!(h.mission.stage, Stage::Failed);
+    assert_eq!(h.mission.wanted, 0, "the fail screen must not keep the stars");
+    assert!(!h.mission.failed_reason.is_empty());
+    assert_eq!(h.mission.objective, "MISSION FAILED");
+
+    // Restarting restores the checkpoint, not the fail screen's zero stars.
+    let events = h.mission.restart_from_checkpoint(&mut h.level);
+    assert!(events.iter().any(|e| matches!(e, MissionEvent::LevelDirty)));
+    assert_eq!(h.mission.stage, Stage::StreetShootout);
+    assert_eq!(h.mission.wanted, checkpoint.wanted);
+    assert!(h.mission.vault_open);
+    assert!(h.mission.player.alive);
+    assert!(h.mission.player.health >= 45.0);
+    assert!(!h.mission.cops.is_empty(), "the shootout has nobody to fight after restart");
+    assert!(h.mission.pursuits.is_empty(), "pursuit cars survived the restart");
+    // The police line is rebuilt from the level markers, not left over.
+    let expected_cars = h
+        .level
+        .markers_of(ferge_prologue::level::MarkerKind::CopSpawn)
+        .filter(|m| m.name.starts_with("police_car"))
+        .count();
+    assert_eq!(
+        h.mission.police_cars.len(),
+        expected_cars,
+        "the police line was not rebuilt from the level markers"
+    );
+    assert_eq!(h.mission.hostages.len(), 3, "hostages were not respawned");
+    assert_eq!(h.mission.train.speed, 0.0, "the train kept running after restart");
+    assert_eq!(h.mission.time_scale, 1.0);
+    assert!(h.mission.failed_reason.is_empty());
+}
+
+#[test]
+fn checkpoint_round_trips_wanted_vault_and_weapon_state() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    let checkpoint = Checkpoint {
+        stage: Stage::StreetShootout,
+        pos: Vec3::new(0.0, 0.0, -10.0),
+        yaw: 1.25,
+        health: 63.0,
+        cash: 123_456,
+        magazine: 17,
+        reserve: 211,
+        vault_open: true,
+        collected: [true, false, true],
+        cops_killed: 4,
+        in_vehicle: false,
+        car_pos: Vec3::new(1.0, 0.4, -40.0),
+        car_yaw: 0.5,
+        wanted: 4,
+    };
+    mission.checkpoint = Some(checkpoint.clone());
+    // Corrupt the live state: the restore must bring it back from the checkpoint.
+    mission.wanted = 0;
+    mission.vault_open = false;
+    mission.cash = 0;
+    mission.cash_collected = [false; 3];
+
+    let events = mission.restart_from_checkpoint(&mut level);
+
+    assert_eq!(mission.stage, Stage::StreetShootout);
+    assert_eq!(mission.wanted, checkpoint.wanted);
+    assert_eq!(mission.vault_open, checkpoint.vault_open);
+    assert_eq!(mission.cash, checkpoint.cash);
+    assert_eq!(mission.cash_collected, checkpoint.collected);
+    assert_eq!(mission.weapon.in_magazine, checkpoint.magazine);
+    assert_eq!(mission.weapon.reserve, checkpoint.reserve);
+    assert_eq!(mission.cops_killed, checkpoint.cops_killed);
+    assert_eq!(mission.player.health, checkpoint.health);
+    assert!((mission.car.pos() - checkpoint.car_pos).length() < 1e-4);
+    // Restoring an open-vault checkpoint re-opens the level door...
+    assert!(
+        level.colliders.iter().all(|c| c.tag != ColliderTag::Door),
+        "the vault door is still a door after restoring an open checkpoint"
+    );
+    // ...and a street checkpoint rebuilds the police line.
+    assert!(!mission.cops.is_empty());
+    assert!(events.iter().any(|e| matches!(e, MissionEvent::LevelDirty)));
+}
+
+#[test]
+fn destroyed_getaway_truck_fails_with_an_explosion_and_restart_rebuilds_it() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    mission.checkpoint = Some(Checkpoint {
+        stage: Stage::Getaway,
+        pos: Vec3::new(0.0, 0.0, -45.0),
+        yaw: std::f32::consts::PI,
+        health: 88.0,
+        cash: 179_000,
+        magazine: 12,
+        reserve: 180,
+        vault_open: true,
+        collected: [true; 3],
+        cops_killed: 6,
+        in_vehicle: true,
+        car_pos: Vec3::new(0.0, 0.4, -50.0),
+        car_yaw: std::f32::consts::PI,
+        wanted: 4,
+    });
+    mission.stage = Stage::Getaway;
+    mission.in_vehicle = true;
+    mission.wanted = 4;
+    mission.car.destroyed = true;
+
+    let mut camera = CameraRig::new();
+    let mut events = Vec::new();
+    mission.update(FIXED_DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+
+    assert_eq!(mission.stage, Stage::Failed);
+    assert!(mission.failed_reason.contains("truck"), "reason = {}", mission.failed_reason);
+    assert_eq!(mission.wanted, 0);
+    assert!(events.iter().any(|e| matches!(e, MissionEvent::Explosion(_))));
+
+    mission.restart_from_checkpoint(&mut level);
+    assert_eq!(mission.stage, Stage::Getaway);
+    assert!(!mission.car.destroyed, "the restarted SUV is still wrecked");
+    assert!(mission.car.health > 0.0);
+    assert!(mission.in_vehicle);
+    assert_eq!(mission.wanted, 4);
+    assert!(mission.player.alive);
+}
+
+#[test]
+fn a_player_shot_hits_the_nearest_cop_once() {
+    let mut level = Level::procedural();
+    let mut mission = Mission::new(&level);
+    mission.stage = Stage::StreetShootout;
+    mission.cops = vec![
+        Cop::new(Vec3::new(0.0, 0.0, 14.0), 0.0, Vec3::ZERO),
+        Cop::new(Vec3::new(0.0, 0.0, 10.0), 0.0, Vec3::ZERO),
+    ];
+    let mut camera = CameraRig::new();
+    camera.yaw = 0.0;
+    camera.pitch = 0.0;
+    let mut events = Vec::new();
+    let input = PlayerInput {
+        aim: true,
+        shoot: true,
+        ..PlayerInput::default()
+    };
+
+    mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
+
+    assert_eq!(mission.weapon.shots_fired, 1, "one trigger frame must fire once");
+    assert_eq!(mission.weapon.shots_hit, 1, "the shot must land");
+    assert_eq!(mission.cops[1].actor.hits, 1, "the nearest cop takes exactly one hit");
+    assert_eq!(mission.cops[0].actor.hits, 0, "the cop behind must stay untouched");
+    let blood = events
+        .iter()
+        .filter(|e| matches!(e, MissionEvent::Blood(..)))
+        .count();
+    assert_eq!(blood, 1, "damage FX must fire exactly once");
 }

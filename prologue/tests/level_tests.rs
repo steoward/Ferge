@@ -2,13 +2,20 @@
 //! must satisfy. The mission script relies on these landmarks, so a change in
 //! either source that breaks them is a bug in the level, not in the mission.
 
+use ferge_prologue::camera::{CameraRig, Ease};
+use ferge_prologue::collision::{
+    self, ground_below, invalidate_collision_index, level_collision_revision, raycast_level,
+    resolve_spawn,
+};
 use ferge_prologue::level::{
-    ColliderTag, Level, LevelSource, MarkerKind, CASH_PILES, CASH_TOTAL, CEILING_Y,
-    INTERIOR_MAX_X, INTERIOR_MAX_Z, INTERIOR_MIN_X, INTERIOR_MIN_Z, PLAYER_SPAWN,
-    ROAD_END_Z, ROAD_START_Z, SUV_SPAWN, TELLER_POS, TRAIN_CROSSING_Z, TRAIN_TRIGGER,
+    BoxCollider, ColliderTag, Level, LevelSource, MarkerKind, CASH_PILES, CASH_TOTAL, CEILING_Y,
+    INTERIOR_MAX_X, INTERIOR_MAX_Z, INTERIOR_MIN_X, INTERIOR_MIN_Z, PLAYER_SPAWN, ROAD_END_Z,
+    ROAD_HALF_WIDTH, ROAD_START_Z, SUV_SPAWN, TELLER_POS, TRAIN_CROSSING_Z, TRAIN_TRIGGER,
     TRAIN_TRIGGER_RADIUS, VAULT_DOOR_Z,
 };
+use ferge_prologue::FIXED_DT;
 use ow_math::Vec3;
+use ow_world::water::{ShoreZone, WaterBody};
 
 // Layout invariant checked at compile time: the road ends before the crossing.
 const _: () = assert!(ROAD_END_Z < TRAIN_CROSSING_Z);
@@ -234,4 +241,274 @@ fn procedural_level_reports_its_source() {
     let level = Level::procedural();
     assert_eq!(level.source, LevelSource::Procedural);
     assert!(!level.batches.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Terrain, spawns, water, door mutation and camera rails
+// ---------------------------------------------------------------------------
+
+/// Minimal level with only the colliders a test needs.
+fn bare_level(colliders: Vec<BoxCollider>) -> Level {
+    Level {
+        source: LevelSource::Procedural,
+        batches: Vec::new(),
+        colliders,
+        markers: Vec::new(),
+        camera_paths: Vec::new(),
+        getaway_path: Vec::new(),
+        enemy_path: Vec::new(),
+        companion_route: Vec::new(),
+        bounds_min: Vec3::new(-100.0, -10.0, -100.0),
+        bounds_max: Vec3::new(100.0, 30.0, 100.0),
+        terrain: None,
+        terrain_revision: 0,
+    }
+}
+
+#[test]
+fn terrain_heightfield_matches_floor_colliders_on_flat_regions() {
+    let level = level();
+    assert!(level.terrain.is_some(), "the level has no terrain heightfield");
+
+    // Open flat spots: bank hall, vault, sidewalk and street.
+    let spots = [
+        Vec3::new(0.0, 0.0, 8.0),
+        Vec3::new(0.0, 0.0, 20.0),
+        Vec3::new(0.0, 0.0, 42.0),
+        Vec3::new(0.0, 0.0, -30.0),
+        Vec3::new(-5.0, 0.0, -100.0),
+        Vec3::new(5.0, 0.0, -260.0),
+    ];
+    for spot in spots {
+        let terrain = level
+            .terrain_height(spot.x, spot.z)
+            .unwrap_or_else(|| panic!("no terrain at {spot:?}"));
+
+        // The heightfield stores the lowest floor top covering the sample.
+        let lowest_floor = level
+            .colliders
+            .iter()
+            .filter(|c| {
+                c.tag == ColliderTag::Floor && c.contains(Vec3::new(spot.x, c.center.y, spot.z), 0.0)
+            })
+            .map(|c| c.max().y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(lowest_floor.is_finite(), "no floor collider under {spot:?}");
+        assert!(
+            (terrain - lowest_floor).abs() < 1e-3,
+            "terrain {terrain} != lowest floor {lowest_floor} at {spot:?}"
+        );
+
+        // The (x, z) spelling of ground_height reads the same surface...
+        assert_eq!(level.ground_height(spot.x, spot.z), Some(terrain));
+        // ...and a downward ray lands on it.
+        let hit = raycast_level(&level, Vec3::new(spot.x, 4.0, spot.z), Vec3::DOWN, 8.0)
+            .unwrap_or_else(|| panic!("ray fell through the floor at {spot:?}"));
+        assert!(
+            (hit.point.y - terrain).abs() < 1e-2,
+            "ray hit {:.3} but terrain is {terrain} at {spot:?}",
+            hit.point.y
+        );
+        // A flat region has an up-facing normal.
+        let normal = level.ground_normal(spot.x, spot.z).expect("no terrain normal");
+        assert!(normal.y > 0.99, "flat floor normal is not up at {spot:?}: {normal:?}");
+    }
+}
+
+#[test]
+fn actor_spawns_stand_on_solid_ground() {
+    let level = level();
+    let cops = ferge_prologue::actors::spawn_cops(&level);
+    assert!(!cops.is_empty(), "no police spawned from the level markers");
+    for cop in &cops {
+        let feet = cop.actor.feet;
+        let ground = level
+            .terrain_height(feet.x, feet.z)
+            .or_else(|| level.ground_height(feet, 0.5))
+            .unwrap_or_else(|| panic!("cop at {feet:?} spawned in mid-air"));
+        assert!(
+            (feet.y - ground).abs() < 1e-3,
+            "cop at {feet:?} floats off the ground {ground}"
+        );
+        assert!(
+            !collision::point_in_solid(&level, feet + Vec3::new(0.0, 0.9, 0.0)),
+            "cop at {feet:?} spawned inside geometry"
+        );
+        assert!(
+            level
+                .ground_height(feet + Vec3::new(0.0, 0.1, 0.0), 0.5)
+                .is_some(),
+            "no ground under cop {feet:?}"
+        );
+    }
+
+    // A point stuck inside the bank wall is pushed back out.
+    let stuck = Vec3::new(INTERIOR_MIN_X, 2.0, 20.0);
+    let resolved = resolve_spawn(&level, stuck);
+    assert!(
+        !collision::point_in_solid(&level, resolved),
+        "resolve_spawn left {resolved:?} inside a wall"
+    );
+}
+
+#[test]
+fn water_region_classification_along_the_river() {
+    // The renderer owns the Prologue's water body (level and channel constants
+    // are private), so classification is exercised through the public
+    // WaterBody API over the river corridor the public road constants delimit,
+    // with the channel cross-section the renderer models.
+    let level = level();
+    let water = WaterBody::river(0.02, Vec3::new(0.0, 0.0, -1.0), 0.6);
+    let corridor_min_x = -(ROAD_HALF_WIDTH + 58.0);
+    let corridor_max_x = -(ROAD_HALF_WIDTH + 1.5);
+    let smoothstep = |edge0: f32, edge1: f32, x: f32| {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let rank = |zone: ShoreZone| match zone {
+        ShoreZone::Inland => 0,
+        ShoreZone::Beach => 1,
+        ShoreZone::Shoreline => 2,
+        ShoreZone::Underwater => 3,
+    };
+
+    for z in [-20.0, -100.0, -200.0, -300.0, TRAIN_CROSSING_Z + 4.0] {
+        let bank = level
+            .terrain_height(corridor_max_x, z)
+            .expect("the river bank is not covered by the level heightfield");
+        // River bed incised into the snow plane, deepest at the thalweg.
+        let bed = |x: f32| {
+            let inset = (x - corridor_min_x).min(corridor_max_x - x).max(0.0);
+            bank - 2.2 * smoothstep(0.0, 16.0, inset)
+        };
+
+        let mut zones = Vec::new();
+        for i in 0..=20 {
+            let x = corridor_max_x + (corridor_min_x - corridor_max_x) * i as f32 / 20.0;
+            zones.push(water.classify_shore(Vec3::new(x, 0.0, z), bed(x), 0.0));
+        }
+
+        // The bank is the waterline: shallow water, never dry land.
+        assert_eq!(zones[0], ShoreZone::Shoreline, "z = {z}");
+        assert_eq!(zones[20], ShoreZone::Shoreline, "z = {z}");
+        // The thalweg is open water.
+        assert_eq!(zones[10], ShoreZone::Underwater, "z = {z}");
+        // Nothing inside the basin classifies as dry land.
+        assert!(
+            !zones.iter().any(|zone| matches!(zone, ShoreZone::Inland)),
+            "z = {z}: {zones:?}"
+        );
+        // The channel is symmetric and only deepens away from either bank.
+        for i in 0..10 {
+            assert_eq!(zones[i], zones[20 - i], "asymmetric channel at z = {z}: {zones:?}");
+            assert!(rank(zones[i + 1]) >= rank(zones[i]), "z = {z}: {zones:?}");
+        }
+        let centre = (corridor_min_x + corridor_max_x) * 0.5;
+        assert!(water.is_submerged(Vec3::new(centre, 0.0, z), bed(centre), 0.0));
+    }
+}
+
+#[test]
+fn vault_door_mutation_invalidates_the_collision_index() {
+    let mut level = level();
+    let door = level
+        .colliders
+        .iter()
+        .position(|c| c.tag == ColliderTag::Door)
+        .expect("no vault door collider");
+    let center = level.colliders[door].center;
+    let door_front = center.z - level.colliders[door].half.z;
+
+    // Warm the cached index and confirm the closed door stops bullets.
+    let revision_before = level_collision_revision(&level);
+    let hit = raycast_level(
+        &level,
+        Vec3::new(0.0, 1.2, center.z - 8.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        12.0,
+    )
+    .expect("the closed vault door must stop a bullet");
+    assert!(
+        (hit.point.z - door_front).abs() < 0.1,
+        "ray hit {:?}, expected the door plane at z = {door_front}",
+        hit.point
+    );
+
+    // The vault blast re-tags the door as floor; the index must notice.
+    level.colliders[door].tag = ColliderTag::Floor;
+    let revision_after = level_collision_revision(&level);
+    assert_ne!(
+        revision_before, revision_after,
+        "the spatial index ignored the door tag change"
+    );
+
+    // Explicit invalidation (the other public escape hatch) bumps the revision.
+    let revision = collision::collision_revision();
+    invalidate_collision_index();
+    assert_eq!(collision::collision_revision(), revision + 1);
+
+    // Behavioural check on a minimal level: a door is not walkable ground,
+    // the same box re-tagged as a floor is.
+    let mut bare = bare_level(vec![BoxCollider {
+        center: Vec3::new(0.0, 1.0, 0.0),
+        half: Vec3::new(1.0, 1.0, 0.25),
+        tag: ColliderTag::Door,
+        id: 1,
+    }]);
+    assert_eq!(ground_below(&bare, Vec3::new(0.0, 3.0, 0.0), 1.0), None);
+    bare.colliders[0].tag = ColliderTag::Floor;
+    assert_eq!(ground_below(&bare, Vec3::new(0.0, 3.0, 0.0), 1.0), Some(2.0));
+}
+
+#[test]
+fn camera_rail_paths_sample_inside_the_level_bounds() {
+    let level = level();
+    assert!(!level.camera_paths.is_empty(), "the level has no camera paths");
+    for path in &level.camera_paths {
+        assert!(path.keys.len() >= 2, "{} is degenerate", path.name);
+        let (first, last) = (
+            path.keys.first().unwrap().t,
+            path.keys.last().unwrap().t,
+        );
+        for step in 0..=20 {
+            let t = first + (last - first) * step as f32 / 20.0;
+            let (pos, look, fov) = path.sample(t).expect("path sample");
+            assert!(
+                pos.x >= level.bounds_min.x
+                    && pos.x <= level.bounds_max.x
+                    && pos.y >= level.bounds_min.y
+                    && pos.y <= level.bounds_max.y
+                    && pos.z >= level.bounds_min.z
+                    && pos.z <= level.bounds_max.z,
+                "{} leaves the level bounds at t = {t}: {pos:?}",
+                path.name
+            );
+            assert!(fov.is_finite() && fov > 0.0, "{} has fov {fov}", path.name);
+            assert!(
+                look.x.is_finite() && look.y.is_finite() && look.z.is_finite(),
+                "{} has a non-finite look target at t = {t}: {look:?}",
+                path.name
+            );
+        }
+
+        // The rendered rail blends the same samples into the live camera.
+        let mut camera = CameraRig::new();
+        camera.play_rail(&path.name, 0.0, false, Ease::Linear);
+        for _ in 0..120 {
+            camera.update_rail(FIXED_DT, path);
+            let view = camera.view();
+            assert!(
+                view.pos.x >= level.bounds_min.x
+                    && view.pos.x <= level.bounds_max.x
+                    && view.pos.y >= level.bounds_min.y
+                    && view.pos.y <= level.bounds_max.y
+                    && view.pos.z >= level.bounds_min.z
+                    && view.pos.z <= level.bounds_max.z,
+                "{} rail left the level bounds: {:?}",
+                path.name,
+                view.pos
+            );
+            assert!(view.fov_deg.is_finite());
+        }
+    }
 }
