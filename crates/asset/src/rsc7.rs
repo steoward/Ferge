@@ -1,13 +1,41 @@
-//! Clean-Room Rockstar Resource Format 7 (RSC7 / #rsc) & GTA 5 3D Model (.ydr) Parser.
+//! Legacy RSC7 container & GTA 5 3D model (`.ydr`) parser.
 //!
-//! Implements a safe, zero-warning clean-room binary parser and generator for RSC7 containers
-//! and GTA 5 3D Model Drawables (`.ydr`), including virtual memory page allocation decoding,
-//! vertex attribute extraction, LOD management, and progressive RPF archive extraction.
+//! # Legacy status
 //!
-//! Designed strictly under Clean-Room Reverse Engineering principles:
-//! - Operates purely on open binary specifications for software interoperability.
-//! - Free of proprietary assets or reverse-engineered Rockstar source code.
-//! - Features 100% synthetic asset generation for reproducible CI testing without game files.
+//! This module is the **legacy** RSC7 reader. The corrected reader lives in
+//! [`crate::rage`] ([`crate::rage::RageImage`], [`crate::rage::RageDrawable`],
+//! [`crate::rage::RageGeometry`]): it treats the decompressed resource as one
+//! flat, page-aligned image and is what the real-asset tests exercise
+//! (`tests/rage_real_assets.rs`). Real `.ydr` / `.ydd` / `.yft` / `.ytd`
+//! parsing must use `rage.rs`, not this module.
+//!
+//! What is legacy here:
+//! - [`Rsc7Drawable::from_bytes`] / [`Rsc7Drawable::from_decompressed_segments`]
+//!   and [`split_segments`] implement a two-segment (system / graphics) memory
+//!   model that does not describe real GTA V resources.
+//! - [`Rsc7VirtualAllocation::decode`]'s page-allocation interpretation is
+//!   unverified against real-file sizes; `rage.rs` deliberately stores the two
+//!   flag words without interpreting them.
+//! - The drawable, LOD, geometry and shader record offsets are a legacy
+//!   approximation of the layouts established in `rage.rs`.
+//!
+//! What it still serves:
+//! - [`Rsc7ArchiveExtractor`] for `.ydr` entries inside RPF archives.
+//! - [`create_synthetic_rsc7_drawable`] and the synthetic cube / car /
+//!   pyramid mesh generators used by the engine demo and integration tests.
+//! - [`decompress_rsc7`] and [`split_segments`], still called by `crate::gta`
+//!   and `tests/gta_extract.rs`.
+//! - The geometry helpers ([`Rsc7Geometry::to_vertex_buffer`],
+//!   [`Rsc7Geometry::to_indices`]) used by the rendering pipeline tests.
+//!
+//! Do not add new real-asset parsing here: extend `rage.rs` instead. Synthetic
+//! generation and the legacy pipeline stay supported so existing callers keep
+//! working.
+//!
+//! Clean-room note: the module operates purely on open binary specifications
+//! for software interoperability, contains no proprietary assets or
+//! reverse-engineered Rockstar source code, and is testable with 100%
+//! synthetic assets and no game files.
 
 use std::io::{Read, Seek};
 use ow_math::{Vec2, Vec3, Vec4};
@@ -170,6 +198,10 @@ pub struct Rsc7VirtualAllocation {
 
 impl Rsc7VirtualAllocation {
     /// Decodes an RSC7 flag word into its virtual page dimensions and total size.
+    ///
+    /// **Legacy interpretation.** This page math is used only by the legacy
+    /// split-segment parser and has not been verified against real resource
+    /// sizes; [`crate::rage`] stores the flag words without interpreting them.
     pub fn decode(flags: u32) -> Self {
         let base_shift = flags & 0x0F;
         let base_page_size = RSC7_BASE_PAGE_SIZE << base_shift.min(15);
@@ -287,6 +319,11 @@ pub enum Rsc7VertexChannelType {
     Short4,
     Half2,
     Half4,
+    /// Legacy-only variant: no packed code produces it any more.
+    ///
+    /// Packed code 10 is [`Rsc7VertexChannelType::Short2`], matching
+    /// `rage.rs`. This variant is retained for source compatibility with
+    /// older callers.
     Dec4,
     Unknown(u8),
 }
@@ -304,12 +341,17 @@ impl Rsc7VertexChannelType {
             7 => Rsc7VertexChannelType::Float4,
             8 => Rsc7VertexChannelType::UByte4,
             9 => Rsc7VertexChannelType::UByte4Norm,
-            10 => Rsc7VertexChannelType::Dec4,
+            // Matches rage.rs: packed code 10 is Short2, not Dec4.
+            10 => Rsc7VertexChannelType::Short2,
             other => Rsc7VertexChannelType::Unknown(other),
         }
     }
 
     /// Size in bytes occupied by this component type in memory.
+    ///
+    /// Unknown formats occupy no bytes, matching
+    /// [`crate::rage::VertexFormat::byte_size`]; callers must skip them
+    /// rather than advancing a layout cursor by a guessed size.
     pub fn byte_size(&self) -> usize {
         match self {
             Rsc7VertexChannelType::Float1 => 4,
@@ -323,7 +365,7 @@ impl Rsc7VertexChannelType {
             Rsc7VertexChannelType::Half2 => 4,
             Rsc7VertexChannelType::Half4 => 8,
             Rsc7VertexChannelType::Dec4 => 4,
-            Rsc7VertexChannelType::Unknown(_) => 4,
+            Rsc7VertexChannelType::Unknown(_) => 0,
         }
     }
 }
@@ -517,6 +559,9 @@ pub struct Rsc7LodModel {
 }
 
 /// Material shader parameter metadata.
+///
+/// `name` is empty for entries read from the RAGE 48-byte `gr::Shader` record:
+/// that record stores only a name hash (`hash`), matching `rage.rs`.
 #[derive(Debug, Clone)]
 pub struct Rsc7Shader {
     pub name: String,
@@ -712,6 +757,13 @@ impl<'a> Rsc7VirtualReader<'a> {
         Ok(u16::from_le_bytes([self.system[offset], self.system[offset + 1]]))
     }
 
+    fn read_u8_system(&self, offset: usize) -> Result<u8, Rsc7Error> {
+        if offset >= self.system.len() {
+            return Err(Rsc7Error::BufferTooSmall { required: offset + 1, actual: self.system.len() });
+        }
+        Ok(self.system[offset])
+    }
+
     fn read_u64_system(&self, offset: usize) -> Result<u64, Rsc7Error> {
         if offset + 8 > self.system.len() {
             return Err(Rsc7Error::BufferTooSmall { required: offset + 8, actual: self.system.len() });
@@ -878,12 +930,18 @@ fn parse_vertex_declaration(reader: &Rsc7VirtualReader, decl_ptr: u64) -> Result
         if (channel_flags & (1 << bit)) != 0 {
             let code = ((type_codes >> (bit * 4)) & 0x0F) as u8;
             let ch_type = Rsc7VertexChannelType::from_code(code);
+            let size = ch_type.byte_size();
+            if size == 0 {
+                // Match rage.rs: an unknown/zero-sized format is not a
+                // channel and must not advance the layout cursor.
+                continue;
+            }
             channels.push(Rsc7VertexChannel {
                 semantic: Rsc7VertexChannelSemantic::from_bit(bit as u8),
                 channel_type: ch_type,
                 offset: current_offset,
             });
-            current_offset += ch_type.byte_size();
+            current_offset += size;
         }
     }
 
@@ -894,31 +952,49 @@ fn parse_vertex_declaration(reader: &Rsc7VirtualReader, decl_ptr: u64) -> Result
     })
 }
 
-/// Parses a `Rsc7ShaderGroup` struct.
+/// Byte size of one `gr::Shader` entry, matching `rage.rs::SHADER_ENTRY_SIZE`.
+const RSC7_SHADER_ENTRY_SIZE: usize = 48;
+
+/// Parses a `Rsc7ShaderGroup` using the RAGE layout shared with `rage.rs`.
+///
+/// The group record is `{ u64 file_info, u32 count, u32 pad, u64 arrays, ... }`:
+/// the texture-dictionary pointer sits at `+0x08`, and `+0x10` points at an
+/// array of per-LOD shader-entry pointers terminated by a null pointer. Each
+/// pointer addresses exactly **one** 48-byte `gr::Shader` entry; the entries are
+/// not a contiguous run (they merely happen to sit back-to-back in some pools).
 fn parse_shader_group(reader: &Rsc7VirtualReader, sg_ptr: u64) -> Result<Rsc7ShaderGroup, Rsc7Error> {
     let off = reader.resolve_system_offset(sg_ptr)?;
     let tex_dict_ptr = reader.read_u64_system(off + 0x08).unwrap_or(0);
-    let shaders_ptr = reader.read_u64_system(off + 0x10).unwrap_or(0);
-    let shaders_count = reader.read_u16_system(off + 0x18).unwrap_or(0) as usize;
+    let arrays_ptr = reader.read_u64_system(off + 0x10).unwrap_or(0);
 
-    let mut shaders = Vec::with_capacity(shaders_count);
-    if shaders_ptr != 0 && shaders_count > 0 {
-        if let Ok(shaders_off) = reader.resolve_system_offset(shaders_ptr) {
-            for i in 0..shaders_count {
-                let s_off = shaders_off + (i * 16);
-                let hash = reader.read_u32_system(s_off).unwrap_or(0);
-                let name_ptr = reader.read_u64_system(s_off + 8).unwrap_or(0);
-                let name = if name_ptr != 0 {
-                    reader.read_cstring(name_ptr).unwrap_or_else(|_| "shader".into())
-                } else {
-                    "shader".into()
-                };
-                shaders.push(Rsc7Shader {
-                    name,
-                    hash,
-                    parameter_count: 0,
-                });
+    let mut shaders = Vec::new();
+    if let Ok(arrays_off) = reader.resolve_system_offset(arrays_ptr) {
+        for slot in 0..8usize {
+            let entry_ptr = reader.read_u64_system(arrays_off + slot * 8).unwrap_or(0);
+            if entry_ptr == 0 {
+                break;
             }
+            let Ok(entry_off) = reader.resolve_system_offset(entry_ptr) else {
+                break;
+            };
+            if entry_off + RSC7_SHADER_ENTRY_SIZE > reader.system.len() {
+                break;
+            }
+            // Same field map as rage.rs: +0x00 parameter-object pointer,
+            // +0x08 shader name hash, +0x10 parameter count.
+            let parameter_ptr = reader.read_u64_system(entry_off).unwrap_or(0);
+            if parameter_ptr == 0 {
+                continue;
+            }
+            let hash = reader.read_u32_system(entry_off + 0x08).unwrap_or(0);
+            let parameter_count = reader.read_u8_system(entry_off + 0x10).unwrap_or(0) as u16;
+            shaders.push(Rsc7Shader {
+                // The 48-byte entry has no shader-name pointer; the name
+                // exists only as a hash (see rage.rs).
+                name: String::new(),
+                hash,
+                parameter_count,
+            });
         }
     }
 
@@ -947,7 +1023,15 @@ pub fn decompress_rsc7(bytes: &[u8]) -> Result<(Rsc7Header, Vec<u8>), Rsc7Error>
     Ok((header, decompressed))
 }
 
-/// Splits uncompressed resource payload into contiguous (system, graphics) slices.
+/// Splits an uncompressed resource payload into contiguous (system, graphics) slices.
+///
+/// **Legacy fallback only.** The split-segment model is a legacy `rsc7.rs`
+/// assumption: real RAGE resources are one flat image ([`crate::rage::RageImage`]),
+/// and [`Rsc7VirtualAllocation::decode`]'s page math has not been verified
+/// against real-file sizes. This function cuts the payload at the decoded
+/// system allocation and falls back to a half/half split when that exceeds the
+/// payload. It is retained because `crate::gta` and `tests/gta_extract.rs`
+/// still consume it; new code should use the flat-image reader.
 pub fn split_segments<'a>(payload: &'a [u8], header: &Rsc7Header) -> (&'a [u8], &'a [u8]) {
     let sys_size = header.system_allocation().total_size;
     if sys_size <= payload.len() {
@@ -1153,17 +1237,23 @@ pub fn create_synthetic_rsc7_drawable(name: &str, primitive: &str) -> Vec<u8> {
     system_segment[name_offset as usize..name_offset as usize + name_len].copy_from_slice(&name_bytes[..name_len]);
     system_segment[name_offset as usize + name_len] = 0; // null terminator
 
-    // 2. ShaderGroup Struct (at 0x100)
+    // 2. ShaderGroup Struct (at 0x100). Same layout as rage.rs: +0x10 points
+    // at an array of per-LOD 48-byte shader-entry pointers.
     system_segment[sg_offset as usize + 0x10..sg_offset as usize + 0x18]
         .copy_from_slice(&(RSC7_SYSTEM_BASE as u64 | 0x120u64).to_le_bytes());
-    system_segment[sg_offset as usize + 0x18..sg_offset as usize + 0x1A].copy_from_slice(&1u16.to_le_bytes());
 
-    // Single Shader at 0x120
-    let s_off = 0x120usize;
-    system_segment[s_off..s_off + 4].copy_from_slice(&0x5C89F3A1u32.to_le_bytes()); // Shader Hash
-    system_segment[s_off + 8..s_off + 16].copy_from_slice(&(RSC7_SYSTEM_BASE as u64 | 0x140u64).to_le_bytes());
-    let sh_name = b"default_shader\0";
-    system_segment[0x140..0x140 + sh_name.len()].copy_from_slice(sh_name);
+    // Per-LOD shader pointer array (at 0x120): one entry, null-terminated.
+    system_segment[0x120..0x128]
+        .copy_from_slice(&(RSC7_SYSTEM_BASE as u64 | 0x140u64).to_le_bytes());
+
+    // Single 48-byte Shader entry (at 0x140).
+    let s_off = 0x140usize;
+    system_segment[s_off..s_off + 8]
+        .copy_from_slice(&(RSC7_SYSTEM_BASE as u64 | 0x3D0u64).to_le_bytes()); // Parameter object
+    system_segment[s_off + 8..s_off + 12].copy_from_slice(&0x5C89F3A1u32.to_le_bytes()); // Shader name hash
+    system_segment[s_off + 0x10] = 16; // Parameter count
+    system_segment[s_off + 0x12..s_off + 0x14].copy_from_slice(&0x8000u16.to_le_bytes());
+    system_segment[s_off + 0x18..s_off + 0x1C].copy_from_slice(&0xC4603DDDu32.to_le_bytes()); // File name hash
 
     // 3. LodModel Struct (at 0x180)
     let lm = lod_high_offset as usize;
@@ -1432,6 +1522,27 @@ mod tests {
     use super::*;
     use crate::rpf::create_synthetic_rpf;
 
+    fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
+        bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn synthetic_header() -> crate::rage::RageHeader {
+        crate::rage::RageHeader {
+            magic: RSC7_MAGIC,
+            version: RSC7_VERSION_DRAWABLE,
+            system_flags: 0,
+            graphics_flags: 0,
+        }
+    }
+
     #[test]
     fn test_rsc7_header_parsing_and_flags_decoding() {
         let header = Rsc7Header {
@@ -1480,7 +1591,9 @@ mod tests {
         assert!(drawable.shader_group.is_some());
         let sg = drawable.shader_group.as_ref().unwrap();
         assert_eq!(sg.shaders.len(), 1);
-        assert_eq!(sg.shaders[0].name, "default_shader");
+        assert_eq!(sg.shaders[0].hash, 0x5C89F3A1);
+        assert_eq!(sg.shaders[0].parameter_count, 16);
+        assert!(sg.shaders[0].name.is_empty(), "the entry carries only a name hash");
 
         let lod = drawable.primary_lod().expect("Primary LOD missing");
         assert_eq!(lod.submeshes.len(), 1);
@@ -1589,5 +1702,166 @@ mod tests {
         assert_eq!(half_to_f32(0x3C00), 1.0);
         assert_eq!(half_to_f32(0xBC00), -1.0);
         assert_eq!(half_to_f32(0x3800), 0.5);
+    }
+
+    #[test]
+    fn vertex_format_mappings_agree_with_the_rage_reader() {
+        // Packed code 10 is Short2 in rage.rs; the legacy Dec4 reading is gone.
+        assert_eq!(Rsc7VertexChannelType::from_code(10), Rsc7VertexChannelType::Short2);
+        assert_eq!(
+            crate::rage::VertexFormat::from_packed(10),
+            crate::rage::VertexFormat::Short2
+        );
+
+        for code in 0..=10u8 {
+            assert_eq!(
+                Rsc7VertexChannelType::from_code(code).byte_size(),
+                crate::rage::VertexFormat::from_packed(u32::from(code)).byte_size(),
+                "packed format code {code}"
+            );
+        }
+
+        // Unknown formats occupy no bytes in either parser.
+        assert_eq!(Rsc7VertexChannelType::Unknown(15).byte_size(), 0);
+        assert_eq!(crate::rage::VertexFormat::from_packed(15).byte_size(), 0);
+    }
+
+    #[test]
+    fn shader_group_layout_agrees_with_the_rage_reader() {
+        let mut image = vec![0u8; 0x1000];
+        let base = u64::from(RSC7_SYSTEM_BASE);
+        let group = 0x100usize;
+        let arrays = 0x200usize;
+
+        // Drawable root: both readers take the shader-group pointer at +0x10.
+        put_u64(&mut image, 0x10, base | group as u64);
+        // Group record: +0x10 -> the per-LOD entry-pointer array.
+        put_u64(&mut image, group + 0x10, base | arrays as u64);
+
+        // Two deliberately non-contiguous 48-byte entries, null-terminated.
+        for (slot, entry) in [0x300usize, 0x500].into_iter().enumerate() {
+            put_u64(&mut image, arrays + slot * 8, base | entry as u64);
+            put_u64(&mut image, entry, base | 0x900u64); // parameter object
+            put_u32(&mut image, entry + 0x08, 0x1111 + slot as u32);
+            image[entry + 0x10] = 16 + slot as u8;
+        }
+        // A record between the entries that a contiguous-run reader would
+        // have swallowed as a second shader.
+        put_u64(&mut image, 0x330, base | 0x980);
+        put_u32(&mut image, 0x338, 0xDEAD_BEEF);
+
+        let reader = Rsc7VirtualReader::new(&image, &[]);
+        let legacy = parse_shader_group(&reader, base | group as u64).expect("legacy group parses");
+        assert_eq!(legacy.shaders.len(), 2, "one entry per LOD pointer");
+        assert_eq!(
+            legacy.shaders.iter().map(|shader| shader.hash).collect::<Vec<_>>(),
+            vec![0x1111, 0x1112]
+        );
+        assert_eq!(legacy.shaders[1].parameter_count, 17);
+        assert!(legacy.shaders.iter().all(|shader| shader.hash != 0xDEAD_BEEF));
+
+        // The corrected reader decodes the same group from the same bytes.
+        let corrected = crate::rage::RageDrawable::parse(&crate::rage::RageImage {
+            header: synthetic_header(),
+            image,
+        })
+        .expect("corrected drawable parses");
+        assert_eq!(
+            corrected.shaders.iter().map(|shader| shader.name_hash).collect::<Vec<_>>(),
+            legacy.shaders.iter().map(|shader| shader.hash).collect::<Vec<_>>()
+        );
+        assert_eq!(corrected.shaders[1].parameter_count, 17);
+    }
+
+    #[test]
+    fn geometry_declaration_agrees_with_the_rage_reader() {
+        let mut image = vec![0u8; 0x1000];
+        let base = u64::from(RSC7_SYSTEM_BASE);
+        let geometry = 0x100usize;
+        let vertex_buffer = 0x200usize;
+        let index_buffer = 0x300usize;
+        let declaration = 0x400usize;
+
+        // Geometry fields both readers share.
+        put_u64(&mut image, geometry + 0x18, base | vertex_buffer as u64);
+        put_u64(&mut image, geometry + 0x38, base | index_buffer as u64);
+        put_u32(&mut image, geometry + 0x58, 0); // index count
+        put_u32(&mut image, geometry + 0x5C, 1); // rage vertex count (u32)
+        put_u16(&mut image, geometry + 0x60, 1); // legacy vertex count (u16)
+
+        // Vertex buffer: stride, declaration pointer and vertex count.
+        put_u16(&mut image, vertex_buffer + 0x08, 36);
+        put_u32(&mut image, vertex_buffer + 0x18, 1);
+        put_u64(&mut image, vertex_buffer + 0x30, base | declaration as u64);
+
+        // 0x0059 = Position, Normal, Colour0, TexCoord0.
+        put_u32(&mut image, declaration, 0x0059);
+        put_u16(&mut image, declaration + 4, 36);
+        let packed: u64 = 6 | (6 << 12) | (9 << 16) | (5 << 24);
+        put_u64(&mut image, declaration + 8, packed);
+
+        let reader = Rsc7VirtualReader::new(&image, &[]);
+        let legacy = parse_geometry(&reader, base | geometry as u64).expect("legacy geometry parses");
+
+        let corrected = crate::rage::RageGeometry::parse_at(
+            &crate::rage::RageImage {
+                header: synthetic_header(),
+                image,
+            },
+            geometry,
+            0,
+            0,
+        )
+        .expect("corrected geometry parses");
+
+        assert_eq!(legacy.vertex_declaration.channel_flags, corrected.declaration.flags);
+        assert_eq!(legacy.vertex_stride, corrected.declaration.stride);
+        let legacy_channels: Vec<_> = legacy
+            .vertex_declaration
+            .channels
+            .iter()
+            .map(|channel| {
+                (
+                    format!("{:?}", channel.semantic),
+                    format!("{:?}", channel.channel_type),
+                    channel.offset,
+                )
+            })
+            .collect();
+        let corrected_channels: Vec<_> = corrected
+            .declaration
+            .channels
+            .iter()
+            .map(|channel| {
+                (
+                    format!("{:?}", channel.semantic),
+                    format!("{:?}", channel.format),
+                    channel.offset,
+                )
+            })
+            .collect();
+        assert_eq!(legacy_channels, corrected_channels);
+    }
+
+    #[test]
+    fn container_decoding_agrees_with_the_rage_reader() {
+        let header = Rsc7Header {
+            magic: RSC7_MAGIC,
+            version: RSC7_VERSION_DRAWABLE,
+            system_flags: 0xA002_0011,
+            graphics_flags: 0x5000_0000,
+        };
+        let image = vec![0u8; 0x1000];
+        let mut resource = header.to_bytes().to_vec();
+        resource.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&image, 6));
+
+        let (legacy_header, legacy_image) = decompress_rsc7(&resource).expect("legacy decode");
+        let corrected = crate::rage::RageImage::decode(&resource).expect("corrected decode");
+
+        assert_eq!(legacy_header.magic, corrected.header.magic);
+        assert_eq!(legacy_header.version, corrected.header.version);
+        assert_eq!(legacy_header.system_flags, corrected.header.system_flags);
+        assert_eq!(legacy_header.graphics_flags, corrected.header.graphics_flags);
+        assert_eq!(legacy_image, corrected.image);
     }
 }
