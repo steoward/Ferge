@@ -340,10 +340,26 @@ float shadow_factor(vec3 world) {
 
 float ambient_occlusion(vec3 origin, vec3 normal) {
     float occlusion = 0.0;
+    vec3 to_eye = u_eye - origin;
+    float centre_depth = length(to_eye);
+    vec3 view = -to_eye / max(centre_depth, 1.0e-5);
+    // Edge-aware: a tap may only gather from the surface the centre pixel
+    // belongs to. Background texels (alpha 0) and neighbours far in front of
+    // or behind the centre along the view ray are silhouettes; their position
+    // is not a real neighbour and must not contribute fake occlusion.
+    float depth_tolerance = max(0.1, centre_depth * 0.05);
     for (int i = 0; i < 8; i++) {
         float angle = float(i) / 8.0 * 6.2831853;
         vec2 offset = vec2(cos(angle), sin(angle)) * u_inv_resolution * 3.0;
-        vec3 sample_pos = texture(u_position, v_uv + offset).xyz;
+        vec4 sampled = texture(u_position, v_uv + offset);
+        if (sampled.a < 0.5) {
+            continue;
+        }
+        vec3 sample_pos = sampled.xyz;
+        float sample_depth = dot(sample_pos - u_eye, view);
+        if (abs(sample_depth - centre_depth) > depth_tolerance) {
+            continue;
+        }
         vec3 diff = sample_pos - origin;
         float distance = length(diff);
         if (distance > 0.001 && distance < 0.6) {
@@ -2152,6 +2168,41 @@ pub fn point_light_attenuation(distance: f32, radius: f32, shadow: f32) -> f32 {
     falloff * falloff * shadow
 }
 
+/// CPU mirror of the lighting shader's edge-aware ambient-occlusion tap.
+///
+/// Returns the tap's occlusion contribution, or `None` when the tap is
+/// rejected: background (`sample_alpha < 0.5`), outside the `0.001..0.6`
+/// distance window, or on a different surface than the centre (the sampled
+/// position is too far from the centre along the view ray, i.e. a silhouette).
+pub fn ao_tap_contribution(
+    origin: Vec3,
+    normal: Vec3,
+    eye: Vec3,
+    sample: Vec3,
+    sample_alpha: f32,
+) -> Option<f32> {
+    if sample_alpha < 0.5 {
+        return None;
+    }
+    let to_eye = eye - origin;
+    let centre_depth = to_eye.length();
+    if centre_depth <= 1.0e-5 {
+        return None;
+    }
+    let view = -to_eye / centre_depth;
+    let sample_depth = (sample - eye).dot(&view);
+    let depth_tolerance = (centre_depth * 0.05).max(0.1);
+    if (sample_depth - centre_depth).abs() > depth_tolerance {
+        return None;
+    }
+    let diff = sample - origin;
+    let distance = diff.length();
+    if distance <= 0.001 || distance >= 0.6 {
+        return None;
+    }
+    Some(((diff / distance).dot(&normal) - 0.1).max(0.0))
+}
+
 /// Deletes partially created GL objects when [`GpuDeferred::new`] fails.
 ///
 /// Resources are registered as soon as they are created; on success the guard
@@ -2745,6 +2796,71 @@ mod tests {
             "the lighting shader never sampled the point shadow cube"
         );
         assert_eq!(brightened, 0, "enabling shadows brightened covered pixels");
+    }
+
+    /// Edge-aware AO taps over a synthetic position buffer: floor taps
+    /// contribute, while silhouette taps (a different surface that is close
+    /// in world space, and background texels) are rejected.
+    #[test]
+    fn ao_taps_reject_silhouette_samples() {
+        let size = 16usize;
+        let mut buffer = vec![Vec4::ZERO; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                buffer[y * size + x] = match x {
+                    // A slightly sloped floor: same surface as the centre.
+                    0..=9 => Vec4::new(x as f32 * 0.1, x as f32 * 0.02, 0.0, 1.0),
+                    // An overhang inside the 0.6 AO radius but on a surface
+                    // far closer to the eye: a silhouette tap.
+                    10 => Vec4::new(0.8, 0.45, 0.35, 1.0),
+                    // Background texels carry no geometry (alpha 0).
+                    _ => Vec4::ZERO,
+                };
+            }
+        }
+        let eye = Vec3::new(2.0, 3.0, 6.0);
+        let (cx, cy) = (8usize, 8usize);
+        let origin = buffer[cy * size + cx].xyz();
+        let normal = Vec3::UP;
+        let (mut accepted, mut rejected) = (0usize, 0usize);
+        for i in 0..8 {
+            let angle = i as f32 / 8.0 * std::f32::consts::TAU;
+            let x = (cx as f32 + angle.cos() * 3.0)
+                .round()
+                .clamp(0.0, size as f32 - 1.0) as usize;
+            let y = (cy as f32 + angle.sin() * 3.0)
+                .round()
+                .clamp(0.0, size as f32 - 1.0) as usize;
+            let sample = buffer[y * size + x];
+            match ao_tap_contribution(origin, normal, eye, sample.xyz(), sample.w) {
+                Some(contribution) => {
+                    assert!(contribution >= 0.0);
+                    accepted += 1;
+                }
+                None => rejected += 1,
+            }
+        }
+        assert!(accepted > 0, "same-surface floor taps must contribute");
+        assert!(rejected > 0, "silhouette/background taps must be rejected");
+
+        // The overhang would contribute without the edge test: it is above
+        // the tangent plane and inside the distance window.
+        let overhang = buffer[cy * size + 10].xyz();
+        let diff = overhang - origin;
+        let distance = diff.length();
+        assert!(distance > 0.001 && distance < 0.6, "overhang distance {distance}");
+        assert!((diff / distance).dot(&normal) - 0.1 > 0.5);
+        assert_eq!(
+            ao_tap_contribution(origin, normal, eye, overhang, 1.0),
+            None,
+            "the overhang tap must be rejected as a different surface"
+        );
+        // Background is rejected by alpha even when its position is close.
+        assert_eq!(
+            ao_tap_contribution(origin, normal, eye, origin + Vec3::new(0.0, 0.1, 0.0), 0.0),
+            None,
+            "background taps must be rejected by alpha"
+        );
     }
 }
 

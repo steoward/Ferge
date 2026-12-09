@@ -111,7 +111,7 @@ fn main() {
         // still complete on headless machines.
         let require_gpu = only
             .as_deref()
-            .map_or(false, |filter| filter.contains("gpu") || filter.contains("deferred"));
+            .is_some_and(|filter| filter.contains("gpu") || filter.contains("deferred"));
         bench_deferred_gpu(deferred_cpu_ms, require_gpu);
     }
     if want("audio") { bench_audio(); }
