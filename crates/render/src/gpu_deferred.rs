@@ -479,8 +479,9 @@ const SHADOW_FRAGMENT: &str = r#"#version 130
 void main() { }
 "#;
 
-/// Writes the rasterised depth into the colour attachment so it can be read
-/// back with `glReadPixels` for GPU/software comparisons.
+/// Mirrors the rasterised depth into the colour attachment (a diagnostic
+/// copy; the cube's depth attachment is what `samplerCube` and
+/// `GpuDeferred::read_point_shadow_face` use).
 const POINT_SHADOW_FRAGMENT: &str = r#"#version 130
 out vec4 fragColor;
 void main() {
@@ -1931,10 +1932,15 @@ impl GpuDeferred {
         out
     }
 
-    /// Reads the stored depth of one cube face pixel from the colour
-    /// attachment (written by [`POINT_SHADOW_FRAGMENT`]).
+    /// Reads the stored depth of one cube face pixel.
+    ///
+    /// The requested face is attached as the read framebuffer's depth
+    /// attachment and read back as `GL_DEPTH_COMPONENT`. The shared 2D colour
+    /// attachment only holds the most recently rasterised face, so it cannot
+    /// answer per-face queries; the depth attachment is exactly the value the
+    /// cube sampler reads anyway.
     pub fn read_point_shadow_face(&self, face: u32, x: i32, y: i32) -> f32 {
-        let mut pixel = [0f32; 4];
+        let mut depth = 0f32;
         unsafe {
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.point_shadow_framebuffer);
             gl::glFramebufferTexture2D(
@@ -1944,19 +1950,18 @@ impl GpuDeferred {
                 self.point_shadow_cube,
                 0,
             );
-            gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
             gl::glReadPixels(
                 x,
                 y,
                 1,
                 1,
-                gl::GL_RGBA,
+                gl::GL_DEPTH_COMPONENT,
                 GL_FLOAT,
-                pixel.as_mut_ptr() as *mut _,
+                &mut depth as *mut f32 as *mut _,
             );
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
-        pixel[0]
+        depth
     }
 
     /// Blocks until the GPU is idle (used for benchmark timing).
@@ -2048,17 +2053,30 @@ pub fn cube_face_for_direction(direction: Vec3) -> usize {
     }
 }
 
+/// The (right, up) world axes of a cube face's image, from the OpenGL
+/// cube-map `(sc, tc)` table: `right` is the direction of increasing `s` and
+/// `up` the direction of increasing `t`. Because `t` is an ordinary texture
+/// coordinate it grows with the framebuffer's y axis, so `up` is *not* the
+/// world up for the X and Z faces.
+pub fn cube_face_axes(face: usize) -> (Vec3, Vec3) {
+    match face {
+        0 => (Vec3::BACKWARD, Vec3::DOWN),  // +X: sc = -rz, tc = -ry
+        1 => (Vec3::FORWARD, Vec3::DOWN),   // -X: sc = +rz, tc = -ry
+        2 => (Vec3::RIGHT, Vec3::FORWARD),  // +Y: sc = +rx, tc = +rz
+        3 => (Vec3::RIGHT, Vec3::BACKWARD), // -Y: sc = +rx, tc = -rz
+        4 => (Vec3::RIGHT, Vec3::DOWN),     // +Z: sc = +rx, tc = -ry
+        _ => (Vec3::LEFT, Vec3::DOWN),      // -Z: sc = -rx, tc = -ry
+    }
+}
+
 /// The six 90-degree view-projection matrices used to render a point light's
 /// cube shadow map. Face order matches [`CUBE_FACE_DIRECTIONS`].
+///
+/// The view is built directly from [`cube_face_axes`] instead of
+/// [`Mat4::look_at`]: `look_at` derives `right` as `up × forward`, which is
+/// the mirror of the OpenGL convention, so no single up vector can line the
+/// rendered image up with what `samplerCube` reads back on both axes.
 pub fn cube_face_view_projections(position: Vec3, near: f32, far: f32) -> [Mat4; 6] {
-    let ups: [Vec3; 6] = [
-        Vec3::new(0.0, 1.0, 0.0),
-        Vec3::new(0.0, 1.0, 0.0),
-        Vec3::new(0.0, 0.0, -1.0),
-        Vec3::new(0.0, 0.0, 1.0),
-        Vec3::new(0.0, 1.0, 0.0),
-        Vec3::new(0.0, 1.0, 0.0),
-    ];
     let projection = Mat4::perspective(
         std::f32::consts::FRAC_PI_2,
         1.0,
@@ -2067,11 +2085,21 @@ pub fn cube_face_view_projections(position: Vec3, near: f32, far: f32) -> [Mat4;
     );
     let mut out = [Mat4::IDENTITY; 6];
     for face in 0..6 {
-        let view = Mat4::look_at(
-            position,
-            position + CUBE_FACE_DIRECTIONS[face],
-            ups[face],
-        );
+        let forward = CUBE_FACE_DIRECTIONS[face];
+        let (right, up) = cube_face_axes(face);
+        // Rows (right, up, -forward) with the eye translated to the origin;
+        // the camera looks down its local -Z, so world `forward` maps to it.
+        let view = Mat4::from_cols([
+            Vec4::new(right.x, up.x, -forward.x, 0.0),
+            Vec4::new(right.y, up.y, -forward.y, 0.0),
+            Vec4::new(right.z, up.z, -forward.z, 0.0),
+            Vec4::new(
+                -right.dot(&position),
+                -up.dot(&position),
+                forward.dot(&position),
+                1.0,
+            ),
+        ]);
         out[face] = projection * view;
     }
     out
@@ -2310,17 +2338,16 @@ mod tests {
     fn face_projections_match_the_gl_cubemap_convention() {
         let position = Vec3::new(1.0, 2.0, -3.0);
         let faces = cube_face_view_projections(position, 0.1, 100.0);
+        // Probe directions around every face with asymmetric offsets, so a
+        // vertically mirrored face cannot pass. `gl_cube_uv` returns the
+        // specification's (s, t); t is an ordinary texture coordinate that
+        // grows with the framebuffer's y axis (row 0 is t = 0), so the view
+        // ndc maps to t as (ndc.y + 1) / 2 - not (1 - ndc.y) / 2.
         let mut probes = Vec::new();
-        for direction in CUBE_FACE_DIRECTIONS {
-            let helper = if direction.y.abs() > 0.9 {
-                Vec3::new(0.0, 0.0, 1.0)
-            } else {
-                Vec3::UP
-            };
-            let tangent = direction.cross(helper).normalize();
-            let bitangent = direction.cross(tangent).normalize();
-            for (tx, ty) in [(0.0, 0.0), (0.25, 0.1), (-0.2, 0.3)] {
-                probes.push((direction + tangent * tx + bitangent * ty).normalize());
+        for (face, direction) in CUBE_FACE_DIRECTIONS.iter().enumerate() {
+            let (right, up) = cube_face_axes(face);
+            for (tx, ty) in [(0.0, 0.0), (0.0, 0.8), (0.25, 0.1), (-0.2, 0.3)] {
+                probes.push((*direction + right * tx + up * ty).normalize());
             }
         }
         for direction in probes {
@@ -2329,7 +2356,7 @@ mod tests {
             let clip = faces[face] * Vec4::new(point.x, point.y, point.z, 1.0);
             let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
             let u = (ndc.x + 1.0) * 0.5;
-            let v = (1.0 - ndc.y) * 0.5;
+            let v = (ndc.y + 1.0) * 0.5;
             assert!(
                 (u - s).abs() < 1.0e-3 && (v - t).abs() < 1.0e-3,
                 "face {face} dir {direction:?}: gl ({s:.3},{t:.3}) ours ({u:.3},{v:.3})"

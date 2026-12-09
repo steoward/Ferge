@@ -1221,10 +1221,98 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
         );
     }
 
+    // -- Point cube render-vs-sample orientation probe ----------------------
+    point_cube_orientation_probe(&gpu);
+
     // -- Focused parity scenes (render-parity finding 1.4) ------------------
     // Each scene isolates one feature the base cube grid never exercises and
     // asserts the same coverage/p95/edge/MAE checks independently.
     check_focused_scenes(&gpu);
+}
+
+/// Readback probe for the point-shadow cube orientation.
+///
+/// Renders one small occluder just off the centre of each cube face, then
+/// compares the stored face depth at the texel the face matrix projects the
+/// occluder to against the texel the GL sampler reads for the same world
+/// direction (the specification's `(s, t)` table). A cube rendered upside
+/// down stores the occluder at the first texel while the sampler looks at the
+/// second, so the two depths differ.
+fn point_cube_orientation_probe(gpu: &GpuDeferred) {
+    let light = GpuPointLight {
+        position: Vec3::new(0.0, 3.0, 0.0),
+        color: Vec3::ONE,
+        intensity: 1.0,
+        radius: 12.0,
+        cast_shadows: true,
+    };
+    let (cube_vertices, cube_indices) = bench_cube_buffers();
+    let mut probes = Vec::new();
+    let mut transforms = Vec::new();
+    for face in 0..6 {
+        let (right, up) = ow_render::gpu_deferred::cube_face_axes(face);
+        let direction = (ow_render::gpu_deferred::CUBE_FACE_DIRECTIONS[face]
+            + right * 0.15
+            + up * 0.4)
+            .normalize();
+        probes.push((face, direction));
+        transforms.push(
+            Mat4::identity()
+                .translate(light.position + direction * 2.0)
+                .scale(Vec3::splat(0.12)),
+        );
+    }
+    let objects: Vec<GpuObject> = transforms
+        .iter()
+        .map(|transform| GpuObject {
+            vertices: &cube_vertices,
+            indices: &cube_indices,
+            model: *transform,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        })
+        .collect();
+    let eye = Vec3::new(0.0, 3.0, 9.0);
+    let view = Mat4::look_at(eye, Vec3::new(0.0, 3.0, 0.0), Vec3::UP);
+    let projection = parity_projection();
+    let lights = [light];
+    let lighting = GpuLighting {
+        point_lights: &lights,
+        ..GpuLighting::new(Vec3::new(0.0, -1.0, 0.0), Vec3::ONE, eye, Vec3::ZERO)
+    };
+    gpu.render(&objects, &view, &projection, &lighting);
+    gpu.finish();
+
+    let size = 256.0f32;
+    let faces =
+        ow_render::gpu_deferred::cube_face_view_projections(light.position, 0.1, light.radius);
+    let mut mismatched = 0usize;
+    for (face, direction) in probes {
+        let point = light.position + direction * 2.0;
+        let clip = faces[face] * Vec4::new(point.x, point.y, point.z, 1.0);
+        let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+        let matrix_x = (((ndc.x + 1.0) * 0.5) * size) as i32;
+        let matrix_y = (((ndc.y + 1.0) * 0.5) * size) as i32;
+        let (right, up) = ow_render::gpu_deferred::cube_face_axes(face);
+        let axis = direction
+            .dot(&ow_render::gpu_deferred::CUBE_FACE_DIRECTIONS[face])
+            .abs();
+        let sampler_x = ((direction.dot(&right) / axis + 1.0) * 0.5 * size) as i32;
+        let sampler_y = ((direction.dot(&up) / axis + 1.0) * 0.5 * size) as i32;
+        let matrix_depth = gpu.read_point_shadow_face(face as u32, matrix_x, matrix_y);
+        let sampler_depth = gpu.read_point_shadow_face(face as u32, sampler_x, sampler_y);
+        println!(
+            "  [cube probe] face {face}: occluder renders at ({matrix_x}, {matrix_y}) depth {matrix_depth:.4} | GL sampler reads ({sampler_x}, {sampler_y}) depth {sampler_depth:.4}"
+        );
+        if (matrix_depth - sampler_depth).abs() > 0.01 {
+            mismatched += 1;
+        }
+    }
+    assert_eq!(
+        mismatched, 0,
+        "the point cube is rendered in a different orientation than the GL sampler reads it ({mismatched}/6 faces)"
+    );
 }
 
 /// GPU/software lighting parity as a discoverable test. It needs a working
@@ -2218,11 +2306,11 @@ fn parity_scene_second_casting_light(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
 
 /// Scene 5: fog density > 0.
 ///
-/// The GPU lighting shader applies distance fog; the software deferred path
-/// has no fog at all. The scene therefore runs three comparisons:
-/// a fog-off control (asserted against software), the direct fogged comparison
-/// (printed as the known gap, not asserted), and the fogged GPU frame against
-/// the shader's fog formula applied to the software lighting buffer (asserted).
+/// The GPU lighting shader applies distance fog and the software lighting
+/// pass has the matching [`ow_render::deferred::FogSettings`] path, so the
+/// reference is given the same density/colour and the direct comparison is
+/// asserted. An independent CPU application of the shader's fog formula to
+/// the software lighting buffer is kept as a second, formula-level check.
 fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     const FOG_DENSITY: f32 = 0.006;
     let fog_color = Vec3::new(0.76, 0.80, 0.88);
@@ -2325,8 +2413,12 @@ fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &clear,
         true,
     );
+    // Same fog on both sides: the software lighting pass reads FogSettings,
+    // so the direct comparison now measures the two implementations instead
+    // of the presence of fog.
+    reference.deferred_frame().set_fog(FOG_DENSITY, fog_color);
     let direct = run_parity(
-        "fog vs unfogged software (gap, not asserted)",
+        "fog (density 0.006, software fog)",
         gpu,
         &reference,
         &view,
@@ -2335,10 +2427,7 @@ fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &fogged,
         true,
     );
-    println!(
-        "  [fog] software deferred has no fog path: direct MAE {:.4} at density {FOG_DENSITY} (reported, not asserted)",
-        direct.mae
-    );
+    reference.deferred_frame().clear_fog();
     let scoped = run_parity_with_reference_fog(
         "fog (density 0.006, CPU fog reference)",
         gpu,
@@ -2348,7 +2437,7 @@ fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &objects,
         &fogged,
     );
-    vec![control, scoped]
+    vec![control, direct, scoped]
 }
 
 /// Scene 6: skinned geometry.
