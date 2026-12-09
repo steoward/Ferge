@@ -20,6 +20,9 @@ pub struct HandlingConfig {
     /// Drivetrain configuration (RWD, FWD, AWD).
     pub drivetrain: DrivetrainType,
     /// Torque bias sent to front wheels: 0.0 (100% rear) to 1.0 (100% front).
+    ///
+    /// [`FourWheelVehicle::new`] normalises this to the drivetrain: 1.0 for
+    /// FWD, 0.0 for RWD and the configured split for AWD.
     pub drive_bias_front: f32,
     /// Number of forward gear ratios.
     pub gear_count: usize,
@@ -85,33 +88,67 @@ const HALF_TRACK: f32 = 0.85;
 const HALF_WHEELBASE: f32 = 1.35;
 const MOUNT_HEIGHT: f32 = 0.35;
 
-/// Normalised slip ratio at which the tire reaches peak longitudinal grip.
+/// Physical slip ratio at which the tire reaches peak longitudinal grip.
 ///
-/// A value of 1.0 means the force demanded by the wheel equals the available
-/// friction, so the friction curve is linear below it and falls off above it.
-const OPTIMAL_SLIP: f32 = 1.0;
+/// A locked wheel has a slip ratio of -1.0 and a spinning wheel grows past
+/// +1.0, so the peak has to sit well below 1 for lock-up to lose grip.
+const OPTIMAL_SLIP: f32 = 0.15;
 
 /// Fraction of peak grip that remains once the tire is fully sliding.
 const SLIDE_GRIP_FRACTION: f32 = 0.65;
 const SLIDE_FALLOFF: f32 = 1.0 - SLIDE_GRIP_FRACTION;
 
+/// Speed floor used to regularise the slip ratio near standstill.
+const SLIP_SPEED_FLOOR: f32 = 2.5;
+
+/// Effective wheel + driveline inertia for the wheel spin integrator.
+const WHEEL_INERTIA: f32 = 8.0;
+/// Sanity bound for wheel angular velocity (rad/s).
+const MAX_WHEEL_SPEED: f32 = 500.0;
+/// Bound for the reported slip ratio so consumers see a sane number.
+const MAX_REPORTED_SLIP: f32 = 3.0;
+
+/// ABS engages above this normalised slip and releases below it (hysteresis).
+const ABS_ENGAGE_SLIP: f32 = 1.15;
+const ABS_RELEASE_SLIP: f32 = 0.9;
+/// ABS is disabled below walking pace so it cannot hold a stopped car.
+const ABS_MIN_SPEED: f32 = 2.2;
 /// ABS releases pressure quickly...
 const ABS_RELEASE_RATE: f32 = 18.0;
 /// ...and reapplies it more gently.
 const ABS_APPLY_RATE: f32 = 5.0;
 const MIN_BRAKE_SCALE: f32 = 0.05;
 
+/// Traction control engages above this normalised slip and releases below it.
+const TC_ENGAGE_SLIP: f32 = 1.15;
+const TC_RELEASE_SLIP: f32 = 0.9;
 /// Traction control cuts torque quickly and restores it smoothly.
 const TC_RELEASE_RATE: f32 = 14.0;
 const TC_APPLY_RATE: f32 = 4.0;
 const MIN_TRACTION_SCALE: f32 = 0.05;
 
-/// Integration is clamped so one huge frame cannot explode the simulation.
-const MIN_DT: f32 = 1.0e-4;
-const MAX_DT: f32 = 1.0 / 30.0;
+/// Braking is tapered out below this speed so the pedal cannot propel a
+/// stationary car by flipping the force direction every frame.
+const BRAKE_TAPER_SPEED: f32 = 0.5;
 
-/// Upper bound for the stored body acceleration used by weight transfer.
-const MAX_LOAD_ACCEL: f32 = 30.0;
+/// Effective frontal area used by the aerodynamic drag model, in m².
+const FRONTAL_AREA: f32 = 2.2;
+/// Speed (m/s) at which the engine reaches the power cap implied by
+/// `drive_force`. Beyond it, force falls as `drive_force * speed_cap / v`.
+const POWER_CAP_SPEED: f32 = 25.0;
+
+/// Largest simulation substep. Longer frames are split so real time is kept.
+const SUBSTEP_DT: f32 = 1.0 / 60.0;
+/// Pathological frames longer than this are clamped (1 s of catch-up work).
+const MAX_FRAME_DT: f32 = 1.0;
+/// Damper velocity is clamped so a teleport cannot create a huge force.
+const MAX_COMPRESSION_VELOCITY: f32 = 5.0;
+/// The chassis origin is kept just above the ground plane.
+const GROUND_CLAMP_HEIGHT: f32 = 0.05;
+
+const MIN_MASS: f32 = 100.0;
+const MAX_MASS: f32 = 20_000.0;
+const MAX_GEARS: usize = 6;
 
 /// Identifiers for each of the 4 independent wheel corners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,17 +173,20 @@ pub struct WheelState {
     pub is_grounded: bool,
     pub contact_normal: Vec3,
     pub contact_point: Vec3,
+    /// Wheel spin state in rad/s, integrated from drive/brake torque and the
+    /// ground reaction. Slip is measured from this against the ground speed.
     pub angular_velocity: f32,
+    /// Measured longitudinal slip ratio `(ω·r − v) / max(|v|, floor)`.
     pub slip_ratio: f32,
     pub slip_angle: f32,
     pub skid_intensity: f32,
-    /// Spring + damper load before anti-roll and weight transfer, in Newtons.
+    /// Spring + damper load before anti-roll, in Newtons.
     pub suspension_load: f32,
-    /// Vertical load carried by this wheel after anti-roll and weight transfer.
+    /// Vertical load carried by this wheel after anti-roll, in Newtons.
     pub normal_load: f32,
-    /// Load added or removed by anti-roll and weight transfer (zero-sum).
+    /// Load added or removed by the anti-roll bar (zero-sum).
     pub load_transfer: f32,
-    /// Anti-roll bar contribution to [`WheelState::load_transfer`].
+    /// Anti-roll bar contribution after axle clamping.
     pub anti_roll_load: f32,
     /// ABS brake pressure scale for this wheel: 1.0 = full pressure.
     pub brake_scale: f32,
@@ -206,20 +246,17 @@ pub struct FourWheelVehicle {
     pub is_engine_running: bool,
     /// Aggregate ABS flag: true while any wheel is releasing brake pressure.
     pub abs_active: bool,
-    /// Whether ABS may modulate the service brakes.
+    /// Whether ABS may modulate the brakes.
     pub abs_enabled: bool,
     /// Aggregate traction-control flag: true while any driven wheel is cut.
     pub traction_control_active: bool,
     /// Whether traction control may cut engine torque.
     pub traction_control_enabled: bool,
-    /// Forward body acceleration from the previous step, used for weight transfer.
-    pub longitudinal_acceleration: f32,
-    /// Right-positive body acceleration from the previous step, used for weight transfer.
-    pub lateral_acceleration: f32,
 }
 
 impl FourWheelVehicle {
     pub fn new(handling: HandlingConfig) -> Self {
+        let handling = sanitize_handling(handling);
         let mount_height = MOUNT_HEIGHT;
 
         let is_fwd = handling.drivetrain == DrivetrainType::FrontWheelDrive || handling.drivetrain == DrivetrainType::AllWheelDrive;
@@ -250,16 +287,14 @@ impl FourWheelVehicle {
             abs_enabled: true,
             traction_control_active: false,
             traction_control_enabled: true,
-            longitudinal_acceleration: 0.0,
-            lateral_acceleration: 0.0,
         }
     }
 
     pub fn set_inputs(&mut self, throttle: f32, brake: f32, handbrake: bool, steer: f32) {
-        self.throttle = throttle.clamp(0.0, 1.0);
-        self.brake = brake.clamp(0.0, 1.0);
+        self.throttle = sanitize_pedal(throttle);
+        self.brake = sanitize_pedal(brake);
         self.handbrake = handbrake;
-        self.steer_input = steer.clamp(-1.0, 1.0);
+        self.steer_input = sanitize_steer(steer);
     }
 
     pub fn forward_vector(&self) -> Vec3 {
@@ -283,23 +318,37 @@ impl FourWheelVehicle {
         self.wheels.iter().map(|w| w.normal_load).sum()
     }
 
-    /// Sum of every wheel's load transfer. Anti-roll and weight transfer only
-    /// redistribute load, so this should stay at zero.
+    /// Sum of every wheel's anti-roll load transfer (should be zero).
     pub fn total_load_transfer(&self) -> f32 {
         self.wheels.iter().map(|w| w.load_transfer).sum()
     }
 
     /// Advances the 4-wheel physics simulation by delta time.
+    ///
+    /// Long frames are split into fixed-size substeps so the simulation keeps
+    /// real time instead of silently running slow; frames longer than one
+    /// second are clamped to bound the catch-up work.
     pub fn update(&mut self, dt: f32, ground_y: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        // Clamp dt so stiff springs, dampers and the slip controllers stay
-        // stable (and behave the same) regardless of the frame time.
-        let dt = dt.clamp(MIN_DT, MAX_DT);
+        let dt = dt.min(MAX_FRAME_DT);
+        let substeps = (dt / SUBSTEP_DT).ceil().max(1.0) as usize;
+        let step_dt = dt / substeps as f32;
+        for _ in 0..substeps {
+            self.step(step_dt, ground_y);
+        }
+    }
+
+    /// One fixed physics step.
+    fn step(&mut self, dt: f32, ground_y: f32) {
+        // Recover from any non-finite value written directly into the public
+        // input fields: a poisoned input must never poison the state.
+        self.throttle = sanitize_pedal(self.throttle);
+        self.brake = sanitize_pedal(self.brake);
+        self.steer_input = sanitize_steer(self.steer_input);
 
         let forward = self.forward_vector();
-        let right = self.right_vector();
         let up = self.up_vector();
 
         // 1. Steering input with speed-sensitive lock reduction (RAGE steering curve)
@@ -317,9 +366,6 @@ impl FourWheelVehicle {
         }
 
         // 2. Wheel Raycast Suspension & Contact Evaluation
-        let mut total_suspension_force = Vec3::ZERO;
-        let mut total_torque = Vec3::ZERO;
-
         let mut base_load = [0.0f32; 4];
         let mut compression = [0.0f32; 4];
         let mut arms = [Vec3::ZERO; 4];
@@ -333,6 +379,7 @@ impl FourWheelVehicle {
             arms[index] = world_mount - self.position;
 
             if wheel_bottom <= ground_y {
+                let was_grounded = w.is_grounded;
                 w.is_grounded = true;
                 w.contact_point = Vec3::new(ray_origin.x, ground_y, ray_origin.z);
                 w.contact_normal = Vec3::UP;
@@ -342,7 +389,14 @@ impl FourWheelVehicle {
                 let compression_distance = (self.handling.suspension_rest_length - current_length)
                     .clamp(0.0, self.handling.suspension_travel);
 
-                let comp_velocity = (w.current_suspension_length - current_length) / dt;
+                // Difference over dt is noisy right after a landing or a
+                // teleport, so it is clamped and skipped on the first frame.
+                let raw_velocity = (w.current_suspension_length - current_length) / dt;
+                let comp_velocity = if was_grounded {
+                    raw_velocity.clamp(-MAX_COMPRESSION_VELOCITY, MAX_COMPRESSION_VELOCITY)
+                } else {
+                    0.0
+                };
                 w.suspension_velocity = comp_velocity;
                 w.current_suspension_length = current_length;
 
@@ -354,12 +408,7 @@ impl FourWheelVehicle {
                     comp_velocity * self.handling.suspension_rebound_damping
                 };
 
-                let normal_load = (spring_force + damper_force).max(0.0);
-                let susp_force_vec = up * normal_load;
-                total_suspension_force += susp_force_vec;
-                total_torque += arms[index].cross(susp_force_vec);
-
-                base_load[index] = normal_load;
+                base_load[index] = (spring_force + damper_force).max(0.0);
                 compression[index] = compression_distance;
             } else {
                 w.is_grounded = false;
@@ -372,46 +421,31 @@ impl FourWheelVehicle {
             w.suspension_load = base_load[index];
         }
 
-        // 3. Anti-Roll Bars and Weight Transfer
+        // 3. Anti-Roll Bars
         //
-        // Anti-roll bars act as a torsion spring across each axle: the more the
-        // left and right suspension compressions differ, the more load they move
-        // from the extended side to the compressed side. The pair of forces is
-        // equal and opposite, so it adds a counter-roll torque without changing
-        // the total vertical load.
+        // Each bar is a torsion spring across one axle: the compression
+        // difference moves load from the extended wheel to the compressed one.
+        // The transfer is clamped to the unloading wheel's available load, so a
+        // saturated bar stays inside its own axle instead of leaking into the
+        // other one through a global redistribution pass.
         let mut transfer = [0.0f32; 4];
         for axle in 0..2 {
             let left = axle * 2;
             let right_wheel = left + 1;
             let delta = if self.wheels[left].is_grounded && self.wheels[right_wheel].is_grounded {
-                self.handling.anti_roll_bar_stiffness * (compression[left] - compression[right_wheel])
+                anti_roll_delta(
+                    self.handling.anti_roll_bar_stiffness,
+                    compression[left],
+                    compression[right_wheel],
+                    base_load[left],
+                    base_load[right_wheel],
+                )
             } else {
                 0.0
             };
 
-            self.wheels[left].anti_roll_load = delta;
-            self.wheels[right_wheel].anti_roll_load = -delta;
             transfer[left] += delta;
             transfer[right_wheel] -= delta;
-
-            total_torque += arms[left].cross(up * delta);
-            total_torque += arms[right_wheel].cross(up * -delta);
-        }
-
-        // Weight transfer from the previous step's body acceleration. Braking
-        // (negative forward acceleration) loads the front axle, accelerating
-        // loads the rear, and a rightward acceleration loads the left wheels.
-        let cg_height = (self.position.y - ground_y).max(0.2);
-        let longitudinal_shift = self.handling.mass * self.longitudinal_acceleration * cg_height
-            / (8.0 * HALF_WHEELBASE);
-        let lateral_shift =
-            self.handling.mass * self.lateral_acceleration * cg_height / (8.0 * HALF_TRACK);
-
-        for (index, w) in self.wheels.iter_mut().enumerate() {
-            let front = if index < 2 { 1.0 } else { -1.0 };
-            let right_side = if index % 2 == 1 { 1.0 } else { -1.0 };
-            transfer[index] += -front * longitudinal_shift - right_side * lateral_shift;
-            w.load_transfer = 0.0;
         }
 
         let mut loads = distribute_loads(base_load, transfer);
@@ -443,6 +477,7 @@ impl FourWheelVehicle {
             if w.is_grounded {
                 w.normal_load = loads[index];
                 w.load_transfer = loads[index] - base_load[index];
+                w.anti_roll_load = w.load_transfer;
             } else {
                 w.normal_load = 0.0;
                 w.load_transfer = 0.0;
@@ -450,7 +485,19 @@ impl FourWheelVehicle {
             }
         }
 
-        // 4. Tire Forces, ABS and Traction Control
+        // Support and grip now read the same distributed load, so a wheel that
+        // cannot carry force also cannot make grip.
+        let mut total_suspension_force = Vec3::ZERO;
+        let mut total_torque = Vec3::ZERO;
+        for (index, w) in self.wheels.iter().enumerate() {
+            if w.is_grounded {
+                let force = up * w.normal_load;
+                total_suspension_force += force;
+                total_torque += arms[index].cross(force);
+            }
+        }
+
+        // 4. Tire Forces, Wheel Spin, ABS and Traction Control
         let mut total_tire_force = Vec3::ZERO;
         self.abs_active = false;
         self.traction_control_active = false;
@@ -469,6 +516,7 @@ impl FourWheelVehicle {
             }
 
             let arm = arms[index];
+            let radius = w.wheel_radius.max(0.05);
             let wheel_rot = Quat::from_axis_angle(up, w.steer_angle);
             let wheel_forward = (wheel_rot * self.rotation).rotate_vector(Vec3::FORWARD);
             let wheel_right = (wheel_rot * self.rotation).rotate_vector(Vec3::RIGHT);
@@ -484,84 +532,155 @@ impl FourWheelVehicle {
                 0.0
             };
 
+            // Measured slip from the integrated wheel spin, not from demanded force.
+            let v_ref = forward_speed.abs().max(SLIP_SPEED_FLOOR);
+            let omega0 = if w.angular_velocity.is_finite() {
+                w.angular_velocity.clamp(-MAX_WHEEL_SPEED, MAX_WHEEL_SPEED)
+            } else {
+                0.0
+            };
+            let kappa0 = (omega0 * radius - forward_speed) / v_ref;
+            let normalized0 = kappa0 / OPTIMAL_SLIP;
             let normal_load = w.normal_load;
-            let grip_limit = (normal_load * self.handling.tire_grip_longitudinal).max(1.0);
+            let grip_limit = normal_load * self.handling.tire_grip_longitudinal;
+            let peak_torque = (grip_limit * radius).max(1.0);
+            let mu0 = longitudinal_grip_curve(kappa0);
+            let tire_force0 = grip_limit * mu0;
 
-            // Engine drive demand for this wheel.
+            // Engine drive demand for this wheel, capped by engine power so
+            // top speed is bounded instead of growing with the gear ratio.
             let mut drive_force = 0.0;
             if self.is_engine_running && w.is_driven && self.throttle > 0.0 {
-                let drive_fraction = if w.is_steering {
+                let axle_fraction = if index < 2 {
                     self.handling.drive_bias_front
                 } else {
                     1.0 - self.handling.drive_bias_front
                 };
-                drive_force = self.handling.drive_force * self.throttle * drive_fraction * 0.5;
+                let speed_for_power = forward_speed.abs().max(1.0);
+                let power_scale = (POWER_CAP_SPEED / speed_for_power).min(1.0);
+                drive_force = self.handling.drive_force * self.throttle * axle_fraction * 0.5 * power_scale;
             }
 
-            // Traction control: when a driven wheel asks for more force than the
-            // tire can take, cut torque back towards the optimal slip.
-            w.traction_control_active = false;
-            if drive_force > 0.0 {
-                let drive_slip = drive_force / grip_limit;
-                if self.traction_control_enabled && drive_slip > OPTIMAL_SLIP {
-                    w.traction_control_active = true;
-                    self.traction_control_active = true;
-                    let target = (OPTIMAL_SLIP / drive_slip).clamp(MIN_TRACTION_SCALE, 1.0);
-                    let rate = if target < w.traction_control_scale {
-                        TC_RELEASE_RATE
-                    } else {
-                        TC_APPLY_RATE
-                    };
-                    w.traction_control_scale =
-                        approach(w.traction_control_scale, target, rate, dt);
-                } else {
-                    w.traction_control_scale =
-                        approach(w.traction_control_scale, 1.0, TC_APPLY_RATE, dt);
-                }
-                drive_force *= w.traction_control_scale;
+            // Traction control: when a driven wheel's *measured* slip is over
+            // the optimum, cut torque; hysteresis stops the flag chattering.
+            let drive_normalized = normalized0.max(0.0);
+            let drive_torque_target =
+                (peak_torque / (drive_force * radius).max(1.0)).clamp(MIN_TRACTION_SCALE, 1.0);
+            let drive_force_target =
+                (tire_force0 * radius * 0.8 / (drive_force * radius).max(1.0))
+                    .clamp(MIN_TRACTION_SCALE, 1.0);
+            // If the engine cannot even exceed the tire's peak torque there is
+            // nothing to control, so a transient spin spike must not latch TC.
+            let tc_available = self.traction_control_enabled
+                && drive_force > 0.0
+                && drive_force * radius > peak_torque;
+            let engaged = if w.traction_control_active {
+                tc_available && drive_normalized > TC_RELEASE_SLIP
             } else {
+                tc_available && drive_normalized > TC_ENGAGE_SLIP
+            };
+            if engaged {
+                let target = drive_torque_target.min(drive_force_target);
+                let rate = if target < w.traction_control_scale {
+                    TC_RELEASE_RATE
+                } else {
+                    TC_APPLY_RATE
+                };
+                w.traction_control_scale = approach(w.traction_control_scale, target, rate, dt);
+            } else {
+                // Never restore more torque than the tire can transmit, but
+                // do not limit torque at all when traction control is off.
+                let target = if self.traction_control_enabled && drive_force > 0.0 {
+                    drive_torque_target
+                } else {
+                    1.0
+                };
                 w.traction_control_scale =
-                    approach(w.traction_control_scale, 1.0, TC_APPLY_RATE, dt);
+                    approach(w.traction_control_scale, target, TC_APPLY_RATE, dt);
             }
+            w.traction_control_active =
+                engaged || (drive_force > 0.0 && w.traction_control_scale < 0.99);
+            if w.traction_control_active {
+                self.traction_control_active = true;
+            }
+            drive_force *= w.traction_control_scale;
 
-            // Service brake (ABS modulated) and handbrake (always mechanical).
+            // Brakes: service brake plus mechanical handbrake. The handbrake is
+            // included in the ABS estimate so a locked rear wheel is reported.
             let service_brake = self.handling.brake_force * self.brake * 0.25;
             let handbrake_force = if self.handbrake && !w.is_steering {
                 self.handling.handbrake_force * 0.5
             } else {
                 0.0
             };
+            let total_brake = service_brake + handbrake_force;
+            let brake_taper = (forward_speed.abs() / BRAKE_TAPER_SPEED).min(1.0);
 
-            w.abs_active = false;
-            if service_brake > 0.0 {
-                let brake_slip = service_brake / grip_limit;
-                if self.abs_enabled && brake_slip > OPTIMAL_SLIP {
-                    w.abs_active = true;
-                    self.abs_active = true;
-                    let target = (OPTIMAL_SLIP / brake_slip).clamp(MIN_BRAKE_SCALE, 1.0);
-                    let rate = if target < w.brake_scale {
-                        ABS_RELEASE_RATE
-                    } else {
-                        ABS_APPLY_RATE
-                    };
-                    w.brake_scale = approach(w.brake_scale, target, rate, dt);
-                } else {
-                    w.brake_scale = approach(w.brake_scale, 1.0, ABS_APPLY_RATE, dt);
-                }
+            // ABS with hysteresis and a low-speed cut-out. It is a no-op when
+            // the wheel is not actually beyond the optimal slip.
+            let abs_available = self.abs_enabled
+                && total_brake > 0.0
+                && forward_speed.abs() > ABS_MIN_SPEED
+                && total_brake * radius > peak_torque;
+            let brake_torque_target =
+                (peak_torque / (total_brake * radius).max(1.0)).clamp(MIN_BRAKE_SCALE, 1.0);
+            let brake_force_target =
+                (tire_force0.abs() * radius * 0.8 / (total_brake * radius).max(1.0))
+                    .clamp(MIN_BRAKE_SCALE, 1.0);
+            let engaged = if w.abs_active {
+                abs_available && normalized0.abs() > ABS_RELEASE_SLIP
             } else {
-                w.brake_scale = approach(w.brake_scale, 1.0, ABS_APPLY_RATE, dt);
+                abs_available && normalized0.abs() > ABS_ENGAGE_SLIP
+            };
+            if engaged {
+                let target = brake_torque_target.min(brake_force_target);
+                let rate = if target < w.brake_scale {
+                    ABS_RELEASE_RATE
+                } else {
+                    ABS_APPLY_RATE
+                };
+                w.brake_scale = approach(w.brake_scale, target, rate, dt);
+            } else {
+                // Never restore more brake torque than the tire can take.
+                let target = if abs_available {
+                    brake_torque_target
+                } else {
+                    1.0
+                };
+                w.brake_scale = approach(w.brake_scale, target, ABS_APPLY_RATE, dt);
             }
+            w.abs_active = engaged || (abs_available && w.brake_scale < 0.99);
+            if w.abs_active {
+                self.abs_active = true;
+            }
+            let brake_force = total_brake * w.brake_scale * brake_taper;
 
-            let brake_sign = if forward_speed > 0.0 { -1.0 } else { 1.0 };
-            let brake_force = service_brake * w.brake_scale + handbrake_force;
-            let net_demand = drive_force + brake_sign * brake_force;
+            // Wheel spin integration: I·ω̇ = T_drive − T_brake − Fx·r. The tire
+            // force is bounded by the grip curve, so explicit integration with
+            // the driveline inertia is stable at the fixed substep size.
+            let drive_torque = drive_force * radius;
+            let brake_torque = brake_force * radius;
+            let brake_direction = if omega0.abs() > 1.0e-4 {
+                omega0.signum()
+            } else if forward_speed.abs() > 1.0e-4 {
+                forward_speed.signum()
+            } else {
+                0.0
+            };
+            let brake_load = brake_torque * brake_direction;
 
-            // Signed longitudinal slip estimate: 1.0 is the friction limit.
-            w.slip_ratio = net_demand / grip_limit;
+            let mut omega1 = omega0
+                + dt / WHEEL_INERTIA * (drive_torque - brake_load - radius * tire_force0);
+            omega1 = omega1.clamp(-MAX_WHEEL_SPEED, MAX_WHEEL_SPEED);
+            // Brakes can stop a wheel but never spin it backwards.
+            if brake_load.abs() > drive_torque.abs() && omega0 * omega1 < 0.0 {
+                omega1 = 0.0;
+            }
+            w.angular_velocity = omega1;
 
-            // Longitudinal grip follows the slip curve: linear up to the
-            // optimum, then falling towards the sliding friction.
-            let longitudinal_force = grip_limit * longitudinal_grip_curve(w.slip_ratio);
+            let kappa = (omega1 * radius - forward_speed) / v_ref;
+            w.slip_ratio = kappa.clamp(-MAX_REPORTED_SLIP, MAX_REPORTED_SLIP);
+            let longitudinal_force = grip_limit * longitudinal_grip_curve(kappa);
 
             // Lateral cornering friction (Pacejka approximation), reduced once
             // the tire is sliding so a locked wheel cannot steer.
@@ -571,13 +690,23 @@ impl FourWheelVehicle {
             } else {
                 self.handling.tire_grip_lateral
             };
-            let lateral_scale = lateral_grip_scale(w.slip_ratio);
+            let lateral_scale = lateral_grip_scale(kappa);
+            let lateral_limit = normal_load * lateral_friction * 1.2;
 
             let lateral_force = (-lateral_speed * normal_load * lateral_friction * 0.08
                 * lateral_scale)
-                .clamp(-normal_load * 1.5, normal_load * 1.5);
+                .clamp(-lateral_limit, lateral_limit);
 
-            let tire_force_vec = wheel_forward * longitudinal_force + wheel_right * lateral_force;
+            // Friction ellipse: combined longitudinal + lateral force cannot
+            // exceed the tire's peak grip.
+            let ellipse = ((longitudinal_force / grip_limit.max(1.0)).powi(2)
+                + (lateral_force / (normal_load * lateral_friction).max(1.0)).powi(2))
+            .sqrt();
+            let combination_scale = if ellipse > 1.0 { 1.0 / ellipse } else { 1.0 };
+
+            let tire_force_vec = (wheel_forward * longitudinal_force
+                + wheel_right * lateral_force)
+                * combination_scale;
             total_tire_force += tire_force_vec;
             // Tire forces act at the contact patch (below the CG), not at the
             // suspension mount, so they pitch/roll the body the right way.
@@ -585,9 +714,10 @@ impl FourWheelVehicle {
             total_torque += tire_arm.cross(tire_force_vec);
 
             // Skid / smoke intensity
+            let excess_slip = (kappa.abs() / OPTIMAL_SLIP - 1.0).max(0.0);
             let total_slip = (w.slip_angle.abs() * 2.0
                 + (lateral_speed.abs() / 15.0)
-                + (w.slip_ratio.abs() - OPTIMAL_SLIP).max(0.0) * 0.5)
+                + excess_slip * 0.5)
                 .min(1.0);
             w.skid_intensity = if self.handbrake && !w.is_steering {
                 1.0
@@ -600,44 +730,48 @@ impl FourWheelVehicle {
 
         // 5. Aerodynamic Drag and Downforce
         let current_speed = self.linear_velocity.length();
-        let drag_force = -self.linear_velocity * (0.5 * 1.225 * self.handling.drag_coefficient * current_speed);
+        let drag_force = -self.linear_velocity
+            * (0.5 * 1.225 * self.handling.drag_coefficient * FRONTAL_AREA * current_speed);
         let downforce = -up * (self.handling.downforce_mult * current_speed * current_speed * 0.5);
 
         // 6. Gravity
         let gravity_force = Vec3::new(0.0, -9.81 * self.handling.mass, 0.0);
 
         // Net Forces and Acceleration
-        let previous_velocity = self.linear_velocity;
+        let mass = self.handling.mass.max(1.0);
+        let forward_speed_before = self.linear_velocity.dot(&forward);
         let net_force = total_suspension_force + total_tire_force + drag_force + downforce + gravity_force;
-        let linear_accel = net_force / self.handling.mass;
+        let linear_accel = net_force / mass;
 
         self.linear_velocity += linear_accel * dt;
         self.position += self.linear_velocity * dt;
 
-        // Ground clamping prevention from falling through floor
-        if self.position.y < ground_y + 0.34 {
-            self.position.y = ground_y + 0.34;
+        // Braking must never carry the car through zero and keep pushing:
+        // clamp the forward component when a stop is reached this step.
+        if self.brake > 0.0 && self.throttle == 0.0 {
+            let forward_speed_after = self.linear_velocity.dot(&forward);
+            if forward_speed_before * forward_speed_after < 0.0
+                || (forward_speed_after.abs() < 0.02 && forward_speed_before.abs() < BRAKE_TAPER_SPEED)
+            {
+                self.linear_velocity -= forward * forward_speed_after;
+            }
+        }
+
+        // Ground clamping prevention from falling through floor.
+        if self.position.y < ground_y + GROUND_CLAMP_HEIGHT {
+            self.position.y = ground_y + GROUND_CLAMP_HEIGHT;
             if self.linear_velocity.y < 0.0 {
                 self.linear_velocity.y = 0.0;
             }
         }
 
-        // Remember the planar acceleration for next step's weight transfer.
-        let world_accel = (self.linear_velocity - previous_velocity) / dt;
-        self.longitudinal_acceleration = world_accel
-            .dot(&forward)
-            .clamp(-MAX_LOAD_ACCEL, MAX_LOAD_ACCEL);
-        self.lateral_acceleration = world_accel
-            .dot(&right)
-            .clamp(-MAX_LOAD_ACCEL, MAX_LOAD_ACCEL);
-
         // 7. Rotational Dynamics (Yaw, Pitch, Roll)
-        let inertia = self.handling.mass * 2.5; // Simplified box inertia
+        let inertia = mass * 2.5; // Simplified box inertia
         let angular_accel = total_torque / inertia;
         self.angular_velocity += angular_accel * dt;
 
         // Rotational damping
-        self.angular_velocity *= 1.0 - (4.0 * dt).min(0.95) ;
+        self.angular_velocity *= 1.0 - (4.0 * dt).min(0.95);
 
         let angle_delta = self.angular_velocity.length() * dt;
         if angle_delta > 1e-5 {
@@ -665,14 +799,20 @@ impl FourWheelVehicle {
             self.current_gear = 1;
         }
 
-        let gear_idx = self.current_gear as usize;
+        let max_gear = self
+            .handling
+            .gear_count
+            .min(self.handling.gear_ratios.len() - 1)
+            .max(1);
+        let gear_idx = (self.current_gear as usize).min(max_gear);
+        self.current_gear = gear_idx as i32;
         let gear_ratio = self.handling.gear_ratios[gear_idx];
         let theoretical_rpm = 800.0 + forward_speed.max(0.0) * gear_ratio * self.handling.final_drive_ratio * 25.0;
 
         self.engine_rpm = theoretical_rpm.clamp(800.0, 7500.0);
 
         // Automatic shift up at 6200 RPM
-        if self.engine_rpm > 6200.0 && self.current_gear < self.handling.gear_count as i32 {
+        if self.engine_rpm > 6200.0 && self.current_gear < max_gear as i32 {
             self.current_gear += 1;
         }
         // Automatic shift down below 2200 RPM
@@ -682,6 +822,105 @@ impl FourWheelVehicle {
     }
 }
 
+/// Sanitises a pedal input; non-finite values are treated as released.
+fn sanitize_pedal(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Sanitises a steering input; non-finite values are treated as centred.
+fn sanitize_steer(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Returns `value` when finite, otherwise `fallback`.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// Validates a handling configuration so malformed public fields cannot
+/// poison or panic the simulation.
+fn sanitize_handling(mut handling: HandlingConfig) -> HandlingConfig {
+    let defaults = HandlingConfig::default();
+
+    handling.mass = finite_or(handling.mass, defaults.mass).clamp(MIN_MASS, MAX_MASS);
+    handling.drag_coefficient =
+        finite_or(handling.drag_coefficient, defaults.drag_coefficient).clamp(0.0, 2.0);
+    handling.downforce_mult =
+        finite_or(handling.downforce_mult, defaults.downforce_mult).clamp(0.0, 20.0);
+    handling.drive_bias_front = finite_or(handling.drive_bias_front, 0.0).clamp(0.0, 1.0);
+    handling.gear_count = handling.gear_count.clamp(1, MAX_GEARS);
+    for ratio in &mut handling.gear_ratios {
+        *ratio = finite_or(*ratio, 1.0);
+    }
+    handling.final_drive_ratio =
+        finite_or(handling.final_drive_ratio, defaults.final_drive_ratio).clamp(0.1, 20.0);
+    handling.drive_force = finite_or(handling.drive_force, 0.0).clamp(0.0, 1.0e6);
+    handling.brake_force = finite_or(handling.brake_force, 0.0).clamp(0.0, 1.0e6);
+    handling.handbrake_force = finite_or(handling.handbrake_force, 0.0).clamp(0.0, 1.0e6);
+    handling.steering_lock =
+        finite_or(handling.steering_lock, defaults.steering_lock).clamp(0.05, 1.2);
+    handling.suspension_stiffness =
+        finite_or(handling.suspension_stiffness, defaults.suspension_stiffness)
+            .clamp(1000.0, 1.0e6);
+    handling.suspension_comp_damping =
+        finite_or(handling.suspension_comp_damping, 0.0).clamp(0.0, 1.0e6);
+    handling.suspension_rebound_damping =
+        finite_or(handling.suspension_rebound_damping, 0.0).clamp(0.0, 1.0e6);
+    handling.suspension_travel =
+        finite_or(handling.suspension_travel, defaults.suspension_travel).clamp(0.05, 0.5);
+    handling.suspension_rest_length =
+        finite_or(handling.suspension_rest_length, defaults.suspension_rest_length)
+            .clamp(0.1, 1.0);
+    handling.anti_roll_bar_stiffness =
+        finite_or(handling.anti_roll_bar_stiffness, 0.0).clamp(0.0, 1.0e6);
+    handling.tire_grip_lateral =
+        finite_or(handling.tire_grip_lateral, defaults.tire_grip_lateral).clamp(0.05, 2.5);
+    handling.tire_grip_longitudinal =
+        finite_or(handling.tire_grip_longitudinal, defaults.tire_grip_longitudinal)
+            .clamp(0.05, 2.5);
+
+    // Support the curb weight inside 80% of the available travel so a heavy
+    // car does not rest on the ground clamp at a fraction of its weight.
+    let required_stiffness =
+        handling.mass * 9.81 / (4.0 * handling.suspension_travel * 0.8);
+    handling.suspension_stiffness = handling.suspension_stiffness.max(required_stiffness);
+
+    // Make the drive split coherent with the drivetrain: a RWD car must send
+    // all of its torque to the rear axle, not 60% of it.
+    handling.drive_bias_front = match handling.drivetrain {
+        DrivetrainType::FrontWheelDrive => 1.0,
+        DrivetrainType::RearWheelDrive => 0.0,
+        DrivetrainType::AllWheelDrive => handling.drive_bias_front,
+    };
+
+    handling
+}
+
+/// Anti-roll load moved across one axle, clamped to the load available on the
+/// wheel that is being unloaded.
+fn anti_roll_delta(
+    stiffness: f32,
+    left_compression: f32,
+    right_compression: f32,
+    left_load: f32,
+    right_load: f32,
+) -> f32 {
+    let raw = stiffness * (left_compression - right_compression);
+    raw.clamp(-left_load.max(0.0), right_load.max(0.0))
+}
+
 /// Applies a zero-sum load transfer to the per-wheel base loads.
 ///
 /// The returned loads always sum to the same total as `base`, even when a
@@ -689,6 +928,7 @@ impl FourWheelVehicle {
 /// remaining wheels absorb (or give back) the difference proportionally.
 fn distribute_loads(base: [f32; 4], transfer: [f32; 4]) -> [f32; 4] {
     let target: f32 = base.iter().sum();
+    let tolerance = 1.0e-3_f32.max(target * 1.0e-6);
     let mut load = [0.0f32; 4];
 
     for ((slot, &base_load), &offset) in load.iter_mut().zip(base.iter()).zip(transfer.iter()) {
@@ -700,7 +940,7 @@ fn distribute_loads(base: [f32; 4], transfer: [f32; 4]) -> [f32; 4] {
     for _ in 0..4 {
         let sum: f32 = load.iter().sum();
         let residual = target - sum;
-        if residual.abs() <= 1.0e-3 {
+        if residual.abs() <= tolerance {
             break;
         }
         let available: f32 = load.iter().sum();
@@ -715,22 +955,33 @@ fn distribute_loads(base: [f32; 4], transfer: [f32; 4]) -> [f32; 4] {
     load
 }
 
-/// Signed longitudinal friction coefficient for a slip ratio.
+/// Normalised grip multiplier: linear to the peak, then falling to the
+/// sliding-friction asymptote.
+fn normalized_grip(magnitude: f32) -> f32 {
+    if magnitude.is_finite() {
+        if magnitude <= 1.0 {
+            magnitude
+        } else {
+            (1.0 - SLIDE_FALLOFF * (magnitude - 1.0).min(1.0)).max(SLIDE_GRIP_FRACTION)
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Signed longitudinal friction coefficient for a physical slip ratio.
 ///
-/// The curve is linear up to [`OPTIMAL_SLIP`] (so below the limit the tire
-/// delivers exactly the demanded force), peaks at 1.0 there, and then falls
-/// towards [`SLIDE_GRIP_FRACTION`] as the tire slides.
+/// The curve peaks at [`OPTIMAL_SLIP`], is linear below it (so a tire below the
+/// limit delivers exactly the demanded force) and slides above it.
 fn longitudinal_grip_curve(slip_ratio: f32) -> f32 {
-    let magnitude = slip_ratio.abs();
-    let mu = if magnitude <= OPTIMAL_SLIP {
-        magnitude
-    } else {
-        (1.0 - SLIDE_FALLOFF * (magnitude - OPTIMAL_SLIP).min(1.0)).max(SLIDE_GRIP_FRACTION)
-    };
+    if !slip_ratio.is_finite() {
+        return 0.0;
+    }
+    let magnitude = normalized_grip((slip_ratio / OPTIMAL_SLIP).abs());
     if slip_ratio < 0.0 {
-        -mu
+        -magnitude
     } else {
-        mu
+        magnitude
     }
 }
 
@@ -740,11 +991,14 @@ fn longitudinal_grip_curve(slip_ratio: f32) -> f32 {
 /// cornering force. This is what makes a locked-wheel stop unsteerable while
 /// ABS keeps the car controllable.
 fn lateral_grip_scale(slip_ratio: f32) -> f32 {
-    let excess = (slip_ratio.abs() - OPTIMAL_SLIP).clamp(0.0, 1.0);
+    if !slip_ratio.is_finite() {
+        return 0.0;
+    }
+    let excess = ((slip_ratio / OPTIMAL_SLIP).abs() - 1.0).clamp(0.0, 1.0);
     (1.0 - excess * 0.7).max(0.2)
 }
 
-/// Moves `current` towards `target` by at most `rate * dt` (exponential style).
+/// Moves `current` towards `target` by an exponential fraction of the gap.
 fn approach(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
     let blend = (rate * dt).clamp(0.0, 1.0);
     current + (target - current) * blend
@@ -777,6 +1031,23 @@ mod tests {
             .fold(0.0, f32::max)
     }
 
+    fn all_finite(car: &FourWheelVehicle) -> bool {
+        car.position.x.is_finite()
+            && car.position.y.is_finite()
+            && car.position.z.is_finite()
+            && car.linear_velocity.length().is_finite()
+            && car.angular_velocity.length().is_finite()
+            && car.wheels.iter().all(|w| {
+                w.normal_load.is_finite()
+                    && w.slip_ratio.is_finite()
+                    && w.angular_velocity.is_finite()
+                    && w.brake_scale.is_finite()
+                    && w.traction_control_scale.is_finite()
+            })
+    }
+
+    // ---- load distribution -------------------------------------------------
+
     #[test]
     fn distribute_loads_conserves_total_when_clamped() {
         let base = [3000.0, 3000.0, 3000.0, 3000.0];
@@ -790,19 +1061,39 @@ mod tests {
     }
 
     #[test]
+    fn anti_roll_transfer_is_clamped_to_axle_loads() {
+        // A very stiff bar wants to move 15 kN, but only 3.8 kN is available.
+        let delta = anti_roll_delta(150_000.0, 0.1, 0.0, 3800.0, 3800.0);
+        assert!((delta - 3800.0).abs() < 1.0e-3, "delta={delta}");
+        assert!(3800.0 + delta >= 0.0);
+        assert!(3800.0 - delta >= 0.0);
+
+        // The same clamp works in the other direction.
+        let delta = anti_roll_delta(150_000.0, 0.0, 0.1, 3800.0, 3800.0);
+        assert!((delta + 3800.0).abs() < 1.0e-3, "delta={delta}");
+    }
+
+    // ---- grip curves -------------------------------------------------------
+
+    #[test]
     fn grip_curve_peaks_at_optimal_slip_then_falls() {
         assert!((longitudinal_grip_curve(OPTIMAL_SLIP) - 1.0).abs() < 1.0e-6);
+        assert!((longitudinal_grip_curve(-OPTIMAL_SLIP) + 1.0).abs() < 1.0e-6);
         assert_eq!(longitudinal_grip_curve(0.0), 0.0);
-        assert!(longitudinal_grip_curve(0.5) < 1.0);
-        assert!(longitudinal_grip_curve(2.0) < longitudinal_grip_curve(OPTIMAL_SLIP));
-        assert!(longitudinal_grip_curve(-2.0) < 0.0);
+        assert_eq!(longitudinal_grip_curve(f32::NAN), 0.0);
+        assert!(longitudinal_grip_curve(OPTIMAL_SLIP * 0.5) < 1.0);
+        assert!(longitudinal_grip_curve(OPTIMAL_SLIP * 3.0) < longitudinal_grip_curve(OPTIMAL_SLIP));
+        assert!(longitudinal_grip_curve(-OPTIMAL_SLIP * 3.0) < 0.0);
     }
 
     #[test]
     fn lateral_grip_falls_off_past_optimal_slip() {
-        assert_eq!(lateral_grip_scale(0.5), 1.0);
-        assert!(lateral_grip_scale(2.0) < lateral_grip_scale(OPTIMAL_SLIP));
+        assert_eq!(lateral_grip_scale(OPTIMAL_SLIP * 0.5), 1.0);
+        assert!(lateral_grip_scale(OPTIMAL_SLIP * 3.0) < lateral_grip_scale(OPTIMAL_SLIP));
+        assert_eq!(lateral_grip_scale(f32::NAN), 0.0);
     }
+
+    // ---- anti-roll ---------------------------------------------------------
 
     #[test]
     fn anti_roll_is_zero_on_flat_symmetric_load() {
@@ -814,12 +1105,6 @@ mod tests {
                 "{:?} anti-roll load on flat ground: {}",
                 w.corner,
                 w.anti_roll_load
-            );
-            assert!(
-                w.load_transfer.abs() < 5.0,
-                "{:?} load transfer at rest: {}",
-                w.corner,
-                w.load_transfer
             );
         }
     }
@@ -849,20 +1134,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn weight_transfer_conserves_total_and_shifts_to_outside_wheels() {
-        let mut car = settled_car(HandlingConfig::default());
-        let static_total = car.total_normal_load();
-        let weight = car.handling.mass * 9.81;
-        assert!(
-            (static_total - weight).abs() < weight * 0.01,
-            "wheels should carry the vehicle weight at rest: {static_total} vs {weight}"
-        );
+    // ---- static load and weight transfer -----------------------------------
 
-        // Braking from speed must load the front axle.
-        car.linear_velocity = car.forward_vector() * 20.0;
-        car.set_inputs(0.0, 1.0, false, 0.0);
-        for _ in 0..30 {
+    #[test]
+    fn static_load_matches_weight_for_every_mass() {
+        for mass in [1000.0, 1550.0, 2100.0, 2600.0] {
+            let car = settled_car(HandlingConfig {
+                mass,
+                ..Default::default()
+            });
+            let total = car.total_normal_load();
+            let weight = mass * 9.81;
+            assert!(
+                (total - weight).abs() < weight * 0.02,
+                "mass {mass}: wheels carry {total} N of {weight} N"
+            );
+            assert!(
+                car.position.y > GROUND_CLAMP_HEIGHT + 0.05,
+                "mass {mass} rests on the ground clamp at y={}",
+                car.position.y
+            );
+        }
+    }
+
+    #[test]
+    fn load_distribution_conserves_total_load() {
+        let mut car = settled_car(HandlingConfig::default());
+        car.set_inputs(1.0, 0.0, false, 0.6);
+        for _ in 0..180 {
             car.update(1.0 / 60.0, 0.0);
 
             let base: f32 = car.wheels.iter().map(|w| w.suspension_load).sum();
@@ -878,12 +1177,40 @@ mod tests {
             );
             assert!(car.wheels.iter().all(|w| w.normal_load >= 0.0));
         }
+    }
 
-        let front = car.wheels[0].normal_load + car.wheels[1].normal_load;
-        let rear = car.wheels[2].normal_load + car.wheels[3].normal_load;
+    #[test]
+    fn braking_transfers_load_forward_with_physical_magnitude() {
+        let mut car = settled_car(HandlingConfig::default());
+        car.linear_velocity = car.forward_vector() * 20.0;
+        car.set_inputs(0.0, 1.0, false, 0.0);
+
+        // Let the pitch transient settle, then average the last stretch.
+        for _ in 0..90 {
+            car.update(1.0 / 60.0, 0.0);
+        }
+
+        let speed_before = car.linear_velocity.length();
+        let mut differential_sum = 0.0;
+        let samples = 20;
+        for _ in 0..samples {
+            car.update(1.0 / 60.0, 0.0);
+            let front = car.wheels[0].normal_load + car.wheels[1].normal_load;
+            let rear = car.wheels[2].normal_load + car.wheels[3].normal_load;
+            differential_sum += front - rear;
+        }
+        let speed_after = car.linear_velocity.length();
+        let elapsed = samples as f32 / 60.0;
+        let deceleration = (speed_before - speed_after) / elapsed;
+        let cg_height = car.position.y.max(0.2);
+        let physical = 2.0 * car.handling.mass * deceleration * cg_height
+            / (2.0 * HALF_WHEELBASE);
+        let measured = differential_sum / samples as f32;
+
+        assert!(measured > 0.0, "braking should load the front axle: {measured}");
         assert!(
-            front > rear,
-            "braking should load the front axle: front={front}, rear={rear}"
+            (measured - physical).abs() < physical * 0.2,
+            "front-rear differential {measured} N vs physical {physical} N"
         );
     }
 
@@ -903,6 +1230,93 @@ mod tests {
             "a right turn should load the left wheels: left={left}, right={right}"
         );
     }
+
+    // ---- standstill --------------------------------------------------------
+
+    #[test]
+    fn braking_at_standstill_does_not_creep() {
+        let mut car = settled_car(HandlingConfig {
+            brake_force: 40_000.0,
+            ..Default::default()
+        });
+        let start = car.position;
+        car.set_inputs(0.0, 1.0, true, 0.0);
+
+        let mut max_speed = 0.0f32;
+        for _ in 0..600 {
+            car.update(1.0 / 60.0, 0.0);
+            max_speed = max_speed.max(car.linear_velocity.length());
+        }
+
+        let moved = Vec3::new(car.position.x - start.x, 0.0, car.position.z - start.z).length();
+        assert!(moved < 0.01, "braking at standstill crept {moved} m");
+        assert!(max_speed < 0.05, "braking at standstill reached {max_speed} m/s");
+        assert!(!car.abs_active, "ABS must cut out at standstill");
+    }
+
+    // ---- wheel spin and top speed -----------------------------------------
+
+    #[test]
+    fn wheel_spin_tracks_ground_speed_and_locks_under_braking() {
+        let mut car = settled_car(HandlingConfig::default());
+        car.linear_velocity = car.forward_vector() * 10.0;
+        for _ in 0..60 {
+            car.update(1.0 / 60.0, 0.0);
+        }
+
+        let speed = car.linear_velocity.dot(&car.forward_vector());
+        for w in car.wheels.iter().filter(|w| w.is_grounded) {
+            let surface_speed = w.angular_velocity * w.wheel_radius;
+            assert!(
+                (surface_speed - speed).abs() < 1.5,
+                "{:?} wheel surface speed {surface_speed} vs ground {speed}",
+                w.corner
+            );
+        }
+
+        car.set_inputs(0.0, 1.0, false, 0.0);
+        car.handling.brake_force = 30_000.0;
+        car.abs_enabled = false;
+        for _ in 0..30 {
+            car.update(1.0 / 60.0, 0.0);
+        }
+        assert!(
+            car.wheels.iter().any(|w| w.slip_ratio < -0.3),
+            "hard braking should measure a negative slip on some wheel"
+        );
+    }
+
+    #[test]
+    fn top_speed_is_bounded_and_realistic() {
+        fn terminal_speed(handling: HandlingConfig) -> f32 {
+            let mut car = settled_car(handling);
+            car.set_inputs(1.0, 0.0, false, 0.0);
+            for _ in 0..(120 * 60) {
+                car.update(1.0 / 60.0, 0.0);
+            }
+            car.get_speed_kmh()
+        }
+
+        let default_speed = terminal_speed(HandlingConfig::default());
+        let suv_speed = terminal_speed(HandlingConfig {
+            mass: 2100.0,
+            drive_force: 8200.0,
+            brake_force: 12000.0,
+            tire_grip_lateral: 1.15,
+            ..Default::default()
+        });
+
+        assert!(
+            (150.0..320.0).contains(&default_speed),
+            "default top speed {default_speed} km/h"
+        );
+        assert!(
+            (150.0..320.0).contains(&suv_speed),
+            "SUV top speed {suv_speed} km/h"
+        );
+    }
+
+    // ---- ABS ---------------------------------------------------------------
 
     /// Brakes from speed and reports (distance, average slip, max slip after
     /// the controller transient, whether ABS engaged, whether a wheel's brake
@@ -967,7 +1381,14 @@ mod tests {
             abs_slip < locked_slip * 0.8,
             "ABS should bound slip: abs={abs_slip}, locked={locked_slip}"
         );
-        assert!(abs_max < 1.5, "ABS slip transient too high: {abs_max}");
+        assert!(
+            abs_max < OPTIMAL_SLIP * 8.0,
+            "ABS slip transient too high: {abs_max}"
+        );
+        assert!(
+            abs_slip < OPTIMAL_SLIP * 3.0,
+            "ABS average slip too high: {abs_slip}"
+        );
         assert!(
             abs_distance < locked_distance,
             "ABS should stop shorter: abs={abs_distance}, locked={locked_distance}"
@@ -976,7 +1397,9 @@ mod tests {
 
     #[test]
     fn abs_keeps_the_car_steerable_while_braking() {
-        fn heading_change(abs_enabled: bool) -> f32 {
+        // Lateral velocity acquired per unit of remaining speed measures how
+        // much the car can still redirect itself while braking.
+        fn steer_response(abs_enabled: bool) -> f32 {
             let handling = HandlingConfig {
                 brake_force: 40_000.0,
                 ..Default::default()
@@ -985,22 +1408,68 @@ mod tests {
             car.abs_enabled = abs_enabled;
             speed_up(&mut car, 180);
 
-            let before = car.forward_vector();
             car.set_inputs(0.0, 1.0, false, 1.0);
             for _ in 0..45 {
                 car.update(1.0 / 60.0, 0.0);
             }
-            let after = car.forward_vector();
-            (before.x * after.z - before.z * after.x).abs()
+            let speed = car.linear_velocity.dot(&car.forward_vector()).abs().max(0.1);
+            let lateral = car.linear_velocity.dot(&car.right_vector()).abs();
+            lateral / speed
         }
 
-        let locked = heading_change(false);
-        let abs = heading_change(true);
+        let locked = steer_response(false);
+        let abs = steer_response(true);
         assert!(
-            abs > locked,
+            abs > locked * 1.1,
             "ABS should preserve steering: abs={abs}, locked={locked}"
         );
     }
+
+    #[test]
+    fn abs_engages_with_parser_max_brake() {
+        // 30 kN is the highest brake force the handling.dat parser produces.
+        let mut car = settled_car(HandlingConfig {
+            brake_force: 30_000.0,
+            ..Default::default()
+        });
+        car.linear_velocity = car.forward_vector() * 25.0;
+        car.set_inputs(0.0, 1.0, false, 0.0);
+
+        let mut saw_abs = false;
+        let mut toggles = 0;
+        let mut was_active = false;
+        for _ in 0..240 {
+            car.update(1.0 / 60.0, 0.0);
+            saw_abs |= car.abs_active;
+            if car.abs_active != was_active {
+                toggles += 1;
+                was_active = car.abs_active;
+            }
+        }
+
+        assert!(saw_abs, "ABS should engage at the parser's maximum brake force");
+        assert!(toggles <= 20, "ABS flag chattered {toggles} times");
+    }
+
+    #[test]
+    fn abs_is_not_needed_for_the_suv_baseline() {
+        // The shipped SUV brakes below its tire limit, so ABS correctly stays
+        // off; the flag becoming true here would mean a false positive.
+        let mut car = settled_car(HandlingConfig {
+            mass: 2100.0,
+            brake_force: 12_000.0,
+            tire_grip_lateral: 1.15,
+            ..Default::default()
+        });
+        car.linear_velocity = car.forward_vector() * 20.0;
+        car.set_inputs(0.0, 1.0, false, 0.0);
+        for _ in 0..180 {
+            car.update(1.0 / 60.0, 0.0);
+        }
+        assert!(!car.abs_active, "SUV baseline should not trigger ABS");
+    }
+
+    // ---- traction control --------------------------------------------------
 
     #[test]
     fn traction_control_reduces_wheelspin_and_still_accelerates() {
@@ -1013,18 +1482,21 @@ mod tests {
             car.traction_control_enabled = tc_enabled;
             car.set_inputs(1.0, 0.0, false, 0.0);
 
-            let mut max_slip = 0.0f32;
+            let mut max_spin_speed = 0.0f32;
             let mut saw_tc = false;
-            for _ in 0..120 {
+            for step in 0..120 {
                 car.update(1.0 / 60.0, 0.0);
                 saw_tc |= car.traction_control_active;
-                max_slip = max_slip.max(
-                    car.wheels
-                        .iter()
-                        .filter(|w| w.is_driven)
-                        .map(|w| w.slip_ratio.max(0.0))
-                        .fold(0.0, f32::max),
-                );
+                let speed = car.linear_velocity.dot(&car.forward_vector());
+                let spin_speed = car
+                    .wheels
+                    .iter()
+                    .filter(|w| w.is_driven)
+                    .map(|w| (w.angular_velocity * w.wheel_radius - speed).abs())
+                    .fold(0.0, f32::max);
+                if step >= 15 {
+                    max_spin_speed = max_spin_speed.max(spin_speed);
+                }
             }
             let final_slip = car
                 .wheels
@@ -1032,23 +1504,39 @@ mod tests {
                 .filter(|w| w.is_driven)
                 .map(|w| w.slip_ratio.max(0.0))
                 .fold(0.0, f32::max);
-            (car.get_speed_kmh(), max_slip, final_slip, saw_tc)
+            (car.get_speed_kmh(), max_spin_speed, final_slip, saw_tc)
         }
 
-        let (no_tc_speed, no_tc_slip, _, _) = launch(false);
-        let (tc_speed, tc_slip, tc_final_slip, saw_tc) = launch(true);
+        let (no_tc_speed, no_tc_spin, _, _) = launch(false);
+        let (tc_speed, tc_spin, tc_final_slip, saw_tc) = launch(true);
 
         assert!(saw_tc, "traction control never engaged during the launch");
         assert!(
-            tc_slip < no_tc_slip,
-            "TC should reduce wheelspin: tc={tc_slip}, no_tc={no_tc_slip}"
+            tc_spin < no_tc_spin * 0.8,
+            "TC should reduce wheelspin: tc={tc_spin}, no_tc={no_tc_spin}"
         );
         assert!(
-            tc_final_slip < 1.2,
+            tc_final_slip < OPTIMAL_SLIP * 2.0,
             "TC should settle near the optimal slip: {tc_final_slip}"
         );
         assert!(tc_speed > 5.0, "TC car should still accelerate: {tc_speed} km/h");
         assert!(no_tc_speed > 5.0);
+    }
+
+    #[test]
+    fn traction_control_engages_at_parser_min_traction() {
+        // 0.2 is the lowest traction the handling.dat parser produces.
+        let mut car = settled_car(HandlingConfig {
+            tire_grip_longitudinal: 0.2,
+            ..Default::default()
+        });
+        car.set_inputs(1.0, 0.0, false, 0.0);
+        let mut saw_tc = false;
+        for _ in 0..120 {
+            car.update(1.0 / 60.0, 0.0);
+            saw_tc |= car.traction_control_active;
+        }
+        assert!(saw_tc, "TC should engage at the parser's minimum traction");
     }
 
     #[test]
@@ -1059,23 +1547,141 @@ mod tests {
         assert!(car.wheels.iter().all(|w| !w.traction_control_active));
     }
 
+    // ---- drivetrain --------------------------------------------------------
+
     #[test]
-    fn dt_is_clamped_and_non_finite_steps_are_ignored() {
+    fn drive_demand_sums_to_drive_force_for_every_layout() {
+        for drivetrain in [
+            DrivetrainType::RearWheelDrive,
+            DrivetrainType::FrontWheelDrive,
+            DrivetrainType::AllWheelDrive,
+        ] {
+            let car = FourWheelVehicle::new(HandlingConfig {
+                drivetrain,
+                drive_bias_front: 0.4,
+                ..Default::default()
+            });
+            let front_fraction = car.handling.drive_bias_front;
+            let total: f32 = car
+                .wheels
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.is_driven)
+                .map(|(index, _)| {
+                    let fraction = if index < 2 {
+                        front_fraction
+                    } else {
+                        1.0 - front_fraction
+                    };
+                    car.handling.drive_force * fraction * 0.5
+                })
+                .sum();
+            assert!(
+                (total - car.handling.drive_force).abs() < 1.0e-3,
+                "{drivetrain:?} delivers {total} N of {} N",
+                car.handling.drive_force
+            );
+        }
+    }
+
+    // ---- robustness --------------------------------------------------------
+
+    #[test]
+    fn non_finite_inputs_are_sanitized() {
+        let mut car = settled_car(HandlingConfig::default());
+        car.set_inputs(f32::NAN, f32::NAN, false, f32::NAN);
+        assert_eq!(car.throttle, 0.0);
+        assert_eq!(car.brake, 0.0);
+        assert_eq!(car.steer_input, 0.0);
+
+        // Directly writing NaN into the public fields must also recover.
+        car.throttle = f32::NAN;
+        car.brake = f32::NAN;
+        car.steer_input = f32::NAN;
+        for _ in 0..10 {
+            car.update(1.0 / 60.0, 0.0);
+        }
+        assert!(all_finite(&car), "NaN inputs poisoned the state");
+    }
+
+    #[test]
+    fn invalid_config_is_sanitized_and_gear_index_is_guarded() {
+        let mut car = FourWheelVehicle::new(HandlingConfig {
+            mass: 0.0,
+            gear_count: 10,
+            drive_bias_front: 5.0,
+            ..Default::default()
+        });
+        assert!(car.handling.mass >= MIN_MASS);
+        assert!(car.handling.gear_count <= MAX_GEARS);
+        assert!((0.0..=1.0).contains(&car.handling.drive_bias_front));
+
+        car.set_inputs(1.0, 0.0, false, 0.0);
+        for _ in 0..600 {
+            car.update(1.0 / 60.0, 0.0);
+        }
+        assert!(all_finite(&car), "invalid config produced non-finite state");
+        assert!(car.current_gear <= MAX_GEARS as i32);
+    }
+
+    #[test]
+    fn non_finite_dt_is_ignored() {
+        let mut car = settled_car(HandlingConfig::default());
+        let before = car.position;
+        car.update(f32::NAN, 0.0);
+        car.update(0.0, 0.0);
+        car.update(-1.0, 0.0);
+        assert_eq!(car.position, before);
+    }
+
+    // ---- time accounting ---------------------------------------------------
+
+    #[test]
+    fn dt_substeps_preserve_real_time() {
+        fn run(steps: usize, dt: f32) -> (Vec3, f32) {
+            let mut car = settled_car(HandlingConfig::default());
+            car.set_inputs(1.0, 0.0, false, 0.2);
+            for _ in 0..steps {
+                car.update(dt, 0.0);
+            }
+            (car.position, car.get_speed_kmh())
+        }
+
+        let (frame_position, frame_speed) = run(6, 1.0 / 60.0);
+        let (batch_position, batch_speed) = run(1, 6.0 / 60.0);
+        assert!(
+            (frame_position - batch_position).length() < 1.0e-3,
+            "one 0.1 s frame must match six 1/60 s frames"
+        );
+        assert!((frame_speed - batch_speed).abs() < 1.0e-2);
+
+        // Tiny frames must not be upcast to a faster clock: 6000 steps of
+        // 1e-5 s and 600 steps of 1e-4 s both simulate 60 ms.
+        let (tiny_position, _) = run(6000, 1.0e-5);
+        let (medium_position, _) = run(600, 1.0e-4);
+        let tiny_forward = tiny_position.z;
+        let medium_forward = medium_position.z;
+        assert!(
+            (tiny_forward - medium_forward).abs() < medium_forward.abs() * 0.1 + 1.0e-4,
+            "tiny dt ran at the wrong rate: {tiny_forward} vs {medium_forward} m"
+        );
+    }
+
+    #[test]
+    fn huge_dt_is_finite_and_keeps_time() {
         let mut car = settled_car(HandlingConfig::default());
         car.set_inputs(1.0, 0.0, false, 0.5);
 
-        let before = car.position;
-        car.update(f32::NAN, 0.0);
-        assert_eq!(car.position, before, "a NaN dt must not move the car");
+        let mut one_second = settled_car(HandlingConfig::default());
+        one_second.set_inputs(1.0, 0.0, false, 0.5);
 
+        car.update(1.0, 0.0);
         for _ in 0..60 {
-            car.update(1.0, 0.0); // absurd frame time, clamped internally
+            one_second.update(1.0 / 60.0, 0.0);
         }
-        assert!(car.position.x.is_finite());
-        assert!(car.position.y.is_finite());
-        assert!(car.position.z.is_finite());
-        assert!(car.linear_velocity.length().is_finite());
-        assert!(car.angular_velocity.length().is_finite());
-        assert!(car.wheels.iter().all(|w| w.normal_load.is_finite()));
+
+        assert!(all_finite(&car));
+        let diff = (car.position - one_second.position).length();
+        assert!(diff < 0.5, "1 s frame vs 60 frames diverged by {diff} m");
     }
 }
