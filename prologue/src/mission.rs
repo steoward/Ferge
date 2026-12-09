@@ -543,6 +543,24 @@ impl Mission {
         self.update_companions(scaled, level, events);
         self.update_cops(scaled, level, events);
         self.check_death(events);
+
+        // Headlights follow the time of day: on at dusk and for the night
+        // chase/finale, off in the flat daylight street scenes.
+        let headlights = self.headlights_on();
+        self.car.headlights_on = headlights;
+        for car in &mut self.police_cars {
+            car.headlights_on = headlights;
+        }
+        for pursuit in &mut self.pursuits {
+            pursuit.car.headlights_on = headlights;
+        }
+    }
+
+    /// Whether vehicles should run their headlights: dusk exterior scenes and
+    /// the getaway/train finale, which play as night chases.
+    fn headlights_on(&self) -> bool {
+        matches!(self.env_for_player(), crate::render::Env::BlizzardDusk)
+            || matches!(self.stage, Stage::Getaway | Stage::TrainCrossing)
     }
 
     // -- Stage implementations --------------------------------------------

@@ -242,6 +242,7 @@ impl AssetLibrary {
             ("hostage", &["hostage"]),
             ("rancherxl", &["rancherxl"]),
             ("policeold1", &["policeold1"]),
+            ("policeold2", &["policeold2"]),
             ("carbine", &["carbine_rifle", "carbine"]),
             ("pistol", &["combat_pistol", "pistol"]),
             ("vault_door", &["bank_vault_door", "vault_door"]),
@@ -816,7 +817,7 @@ impl AssetLibrary {
                 1.72,
             ),
             "rancherxl" => (geom::build_fallback_suv(Vec4::new(0.72, 0.70, 0.66, 1.0)), Vec4::ONE, 1.9),
-            "policeold1" => (level::build_police_car_mesh(), Vec4::ONE, 1.5),
+            "policeold1" | "policeold2" => (level::build_police_car_mesh(), Vec4::ONE, 1.5),
             "train" => (level::build_train_mesh(), Vec4::ONE, 4.0),
             "road_gate" => (level::build_road_gate_mesh(), Vec4::ONE, 6.0),
             "cash_pile" => {
@@ -865,7 +866,7 @@ impl AssetLibrary {
         let _ = tint;
         let mut bounds_max = Vec3::new(0.6, h, 0.6);
         let mut bounds_min = Vec3::new(-0.6, 0.0, -0.6);
-        if matches!(name, "rancherxl" | "policeold1" | "train" | "road_gate" | "bank_building") {
+        if matches!(name, "rancherxl" | "policeold1" | "policeold2" | "train" | "road_gate" | "bank_building") {
             bounds_min = Vec3::new(-2.4, 0.0, -14.0);
             bounds_max = Vec3::new(2.4, h, 14.0);
         }
@@ -1012,6 +1013,61 @@ impl AssetLibrary {
 
     pub fn texture(&self, name: &str) -> Option<&TextureAsset> {
         self.textures.get(name)
+    }
+
+    // -- water ------------------------------------------------------------
+
+    /// Tileable procedural water normal map, generated in code so the water
+    /// pass needs no binary asset.
+    ///
+    /// The height field is a sum of integer-frequency directional sines, which
+    /// repeats exactly every `size` texels. The returned tangent-space normals
+    /// point mostly along +B (up out of the water) with the red/green channels
+    /// carrying the horizontal slope. `strength` scales the slope.
+    pub fn water_normal_texture(size: u32, strength: f32) -> TextureRgba {
+        let size = size.max(2);
+        // (amplitude, cycles along u, cycles along v, phase). The amplitudes
+        // are tuned so a strength of 1.0 stays a believable ripple instead of
+        // an extreme facet.
+        const WAVES: [(f32, f32, f32, f32); 4] = [
+            (0.035, 2.0, 1.0, 0.0),
+            (0.020, 3.0, -2.0, 1.3),
+            (0.011, 5.0, 3.0, 2.6),
+            (0.006, -7.0, 4.0, 4.1),
+        ];
+        let tau = std::f32::consts::TAU;
+        let encode = |component: f32| -> u8 {
+            ((component * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+
+        let mut tex = TextureRgba::new(size, size);
+        for y in 0..size {
+            let v = y as f32 / size as f32;
+            for x in 0..size {
+                let u = x as f32 / size as f32;
+                let mut slope_u = 0.0;
+                let mut slope_v = 0.0;
+                for (amplitude, cycles_u, cycles_v, phase) in WAVES {
+                    let angle = tau * (cycles_u * u + cycles_v * v) + phase;
+                    let derivative = amplitude * angle.cos() * tau;
+                    slope_u += derivative * cycles_u;
+                    slope_v += derivative * cycles_v;
+                }
+                let normal =
+                    Vec3::new(-slope_u * strength, -slope_v * strength, 1.0).normalize();
+                tex.set_pixel(
+                    x,
+                    y,
+                    [
+                        encode(normal.x),
+                        encode(normal.y),
+                        encode(normal.z),
+                        255,
+                    ],
+                );
+            }
+        }
+        tex
     }
 
     /// Uploads every texture and records the GL handle.
@@ -1336,5 +1392,47 @@ mod tests {
         assert!(!library.gta_character_loaded());
         assert_eq!(library.gta_components, 0);
         assert!(library.gta_materials.is_empty());
+    }
+
+    #[test]
+    fn water_normal_texture_is_tileable_and_up_facing() {
+        let size = 128;
+        let tex = AssetLibrary::water_normal_texture(size, 0.6);
+        assert_eq!((tex.width, tex.height), (size, size));
+        assert_eq!(tex.data.len(), (size * size * 4) as usize);
+
+        let mut blue_sum = 0u64;
+        let mut distinct = std::collections::HashSet::new();
+        for pixel in tex.data.chunks_exact(4) {
+            assert_eq!(pixel[3], 255, "normal map must be opaque");
+            blue_sum += pixel[2] as u64;
+            distinct.insert([pixel[0], pixel[1], pixel[2]]);
+        }
+        let average_blue = blue_sum as f32 / (size * size) as f32;
+        assert!(
+            average_blue > 200.0,
+            "normals should point mostly up, average blue = {average_blue}"
+        );
+        assert!(distinct.len() > 64, "normal map is too uniform");
+
+        // Integer wave numbers make the field periodic: the last column is one
+        // texel away from wrapping onto the first, so they must nearly match.
+        for y in 0..size {
+            let left = tex.get_pixel(0, y);
+            let right = tex.get_pixel(size - 1, y);
+            for channel in 0..3 {
+                let delta = (left[channel] as i32 - right[channel] as i32).abs();
+                assert!(
+                    delta <= 24,
+                    "column discontinuity at row {y}, channel {channel}: {delta}"
+                );
+            }
+        }
+
+        assert_eq!(
+            tex,
+            AssetLibrary::water_normal_texture(size, 0.6),
+            "generation must be deterministic"
+        );
     }
 }

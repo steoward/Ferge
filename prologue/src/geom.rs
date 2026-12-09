@@ -265,10 +265,16 @@ impl MeshBuf {
     /// Appends another mesh transformed by `mat`, tinted with `tint`.
     pub fn append_transformed(&mut self, src: &MeshBuf, mat: &Mat4, tint: Vec4) {
         let base = self.verts.len() as u32;
+        // The inverse-transpose normal matrix is constant for the whole mesh:
+        // compute it once instead of per vertex.
+        let normal_rows = normal_matrix_rows(mat);
         for v in &src.verts {
             let mut nv = *v;
             nv.position = mat.transform_point(v.position);
-            nv.normal = transform_normal(mat, v.normal);
+            nv.normal = match normal_rows {
+                Some(rows) => apply_normal_rows(rows, v.normal),
+                None => v.normal,
+            };
             nv.color = Vec4::new(
                 v.color.x * tint.x,
                 v.color.y * tint.y,
@@ -298,23 +304,31 @@ fn face_uvs(half: Vec3, normal: Vec3, scale: f32) -> (Vec2, Vec2) {
 /// `ow_math::Mat4` stores a row-major `[f32; 16]` with translation in `m[12..15]`,
 /// matching how it is uploaded to GL (`transpose()` is applied only when needed).
 pub fn transform_normal(mat: &Mat4, n: Vec3) -> Vec3 {
+    match normal_matrix_rows(mat) {
+        Some(rows) => apply_normal_rows(rows, n),
+        None => n,
+    }
+}
+
+/// Cofactor rows of the upper-left 3x3, i.e. the inverse-transpose without the
+/// determinant scale (normals are normalized afterwards). `None` for singular
+/// matrices, where the input normal is kept unchanged.
+fn normal_matrix_rows(mat: &Mat4) -> Option<[Vec3; 3]> {
     let m = &mat.m;
-    // Inverse-transpose of the 3x3 linear part, computed via cofactors.
+    // Columns of the 3x3 are (a, b, c); the inverse-transpose maps n by the
+    // cofactor matrix rows, which is exactly (b x c, c x a, a x b).
     let a = Vec3::new(m[0], m[4], m[8]);
     let b = Vec3::new(m[1], m[5], m[9]);
     let c = Vec3::new(m[2], m[6], m[10]);
-    // Columns of the 3x3 are (a, b, c); the inverse-transpose maps n by the
-    // cofactor matrix rows, which is exactly (b x c, c x a, a x b).
     let det = a.dot(&b.cross(c));
     if det.abs() < 1e-8 {
-        return n;
+        return None;
     }
-    let cof = Vec3::new(
-        b.cross(c).dot(&n),
-        c.cross(a).dot(&n),
-        a.cross(b).dot(&n),
-    );
-    cof.normalize()
+    Some([b.cross(c), c.cross(a), a.cross(b)])
+}
+
+fn apply_normal_rows(rows: [Vec3; 3], n: Vec3) -> Vec3 {
+    Vec3::new(rows[0].dot(&n), rows[1].dot(&n), rows[2].dot(&n)).normalize()
 }
 
 /// Recomputes smooth-ish face normals for a mesh (used after raw vertex edits).
@@ -428,4 +442,104 @@ pub fn build_fallback_suv(body: Vec4) -> MeshBuf {
         );
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Solves `M^T x = n` by Gaussian elimination: the definition of the
+    /// inverse-transpose normal transform, computed without the cofactor
+    /// shortcut used by the implementation.
+    fn solve_inverse_transpose(mat: &Mat4, n: Vec3) -> Vec3 {
+        let rows = [
+            [mat.m[0], mat.m[4], mat.m[8]],
+            [mat.m[1], mat.m[5], mat.m[9]],
+            [mat.m[2], mat.m[6], mat.m[10]],
+        ];
+        let mut a = [[0.0f32; 4]; 3];
+        for (row, target) in a.iter_mut().enumerate() {
+            for (col, value) in target.iter_mut().take(3).enumerate() {
+                *value = rows[col][row];
+            }
+        }
+        a[0][3] = n.x;
+        a[1][3] = n.y;
+        a[2][3] = n.z;
+
+        for col in 0..3 {
+            let pivot = (col..3)
+                .max_by(|&x, &y| {
+                    a[x][col]
+                        .abs()
+                        .partial_cmp(&a[y][col].abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap();
+            a.swap(col, pivot);
+            let pivot_row = a[col];
+            for row_values in a.iter_mut().skip(col + 1) {
+                let factor = row_values[col] / pivot_row[col];
+                for (value, pivot) in row_values[col..4].iter_mut().zip(&pivot_row[col..4]) {
+                    *value -= factor * pivot;
+                }
+            }
+        }
+
+        let mut x = [0.0f32; 3];
+        for row in (0..3).rev() {
+            let mut sum = a[row][3];
+            for (coefficient, value) in a[row][row + 1..3].iter().zip(&x[row + 1..3]) {
+                sum -= coefficient * value;
+            }
+            x[row] = sum / a[row][row];
+        }
+        Vec3::new(x[0], x[1], x[2]).normalize()
+    }
+
+    #[test]
+    fn append_transformed_normals_match_the_inverse_transpose() {
+        // Rotation plus non-uniform scale and translation: the case where the
+        // normal matrix differs from the model matrix.
+        let mat = Mat4::IDENTITY
+            .translate(Vec3::new(3.0, -2.0, 5.0))
+            .rotate(Quat::from_axis_angle(Vec3::UP, 0.7))
+            .scale(Vec3::new(0.5, 2.0, 1.5));
+
+        let normals = [
+            Vec3::UP,
+            Vec3::RIGHT,
+            Vec3::FORWARD,
+            Vec3::new(0.3, -0.8, 0.5).normalize(),
+        ];
+        let mut source = MeshBuf::new();
+        for normal in normals {
+            source
+                .verts
+                .push(Vertex::new(Vec3::new(1.0, 2.0, 3.0)).with_normal(normal));
+        }
+
+        let mut out = MeshBuf::new();
+        out.append_transformed(&source, &mat, Vec4::ONE);
+
+        assert_eq!(out.verts.len(), normals.len());
+        for (i, normal) in normals.iter().enumerate() {
+            let expected = solve_inverse_transpose(&mat, *normal);
+            let actual = out.verts[i].normal;
+            assert!(
+                (expected - actual).length() < 1e-4,
+                "normal {i}: expected {expected:?}, got {actual:?}"
+            );
+            // The public helper keeps the same answer.
+            let direct = transform_normal(&mat, *normal);
+            assert!((direct - actual).length() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn singular_transform_keeps_the_input_normal() {
+        let singular = Mat4::IDENTITY.scale(Vec3::new(1.0, 1.0, 0.0));
+        let normal = Vec3::new(0.2, 0.4, 0.9).normalize();
+        assert_eq!(transform_normal(&singular, normal), normal);
+    }
 }

@@ -18,7 +18,255 @@ use ow_render::{
 };
 
 use crate::geom::MeshBuf;
-use crate::level::{Level, TextureSlot};
+use crate::level::{BoxCollider, Level, TextureSlot};
+
+// ---------------------------------------------------------------------------
+// Material parameters shared by the forward and deferred paths
+// ---------------------------------------------------------------------------
+
+// Both renderers describe the same scene, so they must agree on the surface
+// parameters of each static group. Keep the numbers here instead of inlining
+// them in the two code paths.
+
+const STREET_METALLIC: f32 = 0.02;
+const STREET_ROUGHNESS: f32 = 0.92;
+const BANK_METALLIC: f32 = 0.12;
+const BANK_ROUGHNESS: f32 = 0.70;
+const REALBANK_METALLIC: f32 = 0.10;
+const REALBANK_ROUGHNESS: f32 = 0.70;
+const PROPS_METALLIC: f32 = 0.45;
+const PROPS_ROUGHNESS: f32 = 0.45;
+const ACTOR_METALLIC: f32 = 0.10;
+const ACTOR_ROUGHNESS: f32 = 0.55;
+
+// ---------------------------------------------------------------------------
+// Water surface
+// ---------------------------------------------------------------------------
+
+/// Water sits just above the snow ground (y = -0.02) and below the kerb top,
+/// so the street stays dry while the bank reads as a shallow shore.
+const WATER_LEVEL: f32 = 0.02;
+/// Grid spacing of the water mesh, in metres.
+const WATER_CELL: f32 = 2.0;
+/// Distance from the shore over which the water reaches its full depth shade.
+const WATER_DEPTH_FALLOFF: f32 = 14.0;
+/// Width of the shoreline foam band.
+const WATER_FOAM_WIDTH: f32 = 2.2;
+
+/// The water body: a river along the west side of the escape road that runs
+/// under the railway at the far end.
+fn water_bounds() -> (Vec2, Vec2) {
+    let min = Vec2::new(
+        -(crate::level::ROAD_HALF_WIDTH + 58.0),
+        crate::level::ROAD_END_Z + 12.0,
+    );
+    let max = Vec2::new(-(crate::level::ROAD_HALF_WIDTH + 1.5), -8.0);
+    (min, max)
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Height and normal of the animated water surface at a world point.
+fn water_wave(x: f32, z: f32, time: f32) -> (f32, Vec3) {
+    // (amplitude, cycles per metre along x, along z, angular speed)
+    const WAVES: [(f32, f32, f32, f32); 3] = [
+        (0.055, 0.22, 0.12, 1.4),
+        (0.030, -0.16, 0.31, 2.1),
+        (0.018, 0.42, -0.27, 3.3),
+    ];
+    let mut height = 0.0;
+    let mut slope_x = 0.0;
+    let mut slope_z = 0.0;
+    for (amplitude, kx, kz, speed) in WAVES {
+        let phase = kx * x + kz * z + speed * time;
+        height += amplitude * phase.sin();
+        let derivative = amplitude * phase.cos();
+        slope_x += derivative * kx;
+        slope_z += derivative * kz;
+    }
+    (height, Vec3::new(-slope_x, 1.0, -slope_z).normalize())
+}
+
+/// One water grid vertex before animation.
+#[derive(Clone, Copy, Debug)]
+struct WaterVertexBase {
+    x: f32,
+    z: f32,
+    /// 0 on the shore, 1 in open water: drives colour absorption and opacity.
+    depth: f32,
+    /// Static foam weight from the shoreline and from geometry crossing the
+    /// surface.
+    foam: f32,
+}
+
+/// Animated water plane.
+///
+/// The grid and its shore field are built once per level upload; the vertices
+/// are re-emitted every frame from cheap sine waves, and the wave normal is
+/// combined with a procedural normal map in the PBR pass.
+struct WaterSurface {
+    min: Vec2,
+    max: Vec2,
+    cols: usize,
+    rows: usize,
+    base: Vec<WaterVertexBase>,
+    verts: Vec<Vertex>,
+    indices: Vec<u32>,
+}
+
+impl WaterSurface {
+    fn new(min: Vec2, max: Vec2) -> Self {
+        let cols = (((max.x - min.x) / WATER_CELL).ceil() as usize).max(1);
+        let rows = (((max.y - min.y) / WATER_CELL).ceil() as usize).max(1);
+
+        let mut base = Vec::with_capacity((cols + 1) * (rows + 1));
+        for row in 0..=rows {
+            let z = min.y + (max.y - min.y) * row as f32 / rows as f32;
+            for col in 0..=cols {
+                let x = min.x + (max.x - min.x) * col as f32 / cols as f32;
+                base.push(WaterVertexBase {
+                    x,
+                    z,
+                    depth: 0.0,
+                    foam: 0.0,
+                });
+            }
+        }
+
+        let mut indices = Vec::with_capacity(cols * rows * 6);
+        for row in 0..rows {
+            for col in 0..cols {
+                let a = (row * (cols + 1) + col) as u32;
+                let b = a + 1;
+                let d = a + (cols + 1) as u32;
+                let e = d + 1;
+                // Counter-clockwise seen from above (+Y).
+                indices.extend_from_slice(&[a, d, b, b, d, e]);
+            }
+        }
+
+        Self {
+            min,
+            max,
+            cols,
+            rows,
+            base,
+            verts: Vec::with_capacity((cols + 1) * (rows + 1)),
+            indices,
+        }
+    }
+
+    fn apply_level(&mut self, level: &Level) {
+        self.apply_shore(&level.colliders);
+        self.splat_mesh_foam(&level.batches);
+    }
+
+    /// Marks the shore from the basin edge and every collider that pierces the
+    /// water surface. Colliders entirely above or below the surface (road
+    /// slabs, ceilings) are ignored.
+    fn apply_shore(&mut self, colliders: &[BoxCollider]) {
+        let obstacles: Vec<(Vec3, Vec3)> = colliders
+            .iter()
+            .filter(|c| c.min().y <= WATER_LEVEL && c.max().y > WATER_LEVEL + 0.01)
+            .map(|c| (c.min(), c.max()))
+            .collect();
+
+        for vertex in &mut self.base {
+            let mut shore = (vertex.x - self.min.x)
+                .min(self.max.x - vertex.x)
+                .min(vertex.z - self.min.y)
+                .min(self.max.y - vertex.z)
+                .max(0.0);
+            for (min, max) in &obstacles {
+                let dx = (min.x - vertex.x).max(0.0).max(vertex.x - max.x);
+                let dz = (min.z - vertex.z).max(0.0).max(vertex.z - max.z);
+                shore = shore.min((dx * dx + dz * dz).sqrt());
+            }
+            vertex.depth = smoothstep(0.0, WATER_DEPTH_FALLOFF, shore);
+            vertex.foam = 1.0 - smoothstep(0.0, WATER_FOAM_WIDTH, shore);
+        }
+    }
+
+    /// Adds foam where thin static mesh detail crosses the surface (rails,
+    /// sleepers, snow banks, guard-rail posts). Their colliders either do not
+    /// exist or only cover the large structures, so the mesh vertices fill in.
+    fn splat_mesh_foam(&mut self, batches: &[crate::level::StaticBatch]) {
+        const SPLAT_RADIUS: f32 = 1.5;
+        let cell_x = (self.max.x - self.min.x) / self.cols as f32;
+        let cell_z = (self.max.y - self.min.y) / self.rows as f32;
+        for batch in batches {
+            for vertex in &batch.mesh.verts {
+                let p = vertex.position;
+                // Only geometry poking up through the surface contributes.
+                if p.y < WATER_LEVEL + 0.01 || p.y > WATER_LEVEL + 0.6 {
+                    continue;
+                }
+                if p.x < self.min.x
+                    || p.x > self.max.x
+                    || p.z < self.min.y
+                    || p.z > self.max.y
+                {
+                    continue;
+                }
+                let col_f = (p.x - self.min.x) / cell_x;
+                let row_f = (p.z - self.min.y) / cell_z;
+                let span = SPLAT_RADIUS.max(cell_x).max(cell_z);
+                let col0 = ((col_f - span / cell_x).floor().max(0.0)) as usize;
+                let row0 = ((row_f - span / cell_z).floor().max(0.0)) as usize;
+                let col1 = ((col_f + span / cell_x).ceil() as usize).min(self.cols);
+                let row1 = ((row_f + span / cell_z).ceil() as usize).min(self.rows);
+                for row in row0..=row1 {
+                    for col in col0..=col1 {
+                        let dx = (col as f32 - col_f) * cell_x;
+                        let dz = (row as f32 - row_f) * cell_z;
+                        let distance = (dx * dx + dz * dz).sqrt();
+                        if distance >= SPLAT_RADIUS {
+                            continue;
+                        }
+                        let weight = 1.0 - distance / SPLAT_RADIUS;
+                        let target = &mut self.base[row * (self.cols + 1) + col];
+                        target.foam = target.foam.max(weight);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rebuilds the vertices for `time` seconds.
+    fn animate(&mut self, time: f32) {
+        self.verts.clear();
+        let shallow = Vec3::new(0.42, 0.50, 0.56);
+        let deep = Vec3::new(0.05, 0.11, 0.16);
+        let foam_color = Vec3::new(0.92, 0.95, 0.98);
+        for base in &self.base {
+            let (height, normal) = water_wave(base.x, base.z, time);
+            let ripple = 0.72 + 0.28 * (base.x * 0.55 + base.z * 0.37 + time * 1.9).sin();
+            let foam = (base.foam * ripple).clamp(0.0, 1.0);
+            let color = shallow
+                .lerp(&deep, base.depth)
+                .lerp(&foam_color, foam);
+            let alpha = (0.28 + 0.52 * base.depth + 0.18 * foam).min(0.96);
+            let uv = Vec2::new(
+                base.x * 0.045 + time * 0.012,
+                base.z * 0.045 + time * 0.018,
+            );
+            self.verts.push(
+                Vertex::new(Vec3::new(base.x, WATER_LEVEL + height, base.z))
+                    .with_normal(normal)
+                    .with_uv(uv)
+                    .with_color(Vec4::new(color.x, color.y, color.z, alpha)),
+            );
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.verts.is_empty() || self.indices.is_empty()
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Environment presets
@@ -125,6 +373,13 @@ pub struct Renderer {
     pub use_gpu_skinning: bool,
     /// World bounds of the loaded level, used to fit the GPU light volume.
     scene_bounds: (Vec3, Vec3),
+
+    /// Animated river along the west side of the escape road.
+    water: WaterSurface,
+    /// Procedural normal map used by the water pass.
+    water_normal_tex: u32,
+    /// Seconds of simulated time, advanced once per frame; drives the water.
+    elapsed: f32,
 }
 
 impl Renderer {
@@ -150,6 +405,13 @@ impl Renderer {
         let (sky_verts, sky_indices) = build_sky_dome(16, 24, 600.0, -40.0);
         let (shadow_verts, shadow_indices) = build_ground_shadow(1.35, 2.65);
 
+        let (water_min, water_max) = water_bounds();
+        // The shore field is filled by `upload_level`, just below.
+        let water = WaterSurface::new(water_min, water_max);
+        let water_normal =
+            crate::assets::AssetLibrary::water_normal_texture(128, 0.55);
+        let water_normal_tex = crate::assets::upload_texture_gl(&water_normal, true);
+
         let mut r = Self {
             pbr,
             sky,
@@ -170,10 +432,19 @@ impl Renderer {
             dyn_particles: MeshBuf::with_capacity(12_000, 24_000),
             draw_calls: 0,
             triangles: 0,
-            gpu_deferred: GpuDeferred::new(width, height).ok(),
+            gpu_deferred: match GpuDeferred::new(width, height) {
+                Ok(gpu) => Some(gpu),
+                Err(e) => {
+                    eprintln!("[RENDER] GPU deferred path unavailable: {e}");
+                    None
+                }
+            },
             use_gpu_deferred: false,
             use_gpu_skinning: false,
             scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
+            water,
+            water_normal_tex,
+            elapsed: 0.0,
         };
         r.upload_level(level);
 
@@ -208,12 +479,33 @@ impl Renderer {
             dst.verts.extend_from_slice(&b.mesh.verts);
             dst.indices.extend(b.mesh.indices.iter().map(|i| i + base));
         }
+        self.water.apply_level(level);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
         self.width = width as i32;
         self.height = height as i32;
         unsafe { gl::glViewport(0, 0, self.width, self.height) };
+
+        // The deferred G-buffer, lighting and post targets are sized when the
+        // pipeline is created, so a window resize must rebuild them; otherwise
+        // the deferred image would be stretched into the new viewport.
+        if self
+            .gpu_deferred
+            .as_ref()
+            .is_some_and(|gpu| gpu.width() == width && gpu.height() == height)
+        {
+            return;
+        }
+        match GpuDeferred::new(width, height) {
+            Ok(gpu) => self.gpu_deferred = Some(gpu),
+            Err(e) => {
+                eprintln!("[RENDER] GPU deferred resize failed: {e}");
+                self.gpu_deferred = None;
+            }
+        }
     }
 
     pub fn aspect(&self) -> f32 {
@@ -230,6 +522,11 @@ impl Renderer {
         self.dyn_particles.clear();
         self.draw_calls = 0;
         self.triangles = 0;
+
+        // The app runs a fixed 60 Hz simulation, so frame count and game time
+        // agree; advancing here keeps the water in step with the mission.
+        self.elapsed += crate::FIXED_DT;
+        self.water.animate(self.elapsed);
     }
 
     /// Builds the 3Ã—3 rotation+scale part used for shadows under a footprint.
@@ -281,7 +578,7 @@ impl Renderer {
                         model: identity,
                         bones: None,
                         bone_count: 0,
-                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(0.8, 0.05) },
+                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(STREET_ROUGHNESS, STREET_METALLIC) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.bank_static.verts,
@@ -289,7 +586,7 @@ impl Renderer {
                         model: identity,
                         bones: None,
                         bone_count: 0,
-                        material: GpuMaterial { albedo: bank_tex, ..GpuMaterial::flat(0.7, 0.12) },
+                        material: GpuMaterial { albedo: bank_tex, ..GpuMaterial::flat(BANK_ROUGHNESS, BANK_METALLIC) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.realbank_static.verts,
@@ -297,7 +594,7 @@ impl Renderer {
                         model: identity,
                         bones: None,
                         bone_count: 0,
-                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(0.7, 0.1) },
+                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(REALBANK_ROUGHNESS, REALBANK_METALLIC) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.props_static.verts,
@@ -305,7 +602,7 @@ impl Renderer {
                         model: identity,
                         bones: None,
                         bone_count: 0,
-                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(0.7, 0.1) },
+                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(PROPS_ROUGHNESS, PROPS_METALLIC) },
                     });
                     objects.push(GpuObject {
                         vertices: &self.dyn_actors.verts,
@@ -313,7 +610,7 @@ impl Renderer {
                         model: identity,
                         bones: None,
                         bone_count: 0,
-                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(0.8, 0.05) },
+                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC) },
                     });
                     for (range_index, (material, start, count)) in
                         self.dyn_textured.ranges.iter().enumerate()
@@ -340,7 +637,15 @@ impl Renderer {
                                 vertices: &self.dyn_textured.verts,
                                 indices: &self.dyn_textured.indices[start..end],
                                 model: skin.model,
-                                material: GpuMaterial { albedo: material.diffuse, normal: material.normal, surface: material.specular, ..GpuMaterial::flat(0.5, 0.0) },
+                                // The forward shader samples this texture as a scalar
+                                // specular intensity (`texture(...).r`), while the deferred
+                                // G-buffer reads a surface map as packed roughness (r) /
+                                // metallic (g). GTA-derived specular maps are largely
+                                // greyscale, so passing them here would turn gloss into
+                                // full metal. Leave the deferred surface map unset and
+                                // fall back to the shared actor constants; the forward
+                                // path keeps its specular map.
+                                material: GpuMaterial { albedo: material.diffuse, normal: material.normal, surface: 0, ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC) },
                                 bone_count: bones.map_or(0, |bones| bones.len() as u32),
                                 bones,
                             });
@@ -368,6 +673,7 @@ impl Renderer {
                     self.draw_ground_shadows(&proj, &view);
                     self.pbr.bind();
                     self.draw_emissive();
+                    self.draw_water(&proj, &view, env, camera.pos);
                     self.draw_particles();
                     gl::glDepthMask(1);
                     GlProgram::unbind();
@@ -409,26 +715,26 @@ impl Renderer {
             self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
 
             // Street (snow suite)
-            self.pbr.set_uniform_1f("u_metallic", 0.02);
-            self.pbr.set_uniform_1f("u_roughness", 0.92);
+            self.pbr.set_uniform_1f("u_metallic", STREET_METALLIC);
+            self.pbr.set_uniform_1f("u_roughness", STREET_ROUGHNESS);
             bind_texture(snow_tex);
             draw_static_mesh(&self.street_static, &mut self.draw_calls, &mut self.triangles);
 
             // Bank interior / props (vault suite)
-            self.pbr.set_uniform_1f("u_metallic", 0.12);
-            self.pbr.set_uniform_1f("u_roughness", 0.70);
+            self.pbr.set_uniform_1f("u_metallic", BANK_METALLIC);
+            self.pbr.set_uniform_1f("u_roughness", BANK_ROUGHNESS);
             bind_texture(bank_tex);
             draw_static_mesh(&self.bank_static, &mut self.draw_calls, &mut self.triangles);
 
             // Real GTA V cash depot (own atlas)
-            self.pbr.set_uniform_1f("u_metallic", 0.10);
-            self.pbr.set_uniform_1f("u_roughness", 0.70);
+            self.pbr.set_uniform_1f("u_metallic", REALBANK_METALLIC);
+            self.pbr.set_uniform_1f("u_roughness", REALBANK_ROUGHNESS);
             bind_texture(realbank_tex);
             draw_static_mesh(&self.realbank_static, &mut self.draw_calls, &mut self.triangles);
 
             if !self.props_static.is_empty() {
-                self.pbr.set_uniform_1f("u_metallic", 0.45);
-                self.pbr.set_uniform_1f("u_roughness", 0.45);
+                self.pbr.set_uniform_1f("u_metallic", PROPS_METALLIC);
+                self.pbr.set_uniform_1f("u_roughness", PROPS_ROUGHNESS);
                 draw_static_mesh(&self.props_static, &mut self.draw_calls, &mut self.triangles);
             }
 
@@ -440,8 +746,8 @@ impl Renderer {
             self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
             self.pbr.set_uniform_1i("u_has_texture", 1);
             self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
-            self.pbr.set_uniform_1f("u_metallic", 0.10);
-            self.pbr.set_uniform_1f("u_roughness", 0.55);
+            self.pbr.set_uniform_1f("u_metallic", ACTOR_METALLIC);
+            self.pbr.set_uniform_1f("u_roughness", ACTOR_ROUGHNESS);
             bind_texture(snow_tex);
             let (verts, indices) = (&self.dyn_actors.verts, &self.dyn_actors.indices);
             if !indices.is_empty() {
@@ -457,6 +763,9 @@ impl Renderer {
 
             // ---- Emissive (C4 LED, headlights, muzzle flashes) ----
             self.draw_emissive();
+
+            // ---- Water (blended, depth-tested, no depth write) ----
+            self.draw_water(&proj, &view, env, camera.pos);
 
             // ---- Blended particles + snow (depth-tested, no depth write) ----
             self.draw_particles();
@@ -476,6 +785,7 @@ impl Renderer {
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
         gl::glDepthMask(0);
         self.pbr.set_uniform_1i("u_has_texture", 0);
+        self.pbr.set_uniform_1i("u_has_normal_map", 0);
         self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
         self.pbr.set_uniform_1f("u_metallic", 0.0);
         self.pbr.set_uniform_1f("u_roughness", 0.95);
@@ -503,6 +813,74 @@ impl Renderer {
         self.draw_calls += 1;
         self.triangles += self.dyn_emissive.indices.len() as u32 / 3;
         self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+        gl::glEnable(gl::GL_CULL_FACE);
+    }
+
+    /// Animated water surface drawn after the opaque scene.
+    ///
+    /// Blended with depth testing but no depth writes, so particles and snow
+    /// still blend over it. The PBR program provides the fresnel sky
+    /// reflection; the vertex colour carries the depth absorption and foam.
+    unsafe fn draw_water(&mut self, proj: &Mat4, view: &Mat4, env: Env, camera_pos: Vec3) {
+        if self.water.is_empty() {
+            return;
+        }
+        let p = env.params();
+        gl::glEnable(gl::GL_BLEND);
+        gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+        gl::glDepthMask(0);
+        gl::glDisable(gl::GL_CULL_FACE);
+
+        self.pbr.bind();
+        self.pbr.set_uniform_mat4("u_proj", proj);
+        self.pbr.set_uniform_mat4("u_view", view);
+        self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+        self.pbr.set_uniform_vec3("u_cam_pos", camera_pos);
+        self.pbr.set_uniform_vec3("u_sun_dir", p.sun_dir);
+        self.pbr.set_uniform_vec3("u_sun_color", p.sun_color);
+        self.pbr.set_uniform_1f("u_sun_intensity", p.sun_intensity);
+        self.pbr.set_uniform_3f("u_ambient_sky", p.ambient_sky.x, p.ambient_sky.y, p.ambient_sky.z);
+        self.pbr.set_uniform_3f(
+            "u_ambient_ground",
+            p.ambient_ground.x,
+            p.ambient_ground.y,
+            p.ambient_ground.z,
+        );
+        self.pbr.set_uniform_1f("u_fog_density", p.fog_density);
+        self.pbr.set_uniform_3f("u_fog_color", p.fog_color.x, p.fog_color.y, p.fog_color.z);
+        self.pbr.set_uniform_1i("u_env_mode", env as i32);
+        self.pbr.set_uniform_1i("u_num_point_lights", 0);
+
+        self.pbr.set_uniform_1i("u_has_texture", 0);
+        self.pbr.set_uniform_1i("u_albedo_map", 0);
+        // Reflection tint: pull the surface colour toward the sky/fog colour so
+        // the water matches the current environment.
+        let tint = p.fog_color * 0.6 + Vec3::splat(0.4);
+        self.pbr.set_uniform_4f("u_base_color", tint.x, tint.y, tint.z, 1.0);
+        self.pbr.set_uniform_1f("u_alpha", 1.0);
+        self.pbr.set_uniform_1f("u_metallic", 0.0);
+        // A near-mirror surface: the fresnel term then reflects the sky/fog
+        // colour of the environment at grazing angles like real water.
+        self.pbr.set_uniform_1f("u_roughness", 0.08);
+        self.pbr.set_uniform_3f(
+            "u_emissive",
+            p.fog_color.x * 0.05,
+            p.fog_color.y * 0.05,
+            p.fog_color.z * 0.05,
+        );
+        self.pbr.set_uniform_1i("u_has_normal_map", 1);
+        self.pbr.set_uniform_1i("u_normal_map", 1);
+        self.pbr.set_uniform_1i("u_has_specular_map", 0);
+        bind_texture_unit(1, self.water_normal_tex);
+
+        draw_mesh(&self.water.verts, &self.water.indices);
+        self.draw_calls += 1;
+        self.triangles += self.water.indices.len() as u32 / 3;
+
+        self.pbr.set_uniform_1i("u_has_normal_map", 0);
+        self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+        gl::glDepthMask(1);
+        gl::glDisable(gl::GL_BLEND);
         gl::glEnable(gl::GL_CULL_FACE);
     }
 
@@ -872,4 +1250,127 @@ fn build_ground_shadow(hw: f32, hl: f32) -> (Vec<Vertex>, Vec<u32>) {
         Vertex::new(Vec3::new(-hw, y, hl)).with_normal(Vec3::UP).with_uv(Vec2::new(0.0, 1.0)),
     ];
     (verts, vec![0, 1, 2, 0, 2, 3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vertex_at(surface: &WaterSurface, x: f32, z: f32) -> WaterVertexBase {
+        let col = ((x - surface.min.x) / (surface.max.x - surface.min.x)
+            * surface.cols as f32)
+            .round() as usize;
+        let row = ((z - surface.min.y) / (surface.max.y - surface.min.y)
+            * surface.rows as f32)
+            .round() as usize;
+        surface.base[row * (surface.cols + 1) + col]
+    }
+
+    #[test]
+    fn water_bounds_sit_beside_the_road() {
+        let (min, max) = water_bounds();
+        assert!(max.x <= -crate::level::ROAD_HALF_WIDTH - 1.0);
+        assert!(min.x < max.x && min.y < max.y);
+        // The river runs past the getaway trigger and under the railway.
+        assert!(min.y <= crate::level::TRAIN_CROSSING_Z);
+        assert!(max.y > crate::level::TRAIN_TRIGGER.z);
+    }
+
+    #[test]
+    fn procedural_level_gives_the_river_a_shore_and_open_water() {
+        let level = Level::procedural();
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+
+        assert!(
+            surface.base.iter().any(|v| v.foam > 0.5),
+            "no shoreline foam at all"
+        );
+        assert!(
+            surface.base.iter().any(|v| v.depth > 0.9),
+            "the river never opens up"
+        );
+    }
+
+    #[test]
+    fn wave_normals_stay_upward_and_unit_length() {
+        let max_amplitude = 0.055 + 0.030 + 0.018;
+        for (x, z) in [(-50.0f32, 12.0f32), (0.0, 0.0), (17.5, -120.0)] {
+            for time in [0.0f32, 1.3, 10.0] {
+                let (height, normal) = water_wave(x, z, time);
+                assert!(height.abs() <= max_amplitude + 1e-5);
+                assert!((normal.length() - 1.0).abs() < 1e-4);
+                assert!(normal.y > 0.9, "wave normal tilted too far: {normal:?}");
+            }
+        }
+        assert_ne!(
+            water_wave(3.0, 4.0, 0.0).0,
+            water_wave(3.0, 4.0, 1.5).0,
+            "waves must animate over time"
+        );
+    }
+
+    #[test]
+    fn shore_field_fades_from_boundary_and_geometry() {
+        let mut surface = WaterSurface::new(Vec2::new(0.0, 0.0), Vec2::new(80.0, 80.0));
+        // A pillar rising through the surface, plus a floor far below it: only
+        // the pillar may create a shoreline.
+        let colliders = [
+            BoxCollider::solid(Vec3::new(40.0, 0.5, 40.0), Vec3::new(2.0, 1.0, 2.0)),
+            BoxCollider::floor(Vec3::new(40.0, -0.5, 40.0), Vec3::new(100.0, 0.5, 100.0)),
+        ];
+        surface.apply_shore(&colliders);
+
+        let pillar = vertex_at(&surface, 40.0, 40.0);
+        assert!(pillar.foam > 0.99, "pillar footprint should be foam");
+        assert!(pillar.depth < 0.01, "pillar footprint should be shallow");
+
+        let edge = vertex_at(&surface, 0.0, 40.0);
+        assert!(edge.foam > 0.99, "basin edge should be foam");
+        assert!(edge.depth < 0.01);
+
+        let open = vertex_at(&surface, 14.0, 14.0);
+        assert!(open.foam < 0.01, "open water should have no foam");
+        assert!((open.depth - 1.0).abs() < 1e-3, "open water should be deep");
+
+        let mid = vertex_at(&surface, 70.0, 40.0);
+        assert!(mid.depth > 0.0 && mid.depth < open.depth);
+        assert!(mid.foam < 0.01);
+    }
+
+    #[test]
+    fn water_grid_faces_up_and_alpha_follows_depth() {
+        let mut surface = WaterSurface::new(Vec2::new(0.0, 0.0), Vec2::new(80.0, 80.0));
+        surface.apply_shore(&[BoxCollider::solid(
+            Vec3::new(40.0, 0.5, 40.0),
+            Vec3::new(2.0, 1.0, 2.0),
+        )]);
+        surface.animate(0.7);
+
+        assert!(surface.indices.len().is_multiple_of(3));
+        assert_eq!(surface.verts.len(), surface.base.len());
+        for tri in surface.indices.chunks_exact(3) {
+            for index in tri {
+                assert!((*index as usize) < surface.verts.len());
+            }
+            let p0 = surface.verts[tri[0] as usize].position;
+            let p1 = surface.verts[tri[1] as usize].position;
+            let p2 = surface.verts[tri[2] as usize].position;
+            let normal = (p1 - p0).cross(p2 - p0);
+            assert!(normal.y > 0.0, "water triangle must face up: {normal:?}");
+        }
+
+        let index_of = |x: f32, z: f32| {
+            let col = (x / 2.0) as usize;
+            let row = (z / 2.0) as usize;
+            row * (surface.cols + 1) + col
+        };
+        let shore_alpha = surface.verts[index_of(40.0, 40.0)].color.w;
+        let deep_alpha = surface.verts[index_of(14.0, 14.0)].color.w;
+        assert!(
+            deep_alpha > shore_alpha,
+            "deep water should be more opaque: {deep_alpha} vs {shore_alpha}"
+        );
+    }
 }
