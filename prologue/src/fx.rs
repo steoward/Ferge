@@ -7,6 +7,7 @@
 use ow_math::{Vec3, Vec4};
 
 use crate::geom::MeshBuf;
+use crate::mission::MissionEvent;
 use crate::weapons::Rng;
 
 // ---------------------------------------------------------------------------
@@ -149,8 +150,85 @@ struct Particle {
 /// Hard cap on live FX particles; `Fx::push` drops anything past it.
 const MAX_PARTICLES: usize = 900;
 
+// ---------------------------------------------------------------------------
+// Decals, muzzle flashes and typed events
+// ---------------------------------------------------------------------------
+
+/// Hard cap on live bullet-hole decals; the oldest is evicted past it.
+pub const MAX_DECALS: usize = 64;
+/// Lifetime of a bullet-hole decal, in seconds.
+pub const DECAL_LIFE: f32 = 14.0;
+/// How far a decal floats above its surface to avoid z-fighting.
+const DECAL_OFFSET: f32 = 0.008;
+/// Hard cap on live muzzle flashes (overlapping muzzles are cheap).
+pub const MAX_FLASHES: usize = 8;
+/// Muzzle flash lifetime, in seconds. Fixed, so it is fully deterministic.
+pub const MUZZLE_FLASH_LIFE: f32 = 0.045;
+
+/// A bullet hole: an oriented quad on a surface that fades with `life`.
+#[derive(Clone, Copy, Debug)]
+struct Decal {
+    pos: Vec3,
+    normal: Vec3,
+    /// In-plane U axis; the V axis is `normal × tangent`.
+    tangent: Vec3,
+    size: f32,
+    life: f32,
+    max_life: f32,
+    color: Vec4,
+}
+
+/// A camera-facing muzzle flash quad.
+#[derive(Clone, Copy, Debug)]
+struct Flash {
+    pos: Vec3,
+    life: f32,
+    max_life: f32,
+    size: f32,
+    color: Vec4,
+}
+
+/// Typed FX triggers consumed by [`Fx::spawn`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FxEvent {
+    /// Bright camera-facing quad at the muzzle.
+    MuzzleFlash { point: Vec3 },
+    /// Bullet hole on a surface plus a spark burst.
+    Impact { point: Vec3, normal: Vec3 },
+    /// Blood puff at the hit point.
+    Blood { point: Vec3 },
+    /// Fireball, smoke, debris, screen shake and flash.
+    Explosion { point: Vec3 },
+}
+
+impl FxEvent {
+    /// Maps one mission event onto the FX event it drives, if any.
+    ///
+    /// The match is exhaustive on purpose: adding a `MissionEvent` variant
+    /// forces a decision here instead of silently falling through a wildcard.
+    pub fn from_mission(event: MissionEvent) -> Option<Self> {
+        match event {
+            MissionEvent::MuzzleFlash(point, _dir) => Some(Self::MuzzleFlash { point }),
+            MissionEvent::Impact(point, normal) => Some(Self::Impact { point, normal }),
+            MissionEvent::Blood(point, _dir) => Some(Self::Blood { point }),
+            MissionEvent::Explosion(point) => Some(Self::Explosion { point }),
+            MissionEvent::Sound(_)
+            | MissionEvent::Loop(_)
+            | MissionEvent::StopLoop(_)
+            | MissionEvent::CashBurst(_)
+            | MissionEvent::Shake(_)
+            | MissionEvent::Flash(_)
+            | MissionEvent::LevelDirty => None,
+        }
+    }
+}
+
 pub struct Fx {
     particles: Vec<Particle>,
+    /// Bullet-hole decals, oldest first.
+    decals: Vec<Decal>,
+    /// Muzzle flashes, oldest first.
+    flashes: Vec<Flash>,
     pub snow: Snow,
     /// Camera trauma from explosions.
     pub shake: f32,
@@ -166,6 +244,8 @@ impl Fx {
     pub fn new(seed: u64) -> Self {
         Self {
             particles: Vec::with_capacity(512),
+            decals: Vec::with_capacity(MAX_DECALS),
+            flashes: Vec::with_capacity(MAX_FLASHES),
             snow: Snow::new(seed ^ 0x51ED_2701),
             shake: 0.0,
             flash: 0.0,
@@ -200,15 +280,22 @@ impl Fx {
             i += 1;
         }
 
+        for d in &mut self.decals {
+            d.life -= dt;
+        }
+        self.decals.retain(|d| d.life > 0.0);
+        for f in &mut self.flashes {
+            f.life -= dt;
+        }
+        self.flashes.retain(|f| f.life > 0.0);
+
         self.shake = (self.shake - dt * 1.9).max(0.0);
         self.flash = (self.flash - dt * 3.2).max(0.0);
         self.damage_flash = (self.damage_flash - dt * 2.4).max(0.0);
     }
 
     fn push(&mut self, p: Particle) {
-        if self.particles.len() < MAX_PARTICLES {
-            self.particles.push(p);
-        }
+        push_particle(&mut self.particles, p);
     }
 
     // -- Emitters ----------------------------------------------------------
@@ -241,162 +328,17 @@ impl Fx {
     }
 
     pub fn impact_sparks(&mut self, point: Vec3, normal: Vec3) {
-        for _ in 0..5 {
-            let d = (normal
-                + Vec3::new(
-                    self.rng.range(-0.7, 0.7),
-                    self.rng.range(-0.2, 0.9),
-                    self.rng.range(-0.7, 0.7),
-                ))
-            .normalize();
-            let (speed, life, size) = (
-                self.rng.range(2.0, 6.0),
-                self.rng.range(0.12, 0.32),
-                self.rng.range(0.012, 0.028),
-            );
-            self.push(Particle {
-                pos: point,
-                vel: d * speed,
-                life,
-                max_life: 0.32,
-                size,
-                color: Vec4::new(1.0, 0.78, 0.32, 1.0),
-                kind: ParticleKind::Spark,
-                gravity: 9.0,
-                drag: 0.6,
-                spin: 0.0,
-            });
-        }
-        // A small dust puff at the wall.
-        self.push(Particle {
-            pos: point + normal * 0.05,
-            vel: normal * 0.8,
-            life: 0.30,
-            max_life: 0.30,
-            size: 0.14,
-            color: Vec4::new(0.55, 0.52, 0.48, 0.42),
-            kind: ParticleKind::Dust,
-            gravity: -0.2,
-            drag: 2.0,
-            spin: 0.0,
-        });
+        emit_impact(&mut self.particles, &mut self.rng, point, normal);
     }
 
     pub fn blood(&mut self, point: Vec3, dir: Vec3) {
-        for _ in 0..6 {
-            let d = (dir * 0.4
-                + Vec3::new(
-                    self.rng.range(-0.5, 0.5),
-                    self.rng.range(-0.2, 0.8),
-                    self.rng.range(-0.5, 0.5),
-                ))
-            .normalize();
-            let (speed, life, size) = (
-                self.rng.range(1.0, 3.0),
-                self.rng.range(0.18, 0.42),
-                self.rng.range(0.02, 0.05),
-            );
-            self.push(Particle {
-                pos: point,
-                vel: d * speed,
-                life,
-                max_life: 0.42,
-                size,
-                color: Vec4::new(0.48, 0.05, 0.06, 0.9),
-                kind: ParticleKind::Blood,
-                gravity: 7.0,
-                drag: 0.8,
-                spin: 0.0,
-            });
-        }
+        emit_blood(&mut self.particles, &mut self.rng, point, dir);
     }
 
     pub fn explosion(&mut self, center: Vec3) {
         self.shake = (self.shake + 0.95).min(1.0);
         self.flash = (self.flash + 0.85).min(1.0);
-
-        // Fireball
-        for _ in 0..26 {
-            let d = Vec3::new(
-                self.rng.range(-1.0, 1.0),
-                self.rng.range(-0.2, 1.0),
-                self.rng.range(-1.0, 1.0),
-            )
-            .normalize();
-            let hot = self.rng.range(0.0, 1.0);
-            let (dist, speed, life, size) = (
-                self.rng.range(0.0, 0.7),
-                self.rng.range(2.5, 9.5),
-                self.rng.range(0.30, 0.85),
-                self.rng.range(0.18, 0.55),
-            );
-            self.push(Particle {
-                pos: center + d * dist,
-                vel: d * speed,
-                life,
-                max_life: 0.85,
-                size,
-                color: Vec4::new(1.0, 0.42 + hot * 0.45, 0.10 + hot * 0.28, 0.95),
-                kind: ParticleKind::Spark,
-                gravity: -1.4,
-                drag: 2.4,
-                spin: 0.0,
-            });
-        }
-        // Smoke column
-        for _ in 0..22 {
-            let d = Vec3::new(
-                self.rng.range(-0.7, 0.7),
-                self.rng.range(0.1, 1.0),
-                self.rng.range(-0.7, 0.7),
-            )
-            .normalize();
-            let (dist, speed, life, size) = (
-                self.rng.range(0.2, 1.6),
-                self.rng.range(0.8, 3.2),
-                self.rng.range(0.9, 2.1),
-                self.rng.range(0.4, 0.95),
-            );
-            self.push(Particle {
-                pos: center + d * dist,
-                vel: d * speed,
-                life,
-                max_life: 2.1,
-                size,
-                color: Vec4::new(0.22, 0.21, 0.21, 0.55),
-                kind: ParticleKind::Smoke,
-                gravity: -1.6,
-                drag: 1.1,
-                spin: 0.0,
-            });
-        }
-        // Metal debris
-        for _ in 0..16 {
-            let d = Vec3::new(
-                self.rng.range(-1.0, 1.0),
-                self.rng.range(0.1, 1.0),
-                self.rng.range(-1.0, 1.0),
-            )
-            .normalize();
-            let (speed, life, size, spin) = (
-                self.rng.range(4.0, 12.0),
-                self.rng.range(0.8, 1.8),
-                self.rng.range(0.04, 0.12),
-                self.rng.range(4.0, 14.0),
-            );
-            self.push(Particle {
-                pos: center,
-                vel: d * speed,
-                life,
-                max_life: 1.8,
-                size,
-                color: Vec4::new(0.24, 0.24, 0.26, 1.0),
-                kind: ParticleKind::Debris,
-                gravity: 15.0,
-                drag: 0.3,
-                spin,
-            });
-        }
+        emit_explosion(&mut self.particles, &mut self.rng, center);
     }
 
     pub fn cash_burst(&mut self, center: Vec3) {
@@ -431,6 +373,82 @@ impl Fx {
         self.damage_flash = (self.damage_flash + 0.55).min(1.0);
     }
 
+    // -- Typed spawns ------------------------------------------------------
+
+    /// Spawns the effect for `event`.
+    ///
+    /// All randomness comes from `seed`, so the same event and seed produce
+    /// the same burst regardless of prior FX state or the `Fx` constructor
+    /// seed.
+    pub fn spawn(&mut self, event: FxEvent, seed: u64) {
+        let mut rng = Rng::new(seed);
+        match event {
+            FxEvent::MuzzleFlash { point } => self.muzzle_flash(point),
+            FxEvent::Impact { point, normal } => {
+                self.add_decal(point, normal, seed);
+                emit_impact(&mut self.particles, &mut rng, point, normal);
+            }
+            FxEvent::Blood { point } => {
+                emit_blood(&mut self.particles, &mut rng, point, Vec3::ZERO);
+            }
+            FxEvent::Explosion { point } => {
+                self.shake = (self.shake + 0.95).min(1.0);
+                self.flash = (self.flash + 0.85).min(1.0);
+                emit_explosion(&mut self.particles, &mut rng, point);
+            }
+        }
+    }
+
+    /// Adds a bullet-hole decal on the surface at `point` with `normal`.
+    ///
+    /// Past [`MAX_DECALS`] the oldest decal is evicted first, so recent hits
+    /// always stay visible.
+    fn add_decal(&mut self, point: Vec3, normal: Vec3, seed: u64) {
+        let (n, mut tangent, bitangent) = decal_basis(normal);
+        let mut rng = Rng::new(seed);
+        // Deterministic roll around the normal so repeated hits do not look
+        // stamped from one stencil.
+        let roll = rng.range(0.0, std::f32::consts::TAU);
+        let (s, c) = roll.sin_cos();
+        tangent = (tangent * c + bitangent * s).normalize();
+        let size = rng.range(0.035, 0.06);
+
+        if self.decals.len() >= MAX_DECALS {
+            self.decals.remove(0);
+        }
+        self.decals.push(Decal {
+            pos: point,
+            normal: n,
+            tangent,
+            size,
+            life: DECAL_LIFE,
+            max_life: DECAL_LIFE,
+            color: Vec4::new(0.05, 0.045, 0.04, 0.85),
+        });
+    }
+
+    /// Spawns a bright camera-facing quad at the muzzle.
+    fn muzzle_flash(&mut self, point: Vec3) {
+        if self.flashes.len() >= MAX_FLASHES {
+            self.flashes.remove(0);
+        }
+        self.flashes.push(Flash {
+            pos: point,
+            life: MUZZLE_FLASH_LIFE,
+            max_life: MUZZLE_FLASH_LIFE,
+            size: 0.085,
+            color: Vec4::new(1.0, 0.93, 0.62, 0.95),
+        });
+    }
+
+    pub fn decal_count(&self) -> usize {
+        self.decals.len()
+    }
+
+    pub fn flash_count(&self) -> usize {
+        self.flashes.len()
+    }
+
     // -- Rendering ---------------------------------------------------------
 
     /// Builds camera-facing quads for every particle into `out`.
@@ -455,6 +473,12 @@ impl Fx {
     ///   single draw call with one blend state, so material grouping has
     ///   nothing to group.
     pub fn build(&self, out: &mut MeshBuf, cam_right: Vec3, cam_up: Vec3) {
+        // Surface decals first: they are the backdrop everything else blends
+        // over, and they are already in oldest-to-newest order.
+        for d in &self.decals {
+            push_decal_quad(out, d);
+        }
+
         // For the basis produced by `camera_basis`, `cam_up × cam_right` points
         // away from the camera. View depth is `(pos - camera) · forward`; the
         // camera position is a constant offset that cannot change the order, so
@@ -476,11 +500,241 @@ impl Fx {
         for &(_, i) in &order[..n] {
             push_quad(out, &self.particles[i as usize], cam_right, cam_up);
         }
+
+        // Muzzle flashes last: bright overlays on top of everything.
+        for f in &self.flashes {
+            push_flash_quad(out, f, cam_right, cam_up);
+        }
     }
 
     pub fn particle_count(&self) -> usize {
         self.particles.len()
     }
+}
+
+/// Pushes `p` unless the particle pool is at its hard cap.
+fn push_particle(particles: &mut Vec<Particle>, p: Particle) {
+    if particles.len() < MAX_PARTICLES {
+        particles.push(p);
+    }
+}
+
+/// Spark burst + dust puff for a surface hit.
+fn emit_impact(particles: &mut Vec<Particle>, rng: &mut Rng, point: Vec3, normal: Vec3) {
+    for _ in 0..5 {
+        let d = (normal
+            + Vec3::new(
+                rng.range(-0.7, 0.7),
+                rng.range(-0.2, 0.9),
+                rng.range(-0.7, 0.7),
+            ))
+        .normalize();
+        let (speed, life, size) = (
+            rng.range(2.0, 6.0),
+            rng.range(0.12, 0.32),
+            rng.range(0.012, 0.028),
+        );
+        push_particle(
+            particles,
+            Particle {
+                pos: point,
+                vel: d * speed,
+                life,
+                max_life: 0.32,
+                size,
+                color: Vec4::new(1.0, 0.78, 0.32, 1.0),
+                kind: ParticleKind::Spark,
+                gravity: 9.0,
+                drag: 0.6,
+                spin: 0.0,
+            },
+        );
+    }
+    // A small dust puff at the wall.
+    push_particle(
+        particles,
+        Particle {
+            pos: point + normal * 0.05,
+            vel: normal * 0.8,
+            life: 0.30,
+            max_life: 0.30,
+            size: 0.14,
+            color: Vec4::new(0.55, 0.52, 0.48, 0.42),
+            kind: ParticleKind::Dust,
+            gravity: -0.2,
+            drag: 2.0,
+            spin: 0.0,
+        },
+    );
+}
+
+/// Blood puff biased along `dir` (`Vec3::ZERO` for a pure radial burst).
+fn emit_blood(particles: &mut Vec<Particle>, rng: &mut Rng, point: Vec3, dir: Vec3) {
+    for _ in 0..6 {
+        let d = (dir * 0.4
+            + Vec3::new(
+                rng.range(-0.5, 0.5),
+                rng.range(-0.2, 0.8),
+                rng.range(-0.5, 0.5),
+            ))
+        .normalize();
+        let (speed, life, size) = (
+            rng.range(1.0, 3.0),
+            rng.range(0.18, 0.42),
+            rng.range(0.02, 0.05),
+        );
+        push_particle(
+            particles,
+            Particle {
+                pos: point,
+                vel: d * speed,
+                life,
+                max_life: 0.42,
+                size,
+                color: Vec4::new(0.48, 0.05, 0.06, 0.9),
+                kind: ParticleKind::Blood,
+                gravity: 7.0,
+                drag: 0.8,
+                spin: 0.0,
+            },
+        );
+    }
+}
+
+/// Fireball, smoke column and metal debris for an explosion.
+fn emit_explosion(particles: &mut Vec<Particle>, rng: &mut Rng, center: Vec3) {
+    // Fireball
+    for _ in 0..26 {
+        let d = Vec3::new(
+            rng.range(-1.0, 1.0),
+            rng.range(-0.2, 1.0),
+            rng.range(-1.0, 1.0),
+        )
+        .normalize();
+        let hot = rng.range(0.0, 1.0);
+        let (dist, speed, life, size) = (
+            rng.range(0.0, 0.7),
+            rng.range(2.5, 9.5),
+            rng.range(0.30, 0.85),
+            rng.range(0.18, 0.55),
+        );
+        push_particle(
+            particles,
+            Particle {
+                pos: center + d * dist,
+                vel: d * speed,
+                life,
+                max_life: 0.85,
+                size,
+                color: Vec4::new(1.0, 0.42 + hot * 0.45, 0.10 + hot * 0.28, 0.95),
+                kind: ParticleKind::Spark,
+                gravity: -1.4,
+                drag: 2.4,
+                spin: 0.0,
+            },
+        );
+    }
+    // Smoke column
+    for _ in 0..22 {
+        let d = Vec3::new(
+            rng.range(-0.7, 0.7),
+            rng.range(0.1, 1.0),
+            rng.range(-0.7, 0.7),
+        )
+        .normalize();
+        let (dist, speed, life, size) = (
+            rng.range(0.2, 1.6),
+            rng.range(0.8, 3.2),
+            rng.range(0.9, 2.1),
+            rng.range(0.4, 0.95),
+        );
+        push_particle(
+            particles,
+            Particle {
+                pos: center + d * dist,
+                vel: d * speed,
+                life,
+                max_life: 2.1,
+                size,
+                color: Vec4::new(0.22, 0.21, 0.21, 0.55),
+                kind: ParticleKind::Smoke,
+                gravity: -1.6,
+                drag: 1.1,
+                spin: 0.0,
+            },
+        );
+    }
+    // Metal debris
+    for _ in 0..16 {
+        let d = Vec3::new(
+            rng.range(-1.0, 1.0),
+            rng.range(0.1, 1.0),
+            rng.range(-1.0, 1.0),
+        )
+        .normalize();
+        let (speed, life, size, spin) = (
+            rng.range(4.0, 12.0),
+            rng.range(0.8, 1.8),
+            rng.range(0.04, 0.12),
+            rng.range(4.0, 14.0),
+        );
+        push_particle(
+            particles,
+            Particle {
+                pos: center,
+                vel: d * speed,
+                life,
+                max_life: 1.8,
+                size,
+                color: Vec4::new(0.24, 0.24, 0.26, 1.0),
+                kind: ParticleKind::Debris,
+                gravity: 15.0,
+                drag: 0.3,
+                spin,
+            },
+        );
+    }
+}
+
+/// Orthonormal surface basis `(normal, tangent, bitangent)` for a hit normal.
+///
+/// `tangent × bitangent == normal`, so a quad wound
+/// `-t - b, +t - b, +t + b, -t + b` faces along the surface normal.
+fn decal_basis(normal: Vec3) -> (Vec3, Vec3, Vec3) {
+    let n = if normal.length_squared() > 1e-12 {
+        normal.normalize()
+    } else {
+        Vec3::UP
+    };
+    // Pick a helper axis that is not parallel to the normal.
+    let helper = if n.y.abs() < 0.9 { Vec3::UP } else { Vec3::RIGHT };
+    let tangent = helper.cross(n).normalize();
+    (n, tangent, n.cross(tangent))
+}
+
+/// Appends one oriented, alpha-faded quad for a surface decal.
+fn push_decal_quad(out: &mut MeshBuf, d: &Decal) {
+    let t = (d.life / d.max_life).clamp(0.0, 1.0);
+    let bitangent = d.normal.cross(d.tangent);
+    let h = d.tangent * d.size;
+    let v = bitangent * d.size;
+    let c = d.pos + d.normal * DECAL_OFFSET;
+    let color = Vec4::new(d.color.x, d.color.y, d.color.z, d.color.w * t);
+    out.quad(c - h - v, c + h - v, c + h + v, c - h + v, d.normal, color);
+}
+
+/// Appends one camera-facing quad for a muzzle flash.
+fn push_flash_quad(out: &mut MeshBuf, f: &Flash, cam_right: Vec3, cam_up: Vec3) {
+    let t = (f.life / f.max_life).clamp(0.0, 1.0);
+    // Shrink slightly as it dies so it reads as a puff, not a popping dot.
+    let scale = f.size * (0.7 + 0.3 * t);
+    let color = Vec4::new(f.color.x, f.color.y, f.color.z, f.color.w * t);
+    // `cam_right × cam_up` points towards the camera.
+    let normal = cam_right.cross(cam_up).normalize();
+    let h = cam_right * scale;
+    let v = cam_up * scale;
+    let c = f.pos;
+    out.quad(c - h - v, c + h - v, c + h + v, c - h + v, normal, color);
 }
 
 /// Appends one camera-facing quad for `p`, keeping the original appearance
@@ -681,5 +935,241 @@ mod tests {
             sorted.verts, reference.verts,
             "the sorted build should actually reorder this scene"
         );
+    }
+
+    // -- Decals, flashes and typed events ----------------------------------
+
+    #[test]
+    fn decals_fade_and_expire() {
+        let mut fx = Fx::new(21);
+        fx.add_decal(Vec3::new(1.0, 0.0, 0.0), Vec3::UP, 0xDEAD_BEEF_0000_1001);
+        assert_eq!(fx.decal_count(), 1);
+        let base_alpha = fx.decals[0].color.w;
+
+        fx.update(DECAL_LIFE * 0.5, Vec3::ZERO);
+        assert_eq!(fx.decal_count(), 1);
+        let half = fx.decals[0].life / fx.decals[0].max_life;
+        assert!((half - 0.5).abs() < 1e-4);
+
+        // The built quad alpha follows the remaining lifetime.
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+        assert_eq!(out.verts.len(), 4);
+        assert!((out.verts[0].color.w - base_alpha * half).abs() < 1e-4);
+
+        fx.update(DECAL_LIFE, Vec3::ZERO);
+        assert_eq!(fx.decal_count(), 0);
+        let mut empty = MeshBuf::new();
+        fx.build(&mut empty, Vec3::RIGHT, Vec3::UP);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn decals_evict_oldest_first_at_the_cap() {
+        let mut fx = Fx::new(22);
+        for i in 0..MAX_DECALS {
+            fx.add_decal(
+                Vec3::new(i as f32, 0.0, 0.0),
+                Vec3::UP,
+                0xDEAD_BEEF_0000_2001 + i as u64,
+            );
+        }
+        assert_eq!(fx.decal_count(), MAX_DECALS);
+
+        let second = fx.decals[1].pos;
+        fx.add_decal(Vec3::new(-1.0, 0.0, 0.0), Vec3::UP, 0xDEAD_BEEF_0000_3001);
+
+        assert_eq!(fx.decal_count(), MAX_DECALS);
+        assert_eq!(fx.decals[0].pos, second, "the oldest decal is evicted first");
+        assert_eq!(fx.decals[MAX_DECALS - 1].pos, Vec3::new(-1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn decal_orientation_follows_the_surface_normal() {
+        for normal in [
+            Vec3::UP,
+            Vec3::RIGHT,
+            Vec3::FORWARD,
+            Vec3::new(1.0, -2.0, 0.5),
+        ] {
+            let (n, t, b) = decal_basis(normal);
+            assert!((n.length() - 1.0).abs() < 1e-5);
+            assert!(t.dot(&n).abs() < 1e-5, "tangent lies in the surface");
+            assert!(b.dot(&n).abs() < 1e-5, "bitangent lies in the surface");
+            assert!((t.length() - 1.0).abs() < 1e-5);
+            assert!((b.length() - 1.0).abs() < 1e-5);
+            assert!((t.cross(b) - n).length() < 1e-5, "winding faces the normal");
+        }
+
+        // The emitted quad is planar in the hit surface and carries its normal.
+        let point = Vec3::new(2.0, 1.0, -3.0);
+        let normal = Vec3::new(0.0, 1.0, 0.0);
+        let mut fx = Fx::new(23);
+        fx.add_decal(point, normal, 0xDEAD_BEEF_0000_4001);
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+        assert_eq!(out.verts.len(), 4);
+        let quad = &out.verts[..4];
+        let edge_u = quad[1].position - quad[0].position;
+        let edge_v = quad[3].position - quad[0].position;
+        assert!(edge_u.dot(&normal).abs() < 1e-5);
+        assert!(edge_v.dot(&normal).abs() < 1e-5);
+        for v in quad {
+            assert_eq!(v.normal, normal);
+        }
+    }
+
+    #[test]
+    fn muzzle_flash_has_a_fixed_short_lifetime() {
+        let point = Vec3::new(0.5, 1.5, 2.0);
+        let mut fx = Fx::new(24);
+        fx.spawn(FxEvent::MuzzleFlash { point }, 0xDEAD_BEEF_0000_5001);
+        assert_eq!(fx.flash_count(), 1);
+        assert_eq!(fx.flashes[0].max_life, MUZZLE_FLASH_LIFE);
+
+        // Camera-facing: every corner lies in the plane through the muzzle
+        // spanned by the camera's right/up axes.
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+        assert_eq!(out.verts.len(), 4);
+        let forward = Vec3::UP.cross(Vec3::RIGHT);
+        for v in &out.verts {
+            assert!((v.position - point).dot(&forward).abs() < 1e-5);
+            assert!(v.normal.dot(&forward) < -0.99, "the quad faces the camera");
+        }
+
+        fx.update(MUZZLE_FLASH_LIFE * 0.5, Vec3::ZERO);
+        assert_eq!(fx.flash_count(), 1);
+        fx.update(MUZZLE_FLASH_LIFE, Vec3::ZERO);
+        assert_eq!(fx.flash_count(), 0);
+    }
+
+    #[test]
+    fn seeded_bursts_are_deterministic() {
+        let point = Vec3::new(1.0, 0.5, -2.0);
+        let normal = Vec3::new(0.0, 1.0, 0.0);
+        let run = |fx_seed: u64, event_seed: u64, event: FxEvent| {
+            let mut fx = Fx::new(fx_seed);
+            fx.spawn(event, event_seed);
+            let mut out = MeshBuf::new();
+            fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+            out
+        };
+
+        for event in [
+            FxEvent::Impact { point, normal },
+            FxEvent::Blood { point },
+            FxEvent::Explosion { point },
+        ] {
+            let a = run(0x1111_2222_3333_4444, 0xDEAD_BEEF_0000_6001, event);
+            let b = run(0xAAAA_BBBB_CCCC_DDDD, 0xDEAD_BEEF_0000_6001, event);
+            assert!(!a.verts.is_empty(), "{event:?} spawned nothing");
+            assert_eq!(
+                a.verts, b.verts,
+                "same seed must reproduce {event:?} regardless of FX state"
+            );
+            assert_eq!(a.indices, b.indices);
+
+            let c = run(0x1111_2222_3333_4444, 0xA5A5_5A5A_0000_7001, event);
+            assert_ne!(a.verts, c.verts, "a different seed must change {event:?}");
+        }
+    }
+
+    #[test]
+    fn buffers_and_pools_keep_their_capacity() {
+        let mut fx = Fx::new(25);
+        fx.spawn(
+            FxEvent::Impact {
+                point: Vec3::new(1.0, 0.0, 0.0),
+                normal: Vec3::UP,
+            },
+            0xDEAD_BEEF_0000_8001,
+        );
+
+        let mut out = MeshBuf::with_capacity(1024, 2048);
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+        let verts_len = out.verts.len();
+        let indices_len = out.indices.len();
+        assert!(verts_len > 4 && indices_len > 6);
+
+        let (verts_ptr, indices_ptr) = (out.verts.as_ptr(), out.indices.as_ptr());
+        let (verts_cap, indices_cap) = (out.verts.capacity(), out.indices.capacity());
+        let decal_cap = fx.decals.capacity();
+
+        // Age everything except the decal out, then rebuild in the same buffer.
+        fx.update(1.0, Vec3::ZERO);
+        out.clear();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+
+        assert!(out.verts.len() < verts_len);
+        assert!(out.indices.len() < indices_len);
+        assert_eq!(out.verts.as_ptr(), verts_ptr, "vertex buffer is reused");
+        assert_eq!(out.indices.as_ptr(), indices_ptr, "index buffer is reused");
+        assert_eq!(out.verts.capacity(), verts_cap);
+        assert_eq!(out.indices.capacity(), indices_cap);
+
+        // The decal pool keeps its allocation after every decal expires.
+        fx.update(DECAL_LIFE, Vec3::ZERO);
+        assert_eq!(fx.decal_count(), 0);
+        assert_eq!(fx.decals.capacity(), decal_cap);
+    }
+
+    #[test]
+    fn mission_events_map_to_fx_events() {
+        use crate::audio::Sound;
+
+        let point = Vec3::new(1.0, 2.0, 3.0);
+        let normal = Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(
+            FxEvent::from_mission(MissionEvent::MuzzleFlash(point, normal)),
+            Some(FxEvent::MuzzleFlash { point })
+        );
+        assert_eq!(
+            FxEvent::from_mission(MissionEvent::Impact(point, normal)),
+            Some(FxEvent::Impact { point, normal })
+        );
+        assert_eq!(
+            FxEvent::from_mission(MissionEvent::Blood(point, normal)),
+            Some(FxEvent::Blood { point })
+        );
+        assert_eq!(
+            FxEvent::from_mission(MissionEvent::Explosion(point)),
+            Some(FxEvent::Explosion { point })
+        );
+
+        // Non-FX mission events are classified as None, not left to a wildcard.
+        for event in [
+            MissionEvent::Sound(Sound::Impact),
+            MissionEvent::Loop(Sound::Wind),
+            MissionEvent::StopLoop(Sound::Wind),
+            MissionEvent::CashBurst(point),
+            MissionEvent::Shake(0.5),
+            MissionEvent::Flash(0.25),
+            MissionEvent::LevelDirty,
+        ] {
+            assert_eq!(FxEvent::from_mission(event), None, "{event:?} has no FX event");
+        }
+    }
+
+    #[test]
+    fn spawn_covers_every_fx_event() {
+        let point = Vec3::new(0.0, 1.0, 0.0);
+        let events = [
+            FxEvent::MuzzleFlash { point },
+            FxEvent::Impact {
+                point,
+                normal: Vec3::UP,
+            },
+            FxEvent::Blood { point },
+            FxEvent::Explosion { point },
+        ];
+        for (i, event) in events.into_iter().enumerate() {
+            let mut fx = Fx::new(0xDEAD_BEEF_0000_9001 + i as u64);
+            fx.spawn(event, 0xDEAD_BEEF_0000_A001 + i as u64);
+            assert!(
+                fx.particle_count() + fx.decal_count() + fx.flash_count() > 0,
+                "{event:?} spawned nothing"
+            );
+        }
     }
 }
