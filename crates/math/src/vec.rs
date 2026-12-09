@@ -121,20 +121,42 @@ impl Vec3 {
     /// Mirrors this vector about the plane whose normal is `normal`.
     ///
     /// Matches the GLSL `reflect` convention: `self` points *towards* the
-    /// surface and `normal` is the normalized surface normal.
+    /// surface and `normal` is the normalized surface normal. Debug builds
+    /// assert that the normal is unit length.
     pub fn reflect(&self, normal: &Self) -> Self {
+        debug_assert!(
+            (normal.length_squared() - 1.0).abs() < 1e-3,
+            "reflect expects a unit normal, got {normal:?}"
+        );
         *self - *normal * (2.0 * self.dot(normal))
     }
 
     /// Refracts this vector through a surface with the given normal.
     ///
-    /// `eta` is the ratio of the incident to the transmitted index of
-    /// refraction. Returns [`Vec3::ZERO`] on total internal reflection, like
-    /// GLSL's `refract`.
+    /// Follows the GLSL `refract` contract: `self` and `normal` should be unit
+    /// length, `normal` should oppose the incident vector, and `eta` is the
+    /// ratio of the incident to the transmitted index of refraction.
+    ///
+    /// Returns [`Vec3::ZERO`] on total internal reflection, and also for
+    /// degenerate input instead of inventing a ray: a zero-length incident or
+    /// normal, any non-finite component, or a `eta` that is not finite and
+    /// positive.
     pub fn refract(&self, normal: &Self, eta: f32) -> Self {
+        if !eta.is_finite() || eta <= 0.0 {
+            return Self::ZERO;
+        }
+        let finite = |v: &Self| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if !finite(self)
+            || !finite(normal)
+            || self.length_squared() == 0.0
+            || normal.length_squared() == 0.0
+        {
+            return Self::ZERO;
+        }
         let cos_i = self.dot(normal);
         let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
-        if k < 0.0 {
+        // A NaN discriminant counts as total internal reflection.
+        if k.is_nan() || k < 0.0 {
             Self::ZERO
         } else {
             *self * eta - *normal * (eta * cos_i + k.sqrt())
@@ -142,19 +164,38 @@ impl Vec3 {
     }
 
     /// Projects this vector onto the plane through the origin with the given
-    /// normal (the normal is assumed to be normalized).
+    /// normal.
+    ///
+    /// The normal must be unit length; debug builds assert it.
     pub fn project_on_plane(&self, normal: &Self) -> Self {
+        debug_assert!(
+            (normal.length_squared() - 1.0).abs() < 1e-3,
+            "project_on_plane expects a unit normal, got {normal:?}"
+        );
         *self - *normal * self.dot(normal)
     }
 
     /// Clamps this vector's length to at most `max`, preserving direction.
     ///
-    /// A negative `max` is treated as zero.
+    /// The length is computed scale-safely (by dividing out the largest
+    /// component first), so very large and very small vectors behave
+    /// correctly. A negative or NaN `max` is treated as zero, and a vector
+    /// with non-finite components becomes [`Vec3::ZERO`].
     pub fn clamp_length(&self, max: f32) -> Self {
+        if !self.x.is_finite() || !self.y.is_finite() || !self.z.is_finite() {
+            return Self::ZERO;
+        }
         let max = max.max(0.0);
-        let length_squared = self.length_squared();
-        if length_squared > max * max && length_squared > 0.0 {
-            *self * (max / length_squared.sqrt())
+        let largest = self.x.abs().max(self.y.abs()).max(self.z.abs());
+        if largest == 0.0 {
+            return *self;
+        }
+        // Components of `scaled` are at most 1, so neither the square sum nor
+        // the comparison below can overflow.
+        let scaled = *self / largest;
+        let scaled_length = scaled.length();
+        if largest * scaled_length > max {
+            *self * ((max / largest) / scaled_length)
         } else {
             *self
         }
@@ -438,6 +479,53 @@ mod tests {
     #[test]
     fn vec4_xyz_truncates() {
         assert_eq!(Vec4::new(1.0, 2.0, 3.0, 4.0).xyz(), Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn refract_guards_degenerate_input() {
+        let up = Vec3::UP;
+        let incident = Vec3::new(0.0, -1.0, 0.0);
+
+        assert_eq!(Vec3::ZERO.refract(&up, 0.5), Vec3::ZERO);
+        assert_eq!(incident.refract(&up, 0.0), Vec3::ZERO);
+        assert_eq!(incident.refract(&up, -1.0), Vec3::ZERO);
+        assert_eq!(incident.refract(&up, f32::NAN), Vec3::ZERO);
+        assert_eq!(incident.refract(&up, f32::INFINITY), Vec3::ZERO);
+        assert_eq!(incident.refract(&Vec3::ZERO, 0.5), Vec3::ZERO);
+        assert_eq!(
+            Vec3::new(f32::NAN, 0.0, 0.0).refract(&up, 0.5),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            incident.refract(&Vec3::new(f32::NAN, 1.0, 0.0), 0.5),
+            Vec3::ZERO
+        );
+
+        // Valid input still refracts.
+        assert_close(Vec3::RIGHT.refract(&up, 1.0), Vec3::RIGHT);
+    }
+
+    #[test]
+    fn clamp_length_is_scale_safe() {
+        assert_close(
+            Vec3::new(1e30, 0.0, 0.0).clamp_length(2.0),
+            Vec3::new(2.0, 0.0, 0.0),
+        );
+        assert_close(
+            Vec3::new(1e20, 1e20, 0.0).clamp_length(2.0),
+            Vec3::new(1.0, 1.0, 0.0).normalize() * 2.0,
+        );
+        assert_eq!(Vec3::new(1e-30, 0.0, 0.0).clamp_length(0.0), Vec3::ZERO);
+        assert_eq!(
+            Vec3::new(1e-30, 0.0, 0.0).clamp_length(1.0),
+            Vec3::new(1e-30, 0.0, 0.0)
+        );
+        assert_eq!(
+            Vec3::new(f32::INFINITY, 0.0, 0.0).clamp_length(2.0),
+            Vec3::ZERO
+        );
+        assert_eq!(Vec3::new(f32::NAN, 0.0, 0.0).clamp_length(2.0), Vec3::ZERO);
+        assert_eq!(Vec3::new(1.0, 0.0, 0.0).clamp_length(f32::NAN), Vec3::ZERO);
     }
 }
 

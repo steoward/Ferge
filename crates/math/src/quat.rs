@@ -44,28 +44,38 @@ impl Quat {
     /// `pitch` about Y and `yaw` about Z, composed as `yaw * pitch * roll`.
     /// `pitch` is always in `-π/2..=π/2`. At the poles (gimbal lock) `roll` is
     /// reported as zero and the remaining twist is folded into `yaw`, so the
-    /// returned triple still reconstructs the original rotation.
+    /// returned triple still reconstructs the original rotation. A zero or
+    /// non-finite quaternion has no rotation to report and yields
+    /// `(0.0, 0.0, 0.0)`.
     pub fn to_euler(&self) -> (f32, f32, f32) {
+        if ![self.x, self.y, self.z, self.w]
+            .iter()
+            .all(|component| component.is_finite())
+        {
+            return (0.0, 0.0, 0.0);
+        }
         let q = self.normalize();
         let (x, y, z, w) = (q.x, q.y, q.z, q.w);
 
-        // R[2][0] = -sin(pitch), read from the column-major matrix.
+        // R[2][0] = -sin(pitch) and hypot(R[0][0], R[1][0]) = |cos(pitch)|.
+        // Deriving cos from the matrix and using atan2 keeps the pitch accurate
+        // near the poles, where asin(sin) quantises badly in f32.
         let sin_pitch = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
-        let pitch = sin_pitch.asin();
-        let cos_pitch = (1.0 - sin_pitch * sin_pitch).sqrt();
+        let cos_pitch =
+            (1.0 - 2.0 * (y * y + z * z)).hypot(2.0 * (x * y + w * z));
+        let pitch = sin_pitch.atan2(cos_pitch);
 
-        // Near the poles the roll/yaw split is ill-conditioned, so fold the
-        // remaining twist into yaw as soon as it stops being meaningful.
-        if cos_pitch > 1e-3 {
-            let roll = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
-            let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
-            (roll, pitch, yaw)
-        } else {
-            // Gimbal lock: only yaw ± roll is observable. Report it all as yaw.
-            // -R[0][1] and R[1][1] are the sine and cosine of that combination.
-            let yaw = (2.0 * (w * z - x * y)).atan2(1.0 - 2.0 * (x * x + z * z));
-            (0.0, pitch, yaw)
-        }
+        // Roll comes from its own atan2 pair. Near the poles that pair shrinks
+        // and its angle gets noisy, so yaw is not read from the equally tiny
+        // pair: the combined angle `delta = yaw - phi(roll, pitch)` is
+        // well-conditioned (it comes from O(1) matrix entries), and the exact
+        // relation `yaw = delta + phi` with `phi = atan2(sin(pitch)·sin(roll),
+        // cos(roll))` turns roll noise into a common shift of both angles,
+        // which cancels in the reconstructed rotation to first order.
+        let roll = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
+        let delta = (2.0 * (w * z - x * y)).atan2(1.0 - 2.0 * (x * x + z * z));
+        let phi = (sin_pitch * roll.sin()).atan2(roll.cos());
+        (roll, pitch, delta + phi)
     }
 
     pub fn length(&self) -> f32 {
@@ -73,9 +83,26 @@ impl Quat {
     }
 
     pub fn normalize(&self) -> Self {
-        let len = self.length();
+        // Scale by the largest component first: squaring 1e20 (or 1e-30)
+        // directly would overflow (underflow) and collapse the quaternion.
+        let largest = self
+            .x
+            .abs()
+            .max(self.y.abs())
+            .max(self.z.abs())
+            .max(self.w.abs());
+        if largest == 0.0 || !largest.is_finite() {
+            return *self;
+        }
+        let scaled = Self::new(
+            self.x / largest,
+            self.y / largest,
+            self.z / largest,
+            self.w / largest,
+        );
+        let len = scaled.length();
         if len > 0.0 {
-            Quat::new(self.x / len, self.y / len, self.z / len, self.w / len)
+            scaled * (1.0 / len)
         } else {
             *self
         }
@@ -341,4 +368,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn to_euler_stays_accurate_near_the_poles() {
+        for pole in [std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+            for offset in [1e-6f32, 1e-5, 1e-4, 1e-3, 1e-2] {
+                let pitch = pole - pole.signum() * offset;
+                for (roll, yaw) in [(0.8, -0.5), (std::f32::consts::PI, 0.0), (-2.0, 1.3)] {
+                    let original = Quat::from_euler(roll, pitch, yaw);
+                    let (r, p, y) = original.to_euler();
+                    assert_mat3_close(
+                        Quat::from_euler(r, p, y).to_mat3(),
+                        original.to_mat3(),
+                    );
+                }
+            }
+        }
+
+        // The worst case from the adversarial sweep.
+        let original = Quat::from_euler(std::f32::consts::PI, -1.57, 0.0);
+        let (roll, pitch, yaw) = original.to_euler();
+        assert_mat3_close(
+            Quat::from_euler(roll, pitch, yaw).to_mat3(),
+            original.to_mat3(),
+        );
+    }
+
+    #[test]
+    fn to_euler_sanitizes_invalid_and_extreme_quaternions() {
+        assert_eq!(Quat::new(0.0, 0.0, 0.0, 0.0).to_euler(), (0.0, 0.0, 0.0));
+        assert_eq!(Quat::new(f32::NAN, 0.0, 0.0, 1.0).to_euler(), (0.0, 0.0, 0.0));
+        assert_eq!(
+            Quat::new(f32::INFINITY, 0.0, 0.0, 1.0).to_euler(),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(Quat::from_euler(f32::NAN, 0.0, 0.0).to_euler(), (0.0, 0.0, 0.0));
+
+        let reference = Quat::from_euler(0.3, 0.7, -1.1);
+        for scale in [17.0f32, 1e20, 1e30, 1e-20, 1e-30] {
+            let (roll, pitch, yaw) = (reference * scale).to_euler();
+            assert_mat3_close(
+                Quat::from_euler(roll, pitch, yaw).to_mat3(),
+                reference.to_mat3(),
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_handles_extreme_scales() {
+        let reference = Quat::from_euler(0.3, 0.7, -1.1);
+        for scale in [1e20f32, 1e30, 1e-20, 1e-30] {
+            let normalized = (reference * scale).normalize();
+            assert!((normalized.length() - 1.0).abs() < 1e-5, "scale {scale}");
+            assert!(
+                (normalized.dot(&reference).abs() - 1.0).abs() < 1e-5,
+                "scale {scale}"
+            );
+        }
+    }
 }
+

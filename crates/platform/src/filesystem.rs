@@ -1,4 +1,5 @@
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{self, Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -167,21 +168,58 @@ impl FileSystem {
     }
 
     /// Writes `contents` through a sibling temporary file and renames it into
-    /// place, so an interrupted write can never leave a half-written file at
+    /// place, so a process crash can never leave a half-written file at
     /// `path` (readers see either the old or the new contents, never a mix).
     ///
-    /// The temporary file lives in the same directory as `path`, keeping the
-    /// rename on one volume. The parent directory must already exist.
+    /// This is process-interruption safety rather than a power-loss guarantee:
+    /// the contents are flushed before the rename, and on Unix the parent
+    /// directory is synced afterwards, but on Windows the rename's durability
+    /// depends on the filesystem journal. The rename *replaces* `path`:
+    /// hard links to the old file are broken, open handles keep reading the
+    /// old file, and the old file's permissions/ACLs are not carried over. On
+    /// Windows a read-only target makes the rename fail; on Unix it would be
+    /// replaced.
+    ///
+    /// The temporary file lives in the same directory as `path` (one volume),
+    /// with a fixed-length unpredictable name created exclusively: it cannot
+    /// collide with pre-existing files or exceed the name limit because of a
+    /// long target name. The parent directory must already exist.
     pub fn write_bytes_atomic(path: impl AsRef<Path>, contents: &[u8]) -> io::Result<()> {
         let path = path.as_ref();
-        let tmp = atomic_temp_path(path);
-        let result = (|| {
-            let mut file = File::create(&tmp)?;
-            file.write_all(contents)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp, path)
-        })();
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        // `create_new` never truncates an existing file (or follows a
+        // symlink); retry on the astronomically unlikely name collision.
+        let (tmp, mut file) = {
+            let mut attempt = 0;
+            loop {
+                let candidate = atomic_temp_path(parent);
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => break (candidate, file),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                        attempt += 1;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+
+        let written = file
+            .write_all(contents)
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| {
+            std::fs::rename(&tmp, path)?;
+            sync_directory(parent);
+            Ok(())
+        });
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -197,18 +235,42 @@ impl FileSystem {
     }
 }
 
-/// A unique sibling path for the atomic write. The process id and a counter
-/// keep two writers (or two threads) from sharing one temporary file.
-fn atomic_temp_path(path: &Path) -> PathBuf {
+/// A fixed-length, unguessable sibling name for the atomic write.
+///
+/// `RandomState` is seeded from OS entropy, so the nonce cannot be predicted
+/// by another process; the process id and counter keep names unique within
+/// this one. The name never includes the target's name, so a 255-character
+/// target does not push the temporary past the filesystem limit.
+fn atomic_temp_path(dir: &Path) -> PathBuf {
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_else(|| "atomic".into());
-    name.push(format!(".{}.{}.tmp", std::process::id(), id));
-    path.with_file_name(name)
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    id.hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0)
+        .hash(&mut hasher);
+    dir.join(format!(
+        ".ferge-tmp-{:x}-{:016x}",
+        std::process::id(),
+        hasher.finish()
+    ))
 }
+
+/// Makes the rename durable on filesystems that need the directory entry
+/// flushed. Best effort: Windows directory handles need `FILE_FLAG_BACKUP_SEMANTICS`,
+/// which std does not expose, so the journal is left to do its job there.
+#[cfg(unix)]
+fn sync_directory(path: &Path) {
+    if let Ok(dir) = File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -280,6 +342,53 @@ mod tests {
         let entries = FileSystem::list_dir(&dir).unwrap();
         assert_eq!(entries, vec![target]);
 
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_does_not_clobber_predictable_temp_files() {
+        let dir = temp_dir("atomic_squat");
+        let target = dir.join("victim.txt");
+
+        // The old scheme used <file>.<pid>.<counter>.tmp, starting at 0.
+        let planted_file = dir.join(format!("victim.txt.{}.0.tmp", std::process::id()));
+        FileSystem::write_string(&planted_file, "sentinel").unwrap();
+        let planted_dir = dir.join(format!("victim.txt.{}.1.tmp", std::process::id()));
+        FileSystem::create_dir(&planted_dir).unwrap();
+
+        FileSystem::write_string_atomic(&target, "payload").unwrap();
+
+        assert_eq!(FileSystem::read_to_string(&target).unwrap(), "payload");
+        assert_eq!(
+            FileSystem::read_to_string(&planted_file).unwrap(),
+            "sentinel",
+            "a pre-existing file was consumed"
+        );
+        assert!(FileSystem::is_dir(&planted_dir));
+
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_temp_names_are_fixed_length_and_unique() {
+        let dir = temp_dir("atomic_names");
+        let first = atomic_temp_path(&dir);
+        let second = atomic_temp_path(&dir);
+        assert_ne!(first, second);
+        for candidate in [first, second] {
+            let name = candidate.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with(".ferge-tmp-"), "{name}");
+            assert!(name.len() <= 48, "temp name too long: {name}");
+        }
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_handles_long_file_names() {
+        let dir = temp_dir("atomic_long");
+        let path = dir.join(format!("{}.txt", "a".repeat(150)));
+        FileSystem::write_string_atomic(&path, "long").unwrap();
+        assert_eq!(FileSystem::read_to_string(&path).unwrap(), "long");
         FileSystem::remove_dir_all(&dir).unwrap();
     }
 

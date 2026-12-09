@@ -129,15 +129,22 @@ impl Stopwatch {
         self.elapsed().as_secs_f64()
     }
 
-    /// Returns the time since the previous lap and starts a new one, keeping
-    /// the running/stopped state.
+    /// Returns the time since the previous lap/reset and starts a new lap.
+    ///
+    /// While running, the interval and the new lap boundary come from the same
+    /// clock reading, so consecutive laps do not lose time. On a stopped
+    /// stopwatch this is a pure read: the banked time is returned and kept.
     pub fn lap(&mut self) -> Duration {
-        let lap = self.elapsed();
-        self.accumulated = Duration::ZERO;
-        if self.started_at.is_some() {
-            self.started_at = Some(Instant::now());
+        match self.started_at {
+            Some(started_at) => {
+                let now = Instant::now();
+                let lap = self.accumulated + now.duration_since(started_at);
+                self.accumulated = Duration::ZERO;
+                self.started_at = Some(now);
+                lap
+            }
+            None => self.accumulated,
         }
-        lap
     }
 }
 
@@ -206,6 +213,35 @@ mod tests {
         assert!(first >= Duration::from_millis(1));
         assert!(stopwatch.is_running());
         assert!(stopwatch.elapsed() < first);
+    }
+
+    #[test]
+    fn laps_account_for_all_wall_time() {
+        let mut stopwatch = Stopwatch::started();
+        let wall_start = Instant::now();
+        let mut laps = Duration::ZERO;
+        for _ in 0..200_000 {
+            laps += stopwatch.lap();
+        }
+        let wall = wall_start.elapsed();
+        // The old two-clock-read lap lost ~43 ns per lap (~8.6 ms here).
+        assert!(
+            wall.saturating_sub(laps) < Duration::from_millis(5),
+            "{:?} of {wall:?} lost across laps",
+            wall - laps
+        );
+    }
+
+    #[test]
+    fn lap_on_a_stopped_stopwatch_is_a_pure_read() {
+        let mut stopwatch = Stopwatch::started();
+        sleep(Duration::from_millis(2));
+        stopwatch.stop();
+        let banked = stopwatch.elapsed();
+        assert!(banked >= Duration::from_millis(1));
+        assert_eq!(stopwatch.lap(), banked);
+        assert_eq!(stopwatch.elapsed(), banked);
+        assert_eq!(stopwatch.lap(), banked);
     }
 
     #[test]

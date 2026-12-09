@@ -3,8 +3,24 @@
 //! The pool is a persistent set of worker threads fed by an unbounded queue.
 //! `submit` returns a [`JobHandle`] that can be waited on, and `parallel_for`
 //! splits an index range across the workers while the calling thread also
-//! processes chunks (so a nested call can never deadlock the pool).
+//! processes indices.
+//!
+//! `parallel_for` waits for the *items* to finish, not for every helper job to
+//! be scheduled. A caller that processed every index returns even while
+//! helpers are still queued behind a saturated pool, so calls made from jobs,
+//! from nested jobs, or from threads a worker spawned cannot deadlock. The
+//! thread-local nesting flags below are a fast path (and a way to avoid
+//! queueing recursive work), not the correctness mechanism. They are global
+//! rather than per-pool: a nested call targeting a second pool runs inline,
+//! which may serialize it but is always correct.
+//!
+//! A panic in a job is contained at the job boundary: workers survive, a
+//! [`JobHandle`] always becomes complete and re-raises the panic in `wait`,
+//! and `parallel_for` finishes all items before re-raising the first panic in
+//! its caller.
 
+use std::any::Any;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -65,32 +81,52 @@ impl Drop for WorkerScope {
 }
 
 pub struct ThreadPool {
-    _workers: Vec<std::thread::JoinHandle<()>>,
-    sender: Sender<Job>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    sender: Option<Sender<Job>>,
     worker_count: usize,
 }
 
+/// Job state shared with a [`JobHandle`]. `panic` is the payload of the job's
+/// panic, if it panicked; `wait` re-raises it in the waiting thread.
+struct JobState {
+    completed: bool,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
 struct JobDone {
-    done: Mutex<bool>,
+    state: Mutex<JobState>,
     ready: Condvar,
 }
 
 impl JobDone {
-    fn complete(&self) {
-        let mut done = self.done.lock();
-        *done = true;
+    fn complete(&self, panic: Option<Box<dyn Any + Send>>) {
+        let mut state = self.state.lock();
+        state.completed = true;
+        if state.panic.is_none() {
+            state.panic = panic;
+        }
         self.ready.notify_all();
     }
 
     fn wait(&self) {
-        let mut done = self.done.lock();
-        while !*done {
-            self.ready.wait(&mut done);
+        let mut state = self.state.lock();
+        while !state.completed {
+            self.ready.wait(&mut state);
         }
+        if let Some(payload) = state.panic.take() {
+            drop(state);
+            resume_unwind(payload);
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.state.lock().completed
     }
 }
 
 /// Completion handle returned by [`ThreadPool::submit`].
+///
+/// [`JobHandle::wait`] re-raises a panic from the job in the caller.
 #[derive(Clone)]
 pub struct JobHandle {
     done: Arc<JobDone>,
@@ -102,7 +138,79 @@ impl JobHandle {
     }
 
     pub fn is_done(&self) -> bool {
-        *self.done.done.lock()
+        self.done.is_done()
+    }
+}
+
+/// Tracks finished `parallel_for` items, independent of how many helper jobs
+/// the pool managed to schedule.
+struct Completion {
+    total: usize,
+    done: AtomicUsize,
+    waiters: Mutex<()>,
+    ready: Condvar,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl Completion {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            done: AtomicUsize::new(0),
+            waiters: Mutex::new(()),
+            ready: Condvar::new(),
+            panic: Mutex::new(None),
+        }
+    }
+
+    fn finish_item(&self) {
+        let done = self.done.fetch_add(1, Ordering::AcqRel) + 1;
+        if done >= self.total {
+            // Locking before notifying closes the race between a waiter's
+            // final count check and its sleep.
+            let _guard = self.waiters.lock();
+            self.ready.notify_all();
+        }
+    }
+
+    fn record_panic(&self, payload: Box<dyn Any + Send>) {
+        let mut panic = self.panic.lock();
+        if panic.is_none() {
+            *panic = Some(payload);
+        }
+    }
+
+    fn wait(&self) {
+        if self.done.load(Ordering::Acquire) >= self.total {
+            return;
+        }
+        let mut guard = self.waiters.lock();
+        while self.done.load(Ordering::Acquire) < self.total {
+            self.ready.wait(&mut guard);
+        }
+    }
+
+    fn take_panic(&self) -> Option<Box<dyn Any + Send>> {
+        self.panic.lock().take()
+    }
+}
+
+/// Counts an item as finished when it leaves scope, including while a panic
+/// unwinds.
+struct ItemGuard<'a> {
+    completion: &'a Completion,
+}
+
+impl Drop for ItemGuard<'_> {
+    fn drop(&mut self) {
+        self.completion.finish_item();
+    }
+}
+
+fn run_item<F: Fn(usize)>(f: &F, index: usize, completion: &Completion) {
+    let _guard = ItemGuard { completion };
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f(index))) {
+        completion.record_panic(payload);
     }
 }
 
@@ -123,7 +231,10 @@ impl ThreadPool {
                 match task {
                     Ok(job) => {
                         let _worker = WorkerScope::enter();
-                        job()
+                        // A bad job must not kill the worker: submitted jobs
+                        // record their own panic, plain `execute` jobs are
+                        // contained here.
+                        let _ = catch_unwind(AssertUnwindSafe(job));
                     }
                     Err(_) => break,
                 }
@@ -132,8 +243,8 @@ impl ThreadPool {
         }
 
         Self {
-            _workers: workers,
-            sender,
+            workers,
+            sender: Some(sender),
             worker_count: num_threads,
         }
     }
@@ -150,32 +261,53 @@ impl ThreadPool {
         self.worker_count
     }
 
+    /// Queues a job. If no worker can receive it (the pool is shutting down)
+    /// the job runs on the calling thread instead of being lost.
     pub fn execute<F>(&self, f: F)
     where
         F: FnOnce() + Send + 'static,
     {
-        self.sender.send(Box::new(f)).unwrap();
+        let job: Job = Box::new(f);
+        match &self.sender {
+            Some(sender) => {
+                if let Err(err) = sender.send(job) {
+                    (err.into_inner())();
+                }
+            }
+            None => job(),
+        }
     }
 
     /// Queues a job and returns a handle for waiting on it.
+    ///
+    /// The handle is always signalled, even when the job panics; `wait` then
+    /// re-raises the panic in the caller.
     pub fn submit<F>(&self, f: F) -> JobHandle
     where
         F: FnOnce() + Send + 'static,
     {
         let done = Arc::new(JobDone {
-            done: Mutex::new(false),
+            state: Mutex::new(JobState {
+                completed: false,
+                panic: None,
+            }),
             ready: Condvar::new(),
         });
         let signal = Arc::clone(&done);
         self.execute(move || {
-            f();
-            signal.complete();
+            let result = catch_unwind(AssertUnwindSafe(f));
+            signal.complete(result.err());
         });
         JobHandle { done }
     }
 
     /// Runs `f(0..count)` across the pool and blocks until every index has
-    /// been processed. The caller helps, so nested calls cannot deadlock.
+    /// finished.
+    ///
+    /// Completion is counted per item, so the call returns as soon as the work
+    /// is done even if helper jobs are still queued behind a saturated pool.
+    /// A panic in one item does not cancel the rest: every index still runs
+    /// exactly once and the first panic is re-raised in the caller afterwards.
     pub fn parallel_for<F>(&self, count: usize, f: F)
     where
         F: Fn(usize) + Send + Sync + 'static,
@@ -183,23 +315,23 @@ impl ThreadPool {
         if count == 0 {
             return;
         }
-        // Already inside a parallel region on this thread: run inline. This
-        // keeps a nested call from waiting on work the saturated pool cannot
-        // start.
+        // Fast path: already inside a parallel region or on a pool worker, run
+        // inline instead of queueing recursive helpers.
         let Some(_scope) = ParallelScope::enter() else {
             for i in 0..count {
                 f(i);
             }
             return;
         };
+
         let f = Arc::new(f);
         let next = Arc::new(AtomicUsize::new(0));
-        let remaining = Arc::new((Mutex::new(self.worker_count), Condvar::new()));
+        let completion = Arc::new(Completion::new(count));
 
         for _ in 0..self.worker_count {
             let f = Arc::clone(&f);
             let next = Arc::clone(&next);
-            let remaining = Arc::clone(&remaining);
+            let completion = Arc::clone(&completion);
             self.execute(move || {
                 let _scope = ParallelScope::enter();
                 loop {
@@ -207,38 +339,38 @@ impl ThreadPool {
                     if i >= count {
                         break;
                     }
-                    f(i);
-                }
-                let (left, finished) = &*remaining;
-                let mut left = left.lock();
-                *left -= 1;
-                if *left == 0 {
-                    finished.notify_all();
+                    run_item(&*f, i, &completion);
                 }
             });
         }
 
-        // The caller participates, which keeps the pool live even when every
-        // worker is busy with another job.
+        // The caller participates, guaranteeing progress even when every
+        // worker is occupied by other jobs.
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= count {
                 break;
             }
-            f(i);
+            run_item(&*f, i, &completion);
         }
 
-        let (left, finished) = &*remaining;
-        let mut left = left.lock();
-        while *left > 0 {
-            finished.wait(&mut left);
+        // Wait for the items themselves, not for helper jobs to be scheduled.
+        completion.wait();
+
+        if let Some(payload) = completion.take_panic() {
+            resume_unwind(payload);
         }
     }
 }
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        // Workers exit when the sender is dropped.
+        // Closing the queue lets workers drain the remaining jobs and exit;
+        // joining makes "pool dropped" mean "all queued work finished".
+        self.sender.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -387,5 +519,174 @@ mod tests {
     fn available_parallelism_pool_has_a_worker() {
         let pool = ThreadPool::with_available_parallelism();
         assert!(pool.worker_count() >= 1);
+    }
+
+    /// Runs `f` on a helper thread so a regression deadlocks the helper (and
+    /// fails after the timeout) instead of hanging the whole test process.
+    fn with_watchdog<F>(label: &str, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(f));
+            let _ = sender.send(());
+            result
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap_or_else(|_| panic!("{label} deadlocked"));
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(payload)) | Err(payload) => resume_unwind(payload),
+        }
+    }
+
+    #[test]
+    fn parallel_for_returns_when_the_work_is_done_even_if_helpers_are_stuck() {
+        // Regression (F1): the caller must not wait for helper *scheduling*.
+        // The only worker is blocked until after `parallel_for` returns.
+        let pool = Arc::new(ThreadPool::new(1));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let worker_gate = Arc::clone(&gate);
+        let blocking = pool.submit(move || {
+            let (lock, ready) = &*worker_gate;
+            let mut open = lock.lock();
+            while !*open {
+                ready.wait(&mut open);
+            }
+        });
+        // Give the worker time to pick up the blocking job.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        with_watchdog("parallel_for on a saturated pool", move || {
+            let total = Arc::new(AtomicU64::new(0));
+            let counter = Arc::clone(&total);
+            pool.parallel_for(64, move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(total.load(Ordering::Relaxed), 64);
+
+            let (lock, ready) = &*gate;
+            *lock.lock() = true;
+            ready.notify_all();
+            blocking.wait();
+        });
+    }
+
+    #[test]
+    fn parallel_for_from_a_thread_spawned_by_a_worker_does_not_deadlock() {
+        // Regression (F2): thread-local flags do not propagate to a thread the
+        // worker spawns, so completion must not depend on helper scheduling.
+        let pool = Arc::new(ThreadPool::new(1));
+        let inner = Arc::clone(&pool);
+        let handle = pool.submit(move || {
+            let spawned_pool = Arc::clone(&inner);
+            std::thread::spawn(move || {
+                let hits = Arc::new(AtomicU64::new(0));
+                let counter = Arc::clone(&hits);
+                spawned_pool.parallel_for(32, move |_| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(hits.load(Ordering::Relaxed), 32);
+            })
+            .join()
+            .unwrap();
+        });
+
+        with_watchdog("parallel_for from a worker-spawned thread", move || {
+            handle.wait()
+        });
+    }
+
+    #[test]
+    fn panic_in_a_parallel_item_is_reported_and_the_pool_survives() {
+        // Regression (F3): a panicking item must still count as finished and
+        // must not kill a worker.
+        let pool = Arc::new(ThreadPool::new(2));
+        let panicking_pool = Arc::clone(&pool);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            panicking_pool.parallel_for(16, |i| {
+                if i == 3 {
+                    panic!("item boom");
+                }
+            });
+        }));
+        assert!(result.is_err());
+
+        let total = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&total);
+        pool.parallel_for(100, move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn panicking_submitted_job_still_signals_its_handle() {
+        let pool = ThreadPool::new(1);
+        let handle = pool.submit(|| panic!("job boom"));
+        let result = catch_unwind(AssertUnwindSafe({
+            let handle = handle.clone();
+            move || handle.wait()
+        }));
+        assert!(result.is_err());
+        assert!(handle.is_done());
+
+        // The pool is still usable.
+        let flag = Arc::new(AtomicU64::new(0));
+        let worker_flag = Arc::clone(&flag);
+        pool.submit(move || worker_flag.store(1, Ordering::Release))
+            .wait();
+        assert_eq!(flag.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn panicking_execute_job_does_not_kill_the_worker() {
+        let pool = ThreadPool::new(1);
+        pool.execute(|| panic!("execute boom"));
+
+        // A later job proves the worker survived the panic.
+        let flag = Arc::new(AtomicU64::new(0));
+        let worker_flag = Arc::clone(&flag);
+        pool.submit(move || worker_flag.store(1, Ordering::Release))
+            .wait();
+        assert_eq!(flag.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn panic_in_the_calling_thread_does_not_brick_the_pool() {
+        let pool = Arc::new(ThreadPool::new(1));
+        let panicking_pool = Arc::clone(&pool);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            panicking_pool.parallel_for(8, |i| {
+                if i == 0 {
+                    panic!("caller boom");
+                }
+            });
+        }));
+        assert!(result.is_err());
+
+        let total = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&total);
+        pool.parallel_for(8, move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn dropping_the_pool_waits_for_queued_work() {
+        let flag = Arc::new(AtomicU64::new(0));
+        {
+            let pool = ThreadPool::new(1);
+            let worker_flag = Arc::clone(&flag);
+            pool.execute(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                worker_flag.store(1, Ordering::Release);
+            });
+        }
+        assert_eq!(flag.load(Ordering::Acquire), 1);
     }
 }

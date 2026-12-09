@@ -152,10 +152,17 @@ impl Mat4 {
 
     /// Inverts a general 4x4 matrix.
     ///
-    /// Returns `None` when the matrix is singular (or so close to it that the
-    /// result would be meaningless). The elimination runs in `f64` to keep the
-    /// error low for the long transform chains skeletons and cameras build up.
+    /// Returns `None` for singular or near-singular matrices, for any
+    /// non-finite entry, and if the result would not be finite. Singularity is
+    /// judged relative to each row's magnitude (scaled partial pivoting), so a
+    /// matrix and its scalar multiple get the same verdict regardless of
+    /// scale. The elimination runs in `f64` to keep the error low for the long
+    /// transform chains skeletons and cameras build up.
     pub fn inverse(&self) -> Option<Self> {
+        if self.m.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+
         // Row-major working copy: `a[row][col]`.
         let mut a = [[0.0f64; 4]; 4];
         for (row, values) in a.iter_mut().enumerate() {
@@ -168,21 +175,38 @@ impl Mat4 {
             row[i] = 1.0;
         }
 
+        // Row scales for scaled partial pivoting: pivots are compared against
+        // the largest entry of their own row, which makes both the pivot choice
+        // and the singularity test invariant under uniform scaling.
+        let mut row_scale = [0.0f64; 4];
+        for (row, values) in a.iter().enumerate() {
+            row_scale[row] = values.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+        }
+        if row_scale.contains(&0.0) {
+            return None;
+        }
+
+        // A pivot this small relative to its row means the matrix is singular
+        // to working precision.
+        const RELATIVE_EPSILON: f64 = 1e-12;
+
         for col in 0..4 {
-            // Partial pivoting keeps the elimination stable without any
-            // knowledge about the matrix's structure.
             let mut pivot = col;
+            let mut best = a[col][col].abs() / row_scale[col];
             for row in (col + 1)..4 {
-                if a[row][col].abs() > a[pivot][col].abs() {
+                let ratio = a[row][col].abs() / row_scale[row];
+                if ratio > best {
+                    best = ratio;
                     pivot = row;
                 }
             }
-            if a[pivot][col].abs() < 1e-12 {
+            if best <= RELATIVE_EPSILON {
                 return None;
             }
             if pivot != col {
                 a.swap(pivot, col);
                 inv.swap(pivot, col);
+                row_scale.swap(pivot, col);
             }
 
             let diag = a[col][col];
@@ -208,7 +232,11 @@ impl Mat4 {
         let mut m = [0.0f32; 16];
         for row in 0..4 {
             for col in 0..4 {
-                m[col * 4 + row] = inv[row][col] as f32;
+                let value = inv[row][col] as f32;
+                if !value.is_finite() {
+                    return None;
+                }
+                m[col * 4 + row] = value;
             }
         }
         Some(Self { m })
@@ -224,6 +252,13 @@ impl Mat4 {
         Self { m }
     }
 
+    /// Transforms a point, performing the perspective divide when the
+    /// resulting `w` is neither 0 nor 1.
+    ///
+    /// A `w` of 0 (a point on the plane at infinity) is deliberately returned
+    /// undivided; callers projecting points should reject or clamp `w <= 0`
+    /// themselves. Note that this is the dividing counterpart of
+    /// `Mat4 * Vec4`: for projective matrices the two differ by the divide.
     pub fn transform_point(&self, point: Vec3) -> Vec3 {
         let x = self.m[0] * point.x + self.m[4] * point.y + self.m[8] * point.z + self.m[12];
         let y = self.m[1] * point.x + self.m[5] * point.y + self.m[9] * point.z + self.m[13];
@@ -402,12 +437,68 @@ mod tests {
     }
 
     #[test]
-    fn matrix_vector_product_matches_transform_point() {
+    fn matrix_vector_product_matches_transform_point_for_affine_matrices() {
         let matrix = Mat4::translation(Vec3::new(1.0, 2.0, 3.0))
             .rotate(Quat::from_euler(0.2, 0.4, -0.6));
         let point = Vec3::new(-2.0, 0.5, 1.0);
         let via_vec4 = matrix * Vec4::new(point.x, point.y, point.z, 1.0);
         let via_point = matrix.transform_point(point);
         assert!((via_vec4.xyz() - via_point).length() < 1e-6);
+    }
+
+    fn diagonal(values: [f32; 4]) -> Mat4 {
+        let mut matrix = Mat4::IDENTITY;
+        for (index, value) in values.iter().enumerate() {
+            matrix.m[index * 5] = *value;
+        }
+        matrix
+    }
+
+    #[test]
+    fn inverse_verdict_is_scale_invariant() {
+        // Well-conditioned scalar multiples of the identity at extreme scales.
+        for scale in [1e-13f32, 1e-20, 1e20, 1e30] {
+            let matrix = diagonal([scale; 4]);
+            let inverse = matrix
+                .inverse()
+                .unwrap_or_else(|| panic!("{scale}·I should be invertible"));
+            assert_mat4_close(matrix * inverse, Mat4::IDENTITY, 1e-4);
+        }
+
+        // Mixed magnitudes are fine as long as every row is scaled relatively.
+        let mixed = diagonal([1e20, 1e-20, 1.0, 1.0]);
+        let inverse = mixed.inverse().expect("mixed diagonal should invert");
+        assert_mat4_close(mixed * inverse, Mat4::IDENTITY, 1e-4);
+
+        // The same condition number at three scales must get the same verdict.
+        for scale in [1e-8f32, 1.0, 1e8] {
+            let matrix = diagonal([scale, scale * 1e-6, scale, scale]);
+            assert!(
+                matrix.inverse().is_some(),
+                "condition-1e6 matrix at scale {scale} was rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_rejects_scaled_singular_matrices() {
+        for scale in [1e-20f32, 1.0, 1e20] {
+            let matrix = diagonal([scale, 0.0, scale, scale]);
+            assert_eq!(matrix.inverse(), None, "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn inverse_rejects_non_finite_entries() {
+        let mut nan = Mat4::IDENTITY;
+        nan.m[6] = f32::NAN;
+        assert_eq!(nan.inverse(), None);
+
+        let mut inf = Mat4::IDENTITY;
+        inf.m[1] = f32::INFINITY;
+        assert_eq!(inf.inverse(), None);
+
+        assert_eq!(diagonal([f32::INFINITY, 1.0, 1.0, 1.0]).inverse(), None);
+        assert_eq!(diagonal([f32::NAN, 1.0, 1.0, 1.0]).inverse(), None);
     }
 }
