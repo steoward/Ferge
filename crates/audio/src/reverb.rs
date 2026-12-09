@@ -30,11 +30,13 @@ pub struct Reverb {
     combs: [[Comb; COMB_COUNT]; 2],
     allpasses: [[Allpass; ALLPASS_COUNT]; 2],
     /// Frames the tail can still ring. While `wet == 0` the tail is advanced
-    /// with zero input so it decays in real time and cannot resurface stale
-    /// when the wet control returns.
+    /// with zero input so it decays and cannot resurface stale when the wet
+    /// control returns. Decay is measured in rendered frames, not wall clock.
     tail_frames: usize,
     /// Length of the decay window in frames.
     tail_len: usize,
+    /// Whether the delay lines still hold energy from a previous tail.
+    tail_active: bool,
 }
 
 impl Reverb {
@@ -64,6 +66,7 @@ impl Reverb {
             allpasses,
             tail_frames: 0,
             tail_len: (rate * TAIL_SECONDS).ceil() as usize,
+            tail_active: false,
         }
     }
 
@@ -94,7 +97,13 @@ impl Reverb {
     ///
     /// With `wet == 0` the dry signal is returned, but an existing tail keeps
     /// decaying: the delay lines are advanced with silence instead of being
-    /// frozen, so restoring the wet control cannot resurrect old audio.
+    /// frozen, so restoring the wet control cannot resurrect old audio. Once
+    /// the decay window expires the delay lines are cleared outright.
+    ///
+    /// Decay is measured in processed frames, not wall-clock time: a caller
+    /// that stops calling this method pauses the decay (there are no rendered
+    /// samples to advance it), which is correct in sample-clock terms but
+    /// means the final clearing only happens while frames keep flowing.
     pub fn process_with_send(&mut self, left: f32, right: f32, send: f32) -> (f32, f32) {
         let left = if left.is_finite() { left } else { 0.0 };
         let right = if right.is_finite() { right } else { 0.0 };
@@ -108,10 +117,15 @@ impl Reverb {
                 let _ = self.reverberate(0.0, 0.0);
                 self.tail_frames -= 1;
             }
+            if self.tail_frames == 0 && self.tail_active {
+                self.clear_tail();
+                self.tail_active = false;
+            }
             return (left, right);
         }
         if send > 0.0 && (left != 0.0 || right != 0.0) {
             self.tail_frames = self.tail_len;
+            self.tail_active = true;
         }
         let (wet_left, wet_right) = self.reverberate(left * send, right * send);
         if self.tail_frames > 0 {
@@ -120,6 +134,22 @@ impl Reverb {
         let wet = self.wet * send;
         let dry = 1.0 - wet;
         (left * dry + wet_left * wet, right * dry + wet_right * wet)
+    }
+
+    /// Zeroes every delay line and its damping state, dropping a tail that
+    /// has decayed below audibility.
+    fn clear_tail(&mut self) {
+        for channel in &mut self.combs {
+            for comb in channel {
+                comb.buffer.fill(0.0);
+                comb.low_pass = 0.0;
+            }
+        }
+        for channel in &mut self.allpasses {
+            for allpass in channel {
+                allpass.buffer.fill(0.0);
+            }
+        }
     }
 
     fn reverberate(&mut self, left: f32, right: f32) -> (f32, f32) {
@@ -339,7 +369,9 @@ mod tests {
             assert!(l.is_finite() && r.is_finite());
             peak = peak.max(l.abs()).max(r.abs());
         }
-        assert!(peak < 1.0e-3, "a stale tail resurfaced, peak {peak}");
+        // Once the decay window expires the delay lines are cleared, so no
+        // residual energy at all can resurface.
+        assert_eq!(peak, 0.0, "a stale tail resurfaced");
     }
 
     #[test]

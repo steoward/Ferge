@@ -241,7 +241,9 @@ impl LowPass {
             48_000.0
         };
         let nyquist = sample_rate * 0.45;
-        if !cutoff_hz.is_finite() || cutoff_hz >= nyquist {
+        // Below ~11 Hz the cutoff range `5..=nyquist` would be empty and
+        // `clamp` would panic; such rates cannot carry audible content anyway.
+        if !cutoff_hz.is_finite() || nyquist <= 5.0 || cutoff_hz >= nyquist {
             self.state = [left, right];
             return (left, right);
         }
@@ -361,6 +363,21 @@ mod tests {
             peak = peak.max(l.abs());
         }
         assert!(peak < 0.2, "10 kHz through a 300 Hz one-pole must be tiny, got {peak}");
+    }
+
+    #[test]
+    fn low_pass_does_not_panic_at_absurd_sample_rates() {
+        // `5..=nyquist` is empty below ~11.12 Hz; clamp must never panic.
+        for rate in [1.0f32, 8.0, 11.0, 12.0] {
+            let mut filter = LowPass::default();
+            for cutoff in [0.0f32, 0.3, 4.9, 5.0, 100.0] {
+                let (l, r) = filter.process(cutoff, rate, 0.25, -0.25);
+                assert!(
+                    l.is_finite() && r.is_finite(),
+                    "rate {rate} cutoff {cutoff}: ({l}, {r})"
+                );
+            }
+        }
     }
 
     #[test]

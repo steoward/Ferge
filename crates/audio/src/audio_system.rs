@@ -1,3 +1,16 @@
+//! Software audio mixer: voices, buses, spatialisation and reverb.
+//!
+//! # Intentional behaviour changes
+//!
+//! - Playback pitch is clamped to `0.01..=8.0` (non-finite values are
+//!   neutral). A zero pitch used to freeze the voice cursor forever.
+//! - Distance attenuation uses at least a one metre reference distance. That
+//!   fixes `min_distance = 0` (previously silence everywhere) and also
+//!   slightly raises the curve for `0 < min_distance < 1`.
+//! - At a full voice cap, a newcomer less audible than the least audible
+//!   incumbent is refused (`play_sound*` returns `false`) instead of
+//!   evicting it.
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -245,9 +258,11 @@ impl AudioSystem {
             )
         };
 
-        let mut voices = self.voices.write();
-        if voices.len() >= cap {
-            // Only pay for the audibility snapshot when a steal is possible.
+        // Laziness (AU-10): only snapshot the shared state when the cap is
+        // full. Snapshot before taking the voice lock so building it never
+        // stalls the mixer, and so lock order stays
+        // `sounds/listener/groups` -> `voices`, matching `mix_interleaved`.
+        let steal_state = if self.voices.read().len() >= cap {
             #[cfg(test)]
             AUDIBILITY_SNAPSHOTS.fetch_add(1, Ordering::SeqCst);
             let audibility: HashMap<u32, Audibility> = {
@@ -268,51 +283,72 @@ impl AudioSystem {
             };
             let listener_position = self.listener.read().position;
             let groups = self.groups.read().clone();
+            Some((audibility, listener_position, groups))
+        } else {
+            None
+        };
 
-            // The newcomer is scored exactly like an incumbent: a silent far
-            // voice must not evict an audible near one.
-            let candidate = Self::audibility_score(
-                1.0,
-                Some(&sound_audibility),
-                position,
-                0.0,
-                1.0,
-                group,
-                listener_position,
-                &groups,
-            );
+        let mut voices = self.voices.write();
+        // The cap may have changed while the snapshot was built; a stale
+        // snapshot is harmless, but a zero cap must still refuse admission.
+        if self.voice_cap() == 0 {
+            return false;
+        }
+        match steal_state {
+            Some((audibility, listener_position, groups)) if voices.len() >= cap => {
+                // The newcomer is scored exactly like an incumbent: a silent
+                // far voice must not evict an audible near one.
+                let candidate = Self::audibility_score(
+                    1.0,
+                    Some(&sound_audibility),
+                    position,
+                    0.0,
+                    1.0,
+                    group,
+                    listener_position,
+                    &groups,
+                );
 
-            // Admission: only steal when the newcomer would be missed at
-            // least as much as the least audible incumbent.
-            let victim_score = Self::least_audible_voice(
-                &voices,
-                &audibility,
-                listener_position,
-                &groups,
-            )
-            .map(|index| {
-                let victim = &voices[index];
-                Self::voice_audibility(
-                    victim,
-                    audibility.get(&victim.sound_id),
+                // Admission: only steal when the newcomer would be missed at
+                // least as much as the least audible incumbent.
+                let victim_score = Self::least_audible_voice(
+                    &voices,
+                    &audibility,
                     listener_position,
                     &groups,
                 )
-            })
-            .unwrap_or(0.0);
-            if candidate < victim_score {
-                return false;
-            }
+                .map(|index| {
+                    let victim = &voices[index];
+                    Self::voice_audibility(
+                        victim,
+                        audibility.get(&victim.sound_id),
+                        listener_position,
+                        &groups,
+                    )
+                })
+                .unwrap_or(0.0);
+                if candidate < victim_score {
+                    return false;
+                }
 
-            // Enforce the cap (it may have been lowered since the last mix).
-            while voices.len() >= cap {
-                let Some(index) =
-                    Self::least_audible_voice(&voices, &audibility, listener_position, &groups)
-                else {
-                    break;
-                };
-                voices.remove(index);
+                // Enforce the cap (it may have been lowered since the last mix).
+                while voices.len() >= cap {
+                    let Some(index) = Self::least_audible_voice(
+                        &voices,
+                        &audibility,
+                        listener_position,
+                        &groups,
+                    ) else {
+                        break;
+                    };
+                    voices.remove(index);
+                }
             }
+            Some(_) => {}
+            // The cap shrank between the pre-check and the lock; refuse
+            // rather than exceed it. The next call steals with fresh state.
+            None if voices.len() >= cap => return false,
+            None => {}
         }
 
         let voice_id = {
@@ -728,6 +764,10 @@ impl AudioSystem {
 
     /// Renders active voices into an interleaved `f32` buffer and returns the
     /// number of frames written. The mixer never allocates.
+    ///
+    /// The reverb tail decays per *rendered frame*: an empty or sub-frame
+    /// buffer renders no frames, so it does not advance the tail (sample-clock
+    /// time, not wall-clock).
     pub fn mix_interleaved(&self, out: &mut [f32]) -> usize {
         let channels = self.config.channels.max(1) as usize;
         let frames = out.len() / channels;
@@ -1387,6 +1427,22 @@ mod tests {
         let id = system.register_sound(tone(48000, 1.0, 440.0));
         assert!(system.play_sound(id, None));
         let mut out = vec![0.0; 480 * 2];
+        system.mix_interleaved(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn absurd_sample_rate_with_low_pass_does_not_panic() {
+        // 8 Hz puts nyquist below the filter's 5 Hz floor; mixing must not
+        // hit the empty clamp range.
+        let system = AudioSystem::new(AudioConfig {
+            sample_rate: 8,
+            ..Default::default()
+        });
+        let id = system.register_sound(tone(48000, 0.5, 440.0));
+        assert!(system.play_sound(id, None));
+        system.set_sound_low_pass(id, 0.0);
+        let mut out = vec![0.0; 32 * 2];
         system.mix_interleaved(&mut out);
         assert!(out.iter().all(|s| s.is_finite()));
     }
