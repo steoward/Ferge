@@ -367,6 +367,7 @@ impl App {
                 self.mission
                     .update(dt, input, &mut self.level, &mut self.camera, &mut events);
             }
+            self.mission.tick_script(dt, &mut events);
             self.apply_events(events);
 
             let focus = self.camera.pivot;
