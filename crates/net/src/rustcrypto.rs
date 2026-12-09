@@ -34,13 +34,17 @@ impl ChaCha20Poly1305Aead {
 }
 
 impl Aead for ChaCha20Poly1305Aead {
-    fn derive_key(&self, shared_secret: &[u8], salt: &[u8], info: &[u8]) -> Vec<u8> {
+    fn derive_key(&self, shared_secret: &[u8], salt: &[u8], info: &[u8]) -> Option<Vec<u8>> {
+        // An empty IKM (failed or low-order key exchange) must never yield a
+        // key: HKDF would happily expand it into a predictable one.
+        if shared_secret.is_empty() {
+            return None;
+        }
         let hkdf = Hkdf::<Sha256>::new(Some(salt), shared_secret);
         let mut key = vec![0u8; KEY_LEN];
         // 32 bytes is always a valid HKDF-SHA256 output length.
-        hkdf.expand(info, &mut key)
-            .expect("32 bytes is a valid HKDF-SHA256 output length");
-        key
+        hkdf.expand(info, &mut key).ok()?;
+        Some(key)
     }
 
     fn seal(
@@ -87,8 +91,8 @@ impl Aead for ChaCha20Poly1305Aead {
 ///
 /// [`KeyExchange::generate`] must be called before
 /// [`KeyExchange::shared_secret`]. Invalid peer keys (wrong length or
-/// low-order points yielding an all-zero secret) produce an empty shared
-/// secret, which callers should treat as a failed handshake.
+/// low-order points yielding an all-zero secret) return `None`, which callers
+/// must treat as a failed handshake.
 #[derive(Default, Clone)]
 pub struct X25519KeyExchange {
     secret: Option<StaticSecret>,
@@ -126,20 +130,20 @@ impl KeyExchange for X25519KeyExchange {
         public.as_bytes().to_vec()
     }
 
-    fn shared_secret(&self, peer_public: &[u8]) -> Vec<u8> {
-        let Some(secret) = self.secret.as_ref() else {
-            return Vec::new();
-        };
-        let Ok(peer_bytes) = <[u8; PUBLIC_KEY_LEN]>::try_from(peer_public) else {
-            return Vec::new();
-        };
+    fn shared_secret(&self, peer_public: &[u8]) -> Option<Vec<u8>> {
+        let secret = self.secret.as_ref()?;
+        let peer_bytes: [u8; PUBLIC_KEY_LEN] = peer_public.try_into().ok()?;
         let shared = secret.diffie_hellman(&PublicKey::from(peer_bytes));
         if shared.was_contributory() {
-            shared.as_bytes().to_vec()
+            Some(shared.as_bytes().to_vec())
         } else {
             // Low-order peer point: the secret would be all zeros.
-            Vec::new()
+            None
         }
+    }
+
+    fn public_key_len(&self) -> Option<usize> {
+        Some(PUBLIC_KEY_LEN)
     }
 }
 
@@ -194,14 +198,31 @@ mod tests {
         let salt = b"handshake nonces";
         let info = b"ferge-net-session-v1";
 
-        let first = aead.derive_key(shared, salt, info);
-        let second = aead.derive_key(shared, salt, info);
+        let first = aead.derive_key(shared, salt, info).expect("valid IKM");
+        let second = aead.derive_key(shared, salt, info).expect("valid IKM");
         assert_eq!(first, second);
         assert_eq!(first.len(), KEY_LEN);
 
-        assert_ne!(first, aead.derive_key(b"other secret", salt, info));
-        assert_ne!(first, aead.derive_key(shared, b"other salt", info));
-        assert_ne!(first, aead.derive_key(shared, salt, b"other info"));
+        assert_ne!(
+            Some(first),
+            aead.derive_key(b"other secret", salt, info)
+        );
+        assert_ne!(
+            Some(aead.derive_key(shared, salt, info).unwrap()),
+            aead.derive_key(shared, b"other salt", info)
+        );
+        assert_ne!(
+            Some(aead.derive_key(shared, salt, info).unwrap()),
+            aead.derive_key(shared, salt, b"other info")
+        );
+    }
+
+    #[test]
+    fn derive_key_rejects_an_empty_shared_secret() {
+        let aead = ChaCha20Poly1305Aead::new();
+        // HKDF would expand the empty IKM into a predictable key; the
+        // handshake must not be able to install one.
+        assert_eq!(aead.derive_key(&[], b"salt", b"info"), None);
     }
 
     #[test]
@@ -217,10 +238,44 @@ mod tests {
         let reported = alice.public_key().expect("generated public key");
         assert_eq!(reported.as_slice(), alice_public.as_slice());
 
-        let alice_shared = alice.shared_secret(&bob_public);
-        let bob_shared = bob.shared_secret(&alice_public);
+        let alice_shared = alice.shared_secret(&bob_public).expect("valid peer key");
+        let bob_shared = bob.shared_secret(&alice_public).expect("valid peer key");
         assert_eq!(alice_shared, bob_shared);
         assert_eq!(alice_shared.len(), PUBLIC_KEY_LEN);
         assert_ne!(alice_shared, vec![0u8; PUBLIC_KEY_LEN]);
+    }
+
+    /// A 32-byte low-order point (order 8) that X25519 maps to the identity.
+    const LOW_ORDER_POINT: [u8; PUBLIC_KEY_LEN] = [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ];
+
+    #[test]
+    fn key_exchange_rejects_invalid_peer_keys() {
+        let mut exchange = X25519KeyExchange::new();
+        // Without generate() there is no local secret.
+        assert_eq!(exchange.shared_secret(&[7u8; PUBLIC_KEY_LEN]), None);
+        exchange.generate();
+
+        let mut one = [0u8; PUBLIC_KEY_LEN];
+        one[0] = 1;
+        let invalid: [&[u8]; 6] = [
+            &[],
+            &[0xAA; PUBLIC_KEY_LEN - 1],
+            &[0xAA; PUBLIC_KEY_LEN + 1],
+            &[0u8; PUBLIC_KEY_LEN],
+            &LOW_ORDER_POINT,
+            &one,
+        ];
+        for key in invalid {
+            assert_eq!(
+                exchange.shared_secret(key),
+                None,
+                "peer key of {} bytes must be rejected",
+                key.len()
+            );
+        }
     }
 }

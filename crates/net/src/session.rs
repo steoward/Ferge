@@ -289,9 +289,34 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         salt
     }
 
-    fn derive_key(&mut self) {
-        let shared = self.key_exchange.shared_secret(&self.peer_public);
-        self.key = self.aead.derive_key(&shared, &self.salt(), KEY_LABEL);
+    /// Derives and installs the session key, or reports failure.
+    ///
+    /// A key is installed only when the peer key produced a non-empty shared
+    /// secret and the AEAD could derive a key from it. Callers must abort the
+    /// handshake on `false` and never proceed with an empty key.
+    fn derive_key(&mut self) -> bool {
+        let Some(shared) = self.key_exchange.shared_secret(&self.peer_public) else {
+            return false;
+        };
+        let Some(key) = self.aead.derive_key(&shared, &self.salt(), KEY_LABEL) else {
+            return false;
+        };
+        if key.is_empty() {
+            return false;
+        }
+        self.key = key;
+        true
+    }
+
+    /// Whether `public` is acceptable for the configured key exchange.
+    fn valid_peer_public(&self, public: &[u8]) -> bool {
+        if public.is_empty() {
+            return false;
+        }
+        match self.key_exchange.public_key_len() {
+            Some(expected) => public.len() == expected,
+            None => true,
+        }
     }
 
     fn seal_frame(&mut self, tag: u8, body: &[u8]) -> Option<Vec<u8>> {
@@ -346,13 +371,16 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 let Ok(nonce) = reader.read_raw(16) else {
                     return out;
                 };
-                self.remote_nonce.copy_from_slice(nonce);
                 let Ok(length) = reader.read_varint() else {
                     return out;
                 };
                 let Ok(public) = reader.read_raw(length as usize) else {
                     return out;
                 };
+                if !self.valid_peer_public(public) {
+                    return out;
+                }
+                self.remote_nonce.copy_from_slice(nonce);
                 self.peer_public = public.to_vec();
                 self.local_public = self.key_exchange.generate();
                 self.local_nonce = nonce_from_public(&self.local_public);
@@ -360,7 +388,11 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 self.started_at = now;
                 self.last_received = now;
                 self.last_sent = now;
-                self.derive_key();
+                // Abort before WELCOME if the peer key yields no usable secret.
+                if !self.derive_key() {
+                    self.peer_public.clear();
+                    return out;
+                }
                 self.state = State::WelcomeSent;
                 out.push(SessionOutput::Send(self.build_welcome()));
             }
@@ -374,17 +406,25 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 let Ok(nonce) = reader.read_raw(16) else {
                     return out;
                 };
-                self.remote_nonce.copy_from_slice(nonce);
                 let Ok(length) = reader.read_varint() else {
                     return out;
                 };
                 let Ok(public) = reader.read_raw(length as usize) else {
                     return out;
                 };
+                if !self.valid_peer_public(public) {
+                    return out;
+                }
+                self.remote_nonce.copy_from_slice(nonce);
                 self.peer_public = public.to_vec();
                 self.session_id = session_id;
                 self.last_received = now;
-                self.derive_key();
+                // Abort before CONFIRM if the WELCOME key yields no usable secret.
+                if !self.derive_key() {
+                    self.peer_public.clear();
+                    self.session_id = 0;
+                    return out;
+                }
                 self.state = State::Handshaking;
                 if let Some(confirm) = self.seal_frame(TAG_CONFIRM, &[]) {
                     self.last_sent = now;
@@ -499,15 +539,14 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
 
     /// Derives the next epoch key from the current one (both sides can do it,
     /// so no key material travels on the wire).
-    fn next_key(&self) -> Vec<u8> {
+    fn next_key(&self) -> Option<Vec<u8>> {
         self.aead
             .derive_key(&self.key, &self.epoch.to_le_bytes(), REKEY_LABEL)
     }
 
-    /// Switches to the next key epoch, keeping the previous key for frames
-    /// that were already in flight, and resets the current replay window.
-    fn rotate(&mut self) {
-        let next = self.next_key();
+    /// Installs an already-derived epoch key, keeping the previous key for
+    /// frames that were already in flight, and resets the current replay window.
+    fn install_next_epoch(&mut self, next: Vec<u8>) {
         self.previous_key = std::mem::take(&mut self.key);
         self.previous_epoch = self.epoch;
         self.previous_window = std::mem::take(&mut self.receive_window);
@@ -517,6 +556,17 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         self.receive_window = ReplayWindow::new();
     }
 
+    /// Switches to the next key epoch if one can be derived.
+    fn rotate(&mut self) -> bool {
+        match self.next_key() {
+            Some(next) => {
+                self.install_next_epoch(next);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Announces a key rotation inside the sealed channel, then switches the
     /// sender to the new epoch. Because the channel is ordered, the peer sees
     /// the REKEY frame before any frame sealed with the new key.
@@ -524,9 +574,12 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         if self.state != State::Established {
             return None;
         }
+        // Derive before announcing: if no next key exists both sides must stay
+        // on the current epoch.
+        let next = self.next_key()?;
         let message = self.seal_frame(TAG_REKEY, &[])?;
         self.last_sent = now;
-        self.rotate();
+        self.install_next_epoch(next);
         Some(message)
     }
 
@@ -797,7 +850,11 @@ mod tests {
     }
 
     impl Aead for TestAead {
-        fn derive_key(&self, shared_secret: &[u8], salt: &[u8], info: &[u8]) -> Vec<u8> {
+        fn derive_key(&self, shared_secret: &[u8], salt: &[u8], info: &[u8]) -> Option<Vec<u8>> {
+            // Mirror the production contract: no key from an empty IKM.
+            if shared_secret.is_empty() {
+                return None;
+            }
             let mut material = Vec::new();
             material.extend_from_slice(shared_secret);
             material.extend_from_slice(salt);
@@ -805,7 +862,7 @@ mod tests {
             let mut key = Vec::with_capacity(16);
             key.extend_from_slice(&fnv(&material).to_le_bytes());
             key.extend_from_slice(&fnv(&key).to_le_bytes());
-            key
+            Some(key)
         }
 
         fn seal(
@@ -863,12 +920,21 @@ mod tests {
             self.private.clone()
         }
 
-        fn shared_secret(&self, peer_public: &[u8]) -> Vec<u8> {
-            self.private
-                .iter()
-                .zip(peer_public.iter().cycle())
-                .map(|(a, b)| a ^ b)
-                .collect()
+        fn shared_secret(&self, peer_public: &[u8]) -> Option<Vec<u8>> {
+            if peer_public.is_empty() {
+                return None;
+            }
+            Some(
+                self.private
+                    .iter()
+                    .zip(peer_public.iter().cycle())
+                    .map(|(a, b)| a ^ b)
+                    .collect(),
+            )
+        }
+
+        fn public_key_len(&self) -> Option<usize> {
+            Some(32)
         }
     }
 
@@ -995,6 +1061,92 @@ mod tests {
         assert!(client.session_id().is_some());
     }
 
+    /// Regression: invalid or low-order peer keys must never derive a key or
+    /// advance the handshake, in either direction.
+    #[test]
+    fn forged_handshake_keys_never_advance_the_handshake() {
+        use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange, PUBLIC_KEY_LEN};
+
+        // A 32-byte low-order X25519 point (order 8).
+        const LOW_ORDER: [u8; PUBLIC_KEY_LEN] = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ];
+
+        fn hello_with_key(public: &[u8]) -> Vec<u8> {
+            let mut w = Writer::new();
+            w.write_u8(KIND_HELLO);
+            w.write_u16(PROTOCOL_VERSION);
+            w.write_raw(&[0x11; 16]);
+            w.write_varint(public.len() as u32);
+            w.write_raw(public);
+            w.into_inner()
+        }
+
+        fn welcome_with_key(session_id: u32, public: &[u8]) -> Vec<u8> {
+            let mut w = Writer::new();
+            w.write_u8(KIND_WELCOME);
+            w.write_u32(session_id);
+            w.write_raw(&[0x22; 16]);
+            w.write_varint(public.len() as u32);
+            w.write_raw(public);
+            w.into_inner()
+        }
+
+        let aead = ChaCha20Poly1305Aead::new();
+        // The key an attacker would get by running HKDF over the empty IKM.
+        assert_eq!(aead.derive_key(&[], b"salt", KEY_LABEL), None);
+
+        let mut one = [0u8; PUBLIC_KEY_LEN];
+        one[0] = 1;
+        let keys: [&[u8]; 6] = [
+            &[],
+            &[0xAA; PUBLIC_KEY_LEN - 1],
+            &[0xAA; PUBLIC_KEY_LEN + 1],
+            &[0u8; PUBLIC_KEY_LEN],
+            &LOW_ORDER,
+            &one,
+        ];
+
+        for key in keys {
+            // Server: a forged HELLO must not produce a WELCOME or a key.
+            let mut server = Session::server(
+                config(),
+                ChaCha20Poly1305Aead::new(),
+                X25519KeyExchange::new(),
+            );
+            let outputs = server.receive(&hello_with_key(key), 1.0);
+            assert!(
+                outputs.is_empty(),
+                "forged HELLO with a {}-byte key produced {outputs:?}",
+                key.len()
+            );
+            assert_eq!(server.state, State::Idle);
+            assert!(server.key.is_empty());
+            assert!(!server.is_established());
+
+            // Client: a forged WELCOME must not produce a CONFIRM or a key.
+            let mut client = Session::client(
+                config(),
+                ChaCha20Poly1305Aead::new(),
+                X25519KeyExchange::new(),
+            );
+            assert_eq!(client.start(1.0).len(), 1);
+            let outputs = client.receive(&welcome_with_key(7, key), 1.1);
+            assert!(
+                outputs.is_empty(),
+                "forged WELCOME with a {}-byte key produced {outputs:?}",
+                key.len()
+            );
+            assert_eq!(client.state, State::HelloSent);
+            assert!(client.key.is_empty());
+            assert_eq!(client.session_id(), None);
+            assert!(!client.is_established());
+            assert!(client.seal(b"data", 1.2).is_none());
+        }
+    }
+
     #[test]
     fn data_roundtrips_and_replays_are_rejected() {
         let (_loopback, mut client, mut server, now) = establish();
@@ -1074,7 +1226,7 @@ mod tests {
         assert_eq!(client.send_sequence, u32::MAX, "counter must not wrap");
 
         // A rekey rotates the key and resets the sequence, restoring sending.
-        client.rotate();
+        assert!(client.rotate());
         assert_eq!(client.send_sequence, 0);
         assert!(client.seal(b"after rekey", now).is_some());
 

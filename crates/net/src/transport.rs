@@ -4,7 +4,14 @@
 //! duplicated or reordered. Each datagram carries a sequence number plus an
 //! acknowledgement (latest received sequence and a 32-bit selective-ack
 //! bitfield). Unacknowledged payloads are retransmitted after an adaptive RTO
-//! derived from RTT samples (Jacobson/Karels, Karn's rule).
+//! derived from RTT samples (Jacobson/Karels, Karn's rule) or earlier when
+//! selective-ack evidence shows a gap.
+//!
+//! Congestion is controlled with AIMD: the window grows per acknowledged
+//! segment in slow start, additively once congestion avoidance is entered, and
+//! is halved on loss (timeout or fast retransmit). A token bucket paced at
+//! `cwnd / srtt` datagrams per second bounds how much of the window leaves per
+//! poll, so a whole window is never dumped on the wire at once.
 //!
 //! A [`SimulatedLink`] provides deterministic loss/duplication/jitter for
 //! loopback tests, and [`Loopback`] wires two channels together so the whole
@@ -18,6 +25,17 @@ use crate::serialize::{NetError, Reader, Writer};
 const PROTOCOL_MAGIC: u32 = 0x4647_5431; // "FGT1"
 const NO_ACK: u32 = u32::MAX;
 const HEADER_BYTES: usize = 20;
+
+/// Congestion window, in datagrams, that a channel opens with.
+const INITIAL_CWND: f64 = 10.0;
+/// The congestion window never closes below this many datagrams.
+const MIN_CWND: f64 = 2.0;
+/// Upper bound so a long lossless run cannot open the window unboundedly.
+const MAX_CWND: f64 = 256.0;
+/// Payload datagrams the initial pacing burst may put on the wire.
+const INITIAL_PACING_TOKENS: f64 = 2.0;
+/// Selective-ack reports needed before a missing datagram is fast-retransmitted.
+const FAST_RETRANSMIT_THRESHOLD: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
@@ -103,6 +121,10 @@ struct SentPacket {
     payload: Vec<u8>,
     last_sent: f64,
     attempts: u32,
+    /// Acknowledgements that reported later data while this one stayed missing.
+    sack_evidence: u32,
+    /// Selective-ack evidence asked for an immediate retransmission.
+    fast_retransmit: bool,
 }
 
 /// One endpoint of the reliable channel.
@@ -121,6 +143,18 @@ pub struct ReliableChannel {
     ack_dirty: bool,
     srtt: Option<f64>,
     rttvar: f64,
+    /// AIMD congestion window, in datagrams.
+    cwnd: f64,
+    /// Slow-start threshold: below it the window grows per ack, above it per RTT.
+    ssthresh: f64,
+    /// Set between a fast retransmit and the acknowledgement of its recovery point.
+    in_fast_recovery: bool,
+    /// Highest sequence outstanding when fast recovery started.
+    recovery_point: u32,
+    /// Token bucket that paces payload datagrams at `cwnd / srtt`.
+    pacing_tokens: f64,
+    /// Timestamp of the previous `poll_outgoing`, for the token refill.
+    last_poll: f64,
     stats: TransportStats,
 }
 
@@ -140,6 +174,12 @@ impl ReliableChannel {
             ack_dirty: false,
             srtt: None,
             rttvar: 0.0,
+            cwnd: INITIAL_CWND,
+            ssthresh: MAX_CWND,
+            in_fast_recovery: false,
+            recovery_point: 0,
+            pacing_tokens: INITIAL_PACING_TOKENS,
+            last_poll: 0.0,
             stats: TransportStats::default(),
         }
     }
@@ -168,6 +208,21 @@ impl ReliableChannel {
         }
     }
 
+    /// Current congestion window, in datagrams.
+    pub fn cwnd(&self) -> f64 {
+        self.cwnd
+    }
+
+    /// Slow-start threshold, in datagrams.
+    pub fn ssthresh(&self) -> f64 {
+        self.ssthresh
+    }
+
+    /// Current pacing rate in datagrams per second (`cwnd / srtt`).
+    pub fn pacing_rate(&self) -> f64 {
+        self.cwnd / self.srtt.unwrap_or_else(|| self.rto()).max(1e-6)
+    }
+
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -186,36 +241,51 @@ impl ReliableChannel {
 
     /// Datagrams to put on the wire now: new payloads, due retransmissions and
     /// at most one acknowledgement.
+    ///
+    /// Sending is paced: a token bucket refilled at `cwnd / srtt` datagrams per
+    /// second bounds how many payload datagrams leave in one call, and new
+    /// payloads additionally respect the congestion window.
     pub fn poll_outgoing(&mut self, now: f64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        let limit = self.config.max_outgoing_per_poll.max(1);
+        let budget = self.refill_pacing(now);
+        let mut sent = 0usize;
 
-        while out.len() < limit {
-            let Some(payload) = self.queued.pop_front() else {
-                break;
-            };
-            let sequence = self.next_sequence;
-            self.next_sequence = self.next_sequence.wrapping_add(1);
-            self.pending.insert(
-                sequence,
-                SentPacket {
-                    payload: payload.clone(),
-                    last_sent: now,
-                    attempts: 1,
-                },
-            );
-            out.push(self.datagram(sequence, &payload));
-            self.stats.sent += 1;
+        // Fast retransmit: selective-ack evidence already marked these.
+        if budget > 0 {
+            let fast: Vec<u32> = self
+                .pending
+                .iter()
+                .filter(|(_, packet)| packet.fast_retransmit)
+                .map(|(&sequence, _)| sequence)
+                .take(budget)
+                .collect();
+            for sequence in fast {
+                if let Some(packet) = self.pending.get_mut(&sequence) {
+                    packet.fast_retransmit = false;
+                    packet.attempts += 1;
+                    packet.last_sent = now;
+                    let payload = packet.payload.clone();
+                    out.push(self.datagram(sequence, &payload));
+                    self.stats.sent += 1;
+                    self.stats.retransmitted += 1;
+                    sent += 1;
+                }
+            }
         }
 
+        // RTO retransmissions of everything overdue.
         let rto = self.rto();
         let due: Vec<u32> = self
             .pending
             .iter()
-            .filter(|(_, p)| now - p.last_sent >= rto)
+            .filter(|(_, packet)| now - packet.last_sent >= rto)
             .map(|(&sequence, _)| sequence)
-            .take(limit.saturating_sub(out.len()))
+            .take(budget.saturating_sub(sent))
             .collect();
+        if !due.is_empty() {
+            // One timeout is one congestion event, even if several packets are due.
+            self.on_loss();
+        }
         for sequence in due {
             let mut give_up = false;
             let mut payload = Vec::new();
@@ -238,7 +308,35 @@ impl ReliableChannel {
             out.push(self.datagram(sequence, &payload));
             self.stats.sent += 1;
             self.stats.retransmitted += 1;
+            sent += 1;
         }
+
+        // New payloads, bounded by the pacing budget and the congestion window.
+        while sent < budget {
+            if self.pending.len() as f64 >= self.cwnd {
+                break;
+            }
+            let Some(payload) = self.queued.pop_front() else {
+                break;
+            };
+            let sequence = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+            self.pending.insert(
+                sequence,
+                SentPacket {
+                    payload: payload.clone(),
+                    last_sent: now,
+                    attempts: 1,
+                    sack_evidence: 0,
+                    fast_retransmit: false,
+                },
+            );
+            out.push(self.datagram(sequence, &payload));
+            self.stats.sent += 1;
+            sent += 1;
+        }
+
+        self.pacing_tokens = (self.pacing_tokens - sent as f64).max(0.0);
 
         if out.is_empty() && self.ack_dirty {
             out.push(self.datagram(self.next_sequence, &[]));
@@ -247,6 +345,59 @@ impl ReliableChannel {
             self.ack_dirty = false;
         }
         out
+    }
+
+    /// Refills the pacing token bucket and returns how many payload datagrams
+    /// may leave in this call.
+    fn refill_pacing(&mut self, now: f64) -> usize {
+        let elapsed = (now - self.last_poll).max(0.0);
+        self.last_poll = now;
+        let rate = self.pacing_rate();
+        // Never accumulate a whole window of credit: after an idle period at
+        // most half the window (or the initial burst for tiny windows) leaves
+        // in one poll.
+        let burst = (self.cwnd * 0.5).max(INITIAL_PACING_TOKENS);
+        self.pacing_tokens = (self.pacing_tokens + elapsed * rate).min(burst);
+        let limit = self.config.max_outgoing_per_poll.max(1);
+        (self.pacing_tokens.floor() as usize).min(limit)
+    }
+
+    /// Congestion response to a retransmission timeout: halve the window and
+    /// fall back to congestion avoidance.
+    fn on_loss(&mut self) {
+        self.in_fast_recovery = false;
+        self.ssthresh = (self.cwnd * 0.5).max(MIN_CWND);
+        self.cwnd = self.ssthresh;
+        self.pacing_tokens = self.pacing_tokens.min(self.cwnd);
+    }
+
+    /// Congestion response to selective-ack evidence: halve once per window
+    /// and wait for the recovery point to be acknowledged.
+    fn on_fast_retransmit_loss(&mut self) {
+        if self.in_fast_recovery {
+            return;
+        }
+        self.ssthresh = (self.cwnd * 0.5).max(MIN_CWND);
+        self.cwnd = self.ssthresh;
+        self.in_fast_recovery = true;
+        self.recovery_point = self.next_sequence.wrapping_sub(1);
+        self.pacing_tokens = self.pacing_tokens.min(self.cwnd);
+    }
+
+    /// AIMD growth: slow start below the threshold, additive increase above it.
+    fn on_new_ack(&mut self, acked: usize, cumulative: u32) {
+        if self.in_fast_recovery {
+            if cumulative != NO_ACK && cumulative >= self.recovery_point {
+                self.in_fast_recovery = false;
+                self.cwnd = self.ssthresh.max(MIN_CWND);
+            }
+            return;
+        }
+        if self.cwnd < self.ssthresh {
+            self.cwnd = (self.cwnd + acked as f64).min(MAX_CWND);
+        } else {
+            self.cwnd = (self.cwnd + acked as f64 / self.cwnd).min(MAX_CWND);
+        }
     }
 
     /// Processes one received datagram.
@@ -335,6 +486,8 @@ impl ReliableChannel {
                         && (bits & (1 << (ack - sequence - 1))) != 0)
             })
             .collect();
+        let acked_count = acked.len();
+        let highest_acked = acked.iter().copied().max();
         for sequence in acked {
             if let Some(packet) = self.pending.remove(&sequence) {
                 self.stats.acked += 1;
@@ -345,6 +498,33 @@ impl ReliableChannel {
                     self.sample_rtt(now - packet.last_sent);
                 }
             }
+        }
+        if acked_count > 0 {
+            self.on_new_ack(acked_count, cumulative);
+        }
+
+        // Selective-ack evidence that the oldest outstanding datagram was
+        // skipped: three reports trigger a fast retransmit.
+        let Some(&hole) = self.pending.keys().next() else {
+            return;
+        };
+        if highest_acked.is_none_or(|highest| highest <= hole) {
+            return;
+        }
+        let trigger = match self.pending.get_mut(&hole) {
+            Some(packet) => {
+                packet.sack_evidence += 1;
+                packet.sack_evidence >= FAST_RETRANSMIT_THRESHOLD && !packet.fast_retransmit
+            }
+            None => false,
+        };
+        if trigger {
+            if let Some(packet) = self.pending.get_mut(&hole) {
+                // Fresh evidence is needed before another fast retransmit.
+                packet.sack_evidence = 0;
+                packet.fast_retransmit = true;
+            }
+            self.on_fast_retransmit_loss();
         }
     }
 
@@ -1028,5 +1208,190 @@ mod tests {
         }
         assert_eq!(world.len(), 20);
         assert_eq!(world.tick, 2);
+    }
+
+    #[test]
+    fn congestion_window_slow_starts_then_halves_and_adds() {
+        let mut sender = ReliableChannel::new(channel());
+        let mut receiver = ReliableChannel::new(channel());
+
+        sender.queue(b"a".to_vec()).unwrap();
+        let data = sender.poll_outgoing(0.0);
+        assert_eq!(data.len(), 1);
+        receiver.receive(&data[0], 0.01).unwrap();
+        let ack = receiver.poll_outgoing(0.01);
+        let before = sender.cwnd();
+        sender.receive(&ack[0], 0.02).unwrap();
+        // Slow start: each acknowledged segment opens the window by one.
+        assert!((sender.cwnd() - (before + 1.0)).abs() < 1e-9);
+
+        // A lost packet times out: the window halves and enters avoidance.
+        sender.queue(b"b".to_vec()).unwrap();
+        let lost = sender.poll_outgoing(0.03);
+        assert_eq!(lost.len(), 1);
+        let before_loss = sender.cwnd();
+        let rto = sender.rto();
+        let retry = sender.poll_outgoing(0.03 + rto + 0.001);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(sender.stats().retransmitted, 1);
+        let halved = (before_loss * 0.5).max(MIN_CWND);
+        assert!((sender.cwnd() - halved).abs() < 1e-9);
+
+        // The retransmission is acknowledged: growth is now additive (< 1 per ack).
+        receiver.receive(&retry[0], 0.04).unwrap();
+        let ack = receiver.poll_outgoing(0.04);
+        sender.receive(&ack[0], 0.05).unwrap();
+        assert!(sender.cwnd() > halved);
+        assert!(sender.cwnd() - halved < 1.0);
+    }
+
+    #[test]
+    fn fast_retransmit_resends_the_hole_on_sack_evidence() {
+        let mut sender = ReliableChannel::new(channel());
+        let mut receiver = ReliableChannel::new(channel());
+        for i in 0..5u8 {
+            sender.queue(vec![i]).unwrap();
+        }
+        let datagrams = {
+            let mut datagrams = Vec::new();
+            let mut now = 0.0;
+            while datagrams.len() < 5 {
+                now += 0.01;
+                datagrams.extend(sender.poll_outgoing(now));
+            }
+            datagrams
+        };
+        assert_eq!(datagrams.len(), 5);
+
+        // Sequence 1 is lost; everything else arrives and is selectively acked.
+        receiver.receive(&datagrams[0], 0.01).unwrap();
+        let ack = receiver.poll_outgoing(0.011);
+        sender.receive(&ack[0], 0.012).unwrap();
+        for index in [2usize, 3] {
+            receiver.receive(&datagrams[index], 0.02).unwrap();
+            let ack = receiver.poll_outgoing(0.021);
+            sender.receive(&ack[0], 0.022).unwrap();
+        }
+        assert_eq!(sender.stats().retransmitted, 0);
+        let before = sender.cwnd();
+        assert!(before > INITIAL_CWND);
+
+        // The third selective-ack report triggers a fast retransmit long
+        // before the RTO would.
+        receiver.receive(&datagrams[4], 0.02).unwrap();
+        let ack = receiver.poll_outgoing(0.021);
+        sender.receive(&ack[0], 0.022).unwrap();
+        assert!(sender.cwnd() < before, "fast retransmit must halve the window");
+        assert!(sender.cwnd() >= MIN_CWND);
+
+        let out = sender.poll_outgoing(0.03);
+        assert_eq!(out.len(), 1);
+        let (header, payload) = decode_datagram(&out[0]).unwrap();
+        assert_eq!(header.sequence, 1);
+        assert_eq!(payload, &[1u8]);
+        assert_eq!(sender.stats().retransmitted, 1);
+    }
+
+    #[test]
+    fn pacing_budget_bounds_each_poll() {
+        let mut sender = ReliableChannel::new(channel());
+        let mut receiver = ReliableChannel::new(channel());
+        for i in 0..200u32 {
+            sender.queue(i.to_be_bytes().to_vec()).unwrap();
+        }
+        // The first poll only spends the initial burst, not the whole window.
+        let first = sender.poll_outgoing(0.0);
+        assert_eq!(first.len(), INITIAL_PACING_TOKENS as usize);
+
+        let mut now = 0.0;
+        let mut delivered = 0usize;
+        let mut max_per_poll = 0usize;
+        for _ in 0..4000 {
+            now += 1.0 / 120.0;
+            let budget = sender.refill_pacing(now);
+            let datagrams = sender.poll_outgoing(now);
+            assert!(
+                datagrams.len() <= budget,
+                "poll sent {} datagrams with a {budget}-datagram budget",
+                datagrams.len()
+            );
+            max_per_poll = max_per_poll.max(datagrams.len());
+            for datagram in datagrams {
+                receiver.receive(&datagram, now + 0.01).unwrap();
+            }
+            for ack in receiver.poll_outgoing(now + 0.011) {
+                sender.receive(&ack, now + 0.02).unwrap();
+            }
+            delivered += receiver.take_delivered().len();
+            if delivered == 200 {
+                break;
+            }
+        }
+        assert_eq!(delivered, 200);
+        // Pacing spreads the queue: no poll ever dumps everything at once.
+        assert!(max_per_poll < 200, "pacing did not spread the sends");
+    }
+
+    #[test]
+    fn congestion_window_grows_over_a_lossless_link() {
+        let mut loopback = Loopback::new(channel(), LinkConfig::default(), 0x1234);
+        for i in 0..100u32 {
+            loopback.client.queue(i.to_be_bytes().to_vec()).unwrap();
+        }
+        let mut received = 0;
+        for _ in 0..4000 {
+            loopback.step(1.0 / 120.0);
+            received += loopback.server.take_delivered().len();
+            if received == 100 {
+                break;
+            }
+        }
+        assert_eq!(received, 100);
+        assert!(loopback.client.cwnd() > INITIAL_CWND);
+        assert_eq!(loopback.client.stats().dropped, 0);
+    }
+
+    #[test]
+    fn congestion_window_halves_on_loss_and_recovers_over_a_lossy_link() {
+        let mut loopback = Loopback::new(channel(), LinkConfig::default(), 0x5EED);
+        for i in 0..2000u32 {
+            loopback.client.queue(i.to_be_bytes().to_vec()).unwrap();
+        }
+        // Grow the window on a clean link first.
+        for _ in 0..150 {
+            loopback.step(1.0 / 120.0);
+            loopback.server.take_delivered();
+        }
+        let grown = loopback.client.cwnd();
+        assert!(grown > INITIAL_CWND, "window must grow without loss: {grown}");
+
+        // The link starts dropping: the window must shrink.
+        loopback.link.config.loss = 0.3;
+        let mut low: Option<f64> = None;
+        for _ in 0..4000 {
+            loopback.step(1.0 / 120.0);
+            loopback.server.take_delivered();
+            let cwnd = loopback.client.cwnd();
+            if cwnd < grown * 0.75 {
+                low = Some(cwnd);
+                break;
+            }
+        }
+        let low = low.expect("loss must shrink the window");
+        assert!(low <= grown * 0.75);
+
+        // With the loss gone the window must climb again.
+        loopback.link.config.loss = 0.0;
+        let mut recovered = false;
+        for _ in 0..4000 {
+            loopback.step(1.0 / 120.0);
+            loopback.server.take_delivered();
+            if loopback.client.cwnd() > low * 1.25 {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "the window must recover after loss");
+        assert!(loopback.client.stats().acked > 0);
     }
 }
