@@ -68,6 +68,15 @@ pub const RAGE_PAGE_SIZE: usize = 0x1000;
 /// Size of the RSC7 container header in bytes.
 pub const RSC7_HEADER_SIZE: usize = 16;
 
+/// Largest decompressed resource image accepted by [`RageImage::decode`].
+///
+/// The compressed body is untrusted input (a resource can come from a
+/// downloaded archive), and a few kilobytes of DEFLATE can expand to
+/// gigabytes. Real GTA 5 resource images are a few megabytes, so 256 MiB
+/// leaves ample headroom while bounding the allocation. Use
+/// [`RageImage::decode_with_limit`] to choose a different cap.
+pub const MAX_RESOURCE_IMAGE_SIZE: usize = 256 * 1024 * 1024;
+
 /// Errors produced while decoding RAGE resources.
 #[derive(Debug)]
 pub enum RageError {
@@ -79,6 +88,8 @@ pub enum RageError {
     UnsupportedVersion(u32),
     /// The compressed body could not be inflated.
     Inflate(String),
+    /// The decompressed image would exceed the configured size limit.
+    TooLarge { limit: usize },
     /// A structure pointer did not resolve inside the resource image.
     BadPointer(u64),
     /// The resource is structurally valid but semantically unexpected.
@@ -94,6 +105,9 @@ impl std::fmt::Display for RageError {
             RageError::BadMagic(m) => write!(f, "not an RSC7 resource (magic 0x{m:08X})"),
             RageError::UnsupportedVersion(v) => write!(f, "unsupported RAGE resource version {v}"),
             RageError::Inflate(msg) => write!(f, "RAGE resource inflate failed: {msg}"),
+            RageError::TooLarge { limit } => {
+                write!(f, "RAGE resource image exceeds the {limit}-byte size limit")
+            }
             RageError::BadPointer(p) => write!(f, "RAGE pointer 0x{p:016X} outside the resource image"),
             RageError::Malformed(what) => write!(f, "malformed RAGE resource: {what}"),
         }
@@ -160,10 +174,22 @@ impl RageImage {
     ///
     /// The body after the header is a single raw-DEFLATE stream. Some RAGE
     /// writers emit a zlib-wrapped stream instead, so both are attempted.
+    /// The decompressed image is capped at [`MAX_RESOURCE_IMAGE_SIZE`];
+    /// use [`RageImage::decode_with_limit`] to pick another cap.
     pub fn decode(bytes: &[u8]) -> Result<Self, RageError> {
+        Self::decode_with_limit(bytes, MAX_RESOURCE_IMAGE_SIZE)
+    }
+
+    /// Decodes a complete RSC7 resource, rejecting images larger than
+    /// `max_image_size` bytes.
+    ///
+    /// The limit is enforced by the inflater while it produces output, so a
+    /// highly compressible "decompression bomb" is rejected without ever
+    /// allocating more than the limit.
+    pub fn decode_with_limit(bytes: &[u8], max_image_size: usize) -> Result<Self, RageError> {
         let header = RageHeader::parse(bytes)?;
         let body = &bytes[RSC7_HEADER_SIZE..];
-        let image = inflate_resource_body(body)?;
+        let image = inflate_resource_body(body, max_image_size)?;
         Ok(RageImage { header, image })
     }
 
@@ -286,43 +312,61 @@ impl RageImage {
     }
 }
 
-/// Inflates a RAGE resource body.
+/// Inflates a RAGE resource body, rejecting output larger than `limit`.
 ///
 /// Real GTA 5 resources use a single raw-DEFLATE stream. A zlib-wrapped
 /// stream is accepted as a fallback because some community tools re-emit
-/// resources in that form.
-fn inflate_resource_body(body: &[u8]) -> Result<Vec<u8>, RageError> {
-    // Real GTA 5 resources use a single raw-DEFLATE stream. Some community
-    // tools re-emit resources with a zlib wrapper, so both are attempted.
-    let raw = miniz_oxide::inflate::decompress_to_vec(body);
-    let zlib = miniz_oxide::inflate::decompress_to_vec_zlib(body);
-
-    let candidate = match (raw, zlib) {
-        (Ok(v), Ok(z)) => {
-            if v.len() >= z.len() {
-                Some(v)
-            } else {
-                Some(z)
-            }
-        }
-        (Ok(v), Err(_)) => Some(v),
-        (Err(_), Ok(z)) => Some(z),
-        (Err(e), Err(_)) => return Err(RageError::Inflate(format!("{e:?}"))),
+/// resources in that form. Both attempts are bounded by `limit`, which the
+/// inflater enforces as it produces output (not after the fact), so a
+/// decompression bomb cannot allocate past the cap.
+fn inflate_resource_body(body: &[u8], limit: usize) -> Result<Vec<u8>, RageError> {
+    // Real GTA 5 resources are raw DEFLATE; a zlib wrapper is only a
+    // compatibility fallback for re-emitted files. If the raw interpretation
+    // hits the size cap the input is a bomb under the canonical encoding, so
+    // the fallback is not attempted (it would only allocate another capped
+    // buffer).
+    let candidate = match inflate_with_limit(body, false, limit) {
+        Ok(image) => image,
+        Err(RageError::TooLarge { .. }) => return Err(RageError::TooLarge { limit }),
+        Err(raw_error) => match inflate_with_limit(body, true, limit) {
+            Ok(image) => image,
+            Err(RageError::TooLarge { .. }) => return Err(RageError::TooLarge { limit }),
+            Err(_) => return Err(raw_error),
+        },
     };
 
-    let out = candidate.expect("one of the inflate attempts succeeded");
-    if out.is_empty() {
+    if candidate.len() > limit {
+        return Err(RageError::TooLarge { limit });
+    }
+    if candidate.is_empty() {
         return Err(RageError::Inflate("decompressed to zero bytes".into()));
     }
     // RAGE images are always an exact multiple of the page size.
-    if out.len() % RAGE_PAGE_SIZE != 0 {
+    if candidate.len() % RAGE_PAGE_SIZE != 0 {
         return Err(RageError::Inflate(format!(
             "decompressed {} bytes, not a multiple of the {}-byte page size",
-            out.len(),
+            candidate.len(),
             RAGE_PAGE_SIZE
         )));
     }
-    Ok(out)
+    Ok(candidate)
+}
+
+/// Inflates one interpretation (raw DEFLATE or zlib-wrapped) with a cap.
+fn inflate_with_limit(body: &[u8], zlib: bool, limit: usize) -> Result<Vec<u8>, RageError> {
+    let result = if zlib {
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(body, limit)
+    } else {
+        miniz_oxide::inflate::decompress_to_vec_with_limit(body, limit)
+    };
+    match result {
+        Ok(image) if image.len() > limit => Err(RageError::TooLarge { limit }),
+        Ok(image) => Ok(image),
+        Err(error) if error.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            Err(RageError::TooLarge { limit })
+        }
+        Err(error) => Err(RageError::Inflate(format!("{error:?}"))),
+    }
 }
 
 /// Semantic of a vertex channel, matching the RAGE channel bit assignments.
@@ -448,53 +492,35 @@ pub struct VertexDeclaration {
     pub channels: Vec<VertexChannel>,
 }
 
+/// Packed format nibbles observed in every real vertex declaration examined:
+/// nibble *b* is the storage format of semantic bit *b*.
+const OBSERVED_PACKED_FORMATS: u64 = 0x7755_5555_5599_6996;
+
+/// The real GTAV1 semantic bitmask: Position, BlendWeights, BlendIndices,
+/// Normal, Colour0, TexCoord0, Tangent.
+const GTAV1_FLAGS: u32 = 0x405F;
+
 impl VertexDeclaration {
     /// The GTA V "GTAV1" layout: `Position, BlendWeights, BlendIndices, Normal,
     /// Colour0, TexCoord0, Tangent` with a 60-byte stride.
+    ///
+    /// `0x405F` is the flag word observed on real weapon declarations.
+    /// `0x0059` is a different 36-byte static-prop layout (Position, Normal,
+    /// Colour0, TexCoord0), not GTAV1.
     ///
     /// This layout was cross-validated against an independent CodeWalker XML
     /// dump of the same weapon asset: the blend weights, blend indices, vertex
     /// colour and texture coordinates decoded from real resource bytes match
     /// the XML values exactly.
     pub fn gta_v1() -> Self {
-        let mut channels = Vec::new();
-        let mut offset = 0usize;
-        let push = |semantic: VertexSemantic,
-                        format: VertexFormat,
-                        offset: &mut usize,
-                        channels: &mut Vec<VertexChannel>| {
-            channels.push(VertexChannel {
-                semantic,
-                format,
-                offset: *offset,
-            });
-            *offset += format.byte_size();
-        };
-        push(VertexSemantic::Position, VertexFormat::Float3, &mut offset, &mut channels);
-        push(
-            VertexSemantic::BlendWeights,
-            VertexFormat::UByte4Norm,
-            &mut offset,
-            &mut channels,
-        );
-        push(
-            VertexSemantic::BlendIndices,
-            VertexFormat::UByte4,
-            &mut offset,
-            &mut channels,
-        );
-        push(VertexSemantic::Normal, VertexFormat::Float3, &mut offset, &mut channels);
-        push(
-            VertexSemantic::Color0,
-            VertexFormat::UByte4Norm,
-            &mut offset,
-            &mut channels,
-        );
-        push(VertexSemantic::TexCoord0, VertexFormat::Float2, &mut offset, &mut channels);
-        push(VertexSemantic::Tangent, VertexFormat::Float4, &mut offset, &mut channels);
+        let channels = decode_channels(GTAV1_FLAGS, OBSERVED_PACKED_FORMATS);
+        let stride = channels
+            .last()
+            .map(|channel| channel.offset + channel.format.byte_size())
+            .unwrap_or(0) as u32;
         VertexDeclaration {
-            flags: 0x0059,
-            stride: offset as u32,
+            flags: GTAV1_FLAGS,
+            stride,
             channels,
         }
     }
@@ -503,6 +529,36 @@ impl VertexDeclaration {
     pub fn channel(&self, semantic: VertexSemantic) -> Option<&VertexChannel> {
         self.channels.iter().find(|c| c.semantic == semantic)
     }
+}
+
+/// Decodes a channel list from a declaration's semantic bitmask and packed
+/// format word.
+///
+/// The format of semantic bit *b* is nibble *b* of the packed word,
+/// `(packed >> (4 * b)) & 0xF`; the nibbles are *not* consumed by a cursor
+/// over the set bits. Channels are laid out contiguously in ascending bit
+/// order starting at offset 0.
+fn decode_channels(flags: u32, packed: u64) -> Vec<VertexChannel> {
+    let mut channels = Vec::new();
+    let mut offset = 0usize;
+    // The packed word holds 16 nibbles.
+    for bit in 0..16u8 {
+        if flags & (1u32 << bit) == 0 {
+            continue;
+        }
+        let format = VertexFormat::from_packed(((packed >> (u32::from(bit) * 4)) & 0xF) as u32);
+        let size = format.byte_size();
+        if size == 0 {
+            continue;
+        }
+        channels.push(VertexChannel {
+            semantic: VertexSemantic::from_bit(bit),
+            format,
+            offset,
+        });
+        offset += size;
+    }
+    channels
 }
 
 /// A decoded vertex in the engine-neutral layout.
@@ -1531,68 +1587,59 @@ fn decode_bc7(data: &[u8], width: usize, height: usize, out: &mut [u8]) {
 
 /// Decodes a `gr::ShaderGroup` at a system-segment offset.
 ///
-/// The group stores a pointer to an array of pointers to per-LOD shader
-/// arrays. Each entry of a shader array is 48 bytes.
+/// The group stores a pointer to an array of per-LOD shader pointers. Each
+/// pointer addresses exactly **one** 48-byte shader entry; the entries are not
+/// a contiguous run terminated by a null pointer (they merely happen to sit
+/// back-to-back in some resource pools).
 fn parse_shader_group(image: &RageImage, group_offset: usize) -> Vec<RageShader> {
     let mut shaders = Vec::new();
     // The group record is `{ u64 file_info, u32 count, u32 pad, u64 arrays, ... }`.
-    // `arrays` points at a list of per-LOD shader-array pointers.
+    // `arrays` points at a list of per-LOD shader-entry pointers, terminated by
+    // a null pointer; each pointer addresses one 48-byte entry.
     let Some(arrays_ptr) = image.u64_at(group_offset + 0x10) else {
         return shaders;
     };
     let Some(arrays_offset) = image.system_ptr(arrays_ptr) else {
         return shaders;
     };
-    // The first pointer of that list points at the first shader array; each
-    // shader array is a contiguous run of 48-byte entries terminated by a
-    // null pointer.
     for slot in 0..8usize {
-        let Some(array_ptr) = image.u64_at(arrays_offset + slot * 8) else {
+        let Some(entry_ptr) = image.u64_at(arrays_offset + slot * 8) else {
             break;
         };
-        if array_ptr == 0 {
+        if entry_ptr == 0 {
             break;
         }
-        let Some(array_offset) = image.system_ptr(array_ptr) else {
+        let Some(entry_offset) = image.system_ptr(entry_ptr) else {
             break;
         };
-        let mut entry = 0usize;
-        loop {
-            let entry_offset = array_offset + entry * SHADER_ENTRY_SIZE;
-            if entry_offset + SHADER_ENTRY_SIZE > image.len() {
-                break;
-            }
-            let Some(parameter_pointer) = image.u64_at(entry_offset) else {
-                break;
-            };
-            if parameter_pointer == 0 {
-                break;
-            }
-            let name_hash = image.u32_at(entry_offset + 0x08).unwrap_or(0);
-            let flags = image.u32_at(entry_offset + 0x0C).unwrap_or(0);
-            let parameter_count = image.u8_at(entry_offset + 0x10).unwrap_or(0) as u32;
-            let bucket = image.u8_at(entry_offset + 0x11).unwrap_or(0) as u16;
-            let unknown_u16 = image.u16_at(entry_offset + 0x12).unwrap_or(0);
-            let file_name_hash = image.u32_at(entry_offset + 0x18).unwrap_or(0);
-            let texture_parameter_count =
-                image.u8_at(entry_offset + 0x27).unwrap_or(0) as u32;
-            shaders.push(RageShader {
-                // ShaderFX stores only the name hash; string resolution would
-                // need the shader name pool.
-                name: None,
-                name_hash,
-                file_name_hash,
-                flags,
-                parameter_count,
-                texture_parameter_count,
-                bucket,
-                unknown_u16,
-            });
-            entry += 1;
-            if entry > 64 {
-                break;
-            }
+        if entry_offset + SHADER_ENTRY_SIZE > image.len() {
+            break;
         }
+        let Some(parameter_pointer) = image.u64_at(entry_offset) else {
+            break;
+        };
+        if parameter_pointer == 0 {
+            continue;
+        }
+        let name_hash = image.u32_at(entry_offset + 0x08).unwrap_or(0);
+        let flags = image.u32_at(entry_offset + 0x0C).unwrap_or(0);
+        let parameter_count = image.u8_at(entry_offset + 0x10).unwrap_or(0) as u32;
+        let bucket = image.u8_at(entry_offset + 0x11).unwrap_or(0) as u16;
+        let unknown_u16 = image.u16_at(entry_offset + 0x12).unwrap_or(0);
+        let file_name_hash = image.u32_at(entry_offset + 0x18).unwrap_or(0);
+        let texture_parameter_count = image.u8_at(entry_offset + 0x27).unwrap_or(0) as u32;
+        shaders.push(RageShader {
+            // ShaderFX stores only the name hash; string resolution would
+            // need the shader name pool.
+            name: None,
+            name_hash,
+            file_name_hash,
+            flags,
+            parameter_count,
+            texture_parameter_count,
+            bucket,
+            unknown_u16,
+        });
     }
     shaders
 }
@@ -1670,14 +1717,14 @@ fn parse_geometry(
     // The authoritative counts live in the buffers themselves:
     // IndexBuffer.IndicesCount at +0x08 and VertexBuffer.VertexCount at +0x18.
     // The geometry record's copies are kept as a fallback.
-    let vertex_count = image
-        .resolve_any(vertex_buffer_ptr)
+    let vertex_buffer = image.resolve_any(vertex_buffer_ptr);
+    let index_buffer = image.resolve_any(index_buffer_ptr);
+    let vertex_count = vertex_buffer
         .and_then(|offset| image.u32_at(offset + 0x18))
         .map(|count| count as usize)
         .filter(|count| *count > 0)
         .unwrap_or(declared_vertex_count);
-    let index_count = image
-        .resolve_any(index_buffer_ptr)
+    let index_count = index_buffer
         .and_then(|offset| image.u32_at(offset + 0x08))
         .map(|count| count as usize)
         .filter(|count| *count > 0)
@@ -1686,15 +1733,19 @@ fn parse_geometry(
         return None;
     }
 
-    let declaration = read_vertex_declaration(image, geo_offset);
-    // The buffer records its own stride at +0x08; trust it when it is larger
-    // than the declaration's tightly packed size (padding between vertices).
-    let mut declaration = declaration;
-    if let Some(buffer_stride) = image
-        .resolve_any(vertex_buffer_ptr)
+    let mut declaration = vertex_buffer
+        .map(|offset| read_vertex_declaration(image, offset))
+        .unwrap_or_else(VertexDeclaration::gta_v1);
+    // The stride recorded by the vertex buffer itself (+0x08) is authoritative
+    // for stepping between vertices. A stride larger than the declared channel
+    // sum is NOT padding: the declaration can describe fewer channels than the
+    // buffer holds, and the surplus bytes belong to channels this build does
+    // not decode. Channel offsets stay declaration-derived; only the step
+    // between vertices follows the buffer.
+    if let Some(buffer_stride) = vertex_buffer
         .and_then(|offset| image.u16_at(offset + 0x08))
-        .map(|stride| stride as u32)
-        .filter(|stride| *stride >= declaration.stride && *stride <= 512)
+        .map(u32::from)
+        .filter(|stride| *stride > 0 && *stride <= 512)
     {
         declaration.stride = buffer_stride;
     }
@@ -1710,12 +1761,14 @@ fn parse_geometry(
     })
 }
 
-/// Reads the vertex declaration referenced by a geometry record.
-fn read_vertex_declaration(image: &RageImage, geo_offset: usize) -> VertexDeclaration {
-    // The geometry record carries a pointer to a `gr::VertexDeclaration` at
-    // +0x30; the declaration itself is `{ u32 flags, u16 stride, u16 channels,
-    // u64 packed channel types }`.
-    let Some(decl_ptr) = image.u64_at(geo_offset + 0x30) else {
+/// Reads the vertex declaration referenced by a vertex-buffer record.
+///
+/// The declaration pointer lives at vertex-buffer `+0x30`, not in the
+/// geometry record: geometry `+0x30` is zero in every real record examined.
+/// The declaration itself is `{ u32 flags, u16 stride, u16 channel count,
+/// u64 packed channel formats }`.
+fn read_vertex_declaration(image: &RageImage, vertex_buffer_offset: usize) -> VertexDeclaration {
+    let Some(decl_ptr) = image.u64_at(vertex_buffer_offset + 0x30) else {
         return VertexDeclaration::gta_v1();
     };
     let Some(decl_offset) = image.system_ptr(decl_ptr) else {
@@ -1725,35 +1778,17 @@ fn read_vertex_declaration(image: &RageImage, geo_offset: usize) -> VertexDeclar
     let stride = image.u16_at(decl_offset + 4).unwrap_or(0) as u32;
     let packed = image.u64_at(decl_offset + 8).unwrap_or(0);
 
-    // Build the channel list from the semantic bitmask and the packed
-    // 4-bit-per-channel format codes. Channels are ordered by ascending
-    // semantic bit, and their byte offsets accumulate.
-    let mut channels = Vec::new();
-    let mut offset = 0usize;
-    let mut format_cursor = 0u32;
-    for bit in 0..32u8 {
-        if flags & (1u32 << bit) == 0 {
-            continue;
-        }
-        let format = VertexFormat::from_packed(((packed >> (format_cursor * 4)) & 0xF) as u32);
-        format_cursor += 1;
-        let size = format.byte_size();
-        if size == 0 {
-            continue;
-        }
-        channels.push(VertexChannel {
-            semantic: VertexSemantic::from_bit(bit),
-            format,
-            offset,
-        });
-        offset += size;
-    }
+    let channels = decode_channels(flags, packed);
     if channels.is_empty() {
         return VertexDeclaration::gta_v1();
     }
+    let packed_size = channels
+        .last()
+        .map(|channel| channel.offset + channel.format.byte_size())
+        .unwrap_or(0) as u32;
     VertexDeclaration {
         flags,
-        stride: if stride == 0 { offset as u32 } else { stride },
+        stride: if stride == 0 { packed_size } else { stride },
         channels,
     }
 }
@@ -1792,10 +1827,10 @@ fn read_vertices(
     let Some(buffer_offset) = image.resolve_any(vertex_buffer_ptr) else {
         return Vec::new();
     };
-    let Some(decl_ptr) = image.u64_at(buffer_offset + 0x10) else {
+    let Some(data_ptr) = image.u64_at(buffer_offset + 0x10) else {
         return Vec::new();
     };
-    let Some(data_offset) = image.resolve_any(decl_ptr) else {
+    let Some(data_offset) = image.resolve_any(data_ptr) else {
         return Vec::new();
     };
     let stride = declaration.stride.max(1) as usize;
@@ -1807,6 +1842,12 @@ fn read_vertices(
         }
         let mut vertex = RageVertex::default();
         for channel in &declaration.channels {
+            // Never read a channel across the next vertex when the buffer
+            // stride is smaller than the declaration claims.
+            let size = channel.format.byte_size();
+            if size == 0 || channel.offset + size > stride {
+                continue;
+            }
             let at = base + channel.offset;
             match channel.semantic {
                 VertexSemantic::Position => {
@@ -2046,9 +2087,9 @@ fn recover_bone_array(image: &RageImage) -> Vec<RageBone> {
 
 /// Reads consecutive bone records while they remain structurally valid.
 ///
-/// Record layout (0x50 bytes): translation `Vec3` at `+0x00`, packed
-/// `parent<<16 | flags` at `+0x20`, name pointer at `+0x28`, tag at `+0x30`,
-/// local rotation quaternion at `+0x40`.
+/// Record layout (0x50 bytes): translation `Vec3` at `+0x00`, bind scale
+/// `Vec3` at `+0x10`, packed `parent<<16 | flags` at `+0x20`, name pointer at
+/// `+0x28`, tag at `+0x30`, local rotation quaternion at `+0x40`.
 fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
     let mut bones = Vec::new();
     for index in 0..MAX_BONES {
@@ -2086,6 +2127,12 @@ fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
         {
             break;
         }
+        let Some(scale) = image.vec3_at(base + 0x10) else {
+            break;
+        };
+        if !scale.x.is_finite() || !scale.y.is_finite() || !scale.z.is_finite() {
+            break;
+        }
         if parent < -1 || (parent >= 0 && parent as usize >= index) {
             break;
         }
@@ -2098,7 +2145,7 @@ fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
             channel_mask: BoneChannelMask(0),
             translation,
             rotation,
-            scale: Vec3::ONE,
+            scale,
         });
     }
     bones
@@ -2756,6 +2803,466 @@ mod tests {
             let mut out = [0u8; 64];
             decode_bc7(&block, 4, 4, &mut out);
             assert_eq!(out, expected, "bc7 mode {mode}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Reader corrections: vertex declaration, shader group, skeleton
+    // ------------------------------------------------------------------
+
+    fn synthetic_image(len: usize) -> RageImage {
+        RageImage {
+            header: RageHeader {
+                magic: RSC7_MAGIC,
+                version: RSC7_VERSION_DRAWABLE,
+                system_flags: 0,
+                graphics_flags: 0,
+            },
+            image: vec![0u8; len],
+        }
+    }
+
+    fn put_u16(image: &mut RageImage, offset: usize, value: u16) {
+        image.image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(image: &mut RageImage, offset: usize, value: u32) {
+        image.image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(image: &mut RageImage, offset: usize, value: u64) {
+        image.image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_f32(image: &mut RageImage, offset: usize, value: f32) {
+        image.image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn system_pointer(offset: usize) -> u64 {
+        RAGE_SYSTEM_BASE + offset as u64
+    }
+
+    fn graphics_pointer(offset: usize) -> u64 {
+        RAGE_GRAPHICS_BASE + offset as u64
+    }
+
+    #[test]
+    fn vertex_declaration_is_read_from_the_vertex_buffer() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        // Geometry at 0x80, with a decoy declaration pointer in its +0x30
+        // slot (zero in every real record).
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100)); // vertex buffer
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200)); // index buffer
+        put_u32(&mut image, 0x80 + 0x58, 3); // index count
+        put_u32(&mut image, 0x80 + 0x5C, 1); // vertex count
+        put_u64(&mut image, 0x80 + 0x30, system_pointer(0x700));
+        put_u32(&mut image, 0x700, 0x0059);
+        put_u16(&mut image, 0x704, 36);
+
+        // Vertex buffer at 0x100: 72-byte stride, one vertex, declaration at
+        // +0x30.
+        put_u16(&mut image, 0x100 + 0x08, 72);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 1);
+        put_u64(&mut image, 0x100 + 0x30, system_pointer(0x300));
+
+        // Declaration at 0x300: the real ped layout.
+        put_u32(&mut image, 0x300, 0x40FF);
+        put_u16(&mut image, 0x304, 72);
+        image.image[0x307] = 9;
+        put_u64(&mut image, 0x308, OBSERVED_PACKED_FORMATS);
+
+        // Vertex data: weights, UV0 at +40 and tangent at +56.
+        image.image[0x400 + 12..0x400 + 16].copy_from_slice(&[10, 20, 30, 195]);
+        put_f32(&mut image, 0x400 + 40, 0.25);
+        put_f32(&mut image, 0x400 + 44, 0.75);
+        put_f32(&mut image, 0x400 + 64, 1.0);
+        put_f32(&mut image, 0x400 + 68, -1.0);
+
+        // Index buffer at 0x200: count at +0x08, data at 0x500.
+        put_u32(&mut image, 0x200 + 0x08, 3);
+        put_u64(&mut image, 0x200 + 0x10, graphics_pointer(0x500));
+
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("geometry parses");
+        assert_eq!(
+            geometry.declaration.flags, 0x40FF,
+            "the decoy at geometry+0x30 must be ignored"
+        );
+        assert_eq!(geometry.declaration.stride, 72);
+        assert_eq!(geometry.declaration.channels.len(), 9);
+        assert_eq!(geometry.vertices.len(), 1);
+        let vertex = geometry.vertices[0];
+        assert_eq!(vertex.uv0, Vec2::new(0.25, 0.75));
+        assert_eq!(vertex.tangent, Vec4::new(0.0, 0.0, 1.0, -1.0));
+        assert!((vertex.blend_weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn declaration_nibbles_are_indexed_by_semantic_bit() {
+        // Only Tangent (bit 14) is declared. Nibble 14 is 7 (Float4); a
+        // sequential cursor would consume nibble 0 instead, which this word
+        // sets to 6 (Float3).
+        let packed = (7u64 << (14 * 4)) | 6;
+        let channels = decode_channels(1 << 14, packed);
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].semantic, VertexSemantic::Tangent);
+        assert_eq!(channels[0].format, VertexFormat::Float4);
+        assert_eq!(channels[0].offset, 0);
+
+        // The full ped word: a sequential cursor would give Tangent the
+        // tenth set-bit nibble (9 = UByte4Norm, 4 bytes at offset 68); bit
+        // indexing gives nibble 14 (7 = Float4, 16 bytes at offset 56).
+        let channels = decode_channels(0x40FF, OBSERVED_PACKED_FORMATS);
+        let tangent = channels
+            .iter()
+            .find(|channel| channel.semantic == VertexSemantic::Tangent)
+            .expect("tangent channel");
+        assert_eq!(tangent.format, VertexFormat::Float4);
+        assert_eq!(tangent.offset, 56);
+    }
+
+    #[test]
+    fn gta_v1_flag_word_is_405f_and_the_static_layout_is_0059() {
+        let gta_v1 = VertexDeclaration::gta_v1();
+        assert_eq!(gta_v1.flags, 0x405F);
+        assert_eq!(gta_v1.stride, 60);
+
+        // 0x0059 is a different, real layout used by static props:
+        // Position, Normal, Colour0, TexCoord0 with a 36-byte stride.
+        let channels = decode_channels(0x0059, OBSERVED_PACKED_FORMATS);
+        let stride = channels
+            .last()
+            .map(|channel| channel.offset + channel.format.byte_size())
+            .unwrap_or(0);
+        assert_eq!(stride, 36);
+        assert_eq!(channels.len(), 4);
+        assert_eq!(channels[0].semantic, VertexSemantic::Position);
+        assert_eq!(channels[1].semantic, VertexSemantic::Normal);
+        assert_eq!(channels[2].semantic, VertexSemantic::Color0);
+        assert_eq!(channels[3].semantic, VertexSemantic::TexCoord0);
+        assert_eq!(channels[3].offset, 28);
+    }
+
+    #[test]
+    fn buffer_stride_steps_vertices_without_inventing_padding_channels() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200));
+        put_u32(&mut image, 0x80 + 0x58, 3);
+        put_u32(&mut image, 0x80 + 0x5C, 2);
+
+        // The buffer steps 72 bytes per vertex...
+        put_u16(&mut image, 0x100 + 0x08, 72);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 2);
+        put_u64(&mut image, 0x100 + 0x30, system_pointer(0x300));
+
+        // ...while the declaration describes the 60-byte GTAV1 channels.
+        put_u32(&mut image, 0x300, GTAV1_FLAGS);
+        put_u16(&mut image, 0x304, 60);
+        put_u64(&mut image, 0x308, OBSERVED_PACKED_FORMATS);
+
+        put_u32(&mut image, 0x200 + 0x08, 3);
+        put_u64(&mut image, 0x200 + 0x10, graphics_pointer(0x500));
+
+        put_f32(&mut image, 0x400, 1.0);
+        put_f32(&mut image, 0x400 + 4, 2.0);
+        put_f32(&mut image, 0x400 + 8, 3.0);
+        // The second vertex starts at the buffer stride, not at 60.
+        put_f32(&mut image, 0x400 + 72, 42.0);
+
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("geometry parses");
+        assert_eq!(
+            geometry.declaration.stride, 72,
+            "the buffer stride is authoritative"
+        );
+        assert_eq!(
+            geometry.declaration.channels.len(),
+            7,
+            "surplus buffer bytes must not be re-labelled as channels"
+        );
+        assert_eq!(geometry.vertices.len(), 2);
+        assert_eq!(geometry.vertices[0].position, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(geometry.vertices[1].position, Vec3::new(42.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn shader_group_reads_one_entry_per_lod_pointer() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        // Shader group at 0x100: three LOD pointers at 0x200, null-terminated.
+        put_u64(&mut image, 0x100 + 0x10, system_pointer(0x200));
+        put_u16(&mut image, 0x100 + 0x18, 3);
+        // Deliberately non-contiguous entries: following the pointers must
+        // find all three even though they are not a contiguous run.
+        for (slot, entry) in [0x300usize, 0x500, 0x700].into_iter().enumerate() {
+            put_u64(&mut image, 0x200 + slot * 8, system_pointer(entry));
+            put_u64(&mut image, entry, system_pointer(0x900 + slot * 8));
+            put_u32(&mut image, entry + 0x08, 0x1111 + slot as u32);
+            put_u32(&mut image, entry + 0x18, 0xA000 + slot as u32);
+            image.image[entry + 0x10] = 16;
+            image.image[entry + 0x11] = slot as u8;
+            image.image[entry + 0x27] = 6;
+        }
+        // A record right after the first entry that the old contiguous-run
+        // reading would have swallowed as a second shader.
+        put_u64(&mut image, 0x330, system_pointer(0x980));
+        put_u32(&mut image, 0x338, 0xDEAD_BEEF);
+
+        let shaders = parse_shader_group(&image, 0x100);
+        assert_eq!(shaders.len(), 3, "one shader entry per LOD pointer");
+        assert_eq!(
+            shaders
+                .iter()
+                .map(|shader| shader.name_hash)
+                .collect::<Vec<_>>(),
+            vec![0x1111, 0x1112, 0x1113]
+        );
+        assert!(shaders
+            .iter()
+            .all(|shader| shader.name_hash != 0xDEAD_BEEF));
+        assert_eq!(shaders[1].file_name_hash, 0xA001);
+        assert_eq!(shaders[1].bucket, 1);
+        assert_eq!(shaders[1].texture_parameter_count, 6);
+    }
+
+    #[test]
+    fn bone_walk_reads_bind_scale_from_the_record() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        let start = 0x100;
+        image.image[0x800..0x80A].copy_from_slice(b"SKEL_ROOT\0");
+        image.image[0x810..0x81C].copy_from_slice(b"SKEL_Pelvis\0");
+
+        // Root: translation + non-unit bind scale + parent -1 + identity
+        // rotation.
+        put_f32(&mut image, start, 0.5);
+        put_f32(&mut image, start + 0x10, 2.0);
+        put_f32(&mut image, start + 0x14, 3.0);
+        put_f32(&mut image, start + 0x18, 4.0);
+        put_u32(&mut image, start + 0x20, 0xFFFF_0000);
+        put_u64(&mut image, start + 0x28, system_pointer(0x800));
+        put_u32(&mut image, start + 0x30, 7);
+        put_f32(&mut image, start + 0x40 + 12, 1.0);
+
+        // Child: unit scale, parent 0, 90-degree rotation about Z.
+        let child = start + BONE_RECORD_SIZE;
+        put_f32(&mut image, child + 0x10, 1.0);
+        put_f32(&mut image, child + 0x14, 1.0);
+        put_f32(&mut image, child + 0x18, 1.0);
+        put_u32(&mut image, child + 0x20, 0);
+        put_u64(&mut image, child + 0x28, system_pointer(0x810));
+        put_f32(&mut image, child + 0x40 + 8, std::f32::consts::FRAC_1_SQRT_2);
+        put_f32(&mut image, child + 0x40 + 12, std::f32::consts::FRAC_1_SQRT_2);
+
+        let bones = walk_bone_array(&image, start);
+        assert_eq!(bones.len(), 2);
+        assert_eq!(bones[0].scale, Vec3::new(2.0, 3.0, 4.0));
+        assert_eq!(bones[0].translation, Vec3::new(0.5, 0.0, 0.0));
+        assert_eq!(bones[0].parent_index, -1);
+        assert_eq!(bones[0].rotation, Vec4::new(0.0, 0.0, 0.0, 1.0));
+        assert_eq!(bones[1].scale, Vec3::ONE);
+        assert_eq!(bones[1].parent_index, 0);
+        assert!((bones[1].rotation.z - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decompression_bomb_is_rejected_at_the_limit() {
+        // 64 KiB of zeros compress to a few hundred bytes: a small input
+        // that would expand well past a 1 KiB cap.
+        let payload = vec![0u8; 64 * 1024];
+        let raw_bomb = miniz_oxide::deflate::compress_to_vec(&payload, 6);
+        assert!(raw_bomb.len() < 1024, "bomb input is {} bytes", raw_bomb.len());
+        let result = inflate_with_limit(&raw_bomb, false, 1024);
+        assert!(
+            matches!(result, Err(RageError::TooLarge { limit: 1024 })),
+            "raw bomb must be rejected, got {result:?}"
+        );
+
+        let zlib_bomb = miniz_oxide::deflate::compress_to_vec_zlib(&payload, 6);
+        let result = inflate_with_limit(&zlib_bomb, true, 1024);
+        assert!(
+            matches!(result, Err(RageError::TooLarge { limit: 1024 })),
+            "zlib bomb must be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn decode_with_limit_rejects_a_resource_bomb() {
+        let payload = vec![0u8; RAGE_PAGE_SIZE * 64];
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&RSC7_MAGIC.to_le_bytes());
+        bomb.extend_from_slice(&RSC7_VERSION_DRAWABLE.to_le_bytes());
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+        bomb.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&payload, 6));
+
+        let result = RageImage::decode_with_limit(&bomb, RAGE_PAGE_SIZE * 4);
+        assert!(
+            matches!(result, Err(RageError::TooLarge { .. })),
+            "a 64-page image under a 4-page cap must be rejected, got {result:?}"
+        );
+        // The same resource decodes when the cap allows it.
+        let image = RageImage::decode_with_limit(&bomb, RAGE_PAGE_SIZE * 64).expect("decodes");
+        assert_eq!(image.len(), RAGE_PAGE_SIZE * 64);
+    }
+
+    #[test]
+    fn the_default_resource_limit_is_256_mib() {
+        assert_eq!(MAX_RESOURCE_IMAGE_SIZE, 256 * 1024 * 1024);
+    }
+
+    // ------------------------------------------------------------------
+    // Real assets: skipped when the local GTA V asset tree is absent
+    // ------------------------------------------------------------------
+
+    /// Resolves a repository-relative asset path, returning `None` when the
+    /// local GTA V asset tree is absent.
+    fn repo_asset(relative: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(relative);
+        path.exists().then_some(path)
+    }
+
+    #[test]
+    fn real_ped_mesh_decodes_with_the_full_72_byte_declaration() {
+        let Some(path) = repo_asset(
+            "game/assets/extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad/head_000_r.ydd",
+        ) else {
+            eprintln!("SKIP: ped drawable asset not present");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read ped drawable");
+        let image = RageImage::decode(&bytes).expect("decode ped drawable");
+        let dictionary = RageDrawableDictionary::parse(&image).expect("parse dictionary");
+        let geometries: Vec<&RageGeometry> = dictionary
+            .drawables
+            .iter()
+            .flat_map(|drawable| drawable.geometries.iter())
+            .collect();
+        assert!(!geometries.is_empty(), "the ped drawable decodes geometry");
+
+        let mut full_declarations = 0usize;
+        for geometry in &geometries {
+            if geometry.declaration.flags == 0x40FF {
+                full_declarations += 1;
+                assert_eq!(geometry.declaration.stride, 72);
+                assert_eq!(
+                    geometry
+                        .declaration
+                        .channel(VertexSemantic::TexCoord0)
+                        .map(|channel| channel.offset),
+                    Some(40)
+                );
+                assert_eq!(
+                    geometry
+                        .declaration
+                        .channel(VertexSemantic::Tangent)
+                        .map(|channel| channel.offset),
+                    Some(56)
+                );
+            }
+            for vertex in &geometry.vertices {
+                let weight_sum: f32 = vertex.blend_weights.iter().sum();
+                assert!(
+                    (weight_sum * 255.0 - 255.0).abs() < 0.5,
+                    "blend weights must sum to 255, got {weight_sum}"
+                );
+                assert!(
+                    (vertex.normal.length() - 1.0).abs() < 0.01,
+                    "normal is not unit length: {}",
+                    vertex.normal.length()
+                );
+                let tangent_xyz =
+                    Vec3::new(vertex.tangent.x, vertex.tangent.y, vertex.tangent.z);
+                assert!(
+                    (tangent_xyz.length() - 1.0).abs() < 0.01,
+                    "tangent xyz is not unit length: {}",
+                    tangent_xyz.length()
+                );
+                assert!(
+                    (vertex.tangent.w.abs() - 1.0).abs() < 0.01,
+                    "tangent handedness must be +/-1, got {}",
+                    vertex.tangent.w
+                );
+            }
+        }
+        assert!(
+            full_declarations > 0,
+            "at least one ped geometry declares 0x40FF"
+        );
+    }
+
+    #[test]
+    fn real_weapon_shader_group_has_three_lod_entries() {
+        let Some(path) = repo_asset("game/assets/extracted/weapons_loose/w_ar_carbinerifle.ydr")
+        else {
+            eprintln!("SKIP: weapon drawable asset not present");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read weapon drawable");
+        let image = RageImage::decode(&bytes).expect("decode weapon drawable");
+        let drawable = RageDrawable::parse(&image).expect("parse drawable");
+        assert_eq!(drawable.shaders.len(), 3, "one shader entry per LOD pointer");
+        assert_eq!(
+            drawable
+                .shaders
+                .iter()
+                .map(|shader| shader.name_hash)
+                .collect::<Vec<_>>(),
+            vec![0x5FF0_2C23, 0x1C1C_2570, 0x5FF0_2C23]
+        );
+        assert_eq!(drawable.shaders[0].file_name_hash, 0xC460_3DDD);
+        assert_eq!(drawable.shaders[0].texture_parameter_count, 6);
+    }
+
+    #[test]
+    fn real_player_skeleton_reads_scale_and_keeps_the_hierarchy() {
+        let Some(path) = repo_asset("game/assets/raw_gta/models/player_zero.yft") else {
+            eprintln!("SKIP: character fragment asset not present");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read fragment");
+        let image = RageImage::decode(&bytes).expect("decode fragment");
+        let skeleton = RageSkeleton::parse_fragment(&image).expect("parse skeleton");
+        assert!(
+            skeleton.bones.len() >= 300,
+            "recovered only {} bones",
+            skeleton.bones.len()
+        );
+
+        let index = |name: &str| {
+            skeleton
+                .bones
+                .iter()
+                .position(|bone| bone.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let root = index("SKEL_ROOT");
+        let pelvis = index("SKEL_Pelvis");
+        let arm = index("SKEL_L_UpperArm");
+        let forearm = index("SKEL_L_Forearm");
+        assert_eq!(skeleton.bones[root].parent_index, -1);
+        assert_eq!(skeleton.bones[pelvis].parent_index as usize, root);
+        assert_eq!(skeleton.bones[forearm].parent_index as usize, arm);
+
+        for bone in &skeleton.bones {
+            let q = bone.rotation;
+            let length =
+                (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+            assert!(
+                (length - 1.0).abs() < 0.02,
+                "{} has a non-unit bind rotation (|q| = {length})",
+                bone.name.clone().unwrap_or_default()
+            );
+            assert!(bone.parent_index < bone.index as i32);
+            // The player skeleton's +0x10 bind scales are all unit; reading
+            // the wrong slot would surface padding zeros or rotation parts.
+            assert!(
+                (bone.scale - Vec3::ONE).length() < 1e-5,
+                "{} has bind scale {:?}",
+                bone.name.clone().unwrap_or_default(),
+                bone.scale
+            );
         }
     }
 }
