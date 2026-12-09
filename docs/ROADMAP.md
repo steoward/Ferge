@@ -25,8 +25,22 @@ implemented, tested and merged.
 
 ## In flight
 
-Reports pending review: UI data binding, facial morph tracks in clips, secure
-session over a real UDP socket, vehicle anti-roll/ABS, water surface pass.
+Wave 1 (parallel agents, one owner per file): terrain/water streaming and
+heightfield physics, YSC-like script VM, PTFX rule validation, wrinkle/detail
+maps and particle instancing, TAA and per-light point cube shadows, facial
+morph tracks in clips, higher-level UI widgets, prologue water pass, transport
+congestion control, audio occlusion/reverb zones, plus four read-only reviews
+and two RAGE explorers.
+
+## Session baseline (2026-12-09)
+
+- HEAD `c6b4afc`, clean tree; `cargo test --workspace` = **502 passing tests**
+  (2 ignored: GPU smoke); `cargo clippy --workspace --all-targets -- -D warnings`
+  clean. README updated from the stale 469/372 counts.
+- Model resolution in this environment: `opencode/muse-ember-1.1-free` and
+  `opencode/subq-savant-1.4-free` are the variants available on the opencode
+  provider. The paid `opencode/muse-ember-1.1` is not used; Savant for builders,
+  Muse Ember for reviewers/explorers.
 
 ## Next (ranked)
 

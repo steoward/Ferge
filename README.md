@@ -163,7 +163,7 @@ All code in this repository was authored from scratch in Rust.
 ```bash
 cargo build --workspace          # debug build (0 warnings)
 cargo build --workspace --release # optimized release build
-cargo test --workspace           # run full test suite (372 tests)
+cargo test --workspace           # run full test suite (502 tests)
 cargo clippy --workspace -- -D warnings # strict clippy verification (0 warnings)
 cargo run --bin ferge           # run engine simulation showcase
 cargo run --release --bin benchmark # run full performance benchmark suite
@@ -189,7 +189,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**469 passing tests** across the workspace's integration suites and crate unit tests:
+**502 passing tests** across the workspace's integration suites and crate unit tests:
 
 - **World & Simulation** ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
