@@ -165,7 +165,7 @@ All code in this repository was authored from scratch in Rust.
 ```bash
 cargo build --workspace          # debug build (0 warnings)
 cargo build --workspace --release # optimized release build
-cargo test --workspace           # run full test suite (502 on the development machine; see Tests)
+cargo test --workspace           # run full test suite (1295 on the development machine; see Tests)
 cargo clippy --workspace -- -D warnings # strict clippy verification (0 warnings)
 cargo run --bin ferge           # run engine simulation showcase
 cargo run --release --bin benchmark # run full performance benchmark suite
@@ -191,9 +191,9 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 
 ## Tests
 
-**502 passing tests on this developer machine** across the workspace's integration suites and crate unit tests:
+**1295 passing tests on this developer machine** across the workspace's integration suites and crate unit tests:
 
-> **Count note:** 502 is the count measured on the development machine, not a portable constant. It includes the local, gitignored `tests/gta_extract.rs` extraction test, so a clean clone runs one fewer test. Eight of the nine tests in `tests/rage_real_assets.rs` return early (skip-pass) when the local GTA asset tree is absent; their assertions run only when those assets are present. `tests/prologue_scan.rs` is an environment probe, not a real assertion: `scan_prologue_assets` has no asserts and merely prints what it finds at a hard-coded local GTA path when present. For the current suite on your machine, run `cargo test --workspace`.
+> **Count note:** 1295 is the count measured on the development machine, not a portable constant. It includes the local, gitignored `tests/gta_extract.rs` extraction test, so a clean clone runs one fewer test. Eight of the nine original tests in `tests/rage_real_assets.rs` return early (skip-pass) when the local GTA asset tree is absent; their assertions run only when those assets are present, and each skip is now logged explicitly. `tests/prologue_scan.rs` asserts the archive hierarchy when the local GTA install is present and skips explicitly otherwise. For the current suite on your machine, run `cargo test --workspace`.
 
 - **World & Simulation** ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â sector conversions, predictive velocity streaming, budget evictions, astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping, ambient road network traffic, 4-wheel vehicle suspension, automatic transmission gear shifts, handbrake drift slip, script fiber cooperative yielding.
 - **Asset & Archive Pipeline** ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction, accessor buffer view offsets, skinned mesh extraction.
