@@ -7,7 +7,7 @@ use parking_lot::RwLock;
 
 use crate::camera::Camera;
 use crate::light::LightType;
-use crate::material::Texture;
+use crate::material::{Texture, TextureFormat};
 use crate::mesh::Vertex;
 use crate::pass::{RenderPass, RenderPassType};
 use crate::renderer::Renderer;
@@ -273,6 +273,34 @@ pub enum CullMode {
     Front,
 }
 
+/// Lighting terms that are constant for every fragment of a draw call.
+#[derive(Debug, Clone, Copy)]
+struct LightSetup {
+    /// Normalized direction towards the light.
+    dir: Vec3,
+    color: Vec3,
+    /// `color * ambient_intensity`, precomputed once per draw call.
+    ambient: Vec3,
+    /// `1.0 - ambient_intensity`, precomputed once per draw call.
+    diffuse_scale: f32,
+}
+
+impl LightSetup {
+    fn new(light_dir: Vec3, light_color: Vec3, ambient_intensity: f32) -> Self {
+        let dir = if light_dir.length_squared() > 1e-6 {
+            light_dir.normalize()
+        } else {
+            Vec3::new(0.5, 1.0, 0.5).normalize()
+        };
+        Self {
+            dir,
+            color: light_color,
+            ambient: light_color * ambient_intensity,
+            diffuse_scale: 1.0 - ambient_intensity,
+        }
+    }
+}
+
 /// Rasterizer run-time statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RasterizerStats {
@@ -294,6 +322,8 @@ pub struct Rasterizer {
     pub stats: RasterizerStats,
     pub active_texture: Option<Texture>,
     pub active_normal_map: Option<Texture>,
+    /// Reused vertex-transform buffer so repeated meshes do not allocate.
+    scratch: Vec<TransformedVertex>,
 }
 
 impl Default for Rasterizer {
@@ -316,6 +346,7 @@ impl Rasterizer {
             stats: RasterizerStats::default(),
             active_texture: None,
             active_normal_map: None,
+            scratch: Vec::new(),
         }
     }
 
@@ -379,28 +410,44 @@ impl Rasterizer {
         }
 
         let cam_pos = extract_camera_position(view_matrix);
+        // Normalize the light once per draw call instead of once per fragment.
+        let light = LightSetup::new(light_dir, light_color, self.ambient_intensity);
 
-        // Pre-transform all vertices to world and clip space
-        let transformed: Vec<TransformedVertex> = vertices
-            .iter()
-            .map(|v| {
-                let world_pos = model_matrix.transform_point(v.position);
-                let world_normal = model_matrix.transform_vector(v.normal).normalize();
-                let view_pos = view_matrix.transform_point(world_pos);
-                let clip_pos = *proj_matrix * Vec4::new(view_pos.x, view_pos.y, view_pos.z, 1.0);
-                TransformedVertex {
-                    clip_pos,
-                    world_pos,
-                    world_normal,
-                    uv: v.uv0,
-                    color: v.color,
-                }
-            })
-            .collect();
+        // Pre-transform all vertices to world and clip space, reusing the
+        // scratch buffer so repeated meshes do not allocate.
+        let mut transformed = std::mem::take(&mut self.scratch);
+        transformed.clear();
+        transformed.extend(vertices.iter().map(|v| {
+            let world_pos = model_matrix.transform_point(v.position);
+            let world_normal = model_matrix.transform_vector(v.normal).normalize();
+            let view_pos = view_matrix.transform_point(world_pos);
+            let clip_pos = *proj_matrix * Vec4::new(view_pos.x, view_pos.y, view_pos.z, 1.0);
+            TransformedVertex {
+                clip_pos,
+                world_pos,
+                world_normal,
+                uv: v.uv0,
+                color: v.color,
+            }
+        }));
+
+        // Move the textures out so they can be borrowed while `self` is
+        // mutably borrowed by the rasterization methods.
+        let texture = self.active_texture.take();
+        let normal_map = self.active_normal_map.take();
 
         if indices.is_empty() {
             for chunk in transformed.chunks_exact(3) {
-                self.process_triangle(fb, &chunk[0], &chunk[1], &chunk[2], light_dir, light_color, cam_pos);
+                self.process_triangle(
+                    fb,
+                    &chunk[0],
+                    &chunk[1],
+                    &chunk[2],
+                    &light,
+                    cam_pos,
+                    texture.as_ref(),
+                    normal_map.as_ref(),
+                );
             }
         } else {
             for chunk in indices.chunks_exact(3) {
@@ -411,13 +458,18 @@ impl Rasterizer {
                         &transformed[i0],
                         &transformed[i1],
                         &transformed[i2],
-                        light_dir,
-                        light_color,
+                        &light,
                         cam_pos,
+                        texture.as_ref(),
+                        normal_map.as_ref(),
                     );
                 }
             }
         }
+
+        self.active_texture = texture;
+        self.active_normal_map = normal_map;
+        self.scratch = transformed;
     }
 
     /// Performs near-plane clipping against w >= epsilon and rasterizes resulting triangles.
@@ -428,9 +480,10 @@ impl Rasterizer {
         v0: &TransformedVertex,
         v1: &TransformedVertex,
         v2: &TransformedVertex,
-        light_dir: Vec3,
-        light_color: Vec3,
+        light: &LightSetup,
         cam_pos: Vec3,
+        texture: Option<&Texture>,
+        normal_map: Option<&Texture>,
     ) {
         let near_eps = 0.001f32;
         let in0 = v0.clip_pos.w >= near_eps;
@@ -443,7 +496,7 @@ impl Rasterizer {
                 // Completely behind near plane: cull
             }
             3 => {
-                self.rasterize_triangle(fb, v0, v1, v2, light_dir, light_color, cam_pos);
+                self.rasterize_triangle(fb, v0, v1, v2, light, cam_pos, texture, normal_map);
             }
             1 => {
                 // 1 vertex in front, 2 behind: produces 1 clipped triangle
@@ -458,7 +511,7 @@ impl Rasterizer {
                 let t2 = (near_eps - v_in.clip_pos.w) / (v_out2.clip_pos.w - v_in.clip_pos.w);
                 let new_v1 = lerp_transformed(v_in, v_out1, t1);
                 let new_v2 = lerp_transformed(v_in, v_out2, t2);
-                self.rasterize_triangle(fb, v_in, &new_v1, &new_v2, light_dir, light_color, cam_pos);
+                self.rasterize_triangle(fb, v_in, &new_v1, &new_v2, light, cam_pos, texture, normal_map);
             }
             2 => {
                 // 2 vertices in front, 1 behind: produces 2 clipped triangles (quad)
@@ -473,8 +526,8 @@ impl Rasterizer {
                 let t2 = (near_eps - v_in2.clip_pos.w) / (v_out.clip_pos.w - v_in2.clip_pos.w);
                 let new_v1 = lerp_transformed(v_in1, v_out, t1);
                 let new_v2 = lerp_transformed(v_in2, v_out, t2);
-                self.rasterize_triangle(fb, v_in1, v_in2, &new_v2, light_dir, light_color, cam_pos);
-                self.rasterize_triangle(fb, v_in1, &new_v2, &new_v1, light_dir, light_color, cam_pos);
+                self.rasterize_triangle(fb, v_in1, v_in2, &new_v2, light, cam_pos, texture, normal_map);
+                self.rasterize_triangle(fb, v_in1, &new_v2, &new_v1, light, cam_pos, texture, normal_map);
             }
             _ => unreachable!(),
         }
@@ -509,9 +562,55 @@ impl Rasterizer {
         v0: &TransformedVertex,
         v1: &TransformedVertex,
         v2: &TransformedVertex,
-        light_dir: Vec3,
-        light_color: Vec3,
+        light: &LightSetup,
         cam_pos: Vec3,
+        texture: Option<&Texture>,
+        normal_map: Option<&Texture>,
+    ) {
+        if self.shading_model != ShadingModel::Phong {
+            self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &NoTexturing);
+            return;
+        }
+
+        // Select the texturing path once per triangle so the fragment loop has
+        // no per-fragment Option or texture-format branching.
+        let tex = texture.map(BilinearSampler::from_texture);
+        let nmap = normal_map.map(BilinearSampler::from_texture);
+        match (tex, nmap) {
+            (None, None) => self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &NoTexturing),
+            (Some(t), None) => {
+                self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &TextureOnly(t))
+            }
+            (None, Some(n)) => {
+                self.rasterize_triangle_span(fb, v0, v1, v2, light, cam_pos, &NormalOnly(n))
+            }
+            (Some(t), Some(n)) => self.rasterize_triangle_span(
+                fb,
+                v0,
+                v1,
+                v2,
+                light,
+                cam_pos,
+                &TextureAndNormal {
+                    texture: t,
+                    normal_map: n,
+                },
+            ),
+        }
+    }
+
+    /// Span rasterization loop shared by every shading model, monomorphized for
+    /// the texturing configuration so the fragment loop is branch-free there.
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_triangle_span<T: PhongTexturing>(
+        &mut self,
+        fb: &mut FrameBuffer,
+        v0: &TransformedVertex,
+        v1: &TransformedVertex,
+        v2: &TransformedVertex,
+        light: &LightSetup,
+        cam_pos: Vec3,
+        texturing: &T,
     ) {
         let sv0 = self.to_screen(v0, fb.width as f32, fb.height as f32);
         let mut sv1 = self.to_screen(v1, fb.width as f32, fb.height as f32);
@@ -584,9 +683,9 @@ impl Rasterizer {
         // Precompute Gouraud vertex colors if requested
         let (color0, color1, color2) = if self.shading_model == ShadingModel::Gouraud {
             (
-                self.shade_fragment(sv0.world_pos, sv0.world_normal, sv0.color, light_dir, light_color, cam_pos),
-                self.shade_fragment(sv1.world_pos, sv1.world_normal, sv1.color, light_dir, light_color, cam_pos),
-                self.shade_fragment(sv2.world_pos, sv2.world_normal, sv2.color, light_dir, light_color, cam_pos),
+                self.shade_fragment(sv0.world_pos, sv0.world_normal, sv0.color, light, cam_pos),
+                self.shade_fragment(sv1.world_pos, sv1.world_normal, sv1.color, light, cam_pos),
+                self.shade_fragment(sv2.world_pos, sv2.world_normal, sv2.color, light, cam_pos),
             )
         } else {
             (sv0.color, sv1.color, sv2.color)
@@ -606,20 +705,37 @@ impl Rasterizer {
             };
             let avg_pos = (sv0.world_pos + sv1.world_pos + sv2.world_pos) * (1.0 / 3.0);
             let avg_col = (sv0.color + sv1.color + sv2.color) * (1.0 / 3.0);
-            self.shade_fragment(avg_pos, face_normal, avg_col, light_dir, light_color, cam_pos)
+            self.shade_fragment(avg_pos, face_normal, avg_col, light, cam_pos)
         } else {
             Vec4::ZERO
         };
 
+        let width = fb.width as usize;
+        let depth_test = fb.depth_test;
+
         for y in min_y..=max_y {
             let py = y as f32 + 0.5;
-            for x in min_x..=max_x {
-                let px = x as f32 + 0.5;
+            let px = min_x as f32 + 0.5;
 
-                // Barycentric edge functions
-                let w0 = dx12 * (py - sv1.screen.y) - dy12 * (px - sv1.screen.x);
-                let w1 = dx20 * (py - sv2.screen.y) - dy20 * (px - sv2.screen.x);
-                let w2 = dx01 * (py - sv0.screen.y) - dy01 * (px - sv0.screen.x);
+            // Edge functions at the start of the span. The x-dependent term is
+            // then incremented along the scanline; the exact f64 accumulator is
+            // rounded to f32 per pixel so the result is bit-identical to direct
+            // evaluation.
+            let a0 = dx12 * (py - sv1.screen.y);
+            let a1 = dx20 * (py - sv2.screen.y);
+            let a2 = dx01 * (py - sv0.screen.y);
+            let mut d0 = px as f64 - sv1.screen.x as f64;
+            let mut d1 = px as f64 - sv2.screen.x as f64;
+            let mut d2 = px as f64 - sv0.screen.x as f64;
+
+            for x in min_x..=max_x {
+                // Barycentric edge functions, incremental along x.
+                let w0 = a0 - dy12 * (d0 as f32);
+                let w1 = a1 - dy20 * (d1 as f32);
+                let w2 = a2 - dy01 * (d2 as f32);
+                d0 += 1.0;
+                d1 += 1.0;
+                d2 += 1.0;
 
                 // Sub-pixel barycentric check (small negative epsilon prevents cracks)
                 if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
@@ -645,8 +761,16 @@ impl Rasterizer {
                     + lambda2 * (sv2.screen.z * sv2.inv_w);
                 let depth = z_over_w * w;
 
-                // Early depth rejection test
-                if !fb.test_depth(x, y, depth) {
+                // Fused depth test and write: compare once against the raw depth
+                // buffer instead of testing and then testing again on write.
+                let idx = y as usize * width + x as usize;
+                let current_depth = fb.depth_buffer[idx];
+                let passes = match depth_test {
+                    DepthTest::Less => depth < current_depth,
+                    DepthTest::LessEqual => depth <= current_depth,
+                    DepthTest::Always | DepthTest::None => true,
+                };
+                if !passes {
                     continue;
                 }
 
@@ -662,7 +786,7 @@ impl Rasterizer {
                         let n_over_w = sv0.world_normal * (sv0.inv_w * lambda0)
                             + sv1.world_normal * (sv1.inv_w * lambda1)
                             + sv2.world_normal * (sv2.inv_w * lambda2);
-                        let mut normal = (n_over_w * w).normalize();
+                        let normal = (n_over_w * w).normalize();
 
                         let p_over_w = sv0.world_pos * (sv0.inv_w * lambda0)
                             + sv1.world_pos * (sv1.inv_w * lambda1)
@@ -672,43 +796,29 @@ impl Rasterizer {
                         let c_over_w = sv0.color * (sv0.inv_w * lambda0)
                             + sv1.color * (sv1.inv_w * lambda1)
                             + sv2.color * (sv2.inv_w * lambda2);
-                        let mut base_color = c_over_w * w;
+                        let base_color = c_over_w * w;
 
-                        if self.active_texture.is_some() || self.active_normal_map.is_some() {
+                        let (base_color, normal) = if T::ACTIVE {
                             let uv_over_w = sv0.uv * (sv0.inv_w * lambda0)
                                 + sv1.uv * (sv1.inv_w * lambda1)
                                 + sv2.uv * (sv2.inv_w * lambda2);
                             let uv = uv_over_w * w;
+                            texturing.apply(uv, normal, base_color)
+                        } else {
+                            (base_color, normal)
+                        };
 
-                            if let Some(tex) = &self.active_texture {
-                                let tex_sample = tex.sample_bilinear(uv.x, uv.y);
-                                base_color = Vec4::new(
-                                    base_color.x * tex_sample.x,
-                                    base_color.y * tex_sample.y,
-                                    base_color.z * tex_sample.z,
-                                    base_color.w * tex_sample.w,
-                                );
-                            }
-                            if let Some(nmap) = &self.active_normal_map {
-                                let n_sampled = nmap.sample_bilinear(uv.x, uv.y);
-                                let bump = Vec3::new(
-                                    n_sampled.x * 2.0 - 1.0,
-                                    n_sampled.y * 2.0 - 1.0,
-                                    (n_sampled.z * 2.0 - 1.0).max(0.1),
-                                );
-                                normal = (normal + bump * 0.5).normalize();
-                            }
-                        }
-
-                        self.shade_fragment(world_pos, normal, base_color, light_dir, light_color, cam_pos)
+                        self.shade_fragment(world_pos, normal, base_color, light, cam_pos)
                     }
                     ShadingModel::Wireframe => unreachable!(),
                 };
 
                 let pixel_color = vec4_to_u32(final_color);
-                if fb.set_pixel(x, y, pixel_color, depth) {
-                    self.stats.fragments_passed += 1;
+                fb.color_buffer[idx] = pixel_color;
+                if depth_test != DepthTest::None {
+                    fb.depth_buffer[idx] = depth;
                 }
+                self.stats.fragments_passed += 1;
             }
         }
 
@@ -716,26 +826,20 @@ impl Rasterizer {
     }
 
     /// Evaluates Blinn-Phong lighting: ambient + diffuse + specular.
+    #[inline]
     fn shade_fragment(
         &self,
         world_pos: Vec3,
         normal: Vec3,
         base_color: Vec4,
-        light_dir: Vec3,
-        light_color: Vec3,
+        light: &LightSetup,
         cam_pos: Vec3,
     ) -> Vec4 {
-        let n = if normal.length_squared() > 1e-6 {
-            normal.normalize()
-        } else {
-            Vec3::UP
-        };
+        // Already-unit normals (interpolated or transformed per vertex) skip the
+        // square root; only normals that drifted are re-normalized.
+        let n = normalize_guarded(normal);
 
-        let l = if light_dir.length_squared() > 1e-6 {
-            light_dir.normalize()
-        } else {
-            Vec3::new(0.5, 1.0, 0.5).normalize()
-        };
+        let l = light.dir;
 
         let v = {
             let diff = cam_pos - world_pos;
@@ -747,11 +851,11 @@ impl Rasterizer {
         };
 
         // Ambient component
-        let ambient = light_color * self.ambient_intensity;
+        let ambient = light.ambient;
 
         // Diffuse component: (N · L)
         let n_dot_l = n.dot(&l).max(0.0);
-        let diffuse = light_color * (n_dot_l * (1.0 - self.ambient_intensity));
+        let diffuse = light.color * (n_dot_l * light.diffuse_scale);
 
         // Specular component (Blinn-Phong): (N · H)^shininess
         let mut specular = Vec3::ZERO;
@@ -759,7 +863,7 @@ impl Rasterizer {
             let h = (l + v).normalize();
             let n_dot_h = n.dot(&h).max(0.0);
             let spec_factor = n_dot_h.powf(self.specular_power) * self.specular_intensity;
-            specular = light_color * spec_factor;
+            specular = light.color * spec_factor;
         }
 
         let surf_rgb = base_color.xyz();
@@ -812,6 +916,285 @@ pub struct ScreenVertex {
     pub world_normal: Vec3,
     pub uv: Vec2,
     pub color: Vec4,
+}
+
+/// Normalizes `v` unless it is already exactly unit length; degenerate vectors
+/// fall back to up.
+#[inline]
+fn normalize_guarded(v: Vec3) -> Vec3 {
+    let len_sq = v.length_squared();
+    if len_sq > 1e-6 {
+        if len_sq != 1.0 {
+            // Same arithmetic as `Vec3::normalize` so results are unchanged.
+            v / len_sq.sqrt()
+        } else {
+            v
+        }
+    } else {
+        Vec3::UP
+    }
+}
+
+/// Bilinear texture sampler specialized to a texture's storage format, so the
+/// per-texel format match happens once when the sampler is built instead of
+/// once per texel fetch.
+#[derive(Debug, Clone, Copy)]
+enum BilinearSampler<'a> {
+    Rgba8 {
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+    },
+    Rgb8 {
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+    },
+    R8 {
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+    },
+    /// Empty data or an unsupported format: always samples as opaque white.
+    Constant,
+}
+
+impl<'a> BilinearSampler<'a> {
+    fn from_texture(tex: &'a Texture) -> Self {
+        if tex.width == 0 || tex.height == 0 || tex.data.is_empty() {
+            return Self::Constant;
+        }
+        match tex.format {
+            TextureFormat::RGBA8 => Self::Rgba8 {
+                data: &tex.data,
+                width: tex.width,
+                height: tex.height,
+            },
+            TextureFormat::RGB8 => Self::Rgb8 {
+                data: &tex.data,
+                width: tex.width,
+                height: tex.height,
+            },
+            TextureFormat::R8 => Self::R8 {
+                data: &tex.data,
+                width: tex.width,
+                height: tex.height,
+            },
+            _ => Self::Constant,
+        }
+    }
+
+    /// Bilinear sample with repeat wrapping; identical results to
+    /// `Texture::sample_bilinear`.
+    #[inline]
+    fn sample_bilinear(&self, u: f32, v: f32) -> Vec4 {
+        match *self {
+            Self::Constant => Vec4::ONE,
+            Self::Rgba8 {
+                data,
+                width,
+                height,
+            } => {
+                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, width, height);
+                let c00 = rgba8_texel(data, width, x0, y0);
+                let c10 = rgba8_texel(data, width, x1, y0);
+                let c01 = rgba8_texel(data, width, x0, y1);
+                let c11 = rgba8_texel(data, width, x1, y1);
+                bilinear_mix(c00, c10, c01, c11, frac_x, frac_y)
+            }
+            Self::Rgb8 {
+                data,
+                width,
+                height,
+            } => {
+                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, width, height);
+                let c00 = rgb8_texel(data, width, x0, y0);
+                let c10 = rgb8_texel(data, width, x1, y0);
+                let c01 = rgb8_texel(data, width, x0, y1);
+                let c11 = rgb8_texel(data, width, x1, y1);
+                bilinear_mix(c00, c10, c01, c11, frac_x, frac_y)
+            }
+            Self::R8 {
+                data,
+                width,
+                height,
+            } => {
+                let (x0, y0, x1, y1, frac_x, frac_y) = bilinear_coords(u, v, width, height);
+                let c00 = r8_texel(data, width, x0, y0);
+                let c10 = r8_texel(data, width, x1, y0);
+                let c01 = r8_texel(data, width, x0, y1);
+                let c11 = r8_texel(data, width, x1, y1);
+                bilinear_mix(c00, c10, c01, c11, frac_x, frac_y)
+            }
+        }
+    }
+}
+
+/// Computes the four wrapped texel coordinates and the fractional weights.
+#[inline]
+fn bilinear_coords(u: f32, v: f32, width: u32, height: u32) -> (u32, u32, u32, u32, f32, f32) {
+    let u_wrapped = u.rem_euclid(1.0);
+    let v_wrapped = v.rem_euclid(1.0);
+
+    let fx = u_wrapped * (width as f32) - 0.5;
+    let fy = v_wrapped * (height as f32) - 0.5;
+
+    let x0 = (fx.floor() as i64).rem_euclid(width as i64) as u32;
+    let y0 = (fy.floor() as i64).rem_euclid(height as i64) as u32;
+    let x1 = (x0 + 1) % width;
+    let y1 = (y0 + 1) % height;
+
+    let frac_x = fx - fx.floor();
+    let frac_y = fy - fy.floor();
+
+    (x0, y0, x1, y1, frac_x, frac_y)
+}
+
+/// Reads one RGBA8 texel exactly like `Texture::get_pixel_vec4`.
+#[inline]
+fn rgba8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
+    let idx = (y * width + x) as usize;
+    let offset = idx * 4;
+    if offset + 3 < data.len() {
+        Vec4::new(
+            data[offset] as f32 / 255.0,
+            data[offset + 1] as f32 / 255.0,
+            data[offset + 2] as f32 / 255.0,
+            data[offset + 3] as f32 / 255.0,
+        )
+    } else {
+        Vec4::ONE
+    }
+}
+
+/// Reads one RGB8 texel exactly like `Texture::get_pixel_vec4`.
+#[inline]
+fn rgb8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
+    let idx = (y * width + x) as usize;
+    let offset = idx * 3;
+    if offset + 2 < data.len() {
+        Vec4::new(
+            data[offset] as f32 / 255.0,
+            data[offset + 1] as f32 / 255.0,
+            data[offset + 2] as f32 / 255.0,
+            1.0,
+        )
+    } else {
+        Vec4::ONE
+    }
+}
+
+/// Reads one R8 texel exactly like `Texture::get_pixel_vec4`.
+#[inline]
+fn r8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
+    let idx = (y * width + x) as usize;
+    if idx < data.len() {
+        let val = data[idx] as f32 / 255.0;
+        Vec4::new(val, val, val, 1.0)
+    } else {
+        Vec4::ONE
+    }
+}
+
+#[inline]
+fn bilinear_mix(c00: Vec4, c10: Vec4, c01: Vec4, c11: Vec4, frac_x: f32, frac_y: f32) -> Vec4 {
+    let top = lerp_vec4(c00, c10, frac_x);
+    let bottom = lerp_vec4(c01, c11, frac_x);
+    lerp_vec4(top, bottom, frac_y)
+}
+
+#[inline]
+fn lerp_vec4(a: Vec4, b: Vec4, t: f32) -> Vec4 {
+    Vec4::new(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+        a.w + (b.w - a.w) * t,
+    )
+}
+
+/// Per-fragment texturing for Phong shading. The implementation is chosen once
+/// per triangle, so the fragment loop has no Option or texture-format branching.
+trait PhongTexturing {
+    /// Whether UV coordinates are consumed by this configuration.
+    const ACTIVE: bool;
+
+    fn apply(&self, uv: Vec2, normal: Vec3, base_color: Vec4) -> (Vec4, Vec3);
+}
+
+struct NoTexturing;
+
+impl PhongTexturing for NoTexturing {
+    const ACTIVE: bool = false;
+
+    #[inline(always)]
+    fn apply(&self, _uv: Vec2, normal: Vec3, base_color: Vec4) -> (Vec4, Vec3) {
+        (base_color, normal)
+    }
+}
+
+struct TextureOnly<'a>(BilinearSampler<'a>);
+
+impl PhongTexturing for TextureOnly<'_> {
+    const ACTIVE: bool = true;
+
+    #[inline(always)]
+    fn apply(&self, uv: Vec2, normal: Vec3, base_color: Vec4) -> (Vec4, Vec3) {
+        let tex = self.0.sample_bilinear(uv.x, uv.y);
+        (
+            Vec4::new(
+                base_color.x * tex.x,
+                base_color.y * tex.y,
+                base_color.z * tex.z,
+                base_color.w * tex.w,
+            ),
+            normal,
+        )
+    }
+}
+
+struct NormalOnly<'a>(BilinearSampler<'a>);
+
+impl PhongTexturing for NormalOnly<'_> {
+    const ACTIVE: bool = true;
+
+    #[inline(always)]
+    fn apply(&self, uv: Vec2, normal: Vec3, base_color: Vec4) -> (Vec4, Vec3) {
+        let n_sampled = self.0.sample_bilinear(uv.x, uv.y);
+        let bump = Vec3::new(
+            n_sampled.x * 2.0 - 1.0,
+            n_sampled.y * 2.0 - 1.0,
+            (n_sampled.z * 2.0 - 1.0).max(0.1),
+        );
+        (base_color, (normal + bump * 0.5).normalize())
+    }
+}
+
+struct TextureAndNormal<'a> {
+    texture: BilinearSampler<'a>,
+    normal_map: BilinearSampler<'a>,
+}
+
+impl PhongTexturing for TextureAndNormal<'_> {
+    const ACTIVE: bool = true;
+
+    #[inline(always)]
+    fn apply(&self, uv: Vec2, normal: Vec3, base_color: Vec4) -> (Vec4, Vec3) {
+        let tex = self.texture.sample_bilinear(uv.x, uv.y);
+        let base_color = Vec4::new(
+            base_color.x * tex.x,
+            base_color.y * tex.y,
+            base_color.z * tex.z,
+            base_color.w * tex.w,
+        );
+        let n_sampled = self.normal_map.sample_bilinear(uv.x, uv.y);
+        let bump = Vec3::new(
+            n_sampled.x * 2.0 - 1.0,
+            n_sampled.y * 2.0 - 1.0,
+            (n_sampled.z * 2.0 - 1.0).max(0.1),
+        );
+        (base_color, (normal + bump * 0.5).normalize())
+    }
 }
 
 /// Linearly interpolates two TransformedVertices during near plane clipping.
@@ -1395,5 +1778,631 @@ mod tests {
         pass.export_frame_bmp(&temp_bmp).expect("Export failed");
         assert!(temp_bmp.exists());
         let _ = std::fs::remove_file(temp_bmp);
+    }
+
+    #[test]
+    fn test_draw_mesh_reuses_scratch_buffer() {
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.shading_model = ShadingModel::Flat;
+        let mut fb = FrameBuffer::new(32, 32);
+        let ortho = Mat4::orthographic(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+        let vertices = vec![
+            Vertex::new(Vec3::new(0.0, 0.5, 0.0)),
+            Vertex::new(Vec3::new(-0.5, -0.5, 0.0)),
+            Vertex::new(Vec3::new(0.5, -0.5, 0.0)),
+        ];
+
+        rasterizer.draw_mesh(
+            &mut fb,
+            &vertices,
+            &[0, 1, 2],
+            &Mat4::identity(),
+            &Mat4::identity(),
+            &ortho,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::ONE,
+        );
+        let capacity_after_first = rasterizer.scratch.capacity();
+        assert!(capacity_after_first >= vertices.len());
+
+        rasterizer.draw_mesh(
+            &mut fb,
+            &vertices,
+            &[0, 1, 2],
+            &Mat4::identity(),
+            &Mat4::identity(),
+            &ortho,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::ONE,
+        );
+
+        // The scratch buffer must be reused instead of reallocated.
+        assert_eq!(rasterizer.scratch.capacity(), capacity_after_first);
+        assert_eq!(rasterizer.stats().triangles_rendered, 2);
+    }
+
+    #[test]
+    fn test_specialized_bilinear_sampler_matches_texture_sampler() {
+        let mut rng = Lcg::seeded(0xC0FF_EE00_1234_5678);
+        for _ in 0..200 {
+            let texture = random_texture(&mut rng, true);
+            let sampler = BilinearSampler::from_texture(&texture);
+            for _ in 0..50 {
+                let u = rng.range(-3.0, 3.0);
+                let v = rng.range(-3.0, 3.0);
+                assert_eq!(
+                    sampler.sample_bilinear(u, v),
+                    texture.sample_bilinear(u, v),
+                    "sampler mismatch for {:?} {}x{} at ({u}, {v})",
+                    texture.format,
+                    texture.width,
+                    texture.height
+                );
+            }
+        }
+    }
+
+    // ---- Reference implementation -------------------------------------------
+    // Verbatim copy of the pre-optimization rasterization loop and shading,
+    // kept here to prove the optimized path produces identical output.
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_triangle_reference(
+        rasterizer: &Rasterizer,
+        fb: &mut FrameBuffer,
+        v0: &TransformedVertex,
+        v1: &TransformedVertex,
+        v2: &TransformedVertex,
+        light_dir: Vec3,
+        light_color: Vec3,
+        cam_pos: Vec3,
+        stats: &mut RasterizerStats,
+    ) {
+        let sv0 = rasterizer.to_screen(v0, fb.width as f32, fb.height as f32);
+        let mut sv1 = rasterizer.to_screen(v1, fb.width as f32, fb.height as f32);
+        let mut sv2 = rasterizer.to_screen(v2, fb.width as f32, fb.height as f32);
+
+        let mut area = (sv1.screen.x - sv0.screen.x) * (sv2.screen.y - sv0.screen.y)
+            - (sv1.screen.y - sv0.screen.y) * (sv2.screen.x - sv0.screen.x);
+
+        if area.abs() < 1e-6 {
+            return;
+        }
+
+        // Handle culling modes
+        match rasterizer.cull_mode {
+            CullMode::Back => {
+                if area <= 0.0 {
+                    return;
+                }
+            }
+            CullMode::Front => {
+                if area >= 0.0 {
+                    return;
+                }
+                std::mem::swap(&mut sv1, &mut sv2);
+                area = -area;
+            }
+            CullMode::None => {
+                if area < 0.0 {
+                    std::mem::swap(&mut sv1, &mut sv2);
+                    area = -area;
+                }
+            }
+        }
+
+        let is_wireframe_only = rasterizer.shading_model == ShadingModel::Wireframe;
+        if rasterizer.wireframe || is_wireframe_only {
+            let p0 = (
+                sv0.screen.x.round() as i32,
+                sv0.screen.y.round() as i32,
+                sv0.screen.z,
+            );
+            let p1 = (
+                sv1.screen.x.round() as i32,
+                sv1.screen.y.round() as i32,
+                sv1.screen.z,
+            );
+            let p2 = (
+                sv2.screen.x.round() as i32,
+                sv2.screen.y.round() as i32,
+                sv2.screen.z,
+            );
+            draw_bresenham_line(
+                fb,
+                p0.0,
+                p0.1,
+                p0.2,
+                p1.0,
+                p1.1,
+                p1.2,
+                rasterizer.wireframe_color,
+                stats,
+            );
+            draw_bresenham_line(
+                fb,
+                p1.0,
+                p1.1,
+                p1.2,
+                p2.0,
+                p2.1,
+                p2.2,
+                rasterizer.wireframe_color,
+                stats,
+            );
+            draw_bresenham_line(
+                fb,
+                p2.0,
+                p2.1,
+                p2.2,
+                p0.0,
+                p0.1,
+                p0.2,
+                rasterizer.wireframe_color,
+                stats,
+            );
+            if is_wireframe_only {
+                stats.triangles_rendered += 1;
+                return;
+            }
+        }
+
+        // Screen-space bounding box
+        let min_x = (sv0.screen.x.min(sv1.screen.x).min(sv2.screen.x).floor() as i32)
+            .max(0)
+            .min(fb.width as i32 - 1) as u32;
+        let max_x = (sv0.screen.x.max(sv1.screen.x).max(sv2.screen.x).ceil() as i32)
+            .max(0)
+            .min(fb.width as i32 - 1) as u32;
+        let min_y = (sv0.screen.y.min(sv1.screen.y).min(sv2.screen.y).floor() as i32)
+            .max(0)
+            .min(fb.height as i32 - 1) as u32;
+        let max_y = (sv0.screen.y.max(sv1.screen.y).max(sv2.screen.y).ceil() as i32)
+            .max(0)
+            .min(fb.height as i32 - 1) as u32;
+
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let inv_area = 1.0 / area;
+        let dx12 = sv2.screen.x - sv1.screen.x;
+        let dy12 = sv2.screen.y - sv1.screen.y;
+        let dx20 = sv0.screen.x - sv2.screen.x;
+        let dy20 = sv0.screen.y - sv2.screen.y;
+        let dx01 = sv1.screen.x - sv0.screen.x;
+        let dy01 = sv1.screen.y - sv0.screen.y;
+
+        // Precompute Gouraud vertex colors if requested
+        let (color0, color1, color2) = if rasterizer.shading_model == ShadingModel::Gouraud {
+            (
+                shade_fragment_reference(
+                    rasterizer,
+                    sv0.world_pos,
+                    sv0.world_normal,
+                    sv0.color,
+                    light_dir,
+                    light_color,
+                    cam_pos,
+                ),
+                shade_fragment_reference(
+                    rasterizer,
+                    sv1.world_pos,
+                    sv1.world_normal,
+                    sv1.color,
+                    light_dir,
+                    light_color,
+                    cam_pos,
+                ),
+                shade_fragment_reference(
+                    rasterizer,
+                    sv2.world_pos,
+                    sv2.world_normal,
+                    sv2.color,
+                    light_dir,
+                    light_color,
+                    cam_pos,
+                ),
+            )
+        } else {
+            (sv0.color, sv1.color, sv2.color)
+        };
+
+        // Precompute Flat shading color if requested
+        let flat_color = if rasterizer.shading_model == ShadingModel::Flat {
+            let edge1 = sv1.world_pos - sv0.world_pos;
+            let edge2 = sv2.world_pos - sv0.world_pos;
+            let face_normal = {
+                let cross = edge1.cross(edge2);
+                if cross.length_squared() > 1e-6 {
+                    cross.normalize()
+                } else {
+                    sv0.world_normal
+                }
+            };
+            let avg_pos = (sv0.world_pos + sv1.world_pos + sv2.world_pos) * (1.0 / 3.0);
+            let avg_col = (sv0.color + sv1.color + sv2.color) * (1.0 / 3.0);
+            shade_fragment_reference(
+                rasterizer,
+                avg_pos,
+                face_normal,
+                avg_col,
+                light_dir,
+                light_color,
+                cam_pos,
+            )
+        } else {
+            Vec4::ZERO
+        };
+
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+
+                // Barycentric edge functions
+                let w0 = dx12 * (py - sv1.screen.y) - dy12 * (px - sv1.screen.x);
+                let w1 = dx20 * (py - sv2.screen.y) - dy20 * (px - sv2.screen.x);
+                let w2 = dx01 * (py - sv0.screen.y) - dy01 * (px - sv0.screen.x);
+
+                // Sub-pixel barycentric check (small negative epsilon prevents cracks)
+                if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                    continue;
+                }
+
+                stats.fragments_processed += 1;
+
+                let lambda0 = w0 * inv_area;
+                let lambda1 = w1 * inv_area;
+                let lambda2 = w2 * inv_area;
+
+                // Perspective-correct interpolation: 1/w
+                let inv_w = lambda0 * sv0.inv_w + lambda1 * sv1.inv_w + lambda2 * sv2.inv_w;
+                if inv_w <= 0.0 {
+                    continue;
+                }
+                let w = 1.0 / inv_w;
+
+                // Depth interpolation: (z / w) * w
+                let z_over_w = lambda0 * (sv0.screen.z * sv0.inv_w)
+                    + lambda1 * (sv1.screen.z * sv1.inv_w)
+                    + lambda2 * (sv2.screen.z * sv2.inv_w);
+                let depth = z_over_w * w;
+
+                // Early depth rejection test
+                if !fb.test_depth(x, y, depth) {
+                    continue;
+                }
+
+                let final_color = match rasterizer.shading_model {
+                    ShadingModel::Flat => flat_color,
+                    ShadingModel::Gouraud => {
+                        let c_over_w = color0 * (sv0.inv_w * lambda0)
+                            + color1 * (sv1.inv_w * lambda1)
+                            + color2 * (sv2.inv_w * lambda2);
+                        c_over_w * w
+                    }
+                    ShadingModel::Phong => {
+                        let n_over_w = sv0.world_normal * (sv0.inv_w * lambda0)
+                            + sv1.world_normal * (sv1.inv_w * lambda1)
+                            + sv2.world_normal * (sv2.inv_w * lambda2);
+                        let mut normal = (n_over_w * w).normalize();
+
+                        let p_over_w = sv0.world_pos * (sv0.inv_w * lambda0)
+                            + sv1.world_pos * (sv1.inv_w * lambda1)
+                            + sv2.world_pos * (sv2.inv_w * lambda2);
+                        let world_pos = p_over_w * w;
+
+                        let c_over_w = sv0.color * (sv0.inv_w * lambda0)
+                            + sv1.color * (sv1.inv_w * lambda1)
+                            + sv2.color * (sv2.inv_w * lambda2);
+                        let mut base_color = c_over_w * w;
+
+                        if rasterizer.active_texture.is_some()
+                            || rasterizer.active_normal_map.is_some()
+                        {
+                            let uv_over_w = sv0.uv * (sv0.inv_w * lambda0)
+                                + sv1.uv * (sv1.inv_w * lambda1)
+                                + sv2.uv * (sv2.inv_w * lambda2);
+                            let uv = uv_over_w * w;
+
+                            if let Some(tex) = &rasterizer.active_texture {
+                                let tex_sample = tex.sample_bilinear(uv.x, uv.y);
+                                base_color = Vec4::new(
+                                    base_color.x * tex_sample.x,
+                                    base_color.y * tex_sample.y,
+                                    base_color.z * tex_sample.z,
+                                    base_color.w * tex_sample.w,
+                                );
+                            }
+                            if let Some(nmap) = &rasterizer.active_normal_map {
+                                let n_sampled = nmap.sample_bilinear(uv.x, uv.y);
+                                let bump = Vec3::new(
+                                    n_sampled.x * 2.0 - 1.0,
+                                    n_sampled.y * 2.0 - 1.0,
+                                    (n_sampled.z * 2.0 - 1.0).max(0.1),
+                                );
+                                normal = (normal + bump * 0.5).normalize();
+                            }
+                        }
+
+                        shade_fragment_reference(
+                            rasterizer,
+                            world_pos,
+                            normal,
+                            base_color,
+                            light_dir,
+                            light_color,
+                            cam_pos,
+                        )
+                    }
+                    ShadingModel::Wireframe => unreachable!(),
+                };
+
+                let pixel_color = vec4_to_u32(final_color);
+                if fb.set_pixel(x, y, pixel_color, depth) {
+                    stats.fragments_passed += 1;
+                }
+            }
+        }
+
+        stats.triangles_rendered += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shade_fragment_reference(
+        rasterizer: &Rasterizer,
+        world_pos: Vec3,
+        normal: Vec3,
+        base_color: Vec4,
+        light_dir: Vec3,
+        light_color: Vec3,
+        cam_pos: Vec3,
+    ) -> Vec4 {
+        let n = if normal.length_squared() > 1e-6 {
+            normal.normalize()
+        } else {
+            Vec3::UP
+        };
+
+        let l = if light_dir.length_squared() > 1e-6 {
+            light_dir.normalize()
+        } else {
+            Vec3::new(0.5, 1.0, 0.5).normalize()
+        };
+
+        let v = {
+            let diff = cam_pos - world_pos;
+            if diff.length_squared() > 1e-6 {
+                diff.normalize()
+            } else {
+                Vec3::new(0.0, 0.0, 1.0)
+            }
+        };
+
+        // Ambient component
+        let ambient = light_color * rasterizer.ambient_intensity;
+
+        // Diffuse component: (N · L)
+        let n_dot_l = n.dot(&l).max(0.0);
+        let diffuse = light_color * (n_dot_l * (1.0 - rasterizer.ambient_intensity));
+
+        // Specular component (Blinn-Phong): (N · H)^shininess
+        let mut specular = Vec3::ZERO;
+        if n_dot_l > 0.0 {
+            let h = (l + v).normalize();
+            let n_dot_h = n.dot(&h).max(0.0);
+            let spec_factor =
+                n_dot_h.powf(rasterizer.specular_power) * rasterizer.specular_intensity;
+            specular = light_color * spec_factor;
+        }
+
+        let surf_rgb = base_color.xyz();
+        let r = (ambient.x + diffuse.x) * surf_rgb.x + specular.x;
+        let g = (ambient.y + diffuse.y) * surf_rgb.y + specular.y;
+        let b = (ambient.z + diffuse.z) * surf_rgb.z + specular.z;
+
+        Vec4::new(
+            r.clamp(0.0, 1.0),
+            g.clamp(0.0, 1.0),
+            b.clamp(0.0, 1.0),
+            base_color.w.clamp(0.0, 1.0),
+        )
+    }
+
+    // ---- Random equivalence test --------------------------------------------
+
+    /// Small deterministic LCG so the equivalence test is reproducible.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn seeded(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+
+        fn unit(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 / ((1u32 << 24) as f32)
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            self.next_u32() % n
+        }
+
+        fn chance(&mut self) -> bool {
+            self.next_u32() & 1 == 1
+        }
+    }
+
+    fn random_texture(rng: &mut Lcg, allow_empty: bool) -> Texture {
+        const FORMATS: [TextureFormat; 4] = [
+            TextureFormat::RGBA8,
+            TextureFormat::RGB8,
+            TextureFormat::R8,
+            TextureFormat::RGBA16F,
+        ];
+        let format = FORMATS[rng.below(FORMATS.len() as u32) as usize];
+        let width = 1 + rng.below(8);
+        let height = 1 + rng.below(8);
+        let bpp = match format {
+            TextureFormat::RGBA8 => 4,
+            TextureFormat::RGB8 => 3,
+            TextureFormat::R8 => 1,
+            _ => 8,
+        };
+        let max_len = (width * height * bpp) as usize;
+        // Include truncated and empty data to exercise the bounds checks.
+        let len = if allow_empty && rng.chance() {
+            0
+        } else {
+            rng.below(max_len as u32 + 1) as usize
+        };
+        let mut data = Vec::with_capacity(len);
+        for _ in 0..len {
+            data.push(rng.next_u32() as u8);
+        }
+        Texture::new("random", width, height, format).with_data(data)
+    }
+
+    fn random_vertex(rng: &mut Lcg) -> TransformedVertex {
+        TransformedVertex {
+            clip_pos: Vec4::new(
+                rng.range(-2.0, 2.0),
+                rng.range(-2.0, 2.0),
+                rng.range(-1.0, 1.0),
+                rng.range(0.2, 4.0),
+            ),
+            world_pos: Vec3::new(
+                rng.range(-3.0, 3.0),
+                rng.range(-3.0, 3.0),
+                rng.range(-3.0, 3.0),
+            ),
+            world_normal: Vec3::new(
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+            ),
+            uv: Vec2::new(rng.range(-3.0, 3.0), rng.range(-3.0, 3.0)),
+            color: Vec4::new(
+                rng.range(0.0, 1.0),
+                rng.range(0.0, 1.0),
+                rng.range(0.0, 1.0),
+                rng.range(0.0, 1.0),
+            ),
+        }
+    }
+
+    #[test]
+    fn test_optimized_rasterizer_matches_reference_on_random_triangles() {
+        let mut rng = Lcg::seeded(0x5EED_1234_ABCD_0001);
+        let shading_models = [
+            ShadingModel::Flat,
+            ShadingModel::Gouraud,
+            ShadingModel::Phong,
+            ShadingModel::Wireframe,
+        ];
+        let cull_modes = [CullMode::None, CullMode::Back, CullMode::Front];
+        let resolutions = [(17u32, 13u32), (64, 48), (101, 77)];
+
+        for &(width, height) in &resolutions {
+            for _ in 0..12 {
+                let mut rasterizer = Rasterizer::new();
+                rasterizer.shading_model =
+                    shading_models[rng.below(shading_models.len() as u32) as usize];
+                rasterizer.cull_mode = cull_modes[rng.below(cull_modes.len() as u32) as usize];
+                rasterizer.ambient_intensity = rng.range(0.0, 0.8);
+                rasterizer.specular_power = rng.range(1.0, 64.0);
+                rasterizer.specular_intensity = rng.range(0.0, 1.0);
+                rasterizer.active_texture = if rng.chance() {
+                    Some(random_texture(&mut rng, true))
+                } else {
+                    None
+                };
+                rasterizer.active_normal_map = if rng.chance() {
+                    Some(random_texture(&mut rng, true))
+                } else {
+                    None
+                };
+
+                let mut fb_reference = FrameBuffer::new(width, height);
+                fb_reference.clear(rng.next_u32(), rng.range(0.5, 1.5));
+                let mut fb_optimized = fb_reference.clone();
+
+                let cam_pos = Vec3::new(
+                    rng.range(-4.0, 4.0),
+                    rng.range(-4.0, 4.0),
+                    rng.range(-4.0, 4.0),
+                );
+                let light_dir = Vec3::new(
+                    rng.range(-1.0, 1.0),
+                    rng.range(-1.0, 1.0),
+                    rng.range(-1.0, 1.0),
+                );
+                let light_color = Vec3::new(
+                    rng.range(0.0, 1.5),
+                    rng.range(0.0, 1.5),
+                    rng.range(0.0, 1.5),
+                );
+                let light = LightSetup::new(light_dir, light_color, rasterizer.ambient_intensity);
+                let texture = rasterizer.active_texture.clone();
+                let normal_map = rasterizer.active_normal_map.clone();
+
+                for _ in 0..5 {
+                    let v0 = random_vertex(&mut rng);
+                    let v1 = random_vertex(&mut rng);
+                    let v2 = random_vertex(&mut rng);
+
+                    rasterizer.reset_stats();
+                    let mut reference_stats = RasterizerStats::default();
+                    rasterize_triangle_reference(
+                        &rasterizer,
+                        &mut fb_reference,
+                        &v0,
+                        &v1,
+                        &v2,
+                        light_dir,
+                        light_color,
+                        cam_pos,
+                        &mut reference_stats,
+                    );
+                    rasterizer.rasterize_triangle(
+                        &mut fb_optimized,
+                        &v0,
+                        &v1,
+                        &v2,
+                        &light,
+                        cam_pos,
+                        texture.as_ref(),
+                        normal_map.as_ref(),
+                    );
+
+                    assert_eq!(
+                        rasterizer.stats(),
+                        reference_stats,
+                        "stats mismatch for {width}x{height}"
+                    );
+                }
+
+                assert_eq!(
+                    fb_reference.color_buffer, fb_optimized.color_buffer,
+                    "color buffer mismatch for {width}x{height}"
+                );
+                assert_eq!(
+                    fb_reference.depth_buffer, fb_optimized.depth_buffer,
+                    "depth buffer mismatch for {width}x{height}"
+                );
+            }
+        }
     }
 }
