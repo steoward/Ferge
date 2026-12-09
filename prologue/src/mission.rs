@@ -31,7 +31,7 @@ use crate::level::{
     VAULT_DOOR_Z,
 };
 use crate::vehicles::{Car, PursuitCar, Train};
-use crate::weapons::{self, spread_dir, Rng, Weapon, WeaponKind};
+use crate::weapons::{hitscan, spread_dir, Rng, Weapon, WeaponEvent, WeaponKind};
 
 // ---------------------------------------------------------------------------
 // Stages
@@ -187,6 +187,9 @@ pub struct Mission {
     grounded: bool,
     /// Cumulative aim time for HostageControl.
     aim_hold: f32,
+    /// Recoil offset already applied to the camera, so each frame only the
+    /// spring's change is added and the aim recovers as it settles.
+    applied_recoil: (f32, f32),
     /// Slow-motion factor applied by the train finale.
     pub time_scale: f32,
     /// Screen fade 0..1 (black).
@@ -272,6 +275,7 @@ impl Mission {
             vel: Vec3::ZERO,
             grounded: true,
             aim_hold: 0.0,
+            applied_recoil: (0.0, 0.0),
             time_scale: 1.0,
             fade: 1.0,
             crash_done: false,
@@ -454,6 +458,7 @@ impl Mission {
         self.weapon = Weapon::new(WeaponKind::Rifle);
         self.weapon.in_magazine = cp.magazine;
         self.weapon.reserve = cp.reserve;
+        self.applied_recoil = (0.0, 0.0);
         self.vel = Vec3::ZERO;
         self.grounded = true;
         self.car = Self::build_suv(cp.car_pos, cp.car_yaw, self.suv_handling.as_ref());
@@ -564,6 +569,10 @@ impl Mission {
             Stage::TrainCrossing => self.update_train_crossing(dt, input, level, camera, events),
             Stage::Passed | Stage::Failed => {}
         }
+
+        // Apply the spring-damper recoil as a delta: the shot punches the aim,
+        // and the recovery gives it back without double-counting the offset.
+        self.apply_recoil(camera);
 
         // Companions and police always simulate while the mission is running.
         self.update_companions(scaled, level, events);
@@ -829,9 +838,9 @@ impl Mission {
     ) {
         self.camera_on_foot(dt, input, level, camera);
 
-        if input.shoot {
-            self.try_player_shot(input.aim, level, camera, events);
-        }
+        // Feed the trigger state every frame: try_fire latches the press for
+        // semi-auto and enforces the fire rate and reload gates itself.
+        self.try_player_shot(input.aim, input.shoot, level, camera, events);
         if input.reload {
             self.weapon.begin_reload();
         }
@@ -1197,49 +1206,116 @@ impl Mission {
 
     // -- Combat ------------------------------------------------------------
 
+    /// Fires the player's weapon for this frame and resolves the shot.
+    ///
+    /// [`Weapon::try_fire`] owns the trigger semantics (semi needs a fresh
+    /// press, auto keeps firing), the fire rate and the reload gate. Its spread
+    /// is [`Weapon::current_spread`], so bloom from sustained fire widens the
+    /// cone while the first shot keeps full accuracy. [`hitscan`] resolves the
+    /// level and every live cop at once and returns only the nearest hit, so
+    /// damage is applied exactly once.
     fn try_player_shot(
         &mut self,
         aiming: bool,
+        trigger: bool,
         level: &Level,
-        camera: &mut CameraRig,
+        camera: &CameraRig,
         events: &mut Vec<MissionEvent>,
     ) {
-        let spread = match self.weapon.consume_shot(aiming) {
-            Some(s) => s,
-            None => return,
-        };
-
         let origin = self.player.eye();
         let forward = camera.aim_dir();
+        let spread = self.weapon.current_spread(aiming);
+        let fired = self.weapon.try_fire(aiming, trigger).is_some();
+        // Muzzle flash, dry fire and reload events are queued either way.
+        self.drain_weapon_events(origin, forward, events);
+        if !fired {
+            return;
+        }
+
         let dir = spread_dir(forward, spread, &mut self.rng);
         let spec = self.weapon.spec();
-
         let targets: Vec<(Vec3, f32, f32, bool)> = self
             .cops
             .iter()
             .map(|c| (c.actor.feet, PLAYER_RADIUS, PLAYER_HEIGHT, c.actor.is_alive()))
             .collect();
 
-        let outcome = weapons::fire(level, origin, dir, &spec, &targets);
-
-        let (rp, ry) = self.weapon.recoil();
-        camera.pitch = (camera.pitch + rp).min(0.85);
-        camera.yaw += self.rng.range(-ry, ry);
-
-        events.push(MissionEvent::Sound(Sound::Rifle));
-        events.push(MissionEvent::MuzzleFlash(origin + forward * 0.6, dir));
-
-        if let Some(idx) = outcome.hit_actor {
-            let killed = self.cops[idx].damage(outcome.damage);
-            self.weapon.shots_hit += 1;
-            events.push(MissionEvent::Blood(outcome.end, dir));
-            if killed {
-                self.cops_killed += 1;
-                events.push(MissionEvent::Sound(Sound::Impact));
+        if let Some(hit) = hitscan(level, origin, dir, &spec, &targets) {
+            if let Some(idx) = hit.actor {
+                let killed = self.cops[idx].damage(hit.damage);
+                self.weapon.shots_hit += 1;
+                if killed {
+                    self.cops_killed += 1;
+                    events.push(MissionEvent::Sound(Sound::Impact));
+                }
             }
-        } else if outcome.hit_world {
-            events.push(MissionEvent::Impact(outcome.end, -dir));
+            // `hit` is already the nearest target, so this FX (and the damage
+            // above) belongs to exactly one actor or wall.
+            self.push_weapon_event(hit.event(), origin, dir, events);
         }
+    }
+
+    /// Moves every queued [`WeaponEvent`] into the mission's FX event stream.
+    fn drain_weapon_events(&mut self, origin: Vec3, dir: Vec3, events: &mut Vec<MissionEvent>) {
+        for event in self.weapon.take_events() {
+            self.push_weapon_event(event, origin, dir, events);
+        }
+    }
+
+    /// Maps one weapon event onto the existing [`MissionEvent`] FX variants.
+    fn push_weapon_event(
+        &mut self,
+        event: WeaponEvent,
+        origin: Vec3,
+        dir: Vec3,
+        events: &mut Vec<MissionEvent>,
+    ) {
+        match event {
+            WeaponEvent::MuzzleFlash => {
+                events.push(MissionEvent::MuzzleFlash(origin + dir * 0.6, dir));
+                events.push(MissionEvent::Sound(Sound::Rifle));
+            }
+            WeaponEvent::Impact { point, normal } => {
+                events.push(MissionEvent::Impact(point, normal));
+            }
+            WeaponEvent::ActorHit {
+                point,
+                normal,
+                headshot,
+                ..
+            } => {
+                events.push(MissionEvent::Blood(point, normal));
+                if headshot {
+                    events.push(MissionEvent::Shake(0.08));
+                }
+            }
+            // No dedicated FX/audio for these yet; draining them keeps the
+            // weapon's bounded event queue from going stale.
+            WeaponEvent::DryFire
+            | WeaponEvent::ReloadStarted
+            | WeaponEvent::ReloadFinished => {}
+        }
+    }
+
+    /// Applies the change in the weapon's spring-damper recoil to the aim.
+    ///
+    /// Only the delta is added each frame: a shot kicks the offset up and the
+    /// view climbs with it, while the spring's recovery lowers it again. Adding
+    /// the absolute offset every shot would double-count the residual.
+    fn apply_recoil(&mut self, camera: &mut CameraRig) {
+        let (pitch, yaw) = self.weapon.recoil_offset();
+        let (dpitch, dyaw) = (pitch - self.applied_recoil.0, yaw - self.applied_recoil.1);
+        self.applied_recoil = (pitch, yaw);
+        // Vehicles and cutscenes own the camera. Keep tracking the offset so
+        // returning to the aim camera cannot replay a stale delta.
+        if self.in_vehicle || camera.mode == CameraMode::Cutscene {
+            return;
+        }
+        if dpitch == 0.0 && dyaw == 0.0 {
+            return;
+        }
+        camera.pitch = (camera.pitch + dpitch).clamp(-1.15, 0.85);
+        camera.yaw += dyaw;
     }
 
     // -- Spawning ----------------------------------------------------------
@@ -1701,5 +1777,160 @@ mod tests {
             mission.tick_script(DT, &mut events);
         }
         assert_eq!(mission.wanted, 4);
+    }
+
+    // -- Weapon integration ------------------------------------------------
+
+    use crate::level::{BoxCollider, LevelSource};
+
+    /// Minimal flat level with only the colliders a test needs.
+    fn test_level(colliders: Vec<BoxCollider>) -> Level {
+        Level {
+            source: LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders,
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::new(-200.0, -20.0, -200.0),
+            bounds_max: Vec3::new(200.0, 40.0, 200.0),
+            terrain: None,
+            terrain_revision: 0,
+        }
+    }
+
+    /// Mission with the player at the origin, ready to shoot.
+    fn shooting_mission(level: &Level) -> Mission {
+        let mut mission = Mission::new(level);
+        mission.player = Player::new(Vec3::ZERO, 0.0);
+        mission
+    }
+
+    /// Camera looking down +Z at torso height a few metres out.
+    fn test_camera() -> CameraRig {
+        let mut camera = CameraRig::new();
+        camera.yaw = 0.0;
+        camera.pitch = -0.2;
+        camera
+    }
+
+    fn test_cop(z: f32) -> Cop {
+        let pos = Vec3::new(0.0, 0.0, z);
+        Cop::new(pos, 0.0, pos)
+    }
+
+    #[test]
+    fn player_shot_hits_the_nearest_actor_once() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(6.0), test_cop(3.0)];
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+
+        assert_eq!(mission.weapon.shots_fired, 1);
+        assert_eq!(mission.weapon.shots_hit, 1);
+        assert!(
+            mission.cops[1].actor.health < 100.0,
+            "the nearest cop must take the hit"
+        );
+        assert_eq!(
+            mission.cops[0].actor.health, 100.0,
+            "the farther cop must stay untouched"
+        );
+        let blood = events
+            .iter()
+            .filter(|e| matches!(e, MissionEvent::Blood(..)))
+            .count();
+        assert_eq!(blood, 1, "damage FX must fire exactly once");
+    }
+
+    #[test]
+    fn wall_blocks_the_actor_behind_it() {
+        let level = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(3.0, 2.0, 0.5),
+        )]);
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(4.0)];
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+
+        assert_eq!(
+            mission.cops[0].actor.health, 100.0,
+            "the wall must stop the bullet"
+        );
+        assert_eq!(mission.weapon.shots_hit, 0);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::Impact(..))));
+        assert!(!events.iter().any(|e| matches!(e, MissionEvent::Blood(..))));
+    }
+
+    #[test]
+    fn reloading_blocks_player_fire() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(3.0)];
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        // Spend one round so the reload actually starts.
+        mission.weapon.in_magazine = mission.weapon.spec().magazine - 1;
+        mission.weapon.begin_reload();
+        assert!(mission.weapon.is_reloading());
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert_eq!(mission.weapon.shots_fired, 0, "no shot while reloading");
+        assert_eq!(mission.cops[0].actor.health, 100.0);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::MuzzleFlash(..))));
+
+        // Once the reload completes the weapon fires again.
+        let reload = mission.weapon.spec().reload_time;
+        mission.weapon.tick(reload + 0.01);
+        assert!(!mission.weapon.is_reloading());
+        mission.try_player_shot(false, false, &level, &camera, &mut events);
+        mission.weapon.tick(mission.weapon.fire_interval() + 0.01);
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert_eq!(mission.weapon.shots_fired, 1);
+    }
+
+    #[test]
+    fn weapon_events_become_mission_fx_events() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(3.0)];
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::MuzzleFlash(..))));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::Sound(Sound::Rifle))));
+        assert!(events.iter().any(|e| matches!(e, MissionEvent::Blood(..))));
+
+        // The same mapping turns a wall hit into impact sparks, not blood.
+        let level = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(3.0, 2.0, 0.5),
+        )]);
+        let mut mission = shooting_mission(&level);
+        let mut events = Vec::new();
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::Impact(..))));
+        assert!(!events.iter().any(|e| matches!(e, MissionEvent::Blood(..))));
     }
 }
