@@ -15,6 +15,15 @@ pub enum ScriptYield {
     Done,
 }
 
+/// Clamps a duration to a finite, non-negative number of seconds.
+fn sanitize_seconds(seconds: f32) -> f32 {
+    if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Shared execution context passed to script steps (RAGE script globals & engine events).
 #[derive(Default)]
 pub struct ScriptContext {
@@ -134,6 +143,9 @@ impl ScriptFiber {
                 }
             }
             FiberWaitCondition::Seconds(secs) => {
+                if !secs.is_finite() {
+                    *secs = 0.0;
+                }
                 *secs -= ctx.delta_time;
                 *secs <= 0.0
             }
@@ -154,7 +166,7 @@ impl ScriptFiber {
                     self.wait_condition = FiberWaitCondition::Frames(f);
                 }
                 ScriptYield::WaitSeconds(s) => {
-                    self.wait_condition = FiberWaitCondition::Seconds(s);
+                    self.wait_condition = FiberWaitCondition::Seconds(sanitize_seconds(s));
                 }
                 ScriptYield::WaitUntil(pred) => {
                     self.wait_condition = FiberWaitCondition::Predicate(pred);
@@ -201,7 +213,11 @@ impl ScriptManager {
     }
 
     /// Ticks all active fibers and advances context time.
+    ///
+    /// Non-finite or negative deltas are clamped to zero so they cannot poison
+    /// timers or the accumulated simulation time.
     pub fn update(&mut self, dt: f32) {
+        let dt = sanitize_seconds(dt);
         self.context.delta_time = dt;
         self.context.total_time += dt;
         self.context.frame_count += 1;
@@ -276,6 +292,8 @@ pub const SCRIPT_VERSION: u16 = 1;
 pub const DEFAULT_STACK_LIMIT: usize = 256;
 /// Default number of instructions a [`ScriptVm`] may execute per tick.
 pub const DEFAULT_INSTRUCTION_BUDGET: u32 = 1024;
+/// Default maximum number of nested user-defined calls in a [`ScriptVm`].
+pub const DEFAULT_CALL_DEPTH: usize = 64;
 
 /// A dynamically typed value manipulated by script bytecode.
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +385,10 @@ pub enum ScriptError {
     TruncatedInstruction { pc: usize, opcode: u8 },
     /// A jump target fell outside the code section.
     InvalidJump(i32),
+    /// A `call` targeted an address outside the code section.
+    InvalidCallTarget(u32),
+    /// The call stack exceeded the configured maximum depth.
+    CallDepthExceeded { limit: usize },
     /// An instruction needed more stack operands than were available.
     StackUnderflow {
         opcode: &'static str,
@@ -402,6 +424,8 @@ pub enum ScriptError {
     NativeError(String),
     /// The per-tick instruction budget was exhausted (infinite-loop guard).
     BudgetExhausted { limit: u32 },
+    /// A snapshot did not match the VM's program or stack configuration.
+    InvalidSnapshot(String),
 }
 
 impl std::fmt::Display for ScriptError {
@@ -415,6 +439,12 @@ impl std::fmt::Display for ScriptError {
                 write!(f, "truncated instruction 0x{opcode:02X} at pc {pc}")
             }
             ScriptError::InvalidJump(offset) => write!(f, "invalid jump offset {offset}"),
+            ScriptError::InvalidCallTarget(target) => {
+                write!(f, "invalid call target {target}")
+            }
+            ScriptError::CallDepthExceeded { limit } => {
+                write!(f, "call depth exceeded {limit} frame(s)")
+            }
             ScriptError::StackUnderflow {
                 opcode,
                 needed,
@@ -453,6 +483,7 @@ impl std::fmt::Display for ScriptError {
             ScriptError::BudgetExhausted { limit } => {
                 write!(f, "instruction budget of {limit} exhausted")
             }
+            ScriptError::InvalidSnapshot(reason) => write!(f, "invalid VM snapshot: {reason}"),
         }
     }
 }
@@ -629,11 +660,15 @@ mod opcodes {
 
     pub const JUMP: u8 = 0x40;
     pub const JUMP_IF_FALSE: u8 = 0x41;
+    pub const CALL: u8 = 0x42;
 
     pub const CALL_NATIVE: u8 = 0x50;
 
     pub const RETURN: u8 = 0x60;
     pub const WAIT: u8 = 0x61;
+    pub const RET: u8 = 0x62;
+    pub const WAIT_SECONDS: u8 = 0x63;
+    pub const WAIT_UNTIL: u8 = 0x64;
 }
 
 /// One decoded instruction from the documented bytecode subset.
@@ -680,12 +715,23 @@ pub enum Instruction {
     Jump(i32),
     /// `0x41`: pop a value and jump when it is falsy.
     JumpIfFalse(i32),
+    /// `0x42`: call the function at absolute code address `target` with `argc`
+    /// arguments popped from the stack into the callee's first local slots.
+    Call { target: u32, argc: u8 },
     /// `0x50`: call native table entry `index` with `argc` arguments.
     CallNative { index: u16, argc: u8 },
     /// `0x60`: finish the thread.
     Return,
     /// `0x61`: yield the fiber for one frame.
     Wait,
+    /// `0x62`: return from the current call frame, or finish the thread at the
+    /// top level. Values left on the operand stack survive the return.
+    Ret,
+    /// `0x63`: pop a float and yield the fiber for that many seconds.
+    WaitSeconds,
+    /// `0x64`: pop a string naming a [`ScriptContext`] global and yield until
+    /// that global is non-zero.
+    WaitUntilCondition,
 }
 
 impl Instruction {
@@ -738,6 +784,11 @@ impl Instruction {
                 out.push(opcodes::JUMP_IF_FALSE);
                 out.extend_from_slice(&offset.to_le_bytes());
             }
+            Instruction::Call { target, argc } => {
+                out.push(opcodes::CALL);
+                out.extend_from_slice(&target.to_le_bytes());
+                out.push(*argc);
+            }
             Instruction::CallNative { index, argc } => {
                 out.push(opcodes::CALL_NATIVE);
                 out.extend_from_slice(&index.to_le_bytes());
@@ -745,18 +796,23 @@ impl Instruction {
             }
             Instruction::Return => out.push(opcodes::RETURN),
             Instruction::Wait => out.push(opcodes::WAIT),
+            Instruction::Ret => out.push(opcodes::RET),
+            Instruction::WaitSeconds => out.push(opcodes::WAIT_SECONDS),
+            Instruction::WaitUntilCondition => out.push(opcodes::WAIT_UNTIL),
         }
     }
 
     /// Number of bytes this instruction occupies in the code section.
     pub fn encoded_len(&self) -> usize {
         match self {
-            Instruction::PushInt(_) | Instruction::PushFloat(_) => 9,
+            Instruction::PushInt(_) => 9,
+            Instruction::PushFloat(_) => 5,
             Instruction::PushString(_)
             | Instruction::LoadGlobal(_)
             | Instruction::StoreGlobal(_) => 3,
             Instruction::LoadLocal(_) | Instruction::StoreLocal(_) => 2,
             Instruction::Jump(_) | Instruction::JumpIfFalse(_) => 5,
+            Instruction::Call { .. } => 6,
             Instruction::CallNative { .. } => 4,
             _ => 1,
         }
@@ -811,6 +867,12 @@ impl Instruction {
                 opcodes::JUMP_IF_FALSE => Instruction::JumpIfFalse(i32::from_le_bytes(
                     read_operand::<4>(code, &mut cursor, pc, opcode)?,
                 )),
+                opcodes::CALL => {
+                    let target =
+                        u32::from_le_bytes(read_operand::<4>(code, &mut cursor, pc, opcode)?);
+                    let argc = read_operand::<1>(code, &mut cursor, pc, opcode)?[0];
+                    Instruction::Call { target, argc }
+                }
                 opcodes::CALL_NATIVE => {
                     let index =
                         u16::from_le_bytes(read_operand::<2>(code, &mut cursor, pc, opcode)?);
@@ -819,6 +881,9 @@ impl Instruction {
                 }
                 opcodes::RETURN => Instruction::Return,
                 opcodes::WAIT => Instruction::Wait,
+                opcodes::RET => Instruction::Ret,
+                opcodes::WAIT_SECONDS => Instruction::WaitSeconds,
+                opcodes::WAIT_UNTIL => Instruction::WaitUntilCondition,
                 other => return Err(ScriptError::InvalidOpcode(other)),
             };
         Ok((instruction, cursor))
@@ -1054,6 +1119,103 @@ impl std::fmt::Debug for NativeRegistry {
     }
 }
 
+/// One active user-defined call frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptFrame {
+    /// Program counter to resume at when the frame returns.
+    pub return_pc: usize,
+    /// First local slot owned by the frame.
+    pub local_base: usize,
+    /// Number of local slots owned by the frame.
+    pub local_count: usize,
+}
+
+/// Serializable description of a pending wait instruction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptWaitSnapshot {
+    /// Wait for a number of frames.
+    Frames(u32),
+    /// Wait for a number of seconds.
+    Seconds(f32),
+    /// Wait until the named engine global becomes non-zero.
+    Until(String),
+}
+
+/// Plain-data snapshot of a VM thread, suitable for save systems.
+///
+/// It captures the program counter, operand stack, local and global frames,
+/// call frames, lifecycle status, executed-instruction counter, last error and
+/// any pending wait. The program and native registry are not included: restore
+/// the snapshot into a VM built from the same program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptVmSnapshot {
+    pub pc: usize,
+    pub stack: Vec<ScriptValue>,
+    pub locals: Vec<ScriptValue>,
+    pub globals: Vec<ScriptValue>,
+    pub status: VmStatus,
+    pub frames: Vec<ScriptFrame>,
+    pub instructions_executed: u64,
+    pub last_error: Option<ScriptError>,
+    pub wait: Option<ScriptWaitSnapshot>,
+}
+
+/// Pending wait request produced by a wait instruction.
+enum VmWait {
+    Frames(u32),
+    Seconds(f32),
+    Until {
+        key: String,
+        predicate: Box<dyn Fn(&ScriptContext) -> bool + Send + Sync>,
+    },
+}
+
+impl VmWait {
+    fn until(key: String) -> Self {
+        let predicate_key = key.clone();
+        VmWait::Until {
+            key,
+            predicate: Box::new(move |context: &ScriptContext| {
+                context.get_global(&predicate_key) != 0
+            }),
+        }
+    }
+
+    fn into_yield(self) -> ScriptYield {
+        match self {
+            VmWait::Frames(frames) => ScriptYield::WaitFrames(frames),
+            VmWait::Seconds(seconds) => ScriptYield::WaitSeconds(seconds),
+            VmWait::Until { predicate, .. } => ScriptYield::WaitUntil(predicate),
+        }
+    }
+
+    fn to_snapshot(&self) -> ScriptWaitSnapshot {
+        match self {
+            VmWait::Frames(frames) => ScriptWaitSnapshot::Frames(*frames),
+            VmWait::Seconds(seconds) => ScriptWaitSnapshot::Seconds(*seconds),
+            VmWait::Until { key, .. } => ScriptWaitSnapshot::Until(key.clone()),
+        }
+    }
+
+    fn from_snapshot(snapshot: ScriptWaitSnapshot) -> Self {
+        match snapshot {
+            ScriptWaitSnapshot::Frames(frames) => VmWait::Frames(frames),
+            ScriptWaitSnapshot::Seconds(seconds) => VmWait::Seconds(sanitize_seconds(seconds)),
+            ScriptWaitSnapshot::Until(key) => VmWait::until(key),
+        }
+    }
+}
+
+impl std::fmt::Debug for VmWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VmWait::Frames(frames) => write!(f, "Frames({frames})"),
+            VmWait::Seconds(seconds) => write!(f, "Seconds({seconds})"),
+            VmWait::Until { key, .. } => write!(f, "Until({key:?})"),
+        }
+    }
+}
+
 /// Lifecycle state of a bytecode VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmStatus {
@@ -1076,9 +1238,14 @@ pub struct ScriptVm {
     stack: Vec<ScriptValue>,
     locals: Vec<ScriptValue>,
     globals: Vec<ScriptValue>,
+    frames: Vec<ScriptFrame>,
     status: VmStatus,
     last_error: Option<ScriptError>,
+    pending_wait: Option<VmWait>,
+    /// Instruction-boundary bitmap used to validate jumps and calls.
+    boundaries: Vec<bool>,
     max_stack: usize,
+    max_call_depth: usize,
     instruction_budget: u32,
     instructions_executed: u64,
 }
@@ -1086,6 +1253,7 @@ pub struct ScriptVm {
 impl ScriptVm {
     /// Creates a VM for `program`, resolving natives against `registry` at call time.
     pub fn new(program: ScriptProgram, registry: NativeRegistry) -> Self {
+        let boundaries = instruction_boundaries(&program.code);
         let locals = vec![ScriptValue::Int(0); program.locals as usize];
         let globals = vec![ScriptValue::Int(0); program.globals as usize];
         Self {
@@ -1095,9 +1263,13 @@ impl ScriptVm {
             stack: Vec::new(),
             locals,
             globals,
+            frames: Vec::new(),
             status: VmStatus::Ready,
             last_error: None,
+            pending_wait: None,
+            boundaries,
             max_stack: DEFAULT_STACK_LIMIT,
+            max_call_depth: DEFAULT_CALL_DEPTH,
             instruction_budget: DEFAULT_INSTRUCTION_BUDGET,
             instructions_executed: 0,
         }
@@ -1109,9 +1281,15 @@ impl ScriptVm {
         self
     }
 
+    /// Overrides the maximum nested user-defined call depth.
+    pub fn with_max_call_depth(mut self, max_call_depth: usize) -> Self {
+        self.max_call_depth = max_call_depth.max(1);
+        self
+    }
+
     /// Overrides the per-tick instruction budget.
     pub fn with_instruction_budget(mut self, budget: u32) -> Self {
-        self.instruction_budget = budget;
+        self.instruction_budget = budget.max(1);
         self
     }
 
@@ -1142,6 +1320,11 @@ impl ScriptVm {
         &self.globals
     }
 
+    /// Active call frames, outermost first.
+    pub fn frames(&self) -> &[ScriptFrame] {
+        &self.frames
+    }
+
     /// Error raised by the most recent run, if any.
     pub fn last_error(&self) -> Option<&ScriptError> {
         self.last_error.as_ref()
@@ -1159,29 +1342,54 @@ impl ScriptVm {
     }
 
     /// Runs with an explicit instruction budget for this call.
+    ///
+    /// Budget exhaustion is resumable: `pc` is left at the instruction that
+    /// would have run next and the stack is untouched, so a later call continues
+    /// exactly where this one stopped. Every other error is a terminal fault:
+    /// the VM becomes [`VmStatus::Finished`], `last_error` records the fault and
+    /// later calls execute nothing. A faulting instruction may have been
+    /// partially applied (for example a native callback that already wrote a
+    /// global); post-fault state is for diagnostics only.
     pub fn run_with_budget(
         &mut self,
         context: &mut ScriptContext,
         budget: u32,
     ) -> Result<VmStatus, ScriptError> {
+        if self.status != VmStatus::Finished {
+            self.last_error = None;
+        }
         let result = self.execute(context, budget);
         if let Err(error) = &result {
             self.last_error = Some(error.clone());
+            if !matches!(error, ScriptError::BudgetExhausted { .. }) {
+                self.status = VmStatus::Finished;
+            }
         }
         result
     }
 
     /// Advances the VM by one fiber tick and maps its state onto the fiber protocol.
+    ///
+    /// Waits yield their matching [`ScriptYield`]. Budget exhaustion yields
+    /// [`ScriptYield::Yield`] so the thread is suspended and resumes on a later
+    /// tick instead of being killed. Faults yield [`ScriptYield::Done`].
     pub fn tick(&mut self, context: &mut ScriptContext) -> ScriptYield {
+        if self.status == VmStatus::Finished {
+            self.pending_wait = None;
+            return ScriptYield::Done;
+        }
+        if let Some(wait) = self.pending_wait.take() {
+            return wait.into_yield();
+        }
         match self.run(context) {
-            Ok(VmStatus::Waiting) => ScriptYield::WaitFrames(1),
+            Ok(VmStatus::Waiting) => match self.pending_wait.take() {
+                Some(wait) => wait.into_yield(),
+                None => ScriptYield::WaitFrames(1),
+            },
             Ok(VmStatus::Finished) => ScriptYield::Done,
             Ok(VmStatus::Ready | VmStatus::Running) => ScriptYield::Yield,
-            Err(error) => {
-                self.last_error = Some(error);
-                self.status = VmStatus::Finished;
-                ScriptYield::Done
-            }
+            Err(ScriptError::BudgetExhausted { .. }) => ScriptYield::Yield,
+            Err(_) => ScriptYield::Done,
         }
     }
 
@@ -1194,10 +1402,13 @@ impl ScriptVm {
             return Ok(VmStatus::Finished);
         }
         self.status = VmStatus::Running;
+        self.pending_wait = None;
         let mut executed: u32 = 0;
 
         loop {
             if executed >= budget {
+                // `pc` already points at the next instruction, so the caller can
+                // resume without losing or repeating work.
                 return Err(ScriptError::BudgetExhausted { limit: budget });
             }
 
@@ -1219,20 +1430,20 @@ impl ScriptVm {
                     self.push(ScriptValue::Str(value))?;
                 }
                 Instruction::LoadLocal(index) => {
+                    let slot = self.local_slot(index)?;
                     let value = self
                         .locals
-                        .get(index as usize)
+                        .get(slot)
                         .cloned()
                         .ok_or(ScriptError::BadLocalIndex(index as usize))?;
                     self.push(value)?;
                 }
                 Instruction::StoreLocal(index) => {
+                    let slot = self.local_slot(index)?;
                     let value = self.pop("store_local")?;
-                    let slot = self
-                        .locals
-                        .get_mut(index as usize)
-                        .ok_or(ScriptError::BadLocalIndex(index as usize))?;
-                    *slot = value;
+                    if let Some(destination) = self.locals.get_mut(slot) {
+                        *destination = value;
+                    }
                 }
                 Instruction::LoadGlobal(index) => {
                     let value = self
@@ -1243,12 +1454,11 @@ impl ScriptVm {
                     self.push(value)?;
                 }
                 Instruction::StoreGlobal(index) => {
+                    if index as usize >= self.globals.len() {
+                        return Err(ScriptError::BadGlobalIndex(index as usize));
+                    }
                     let value = self.pop("store_global")?;
-                    let slot = self
-                        .globals
-                        .get_mut(index as usize)
-                        .ok_or(ScriptError::BadGlobalIndex(index as usize))?;
-                    *slot = value;
+                    self.globals[index as usize] = value;
                 }
                 Instruction::Add => self.arithmetic(ArithOp::Add)?,
                 Instruction::Sub => self.arithmetic(ArithOp::Sub)?,
@@ -1266,9 +1476,16 @@ impl ScriptVm {
                 Instruction::JumpIfFalse(offset) => {
                     let condition = self.pop("jump_if_false")?;
                     if !condition.is_truthy() {
-                        self.pc = self.jump_target(next_pc, offset)?;
+                        match self.jump_target(next_pc, offset) {
+                            Ok(target) => self.pc = target,
+                            Err(error) => {
+                                self.stack.push(condition);
+                                return Err(error);
+                            }
+                        }
                     }
                 }
+                Instruction::Call { target, argc } => self.call(target, argc, next_pc)?,
                 Instruction::CallNative { index, argc } => {
                     self.call_native(context, index, argc)?
                 }
@@ -1277,6 +1494,48 @@ impl ScriptVm {
                     return Ok(VmStatus::Finished);
                 }
                 Instruction::Wait => {
+                    self.pending_wait = Some(VmWait::Frames(1));
+                    self.status = VmStatus::Waiting;
+                    return Ok(VmStatus::Waiting);
+                }
+                Instruction::Ret => {
+                    if let Some(frame) = self.frames.pop() {
+                        self.locals.truncate(frame.local_base);
+                        self.pc = frame.return_pc;
+                    } else {
+                        self.status = VmStatus::Finished;
+                        return Ok(VmStatus::Finished);
+                    }
+                }
+                Instruction::WaitSeconds => {
+                    let value = self.pop("wait_seconds")?;
+                    let seconds = match value.as_float() {
+                        Some(seconds) => seconds,
+                        None => {
+                            self.stack.push(value);
+                            return Err(ScriptError::TypeMismatch {
+                                opcode: "wait_seconds",
+                                expected: "number",
+                            });
+                        }
+                    };
+                    self.pending_wait = Some(VmWait::Seconds(sanitize_seconds(seconds)));
+                    self.status = VmStatus::Waiting;
+                    return Ok(VmStatus::Waiting);
+                }
+                Instruction::WaitUntilCondition => {
+                    let value = self.pop("wait_until")?;
+                    let key = match value.as_str() {
+                        Some(key) => key.to_string(),
+                        None => {
+                            self.stack.push(value);
+                            return Err(ScriptError::TypeMismatch {
+                                opcode: "wait_until",
+                                expected: "string",
+                            });
+                        }
+                    };
+                    self.pending_wait = Some(VmWait::until(key));
                     self.status = VmStatus::Waiting;
                     return Ok(VmStatus::Waiting);
                 }
@@ -1284,12 +1543,68 @@ impl ScriptVm {
         }
     }
 
+    fn local_slot(&self, index: u8) -> Result<usize, ScriptError> {
+        let (base, len) = match self.frames.last() {
+            Some(frame) => (frame.local_base, frame.local_count),
+            None => (0, self.program.locals as usize),
+        };
+        let offset = index as usize;
+        if offset >= len {
+            return Err(ScriptError::BadLocalIndex(offset));
+        }
+        Ok(base + offset)
+    }
+
+    fn call(&mut self, target: u32, argc: u8, return_pc: usize) -> Result<(), ScriptError> {
+        let address = target as usize;
+        if address >= self.program.code.len()
+            || !self.boundaries.get(address).copied().unwrap_or(false)
+        {
+            return Err(ScriptError::InvalidCallTarget(target));
+        }
+        if self.frames.len() >= self.max_call_depth {
+            return Err(ScriptError::CallDepthExceeded {
+                limit: self.max_call_depth,
+            });
+        }
+        if self.stack.len() < argc as usize {
+            return Err(ScriptError::StackUnderflow {
+                opcode: "call",
+                needed: argc as usize,
+                available: self.stack.len(),
+            });
+        }
+
+        let args = self.stack.split_off(self.stack.len() - argc as usize);
+        let local_base = self.locals.len();
+        let local_count = (self.program.locals as usize).max(argc as usize);
+        self.locals.extend(args);
+        self.locals
+            .resize(local_base + local_count, ScriptValue::Int(0));
+        self.frames.push(ScriptFrame {
+            return_pc,
+            local_base,
+            local_count,
+        });
+        self.pc = address;
+        Ok(())
+    }
+
     fn jump_target(&self, base: usize, offset: i32) -> Result<usize, ScriptError> {
         let target = base as i64 + i64::from(offset);
-        if target < 0 || target as usize >= self.program.code.len() {
+        if target < 0 {
             return Err(ScriptError::InvalidJump(offset));
         }
-        Ok(target as usize)
+        let target = usize::try_from(target).map_err(|_| ScriptError::InvalidJump(offset))?;
+        // Only instruction boundaries are valid targets. `boundaries` also holds
+        // `code.len()`, so jumping to the end behaves exactly like falling off
+        // the end (`EndOfCode` on the next decode).
+        if target > self.program.code.len()
+            || !self.boundaries.get(target).copied().unwrap_or(false)
+        {
+            return Err(ScriptError::InvalidJump(offset));
+        }
+        Ok(target)
     }
 
     fn push(&mut self, value: ScriptValue) -> Result<(), ScriptError> {
@@ -1325,76 +1640,27 @@ impl ScriptVm {
 
     fn arithmetic(&mut self, op: ArithOp) -> Result<(), ScriptError> {
         let (left, right) = self.pop_two(op.name())?;
-        let result = match (&left, &right) {
-            (ScriptValue::Int(a), ScriptValue::Int(b)) => {
-                let (a, b) = (*a, *b);
-                ScriptValue::Int(match op {
-                    ArithOp::Add => a.wrapping_add(b),
-                    ArithOp::Sub => a.wrapping_sub(b),
-                    ArithOp::Mul => a.wrapping_mul(b),
-                    ArithOp::Div => {
-                        if b == 0 {
-                            return Err(ScriptError::DivisionByZero);
-                        }
-                        a.wrapping_div(b)
-                    }
-                })
+        match eval_arithmetic(op, &left, &right) {
+            Ok(result) => self.push(result),
+            Err(error) => {
+                // Restore the operands so the faulted VM's stack stays inspectable.
+                self.stack.push(left);
+                self.stack.push(right);
+                Err(error)
             }
-            _ => {
-                let a = left.as_float().ok_or(ScriptError::TypeMismatch {
-                    opcode: op.name(),
-                    expected: "number",
-                })?;
-                let b = right.as_float().ok_or(ScriptError::TypeMismatch {
-                    opcode: op.name(),
-                    expected: "number",
-                })?;
-                ScriptValue::Float(match op {
-                    ArithOp::Add => a + b,
-                    ArithOp::Sub => a - b,
-                    ArithOp::Mul => a * b,
-                    ArithOp::Div => {
-                        if b == 0.0 {
-                            return Err(ScriptError::DivisionByZero);
-                        }
-                        a / b
-                    }
-                })
-            }
-        };
-        self.push(result)
+        }
     }
 
     fn compare(&mut self, op: CompareOp) -> Result<(), ScriptError> {
         let (left, right) = self.pop_two(op.name())?;
-        let ordering = match (&left, &right) {
-            (ScriptValue::Int(a), ScriptValue::Int(b)) => Some(a.cmp(b)),
-            (ScriptValue::Float(a), ScriptValue::Float(b)) => a.partial_cmp(b),
-            (ScriptValue::Int(a), ScriptValue::Float(b)) => (*a as f32).partial_cmp(b),
-            (ScriptValue::Float(a), ScriptValue::Int(b)) => a.partial_cmp(&(*b as f32)),
-            (ScriptValue::Str(a), ScriptValue::Str(b)) => Some(a.cmp(b)),
-            _ => {
-                return Err(ScriptError::TypeMismatch {
-                    opcode: op.name(),
-                    expected: "comparable values",
-                })
+        match eval_compare(op, &left, &right) {
+            Ok(result) => self.push(ScriptValue::Int(if result { 1 } else { 0 })),
+            Err(error) => {
+                self.stack.push(left);
+                self.stack.push(right);
+                Err(error)
             }
-        };
-        let result = match op {
-            CompareOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
-            CompareOp::Ne => ordering != Some(std::cmp::Ordering::Equal),
-            CompareOp::Lt => ordering == Some(std::cmp::Ordering::Less),
-            CompareOp::Le => matches!(
-                ordering,
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            ),
-            CompareOp::Gt => ordering == Some(std::cmp::Ordering::Greater),
-            CompareOp::Ge => matches!(
-                ordering,
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            ),
-        };
-        self.push(ScriptValue::Int(if result { 1 } else { 0 }))
+        }
     }
 
     fn call_native(
@@ -1441,18 +1707,227 @@ impl ScriptVm {
         }
 
         let args = self.stack.split_off(self.stack.len() - argc as usize);
-        let mut native_context = NativeContext {
-            args: &args,
-            globals: &mut self.globals,
-            context,
-            return_value: None,
+        let (outcome, return_value) = {
+            let mut native_context = NativeContext {
+                args: &args,
+                globals: &mut self.globals,
+                context,
+                return_value: None,
+            };
+            let outcome = callback(&mut native_context);
+            (outcome, native_context.take_return())
         };
-        callback(&mut native_context)?;
-        if let Some(value) = native_context.take_return() {
-            self.push(value)?;
+        match outcome {
+            Ok(()) => match return_value {
+                Some(value) => self.push(value),
+                None => Ok(()),
+            },
+            Err(error) => {
+                // Give the arguments back so the fault leaves the stack inspectable.
+                self.stack.extend(args);
+                Err(error)
+            }
         }
+    }
+
+    /// Captures the resumable state of this thread as plain data.
+    pub fn snapshot(&self) -> ScriptVmSnapshot {
+        ScriptVmSnapshot {
+            pc: self.pc,
+            stack: self.stack.clone(),
+            locals: self.locals.clone(),
+            globals: self.globals.clone(),
+            status: self.status,
+            frames: self.frames.clone(),
+            instructions_executed: self.instructions_executed,
+            last_error: self.last_error.clone(),
+            wait: self.pending_wait.as_ref().map(VmWait::to_snapshot),
+        }
+    }
+
+    /// Restores a snapshot produced by [`ScriptVm::snapshot`].
+    ///
+    /// Fails with [`ScriptError::InvalidSnapshot`] when the snapshot does not
+    /// fit this VM's program or configured stack limit.
+    pub fn restore_snapshot(&mut self, snapshot: &ScriptVmSnapshot) -> Result<(), ScriptError> {
+        if snapshot.pc > self.program.code.len() {
+            return Err(ScriptError::InvalidSnapshot(format!(
+                "pc {} is outside the {} byte code section",
+                snapshot.pc,
+                self.program.code.len()
+            )));
+        }
+        if snapshot.globals.len() != self.program.globals as usize {
+            return Err(ScriptError::InvalidSnapshot(format!(
+                "expected {} global slot(s), snapshot has {}",
+                self.program.globals,
+                snapshot.globals.len()
+            )));
+        }
+        if snapshot.stack.len() > self.max_stack {
+            return Err(ScriptError::InvalidSnapshot(format!(
+                "stack of {} value(s) exceeds the limit of {}",
+                snapshot.stack.len(),
+                self.max_stack
+            )));
+        }
+
+        let mut expected_base = self.program.locals as usize;
+        for frame in &snapshot.frames {
+            if frame.local_base != expected_base {
+                return Err(ScriptError::InvalidSnapshot(format!(
+                    "frame base {} does not follow the previous frame end {expected_base}",
+                    frame.local_base
+                )));
+            }
+            let end = frame
+                .local_base
+                .checked_add(frame.local_count)
+                .ok_or_else(|| {
+                    ScriptError::InvalidSnapshot("frame window overflows usize".to_string())
+                })?;
+            if end > snapshot.locals.len() {
+                return Err(ScriptError::InvalidSnapshot(format!(
+                    "frame window {}..{} exceeds {} local slot(s)",
+                    frame.local_base,
+                    end,
+                    snapshot.locals.len()
+                )));
+            }
+            if frame.return_pc > self.program.code.len() {
+                return Err(ScriptError::InvalidSnapshot(format!(
+                    "frame return pc {} is outside the code section",
+                    frame.return_pc
+                )));
+            }
+            expected_base = end;
+        }
+        if snapshot.locals.len() != expected_base {
+            return Err(ScriptError::InvalidSnapshot(format!(
+                "expected {expected_base} local slot(s), snapshot has {}",
+                snapshot.locals.len()
+            )));
+        }
+
+        self.pc = snapshot.pc;
+        self.stack = snapshot.stack.clone();
+        self.locals = snapshot.locals.clone();
+        self.globals = snapshot.globals.clone();
+        self.frames = snapshot.frames.clone();
+        self.status = snapshot.status;
+        self.instructions_executed = snapshot.instructions_executed;
+        self.last_error = snapshot.last_error.clone();
+        self.pending_wait = snapshot.wait.clone().map(VmWait::from_snapshot);
         Ok(())
     }
+
+    /// Builds a VM from `program` and immediately restores `snapshot`.
+    pub fn from_snapshot(
+        program: ScriptProgram,
+        registry: NativeRegistry,
+        snapshot: &ScriptVmSnapshot,
+    ) -> Result<Self, ScriptError> {
+        let mut vm = Self::new(program, registry);
+        vm.restore_snapshot(snapshot)?;
+        Ok(vm)
+    }
+}
+
+/// Computes which code offsets are instruction boundaries.
+///
+/// Decoding stops at the first invalid instruction; offsets past that point are
+/// not considered boundaries. The end of the code section is always a boundary
+/// so jumps to the end are handled consistently with fall-through.
+fn instruction_boundaries(code: &[u8]) -> Vec<bool> {
+    let mut boundaries = vec![false; code.len() + 1];
+    if let Some(end) = boundaries.last_mut() {
+        *end = true;
+    }
+    let mut pc = 0;
+    while pc < code.len() {
+        boundaries[pc] = true;
+        match Instruction::decode(code, pc) {
+            Ok((_, next)) => pc = next,
+            Err(_) => break,
+        }
+    }
+    boundaries
+}
+
+fn eval_arithmetic(
+    op: ArithOp,
+    left: &ScriptValue,
+    right: &ScriptValue,
+) -> Result<ScriptValue, ScriptError> {
+    match (left, right) {
+        (ScriptValue::Int(a), ScriptValue::Int(b)) => {
+            let (a, b) = (*a, *b);
+            Ok(ScriptValue::Int(match op {
+                ArithOp::Add => a.wrapping_add(b),
+                ArithOp::Sub => a.wrapping_sub(b),
+                ArithOp::Mul => a.wrapping_mul(b),
+                ArithOp::Div => {
+                    if b == 0 {
+                        return Err(ScriptError::DivisionByZero);
+                    }
+                    a.wrapping_div(b)
+                }
+            }))
+        }
+        _ => {
+            let a = left.as_float().ok_or(ScriptError::TypeMismatch {
+                opcode: op.name(),
+                expected: "number",
+            })?;
+            let b = right.as_float().ok_or(ScriptError::TypeMismatch {
+                opcode: op.name(),
+                expected: "number",
+            })?;
+            Ok(ScriptValue::Float(match op {
+                ArithOp::Add => a + b,
+                ArithOp::Sub => a - b,
+                ArithOp::Mul => a * b,
+                ArithOp::Div => {
+                    if b == 0.0 {
+                        return Err(ScriptError::DivisionByZero);
+                    }
+                    a / b
+                }
+            }))
+        }
+    }
+}
+
+fn eval_compare(
+    op: CompareOp,
+    left: &ScriptValue,
+    right: &ScriptValue,
+) -> Result<bool, ScriptError> {
+    use std::cmp::Ordering;
+
+    let ordering = match (left, right) {
+        (ScriptValue::Int(a), ScriptValue::Int(b)) => Some(a.cmp(b)),
+        (ScriptValue::Float(a), ScriptValue::Float(b)) => a.partial_cmp(b),
+        // Mixed comparisons go through f64: f32 -> f64 is exact and i64 -> f64
+        // is exact up to 2^53, unlike the lossy i64 -> f32 conversion.
+        (ScriptValue::Int(a), ScriptValue::Float(b)) => (*a as f64).partial_cmp(&f64::from(*b)),
+        (ScriptValue::Float(a), ScriptValue::Int(b)) => f64::from(*a).partial_cmp(&(*b as f64)),
+        (ScriptValue::Str(a), ScriptValue::Str(b)) => Some(a.cmp(b)),
+        _ => {
+            return Err(ScriptError::TypeMismatch {
+                opcode: op.name(),
+                expected: "comparable values",
+            })
+        }
+    };
+    Ok(match op {
+        CompareOp::Eq => ordering == Some(Ordering::Equal),
+        CompareOp::Ne => ordering != Some(Ordering::Equal),
+        CompareOp::Lt => ordering == Some(Ordering::Less),
+        CompareOp::Le => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+        CompareOp::Gt => ordering == Some(Ordering::Greater),
+        CompareOp::Ge => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1865,5 +2340,433 @@ mod tests {
     fn program_container_rejects_truncated_data() {
         let error = ScriptProgram::from_bytes(b"OWSC\x01").expect_err("truncated");
         assert_eq!(error, ScriptFormatError::Truncated);
+    }
+
+    #[test]
+    fn call_frames_pass_arguments_and_restore_locals() {
+        let mut builder = ScriptProgramBuilder::new().locals(2);
+        let main_len = Instruction::PushInt(99).encoded_len()
+            + Instruction::StoreLocal(0).encoded_len()
+            + Instruction::PushInt(2).encoded_len()
+            + Instruction::PushInt(3).encoded_len()
+            + Instruction::Call { target: 0, argc: 2 }.encoded_len()
+            + Instruction::LoadLocal(0).encoded_len()
+            + Instruction::Return.encoded_len();
+        let function_start = main_len as u32;
+
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(99),
+                Instruction::StoreLocal(0),
+                Instruction::PushInt(2),
+                Instruction::PushInt(3),
+                Instruction::Call {
+                    target: function_start,
+                    argc: 2,
+                },
+                Instruction::LoadLocal(0),
+                Instruction::Return,
+                Instruction::LoadLocal(0),
+                Instruction::LoadLocal(1),
+                Instruction::Add,
+                Instruction::StoreLocal(0),
+                Instruction::LoadLocal(0),
+                Instruction::Ret,
+            ],
+        );
+
+        let (vm, _) = run_vm(builder.build(), NativeRegistry::new());
+        // The callee returns 5 while the caller's local 0 is still 99.
+        assert_eq!(vm.stack(), &[ScriptValue::Int(5), ScriptValue::Int(99)]);
+        assert!(vm.frames().is_empty());
+    }
+
+    #[test]
+    fn call_depth_limit_is_enforced() {
+        let mut builder = ScriptProgramBuilder::new();
+        builder.emit(Instruction::Call { target: 0, argc: 0 });
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new()).with_max_call_depth(4);
+        let error = vm.run(&mut ScriptContext::new()).expect_err("call depth");
+        assert_eq!(error, ScriptError::CallDepthExceeded { limit: 4 });
+        assert_eq!(vm.frames().len(), 4);
+        assert_eq!(vm.status(), VmStatus::Finished);
+    }
+
+    #[test]
+    fn wait_seconds_yields_seconds() {
+        let mut builder = ScriptProgramBuilder::new();
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushFloat(2.5),
+                Instruction::WaitSeconds,
+                Instruction::PushInt(1),
+                Instruction::Return,
+            ],
+        );
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        match vm.tick(&mut context) {
+            ScriptYield::WaitSeconds(seconds) => assert!((seconds - 2.5).abs() < f32::EPSILON),
+            _ => panic!("expected a WaitSeconds yield"),
+        }
+        assert_eq!(vm.run(&mut context).expect("resume"), VmStatus::Finished);
+        assert_eq!(vm.stack(), &[ScriptValue::Int(1)]);
+    }
+
+    #[test]
+    fn wait_until_condition_yields_predicate() {
+        let mut builder = ScriptProgramBuilder::new();
+        let flag = builder.string("FLAG");
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushString(flag),
+                Instruction::WaitUntilCondition,
+                Instruction::PushInt(7),
+                Instruction::Return,
+            ],
+        );
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        match vm.tick(&mut context) {
+            ScriptYield::WaitUntil(predicate) => {
+                assert!(!predicate(&context));
+                context.set_global("FLAG", 1);
+                assert!(predicate(&context));
+            }
+            _ => panic!("expected a WaitUntil yield"),
+        }
+        assert_eq!(vm.run(&mut context).expect("resume"), VmStatus::Finished);
+        assert_eq!(vm.stack(), &[ScriptValue::Int(7)]);
+    }
+
+    #[test]
+    fn budget_exhaustion_resumes_without_losing_instructions() {
+        let mut builder = ScriptProgramBuilder::new();
+        let instructions = [
+            Instruction::PushInt(1),
+            Instruction::PushInt(2),
+            Instruction::PushInt(3),
+            Instruction::PushInt(4),
+            Instruction::PushInt(5),
+            Instruction::Return,
+        ];
+        let expected_pc: usize = instructions[..3].iter().map(Instruction::encoded_len).sum();
+        emit(&mut builder, &instructions);
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        let error = vm.run_with_budget(&mut context, 3).expect_err("budget");
+        assert_eq!(error, ScriptError::BudgetExhausted { limit: 3 });
+        assert_eq!(vm.pc(), expected_pc);
+        assert_eq!(
+            vm.stack(),
+            &[
+                ScriptValue::Int(1),
+                ScriptValue::Int(2),
+                ScriptValue::Int(3)
+            ]
+        );
+        assert_eq!(vm.instructions_executed(), 3);
+
+        // Resuming executes the remaining instructions exactly once.
+        assert_eq!(
+            vm.run_with_budget(&mut context, 3).expect("resume"),
+            VmStatus::Finished
+        );
+        assert_eq!(
+            vm.stack(),
+            &[
+                ScriptValue::Int(1),
+                ScriptValue::Int(2),
+                ScriptValue::Int(3),
+                ScriptValue::Int(4),
+                ScriptValue::Int(5)
+            ]
+        );
+        assert_eq!(vm.instructions_executed(), 6);
+        assert_eq!(vm.last_error(), None);
+    }
+
+    #[test]
+    fn snapshot_round_trips_vm_state() {
+        let mut builder = ScriptProgramBuilder::new().globals(1).locals(1);
+        let main_len = Instruction::PushInt(7).encoded_len()
+            + Instruction::StoreGlobal(0).encoded_len()
+            + Instruction::PushInt(4).encoded_len()
+            + Instruction::Call { target: 0, argc: 1 }.encoded_len()
+            + Instruction::StoreGlobal(0).encoded_len()
+            + Instruction::Return.encoded_len();
+        let function_start = main_len as u32;
+
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(7),
+                Instruction::StoreGlobal(0),
+                Instruction::PushInt(4),
+                Instruction::Call {
+                    target: function_start,
+                    argc: 1,
+                },
+                Instruction::StoreGlobal(0),
+                Instruction::Return,
+                Instruction::LoadLocal(0),
+                Instruction::PushInt(6),
+                Instruction::Add,
+                Instruction::StoreLocal(0),
+                Instruction::PushInt(100),
+                Instruction::PushFloat(2.5),
+                Instruction::WaitSeconds,
+                Instruction::LoadLocal(0),
+                Instruction::Ret,
+            ],
+        );
+
+        let program = builder.build();
+        let mut vm = ScriptVm::new(program.clone(), NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        assert_eq!(
+            vm.run(&mut context).expect("run to wait"),
+            VmStatus::Waiting
+        );
+
+        let snapshot = vm.snapshot();
+        assert_eq!(snapshot.frames.len(), 1);
+        assert_eq!(snapshot.status, VmStatus::Waiting);
+        assert_eq!(snapshot.wait, Some(ScriptWaitSnapshot::Seconds(2.5)));
+
+        let mut restored =
+            ScriptVm::from_snapshot(program, NativeRegistry::new(), &snapshot).expect("restore");
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(
+            restored.run(&mut context).expect("resume"),
+            VmStatus::Finished
+        );
+        assert_eq!(restored.stack(), &[ScriptValue::Int(100)]);
+        assert_eq!(restored.globals(), &[ScriptValue::Int(10)]);
+    }
+
+    #[test]
+    fn encoded_len_matches_encoding_for_every_instruction() {
+        let instructions = [
+            Instruction::PushInt(1),
+            Instruction::PushFloat(1.5),
+            Instruction::PushString(0),
+            Instruction::LoadLocal(0),
+            Instruction::StoreLocal(0),
+            Instruction::LoadGlobal(0),
+            Instruction::StoreGlobal(0),
+            Instruction::Add,
+            Instruction::Sub,
+            Instruction::Mul,
+            Instruction::Div,
+            Instruction::Eq,
+            Instruction::Ne,
+            Instruction::Lt,
+            Instruction::Le,
+            Instruction::Gt,
+            Instruction::Ge,
+            Instruction::Jump(0),
+            Instruction::JumpIfFalse(0),
+            Instruction::Call { target: 0, argc: 0 },
+            Instruction::CallNative { index: 0, argc: 0 },
+            Instruction::Return,
+            Instruction::Wait,
+            Instruction::Ret,
+            Instruction::WaitSeconds,
+            Instruction::WaitUntilCondition,
+        ];
+
+        for instruction in instructions {
+            let mut encoded = Vec::new();
+            instruction.encode(&mut encoded);
+            assert_eq!(
+                instruction.encoded_len(),
+                encoded.len(),
+                "encoded length mismatch for {instruction:?}"
+            );
+            let (decoded, next) = Instruction::decode(&encoded, 0).expect("decode");
+            assert_eq!(decoded, instruction);
+            assert_eq!(next, encoded.len());
+        }
+    }
+
+    #[test]
+    fn jump_into_instruction_interior_is_rejected() {
+        let mut builder = ScriptProgramBuilder::new();
+        builder.emit(Instruction::Jump(1));
+        builder.emit(Instruction::PushInt(0x60));
+        builder.emit(Instruction::Return);
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let error = vm
+            .run(&mut ScriptContext::new())
+            .expect_err("interior jump");
+        assert_eq!(error, ScriptError::InvalidJump(1));
+    }
+
+    #[test]
+    fn jump_to_end_is_consistent_with_fallthrough() {
+        let mut builder = ScriptProgramBuilder::new();
+        builder.emit(Instruction::Jump(1));
+        builder.emit(Instruction::Return);
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let error = vm.run(&mut ScriptContext::new()).expect_err("end of code");
+        assert_eq!(error, ScriptError::EndOfCode { pc: 6 });
+    }
+
+    #[test]
+    fn mixed_int_float_comparison_is_exact() {
+        let mut builder = ScriptProgramBuilder::new();
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(16_777_217),
+                Instruction::PushFloat(16_777_216.0),
+                Instruction::Eq,
+                Instruction::PushInt(16_777_217),
+                Instruction::PushFloat(16_777_216.0),
+                Instruction::Gt,
+                Instruction::PushFloat(16_777_216.0),
+                Instruction::PushInt(16_777_217),
+                Instruction::Lt,
+                Instruction::Return,
+            ],
+        );
+
+        let (vm, _) = run_vm(builder.build(), NativeRegistry::new());
+        assert_eq!(
+            vm.stack(),
+            &[
+                ScriptValue::Int(0),
+                ScriptValue::Int(1),
+                ScriptValue::Int(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn non_finite_wait_and_dt_are_sanitized() {
+        let mut manager = ScriptManager::new();
+        manager.update(f32::NAN);
+        assert!(manager.context.total_time.is_finite());
+        assert_eq!(manager.context.total_time, 0.0);
+
+        for seconds in [f32::NAN, f32::INFINITY] {
+            let mut calls = 0;
+            manager.spawn_fiber("NonFiniteWait", move |_ctx: &mut ScriptContext| {
+                calls += 1;
+                if calls == 1 {
+                    ScriptYield::WaitSeconds(seconds)
+                } else {
+                    ScriptYield::Done
+                }
+            });
+        }
+
+        manager.update(0.016);
+        assert_eq!(manager.active_fiber_count(), 2);
+        manager.update(0.016);
+        assert_eq!(manager.active_fiber_count(), 0);
+    }
+
+    #[test]
+    fn budget_exhaustion_suspends_vm_fiber() {
+        let mut builder = ScriptProgramBuilder::new().globals(2);
+        let record = builder.native("record", 1);
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(0),
+                Instruction::StoreGlobal(0),
+                Instruction::PushInt(20),
+                Instruction::StoreGlobal(1),
+            ],
+        );
+
+        let head = builder.position();
+        emit(
+            &mut builder,
+            &[
+                Instruction::LoadGlobal(0),
+                Instruction::LoadGlobal(1),
+                Instruction::Add,
+                Instruction::StoreGlobal(0),
+                Instruction::LoadGlobal(1),
+                Instruction::PushInt(1),
+                Instruction::Sub,
+                Instruction::StoreGlobal(1),
+                Instruction::LoadGlobal(1),
+                Instruction::PushInt(0),
+                Instruction::Eq,
+            ],
+        );
+        let jump_position = builder.position();
+        let offset =
+            head as i64 - (jump_position + Instruction::JumpIfFalse(0).encoded_len()) as i64;
+        builder.emit(Instruction::JumpIfFalse(offset as i32));
+        builder.emit(Instruction::LoadGlobal(0));
+        builder.emit(Instruction::CallNative {
+            index: record,
+            argc: 1,
+        });
+        builder.emit(Instruction::Return);
+
+        let mut registry = NativeRegistry::new();
+        registry.register("record", 1, |ctx: &mut NativeContext<'_>| {
+            let value = ctx.int_arg(0)?;
+            ctx.context.set_global("RESULT", value);
+            Ok(())
+        });
+
+        let mut manager = ScriptManager::new();
+        let id = manager.spawn_vm(
+            "LongLoop",
+            ScriptVm::new(builder.build(), registry).with_instruction_budget(16),
+        );
+
+        let mut ticks = 0;
+        while manager.vm(id).is_some() && ticks < 1_000 {
+            manager.update(0.016);
+            ticks += 1;
+        }
+
+        assert!(manager.vm(id).is_none(), "VM fiber should finish, not leak");
+        assert!(ticks > 1, "the loop must span multiple budget slices");
+        assert_eq!(manager.context.get_global("RESULT"), 210);
+    }
+
+    #[test]
+    fn fault_is_terminal_and_not_resumed() {
+        let mut builder = ScriptProgramBuilder::new();
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(10),
+                Instruction::PushInt(0),
+                Instruction::Div,
+                Instruction::PushInt(99),
+                Instruction::Return,
+            ],
+        );
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        let error = vm.run(&mut context).expect_err("division by zero");
+        assert_eq!(error, ScriptError::DivisionByZero);
+        assert_eq!(vm.status(), VmStatus::Finished);
+        assert_eq!(vm.last_error(), Some(&ScriptError::DivisionByZero));
+
+        let executed = vm.instructions_executed();
+        assert_eq!(vm.run(&mut context).expect("terminal"), VmStatus::Finished);
+        assert_eq!(vm.instructions_executed(), executed);
+        assert_eq!(vm.last_error(), Some(&ScriptError::DivisionByZero));
     }
 }
