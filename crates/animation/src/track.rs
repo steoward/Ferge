@@ -59,11 +59,27 @@ fn find_segment<T>(keys: &[Keyframe<T>], time: f32) -> Option<usize> {
     if keys.is_empty() {
         return None;
     }
+    debug_assert!(
+        keys.windows(2)
+            .all(|pair| pair[0].time.total_cmp(&pair[1].time).is_le()),
+        "track keys must be sorted by time; construct through with_keys or add"
+    );
     if time.is_nan() {
         return Some(keys.len() - 1);
     }
     let after = keys.partition_point(|k| k.time <= time);
     Some(after.saturating_sub(1))
+}
+
+/// The track's playback length: the largest key time (zero when empty).
+///
+/// Deliberately not `keys.last()`: `keys` is public, so a caller can push a
+/// key out of order, and the duration must still describe the longest key.
+fn keys_duration<T>(keys: &[Keyframe<T>]) -> f32 {
+    keys.iter()
+        .map(|k| k.time)
+        .max_by(|a, b| a.total_cmp(b))
+        .unwrap_or(0.0)
 }
 
 /// Sorts keys by time and collapses duplicate timestamps, keeping the last
@@ -173,7 +189,7 @@ impl ScalarTrack {
     }
 
     pub fn duration(&self) -> f32 {
-        self.keys.last().map(|k| k.time).unwrap_or(0.0)
+        keys_duration(&self.keys)
     }
 
     pub fn len(&self) -> usize {
@@ -268,7 +284,7 @@ impl MorphTrack {
     }
 
     pub fn duration(&self) -> f32 {
-        self.keys.last().map(|k| k.time).unwrap_or(0.0)
+        keys_duration(&self.keys)
     }
 
     pub fn len(&self) -> usize {
@@ -391,7 +407,7 @@ impl VectorTrack {
     }
 
     pub fn duration(&self) -> f32 {
-        self.keys.last().map(|k| k.time).unwrap_or(0.0)
+        keys_duration(&self.keys)
     }
 
     /// Samples at `time`; an empty track yields `Vec3::ZERO`.
@@ -464,7 +480,7 @@ impl QuaternionTrack {
     }
 
     pub fn duration(&self) -> f32 {
-        self.keys.last().map(|k| k.time).unwrap_or(0.0)
+        keys_duration(&self.keys)
     }
 
     /// Samples at `time`; an empty track yields `Quat::IDENTITY`.
@@ -785,5 +801,32 @@ mod tests {
             MorphTrack::constant("IH", 0.7),
         ]);
         assert_eq!(track.sample(0.0).get("FACIAL_MOUTH_WIDE"), 1.0);
+    }
+
+    #[test]
+    fn duration_describes_the_largest_key_even_when_keys_are_pushed_unsorted() {
+        // `keys` is public, so a caller can bypass with_keys/add and break the
+        // sorted invariant. duration() must still report the longest key
+        // (sampling itself signals the misuse through a debug assertion).
+        let mut scalar = ScalarTrack::new(Interpolation::Linear);
+        scalar.keys.push(Keyframe::new(2.0, 20.0));
+        scalar.keys.push(Keyframe::new(0.0, 0.0));
+        scalar.keys.push(Keyframe::new(1.0, 10.0));
+        assert_eq!(scalar.duration(), 2.0, "last() would have reported 1.0");
+
+        let mut vector = VectorTrack::new(Interpolation::Linear);
+        vector.keys.push(Keyframe::new(3.0, Vec3::ONE));
+        vector.keys.push(Keyframe::new(1.0, Vec3::ZERO));
+        assert_eq!(vector.duration(), 3.0);
+
+        let mut quaternion = QuaternionTrack::new(Interpolation::Linear);
+        quaternion.keys.push(Keyframe::new(0.5, Quat::IDENTITY));
+        quaternion.keys.push(Keyframe::new(-1.0, Quat::IDENTITY));
+        assert_eq!(quaternion.duration(), 0.5);
+
+        let mut morph = MorphTrack::new("FACIAL_X", Interpolation::Linear);
+        morph.keys.push(Keyframe::new(4.0, 1.0));
+        morph.keys.push(Keyframe::new(2.0, 0.0));
+        assert_eq!(morph.duration(), 4.0);
     }
 }

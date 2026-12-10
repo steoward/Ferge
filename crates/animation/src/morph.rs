@@ -220,6 +220,11 @@ impl MorphWeights {
     }
 
     /// Adds `delta` to a target's weight, creating it at zero first.
+    ///
+    /// Every step saturates: the sum is clamped to `0..=1` immediately, so
+    /// sequential adds are order-dependent (`0.3`, then `-0.5` clamps to `0`,
+    /// then `+0.8` yields `0.8`, not `1.0`). Accumulate elsewhere and `set`
+    /// once when you need sum-then-clamp.
     pub fn add(&mut self, name: &str, delta: f32) {
         self.set(name, self.get(name) + delta);
     }
@@ -597,6 +602,19 @@ mod tests {
             vec!["FACIAL_JAW", "FACIAL_SMILE"]
         );
         assert_eq!(weights.get("FACIAL_UNKNOWN"), 0.0);
+    }
+
+    #[test]
+    fn morph_add_saturates_after_every_step() {
+        let mut weights = MorphWeights::from_pairs([("A", 0.3)]);
+        weights.add("A", -0.5);
+        assert_eq!(weights.get("A"), 0.0, "the intermediate sum clamps to zero");
+        weights.add("A", 0.8);
+        assert_eq!(
+            weights.get("A"),
+            0.8,
+            "sum-then-clamp would give 1.0; each add saturates on its own"
+        );
     }
 
     #[test]

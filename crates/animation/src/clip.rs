@@ -40,16 +40,30 @@ pub enum WrapMode {
 }
 
 /// A source animation: bone tracks, morph tracks, and timing metadata.
+///
+/// The fields are public, but `duration` is only maintained by
+/// [`add_channel`](Self::add_channel) and
+/// [`add_morph_channel`](Self::add_morph_channel). Pushing into `channels` /
+/// `morph_channels` directly (or overwriting `duration`) bypasses that: a
+/// zero/negative/non-finite duration has no time domain, so every sample
+/// freezes on the first frame. Call [`refresh_duration`](Self::refresh_duration)
+/// after mutating the channel vectors directly.
 #[derive(Debug, Clone)]
 pub struct AnimationClip {
     pub name: String,
+    /// Bone channels. Later channels for the same bone win when sampled.
     pub channels: Vec<ClipChannel>,
-    /// Facial / blend-shape channels, keyed by morph target name.
+    /// Facial / blend-shape channels, keyed by morph target name. Later
+    /// channels for the same target win when sampled.
     pub morph_channels: Vec<MorphTrack>,
+    /// Clip length in seconds, kept in sync by the `add_*` methods. A
+    /// non-finite, zero or negative value maps every playback time to `0`
+    /// (see [`map_time`](Self::map_time)).
     pub duration: f32,
     pub interpolation: Interpolation,
     pub wrap_mode: WrapMode,
-    /// Playback speed multiplier.
+    /// Playback speed multiplier. NaN behaves as `0` in
+    /// [`map_time`](Self::map_time); infinities clamp to the ends.
     pub speed: f32,
 }
 
@@ -83,6 +97,20 @@ impl AnimationClip {
     pub fn add_morph_channel(&mut self, track: MorphTrack) {
         self.duration = self.duration.max(track.duration());
         self.morph_channels.push(track);
+    }
+
+    /// Recomputes `duration` as the longest bone or morph channel.
+    ///
+    /// The `add_*` methods already do this; call it after pushing into
+    /// `channels` / `morph_channels` by hand (or after assigning `duration`
+    /// directly), otherwise playback may be frozen at the first frame.
+    pub fn refresh_duration(&mut self) {
+        self.duration = self
+            .channels
+            .iter()
+            .map(|channel| channel.track.duration())
+            .chain(self.morph_channels.iter().map(MorphTrack::duration))
+            .fold(0.0, f32::max);
     }
 
     pub fn with_wrap_mode(mut self, mode: WrapMode) -> Self {
@@ -430,5 +458,31 @@ mod tests {
                 assert!(sample.morphs.get("FACIAL_X").is_finite());
             }
         }
+    }
+
+    #[test]
+    fn refresh_duration_recovers_clips_built_by_pushing_channels() {
+        let mut clip = AnimationClip::new("pushed");
+        clip.channels.push(ClipChannel {
+            bone: 0,
+            track: bone_track(Vec3::new(4.0, 0.0, 0.0), 2.0),
+        });
+        assert_eq!(clip.duration, 0.0, "direct pushes do not update duration");
+
+        // A zero duration has no time domain: sampling is frozen at t=0.
+        assert_eq!(clip.sample(1.0, 1).locals[0].position, Vec3::ZERO);
+
+        clip.refresh_duration();
+        assert_eq!(clip.duration, 2.0);
+        assert!((clip.sample(1.0, 1).locals[0].position.x - 2.0).abs() < 1e-5);
+
+        // Morph channels participate in the recomputed duration too.
+        clip.morph_channels
+            .push(MorphTrack::new("FACIAL_X", Interpolation::Linear).with_keys(vec![
+                Keyframe::new(0.0, 0.0),
+                Keyframe::new(3.0, 1.0),
+            ]));
+        clip.refresh_duration();
+        assert_eq!(clip.duration, 3.0);
     }
 }
