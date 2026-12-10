@@ -183,9 +183,31 @@ impl Mesh {
 }
 
 /// Computes and assigns orthonormal tangents and bitangents for a triangle mesh.
+///
+/// Allocating convenience wrapper around [`compute_tangents_into`]; callers that
+/// process meshes every frame should keep scratch buffers and use the `_into`
+/// variant instead.
 pub fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
-    let mut tangents = vec![Vec3::ZERO; verts.len()];
-    let mut bitangents = vec![Vec3::ZERO; verts.len()];
+    let mut tangents = Vec::new();
+    let mut bitangents = Vec::new();
+    compute_tangents_into(verts, indices, &mut tangents, &mut bitangents);
+}
+
+/// Computes tangents/bitangents into caller-provided scratch buffers.
+///
+/// `tangents` and `bitangents` are resized to `verts.len()` and fully
+/// overwritten, so stale entries from an earlier (possibly larger) call never
+/// leak into the result; their capacity is reused across calls.
+pub fn compute_tangents_into(
+    verts: &mut [Vertex],
+    indices: &[u32],
+    tangents: &mut Vec<Vec3>,
+    bitangents: &mut Vec<Vec3>,
+) {
+    tangents.clear();
+    tangents.resize(verts.len(), Vec3::ZERO);
+    bitangents.clear();
+    bitangents.resize(verts.len(), Vec3::ZERO);
 
     for chunk in indices.chunks_exact(3) {
         let i0 = chunk[0] as usize;
@@ -351,6 +373,85 @@ mod tests {
         }
         assert_eq!(expected, size_of::<Vertex>());
         assert_eq!(size_of::<Vec2>(), 8);
+    }
+
+    /// Deterministic pseudo-random vertex soup with mixed normals and UVs,
+    /// including degenerate UVs and unreferenced vertices.
+    fn tangent_fixture() -> (Vec<Vertex>, Vec<u32>) {
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (u32::MAX >> 8) as f32
+        };
+        let mut verts = Vec::new();
+        for i in 0..16 {
+            let normal = Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5).normalize();
+            let uv = if i % 5 == 0 {
+                // Degenerate UV triangle: forces the det fallback path.
+                Vec2::ZERO
+            } else {
+                Vec2::new(next(), next())
+            };
+            verts.push(Vertex {
+                position: Vec3::new(next() * 10.0, next() * 10.0, next() * 10.0),
+                normal,
+                uv0: uv,
+                ..Vertex::new(Vec3::ZERO)
+            });
+        }
+        // Mixed valid/degenerate triangles and an out-of-range index.
+        let indices = vec![
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 5, 6, 15, 99, 1, 2,
+        ];
+        (verts, indices)
+    }
+
+    #[test]
+    fn test_compute_tangents_into_matches_allocating_variant() {
+        let (verts, indices) = tangent_fixture();
+        let mut expected = verts.clone();
+        compute_tangents(&mut expected, &indices);
+
+        let mut actual = verts;
+        let mut tangents = Vec::new();
+        let mut bitangents = Vec::new();
+        compute_tangents_into(&mut actual, &indices, &mut tangents, &mut bitangents);
+
+        for (a, b) in actual.iter().zip(&expected) {
+            assert_eq!(a.tangent, b.tangent);
+            assert_eq!(a.bitangent, b.bitangent);
+        }
+        assert_eq!(tangents.len(), actual.len());
+        assert_eq!(bitangents.len(), actual.len());
+    }
+
+    #[test]
+    fn test_compute_tangents_into_reuses_scratch_across_calls() {
+        let (verts, indices) = tangent_fixture();
+        let mut scratch_a = Vec::new();
+        let mut scratch_b = Vec::new();
+        let mut first = verts.clone();
+        compute_tangents_into(&mut first, &indices, &mut scratch_a, &mut scratch_b);
+        let capacity_a = scratch_a.capacity();
+        let capacity_b = scratch_b.capacity();
+        assert!(capacity_a >= first.len());
+
+        // Second call with fewer vertices: stale tail entries must be dropped
+        // and the existing capacity reused.
+        let mut second = verts[..4].to_vec();
+        let indices = vec![0, 1, 2];
+        compute_tangents_into(&mut second, &indices, &mut scratch_a, &mut scratch_b);
+        assert_eq!(scratch_a.len(), 4);
+        assert_eq!(scratch_b.len(), 4);
+        assert!(scratch_a.capacity() >= capacity_a);
+        assert!(scratch_b.capacity() >= capacity_b);
+
+        let mut reference = verts[..4].to_vec();
+        compute_tangents(&mut reference, &indices);
+        for (a, b) in second.iter().zip(&reference) {
+            assert_eq!(a.tangent, b.tangent);
+            assert_eq!(a.bitangent, b.bitangent);
+        }
     }
 }
 

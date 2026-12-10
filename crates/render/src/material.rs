@@ -148,6 +148,10 @@ impl Texture {
         self
     }
 
+    /// Approximate payload size for one mip level of this texture.
+    ///
+    /// Dimensions are multiplied in `usize` and saturate instead of
+    /// overflowing `u32` (the fields are public and may be huge).
     pub fn size_in_bytes(&self) -> usize {
         let bpp = match self.format {
             TextureFormat::R8 => 1,
@@ -171,53 +175,26 @@ impl Texture {
             TextureFormat::BC5 => 1,
             TextureFormat::BC7 => 1,
         };
-        (self.width * self.height * bpp) as usize
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(bpp)
     }
 
     /// Fetches a pixel as Vec4 (r, g, b, a in [0.0, 1.0]).
+    ///
+    /// Indexing is done in `usize` with checked arithmetic by the per-format
+    /// texel readers, so huge public dimensions cannot overflow or panic.
     pub fn get_pixel_vec4(&self, x: u32, y: u32) -> Vec4 {
         if self.width == 0 || self.height == 0 || self.data.is_empty() {
             return Vec4::ONE;
         }
         let clamped_x = x.min(self.width - 1);
         let clamped_y = y.min(self.height - 1);
-        let idx = (clamped_y * self.width + clamped_x) as usize;
 
         match self.format {
-            TextureFormat::RGBA8 => {
-                let offset = idx * 4;
-                if offset + 3 < self.data.len() {
-                    Vec4::new(
-                        self.data[offset] as f32 / 255.0,
-                        self.data[offset + 1] as f32 / 255.0,
-                        self.data[offset + 2] as f32 / 255.0,
-                        self.data[offset + 3] as f32 / 255.0,
-                    )
-                } else {
-                    Vec4::ONE
-                }
-            }
-            TextureFormat::RGB8 => {
-                let offset = idx * 3;
-                if offset + 2 < self.data.len() {
-                    Vec4::new(
-                        self.data[offset] as f32 / 255.0,
-                        self.data[offset + 1] as f32 / 255.0,
-                        self.data[offset + 2] as f32 / 255.0,
-                        1.0,
-                    )
-                } else {
-                    Vec4::ONE
-                }
-            }
-            TextureFormat::R8 => {
-                if idx < self.data.len() {
-                    let val = self.data[idx] as f32 / 255.0;
-                    Vec4::new(val, val, val, 1.0)
-                } else {
-                    Vec4::ONE
-                }
-            }
+            TextureFormat::RGBA8 => rgba8_texel(&self.data, self.width, clamped_x, clamped_y),
+            TextureFormat::RGB8 => rgb8_texel(&self.data, self.width, clamped_x, clamped_y),
+            TextureFormat::R8 => r8_texel(&self.data, self.width, clamped_x, clamped_y),
             _ => Vec4::ONE,
         }
     }
@@ -563,5 +540,27 @@ mod tests {
         for u in [-3.5, 0.0, 0.25, 0.5, 1.0, 7.25] {
             assert_eq!(one.sample_bilinear(u, u), expected);
         }
+    }
+
+    #[test]
+    fn test_huge_public_dimensions_do_not_overflow() {
+        // `width`/`height` are public fields: a pathological texture must not
+        // panic on u32 index multiplication or usize byte-offset overflow.
+        for format in [TextureFormat::R8, TextureFormat::RGB8, TextureFormat::RGBA8] {
+            let texture = Texture::new("huge", u32::MAX, u32::MAX, format)
+                .with_data(test_data(64));
+            for (x, y) in [(0, 2), (1, u32::MAX), (u32::MAX, u32::MAX)] {
+                let sampled = texture.get_pixel_vec4(x, y);
+                for channel in [sampled.x, sampled.y, sampled.z, sampled.w] {
+                    assert!(channel.is_finite(), "{format:?} at ({x}, {y})");
+                }
+            }
+            assert!(texture.size_in_bytes() > 0);
+        }
+
+        // RGBA8 at u32::MAX x u32::MAX cannot be represented: it saturates
+        // rather than wrapping or overflowing.
+        let huge = Texture::new("huge", u32::MAX, u32::MAX, TextureFormat::RGBA8);
+        assert_eq!(huge.size_in_bytes(), usize::MAX);
     }
 }

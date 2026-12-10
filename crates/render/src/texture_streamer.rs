@@ -124,13 +124,20 @@ impl StreamableTexture {
         bytes
     }
 
-    /// Calculates target desired resident mips based on distance to camera and screen footprint.
-    pub fn compute_desired_mips(&self, cam_pos: Vec3, cam_dir: Vec3) -> u8 {
+    /// Distance to the camera (floor 0.1 m) and the clamped facing term
+    /// (`1.0` directly in front, `0.0` behind/lateral).
+    ///
+    /// LOD selection and request priority both need these; computing them once
+    /// avoids a second square root and dot product per texture per frame.
+    fn view_metrics(&self, cam_pos: Vec3, cam_dir: Vec3) -> (f32, f32) {
         let to_tex = self.world_pos - cam_pos;
         let dist = to_tex.length().max(0.1);
-        let dir = to_tex / dist;
-        let dot = dir.dot(&cam_dir).max(0.0); // 1.0 directly in front, 0.0 behind/lateral
+        let dot = (to_tex / dist).dot(&cam_dir).max(0.0);
+        (dist, dot)
+    }
 
+    /// LOD threshold table applied to already-computed view metrics.
+    fn desired_mips_for(&self, dist: f32, dot: f32) -> u8 {
         // Effective visual distance: objects directly in camera view appear effectively closer
         let effective_dist = dist / (1.0 + dot * 1.5) / self.importance_bias.max(0.1);
 
@@ -152,6 +159,12 @@ impl StreamableTexture {
             1
         }
     }
+
+    /// Calculates target desired resident mips based on distance to camera and screen footprint.
+    pub fn compute_desired_mips(&self, cam_pos: Vec3, cam_dir: Vec3) -> u8 {
+        let (dist, dot) = self.view_metrics(cam_pos, cam_dir);
+        self.desired_mips_for(dist, dot)
+    }
 }
 
 /// A priority request to stream in additional mip levels for a texture.
@@ -164,7 +177,7 @@ struct StreamingRequest {
 
 impl PartialEq for StreamingRequest {
     fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -177,8 +190,13 @@ impl PartialOrd for StreamingRequest {
 }
 
 impl Ord for StreamingRequest {
+    /// Total order: priority first (NaN-safe via `total_cmp`), texture id as a
+    /// deterministic tie-break so equal-priority requests never depend on heap
+    /// insertion order.
     fn cmp(&self, other: &Self) -> Ordering {
-        self.priority.partial_cmp(&other.priority).unwrap_or(Ordering::Equal)
+        self.priority
+            .total_cmp(&other.priority)
+            .then_with(|| self.texture_id.cmp(&other.texture_id))
     }
 }
 
@@ -258,8 +276,6 @@ pub struct TextureStreamer {
     /// Set when a request could not be satisfied within the VRAM budget, so
     /// the next update retries even if the camera did not move.
     pending_retry: bool,
-    /// Reused scratch buffer for queue compaction.
-    scratch_requests: Vec<StreamingRequest>,
     /// Reused scratch buffer for the per-update eviction ordering.
     scratch_candidates: Vec<(TextureId, f32, u64)>,
     eviction_ready: bool,
@@ -284,7 +300,6 @@ impl TextureStreamer {
             frame_counter: 0,
             last_focus: None,
             pending_retry: false,
-            scratch_requests: Vec::new(),
             scratch_candidates: Vec::new(),
             eviction_ready: false,
             eviction_cursor: 0,
@@ -348,12 +363,11 @@ impl TextureStreamer {
 
         // 1. Evaluate desired mips for all textures and enqueue requests.
         for (id, tex) in self.textures.iter_mut() {
-            let desired_mips = tex.compute_desired_mips(camera_pos, camera_dir);
+            // One distance/dot computation feeds both LOD selection and the
+            // request priority instead of recomputing the square root twice.
+            let (dist, dot) = tex.view_metrics(camera_pos, camera_dir);
+            let desired_mips = tex.desired_mips_for(dist, dot);
             if desired_mips > tex.resident_mips {
-                let to_tex = tex.world_pos - camera_pos;
-                let dist_sq = to_tex.length_squared().max(0.01);
-                let dist = dist_sq.sqrt();
-                let dot = (to_tex / dist).dot(&camera_dir).max(0.0);
                 let priority = (1.0 / dist) * (1.0 + dot * 2.0) * tex.importance_bias;
                 let target = desired_mips.min(tex.total_mips);
 
@@ -449,19 +463,19 @@ impl TextureStreamer {
     }
 
     /// Drops stale heap entries once the heap has grown well past the live set.
+    ///
+    /// The heap's own allocation is reused: stale entries are filtered in place
+    /// and the survivors are heapified in O(n), instead of popping and
+    /// re-pushing every entry (O(n log n)).
     fn compact_request_queue(&mut self) {
         if self.request_queue.len() <= self.textures.len() * 2 + 16 {
             return;
         }
-        self.scratch_requests.clear();
-        while let Some(req) = self.request_queue.pop() {
-            if self.queued_targets.get(&req.texture_id) == Some(&req.target_resident_mips) {
-                self.scratch_requests.push(req);
-            }
-        }
-        for req in self.scratch_requests.drain(..) {
-            self.request_queue.push(req);
-        }
+        let mut entries = std::mem::take(&mut self.request_queue).into_vec();
+        entries.retain(|req| {
+            self.queued_targets.get(&req.texture_id) == Some(&req.target_resident_mips)
+        });
+        self.request_queue = BinaryHeap::from(entries);
     }
 
     /// Evicts high mip levels from least recently accessed and distant textures until target bytes are freed.
@@ -826,5 +840,158 @@ mod tests {
             "a candidate must not be evicted twice in one update"
         );
         assert_eq!(streamer.stats().mips_evicted_this_frame, 2);
+    }
+
+    #[test]
+    fn test_view_metrics_agree_with_lod_api() {
+        let mut tex = StreamableTexture::new(
+            TextureId(1),
+            "metrics",
+            2048,
+            2048,
+            TextureFormat::Bc7,
+            Vec3::new(4.0, -2.0, 30.0),
+        );
+        tex.importance_bias = 1.7;
+
+        let positions = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(-500.0, 0.0, 0.0),
+            tex.world_pos,
+        ];
+        let directions = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        for cam in positions {
+            for dir in directions {
+                let (dist, dot) = tex.view_metrics(cam, dir);
+                let to_tex = tex.world_pos - cam;
+                let expected_dist = to_tex.length().max(0.1);
+                let expected_dot = (to_tex / expected_dist).dot(&dir).max(0.0);
+                assert_eq!(dist, expected_dist);
+                assert_eq!(dot, expected_dot);
+                // The public LOD entry point is exactly the cached-metric table.
+                assert_eq!(
+                    tex.compute_desired_mips(cam, dir),
+                    tex.desired_mips_for(dist, dot)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_request_priority_matches_view_metrics() {
+        let mut streamer = TextureStreamer::new(1 << 30);
+        streamer.set_bandwidth_limit(0); // Keep the request queued.
+        let mut tex = StreamableTexture::new(
+            TextureId(1),
+            "close",
+            2048,
+            2048,
+            TextureFormat::Bc7,
+            Vec3::new(0.0, 0.0, 5.0),
+        );
+        tex.importance_bias = 2.5;
+        streamer.register_texture(tex);
+
+        let cam = Vec3::new(1.0, 2.0, 0.0);
+        let dir = Vec3::new(0.3, 0.0, 1.0); // Not unit length: priority preserves that.
+        streamer.update(cam, dir, 0.016);
+
+        let tex = streamer.get_texture(TextureId(1)).unwrap();
+        let (dist, dot) = tex.view_metrics(cam, dir);
+        let expected = (1.0 / dist) * (1.0 + dot * 2.0) * tex.importance_bias;
+        let request = streamer
+            .request_queue
+            .iter()
+            .find(|req| req.texture_id == TextureId(1))
+            .expect("request must stay queued with zero bandwidth");
+        assert_eq!(request.priority, expected);
+    }
+
+    #[test]
+    fn test_compact_request_queue_filters_stale_and_keeps_heap_order() {
+        let mut streamer = TextureStreamer::new(1 << 20);
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "a",
+            64,
+            64,
+            TextureFormat::Bc1Dxt1,
+            Vec3::ZERO,
+        ));
+        // Compaction threshold for one texture: 1 * 2 + 16 = 18.
+        for priority in 0..12 {
+            streamer.request_queue.push(StreamingRequest {
+                texture_id: TextureId(100 + priority),
+                target_resident_mips: 2,
+                priority: priority as f32,
+            });
+        }
+        for (id, target, priority) in [
+            (TextureId(1), 3u8, 5.0f32),
+            (TextureId(2), 2, 9.0),
+            (TextureId(3), 4, 1.0),
+        ] {
+            streamer.queued_targets.insert(id, target);
+            streamer.request_queue.push(StreamingRequest {
+                texture_id: id,
+                target_resident_mips: target,
+                priority,
+            });
+        }
+        // 15 entries: below the threshold, nothing is touched.
+        assert_eq!(streamer.request_queue.len(), 15);
+        streamer.compact_request_queue();
+        assert_eq!(streamer.request_queue.len(), 15);
+
+        for priority in 0..5 {
+            streamer.request_queue.push(StreamingRequest {
+                texture_id: TextureId(200 + priority),
+                target_resident_mips: 1,
+                priority: 100.0 + priority as f32,
+            });
+        }
+        assert_eq!(streamer.request_queue.len(), 20);
+        streamer.compact_request_queue();
+        assert_eq!(streamer.request_queue.len(), 3, "stale entries dropped");
+
+        let mut order = Vec::new();
+        while let Some(req) = streamer.request_queue.pop() {
+            order.push(req.texture_id);
+        }
+        assert_eq!(
+            order,
+            vec![TextureId(2), TextureId(1), TextureId(3)],
+            "survivors keep priority order after in-place heapify"
+        );
+    }
+
+    #[test]
+    fn test_streaming_request_order_is_total_and_deterministic() {
+        let a = StreamingRequest {
+            texture_id: TextureId(1),
+            target_resident_mips: 1,
+            priority: 1.0,
+        };
+        let b = StreamingRequest {
+            texture_id: TextureId(2),
+            target_resident_mips: 1,
+            priority: 1.0,
+        };
+        let nan = StreamingRequest {
+            texture_id: TextureId(3),
+            target_resident_mips: 1,
+            priority: f32::NAN,
+        };
+        assert!(a < b, "equal priorities break ties by texture id");
+        assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+        assert_eq!(a.cmp(&nan), nan.cmp(&a).reverse());
+        assert!(a != nan);
+        assert!(nan != a);
+        assert_eq!(nan.cmp(&nan), Ordering::Equal);
     }
 }
