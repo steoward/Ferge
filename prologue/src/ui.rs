@@ -2582,8 +2582,12 @@ impl HudTreeCache {
 /// Lays out several trees into one reused command buffer (cleared first).
 pub fn layout_trees_into(trees: &[UiTree], viewport: Vec2, commands: &mut Vec<UiCommand>) {
     commands.clear();
+    // Reused across trees: the interactive rects are not consumed here, so a
+    // fresh Vec per tree per frame would be pure garbage.
+    let mut interactive = Vec::new();
     for tree in trees {
-        tree.layout_into_with_interactive(viewport, commands, &mut Vec::new());
+        interactive.clear();
+        tree.layout_into_with_interactive(viewport, commands, &mut interactive);
     }
 }
 

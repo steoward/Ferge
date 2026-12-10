@@ -350,11 +350,14 @@ impl DamageVignette {
 
 /// Feeds health changes into a [`DamageVignette`].
 ///
-/// Every health drop kicks the vignette proportionally to the damage taken;
-/// healing and respawns never do.
+/// Health drops accumulate into a kick proportional to the damage taken;
+/// healing and respawns never kick.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DamageWatcher {
     last_health: Option<f32>,
+    /// Health lost since the last kick; small losses accumulate here instead
+    /// of kicking the vignette on every frame.
+    pending_loss: f32,
     pub vignette: DamageVignette,
 }
 
@@ -363,6 +366,10 @@ impl DamageWatcher {
     pub const FULL_FLASH_DAMAGE: f32 = 20.0;
     /// Smallest kick for any nonzero damage.
     pub const MIN_KICK: f32 = 0.2;
+    /// Health loss that must accumulate before the vignette kicks. Sub-frame
+    /// damage (damage-over-time, regeneration jitter) stays below this and
+    /// never saturates the flash.
+    pub const MIN_ACCUMULATED_DAMAGE: f32 = 0.5;
 
     pub fn new() -> Self {
         Self::default()
@@ -370,24 +377,39 @@ impl DamageWatcher {
 
     /// Observes `health`, advances the fade by `dt` and returns the vignette
     /// intensity after the update.
+    ///
+    /// The fade is applied before the kick, so a hit observed on a long frame
+    /// (a lag spike) is not kicked and faded away within the same call. Losses
+    /// accumulate until [`Self::MIN_ACCUMULATED_DAMAGE`] before kicking; healing
+    /// discards the accumulated remainder.
     pub fn observe(&mut self, health: f32, dt: f32) -> f32 {
         if !health.is_finite() {
             return self.vignette.update(dt);
         }
+        self.vignette.update(dt);
         if let Some(previous) = self.last_health {
             let lost = previous - health;
             if lost > 0.0 {
-                self.vignette
-                    .kick((lost / Self::FULL_FLASH_DAMAGE).clamp(Self::MIN_KICK, 1.0));
+                self.pending_loss += lost;
+                if self.pending_loss >= Self::MIN_ACCUMULATED_DAMAGE {
+                    self.vignette.kick(
+                        (self.pending_loss / Self::FULL_FLASH_DAMAGE)
+                            .clamp(Self::MIN_KICK, 1.0),
+                    );
+                    self.pending_loss = 0.0;
+                }
+            } else if lost < 0.0 {
+                self.pending_loss = 0.0;
             }
         }
         self.last_health = Some(health);
-        self.vignette.update(dt)
+        self.vignette.intensity()
     }
 
     /// Forgets the last health sample (checkpoint restarts, new mission).
     pub fn reset(&mut self) {
         self.last_health = None;
+        self.pending_loss = 0.0;
         self.vignette = DamageVignette::default();
     }
 }
@@ -2076,6 +2098,43 @@ mod tests {
         assert_eq!(healed.vignette.intensity(), 0.0);
     }
 
+    #[test]
+    fn damage_watcher_accumulates_small_losses_and_survives_lag_spikes() {
+        // Sub-threshold jitter never kicks.
+        let mut jitter = DamageWatcher::new();
+        jitter.observe(100.0, 0.0);
+        for _ in 0..30 {
+            jitter.observe(99.999, 0.0);
+            jitter.observe(100.0, 0.0);
+        }
+        assert_eq!(jitter.vignette.intensity(), 0.0);
+
+        // 1 hp/s damage-over-time stays a faint flash instead of pinning the
+        // vignette at full intensity.
+        let mut dot = DamageWatcher::new();
+        dot.observe(100.0, 0.0);
+        let mut peak = 0.0f32;
+        for _ in 0..180 {
+            peak = peak.max(dot.observe(100.0 - 1.0 / 60.0, 1.0 / 60.0));
+        }
+        assert!(peak <= 0.25, "damage-over-time saturated the vignette: {peak}");
+
+        // A hit observed on a lag-spike frame is kicked after the fade, so it
+        // still renders instead of being faded away in the same call.
+        let mut spike = DamageWatcher::new();
+        spike.observe(100.0, 0.0);
+        assert!(spike.observe(80.0, 0.5) > 0.0);
+
+        // Healing drops the unspent remainder so a later scratch cannot kick
+        // with stale damage.
+        let mut healed = DamageWatcher::new();
+        healed.observe(100.0, 0.0);
+        healed.observe(99.8, 0.0); // 0.2 pending, no kick yet
+        healed.observe(100.0, 0.0); // full heal clears it
+        healed.observe(99.8, 0.0);
+        assert_eq!(healed.vignette.intensity(), 0.0);
+    }
+
     // -- Hit markers -------------------------------------------------------
 
     #[test]
@@ -2621,6 +2680,29 @@ mod tests {
         assert_eq!(extras.damage_watch.vignette.intensity(), 0.0);
         assert_eq!(extras.wanted_stars.pulse(), 0.0);
         assert_eq!(extras.wanted_stars.anchor(), None);
+    }
+
+    #[test]
+    fn thread_local_extras_are_reset_by_the_public_hook() {
+        HUD_EXTRAS.with(|cell| {
+            let mut extras = cell.borrow_mut();
+            extras.dt = 0.5;
+            extras.hits.hit(true);
+            extras.damage_watch.observe(100.0, 0.0);
+            extras.damage_watch.observe(10.0, 0.0);
+            extras.wanted_stars.observe(4.0, 0.0);
+            assert!(!extras.hits.is_empty());
+            assert!(extras.damage_watch.vignette.is_active());
+        });
+        reset_hud_animations();
+        HUD_EXTRAS.with(|cell| {
+            let extras = cell.borrow();
+            assert!(extras.hits.is_empty());
+            assert_eq!(extras.damage_watch.vignette.intensity(), 0.0);
+            assert_eq!(extras.wanted_stars.anchor(), None);
+            assert_eq!(extras.wanted_stars.pulse(), 0.0);
+            approx(extras.dt(), crate::FIXED_DT);
+        });
     }
 
     #[test]

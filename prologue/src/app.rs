@@ -23,7 +23,7 @@ use crate::{
     camera::{CameraMode, CameraRig},
     fx::Fx,
     geom::MeshBuf,
-    hud::{self, HudState},
+    hud::{self, AmmoGauge, HudExtras, HudState},
     input::{InputState, PlayerInput, Rumble},
     level::{Level, CASH_REQUIRED},
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
@@ -31,6 +31,7 @@ use crate::{
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
+    weapons::Weapon,
     FIXED_DT,
 };
 
@@ -124,6 +125,8 @@ pub struct App {
     gamepad: Gamepad,
     /// Decaying rumble envelope applied to the pad motors.
     rumble: Rumble,
+    /// Immediate-mode HUD widget state (hit markers, ammo gauge, pulses).
+    hud_extras: HudExtras,
     /// Short on-screen confirmation for quick keys.
     toast: Option<Toast>,
     prev_quick_save: bool,
@@ -291,6 +294,12 @@ impl App {
             pacer,
             gamepad,
             rumble: Rumble::default(),
+            // The app accumulates the frame step itself; `Default`'s fixed
+            // step is for the simple thread-local draw path.
+            hud_extras: HudExtras {
+                dt: 0.0,
+                ..HudExtras::default()
+            },
             toast: None,
             prev_quick_save: false,
             prev_quick_load: false,
@@ -462,6 +471,7 @@ impl App {
                 let events = self.mission.restart_from_checkpoint(&mut self.level);
                 self.apply_events(events);
                 self.camera.set_mode(CameraMode::ThirdPerson);
+                self.reset_hud_animations();
             }
             MenuAction::Resume | MenuAction::None => {}
         }
@@ -472,6 +482,7 @@ impl App {
                 let events = self.mission.restart_from_checkpoint(&mut self.level);
                 self.apply_events(events);
                 self.camera.set_mode(CameraMode::ThirdPerson);
+                self.reset_hud_animations();
             }
             if self.mission.is_finished() && input.enter_exit {
                 self.exit_requested = true;
@@ -491,6 +502,7 @@ impl App {
             self.update_audio();
         }
 
+        feed_hud_extras(&mut self.hud_extras, &self.mission, dt);
         self.tick_toast(dt);
         self.tick_rumble(dt);
     }
@@ -756,8 +768,13 @@ impl App {
             }
 
             {
+                let mut extras = self.hud_extras;
                 let state = self.hud_state(w as f32, h as f32);
-                hud::draw(&state);
+                hud::draw_with_extras(&state, &mut extras);
+                self.hud_extras = extras;
+                // The step fed by the simulation was consumed by this draw:
+                // presentation-only redraws must not age the widgets again.
+                self.hud_extras.dt = 0.0;
             }
 
             match self.mission.stage {
@@ -848,6 +865,7 @@ impl App {
 
     fn apply_events(&mut self, events: Vec<MissionEvent>) {
         for e in events {
+            note_hud_event(&mut self.hud_extras, &e);
             match e {
                 MissionEvent::Sound(s) => {
                     let position = self.sound_position(s);
@@ -1086,6 +1104,7 @@ impl App {
         let events = self.mission.restart_from_checkpoint(&mut self.level);
         self.apply_events(events);
         self.camera.set_mode(CameraMode::ThirdPerson);
+        self.reset_hud_animations();
     }
 
     fn flash(&mut self, text: String) {
@@ -1112,12 +1131,55 @@ impl App {
         self.gamepad.rumble(left, right);
     }
 
+    /// Clears every HUD animation on a mission/checkpoint restart: the
+    /// caller-owned extras and the thread-local extras behind [`hud::draw`].
+    fn reset_hud_animations(&mut self) {
+        self.hud_extras.reset_animations();
+        self.hud_extras.dt = 0.0;
+        hud::reset_hud_animations();
+    }
+
     pub fn mission(&self) -> &Mission {
         &self.mission
     }
 
     pub fn level(&self) -> &Level {
         &self.level
+    }
+}
+
+/// Ammo/reload readout for `weapon`: magazine, capacity and reload progress.
+fn ammo_gauge(weapon: &Weapon) -> AmmoGauge {
+    let gauge = AmmoGauge::new(
+        weapon.in_magazine,
+        weapon.spec().magazine,
+        weapon.reserve,
+    );
+    if weapon.is_reloading() {
+        gauge.reloading(weapon.reload_progress())
+    } else {
+        gauge
+    }
+}
+
+/// Feeds the immediate-mode HUD widgets from the current mission state.
+///
+/// The frame step accumulates across fixed simulation steps and is consumed
+/// by the next draw ([`App::draw_overlays`] zeroes it), so a presentation-only
+/// redraw cannot age the widgets twice. It is clamped like the other animation
+/// clocks so one hitch cannot skip whole fades.
+fn feed_hud_extras(extras: &mut HudExtras, mission: &Mission, dt: f32) {
+    extras.dt = (extras.dt + dt).clamp(0.0, 0.25);
+    extras.ammo = Some(ammo_gauge(&mission.weapon));
+    extras.wanted_exact = Some(mission.wanted as f32);
+}
+
+/// Routes mission events into the HUD extras. A `Blood` event is a landed
+/// player shot; the event stream carries no headshot flag, so it is a body
+/// hit marker.
+fn note_hud_event(extras: &mut HudExtras, event: &MissionEvent) {
+    if matches!(event, MissionEvent::Blood(..)) {
+        extras.hits.hit(false);
     }
 }
 
@@ -1644,6 +1706,52 @@ mod tests {
         assert!((toast.alpha() - 0.5).abs() < 1e-6);
         toast.remaining = 0.0;
         assert_eq!(toast.alpha(), 0.0);
+    }
+
+    #[test]
+    fn hud_extras_are_fed_from_the_mission_weapon_and_hit_events() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.weapon.in_magazine = 12;
+        mission.weapon.reserve = 34;
+        mission.wanted = 2;
+
+        let mut extras = HudExtras {
+            dt: 0.0,
+            ..HudExtras::default()
+        };
+        feed_hud_extras(&mut extras, &mission, FIXED_DT);
+
+        let gauge = extras.ammo.expect("the ammo gauge is fed");
+        assert_eq!(gauge.magazine, 12);
+        assert_eq!(gauge.capacity, mission.weapon.spec().magazine);
+        assert_eq!(gauge.reserve, 34);
+        assert!(!gauge.is_reloading());
+        assert_eq!(extras.wanted_exact, Some(2.0));
+        assert!((extras.dt - FIXED_DT).abs() < 1e-6);
+
+        // A landed shot feeds a hit marker; other events leave the ring alone.
+        note_hud_event(&mut extras, &MissionEvent::Blood(Vec3::ZERO, Vec3::UP));
+        note_hud_event(&mut extras, &MissionEvent::Impact(Vec3::ZERO, Vec3::UP));
+        note_hud_event(&mut extras, &MissionEvent::Shake(0.5));
+        assert_eq!(extras.hits.len(), 1);
+        // The extras the HUD draws are non-empty.
+        assert!(!extras.hits.is_empty());
+        assert!(extras.ammo.is_some());
+
+        // Reload progress reaches the gauge.
+        mission.weapon.in_magazine = 1;
+        mission.weapon.begin_reload();
+        assert!(mission.weapon.is_reloading());
+        feed_hud_extras(&mut extras, &mission, FIXED_DT);
+        let gauge = extras.ammo.unwrap();
+        assert!(gauge.is_reloading());
+        let progress = gauge.reload_progress().unwrap();
+        assert!((0.0..=1.0).contains(&progress));
+
+        // The accumulated step is clamped so a hitch cannot skip animations.
+        feed_hud_extras(&mut extras, &mission, 100.0);
+        assert_eq!(extras.dt, 0.25);
     }
 
     #[test]
