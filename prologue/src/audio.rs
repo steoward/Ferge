@@ -980,10 +980,20 @@ impl Audio {
 
     /// Starts the looping radio bed on the `Music` bus. Repeated calls while
     /// it plays are no-ops.
+    ///
+    /// The cached flag is only a hint: the mixer can stop the bed without
+    /// telling this wrapper (for example [`AudioSystem::set_voice_cap`]`(0)`
+    /// stops every voice), so the live voice table decides whether the bed is
+    /// actually running and needs a restart.
     pub fn start_radio(&mut self) -> bool {
-        if !self.enabled || self.radio_active {
+        if !self.enabled {
             return false;
         }
+        if self.system.is_sound_playing(self.radio_id) {
+            self.radio_active = true;
+            return false;
+        }
+        self.radio_active = false;
         if self
             .system
             .play_looping_sound_on(self.radio_id, None, ChannelGroup::Music)
@@ -998,18 +1008,26 @@ impl Audio {
         }
     }
 
-    /// Stops the radio loop; returns whether it was playing.
+    /// Stops the radio loop; returns whether a voice was actually playing.
+    ///
+    /// The cached flag is cleared even when the mixer already stopped the bed,
+    /// so a later sync cannot resurrect it from a stale `true`.
     pub fn stop_radio(&mut self) -> bool {
-        if !self.radio_active {
+        let was_playing = self.system.is_sound_playing(self.radio_id);
+        if !self.radio_active && !was_playing {
             return false;
         }
         self.radio_active = false;
         self.system.stop_sound(self.radio_id);
-        true
+        was_playing
     }
 
+    /// Whether the radio bed is actually sounding right now.
+    ///
+    /// Reconciles the cached flag with the mixer's voice table, so a bed that
+    /// was stopped behind this wrapper's back reports `false` immediately.
     pub fn radio_playing(&self) -> bool {
-        self.radio_active
+        self.radio_active && self.system.is_sound_playing(self.radio_id)
     }
 
     pub fn root(&self) -> &Path {
@@ -1599,5 +1617,78 @@ mod tests {
         );
         assert_eq!(audio.system.voice_count(), 1);
         assert!(audio.radio_playing());
+    }
+
+    /// Emulates the app's per-frame `sync_radio`: the stage decides whether
+    /// the bed should run.
+    fn sync_radio(audio: &mut Audio, want: bool) {
+        if want {
+            audio.start_radio();
+        } else {
+            audio.stop_radio();
+        }
+    }
+
+    #[test]
+    fn zero_voice_cap_stops_the_radio_and_drops_the_flag() {
+        let mut audio = silent_audio(true);
+        assert!(audio.start_radio());
+        assert!(audio.radio_playing());
+
+        audio.system.set_voice_cap(0);
+        assert!(
+            !audio.radio_playing(),
+            "the flag must follow the live voice table, not a stale cache"
+        );
+        sync_radio(&mut audio, true);
+        assert!(!audio.radio_playing(), "cap 0 refuses the restart");
+        assert_eq!(
+            audio.system.voice_count(),
+            1,
+            "the stopped voice is only reclaimed by a mix"
+        );
+        let mut out = vec![0.0; 480 * 2];
+        audio.system.mix_interleaved(&mut out);
+        assert_eq!(audio.system.voice_count(), 0);
+    }
+
+    #[test]
+    fn radio_restarts_on_the_next_sync_only_while_the_stage_wants_it() {
+        let mut audio = silent_audio(true);
+        assert!(audio.start_radio());
+        audio.system.set_voice_cap(0);
+        assert!(!audio.radio_playing());
+
+        // Reclaim the stopped voice so the voice count below is unambiguous.
+        let mut out = vec![0.0; 480 * 2];
+        audio.system.mix_interleaved(&mut out);
+        audio.system.set_voice_cap(64);
+
+        // The stage still wants the bed: the next sync restarts it.
+        sync_radio(&mut audio, true);
+        assert!(audio.radio_playing());
+        assert_eq!(audio.system.voice_count(), 1);
+        // Already running: another sync is a no-op, not a second voice.
+        sync_radio(&mut audio, true);
+        assert_eq!(audio.system.voice_count(), 1);
+        assert!(audio.radio_playing());
+    }
+
+    #[test]
+    fn radio_is_not_resurrected_on_the_end_screens() {
+        // Failed and Passed both make `radio_stage` false, so the sync only
+        // ever stops; a forced stop must stay stopped.
+        let mut audio = silent_audio(true);
+        assert!(audio.start_radio());
+        audio.system.set_voice_cap(0);
+        assert!(!audio.radio_playing());
+        audio.system.set_voice_cap(64);
+
+        for _ in 0..10 {
+            sync_radio(&mut audio, false);
+            assert!(!audio.radio_playing());
+        }
+        assert!(!audio.system.is_sound_playing(audio.radio_id));
+        assert_eq!(audio.system.voice_count(), 0);
     }
 }

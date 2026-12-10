@@ -633,6 +633,33 @@ impl AudioSystem {
         self.voices.read().iter().map(|v| v.id).collect()
     }
 
+    /// Voice ids currently held for one sound, in creation order (oldest
+    /// first).
+    ///
+    /// Voices that were stopped but not yet reclaimed by a mix (for example
+    /// right after [`Self::set_voice_cap`]`(0)`) are still listed; use
+    /// [`Self::is_sound_playing`] for liveness.
+    pub fn voice_ids_for_sound(&self, id: u32) -> Vec<u32> {
+        self.voices
+            .read()
+            .iter()
+            .filter(|v| v.sound_id == id)
+            .map(|v| v.id)
+            .collect()
+    }
+
+    /// Whether any voice of `id` is currently playing.
+    ///
+    /// Reads the live voice table under the lock, so it turns false
+    /// immediately after [`Self::set_voice_cap`]`(0)` stops the voices, even
+    /// before the next mix reclaims them. A paused voice is not playing.
+    pub fn is_sound_playing(&self, id: u32) -> bool {
+        self.voices
+            .read()
+            .iter()
+            .any(|v| v.sound_id == id && v.is_playing())
+    }
+
     /// Current voice cap; `0` means no new voice can start and existing ones
     /// are stopped (see [`Self::set_voice_cap`]).
     pub fn voice_cap(&self) -> usize {
@@ -1618,6 +1645,54 @@ mod tests {
         system.mix_interleaved(&mut out);
         assert_eq!(rms(&out), 0.0, "cap 0 must silence the existing voices");
         assert_eq!(system.voice_count(), 0);
+    }
+
+    #[test]
+    fn is_sound_playing_tracks_the_live_voice_table() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(!system.is_sound_playing(id));
+        assert!(system.voice_ids_for_sound(id).is_empty());
+
+        assert!(system.play_sound(id, None));
+        assert!(system.is_sound_playing(id));
+        assert_eq!(system.voice_ids_for_sound(id).len(), 1);
+
+        system.pause_sound(id);
+        assert!(!system.is_sound_playing(id), "a paused voice is not playing");
+        assert_eq!(
+            system.voice_ids_for_sound(id).len(),
+            1,
+            "but its slot still exists"
+        );
+
+        system.resume_sound(id);
+        assert!(system.is_sound_playing(id));
+
+        system.stop_sound(id);
+        assert!(!system.is_sound_playing(id));
+        assert!(system.voice_ids_for_sound(id).is_empty());
+    }
+
+    #[test]
+    fn is_sound_playing_is_false_immediately_after_a_zero_cap() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(id, None));
+        system.set_voice_cap(0);
+
+        // No mix has run yet: the stopped voice is still in the table, so
+        // liveness must look at its state, not merely at its presence.
+        assert_eq!(system.voice_count(), 1);
+        assert!(!system.is_sound_playing(id));
+
+        system.set_voice_cap(8);
+        assert!(
+            !system.is_sound_playing(id),
+            "restoring the cap must not revive a stopped voice"
+        );
+        assert!(system.play_sound(id, None));
+        assert!(system.is_sound_playing(id));
     }
 
     #[test]
