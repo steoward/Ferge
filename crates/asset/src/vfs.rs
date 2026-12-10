@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
 pub enum VfsError {
@@ -101,6 +101,9 @@ impl VirtualFileSystem {
             return Err(VfsError::InvalidPath(path.to_string()));
         }
         let root = root.trim_matches('/').to_ascii_lowercase();
+        if root.is_empty() {
+            return Err(VfsError::InvalidPath(path.to_string()));
+        }
 
         let mut relative = PathBuf::new();
         for component in rest.trim_start_matches('/').split('/') {
@@ -111,7 +114,12 @@ impl VirtualFileSystem {
                         return Err(VfsError::InvalidPath(path.to_string()));
                     }
                 }
-                other => relative.push(other),
+                other => {
+                    if !is_plain_component(other) {
+                        return Err(VfsError::InvalidPath(path.to_string()));
+                    }
+                    relative.push(other);
+                }
             }
         }
         Ok((root, relative))
@@ -184,8 +192,8 @@ impl VirtualFileSystem {
         if !found_dir {
             return Err(VfsError::NotFound(path.to_string()));
         }
-        entries.sort_by_key(|e| e.to_ascii_lowercase());
-        entries.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        entries.sort_by_key(|e| e.to_lowercase());
+        entries.dedup_by(|a, b| names_eq(a, b));
         Ok(entries)
     }
 }
@@ -197,8 +205,32 @@ fn normalize_prefix(prefix: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// True when `component` is a plain relative name.
+///
+/// Windows path parsing treats `C:` (any single letter + colon) as a drive
+/// prefix and `\`/`/`-rooted names as absolute; `PathBuf::push` would then
+/// replace the mount-relative path and escape the mount root. The letter+colon
+/// test is explicit so it also runs on non-Windows hosts.
+fn is_plain_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    Path::new(component)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Case-insensitive name comparison matching a Windows install.
+///
+/// ASCII is the fast path; anything else falls back to Unicode lowercase so
+/// `CAFÉ.dds` finds `café.dds` instead of silently missing it.
+fn names_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
 /// Walks `relative` under `root` one component at a time, preferring an exact
-/// match and falling back to an ASCII case-insensitive one.
+/// match and falling back to a case-insensitive one.
 fn case_insensitive(root: &Path, relative: &Path) -> Option<PathBuf> {
     let mut current = root.to_path_buf();
     for component in relative.components() {
@@ -211,11 +243,7 @@ fn case_insensitive(root: &Path, relative: &Path) -> Option<PathBuf> {
         let mut matched = None;
         for entry in std::fs::read_dir(&current).ok()? {
             let entry = entry.ok()?;
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&name)
-            {
+            if names_eq(&entry.file_name().to_string_lossy(), &name) {
                 matched = Some(entry.path());
                 break;
             }
@@ -344,5 +372,57 @@ mod tests {
         vfs.mount("Common:/", dir.path());
         assert!(vfs.exists("COMMON:/f.txt"));
         assert_eq!(vfs.mounts().next().unwrap().0, "common");
+    }
+
+    #[test]
+    fn rejects_drive_and_root_prefixed_components() {
+        let dir = TempDir::new();
+        write(&dir.path().join("data/ok.txt"), "ok");
+        let mut vfs = VirtualFileSystem::new();
+        vfs.mount("common", dir.path());
+
+        // `PathBuf::push` replaces the whole path when it sees a Windows
+        // prefix, so `C:` anywhere in the relative part used to escape the
+        // mount root (e.g. onto C:\Windows).
+        for hostile in [
+            "common:/data/C:/Windows",
+            r"common:\data\C:boom",
+            "common:/data/C:stream.txt",
+            "common:/d:/x",
+        ] {
+            assert!(
+                matches!(vfs.split(hostile), Err(VfsError::InvalidPath(_))),
+                "{hostile} must be rejected"
+            );
+            assert!(vfs.resolve(hostile).is_none(), "{hostile} must not resolve");
+        }
+        // The mount itself is still usable.
+        assert!(vfs.exists("common:/data/ok.txt"));
+    }
+
+    #[test]
+    fn rejects_a_root_that_normalizes_to_empty() {
+        let vfs = VirtualFileSystem::new();
+        assert!(matches!(vfs.split("/:/x"), Err(VfsError::InvalidPath(_))));
+    }
+
+    #[test]
+    fn name_comparison_is_unicode_case_insensitive() {
+        assert!(names_eq("Handling.dat", "HANDLING.DAT"));
+        assert!(names_eq("CAFÉ.dds", "café.dds"));
+        assert!(!names_eq("a.txt", "b.txt"));
+    }
+
+    #[test]
+    fn merged_listing_deduplicates_names_that_differ_only_by_unicode_case() {
+        let base = TempDir::new();
+        let update = TempDir::new();
+        write(&base.path().join("Café.txt"), "base");
+        write(&update.path().join("CAFÉ.txt"), "update");
+        let mut vfs = VirtualFileSystem::new();
+        vfs.mount("common", base.path());
+        vfs.mount("common", update.path());
+        let listing = vfs.list("common:/").unwrap();
+        assert_eq!(listing.len(), 1, "{listing:?}");
     }
 }

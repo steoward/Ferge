@@ -148,13 +148,31 @@ pub struct GltfAccessor {
 
 impl GltfAccessor {
     /// Total number of scalar components in this accessor.
+    ///
+    /// Saturates at `usize::MAX` for a hostile count instead of overflowing;
+    /// use [`GltfAccessor::checked_total_components`] when the difference
+    /// matters.
     pub fn total_components(&self) -> usize {
-        self.count * self.accessor_type.component_count()
+        self.checked_total_components().unwrap_or(usize::MAX)
+    }
+
+    /// Checked variant of [`GltfAccessor::total_components`].
+    pub fn checked_total_components(&self) -> Option<usize> {
+        self.count.checked_mul(self.accessor_type.component_count())
     }
 
     /// Byte length of the accessor's payload.
+    ///
+    /// Saturates at `usize::MAX`; use [`GltfAccessor::checked_byte_length`]
+    /// when the difference matters.
     pub fn byte_length(&self) -> usize {
-        self.total_components() * self.component_type.size_in_bytes()
+        self.checked_byte_length().unwrap_or(usize::MAX)
+    }
+
+    /// Checked variant of [`GltfAccessor::byte_length`].
+    pub fn checked_byte_length(&self) -> Option<usize> {
+        self.checked_total_components()?
+            .checked_mul(self.component_type.size_in_bytes())
     }
 }
 
@@ -401,5 +419,43 @@ impl GltfDocument {
                 verts / 3
             })
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accessor(count: usize, accessor_type: AccessorType, component_type: ComponentType) -> GltfAccessor {
+        GltfAccessor {
+            buffer_view: Some(0),
+            byte_offset: 0,
+            component_type,
+            normalized: false,
+            count,
+            accessor_type,
+            min: Vec::new(),
+            max: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn accessor_lengths_are_exact_for_normal_values() {
+        let a = accessor(3, AccessorType::Vec3, ComponentType::Float);
+        assert_eq!(a.total_components(), 9);
+        assert_eq!(a.byte_length(), 36);
+        assert_eq!(a.checked_total_components(), Some(9));
+        assert_eq!(a.checked_byte_length(), Some(36));
+    }
+
+    #[test]
+    fn accessor_lengths_saturate_instead_of_overflowing() {
+        // `1e300` in a document becomes a huge count; `count * 3 * 4` would
+        // panic in debug builds and wrap in release ones.
+        let a = accessor(usize::MAX, AccessorType::Vec3, ComponentType::Float);
+        assert_eq!(a.total_components(), usize::MAX);
+        assert_eq!(a.byte_length(), usize::MAX);
+        assert_eq!(a.checked_total_components(), None);
+        assert_eq!(a.checked_byte_length(), None);
     }
 }

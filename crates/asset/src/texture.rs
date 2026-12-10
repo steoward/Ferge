@@ -32,59 +32,82 @@ pub struct TextureRgba {
     pub data: Vec<u8>,
 }
 
+/// RGBA byte length of a `width` x `height` texture, or `None` on overflow.
+fn rgba_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 impl TextureRgba {
     /// Creates a black transparent texture of width x height.
+    ///
+    /// Dimensions whose RGBA buffer does not fit in `usize` yield an empty
+    /// 0x0 texture instead of overflowing.
     pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            data: vec![0u8; (width * height * 4) as usize],
+        match rgba_len(width, height) {
+            Some(len) => Self {
+                width,
+                height,
+                data: vec![0u8; len],
+            },
+            None => Self {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            },
         }
     }
 
     /// Creates a texture filled with a constant RGBA color.
     pub fn from_color(width: u32, height: u32, color: [u8; 4]) -> Self {
-        let count = (width * height) as usize;
-        let mut data = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            data.extend_from_slice(&color);
+        let mut tex = Self::new(width, height);
+        for pixel in tex.data.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&color);
         }
-        Self { width, height, data }
+        tex
+    }
+
+    /// Byte index of pixel `(x, y)`, or `None` when the coordinates are out of
+    /// range or the (public) dimensions disagree with the buffer length.
+    #[inline]
+    fn pixel_index(&self, x: u32, y: u32) -> Option<usize> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        (idx.checked_add(4)? <= self.data.len()).then_some(idx)
     }
 
     /// Sets a pixel at (x, y) with clamping.
     #[inline]
     pub fn set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
-        if x < self.width && y < self.height {
-            let idx = ((y * self.width + x) * 4) as usize;
-            self.data[idx] = color[0];
-            self.data[idx + 1] = color[1];
-            self.data[idx + 2] = color[2];
-            self.data[idx + 3] = color[3];
+        if let Some(idx) = self.pixel_index(x, y) {
+            self.data[idx..idx + 4].copy_from_slice(&color);
         }
     }
 
     /// Gets pixel at (x, y).
     #[inline]
     pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        if x < self.width && y < self.height {
-            let idx = ((y * self.width + x) * 4) as usize;
-            [
+        match self.pixel_index(x, y) {
+            Some(idx) => [
                 self.data[idx],
                 self.data[idx + 1],
                 self.data[idx + 2],
                 self.data[idx + 3],
-            ]
-        } else {
-            [0, 0, 0, 0]
+            ],
+            None => [0, 0, 0, 0],
         }
     }
 
     /// Blends an RGBA pixel over the destination at (x, y) using alpha (0.0 to 1.0).
     #[inline]
     pub fn blend_pixel(&mut self, x: u32, y: u32, color: [u8; 4], alpha: f32) {
-        if x < self.width && y < self.height {
-            let idx = ((y * self.width + x) * 4) as usize;
+        if let Some(idx) = self.pixel_index(x, y) {
             let a = (color[3] as f32 / 255.0) * alpha.clamp(0.0, 1.0);
             let inv_a = 1.0 - a;
 
@@ -170,6 +193,40 @@ impl TextureRgba {
 
     /// Serializes the texture to a standard uncompressed 24-bit TrueColor BMP file.
     pub fn save_to_bmp(&self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
+        let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+
+        // Validate everything before touching the filesystem: public fields can
+        // be set to values the constructors never produce.
+        let expected = rgba_len(self.width, self.height).ok_or_else(|| {
+            invalid("texture dimensions overflow the RGBA buffer length".to_string())
+        })?;
+        if self.data.len() != expected {
+            return Err(invalid(format!(
+                "texture data is {} bytes but {}x{} RGBA needs {}",
+                self.data.len(),
+                self.width,
+                self.height,
+                expected
+            )));
+        }
+        if self.width > i32::MAX as u32 || self.height > i32::MAX as u32 {
+            return Err(invalid("BMP dimensions must fit in a signed 32-bit field".to_string()));
+        }
+        let row_stride = (self.width as usize)
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(3))
+            .map(|n| n & !3)
+            .ok_or_else(|| invalid("BMP row stride overflows".to_string()))?;
+        let image_size = row_stride
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| invalid("BMP image size overflows".to_string()))?;
+        let image_size = u32::try_from(image_size)
+            .map_err(|_| invalid("BMP image size does not fit in the 32-bit header".to_string()))?;
+        let file_size = 54u32
+            .checked_add(image_size)
+            .ok_or_else(|| invalid("BMP file size does not fit in the 32-bit header".to_string()))?;
+        let padding_bytes = row_stride - self.width as usize * 3;
+
         let p = path.as_ref();
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
@@ -178,11 +235,6 @@ impl TextureRgba {
         }
         let file = File::create(p)?;
         let mut writer = BufWriter::new(file);
-
-        let row_stride = ((self.width * 3 + 3) & !3) as usize;
-        let padding_bytes = row_stride - (self.width * 3) as usize;
-        let image_size = (row_stride * self.height as usize) as u32;
-        let file_size = 54 + image_size;
 
         // BITMAPFILEHEADER (14 bytes)
         writer.write_all(b"BM")?;
@@ -225,6 +277,10 @@ impl TextureRgba {
     }
 
     /// Deserializes a standard 24-bit or 32-bit BMP file from disk into a `TextureRgba`.
+    ///
+    /// The header is validated before anything is allocated: dimensions must
+    /// be non-zero, the format uncompressed, and the file must actually hold
+    /// `row_stride * height` pixel bytes.
     pub fn load_from_bmp(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();
         let file = File::open(p).map_err(|e| format!("Failed to open BMP {}: {}", p.display(), e))?;
@@ -241,12 +297,38 @@ impl TextureRgba {
         let width = i32::from_le_bytes([header[18], header[19], header[20], header[21]]).unsigned_abs();
         let height_raw = i32::from_le_bytes([header[22], header[23], header[24], header[25]]);
         let height = height_raw.unsigned_abs();
+        let planes = u16::from_le_bytes([header[26], header[27]]);
         let bpp = u16::from_le_bytes([header[28], header[29]]);
+        let compression = u32::from_le_bytes([header[30], header[31], header[32], header[33]]);
         let top_down = height_raw < 0;
 
         if bpp != 24 && bpp != 32 {
             return Err(format!("Unsupported BMP bpp: {} (only 24 and 32 supported)", bpp));
         }
+        if planes != 1 {
+            return Err(format!("Unsupported BMP plane count: {}", planes));
+        }
+        if compression != 0 {
+            return Err(format!(
+                "Unsupported BMP compression: {} (only uncompressed BI_RGB is supported)",
+                compression
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err("Invalid BMP: zero width or height".into());
+        }
+
+        let bytes_per_pixel = (bpp / 8) as usize;
+        // All sizing is checked and done in `usize`: `width * bpp` overflows
+        // `u32` for a hostile header long before it overflows `usize`.
+        let row_stride = (width as usize)
+            .checked_mul(bytes_per_pixel)
+            .and_then(|n| n.checked_add(3))
+            .map(|n| n & !3)
+            .ok_or("Invalid BMP: row stride overflows")?;
+        let required = row_stride
+            .checked_mul(height as usize)
+            .ok_or("Invalid BMP: image size overflows")?;
 
         let mut file_rest = Vec::new();
         reader.read_to_end(&mut file_rest).map_err(|e| format!("Read error: {}", e))?;
@@ -258,24 +340,28 @@ impl TextureRgba {
             &file_rest[..]
         };
 
+        if bytes_from_data_start.len() < required {
+            return Err(format!(
+                "Truncated BMP pixel data: header needs {} bytes, file has {}",
+                required,
+                bytes_from_data_start.len()
+            ));
+        }
+
         let mut tex = TextureRgba::new(width, height);
-        let bytes_per_pixel = (bpp / 8) as usize;
-        let row_stride = (width as usize * bytes_per_pixel + 3) & !3;
 
-        for row in 0..height {
-            let y = if top_down { row } else { height - 1 - row };
-            let src_row_start = row as usize * row_stride;
-            if src_row_start + width as usize * bytes_per_pixel > bytes_from_data_start.len() {
-                break;
-            }
+        for row in 0..height as usize {
+            let y = if top_down { row as u32 } else { height - 1 - row as u32 };
+            let row_start = row * row_stride;
+            let row_slice = &bytes_from_data_start[row_start..row_start + row_stride];
 
-            for col in 0..width {
-                let px_offset = src_row_start + col as usize * bytes_per_pixel;
-                let b = bytes_from_data_start[px_offset];
-                let g = bytes_from_data_start[px_offset + 1];
-                let r = bytes_from_data_start[px_offset + 2];
-                let a = if bytes_per_pixel == 4 { bytes_from_data_start[px_offset + 3] } else { 255 };
-                tex.set_pixel(col, y, [r, g, b, a]);
+            for col in 0..width as usize {
+                let px_offset = col * bytes_per_pixel;
+                let b = row_slice[px_offset];
+                let g = row_slice[px_offset + 1];
+                let r = row_slice[px_offset + 2];
+                let a = if bytes_per_pixel == 4 { row_slice[px_offset + 3] } else { 255 };
+                tex.set_pixel(col as u32, y, [r, g, b, a]);
             }
         }
 
@@ -1790,5 +1876,116 @@ mod tests {
         assert_eq!(snow.width, 2048);
         assert_eq!(snow.height, 2048);
         assert_eq!(snow.data.len(), 2048 * 2048 * 4);
+    }
+
+    fn bmp_bytes(width: i32, height: i32, bpp: u16, compression: u32, pixel_data: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 54];
+        bytes[0..2].copy_from_slice(b"BM");
+        let file_size = (54 + pixel_data.len()) as u32;
+        bytes[2..6].copy_from_slice(&file_size.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&bpp.to_le_bytes());
+        bytes[30..34].copy_from_slice(&compression.to_le_bytes());
+        bytes.extend_from_slice(pixel_data);
+        bytes
+    }
+
+    fn temp_bmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ferge-{}-{}.bmp", tag, std::process::id()))
+    }
+
+    #[test]
+    fn bmp_loader_rejects_hostile_dimensions_without_allocating() {
+        let path = temp_bmp("hostile-dims");
+        // 2^31 x 2^31 pixels: `width * height * 4` overflowed in the old code
+        // (debug panic) and the sizing arithmetic overflowed `u32`.
+        std::fs::write(&path, bmp_bytes(i32::MAX, i32::MAX, 32, 0, &[])).unwrap();
+        let err = TextureRgba::load_from_bmp(&path).unwrap_err();
+        assert!(
+            err.contains("Invalid BMP") || err.contains("Truncated"),
+            "{err}"
+        );
+
+        // Large but representable dimensions with no pixels behind them: the
+        // allocation must be bounded by the file, so this is a truncation
+        // error, not a 400 MB allocation.
+        std::fs::write(&path, bmp_bytes(10_000, 10_000, 24, 0, &[])).unwrap();
+        let err = TextureRgba::load_from_bmp(&path).unwrap_err();
+        assert!(err.contains("Truncated"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bmp_loader_rejects_invalid_headers() {
+        let path = temp_bmp("bad-headers");
+        for (tag, bytes) in [
+            ("zero width", bmp_bytes(0, 2, 24, 0, &[0; 64])),
+            ("compressed", bmp_bytes(2, 2, 24, 1, &[0; 64])),
+            ("bad bpp", bmp_bytes(2, 2, 8, 0, &[0; 64])),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(
+                TextureRgba::load_from_bmp(&path).is_err(),
+                "{tag} must be rejected"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bmp_loader_rejects_truncated_pixel_data() {
+        let path = temp_bmp("truncated");
+        // 4x4 at 24 bpp needs 4 rows * 12 bytes; supply only 6.
+        std::fs::write(&path, bmp_bytes(4, 4, 24, 0, &[0; 6])).unwrap();
+        let err = TextureRgba::load_from_bmp(&path).unwrap_err();
+        assert!(err.contains("Truncated"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bmp_export_rejects_inconsistent_textures() {
+        let path = temp_bmp("bad-export");
+        let tex = TextureRgba {
+            width: u32::MAX,
+            height: u32::MAX,
+            data: Vec::new(),
+        };
+        assert_eq!(
+            tex.save_to_bmp(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(!path.exists(), "validation must happen before the file is created");
+
+        let tex = TextureRgba {
+            width: 2,
+            height: 2,
+            data: vec![0; 3],
+        };
+        assert_eq!(
+            tex.save_to_bmp(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn texture_construction_does_not_overflow() {
+        assert!(TextureRgba::new(u32::MAX, u32::MAX).data.is_empty());
+        assert!(TextureRgba::from_color(u32::MAX, u32::MAX, [1, 2, 3, 4])
+            .data
+            .is_empty());
+        // A hand-built struct whose fields disagree with its buffer is safe.
+        let mut tex = TextureRgba {
+            width: 4,
+            height: 4,
+            data: vec![0; 4],
+        };
+        tex.set_pixel(3, 3, [1, 2, 3, 4]);
+        assert_eq!(tex.get_pixel(3, 3), [0, 0, 0, 0]);
+        tex.blend_pixel(3, 3, [1, 2, 3, 4], 1.0);
     }
 }

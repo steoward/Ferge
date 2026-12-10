@@ -52,11 +52,22 @@ impl From<crate::json::JsonError> for LoadError {
 }
 
 /// A loaded model: the parsed document plus the binary payload it indexes into.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoadedModel {
     pub document: GltfDocument,
     /// The GLB BIN chunk, or empty for a `.gltf` file with external buffers.
     pub binary: Vec<u8>,
+}
+
+// The derived `Debug` would print the whole binary payload; a multi-megabyte
+// buffer dump in a log line is never useful.
+impl std::fmt::Debug for LoadedModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedModel")
+            .field("document", &self.document)
+            .field("binary_len", &self.binary.len())
+            .finish()
+    }
 }
 
 /// Loads a GLB container.
@@ -130,7 +141,7 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
                 LoadError::InvalidValue {
                     member: "type",
                     index: i,
-                    reason: format!("unknown accessor type '{}'", type_name),
+                    reason: format!("unknown accessor type '{}'", preview(type_name)),
                 }
             })?;
 
@@ -149,6 +160,8 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
             });
         }
     }
+
+    validate_buffer_layout(&buffers, &buffer_views, &accessors)?;
 
     let mut materials = Vec::new();
     if let Some(items) = root.get_array("materials") {
@@ -308,7 +321,7 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
                         LoadError::InvalidValue {
                             member: "interpolation",
                             index: i,
-                            reason: interp_name.to_string(),
+                            reason: preview(interp_name),
                         }
                     })?;
                     samplers.push(GltfAnimationSampler {
@@ -339,7 +352,7 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
                         LoadError::InvalidValue {
                             member: "target.path",
                             index: i,
-                            reason: path_name.to_string(),
+                            reason: preview(path_name),
                         }
                     })?;
                     channels.push(GltfAnimationChannel {
@@ -411,7 +424,7 @@ fn parse_asset(asset: Option<&JsonValue>) -> Result<GltfAsset, LoadError> {
     if !version.starts_with("2.") {
         return Err(LoadError::Unsupported(format!(
             "glTF version {} (only 2.x is supported)",
-            version
+            preview(&version)
         )));
     }
 
@@ -420,6 +433,118 @@ fn parse_asset(asset: Option<&JsonValue>) -> Result<GltfAsset, LoadError> {
         generator: asset.get_str("generator").map(|s| s.to_string()),
         copyright: asset.get_str("copyright").map(|s| s.to_string()),
     })
+}
+
+/// Truncates attacker-controlled text before it is embedded in an error.
+fn preview(text: &str) -> String {
+    const MAX: usize = 64;
+    if text.len() <= MAX {
+        return text.to_string();
+    }
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// Rejects a document whose declared buffer layout cannot be indexed safely.
+///
+/// This turns hostile or truncated glTF into a typed [`LoadError`] instead of
+/// letting a later accessor read overflow or pre-allocate from an unchecked
+/// `count`.
+fn validate_buffer_layout(
+    buffers: &[GltfBuffer],
+    buffer_views: &[GltfBufferView],
+    accessors: &[GltfAccessor],
+) -> Result<(), LoadError> {
+    for (i, view) in buffer_views.iter().enumerate() {
+        let buffer = buffers.get(view.buffer).ok_or(LoadError::InvalidValue {
+            member: "bufferViews.buffer",
+            index: i,
+            reason: format!(
+                "buffer index {} is out of range ({} declared)",
+                view.buffer,
+                buffers.len()
+            ),
+        })?;
+        let end = view
+            .byte_offset
+            .checked_add(view.byte_length)
+            .ok_or(LoadError::InvalidValue {
+                member: "bufferViews",
+                index: i,
+                reason: "byteOffset + byteLength overflows usize".to_string(),
+            })?;
+        if end > buffer.byte_length {
+            return Err(LoadError::InvalidValue {
+                member: "bufferViews",
+                index: i,
+                reason: format!(
+                    "byte range {}..{} exceeds the buffer's byteLength {}",
+                    view.byte_offset, end, buffer.byte_length
+                ),
+            });
+        }
+    }
+
+    for (i, accessor) in accessors.iter().enumerate() {
+        let length = accessor.checked_byte_length().ok_or(LoadError::InvalidValue {
+            member: "accessors.count",
+            index: i,
+            reason: "count * component count * component size overflows usize".to_string(),
+        })?;
+        if let Some(view_index) = accessor.buffer_view {
+            let view = buffer_views
+                .get(view_index)
+                .ok_or(LoadError::InvalidValue {
+                    member: "accessors.bufferView",
+                    index: i,
+                    reason: format!(
+                        "bufferView index {} is out of range ({} declared)",
+                        view_index,
+                        buffer_views.len()
+                    ),
+                })?;
+            let end = accessor
+                .byte_offset
+                .checked_add(length)
+                .ok_or(LoadError::InvalidValue {
+                    member: "accessors.byteOffset",
+                    index: i,
+                    reason: "byteOffset + byte length overflows usize".to_string(),
+                })?;
+            if end > view.byte_length {
+                return Err(LoadError::InvalidValue {
+                    member: "accessors",
+                    index: i,
+                    reason: format!(
+                        "byte range {}..{} exceeds the bufferView's byteLength {}",
+                        accessor.byte_offset, end, view.byte_length
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_f32(bytes: &[u8], at: usize) -> Option<f32> {
+    let end = at.checked_add(4)?;
+    let slice = bytes.get(at..end)?;
+    Some(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    let slice = bytes.get(at..end)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    let slice = bytes.get(at..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_vec3(array: &[JsonValue]) -> [f32; 3] {
@@ -456,11 +581,17 @@ impl LoadedModel {
     pub fn accessor_bytes(&self, index: usize) -> Option<&[u8]> {
         let accessor = self.document.accessors.get(index)?;
         let view = self.document.buffer_views.get(accessor.buffer_view?)?;
+        // `binary` is the GLB BIN chunk, i.e. buffer 0. Views into any other
+        // buffer are external files this loader never fetches.
+        if view.buffer != 0 {
+            return None;
+        }
         let buffer = self.binary.as_slice();
 
-        let start = view.byte_offset + accessor.byte_offset;
-        let length = accessor.byte_length();
-        buffer.get(start..start + length)
+        let start = view.byte_offset.checked_add(accessor.byte_offset)?;
+        let length = accessor.checked_byte_length()?;
+        let end = start.checked_add(length)?;
+        buffer.get(start..end)
     }
 
     /// Decodes accessor `index` into `f32` components.
@@ -472,15 +603,15 @@ impl LoadedModel {
         let accessor = self.document.accessors.get(index)?;
         let raw = self.accessor_bytes(index)?;
 
-        let components = accessor.total_components();
-        let mut out = Vec::with_capacity(components);
+        let components = accessor.checked_total_components()?;
+        // Reserve at most what the backing bytes can actually supply: a
+        // hostile `count` must not pre-allocate gigabytes.
+        let mut out = Vec::with_capacity(components.min(raw.len()));
 
         match accessor.component_type {
             ComponentType::Float => {
                 for c in 0..components {
-                    let at = c * 4;
-                    let bytes = raw.get(at..at + 4)?;
-                    out.push(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                    out.push(read_f32(raw, c.checked_mul(4)?)?);
                 }
             }
             ComponentType::UnsignedByte => {
@@ -492,32 +623,24 @@ impl LoadedModel {
             ComponentType::Byte => {
                 let divisor = if accessor.normalized { 127.0 } else { 1.0 };
                 for c in 0..components {
-                    out.push(*raw.get(c)? as i8 as f32 / divisor);
+                    out.push((*raw.get(c)? as i8) as f32 / divisor);
                 }
             }
             ComponentType::UnsignedShort => {
                 let divisor = if accessor.normalized { 65535.0 } else { 1.0 };
                 for c in 0..components {
-                    let at = c * 2;
-                    out.push(u16::from_le_bytes([*raw.get(at)?, *raw.get(at + 1)?]) as f32 / divisor);
+                    out.push(read_u16(raw, c.checked_mul(2)?)? as f32 / divisor);
                 }
             }
             ComponentType::Short => {
                 let divisor = if accessor.normalized { 32767.0 } else { 1.0 };
                 for c in 0..components {
-                    let at = c * 2;
-                    out.push(i16::from_le_bytes([*raw.get(at)?, *raw.get(at + 1)?]) as f32 / divisor);
+                    out.push((read_u16(raw, c.checked_mul(2)?)? as i16) as f32 / divisor);
                 }
             }
             ComponentType::UnsignedInt => {
                 for c in 0..components {
-                    let at = c * 4;
-                    out.push(u32::from_le_bytes([
-                        *raw.get(at)?,
-                        *raw.get(at + 1)?,
-                        *raw.get(at + 2)?,
-                        *raw.get(at + 3)?,
-                    ]) as f32);
+                    out.push(read_u32(raw, c.checked_mul(4)?)? as f32);
                 }
             }
         }
@@ -526,51 +649,60 @@ impl LoadedModel {
     }
 
     /// Decodes accessor `index` as `u32` indices.
+    ///
+    /// Returns `None` if the accessor is not an unsigned integer type or if
+    /// the backing bytes are truncated (no partial index list).
     pub fn accessor_u32(&self, index: usize) -> Option<Vec<u32>> {
         let accessor = self.document.accessors.get(index)?;
         let raw = self.accessor_bytes(index)?;
         let count = accessor.count;
+        let mut out = Vec::with_capacity(count.min(raw.len()));
 
         match accessor.component_type {
-            ComponentType::UnsignedByte => Some((0..count).filter_map(|c| raw.get(c).map(|b| *b as u32)).collect()),
-            ComponentType::UnsignedShort => Some(
-                (0..count)
-                    .filter_map(|c| {
-                        let at = c * 2;
-                        raw.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
-                    })
-                    .collect(),
-            ),
-            ComponentType::UnsignedInt => Some(
-                (0..count)
-                    .filter_map(|c| {
-                        let at = c * 4;
-                        raw.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    })
-                    .collect(),
-            ),
-            _ => None,
+            ComponentType::UnsignedByte => {
+                for c in 0..count {
+                    out.push(*raw.get(c)? as u32);
+                }
+            }
+            ComponentType::UnsignedShort => {
+                for c in 0..count {
+                    out.push(read_u16(raw, c.checked_mul(2)?)? as u32);
+                }
+            }
+            ComponentType::UnsignedInt => {
+                for c in 0..count {
+                    out.push(read_u32(raw, c.checked_mul(4)?)?);
+                }
+            }
+            _ => return None,
         }
+        Some(out)
     }
 
     /// Decodes accessor `index` as `u16` joint indices.
+    ///
+    /// Returns `None` if the accessor is not an unsigned integer type or if
+    /// the backing bytes are truncated.
     pub fn accessor_joints(&self, index: usize) -> Option<Vec<u16>> {
         let accessor = self.document.accessors.get(index)?;
         let raw = self.accessor_bytes(index)?;
-        let total = accessor.total_components();
+        let total = accessor.checked_total_components()?;
+        let mut out = Vec::with_capacity(total.min(raw.len()));
 
         match accessor.component_type {
-            ComponentType::UnsignedByte => Some((0..total).filter_map(|c| raw.get(c).map(|b| *b as u16)).collect()),
-            ComponentType::UnsignedShort => Some(
-                (0..total)
-                    .filter_map(|c| {
-                        let at = c * 2;
-                        raw.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
-                    })
-                    .collect(),
-            ),
-            _ => None,
+            ComponentType::UnsignedByte => {
+                for c in 0..total {
+                    out.push(*raw.get(c)? as u16);
+                }
+            }
+            ComponentType::UnsignedShort => {
+                for c in 0..total {
+                    out.push(read_u16(raw, c.checked_mul(2)?)?);
+                }
+            }
+            _ => return None,
         }
+        Some(out)
     }
 
     /// The document's default scene roots, or all nodes if no scene is declared.
@@ -586,5 +718,155 @@ impl LoadedModel {
     /// Total number of triangles across every primitive.
     pub fn triangle_count(&self) -> usize {
         self.document.total_triangle_count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wraps one accessor/bufferView/buffer into the smallest valid document.
+    fn document_with(accessor: &str, view: &str, buffer: &str) -> String {
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{buffer}],"bufferViews":[{view}],"accessors":[{accessor}]}}"#
+        )
+    }
+
+    fn single_accessor_model(accessor: GltfAccessor, binary: Vec<u8>) -> LoadedModel {
+        let document = GltfDocument {
+            asset: GltfAsset::default(),
+            scene: None,
+            scenes: Vec::new(),
+            nodes: Vec::new(),
+            meshes: Vec::new(),
+            accessors: vec![accessor],
+            buffer_views: vec![GltfBufferView {
+                buffer: 0,
+                byte_offset: 0,
+                byte_length: binary.len(),
+                byte_stride: None,
+            }],
+            buffers: vec![GltfBuffer {
+                byte_length: binary.len(),
+                uri: None,
+            }],
+            materials: Vec::new(),
+            textures: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+        };
+        LoadedModel { document, binary }
+    }
+
+    fn accessor(
+        component_type: ComponentType,
+        accessor_type: AccessorType,
+        count: usize,
+        byte_offset: usize,
+    ) -> GltfAccessor {
+        GltfAccessor {
+            buffer_view: Some(0),
+            byte_offset,
+            component_type,
+            normalized: false,
+            count,
+            accessor_type,
+            min: Vec::new(),
+            max: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_an_accessor_larger_than_its_buffer_view() {
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":8}"#,
+            r#"{"byteLength":8}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 8]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "accessors", .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_buffer_view_larger_than_its_buffer() {
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":4,"byteLength":8}"#,
+            r#"{"byteLength":8}"#,
+        );
+        assert!(load_gltf_from_bytes(&json, vec![0; 8]).is_err());
+    }
+
+    #[test]
+    fn rejects_a_buffer_view_with_an_out_of_range_buffer_index() {
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+            r#"{"buffer":7,"byteLength":1}"#,
+            r#"{"byteLength":1}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 1]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "bufferViews.buffer", .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_accessor_count_is_a_typed_error_not_a_panic() {
+        // 1e300 used to saturate to usize::MAX, and `count * components * size`
+        // then overflowed (panic in debug, wrap in release).
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5126,"count":1e300,"type":"VEC3"}"#,
+            r#"{"buffer":0,"byteLength":4}"#,
+            r#"{"byteLength":4}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 4]).unwrap_err();
+        assert!(matches!(err, LoadError::MissingMember { member: "count", .. }), "{err:?}");
+    }
+
+    #[test]
+    fn accessor_byte_ranges_use_checked_arithmetic() {
+        // A hand-built document can carry an offset no JSON number reaches;
+        // `start + length` used to overflow and panic.
+        let model = single_accessor_model(
+            accessor(ComponentType::UnsignedByte, AccessorType::Scalar, 1, usize::MAX),
+            vec![1, 2, 3, 4],
+        );
+        assert_eq!(model.accessor_bytes(0), None);
+        assert_eq!(model.accessor_f32(0), None);
+    }
+
+    #[test]
+    fn accessors_into_external_buffers_are_not_served_from_the_binary_chunk() {
+        let mut model = single_accessor_model(
+            accessor(ComponentType::UnsignedByte, AccessorType::Scalar, 1, 0),
+            vec![1, 2, 3, 4],
+        );
+        assert_eq!(model.accessor_bytes(0), Some(&[1u8][..]));
+        model.document.buffer_views[0].buffer = 1;
+        assert_eq!(model.accessor_bytes(0), None);
+    }
+
+    #[test]
+    fn truncated_index_accessors_return_none_instead_of_partial_data() {
+        let model = single_accessor_model(
+            accessor(ComponentType::UnsignedShort, AccessorType::Scalar, 3, 0),
+            vec![0, 0, 1, 0], // only two of the three u16 elements
+        );
+        assert_eq!(model.accessor_u32(0), None);
+        assert_eq!(model.accessor_joints(0), None);
+    }
+
+    #[test]
+    fn error_messages_truncate_hostile_names() {
+        let version = format!("1.{}", "9".repeat(10_000));
+        let json = format!(r#"{{"asset":{{"version":"{version}"}}}}"#);
+        let err = load_gltf_from_bytes(&json, Vec::new()).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("glTF version"), "{message}");
+        assert!(message.len() < 200, "error message leaked {} bytes", message.len());
     }
 }

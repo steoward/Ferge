@@ -50,6 +50,10 @@ pub enum GlbError {
     LengthMismatch { declared: u32, actual: usize },
     TruncatedChunk { at: usize, need: usize, have: usize },
     UnknownChunkType(u32),
+    /// No chunk of the requested type exists (e.g. no JSON chunk).
+    MissingChunk(u32),
+    /// The JSON chunk is not valid UTF-8.
+    InvalidJsonUtf8,
 }
 
 impl std::fmt::Display for GlbError {
@@ -73,6 +77,10 @@ impl std::fmt::Display for GlbError {
             GlbError::UnknownChunkType(t) => {
                 write!(f, "unknown GLB chunk type 0x{:08X}", t)
             }
+            GlbError::MissingChunk(t) => {
+                write!(f, "GLB has no chunk of type 0x{:08X}", t)
+            }
+            GlbError::InvalidJsonUtf8 => write!(f, "GLB JSON chunk is not valid UTF-8"),
         }
     }
 }
@@ -80,7 +88,8 @@ impl std::fmt::Display for GlbError {
 impl std::error::Error for GlbError {}
 
 fn read_u32_le(bytes: &[u8], at: usize) -> Option<u32> {
-    let slice = bytes.get(at..at + 4)?;
+    let end = at.checked_add(4)?;
+    let slice = bytes.get(at..end)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
@@ -104,8 +113,12 @@ pub fn read_glb_chunks(bytes: &[u8]) -> Result<(GlbHeader, Vec<GlbChunk>), GlbEr
         return Err(GlbError::UnsupportedVersion(version));
     }
 
+    // The header's length is the total size of the container: it is the
+    // authoritative bound, so trailing bytes are rejected instead of being
+    // parsed as extra chunks.
     let length = read_u32_le(bytes, 8).ok_or(GlbError::TooShort)?;
-    if length as usize > bytes.len() {
+    let declared_len = length as usize;
+    if declared_len != bytes.len() {
         return Err(GlbError::LengthMismatch {
             declared: length,
             actual: bytes.len(),
@@ -115,29 +128,41 @@ pub fn read_glb_chunks(bytes: &[u8]) -> Result<(GlbHeader, Vec<GlbChunk>), GlbEr
     let mut chunks = Vec::new();
     let mut cursor = 12usize;
 
-    while cursor < bytes.len() {
+    while cursor < declared_len {
         let declared = read_u32_le(bytes, cursor).ok_or(GlbError::TruncatedChunk {
             at: cursor,
             need: 4,
-            have: bytes.len() - cursor,
+            have: declared_len - cursor,
         })?;
-        let chunk_type = read_u32_le(bytes, cursor + 4).ok_or(GlbError::TruncatedChunk {
-            at: cursor + 4,
+        let type_at = cursor.checked_add(4).ok_or(GlbError::TruncatedChunk {
+            at: cursor,
+            need: 8,
+            have: declared_len - cursor,
+        })?;
+        let chunk_type = read_u32_le(bytes, type_at).ok_or(GlbError::TruncatedChunk {
+            at: type_at,
             need: 4,
-            have: bytes.len() - cursor - 4,
+            have: declared_len.saturating_sub(type_at),
         })?;
 
         if chunk_type != CHUNK_TYPE_JSON && chunk_type != CHUNK_TYPE_BIN {
             return Err(GlbError::UnknownChunkType(chunk_type));
         }
 
-        let payload_offset = cursor + 8;
+        let payload_offset = type_at + 4;
         let payload_length = declared as usize;
-        if payload_offset + payload_length > bytes.len() {
+        let payload_end = payload_offset
+            .checked_add(payload_length)
+            .ok_or(GlbError::TruncatedChunk {
+                at: payload_offset,
+                need: payload_length,
+                have: declared_len.saturating_sub(payload_offset),
+            })?;
+        if payload_end > declared_len {
             return Err(GlbError::TruncatedChunk {
                 at: payload_offset,
                 need: payload_length,
-                have: bytes.len() - payload_offset,
+                have: declared_len - payload_offset,
             });
         }
 
@@ -147,44 +172,163 @@ pub fn read_glb_chunks(bytes: &[u8]) -> Result<(GlbHeader, Vec<GlbChunk>), GlbEr
             length: payload_length,
         });
 
-        // Chunks are padded to 4-byte alignment; skip any padding.
-        let padded = 8 + pad4(payload_length);
-        cursor += padded;
+        // Chunks are padded to 4-byte alignment; skip any padding. The
+        // cursor always advances by at least the 8-byte chunk header, so the
+        // loop terminates.
+        let padded = pad4_checked(payload_length).ok_or(GlbError::TruncatedChunk {
+            at: payload_offset,
+            need: payload_length,
+            have: declared_len.saturating_sub(payload_offset),
+        })?;
+        cursor = payload_offset
+            .checked_add(padded)
+            .ok_or(GlbError::TruncatedChunk {
+                at: payload_offset,
+                need: padded,
+                have: declared_len.saturating_sub(payload_offset),
+            })?;
     }
 
     Ok((GlbHeader { magic, version, length }, chunks))
 }
 
 /// Rounds `n` up to the next multiple of four.
+///
+/// Saturates at the top of `usize` instead of overflowing.
 pub fn pad4(n: usize) -> usize {
-    (n + 3) & !3
+    n.saturating_add(3) & !3
+}
+
+fn pad4_checked(n: usize) -> Option<usize> {
+    Some(n.checked_add(3)? & !3)
 }
 
 /// Extracts the JSON payload as a string.
 pub fn json_payload<'a>(bytes: &'a [u8], chunks: &[GlbChunk]) -> Result<&'a str, GlbError> {
-    for chunk in chunks {
-        if chunk.chunk_type == CHUNK_TYPE_JSON {
-            let slice = bytes
-                .get(chunk.offset..chunk.offset + chunk.length)
-                .ok_or(GlbError::TruncatedChunk {
-                    at: chunk.offset,
-                    need: chunk.length,
-                    have: bytes.len().saturating_sub(chunk.offset),
-                })?;
-            return std::str::from_utf8(slice).map_err(|_| GlbError::UnknownChunkType(CHUNK_TYPE_JSON));
-        }
-    }
-    Err(GlbError::UnknownChunkType(CHUNK_TYPE_JSON))
+    let chunk = chunks
+        .iter()
+        .find(|chunk| chunk.chunk_type == CHUNK_TYPE_JSON)
+        .ok_or(GlbError::MissingChunk(CHUNK_TYPE_JSON))?;
+    let end = chunk
+        .offset
+        .checked_add(chunk.length)
+        .ok_or(GlbError::TruncatedChunk {
+            at: chunk.offset,
+            need: chunk.length,
+            have: bytes.len().saturating_sub(chunk.offset),
+        })?;
+    let slice = bytes
+        .get(chunk.offset..end)
+        .ok_or(GlbError::TruncatedChunk {
+            at: chunk.offset,
+            need: chunk.length,
+            have: bytes.len().saturating_sub(chunk.offset),
+        })?;
+    std::str::from_utf8(slice).map_err(|_| GlbError::InvalidJsonUtf8)
 }
 
 /// Extracts the binary payload.
 pub fn bin_payload<'a>(bytes: &'a [u8], chunks: &[GlbChunk]) -> &'a [u8] {
     for chunk in chunks {
         if chunk.chunk_type == CHUNK_TYPE_BIN {
-            if let Some(slice) = bytes.get(chunk.offset..chunk.offset + chunk.length) {
-                return slice;
+            if let Some(end) = chunk.offset.checked_add(chunk.length) {
+                if let Some(slice) = bytes.get(chunk.offset..end) {
+                    return slice;
+                }
             }
         }
     }
     &[]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a GLB from `(chunk type, payload)` pairs, padding each payload
+    /// to four bytes and writing the exact total length into the header.
+    fn build(chunks: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (chunk_type, payload) in chunks {
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(&chunk_type.to_le_bytes());
+            body.extend_from_slice(payload);
+            body.extend(std::iter::repeat_n(
+                0u8,
+                pad4(payload.len()) - payload.len(),
+            ));
+        }
+        let total = 12 + body.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn the_declared_length_is_the_authoritative_bound() {
+        // A second chunk exists on disk but lies past the declared length:
+        // it must not be parsed as part of the container.
+        let bytes = build(&[
+            (CHUNK_TYPE_JSON, b"{}"),
+            (CHUNK_TYPE_BIN, &[1, 2, 3, 4]),
+        ]);
+        let json_chunk_end = 12 + 8 + 4;
+        let mut truncated = bytes.clone();
+        truncated[8..12].copy_from_slice(&(json_chunk_end as u32).to_le_bytes());
+        assert_eq!(
+            read_glb_chunks(&truncated),
+            Err(GlbError::LengthMismatch {
+                declared: json_chunk_end as u32,
+                actual: bytes.len()
+            })
+        );
+    }
+
+    #[test]
+    fn chunk_payload_beyond_the_file_is_a_typed_truncation() {
+        let mut bytes = build(&[(CHUNK_TYPE_JSON, b"{}")]);
+        bytes[12..16].copy_from_slice(&16u32.to_le_bytes());
+        assert!(matches!(
+            read_glb_chunks(&bytes),
+            Err(GlbError::TruncatedChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_length_chunks_terminate() {
+        let bytes = build(&[(CHUNK_TYPE_JSON, b""), (CHUNK_TYPE_BIN, b"")]);
+        let (_, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(chunks.len(), 2);
+    }
+
+    #[test]
+    fn invalid_json_utf8_is_reported_distinctly() {
+        let bytes = build(&[(CHUNK_TYPE_JSON, &[0xFF, 0xFE])]);
+        let (_, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(json_payload(&bytes, &chunks), Err(GlbError::InvalidJsonUtf8));
+    }
+
+    #[test]
+    fn missing_json_chunk_is_reported_as_missing() {
+        let bytes = build(&[(CHUNK_TYPE_BIN, &[1, 2, 3, 4])]);
+        let (_, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(
+            json_payload(&bytes, &chunks),
+            Err(GlbError::MissingChunk(CHUNK_TYPE_JSON))
+        );
+    }
+
+    #[test]
+    fn padding_rounds_up_without_overflowing() {
+        assert_eq!(pad4(0), 0);
+        assert_eq!(pad4(1), 4);
+        assert_eq!(pad4(4), 4);
+        assert_eq!(pad4(5), 8);
+        // Must not panic in debug builds.
+        assert_eq!(pad4(usize::MAX), usize::MAX & !3);
+        assert_eq!(pad4_checked(usize::MAX), None);
+    }
 }

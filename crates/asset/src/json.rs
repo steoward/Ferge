@@ -91,12 +91,27 @@ impl JsonValue {
         self.as_f64().map(|n| n as f32)
     }
 
+    /// Non-negative integral value as `usize`.
+    ///
+    /// Rejects NaN, infinities, negatives, fractions and values that would
+    /// saturate the cast: a hostile document must not turn `1e300` into
+    /// `usize::MAX` and drive an unchecked multiply downstream.
     pub fn as_usize(&self) -> Option<usize> {
-        self.as_f64().map(|n| n as usize)
+        let n = self.as_f64()?;
+        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n >= usize::MAX as f64 {
+            return None;
+        }
+        Some(n as usize)
     }
 
+    /// Non-negative integral value as `u32`, with the same strictness as
+    /// [`JsonValue::as_usize`].
     pub fn as_u32(&self) -> Option<u32> {
-        self.as_f64().map(|n| n as u32)
+        let n = self.as_f64()?;
+        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+            return None;
+        }
+        Some(n as u32)
     }
 
     pub fn as_bool(&self) -> Option<bool> {
@@ -140,13 +155,21 @@ impl JsonValue {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
+
+/// Maximum container nesting the recursive-descent parser accepts.
+///
+/// glTF and the engine's UI documents nest a handful of levels; the limit
+/// exists so a crafted `[[[[...` document cannot overflow the stack.
+const MAX_DEPTH: usize = 256;
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -173,6 +196,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonValue, JsonError> {
+        if self.depth >= MAX_DEPTH {
+            return self.err("JSON nesting is too deep");
+        }
+        self.depth += 1;
+        let value = self.parse_value_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_value_inner(&mut self) -> Result<JsonValue, JsonError> {
         self.skip_whitespace();
         match self.peek() {
             Some(b'{') => self.parse_object(),
@@ -206,9 +239,18 @@ impl<'a> Parser<'a> {
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| JsonError::new("invalid UTF-8 in number", start))?;
-        text.parse::<f64>()
-            .map(JsonValue::Number)
-            .map_err(|_| JsonError::new(format!("invalid number '{}'", text), start))
+        let value: f64 = text
+            .parse()
+            .map_err(|_| JsonError::new(format!("invalid number '{}'", preview(text)), start))?;
+        // JSON has no infinity literal, but an overflowing exponent parses to
+        // one; carrying it into the document would poison every consumer.
+        if !value.is_finite() {
+            return Err(JsonError::new(
+                format!("number '{}' is out of range", preview(text)),
+                start,
+            ));
+        }
+        Ok(JsonValue::Number(value))
     }
 
     fn parse_string(&mut self) -> Result<String, JsonError> {
@@ -242,19 +284,25 @@ impl<'a> Parser<'a> {
                         self.pos += 4;
                         // Handle surrogate pairs.
                         if (0xD800..0xDC00).contains(&code) {
-                            if self.bytes[self.pos..].starts_with(b"\\u") {
-                                let low_hex = std::str::from_utf8(&self.bytes[self.pos + 2..self.pos + 6])
-                                    .ok()
-                                    .and_then(|s| u32::from_str_radix(s, 16).ok());
-                                if let Some(low) = low_hex {
-                                    self.pos += 6;
-                                    let c = 0x10000
-                                        + ((code - 0xD800) << 10)
-                                        + (low - 0xDC00);
-                                    if let Some(ch) = char::from_u32(c) {
-                                        out.push(ch);
-                                        continue;
-                                    }
+                            // A high surrogate is only valid when immediately
+                            // followed by a low-surrogate escape. Everything is
+                            // range-checked: a truncated `\u12` must not panic,
+                            // and `\u0041` after a high surrogate must not
+                            // underflow the pair math.
+                            let low = self
+                                .bytes
+                                .get(self.pos..self.pos + 2)
+                                .filter(|b| b.starts_with(b"\\u"))
+                                .and_then(|_| self.bytes.get(self.pos + 2..self.pos + 6))
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                                .filter(|low| (0xDC00..0xE000).contains(low));
+                            if let Some(low) = low {
+                                self.pos += 6;
+                                let c = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                if let Some(ch) = char::from_u32(c) {
+                                    out.push(ch);
+                                    continue;
                                 }
                             }
                             out.push('\u{FFFD}');
@@ -345,6 +393,19 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+/// Shortens attacker-controlled text before it is embedded in an error.
+fn preview(text: &str) -> String {
+    const MAX: usize = 32;
+    if text.len() <= MAX {
+        return text.to_string();
+    }
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// Parses a JSON document, rejecting trailing content.
 pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
     let mut parser = Parser::new(input);
@@ -354,4 +415,78 @@ pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
         return Err(JsonError::new("trailing content after JSON value", parser.pos));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_low_surrogate_escape_does_not_panic() {
+        // The buffer ends inside the low-surrogate escape: slicing
+        // `pos + 2 .. pos + 6` used to panic.
+        assert!(parse_json(r#""\uD800\u12""#).is_err());
+        assert!(parse_json(r#""\uD800\u""#).is_err());
+    }
+
+    #[test]
+    fn high_surrogate_followed_by_non_surrogate_does_not_underflow() {
+        // `low - 0xDC00` used to underflow because 0x0041 is not a low
+        // surrogate; the pair must degrade to U+FFFD and keep the text.
+        let v = parse_json(r#""\uD800\u0041""#).unwrap();
+        assert_eq!(v, JsonValue::String("\u{FFFD}A".to_string()));
+        // A valid pair still combines.
+        let v = parse_json(r#""\uD83D\uDE00""#).unwrap();
+        assert_eq!(v, JsonValue::String("😀".to_string()));
+    }
+
+    #[test]
+    fn deep_nesting_is_rejected_instead_of_overflowing_the_stack() {
+        let input = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        let err = parse_json(&input).unwrap_err();
+        assert!(err.message.contains("too deep"), "{}", err);
+
+        // Ordinary documents still parse.
+        assert!(parse_json("[[[[]]]]").is_ok());
+        let nested_object = format!(
+            "{}1{}",
+            "{\"a\":".repeat(64),
+            "}".repeat(64)
+        );
+        assert!(parse_json(&nested_object).is_ok());
+    }
+
+    #[test]
+    fn numeric_casts_reject_hostile_values() {
+        assert_eq!(JsonValue::Number(3.0).as_usize(), Some(3));
+        assert_eq!(JsonValue::Number(-1.0).as_usize(), None);
+        assert_eq!(JsonValue::Number(1.5).as_usize(), None);
+        assert_eq!(JsonValue::Number(f64::NAN).as_usize(), None);
+        assert_eq!(JsonValue::Number(f64::INFINITY).as_usize(), None);
+        assert_eq!(JsonValue::Number(1e300).as_usize(), None);
+
+        assert_eq!(JsonValue::Number(5126.0).as_u32(), Some(5126));
+        assert_eq!(JsonValue::Number(1e300).as_u32(), None);
+        assert_eq!(JsonValue::Number(-2.0).as_u32(), None);
+        assert_eq!(JsonValue::Number(0.5).as_u32(), None);
+        assert_eq!(JsonValue::Bool(true).as_u32(), None);
+    }
+
+    #[test]
+    fn rejects_numbers_that_overflow_f64() {
+        assert!(parse_json("1e999").is_err());
+        assert!(parse_json("-1e999").is_err());
+        assert_eq!(parse_json("1e308").unwrap().as_f64(), Some(1e308));
+    }
+
+    #[test]
+    fn number_error_preview_is_bounded_for_huge_tokens() {
+        let input = format!("{}e", "1".repeat(100_000));
+        let err = parse_json(&input).unwrap_err();
+        assert!(
+            err.message.len() < 100,
+            "error message leaked {} bytes",
+            err.message.len()
+        );
+    }
 }
