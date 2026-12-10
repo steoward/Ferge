@@ -6,16 +6,22 @@
 //!
 //! Rebinding policy ([`ActionMap::rebind`], [`ActionMap::rebind_action`]):
 //! - A rebind is atomic: it either fully applies or leaves the map untouched.
-//! - Moving an action onto a key held by the *same* action de-duplicates.
+//! - Moving an action onto a key held by the *same* action de-duplicates and
+//!   removes *every* duplicate of the action on the old key.
 //! - Moving an action onto a key held by a *different* action is refused with
 //!   [`RebindError::Conflict`]; the caller shows the message and can rebind
 //!   the other action first if the swap is intended.
 //! - The map's own multi-action/multi-key capability stays available through
 //!   [`ActionMap::bind`]; only the rebind helpers enforce one action per key.
+//! - When an action is not bound to the old key, `rebind` still creates a plain
+//!   binding on the new key (it grows the action's key set instead of failing).
 //!
 //! Name-based overrides ([`ActionMap::apply_overrides`]) are the persisted
 //! form (`bind.<action>=<key>`): unknown action or key names are reported and
-//! skipped, and the last valid override for an action wins.
+//! skipped, and the last valid override for an action wins (custom ids are
+//! compared canonically, so `custom:7` and `custom:07` are the same action).
+//! Both helpers keep the modifiers, dead zone and device restriction of the
+//! binding they replace; only the key changes.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -495,7 +501,9 @@ impl ActionMap {
     /// Every action with at least one key, sorted by action name, with each
     /// key list sorted by key code and de-duplicated.
     ///
-    /// This is the stable shape used by the settings UI and persistence.
+    /// This is the stable shape used by the settings UI and persistence. It
+    /// intentionally collapses modifiers, dead zones and device restrictions:
+    /// two bindings of the same action/key with different shapes appear once.
     pub fn bindings_snapshot(&self) -> Vec<(Action, Vec<Key>)> {
         let mut by_action: HashMap<Action, Vec<Key>> = HashMap::new();
         for binding in self.bindings.values().flatten() {
@@ -542,6 +550,16 @@ impl ActionMap {
         }
         if self.is_bound(action, new_key) {
             let removed = self.take_binding(action, old_key).is_some();
+            // The surviving binding on `new_key` is re-armed so a key that is
+            // still held reports one fresh press instead of staying `Held`.
+            if let Some(bindings) = self.bindings.get_mut(&new_key.key_code()) {
+                for binding in bindings
+                    .iter_mut()
+                    .filter(|binding| binding.action == action)
+                {
+                    binding.fresh = true;
+                }
+            }
             return Ok(if removed {
                 RebindOutcome::Rebound {
                     previous: Some(old_key),
@@ -564,40 +582,77 @@ impl ActionMap {
     /// Replaces every key of `action` with `new_key` (used by the capture UI,
     /// so an action with keyboard and gamepad bindings ends up on one key).
     ///
+    /// The replacement keeps the modifiers, dead zone and device restriction
+    /// of the binding it replaces: the one already on `new_key` when present,
+    /// otherwise the action's first binding. Only the key changes.
+    ///
     /// Refused with [`RebindError::Conflict`] when `new_key` belongs to a
     /// different action; the map is unchanged on error.
     pub fn rebind_action(&mut self, action: Action, new_key: Key) -> Result<(), RebindError> {
         if let Some(conflict) = self.conflicting_action(new_key, action) {
             return Err(RebindError::Conflict { action: conflict });
         }
+        let shape = self.shape_for(action, new_key);
         self.clear_action(action);
-        self.bind(ActionBinding::new(action, new_key));
+        let mut binding = shape.unwrap_or_else(|| ActionBinding::new(action, new_key));
+        binding.action = action;
+        binding.key = new_key;
+        self.bind(binding);
         Ok(())
     }
 
-    /// Removes the single binding of `action` on `key`, returning it.
+    /// Binding whose shape (modifiers/dead zone/device) a collapsed rebind
+    /// keeps: the one on `target` if it exists, else the action's first.
+    fn shape_for(&self, action: Action, target: Key) -> Option<ActionBinding> {
+        self.bindings
+            .get(&target.key_code())
+            .and_then(|bindings| bindings.iter().find(|binding| binding.action == action))
+            .or_else(|| {
+                self.bindings
+                    .values()
+                    .flatten()
+                    .find(|binding| binding.action == action)
+            })
+            .cloned()
+    }
+
+    /// Removes every binding of `action` on `key`, returning the first one.
+    ///
+    /// All duplicates are removed (matching [`ActionMap::unbind_binding`]) so a
+    /// rebind cannot leave a stale copy of the action on the old key. The
+    /// returned binding is the first in insertion order; the others are
+    /// dropped because the rebind helpers keep one binding per action/target.
     fn take_binding(&mut self, action: Action, key: Key) -> Option<ActionBinding> {
         let key_code = key.key_code();
         let bindings = self.bindings.get_mut(&key_code)?;
-        let index = bindings
-            .iter()
-            .position(|binding| binding.action == action)?;
-        let binding = bindings.remove(index);
+        let mut taken = None;
+        let mut index = 0;
+        while index < bindings.len() {
+            if bindings[index].action == action {
+                let binding = bindings.remove(index);
+                taken.get_or_insert(binding);
+            } else {
+                index += 1;
+            }
+        }
         let empty = bindings.is_empty();
         if empty {
             self.bindings.remove(&key_code);
         }
-        Some(binding)
+        taken
     }
 
     /// Applies `(action_name, key_name)` overrides on top of the current map.
     ///
     /// Tolerant by design, matching the settings INI: unknown action or key
     /// names are skipped and reported, and for an action that appears several
-    /// times the last valid entry wins. Each applied override replaces all of
-    /// that action's keys with the single overridden key; other actions keep
-    /// their bindings even if the key ends up shared (the map supports that,
-    /// see the module docs).
+    /// times the last valid entry wins. Entries are keyed by the canonical
+    /// action name, so aliases such as `custom:7` and `custom:07` count as one
+    /// action instead of racing in lexicographic order. Each applied override
+    /// replaces all of that action's keys with the single overridden key,
+    /// keeping the replaced binding's modifiers, dead zone and device
+    /// restriction; other actions keep their bindings even if the key ends up
+    /// shared (the map supports that, see the module docs).
     pub fn apply_overrides<I, A, K>(&mut self, overrides: I) -> OverrideReport
     where
         I: IntoIterator<Item = (A, K)>,
@@ -611,7 +666,9 @@ impl ActionMap {
             let key_name = key_name.as_ref().trim().to_ascii_lowercase();
             match (Action::from_name(&action_name), Key::from_name(&key_name)) {
                 (Some(action), Some(key)) => {
-                    pending.insert(action_name, (action, key));
+                    // Canonical name: `custom:7` and `custom:07` are one
+                    // action, and the last entry in input order wins.
+                    pending.insert(action.name(), (action, key));
                 }
                 (action, key) => {
                     if action.is_none() {
@@ -629,8 +686,12 @@ impl ActionMap {
         report.unknown_keys.dedup();
 
         for (_, (action, key)) in pending {
+            let shape = self.shape_for(action, key);
             self.clear_action(action);
-            self.bind(ActionBinding::new(action, key));
+            let mut binding = shape.unwrap_or_else(|| ActionBinding::new(action, key));
+            binding.action = action;
+            binding.key = key;
+            self.bind(binding);
             report.applied += 1;
         }
         report
@@ -999,5 +1060,85 @@ mod tests {
         let report = restored.apply_overrides(map.binding_overrides(&defaults));
         assert_eq!(report.applied, 2);
         assert_eq!(restored.binding_overrides(&defaults), map.binding_overrides(&defaults));
+    }
+
+    #[test]
+    fn rebind_action_keeps_the_replaced_binding_shape() {
+        let mut map = ActionMap::new();
+        map.bind(
+            ActionBinding::new(Action::Aim, Key::MouseRight)
+                .with_modifiers(Modifiers {
+                    shift: true,
+                    ctrl: false,
+                    alt: false,
+                })
+                .with_dead_zone(0.3)
+                .with_device_id(4),
+        );
+
+        map.rebind_action(Action::Aim, Key::Q).unwrap();
+        let moved = &map.get_bindings(Key::Q.key_code()).unwrap()[0];
+        assert_eq!(moved.action, Action::Aim);
+        assert_eq!(moved.key, Key::Q);
+        assert!(moved.modifiers.shift, "modifiers survive the collapse");
+        assert_eq!(moved.dead_zone, 0.3);
+        assert_eq!(moved.device_id, Some(4));
+    }
+
+    #[test]
+    fn apply_overrides_keeps_the_replaced_binding_shape() {
+        let mut map = ActionMap::new();
+        map.bind(
+            ActionBinding::new(Action::Jump, Key::Space)
+                .with_dead_zone(0.2)
+                .with_device_id(1),
+        );
+
+        map.apply_overrides([("jump", "j")]);
+        let moved = &map.get_bindings(Key::J.key_code()).unwrap()[0];
+        assert_eq!(moved.action, Action::Jump);
+        assert_eq!(moved.dead_zone, 0.2);
+        assert_eq!(moved.device_id, Some(1));
+    }
+
+    #[test]
+    fn custom_action_aliases_are_one_pending_override() {
+        let mut map = ActionMap::new();
+        let report = map.apply_overrides([("custom:7", "k"), ("custom:07", "j")]);
+        assert_eq!(report.applied, 1, "one canonical action, not two");
+        assert_eq!(map.keys_for_action(Action::Custom(7)), vec![Key::J]);
+        assert_eq!(map.binding_count(), 1);
+    }
+
+    #[test]
+    fn rebind_moves_every_duplicate_binding_of_the_action() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Jump, Key::Space).with_dead_zone(0.4));
+
+        let outcome = map.rebind(Action::Jump, Key::Space, Key::J).unwrap();
+        assert_eq!(
+            outcome,
+            RebindOutcome::Rebound {
+                previous: Some(Key::Space)
+            }
+        );
+        assert!(map.get_bindings(Key::Space.key_code()).is_none());
+        assert_eq!(map.keys_for_action(Action::Jump), vec![Key::J]);
+        assert_eq!(map.binding_count(), 1, "no stale duplicate left behind");
+    }
+
+    #[test]
+    fn rebind_dedup_rearms_the_surviving_binding() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Jump, Key::J));
+        let bindings = map.get_bindings_mut(Key::Space.key_code()).unwrap();
+        bindings[0].fresh = false;
+
+        map.rebind(Action::Jump, Key::J, Key::Space).unwrap();
+        let surviving = &map.get_bindings(Key::Space.key_code()).unwrap()[0];
+        assert_eq!(surviving.action, Action::Jump);
+        assert!(surviving.fresh, "the dedup target must report a fresh press");
     }
 }

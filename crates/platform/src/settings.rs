@@ -220,7 +220,11 @@ impl EngineSettings {
             u8::from(self.input.gamepad_vibration)
         );
         // Only overrides are written; the default binding map lives in code.
-        for (action, key) in &self.input.bindings {
+        // Entries that would corrupt the INI are filtered exactly like
+        // `save` does through `sanitized()`, so a direct `to_ini` caller gets
+        // the same guarantee as the disk path. The format stores one key per
+        // action: a multi-key binding set collapses to its persisted entry.
+        for (action, key) in clean_bindings(self.input.bindings.clone()) {
             let _ = writeln!(out, "bind.{action}={key}");
         }
         out
@@ -339,8 +343,11 @@ impl EngineSettings {
                 ("input", key) if key.starts_with("bind.") => {
                     let action = key["bind.".len()..].trim();
                     if !action.is_empty() && !value.is_empty() {
-                        // Duplicates keep the last valid value, like every
-                        // other key in the file.
+                        // Duplicates keep the last non-empty value. Unlike the
+                        // typed settings above, binding names are only
+                        // validated by the input layer, so a later unknown key
+                        // name can shadow an earlier valid one (the input
+                        // layer then falls back to that action's default).
                         settings
                             .input
                             .bindings
@@ -355,11 +362,23 @@ impl EngineSettings {
     }
 }
 
+/// Longest accepted binding override name.
+///
+/// The longest canonical names are `vehicle_steer_right` (action) and
+/// `gamepad_right_shoulder` (key); the cap leaves room for `custom:` ids while
+/// keeping a hand-edited file from smuggling megabyte-long names around.
+const MAX_BINDING_NAME_LEN: usize = 64;
+
 /// Normalizes binding override names and drops entries that would corrupt
-/// the INI (empty names, separators, line breaks).
+/// the INI or the parser: empty names, `=`/`;`/`#`/brackets, control
+/// characters (including line breaks) and oversized names.
 fn clean_bindings(bindings: BTreeMap<String, String>) -> BTreeMap<String, String> {
     let valid = |text: &str| {
-        !text.is_empty() && !text.contains('=') && !text.contains('\n') && !text.contains('\r')
+        !text.is_empty()
+            && text.len() <= MAX_BINDING_NAME_LEN
+            && !text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '=' | ';' | '#' | '[' | ']'))
     };
     bindings
         .into_iter()
@@ -653,5 +672,64 @@ last_slot=0
         let dir = user_data_dir("Ferge");
         assert!(dir.ends_with("Ferge"), "{dir:?}");
         assert!(default_settings_path("Ferge").ends_with("settings.ini"));
+    }
+
+    #[test]
+    fn binding_names_with_comment_or_section_markers_are_dropped() {
+        let mut settings = EngineSettings::default();
+        for (action, key) in [
+            ("jump;comment", "j"),
+            ("reload", "j#comment"),
+            ("sprint", "j[x]"),
+            ("[section]", "j"),
+            ("interact", "a\tb"),
+        ] {
+            settings
+                .input
+                .bindings
+                .insert(action.to_string(), key.to_string());
+        }
+        settings
+            .input
+            .bindings
+            .insert("jump".to_string(), "j".to_string());
+
+        let clean = settings.sanitized();
+        assert_eq!(clean.input.bindings.len(), 1, "{:?}", clean.input.bindings);
+        assert_eq!(clean.input.bindings.get("jump"), Some(&"j".to_string()));
+    }
+
+    #[test]
+    fn oversized_binding_names_are_dropped() {
+        let mut settings = EngineSettings::default();
+        settings.input.bindings.insert(
+            "a".repeat(MAX_BINDING_NAME_LEN + 1),
+            "j".to_string(),
+        );
+        settings.input.bindings.insert(
+            "jump".to_string(),
+            "k".repeat(MAX_BINDING_NAME_LEN + 1),
+        );
+        assert!(settings.sanitized().input.bindings.is_empty());
+    }
+
+    #[test]
+    fn to_ini_sanitizes_binding_entries_directly() {
+        let mut settings = EngineSettings::default();
+        settings
+            .input
+            .bindings
+            .insert("jump".to_string(), "j\n[evil]".to_string());
+        settings
+            .input
+            .bindings
+            .insert("reload".to_string(), "r".to_string());
+
+        let text = settings.to_ini();
+        assert!(!text.contains("evil"), "{text}");
+        assert!(text.contains("bind.reload=r"), "{text}");
+        // The emitted file parses back without inventing a section.
+        let parsed = EngineSettings::from_ini(&text);
+        assert_eq!(parsed.input.bindings.len(), 1);
     }
 }
