@@ -10,6 +10,8 @@ This document provides **empirical benchmark figures** measured directly from **
 
 > **Subject-A figures are illustrative estimates, not measurements.** Ferge figures come from past runs of this repo's benchmark binary on the development machine. There is no in-repo methodology that can instrument GTA5.exe's internal vector-math, pool, ECS, suspension, RPF or RSC7 throughput, so every Subject-A value in the charts and side-by-side tables below — and every ratio derived from it — is an illustrative estimate for architectural context, not a measured head-to-head result or a measured fact about the original engine's internals.
 
+> **Historical-run notice (added at the `8cfc977` docs sync):** the Ferge figures in §1–§5 and §7 are from historical runs — §7 is the dated 2026-12-07 run — and are **not** re-measured at the current HEAD. They predate, among others, the rasterizer rewrite (`48ccce2`), the software post stack (`03aae71`) and the GPU cascade/detail-map work (`556d0ed`, `ca9445e`), and figures conflict between sections (e.g. RPF throughput, rasterizer FPS, streamer headroom). Treat every number below as a historical record of the run that produced it, not as a current measurement; do not quote either side of a conflict as current. No new measurements are claimed here.
+
 ---
 
 ## 🎨 Chart Color & Engine Identity Legend
@@ -128,8 +130,12 @@ All benchmarks were compiled in **Release mode** (`opt-level = 3`, `LTO = true`,
 |:---|:---|:---|:---|
 | **Vec3 Dot + Cross + Normalize** | **285,294,495 ops/sec** | **3.51 ns/op** | 2,000,000 ops in 7.01 ms |
 | **Quaternion Slerp Interpolation**| **36,304,757 ops/sec** | **27.54 ns/op** | 2,000,000 ops in 55.09 ms |
-| **Mat4 Matrix Multiplication** | Instantaneous inlined | **< 1 ns/op** | 1,000,000 ops |
-| **Transform Hierarchy Composition** | Instantaneous inlined | **< 1 ns/op** | 1,000,000 ops |
+
+> **Retracted rows:** earlier versions of this table listed Mat4 multiplication
+> and Transform composition as "< 1 ns/op". Those rows were invalid — the
+> benchmarks were optimized away (see §7.1) — and have been deleted rather
+> than corrected with any invented number. The historical §7 run measured
+> 5.87 ns/op and 18.11 ns/op respectively; those are also historical figures.
 
 > **SIMD Note**: Plain-Old-Data types with 16-byte alignment allow LLVM to emit AVX2/FMA vector instructions with 0 heap touches.
 
@@ -230,11 +236,16 @@ Ferge strictly follows the **OpenMW / ScummVM / OpenRCT2 clean-room paradigm**:
 
 ---
 
-## 7. Latest Verified Release Run (2026-12-07)
+## 7. Historical Release Run (2026-12-07) — not current at HEAD
 
 Command: `cargo run --release --bin benchmark` on Windows x64 with the release
-profile. This is the raw output of the current tree; absolute numbers depend on
-the host and on disk-cache state. For the current test suite run `cargo test --workspace` (the canonical count, with its machine-local caveats, is in README **Tests**).
+profile. This was the raw output of the tree **at that 2026-12-07 run**;
+absolute numbers depend on the host and on disk-cache state. It is retained
+as a historical record only — it predates later rasterizer, post-stack and
+GPU cascade/detail-map changes, so do not quote it as a measurement of the
+current tree. For the current test suite run `cargo test --workspace` (the
+canonical count, 1856 measured at `556d0ed`, with its machine-local caveats,
+is in README **Tests**).
 
 ```text
 Vec3 dot + cross + norm             :     7.43 ms |    269197120 ops/sec |    3.71 ns/op
@@ -306,14 +317,19 @@ matches the software GGX reference (with the same point and spot lights) with a
 **mean absolute error of 0.0065** over 104,402 covered pixels in the
 2026-12-07 run recorded above, so the two paths shaded equivalently in that
 run. The 0.02 tolerance is asserted by the benchmark binary
-(`cargo run --release --bin benchmark gpu`), not by `cargo test`; without a
-GL context that binary prints "unavailable" and returns before asserting. The earlier 0.1076
+(`cargo run --release --bin benchmark gpu`), not by `cargo test`; an explicit
+`benchmark gpu` run **panics** without a GL context
+(`src/bin/benchmark.rs:755-757`) — only the default suite skips the GPU
+suite. The earlier 0.1076
 residual was traced to 8-bit G-buffer attachments clamping world positions and
 quantising normals; position and normal now use RGBA16F, which brings the
 sampled geometry mismatch from 417/418 pixels to 0/418 and the flat-surface
-(interior) MAE to 0.0007. Spot-light shadow maps are implemented in both paths;
-point-light shadows are not. The software rasterizer remains the reference
-implementation.
+(interior) MAE to 0.0007. Spot-light shadow maps are implemented in both paths,
+as are point-light cube shadows for the first casting point light
+(`u_point_shadow_cube` in `crates/render/src/gpu_deferred.rs:315`, cube bound
+as `GL_TEXTURE_CUBE_MAP` at `:1731`, `cast_shadows` at `:876`). The
+software rasterizer remains the reference implementation. (MAE and frame-time
+figures in this paragraph are from the historical runs noted above.)
 
 Deferred pipeline (`benchmark deferred`, `ow-render`, 640x480, 81 objects, 1024²
 shadow map, pure CPU software rendering): shadow **4.2 ms**, geometry **4.6 ms**,

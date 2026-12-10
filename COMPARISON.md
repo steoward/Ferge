@@ -28,9 +28,9 @@ All Subject B figures were measured from the Rust source code.
 | Binary / source size | 54,386,152 bytes (54.4 MB) | Rust source in this repo (no fixed line count stated here; count with `git ls-files '*.rs'`) |
 | Source files | binary (monolithic image) | `.rs` files tracked in git (count varies; see `git ls-files '*.rs'`) |
 | Top-level units | 1 monolithic executable | 14 `ow-*` crates under `crates/`, plus `prologue` and the root `ferge` package |
-| Discovered functions | **93,768** | 680+ public functions |
+| Discovered functions | **93,768** | thousands of public functions (no fixed figure stated; count with `git grep -h "pub fn "`) |
 | Memory blocks / segments | **13** (including dual `.text` regions) | heap + stack (Rust memory safety) |
-| External library deps | **33 DLLs, 445 symbols** | 1 (`parking_lot`) + std |
+| External library deps | **33 DLLs, 445 symbols** | RustCrypto + utility crates: `parking_lot`, `miniz_oxide`, `crossbeam`, `winapi` (Windows), `chacha20poly1305`, `getrandom`, `hkdf`, `sha2`, `x25519-dalek` (+ std; internal `ow-*` crates are path deps, not external) |
 | Test coverage | proprietary internal QA | Run `cargo test --workspace` for the current suite (canonical count in README) |
 | Memory safety | raw C++ pointers, manual heaps | safe Rust (generational handles, zero unsafe API) |
 
@@ -53,12 +53,12 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 | Crowd & Traffic | ambient population generator along road nodes | `ow-world::population` (annulus spawner, road network, vehicle & ped AI) |
 | Vehicle Dynamics | RAGE `handling.dat` 4-wheel raycast simulation | `ow-gameplay::handling` (4-wheel raycast suspension, transmission, Pacejka slip) plus `handling_data` (GTA `handling.dat` parser mapping mass, brake force, steering lock, traction and drive bias) |
 | Skeletal Animation| multi-layer blend trees, 2-bone IK, rigs | `ow-animation` (bone hierarchies, 1D/2D blend trees, 2-bone IK, GPU skinning, humanoid retargeting); the Prologue plays GLB character clips through it with CPU linear-blend skinning, smoothstep cross-fades, layered upper/lower-body masks plus additive aim overlays, and retargets Mixamo clips onto the real GTA `SKEL_*` skeleton recovered from `.yft` |
-| Audio | in-house RAGE audio engine: 3D positional sounds, occlusion, reverb, radio | `ow-audio` (software mixer: multi-voice mixing, resampling, distance rolloff, stereo panning, WAV decoding) + `prologue::audio` streaming `waveOut` backend |
-| Navigation & Pathfinding | navmesh-driven pedestrian/vehicle AI | `ow-world::navigation` (walkable grid, A* with octile heuristic, traversal costs, path smoothing) |
+| Audio | in-house RAGE audio engine: 3D positional sounds, occlusion, reverb, radio | `ow-audio` (software mixer: multi-voice mixing with voice stealing, resampling, distance rolloff, stereo panning, occlusion, reverb zones, buses and a master bus with EQ/compressor/limiter, WAV decoding) + `prologue::audio` streaming `waveOut` backend with a synthesized radio loop |
+| Navigation & Pathfinding | navmesh-driven pedestrian/vehicle AI | `ow-world::navigation` (hierarchical walkable grid, A* with octile heuristic, traversal costs, off-mesh portals, bounded path smoothing) |
 | Asset Pipeline | proprietary `#rsc` / `.ydr` containers | `ow-asset` (RPFv7 streamer, RSC7 / `.ydr` 3D model parser, `.ytd` texture dictionaries decoding BC1/BC2/BC3/BC7 and uncompressed formats, glTF 2.0 / GLB) |
-| Rendering & Output | Direct3D 11 deferred renderer | `ow-render` (software deferred reference plus OpenGL GPU deferred pipeline; the Prologue defaults to GPU deferred and `--forward` selects the forward PBR path; BMP/PPM frame export) |
-| Scripting VM | cooperative fibers running `.ysc` bytecode | `ow-gameplay::script` (cooperative ScriptFiber scheduler with wait conditions) |
-| Networking | session stack, cloud services, `CPacket*` world-state replication | `ow-net` (snapshot/delta replication, reliable sequenced transport, sessions and AEAD boundary) |
+| Rendering & Output | Direct3D 11 deferred renderer | `ow-render` (software deferred reference plus OpenGL GPU deferred pipeline: cascaded directional shadows, spot and point-cube shadows, TAA, per-material detail/wrinkle maps; the Prologue defaults to GPU deferred and `--forward` selects the forward PBR path; BMP/PPM frame export) |
+| Scripting VM | cooperative fibers running `.ysc` bytecode | `ow-gameplay::script` (cooperative ScriptFiber scheduler with wait conditions, plus the `ScriptVm` bytecode VM: call frames, wait opcodes, budgets, snapshots) |
+| Networking | session stack, cloud services, `CPacket*` world-state replication | `ow-net` (snapshot/delta replication, reliable sequenced AIMD transport, sessions with production ChaCha20-Poly1305 AEAD + X25519 and authenticated handshake v2) |
 
 ---
 
@@ -91,19 +91,19 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 
 ### 3.6 Cooperative Script Fibers (Script VM)
 - **Subject A**: RAGE executes gameplay missions and ambient scripts in cooperative fibers (`.ysc`), allowing scripts to sleep for frames or seconds without halting the game loop.
-- **Subject B (`ow-gameplay::script`)**: `ScriptManager` provides lightweight cooperative `ScriptFiber` coroutines that yield execution with `WaitFrames`, `WaitSeconds`, or `WaitUntil` predicate closures, sharing global state flags (`ScriptContext`) across missions and ambient triggers.
+- **Subject B (`ow-gameplay::script`)**: `ScriptManager` provides lightweight cooperative `ScriptFiber` coroutines that yield execution with `WaitFrames`, `WaitSeconds`, or `WaitUntil` predicate closures, sharing global state flags (`ScriptContext`) across missions and ambient triggers. On top of the fibers, `ScriptVm` (`crates/gameplay/src/script.rs`) is a YSC-like bytecode VM with native dispatch, call frames, wait opcodes, execution budgets and snapshot/restore — a synthetic clean-room subset, not real GTA `.ysc` semantics (see ROADMAP Blocked).
 
 ### 3.7 Audio Mixing & Spatialisation
 - **Subject A**: RAGE ships a full audio engine with 3D emitters, distance attenuation, occlusion, reverb zones, streaming radio and per-category buses.
-- **Subject B (`ow-audio` + `prologue::audio`)**: A software mixer pulls registered sounds into interleaved stereo buffers. Voices resample with linear interpolation, loop or stop at their end, and support per-voice volume, pitch, pause/resume and position. Positional voices use inverse-distance rolloff faded to silence at a configurable maximum and constant-power panning from the listener's right vector. `wav` decodes PCM 8/16/24/32 and IEEE float32/64, and the Prologue streams mixed buffers to `winmm` `waveOut`, replacing the previous single-channel `PlaySoundW`. Occlusion, reverb zones and radio streaming remain unimplemented.
+- **Subject B (`ow-audio` + `prologue::audio`)**: A software mixer pulls registered sounds into interleaved stereo buffers. Voices resample with linear interpolation, loop or stop at their end, and support per-voice volume, pitch, pause/resume and position. Positional voices use inverse-distance rolloff faded to silence at a configurable maximum and constant-power panning from the listener's right vector. `wav` decodes PCM 8/16/24/32 and IEEE float32/64, and the Prologue streams mixed buffers to `winmm` `waveOut`, replacing the previous single-channel `PlaySoundW`. Occlusion (per-voice effect), reverb zones and voice stealing are implemented (`crates/audio/src/lib.rs:15-19` exports the master bus, occlusion and reverb-zone types), as is a master bus with 3-band EQ, compressor and limiter; the Prologue synthesizes a looping radio bed and plays it through the mixer (`prologue/src/audio.rs:249,940-949`) rather than streaming external radio assets.
 
 ### 3.8 Navigation & Pathfinding
 - **Subject A**: Navigation meshes baked per region drive pedestrians, police and traffic, with area costs and corridor queries.
-- **Subject B (`ow-world::navigation`)**: A walkable-cell grid with per-cell traversal costs, eight-connected A* using an octile heuristic, diagonal corner-cut rejection, blocked-endpoint snapping, and supercover line-of-sight string pulling that reduces a cell corridor to a short waypoint polyline. It is a cell-layer navmesh, not yet a polygon navmesh with off-mesh links or crowd avoidance.
+- **Subject B (`ow-world::navigation`)**: A walkable-cell grid with per-cell traversal costs, eight-connected A* using an octile heuristic, diagonal corner-cut rejection, blocked-endpoint snapping, hierarchical cluster search for large grids, off-mesh portal links between cells (`NavGrid::add_portal`, `crates/world/src/navigation.rs:17,292`), and supercover line-of-sight string pulling that reduces a cell corridor to a short waypoint polyline. It remains a hierarchical cell-layer navmesh with portals, not a baked polygon navmesh; crowd avoidance lives in the population/traffic layer, not the pathfinder.
 
 ### 3.9 Network Replication
 - **Subject A**: RAGE replicates networked world state through hundreds of per-subsystem `CPacket*` classes (ped, vehicle, weapon, sound, rope, script, water, PTFX, ...), session management and cloud services.
-- **Subject B (`ow-net`)**: A transport-agnostic replication core with quantized entity state, field-masked deltas against a client's acknowledged baseline, deterministic binary encoding (varints + little-endian fields), interest-radius filtering with nearest-first caps, baseline history and bounded packet planning. A reliable sequenced channel on top carries packets over an unreliable link with cumulative + selective ACKs, adaptive RTO, retransmission and duplicate suppression. Session management adds a handshake with session ids, heartbeats/timeouts and a 64-bit replay window, while authenticated frame protection sits behind `Aead`/`KeyExchange` traits: production crypto plugs in from a vetted library rather than being hand-rolled, and the tests use an intentionally insecure implementation to exercise the state machine.
+- **Subject B (`ow-net`)**: A transport-agnostic replication core with quantized entity state, field-masked deltas against a client's acknowledged baseline, deterministic binary encoding (varints + little-endian fields), interest-radius filtering with nearest-first caps, baseline history and bounded packet planning. A reliable sequenced channel on top carries packets over an unreliable link with cumulative + selective ACKs, adaptive RTO, AIMD congestion control (`crates/net/src/transport.rs:10`), retransmission and duplicate suppression. Session management adds a handshake with session ids, heartbeats/timeouts and a 64-bit replay window, and authenticated frame protection sits behind `Aead`/`KeyExchange` traits **with production implementations shipping in-tree**: ChaCha20-Poly1305 AEAD and X25519 key exchange from RustCrypto (`crates/net/src/rustcrypto.rs:28,101`, type aliases `SecureSession`/`SecureSessionTable` in `crates/net/src/secure.rs:31-34`), plus authenticated handshake v2 (transcript binding, identity signatures, CONFIRM bodies, trust policy). No cipher is hand-rolled; an intentionally insecure test AEAD remains only to exercise the state machine.
 
 ---
 
@@ -125,7 +125,7 @@ Run `cargo test --workspace` for the current suite. The canonical count (with it
 
 - **Compiler Status**: Debug and Release builds compile with **0 warnings**.
 - **Linter Status**: `cargo clippy --workspace` passes with **0 warnings**.
-- **Runtime Execution**: `cargo run --bin ferge` executes cleanly with all subsystems active.
+- **Runtime Execution**: `cargo run --bin ferge` runs the root showcase; `cargo run --bin ferge-prologue` runs the playable Prologue mission (bin at `prologue/Cargo.toml:13-15`).
 
 ---
 
