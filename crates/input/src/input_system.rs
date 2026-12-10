@@ -511,25 +511,22 @@ fn device_matches(binding: &ActionBinding, device_id: u32) -> bool {
 }
 
 /// Whether any of `keys` is down on a keyboard, or - when tap latching is
-/// enabled - was tapped this frame or held in the previous snapshot.
+/// enabled - was tapped this frame or is on its synthesized release frame.
 ///
-/// The tap/previous fallbacks keep a modifier chord alive across a sub-frame
+/// The tap fallbacks keep a modifier chord alive across a sub-frame
 /// press+release: at the update after the tap the modifier itself is already
-/// up, but its `pending_tap` (press frame) or synthesized `prev_keys` (release
-/// frame) still prove the chord was pressed. Without latching the check is
-/// exactly the current key state.
+/// up, but its `pending_tap` (press frame) or one-shot `tap_release` (release
+/// frame) still prove the chord was pressed. `tap_release` is armed only for a
+/// released tap, never for a genuinely held key, so a real modifier release
+/// takes effect immediately. Without latching the check is exactly the current
+/// key state.
 fn modifier_held(keyboards: &[Keyboard], keys: &[Key], latch_taps: bool) -> bool {
     keyboards.iter().any(|keyboard| {
         keys.iter().any(|key| {
             let code = key.key_code() as u8;
             keyboard.is_pressed(code)
                 || (latch_taps
-                    && (keyboard.pending_tap(code)
-                        || keyboard
-                            .prev_keys
-                            .get(code as usize)
-                            .copied()
-                            .unwrap_or(false)))
+                    && (keyboard.pending_tap(code) || keyboard.tap_release(code)))
         })
     })
 }
@@ -1021,6 +1018,59 @@ mod tests {
         plain.update();
         assert!(!plain.is_action_pressed(Action::Jump));
         assert!(!plain.is_action_just_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn released_modifier_does_not_complete_a_chord() {
+        let system = system_with_keyboard();
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+            }),
+        );
+        system.set_latch_sub_frame_taps(true);
+
+        press(&system, Key::ControlLeft);
+        system.update();
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        // Ctrl goes up, then Space goes down in the same inter-update window.
+        release(&system, Key::ControlLeft);
+        press(&system, Key::Space);
+        system.update();
+        assert!(
+            !system.is_action_pressed(Action::Jump),
+            "a released modifier must not complete the chord"
+        );
+        assert!(!system.is_action_just_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn held_chord_releases_on_the_modifier_release_frame() {
+        let system = system_with_keyboard();
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+            }),
+        );
+        system.set_latch_sub_frame_taps(true);
+
+        press(&system, Key::ControlLeft);
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+
+        release(&system, Key::ControlLeft);
+        system.update();
+        assert!(
+            system.is_action_just_released(Action::Jump),
+            "the release must appear on the modifier's release frame, not one later"
+        );
+        assert!(!system.is_action_pressed(Action::Jump));
     }
 
     #[test]

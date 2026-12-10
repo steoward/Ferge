@@ -40,6 +40,11 @@ pub struct Keyboard {
     ///
     /// [`InputSystem::set_latch_sub_frame_taps`]: crate::InputSystem::set_latch_sub_frame_taps
     pub(crate) pending_tap: [bool; 256],
+    /// A released tap whose press was synthesized into `prev_keys` by the last
+    /// latching update. Set for exactly one frame, so a modifier can be
+    /// honoured on that synthesized release frame without mistaking a
+    /// genuinely held key for a tap.
+    pub(crate) tap_release: [bool; 256],
 }
 
 impl Keyboard {
@@ -50,6 +55,7 @@ impl Keyboard {
             prev_keys: [false; 256],
             pending_press: [false; 256],
             pending_tap: [false; 256],
+            tap_release: [false; 256],
         }
     }
 
@@ -86,6 +92,15 @@ impl Keyboard {
             .unwrap_or(false)
     }
 
+    /// Whether the last update synthesized this key's press into `prev_keys`
+    /// because of a released tap. True for exactly the following frame.
+    pub(crate) fn tap_release(&self, key: u8) -> bool {
+        self.tap_release
+            .get(key as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub fn update(&mut self) {
         self.update_with_taps(false);
     }
@@ -95,8 +110,11 @@ impl Keyboard {
     /// update reports its release instead of losing the whole tap.
     pub(crate) fn update_with_taps(&mut self, latch_taps: bool) {
         for index in 0..self.keys.len() {
-            self.prev_keys[index] =
-                self.keys[index] || (latch_taps && self.pending_tap[index]);
+            // Only a tap that is already over needs a synthesized press: a key
+            // still held has a real previous state anyway.
+            let synthesized = latch_taps && self.pending_tap[index] && !self.keys[index];
+            self.prev_keys[index] = self.keys[index] || synthesized;
+            self.tap_release[index] = synthesized;
         }
         self.pending_press = [false; 256];
         self.pending_tap = [false; 256];
@@ -121,6 +139,7 @@ impl Keyboard {
         self.keys = [false; 256];
         self.pending_press = [false; 256];
         self.pending_tap = [false; 256];
+        self.tap_release = [false; 256];
     }
 
     pub fn any_pressed(&self) -> bool {
@@ -1048,6 +1067,26 @@ mod tests {
         assert!(gamepad.pending_tap(3));
         gamepad.update();
         assert!(!gamepad.pending_tap(3));
+    }
+
+    #[test]
+    fn tap_release_is_one_shot_and_only_for_released_taps() {
+        let mut keyboard = Keyboard::new(0);
+        keyboard.set_key(4, true);
+        keyboard.set_key(4, false);
+        keyboard.update_with_taps(true);
+        assert!(keyboard.tap_release(4));
+        keyboard.update_with_taps(true);
+        assert!(!keyboard.tap_release(4), "consumed on the release frame");
+
+        // A key that stays held has a real previous state, no synthetic release.
+        let mut held = Keyboard::new(0);
+        held.set_key(5, true);
+        held.update_with_taps(true);
+        assert!(!held.tap_release(5));
+        held.set_key(5, false);
+        held.update_with_taps(true);
+        assert!(!held.tap_release(5), "a genuine release is not a tap");
     }
 
     #[test]
