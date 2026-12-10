@@ -134,19 +134,134 @@ impl PedComponentType {
     }
 }
 
-/// Diffuse material of a ped part.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Material maps of a ped part.
+///
+/// `texture` is the diffuse name and stays the only required slot; the
+/// tangent-space and auxiliary maps are optional so a diffuse-only part keeps
+/// working exactly as before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PedMaterial {
     /// Diffuse texture name in the ped's texture dictionary.
     pub texture: String,
+    /// Tangent-space normal map name.
+    pub normal: Option<String>,
+    /// Specular (or packed surface) map name.
+    pub specular: Option<String>,
+    /// Detail-albedo map name.
+    pub detail: Option<String>,
+    /// Wrinkle-normal map name.
+    pub wrinkle: Option<String>,
 }
 
 impl PedMaterial {
-    /// Creates a material bound to `texture`.
+    /// Creates a material bound to `texture` (diffuse) with no other maps.
     pub fn new(texture: impl Into<String>) -> Self {
         Self {
             texture: texture.into(),
+            ..Self::default()
         }
+    }
+
+    /// Binds a tangent-space normal map.
+    pub fn with_normal(mut self, texture: impl Into<String>) -> Self {
+        self.normal = Some(texture.into());
+        self
+    }
+
+    /// Binds a specular (or packed surface) map.
+    pub fn with_specular(mut self, texture: impl Into<String>) -> Self {
+        self.specular = Some(texture.into());
+        self
+    }
+
+    /// Binds a detail-albedo map.
+    pub fn with_detail(mut self, texture: impl Into<String>) -> Self {
+        self.detail = Some(texture.into());
+        self
+    }
+
+    /// Binds a wrinkle-normal map.
+    pub fn with_wrinkle(mut self, texture: impl Into<String>) -> Self {
+        self.wrinkle = Some(texture.into());
+        self
+    }
+
+    /// Texture name bound to `slot`, when the material declares one.
+    ///
+    /// The diffuse slot is absent when [`PedMaterial::texture`] is empty.
+    pub fn map(&self, slot: PedTextureMap) -> Option<&str> {
+        match slot {
+            PedTextureMap::Diffuse => (!self.texture.is_empty()).then_some(self.texture.as_str()),
+            PedTextureMap::Normal => self.normal.as_deref(),
+            PedTextureMap::Specular => self.specular.as_deref(),
+            PedTextureMap::Detail => self.detail.as_deref(),
+            PedTextureMap::Wrinkle => self.wrinkle.as_deref(),
+        }
+    }
+
+    /// Binds (`Some`) or clears (`None`) the texture of `slot`.
+    pub fn set_map(&mut self, slot: PedTextureMap, texture: Option<String>) {
+        match slot {
+            PedTextureMap::Diffuse => self.texture = texture.unwrap_or_default(),
+            PedTextureMap::Normal => self.normal = texture,
+            PedTextureMap::Specular => self.specular = texture,
+            PedTextureMap::Detail => self.detail = texture,
+            PedTextureMap::Wrinkle => self.wrinkle = texture,
+        }
+    }
+}
+
+/// Material map slot of a ped part, in GPU binding order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PedTextureMap {
+    Diffuse,
+    Normal,
+    Specular,
+    Detail,
+    Wrinkle,
+}
+
+impl PedTextureMap {
+    /// Every map slot, in GPU binding order.
+    pub const ALL: [PedTextureMap; 5] = [
+        PedTextureMap::Diffuse,
+        PedTextureMap::Normal,
+        PedTextureMap::Specular,
+        PedTextureMap::Detail,
+        PedTextureMap::Wrinkle,
+    ];
+
+    /// Classifies a ped texture name into its material slot.
+    ///
+    /// Understands the GTA naming conventions: explicit wrinkle maps
+    /// (`head_wrinkle_*`), detail sampler names (`*_detail*`, `DetailSampler`),
+    /// and the `_n` / `_s` / `_d` suffixes with their long forms
+    /// (`normal`, `bump`, `spec`, `diffuse`). Unknown names return `None` so a
+    /// texture is never bound to the wrong slot.
+    pub fn from_texture_name(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        // Wrinkle maps are named explicitly.
+        if name.contains("wrinkle") {
+            return Some(PedTextureMap::Wrinkle);
+        }
+        // Detail maps come from the detail sampler (`*_detail*`, `DetailSampler`).
+        if name.contains("detail") {
+            return Some(PedTextureMap::Detail);
+        }
+        let suffix = |tag: &str| name.rsplit('_').next() == Some(tag);
+        if name.contains("normal") || name.contains("bump") || suffix("n") {
+            return Some(PedTextureMap::Normal);
+        }
+        if name.contains("spec") || suffix("s") {
+            return Some(PedTextureMap::Specular);
+        }
+        if name.contains("diffuse") || name.contains("diff") || suffix("d") {
+            return Some(PedTextureMap::Diffuse);
+        }
+        None
     }
 }
 
@@ -168,6 +283,15 @@ pub struct PedMaterialBinding {
     pub drawable: String,
     /// Diffuse texture name.
     pub texture: String,
+    /// Normal map texture name, when the part declares one.
+    pub normal: Option<String>,
+    /// Specular (or packed surface) map texture name, when the part declares
+    /// one.
+    pub specular: Option<String>,
+    /// Detail-albedo map texture name, when the part declares one.
+    pub detail: Option<String>,
+    /// Wrinkle-normal map texture name, when the part declares one.
+    pub wrinkle: Option<String>,
     /// UV sub-rectangle of the part in the composite atlas.
     pub uv_rect: [f32; 4],
     /// First index written for this slot into the assembled index buffer.
@@ -183,6 +307,19 @@ pub struct PedMaterialBinding {
     pub dropped_triangles: u32,
     /// Whether the geometry was provided or generated.
     pub source: PedPartSource,
+}
+
+impl PedMaterialBinding {
+    /// Texture name bound to `slot`, when the part declares one.
+    pub fn map(&self, slot: PedTextureMap) -> Option<&str> {
+        match slot {
+            PedTextureMap::Diffuse => (!self.texture.is_empty()).then_some(self.texture.as_str()),
+            PedTextureMap::Normal => self.normal.as_deref(),
+            PedTextureMap::Specular => self.specular.as_deref(),
+            PedTextureMap::Detail => self.detail.as_deref(),
+            PedTextureMap::Wrinkle => self.wrinkle.as_deref(),
+        }
+    }
 }
 
 /// One loose ped component mesh.
@@ -519,6 +656,10 @@ impl PedAssembler {
                     comp_type,
                     drawable: format!("{}_fallback", comp_type.component_name()),
                     texture,
+                    normal: None,
+                    specular: None,
+                    detail: None,
+                    wrinkle: None,
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
                     first_index: u32::try_from(indices.len()).unwrap_or(u32::MAX),
                     index_count: 0,
@@ -646,10 +787,15 @@ fn append_part(
     }
     let dropped_triangles =
         u32::try_from(part.indices.len() / 3 - kept.len()).unwrap_or(u32::MAX);
+    let material = part.material.as_ref();
     let binding = |index_count| PedMaterialBinding {
         comp_type: part.comp_type,
         drawable: part.name.clone(),
         texture: part.texture().to_string(),
+        normal: material.and_then(|material| material.normal.clone()),
+        specular: material.and_then(|material| material.specular.clone()),
+        detail: material.and_then(|material| material.detail.clone()),
+        wrinkle: material.and_then(|material| material.wrinkle.clone()),
         uv_rect,
         first_index,
         index_count,
@@ -1126,6 +1272,102 @@ mod tests {
         let assembled = assembler.assemble_complete();
         let binding = assembled.material_for(PedComponentType::Upper).unwrap();
         assert_eq!(binding.texture, "custom_uppr_texture");
+    }
+
+    #[test]
+    fn ped_material_round_trips_every_map_slot() {
+        let material = PedMaterial::new("head_diff")
+            .with_normal("head_n")
+            .with_specular("head_s")
+            .with_detail("head_detail")
+            .with_wrinkle("head_wrinkle_000");
+        assert_eq!(material.texture, "head_diff");
+        assert_eq!(material.normal.as_deref(), Some("head_n"));
+        assert_eq!(material.specular.as_deref(), Some("head_s"));
+        assert_eq!(material.detail.as_deref(), Some("head_detail"));
+        assert_eq!(material.wrinkle.as_deref(), Some("head_wrinkle_000"));
+        // Cloning preserves every slot.
+        assert_eq!(material.clone(), material);
+
+        // The binding exposes the same slots after assembly.
+        let mut assembler = complete_assembler();
+        assembler.add_part(
+            quad_part(PedComponentType::Head, [0.0, 0.0, 1.0, 1.0]).with_material(material),
+        );
+        let assembled = assembler.assemble_complete();
+        let binding = assembled.material_for(PedComponentType::Head).unwrap();
+        assert_eq!(binding.texture, "head_diff");
+        assert_eq!(binding.normal.as_deref(), Some("head_n"));
+        assert_eq!(binding.specular.as_deref(), Some("head_s"));
+        assert_eq!(binding.detail.as_deref(), Some("head_detail"));
+        assert_eq!(binding.wrinkle.as_deref(), Some("head_wrinkle_000"));
+    }
+
+    #[test]
+    fn ped_texture_names_classify_into_material_slots() {
+        let cases = [
+            ("head_wrinkle_000_a", Some(PedTextureMap::Wrinkle)),
+            ("HEAD_WRINKLE_000", Some(PedTextureMap::Wrinkle)),
+            ("head_n", Some(PedTextureMap::Normal)),
+            ("uppr_normal_000", Some(PedTextureMap::Normal)),
+            ("teef_bump", Some(PedTextureMap::Normal)),
+            ("head_s", Some(PedTextureMap::Specular)),
+            ("uppr_spec_000_a", Some(PedTextureMap::Specular)),
+            ("head_detail", Some(PedTextureMap::Detail)),
+            ("DetailSampler", Some(PedTextureMap::Detail)),
+            ("head_diff_000_a", Some(PedTextureMap::Diffuse)),
+            ("lowr_d", Some(PedTextureMap::Diffuse)),
+            ("unknown_map", None),
+            ("  ", None),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(PedTextureMap::from_texture_name(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn ped_material_maps_round_trip_through_the_slot_enum() {
+        let mut material = PedMaterial::new("head_diff");
+        for slot in PedTextureMap::ALL {
+            assert_eq!(
+                material.map(slot).is_some(),
+                slot == PedTextureMap::Diffuse,
+                "{slot:?} before"
+            );
+        }
+        for (index, slot) in PedTextureMap::ALL.into_iter().enumerate() {
+            let name = format!("map_{index}");
+            material.set_map(slot, Some(name.clone()));
+            assert_eq!(material.map(slot), Some(name.as_str()), "{slot:?}");
+        }
+        material.set_map(PedTextureMap::Wrinkle, None);
+        assert_eq!(material.map(PedTextureMap::Wrinkle), None);
+        // Diffuse is the required slot: clearing it empties the name.
+        material.set_map(PedTextureMap::Diffuse, None);
+        assert_eq!(material.texture, "");
+        assert_eq!(material.map(PedTextureMap::Diffuse), None);
+    }
+
+    #[test]
+    fn ped_material_defaults_to_diffuse_only() {
+        let material = PedMaterial::new("only_diffuse");
+        assert_eq!(material, PedMaterial {
+            texture: "only_diffuse".to_string(),
+            ..PedMaterial::default()
+        });
+        assert_eq!(material.normal, None);
+        assert_eq!(material.specular, None);
+        assert_eq!(material.detail, None);
+        assert_eq!(material.wrinkle, None);
+
+        // Fallback bindings carry no auxiliary maps.
+        let assembled = complete_assembler().assemble_complete();
+        let binding = assembled.material_for(PedComponentType::Head).unwrap();
+        assert_eq!(binding.texture, PedComponentType::Head.default_texture());
+        assert_eq!(binding.normal, None);
+        assert_eq!(binding.specular, None);
+        assert_eq!(binding.detail, None);
+        assert_eq!(binding.wrinkle, None);
     }
 
     #[test]

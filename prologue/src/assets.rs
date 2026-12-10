@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use ow_asset::async_streamer::{AsyncStreamer, ReadPriority, ReadRequest};
 use ow_asset::gta::GtaVehicleModel;
+use ow_asset::ped_assembler::PedTextureMap;
 use ow_asset::rage::{RageDrawableDictionary, RageImage, RageTextureDictionary};
 use ow_asset::{load_glb, TextureRgba};
 use ow_animation::BoneMapping;
@@ -74,29 +75,85 @@ pub struct TextureAsset {
     pub source: Option<String>,
 }
 
-/// Material maps of one ped component: diffuse, normal and specular.
+/// Material maps of one ped component: diffuse, normal, specular, detail and
+/// wrinkle.
 #[derive(Default)]
 pub struct GtaMaterial {
     pub diffuse: Option<TextureAsset>,
     pub normal: Option<TextureAsset>,
     pub specular: Option<TextureAsset>,
+    pub detail: Option<TextureAsset>,
+    pub wrinkle: Option<TextureAsset>,
 }
 
 impl GtaMaterial {
+    /// Mutable map for `slot`.
+    fn map_mut(&mut self, slot: PedTextureMap) -> &mut Option<TextureAsset> {
+        match slot {
+            PedTextureMap::Diffuse => &mut self.diffuse,
+            PedTextureMap::Normal => &mut self.normal,
+            PedTextureMap::Specular => &mut self.specular,
+            PedTextureMap::Detail => &mut self.detail,
+            PedTextureMap::Wrinkle => &mut self.wrinkle,
+        }
+    }
+
+    /// Stores `asset` in `slot`.
+    ///
+    /// An existing diffuse map is kept (the sibling `<prefix>_diff*.ytd` is
+    /// the primary source), and GTA's specular map is converted to the engine
+    /// surface convention (`r` = roughness, `g` = metallic, `b` = specular
+    /// mask) on the way in.
+    pub fn set_map(&mut self, slot: PedTextureMap, mut asset: TextureAsset) {
+        match slot {
+            PedTextureMap::Diffuse => {
+                if self.diffuse.is_none() {
+                    self.diffuse = Some(asset);
+                }
+            }
+            PedTextureMap::Normal => self.normal = Some(asset),
+            PedTextureMap::Specular => {
+                for pixel in asset.texture.data.chunks_exact_mut(4) {
+                    let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
+                    pixel[0] = 255 - g;
+                    pixel[1] = b;
+                    pixel[2] = r;
+                    pixel[3] = 255;
+                }
+                self.specular = Some(asset);
+            }
+            PedTextureMap::Detail => self.detail = Some(asset),
+            PedTextureMap::Wrinkle => self.wrinkle = Some(asset),
+        }
+    }
+
+    /// GL texture id bound to `slot` (`0` when absent).
+    pub fn gl_texture(&self, slot: PedTextureMap) -> u32 {
+        match slot {
+            PedTextureMap::Diffuse => &self.diffuse,
+            PedTextureMap::Normal => &self.normal,
+            PedTextureMap::Specular => &self.specular,
+            PedTextureMap::Detail => &self.detail,
+            PedTextureMap::Wrinkle => &self.wrinkle,
+        }
+        .as_ref()
+        .map(|texture| texture.gl_id)
+        .unwrap_or(0)
+    }
+
     fn upload(&mut self) {
-        for texture in [&mut self.diffuse, &mut self.normal, &mut self.specular]
-            .into_iter()
-            .flatten()
-        {
-            texture.gl_id = upload_texture_gl(&texture.texture, true);
+        for slot in PedTextureMap::ALL {
+            if let Some(texture) = self.map_mut(slot) {
+                texture.gl_id = upload_texture_gl(&texture.texture, true);
+            }
         }
     }
 
     fn gl_textures(&self) -> crate::render::MaterialTextures {
         crate::render::MaterialTextures {
-            diffuse: self.diffuse.as_ref().map(|t| t.gl_id).unwrap_or(0),
-            normal: self.normal.as_ref().map(|t| t.gl_id).unwrap_or(0),
-            specular: self.specular.as_ref().map(|t| t.gl_id).unwrap_or(0),
+            diffuse: self.gl_texture(PedTextureMap::Diffuse),
+            normal: self.gl_texture(PedTextureMap::Normal),
+            specular: self.gl_texture(PedTextureMap::Specular),
         }
     }
 }
@@ -530,8 +587,8 @@ impl AssetLibrary {
                 ..GtaMaterial::default()
             };
 
-            // Normal and specular maps are embedded in the drawable's shader
-            // group texture dictionary.
+            // Normal, specular, detail and wrinkle maps are embedded in the
+            // drawable's shader group texture dictionary.
             for drawable in &dictionary.drawables {
                 for texture in &drawable.textures {
                     let name = texture
@@ -539,10 +596,13 @@ impl AssetLibrary {
                         .as_deref()
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    let Some(slot) = PedTextureMap::from_texture_name(&name) else {
+                        continue;
+                    };
                     let Some(rgba) = texture.decode_rgba() else {
                         continue;
                     };
-                    let mut asset = TextureAsset {
+                    let asset = TextureAsset {
                         name: texture
                             .name
                             .clone()
@@ -555,21 +615,7 @@ impl AssetLibrary {
                         gl_id: 0,
                         source: Some(path.display().to_string()),
                     };
-                    if name.contains("normal") {
-                        material.normal = Some(asset);
-                    } else if name.contains("spec") {
-                        // Provisional mapping from GTA's specular map to the
-                        // engine surface convention (r = roughness,
-                        // g = metallic, b = specular mask).
-                        for pixel in asset.texture.data.chunks_exact_mut(4) {
-                            let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
-                            pixel[0] = 255 - g;
-                            pixel[1] = b;
-                            pixel[2] = r;
-                            pixel[3] = 255;
-                        }
-                        material.specular = Some(asset);
-                    }
+                    material.set_map(slot, asset);
                 }
             }
 
@@ -1434,5 +1480,51 @@ mod tests {
             AssetLibrary::water_normal_texture(size, 0.6),
             "generation must be deterministic"
         );
+    }
+
+    fn texture_asset(name: &str, gl_id: u32) -> TextureAsset {
+        TextureAsset {
+            name: name.to_string(),
+            texture: TextureRgba::new(1, 1),
+            gl_id,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn gta_material_exposes_every_map_to_the_gpu_binding() {
+        let mut material = GtaMaterial::default();
+        for (index, slot) in PedTextureMap::ALL.into_iter().enumerate() {
+            assert_eq!(material.gl_texture(slot), 0, "{slot:?} starts absent");
+            material.set_map(slot, texture_asset("map", index as u32 + 1));
+            assert_eq!(material.gl_texture(slot), index as u32 + 1, "{slot:?}");
+        }
+        let textures = material.gl_textures();
+        assert_eq!(textures.diffuse, 1);
+        assert_eq!(textures.normal, 2);
+        assert_eq!(textures.specular, 3);
+        // Detail and wrinkle stay addressable for the deferred upload even
+        // though MaterialTextures only carries three slots today.
+        assert_eq!(material.gl_texture(PedTextureMap::Detail), 4);
+        assert_eq!(material.gl_texture(PedTextureMap::Wrinkle), 5);
+    }
+
+    #[test]
+    fn gta_material_keeps_the_primary_diffuse_and_converts_specular() {
+        let mut material = GtaMaterial::default();
+        material.set_map(PedTextureMap::Diffuse, texture_asset("sibling_diff", 1));
+        material.set_map(PedTextureMap::Diffuse, texture_asset("embedded_diff", 2));
+        assert_eq!(material.gl_texture(PedTextureMap::Diffuse), 1);
+
+        let mut specular = texture_asset("head_s", 0);
+        specular.texture = TextureRgba {
+            width: 1,
+            height: 1,
+            data: vec![10, 20, 30, 0],
+        };
+        material.set_map(PedTextureMap::Specular, specular);
+        let stored = &material.specular.as_ref().unwrap().texture.data;
+        // (r, g, b) -> (255 - g, b, r), opaque.
+        assert_eq!(stored, &[235, 30, 10, 255]);
     }
 }
