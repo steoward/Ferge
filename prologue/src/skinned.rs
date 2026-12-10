@@ -1745,11 +1745,21 @@ fn advance_layer(
 
     let mut pose = update.pose;
     if let Some(from) = playback.fade_from.take() {
-        playback.fade_progress =
-            (playback.fade_progress + dt / fade_duration.max(1.0e-3)).min(1.0);
-        pose = cross_fade(&from, &pose, playback.fade_progress);
-        if playback.fade_progress < 1.0 {
-            playback.fade_from = Some(from);
+        if switched {
+            // On a switch frame the machine still returns the pose of the
+            // state we just left, so fading toward it would first step back
+            // into the abandoned state. Hold the pose already shown for this
+            // frame and start the fade from it on the next one.
+            pose = from;
+            playback.fade_progress = 0.0;
+            playback.fade_from = Some(pose.clone());
+        } else {
+            playback.fade_progress =
+                (playback.fade_progress + dt / fade_duration.max(1.0e-3)).min(1.0);
+            pose = cross_fade(&from, &pose, playback.fade_progress);
+            if playback.fade_progress < 1.0 {
+                playback.fade_from = Some(from);
+            }
         }
     }
     playback.last_pose = Some(pose.clone());
@@ -3253,6 +3263,106 @@ mod tests {
             &mut events,
         );
         assert_eq!(events.len(), 1, "the rebuilt machine must not double-fire");
+    }
+
+    #[test]
+    fn interrupted_fade_does_not_step_toward_the_abandoned_state() {
+        let clips = vec![
+            ramp_clip("aim", 0, Vec3::new(1.0, 0.0, 0.0)),
+            ramp_clip("fire", 0, Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let mut machine = StateMachine::new(&clips, 1);
+        let aim = machine.add_state(MachineState::new("aim", 0));
+        let fire = machine.add_state(MachineState::new("fire", 1));
+        machine.add_transition(
+            Transition::new(aim, fire)
+                .with_duration(LAYER_FADE)
+                .with_condition(Condition::flag("shooting")),
+        );
+        machine.add_transition(
+            Transition::new(fire, aim)
+                .with_duration(LAYER_FADE)
+                .with_condition(Condition::not_flag("shooting")),
+        );
+        machine = machine.with_initial_state(aim);
+
+        let mut playback = LayerPlayback::default();
+        let mut events = Vec::new();
+        let shooting = ParameterSet::from_pairs([("shooting", 1.0)]);
+        let relaxed = ParameterSet::new();
+        let dt = 1.0 / 60.0;
+
+        // Long enough in `aim` to clear the dwell, then mid-fade into `fire`.
+        for _ in 0..(MIN_STATE_DWELL / dt).ceil() as usize {
+            advance_layer(
+                "aim",
+                &mut machine,
+                &clips,
+                &mut playback,
+                LAYER_FADE,
+                dt,
+                &relaxed,
+                &mut events,
+            );
+        }
+        let mut last = 0.0;
+        for _ in 0..6 {
+            last = advance_layer(
+                "aim",
+                &mut machine,
+                &clips,
+                &mut playback,
+                LAYER_FADE,
+                dt,
+                &shooting,
+                &mut events,
+            )
+            .pose
+            .locals[0]
+            .position
+            .x;
+        }
+
+        // Flip back mid-fade: the first frame must hold, not step toward the
+        // fire pose it is abandoning.
+        let flipped = advance_layer(
+            "aim",
+            &mut machine,
+            &clips,
+            &mut playback,
+            LAYER_FADE,
+            dt,
+            &relaxed,
+            &mut events,
+        )
+        .pose
+        .locals[0]
+        .position
+        .x;
+        assert!(
+            (flipped - last).abs() <= 1.0e-6,
+            "interrupted fade stepped away from the shown pose: {last} -> {flipped}"
+        );
+
+        // The fade then resumes toward the aim state instead of reversing.
+        let next = advance_layer(
+            "aim",
+            &mut machine,
+            &clips,
+            &mut playback,
+            LAYER_FADE,
+            dt,
+            &relaxed,
+            &mut events,
+        )
+        .pose
+        .locals[0]
+        .position
+        .x;
+        assert!(
+            next <= flipped + 1.0e-6,
+            "the fade should head back toward aim: {flipped} -> {next}"
+        );
     }
 
     #[test]
