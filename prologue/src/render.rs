@@ -126,6 +126,17 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Tangent perpendicular to `normal`, preferring world +X.
+///
+/// Used to build a right-handed orthonormal frame for the water normal map.
+fn tangent_for(normal: Vec3) -> Vec3 {
+    let mut tangent = Vec3::RIGHT - normal * normal.dot(&Vec3::RIGHT);
+    if tangent.length_squared() < 1e-4 {
+        tangent = Vec3::FORWARD - normal * normal.dot(&Vec3::FORWARD);
+    }
+    tangent.normalize()
+}
+
 /// One water grid vertex before animation.
 #[derive(Clone, Copy, Debug)]
 struct WaterVertexBase {
@@ -135,8 +146,12 @@ struct WaterVertexBase {
     terrain: f32,
     /// Modelled river bed: the terrain incised by the channel.
     bed: f32,
-    /// Horizontal distance in metres to the nearest shore (basin edge,
-    /// terrain above the waterline, or an obstacle footprint).
+    /// Horizontal distance in metres to the basin rectangle edge. Drives the
+    /// alpha fade only: fading at a real geometry shore would erase the foam
+    /// exactly where the opaque geometry already occludes the plane.
+    basin_inset: f32,
+    /// Horizontal distance in metres to the nearest shore (terrain above the
+    /// waterline or an obstacle footprint). Drives the foam band.
     shore_inset: f32,
     /// Extra foam from geometry crossing the surface.
     splat_foam: f32,
@@ -162,14 +177,50 @@ fn water_alpha(depth: f32, foam: f32) -> f32 {
 
 /// Final colour and opacity for one shaded vertex. The foam tint is blended
 /// continuously across the waterline instead of stepping with the shore zone.
-fn water_surface_color(shade: &WaterShade, shore_inset: f32) -> (Vec3, f32) {
+///
+/// `basin_inset` (distance to the artificial basin edge) drives the alpha fade;
+/// the foam weight already comes from the real shore field in `shade`.
+fn water_surface_color(shade: &WaterShade, basin_inset: f32) -> (Vec3, f32) {
     let beach_mix = 1.0 - smoothstep(-0.6, 0.6, shade.shore_distance);
     let foam_color = WATER_FOAM.lerp(&WATER_FOAM_BEACH, beach_mix);
     let color = WATER_SHALLOW
         .lerp(&WATER_DEEP, shade.depth)
         .lerp(&foam_color, shade.foam);
-    let edge_fade = smoothstep(0.0, WATER_EDGE_FADE, shore_inset);
+    let edge_fade = smoothstep(0.0, WATER_EDGE_FADE, basin_inset);
     (color, water_alpha(shade.depth, shade.foam) * edge_fade)
+}
+
+/// Whether the terrain march can find a shore: at least one grid vertex must
+/// be above the waterline.
+fn terrain_march_needed(base: &[WaterVertexBase], level: f32) -> bool {
+    base.iter().any(|v| v.terrain > level)
+}
+
+/// Marches from 0 towards `limit` in `step` increments until `dry` reports
+/// land, then bisects the bracketing interval `refine` times.
+///
+/// Returns the first dry distance found (or `limit` when the ray never leaves
+/// the water), so the caller gets the shore distance instead of the coarse
+/// march step it happened to land on.
+fn march_shore(limit: f32, step: f32, refine: u32, mut dry: impl FnMut(f32) -> bool) -> f32 {
+    let mut distance = 0.0;
+    while distance < limit {
+        distance += step;
+        if dry(distance) {
+            let mut wet = distance - step;
+            let mut shore = distance;
+            for _ in 0..refine {
+                let mid = (wet + shore) * 0.5;
+                if dry(mid) {
+                    shore = mid;
+                } else {
+                    wet = mid;
+                }
+            }
+            return shore.min(limit);
+        }
+    }
+    limit
 }
 
 /// Animated water plane.
@@ -203,6 +254,7 @@ impl WaterSurface {
                     z,
                     terrain: 0.0,
                     bed: 0.0,
+                    basin_inset: 0.0,
                     shore_inset: 0.0,
                     splat_foam: 0.0,
                 });
@@ -250,13 +302,14 @@ impl WaterSurface {
     fn sample_bed(&mut self, level: &Level) {
         for v in &mut self.base {
             let terrain = level.terrain_height(v.x, v.z).unwrap_or(self.water.level);
-            let inset = (v.x - self.min.x)
+            let basin_inset = (v.x - self.min.x)
                 .min(self.max.x - v.x)
                 .min(v.z - self.min.y)
                 .min(self.max.y - v.z)
                 .max(0.0);
             v.terrain = terrain;
-            v.bed = terrain - RIVER_CHANNEL_DEPTH * smoothstep(0.0, RIVER_CHANNEL_WIDTH, inset);
+            v.bed = terrain - RIVER_CHANNEL_DEPTH * smoothstep(0.0, RIVER_CHANNEL_WIDTH, basin_inset);
+            v.basin_inset = basin_inset;
             v.shore_inset = 0.0;
             v.splat_foam = 0.0;
         }
@@ -266,35 +319,47 @@ impl WaterSurface {
     ///
     /// The shore is the basin edge, terrain rising above the waterline (the
     /// kerb/promenade on the east side), or a collider that pierces the
-    /// surface. This is the distance foam and the edge fade are measured
-    /// against; the vertical depth is only used for colour absorption.
+    /// surface. Foam is measured against this field; the alpha edge fade uses
+    /// [`WaterVertexBase::basin_inset`] instead.
     fn sample_shore_inset(&mut self, level: &Level) {
         /// Terrain march step, in metres.
         const MARCH_STEP: f32 = 1.0;
+        /// Bisection steps once a march brackets the shoreline: two halvings
+        /// bring the 1 m step down to 0.25 m.
+        const MARCH_REFINE: u32 = 2;
+
+        // A march that can never hit dry terrain is pure work. The heightfield
+        // is interpolated between its samples, and any floor-driven ridge also
+        // has a collider (handled below), so when no grid vertex is above the
+        // waterline the march is skipped entirely.
+        let any_dry = terrain_march_needed(&self.base, self.water.level);
+        let water_level = self.water.level;
 
         for v in &mut self.base {
-            let mut inset = (v.x - self.min.x)
-                .min(self.max.x - v.x)
-                .min(v.z - self.min.y)
-                .min(self.max.y - v.z)
-                .max(0.0);
+            let mut inset = v.basin_inset;
 
-            // Walk outward along the axes until the ground rises out of the
-            // water. A vertex already on dry land has no waterline distance.
-            if v.terrain > self.water.level {
+            // Walk outward until the ground rises out of the water. A vertex
+            // already on dry land has no waterline distance.
+            if v.terrain > water_level {
                 inset = 0.0;
-            } else {
-                for (dx, dz) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                    let mut d = 0.0;
-                    while d < inset {
-                        d += MARCH_STEP;
-                        if level
+            } else if any_dry {
+                for (dx, dz) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    inset = inset.min(march_shore(inset, MARCH_STEP, MARCH_REFINE, |d| {
+                        level
                             .terrain_height(v.x + dx * d, v.z + dz * d)
-                            .is_some_and(|h| h > self.water.level)
-                        {
-                            inset = inset.min(d);
-                            break;
-                        }
+                            .is_some_and(|h| h > water_level)
+                    }));
+                }
+                // Diagonal rays only refine a shore an axis already found:
+                // they correct the up-to-sqrt(2) overestimate at corners.
+                if inset < v.basin_inset {
+                    let inv = std::f32::consts::FRAC_1_SQRT_2;
+                    for (dx, dz) in [(inv, inv), (inv, -inv), (-inv, inv), (-inv, -inv)] {
+                        inset = inset.min(march_shore(inset, MARCH_STEP, MARCH_REFINE, |d| {
+                            level
+                                .terrain_height(v.x + dx * d, v.z + dz * d)
+                                .is_some_and(|h| h > water_level)
+                        }));
                     }
                 }
             }
@@ -340,39 +405,97 @@ impl WaterSurface {
         let cell_x = (self.max.x - self.min.x) / self.cols as f32;
         let cell_z = (self.max.y - self.min.y) / self.rows as f32;
         for batch in &level.batches {
-            for vertex in &batch.mesh.verts {
-                let p = vertex.position;
-                // Only geometry poking up through the surface contributes.
-                if p.y < WATER_LEVEL + 0.01 || p.y > WATER_LEVEL + 0.6 {
+            let verts = &batch.mesh.verts;
+            let indices = &batch.mesh.indices;
+            // Walk triangles, not vertices: a long thin box (rails, ballast)
+            // has its only vertices at the far ends, outside the river, yet
+            // its faces cross the surface along the whole span.
+            for tri in indices.chunks_exact(3) {
+                let (Some(a), Some(b), Some(c)) = (
+                    verts.get(tri[0] as usize),
+                    verts.get(tri[1] as usize),
+                    verts.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                let (a, b, c) = (a.position, b.position, c.position);
+                // All three on one side of the surface: nothing crosses.
+                let (da, db, dc) = (
+                    a.y - WATER_LEVEL,
+                    b.y - WATER_LEVEL,
+                    c.y - WATER_LEVEL,
+                );
+                if da * db > 0.0 && db * dc > 0.0 && da * dc > 0.0 {
                     continue;
                 }
-                if p.x < self.min.x
-                    || p.x > self.max.x
-                    || p.z < self.min.y
-                    || p.z > self.max.y
+                // Fully outside the water rectangle (with the splat margin).
+                if a.x.min(b.x).min(c.x) > self.max.x + SPLAT_RADIUS
+                    || a.x.max(b.x).max(c.x) < self.min.x - SPLAT_RADIUS
+                    || a.z.min(b.z).min(c.z) > self.max.y + SPLAT_RADIUS
+                    || a.z.max(b.z).max(c.z) < self.min.y - SPLAT_RADIUS
                 {
                     continue;
                 }
-                let col_f = (p.x - self.min.x) / cell_x;
-                let row_f = (p.z - self.min.y) / cell_z;
-                let span = SPLAT_RADIUS.max(cell_x).max(cell_z);
-                let col0 = ((col_f - span / cell_x).floor().max(0.0)) as usize;
-                let row0 = ((row_f - span / cell_z).floor().max(0.0)) as usize;
-                let col1 = ((col_f + span / cell_x).ceil() as usize).min(self.cols);
-                let row1 = ((row_f + span / cell_z).ceil() as usize).min(self.rows);
-                for row in row0..=row1 {
-                    for col in col0..=col1 {
-                        let dx = (col as f32 - col_f) * cell_x;
-                        let dz = (row as f32 - row_f) * cell_z;
-                        let distance = (dx * dx + dz * dz).sqrt();
-                        if distance >= SPLAT_RADIUS {
-                            continue;
+                // The contact line of the triangle with the surface plane.
+                let mut segment = [Vec3::ZERO; 2];
+                let mut count = 0;
+                for (p, dp, q, dq) in [(a, da, b, db), (b, db, c, dc), (c, dc, a, da)] {
+                    let point = if dp == 0.0 && dq == 0.0 {
+                        // Edge lying on the surface: splat it whole.
+                        if count < 2 {
+                            segment[count] = p;
+                            count += 1;
                         }
-                        let weight = 1.0 - distance / SPLAT_RADIUS;
-                        let target = &mut self.base[row * (self.cols + 1) + col];
-                        target.splat_foam = target.splat_foam.max(weight);
+                        q
+                    } else if (dp <= 0.0) != (dq <= 0.0) || dp == 0.0 || dq == 0.0 {
+                        p.lerp(&q, dp / (dp - dq))
+                    } else {
+                        continue;
+                    };
+                    if count < 2 {
+                        segment[count] = point;
+                        count += 1;
                     }
                 }
+                if count == 2 {
+                    self.splat_foam_segment(segment[0], segment[1], cell_x, cell_z, SPLAT_RADIUS);
+                }
+            }
+        }
+    }
+
+    /// Adds foam along a surface-contact segment, so long geometry contributes
+    /// continuously instead of only where its vertices happen to fall.
+    fn splat_foam_segment(&mut self, a: Vec3, b: Vec3, cell_x: f32, cell_z: f32, radius: f32) {
+        let (sx, sz) = (b.x - a.x, b.z - a.z);
+        let length_sq = sx * sx + sz * sz;
+        let (lo_x, hi_x) = (a.x.min(b.x) - radius, a.x.max(b.x) + radius);
+        let (lo_z, hi_z) = (a.z.min(b.z) - radius, a.z.max(b.z) + radius);
+        if hi_x < self.min.x || lo_x > self.max.x || hi_z < self.min.y || lo_z > self.max.y {
+            return;
+        }
+        let col0 = (((lo_x - self.min.x) / cell_x).floor().max(0.0) as usize).min(self.cols);
+        let col1 = (((hi_x - self.min.x) / cell_x).ceil().max(0.0) as usize).min(self.cols);
+        let row0 = (((lo_z - self.min.y) / cell_z).floor().max(0.0) as usize).min(self.rows);
+        let row1 = (((hi_z - self.min.y) / cell_z).ceil().max(0.0) as usize).min(self.rows);
+        for row in row0..=row1 {
+            let pz = self.min.y + row as f32 * cell_z;
+            for col in col0..=col1 {
+                let px = self.min.x + col as f32 * cell_x;
+                let t = if length_sq > 1e-8 {
+                    (((px - a.x) * sx + (pz - a.z) * sz) / length_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = px - (a.x + sx * t);
+                let dz = pz - (a.z + sz * t);
+                let distance = (dx * dx + dz * dz).sqrt();
+                if distance >= radius {
+                    continue;
+                }
+                let weight = 1.0 - distance / radius;
+                let target = &mut self.base[row * (self.cols + 1) + col];
+                target.splat_foam = target.splat_foam.max(weight);
             }
         }
     }
@@ -405,19 +528,24 @@ impl WaterSurface {
         let flow = self.water.flow_velocity();
         for base in &self.base {
             let shade = self.shade(base, time);
-            let (color, alpha) = water_surface_color(&shade, base.shore_inset);
+            let (color, alpha) = water_surface_color(&shade, base.basin_inset);
             let uv = Vec2::new(
                 base.x * 0.045 + flow.x * time * 0.02,
                 base.z * 0.045 + flow.z * time * 0.02,
             );
             let pos = Vec3::new(base.x, shade.surface, base.z);
             let normal = self.water.surface_normal(pos, time);
-            self.verts.push(
-                Vertex::new(pos)
-                    .with_normal(normal)
-                    .with_uv(uv)
-                    .with_color(Vec4::new(color.x, color.y, color.z, alpha)),
-            );
+            // Orthonormal, right-handed tangent frame (T x B = N): the shader
+            // builds mat3(T, B, N) without Gram-Schmidt, so handing it the
+            // default RIGHT/FORWARD pair would mirror the normal map in V.
+            let tangent = tangent_for(normal);
+            let mut vertex = Vertex::new(pos)
+                .with_normal(normal)
+                .with_uv(uv)
+                .with_color(Vec4::new(color.x, color.y, color.z, alpha));
+            vertex.tangent = tangent;
+            vertex.bitangent = normal.cross(tangent);
+            self.verts.push(vertex);
         }
     }
 
@@ -542,7 +670,119 @@ pub struct Renderer {
     /// Procedural normal map used by the water pass.
     water_normal_tex: u32,
     /// Seconds of simulated time, advanced once per frame; drives the water.
-    elapsed: f32,
+    ///
+    /// Kept in `f64`: an `f32` clock stops advancing a 1/60 s step after
+    /// about three days of play and freezes the water.
+    elapsed: f64,
+}
+
+/// Period at which the water clock wraps without a visible jump.
+///
+/// At the river's parameters (0.9 wave cycles per second, 0.6 m/s flow along
+/// Z at 0.02 uv per metre) 250 s is exactly 225 wave cycles and 3 tiles of
+/// uv scroll, so both the wave field and the scrolling normal map are
+/// periodic over it.
+const WATER_TIME_WRAP: f64 = 250.0;
+
+/// Advances the simulated water clock and wraps it to [`WATER_TIME_WRAP`].
+fn advance_water_clock(elapsed: &mut f64, dt: f64) {
+    *elapsed = (*elapsed + dt).rem_euclid(WATER_TIME_WRAP);
+}
+
+/// Applies a resize request to the renderer's tracked size.
+///
+/// Returns the size to commit, or `None` when the request is a no-op (same
+/// size or a minimised window). `rebuild` runs only when the deferred targets
+/// must be recreated for the new size; its error is propagated *before* any
+/// size is committed, so the renderer stays consistent and the app retries.
+fn commit_resize(
+    current: (i32, i32),
+    requested: (u32, u32),
+    use_deferred: bool,
+    gpu_size: Option<(u32, u32)>,
+    rebuild: impl FnOnce(u32, u32) -> Result<(), String>,
+) -> Result<Option<(i32, i32)>, String> {
+    let (width, height) = requested;
+    // A minimised window reports 0x0: keep the last real size instead of
+    // rebuilding a 1x1 pipeline that has to be replaced on restore.
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    if current == (width as i32, height as i32) {
+        return Ok(None);
+    }
+    // Only the deferred path owns size-dependent targets; with it disabled
+    // there is nothing to recreate.
+    if use_deferred && gpu_size != Some((width, height)) {
+        rebuild(width, height)?;
+    }
+    Ok(Some((width as i32, height as i32)))
+}
+
+/// Blended overlay passes, in submission order.
+///
+/// Water writes no depth, so additive emissive drawn *before* it would be
+/// painted over by water fragments behind it; emissive therefore follows
+/// water. Particles stay last: most flakes are in front of the surface, and
+/// tinting them with the water blend would be worse than the rare occluded
+/// flake showing through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayPass {
+    Water,
+    Emissive,
+    Particles,
+}
+
+const OVERLAY_ORDER: [OverlayPass; 3] =
+    [OverlayPass::Water, OverlayPass::Emissive, OverlayPass::Particles];
+
+/// Material uniforms a pass must leave neutral for the next pass.
+///
+/// Samplers keep their conventional units (albedo 0, normal 1, specular 2),
+/// so an enabled map flag can never sample another map's texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NeutralMaterial {
+    has_texture: i32,
+    albedo_map: i32,
+    normal_map: i32,
+    specular_map: i32,
+    has_normal_map: i32,
+    has_specular_map: i32,
+    num_point_lights: i32,
+}
+
+const NEUTRAL_MATERIAL: NeutralMaterial = NeutralMaterial {
+    has_texture: 0,
+    albedo_map: 0,
+    normal_map: 1,
+    specular_map: 2,
+    has_normal_map: 0,
+    has_specular_map: 0,
+    num_point_lights: 0,
+};
+
+/// Restores neutral material state on `program`, unbinds the auxiliary
+/// samplers and leaves texture unit 0 active.
+///
+/// Shared by [`Renderer::reset_material_state`] and the tail of
+/// [`draw_textured`] so both leave exactly the same state behind.
+unsafe fn reset_program_material(program: &GlProgram) {
+    let state = NEUTRAL_MATERIAL;
+    program.set_uniform_1i("u_has_texture", state.has_texture);
+    program.set_uniform_1i("u_albedo_map", state.albedo_map);
+    program.set_uniform_1i("u_normal_map", state.normal_map);
+    program.set_uniform_1i("u_specular_map", state.specular_map);
+    program.set_uniform_1i("u_has_normal_map", state.has_normal_map);
+    program.set_uniform_1i("u_has_specular_map", state.has_specular_map);
+    program.set_uniform_1i("u_num_point_lights", state.num_point_lights);
+    program.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
+    program.set_uniform_1f("u_alpha", 1.0);
+    program.set_uniform_1f("u_metallic", 0.0);
+    program.set_uniform_1f("u_roughness", 0.5);
+    program.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+    bind_texture_unit(state.specular_map as u32, 0);
+    bind_texture_unit(state.normal_map as u32, 0);
+    gl::glActiveTexture(gl::GL_TEXTURE0);
 }
 
 impl Renderer {
@@ -574,6 +814,25 @@ impl Renderer {
         let water_normal =
             crate::assets::AssetLibrary::water_normal_texture(128, 0.55);
         let water_normal_tex = crate::assets::upload_texture_gl(&water_normal, true);
+        unsafe {
+            // The tiling normal map is sampled at grazing angles: give it a
+            // mip chain and trilinear minification instead of aliasing with
+            // GL_LINEAR on a 128px texture.
+            gl::glActiveTexture(gl::GL_TEXTURE0);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, water_normal_tex);
+            gl::glTexParameteri(
+                gl::GL_TEXTURE_2D,
+                gl::GL_TEXTURE_MIN_FILTER,
+                gl::GL_LINEAR_MIPMAP_LINEAR as i32,
+            );
+            gl::glGenerateMipmap(gl::GL_TEXTURE_2D);
+            // `upload_texture_gl` sets the pixel-store alignments globally;
+            // restore the GL defaults so later uploads are not packed
+            // differently.
+            gl::glPixelStorei(gl::GL_PACK_ALIGNMENT, 4);
+            gl::glPixelStorei(gl::GL_UNPACK_ALIGNMENT, 4);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, 0);
+        }
 
         let mut r = Self {
             pbr,
@@ -655,37 +914,42 @@ impl Renderer {
 
     /// Resizes the viewport and rebuilds the size-dependent deferred targets.
     ///
-    /// The old pipeline is only replaced once the new one has been created, so
-    /// a failed recreation keeps the working pipeline instead of leaving the
-    /// renderer without one.
-    ///
-    /// `app.rs::present` must call this when the window's client size changes;
-    /// it currently reads `client_size()` for overlays but never resizes the
-    /// renderer, so a resized window still stretches the deferred image.
+    /// The new size is committed only after the deferred pipeline has been
+    /// recreated successfully: a failed recreation keeps the working pipeline
+    /// *and* the old dimensions, so `app::present` sees the mismatch again on
+    /// the next frame and retries instead of leaving the viewport and the
+    /// targets permanently out of sync.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
-        if self.width == width as i32 && self.height == height as i32 {
-            return;
-        }
-        self.width = width as i32;
-        self.height = height as i32;
-        unsafe { gl::glViewport(0, 0, self.width, self.height) };
-
-        // The deferred G-buffer, lighting and post targets are sized when the
-        // pipeline is created, so a window resize must rebuild them; otherwise
-        // the deferred image would be stretched into the new viewport.
-        if self
+        let gpu_size = self
             .gpu_deferred
             .as_ref()
-            .is_some_and(|gpu| gpu.width() == width && gpu.height() == height)
-        {
-            return;
+            .map(|gpu| (gpu.width(), gpu.height()));
+        let mut rebuilt = None;
+        let result = commit_resize(
+            (self.width, self.height),
+            (width, height),
+            self.use_gpu_deferred,
+            gpu_size,
+            |width, height| match GpuDeferred::new(width, height) {
+                // A fresh pipeline starts with TAA off, but `render` re-applies
+                // `self.taa` before every frame, so no restore is needed here.
+                Ok(gpu) => {
+                    rebuilt = Some(gpu);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+        );
+        if let Some(gpu) = rebuilt {
+            self.gpu_deferred = Some(gpu);
         }
-        match GpuDeferred::new(width, height) {
-            // A fresh pipeline starts with TAA off, but `render` re-applies
-            // `self.taa` before every frame, so no restore is needed here.
-            Ok(gpu) => self.gpu_deferred = Some(gpu),
+        match result {
+            Ok(Some((width, height))) => {
+                self.width = width;
+                self.height = height;
+                unsafe { gl::glViewport(0, 0, width, height) };
+            }
+            Ok(None) => {}
             Err(e) => eprintln!(
                 "[RENDER] GPU deferred resize failed, keeping the old pipeline: {e}"
             ),
@@ -762,9 +1026,10 @@ impl Renderer {
         self.triangles = 0;
 
         // The app runs a fixed 60 Hz simulation, so frame count and game time
-        // agree; advancing here keeps the water in step with the mission.
-        self.elapsed += crate::FIXED_DT;
-        self.water.animate(self.elapsed);
+        // agree; advancing here keeps the water in step with the mission. The
+        // clock is wrapped in f64 so hours of play cannot quantise it away.
+        advance_water_clock(&mut self.elapsed, crate::FIXED_DT as f64);
+        self.water.animate(self.elapsed as f32);
     }
 
     /// Builds the 3Ã—3 rotation+scale part used for shadows under a footprint.
@@ -933,9 +1198,7 @@ impl Renderer {
                     // water (which uploads it itself) is empty.
                     self.upload_scene_uniforms(&proj, &view, env, camera.pos);
                     self.draw_ground_shadows(&proj, &view);
-                    self.draw_emissive();
-                    self.draw_water(&proj, &view, env, camera.pos);
-                    self.draw_particles();
+                    self.draw_overlays(&proj, &view, env, camera.pos);
                     gl::glDepthMask(1);
                     GlProgram::unbind();
                 }
@@ -954,7 +1217,12 @@ impl Renderer {
             // ---- PBR ----
             self.pbr.bind();
             self.upload_scene_uniforms(&proj, &view, env, camera.pos);
+            // Static groups have no material maps: state is set explicitly
+            // instead of relying on the previous frame's tail reset.
             self.pbr.set_uniform_1i("u_has_texture", 1);
+            self.pbr.set_uniform_1i("u_albedo_map", 0);
+            self.pbr.set_uniform_1i("u_has_normal_map", 0);
+            self.pbr.set_uniform_1i("u_has_specular_map", 0);
             self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
             self.pbr.set_uniform_1f("u_alpha", 1.0);
             self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
@@ -990,6 +1258,9 @@ impl Renderer {
             self.pbr.bind();
             self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
             self.pbr.set_uniform_1i("u_has_texture", 1);
+            self.pbr.set_uniform_1i("u_albedo_map", 0);
+            self.pbr.set_uniform_1i("u_has_normal_map", 0);
+            self.pbr.set_uniform_1i("u_has_specular_map", 0);
             self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
             self.pbr.set_uniform_1f("u_metallic", ACTOR_METALLIC);
             self.pbr.set_uniform_1f("u_roughness", ACTOR_ROUGHNESS);
@@ -1006,14 +1277,8 @@ impl Renderer {
                 self.triangles += self.dyn_textured.indices.len() as u32 / 3;
             }
 
-            // ---- Emissive (C4 LED, headlights, muzzle flashes) ----
-            self.draw_emissive();
-
-            // ---- Water (blended, depth-tested, no depth write) ----
-            self.draw_water(&proj, &view, env, camera.pos);
-
-            // ---- Blended particles + snow (depth-tested, no depth write) ----
-            self.draw_particles();
+            // ---- Blended overlays: water, emissive, particles ----
+            self.draw_overlays(&proj, &view, env, camera.pos);
 
             gl::glDepthMask(1);
             GlProgram::unbind();
@@ -1055,18 +1320,8 @@ impl Renderer {
     /// map's texture.
     fn reset_material_state(&self) {
         self.pbr.bind();
-        self.pbr.set_uniform_1i("u_has_texture", 0);
-        self.pbr.set_uniform_1i("u_albedo_map", 0);
-        self.pbr.set_uniform_1i("u_normal_map", 1);
-        self.pbr.set_uniform_1i("u_specular_map", 2);
-        self.pbr.set_uniform_1i("u_has_normal_map", 0);
-        self.pbr.set_uniform_1i("u_has_specular_map", 0);
-        self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
-        self.pbr.set_uniform_1f("u_alpha", 1.0);
-        self.pbr.set_uniform_1f("u_metallic", 0.0);
-        self.pbr.set_uniform_1f("u_roughness", 0.5);
-        self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
-        self.pbr.set_uniform_1i("u_num_point_lights", 0);
+        // SAFETY: requires the GL context documented at the top of the module.
+        unsafe { reset_program_material(&self.pbr) };
     }
 
     /// Blended, depth-tested particles and snow.
@@ -1120,6 +1375,20 @@ impl Renderer {
         gl::glDepthMask(1);
         gl::glDisable(gl::GL_BLEND);
         gl::glEnable(gl::GL_CULL_FACE);
+    }
+
+    /// Draws the blended overlay passes in [`OVERLAY_ORDER`].
+    ///
+    /// # Safety
+    /// Requires the GL context documented at the top of the module.
+    unsafe fn draw_overlays(&mut self, proj: &Mat4, view: &Mat4, env: Env, camera_pos: Vec3) {
+        for pass in OVERLAY_ORDER {
+            match pass {
+                OverlayPass::Water => self.draw_water(proj, view, env, camera_pos),
+                OverlayPass::Emissive => self.draw_emissive(),
+                OverlayPass::Particles => self.draw_particles(),
+            }
+        }
     }
 
     /// Animated water surface drawn after the opaque scene.
@@ -1449,11 +1718,8 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
     }
 
     // Leave the shared program on neutral material state and unit 0 active so
-    // later passes do not inherit this batch's texture flags.
-    program.set_uniform_1i("u_has_texture", 0);
-    program.set_uniform_1i("u_has_normal_map", 0);
-    program.set_uniform_1i("u_has_specular_map", 0);
-    gl::glActiveTexture(gl::GL_TEXTURE0);
+    // later passes do not inherit this batch's texture flags or samplers.
+    unsafe { reset_program_material(program) };
 
     gl::glDisableVertexAttribArray(5);
     gl::glDisableVertexAttribArray(4);
@@ -1764,9 +2030,11 @@ mod tests {
 
         for v in &surface.base {
             let shade = surface.shade(v, 0.0);
-            let alpha = water_surface_color(&shade, v.shore_inset).1;
+            let alpha = water_surface_color(&shade, v.basin_inset).1;
             if v.shore_inset <= 1e-4 {
                 assert!(shade.foam > 0.99, "the shoreline itself must foam");
+            }
+            if v.basin_inset <= 1e-4 {
                 assert!(alpha < 1e-3, "the basin edge must fade out, alpha {alpha}");
             }
             if v.shore_inset >= WATER_FOAM_WIDTH + 0.5 {
@@ -1777,12 +2045,12 @@ mod tests {
                     v.shore_inset
                 );
             }
-            if v.shore_inset >= WATER_EDGE_FADE {
+            if v.basin_inset >= WATER_EDGE_FADE {
                 assert!(
                     alpha > 0.2,
                     "edge fade reaches past {} m: inset {}",
                     WATER_EDGE_FADE,
-                    v.shore_inset
+                    v.basin_inset
                 );
             }
         }
@@ -1814,12 +2082,12 @@ mod tests {
         v.bed = surface.water.level;
 
         let period = 1.0 / surface.water.wave_speed;
-        let first = water_surface_color(&surface.shade(&v, 0.0), v.shore_inset).0;
+        let first = water_surface_color(&surface.shade(&v, 0.0), v.basin_inset).0;
         let mut previous = first;
         let mut spread = 0.0f32;
         for k in 1..=64 {
             let shade = surface.shade(&v, k as f32 / 64.0 * period);
-            let colour = water_surface_color(&shade, v.shore_inset).0;
+            let colour = water_surface_color(&shade, v.basin_inset).0;
             let delta = (colour - previous).length();
             assert!(delta < 0.02, "foam colour jumped {delta} at the waterline");
             spread = spread.max((colour - first).length());
@@ -1953,5 +2221,243 @@ mod tests {
             .with_cascades(&gpu);
         assert_eq!(lighting.cascades.len(), gpu.len());
         assert_eq!(lighting.cascades[2], gpu[2]);
+    }
+
+    #[test]
+    fn geometry_shores_keep_their_foam_and_alpha() {
+        // Regression for the conflated inset: when one field drove both the
+        // foam and the alpha fade, the fade erased the surface exactly at
+        // collider shores (kerb, buildings standing in the river).
+        let level = Level::procedural();
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+
+        let mut checked = 0;
+        for v in &surface.base {
+            let near_obstacle = level.colliders.iter().any(|c| {
+                let (cmin, cmax) = (c.min(), c.max());
+                if cmin.y > WATER_LEVEL || cmax.y <= WATER_LEVEL + 0.01 {
+                    return false;
+                }
+                let dx = (cmin.x - v.x).max(0.0).max(v.x - cmax.x);
+                let dz = (cmin.z - v.z).max(0.0).max(v.z - cmax.z);
+                dx * dx + dz * dz < 0.25
+            });
+            if !near_obstacle || v.basin_inset < WATER_EDGE_FADE {
+                continue;
+            }
+            let shade = surface.shade(v, 0.0);
+            let alpha = water_surface_color(&shade, v.basin_inset).1;
+            // The shore field alone would have faded this vertex out.
+            assert!(
+                smoothstep(0.0, WATER_EDGE_FADE, v.shore_inset) < 0.1,
+                "expected a geometry shore, inset {}",
+                v.shore_inset
+            );
+            assert!(shade.foam > 0.5, "no foam at an obstacle shore");
+            assert!(alpha > 0.3, "alpha vanished at an obstacle shore: {alpha}");
+            checked += 1;
+        }
+        assert!(checked > 0, "no obstacle shore inside the water bounds");
+    }
+
+    #[test]
+    fn resize_commits_the_new_size_only_after_the_deferred_rebuild() {
+        // A minimised window is skipped: no rebuild, no commit.
+        let mut rebuilt = false;
+        let result =
+            commit_resize((1280, 720), (0, 0), true, Some((1280, 720)), |_, _| {
+                rebuilt = true;
+                Ok(())
+            });
+        assert_eq!(result, Ok(None));
+        assert!(!rebuilt);
+
+        // An unchanged size is a no-op.
+        let result =
+            commit_resize((1280, 720), (1280, 720), true, Some((1280, 720)), |_, _| {
+                panic!("unchanged size must not rebuild")
+            });
+        assert_eq!(result, Ok(None));
+
+        // A failed recreation keeps the old size, so the app retries.
+        let mut attempts = 0;
+        let result =
+            commit_resize((1280, 720), (1920, 1080), true, Some((1280, 720)), |w, h| {
+                attempts += 1;
+                assert_eq!((w, h), (1920, 1080));
+                Err("out of memory".to_string())
+            });
+        assert_eq!(attempts, 1);
+        assert_eq!(result, Err("out of memory".to_string()));
+
+        // A successful recreation commits the new size.
+        let result =
+            commit_resize((1280, 720), (1920, 1080), true, Some((1280, 720)), |_, _| Ok(()));
+        assert_eq!(result, Ok(Some((1920, 1080))));
+
+        // Targets already sized correctly: commit without rebuilding.
+        let result =
+            commit_resize((1280, 720), (1600, 900), true, Some((1600, 900)), |_, _| {
+                panic!("targets already have the requested size")
+            });
+        assert_eq!(result, Ok(Some((1600, 900))));
+
+        // Deferred disabled: the viewport follows without touching the
+        // unused pipeline.
+        let result = commit_resize((1280, 720), (1600, 900), false, None, |_, _| {
+            panic!("the unused deferred path must not be rebuilt")
+        });
+        assert_eq!(result, Ok(Some((1600, 900))));
+    }
+
+    #[test]
+    fn terrain_march_refines_the_shore_distance() {
+        // The shore sits between two 1 m march steps: the bisection must land
+        // within a quarter metre instead of snapping to the next step.
+        let shore = march_shore(50.0, 1.0, 2, |d| d >= 10.3);
+        assert!((10.3..10.55).contains(&shore), "quantised shore: {shore}");
+        // A shore exactly on a step is exact.
+        assert_eq!(march_shore(50.0, 1.0, 2, |d| d >= 10.0), 10.0);
+        // No shore within the limit: the full distance comes back.
+        assert_eq!(march_shore(50.0, 1.0, 2, |_| false), 50.0);
+    }
+
+    #[test]
+    fn terrain_march_is_skipped_when_no_vertex_is_dry() {
+        let wet = WaterVertexBase {
+            x: 0.0,
+            z: 0.0,
+            terrain: WATER_LEVEL - 0.5,
+            bed: -1.0,
+            basin_inset: 10.0,
+            shore_inset: 0.0,
+            splat_foam: 0.0,
+        };
+        let dry = WaterVertexBase {
+            terrain: WATER_LEVEL + 0.5,
+            ..wet
+        };
+        assert!(!terrain_march_needed(&[wet, wet], WATER_LEVEL));
+        assert!(terrain_march_needed(&[wet, dry], WATER_LEVEL));
+    }
+
+    #[test]
+    fn neutral_material_uses_conventional_sampler_units() {
+        let state = NEUTRAL_MATERIAL;
+        assert_eq!(state.albedo_map, 0);
+        assert_eq!(state.normal_map, 1);
+        assert_eq!(state.specular_map, 2);
+        assert_ne!(state.albedo_map, state.normal_map);
+        assert_ne!(state.normal_map, state.specular_map);
+        assert_eq!(state.has_texture, 0);
+        assert_eq!(state.has_normal_map, 0);
+        assert_eq!(state.has_specular_map, 0);
+        assert_eq!(state.num_point_lights, 0);
+    }
+
+    #[test]
+    fn overlay_order_draws_emissive_after_water() {
+        let position = |pass| OVERLAY_ORDER.iter().position(|p| *p == pass).unwrap();
+        assert!(position(OverlayPass::Water) < position(OverlayPass::Emissive));
+        assert!(position(OverlayPass::Emissive) < position(OverlayPass::Particles));
+    }
+
+    #[test]
+    fn long_thin_geometry_splats_foam_along_its_span() {
+        let mut level = bare_level();
+        // One wall crossing the whole river: all its vertices are far outside
+        // the water bounds, so a vertex-based splat would contribute nothing.
+        let mut mesh = MeshBuf::new();
+        mesh.quad(
+            Vec3::new(-220.0, -1.0, -200.0),
+            Vec3::new(220.0, -1.0, -200.0),
+            Vec3::new(220.0, 2.0, -200.0),
+            Vec3::new(-220.0, 2.0, -200.0),
+            Vec3::UP,
+            Vec4::ONE,
+        );
+        level.batches.push(crate::level::StaticBatch {
+            name: "long wall".to_string(),
+            texture: TextureSlot::Snow,
+            mesh,
+            metallic: 0.0,
+            roughness: 1.0,
+            env_mode: 0,
+        });
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+
+        let on_span = vertex_at(&surface, -40.0, -200.0);
+        assert!(
+            on_span.splat_foam > 0.9,
+            "long geometry splatted nothing: {}",
+            on_span.splat_foam
+        );
+        let away = vertex_at(&surface, -40.0, -100.0);
+        assert!(away.splat_foam < 0.01);
+    }
+
+    #[test]
+    fn water_tangent_frame_is_orthonormal_and_right_handed() {
+        let level = bare_level();
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+        surface.animate(3.1);
+        for (i, v) in surface.verts.iter().enumerate() {
+            let (t, b, n) = (v.tangent, v.bitangent, v.normal);
+            assert!((t.length() - 1.0).abs() < 1e-4, "tangent {i} not unit");
+            assert!((b.length() - 1.0).abs() < 1e-4, "bitangent {i} not unit");
+            assert!(t.dot(&n).abs() < 1e-4, "tangent {i} not perpendicular");
+            assert!(b.dot(&n).abs() < 1e-4, "bitangent {i} not perpendicular");
+            // Right-handed: T x B = N (the default RIGHT/FORWARD pair is
+            // left-handed and mirrors the normal map in V).
+            let cross = t.cross(b);
+            assert!(
+                (cross - n).length() < 1e-4,
+                "frame {i} is not right-handed: {cross:?} vs {n:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn water_clock_stays_precise_at_large_elapsed() {
+        // Past 2^20 s an f32 clock can no longer advance by 1/60 s.
+        let mut elapsed = 1_048_576.0_f64;
+        let before = elapsed.rem_euclid(WATER_TIME_WRAP) as f32;
+        advance_water_clock(&mut elapsed, crate::FIXED_DT as f64);
+        let after = elapsed.rem_euclid(WATER_TIME_WRAP) as f32;
+        assert!(
+            (after - before).abs() > 1e-3,
+            "water clock stopped: {before} -> {after}"
+        );
+
+        // Premise of the regression: the old f32 clock is frozen there.
+        let mut f32_clock = 1_048_576.0_f32;
+        let f32_before = f32_clock;
+        f32_clock += crate::FIXED_DT;
+        assert_eq!(f32_before, f32_clock, "f32 clock should have stopped");
+    }
+
+    #[test]
+    fn water_clock_wrap_is_seamless() {
+        let water = river_water();
+        let pos = Vec3::new(-40.0, 0.0, -120.0);
+        for t in [0.0f32, 0.7, 12.3, 111.1] {
+            let wrapped = (t as f64 + WATER_TIME_WRAP) as f32;
+            let delta =
+                (water.surface_height(pos, t) - water.surface_height(pos, wrapped)).abs();
+            assert!(delta < 1e-4, "wave jumps across the wrap at {t}: {delta}");
+        }
+        // The uv scroll also wraps: a whole number of tiles per period.
+        let flow = water.flow_velocity();
+        let tiles = flow.z.abs() * WATER_TIME_WRAP as f32 * 0.02;
+        assert!(
+            (tiles - tiles.round()).abs() < 1e-3,
+            "uv scroll does not wrap: {tiles}"
+        );
     }
 }
