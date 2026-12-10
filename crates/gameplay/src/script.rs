@@ -25,6 +25,10 @@ fn sanitize_seconds(seconds: f32) -> f32 {
 }
 
 /// Shared execution context passed to script steps (RAGE script globals & engine events).
+///
+/// `get_global` returns `0` for unknown keys, so a `WaitUntilCondition` on a
+/// misspelled or never-set key waits indefinitely by design; hosts that need a
+/// timeout must set the global or terminate the fiber themselves (VM2-10).
 #[derive(Default)]
 pub struct ScriptContext {
     pub delta_time: f32,
@@ -127,19 +131,25 @@ impl ScriptFiber {
     }
 
     /// Evaluates waiting conditions and executes one step if ready.
+    ///
+    /// While a VM fiber waits, the VM's retained wait record is kept in sync
+    /// with the live remaining wait, so a snapshot taken at any point reports
+    /// the exact remainder instead of losing it (VM2-01).
     pub fn tick(&mut self, ctx: &mut ScriptContext) {
         if self.is_finished {
             return;
         }
 
-        let ready = match &mut self.wait_condition {
-            FiberWaitCondition::None => true,
+        let mut ready = false;
+        let mut remaining = None;
+        match &mut self.wait_condition {
+            FiberWaitCondition::None => ready = true,
             FiberWaitCondition::Frames(frames) => {
                 if *frames <= 1 {
-                    true
+                    ready = true;
                 } else {
                     *frames -= 1;
-                    false
+                    remaining = Some(ScriptWaitSnapshot::Frames(*frames));
                 }
             }
             FiberWaitCondition::Seconds(secs) => {
@@ -147,16 +157,29 @@ impl ScriptFiber {
                     *secs = 0.0;
                 }
                 *secs -= ctx.delta_time;
-                *secs <= 0.0
+                if *secs <= 0.0 {
+                    ready = true;
+                } else {
+                    remaining = Some(ScriptWaitSnapshot::Seconds(*secs));
+                }
             }
-            FiberWaitCondition::Predicate(pred) => pred(ctx),
-        };
+            FiberWaitCondition::Predicate(pred) => ready = pred(ctx),
+        }
 
         if ready {
+            let had_condition = !matches!(self.wait_condition, FiberWaitCondition::None);
             self.wait_condition = FiberWaitCondition::None;
             let outcome = match &mut self.body {
                 FiberBody::Closure(step_fn) => step_fn(ctx),
-                FiberBody::Vm(vm) => vm.tick(ctx),
+                FiberBody::Vm(vm) => {
+                    if had_condition {
+                        // The fiber's own timer/predicate says the wait is over.
+                        vm.clear_active_wait();
+                    }
+                    // Without a fiber condition the VM re-checks its retained
+                    // wait itself, so a bare `tick` never resumes past it.
+                    vm.tick(ctx)
+                }
             };
             match outcome {
                 ScriptYield::Yield => {
@@ -174,6 +197,10 @@ impl ScriptFiber {
                 ScriptYield::Done => {
                     self.is_finished = true;
                 }
+            }
+        } else if let Some(remaining) = remaining {
+            if let FiberBody::Vm(vm) = &mut self.body {
+                vm.set_active_wait(remaining);
             }
         }
     }
@@ -387,6 +414,8 @@ pub enum ScriptError {
     InvalidJump(i32),
     /// A `call` targeted an address outside the code section.
     InvalidCallTarget(u32),
+    /// A `call` passed more arguments than the callee frame declares locals.
+    TooManyArguments { argc: usize, locals: usize },
     /// The call stack exceeded the configured maximum depth.
     CallDepthExceeded { limit: usize },
     /// An instruction needed more stack operands than were available.
@@ -441,6 +470,12 @@ impl std::fmt::Display for ScriptError {
             ScriptError::InvalidJump(offset) => write!(f, "invalid jump offset {offset}"),
             ScriptError::InvalidCallTarget(target) => {
                 write!(f, "invalid call target {target}")
+            }
+            ScriptError::TooManyArguments { argc, locals } => {
+                write!(
+                    f,
+                    "call passed {argc} argument(s) but the frame declares {locals} local slot(s)"
+                )
             }
             ScriptError::CallDepthExceeded { limit } => {
                 write!(f, "call depth exceeded {limit} frame(s)")
@@ -1147,6 +1182,19 @@ pub enum ScriptWaitSnapshot {
 /// call frames, lifecycle status, executed-instruction counter, last error and
 /// any pending wait. The program and native registry are not included: restore
 /// the snapshot into a VM built from the same program.
+///
+/// The snapshot carries no program fingerprint (VM2-12): shape checks reject
+/// differently-shaped programs, but a same-shaped impostor is accepted, so save
+/// systems must key snapshots to the program identity and version themselves.
+///
+/// A snapshot is a checkpoint, not a transaction log: external effects of
+/// natives and [`ScriptContext`] mutations (globals, events) are not captured.
+/// Restoring and re-running replays that segment, so natives between a
+/// checkpoint and its restore must be idempotent or checkpointed by the host.
+///
+/// Equality is by value: float payloads compare with `==`, so a stack holding
+/// `Float(NaN)` does not compare equal to an otherwise identical snapshot even
+/// though restoring it reproduces the same bits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptVmSnapshot {
     pub pc: usize,
@@ -1196,14 +1244,6 @@ impl VmWait {
             VmWait::Until { key, .. } => ScriptWaitSnapshot::Until(key.clone()),
         }
     }
-
-    fn from_snapshot(snapshot: ScriptWaitSnapshot) -> Self {
-        match snapshot {
-            ScriptWaitSnapshot::Frames(frames) => VmWait::Frames(frames),
-            ScriptWaitSnapshot::Seconds(seconds) => VmWait::Seconds(sanitize_seconds(seconds)),
-            ScriptWaitSnapshot::Until(key) => VmWait::until(key),
-        }
-    }
 }
 
 impl std::fmt::Debug for VmWait {
@@ -1241,6 +1281,11 @@ pub struct ScriptVm {
     frames: Vec<ScriptFrame>,
     status: VmStatus,
     last_error: Option<ScriptError>,
+    /// Wait produced by the last wait instruction but not yet resumed past.
+    /// It is the source of truth for snapshots: `tick` can hand a clone of it
+    /// to the fiber without losing the VM's record of the pending wait.
+    active_wait: Option<ScriptWaitSnapshot>,
+    /// Wait handed to the caller by `execute` for this run only.
     pending_wait: Option<VmWait>,
     /// Instruction-boundary bitmap used to validate jumps and calls.
     boundaries: Vec<bool>,
@@ -1266,6 +1311,7 @@ impl ScriptVm {
             frames: Vec::new(),
             status: VmStatus::Ready,
             last_error: None,
+            active_wait: None,
             pending_wait: None,
             boundaries,
             max_stack: DEFAULT_STACK_LIMIT,
@@ -1331,6 +1377,11 @@ impl ScriptVm {
     }
 
     /// Total number of instructions executed over the VM's lifetime.
+    ///
+    /// A decode failure (invalid opcode, truncated instruction) is not counted:
+    /// the counter increments only for instructions that decoded and were
+    /// attempted, including ones that then faulted (VM2-11). The counter
+    /// saturates instead of wrapping.
     pub fn instructions_executed(&self) -> u64 {
         self.instructions_executed
     }
@@ -1356,6 +1407,12 @@ impl ScriptVm {
         budget: u32,
     ) -> Result<VmStatus, ScriptError> {
         if self.status != VmStatus::Finished {
+            if budget == 0 {
+                // A zero budget is a pure no-op: it must not clear a pending
+                // wait, flip a waiting VM to running or reset `last_error`
+                // (VM2-04).
+                return Err(ScriptError::BudgetExhausted { limit: budget });
+            }
             self.last_error = None;
         }
         let result = self.execute(context, budget);
@@ -1373,17 +1430,56 @@ impl ScriptVm {
     /// Waits yield their matching [`ScriptYield`]. Budget exhaustion yields
     /// [`ScriptYield::Yield`] so the thread is suspended and resumes on a later
     /// tick instead of being killed. Faults yield [`ScriptYield::Done`].
-    pub fn tick(&mut self, context: &mut ScriptContext) -> ScriptYield {
+    ///
+    /// The VM keeps its own record of a wait it produced, so calling `tick`
+    /// again without going through a fiber re-checks the wait instead of
+    /// resuming past it; [`ScriptVm::snapshot`] keeps reporting it until
+    /// execution actually resumes.
+    pub fn tick(&mut self, ctx: &mut ScriptContext) -> ScriptYield {
         if self.status == VmStatus::Finished {
             self.pending_wait = None;
+            self.active_wait = None;
             return ScriptYield::Done;
         }
         if let Some(wait) = self.pending_wait.take() {
+            self.active_wait = Some(wait.to_snapshot());
             return wait.into_yield();
         }
-        match self.run(context) {
+        if let Some(wait) = self.active_wait.clone() {
+            match wait {
+                ScriptWaitSnapshot::Frames(frames) => {
+                    if frames > 1 {
+                        let remaining = frames - 1;
+                        self.active_wait = Some(ScriptWaitSnapshot::Frames(remaining));
+                        return ScriptYield::WaitFrames(remaining);
+                    }
+                }
+                ScriptWaitSnapshot::Seconds(seconds) => {
+                    let remaining = seconds - sanitize_seconds(ctx.delta_time);
+                    if remaining > 0.0 {
+                        self.active_wait = Some(ScriptWaitSnapshot::Seconds(remaining));
+                        return ScriptYield::WaitSeconds(remaining);
+                    }
+                }
+                ScriptWaitSnapshot::Until(key) => {
+                    if ctx.get_global(&key) == 0 {
+                        let predicate_key = key.clone();
+                        self.active_wait = Some(ScriptWaitSnapshot::Until(key));
+                        return ScriptYield::WaitUntil(Box::new(move |ctx: &ScriptContext| {
+                            ctx.get_global(&predicate_key) != 0
+                        }));
+                    }
+                }
+            }
+            // The wait elapsed; fall through and resume execution.
+            self.active_wait = None;
+        }
+        match self.run(ctx) {
             Ok(VmStatus::Waiting) => match self.pending_wait.take() {
-                Some(wait) => wait.into_yield(),
+                Some(wait) => {
+                    self.active_wait = Some(wait.to_snapshot());
+                    wait.into_yield()
+                }
                 None => ScriptYield::WaitFrames(1),
             },
             Ok(VmStatus::Finished) => ScriptYield::Done,
@@ -1391,6 +1487,16 @@ impl ScriptVm {
             Err(ScriptError::BudgetExhausted { .. }) => ScriptYield::Yield,
             Err(_) => ScriptYield::Done,
         }
+    }
+
+    /// Records the live remaining wait so snapshots can report it exactly.
+    fn set_active_wait(&mut self, wait: ScriptWaitSnapshot) {
+        self.active_wait = Some(wait);
+    }
+
+    /// Clears the retained wait once the fiber is ready to resume execution.
+    fn clear_active_wait(&mut self) {
+        self.active_wait = None;
     }
 
     fn execute(
@@ -1401,8 +1507,15 @@ impl ScriptVm {
         if self.status == VmStatus::Finished {
             return Ok(VmStatus::Finished);
         }
+        if budget == 0 {
+            // A zero budget is a pure no-op: it must not clear a pending wait or
+            // flip a waiting VM back to running (VM2-04).
+            return Err(ScriptError::BudgetExhausted { limit: budget });
+        }
         self.status = VmStatus::Running;
         self.pending_wait = None;
+        // Reaching here means execution resumes: the wait is over.
+        self.active_wait = None;
         let mut executed: u32 = 0;
 
         loop {
@@ -1414,7 +1527,7 @@ impl ScriptVm {
 
             let (instruction, next_pc) = Instruction::decode(&self.program.code, self.pc)?;
             executed += 1;
-            self.instructions_executed += 1;
+            self.instructions_executed = self.instructions_executed.saturating_add(1);
             self.pc = next_pc;
 
             match instruction {
@@ -1475,13 +1588,18 @@ impl ScriptVm {
                 }
                 Instruction::JumpIfFalse(offset) => {
                     let condition = self.pop("jump_if_false")?;
-                    if !condition.is_truthy() {
-                        match self.jump_target(next_pc, offset) {
-                            Ok(target) => self.pc = target,
-                            Err(error) => {
-                                self.stack.push(condition);
-                                return Err(error);
+                    // Validate the target even when the jump is not taken so
+                    // malformed bytecode fails deterministically (VM2-09).
+                    let target = self.jump_target(next_pc, offset);
+                    match target {
+                        Ok(target) => {
+                            if !condition.is_truthy() {
+                                self.pc = target;
                             }
+                        }
+                        Err(error) => {
+                            self.stack.push(condition);
+                            return Err(error);
                         }
                     }
                 }
@@ -1491,9 +1609,11 @@ impl ScriptVm {
                 }
                 Instruction::Return => {
                     self.status = VmStatus::Finished;
+                    self.active_wait = None;
                     return Ok(VmStatus::Finished);
                 }
                 Instruction::Wait => {
+                    self.active_wait = Some(ScriptWaitSnapshot::Frames(1));
                     self.pending_wait = Some(VmWait::Frames(1));
                     self.status = VmStatus::Waiting;
                     return Ok(VmStatus::Waiting);
@@ -1504,6 +1624,7 @@ impl ScriptVm {
                         self.pc = frame.return_pc;
                     } else {
                         self.status = VmStatus::Finished;
+                        self.active_wait = None;
                         return Ok(VmStatus::Finished);
                     }
                 }
@@ -1519,7 +1640,9 @@ impl ScriptVm {
                             });
                         }
                     };
-                    self.pending_wait = Some(VmWait::Seconds(sanitize_seconds(seconds)));
+                    let seconds = sanitize_seconds(seconds);
+                    self.active_wait = Some(ScriptWaitSnapshot::Seconds(seconds));
+                    self.pending_wait = Some(VmWait::Seconds(seconds));
                     self.status = VmStatus::Waiting;
                     return Ok(VmStatus::Waiting);
                 }
@@ -1535,6 +1658,7 @@ impl ScriptVm {
                             });
                         }
                     };
+                    self.active_wait = Some(ScriptWaitSnapshot::Until(key.clone()));
                     self.pending_wait = Some(VmWait::until(key));
                     self.status = VmStatus::Waiting;
                     return Ok(VmStatus::Waiting);
@@ -1567,6 +1691,14 @@ impl ScriptVm {
                 limit: self.max_call_depth,
             });
         }
+        // The declared local count is a hard per-frame bound: `argc` fills the
+        // callee's first slots but may not expand the frame past it (VM2-05).
+        if argc as usize > self.program.locals as usize {
+            return Err(ScriptError::TooManyArguments {
+                argc: argc as usize,
+                locals: self.program.locals as usize,
+            });
+        }
         if self.stack.len() < argc as usize {
             return Err(ScriptError::StackUnderflow {
                 opcode: "call",
@@ -1577,7 +1709,7 @@ impl ScriptVm {
 
         let args = self.stack.split_off(self.stack.len() - argc as usize);
         let local_base = self.locals.len();
-        let local_count = (self.program.locals as usize).max(argc as usize);
+        let local_count = self.program.locals as usize;
         self.locals.extend(args);
         self.locals
             .resize(local_base + local_count, ScriptValue::Int(0));
@@ -1707,6 +1839,16 @@ impl ScriptVm {
         }
 
         let args = self.stack.split_off(self.stack.len() - argc as usize);
+        // Reserve the return slot before running the callback: a native that
+        // succeeded must not turn into a fault after its side effects, losing
+        // its return value (VM2-06). This can reject a non-returning native
+        // when the stack is already full; failing before effects is preferable.
+        if self.stack.len() >= self.max_stack {
+            self.stack.extend(args);
+            return Err(ScriptError::StackOverflow {
+                limit: self.max_stack,
+            });
+        }
         let (outcome, return_value) = {
             let mut native_context = NativeContext {
                 args: &args,
@@ -1731,6 +1873,10 @@ impl ScriptVm {
     }
 
     /// Captures the resumable state of this thread as plain data.
+    ///
+    /// The reported wait is the VM's retained wait record, kept up to date by
+    /// the owning [`ScriptFiber`] while it waits, so it survives a wait being
+    /// handed to the fiber (VM2-01).
     pub fn snapshot(&self) -> ScriptVmSnapshot {
         ScriptVmSnapshot {
             pc: self.pc,
@@ -1741,20 +1887,48 @@ impl ScriptVm {
             frames: self.frames.clone(),
             instructions_executed: self.instructions_executed,
             last_error: self.last_error.clone(),
-            wait: self.pending_wait.as_ref().map(VmWait::to_snapshot),
+            wait: self
+                .active_wait
+                .clone()
+                .or_else(|| self.pending_wait.as_ref().map(VmWait::to_snapshot)),
         }
     }
 
     /// Restores a snapshot produced by [`ScriptVm::snapshot`].
     ///
     /// Fails with [`ScriptError::InvalidSnapshot`] when the snapshot does not
-    /// fit this VM's program or configured stack limit.
+    /// fit this VM's program or configured stack limit, points into the middle
+    /// of an instruction, carries impossible frame data or an inconsistent
+    /// status/wait/error combination. A failed restore leaves the VM unchanged.
     pub fn restore_snapshot(&mut self, snapshot: &ScriptVmSnapshot) -> Result<(), ScriptError> {
-        if snapshot.pc > self.program.code.len() {
+        self.validate_snapshot(snapshot)?;
+
+        self.pc = snapshot.pc;
+        self.stack = snapshot.stack.clone();
+        self.locals = snapshot.locals.clone();
+        self.globals = snapshot.globals.clone();
+        self.frames = snapshot.frames.clone();
+        self.status = snapshot.status;
+        self.instructions_executed = snapshot.instructions_executed;
+        self.last_error = snapshot.last_error.clone();
+        self.active_wait = snapshot.wait.clone();
+        self.pending_wait = None;
+        Ok(())
+    }
+
+    /// Checks that a snapshot can be applied to this VM without corrupting it.
+    fn validate_snapshot(&self, snapshot: &ScriptVmSnapshot) -> Result<(), ScriptError> {
+        let code_len = self.program.code.len();
+        if snapshot.pc > code_len {
             return Err(ScriptError::InvalidSnapshot(format!(
-                "pc {} is outside the {} byte code section",
-                snapshot.pc,
-                self.program.code.len()
+                "pc {} is outside the {code_len} byte code section",
+                snapshot.pc
+            )));
+        }
+        if snapshot.pc < code_len && !self.boundaries.get(snapshot.pc).copied().unwrap_or(false) {
+            return Err(ScriptError::InvalidSnapshot(format!(
+                "pc {} is not an instruction boundary",
+                snapshot.pc
             )));
         }
         if snapshot.globals.len() != self.program.globals as usize {
@@ -1771,6 +1945,18 @@ impl ScriptVm {
                 self.max_stack
             )));
         }
+        if snapshot.instructions_executed == u64::MAX {
+            return Err(ScriptError::InvalidSnapshot(
+                "instruction counter is saturated".to_string(),
+            ));
+        }
+        if snapshot.frames.len() > self.max_call_depth {
+            return Err(ScriptError::InvalidSnapshot(format!(
+                "{} frame(s) exceed the call depth limit of {}",
+                snapshot.frames.len(),
+                self.max_call_depth
+            )));
+        }
 
         let mut expected_base = self.program.locals as usize;
         for frame in &snapshot.frames {
@@ -1778,6 +1964,18 @@ impl ScriptVm {
                 return Err(ScriptError::InvalidSnapshot(format!(
                     "frame base {} does not follow the previous frame end {expected_base}",
                     frame.local_base
+                )));
+            }
+            // Frames now have exactly `program.locals` slots (`argc` may not
+            // expand them, VM2-05); the wider upper bound keeps snapshots from
+            // the earlier expanding semantics restorable.
+            let max_frame_locals = expected_max_frame_locals(self.program.locals);
+            if frame.local_count < self.program.locals as usize
+                || frame.local_count > max_frame_locals
+            {
+                return Err(ScriptError::InvalidSnapshot(format!(
+                    "frame local count {} is outside {}..={max_frame_locals}",
+                    frame.local_count, self.program.locals
                 )));
             }
             let end = frame
@@ -1794,9 +1992,21 @@ impl ScriptVm {
                     snapshot.locals.len()
                 )));
             }
-            if frame.return_pc > self.program.code.len() {
+            if frame.return_pc > code_len {
                 return Err(ScriptError::InvalidSnapshot(format!(
                     "frame return pc {} is outside the code section",
+                    frame.return_pc
+                )));
+            }
+            if frame.return_pc < code_len
+                && !self
+                    .boundaries
+                    .get(frame.return_pc)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                return Err(ScriptError::InvalidSnapshot(format!(
+                    "frame return pc {} is not an instruction boundary",
                     frame.return_pc
                 )));
             }
@@ -1809,15 +2019,57 @@ impl ScriptVm {
             )));
         }
 
-        self.pc = snapshot.pc;
-        self.stack = snapshot.stack.clone();
-        self.locals = snapshot.locals.clone();
-        self.globals = snapshot.globals.clone();
-        self.frames = snapshot.frames.clone();
-        self.status = snapshot.status;
-        self.instructions_executed = snapshot.instructions_executed;
-        self.last_error = snapshot.last_error.clone();
-        self.pending_wait = snapshot.wait.clone().map(VmWait::from_snapshot);
+        // Status/wait/error consistency. `BudgetExhausted` is the only
+        // resumable error and is what a live budget pause (including a
+        // zero-budget no-op) leaves behind; every other error is terminal.
+        // Only a waiting VM may carry a wait, and a waiting VM has no error.
+        match snapshot.status {
+            VmStatus::Waiting => {
+                if snapshot.wait.is_none() {
+                    return Err(ScriptError::InvalidSnapshot(
+                        "waiting snapshot has no pending wait".to_string(),
+                    ));
+                }
+                if snapshot.last_error.is_some() {
+                    return Err(ScriptError::InvalidSnapshot(
+                        "waiting snapshot carries an error".to_string(),
+                    ));
+                }
+            }
+            VmStatus::Finished | VmStatus::Ready | VmStatus::Running => {
+                if snapshot.wait.is_some() {
+                    return Err(ScriptError::InvalidSnapshot(format!(
+                        "{:?} snapshot carries a pending wait",
+                        snapshot.status
+                    )));
+                }
+            }
+        }
+        match snapshot.status {
+            VmStatus::Ready => {
+                if snapshot.last_error.is_some() {
+                    return Err(ScriptError::InvalidSnapshot(
+                        "ready snapshot carries an error".to_string(),
+                    ));
+                }
+                // A ready VM has not run yet.
+                if snapshot.instructions_executed != 0 {
+                    return Err(ScriptError::InvalidSnapshot(
+                        "ready snapshot has executed instructions".to_string(),
+                    ));
+                }
+            }
+            VmStatus::Running => {
+                if let Some(error) = &snapshot.last_error {
+                    if !matches!(error, ScriptError::BudgetExhausted { .. }) {
+                        return Err(ScriptError::InvalidSnapshot(
+                            "running snapshot carries a terminal error".to_string(),
+                        ));
+                    }
+                }
+            }
+            VmStatus::Waiting | VmStatus::Finished => {}
+        }
         Ok(())
     }
 
@@ -1838,6 +2090,10 @@ impl ScriptVm {
 /// Decoding stops at the first invalid instruction; offsets past that point are
 /// not considered boundaries. The end of the code section is always a boundary
 /// so jumps to the end are handled consistently with fall-through.
+///
+/// This implicitly requires dense sequential code without padding or embedded
+/// data: bytes after an invalid opcode are unreachable by jumps even if they
+/// would decode (VM2-09).
 fn instruction_boundaries(code: &[u8]) -> Vec<bool> {
     let mut boundaries = vec![false; code.len() + 1];
     if let Some(end) = boundaries.last_mut() {
@@ -1852,6 +2108,48 @@ fn instruction_boundaries(code: &[u8]) -> Vec<bool> {
         }
     }
     boundaries
+}
+
+/// Total order between an integer and a float, exactly.
+///
+/// Returns `None` when `float` is NaN (unordered, like IEEE comparisons).
+/// The integer is never converted to `f64` for the decision: beyond 2^53 that
+/// conversion rounds and would report distinct values as equal.
+fn cmp_int_float(int: i64, float: f32) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+
+    if float.is_nan() {
+        return None;
+    }
+    if float == f32::INFINITY {
+        return Some(Ordering::Less);
+    }
+    if float == f32::NEG_INFINITY {
+        return Some(Ordering::Greater);
+    }
+    // Every finite f32 is integral in i128, so this truncation is exact.
+    let truncated = float as i128;
+    let int = i128::from(int);
+    Some(match int.cmp(&truncated) {
+        Ordering::Equal => {
+            // Same integer part: a fractional float compares greater than it
+            // (for positive floats) and less than it (for negative floats).
+            let fractional = float.fract();
+            if fractional > 0.0 {
+                Ordering::Less
+            } else if fractional < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        other => other,
+    })
+}
+
+/// Largest local count a live frame can have: declared locals or `argc <= 255`.
+fn expected_max_frame_locals(program_locals: u16) -> usize {
+    (program_locals as usize).max(u8::MAX as usize)
 }
 
 fn eval_arithmetic(
@@ -1908,10 +2206,12 @@ fn eval_compare(
     let ordering = match (left, right) {
         (ScriptValue::Int(a), ScriptValue::Int(b)) => Some(a.cmp(b)),
         (ScriptValue::Float(a), ScriptValue::Float(b)) => a.partial_cmp(b),
-        // Mixed comparisons go through f64: f32 -> f64 is exact and i64 -> f64
-        // is exact up to 2^53, unlike the lossy i64 -> f32 conversion.
-        (ScriptValue::Int(a), ScriptValue::Float(b)) => (*a as f64).partial_cmp(&f64::from(*b)),
-        (ScriptValue::Float(a), ScriptValue::Int(b)) => f64::from(*a).partial_cmp(&(*b as f64)),
+        // Mixed comparisons are exact: converting the integer to f64 would
+        // silently round values beyond 2^53 (VM2-03).
+        (ScriptValue::Int(a), ScriptValue::Float(b)) => cmp_int_float(*a, *b),
+        (ScriptValue::Float(a), ScriptValue::Int(b)) => {
+            cmp_int_float(*b, *a).map(std::cmp::Ordering::reverse)
+        }
         (ScriptValue::Str(a), ScriptValue::Str(b)) => Some(a.cmp(b)),
         _ => {
             return Err(ScriptError::TypeMismatch {
@@ -2768,5 +3068,468 @@ mod tests {
         assert_eq!(vm.run(&mut context).expect("terminal"), VmStatus::Finished);
         assert_eq!(vm.instructions_executed(), executed);
         assert_eq!(vm.last_error(), Some(&ScriptError::DivisionByZero));
+    }
+
+    // -- Regression tests for the VM2 review findings ----------------------
+
+    fn wait_seconds_program(seconds: f32) -> ScriptProgram {
+        let mut builder = ScriptProgramBuilder::new();
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushFloat(seconds),
+                Instruction::WaitSeconds,
+                Instruction::PushInt(1),
+                Instruction::Return,
+            ],
+        );
+        builder.build()
+    }
+
+    #[test]
+    fn snapshot_after_fiber_handoff_keeps_the_pending_wait() {
+        // VM2-01: the wait handed to the fiber must survive a snapshot.
+        let program = wait_seconds_program(30.0);
+        let mut manager = ScriptManager::new();
+        let id = manager.spawn_vm(
+            "Waiter",
+            ScriptVm::new(program.clone(), NativeRegistry::new()),
+        );
+        manager.update(0.016);
+
+        let snapshot = manager.vm(id).expect("vm fiber").snapshot();
+        assert_eq!(snapshot.status, VmStatus::Waiting);
+        assert_eq!(snapshot.wait, Some(ScriptWaitSnapshot::Seconds(30.0)));
+
+        // The remaining wait is tracked exactly while the fiber waits.
+        manager.update(1.0);
+        let later = manager.vm(id).expect("vm fiber").snapshot();
+        match later.wait {
+            Some(ScriptWaitSnapshot::Seconds(remaining)) => {
+                assert!((remaining - 29.0).abs() < 0.01, "remaining {remaining}");
+            }
+            other => panic!("expected a Seconds wait, got {other:?}"),
+        }
+
+        // Restoring into a fresh manager must resume the wait, not skip it.
+        let mut restored_manager = ScriptManager::new();
+        let restored_id =
+            restored_manager.spawn_vm("Restored", ScriptVm::new(program, NativeRegistry::new()));
+        restored_manager
+            .vm_mut(restored_id)
+            .expect("vm fiber")
+            .restore_snapshot(&snapshot)
+            .expect("restore");
+
+        restored_manager.update(0.016);
+        let restored = restored_manager.vm(restored_id).expect("still waiting");
+        assert_eq!(restored.status(), VmStatus::Waiting);
+        assert!(
+            restored.stack().is_empty(),
+            "the post-wait PushInt must not have run: {:?}",
+            restored.stack()
+        );
+
+        // A large update finally passes the wait and runs the rest.
+        restored_manager.update(31.0);
+        assert!(restored_manager.vm(restored_id).is_none());
+    }
+
+    #[test]
+    fn snapshot_after_wait_until_handoff_keeps_the_predicate() {
+        let mut builder = ScriptProgramBuilder::new();
+        let flag = builder.string("FLAG");
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushString(flag),
+                Instruction::WaitUntilCondition,
+                Instruction::PushInt(7),
+                Instruction::Return,
+            ],
+        );
+        let program = builder.build();
+        let mut manager = ScriptManager::new();
+        let id = manager.spawn_vm(
+            "Until",
+            ScriptVm::new(program.clone(), NativeRegistry::new()),
+        );
+        manager.update(0.016);
+
+        let snapshot = manager.vm(id).expect("vm fiber").snapshot();
+        assert_eq!(
+            snapshot.wait,
+            Some(ScriptWaitSnapshot::Until("FLAG".to_string()))
+        );
+
+        let mut restored_manager = ScriptManager::new();
+        let restored_id =
+            restored_manager.spawn_vm("Restored", ScriptVm::new(program, NativeRegistry::new()));
+        restored_manager
+            .vm_mut(restored_id)
+            .expect("vm fiber")
+            .restore_snapshot(&snapshot)
+            .expect("restore");
+
+        // The global was never set: the restored fiber must keep waiting.
+        for _ in 0..5 {
+            restored_manager.update(0.016);
+        }
+        assert!(
+            restored_manager.vm(restored_id).is_some(),
+            "must still wait"
+        );
+
+        restored_manager.context.set_global("FLAG", 1);
+        restored_manager.update(0.016);
+        assert!(restored_manager.vm(restored_id).is_none(), "must finish");
+    }
+
+    #[test]
+    fn double_tick_does_not_resume_past_a_false_wait_until() {
+        // VM2-01 (P07c): a bare tick must re-check the wait, not resume past it.
+        let mut builder = ScriptProgramBuilder::new();
+        let flag = builder.string("FLAG");
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushString(flag),
+                Instruction::WaitUntilCondition,
+                Instruction::PushInt(7),
+                Instruction::Return,
+            ],
+        );
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        assert!(matches!(vm.tick(&mut context), ScriptYield::WaitUntil(_)));
+        assert!(matches!(vm.tick(&mut context), ScriptYield::WaitUntil(_)));
+        assert!(vm.stack().is_empty(), "must not execute past the wait");
+        context.set_global("FLAG", 1);
+        assert!(matches!(vm.tick(&mut context), ScriptYield::Done));
+        assert_eq!(vm.stack(), &[ScriptValue::Int(7)]);
+    }
+
+    #[test]
+    fn restore_rejects_mid_instruction_pc_and_return_pc() {
+        // VM2-02.
+        let mut builder = ScriptProgramBuilder::new();
+        emit(
+            &mut builder,
+            &[
+                Instruction::Ret,
+                Instruction::PushInt(0x600000),
+                Instruction::PushInt(77),
+                Instruction::Return,
+            ],
+        );
+        let program = builder.build();
+        let mut vm = ScriptVm::new(program, NativeRegistry::new());
+        let mut snapshot = vm.snapshot();
+
+        snapshot.pc = 4; // interior of the PushInt at 1
+        let error = vm.restore_snapshot(&snapshot).expect_err("interior pc");
+        assert!(matches!(error, ScriptError::InvalidSnapshot(_)));
+
+        snapshot.pc = 0;
+        snapshot.frames = vec![ScriptFrame {
+            return_pc: 4,
+            local_base: 0,
+            local_count: 0,
+        }];
+        let error = vm
+            .restore_snapshot(&snapshot)
+            .expect_err("interior return pc");
+        assert!(matches!(error, ScriptError::InvalidSnapshot(_)));
+
+        // A legitimate boundary is accepted.
+        snapshot.frames[0].return_pc = 10;
+        vm.restore_snapshot(&snapshot).expect("boundary return pc");
+    }
+
+    #[test]
+    fn mixed_int_float_comparison_is_exact_beyond_2_pow_53() {
+        // VM2-03.
+        let mut builder = ScriptProgramBuilder::new();
+        let two_pow_53 = 9_007_199_254_740_992_i64;
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(two_pow_53 + 1),
+                Instruction::PushFloat(two_pow_53 as f32),
+                Instruction::Eq,
+                Instruction::PushInt(two_pow_53 + 1),
+                Instruction::PushFloat(two_pow_53 as f32),
+                Instruction::Gt,
+                Instruction::PushFloat(two_pow_53 as f32),
+                Instruction::PushInt(two_pow_53 + 1),
+                Instruction::Lt,
+                Instruction::PushInt(i64::MAX),
+                Instruction::PushFloat(9_223_372_036_854_775_808.0),
+                Instruction::Eq,
+                Instruction::PushInt(i64::MAX),
+                Instruction::PushFloat(9_223_372_036_854_775_808.0),
+                Instruction::Lt,
+                Instruction::PushInt(i64::MIN + 1),
+                Instruction::PushFloat(-9_223_372_036_854_775_808.0),
+                Instruction::Eq,
+                Instruction::Return,
+            ],
+        );
+
+        let (vm, _) = run_vm(builder.build(), NativeRegistry::new());
+        assert_eq!(
+            vm.stack(),
+            &[
+                ScriptValue::Int(0),
+                ScriptValue::Int(1),
+                ScriptValue::Int(1),
+                ScriptValue::Int(0),
+                ScriptValue::Int(1),
+                ScriptValue::Int(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_int_float_comparison_handles_fractional_and_non_finite_floats() {
+        use std::cmp::Ordering;
+
+        assert_eq!(cmp_int_float(1, 1.5), Some(Ordering::Less));
+        assert_eq!(cmp_int_float(2, 1.5), Some(Ordering::Greater));
+        assert_eq!(cmp_int_float(-1, -1.5), Some(Ordering::Greater));
+        assert_eq!(cmp_int_float(-2, -1.5), Some(Ordering::Less));
+        assert_eq!(cmp_int_float(3, 3.0), Some(Ordering::Equal));
+        assert_eq!(cmp_int_float(0, -0.0), Some(Ordering::Equal));
+        assert_eq!(cmp_int_float(i64::MAX, f32::INFINITY), Some(Ordering::Less));
+        assert_eq!(
+            cmp_int_float(i64::MIN, f32::NEG_INFINITY),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(cmp_int_float(0, f32::NAN), None);
+    }
+
+    #[test]
+    fn zero_budget_run_preserves_a_pending_wait() {
+        // VM2-04.
+        let program = wait_seconds_program(2.5);
+        let mut vm = ScriptVm::new(program, NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        assert_eq!(
+            vm.run(&mut context).expect("run to wait"),
+            VmStatus::Waiting
+        );
+        let before = vm.snapshot();
+
+        let error = vm
+            .run_with_budget(&mut context, 0)
+            .expect_err("zero budget");
+        assert_eq!(error, ScriptError::BudgetExhausted { limit: 0 });
+        let after = vm.snapshot();
+        assert_eq!(after.pc, before.pc);
+        assert_eq!(after.instructions_executed, before.instructions_executed);
+        assert_eq!(after.wait, before.wait);
+        assert_eq!(after.status, VmStatus::Waiting);
+
+        // The wait is still honoured by the next real run.
+        match vm.tick(&mut context) {
+            ScriptYield::WaitSeconds(seconds) => assert!((seconds - 2.5).abs() < f32::EPSILON),
+            _ => panic!("expected the wait to survive a zero-budget run"),
+        }
+    }
+
+    #[test]
+    fn call_with_more_arguments_than_locals_is_rejected() {
+        // VM2-05.
+        let mut builder = ScriptProgramBuilder::new().locals(2);
+        let function_start = (Instruction::PushInt(10).encoded_len()
+            + Instruction::PushInt(20).encoded_len()
+            + Instruction::PushInt(30).encoded_len()
+            + Instruction::PushInt(40).encoded_len()
+            + Instruction::Call { target: 0, argc: 4 }.encoded_len())
+            as u32;
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(10),
+                Instruction::PushInt(20),
+                Instruction::PushInt(30),
+                Instruction::PushInt(40),
+                Instruction::Call {
+                    target: function_start,
+                    argc: 4,
+                },
+                Instruction::Return,
+                Instruction::LoadLocal(3),
+                Instruction::Return,
+            ],
+        );
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let error = vm
+            .run(&mut ScriptContext::new())
+            .expect_err("argc > locals");
+        assert_eq!(error, ScriptError::TooManyArguments { argc: 4, locals: 2 });
+        // Arguments are not popped on rejection.
+        assert_eq!(vm.stack().len(), 4);
+    }
+
+    #[test]
+    fn native_return_overflow_fails_before_side_effects() {
+        // VM2-06.
+        let mut builder = ScriptProgramBuilder::new();
+        let bump = builder.native("bump", 0);
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushInt(1),
+                Instruction::CallNative {
+                    index: bump,
+                    argc: 0,
+                },
+                Instruction::Return,
+            ],
+        );
+
+        let calls = Arc::new(Mutex::new(0));
+        let calls_for_native = Arc::clone(&calls);
+        let mut registry = NativeRegistry::new();
+        registry.register("bump", 0, move |ctx: &mut NativeContext<'_>| {
+            *calls_for_native.lock().expect("counter lock") += 1;
+            ctx.set_return(99);
+            Ok(())
+        });
+
+        let mut vm = ScriptVm::new(builder.build(), registry).with_max_stack(1);
+        let error = vm.run(&mut ScriptContext::new()).expect_err("overflow");
+        assert_eq!(error, ScriptError::StackOverflow { limit: 1 });
+        assert_eq!(
+            *calls.lock().expect("counter lock"),
+            0,
+            "native must not run"
+        );
+        assert_eq!(vm.stack(), &[ScriptValue::Int(1)]);
+    }
+
+    #[test]
+    fn saturated_instruction_counter_snapshot_is_rejected() {
+        // VM2-07.
+        let mut vm = ScriptVm::new(
+            ScriptProgram {
+                code: vec![0x60],
+                ..ScriptProgram::default()
+            },
+            NativeRegistry::new(),
+        );
+        let mut snapshot = vm.snapshot();
+        snapshot.instructions_executed = u64::MAX;
+        let error = vm
+            .restore_snapshot(&snapshot)
+            .expect_err("saturated counter");
+        assert!(matches!(error, ScriptError::InvalidSnapshot(_)));
+    }
+
+    #[test]
+    fn instruction_counter_saturates_instead_of_panicking() {
+        // VM2-07: the live counter uses saturating arithmetic.
+        let mut builder = ScriptProgramBuilder::new();
+        emit(
+            &mut builder,
+            &[Instruction::PushInt(1), Instruction::Return],
+        );
+        let program = builder.build();
+        let source = ScriptVm::new(program.clone(), NativeRegistry::new());
+        let mut snapshot = source.snapshot();
+        snapshot.status = VmStatus::Running;
+        snapshot.instructions_executed = u64::MAX - 1;
+        let mut vm =
+            ScriptVm::from_snapshot(program, NativeRegistry::new(), &snapshot).expect("restore");
+        assert_eq!(
+            vm.run(&mut ScriptContext::new()).expect("run"),
+            VmStatus::Finished
+        );
+        assert_eq!(vm.instructions_executed(), u64::MAX);
+    }
+
+    #[test]
+    fn restore_rejects_impossible_frames_and_inconsistent_status() {
+        // VM2-08.
+        let mut builder = ScriptProgramBuilder::new().locals(2);
+        emit(&mut builder, &[Instruction::Return]);
+        let program = builder.build();
+        let mut vm = ScriptVm::new(program, NativeRegistry::new()).with_max_call_depth(4);
+        let base = vm.snapshot();
+
+        // Too many frames for the call-depth limit.
+        let mut too_deep = base.clone();
+        too_deep.frames = (0..5)
+            .map(|index| ScriptFrame {
+                return_pc: 0,
+                local_base: 2 + index,
+                local_count: 1,
+            })
+            .collect();
+        too_deep.locals = vec![ScriptValue::Int(0); 7];
+        let error = vm.restore_snapshot(&too_deep).expect_err("frame count");
+        assert!(matches!(error, ScriptError::InvalidSnapshot(_)));
+
+        // Frame local counts outside `program.locals..=max(locals, 255)`.
+        for local_count in [1, 256] {
+            let mut bad_frame = base.clone();
+            bad_frame.frames = vec![ScriptFrame {
+                return_pc: 0,
+                local_base: 2,
+                local_count,
+            }];
+            bad_frame.locals = vec![ScriptValue::Int(0); 2 + local_count];
+            let error = vm.restore_snapshot(&bad_frame).expect_err("local count");
+            assert!(matches!(error, ScriptError::InvalidSnapshot(_)));
+        }
+
+        // Inconsistent status/wait/error combinations.
+        let mut finished_with_wait = base.clone();
+        finished_with_wait.status = VmStatus::Finished;
+        finished_with_wait.wait = Some(ScriptWaitSnapshot::Frames(1));
+        assert!(matches!(
+            vm.restore_snapshot(&finished_with_wait),
+            Err(ScriptError::InvalidSnapshot(_))
+        ));
+
+        let mut waiting_without_wait = base.clone();
+        waiting_without_wait.status = VmStatus::Waiting;
+        assert!(matches!(
+            vm.restore_snapshot(&waiting_without_wait),
+            Err(ScriptError::InvalidSnapshot(_))
+        ));
+
+        let mut ready_with_error = base.clone();
+        ready_with_error.last_error = Some(ScriptError::DivisionByZero);
+        assert!(matches!(
+            vm.restore_snapshot(&ready_with_error),
+            Err(ScriptError::InvalidSnapshot(_))
+        ));
+
+        // A live budget pause is `Running + BudgetExhausted + no wait`.
+        let mut paused = base.clone();
+        paused.status = VmStatus::Running;
+        paused.last_error = Some(ScriptError::BudgetExhausted { limit: 8 });
+        vm.restore_snapshot(&paused).expect("budget pause is legal");
+    }
+
+    #[test]
+    fn not_taken_jump_if_false_still_validates_its_target() {
+        // VM2-09.
+        let mut builder = ScriptProgramBuilder::new();
+        builder.emit(Instruction::PushInt(1));
+        builder.emit(Instruction::JumpIfFalse(1));
+        builder.emit(Instruction::PushInt(0));
+        builder.emit(Instruction::Return);
+
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let error = vm
+            .run(&mut ScriptContext::new())
+            .expect_err("invalid target");
+        assert_eq!(error, ScriptError::InvalidJump(1));
+        // The condition is restored so the faulted VM stays inspectable.
+        assert_eq!(vm.stack(), &[ScriptValue::Int(1)]);
     }
 }
