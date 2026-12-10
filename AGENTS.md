@@ -18,6 +18,8 @@
 
 ## Swarm policy
 
+- Routing contract: see `docs/agent-dispatch.md` (USER text / AGENT calls /
+  COMMAND calls are never mixed; a call written as text is a failed turn).
 - Keep the swarm full: **at least 15 concurrent subagents** (target 15-20) while
   independent work items exist, with non-overlapping file ownership. Never drop
   below 15.
