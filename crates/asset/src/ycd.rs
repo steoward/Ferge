@@ -235,9 +235,12 @@ impl YcdDictionary {
     /// when its record parses, its entry hash equals the Jenkins-OAT hash of
     /// its basename, and its hash has not been claimed by another clip.
     /// Malformed scan hits are skipped and the root's declared clip count is
-    /// the final gate. When that gate fails, the first candidate record error
-    /// is returned instead of the count mismatch, so the specific cause (e.g.
-    /// [`YcdError::BadClipNameEncoding`]) stays visible through this API.
+    /// the final gate. When that gate fails and no clip was recovered, the
+    /// first candidate record error is returned instead of the count mismatch,
+    /// so the specific cause (e.g. [`YcdError::BadClipNameEncoding`]) stays
+    /// visible through this API. Once a clip was recovered the count mismatch
+    /// wins: it carries the recovered/declared numbers needed to tell a
+    /// missing genuine clip from an extra phantom.
     pub fn parse(image: &RageImage) -> Result<Self, YcdError> {
         if !image.header.is_rsc7() {
             return Err(YcdError::Rage(RageError::BadMagic(image.header.magic)));
@@ -272,8 +275,8 @@ impl YcdDictionary {
         // same record with different (possibly bogus) hashes.
         let mut parsed: HashMap<usize, Option<(YcdClip, u32)>> = HashMap::new();
         // The first candidate whose record failed validation. A scan hit can be
-        // a phantom, so this is not fatal by itself, but if the clip count never
-        // resolves it explains more than the count mismatch.
+        // a phantom, so this is not fatal by itself; it is only reported when
+        // the clip count cannot resolve and nothing was recovered.
         let mut first_clip_error: Option<YcdError> = None;
 
         for entry in scan_hash_entries(image) {
@@ -317,13 +320,18 @@ impl YcdDictionary {
             // The count can never come back down: stop past the largest
             // plausible declaration instead of parsing every remaining hit.
             if clips.len() > max_declared {
-                return Err(first_clip_error
-                    .unwrap_or_else(|| clip_count_mismatch(count_bytes, clips.len())));
+                return Err(clip_count_mismatch(count_bytes, clips.len()));
             }
         }
 
         if let Err(count_error) = resolve_clip_count(count_bytes, clips.len()) {
-            return Err(first_clip_error.unwrap_or(count_error));
+            // A specific candidate error only helps when nothing was recovered;
+            // otherwise the count mismatch reports what was actually found.
+            return Err(if clips.is_empty() {
+                first_clip_error.unwrap_or(count_error)
+            } else {
+                count_error
+            });
         }
         Ok(YcdDictionary { clips, hash_index })
     }
@@ -1459,6 +1467,87 @@ mod tests {
         image[NAME_AT + long.len()] = 0;
         let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
         assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
+    }
+
+    /// Adds a clip-tagged phantom record with a terminated non-UTF-8 name and
+    /// an entry hash naming it. Returns the entry offset used.
+    fn add_bad_name_phantom(image: &mut [u8], entry_at: usize, record: usize, name: usize) {
+        image[name] = 0xFF;
+        image[name + 1] = 0;
+        write_u32(image, record, ANIM_CLIP_VFTABLE);
+        write_u32(image, record + 4, 1);
+        write_u64(image, record + 0x18, system_pointer(name));
+        write_entry(
+            image,
+            entry_at,
+            jenkins_one_at_a_time(b"phantom"),
+            record,
+        );
+    }
+
+    #[test]
+    fn parse_reports_the_count_mismatch_when_clips_were_recovered() {
+        // One genuine clip recovered, declared count 2, plus a phantom whose
+        // record fails with BadClipNameEncoding. The count mismatch carries the
+        // recovered/declared numbers, so it must win over the phantom error.
+        let mut image = roof_image();
+        add_bad_name_phantom(
+            &mut image,
+            ENTRY_BASE + 0x20,
+            CHUNK_BASE + 0x80,
+            NAME_BASE + NAME_STRIDE,
+        );
+        image[0x20] = 2;
+        image[0x21] = 2;
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                YcdError::ClipCountMismatch {
+                    recovered: 1,
+                    count8: 2,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_reports_the_count_mismatch_on_the_early_bail_path() {
+        // Two genuine clips but the root declares one, with a phantom error
+        // recorded first (its entry sits before the genuine entries). The
+        // early bail must report the count mismatch, not the phantom.
+        let mut image = build_image(
+            &[
+                SyntheticClip {
+                    name: "pack:/roof.clip",
+                    hash_name: "roof",
+                    duration: 1.7,
+                    chunk_frames: &[52],
+                },
+                SyntheticClip {
+                    name: "pack:/drophatch.clip",
+                    hash_name: "drophatch",
+                    duration: 2.0,
+                    chunk_frames: &[61],
+                },
+            ],
+            [1, 1, 0, 0],
+        );
+        add_bad_name_phantom(&mut image, 0x40, CHUNK_BASE + 0x80, NAME_BASE + 2 * NAME_STRIDE);
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                YcdError::ClipCountMismatch {
+                    recovered: 2,
+                    count8: 1,
+                    ..
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]
