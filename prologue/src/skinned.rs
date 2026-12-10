@@ -3345,6 +3345,8 @@ mod tests {
         );
 
         // The fade then resumes toward the aim state instead of reversing.
+        // Strict, direction-aware progress: a second held frame or a step the
+        // wrong way must fail, not just a step past the aim pose.
         let next = advance_layer(
             "aim",
             &mut machine,
@@ -3359,9 +3361,35 @@ mod tests {
         .locals[0]
         .position
         .x;
+        let aim_next = clips[0].sample(playback.time, 1).locals[0].position.x;
         assert!(
-            next <= flipped + 1.0e-6,
-            "the fade should head back toward aim: {flipped} -> {next}"
+            (next - flipped).abs() > 1.0e-3
+                && (next - flipped).signum() == (aim_next - flipped).signum(),
+            "the fade should make strict progress toward aim ({aim_next}): {flipped} -> {next}"
+        );
+
+        // Drive the fade to completion: it must land on the aim state.
+        let mut settled = next;
+        for _ in 0..20 {
+            settled = advance_layer(
+                "aim",
+                &mut machine,
+                &clips,
+                &mut playback,
+                LAYER_FADE,
+                dt,
+                &relaxed,
+                &mut events,
+            )
+            .pose
+            .locals[0]
+            .position
+            .x;
+        }
+        let aim_now = clips[0].sample(playback.time, 1).locals[0].position.x;
+        assert!(
+            (settled - aim_now).abs() <= 1.0e-5,
+            "the fade must complete on the aim pose {aim_now}, got {settled}"
         );
     }
 
