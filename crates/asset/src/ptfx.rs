@@ -835,6 +835,30 @@ fn overlaps_any(start: usize, len: usize, ranges: &[(usize, usize)]) -> bool {
     })
 }
 
+/// True when a detected scalar run is stronger evidence than the anchored
+/// vector candidate at `[start, start + len)`.
+///
+/// The scalar scan steps by four bytes, so it also fires *inside* a genuine
+/// vector record; such a hit begins after the candidate and is weaker evidence
+/// than the anchored run itself. Only a scalar interpretation that starts at
+/// or before the candidate and shares more than one vector record with it
+/// counts as a collision.
+fn scalar_run_demotes(
+    start: usize,
+    len: usize,
+    record_size: usize,
+    scalar_ranges: &[(usize, usize)],
+) -> bool {
+    let end = start.saturating_add(len);
+    scalar_ranges.iter().any(|(scalar_start, scalar_len)| {
+        let scalar_end = scalar_start.saturating_add(*scalar_len);
+        let overlap = end
+            .min(scalar_end)
+            .saturating_sub(start.max(*scalar_start));
+        *scalar_start <= start && overlap > record_size
+    })
+}
+
 /// Drops curves that overlap an earlier accepted curve.
 ///
 /// Anchored windows are disjoint by construction, so this only guards
@@ -915,7 +939,7 @@ fn decode_channel_curves(
                     continue;
                 };
                 let len = keyframes.len().saturating_mul(record_size);
-                let collides = overlaps_any(cursor, len, scalar_ranges);
+                let collides = scalar_run_demotes(cursor, len, record_size, scalar_ranges);
                 let better = match &found {
                     None => true,
                     Some((best, _)) => (collides, cursor) < (found_collides, *best),
@@ -2002,6 +2026,63 @@ mod tests {
         assert_eq!(
             curve.keyframes.iter().map(|frame| frame.time).collect::<Vec<_>>(),
             vec![0.0, 0.5, 1.0]
+        );
+    }
+
+    #[test]
+    fn an_anchored_curve_is_not_demoted_by_a_scalar_run_starting_inside_it() {
+        // A genuine 3-component curve directly behind the name. The scalar
+        // scan steps by four bytes, so it also fires *inside* the vector
+        // records; that hit must not outrank the anchored curve.
+        let mut image = Vec::new();
+        push_name(&mut image, "velocity");
+        image.resize(align4(image.len()), 0); // curve at offset 12
+        push_vector_records(
+            &mut image,
+            &[
+                (0.0, &[0.0, 1.0, 0.3]),
+                (0.5, &[0.8, 2.0, 1.0]),
+                (1.0, &[1.2, 3.0, 1.4]),
+                (1.5, &[1.6, 4.0, 1.8]),
+            ],
+        );
+        image.resize(align4(image.len()) + 4, 0); // later run at offset 80
+        push_vector_records(
+            &mut image,
+            &[
+                (0.0, &[0.0, 1.0, 0.0]),
+                (0.5, &[0.0, 2.0, 0.0]),
+                (1.0, &[0.0, 3.0, 0.0]),
+            ],
+        );
+
+        let names = scan_names_with_offsets(&image);
+        let scalar_ranges: Vec<(usize, usize)> = scan_keyframe_runs_with_offsets(&image)
+            .iter()
+            .map(|(offset, run)| (*offset, run.len().saturating_mul(8)))
+            .collect();
+        // The scalar scan really does fire inside the vector curve [12, 76).
+        assert!(
+            scalar_ranges
+                .iter()
+                .any(|(start, _)| (12..76).contains(start)),
+            "{scalar_ranges:?}"
+        );
+
+        let curves = decode_channel_curves(&image, &names, &scalar_ranges);
+        assert_eq!(curves.len(), 1);
+        assert_eq!(
+            curves[0].0, 12,
+            "the anchored curve was demoted by a scalar hit inside it"
+        );
+        assert_eq!(
+            curves[0]
+                .1
+                .keyframes
+                .iter()
+                .map(|frame| frame.time)
+                .collect::<Vec<_>>(),
+            vec![0.0, 0.5, 1.0, 1.5]
         );
     }
 
