@@ -82,6 +82,11 @@ pub struct AudioSystem {
     /// Live voice cap; starts at [`AudioConfig::max_voices`].
     voice_cap: AtomicUsize,
     is_initialized: RwLock<bool>,
+    /// Test-only count of audibility snapshots, proving the map is only built
+    /// when a steal is actually possible. Per system, so tests running in
+    /// parallel cannot observe each other's counts.
+    #[cfg(test)]
+    audibility_snapshots: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,11 +138,6 @@ fn sanitize_pitch(pitch: f32) -> f32 {
     Sound::sanitize_pitch(pitch)
 }
 
-/// Test-only count of audibility snapshots, proving the map is only built
-/// when a steal is actually possible.
-#[cfg(test)]
-static AUDIBILITY_SNAPSHOTS: AtomicUsize = AtomicUsize::new(0);
-
 impl AudioSystem {
     pub fn new(config: AudioConfig) -> Self {
         let master = sanitize_unit(config.master_volume);
@@ -159,6 +159,8 @@ impl AudioSystem {
             next_zone_id: RwLock::new(0),
             voice_cap: AtomicUsize::new(voice_cap),
             is_initialized: RwLock::new(false),
+            #[cfg(test)]
+            audibility_snapshots: AtomicUsize::new(0),
         }
     }
 
@@ -198,7 +200,14 @@ impl AudioSystem {
     // -- Voice control -----------------------------------------------------
 
     /// Starts a new voice for `id` on the master bus. `position` makes it a
-    /// 3D emitter.
+    /// 3D emitter; a non-finite position is rejected (`false`) rather than
+    /// being admitted as a full-volume 2D bed.
+    ///
+    /// When the voice cap is full the newcomer is scored as a fresh voice
+    /// (volume `1`, no occlusion, priority `0`): [`Self::set_sound_priority`]
+    /// only raises live voices, so an incumbent keeps its priority advantage
+    /// over a future voice. A paused incumbent scores zero audibility and can
+    /// be evicted by any newcomer, which frees its slot.
     pub fn play_sound(&self, id: u32, position: Option<Vec3>) -> bool {
         self.play_sound_on(id, position, ChannelGroup::Master)
     }
@@ -235,13 +244,14 @@ impl AudioSystem {
             return false;
         }
 
-        let position = position.and_then(|p| {
-            if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
-                Some(p)
-            } else {
-                None
-            }
-        });
+        // A non-finite position is garbage, not a request for a 2D bed:
+        // `set_sound_position` also ignores it. Reject the play instead of
+        // admitting the voice as a full-volume bed that can evict a real one.
+        let position = match position {
+            Some(p) if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() => Some(p),
+            Some(_) => return false,
+            None => None,
+        };
 
         let (playback_mode, sound_audibility) = {
             let sounds = self.sounds.read();
@@ -271,7 +281,7 @@ impl AudioSystem {
         // `sounds/listener/groups` -> `voices`, matching `mix_interleaved`.
         let steal_state = if self.voices.read().len() >= cap {
             #[cfg(test)]
-            AUDIBILITY_SNAPSHOTS.fetch_add(1, Ordering::SeqCst);
+            self.audibility_snapshots.fetch_add(1, Ordering::SeqCst);
             let audibility: HashMap<u32, Audibility> = {
                 let sounds = self.sounds.read();
                 sounds
@@ -1715,21 +1725,100 @@ mod tests {
             system.register_sound(tone(48000, 1.0, 440.0));
         }
         let id = system.register_sound(tone(48000, 1.0, 440.0));
+        // The counter is per system: other tests running in parallel build
+        // their own systems and can no longer perturb this one.
+        let other = AudioSystem::new(AudioConfig {
+            max_voices: 4,
+            ..Default::default()
+        });
 
-        AUDIBILITY_SNAPSHOTS.store(0, Ordering::SeqCst);
         assert!(system.play_sound(id, Some(Vec3::new(1.0, 0.0, 0.0))));
         assert_eq!(
-            AUDIBILITY_SNAPSHOTS.load(Ordering::SeqCst),
+            system.audibility_snapshots.load(Ordering::SeqCst),
             0,
             "no steal is possible below the cap, so no snapshot may be built"
         );
+        assert_eq!(other.audibility_snapshots.load(Ordering::SeqCst), 0);
 
         system.set_voice_cap(1);
         assert!(system.play_sound(id, Some(Vec3::new(1.0, 0.0, 0.0))));
         assert!(
-            AUDIBILITY_SNAPSHOTS.load(Ordering::SeqCst) > 0,
+            system.audibility_snapshots.load(Ordering::SeqCst) > 0,
             "stealing needs the audibility snapshot"
         );
+        assert_eq!(
+            other.audibility_snapshots.load(Ordering::SeqCst),
+            0,
+            "a sibling system must not share the snapshot counter"
+        );
+    }
+
+    #[test]
+    fn a_non_finite_position_is_rejected_instead_of_admitted_loud() {
+        // AV2-7 (1): a NaN position used to sanitise to a 2D bed, score at full
+        // volume and evict a real positional voice.
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 1,
+            ..Default::default()
+        });
+        let near = system.register_sound(tone(48000, 1.0, 440.0));
+        let bad = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(near, Some(Vec3::new(10.0, 0.0, 0.0))));
+
+        assert!(!system.play_sound(bad, Some(Vec3::new(f32::NAN, 0.0, 0.0))));
+        assert!(!system.play_sound(bad, Some(Vec3::new(0.0, f32::INFINITY, 0.0))));
+        assert_eq!(
+            system.voice_ids(),
+            vec![0],
+            "garbage positions must not evict the audible incumbent"
+        );
+
+        // `None` still means a 2D bed, and a finite position still works.
+        assert!(system.play_sound(bad, None));
+        assert!(system.play_sound(near, Some(Vec3::new(1.0, 0.0, 0.0))));
+    }
+
+    #[test]
+    fn a_zero_cap_race_cannot_leave_a_playing_voice() {
+        // AV2-6: `start_voice` used to read the cap before taking the voices
+        // lock, so a play racing `set_voice_cap(0)` could push a Playing voice
+        // after the stop sweep. Once `set_voice_cap(0)` returns, nothing may be
+        // playing any more.
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        let system = Arc::new(AudioSystem::new(AudioConfig {
+            max_voices: 8,
+            ..Default::default()
+        }));
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let system = Arc::clone(&system);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(AtomicOrdering::Relaxed) {
+                        let _ = system.play_sound(id, None);
+                    }
+                })
+            })
+            .collect();
+
+        for _ in 0..200 {
+            system.set_voice_cap(0);
+            assert_eq!(
+                system.playing_voice_count(),
+                0,
+                "a voice admitted concurrently survived the cap=0 sweep"
+            );
+            system.set_voice_cap(8);
+        }
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        for worker in workers {
+            worker.join().expect("the worker panicked");
+        }
     }
 
     // -- Master bus --------------------------------------------------------

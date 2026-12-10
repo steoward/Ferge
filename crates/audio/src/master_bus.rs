@@ -1095,6 +1095,14 @@ mod tests {
         filter.configure(200.0, 12.0, MAX_SHELF_Q);
         assert_eq!(filter.coefficients(), capped);
 
+        // The high shelf caps too, and the cap is what the design uses.
+        let mut high = Biquad::new(EqBand::HighShelf, RATE);
+        high.configure(4_000.0, 12.0, 20.0);
+        assert_eq!(high.q(), MAX_SHELF_Q);
+        let capped = high.coefficients();
+        high.configure(4_000.0, 12.0, MAX_SHELF_Q);
+        assert_eq!(high.coefficients(), capped);
+
         // The peaking band still uses the full range.
         let mut peak = Biquad::new(EqBand::Peak, RATE);
         peak.configure(1_000.0, 12.0, 20.0);
