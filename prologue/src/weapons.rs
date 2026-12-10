@@ -23,9 +23,20 @@ use crate::level::Level;
 pub enum WeaponKind {
     Pistol,
     Rifle,
+    /// Close-range weapon that lives in [`WeaponSlot::Pickup`] by default.
+    Shotgun,
 }
 
 impl WeaponKind {
+    /// Inventory slot this weapon belongs to by default.
+    pub fn default_slot(self) -> WeaponSlot {
+        match self {
+            WeaponKind::Pistol => WeaponSlot::Pistol,
+            WeaponKind::Rifle => WeaponSlot::Carbine,
+            WeaponKind::Shotgun => WeaponSlot::Pickup,
+        }
+    }
+
     pub fn spec(self) -> WeaponSpec {
         match self {
             WeaponKind::Pistol => WeaponSpec {
@@ -56,6 +67,20 @@ impl WeaponKind {
                 range: 140.0,
                 reload_time: 2.1,
             },
+            WeaponKind::Shotgun => WeaponSpec {
+                name: "PUMP SHOTGUN",
+                damage: 55.0,
+                headshot_mult: 1.5,
+                rpm: 75.0,
+                magazine: 6,
+                reserve: 36,
+                spread_hip: 0.055,
+                spread_aim: 0.040,
+                recoil_pitch: 0.060,
+                recoil_yaw: 0.020,
+                range: 40.0,
+                reload_time: 2.6,
+            },
         }
     }
 
@@ -65,6 +90,7 @@ impl WeaponKind {
         match self {
             WeaponKind::Pistol => (0.30, 0.10),
             WeaponKind::Rifle => (0.42, 0.14),
+            WeaponKind::Shotgun => (0.65, 0.22),
         }
     }
 
@@ -73,6 +99,7 @@ impl WeaponKind {
         match self {
             WeaponKind::Pistol => 0.20,
             WeaponKind::Rifle => 0.12,
+            WeaponKind::Shotgun => 0.35,
         }
     }
 
@@ -81,6 +108,7 @@ impl WeaponKind {
         match self {
             WeaponKind::Pistol => 0.70,
             WeaponKind::Rifle => 0.80,
+            WeaponKind::Shotgun => 0.55,
         }
     }
 
@@ -89,6 +117,7 @@ impl WeaponKind {
         match self {
             WeaponKind::Pistol => 2.2,
             WeaponKind::Rifle => 2.6,
+            WeaponKind::Shotgun => 1.8,
         }
     }
 
@@ -97,6 +126,7 @@ impl WeaponKind {
         match self {
             WeaponKind::Pistol => FireMode::Semi,
             WeaponKind::Rifle => FireMode::Auto,
+            WeaponKind::Shotgun => FireMode::Semi,
         }
     }
 }
@@ -305,6 +335,13 @@ pub enum WeaponEvent {
     DryFire,
     ReloadStarted,
     ReloadFinished,
+    /// A ground pickup was collected. `slot` received the weapon itself when
+    /// `ammo` is zero, otherwise `ammo` reserve rounds were added to it.
+    Pickup {
+        kind: WeaponKind,
+        slot: WeaponSlot,
+        ammo: u32,
+    },
 }
 
 /// Typed result of one hitscan shot.
@@ -430,6 +467,27 @@ impl Weapon {
         }
         self.reload_left = self.spec().reload_time;
         self.push_event(WeaponEvent::ReloadStarted);
+    }
+
+    /// Cancels a reload in progress. Returns whether one was cancelled.
+    ///
+    /// A cancelled reload loads nothing: the magazine keeps the rounds it had
+    /// when the reload started.
+    pub fn cancel_reload(&mut self) -> bool {
+        if self.reload_left <= 0.0 {
+            return false;
+        }
+        self.reload_left = 0.0;
+        true
+    }
+
+    /// Adds reserve rounds, saturating at `u32::MAX`.
+    ///
+    /// Returns how many rounds were actually accepted.
+    pub fn add_reserve(&mut self, amount: u32) -> u32 {
+        let before = self.reserve;
+        self.reserve = self.reserve.saturating_add(amount);
+        self.reserve - before
     }
 
     pub fn tick(&mut self, dt: f32) {
@@ -612,6 +670,397 @@ impl Weapon {
         } else {
             self.shots_hit as f32 / self.shots_fired as f32
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inventory and pickups
+// ---------------------------------------------------------------------------
+
+/// Fixed weapon slots carried by the player.
+///
+/// The declaration order is the cycling order: [`WeaponSlot::ALL`] is walked
+/// forward by [`Inventory::next_weapon`] and backward by
+/// [`Inventory::previous_weapon`], wrapping around. Empty slots are skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeaponSlot {
+    /// Starting sidearm.
+    Pistol,
+    /// Primary carbine.
+    Carbine,
+    /// Weapons picked up from the ground.
+    Pickup,
+}
+
+impl WeaponSlot {
+    pub const COUNT: usize = 3;
+    pub const ALL: [WeaponSlot; Self::COUNT] = [Self::Pistol, Self::Carbine, Self::Pickup];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Pistol),
+            1 => Some(Self::Carbine),
+            2 => Some(Self::Pickup),
+            _ => None,
+        }
+    }
+}
+
+/// Outcome of a request to change the equipped slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SwitchResult {
+    Switched { from: WeaponSlot, to: WeaponSlot },
+    /// The requested slot is already equipped.
+    AlreadyCurrent,
+    /// The requested slot holds no weapon.
+    Empty,
+    /// The switch cooldown has not elapsed yet.
+    CoolingDown { remaining: f32 },
+    /// The equipped weapon is reloading; cancel the reload first.
+    Reloading,
+}
+
+impl SwitchResult {
+    pub fn switched(self) -> bool {
+        matches!(self, Self::Switched { .. })
+    }
+}
+
+/// The player's carried weapons.
+///
+/// Every slot owns a complete [`Weapon`], so magazine, reserve, bloom, recoil
+/// and fire timing stay isolated per weapon. Only the equipped weapon can
+/// fire; [`Inventory::tick`] still advances the others.
+#[derive(Clone, Debug)]
+pub struct Inventory {
+    slots: [Option<Weapon>; WeaponSlot::COUNT],
+    current: usize,
+    switch_cooldown: f32,
+}
+
+impl Inventory {
+    /// Seconds a switch locks out further switches.
+    pub const SWITCH_COOLDOWN: f32 = 0.30;
+
+    /// Sidearm and carbine equipped, pickup slot empty, sidearm selected.
+    pub fn new() -> Self {
+        let mut slots: [Option<Weapon>; WeaponSlot::COUNT] = std::array::from_fn(|_| None);
+        slots[WeaponSlot::Pistol.index()] = Some(Weapon::new(WeaponKind::Pistol));
+        slots[WeaponSlot::Carbine.index()] = Some(Weapon::new(WeaponKind::Rifle));
+        Self {
+            slots,
+            current: WeaponSlot::Pistol.index(),
+            switch_cooldown: 0.0,
+        }
+    }
+
+    /// Inventory carrying exactly one weapon, in its default slot.
+    pub fn with_only(kind: WeaponKind) -> Self {
+        let mut slots: [Option<Weapon>; WeaponSlot::COUNT] = std::array::from_fn(|_| None);
+        let slot = kind.default_slot();
+        slots[slot.index()] = Some(Weapon::new(kind));
+        Self {
+            slots,
+            current: slot.index(),
+            switch_cooldown: 0.0,
+        }
+    }
+
+    /// The equipped weapon. The current slot is never empty.
+    pub fn current(&self) -> &Weapon {
+        self.slots[self.current]
+            .as_ref()
+            .expect("the current slot is never empty")
+    }
+
+    /// The equipped weapon, mutably.
+    pub fn current_mut(&mut self) -> &mut Weapon {
+        self.slots[self.current]
+            .as_mut()
+            .expect("the current slot is never empty")
+    }
+
+    pub fn current_slot(&self) -> WeaponSlot {
+        WeaponSlot::from_index(self.current).expect("the current index is a valid slot")
+    }
+
+    pub fn slot(&self, slot: WeaponSlot) -> Option<&Weapon> {
+        self.slots[slot.index()].as_ref()
+    }
+
+    pub fn slot_mut(&mut self, slot: WeaponSlot) -> Option<&mut Weapon> {
+        self.slots[slot.index()].as_mut()
+    }
+
+    pub fn has_kind(&self, kind: WeaponKind) -> bool {
+        self.slot_of_kind(kind).is_some()
+    }
+
+    /// Slot carrying `kind`, if any.
+    pub fn slot_of_kind(&self, kind: WeaponKind) -> Option<WeaponSlot> {
+        WeaponSlot::ALL
+            .into_iter()
+            .find(|slot| self.slots[slot.index()].as_ref().is_some_and(|w| w.kind == kind))
+    }
+
+    /// Seconds left on the switch cooldown.
+    pub fn switch_cooldown(&self) -> f32 {
+        self.switch_cooldown
+    }
+
+    /// Whether a switch is possible right now: cooldown elapsed and the
+    /// equipped weapon is not reloading.
+    pub fn can_switch(&self) -> bool {
+        self.switch_cooldown <= 0.0 && !self.current().is_reloading()
+    }
+
+    /// Whether `slot` can be switched to right now.
+    pub fn can_switch_to(&self, slot: WeaponSlot) -> bool {
+        self.slot(slot).is_some() && slot != self.current_slot() && self.can_switch()
+    }
+
+    /// Switches to `slot` if it is occupied, off cooldown and the equipped
+    /// weapon is not reloading.
+    pub fn switch_to(&mut self, slot: WeaponSlot) -> SwitchResult {
+        self.switch_to_inner(slot, false)
+    }
+
+    /// Switches to `slot`, cancelling a reload in progress on the equipped
+    /// weapon instead of refusing the switch.
+    pub fn switch_to_cancelling_reload(&mut self, slot: WeaponSlot) -> SwitchResult {
+        self.switch_to_inner(slot, true)
+    }
+
+    fn switch_to_inner(&mut self, slot: WeaponSlot, cancel_reload: bool) -> SwitchResult {
+        if self.slots[slot.index()].is_none() {
+            return SwitchResult::Empty;
+        }
+        let from = self.current_slot();
+        if slot == from {
+            return SwitchResult::AlreadyCurrent;
+        }
+        if self.current().is_reloading() && !cancel_reload {
+            return SwitchResult::Reloading;
+        }
+        if self.switch_cooldown > 0.0 {
+            return SwitchResult::CoolingDown {
+                remaining: self.switch_cooldown,
+            };
+        }
+        if cancel_reload {
+            self.current_mut().cancel_reload();
+        }
+        self.current = slot.index();
+        self.switch_cooldown = Self::SWITCH_COOLDOWN;
+        SwitchResult::Switched { from, to: slot }
+    }
+
+    /// Switches to the next occupied slot in [`WeaponSlot::ALL`] order,
+    /// wrapping around.
+    pub fn next_weapon(&mut self) -> SwitchResult {
+        self.cycle(1)
+    }
+
+    /// Switches to the previous occupied slot, wrapping around.
+    pub fn previous_weapon(&mut self) -> SwitchResult {
+        self.cycle(-1)
+    }
+
+    fn cycle(&mut self, direction: isize) -> SwitchResult {
+        let count = WeaponSlot::COUNT as isize;
+        let start = self.current as isize;
+        for step in 1..=count {
+            let index = (start + direction * step).rem_euclid(count) as usize;
+            if index == self.current {
+                return SwitchResult::AlreadyCurrent;
+            }
+            if self.slots[index].is_some() {
+                let slot = WeaponSlot::from_index(index).expect("cycle indices stay in range");
+                return self.switch_to(slot);
+            }
+        }
+        SwitchResult::AlreadyCurrent
+    }
+
+    /// Advances the switch cooldown and every carried weapon.
+    ///
+    /// Holstered weapons keep recovering bloom and recoil (and finish any
+    /// reload) so switching never freezes their state. Hostile frame times are
+    /// sanitized exactly like [`Weapon::tick`].
+    pub fn tick(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.switch_cooldown = (self.switch_cooldown - dt).max(0.0);
+        for weapon in self.slots.iter_mut().flatten() {
+            weapon.tick(dt);
+        }
+    }
+
+    /// Adds reserve rounds to the carried `kind`, saturating at `u32::MAX`.
+    ///
+    /// Returns the slot and how many rounds were accepted, or `None` when the
+    /// weapon is not carried.
+    pub fn give_ammo(&mut self, kind: WeaponKind, amount: u32) -> Option<(WeaponSlot, u32)> {
+        let slot = self.slot_of_kind(kind)?;
+        let weapon = self.slots[slot.index()].as_mut()?;
+        Some((slot, weapon.add_reserve(amount)))
+    }
+
+    /// Adds `kind` to the inventory and returns its slot, or `None` when it is
+    /// already carried.
+    ///
+    /// The weapon's default slot is preferred; otherwise the first empty slot
+    /// is used and, when every slot is full, the pickup slot is replaced (the
+    /// old weapon is dropped).
+    pub fn give_weapon(&mut self, kind: WeaponKind) -> Option<WeaponSlot> {
+        if self.has_kind(kind) {
+            return None;
+        }
+        let home = kind.default_slot();
+        let slot = if self.slots[home.index()].is_none() {
+            home
+        } else {
+            WeaponSlot::ALL
+                .into_iter()
+                .find(|slot| self.slots[slot.index()].is_none())
+                .unwrap_or(WeaponSlot::Pickup)
+        };
+        self.slots[slot.index()] = Some(Weapon::new(kind));
+        Some(slot)
+    }
+
+    /// Drains the event queues of every carried weapon, in slot order.
+    pub fn take_events(&mut self) -> Vec<WeaponEvent> {
+        let mut events = Vec::new();
+        for weapon in self.slots.iter_mut().flatten() {
+            events.extend(weapon.take_events());
+        }
+        events
+    }
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A weapon lying on the ground.
+///
+/// Walking inside [`Self::radius`] (measured on the ground plane) grants the
+/// weapon when the inventory does not carry it yet, or reserve ammo when it
+/// does. After a successful pickup the item disappears for
+/// [`Self::respawn_time`] seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponPickup {
+    pub kind: WeaponKind,
+    pub position: Vec3,
+    pub radius: f32,
+    /// Reserve rounds granted when `kind` is already carried.
+    pub ammo: u32,
+    /// Seconds before the pickup returns after being collected.
+    pub respawn_time: f32,
+    respawn_left: f32,
+}
+
+impl WeaponPickup {
+    pub const DEFAULT_RADIUS: f32 = 1.5;
+    pub const DEFAULT_AMMO: u32 = 60;
+    pub const DEFAULT_RESPAWN: f32 = 20.0;
+
+    pub fn new(kind: WeaponKind, position: Vec3) -> Self {
+        Self {
+            kind,
+            position,
+            radius: Self::DEFAULT_RADIUS,
+            ammo: Self::DEFAULT_AMMO,
+            respawn_time: Self::DEFAULT_RESPAWN,
+            respawn_left: 0.0,
+        }
+    }
+
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    pub fn with_ammo(mut self, ammo: u32) -> Self {
+        self.ammo = ammo;
+        self
+    }
+
+    pub fn with_respawn(mut self, seconds: f32) -> Self {
+        self.respawn_time = seconds;
+        self
+    }
+
+    /// Whether the pickup can be collected (not waiting to respawn).
+    pub fn is_available(&self) -> bool {
+        self.respawn_left <= 0.0
+    }
+
+    /// Seconds until the pickup returns; zero when it is available.
+    pub fn respawn_left(&self) -> f32 {
+        self.respawn_left
+    }
+
+    /// Whether `player` stands inside the pickup radius.
+    ///
+    /// Only the ground-plane distance counts, so standing above or below the
+    /// item still collects it. A non-finite or non-positive radius never
+    /// matches.
+    pub fn in_range(&self, player: Vec3) -> bool {
+        self.radius.is_finite()
+            && self.radius > 0.0
+            && is_finite_vec(self.position)
+            && is_finite_vec(player)
+            && dist_xz(self.position, player) <= self.radius
+    }
+
+    /// Advances the respawn timer. Hostile frame times are ignored.
+    pub fn tick(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.respawn_left = (self.respawn_left - dt).max(0.0);
+    }
+
+    /// Tries to collect the pickup for `inventory` from `player` position.
+    ///
+    /// Returns the granted [`WeaponEvent::Pickup`], already queued on the
+    /// inventory's event stream, or `None` when out of range, still
+    /// respawning, or when the inventory cannot take the weapon.
+    pub fn try_collect(
+        &mut self,
+        inventory: &mut Inventory,
+        player: Vec3,
+    ) -> Option<WeaponEvent> {
+        if !self.is_available() || !self.in_range(player) {
+            return None;
+        }
+        let event = if inventory.has_kind(self.kind) {
+            let (slot, granted) = inventory.give_ammo(self.kind, self.ammo)?;
+            WeaponEvent::Pickup {
+                kind: self.kind,
+                slot,
+                ammo: granted,
+            }
+        } else {
+            let slot = inventory.give_weapon(self.kind)?;
+            WeaponEvent::Pickup {
+                kind: self.kind,
+                slot,
+                ammo: 0,
+            }
+        };
+        self.respawn_left = if self.respawn_time.is_finite() {
+            self.respawn_time.max(0.0)
+        } else {
+            0.0
+        };
+        inventory.current_mut().push_event(event);
+        Some(event)
     }
 }
 
@@ -1549,5 +1998,308 @@ mod tests {
             "fire() has no falloff by contract"
         );
         assert!(hit.damage < legacy.damage, "hitscan() applies falloff");
+    }
+
+    // -- Inventory and pickups --------------------------------------------
+
+    #[test]
+    fn inventory_slots_keep_their_own_ammo() {
+        let mut inv = Inventory::new();
+        let pistol_mag = inv.slot(WeaponSlot::Pistol).unwrap().in_magazine;
+        let carbine_mag = inv.slot(WeaponSlot::Carbine).unwrap().in_magazine;
+
+        assert!(inv.current_mut().consume_shot(false).is_some());
+        assert_eq!(
+            inv.slot(WeaponSlot::Pistol).unwrap().in_magazine,
+            pistol_mag - 1
+        );
+
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        assert_eq!(inv.current_slot(), WeaponSlot::Carbine);
+        assert_eq!(
+            inv.current().in_magazine,
+            carbine_mag,
+            "switching must not share the pistol's magazine"
+        );
+        assert_eq!(
+            inv.slot(WeaponSlot::Pistol).unwrap().in_magazine,
+            pistol_mag - 1,
+            "the pistol keeps its own magazine"
+        );
+
+        let carbine_reserve = inv.current().reserve;
+        assert_eq!(
+            inv.give_ammo(WeaponKind::Pistol, 10),
+            Some((WeaponSlot::Pistol, 10))
+        );
+        assert_eq!(
+            inv.slot(WeaponSlot::Pistol).unwrap().reserve,
+            WeaponKind::Pistol.spec().reserve + 10
+        );
+        assert_eq!(
+            inv.slot(WeaponSlot::Carbine).unwrap().reserve,
+            carbine_reserve,
+            "ammo goes only to the matching weapon"
+        );
+    }
+
+    #[test]
+    fn switching_has_a_cooldown() {
+        let mut inv = Inventory::new();
+        assert_eq!(inv.switch_to(WeaponSlot::Pickup), SwitchResult::Empty);
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        assert_eq!(inv.switch_cooldown(), Inventory::SWITCH_COOLDOWN);
+
+        match inv.switch_to(WeaponSlot::Pistol) {
+            SwitchResult::CoolingDown { remaining } => {
+                assert!((remaining - Inventory::SWITCH_COOLDOWN).abs() < 1e-6);
+            }
+            other => panic!("expected the cooldown to block, got {other:?}"),
+        }
+        assert_eq!(
+            inv.current_slot(),
+            WeaponSlot::Carbine,
+            "a blocked switch changes nothing"
+        );
+
+        inv.tick(Inventory::SWITCH_COOLDOWN * 0.5);
+        assert!(inv.switch_cooldown() > 0.0);
+        assert!(!inv.can_switch());
+        inv.tick(Inventory::SWITCH_COOLDOWN);
+        assert_eq!(inv.switch_cooldown(), 0.0);
+        assert!(inv.can_switch());
+        assert!(inv.switch_to(WeaponSlot::Pistol).switched());
+    }
+
+    #[test]
+    fn cannot_switch_while_reloading_unless_cancelled() {
+        let mut inv = Inventory::new();
+        inv.current_mut().in_magazine = 1;
+        inv.current_mut().begin_reload();
+        assert!(inv.current().is_reloading());
+
+        assert_eq!(inv.switch_to(WeaponSlot::Carbine), SwitchResult::Reloading);
+        assert_eq!(inv.next_weapon(), SwitchResult::Reloading);
+        assert_eq!(inv.current_slot(), WeaponSlot::Pistol);
+        assert_eq!(
+            inv.switch_cooldown(),
+            0.0,
+            "a refused switch must not start the cooldown"
+        );
+
+        assert!(inv
+            .switch_to_cancelling_reload(WeaponSlot::Carbine)
+            .switched());
+        assert!(!inv.slot(WeaponSlot::Pistol).unwrap().is_reloading());
+        assert_eq!(
+            inv.slot(WeaponSlot::Pistol).unwrap().in_magazine,
+            1,
+            "cancelling a reload loads nothing"
+        );
+    }
+
+    #[test]
+    fn cycling_follows_the_fixed_slot_order() {
+        let mut inv = Inventory::with_only(WeaponKind::Pistol);
+        assert_eq!(inv.current_slot(), WeaponSlot::Pistol);
+        assert_eq!(inv.next_weapon(), SwitchResult::AlreadyCurrent);
+        assert_eq!(inv.previous_weapon(), SwitchResult::AlreadyCurrent);
+
+        assert_eq!(
+            inv.give_weapon(WeaponKind::Rifle),
+            Some(WeaponSlot::Carbine)
+        );
+        assert_eq!(
+            inv.give_weapon(WeaponKind::Shotgun),
+            Some(WeaponSlot::Pickup)
+        );
+
+        assert_eq!(
+            inv.next_weapon(),
+            SwitchResult::Switched {
+                from: WeaponSlot::Pistol,
+                to: WeaponSlot::Carbine
+            }
+        );
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert_eq!(
+            inv.next_weapon(),
+            SwitchResult::Switched {
+                from: WeaponSlot::Carbine,
+                to: WeaponSlot::Pickup
+            }
+        );
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert_eq!(
+            inv.next_weapon(),
+            SwitchResult::Switched {
+                from: WeaponSlot::Pickup,
+                to: WeaponSlot::Pistol
+            },
+            "next wraps around"
+        );
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert_eq!(
+            inv.previous_weapon(),
+            SwitchResult::Switched {
+                from: WeaponSlot::Pistol,
+                to: WeaponSlot::Pickup
+            },
+            "previous wraps backwards"
+        );
+
+        // Empty slots are skipped: with only pistol and carbine, next from
+        // the carbine wraps straight to the pistol.
+        let mut two = Inventory::new();
+        assert!(two.switch_to(WeaponSlot::Carbine).switched());
+        two.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert_eq!(
+            two.next_weapon(),
+            SwitchResult::Switched {
+                from: WeaponSlot::Carbine,
+                to: WeaponSlot::Pistol
+            }
+        );
+
+        // The same inputs produce exactly the same cycling sequence.
+        let run = || {
+            let mut inv = Inventory::with_only(WeaponKind::Pistol);
+            inv.give_weapon(WeaponKind::Rifle);
+            inv.give_weapon(WeaponKind::Shotgun);
+            let mut seen = vec![inv.current_slot()];
+            for _ in 0..6 {
+                inv.next_weapon();
+                seen.push(inv.current_slot());
+                inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+            }
+            seen
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn pickup_grants_weapon_then_ammo_and_respawns() {
+        let mut inv = Inventory::with_only(WeaponKind::Pistol);
+        let mut pickup = WeaponPickup::new(WeaponKind::Shotgun, Vec3::new(4.0, 0.0, 0.0))
+            .with_radius(2.0)
+            .with_ammo(12)
+            .with_respawn(5.0);
+
+        assert_eq!(pickup.try_collect(&mut inv, Vec3::new(4.0, 0.0, 2.5)), None);
+        assert!(pickup.is_available(), "an out-of-range pass keeps it");
+        assert!(!inv.has_kind(WeaponKind::Shotgun));
+        assert_eq!(inv.give_ammo(WeaponKind::Shotgun, 5), None, "not carried");
+
+        let event = pickup
+            .try_collect(&mut inv, Vec3::new(4.0, 0.0, 1.0))
+            .expect("inside the radius");
+        assert_eq!(
+            event,
+            WeaponEvent::Pickup {
+                kind: WeaponKind::Shotgun,
+                slot: WeaponSlot::Pickup,
+                ammo: 0
+            }
+        );
+        assert!(inv.has_kind(WeaponKind::Shotgun));
+        assert!(
+            inv.take_events().contains(&event),
+            "the pickup event rides the weapon event stream"
+        );
+        assert!(!pickup.is_available());
+
+        // While respawning it cannot be collected again.
+        assert_eq!(pickup.try_collect(&mut inv, Vec3::new(4.0, 0.0, 0.0)), None);
+        pickup.tick(4.9);
+        assert!(!pickup.is_available(), "the respawn timer is still running");
+        pickup.tick(0.2);
+        assert!(pickup.is_available());
+
+        // The shotgun is carried now, so the same pickup gives ammo.
+        let reserve = inv.slot(WeaponSlot::Pickup).unwrap().reserve;
+        let event = pickup
+            .try_collect(&mut inv, Vec3::new(4.0, 0.0, 0.0))
+            .expect("second collect");
+        assert_eq!(
+            event,
+            WeaponEvent::Pickup {
+                kind: WeaponKind::Shotgun,
+                slot: WeaponSlot::Pickup,
+                ammo: 12
+            }
+        );
+        assert_eq!(
+            inv.slot(WeaponSlot::Pickup).unwrap().reserve,
+            reserve + 12
+        );
+    }
+
+    #[test]
+    fn pickup_radius_is_ground_plane_and_sanitized() {
+        let pickup = WeaponPickup::new(WeaponKind::Rifle, Vec3::new(1.0, 0.0, 0.0));
+        assert!(pickup.in_range(Vec3::new(1.0, 50.0, 0.0)), "height is ignored");
+        assert!(!pickup.in_range(Vec3::new(4.0, 0.0, 0.0)));
+
+        assert!(!pickup.with_radius(f32::NAN).in_range(Vec3::ZERO));
+        assert!(!pickup.with_radius(-1.0).in_range(Vec3::ZERO));
+        assert!(!pickup.with_radius(0.0).in_range(Vec3::new(2.0, 0.0, 0.0)));
+        assert!(!WeaponPickup::new(WeaponKind::Rifle, Vec3::new(f32::NAN, 0.0, 0.0))
+            .in_range(Vec3::ZERO));
+    }
+
+    #[test]
+    fn inventory_keeps_bloom_recoil_and_fire_rate_per_weapon() {
+        let mut inv = Inventory::new();
+        assert!(inv.current_mut().consume_shot(false).is_some());
+        let pistol_bloom = inv.slot(WeaponSlot::Pistol).unwrap().bloom;
+        assert!(pistol_bloom > 0.0);
+
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        assert_eq!(inv.current().bloom, 0.0, "the carbine starts settled");
+        assert_eq!(inv.current().recoil_offset(), (0.0, 0.0));
+        assert_eq!(
+            inv.slot(WeaponSlot::Pistol).unwrap().bloom,
+            pistol_bloom,
+            "the pistol keeps its own bloom"
+        );
+        assert!(
+            inv.current().fire_interval() < inv.slot(WeaponSlot::Pistol).unwrap().fire_interval(),
+            "each weapon keeps its own rate of fire"
+        );
+
+        // Holstered weapons still recover while stowed.
+        inv.tick(1.0);
+        assert!(inv.slot(WeaponSlot::Pistol).unwrap().bloom < pistol_bloom);
+    }
+
+    #[test]
+    fn inventory_and_pickup_ignore_hostile_dt() {
+        let mut inv = Inventory::new();
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        inv.tick(f32::NAN);
+        inv.tick(f32::INFINITY);
+        inv.tick(-1.0);
+        assert_eq!(
+            inv.switch_cooldown(),
+            Inventory::SWITCH_COOLDOWN,
+            "hostile frame times must not advance the cooldown"
+        );
+
+        let mut pickup = WeaponPickup::new(WeaponKind::Shotgun, Vec3::ZERO);
+        pickup.tick(f32::NAN);
+        pickup.tick(f32::INFINITY);
+        assert!(pickup.is_available());
+    }
+
+    #[test]
+    fn give_ammo_saturates_and_requires_the_weapon() {
+        let mut inv = Inventory::with_only(WeaponKind::Pistol);
+        assert_eq!(inv.give_ammo(WeaponKind::Rifle, 10), None, "not carried");
+        inv.slot_mut(WeaponSlot::Pistol).unwrap().reserve = u32::MAX - 5;
+        assert_eq!(
+            inv.give_ammo(WeaponKind::Pistol, 100),
+            Some((WeaponSlot::Pistol, 5))
+        );
+        assert_eq!(inv.slot(WeaponSlot::Pistol).unwrap().reserve, u32::MAX);
     }
 }

@@ -1293,7 +1293,8 @@ impl Mission {
             // weapon's bounded event queue from going stale.
             WeaponEvent::DryFire
             | WeaponEvent::ReloadStarted
-            | WeaponEvent::ReloadFinished => {}
+            | WeaponEvent::ReloadFinished
+            | WeaponEvent::Pickup { .. } => {}
         }
     }
 
