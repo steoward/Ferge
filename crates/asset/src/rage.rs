@@ -242,14 +242,30 @@ impl RageImage {
 
     /// Reads a NUL-terminated UTF-8 string starting at `offset`.
     pub fn cstr(&self, offset: usize) -> Option<&str> {
+        self.cstr_bounded(offset, usize::MAX)
+    }
+
+    /// Reads a NUL-terminated UTF-8 string of at most `max` bytes at `offset`.
+    ///
+    /// Returns `None` when no terminator appears within the first `max` bytes,
+    /// so a hostile image without a NUL cannot force a scan of the whole tail.
+    pub fn cstr_bounded(&self, offset: usize, max: usize) -> Option<&str> {
         let rest = self.image.get(offset..)?;
-        let end = rest.iter().position(|&b| b == 0)?;
-        std::str::from_utf8(&rest[..end]).ok()
+        let window = &rest[..rest.len().min(max)];
+        let end = window.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&window[..end]).ok()
     }
 
     /// Reads a NUL-terminated string at a virtual pointer.
     pub fn cstr_at(&self, pointer: u64) -> Option<&str> {
         self.resolve_any(pointer).and_then(|o| self.cstr(o))
+    }
+
+    /// Reads a NUL-terminated string of at most `max` bytes at a virtual
+    /// pointer.
+    pub fn cstr_at_bounded(&self, pointer: u64, max: usize) -> Option<&str> {
+        self.resolve_any(pointer)
+            .and_then(|offset| self.cstr_bounded(offset, max))
     }
 
     /// Reads a little-endian `u8` at `offset`.
@@ -365,7 +381,15 @@ fn inflate_with_limit(body: &[u8], zlib: bool, limit: usize) -> Result<Vec<u8>, 
         Err(error) if error.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
             Err(RageError::TooLarge { limit })
         }
-        Err(error) => Err(RageError::Inflate(format!("{error:?}"))),
+        Err(error) => {
+            // `DecompressError` owns the partial output; never Debug-format it.
+            // That would materialise the whole buffer as decimal text (several
+            // times the size cap) while the buffer is still alive. The status
+            // alone identifies the failure.
+            let status = error.status;
+            drop(error);
+            Err(RageError::Inflate(format!("{status:?}")))
+        }
     }
 }
 
@@ -513,7 +537,9 @@ impl VertexDeclaration {
     /// colour and texture coordinates decoded from real resource bytes match
     /// the XML values exactly.
     pub fn gta_v1() -> Self {
-        let channels = decode_channels(GTAV1_FLAGS, OBSERVED_PACKED_FORMATS);
+        // The constants above are the real GTAV1 word, whose formats are all
+        // known; an empty fallback keeps the function panic-free.
+        let channels = decode_channels(GTAV1_FLAGS, OBSERVED_PACKED_FORMATS).unwrap_or_default();
         let stride = channels
             .last()
             .map(|channel| channel.offset + channel.format.byte_size())
@@ -538,7 +564,11 @@ impl VertexDeclaration {
 /// `(packed >> (4 * b)) & 0xF`; the nibbles are *not* consumed by a cursor
 /// over the set bits. Channels are laid out contiguously in ascending bit
 /// order starting at offset 0.
-fn decode_channels(flags: u32, packed: u64) -> Vec<VertexChannel> {
+///
+/// Returns `None` when a set bit carries an unknown format: such a channel has
+/// no known size, and dropping it would silently shift every later channel
+/// toward zero, so the whole declaration is rejected instead.
+fn decode_channels(flags: u32, packed: u64) -> Option<Vec<VertexChannel>> {
     let mut channels = Vec::new();
     let mut offset = 0usize;
     // The packed word holds 16 nibbles.
@@ -549,7 +579,7 @@ fn decode_channels(flags: u32, packed: u64) -> Vec<VertexChannel> {
         let format = VertexFormat::from_packed(((packed >> (u32::from(bit) * 4)) & 0xF) as u32);
         let size = format.byte_size();
         if size == 0 {
-            continue;
+            return None;
         }
         channels.push(VertexChannel {
             semantic: VertexSemantic::from_bit(bit),
@@ -558,7 +588,7 @@ fn decode_channels(flags: u32, packed: u64) -> Vec<VertexChannel> {
         });
         offset += size;
     }
-    channels
+    Some(channels)
 }
 
 /// A decoded vertex in the engine-neutral layout.
@@ -690,6 +720,12 @@ mod drawable_layout {
 /// Byte size of one `gr::Shader` entry.
 const SHADER_ENTRY_SIZE: usize = 48;
 
+/// Upper bound for the shader slots read from one `gr::ShaderGroup`.
+///
+/// A group normally holds one entry per LOD (eight at most), but the count
+/// field is attacker-controlled, so the loop is bounded.
+const MAX_SHADER_SLOTS: usize = 64;
+
 /// Byte size of one `gr::Skeleton` bone record.
 const BONE_RECORD_SIZE: usize = 80;
 
@@ -710,9 +746,15 @@ impl RageDrawable {
     /// individual drawables live at arbitrary system-segment offsets rather
     /// than at the start of the image.
     pub fn parse_at(image: &RageImage, base: usize) -> Result<Self, RageError> {
-        if image.len() < base + drawable_layout::FLAGS + 4 {
+        let record_end = base
+            .checked_add(drawable_layout::FLAGS + 4)
+            .ok_or(RageError::Truncated {
+                need: usize::MAX,
+                have: image.len(),
+            })?;
+        if image.len() < record_end {
             return Err(RageError::Truncated {
-                need: base + drawable_layout::FLAGS + 4,
+                need: record_end,
                 have: image.len(),
             });
         }
@@ -735,13 +777,13 @@ impl RageDrawable {
         let shader_group = image
             .u64_at(base + drawable_layout::SHADER_GROUP)
             .unwrap_or(0);
-        let shaders = match image.system_ptr(shader_group) {
+        let shaders = match image.resolve_any(shader_group) {
             Some(offset) => parse_shader_group(image, offset),
             None => Vec::new(),
         };
 
         let lods = match image
-            .system_ptr(image.u64_at(base + drawable_layout::LOD_ARRAY).unwrap_or(0))
+            .resolve_any(image.u64_at(base + drawable_layout::LOD_ARRAY).unwrap_or(0))
         {
             Some(offset) => parse_lods(image, offset),
             None => Vec::new(),
@@ -787,6 +829,9 @@ impl RageDrawableDictionary {
         let Some(entries) = image.resolve_any(entries_pointer) else {
             return Ok(Self { drawables });
         };
+        // Repeated entry pointers must not parse (and clone) one drawable
+        // dozens of times.
+        let mut seen = std::collections::HashSet::new();
         for index in 0..entries_count {
             let Some(drawable) = image
                 .u64_at(entries + index * 8)
@@ -794,6 +839,9 @@ impl RageDrawableDictionary {
             else {
                 continue;
             };
+            if !seen.insert(drawable) {
+                continue;
+            }
             drawables.push(parse_ped_drawable(image, drawable));
         }
         Ok(Self { drawables })
@@ -917,20 +965,28 @@ impl RageTexture {
         if width == 0 || height == 0 {
             return None;
         }
+        // Check the format before allocating: an unknown format must not
+        // reserve the (possibly maximal) output buffer first.
+        if !is_supported_texture_format(self.format) {
+            return None;
+        }
         let byte_len = width.checked_mul(height)?.checked_mul(4)?;
         if byte_len > MAX_DECODED_TEXTURE_BYTES {
             return None;
         }
+        // Padded rows are repacked once so every decoder below sees tight rows.
+        let data = repack_first_mip(&self.data, self.format, width, height, self.stride);
+        let data = data.as_ref();
         let mut out = vec![0u8; byte_len];
         match self.format {
-            texture_format::DXT1 => decode_bc1(&self.data, width, height, &mut out, false),
-            texture_format::DXT3 => decode_bc2(&self.data, width, height, &mut out),
-            texture_format::DXT5 => decode_bc3(&self.data, width, height, &mut out),
-            texture_format::ATI1 => decode_bc4(&self.data, width, height, &mut out),
-            texture_format::ATI2 => decode_bc5(&self.data, width, height, &mut out),
-            texture_format::BC7 => decode_bc7(&self.data, width, height, &mut out),
+            texture_format::DXT1 => decode_bc1(data, width, height, &mut out, false),
+            texture_format::DXT3 => decode_bc2(data, width, height, &mut out),
+            texture_format::DXT5 => decode_bc3(data, width, height, &mut out),
+            texture_format::ATI1 => decode_bc4(data, width, height, &mut out),
+            texture_format::ATI2 => decode_bc5(data, width, height, &mut out),
+            texture_format::BC7 => decode_bc7(data, width, height, &mut out),
             texture_format::A1R5G5B5 => {
-                for (source, target) in self.data.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
                     let color = u16::from_le_bytes([source[0], source[1]]);
                     target[0] = expand5(u32::from((color >> 10) & 0x1F));
                     target[1] = expand5(u32::from((color >> 5) & 0x1F));
@@ -940,7 +996,7 @@ impl RageTexture {
             }
             texture_format::A8R8G8B8 | texture_format::X8R8G8B8 => {
                 // Stored as BGRA bytes.
-                for (source, target) in self.data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
                     target[0] = source[2];
                     target[1] = source[1];
                     target[2] = source[0];
@@ -952,11 +1008,11 @@ impl RageTexture {
                 }
             }
             texture_format::A8B8G8R8 => {
-                let length = out.len().min(self.data.len());
-                out[..length].copy_from_slice(&self.data[..length]);
+                let length = out.len().min(data.len());
+                out[..length].copy_from_slice(&data[..length]);
             }
             texture_format::L8 => {
-                for (source, target) in self.data.iter().zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data.iter().zip(out.chunks_exact_mut(4)) {
                     target[0] = *source;
                     target[1] = *source;
                     target[2] = *source;
@@ -964,7 +1020,7 @@ impl RageTexture {
                 }
             }
             texture_format::A8 => {
-                for (source, target) in self.data.iter().zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data.iter().zip(out.chunks_exact_mut(4)) {
                     target[0] = 255;
                     target[1] = 255;
                     target[2] = 255;
@@ -977,6 +1033,94 @@ impl RageTexture {
     }
 }
 
+/// True when [`RageTexture::decode_rgba`] has a decoder for `format`.
+fn is_supported_texture_format(format: u32) -> bool {
+    matches!(
+        format,
+        texture_format::DXT1
+            | texture_format::DXT3
+            | texture_format::DXT5
+            | texture_format::ATI1
+            | texture_format::ATI2
+            | texture_format::BC7
+            | texture_format::A1R5G5B5
+            | texture_format::A8R8G8B8
+            | texture_format::X8R8G8B8
+            | texture_format::A8B8G8R8
+            | texture_format::L8
+            | texture_format::A8
+    )
+}
+
+/// Row layout of the first mip: number of rows, tightly packed row bytes and
+/// whether a row is a block row (four texel rows) of a block-compressed format.
+fn first_mip_row_layout(
+    format: u32,
+    width: usize,
+    height: usize,
+) -> Option<(usize, usize, bool)> {
+    let block_width = width.div_ceil(4);
+    let block_rows = height.div_ceil(4);
+    let blocks = |block_size: usize| Some((block_rows, block_width * block_size, true));
+    match format {
+        texture_format::DXT1 | texture_format::ATI1 => blocks(8),
+        texture_format::DXT3
+        | texture_format::DXT5
+        | texture_format::ATI2
+        | texture_format::BC7 => blocks(16),
+        texture_format::A8R8G8B8 | texture_format::X8R8G8B8 | texture_format::A8B8G8R8 => {
+            Some((height, width * 4, false))
+        }
+        texture_format::A1R5G5B5 => Some((height, width * 2, false)),
+        texture_format::L8 | texture_format::A8 => Some((height, width, false)),
+        _ => None,
+    }
+}
+
+/// Repacks the first mip into tightly packed rows when the record's stride
+/// pads them.
+///
+/// `stride` is the byte pitch of one texel row, which is what the mip-chain
+/// sizing in the dictionary parser assumes; for block-compressed formats one
+/// block row spans four texel rows. A stride of zero, or one smaller than the
+/// tight pitch, is ignored (the data is read tightly packed).
+fn repack_first_mip<'a>(
+    data: &'a [u8],
+    format: u32,
+    width: usize,
+    height: usize,
+    stride: u16,
+) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    let Some((rows, tight_row, block_rows)) = first_mip_row_layout(format, width, height) else {
+        return Cow::Borrowed(data);
+    };
+    let source_pitch = if block_rows {
+        (stride as usize).saturating_mul(4)
+    } else {
+        stride as usize
+    };
+    if source_pitch <= tight_row {
+        return Cow::Borrowed(data);
+    }
+    let Some(total) = rows.checked_mul(tight_row) else {
+        return Cow::Borrowed(data);
+    };
+    let mut packed = vec![0u8; total];
+    for row in 0..rows {
+        let Some(start) = row.checked_mul(source_pitch) else {
+            break;
+        };
+        let Some(source) = data.get(start..) else {
+            break;
+        };
+        let length = tight_row.min(source.len());
+        let target = row * tight_row;
+        packed[target..target + length].copy_from_slice(&source[..length]);
+    }
+    Cow::Owned(packed)
+}
+
 /// Largest RGBA8 output accepted by [`RageTexture::decode_rgba`].
 ///
 /// Width and height come from an untrusted resource record, so a corrupt
@@ -984,6 +1128,10 @@ impl RageTexture {
 /// would need ~16 GiB). Real GTA V textures top out at 4096x4096 (64 MiB);
 /// 256 MiB leaves headroom for 8192x8192 while keeping decode memory bounded.
 pub const MAX_DECODED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Longest texture name accepted from a dictionary record. GTA texture names
+/// are short; the bound only stops a crafted image from forcing a huge clone.
+const MAX_TEXTURE_NAME: usize = 256;
 
 /// A `.ytd` texture dictionary (`pgDictionary<grcTexture>`).
 #[derive(Debug, Clone, Default)]
@@ -999,13 +1147,31 @@ impl RageTextureDictionary {
 
     /// Parses a texture dictionary at an explicit image offset (ped `.ydd`
     /// files embed one inside their shader group).
+    ///
+    /// Entries resolving to the same texture record are parsed once, and the
+    /// total mip bytes copied stay proportional to the resource image, so
+    /// repeated pointers cannot amplify memory use.
     pub fn parse_at(image: &RageImage, offset: usize) -> Result<Self, RageError> {
         let mut textures = Vec::new();
+        // Reject header offsets whose field arithmetic would overflow.
+        let Some(header_end) = offset.checked_add(0x3A) else {
+            return Ok(Self { textures });
+        };
+        if header_end > image.len() {
+            return Ok(Self { textures });
+        }
         let list_pointer = image.u64_at(offset + 0x30).unwrap_or(0);
         let count = image.u16_at(offset + 0x38).unwrap_or(0) as usize;
         let Some(list) = image.resolve_any(list_pointer) else {
             return Ok(Self { textures });
         };
+        // Deduplicate repeated record pointers and budget the copied mip
+        // bytes: every entry clones from the same image, so without this a
+        // small resource with 65 535 entries pointing at one record clones
+        // its data tens of thousands of times.
+        let mut seen = std::collections::HashSet::new();
+        let mut copied = 0usize;
+        let budget = image.len().saturating_mul(2);
         for index in 0..count {
             let Some(texture) = image
                 .u64_at(list + index * 8)
@@ -1013,9 +1179,12 @@ impl RageTextureDictionary {
             else {
                 continue;
             };
+            if !seen.insert(texture) {
+                continue;
+            }
             let name = image
                 .u64_at(texture + 0x28)
-                .and_then(|pointer| image.cstr_at(pointer))
+                .and_then(|pointer| image.cstr_at_bounded(pointer, MAX_TEXTURE_NAME))
                 .map(str::to_string);
             let width = image.u16_at(texture + 0x50).unwrap_or(0);
             let height = image.u16_at(texture + 0x52).unwrap_or(0);
@@ -1038,7 +1207,12 @@ impl RageTextureDictionary {
                 length /= 4;
             }
             let available = image.image.len().saturating_sub(data_offset);
-            let data = image.image[data_offset..data_offset + total.min(available)].to_vec();
+            let length = total.min(available);
+            if copied.saturating_add(length) > budget {
+                continue;
+            }
+            copied += length;
+            let data = image.image[data_offset..data_offset + length].to_vec();
             textures.push(RageTexture {
                 name,
                 width,
@@ -1724,21 +1898,35 @@ fn parse_shader_group(image: &RageImage, group_offset: usize) -> Vec<RageShader>
     let Some(arrays_offset) = image.system_ptr(arrays_ptr) else {
         return shaders;
     };
-    for slot in 0..8usize {
+    // `shaderCount` is a u16 at +0x18. Fall back to the original eight LOD
+    // slots when the record does not carry it, and never trust it beyond a
+    // fixed bound.
+    let slot_count = image
+        .u16_at(group_offset + 0x18)
+        .map(usize::from)
+        .filter(|count| *count > 0)
+        .unwrap_or(8)
+        .min(MAX_SHADER_SLOTS);
+    for slot in 0..slot_count {
         let Some(entry_ptr) = image.u64_at(arrays_offset + slot * 8) else {
             break;
         };
         if entry_ptr == 0 {
             break;
         }
+        // Each slot is independent: one bad pointer must not discard the
+        // valid entries that follow it.
         let Some(entry_offset) = image.system_ptr(entry_ptr) else {
-            break;
+            continue;
         };
-        if entry_offset + SHADER_ENTRY_SIZE > image.len() {
-            break;
+        if entry_offset
+            .checked_add(SHADER_ENTRY_SIZE)
+            .is_none_or(|end| end > image.len())
+        {
+            continue;
         }
         let Some(parameter_pointer) = image.u64_at(entry_offset) else {
-            break;
+            continue;
         };
         if parameter_pointer == 0 {
             continue;
@@ -1831,6 +2019,8 @@ fn parse_geometry(
     // Geometry record layout (offsets relative to the record):
     //   +0x18 vertex buffer pointer, +0x38 index buffer pointer,
     //   +0x58 index count, +0x5C vertex count.
+    // Reject offsets whose field arithmetic would overflow before reading.
+    geo_offset.checked_add(0x60)?;
     let vertex_buffer_ptr = image.u64_at(geo_offset + 0x18)?;
     let index_buffer_ptr = image.u64_at(geo_offset + 0x38)?;
     let declared_index_count = image.u32_at(geo_offset + 0x58).unwrap_or(0) as usize;
@@ -1855,24 +2045,42 @@ fn parse_geometry(
         return None;
     }
 
-    let mut declaration = vertex_buffer
-        .map(|offset| read_vertex_declaration(image, offset))
-        .unwrap_or_else(VertexDeclaration::gta_v1);
     // The stride recorded by the vertex buffer itself (+0x08) is authoritative
     // for stepping between vertices. A stride larger than the declared channel
     // sum is NOT padding: the declaration can describe fewer channels than the
     // buffer holds, and the surplus bytes belong to channels this build does
     // not decode. Channel offsets stay declaration-derived; only the step
     // between vertices follows the buffer.
-    if let Some(buffer_stride) = vertex_buffer
+    let buffer_stride = vertex_buffer
         .and_then(|offset| image.u16_at(offset + 0x08))
         .map(u32::from)
-        .filter(|stride| *stride > 0 && *stride <= 512)
-    {
+        .filter(|stride| *stride > 0 && *stride <= 512);
+    let declaration_pointer = vertex_buffer
+        .and_then(|offset| image.u64_at(offset + 0x30))
+        .filter(|pointer| *pointer != 0);
+    let mut declaration = match declaration_pointer {
+        Some(pointer) => match read_vertex_declaration(image, pointer) {
+            Some(declaration) => declaration,
+            // An unreadable declaration is only trusted to be GTAV1 when the
+            // buffer stride agrees with the GTAV1 layout; otherwise the
+            // geometry is rejected rather than decoded with shifted channels.
+            None if buffer_stride == Some(60) => VertexDeclaration::gta_v1(),
+            None => return None,
+        },
+        // No declaration at all: keep the historical GTAV1 assumption.
+        None => VertexDeclaration::gta_v1(),
+    };
+    if let Some(buffer_stride) = buffer_stride {
         declaration.stride = buffer_stride;
     }
     let vertices = read_vertices(image, vertex_buffer_ptr, &declaration, vertex_count);
-    let indices = read_indices(image, index_buffer_ptr, index_count, vertex_count);
+    let indices = read_indices(
+        image,
+        index_buffer_ptr,
+        index_count,
+        vertex_count,
+        vertices.len(),
+    );
 
     Some(RageGeometry {
         lod_index,
@@ -1889,30 +2097,37 @@ fn parse_geometry(
 /// geometry record: geometry `+0x30` is zero in every real record examined.
 /// The declaration itself is `{ u32 flags, u16 stride, u16 channel count,
 /// u64 packed channel formats }`.
-fn read_vertex_declaration(image: &RageImage, vertex_buffer_offset: usize) -> VertexDeclaration {
-    let Some(decl_ptr) = image.u64_at(vertex_buffer_offset + 0x30) else {
-        return VertexDeclaration::gta_v1();
-    };
-    let Some(decl_offset) = image.system_ptr(decl_ptr) else {
-        return VertexDeclaration::gta_v1();
-    };
-    let flags = image.u32_at(decl_offset).unwrap_or(0);
-    let stride = image.u16_at(decl_offset + 4).unwrap_or(0) as u32;
-    let packed = image.u64_at(decl_offset + 8).unwrap_or(0);
+///
+/// Returns `None` when the pointer is unresolvable, the 16-byte record is
+/// truncated, or the packed word names a channel format this build does not
+/// know (see [`decode_channels`]).
+fn read_vertex_declaration(
+    image: &RageImage,
+    decl_ptr: u64,
+) -> Option<VertexDeclaration> {
+    let decl_offset = image.resolve_any(decl_ptr)?;
+    // The full record must be present: a truncated packed word would collapse
+    // every channel to nibble 0 (Float1) instead of signalling the truncation.
+    if decl_offset.checked_add(16)? > image.len() {
+        return None;
+    }
+    let flags = image.u32_at(decl_offset)?;
+    let stride = image.u16_at(decl_offset + 4)? as u32;
+    let packed = image.u64_at(decl_offset + 8)?;
 
-    let channels = decode_channels(flags, packed);
+    let channels = decode_channels(flags, packed)?;
     if channels.is_empty() {
-        return VertexDeclaration::gta_v1();
+        return None;
     }
     let packed_size = channels
         .last()
         .map(|channel| channel.offset + channel.format.byte_size())
         .unwrap_or(0) as u32;
-    VertexDeclaration {
+    Some(VertexDeclaration {
         flags,
         stride: if stride == 0 { packed_size } else { stride },
         channels,
-    }
+    })
 }
 
 impl VertexFormat {
@@ -1939,6 +2154,73 @@ impl VertexFormat {
     }
 }
 
+/// Reads one vertex channel as up to four float components.
+///
+/// Exactly the channel's declared format is decoded (`format.byte_size()`
+/// bytes at most), so an inconsistent declaration can never make a channel
+/// read into the next vertex. Returns the components and how many are valid.
+fn read_vertex_channel(
+    image: &RageImage,
+    offset: usize,
+    format: VertexFormat,
+) -> ([f32; 4], usize) {
+    let mut out = [0.0f32; 4];
+    match format {
+        VertexFormat::Float1
+        | VertexFormat::Float2
+        | VertexFormat::Float3
+        | VertexFormat::Float4 => {
+            let count = format.component_count();
+            for (index, slot) in out.iter_mut().take(count).enumerate() {
+                let Some(value) = image.f32_at(offset + index * 4) else {
+                    return (out, index);
+                };
+                *slot = value;
+            }
+            (out, count)
+        }
+        VertexFormat::Half2 | VertexFormat::Half4 => {
+            let count = format.component_count();
+            for (index, slot) in out.iter_mut().take(count).enumerate() {
+                let Some(bits) = image.u16_at(offset + index * 2) else {
+                    return (out, index);
+                };
+                *slot = crate::rsc7::half_to_f32(bits);
+            }
+            (out, count)
+        }
+        VertexFormat::UByte4Norm => {
+            for (index, slot) in out.iter_mut().enumerate() {
+                let Some(raw) = image.u8_at(offset + index) else {
+                    return (out, index);
+                };
+                *slot = f32::from(raw) / 255.0;
+            }
+            (out, 4)
+        }
+        VertexFormat::UByte4 => {
+            for (index, slot) in out.iter_mut().enumerate() {
+                let Some(raw) = image.u8_at(offset + index) else {
+                    return (out, index);
+                };
+                *slot = f32::from(raw);
+            }
+            (out, 4)
+        }
+        VertexFormat::Short2 | VertexFormat::Short4 => {
+            let count = format.component_count();
+            for (index, slot) in out.iter_mut().take(count).enumerate() {
+                let Some(raw) = image.u16_at(offset + index * 2) else {
+                    return (out, index);
+                };
+                *slot = f32::from(raw as i16);
+            }
+            (out, count)
+        }
+        VertexFormat::Unknown(_) => (out, 0),
+    }
+}
+
 /// Reads and decodes vertices from a vertex buffer.
 fn read_vertices(
     image: &RageImage,
@@ -1956,12 +2238,13 @@ fn read_vertices(
         return Vec::new();
     };
     let stride = declaration.stride.max(1) as usize;
-    let mut out = Vec::with_capacity(vertex_count);
-    for i in 0..vertex_count {
+    // `vertex_count` is a raw record field: never reserve more than the
+    // buffer can actually hold.
+    let available = image.len().saturating_sub(data_offset);
+    let count = vertex_count.min(available / stride);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
         let base = data_offset + i * stride;
-        if base + stride > image.len() {
-            break;
-        }
         let mut vertex = RageVertex::default();
         for channel in &declaration.channels {
             // Never read a channel across the next vertex when the buffer
@@ -1971,49 +2254,46 @@ fn read_vertices(
                 continue;
             }
             let at = base + channel.offset;
+            let (components, count) = read_vertex_channel(image, at, channel.format);
             match channel.semantic {
-                VertexSemantic::Position => {
-                    if let Some(v) = image.vec3_at(at) {
-                        vertex.position = v;
+                VertexSemantic::Position if count >= 3 => {
+                    vertex.position = Vec3::new(components[0], components[1], components[2]);
+                }
+                VertexSemantic::Normal if count >= 3 => {
+                    vertex.normal = Vec3::new(components[0], components[1], components[2]);
+                }
+                VertexSemantic::TexCoord0 if count >= 2 => {
+                    vertex.uv0 = Vec2::new(components[0], components[1]);
+                }
+                VertexSemantic::Tangent if count >= 4 => {
+                    vertex.tangent =
+                        Vec4::new(components[0], components[1], components[2], components[3]);
+                }
+                VertexSemantic::BlendWeights if count >= 4 => {
+                    let scale = match channel.format {
+                        VertexFormat::UByte4 => 1.0 / 255.0,
+                        _ => 1.0,
+                    };
+                    for (slot, value) in vertex.blend_weights.iter_mut().zip(components.iter()) {
+                        *slot = *value * scale;
                     }
                 }
-                VertexSemantic::Normal => {
-                    if let Some(v) = image.vec3_at(at) {
-                        vertex.normal = v;
+                VertexSemantic::BlendIndices if count >= 4 => {
+                    let scale = match channel.format {
+                        VertexFormat::UByte4Norm => 255.0,
+                        _ => 1.0,
+                    };
+                    for (slot, value) in vertex.blend_indices.iter_mut().zip(components.iter()) {
+                        *slot = (*value * scale).round().max(0.0) as u32;
                     }
                 }
-                VertexSemantic::TexCoord0 => {
-                    if let Some(v) = image.vec2_at(at) {
-                        vertex.uv0 = v;
-                    }
-                }
-                VertexSemantic::Tangent => {
-                    if let Some(v) = image.vec4_at(at) {
-                        vertex.tangent = v;
-                    }
-                }
-                VertexSemantic::BlendWeights => {
-                    if image.len() >= at + 4 {
-                        let b = &image.image[at..at + 4];
-                        for (slot, raw) in vertex.blend_weights.iter_mut().zip(b.iter()) {
-                            *slot = *raw as f32 / 255.0;
-                        }
-                    }
-                }
-                VertexSemantic::BlendIndices => {
-                    if image.len() >= at + 4 {
-                        let b = &image.image[at..at + 4];
-                        for (slot, raw) in vertex.blend_indices.iter_mut().zip(b.iter()) {
-                            *slot = *raw as u32;
-                        }
-                    }
-                }
-                VertexSemantic::Color0 => {
-                    if image.len() >= at + 4 {
-                        let b = &image.image[at..at + 4];
-                        for (slot, raw) in vertex.color.iter_mut().zip(b.iter()) {
-                            *slot = *raw as f32 / 255.0;
-                        }
+                VertexSemantic::Color0 if count >= 4 => {
+                    let scale = match channel.format {
+                        VertexFormat::UByte4 => 1.0 / 255.0,
+                        _ => 1.0,
+                    };
+                    for (slot, value) in vertex.color.iter_mut().zip(components.iter()) {
+                        *slot = *value * scale;
                     }
                 }
                 _ => {}
@@ -2025,11 +2305,17 @@ fn read_vertices(
 }
 
 /// Reads triangle indices from an index buffer.
+///
+/// `vertex_count` is the count declared by the geometry and decides the
+/// element width; `valid_vertices` is the number of vertices actually decoded.
+/// Every returned index is strictly below `valid_vertices`: decoding stops at
+/// the first index that would point outside the decoded vertex array.
 fn read_indices(
     image: &RageImage,
     index_buffer_ptr: u64,
     index_count: usize,
     vertex_count: usize,
+    valid_vertices: usize,
 ) -> Vec<u32> {
     let Some(buffer_offset) = image.resolve_any(index_buffer_ptr) else {
         return Vec::new();
@@ -2040,12 +2326,17 @@ fn read_indices(
     let Some(data_offset) = image.resolve_any(data_ptr) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(index_count);
     // GTA 5 index buffers are 16-bit for meshes below 65 536 vertices and
     // 32-bit above; the vertex count decides the element width.
     let wide = vertex_count > 0xFFFF;
-    for i in 0..index_count {
-        let at = data_offset + i * if wide { 4 } else { 2 };
+    let element = if wide { 4 } else { 2 };
+    // `index_count` is a raw record field: cap it (and the reservation) by
+    // the bytes the buffer actually holds.
+    let available = image.len().saturating_sub(data_offset);
+    let count = index_count.min(available / element);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = data_offset + i * element;
         let value = if wide {
             image.u32_at(at)
         } else {
@@ -2054,6 +2345,9 @@ fn read_indices(
         let Some(value) = value else {
             break;
         };
+        if value as usize >= valid_vertices {
+            break;
+        }
         out.push(value);
     }
     out
@@ -2177,6 +2471,13 @@ impl RageSkeleton {
 /// including facial helpers).
 const MAX_BONES: usize = 1024;
 
+/// Longest bone name accepted from the name pool.
+const MAX_BONE_NAME: usize = 128;
+
+/// Accepted magnitude band for a bone's bind scale components.
+const MIN_BONE_SCALE: f32 = 1.0e-6;
+const MAX_BONE_SCALE: f32 = 1.0e6;
+
 /// Locates and parses the longest valid bone array in the image.
 fn recover_bone_array(image: &RageImage) -> Vec<RageBone> {
     let mut best: Vec<RageBone> = Vec::new();
@@ -2184,7 +2485,10 @@ fn recover_bone_array(image: &RageImage) -> Vec<RageBone> {
     while offset + 8 <= image.len() {
         if let Some(pointer) = image.u64_at(offset) {
             if let Some(name_offset) = image.resolve_any(pointer) {
-                if let Some(name) = image.cstr(name_offset) {
+                // Bounded read: an image full of NUL-free tails would
+                // otherwise rescan the rest of the image for every qword,
+                // which is quadratic.
+                if let Some(name) = image.cstr_bounded(name_offset, MAX_BONE_NAME) {
                     if name.starts_with("SKEL_") {
                         if let Some(base) = offset.checked_sub(0x28) {
                             // Only the true root starts a full array.
@@ -2223,7 +2527,7 @@ fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
         let Some(name_ptr) = image.u64_at(base + 0x28) else {
             break;
         };
-        let Some(name) = image.cstr_at(name_ptr) else {
+        let Some(name) = image.cstr_at_bounded(name_ptr, MAX_BONE_NAME) else {
             break;
         };
         if name.is_empty() {
@@ -2232,12 +2536,20 @@ fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
         let Some(rotation) = image.vec4_at(base + 0x40) else {
             break;
         };
+        // A NaN quaternion has a NaN length, and `NaN > 0.01` is false, so the
+        // finiteness check must come before the length comparison.
+        if ![rotation.x, rotation.y, rotation.z, rotation.w]
+            .iter()
+            .all(|component| component.is_finite())
+        {
+            break;
+        }
         let length = (rotation.x * rotation.x
             + rotation.y * rotation.y
             + rotation.z * rotation.z
             + rotation.w * rotation.w)
             .sqrt();
-        if (length - 1.0).abs() > 0.01 {
+        if !length.is_finite() || (length - 1.0).abs() > 0.01 {
             break;
         }
         let Some(translation) = image.vec3_at(base) else {
@@ -2252,7 +2564,11 @@ fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
         let Some(scale) = image.vec3_at(base + 0x10) else {
             break;
         };
-        if !scale.x.is_finite() || !scale.y.is_finite() || !scale.z.is_finite() {
+        if ![scale.x, scale.y, scale.z].iter().all(|component| {
+            component.is_finite()
+                && component.abs() >= MIN_BONE_SCALE
+                && component.abs() <= MAX_BONE_SCALE
+        }) {
             break;
         }
         if parent < -1 || (parent >= 0 && parent as usize >= index) {
@@ -3025,7 +3341,7 @@ mod tests {
         // sequential cursor would consume nibble 0 instead, which this word
         // sets to 6 (Float3).
         let packed = (7u64 << (14 * 4)) | 6;
-        let channels = decode_channels(1 << 14, packed);
+        let channels = decode_channels(1 << 14, packed).expect("known formats");
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].semantic, VertexSemantic::Tangent);
         assert_eq!(channels[0].format, VertexFormat::Float4);
@@ -3034,7 +3350,7 @@ mod tests {
         // The full ped word: a sequential cursor would give Tangent the
         // tenth set-bit nibble (9 = UByte4Norm, 4 bytes at offset 68); bit
         // indexing gives nibble 14 (7 = Float4, 16 bytes at offset 56).
-        let channels = decode_channels(0x40FF, OBSERVED_PACKED_FORMATS);
+        let channels = decode_channels(0x40FF, OBSERVED_PACKED_FORMATS).expect("known formats");
         let tangent = channels
             .iter()
             .find(|channel| channel.semantic == VertexSemantic::Tangent)
@@ -3051,7 +3367,7 @@ mod tests {
 
         // 0x0059 is a different, real layout used by static props:
         // Position, Normal, Colour0, TexCoord0 with a 36-byte stride.
-        let channels = decode_channels(0x0059, OBSERVED_PACKED_FORMATS);
+        let channels = decode_channels(0x0059, OBSERVED_PACKED_FORMATS).expect("known formats");
         let stride = channels
             .last()
             .map(|channel| channel.offset + channel.format.byte_size())
@@ -3109,6 +3425,201 @@ mod tests {
     }
 
     #[test]
+    fn channel_reads_never_cross_into_the_next_vertex() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200));
+        put_u32(&mut image, 0x80 + 0x5C, 2);
+
+        // Eight-byte vertices: Position/Float1 at +0, Tangent/Float1 at +4.
+        put_u16(&mut image, 0x100 + 0x08, 8);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 2);
+        put_u64(&mut image, 0x100 + 0x30, system_pointer(0x300));
+
+        put_u32(&mut image, 0x300, 0x4001); // Position | Tangent
+        put_u16(&mut image, 0x304, 8);
+        put_u64(&mut image, 0x308, 0); // both nibbles are Float1
+
+        put_f32(&mut image, 0x400, 1.0);
+        put_f32(&mut image, 0x404, 10.0);
+        put_f32(&mut image, 0x408, 2.0);
+        put_f32(&mut image, 0x40C, 20.0);
+
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("geometry parses");
+        assert_eq!(geometry.vertices.len(), 2);
+        for (index, vertex) in geometry.vertices.iter().enumerate() {
+            // A Float1 channel holds one component, so the three- and
+            // four-component semantics keep their defaults instead of
+            // reading the next vertex's bytes.
+            assert_eq!(vertex.position, Vec3::ZERO, "vertex {index}");
+            assert_eq!(
+                vertex.tangent,
+                Vec4::new(1.0, 0.0, 0.0, 1.0),
+                "vertex {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn huge_counts_reserve_only_what_the_buffer_holds() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200));
+        put_u32(&mut image, 0x80 + 0x58, u32::MAX);
+        put_u32(&mut image, 0x80 + 0x5C, 1);
+
+        // A four-byte stride makes the 4096-byte image hold 768 vertices,
+        // even though the buffer record claims four million.
+        put_u16(&mut image, 0x100 + 0x08, 4);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 4_000_000);
+        put_u64(&mut image, 0x100 + 0x30, system_pointer(0x300));
+        put_u32(&mut image, 0x300, 0x4001);
+        put_u16(&mut image, 0x304, 4);
+        put_u64(&mut image, 0x308, 0);
+
+        put_u32(&mut image, 0x200 + 0x08, u32::MAX);
+        put_u64(&mut image, 0x200 + 0x10, graphics_pointer(0x500));
+
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("geometry parses");
+        assert_eq!(geometry.vertices.len(), (RAGE_PAGE_SIZE - 0x400) / 4);
+        // 32-bit indices (four million declared vertices), capped by the
+        // bytes present.
+        assert_eq!(geometry.indices.len(), (RAGE_PAGE_SIZE - 0x500) / 4);
+        assert!(geometry
+            .indices
+            .iter()
+            .all(|index| (*index as usize) < geometry.vertices.len()));
+    }
+
+    #[test]
+    fn unknown_channel_formats_invalidate_the_declaration() {
+        // Position (bit 0) with nibble 12 and Normal (bit 2) with nibble 6.
+        assert!(decode_channels(0b101, 0x60C).is_none());
+        // The real GTAV1 word still decodes.
+        assert!(decode_channels(0x40FF, OBSERVED_PACKED_FORMATS).is_some());
+    }
+
+    #[test]
+    fn hostile_declaration_is_rejected_unless_the_stride_is_gtav1() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200));
+        put_u32(&mut image, 0x80 + 0x5C, 1);
+        put_u16(&mut image, 0x100 + 0x08, 8);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 1);
+        put_u64(&mut image, 0x100 + 0x30, system_pointer(0x300));
+        put_u32(&mut image, 0x300, 1); // Position only
+        put_u16(&mut image, 0x304, 8);
+        put_u64(&mut image, 0x308, 12); // nibble 0 = unknown format
+        put_u64(&mut image, 0x200 + 0x10, graphics_pointer(0x500));
+
+        assert!(
+            parse_geometry(&image, 0x80, 0, 0).is_none(),
+            "an unknown channel format must not silently compact offsets"
+        );
+
+        // With a GTAV1 stride the declaration falls back to GTAV1 instead.
+        put_u16(&mut image, 0x100 + 0x08, 60);
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("gtav1 fallback");
+        assert_eq!(geometry.declaration.flags, GTAV1_FLAGS);
+        assert_eq!(geometry.declaration.stride, 60);
+    }
+
+    #[test]
+    fn indices_beyond_the_decoded_vertices_are_truncated() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200));
+        put_u32(&mut image, 0x80 + 0x58, 4);
+        put_u32(&mut image, 0x80 + 0x5C, 1);
+        put_u16(&mut image, 0x100 + 0x08, 60);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 1);
+        put_u64(&mut image, 0x100 + 0x30, system_pointer(0x300));
+        put_u32(&mut image, 0x300, GTAV1_FLAGS);
+        put_u16(&mut image, 0x304, 60);
+        put_u64(&mut image, 0x308, OBSERVED_PACKED_FORMATS);
+        put_u32(&mut image, 0x200 + 0x08, 4);
+        put_u64(&mut image, 0x200 + 0x10, graphics_pointer(0x500));
+        for (index, value) in [0u16, 999, 1, 65535].iter().enumerate() {
+            put_u16(&mut image, 0x500 + index * 2, *value);
+        }
+
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("geometry parses");
+        assert_eq!(geometry.vertices.len(), 1);
+        assert_eq!(
+            geometry.indices,
+            vec![0],
+            "decoding stops at the first out-of-range index"
+        );
+    }
+
+    #[test]
+    fn truncated_declaration_is_rejected_or_falls_back_by_stride() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200));
+        put_u32(&mut image, 0x80 + 0x5C, 1);
+        put_u16(&mut image, 0x100 + 0x08, 8);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 1);
+        // The declaration starts eight bytes before the image end, so its
+        // packed format word is truncated.
+        put_u64(&mut image, 0x100 + 0x30, system_pointer(RAGE_PAGE_SIZE - 8));
+        put_u32(&mut image, RAGE_PAGE_SIZE - 8, GTAV1_FLAGS);
+        put_u16(&mut image, RAGE_PAGE_SIZE - 4, 60);
+        put_u64(&mut image, 0x200 + 0x10, graphics_pointer(0x500));
+
+        assert!(parse_geometry(&image, 0x80, 0, 0).is_none());
+
+        put_u16(&mut image, 0x100 + 0x08, 60);
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("gtav1 fallback");
+        assert_eq!(geometry.declaration.flags, GTAV1_FLAGS);
+    }
+
+    #[test]
+    fn declaration_pointer_may_live_in_the_graphics_arena() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
+        put_u64(&mut image, 0x80 + 0x38, system_pointer(0x200));
+        put_u32(&mut image, 0x80 + 0x5C, 1);
+        put_u16(&mut image, 0x100 + 0x08, 36);
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x400));
+        put_u32(&mut image, 0x100 + 0x18, 1);
+        put_u64(&mut image, 0x100 + 0x30, graphics_pointer(0x300));
+        put_u32(&mut image, 0x300, 0x0059);
+        put_u16(&mut image, 0x304, 36);
+        put_u64(&mut image, 0x308, OBSERVED_PACKED_FORMATS);
+
+        let geometry = parse_geometry(&image, 0x80, 0, 0).expect("graphics declaration resolves");
+        assert_eq!(geometry.declaration.flags, 0x0059);
+    }
+
+    #[test]
+    fn public_parse_offsets_do_not_overflow() {
+        let image = synthetic_image(RAGE_PAGE_SIZE);
+        let huge = usize::MAX - 1;
+        let drawable = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            RageDrawable::parse_at(&image, huge)
+        }));
+        assert!(matches!(drawable, Ok(Err(_))), "drawable parse_at must not panic");
+        let dictionary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            RageTextureDictionary::parse_at(&image, huge)
+        }));
+        assert!(
+            matches!(dictionary, Ok(Ok(_))),
+            "texture dictionary parse_at must not panic"
+        );
+        let geometry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            RageGeometry::parse_at(&image, huge, 0, 0)
+        }));
+        assert!(matches!(geometry, Ok(None)), "geometry parse_at must not panic");
+    }
+
+    #[test]
     fn shader_group_reads_one_entry_per_lod_pointer() {
         let mut image = synthetic_image(RAGE_PAGE_SIZE);
         // Shader group at 0x100: three LOD pointers at 0x200, null-terminated.
@@ -3145,6 +3656,52 @@ mod tests {
         assert_eq!(shaders[1].file_name_hash, 0xA001);
         assert_eq!(shaders[1].bucket, 1);
         assert_eq!(shaders[1].texture_parameter_count, 6);
+    }
+
+    #[test]
+    fn shader_group_reads_past_eight_slots_using_the_count_field() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x100 + 0x10, system_pointer(0x200));
+        put_u16(&mut image, 0x100 + 0x18, 10);
+        for slot in 0..10usize {
+            let entry = 0x300 + slot * SHADER_ENTRY_SIZE;
+            put_u64(&mut image, 0x200 + slot * 8, system_pointer(entry));
+            put_u64(&mut image, entry, system_pointer(0x900));
+            put_u32(&mut image, entry + 0x08, slot as u32);
+        }
+        let shaders = parse_shader_group(&image, 0x100);
+        assert_eq!(shaders.len(), 10, "the count field exceeds the old cap");
+        assert_eq!(
+            shaders
+                .iter()
+                .map(|shader| shader.name_hash)
+                .collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn shader_group_skips_a_bad_pointer_instead_of_stopping() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x100 + 0x10, system_pointer(0x200));
+        put_u16(&mut image, 0x100 + 0x18, 3);
+        // Slot 0 points outside the image; slots 1 and 2 are valid.
+        put_u64(&mut image, 0x200, u64::MAX);
+        for slot in 1..3usize {
+            let entry = 0x300 + slot * SHADER_ENTRY_SIZE;
+            put_u64(&mut image, 0x200 + slot * 8, system_pointer(entry));
+            put_u64(&mut image, entry, system_pointer(0x900));
+            put_u32(&mut image, entry + 0x08, slot as u32);
+        }
+        let shaders = parse_shader_group(&image, 0x100);
+        assert_eq!(
+            shaders
+                .iter()
+                .map(|shader| shader.name_hash)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "one bad pointer must not discard later entries"
+        );
     }
 
     #[test]
@@ -3187,6 +3744,71 @@ mod tests {
     }
 
     #[test]
+    fn bounded_string_reads_stop_at_the_limit() {
+        let mut image = synthetic_image(1024);
+        image.image.fill(b'A');
+        assert!(image.cstr_bounded(0, 128).is_none(), "no terminator in range");
+        assert!(image.cstr(0).is_none(), "no terminator at all");
+        image.image[200] = 0;
+        assert!(
+            image.cstr_bounded(0, 128).is_none(),
+            "terminator lies outside the window"
+        );
+        assert_eq!(image.cstr_bounded(0, 256).map(str::len), Some(200));
+    }
+
+    #[test]
+    fn bone_walk_rejects_nan_quaternions_and_bad_scales() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        let start = 0x100;
+        image.image[0x800..0x80A].copy_from_slice(b"SKEL_ROOT\0");
+        // A structurally valid root record.
+        put_f32(&mut image, start + 0x10, 1.0);
+        put_f32(&mut image, start + 0x14, 1.0);
+        put_f32(&mut image, start + 0x18, 1.0);
+        put_u32(&mut image, start + 0x20, 0xFFFF_0000);
+        put_u64(&mut image, start + 0x28, system_pointer(0x800));
+        put_f32(&mut image, start + 0x40 + 12, 1.0);
+
+        // A NaN quaternion has a NaN length; it must not slip through the
+        // `(length - 1.0).abs() > 0.01` comparison.
+        put_f32(&mut image, start + 0x40, f32::NAN);
+        assert!(walk_bone_array(&image, start).is_empty());
+        put_f32(&mut image, start + 0x40, 0.0);
+
+        // Zero and absurd bind scales are rejected.
+        put_f32(&mut image, start + 0x10, 0.0);
+        assert!(walk_bone_array(&image, start).is_empty());
+        put_f32(&mut image, start + 0x10, 1.0e38);
+        assert!(walk_bone_array(&image, start).is_empty());
+        put_f32(&mut image, start + 0x10, 1.0);
+
+        assert_eq!(walk_bone_array(&image, start).len(), 1);
+    }
+
+    #[test]
+    fn bone_names_are_length_bounded() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        let start = 0x100;
+        image.image[0x800..0x900].fill(b'A');
+        image.image[0x800..0x809].copy_from_slice(b"SKEL_LONG");
+        image.image[0x900] = 0; // a 256-byte name
+        put_f32(&mut image, start + 0x10, 1.0);
+        put_f32(&mut image, start + 0x14, 1.0);
+        put_f32(&mut image, start + 0x18, 1.0);
+        put_u32(&mut image, start + 0x20, 0xFFFF_0000);
+        put_u64(&mut image, start + 0x28, system_pointer(0x800));
+        put_f32(&mut image, start + 0x40 + 12, 1.0);
+
+        assert!(
+            walk_bone_array(&image, start).is_empty(),
+            "names longer than MAX_BONE_NAME are rejected"
+        );
+        image.image[0x800 + 20] = 0;
+        assert_eq!(walk_bone_array(&image, start).len(), 1);
+    }
+
+    #[test]
     fn decompression_bomb_is_rejected_at_the_limit() {
         // 64 KiB of zeros compress to a few hundred bytes: a small input
         // that would expand well past a 1 KiB cap.
@@ -3205,6 +3827,26 @@ mod tests {
             matches!(result, Err(RageError::TooLarge { limit: 1024 })),
             "zlib bomb must be rejected, got {result:?}"
         );
+    }
+
+    #[test]
+    fn inflate_errors_report_only_the_status() {
+        // Half a DEFLATE stream inflates a large prefix and then fails. The
+        // error must not Debug-format the partial output: the message stays a
+        // short status summary instead of several times the size cap.
+        let payload = vec![0u8; 64 * 1024];
+        let compressed = miniz_oxide::deflate::compress_to_vec(&payload, 6);
+        let truncated = &compressed[..compressed.len() / 2];
+        match inflate_with_limit(truncated, false, payload.len()) {
+            Err(RageError::Inflate(message)) => {
+                assert!(
+                    message.len() < 128,
+                    "inflate error summary must be short, got {} bytes",
+                    message.len()
+                );
+            }
+            other => panic!("expected an inflate error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4093,6 +4735,97 @@ mod tests {
         let image = dictionary_with_texture(4, 4, 8, texture_format::DXT1, 40);
         let dictionary = RageTextureDictionary::parse(&image).expect("parses");
         assert_eq!(dictionary.textures[0].data.len(), 32 + 8 + 2);
+    }
+
+    #[test]
+    fn repeated_texture_records_are_cloned_once() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x30, system_pointer(0x100));
+        put_u16(&mut image, 0x38, 64);
+        for index in 0..64usize {
+            put_u64(&mut image, 0x100 + index * 8, system_pointer(0x200));
+        }
+        put_u16(&mut image, 0x250, 64);
+        put_u16(&mut image, 0x252, 16);
+        put_u16(&mut image, 0x256, 32);
+        put_u32(&mut image, 0x258, texture_format::DXT1);
+        image.image[0x25D] = 1;
+        put_u64(&mut image, 0x270, system_pointer(0x400));
+
+        let dictionary = RageTextureDictionary::parse(&image).expect("parses");
+        assert_eq!(dictionary.textures.len(), 1, "one record, parsed once");
+        assert_eq!(dictionary.textures[0].data.len(), 32 * 16);
+    }
+
+    #[test]
+    fn texture_mip_copies_stay_within_the_image_budget() {
+        // Three distinct records all point at the same 3000-byte mip slice;
+        // the copied total stays proportional to the 4 KiB image.
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x30, system_pointer(0x100));
+        put_u16(&mut image, 0x38, 3);
+        for index in 0..3usize {
+            let record = 0x200 + index * 0x40;
+            put_u64(&mut image, 0x100 + index * 8, system_pointer(record));
+            put_u16(&mut image, record + 0x50, 50);
+            put_u16(&mut image, record + 0x52, 60);
+            put_u16(&mut image, record + 0x56, 50);
+            put_u32(&mut image, record + 0x58, texture_format::DXT1);
+            image.image[record + 0x5D] = 1;
+            put_u64(&mut image, record + 0x70, system_pointer(0x400));
+        }
+
+        let dictionary = RageTextureDictionary::parse(&image).expect("parses");
+        let total: usize = dictionary
+            .textures
+            .iter()
+            .map(|texture| texture.data.len())
+            .sum();
+        assert_eq!(dictionary.textures.len(), 2, "the third copy exceeds the budget");
+        assert_eq!(total, 2 * 3000);
+    }
+
+    #[test]
+    fn padded_block_rows_are_repacked_before_decoding() {
+        // DXT1 4x8 with a 16-byte texel-row stride: one block row spans
+        // 4*16 = 64 bytes. Row 0 holds red, row 1 (at byte 64) holds blue.
+        let mut data = vec![0u8; 80];
+        data[..8].copy_from_slice(&bc1_block(0xF800, 0xF800, [0; 16]));
+        data[8..16].copy_from_slice(&bc1_block(0xFFFF, 0xFFFF, [0; 16]));
+        data[64..72].copy_from_slice(&bc1_block(0x001F, 0x001F, [0; 16]));
+        data[72..80].copy_from_slice(&bc1_block(0xFFFF, 0xFFFF, [0; 16]));
+        let mut texture = texture(texture_format::DXT1, 4, 8, data);
+        texture.stride = 16;
+
+        let rgba = texture.decode_rgba().expect("strided dxt1 decodes");
+        for y in 0..8 {
+            let expected = if y < 4 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for x in 0..4 {
+                assert_eq!(texel(&rgba, 4, x, y), expected, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn padded_uncompressed_rows_are_repacked_before_decoding() {
+        // A8R8G8B8 2x2 with 12-byte rows: two BGRA texels plus four padding
+        // bytes per row.
+        let data = vec![
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0xEE, 0xEE, 0xEE, 0xEE, //
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xDD, 0xDD, 0xDD, 0xDD,
+        ];
+        let mut texture = texture(texture_format::A8R8G8B8, 2, 2, data);
+        texture.stride = 12;
+
+        let rgba = texture.decode_rgba().expect("strided argb decodes");
+        assert_eq!(texel(&rgba, 2, 0, 0), [0x30, 0x20, 0x10, 0x40]);
+        assert_eq!(texel(&rgba, 2, 1, 0), [0x70, 0x60, 0x50, 0x80]);
+        assert_eq!(texel(&rgba, 2, 0, 1), [0x03, 0x02, 0x01, 0x04]);
+        assert_eq!(texel(&rgba, 2, 1, 1), [0x07, 0x06, 0x05, 0x08]);
     }
 
     /// Deterministic xorshift64 RNG so fuzz failures reproduce exactly.
