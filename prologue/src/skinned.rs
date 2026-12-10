@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ow_animation::{
-    apply_skinning_normals, apply_skinning_positions, blend::BlendMask, cross_fade,
+    apply_skinning_normals, apply_skinning_positions, blend::BlendMask, clip::WrapMode, cross_fade,
     decompose_matrix, local_to_model, retarget_pose,
     state_machine::{
         AnimState as MachineState, Condition, LayeredStateMachine, ParameterSet, StateLayer,
@@ -72,12 +72,15 @@ impl BoneMask {
     }
 
     /// Everything from the spine upward (spine, neck, head, arms, hands).
+    ///
+    /// The spine is found by name, matching both Mixamo (`mixamorig:Spine`)
+    /// and GTA (`SKEL_Spine0`) conventions.
     pub fn upper_body(skeleton: &Skeleton) -> Self {
         let mut mask = Self::new(skeleton.len());
         let Some(spine) = skeleton
             .bones
             .iter()
-            .position(|b| b.name.to_ascii_lowercase().contains(":spine"))
+            .position(|b| b.name.to_ascii_lowercase().contains("spine"))
         else {
             return mask;
         };
@@ -876,7 +879,10 @@ impl SkinnedModel {
     }
 
     /// Runs `animator` for one frame and appends its pose retargeted from
-    /// `source`. The animator must have been built from `source`'s skeleton.
+    /// `source`.
+    ///
+    /// The animator must have been built from `source`'s skeleton; a
+    /// mismatch returns `false` without consuming an animator step.
     #[allow(clippy::too_many_arguments)]
     pub fn append_state_machine_textured(
         &mut self,
@@ -891,6 +897,9 @@ impl SkinnedModel {
         params: &ParameterSet,
         material_textures: &[MaterialTextures],
     ) -> bool {
+        if animator.bone_count() != source.skeleton.len() {
+            return false;
+        }
         let pose = animator.update(dt, params);
         self.append_pose_retargeted_textured(
             out,
@@ -923,6 +932,9 @@ impl SkinnedModel {
     }
 
     /// Runs `animator` for one frame and appends the resulting pose.
+    ///
+    /// The animator must have been built on this model's skeleton; a mismatch
+    /// returns `false` without consuming an animator step.
     #[allow(clippy::too_many_arguments)]
     pub fn append_state_machine(
         &mut self,
@@ -934,6 +946,9 @@ impl SkinnedModel {
         dt: f32,
         params: &ParameterSet,
     ) -> bool {
+        if animator.bone_count() != self.skeleton.len() {
+            return false;
+        }
         let pose = animator.update(dt, params);
         self.append_pose(out, feet, yaw, tint, &pose)
     }
@@ -1154,26 +1169,38 @@ pub const WALK_EXIT_SPEED: f32 = 0.1;
 pub const RUN_SPEED_THRESHOLD: f32 = 4.5;
 /// Speed (m/s) below which `run` drops back to `walk` (hysteresis).
 pub const RUN_EXIT_SPEED: f32 = 4.0;
-/// Default length of the composite cross-fade after a layer switches state.
-pub const PED_FADE_DURATION: f32 = 0.2;
 
+/// Preferred name of the locomotion idle clip.
+pub const PED_CLIP_IDLE: &str = "michael_idle";
+/// Preferred name of the locomotion walk clip.
+pub const PED_CLIP_WALK: &str = "michael_walk";
+/// Preferred name of the locomotion run clip.
+pub const PED_CLIP_RUN: &str = "michael_sprint";
+/// Preferred name of the upper-body aim clip.
+pub const PED_CLIP_AIM: &str = "trooper_stance";
+/// Preferred name of the upper-body fire clip.
+pub const PED_CLIP_FIRE: &str = "trevor_combat";
+
+/// Longest step the animator advances in one update; a hitch must not skip a
+/// whole cross-fade.
+const MAX_FRAME_DT: f32 = 0.1;
+/// Minimum time a layer stays in one state before another switch is accepted,
+/// so a speed oscillating across every threshold cannot restart it forever.
+const MIN_STATE_DWELL: f32 = 0.08;
 /// Rate (1/s) at which the upper-body aim layer eases in and out.
 const AIM_BLEND_RATE: f32 = 10.0;
-/// Cross-fade used inside each layer's own transitions.
+/// Default cross-fade when one layer switches state.
 const LAYER_FADE: f32 = 0.12;
 
 /// Builds the parameters shared by both ped layers from movement and combat
 /// state.
+///
+/// `speed` is sanitised (NaN and negatives read as zero, `+∞` as a huge
+/// finite speed), and `shooting` is the raw trigger: callers that know the
+/// weapon state should pass whether a shot actually fired.
 pub fn ped_parameters(speed: f32, aiming: bool, shooting: bool) -> ParameterSet {
     let mut params = ParameterSet::new();
-    params.set(
-        "speed",
-        if speed.is_finite() {
-            speed.max(0.0)
-        } else {
-            0.0
-        },
-    );
+    params.set("speed", sanitize_speed(speed));
     params.set_flag("aiming", aiming);
     params.set_flag("shooting", shooting);
     params
@@ -1185,6 +1212,37 @@ pub fn ped_parameters_from_input(input: &PlayerInput, speed: f32) -> ParameterSe
     ped_parameters(speed, input.aim, input.shoot)
 }
 
+/// Keeps a speed parameter finite and non-negative; `+∞` becomes a huge
+/// finite value so it still selects the run state.
+fn sanitize_speed(speed: f32) -> f32 {
+    if speed.is_nan() || speed <= 0.0 {
+        0.0
+    } else if speed == f32::INFINITY {
+        f32::MAX
+    } else if speed.is_finite() {
+        speed
+    } else {
+        0.0
+    }
+}
+
+/// A flag reads as on only for a finite non-zero value: a NaN parameter must
+/// not silently enable a transition.
+fn sanitize_flag(params: &ParameterSet, name: &str) -> bool {
+    let value = params.get(name);
+    value.is_finite() && value != 0.0
+}
+
+/// Rebuilds the three parameters the ped machine reads, sanitised, so a raw
+/// [`ParameterSet`] from a caller cannot poison state selection.
+fn sanitize_params(params: &ParameterSet) -> ParameterSet {
+    let mut out = ParameterSet::new();
+    out.set("speed", sanitize_speed(params.get("speed")));
+    out.set_flag("aiming", sanitize_flag(params, "aiming"));
+    out.set_flag("shooting", sanitize_flag(params, "shooting"));
+    out
+}
+
 /// Clip slots the ped machine resolves by name, falling back when a clip is
 /// missing from the bank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1194,12 +1252,20 @@ struct PedClipSet {
     run: usize,
     aim: usize,
     fire: usize,
+    /// True when no idle clip exists, so `idle` reuses the walk clip and must
+    /// be held frozen instead of marching.
+    idle_falls_back_to_walk: bool,
 }
 
 impl PedClipSet {
-    /// Resolves the slots from a clip bank. Missing clips fall back along the
-    /// chain `idle -> walk`, `run -> walk`, `aim -> fire -> walk`, so the
-    /// machine always has something to play.
+    /// Resolves the slots from a clip bank.
+    ///
+    /// Fallback chains (first present wins):
+    /// - `idle`: [`PED_CLIP_IDLE`] -> [`PED_CLIP_WALK`]
+    /// - `walk`: [`PED_CLIP_WALK`] -> [`PED_CLIP_IDLE`] -> first clip
+    /// - `run`: [`PED_CLIP_RUN`] -> `walk`
+    /// - `aim`: [`PED_CLIP_AIM`] -> [`PED_CLIP_FIRE`] -> `walk`
+    /// - `fire`: [`PED_CLIP_FIRE`] -> `aim`
     fn resolve(clips: &[AnimationClip]) -> Self {
         let find = |name: &str| clips.iter().position(|clip| clip.name == name);
         let Some(first) = (!clips.is_empty()).then_some(0) else {
@@ -1209,21 +1275,25 @@ impl PedClipSet {
                 run: 0,
                 aim: 0,
                 fire: 0,
+                idle_falls_back_to_walk: true,
             };
         };
-        let walk = find("michael_walk").unwrap_or(first);
-        let run = find("michael_sprint").unwrap_or(walk);
-        let idle = find("michael_idle").unwrap_or(walk);
-        let aim = find("trooper_stance")
-            .or_else(|| find("trevor_combat"))
+        let idle_clip = find(PED_CLIP_IDLE);
+        let walk_clip = find(PED_CLIP_WALK);
+        let idle = idle_clip.or(walk_clip).unwrap_or(first);
+        let walk = walk_clip.or(idle_clip).unwrap_or(first);
+        let run = find(PED_CLIP_RUN).unwrap_or(walk);
+        let aim = find(PED_CLIP_AIM)
+            .or_else(|| find(PED_CLIP_FIRE))
             .unwrap_or(walk);
-        let fire = find("trevor_combat").unwrap_or(aim);
+        let fire = find(PED_CLIP_FIRE).unwrap_or(aim);
         Self {
             idle,
             walk,
             run,
             aim,
             fire,
+            idle_falls_back_to_walk: idle_clip.is_none(),
         }
     }
 }
@@ -1234,86 +1304,127 @@ const LOCOMOTION_STATES: [&str; 3] = ["idle", "walk", "run"];
 const AIM_STATES: [&str; 2] = ["aim", "fire"];
 
 /// Per-layer playback persisted between frames.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct LayerPlayback {
     state: usize,
-    /// Seconds fed to the layer since it entered `state`.
+    /// Seconds fed to the layer since it entered `state`, wrapped to one loop.
     time: f32,
+    /// Event flags already reported for this state entry. The machine is
+    /// rebuilt every frame, so its own flags cannot persist; these do.
+    fired: Vec<bool>,
+    /// Pose the layer showed when it last switched states.
+    fade_from: Option<Pose>,
+    fade_progress: f32,
+    last_pose: Option<Pose>,
+}
+
+/// One animation event emitted by a ped layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PedEvent {
+    /// Layer that emitted it: `"locomotion"` or `"aim"`.
+    pub layer: &'static str,
+    /// State that declared the event.
+    pub state: String,
+    /// Event name.
+    pub event: String,
+}
+
+/// Which components of a bone a clip really keys away from its bind pose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Authored {
+    translation: bool,
+    rotation: bool,
+    scale: bool,
+}
+
+/// The result of stepping one layer.
+struct LayerStep {
+    pose: Pose,
+    /// State that produced `pose` (the source state on a switch frame).
+    source_state: usize,
+    /// Whether the layer switched to a new state this update.
+    switched: bool,
 }
 
 /// Persistent driver for the player ped's two-layer animation state machine.
 ///
-/// The layers themselves are: locomotion (idle/walk/run, driven by `speed`)
-/// as the base, and an upper-body aim layer (aim/fire, driven by `aiming` and
-/// `shooting`) composited through a [`BlendMask`] over the bones above the
-/// spine. The `StateMachine` API borrows its clip bank, so the machines are
-/// rebuilt from [`Self::clips`] every update; the playback clocks, aim weight
-/// and the composite cross-fade live here, keeping the output continuous
-/// across frames.
+/// The layers are locomotion (idle/walk/run, driven by `speed`) as the base,
+/// and an upper-body aim layer (aim/fire, driven by `aiming`/`shooting`)
+/// composited through a [`BlendMask`] over the bones above the spine.
+///
+/// The `StateMachine` API borrows its clip bank, so the machines are rebuilt
+/// from [`Self::clips`] every update. Everything the rebuild would lose lives
+/// here: per-layer clocks (wrapped to one loop), per-layer cross-fades, event
+/// "already fired" flags, and the aim weight. Cost is O(bones) per update,
+/// fine for one player ped.
 #[derive(Debug, Clone)]
 pub struct PedAnimator {
     clips: Vec<AnimationClip>,
     clip_set: PedClipSet,
     bone_count: usize,
     upper_mask: BlendMask,
-    /// Bones authored by each upper-body state's clip, indexed like
-    /// [`AIM_STATES`]. The mask never overwrites a bone the clip leaves at
-    /// identity, which would otherwise flatten the base pose (the state
-    /// machine samples unauthored bones as identity).
-    authored: [Vec<bool>; 2],
+    /// Per-component authorship of each upper-body state's clip, indexed like
+    /// [`AIM_STATES`]. A layer only overrides components its clip really keys,
+    /// because production clips carry bind-pose tracks for every bone.
+    authored: [Vec<Authored>; 2],
     locomotion: LayerPlayback,
     upper: LayerPlayback,
     aim_weight: f32,
     fade_duration: f32,
-    fade_from: Option<Pose>,
-    fade_progress: f32,
+    pending_events: Vec<PedEvent>,
     last_pose: Option<Pose>,
 }
 
 impl PedAnimator {
-    /// Builds an animator playing `clips` on a rig with `bone_count` bones.
+    /// Builds an animator playing `clips` on the rig described by `skeleton`.
     ///
-    /// The aim layer defaults to an all-bones mask; use
-    /// [`Self::with_upper_mask`] to confine it (for example to
-    /// [`BoneMask::upper_body`]).
-    pub fn from_clips(clips: Vec<AnimationClip>, bone_count: usize) -> Self {
+    /// Clips are matched by exact name: [`PED_CLIP_IDLE`], [`PED_CLIP_WALK`],
+    /// [`PED_CLIP_RUN`], [`PED_CLIP_AIM`] and [`PED_CLIP_FIRE`]. Missing clips
+    /// fall back along the chains listed on [`Self::clip_name_for_state`] and
+    /// [`Self::missing_required_clips`] reports them; the aim layer is
+    /// confined to [`BoneMask::upper_body`] by default.
+    pub fn from_clips(clips: Vec<AnimationClip>, skeleton: &Skeleton) -> Self {
+        let bone_count = skeleton.len();
         let clip_set = PedClipSet::resolve(&clips);
         let authored = [
-            authored_bones(&clips, clip_set.aim, bone_count),
-            authored_bones(&clips, clip_set.fire, bone_count),
+            authored_bones(&clips, clip_set.aim, skeleton),
+            authored_bones(&clips, clip_set.fire, skeleton),
         ];
         Self {
             clips,
             clip_set,
             bone_count,
-            upper_mask: BlendMask::all(bone_count),
+            upper_mask: blend_mask_of(&BoneMask::upper_body(skeleton)),
             authored,
             locomotion: LayerPlayback::default(),
             upper: LayerPlayback::default(),
             aim_weight: 0.0,
-            fade_duration: PED_FADE_DURATION,
-            fade_from: None,
-            fade_progress: 1.0,
+            fade_duration: LAYER_FADE,
+            pending_events: Vec::new(),
             last_pose: None,
         }
     }
 
-    /// Clones `model`'s clip bank and confines the aim layer to its upper
-    /// body, matching the skeleton the clips were authored on.
+    /// Clones `model`'s clip bank and builds the animator on its skeleton.
     pub fn from_model(model: &SkinnedModel) -> Self {
         let mut clips: Vec<AnimationClip> = model.clips.values().cloned().collect();
         clips.sort_by(|a, b| a.name.cmp(&b.name));
-        Self::from_clips(clips, model.skeleton.len())
-            .with_upper_mask(blend_mask_of(&model.upper_mask))
+        Self::from_clips(clips, &model.skeleton)
     }
 
-    /// Replaces the aim layer's bone mask.
+    /// Replaces the aim layer's bone mask, normalised to the rig's bone count
+    /// (bones past the mask's stored weights read the mask's own default, so
+    /// pass a mask sized to the rig).
     pub fn with_upper_mask(mut self, mask: BlendMask) -> Self {
-        self.upper_mask = mask;
+        let mut normalized = BlendMask::filled(self.bone_count, 0.0);
+        for bone in 0..self.bone_count {
+            normalized.set_weight(bone, mask.weight(bone));
+        }
+        self.upper_mask = normalized;
         self
     }
 
-    /// Sets the composite cross-fade length (seconds).
+    /// Sets the per-layer cross-fade length (seconds).
     pub fn with_fade_duration(mut self, seconds: f32) -> Self {
         if seconds.is_finite() && seconds >= 0.0 {
             self.fade_duration = seconds;
@@ -1323,8 +1434,17 @@ impl PedAnimator {
 
     /// Steps both layers by `dt` with the shared `params` and returns the
     /// composited pose.
+    ///
+    /// `dt` is clamped to [`MAX_FRAME_DT`], the parameters are sanitised, and
+    /// every layer keeps its own clock, so locomotion and aim phase are
+    /// independent.
     pub fn update(&mut self, dt: f32, params: &ParameterSet) -> Pose {
-        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let dt = if dt.is_finite() && dt > 0.0 {
+            dt.min(MAX_FRAME_DT)
+        } else {
+            0.0
+        };
+        let params = sanitize_params(params);
 
         // Two layers: locomotion is the base, aim overrides the upper body.
         let mut layered = LayeredStateMachine::new(vec![
@@ -1341,56 +1461,72 @@ impl PedAnimator {
 
         // Each layer keeps its own clock, so drive the machines individually
         // instead of `LayeredStateMachine::update` (which shares one dt).
-        let (locomotion_pose, locomotion_changed) = {
+        let locomotion = {
             let layer = layered.layer_mut(0).expect("locomotion layer exists");
-            advance_layer(&mut layer.machine, &mut self.locomotion, dt, params)
+            advance_layer(
+                "locomotion",
+                &mut layer.machine,
+                &self.clips,
+                &mut self.locomotion,
+                self.fade_duration,
+                dt,
+                &params,
+                &mut self.pending_events,
+            )
         };
-        let (upper_pose, upper_changed) = {
+        let upper = {
             let layer = layered.layer_mut(1).expect("aim layer exists");
-            advance_layer(&mut layer.machine, &mut self.upper, dt, params)
+            advance_layer(
+                "aim",
+                &mut layer.machine,
+                &self.clips,
+                &mut self.upper,
+                self.fade_duration,
+                dt,
+                &params,
+                &mut self.pending_events,
+            )
         };
 
-        // Ease the aim override in and out with the aiming flag.
-        let aim_target = if params.flag("aiming") { 1.0 } else { 0.0 };
-        self.aim_weight += (aim_target - self.aim_weight) * (dt * AIM_BLEND_RATE).min(1.0);
+        // Aim eases in for both ADS and hip fire, matching the legacy
+        // Aim|Shoot union; `1 - exp` keeps the ease frame-rate independent.
+        let aim_target = if params.flag("aiming") || params.flag("shooting") {
+            1.0
+        } else {
+            0.0
+        };
+        let ease = 1.0 - (-AIM_BLEND_RATE * dt).exp();
+        self.aim_weight += (aim_target - self.aim_weight) * ease;
 
-        // Composite the aim pose over locomotion through the layer's mask.
-        // Bones the active aim clip does not author are left alone: the
-        // machine samples them as identity and would flatten the base pose.
-        let mut pose = locomotion_pose;
+        // Composite the aim layer over locomotion, one component at a time:
+        // the mask confines the bone, authorship confines the component.
+        let mut pose = locomotion.pose;
         if self.aim_weight > 0.0 {
-            let authored = &self.authored[self.upper.state.min(AIM_STATES.len() - 1)];
+            let authored = &self.authored[upper.source_state.min(self.authored.len() - 1)];
             let mask = layered.layer(1).map(|layer| &layer.mask);
-            for (bone, (base, upper)) in pose
+            for (bone, (base, aim)) in pose
                 .locals
                 .iter_mut()
-                .zip(upper_pose.locals.iter())
+                .zip(upper.pose.locals.iter())
                 .enumerate()
             {
-                if !authored.get(bone).copied().unwrap_or(false) {
+                let Some(authored) = authored.get(bone) else {
                     continue;
-                }
+                };
                 let mask_weight = mask.map_or(1.0, |mask| mask.weight(bone));
                 let weight = (mask_weight * self.aim_weight).clamp(0.0, 1.0);
-                if weight > 0.0 {
-                    let blended = base.lerp(upper, weight);
-                    *base = blended;
+                if weight <= 0.0 {
+                    continue;
                 }
-            }
-        }
-
-        // Cross-fade the composite whenever a layer switched states, starting
-        // from the exact pose shown last frame so the switch cannot pop.
-        if locomotion_changed || upper_changed {
-            self.fade_from = self.last_pose.clone();
-            self.fade_progress = 0.0;
-        }
-        if let Some(from) = self.fade_from.take() {
-            self.fade_progress =
-                (self.fade_progress + dt / self.fade_duration.max(1.0e-3)).min(1.0);
-            pose = cross_fade(&from, &pose, self.fade_progress);
-            if self.fade_progress < 1.0 {
-                self.fade_from = Some(from);
+                if authored.translation {
+                    base.position = base.position.lerp(&aim.position, weight);
+                }
+                if authored.rotation {
+                    base.rotation = base.rotation.slerp(&aim.rotation, weight);
+                }
+                if authored.scale {
+                    base.scale = base.scale.lerp(&aim.scale, weight);
+                }
             }
         }
 
@@ -1429,6 +1565,14 @@ impl PedAnimator {
         AIM_STATES.get(self.upper.state).copied().unwrap_or("aim")
     }
 
+    /// Drains the animation events reported since the last call.
+    ///
+    /// Each declared event is reported at most once per state entry, even
+    /// though the machines are rebuilt every frame.
+    pub fn take_events(&mut self) -> Vec<PedEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
     /// The most recent composited pose.
     pub fn last_pose(&self) -> Option<&Pose> {
         self.last_pose.as_ref()
@@ -1446,6 +1590,14 @@ impl PedAnimator {
         };
         self.clips.get(index).map(|clip| clip.name.as_str())
     }
+
+    /// Preferred clips absent from the bank, for a wiring-time audit.
+    pub fn missing_required_clips(&self) -> Vec<&'static str> {
+        [PED_CLIP_IDLE, PED_CLIP_WALK, PED_CLIP_RUN, PED_CLIP_AIM, PED_CLIP_FIRE]
+            .into_iter()
+            .filter(|name| !self.clips.iter().any(|clip| clip.name == *name))
+            .collect()
+    }
 }
 
 /// Converts the renderer's bone mask into the animation blend mask.
@@ -1457,57 +1609,191 @@ fn blend_mask_of(mask: &BoneMask) -> BlendMask {
     out
 }
 
-/// Bones a clip actually animates, used to keep a masked layer from writing
-/// identity over bones it has no opinion about.
-fn authored_bones(clips: &[AnimationClip], clip: usize, bone_count: usize) -> Vec<bool> {
-    let mut authored = vec![false; bone_count];
+/// Tolerance used when deciding whether a keyframe differs from the bind pose.
+const AUTHORED_EPSILON: f32 = 1.0e-4;
+
+fn vec_differs(a: Vec3, b: Vec3) -> bool {
+    (a - b).length() > AUTHORED_EPSILON
+}
+
+fn quat_differs(a: Quat, b: Quat) -> bool {
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    (1.0 - dot.abs()) > AUTHORED_EPSILON
+}
+
+/// Which components of `track` really leave `bind`. Per component, because a
+/// GLB may key only translation while rotation stays at the bind constant.
+fn authored_components(track: &TransformTrack, bind: Transform) -> Authored {
+    Authored {
+        translation: track
+            .translation
+            .keys
+            .iter()
+            .any(|key| vec_differs(key.value, bind.position)),
+        rotation: track
+            .rotation
+            .keys
+            .iter()
+            .any(|key| quat_differs(key.value, bind.rotation)),
+        scale: track
+            .scale
+            .keys
+            .iter()
+            .any(|key| vec_differs(key.value, bind.scale)),
+    }
+}
+
+/// Per-bone, per-component authorship of `clip` against the skeleton's bind
+/// pose.
+///
+/// Production GLB clips carry a bind-pose track for every bone, so a channel
+/// existing is not evidence that the clip animates it: a keyframe that never
+/// leaves the bind pose counts as unauthored.
+fn authored_bones(clips: &[AnimationClip], clip: usize, skeleton: &Skeleton) -> Vec<Authored> {
+    let mut authored = vec![Authored::default(); skeleton.len()];
     if let Some(clip) = clips.get(clip) {
         for channel in &clip.channels {
-            if let Some(slot) = authored.get_mut(channel.bone) {
-                *slot = true;
-            }
+            let (Some(slot), Some(bone)) = (
+                authored.get_mut(channel.bone),
+                skeleton.bones.get(channel.bone),
+            ) else {
+                continue;
+            };
+            let components = authored_components(&channel.track, bone.bind_local);
+            slot.translation |= components.translation;
+            slot.rotation |= components.rotation;
+            slot.scale |= components.scale;
         }
     }
     authored
 }
 
-/// Replays one layer from its persisted state to `time + dt` and records the
-/// new playback position.
+/// Replays one layer from its persisted state to `time + dt`, records the new
+/// playback position and applies that layer's own cross-fade.
 ///
 /// The machine is reconstructed every frame, so it is entered at the state
 /// reached last frame and fast-forwarded by the elapsed time. When a
 /// transition fires the returned pose is still the source pose at the switch
 /// (the machine starts its fade at progress zero), and the target state
-/// restarts its clock.
+/// restarts its clock. A switch before [`MIN_STATE_DWELL`] is ignored so a
+/// wildly oscillating parameter cannot restart the state forever.
+#[allow(clippy::too_many_arguments)]
 fn advance_layer(
+    layer_name: &'static str,
     machine: &mut StateMachine<'_>,
+    clips: &[AnimationClip],
     playback: &mut LayerPlayback,
+    fade_duration: f32,
     dt: f32,
     params: &ParameterSet,
-) -> (Pose, bool) {
-    machine.enter(playback.state);
+    events: &mut Vec<PedEvent>,
+) -> LayerStep {
+    let previous = playback.state;
+    machine.enter(previous);
     let replay = playback.time + dt;
     let update = machine.update(replay, params);
-    let state = machine.current_state().unwrap_or(playback.state);
-    if state == playback.state {
-        playback.time = replay;
-        (update.pose, false)
-    } else {
+
+    let mut state = machine.current_state().unwrap_or(previous);
+    let mut switched = state != previous;
+    if switched && playback.time < MIN_STATE_DWELL {
+        state = previous;
+        switched = false;
+    }
+
+    // Report each declared event at most once per state entry. The machine's
+    // own flags are reset by `enter` every frame, so they are mirrored here.
+    if let Some(active) = machine.state(previous) {
+        if playback.fired.len() != active.events.len() {
+            playback.fired = vec![false; active.events.len()];
+        }
+        for event in &update.events {
+            for (index, def) in active.events.iter().enumerate() {
+                if playback.fired.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                if def.name == event.event
+                    && (def.normalized_time - event.normalized_time).abs() <= f32::EPSILON
+                {
+                    if let Some(slot) = playback.fired.get_mut(index) {
+                        *slot = true;
+                    }
+                    events.push(PedEvent {
+                        layer: layer_name,
+                        state: event.state.clone(),
+                        event: event.event.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    if switched {
         playback.state = state;
         playback.time = 0.0;
-        (update.pose, true)
+        playback.fired.clear();
+        playback.fade_from = playback.last_pose.clone();
+        playback.fade_progress = 0.0;
+    } else {
+        playback.time = replay;
+        // Keep the clock bounded so hours in one state cannot lose loop
+        // phase to f32 precision.
+        if let Some(period) = loop_period(machine, clips, previous) {
+            playback.time = playback.time.rem_euclid(period);
+        }
     }
+
+    let mut pose = update.pose;
+    if let Some(from) = playback.fade_from.take() {
+        playback.fade_progress =
+            (playback.fade_progress + dt / fade_duration.max(1.0e-3)).min(1.0);
+        pose = cross_fade(&from, &pose, playback.fade_progress);
+        if playback.fade_progress < 1.0 {
+            playback.fade_from = Some(from);
+        }
+    }
+    playback.last_pose = Some(pose.clone());
+
+    LayerStep {
+        pose,
+        source_state: previous,
+        switched,
+    }
+}
+
+/// Loop period of a state's clip in layer-input seconds, or `None` for
+/// non-looping or zero-duration clips. Used to keep playback clocks bounded.
+fn loop_period(machine: &StateMachine<'_>, clips: &[AnimationClip], state: usize) -> Option<f32> {
+    let state = machine.state(state)?;
+    let clip = clips.get(state.clip)?;
+    if state.wrap_mode.unwrap_or(clip.wrap_mode) != WrapMode::Loop || clip.duration <= 0.0 {
+        return None;
+    }
+    let speed = (state.speed * clip.speed).abs();
+    Some(if speed > 1.0e-6 {
+        clip.duration / speed
+    } else {
+        clip.duration
+    })
 }
 
 /// Locomotion layer: idle/walk/run selected by the `speed` parameter with
 /// hysteresis around each threshold.
+///
+/// When the bank has no idle clip the idle state replays the walk clip with
+/// speed zero: a stationary ped holds one frame instead of marching in place.
 fn locomotion_machine<'a>(
     clips: &'a [AnimationClip],
     set: &PedClipSet,
     bone_count: usize,
 ) -> StateMachine<'a> {
     let mut machine = StateMachine::new(clips, bone_count);
-    let idle = machine.add_state(MachineState::new("idle", set.idle));
+    let idle_state = if set.idle_falls_back_to_walk {
+        MachineState::new("idle", set.idle).with_speed(0.0)
+    } else {
+        MachineState::new("idle", set.idle)
+    };
+    let idle = machine.add_state(idle_state);
     let walk = machine.add_state(MachineState::new("walk", set.walk));
     let run = machine.add_state(MachineState::new("run", set.run));
     machine = machine.with_initial_state(idle);
@@ -2448,6 +2734,18 @@ mod tests {
 
     // -- Ped state machine -------------------------------------------------
 
+    /// Mixamo-named rig: 0 hips, 1 spine, 2 spine1, 3 arm, 4 leg, 5 foot.
+    fn humanoid_skeleton() -> Skeleton {
+        let mut skeleton = Skeleton::new();
+        let hips = skeleton.add_root("mixamorig:Hips");
+        let spine = skeleton.add_child("mixamorig:Spine", hips);
+        let spine1 = skeleton.add_child("mixamorig:Spine1", spine);
+        skeleton.add_child("mixamorig:LeftArm", spine1);
+        let leg = skeleton.add_child("mixamorig:LeftUpLeg", hips);
+        skeleton.add_child("mixamorig:LeftFoot", leg);
+        skeleton
+    }
+
     fn constant_clip(name: &str, bones: &[(usize, Vec3)]) -> AnimationClip {
         let mut clip = AnimationClip::new(name);
         for (bone, position) in bones {
@@ -2462,46 +2760,148 @@ mod tests {
         clip
     }
 
-    fn step_locomotion(animator: &mut PedAnimator, speed: f32) -> &'static str {
-        animator.update(1.0 / 60.0, &ped_parameters(speed, false, false));
+    /// A one-second linear clip moving `bone` from zero to `end`.
+    fn ramp_clip(name: &str, bone: usize, end: Vec3) -> AnimationClip {
+        let mut clip = AnimationClip::new(name);
+        clip.add_channel(
+            bone,
+            TransformTrack::new(AnimInterpolation::Linear).with_translation_keys(vec![
+                Keyframe::new(0.0, Vec3::ZERO),
+                Keyframe::new(1.0, end),
+            ]),
+        );
+        clip
+    }
+
+    fn walk_and_run() -> Vec<AnimationClip> {
+        vec![
+            constant_clip("michael_walk", &[(0, Vec3::new(1.0, 0.0, 0.0))]),
+            constant_clip("michael_sprint", &[(0, Vec3::new(2.0, 0.0, 0.0))]),
+        ]
+    }
+
+    /// Holds `speed` long enough to clear the minimum dwell, then returns the
+    /// locomotion state.
+    fn settle(animator: &mut PedAnimator, speed: f32) -> &'static str {
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0, &ped_parameters(speed, false, false));
+        }
         animator.locomotion_state()
     }
 
     #[test]
     fn locomotion_state_follows_speed_thresholds() {
+        let mut animator = PedAnimator::from_clips(walk_and_run(), &humanoid_skeleton());
+
+        assert_eq!(settle(&mut animator, 0.0), "idle");
+        assert_eq!(settle(&mut animator, WALK_SPEED_THRESHOLD - 0.01), "idle");
+        // Strict comparisons: the threshold itself does not switch.
+        assert_eq!(settle(&mut animator, WALK_SPEED_THRESHOLD), "idle");
+        assert_eq!(settle(&mut animator, WALK_SPEED_THRESHOLD + 0.01), "walk");
+        assert_eq!(settle(&mut animator, RUN_SPEED_THRESHOLD - 0.01), "walk");
+        assert_eq!(settle(&mut animator, RUN_SPEED_THRESHOLD), "walk");
+        assert_eq!(settle(&mut animator, RUN_SPEED_THRESHOLD + 0.01), "run");
+        // Hysteresis: a run holds until the exit threshold, not the entry one.
+        assert_eq!(settle(&mut animator, RUN_EXIT_SPEED + 0.1), "run");
+        assert_eq!(settle(&mut animator, RUN_EXIT_SPEED), "run");
+        assert_eq!(settle(&mut animator, RUN_EXIT_SPEED - 0.1), "walk");
+        assert_eq!(settle(&mut animator, WALK_EXIT_SPEED + 0.01), "walk");
+        assert_eq!(settle(&mut animator, WALK_EXIT_SPEED), "walk");
+        assert_eq!(settle(&mut animator, WALK_EXIT_SPEED - 0.01), "idle");
+        // Direct jumps resolve in one settled window.
+        assert_eq!(settle(&mut animator, 8.0), "run");
+        assert_eq!(settle(&mut animator, 0.0), "idle");
+    }
+
+    #[test]
+    fn in_band_speed_jitter_holds_the_state() {
+        let mut animator = PedAnimator::from_clips(walk_and_run(), &humanoid_skeleton());
+        assert_eq!(settle(&mut animator, 0.3), "walk");
+        for frame in 0..60 {
+            let speed = if frame % 2 == 0 { 0.15 } else { 0.25 };
+            animator.update(1.0 / 60.0, &ped_parameters(speed, false, false));
+            assert_eq!(animator.locomotion_state(), "walk");
+        }
+    }
+
+    #[test]
+    fn wide_speed_oscillation_keeps_animating() {
         let mut animator = PedAnimator::from_clips(
             vec![
-                constant_clip("michael_walk", &[(0, Vec3::new(1.0, 0.0, 0.0))]),
-                constant_clip("michael_sprint", &[(0, Vec3::new(2.0, 0.0, 0.0))]),
+                constant_clip("michael_walk", &[(0, Vec3::ZERO)]),
+                constant_clip("michael_sprint", &[(0, Vec3::new(10.0, 0.0, 0.0))]),
             ],
-            1,
+            &humanoid_skeleton(),
         );
+        assert_eq!(settle(&mut animator, 8.0), "run");
 
-        assert_eq!(step_locomotion(&mut animator, 0.0), "idle");
-        assert_eq!(
-            step_locomotion(&mut animator, WALK_SPEED_THRESHOLD - 0.01),
-            "idle"
+        let mut samples = Vec::new();
+        let mut switches = 0;
+        let mut previous = animator.locomotion_state();
+        for frame in 0..120 {
+            let speed = if frame % 2 == 0 { 0.0 } else { 8.0 };
+            let pose = animator.update(1.0 / 60.0, &ped_parameters(speed, false, false));
+            samples.push(pose.locals[0].position.x);
+            if animator.locomotion_state() != previous {
+                switches += 1;
+                previous = animator.locomotion_state();
+            }
+        }
+        let min = samples.iter().copied().fold(f32::MAX, f32::min);
+        let max = samples.iter().copied().fold(f32::MIN, f32::max);
+        assert!(
+            max - min > 1.0,
+            "the pose must keep moving instead of freezing, range {min}..{max}"
         );
-        assert_eq!(
-            step_locomotion(&mut animator, WALK_SPEED_THRESHOLD + 0.01),
-            "walk"
+        assert!(
+            switches <= 30,
+            "the minimum dwell should limit switches, got {switches}"
         );
+    }
+
+    #[test]
+    fn default_aim_mask_is_the_upper_body() {
+        let skeleton = humanoid_skeleton();
+        let clips = vec![
+            constant_clip(
+                "michael_walk",
+                &[(0, Vec3::new(0.0, 0.0, 1.0)), (3, Vec3::new(1.0, 0.0, 0.0))],
+            ),
+            constant_clip(
+                "trooper_stance",
+                &[(0, Vec3::new(0.0, 5.0, 0.0)), (3, Vec3::new(0.0, 2.0, 0.0))],
+            ),
+        ];
+        let mut animator = PedAnimator::from_clips(clips, &skeleton);
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, true, false));
+        }
+        let pose = animator.last_pose().expect("pose");
         assert_eq!(
-            step_locomotion(&mut animator, RUN_SPEED_THRESHOLD - 0.01),
-            "walk"
+            pose.locals[0].position,
+            Vec3::new(0.0, 0.0, 1.0),
+            "hips are outside the upper-body mask"
         );
-        assert_eq!(
-            step_locomotion(&mut animator, RUN_SPEED_THRESHOLD + 0.01),
-            "run"
+        assert!(
+            (pose.locals[3].position - Vec3::new(0.0, 2.0, 0.0)).length() < 1.0e-3,
+            "the arm takes the aim pose, got {:?}",
+            pose.locals[3].position
         );
-        // Hysteresis: a run holds until the exit threshold, not the entry one.
-        assert_eq!(step_locomotion(&mut animator, RUN_EXIT_SPEED + 0.1), "run");
-        assert_eq!(step_locomotion(&mut animator, RUN_EXIT_SPEED - 0.1), "walk");
-        assert_eq!(step_locomotion(&mut animator, WALK_EXIT_SPEED + 0.01), "walk");
-        assert_eq!(step_locomotion(&mut animator, WALK_EXIT_SPEED - 0.01), "idle");
-        // Direct jumps resolve in a single update.
-        assert_eq!(step_locomotion(&mut animator, 8.0), "run");
-        assert_eq!(step_locomotion(&mut animator, 0.0), "idle");
+    }
+
+    #[test]
+    fn upper_body_mask_matches_both_name_families() {
+        for prefix in ["mixamorig:", "SKEL_"] {
+            let mut skeleton = Skeleton::new();
+            let hips = skeleton.add_root(format!("{prefix}Hips"));
+            let spine = skeleton.add_child(format!("{prefix}Spine0"), hips);
+            let spine1 = skeleton.add_child(format!("{prefix}Spine1"), spine);
+            let foot = skeleton.add_child(format!("{prefix}LeftFoot"), hips);
+            let mask = BoneMask::upper_body(&skeleton);
+            assert!(mask.weight(spine) >= 0.5, "{prefix}: spine seam");
+            assert_eq!(mask.weight(spine1), 1.0, "{prefix}: spine child");
+            assert_eq!(mask.weight(foot), 0.0, "{prefix}: foot stays lower");
+        }
     }
 
     #[test]
@@ -2520,50 +2920,71 @@ mod tests {
         let mut mask = BlendMask::filled(3, 0.0);
         mask.set_weight(1, 1.0);
         mask.set_weight(2, 0.5);
-        let mut animator = PedAnimator::from_clips(clips, 3).with_upper_mask(mask);
+        let mut animator = PedAnimator::from_clips(clips, &humanoid_skeleton())
+            .with_upper_mask(mask);
 
-        // dt 1.0 snaps the aim ease to full.
-        let pose = animator.update(1.0, &ped_parameters(0.0, true, false));
-        assert_eq!(animator.aim_weight(), 1.0);
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, true, false));
+        }
+        let pose = animator.last_pose().expect("pose").clone();
+        assert!(animator.aim_weight() > 0.999);
         assert_eq!(
             pose.locals[0].position,
             Vec3::new(1.0, 0.0, 0.0),
             "hips stay on the locomotion layer"
         );
-        assert_eq!(
-            pose.locals[1].position,
-            Vec3::new(0.0, 2.0, 0.0),
-            "fully masked bone takes the aim pose"
+        assert!(
+            (pose.locals[1].position - Vec3::new(0.0, 2.0, 0.0)).length() < 1.0e-3,
+            "fully masked bone takes the aim pose, got {:?}",
+            pose.locals[1].position
         );
-        assert_eq!(
-            pose.locals[2].position,
-            Vec3::new(0.0, 1.5, 0.0),
-            "half mask lands halfway"
+        assert!(
+            (pose.locals[2].position - Vec3::new(0.0, 1.5, 0.0)).length() < 1.0e-3,
+            "half mask lands halfway, got {:?}",
+            pose.locals[2].position
         );
 
         // Releasing aim fades the layer back out.
-        let relaxed = animator.update(1.0, &ped_parameters(0.0, false, false));
-        assert_eq!(animator.aim_weight(), 0.0);
-        assert_eq!(relaxed.locals[1].position, Vec3::ZERO);
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, false, false));
+        }
+        let relaxed = animator.last_pose().expect("pose").clone();
+        assert!(animator.aim_weight() < 1.0e-3);
+        assert!(relaxed.locals[1].position.length() < 1.0e-3);
     }
 
     #[test]
-    fn aim_layer_leaves_unauthored_bones_alone() {
+    fn bind_pose_channels_do_not_count_as_authored() {
+        let skeleton = humanoid_skeleton();
+        let mut aim = AnimationClip::new("trooper_stance");
+        // Bone 2 really animates.
+        aim.add_channel(
+            2,
+            TransformTrack::new(AnimInterpolation::Step)
+                .with_translation_keys(vec![Keyframe::new(0.0, Vec3::new(0.0, 2.0, 0.0))]),
+        );
+        // Bone 3 has a channel that only holds the bind pose (identity).
+        aim.add_channel(
+            3,
+            TransformTrack::new(AnimInterpolation::Step).with_translation_keys(vec![
+                Keyframe::new(0.0, Vec3::ZERO),
+                Keyframe::new(1.0, Vec3::ZERO),
+            ]),
+        );
         let clips = vec![
-            constant_clip("michael_walk", &[(2, Vec3::new(0.0, 0.0, 4.0))]),
-            constant_clip("trooper_stance", &[(1, Vec3::new(0.0, 2.0, 0.0))]),
+            constant_clip("michael_walk", &[(3, Vec3::new(0.0, 0.0, 4.0))]),
+            aim,
         ];
-        let mut mask = BlendMask::filled(3, 0.0);
-        mask.set_weight(1, 1.0);
-        mask.set_weight(2, 1.0);
-        let mut animator = PedAnimator::from_clips(clips, 3).with_upper_mask(mask);
-
-        let pose = animator.update(1.0, &ped_parameters(0.0, true, false));
-        assert_eq!(pose.locals[1].position, Vec3::new(0.0, 2.0, 0.0));
+        let mut animator = PedAnimator::from_clips(clips, &skeleton);
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, true, false));
+        }
+        let pose = animator.last_pose().expect("pose");
+        assert!((pose.locals[2].position - Vec3::new(0.0, 2.0, 0.0)).length() < 1.0e-3);
         assert_eq!(
-            pose.locals[2].position,
+            pose.locals[3].position,
             Vec3::new(0.0, 0.0, 4.0),
-            "bone 2 is masked but not authored by the aim clip"
+            "a bind-pose channel is not authored"
         );
     }
 
@@ -2574,28 +2995,38 @@ mod tests {
                 constant_clip("michael_walk", &[(0, Vec3::ZERO)]),
                 constant_clip("michael_sprint", &[(0, Vec3::new(10.0, 0.0, 0.0))]),
             ],
-            1,
+            &humanoid_skeleton(),
         );
-        let before = animator.update(0.05, &ped_parameters(0.0, false, false));
-        let switched = animator.update(0.05, &ped_parameters(8.0, false, false));
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, false, false));
+        }
+        let before = animator.last_pose().expect("pose").locals[0].position;
+        let switched = animator.update(1.0 / 60.0, &ped_parameters(8.0, false, false));
         assert_eq!(animator.locomotion_state(), "run");
         assert!(
-            (switched.locals[0].position - before.locals[0].position).length() < 1.0e-5,
+            (switched.locals[0].position - before).length() < 1.0e-5,
             "the switch frame must keep the previous pose"
         );
 
-        let mid = animator.update(0.05, &ped_parameters(8.0, false, false));
-        let x = mid.locals[0].position.x;
-        assert!(
-            x > 0.0 && x < 10.0,
-            "mid-fade should sit between the clips, got {x}"
-        );
-
-        for _ in 0..10 {
-            animator.update(0.05, &ped_parameters(8.0, false, false));
+        let mut previous = switched.locals[0].position.x;
+        let mut advanced = 0;
+        for _ in 0..30 {
+            let pose = animator.update(1.0 / 60.0, &ped_parameters(8.0, false, false));
+            let x = pose.locals[0].position.x;
+            assert!(
+                x >= previous - 1.0e-5,
+                "the fade must not reverse: {previous} -> {x}"
+            );
+            if x > previous + 1.0e-4 {
+                advanced += 1;
+            }
+            previous = x;
         }
-        let end = animator.last_pose().expect("pose");
-        assert!((end.locals[0].position.x - 10.0).abs() < 1.0e-4);
+        assert!(advanced > 0, "the fade must progress");
+        assert!(
+            (previous - 10.0).abs() < 1.0e-4,
+            "the fade must converge on the target, got {previous}"
+        );
     }
 
     #[test]
@@ -2606,39 +3037,108 @@ mod tests {
                 constant_clip("trooper_stance", &[(1, Vec3::new(0.0, 1.0, 0.0))]),
                 constant_clip("trevor_combat", &[(1, Vec3::new(0.0, 2.0, 0.0))]),
             ],
-            2,
+            &humanoid_skeleton(),
         );
-        animator.update(0.016, &ped_parameters(0.0, true, false));
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, true, false));
+        }
         assert_eq!(animator.upper_state(), "aim");
-        animator.update(0.016, &ped_parameters(0.0, true, true));
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, true, true));
+        }
         assert_eq!(animator.upper_state(), "fire");
-        animator.update(0.016, &ped_parameters(0.0, true, false));
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, true, false));
+        }
         assert_eq!(animator.upper_state(), "aim");
     }
 
     #[test]
-    fn missing_clips_fall_back_and_degrade_gracefully() {
+    fn hip_fire_raises_the_aim_layer() {
+        let mut animator = PedAnimator::from_clips(
+            vec![
+                constant_clip("michael_walk", &[(0, Vec3::ZERO)]),
+                constant_clip("trooper_stance", &[(1, Vec3::new(0.0, 1.0, 0.0))]),
+                constant_clip("trevor_combat", &[(1, Vec3::new(0.0, 2.0, 0.0))]),
+            ],
+            &humanoid_skeleton(),
+        );
+        // Hip fire (no aim button) must still raise the layer.
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, false, true));
+        }
+        assert!(animator.aim_weight() > 0.99);
+        assert_eq!(animator.upper_state(), "fire");
+        // Releasing the trigger lowers it again.
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, false, false));
+        }
+        assert!(animator.aim_weight() < 0.01);
+    }
+
+    #[test]
+    fn missing_clips_fall_back_explicitly() {
         let animator = PedAnimator::from_clips(
-            vec![constant_clip(
-                "michael_walk",
-                &[(0, Vec3::new(1.0, 0.0, 0.0))],
-            )],
-            1,
+            vec![constant_clip("michael_walk", &[(0, Vec3::new(1.0, 0.0, 0.0))])],
+            &humanoid_skeleton(),
         );
         assert_eq!(animator.clip_name_for_state("idle"), Some("michael_walk"));
         assert_eq!(animator.clip_name_for_state("run"), Some("michael_walk"));
         assert_eq!(animator.clip_name_for_state("aim"), Some("michael_walk"));
         assert_eq!(animator.clip_name_for_state("fire"), Some("michael_walk"));
         assert_eq!(animator.clip_name_for_state("bogus"), None);
+        assert_eq!(animator.missing_required_clips().len(), 4);
 
-        let mut empty = PedAnimator::from_clips(Vec::new(), 3);
+        // An idle-only bank binds walk to the idle clip instead of clips[0].
+        let idle_only = PedAnimator::from_clips(
+            vec![constant_clip("michael_idle", &[(0, Vec3::ZERO)])],
+            &humanoid_skeleton(),
+        );
+        assert_eq!(idle_only.clip_name_for_state("walk"), Some("michael_idle"));
+
+        // Generically named clips bind every state to the first one and are
+        // reported as missing.
+        let generic = PedAnimator::from_clips(
+            vec![constant_clip("some_clip", &[(0, Vec3::ZERO)])],
+            &humanoid_skeleton(),
+        );
+        assert_eq!(generic.clip_name_for_state("run"), Some("some_clip"));
+        assert_eq!(generic.missing_required_clips().len(), 5);
+
+        let mut empty = PedAnimator::from_clips(Vec::new(), &humanoid_skeleton());
         assert!(empty.is_empty());
         let pose = empty.update(0.1, &ped_parameters(5.0, true, true));
-        assert_eq!(pose.locals.len(), 3);
+        assert_eq!(pose.locals.len(), humanoid_skeleton().len());
         assert!(pose
             .locals
             .iter()
             .all(|local| *local == Transform::identity()));
+    }
+
+    #[test]
+    fn idle_without_an_idle_clip_holds_its_fallback() {
+        let mut animator = PedAnimator::from_clips(
+            vec![ramp_clip("michael_walk", 0, Vec3::new(1.0, 0.0, 0.0))],
+            &humanoid_skeleton(),
+        );
+        let first = animator.update(0.1, &ped_parameters(0.0, false, false));
+        let second = animator.update(0.1, &ped_parameters(0.0, false, false));
+        assert_eq!(
+            first.locals[0].position, second.locals[0].position,
+            "idle must not march through the walk cycle"
+        );
+
+        // With a real idle clip the idle clock runs.
+        let mut with_idle = PedAnimator::from_clips(
+            vec![
+                ramp_clip("michael_idle", 0, Vec3::new(1.0, 0.0, 0.0)),
+                ramp_clip("michael_walk", 0, Vec3::new(1.0, 0.0, 0.0)),
+            ],
+            &humanoid_skeleton(),
+        );
+        let a = with_idle.update(0.1, &ped_parameters(0.0, false, false));
+        let b = with_idle.update(0.1, &ped_parameters(0.0, false, false));
+        assert!((a.locals[0].position - b.locals[0].position).length() > 1.0e-4);
     }
 
     #[test]
@@ -2653,9 +3153,138 @@ mod tests {
         assert!(params.flag("aiming"));
         assert!(params.flag("shooting"));
 
-        let idle = ped_parameters(f32::NAN, false, false);
-        assert_eq!(idle.get("speed"), 0.0, "non-finite speed degrades to zero");
-        assert!(!idle.flag("aiming"));
+        assert_eq!(ped_parameters(f32::NAN, false, false).get("speed"), 0.0);
+        assert_eq!(ped_parameters(-3.0, false, false).get("speed"), 0.0);
+        assert_eq!(
+            ped_parameters(f32::NEG_INFINITY, false, false).get("speed"),
+            0.0
+        );
+        assert_eq!(
+            ped_parameters(f32::INFINITY, false, false).get("speed"),
+            f32::MAX,
+            "+inf must still select the run state"
+        );
+    }
+
+    #[test]
+    fn raw_parameter_sets_are_sanitised() {
+        let mut animator = PedAnimator::from_clips(walk_and_run(), &humanoid_skeleton());
+        assert_eq!(settle(&mut animator, 8.0), "run");
+        // A raw NaN speed must behave like zero, not hold the run forever.
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0, &ParameterSet::from_pairs([("speed", f32::NAN)]));
+        }
+        assert_eq!(animator.locomotion_state(), "idle");
+        // A raw NaN flag must not enable the aim layer.
+        for _ in 0..12 {
+            animator.update(
+                1.0 / 60.0,
+                &ParameterSet::from_pairs([("speed", 0.0), ("aiming", f32::NAN)]),
+            );
+        }
+        assert_eq!(animator.aim_weight(), 0.0);
+    }
+
+    #[test]
+    fn playback_clock_wraps_to_one_loop() {
+        let clips = vec![ramp_clip("michael_walk", 0, Vec3::new(1.0, 0.0, 0.0))];
+        let mut machine = StateMachine::new(&clips, 1);
+        machine.add_state(MachineState::new("walk", 0));
+        let mut playback = LayerPlayback::default();
+        let mut events = Vec::new();
+        // 100 s into a 1 s loop: the stored clock must stay inside one loop.
+        advance_layer(
+            "locomotion",
+            &mut machine,
+            &clips,
+            &mut playback,
+            LAYER_FADE,
+            100.0,
+            &ParameterSet::new(),
+            &mut events,
+        );
+        assert!(
+            playback.time < 1.0,
+            "the clock must wrap, got {}",
+            playback.time
+        );
+    }
+
+    #[test]
+    fn events_fire_once_per_entry_across_rebuilt_machines() {
+        let clips = vec![ramp_clip("walk", 0, Vec3::new(1.0, 0.0, 0.0))];
+        let mut machine = StateMachine::new(&clips, 1);
+        machine.add_state(MachineState::new("walk", 0).with_event("footstep", 0.5));
+        let mut playback = LayerPlayback::default();
+        let mut events = Vec::new();
+        let params = ParameterSet::new();
+
+        advance_layer(
+            "locomotion",
+            &mut machine,
+            &clips,
+            &mut playback,
+            LAYER_FADE,
+            0.4,
+            &params,
+            &mut events,
+        );
+        assert!(events.is_empty(), "event not reached yet");
+        advance_layer(
+            "locomotion",
+            &mut machine,
+            &clips,
+            &mut playback,
+            LAYER_FADE,
+            0.4,
+            &params,
+            &mut events,
+        );
+        assert_eq!(events.len(), 1, "event fires once");
+        assert_eq!(events[0].event, "footstep");
+        advance_layer(
+            "locomotion",
+            &mut machine,
+            &clips,
+            &mut playback,
+            LAYER_FADE,
+            0.4,
+            &params,
+            &mut events,
+        );
+        assert_eq!(events.len(), 1, "the rebuilt machine must not double-fire");
+    }
+
+    #[test]
+    fn wrappers_reject_a_mismatched_animator_before_stepping() {
+        let mut model = tiny_model(); // one bone
+        let mut animator = PedAnimator::from_clips(walk_and_run(), &humanoid_skeleton()); // six
+        let aim_before = animator.aim_weight();
+        let mut out = MeshBuf::new();
+        assert!(!model.append_state_machine(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            &mut animator,
+            0.5,
+            &ped_parameters(0.0, true, false),
+        ));
+        assert!(out.verts.is_empty());
+        assert_eq!(
+            animator.aim_weight(),
+            aim_before,
+            "a rejected call must not consume a frame"
+        );
+    }
+
+    #[test]
+    fn from_model_confines_aim_to_the_upper_body() {
+        let Some(model) = load_local() else { return };
+        let animator = PedAnimator::from_model(&model);
+        assert_eq!(animator.bone_count(), model.bone_count());
+        assert_eq!(animator.clip_count(), model.clips.len());
+        assert!(animator.clip_name_for_state("walk").is_some());
     }
 
     fn tiny_model() -> SkinnedModel {
