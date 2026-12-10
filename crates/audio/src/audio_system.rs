@@ -703,6 +703,10 @@ impl AudioSystem {
     }
 
     /// Sets the master volume; non-finite values mute the output.
+    ///
+    /// The fader is applied to the finished mix, *after* the master bus
+    /// (EQ, compressor and limiter), so bus dynamics and the gain-reduction
+    /// meter do not depend on it.
     pub fn set_master_volume(&self, volume: f32) {
         *self.master_volume.write() = sanitize_unit(volume);
     }
@@ -722,7 +726,8 @@ impl AudioSystem {
     /// section stays bypassed until [`Self::set_eq_enabled`] turns it on.
     ///
     /// Hostile values are clamped: frequency to `10 Hz..=0.45 * sample_rate`,
-    /// gain to `-24..=24 dB` and Q to `0.1..=20`.
+    /// gain to `-24..=24 dB` and Q to `0.1..=20` (the shelves cap Q at `2`,
+    /// where it acts as the shelf slope).
     pub fn set_eq_section(&self, band: EqBand, frequency_hz: f32, gain_db: f32, q: f32) {
         self.master_bus
             .write()
@@ -752,7 +757,8 @@ impl AudioSystem {
         self.master_bus.read().compressor().settings()
     }
 
-    /// Current compressor gain reduction in dB (`0` means none).
+    /// Current compressor gain reduction in dB (`0` means none; the meter
+    /// reads zero while the compressor is bypassed and excludes makeup gain).
     pub fn compressor_gain_reduction_db(&self) -> f32 {
         self.master_bus.read().compressor().gain_reduction_db()
     }
@@ -848,8 +854,10 @@ impl AudioSystem {
 
         let listener = self.listener.read().clone();
         let right = listener.get_right();
-        // Fields are public, so sanitize again at the point of use.
-        let master = sanitize_unit(*self.master_volume.read()) * sanitize_unit(listener.volume);
+        // Fields are public, so sanitize again at the point of use. The
+        // master fader is applied after the bus, at the end of the mix.
+        let master = sanitize_unit(*self.master_volume.read());
+        let listener_gain = sanitize_unit(listener.volume);
         let groups = self.groups.read();
 
         let mut voices = self.voices.write();
@@ -869,7 +877,7 @@ impl AudioSystem {
                 continue;
             }
 
-            let mut gain = voice.volume * sound.volume * master;
+            let mut gain = voice.volume * sound.volume * listener_gain;
             gain *= Self::group_gain(&groups, voice.group);
             let (occlusion_gain, occlusion_cutoff) = voice.occlusion_gain_and_cutoff();
             gain *= occlusion_gain;
@@ -1009,37 +1017,39 @@ impl AudioSystem {
         drop(reverb);
 
         // Master bus (EQ -> compressor -> limiter), applied post-mix and
-        // pre-output. It is fully bypassed by default: when no section is
-        // enabled the samples are not touched at all, so the output stays
-        // bit-identical to the pre-bus mix. The final clamp below remains the
-        // last guard either way.
+        // pre-output. The whole wet reverb return is part of the bus input by
+        // design (the send amount is position-driven and unaffected). The bus
+        // always runs so its filters keep tracking the signal while bypassed
+        // and their toggle fades complete; a fully bypassed chain returns its
+        // input bit-exactly, so the default output is unchanged.
         {
             let mut bus = self.master_bus.write();
-            if bus.is_active() {
-                if channels == 1 {
-                    for sample in out.iter_mut() {
-                        let (left, right) = bus.process_frame(*sample, *sample);
-                        *sample = (left + right) * 0.5;
+            if channels == 1 {
+                for sample in out.iter_mut() {
+                    *sample = bus.process_frame(*sample, *sample).0;
+                }
+            } else {
+                for frame in out.chunks_mut(channels) {
+                    if frame.len() < 2 {
+                        break;
                     }
-                } else {
-                    for frame in out.chunks_mut(channels) {
-                        if frame.len() < 2 {
-                            break;
-                        }
-                        let (left, right) = bus.process_frame(frame[0], frame[1]);
-                        frame[0] = left;
-                        frame[1] = right;
-                        for channel in frame.iter_mut().skip(2) {
-                            *channel = (left + right) * 0.5;
-                        }
+                    let (left, right) = bus.process_frame(frame[0], frame[1]);
+                    frame[0] = left;
+                    frame[1] = right;
+                    for channel in frame.iter_mut().skip(2) {
+                        *channel = (left + right) * 0.5;
                     }
                 }
             }
         }
 
+        // Master fader, then the final hard clamp as the last guard. With the
+        // default master of 1.0 the multiply is exact, so the bypassed path
+        // is bit-identical.
         for sample in out.iter_mut() {
-            *sample = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
+            let scaled = *sample * master;
+            *sample = if scaled.is_finite() {
+                scaled.clamp(-1.0, 1.0)
             } else {
                 0.0
             };
@@ -1795,6 +1805,45 @@ mod tests {
             peak(&soft)
         );
         assert!(peak(&soft) > 0.9);
+
+        // A much hotter signal must still not plateau at exactly 1.0.
+        let mut limiter = crate::master_bus::Limiter::new();
+        limiter.set_enabled(true);
+        assert!(limiter.process(f32::MAX) < 1.0);
+        assert!(limiter.process(1.0e30) < 1.0);
+    }
+
+    #[test]
+    fn the_master_fader_is_applied_after_the_bus() {
+        use crate::master_bus::CompressorSettings;
+
+        // The compressor's detector sees the same signal whatever the fader
+        // does, so the gain-reduction meter is identical for any master.
+        fn meter(master: f32) -> f32 {
+            let system = AudioSystem::default();
+            let id = system.register_sound(tone(48000, 1.0, 440.0));
+            assert!(system.play_sound(id, None));
+            system.set_master_volume(master);
+            system.set_compressor(CompressorSettings {
+                enabled: true,
+                threshold_db: -24.0,
+                ratio: 8.0,
+                attack_seconds: 0.001,
+                release_seconds: 0.1,
+                knee_db: 0.0,
+                makeup_db: 0.0,
+            });
+            let mut out = vec![0.0; 24_000 * 2];
+            system.mix_interleaved(&mut out);
+            system.compressor_gain_reduction_db()
+        }
+
+        let full = meter(1.0);
+        let quiet = meter(0.1);
+        assert!(
+            (full - quiet).abs() < 1.0e-6,
+            "the fader must not change bus dynamics: {full} vs {quiet}"
+        );
     }
 
     #[test]

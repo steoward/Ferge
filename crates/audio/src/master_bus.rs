@@ -1,28 +1,44 @@
 //! Master-bus DSP: a three-band biquad EQ, a feed-forward compressor and a
 //! soft limiter.
 //!
-//! Every section is bypassed by default and a bypassed section returns its
-//! input untouched (it does not even multiply by an identity coefficient), so
-//! a default [`MasterBus`] is bit-identical to no bus at all. The mixer keeps
-//! its final hard clamp as the last guard regardless.
-
-use std::f32::consts::TAU;
+//! Design notes:
+//!
+//! - Coefficients are designed, validated and evaluated in `f64`; filter and
+//!   envelope state is `f64` too, and only the I/O is `f32`. At low
+//!   `frequency / sample_rate` ratios the normalised coefficients are
+//!   differences of near-equal values, and `f32` rounding used to swamp the
+//!   response (a 10 Hz shelf at 192 kHz could be 10x off).
+//! - Every section is bypassed by default. A bypassed section returns its
+//!   input untouched, but it keeps advancing its internal state and fades
+//!   between dry and filtered over a few milliseconds, so toggling cannot
+//!   click. The mixer's final hard clamp stays as the last guard.
 
 /// Sample rate assumed when a caller supplies an unusable one.
 const FALLBACK_SAMPLE_RATE: f32 = 48_000.0;
+/// Rates below this cannot carry a 10 Hz band under Nyquist, so they are
+/// raised to it; absurdly high rates are capped like the reverb's.
+const MIN_SAMPLE_RATE: f32 = 22.05;
+const MAX_SAMPLE_RATE: f32 = 768_000.0;
 /// Lowest centre frequency an EQ band accepts.
 const MIN_FREQUENCY_HZ: f32 = 10.0;
 /// Largest EQ boost or cut, in dB.
 const MAX_GAIN_DB: f32 = 24.0;
-/// Q (and shelf slope) range accepted by the EQ.
+/// Q range accepted by the EQ. Shelves interpret Q as the shelf slope, which
+/// is only meaningful up to [`MAX_SHELF_Q`].
 const MIN_Q: f32 = 0.1;
 const MAX_Q: f32 = 20.0;
+const MAX_SHELF_Q: f32 = 2.0;
+/// Length of the dry/wet fade applied when a band is enabled or disabled.
+const FADE_SAMPLES: f32 = 64.0;
 /// The limiter's default soft-knee threshold.
 const DEFAULT_LIMITER_THRESHOLD: f32 = 0.8;
+/// The soft knee is capped strictly below the final guard so it never
+/// degenerates into the hard clamp.
+const LIMITER_CEILING: f64 = 1.0 - 1.0e-6;
 
 fn sanitize_sample_rate(sample_rate: f32) -> f32 {
     if sample_rate.is_finite() && sample_rate > 0.0 {
-        sample_rate
+        sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
     } else {
         FALLBACK_SAMPLE_RATE
     }
@@ -42,6 +58,26 @@ fn sanitize_range(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
         value.clamp(min, max)
     } else {
         fallback
+    }
+}
+
+/// Keeps a sample finite: NaN becomes silence, infinities saturate to the
+/// largest magnitude instead of dropping out.
+fn saturate(sample: f32) -> f32 {
+    if sample.is_nan() {
+        0.0
+    } else {
+        sample.clamp(-f32::MAX, f32::MAX)
+    }
+}
+
+/// Casts a wide accumulator back to `f32` without ever producing a non-finite
+/// value.
+fn saturate_f64(sample: f64) -> f32 {
+    if sample.is_nan() {
+        0.0
+    } else {
+        sample.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
     }
 }
 
@@ -75,14 +111,15 @@ impl EqBand {
     }
 }
 
-/// Normalised biquad coefficients (`a0` has already been divided out).
+/// Normalised biquad coefficients (`a0` has already been divided out),
+/// evaluated at `f64` precision.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiquadCoefficients {
-    pub b0: f32,
-    pub b1: f32,
-    pub b2: f32,
-    pub a1: f32,
-    pub a2: f32,
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
 }
 
 impl BiquadCoefficients {
@@ -96,10 +133,14 @@ impl BiquadCoefficients {
     };
 
     /// Magnitude of the frequency response at `frequency_hz`.
+    ///
+    /// Evaluated in `f64` from the same coefficients the filter processes
+    /// with, so it agrees with the measured time-domain response.
     pub fn magnitude_at(&self, frequency_hz: f32, sample_rate: f32) -> f32 {
         let sample_rate = sanitize_sample_rate(sample_rate);
-        let frequency = sanitize_range(frequency_hz, 0.0, sample_rate * 0.5, 0.0);
-        let w = TAU * frequency / sample_rate;
+        let frequency = sanitize_range(frequency_hz, 0.0, sample_rate * 0.5, 0.0) as f64;
+        let sample_rate = sample_rate as f64;
+        let w = std::f64::consts::TAU * frequency / sample_rate;
         let (sin_w, cos_w) = w.sin_cos();
         let (sin_2w, cos_2w) = (2.0 * w).sin_cos();
         let numerator_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w;
@@ -109,41 +150,68 @@ impl BiquadCoefficients {
         let numerator = numerator_re.hypot(numerator_im);
         let denominator = denominator_re.hypot(denominator_im);
         if denominator > 1.0e-12 {
-            numerator / denominator
+            (numerator / denominator) as f32
         } else {
             0.0
         }
     }
 
-    /// Identity when the coefficients are non-finite, the poles would leave
-    /// the unit circle, or the numerator is absurdly large.
-    fn sanitized(self) -> Self {
+    /// Radius of the furthest pole of `z^2 + a1*z + a2`.
+    fn pole_radius(&self) -> f64 {
+        let discriminant = self.a1 * self.a1 - 4.0 * self.a2;
+        if discriminant >= 0.0 {
+            let root = discriminant.sqrt();
+            let first = (-self.a1 + root) * 0.5;
+            let second = (-self.a1 - root) * 0.5;
+            first.abs().max(second.abs())
+        } else {
+            // Complex pair: both poles share the radius sqrt(a2).
+            self.a2.abs().sqrt()
+        }
+    }
+
+    /// Keeps a design usable instead of silently discarding the band.
+    ///
+    /// Non-finite coefficients are the only unrecoverable case and fall back
+    /// to identity. Poles outside the unit circle are scaled radially into
+    /// the disk (a ~1e-6 margin), which barely changes an otherwise valid
+    /// near-unit design.
+    fn stabilized(self) -> Self {
         let finite = [self.b0, self.b1, self.b2, self.a1, self.a2]
             .iter()
             .all(|coefficient| coefficient.is_finite());
-        // The poles of z^2 + a1*z + a2 are inside the unit circle exactly
-        // when |a2| < 1 and |a1| < 1 + a2 (Jury's criterion for a second
-        // order polynomial).
-        let stable = self.a2.abs() < 1.0 && self.a1.abs() < 1.0 + self.a2;
-        let bounded = [self.b0, self.b1, self.b2]
-            .iter()
-            .all(|coefficient| coefficient.abs() <= 1.0e6);
-        if finite && stable && bounded {
-            self
-        } else {
-            Self::IDENTITY
+        if !finite {
+            return Self::IDENTITY;
         }
+        let radius = self.pole_radius();
+        if radius >= 1.0 {
+            let scale = (1.0 - 1.0e-6) / radius;
+            return Self {
+                b0: self.b0,
+                b1: self.b1,
+                b2: self.b2,
+                a1: self.a1 * scale,
+                a2: self.a2 * scale * scale,
+            };
+        }
+        self
     }
 }
 
 /// One EQ section: RBJ cookbook coefficients, per-channel state and a bypass.
+///
+/// The filter state always tracks the input and the dry/wet mix ramps over
+/// [`FADE_SAMPLES`] when the section is toggled, following the mixer
+/// [`crate::mixer::LowPass`] house pattern of never freezing on bypass.
 #[derive(Debug, Clone)]
 pub struct Biquad {
     band: EqBand,
     sample_rate: f32,
     coefficients: BiquadCoefficients,
     /// Transposed direct form II state, one `(z1, z2)` pair per channel.
-    state: [[f32; 2]; 2],
+    state: [[f64; 2]; 2],
+    /// Dry/wet blend: `0` returns the input, `1` the filtered signal.
+    mix: f32,
     enabled: bool,
     frequency_hz: f32,
     gain_db: f32,
@@ -158,6 +226,7 @@ impl Biquad {
             sample_rate: sanitize_sample_rate(sample_rate),
             coefficients: BiquadCoefficients::IDENTITY,
             state: [[0.0; 2]; 2],
+            mix: 0.0,
             enabled: false,
             frequency_hz: band.default_frequency_hz(),
             gain_db: 0.0,
@@ -172,6 +241,8 @@ impl Biquad {
         self.band
     }
 
+    /// Sampling rate in Hz, clamped to a usable range (see
+    /// [`Self::new`]'s documentation of the module constants).
     pub fn sample_rate(&self) -> f32 {
         self.sample_rate
     }
@@ -192,30 +263,41 @@ impl Biquad {
         self.q
     }
 
+    /// The designed coefficients. [`BiquadCoefficients::IDENTITY`] means the
+    /// band is inert; that only happens for a non-finite design, which the
+    /// clamped public configuration path cannot produce.
     pub fn coefficients(&self) -> BiquadCoefficients {
         self.coefficients
     }
 
-    /// Turns the section on or off; bypass leaves samples untouched.
+    /// Turns the section on or off. The dry/wet blend ramps in
+    /// [`Self::process_stereo`] / [`Self::process_mono`], so toggling while
+    /// playing cannot click.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
     /// Configures frequency (Hz), gain (dB) and Q.
     ///
-    /// Hostile values are clamped into the stable ranges: the frequency into
-    /// `10 Hz..=0.45 * sample_rate`, the gain into `-24..=24 dB` and Q into
-    /// `0.1..=20`. Non-finite values fall back to the band defaults.
+    /// Hostile values are clamped into usable ranges: the frequency into
+    /// `10 Hz..=0.45 * sample_rate` (non-finite values fall back to the band
+    /// default, itself clamped), the gain into `-24..=24 dB` and Q into
+    /// `0.1..=20` for the peak band or `0.1..=2` for the shelves, where Q is
+    /// the shelf slope.
     pub fn configure(&mut self, frequency_hz: f32, gain_db: f32, q: f32) {
         let max_frequency = (self.sample_rate * 0.45).max(MIN_FREQUENCY_HZ);
-        self.frequency_hz = sanitize_range(
-            frequency_hz,
-            MIN_FREQUENCY_HZ,
-            max_frequency,
-            self.band.default_frequency_hz(),
-        );
+        let fallback = self
+            .band
+            .default_frequency_hz()
+            .clamp(MIN_FREQUENCY_HZ, max_frequency);
+        self.frequency_hz =
+            sanitize_range(frequency_hz, MIN_FREQUENCY_HZ, max_frequency, fallback);
         self.gain_db = sanitize_range(gain_db, -MAX_GAIN_DB, MAX_GAIN_DB, 0.0);
-        self.q = sanitize_range(q, MIN_Q, MAX_Q, std::f32::consts::FRAC_1_SQRT_2);
+        let max_q = match self.band {
+            EqBand::Peak => MAX_Q,
+            EqBand::LowShelf | EqBand::HighShelf => MAX_SHELF_Q,
+        };
+        self.q = sanitize_range(q, MIN_Q, max_q, std::f32::consts::FRAC_1_SQRT_2);
         self.coefficients = self.design();
     }
 
@@ -225,32 +307,61 @@ impl Biquad {
             .magnitude_at(frequency_hz, self.sample_rate)
     }
 
-    /// Clears the filter memory.
+    /// Clears the filter memory and restarts the fade from dry.
     pub fn reset(&mut self) {
         self.state = [[0.0; 2]; 2];
+        self.mix = 0.0;
     }
 
-    /// Processes one stereo frame; bypassed, the inputs are returned exactly.
+    /// Processes one stereo frame. The state always advances; the output is
+    /// the input when the section is fully bypassed.
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
-        if !self.enabled {
+        let filtered_left = self.process_channel(0, left);
+        let filtered_right = self.process_channel(1, right);
+        let mix = self.advance_mix();
+        if mix <= 0.0 {
             return (left, right);
         }
+        let dry_left = sanitize_sample(left);
+        let dry_right = sanitize_sample(right);
+        if mix >= 1.0 {
+            return (filtered_left, filtered_right);
+        }
         (
-            self.process_channel(0, left),
-            self.process_channel(1, right),
+            saturate(dry_left + (filtered_left - dry_left) * mix),
+            saturate(dry_right + (filtered_right - dry_right) * mix),
         )
     }
 
-    /// Processes one mono sample using channel 0's state.
+    /// Processes one mono sample using channel 0's state (channel 1 is left
+    /// untouched, as documented for mixed mono/stereo use).
     pub fn process_mono(&mut self, sample: f32) -> f32 {
-        if !self.enabled {
+        let filtered = self.process_channel(0, sample);
+        let mix = self.advance_mix();
+        if mix <= 0.0 {
             return sample;
         }
-        self.process_channel(0, sample)
+        let dry = sanitize_sample(sample);
+        if mix >= 1.0 {
+            return filtered;
+        }
+        saturate(dry + (filtered - dry) * mix)
+    }
+
+    fn advance_mix(&mut self) -> f32 {
+        // 1/64 is a power of two, so the ramp lands exactly on 0 and 1.
+        let step = 1.0 / FADE_SAMPLES;
+        let target = if self.enabled { 1.0 } else { 0.0 };
+        if self.mix < target {
+            self.mix = (self.mix + step).min(target);
+        } else if self.mix > target {
+            self.mix = (self.mix - step).max(target);
+        }
+        self.mix
     }
 
     fn process_channel(&mut self, channel: usize, sample: f32) -> f32 {
-        let input = sanitize_sample(sample);
+        let input = sanitize_sample(sample) as f64;
         let coefficients = self.coefficients;
         let state = &mut self.state[channel];
         let output = coefficients.b0 * input + state[0];
@@ -259,22 +370,19 @@ impl Biquad {
         if !state[0].is_finite() || !state[1].is_finite() {
             *state = [0.0; 2];
         }
-        if output.is_finite() {
-            output
-        } else {
-            0.0
-        }
+        saturate_f64(output)
     }
 
-    /// RBJ cookbook design for the configured band.
+    /// RBJ cookbook design for the configured band, in `f64`.
     fn design(&self) -> BiquadCoefficients {
-        let sample_rate = sanitize_sample_rate(self.sample_rate);
-        let a = 10f32.powf(self.gain_db / 40.0);
-        let w0 = TAU * self.frequency_hz / sample_rate;
+        let sample_rate = sanitize_sample_rate(self.sample_rate) as f64;
+        let a = 10f64.powf(self.gain_db as f64 / 40.0);
+        let w0 = std::f64::consts::TAU * self.frequency_hz as f64 / sample_rate;
         let (sin_w0, cos_w0) = w0.sin_cos();
+        let q = self.q as f64;
         let (b0, b1, b2, a0, a1, a2) = match self.band {
             EqBand::Peak => {
-                let alpha = sin_w0 / (2.0 * self.q);
+                let alpha = sin_w0 / (2.0 * q);
                 (
                     1.0 + alpha * a,
                     -2.0 * cos_w0,
@@ -285,7 +393,7 @@ impl Biquad {
                 )
             }
             EqBand::LowShelf => {
-                let alpha = shelf_alpha(sin_w0, a, self.q);
+                let alpha = shelf_alpha(sin_w0, a, q);
                 let beta = 2.0 * a.sqrt() * alpha;
                 (
                     a * ((a + 1.0) - (a - 1.0) * cos_w0 + beta),
@@ -297,7 +405,7 @@ impl Biquad {
                 )
             }
             EqBand::HighShelf => {
-                let alpha = shelf_alpha(sin_w0, a, self.q);
+                let alpha = shelf_alpha(sin_w0, a, q);
                 let beta = 2.0 * a.sqrt() * alpha;
                 (
                     a * ((a + 1.0) + (a - 1.0) * cos_w0 + beta),
@@ -319,15 +427,15 @@ impl Biquad {
             a1: a1 / a0,
             a2: a2 / a0,
         }
-        .sanitized()
+        .stabilized()
     }
 }
 
-/// RBJ shelf `alpha`. Q acts as the shelf slope; both it and the radicand are
-/// clamped so a hostile combination can never produce a NaN.
-fn shelf_alpha(sin_w0: f32, a: f32, q: f32) -> f32 {
-    let slope = q.clamp(0.1, 2.0);
-    let radicand = ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(1.0e-4);
+/// RBJ shelf `alpha`. Q acts as the shelf slope; the radicand is floored so a
+/// hostile combination can never produce a NaN.
+fn shelf_alpha(sin_w0: f64, a: f64, q: f64) -> f64 {
+    let slope = q.clamp(0.1, MAX_SHELF_Q as f64);
+    let radicand = ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(1.0e-8);
     sin_w0 * 0.5 * radicand.sqrt()
 }
 
@@ -374,6 +482,10 @@ impl CompressorSettings {
 
 /// Stereo-linked feed-forward compressor with a soft knee and a
 /// gain-reduction meter.
+///
+/// While bypassed the envelope keeps tracking the input (so re-enabling never
+/// resumes from a stale duck) but no gain is applied and the meter reads
+/// zero.
 #[derive(Debug, Clone)]
 pub struct Compressor {
     settings: CompressorSettings,
@@ -408,12 +520,16 @@ impl Compressor {
         self.settings
     }
 
-    /// Current gain reduction in dB, always `>= 0` (0 means none).
+    /// Current gain reduction in dB, always `>= 0` and `+0.0` when there is
+    /// none. It is measured on the pre-makeup envelope (the conventional GR
+    /// meter behaviour, so makeup gain never hides reduction) and reads zero
+    /// while the compressor is bypassed.
     pub fn gain_reduction_db(&self) -> f32 {
         self.gain_reduction_db
     }
 
-    /// Current smoothed linear gain, before makeup.
+    /// Current smoothed linear gain, before makeup. While bypassed this is
+    /// the envelope the compressor would apply if enabled.
     pub fn current_gain(&self) -> f32 {
         self.envelope
     }
@@ -431,17 +547,14 @@ impl Compressor {
     }
 
     /// Processes one stereo frame. Both channels share one gain so the stereo
-    /// image does not move.
+    /// image does not move. The state always advances; the output is the
+    /// input when the compressor is bypassed.
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
-        if !self.settings.enabled {
-            return (left, right);
-        }
-        let left = sanitize_sample(left);
-        let right = sanitize_sample(right);
-        let detector = left.abs().max(right.abs()).max(1.0e-9);
+        let safe_left = sanitize_sample(left);
+        let safe_right = sanitize_sample(right);
+        let detector = safe_left.abs().max(safe_right.abs()).max(1.0e-9);
         let level_db = 20.0 * detector.log10();
-        let target_db = self.target_gain_db(level_db);
-        let target = 10f32.powf(target_db / 20.0).clamp(0.0, 1.0);
+        let target = 10f32.powf(self.target_gain_db(level_db) / 20.0).clamp(0.0, 1.0);
         let coefficient = if target < self.envelope {
             self.attack_coefficient
         } else {
@@ -452,10 +565,25 @@ impl Compressor {
             self.envelope = 1.0;
         }
         self.envelope = self.envelope.clamp(1.0e-6, 1.0);
-        self.gain_reduction_db = -20.0 * self.envelope.log10();
+
+        if !self.settings.enabled {
+            self.gain_reduction_db = 0.0;
+            return (left, right);
+        }
+
+        let reduction_db = -20.0 * self.envelope.log10();
+        // `max(0.0)` would keep -0.0; compare so the meter is +0.0.
+        self.gain_reduction_db = if reduction_db > 0.0 {
+            reduction_db
+        } else {
+            0.0
+        };
         let makeup = 10f32.powf(self.settings.makeup_db / 20.0);
         let gain = self.envelope * makeup;
-        (left * gain, right * gain)
+        (
+            saturate(safe_left * gain),
+            saturate(safe_right * gain),
+        )
     }
 
     /// Gain change in dB (always `<= 0`) for a detector level in dB.
@@ -489,9 +617,10 @@ fn smoothing_coefficient(seconds: f32, sample_rate: f32) -> f32 {
 /// Soft-knee peak limiter.
 ///
 /// Below the threshold it is transparent; above it a `tanh` knee bends the
-/// signal asymptotically towards unity. The mixer's final clamp stays as the
-/// last guard. Channels are shaped independently so the stereo image is not
-/// pulled around by a peak on one side.
+/// signal towards a ceiling strictly below unity (the mixer's final clamp
+/// stays as the last guard). Channels are shaped independently so the stereo
+/// image is not pulled around by a peak on one side. Non-finite inputs are
+/// not dropped: NaN becomes silence and infinities saturate to the ceiling.
 #[derive(Debug, Clone, Copy)]
 pub struct Limiter {
     enabled: bool,
@@ -529,15 +658,15 @@ impl Limiter {
         if !self.enabled {
             return sample;
         }
-        let sample = sanitize_sample(sample);
+        let sample = if sample.is_nan() { 0.0 } else { sample };
         let magnitude = sample.abs();
         if magnitude <= self.threshold {
             return sample;
         }
-        let headroom = (1.0 - self.threshold).max(1.0e-6);
-        let excess = (magnitude - self.threshold) / headroom;
-        let shaped = self.threshold + headroom * excess.tanh();
-        shaped.min(1.0).copysign(sample)
+        let headroom = (1.0 - self.threshold).max(1.0e-6) as f64;
+        let excess = ((magnitude - self.threshold) as f64 / headroom).tanh();
+        let shaped = (self.threshold as f64 + headroom * excess).min(LIMITER_CEILING) as f32;
+        shaped.copysign(sample)
     }
 }
 
@@ -548,6 +677,15 @@ impl Default for Limiter {
 }
 
 /// The master bus: EQ -> compressor -> limiter.
+///
+/// All sections start bypassed. [`Self::process_frame`] always advances the
+/// internal state (so a bypassed section keeps tracking the signal and its
+/// fades complete), while a fully bypassed chain returns its input
+/// bit-exactly.
+///
+/// The chain is stereo: `AudioSystem` feeds it channels 0/1 and mirrors the
+/// centre `(L + R) / 2` into any further output channels, so multichannel
+/// layouts never end up silent but do not get per-channel DSP either.
 #[derive(Debug, Clone)]
 pub struct MasterBus {
     sample_rate: f32,
@@ -600,15 +738,17 @@ impl MasterBus {
         &mut self.limiter
     }
 
-    /// Whether any section is enabled. A fully bypassed bus does no work at
-    /// all, keeping the mixer output bit-identical.
+    /// Whether any section is enabled. This is informational: processing
+    /// continues while bypassed so state stays warm and fades complete, but
+    /// the output is bit-identical to the input until a section is enabled.
     pub fn is_active(&self) -> bool {
         self.eq.iter().any(Biquad::enabled)
             || self.compressor.settings().enabled
             || self.limiter.enabled()
     }
 
-    /// Clears every filter and envelope state without changing settings.
+    /// Clears every filter, fade and envelope state without changing
+    /// settings.
     pub fn reset(&mut self) {
         for band in &mut self.eq {
             band.reset();
@@ -618,11 +758,8 @@ impl MasterBus {
 
     /// Processes one stereo frame through the whole chain.
     pub fn process_frame(&mut self, left: f32, right: f32) -> (f32, f32) {
-        if !self.is_active() {
-            return (left, right);
-        }
-        let mut left = sanitize_sample(left);
-        let mut right = sanitize_sample(right);
+        let mut left = left;
+        let mut right = right;
         for band in &mut self.eq {
             (left, right) = band.process_stereo(left, right);
         }
@@ -640,6 +777,7 @@ impl Default for MasterBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::TAU;
 
     const RATE: f32 = 48_000.0;
 
@@ -650,40 +788,59 @@ mod tests {
     /// Probe waveform for a measurement frequency: DC is constant, Nyquist
     /// alternates (a sine there is identically zero), everything else is a
     /// sine.
-    fn probe(frequency: f32, index: usize) -> f32 {
+    fn probe(frequency: f32, sample_rate: f32, index: usize) -> f32 {
         if frequency <= 1.0e-3 {
             0.25
-        } else if frequency >= RATE * 0.5 - 1.0 {
+        } else if frequency >= sample_rate * 0.5 - 1.0 {
             if index.is_multiple_of(2) {
                 0.25
             } else {
                 -0.25
             }
         } else {
-            (index as f32 / RATE * TAU * frequency).sin() * 0.25
+            (index as f32 / sample_rate * TAU * frequency).sin() * 0.25
         }
     }
 
     /// Measures the steady-state RMS gain of an enabled band at
-    /// `probe_frequency`.
-    fn measured_gain(band: EqBand, centre: f32, gain_db: f32, probe_frequency: f32) -> f32 {
-        let mut filter = Biquad::new(band, RATE);
-        filter.configure(centre, gain_db, std::f32::consts::FRAC_1_SQRT_2);
+    /// `probe_frequency`, settling for `settle_seconds` first.
+    fn measured_gain_with(
+        band: EqBand,
+        sample_rate: f32,
+        centre: f32,
+        gain_db: f32,
+        q: f32,
+        probe_frequency: f32,
+        settle_seconds: f32,
+    ) -> f32 {
+        let mut filter = Biquad::new(band, sample_rate);
+        filter.configure(centre, gain_db, q);
         filter.set_enabled(true);
-        // One second to settle, half a second to measure.
-        let settle = RATE as usize;
-        let measure = RATE as usize / 2;
+        let settle = (sample_rate * settle_seconds) as usize;
+        let measure = (sample_rate * 0.5) as usize;
         let mut input_energy = 0.0f64;
         let mut output_energy = 0.0f64;
         for index in 0..settle + measure {
-            let input = probe(probe_frequency, index);
-            let (output, _) = filter.process_stereo(input, 0.0);
+            let input = probe(probe_frequency, sample_rate, index);
+            let output = filter.process_mono(input);
             if index >= settle {
                 input_energy += (input as f64) * (input as f64);
                 output_energy += (output as f64) * (output as f64);
             }
         }
         (output_energy / input_energy).sqrt() as f32
+    }
+
+    fn measured_gain(band: EqBand, centre: f32, gain_db: f32, probe_frequency: f32) -> f32 {
+        measured_gain_with(
+            band,
+            RATE,
+            centre,
+            gain_db,
+            std::f32::consts::FRAC_1_SQRT_2,
+            probe_frequency,
+            1.0,
+        )
     }
 
     /// Runs `frames` of `signal` through the compressor.
@@ -744,6 +901,63 @@ mod tests {
     }
 
     #[test]
+    fn low_frequency_corners_keep_their_gain_at_high_sample_rates() {
+        // F1 regression: at a 10 Hz corner the normalised coefficients are
+        // differences of near-equal values; in f32 they collapsed at high
+        // sample rates (a 192 kHz low shelf measured 10x off).
+        for (rate, settle, band, gain, probe_frequency) in [
+            (48_000.0f32, 2.0f32, EqBand::LowShelf, 24.0f32, 0.0),
+            (48_000.0, 2.0, EqBand::LowShelf, -24.0, 0.0),
+            (192_000.0, 10.0, EqBand::LowShelf, 24.0, 0.0),
+            (192_000.0, 10.0, EqBand::HighShelf, -24.0, 192_000.0 * 0.5),
+        ] {
+            let measured = measured_gain_with(
+                band,
+                rate,
+                10.0,
+                gain,
+                0.707,
+                probe_frequency,
+                settle,
+            );
+            let expected = db_to_linear(gain);
+            assert!(
+                (measured - expected).abs() <= expected * 0.1,
+                "rate {rate} band {band:?} gain {gain}: measured {measured}, expected {expected}"
+            );
+            let mut filter = Biquad::new(band, rate);
+            filter.configure(10.0, gain, 0.707);
+            let predicted = filter.magnitude_at(probe_frequency);
+            assert!(
+                (predicted - measured).abs() <= measured * 0.1,
+                "rate {rate} band {band:?} gain {gain}: magnitude_at {predicted} vs measured {measured}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_band_configurations_never_fall_back_to_identity() {
+        // F2 regression: the f32 Jury check used to discard 168 valid bands.
+        for rate in [8_000.0f32, 44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+            for band in EqBand::ALL {
+                let mut filter = Biquad::new(band, rate);
+                for frequency in [10.0f32, 20.0, 100.0, 200.0] {
+                    for gain in [-24.0f32, -6.0, 6.0, 24.0] {
+                        for q in [MIN_Q, 0.707, 2.0, 5.0, MAX_Q] {
+                            filter.configure(frequency, gain, q);
+                            assert_ne!(
+                                filter.coefficients(),
+                                BiquadCoefficients::IDENTITY,
+                                "rate {rate} band {band:?} f {frequency} gain {gain} q {q}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn eq_state_is_per_channel() {
         let mut filter = Biquad::new(EqBand::Peak, RATE);
         filter.configure(1_000.0, 12.0, 0.707);
@@ -765,6 +979,46 @@ mod tests {
             assert_eq!(right.to_bits(), (-sample).to_bits());
             assert_eq!(filter.process_mono(sample).to_bits(), sample.to_bits());
         }
+    }
+
+    #[test]
+    fn toggling_an_eq_band_while_playing_does_not_click() {
+        // F3 regression: bypass used to freeze the filter state, so the first
+        // enabled frame jumped by ~1.5.
+        let mut filter = Biquad::new(EqBand::LowShelf, RATE);
+        filter.configure(200.0, 12.0, 0.707);
+        filter.set_enabled(true);
+        let tone = |index: usize| (index as f32 / RATE * TAU * 200.0).sin() * 0.5;
+        for index in 0..RATE as usize {
+            filter.process_mono(tone(index));
+        }
+        filter.set_enabled(false);
+        let mut last = 0.0;
+        for index in RATE as usize..2 * RATE as usize {
+            last = filter.process_mono(tone(index));
+        }
+        filter.set_enabled(true);
+        let first = filter.process_mono(tone(2 * RATE as usize));
+        let jump = (first - last).abs();
+        assert!(
+            jump < 0.1,
+            "first enabled sample jumped {jump} (last {last}, first {first})"
+        );
+    }
+
+    #[test]
+    fn a_disabled_band_fades_back_to_exact_bypass() {
+        let mut filter = Biquad::new(EqBand::Peak, RATE);
+        filter.configure(1_000.0, 12.0, 1.0);
+        filter.set_enabled(true);
+        for _ in 0..1_000 {
+            filter.process_mono(0.25);
+        }
+        filter.set_enabled(false);
+        for _ in 0..FADE_SAMPLES as usize {
+            filter.process_mono(0.25);
+        }
+        assert_eq!(filter.process_mono(0.123).to_bits(), 0.123f32.to_bits());
     }
 
     #[test]
@@ -810,13 +1064,54 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_frequency_is_stored_inside_the_clamp() {
+        // F8 regression: the band default used to be stored unclamped.
+        for rate in [1.0f32, 8.0, 100.0, 48_000.0] {
+            for band in EqBand::ALL {
+                let mut filter = Biquad::new(band, rate);
+                filter.configure(f32::NAN, 6.0, 1.0);
+                let max = (filter.sample_rate() * 0.45).max(MIN_FREQUENCY_HZ);
+                assert!(
+                    filter.frequency_hz() >= MIN_FREQUENCY_HZ,
+                    "rate {rate} band {band:?}"
+                );
+                assert!(
+                    filter.frequency_hz() <= max,
+                    "rate {rate} band {band:?}: {} > {max}",
+                    filter.frequency_hz()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shelf_q_is_stored_within_its_usable_range() {
+        // F9 regression: the shelf silently capped the slope at 2 while
+        // reporting the requested Q.
+        let mut filter = Biquad::new(EqBand::LowShelf, RATE);
+        filter.configure(200.0, 12.0, 20.0);
+        assert_eq!(filter.q(), MAX_SHELF_Q);
+        let capped = filter.coefficients();
+        filter.configure(200.0, 12.0, MAX_SHELF_Q);
+        assert_eq!(filter.coefficients(), capped);
+
+        // The peaking band still uses the full range.
+        let mut peak = Biquad::new(EqBand::Peak, RATE);
+        peak.configure(1_000.0, 12.0, 20.0);
+        assert_eq!(peak.q(), MAX_Q);
+    }
+
+    #[test]
     fn coefficient_magnitude_matches_measured_gain() {
         let mut filter = Biquad::new(EqBand::Peak, RATE);
         filter.configure(1_000.0, 9.0, 2.0);
         filter.set_enabled(true);
         let predicted = filter.magnitude_at(1_000.0);
         let measured = measured_gain(EqBand::Peak, 1_000.0, 9.0, 1_000.0);
-        assert!((predicted - measured).abs() < 0.05, "predicted {predicted} measured {measured}");
+        assert!(
+            (predicted - measured).abs() < 0.05,
+            "predicted {predicted} measured {measured}"
+        );
     }
 
     // -- Compressor --------------------------------------------------------
@@ -874,6 +1169,39 @@ mod tests {
     }
 
     #[test]
+    fn compressor_meter_is_clear_and_envelope_tracks_while_bypassed() {
+        // F4 regression: the envelope and meter used to freeze on bypass.
+        let mut compressor = loud_compressor();
+        run_compressor(&mut compressor, RATE as usize / 2, |index| {
+            (index as f32 / RATE * TAU * 440.0).sin() * 0.9
+        });
+        assert!(compressor.gain_reduction_db() > 5.0);
+
+        compressor.set_settings(CompressorSettings {
+            enabled: false,
+            ..compressor.settings()
+        });
+        for _ in 0..RATE as usize / 2 {
+            let (left, right) = compressor.process_stereo(0.0, 0.0);
+            assert_eq!(left, 0.0);
+            assert_eq!(right, 0.0);
+        }
+        assert_eq!(
+            compressor.gain_reduction_db(),
+            0.0,
+            "the meter must read zero while bypassed"
+        );
+
+        // The envelope kept releasing, so re-enabling does not duck.
+        compressor.set_settings(CompressorSettings {
+            enabled: true,
+            ..compressor.settings()
+        });
+        let (left, _) = compressor.process_stereo(0.01, 0.01);
+        assert!(left > 0.009, "a stale envelope ducked the first frame: {left}");
+    }
+
+    #[test]
     fn compressor_is_transparent_below_the_threshold() {
         let mut compressor = loud_compressor();
         for index in 0..4_800 {
@@ -899,6 +1227,16 @@ mod tests {
             last = compressor.process_stereo(0.1, 0.1).0;
         }
         assert!((last - 0.1 * db_to_linear(6.0)).abs() < 1.0e-4, "last {last}");
+    }
+
+    #[test]
+    fn the_meter_reads_positive_zero_after_silence() {
+        // F10 regression: -20*log10(1.0) is -0.0.
+        let mut compressor = loud_compressor();
+        run_compressor(&mut compressor, 100, |_| 0.0);
+        let meter = compressor.gain_reduction_db();
+        assert_eq!(meter, 0.0);
+        assert_eq!(meter.to_bits(), 0.0f32.to_bits(), "the meter must not read -0.0");
     }
 
     #[test]
@@ -980,6 +1318,30 @@ mod tests {
     }
 
     #[test]
+    fn the_limiter_never_plateaus_at_the_guard() {
+        // F6 regression: f32 tanh saturates to exactly 1.0, making the soft
+        // knee indistinguishable from the hard clamp for large peaks.
+        let mut limiter = Limiter::new();
+        limiter.set_enabled(true);
+        for threshold in [0.05f32, 0.5, 0.8, 0.99] {
+            limiter.set_threshold(threshold);
+            let mut previous = 0.0f32;
+            for input in [1.0f32, 2.0, 10.0, 1.0e6, f32::MAX] {
+                let output = limiter.process(input);
+                assert!(
+                    output < 1.0,
+                    "threshold {threshold} input {input} output {output}"
+                );
+                assert!(
+                    output >= previous,
+                    "threshold {threshold} input {input} regressed from {previous} to {output}"
+                );
+                previous = output;
+            }
+        }
+    }
+
+    #[test]
     fn hostile_limiter_threshold_is_sanitised() {
         let mut limiter = Limiter::new();
         limiter.set_threshold(f32::NAN);
@@ -1043,6 +1405,10 @@ mod tests {
             .set_settings(CompressorSettings::default());
         bus.limiter_mut().set_enabled(false);
         assert!(!bus.is_active());
+        // Let the 64-sample fade-out finish before demanding bit identity.
+        for _ in 0..FADE_SAMPLES as usize {
+            bus.process_frame(0.0, 0.0);
+        }
         let (left, right) = bus.process_frame(0.25, -0.75);
         assert_eq!(left.to_bits(), 0.25f32.to_bits());
         assert_eq!(right.to_bits(), (-0.75f32).to_bits());
@@ -1093,6 +1459,29 @@ mod tests {
             boosted > flat + 3.0,
             "the compressor must see the EQ output: flat {flat}, boosted {boosted}"
         );
+    }
+
+    #[test]
+    fn overload_saturates_instead_of_dropping_to_silence() {
+        // F7 regression: an overflowing makeup gain turned into (0, 0).
+        let mut bus = MasterBus::new(RATE);
+        bus.compressor_mut().set_settings(CompressorSettings {
+            enabled: true,
+            makeup_db: 24.0,
+            ..Default::default()
+        });
+        bus.limiter_mut().set_enabled(true);
+        let (left, right) = bus.process_frame(1.0e38, -1.0e38);
+        assert!(left.is_finite() && right.is_finite());
+        assert!(left > 0.9, "positive overload must saturate high: {left}");
+        assert!(right < -0.9, "negative overload must saturate low: {right}");
+
+        // The EQ alone must not turn an overflow into silence either.
+        let mut eq_bus = MasterBus::new(RATE);
+        eq_bus.eq_mut(EqBand::LowShelf).configure(200.0, 24.0, 0.707);
+        eq_bus.eq_mut(EqBand::LowShelf).set_enabled(true);
+        let (left, _) = eq_bus.process_frame(3.0e38, 3.0e38);
+        assert!(left > 0.0, "EQ overflow dropped to silence: {left}");
     }
 
     #[test]
