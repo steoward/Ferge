@@ -349,6 +349,9 @@ impl Ease {
 /// Playback state of a cinematic camera rail.
 ///
 /// Created by [`CameraRig::play_rail`], advanced by [`CameraRig::update_rail`].
+/// The rail layer currently has no production caller: the mission cutscenes
+/// still drive [`CameraRig::update_cutscene`] directly, so this API is
+/// library-only until they are migrated.
 /// The rail samples a [`CameraPath`] and stores the result; [`CameraRig::view`]
 /// blends it over the gameplay pose: it fades in over
 /// [`blend_in`](Self::blend_in) seconds and, when not looping, fades back to the
@@ -381,6 +384,10 @@ pub struct CameraRail {
     pub blend_out: f32,
     /// Blend weight applied by [`CameraRig::view`], 0..=1.
     pub weight: f32,
+    /// Set by [`CameraRig::stop_rail`]: the weight fades out over
+    /// [`blend_out`](Self::blend_out) on subsequent [`CameraRig::update_rail`]
+    /// calls, then the rail is cleared.
+    pub stopping: bool,
     /// Sampled rail position, blended by [`CameraRig::view`].
     pub sample_pos: Vec3,
     /// Sampled rail look point, blended by [`CameraRig::view`].
@@ -599,6 +606,7 @@ impl CameraRig {
             blend_in: RAIL_BLEND_SECONDS,
             blend_out: RAIL_BLEND_SECONDS,
             weight: 0.0,
+            stopping: false,
             sample_pos: Vec3::ZERO,
             sample_look: Vec3::ZERO,
             sample_fov: 62.0,
@@ -606,20 +614,34 @@ impl CameraRig {
         });
     }
 
-    /// Cancels rail playback. The next gameplay update pulls the camera back.
+    /// Cancels rail playback by fading the rail back to the gameplay camera.
+    ///
+    /// The weight fades out over [`CameraRail::blend_out`] seconds on the next
+    /// [`CameraRig::update_rail`] calls (no hard cut), then the rail is dropped.
+    /// A rail with no blend window, or one that is already inactive, is
+    /// dropped immediately. Call [`CameraRig::reset_effects`] to drop it at
+    /// once.
     pub fn stop_rail(&mut self) {
-        self.rail = None;
+        match self.rail.as_mut() {
+            Some(rail) if rail.active && rail.blend_out.is_finite() && rail.blend_out > 1e-4 && rail.weight > 0.0 => {
+                rail.stopping = true;
+                rail.looped = false;
+            }
+            _ => self.rail = None,
+        }
     }
 
     /// Advances rail playback by `dt` against `path`, sampling the pose that
     /// [`CameraRig::view`] blends over the gameplay camera.
     ///
-    /// Returns `true` while the rail is still active. `path` usually comes from
-    /// [`Level::camera_path`]. Malformed paths (empty, non-finite keys,
+    /// Returns `true` while the rail is still blending. `path` usually comes
+    /// from [`Level::camera_path`]. Malformed paths (empty, non-finite keys,
     /// non-increasing timestamps) or a path whose name does not match
     /// [`CameraRail::path_name`] end the rail explicitly instead of freezing or
-    /// vanishing it. Hostile input (NaN timestep, zero-length path) never
-    /// poisons the camera.
+    /// vanishing it. A zero-span path with no explicit duration finishes on
+    /// arrival (zero weight), and a rail stopped with [`CameraRig::stop_rail`]
+    /// fades out instead of hard-cutting. Hostile input (NaN timestep,
+    /// zero-length path) never poisons the camera.
     pub fn update_rail(&mut self, dt: f32, path: &CameraPath) -> bool {
         self.repair_pose();
         let dt = sanitize_dt(dt);
@@ -694,6 +716,11 @@ impl CameraRig {
                 1.0
             };
             weight = smoothstep(fade_in.min(fade_out));
+            // A cancelled rail fades out linearly from its current weight
+            // over `blend_out` and is dropped once invisible.
+            if rail.stopping {
+                weight = (rail.weight - dt / blend_out.max(1e-4)).clamp(0.0, 1.0);
+            }
             if !rail.looped && rail.elapsed >= duration {
                 rail.active = false;
                 // The rail is over: the last frame belongs to the gameplay
@@ -728,6 +755,10 @@ impl CameraRig {
 
         rail.weight = weight;
         let active = rail.active;
+        if rail.stopping && weight <= 0.0 {
+            self.rail = None;
+            return false;
+        }
         let Some((rail_pos, rail_look, rail_fov)) = pose else {
             return active;
         };
@@ -1520,6 +1551,53 @@ mod tests {
         let rail = c.rail.as_ref().unwrap();
         assert!(rail.active);
         assert!((rail.elapsed - 0.1).abs() < 1e-5);
+        // `reset_effects` is the immediate cancel (checkpoint restart path).
+        c.reset_effects();
+        assert!(c.rail.is_none());
+    }
+
+    #[test]
+    fn rail_loop_keeps_full_weight_with_default_blends() {
+        let p = two_key_path();
+        // 1.5 s per loop with the default blends: the windows fit, so the
+        // rail reaches full weight before fading out again.
+        let mut c = camera();
+        c.play_rail("test", 1.5, true, Ease::Linear);
+        assert!(c.update_rail(0.75, &p));
+        let rail = c.rail.as_ref().unwrap();
+        assert!(rail.active);
+        assert!((rail.elapsed - 0.75).abs() < 1e-5);
+        assert!((rail.weight - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stopping_a_rail_fades_instead_of_cutting() {
+        let p = two_key_path();
+        let mut c = camera();
+        c.play_rail("test", 10.0, false, Ease::Linear);
+        c.update_rail(2.0, &p);
+        assert!((c.rail.as_ref().unwrap().weight - 1.0).abs() < 1e-5);
+        let mid_pose = c.view().pos;
+
+        c.stop_rail();
+        assert!(c.rail.is_some(), "a blended stop must not drop the rail at once");
+        assert!(c.update_rail(0.3, &p));
+        let weight = c.rail.as_ref().unwrap().weight;
+        assert!(weight > 0.0 && weight < 1.0, "weight {weight}");
+        // The faded pose sits between the rail pose and the gameplay pose.
+        let faded = c.view().pos;
+        assert!((faded - mid_pose).length() > 1e-4);
+
+        // Once the fade completes the rail is dropped.
+        assert!(!c.update_rail(0.5, &p));
+        assert!(c.rail.is_none());
+        assert!((c.view().pos - c.pos).length() < 1e-5);
+    }
+
+    #[test]
+    fn stopping_a_rail_without_blend_drops_it() {
+        let mut c = camera();
+        rail_without_blend(&mut c, Ease::Linear, false);
         c.stop_rail();
         assert!(c.rail.is_none());
     }
