@@ -568,6 +568,23 @@ mod tests {
         let _ = Vec3::new(0.0, -2.0, 0.0).refract(&Vec3::UP, 0.5);
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unit normal")]
+    fn reflect_debug_asserts_unit_normal() {
+        // Regression (qa-math-platform F16): a non-unit normal is silently
+        // wrong in release, so debug builds must catch the caller's bug.
+        let _ = Vec3::new(0.0, -1.0, 0.0).reflect(&(Vec3::UP * 2.0));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unit normal")]
+    fn project_on_plane_debug_asserts_unit_normal() {
+        // Regression (qa-math-platform F16).
+        let _ = Vec3::new(1.0, 2.0, 3.0).project_on_plane(&(Vec3::UP * 2.0));
+    }
+
     #[test]
     fn normalize_and_length_are_scale_safe() {
         assert_close(Vec3::new(1e30, 0.0, 0.0).normalize(), Vec3::RIGHT);

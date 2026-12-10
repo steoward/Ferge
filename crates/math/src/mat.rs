@@ -582,6 +582,25 @@ mod tests {
         assert!((via_vec4.xyz() - via_point).length() < 1e-6);
     }
 
+    #[test]
+    fn transform_point_divides_only_for_projective_matrices() {
+        // Regression (qa-math-platform F17): the `Mat4 * Vec4` equivalence is
+        // affine-only; a projective matrix differs by the perspective divide.
+        let projection =
+            Mat4::perspective(1.2, 16.0 / 9.0, 0.1, 100.0);
+        let point = Vec3::new(1.0, 2.0, 3.0);
+        let via_vec4 = projection * Vec4::new(point.x, point.y, point.z, 1.0);
+        let via_point = projection.transform_point(point);
+        assert!(via_vec4.w != 1.0 && via_vec4.w != 0.0);
+        assert!((via_vec4.xyz() / via_vec4.w - via_point).length() < 1e-6);
+
+        // `w == 0` (the plane at infinity) is returned undivided by contract.
+        let mut on_camera_plane = Mat4::IDENTITY;
+        on_camera_plane.m[11] = 1.0; // w = z
+        let undivided = on_camera_plane.transform_point(Vec3::new(1.0, 2.0, 0.0));
+        assert_eq!(undivided, Vec3::new(1.0, 2.0, 0.0));
+    }
+
     fn diagonal(values: [f32; 4]) -> Mat4 {
         let mut matrix = Mat4::IDENTITY;
         for (index, value) in values.iter().enumerate() {
