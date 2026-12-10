@@ -2,9 +2,9 @@
 //!
 //! All drawing happens inside an orthographic 2D projection set up by
 //! [`crate::render::begin_2d`]. The retained HUD panels reuse their widget
-//! trees and command buffer between frames, and the ammo text formats into a
-//! reused thread-local buffer. The only other per-frame allocations are the
-//! panel `String`s rebuilt before the cache check.
+//! trees and command buffer between frames, and both the ammo text and the
+//! panel data format into reused thread-local buffers, so a steady HUD
+//! allocates nothing per frame.
 
 // These are thin wrappers over OpenGL entry points: every one requires a
 // current GL context. That single contract is documented here instead of on
@@ -223,9 +223,17 @@ pub fn format_money(n: u32) -> String {
     out
 }
 
-pub fn format_time(secs: f32) -> String {
+/// Appends `secs` as `MM:SS` to `out` (the caller owns clearing the buffer).
+fn write_time(out: &mut String, secs: f32) {
+    use std::fmt::Write;
     let total = secs.max(0.0) as u32;
-    format!("{:02}:{:02}", total / 60, total % 60)
+    let _ = write!(out, "{:02}:{:02}", total / 60, total % 60);
+}
+
+pub fn format_time(secs: f32) -> String {
+    let mut out = String::new();
+    write_time(&mut out, secs);
+    out
 }
 
 /// Wanted stars the HUD should show: the live scripted level while the
@@ -245,6 +253,20 @@ pub fn wanted_stars(playing: bool, wanted: u32) -> u32 {
 // Every widget is a plain value with pure layout/state functions, so timing,
 // clamping and geometry are testable without a GL context. The `draw_*`
 // functions further down only rasterise what these describe.
+
+/// Unit-range sanitiser shared by the HUD widgets.
+///
+/// One policy for non-finite magnitudes: NaN reads as empty (`0`), `+infinity`
+/// clamps to full (`1`) and `-infinity` to `0`. Stateful animators follow the
+/// companion policy documented on their `observe`/`update` methods: a NaN
+/// *level* is ignored (state preserved) and a non-finite *delta* freezes.
+fn sanitize_unit(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
 
 /// Edge-glow intensity for the damage vignette.
 ///
@@ -320,7 +342,7 @@ impl DamageVignette {
     /// The width follows the linear intensity while the colour alpha follows
     /// [`Self::alpha`], so the perceived edge strength falls off quadratically.
     pub fn band_width(&self, viewport: Vec2) -> f32 {
-        let short = viewport.x.min(viewport.y).max(0.0);
+        let short = sanitize_extent(viewport.x).min(sanitize_extent(viewport.y));
         (short * Self::BAND_SHARE * self.intensity).clamp(0.0, short)
     }
 
@@ -335,9 +357,11 @@ impl DamageVignette {
     /// Edge bands scaled by `scale` (used for the soft inner falloff).
     /// The scaled width is clamped to the viewport.
     pub fn bands_at(&self, viewport: Vec2, scale: f32) -> [Rect; 4] {
-        let vw = viewport.x.max(0.0);
-        let vh = viewport.y.max(0.0);
-        let w = (self.band_width(viewport) * scale.max(0.0)).min(vw).min(vh);
+        let vw = sanitize_extent(viewport.x);
+        let vh = sanitize_extent(viewport.y);
+        // A non-finite scale freezes like every other non-finite step.
+        let scale = if scale.is_finite() { scale.max(0.0) } else { 0.0 };
+        let w = (self.band_width(viewport) * scale).min(vw).min(vh);
         let side_h = (vh - 2.0 * w).max(0.0);
         [
             Rect::new(0.0, 0.0, vw, w),
@@ -426,12 +450,16 @@ impl HitMarker {
     /// Seconds a marker stays visible.
     pub const LIFETIME: f32 = 0.28;
 
+    /// Fade-out alpha; a non-finite age reads as fully expired.
     pub fn alpha(&self) -> f32 {
-        (1.0 - self.age / Self::LIFETIME).clamp(0.0, 1.0)
+        if !self.age.is_finite() {
+            return 0.0;
+        }
+        (1.0 - self.age.max(0.0) / Self::LIFETIME).clamp(0.0, 1.0)
     }
 
     pub fn is_alive(&self) -> bool {
-        self.age < Self::LIFETIME
+        self.age.is_finite() && self.age < Self::LIFETIME
     }
 
     /// Diagonal tick length; headshots get a longer, wider mark.
@@ -632,10 +660,11 @@ impl WantedStars {
     }
 
     /// Feeds the current level: a change past [`Self::PULSE_RETRIGGER`]
-    /// restarts the pulse, then the pulse decays by `dt`. Non-finite levels
-    /// are ignored (state is preserved). Returns the pulse 0..=1.
+    /// restarts the pulse, then the pulse decays by `dt`. NaN levels are
+    /// ignored (state is preserved); infinite levels clamp to 0..=5 exactly
+    /// like [`Self::star_fill`]. Returns the pulse 0..=1.
     pub fn observe(&mut self, level: f32, dt: f32) -> f32 {
-        if level.is_finite() {
+        if !level.is_nan() {
             let level = level.clamp(0.0, Self::COUNT as f32);
             match self.anchor {
                 Some(anchor) => {
@@ -792,6 +821,12 @@ impl MinimapLayout {
     pub const RADIUS: f32 = 78.0;
     /// Inset of the north marker and blips from the rim.
     pub const RIM_INSET: f32 = 8.0;
+    /// Blip kind bytes carried by [`HudState::blips`]; any other byte reads
+    /// neutral. See [`Self::blip_color`].
+    pub const BLIP_OBJECTIVE: u8 = 0;
+    pub const BLIP_POLICE: u8 = 1;
+    pub const BLIP_ALLY: u8 = 2;
+    pub const BLIP_ENEMY: u8 = 3;
 
     /// Bottom-left placement for `viewport`, shrunk and clamped so the disc
     /// always stays on screen.
@@ -877,14 +912,15 @@ impl MinimapLayout {
         self.clamp_to_disc(rotated, Self::RIM_INSET)
     }
 
-    /// Colour of a blip kind: 0 objective, 1 police, 2 ally, 3 enemy,
-    /// anything else neutral.
+    /// Colour of a blip kind: [`Self::BLIP_OBJECTIVE`] gold,
+    /// [`Self::BLIP_POLICE`] blue, [`Self::BLIP_ALLY`] green,
+    /// [`Self::BLIP_ENEMY`] red, anything else neutral grey.
     pub fn blip_color(kind: u8) -> [f32; 4] {
         match kind {
-            0 => [0.95, 0.82, 0.30, 1.0],
-            1 => [0.35, 0.62, 0.96, 1.0],
-            2 => [0.45, 0.85, 0.45, 1.0],
-            3 => [0.90, 0.30, 0.28, 1.0],
+            Self::BLIP_OBJECTIVE => [0.95, 0.82, 0.30, 1.0],
+            Self::BLIP_POLICE => [0.35, 0.62, 0.96, 1.0],
+            Self::BLIP_ALLY => [0.45, 0.85, 0.45, 1.0],
+            Self::BLIP_ENEMY => [0.90, 0.30, 0.28, 1.0],
             _ => [0.72, 0.72, 0.76, 1.0],
         }
     }
@@ -940,11 +976,7 @@ impl RingArc {
     /// angles turn clockwise (top -> right -> bottom). NaN reads as empty;
     /// infinite magnitudes clamp to a full turn.
     pub fn from_top(cx: f32, cy: f32, r_in: f32, r_out: f32, fraction: f32) -> Self {
-        let fraction = if fraction.is_nan() {
-            0.0
-        } else {
-            fraction.clamp(0.0, 1.0)
-        };
+        let fraction = sanitize_unit(fraction);
         Self {
             cx,
             cy,
@@ -955,9 +987,10 @@ impl RingArc {
         }
     }
 
-    /// Angle in degrees at `t` (0..=1) along the arc.
+    /// Angle in degrees at `t` (0..=1) along the arc. Sanitised like
+    /// [`sanitize_unit`]: NaN reads as the start, infinity as the end.
     pub fn angle_at(&self, t: f32) -> f32 {
-        self.start_deg + t.clamp(0.0, 1.0) * self.sweep_deg
+        self.start_deg + sanitize_unit(t) * self.sweep_deg
     }
 
     /// Fraction of a full turn the arc covers.
@@ -988,13 +1021,9 @@ impl AmmoGauge {
         }
     }
 
-    /// Attaches a clamped reload progress.
+    /// Attaches a sanitised reload progress (see [`sanitize_unit`]).
     pub fn reloading(mut self, progress: f32) -> Self {
-        self.reload = Some(if progress.is_nan() {
-            0.0
-        } else {
-            progress.clamp(0.0, 1.0)
-        });
+        self.reload = Some(sanitize_unit(progress));
         self
     }
 
@@ -1004,8 +1033,7 @@ impl AmmoGauge {
 
     /// Sanitised reload progress: NaN reads as 0, ±infinity clamps to 0/1.
     pub fn reload_progress(&self) -> Option<f32> {
-        self.reload
-            .map(|progress| if progress.is_nan() { 0.0 } else { progress.clamp(0.0, 1.0) })
+        self.reload.map(sanitize_unit)
     }
 
     pub fn magazine_fraction(&self) -> f32 {
@@ -1222,9 +1250,11 @@ pub struct HudState<'a> {
     pub heading_deg: f32,
     /// Player yaw in radians; forward is `(sin yaw, cos yaw)` in (x, z).
     pub player_yaw: f32,
-    /// Player-relative blips as `(x, z, kind)`; kind 0 objective, 1 police,
-    /// 2 ally, 3 enemy, anything else neutral. Consumed by
-    /// [`MinimapLayout::blip_relative`], never by the world-space [`MinimapLayout::blip`].
+    /// Player-relative blips as `(x, z, kind)`; kinds are
+    /// [`MinimapLayout::BLIP_OBJECTIVE`], [`MinimapLayout::BLIP_POLICE`],
+    /// [`MinimapLayout::BLIP_ALLY`] and [`MinimapLayout::BLIP_ENEMY`], anything
+    /// else neutral. Consumed by [`MinimapLayout::blip_relative`], never by the
+    /// world-space [`MinimapLayout::blip`].
     pub blips: &'a [(f32, f32, u8)],
 }
 
@@ -1244,6 +1274,45 @@ thread_local! {
     /// Reused buffer for the ammo readout, so it allocates only when it grows.
     static AMMO_TEXT: std::cell::RefCell<String> =
         const { std::cell::RefCell::new(String::new()) };
+    /// Reused panel data for the retained HUD path. Its `String`s keep their
+    /// capacity between frames, so a steady HUD does not allocate.
+    static HUD_PANELS: std::cell::RefCell<crate::ui::HudPanels> =
+        std::cell::RefCell::new(crate::ui::HudPanels::default());
+    /// Reused buffer for the status line and the speed readout.
+    static SCRATCH_TEXT: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Overwrites `buffer` with `value`, keeping its allocation.
+fn reuse_string(buffer: &mut String, value: &str) {
+    if buffer != value {
+        buffer.clear();
+        buffer.push_str(value);
+    }
+}
+
+/// Overwrites `slot` with `value`, keeping the allocation when both are set.
+fn reuse_optional_string(slot: &mut Option<String>, value: Option<&str>) {
+    match value {
+        Some(value) => reuse_string(slot.get_or_insert_with(String::new), value),
+        None => *slot = None,
+    }
+}
+
+/// Refreshes `panels` from `h` in place: no allocation once the buffers fit.
+fn fill_panels(panels: &mut crate::ui::HudPanels, h: &HudState) {
+    reuse_string(&mut panels.objective, h.objective);
+    reuse_optional_string(&mut panels.objective_sub, h.objective_sub);
+    panels.money = h.money;
+    panels.money_required = h.money_required;
+    panels.health = h.health;
+    panels.max_health = h.max_health;
+    reuse_string(&mut panels.weapon, h.weapon);
+    panels.ammo = h.ammo;
+    panels.magazine = h.magazine;
+    // The star row is the single wanted display; the retained panel hides it.
+    panels.wanted = 0;
+    panels.cops_remaining = h.cops_remaining;
 }
 
 /// Draws the HUD with the per-thread extras advanced by one fixed 60 Hz step.
@@ -1279,28 +1348,20 @@ pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
     // Retained-mode panels: objective, money/police, health and weapon. The
     // wanted text is suppressed because the star row below is the single
     // wanted display (it can show half stars).
-    let panels = crate::ui::HudPanels {
-        objective: h.objective.to_string(),
-        objective_sub: h.objective_sub.map(str::to_string),
-        money: h.money,
-        money_required: h.money_required,
-        health: h.health,
-        max_health: h.max_health,
-        weapon: h.weapon.to_string(),
-        ammo: h.ammo,
-        magazine: h.magazine,
-        wanted: 0,
-        cops_remaining: h.cops_remaining,
-    };
     let viewport = ow_math::Vec2::new(h.win_w, h.win_h);
     // Rebuild the widget trees only when the data or viewport changed, and
-    // lay them out into the same command buffer every frame.
-    RETAINED_HUD.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        let (cache, commands) = &mut *cell;
-        let trees = cache.trees(&panels, viewport);
-        crate::ui::layout_trees_into(trees, viewport, commands);
-        crate::ui::draw_commands(commands, viewport);
+    // lay them out into the same command buffer every frame. The panel data
+    // is refreshed in place, so its `String`s keep their allocations.
+    HUD_PANELS.with(|panels| {
+        let mut panels = panels.borrow_mut();
+        fill_panels(&mut panels, h);
+        RETAINED_HUD.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let (cache, commands) = &mut *cell;
+            let trees = cache.trees(&panels, viewport);
+            crate::ui::layout_trees_into(trees, viewport, commands);
+            crate::ui::draw_commands(commands, viewport);
+        });
     });
 
     // Specialised immediate-mode overlays that are not panels.
@@ -1347,14 +1408,17 @@ pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
 
 /// Wanted level shown this frame: fractional when supplied and wanted is
 /// live, zero on end screens (mirrors [`wanted_stars`]).
+///
+/// A NaN exact level falls back to the integer level; infinities clamp to the
+/// five star slots exactly like [`WantedStars::star_fill`].
 fn wanted_display_level(h: &HudState, extras: &HudExtras) -> f32 {
     if h.wanted == 0 {
         return 0.0;
     }
     extras
         .wanted_exact
-        .filter(|level| level.is_finite())
-        .map(|level| level.max(0.0))
+        .filter(|level| !level.is_nan())
+        .map(|level| level.clamp(0.0, WantedStars::COUNT as f32))
         .unwrap_or(h.wanted as f32)
 }
 
@@ -1458,16 +1522,43 @@ unsafe fn draw_wanted_stars(h: &HudState, stars: &WantedStars, level: f32) {
     }
 }
 
+/// Clips a triangle against the half-plane `x <= split`.
+///
+/// Returns the convex result (at most four vertices) and its vertex count; a
+/// triangle entirely right of the split yields zero vertices. This is exact
+/// for every fill, unlike clamping each vertex to the split line, which
+/// distorts any fan triangle straddling it.
+fn clip_triangle_left(triangle: [Vec2; 3], split: f32) -> ([Vec2; 4], usize) {
+    let mut out = [Vec2::ZERO; 4];
+    let mut count = 0;
+    for (i, &current) in triangle.iter().enumerate() {
+        let next = triangle[(i + 1) % 3];
+        let current_in = current.x <= split;
+        let next_in = next.x <= split;
+        if current_in {
+            out[count] = current;
+            count += 1;
+        }
+        if current_in != next_in {
+            // The edge crosses the split; its endpoints cannot be equal here.
+            let t = (split - current.x) / (next.x - current.x);
+            out[count] = Vec2::new(split, current.y + (next.y - current.y) * t);
+            count += 1;
+        }
+    }
+    debug_assert!(count <= 4, "half-plane clip of a triangle has at most 4 vertices");
+    (out, count)
+}
+
 /// Five-point star filled from the left.
 ///
-/// Vertex clamping is exact for the fills the HUD produces (0, 0.5 and 1), so
-/// `fill` is snapped to the nearest of those; the half star is the star
-/// clipped at its vertical axis.
+/// Every fan triangle is clipped exactly against the horizontal split, so any
+/// fill in 0..=1 renders the true fractional silhouette (0.5 is the half star).
 unsafe fn draw_star_shape(cx: f32, cy: f32, s: f32, fill: f32, color: [f32; 4]) {
-    if fill <= 0.0 || s <= 0.0 {
+    if s <= 0.0 || !s.is_finite() {
         return;
     }
-    let fill = ((fill.clamp(0.0, 1.0) * 2.0).round() / 2.0).clamp(0.0, 1.0);
+    let fill = sanitize_unit(fill);
     if fill <= 0.0 {
         return;
     }
@@ -1479,16 +1570,22 @@ unsafe fn draw_star_shape(cx: f32, cy: f32, s: f32, fill: f32, color: [f32; 4]) 
         let outer_a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 5.0;
         let inner = outer_a + std::f32::consts::TAU / 10.0;
         let outer_b = outer_a + std::f32::consts::TAU / 5.0;
-        let points = [
-            (cx, cy),
-            (cx + outer_a.cos() * s * 7.0, cy + outer_a.sin() * s * 7.0),
-            (cx + inner.cos() * s * 3.0, cy + inner.sin() * s * 3.0),
-            (cx, cy),
-            (cx + inner.cos() * s * 3.0, cy + inner.sin() * s * 3.0),
-            (cx + outer_b.cos() * s * 7.0, cy + outer_b.sin() * s * 7.0),
+        let centre = Vec2::new(cx, cy);
+        let point = |angle: f32, radius: f32| {
+            Vec2::new(cx + angle.cos() * s * radius, cy + angle.sin() * s * radius)
+        };
+        let triangles = [
+            [centre, point(outer_a, 7.0), point(inner, 3.0)],
+            [centre, point(inner, 3.0), point(outer_b, 7.0)],
         ];
-        for (x, y) in points {
-            gl::glVertex2f(x.min(split), y);
+        for triangle in triangles {
+            let (polygon, count) = clip_triangle_left(triangle, split);
+            // Fan-triangulate the clipped convex polygon.
+            for k in 1..count.saturating_sub(1) {
+                gl::glVertex2f(polygon[0].x, polygon[0].y);
+                gl::glVertex2f(polygon[k].x, polygon[k].y);
+                gl::glVertex2f(polygon[k + 1].x, polygon[k + 1].y);
+            }
         }
     }
     gl::glEnd();
@@ -1636,9 +1733,49 @@ unsafe fn draw_speedo(h: &HudState) {
         [1.0, 0.35, 0.20, 1.0],
     );
     circle(cx, cy + 14.0, 5.0, 12, [0.85, 0.85, 0.88, 1.0]);
-    let speed = format!("{}", h.speed_kmh.round() as u32);
-    text_centered(&speed, cx, cy - 12.0, 2.2, WHITE);
+    SCRATCH_TEXT.with(|buffer| {
+        use std::fmt::Write;
+        let mut buffer = buffer.borrow_mut();
+        buffer.clear();
+        let _ = write!(buffer, "{}", h.speed_kmh.round() as u32);
+        text_centered(buffer.as_str(), cx, cy - 12.0, 2.2, WHITE);
+    });
     text_centered("KM/H", cx, cy - 28.0, 1.0, DIM);
+}
+
+/// Road corridor drawn on the minimap, in metres: half width and length.
+const MINIMAP_ROAD_HALF_WIDTH: f32 = 12.0;
+const MINIMAP_ROAD_LENGTH: f32 = 240.0;
+
+/// Road strip on the minimap: a corridor along world -Z starting at the
+/// player, rotated into the player-up frame and kept inside the disc.
+///
+/// Corners are returned in draw order (near-left, far-left, far-right,
+/// near-right) using the same pixels-per-metre scale as the blips.
+fn minimap_road_quad(map: &MinimapLayout, yaw: f32, scale: f32) -> [Vec2; 4] {
+    let scale = if scale.is_finite() { scale.max(0.0) } else { 0.0 };
+    let limit = (map.radius - MinimapLayout::RIM_INSET).max(0.0);
+    let half_width = (MINIMAP_ROAD_HALF_WIDTH * scale).min(limit);
+    let max_len = (limit * limit - half_width * half_width).max(0.0).sqrt();
+    let len = (MINIMAP_ROAD_LENGTH * scale).min(max_len);
+    // World -Z in the player-up frame; a non-finite yaw projects to zero.
+    let dir = map
+        .project_offset(Vec2::new(0.0, -1.0), Vec2::ZERO, yaw, 1.0)
+        .normalize();
+    let dir = if dir == Vec2::ZERO {
+        Vec2::new(0.0, 1.0)
+    } else {
+        dir
+    };
+    let side = Vec2::new(-dir.y, dir.x);
+    let near = map.center;
+    let far = map.center + dir * len;
+    [
+        near + side * half_width,
+        far + side * half_width,
+        far - side * half_width,
+        near - side * half_width,
+    ]
 }
 
 unsafe fn draw_minimap(h: &HudState) {
@@ -1651,22 +1788,13 @@ unsafe fn draw_minimap(h: &HudState) {
 
     let scale = 0.85f32; // pixels per metre
     let yaw = h.player_yaw;
-    let (sy, cyv) = (yaw.sin(), yaw.cos());
 
-    // The road corridor runs along -Z: draw it as a rotated strip.
-    let road_w = 12.0 * scale;
-    let road_len = 240.0 * scale;
+    // The road corridor runs along -Z, projected like the blips and clipped
+    // to the disc instead of painting over its rim.
     gl::glColor4f(0.20, 0.20, 0.22, 0.85);
     gl::glBegin(gl::GL_QUADS);
-    for corner in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-        let lx = corner.0 * road_w;
-        let lz = corner.1 * road_len * 0.5 + road_len * 0.5;
-        // rotate world -> screen relative to player facing
-        let wx = -lz;
-        let wz = lx;
-        let rx = wx * cyv - wz * sy;
-        let rz = wx * sy + wz * cyv;
-        gl::glVertex2f(cx + rx * 0.5, cy + rz * 0.5);
+    for corner in minimap_road_quad(&map, yaw, scale) {
+        gl::glVertex2f(corner.x, corner.y);
     }
     gl::glEnd();
 
@@ -1738,8 +1866,14 @@ unsafe fn draw_prompt(h: &HudState) {
 }
 
 unsafe fn draw_status(h: &HudState) {
-    let s = format!("{:.0} FPS   {}", h.fps, format_time(h.elapsed));
-    text_shadow(&s, h.win_w - 168.0, 16.0, 1.0, [0.60, 0.62, 0.66, 0.9]);
+    SCRATCH_TEXT.with(|buffer| {
+        use std::fmt::Write;
+        let mut buffer = buffer.borrow_mut();
+        buffer.clear();
+        let _ = write!(buffer, "{:.0} FPS   ", h.fps);
+        write_time(&mut buffer, h.elapsed);
+        text_shadow(buffer.as_str(), h.win_w - 168.0, 16.0, 1.0, [0.60, 0.62, 0.66, 0.9]);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2720,5 +2854,354 @@ mod tests {
         assert_eq!(crosshair_gap(0.5), 13.0);
         assert_eq!(crosshair_gap(-1.0), 5.0);
         assert_eq!(crosshair_gap(f32::NAN), 5.0);
+    }
+
+    // -- Non-finite policy -------------------------------------------------
+
+    fn hud_state() -> HudState<'static> {
+        HudState {
+            win_w: 1280.0,
+            win_h: 720.0,
+            objective: "GET THE CAR",
+            objective_sub: Some("FOLLOW THE ROAD"),
+            subtitle: None,
+            money: 100,
+            money_required: 500,
+            health: 80.0,
+            max_health: 100.0,
+            ammo: 60,
+            magazine: 12,
+            weapon: "PISTOL",
+            cops_remaining: 0,
+            wanted: 3,
+            speed_kmh: 0.0,
+            in_vehicle: false,
+            fps: 60.0,
+            elapsed: 12.0,
+            crosshair_spread: 0.0,
+            show_crosshair: true,
+            interact_prompt: None,
+            heading_deg: 0.0,
+            player_yaw: 0.0,
+            blips: &[],
+        }
+    }
+
+    #[test]
+    fn status_text_reuses_the_scratch_buffer() {
+        SCRATCH_TEXT.with(|buffer| {
+            use std::fmt::Write;
+            let mut buffer = buffer.borrow_mut();
+            buffer.clear();
+            let _ = write!(buffer, "{:.0} FPS   ", 60.0);
+            write_time(&mut buffer, 95.0);
+            assert_eq!(buffer.as_str(), "60 FPS   01:35");
+            let capacity = buffer.capacity();
+
+            // The next user writes into the same allocation.
+            buffer.clear();
+            let _ = write!(buffer, "{}", 123u32);
+            write_time(&mut buffer, 5.0);
+            assert_eq!(buffer.as_str(), "12300:05");
+            assert_eq!(buffer.capacity(), capacity);
+
+            // The reusing writer matches the allocating API.
+            buffer.clear();
+            write_time(&mut buffer, 3599.0);
+            assert_eq!(buffer.as_str(), format_time(3599.0));
+        });
+    }
+
+    #[test]
+    fn unit_sanitiser_has_one_policy() {
+        assert_eq!(sanitize_unit(f32::NAN), 0.0);
+        assert_eq!(sanitize_unit(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_unit(f32::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_unit(-2.0), 0.0);
+        assert_eq!(sanitize_unit(2.0), 1.0);
+        assert_eq!(sanitize_unit(0.25), 0.25);
+    }
+
+    #[test]
+    fn damage_bands_sanitize_non_finite_viewports_and_scale() {
+        let mut vignette = DamageVignette::new();
+        vignette.kick(1.0);
+
+        // Non-finite extents read as zero instead of leaking NaN/infinity into GL.
+        assert_eq!(vignette.band_width(Vec2::new(f32::INFINITY, f32::NAN)), 0.0);
+        assert_eq!(
+            vignette.bands_at(Vec2::new(f32::INFINITY, f32::NAN), 1.0),
+            [Rect::new(0.0, 0.0, 0.0, 0.0); 4]
+        );
+
+        // A non-finite falloff scale freezes instead of growing the band.
+        let viewport = Vec2::new(800.0, 600.0);
+        assert_eq!(vignette.bands_at(viewport, f32::INFINITY)[0].h, 0.0);
+        assert_eq!(vignette.bands_at(viewport, f32::NAN)[0].h, 0.0);
+        approx(vignette.bands_at(viewport, 2.0)[0].h, 216.0);
+    }
+
+    #[test]
+    fn hit_marker_non_finite_age_is_expired() {
+        for age in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let marker = HitMarker { age, headshot: false };
+            assert_eq!(marker.alpha(), 0.0, "age {age}");
+            assert_eq!(marker.color()[3], 0.0, "age {age}");
+            assert!(!marker.is_alive(), "age {age}");
+        }
+        let fresh = HitMarker { age: 0.0, headshot: true };
+        assert_eq!(fresh.alpha(), 1.0);
+        assert!(fresh.is_alive());
+    }
+
+    #[test]
+    fn wanted_pulse_clamps_infinite_levels_like_the_star_fill() {
+        let mut stars = WantedStars::new();
+        assert_eq!(stars.observe(f32::INFINITY, 0.0), 1.0);
+        assert_eq!(stars.anchor(), Some(WantedStars::COUNT as f32));
+        assert_eq!(WantedStars::star_fill(f32::INFINITY, 4), 1.0);
+
+        stars.update(10.0);
+        assert_eq!(stars.observe(f32::NEG_INFINITY, 0.0), 1.0);
+        assert_eq!(stars.anchor(), Some(0.0));
+    }
+
+    #[test]
+    fn ring_arc_angles_sanitize_t() {
+        let arc = RingArc::from_top(0.0, 0.0, 1.0, 2.0, 0.5);
+        approx(arc.angle_at(f32::NAN), arc.start_deg);
+        approx(arc.angle_at(f32::INFINITY), arc.start_deg + arc.sweep_deg);
+        approx(arc.angle_at(f32::NEG_INFINITY), arc.start_deg);
+        approx(arc.angle_at(0.25), -45.0);
+    }
+
+    #[test]
+    fn ammo_reload_field_is_sanitised_for_bar_and_ring() {
+        let mut gauge = AmmoGauge::new(1, 2, 3);
+        gauge.reload = Some(f32::NAN);
+        assert_eq!(gauge.reload_progress(), Some(0.0));
+        approx(gauge.reload_arc(0.0, 0.0, 1.0, 2.0).unwrap().fraction(), 0.0);
+
+        gauge.reload = Some(f32::INFINITY);
+        assert_eq!(gauge.reload_progress(), Some(1.0));
+        approx(gauge.reload_arc(0.0, 0.0, 1.0, 2.0).unwrap().fraction(), 1.0);
+
+        gauge.reload = Some(-3.0);
+        assert_eq!(gauge.reload_progress(), Some(0.0));
+    }
+
+    // -- Minimap -----------------------------------------------------------
+
+    #[test]
+    fn minimap_blip_kinds_are_named_and_unknown_kinds_are_neutral() {
+        let kinds = [
+            MinimapLayout::BLIP_OBJECTIVE,
+            MinimapLayout::BLIP_POLICE,
+            MinimapLayout::BLIP_ALLY,
+            MinimapLayout::BLIP_ENEMY,
+        ];
+        assert_eq!(kinds, [0, 1, 2, 3]);
+        let colors: Vec<[f32; 4]> = kinds.iter().map(|kind| MinimapLayout::blip_color(*kind)).collect();
+        for i in 0..colors.len() {
+            for j in (i + 1)..colors.len() {
+                assert_ne!(colors[i], colors[j], "kinds {i} and {j} share a colour");
+            }
+        }
+        let neutral = MinimapLayout::blip_color(4);
+        assert_eq!(neutral, MinimapLayout::blip_color(u8::MAX));
+        assert_ne!(neutral, MinimapLayout::blip_color(MinimapLayout::BLIP_ENEMY));
+
+        // The absolute and relative helpers agree when the player is
+        // subtracted exactly once.
+        let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        let player = Vec2::new(12.0, -4.0);
+        let world = Vec2::new(30.0, 25.0);
+        assert_eq!(
+            map.blip(world, player, 0.7, 1.0),
+            map.blip_relative(world - player, 0.7, 1.0)
+        );
+    }
+
+    #[test]
+    fn minimap_road_follows_the_corridor_and_stays_inside_the_disc() {
+        let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+
+        // Small scale so the whole 240 m corridor fits: no extra 0.5 factor.
+        let scale = 0.1;
+        let quad = minimap_road_quad(&map, 0.0, scale);
+        let near = (quad[0] + quad[3]) * 0.5;
+        let far = (quad[1] + quad[2]) * 0.5;
+        approx(near.x, map.center.x);
+        approx(near.y, map.center.y);
+        approx((far - near).length(), MINIMAP_ROAD_LENGTH * scale);
+        approx((quad[0] - quad[3]).length(), 2.0 * MINIMAP_ROAD_HALF_WIDTH * scale);
+
+        // The long axis is the projected world -Z corridor, not perpendicular.
+        let corridor = map
+            .project_offset(Vec2::new(0.0, -1.0), Vec2::ZERO, 0.0, 1.0)
+            .normalize();
+        let along = (far - near).normalize();
+        approx(along.x, corridor.x);
+        approx(along.y, corridor.y);
+        assert!(far.y > near.y); // -Z is behind at yaw 0, i.e. below centre
+
+        // Quarter turn: the same corridor is horizontal.
+        let quad = minimap_road_quad(&map, std::f32::consts::FRAC_PI_2, scale);
+        approx(quad[0].x, quad[3].x);
+        assert!(quad[1].x > quad[0].x);
+        approx(quad[0].y - map.center.y, MINIMAP_ROAD_HALF_WIDTH * scale);
+        approx(quad[3].y - map.center.y, -MINIMAP_ROAD_HALF_WIDTH * scale);
+
+        // At blip scale the far end is shortened to stay inside the disc.
+        for viewport in [Vec2::new(1280.0, 720.0), Vec2::new(200.0, 120.0), Vec2::new(50.0, 40.0)] {
+            let map = MinimapLayout::for_viewport(viewport);
+            for corner in minimap_road_quad(&map, 0.7, 0.85) {
+                assert!(corner.x.is_finite() && corner.y.is_finite());
+                assert!(
+                    (corner - map.center).length() <= map.radius + 1e-3,
+                    "road corner off the disc at {viewport:?}"
+                );
+            }
+        }
+
+        // Non-finite inputs stay finite.
+        for corner in minimap_road_quad(&map, f32::NAN, f32::INFINITY) {
+            assert!(corner.x.is_finite() && corner.y.is_finite());
+        }
+    }
+
+    // -- Retained panels / wanted gating -----------------------------------
+
+    #[test]
+    fn panel_strings_keep_their_allocations_between_frames() {
+        let mut panels = crate::ui::HudPanels::default();
+        let state = hud_state();
+        fill_panels(&mut panels, &state);
+        assert_eq!(panels.objective, state.objective);
+        assert_eq!(panels.weapon, state.weapon);
+        assert_eq!(panels.objective_sub.as_deref(), state.objective_sub);
+        assert_eq!(panels.wanted, 0); // star row is the single wanted display
+
+        let objective_capacity = panels.objective.capacity();
+        let weapon_capacity = panels.weapon.capacity();
+        let objective_ptr = panels.objective.as_ptr();
+        let weapon_ptr = panels.weapon.as_ptr();
+
+        // Same data on the next frame: no reallocation.
+        fill_panels(&mut panels, &state);
+        assert_eq!(panels.objective.as_ptr(), objective_ptr);
+        assert_eq!(panels.weapon.as_ptr(), weapon_ptr);
+        assert_eq!(panels.objective.capacity(), objective_capacity);
+
+        // Shorter text reuses the same allocation too.
+        let mut shorter = hud_state();
+        shorter.objective = "GO";
+        shorter.weapon = "FIST";
+        fill_panels(&mut panels, &shorter);
+        assert_eq!(panels.objective, "GO");
+        assert_eq!(panels.weapon, "FIST");
+        assert_eq!(panels.objective.as_ptr(), objective_ptr);
+        assert_eq!(panels.weapon.as_ptr(), weapon_ptr);
+        assert_eq!(panels.objective.capacity(), objective_capacity);
+        assert_eq!(panels.weapon.capacity(), weapon_capacity);
+
+        // Dropping the optional line removes it instead of drawing an empty one.
+        let mut no_sub = hud_state();
+        no_sub.objective_sub = None;
+        fill_panels(&mut panels, &no_sub);
+        assert_eq!(panels.objective_sub, None);
+    }
+
+    #[test]
+    fn wanted_exact_never_resurrects_the_end_screen_rule() {
+        let extras = HudExtras {
+            wanted_exact: Some(4.0),
+            ..HudExtras::default()
+        };
+        let mut state = hud_state();
+        state.wanted = 0;
+        assert_eq!(wanted_display_level(&state, &extras), 0.0);
+        state.wanted = 2;
+        assert_eq!(wanted_display_level(&state, &extras), 4.0);
+
+        // Infinities clamp like the star fill; NaN falls back to the integer.
+        let inf = HudExtras {
+            wanted_exact: Some(f32::INFINITY),
+            ..HudExtras::default()
+        };
+        assert_eq!(wanted_display_level(&state, &inf), WantedStars::COUNT as f32);
+        let nan = HudExtras {
+            wanted_exact: Some(f32::NAN),
+            ..HudExtras::default()
+        };
+        assert_eq!(wanted_display_level(&state, &nan), 2.0);
+    }
+
+    // -- Star clipping -----------------------------------------------------
+
+    fn polygon_area(points: &[Vec2]) -> f32 {
+        let mut twice = 0.0;
+        for i in 0..points.len() {
+            let a = points[i];
+            let b = points[(i + 1) % points.len()];
+            twice += a.x * b.y - b.x * a.y;
+        }
+        (twice * 0.5).abs()
+    }
+
+    #[test]
+    fn star_clipping_keeps_the_half_plane_exactly() {
+        let split = 1.0;
+
+        // A triangle entirely left of the split is unchanged.
+        let inside = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        let (polygon, count) = clip_triangle_left(inside, split);
+        assert_eq!(count, 3);
+        assert_eq!(&polygon[..count], &inside);
+
+        // A triangle entirely right of it is dropped.
+        let outside = [
+            Vec2::new(2.0, 0.0),
+            Vec2::new(3.0, 0.0),
+            Vec2::new(2.0, 2.0),
+        ];
+        assert_eq!(clip_triangle_left(outside, split).1, 0);
+
+        // Straddling: the exact clipped area is the full trapezoid, while
+        // per-vertex clamping would have painted only the inner triangle.
+        let straddling = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        let (polygon, count) = clip_triangle_left(straddling, split);
+        assert_eq!(count, 4);
+        for point in &polygon[..count] {
+            assert!(point.x <= split + 1e-6);
+        }
+        approx(polygon_area(&polygon[..count]), 1.5);
+        let clamped: Vec<Vec2> = straddling
+            .iter()
+            .map(|point| Vec2::new(point.x.min(split), point.y))
+            .collect();
+        approx(polygon_area(&clamped), 1.0);
+        assert!((polygon_area(&polygon[..count]) - polygon_area(&clamped)).abs() > 0.4);
+
+        // Vertices exactly on the split never divide by zero; the result may
+        // carry duplicate vertices but stays finite and inside the half-plane.
+        let touching = [
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(3.0, 0.5),
+        ];
+        let (polygon, count) = clip_triangle_left(touching, split);
+        assert!(count <= 4);
+        assert!(polygon[..count].iter().all(|point| {
+            point.x.is_finite() && point.y.is_finite() && point.x <= split + 1e-6
+        }));
     }
 }
