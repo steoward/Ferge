@@ -7,9 +7,7 @@
 # Architecture & Feature Comparison: Ferge vs Subject A (RAGE)
 
 **Subject A** — `GTA5.exe` (GTA V / Enhanced, legally owned build)
-**Subject B** — Ferge Engine (Fe Rust Game Engine - clean-room Rust reimplementation in this repo)
-
-> **Origin of Name**: **Ferge** merges the chemical symbol of Iron (**Fe**, representing **Rust**) with **RAGE**, forming the acronym: **(Fe Rust Game Engine)**.
+**Subject B** — Ferge (clean-room Rust reimplementation in this repo)
 
 This document compares the two on **architecture**, **subsystem decomposition**
 and **operational behaviour**. Only non-copyrightable architectural facts are

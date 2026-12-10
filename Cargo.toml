@@ -3,7 +3,7 @@ name = "ferge"
 version = "0.1.0"
 edition = "2021"
 authors = ["Ferge Engine Contributors"]
-description = "Ferge (Fe Rust Game Engine): A high-performance clean-room open-world game engine in Rust"
+description = "Ferge: A high-performance clean-room open-world game engine in Rust"
 
 [workspace]
 members = [

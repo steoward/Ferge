@@ -4,15 +4,15 @@
 //! testing and the Expanding Polytope Algorithm (EPA) for penetration depth
 //! and contact normal.
 //!
-//! Shapes are described only by their support mapping Ã¢â‚¬â€ the farthest point in a
+//! Shapes are described only by their support mapping — the farthest point in a
 //! given direction. This is the minimal information GJK/EPA require, so any
 //! convex shape (sphere, box, capsule, point cloud, convex hull) can be used.
 
 use ow_math::Vec3;
 
-/// 1/Ã¢Ë†Å¡3, defined locally because `f32::consts::FRAC_1_SQRT_3` is still unstable
+/// 1/√3, defined locally because `f32::consts::FRAC_1_SQRT_3` is still unstable
 /// on this toolchain. Used only to build the seed spread directions, so the
-/// extra digits buy nothing Ã¢â‚¬â€ the exact value is recomputed where it matters.
+/// extra digits buy nothing — the exact value is recomputed where it matters.
 #[allow(clippy::approx_constant)]
 const FRAC_1_SQRT_3: f32 = 0.577_350_26;
 
@@ -103,7 +103,7 @@ impl SupportGeometry for SphereSupport {
 }
 
 /// A convex hull stored as a point cloud. The support function scans every
-/// vertex Ã¢â‚¬â€ O(n) but exact, and adequate for hulls up to a few thousand
+/// vertex — O(n) but exact, and adequate for hulls up to a few thousand
 /// vertices (real hulls are far smaller, typically < 64 faces).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvexHull {
@@ -130,7 +130,7 @@ impl ConvexHull {
         Self { center, points }
     }
 
-    /// Builds a cube centred at the origin with the given half-extent Ã¢â‚¬â€ handy
+    /// Builds a cube centred at the origin with the given half-extent — handy
     /// for tests and for box colliders that need a hull representation.
     pub fn unit_cube(center: Vec3, half: f32) -> Self {
         let h = half.abs();
@@ -297,7 +297,7 @@ pub fn minkowski_support(
     SupportPoint::new(Vec3::new(sa.x - sb.x, sa.y - sb.y, sa.z - sb.z), sa, sb)
 }
 
-/// `a Ãƒâ€” b Ãƒâ€” c` Ã¢â‚¬â€ the vector perpendicular to `c` inside the plane of `a, b`,
+/// `a × b × c` — the vector perpendicular to `c` inside the plane of `a, b`,
 /// pointing in the direction needed for GJK's perpendicular-ray query.
 fn triple_product(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a.cross(b).cross(c)
@@ -557,7 +557,7 @@ pub fn gjk<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> (GjkResult, 
 
     // In a symmetric touching configuration the first support point can land
     // exactly on the origin, which zeroes the search direction. That is not
-    // evidence of intersection Ã¢â‚¬â€ re-seed along a perpendicular instead.
+    // evidence of intersection — re-seed along a perpendicular instead.
     if direction.length_squared() < 1e-12 {
         direction = any_perpendicular(Vec3::RIGHT);
         if direction.length_squared() < 1e-12 {
@@ -632,7 +632,7 @@ const TETRA_FACES: [(usize, usize, usize); 4] = [(0, 1, 2), (0, 2, 3), (0, 3, 1)
 
 /// Support directions used to rebuild a degenerate seed. The first four are
 /// the vertices of a regular tetrahedron, deliberately not axis-aligned so no
-/// face plane can pass through the origin Ã¢â‚¬â€ the failure mode of an
+/// face plane can pass through the origin — the failure mode of an
 /// axis-aligned seed on symmetric shapes.
 const SEED_SPREAD: [Vec3; 14] = [
     Vec3::new(FRAC_1_SQRT_3, FRAC_1_SQRT_3, FRAC_1_SQRT_3),
@@ -782,7 +782,7 @@ impl Polytope {
         }
 
         // Safety net: a valid closed polytope always has at least four faces.
-        // If stitching produced fewer, the configuration was degenerate Ã¢â‚¬â€
+        // If stitching produced fewer, the configuration was degenerate —
         // restore the previous surface and report failure rather than risk a
         // bogus contact from a broken mesh.
         if kept.len() < 4 {

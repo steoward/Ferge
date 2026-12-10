@@ -31,7 +31,7 @@ use ow_render::pass::RenderPass;
 
 fn main() {
     println!("============================================================");
-    println!("                  Ferge (Fe Rust Game Engine)               ");
+    println!("{:^60}", "Ferge");
     println!("============================================================");
     println!("Architecture: Composable 13-Crate Data-Oriented Engine");
     println!("Features: Streaming, 4-Wheel Raycast Physics, Atmosphere,");
@@ -41,7 +41,7 @@ fn main() {
     let config = EngineConfig {
         window_width: 1920,
         window_height: 1080,
-        window_title: "Ferge Engine (Fe Rust Game Engine - Clean-Room Open-World Engine)".to_string(),
+        window_title: "Ferge".to_string(),
         vsync: true,
         target_fps: 60,
         enable_physics: true,
@@ -94,7 +94,7 @@ fn main() {
     println!("FPS: {:.1}", engine.get_fps());
     println!();
 
-    println!("Ferge (Fe Rust Game Engine) execution completed successfully.");
+    println!("Ferge execution completed successfully.");
 }
 
 fn verify_gameplay_systems() {
