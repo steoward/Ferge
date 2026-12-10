@@ -10,6 +10,7 @@
 //! Socket I/O, reliability and encryption belong to the transport layer.
 
 pub mod interest;
+pub mod auth;
 pub mod crypto;
 pub mod messages;
 pub mod replication;
@@ -22,7 +23,8 @@ pub mod state;
 pub mod transport;
 
 pub use interest::{filter_snapshot, InterestConfig};
-pub use crypto::{Aead, KeyExchange, NONCE_LEN};
+pub use auth::{HandshakeError, TofuStore, TrustPolicy};
+pub use crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 pub use messages::NetMessage;
 pub use rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
 pub use secure::{SecureSession, SecureSessionTable};

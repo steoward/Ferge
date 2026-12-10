@@ -108,6 +108,12 @@ impl X25519KeyExchange {
     pub fn public_key(&self) -> Option<[u8; PUBLIC_KEY_LEN]> {
         self.public.map(|key| *key.as_bytes())
     }
+
+    /// Whether the ephemeral private key is still held. Forward secrecy
+    /// requires this to be `false` after the session key was derived.
+    pub fn retains_secret(&self) -> bool {
+        self.secret.is_some()
+    }
 }
 
 impl fmt::Debug for X25519KeyExchange {
@@ -145,12 +151,18 @@ impl KeyExchange for X25519KeyExchange {
     fn public_key_len(&self) -> Option<usize> {
         Some(PUBLIC_KEY_LEN)
     }
+
+    fn forget_secret(&mut self) {
+        // Dropping the StaticSecret is the best available erasure without the
+        // zeroize feature; the point is that it does not outlive derivation.
+        self.secret = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{Aead, KeyExchange, NONCE_LEN};
+    use crate::crypto::{Aead, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 
     const KEY: [u8; KEY_LEN] = [0x42; KEY_LEN];
     const NONCE: [u8; NONCE_LEN] = [7; NONCE_LEN];
@@ -277,5 +289,27 @@ mod tests {
                 key.len()
             );
         }
+    }
+
+    #[test]
+    fn handshake_nonces_are_independent_randomness() {
+        let mut exchange = X25519KeyExchange::new();
+        let first = exchange.handshake_nonce();
+        let second = exchange.handshake_nonce();
+        assert_ne!(first, [0u8; HANDSHAKE_NONCE_LEN]);
+        assert_ne!(second, [0u8; HANDSHAKE_NONCE_LEN]);
+        assert_ne!(first, second);
+    }
+
+    /// Forward secrecy requires the ephemeral secret to be gone once the
+    /// session key is derived.
+    #[test]
+    fn ephemeral_secret_is_dropped_and_cannot_be_reused() {
+        let mut exchange = X25519KeyExchange::new();
+        exchange.generate();
+        assert!(exchange.retains_secret());
+        exchange.forget_secret();
+        assert!(!exchange.retains_secret());
+        assert_eq!(exchange.shared_secret(&[7u8; PUBLIC_KEY_LEN]), None);
     }
 }

@@ -18,6 +18,29 @@
 /// Nonce length passed to [`Aead::seal`] and [`Aead::open`].
 pub const NONCE_LEN: usize = 12;
 
+/// Length of each side's independent handshake nonce.
+///
+/// These are real random nonces carried in HELLO/WELCOME and bound into the
+/// staged transcript; they are not derived from public keys.
+pub const HANDSHAKE_NONCE_LEN: usize = 32;
+
+/// A long-term signing identity.
+///
+/// The production implementation is Ed25519 (see the design document); it is
+/// pending the dependency decision D4. The trait is deliberately fallible on
+/// signing so an identity that only holds a public key (a verifier) cannot
+/// pretend to sign, and construction can fail closed.
+pub trait Identity: Send + Sync {
+    /// The public half, 32 bytes.
+    fn public_key(&self) -> [u8; 32];
+
+    /// Signs `message`, or `None` when this identity holds no secret key.
+    fn sign(&self, message: &[u8]) -> Option<[u8; 64]>;
+
+    /// Verifies `signature` over `message` under `public_key`.
+    fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool;
+}
+
 /// Authenticated encryption with associated data.
 ///
 /// Implementations must be deterministic for the same inputs, must
@@ -66,4 +89,21 @@ pub trait KeyExchange {
     fn public_key_len(&self) -> Option<usize> {
         None
     }
+
+    /// Draws this side's independent handshake nonce.
+    ///
+    /// The default uses OS randomness. Test doubles must return distinct,
+    /// deterministic values per endpoint so handshakes stay reproducible; what
+    /// must not exist is a production nonce derived from the public key.
+    fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
+        let mut nonce = [0u8; HANDSHAKE_NONCE_LEN];
+        getrandom::getrandom(&mut nonce).expect("operating system randomness unavailable");
+        nonce
+    }
+
+    /// Drops the local private material once the session key is derived.
+    ///
+    /// Forward secrecy is only real if the ephemeral secret does not outlive
+    /// the derivation. The default is a no-op for stateless test doubles.
+    fn forget_secret(&mut self) {}
 }

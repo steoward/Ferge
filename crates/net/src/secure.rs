@@ -12,9 +12,18 @@
 //! assembling the primitives by hand. The insecure primitives used by the
 //! session tests are test-only and must never be used outside `#[cfg(test)]`.
 //!
+//! A client must be given a [`TrustPolicy`] and an [`Identity`] verifier; a
+//! server must be given a signing [`Identity`]. Constructing a session without
+//! them fails closed at handshake time instead of falling back to
+//! unauthenticated encryption.
+//!
 //! [`Aead`]: crate::crypto::Aead
 //! [`KeyExchange`]: crate::crypto::KeyExchange
 
+use std::sync::Arc;
+
+use crate::auth::TrustPolicy;
+use crate::crypto::Identity;
 use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
 use crate::session::{Session, SessionConfig, SessionTable};
 
@@ -25,31 +34,58 @@ pub type SecureSession = Session<ChaCha20Poly1305Aead, X25519KeyExchange>;
 pub type SecureSessionTable = SessionTable<ChaCha20Poly1305Aead, X25519KeyExchange>;
 
 impl SecureSession {
-    /// Client endpoint sealed with ChaCha20-Poly1305 and X25519.
-    pub fn client_secure(config: SessionConfig) -> Self {
-        Self::client(config, ChaCha20Poly1305Aead::new(), X25519KeyExchange::new())
+    /// Client endpoint sealed with ChaCha20-Poly1305 and X25519, trusting the
+    /// server identity according to `trust`.
+    pub fn client_secure(
+        config: SessionConfig,
+        trust: TrustPolicy,
+        verifier: Arc<dyn Identity>,
+    ) -> Self {
+        Self::client_with_trust(
+            config,
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+            trust,
+            verifier,
+        )
     }
 
-    /// Server endpoint sealed with ChaCha20-Poly1305 and X25519.
-    pub fn server_secure(config: SessionConfig) -> Self {
-        Self::server(config, ChaCha20Poly1305Aead::new(), X25519KeyExchange::new())
+    /// Server endpoint sealed with ChaCha20-Poly1305 and X25519, signing the
+    /// handshake transcript with `identity`.
+    pub fn server_secure(config: SessionConfig, identity: Arc<dyn Identity>) -> Self {
+        Self::server_with_identity(
+            config,
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+            identity,
+        )
     }
 }
 
 impl SecureSessionTable {
     /// Table with the default session cap, using ChaCha20-Poly1305 and X25519.
-    pub fn secure(config: SessionConfig) -> Self {
-        Self::new(config, ChaCha20Poly1305Aead::new(), X25519KeyExchange::new())
+    pub fn secure(config: SessionConfig, identity: Arc<dyn Identity>) -> Self {
+        Self::with_identity(
+            config,
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+            identity,
+        )
     }
 
     /// Table holding at most `max_sessions` sessions, using the same
     /// production primitives.
-    pub fn secure_with_capacity(config: SessionConfig, max_sessions: usize) -> Self {
-        Self::with_capacity(
+    pub fn secure_with_capacity(
+        config: SessionConfig,
+        identity: Arc<dyn Identity>,
+        max_sessions: usize,
+    ) -> Self {
+        Self::with_capacity_and_identity(
             config,
             ChaCha20Poly1305Aead::new(),
             X25519KeyExchange::new(),
             max_sessions,
+            identity,
         )
     }
 }
@@ -57,6 +93,7 @@ impl SecureSessionTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::test_identity::TestIdentity;
     use crate::session::SessionOutput;
     use crate::transport::{LinkConfig, Loopback, ReliableChannelConfig};
 
@@ -80,8 +117,12 @@ mod tests {
             },
             0xBEEF,
         );
-        let client = SecureSession::client_secure(config());
-        let server = SecureSession::server_secure(config());
+        let client = SecureSession::client_secure(
+            config(),
+            TrustPolicy::Ephemeral,
+            Arc::new(TestIdentity::new(11)),
+        );
+        let server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
         (loopback, client, server)
     }
 
@@ -242,8 +283,13 @@ mod tests {
     #[test]
     fn secure_session_table_establishes_and_routes() {
         let now = 0.0;
-        let mut table = SecureSessionTable::secure(config());
-        let mut client = SecureSession::client_secure(config());
+        let server_identity = Arc::new(TestIdentity::new(12));
+        let mut table = SecureSessionTable::secure(config(), server_identity);
+        let mut client = SecureSession::client_secure(
+            config(),
+            TrustPolicy::Ephemeral,
+            Arc::new(TestIdentity::new(11)),
+        );
 
         let hello = client.start(now).pop().unwrap();
         let (id, welcome) = table
@@ -281,5 +327,57 @@ mod tests {
         let outputs = table.handle(&sealed, now);
         assert!(outputs.iter().any(|(session_id, output)| *session_id == id
             && *output == SessionOutput::Payload(b"through the table".to_vec())));
+    }
+
+    /// §7.1: a pinned identity over the real primitives establishes, agrees on
+    /// the derived session id and carries data.
+    #[test]
+    fn pinned_identity_handshake_over_production_primitives() {
+        let now = 0.0;
+        let pin = TestIdentity::new(12).public_key_bytes();
+        let mut client = SecureSession::client_secure(
+            config(),
+            TrustPolicy::Pinned(pin),
+            Arc::new(TestIdentity::new(11)),
+        );
+        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+
+        let hello = client.start(now).pop().unwrap();
+        let welcome = server
+            .receive(&hello, now)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("welcome");
+        let confirm = client
+            .receive(&welcome, now)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("confirm");
+        let outputs = server.receive(&confirm, now);
+        assert!(outputs.contains(&SessionOutput::Established));
+        let ack = outputs
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("ack");
+        assert!(client
+            .receive(&ack, now)
+            .contains(&SessionOutput::Established));
+        assert_eq!(client.session_id(), server.session_id());
+
+        let sealed = client.seal(b"pinned over real crypto", now).unwrap();
+        assert!(server
+            .receive(&sealed, now)
+            .contains(&SessionOutput::Payload(
+                b"pinned over real crypto".to_vec()
+            )));
     }
 }

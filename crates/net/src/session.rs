@@ -1,17 +1,28 @@
 //! Session management and authenticated packet protection.
 //!
-//! A [`Session`] runs a small handshake over a reliable channel, then wraps
-//! application payloads with an [`Aead`]:
+//! A [`Session`] runs a small authenticated handshake over a reliable
+//! channel, then wraps application payloads with an [`Aead`]:
 //!
 //! ```text
-//! client                                   server
-//!   HELLO  { version, nonce, public key } ->
-//!                                           <- WELCOME { session id, nonce, public key }
-//!   key = AEAD(shared(secret), salt, label)
-//!   SEALED { CONFIRM }                    ->
-//!                                           <- SEALED { CONFIRM_ACK }
+//! client                                      server
+//!   HELLO  { version, suites, nonce, public key } ->
+//!                                               <- WELCOME { version, suites,
+//!                                                    derived session id, nonce,
+//!                                                    public key, identity, sig }
+//!   verify transcript + identity signature
+//!   key = AEAD(shared(secret), salt = T2, info)
+//!   SEALED { CONFIRM = H(T2 ‖ id) }             ->
+//!                                               <- SEALED { CONFIRM_ACK = H(T2 ‖ id) }
 //!   SEALED { DATA | PING | PONG | CLOSE } <-> SEALED { ... }
 //! ```
+//!
+//! Protocol version 2 binds the whole transcript (version, both suite ids,
+//! both roles, both ephemeral public keys, both independent nonces and the
+//! server identity key) into `T2`. The session id and the HKDF salt are derived
+//! from `T2`; the client re-derives and re-verifies both instead of trusting
+//! the WELCOME header. CONFIRM bodies are role-labelled transcript digests, so
+//! they also prove agreement on the transcript, not merely key possession.
+//! Version 1 is unauthenticated and is never accepted by a version-2 endpoint.
 //!
 //! Every sealed frame carries the session id and a per-direction sequence
 //! number. The nonce is derived from (sender role, sequence) and the header is
@@ -19,18 +30,22 @@
 //! replays are rejected by a 64-bit sliding [`ReplayWindow`].
 //!
 //! Production callers should build sessions through the secure constructors
-//! in [`crate::secure`] (`Session::client_secure`, `Session::server_secure`,
-//! `SessionTable::secure`), which plug in the vetted RustCrypto primitives from
-//! [`crate::rustcrypto`]. The AEAD/key-exchange pair in the tests below is
-//! intentionally insecure and remains **test-only**: it exercises the state
-//! machine, heartbeats and replay protection over a lossy loopback link and
-//! must never be used outside `#[cfg(test)]`.
+//! in [`crate::secure`], which plug in the vetted RustCrypto primitives from
+//! [`crate::rustcrypto`] and require a trust policy plus an identity. The
+//! AEAD/key-exchange pair in the tests below is intentionally insecure and
+//! remains **test-only**.
 
-use crate::crypto::{Aead, KeyExchange, NONCE_LEN};
+use std::sync::Arc;
+
+use crate::auth::{
+    confirm_body, derive_session_id, session_key_info, transcript_t0, transcript_t1,
+    transcript_t2, welcome_signature_message, ConfirmRole, HandshakeError, TrustPolicy,
+    AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305,
+};
+use crate::crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 use crate::serialize::{Reader, Writer};
 
-pub const PROTOCOL_VERSION: u16 = 1;
-const KEY_LABEL: &[u8] = b"ferge-net-session-v1";
+pub use crate::auth::PROTOCOL_VERSION;
 
 const KIND_HELLO: u8 = 1;
 const KIND_WELCOME: u8 = 2;
@@ -103,6 +118,8 @@ pub enum SessionOutput {
     Closed,
     /// Heartbeat or handshake deadline expired.
     TimedOut,
+    /// The handshake was rejected locally. Nothing is sent on the wire.
+    Failed(HandshakeError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,10 +200,20 @@ pub struct Session<A: Aead, K: KeyExchange> {
     previous_window: ReplayWindow,
     send_sequence: u32,
     receive_window: ReplayWindow,
-    local_nonce: [u8; 16],
-    remote_nonce: [u8; 16],
+    local_nonce: [u8; HANDSHAKE_NONCE_LEN],
+    remote_nonce: [u8; HANDSHAKE_NONCE_LEN],
     local_public: Vec<u8>,
     peer_public: Vec<u8>,
+    /// T1: transcript after HELLO.
+    t1: [u8; 32],
+    /// T2: the final transcript, also the HKDF salt.
+    transcript: [u8; 32],
+    /// How the client decides whether the server identity is acceptable.
+    trust: Option<TrustPolicy>,
+    /// Server signing identity, or the client's signature verifier.
+    identity: Option<Arc<dyn Identity>>,
+    /// The last local handshake error, if any.
+    failed: Option<HandshakeError>,
     started_at: f64,
     /// Whether `started_at` is meaningful (a start/HELLO was processed).
     started: bool,
@@ -195,12 +222,48 @@ pub struct Session<A: Aead, K: KeyExchange> {
 }
 
 impl<A: Aead, K: KeyExchange> Session<A, K> {
+    /// Client without a trust policy or verifier.
+    ///
+    /// It can send a HELLO but fails closed on WELCOME with
+    /// [`HandshakeError::IdentityRequired`]; use [`Self::client_with_trust`]
+    /// for a handshake that can actually establish.
     pub fn client(config: SessionConfig, aead: A, key_exchange: K) -> Self {
         Self::new(SessionRole::Client, config, aead, key_exchange)
     }
 
+    /// Client that trusts the server identity according to `trust`, verifying
+    /// signatures with `verifier`.
+    pub fn client_with_trust(
+        config: SessionConfig,
+        aead: A,
+        key_exchange: K,
+        trust: TrustPolicy,
+        verifier: Arc<dyn Identity>,
+    ) -> Self {
+        let mut session = Self::new(SessionRole::Client, config, aead, key_exchange);
+        session.trust = Some(trust);
+        session.identity = Some(verifier);
+        session
+    }
+
+    /// Server without a signing identity.
+    ///
+    /// It rejects HELLOs with [`HandshakeError::IdentityRequired`]; use
+    /// [`Self::server_with_identity`] for a handshake that can establish.
     pub fn server(config: SessionConfig, aead: A, key_exchange: K) -> Self {
         Self::new(SessionRole::Server, config, aead, key_exchange)
+    }
+
+    /// Server that authenticates WELCOMEs with `identity`.
+    pub fn server_with_identity(
+        config: SessionConfig,
+        aead: A,
+        key_exchange: K,
+        identity: Arc<dyn Identity>,
+    ) -> Self {
+        let mut session = Self::new(SessionRole::Server, config, aead, key_exchange);
+        session.identity = Some(identity);
+        session
     }
 
     fn new(role: SessionRole, config: SessionConfig, aead: A, key_exchange: K) -> Self {
@@ -218,15 +281,25 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             previous_window: ReplayWindow::new(),
             send_sequence: 0,
             receive_window: ReplayWindow::new(),
-            local_nonce: [0; 16],
-            remote_nonce: [0; 16],
+            local_nonce: [0; HANDSHAKE_NONCE_LEN],
+            remote_nonce: [0; HANDSHAKE_NONCE_LEN],
             local_public: Vec::new(),
             peer_public: Vec::new(),
+            t1: [0; 32],
+            transcript: [0; 32],
+            trust: None,
+            identity: None,
+            failed: None,
             started_at: 0.0,
             started: false,
             last_received: 0.0,
             last_sent: 0.0,
         }
+    }
+
+    /// The last local handshake error, if the handshake was rejected.
+    pub fn failure(&self) -> Option<HandshakeError> {
+        self.failed
     }
 
     pub fn role(&self) -> SessionRole {
@@ -251,7 +324,16 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let mut out = Vec::new();
         if self.role == SessionRole::Client && self.state == State::Idle {
             self.local_public = self.key_exchange.generate();
-            self.local_nonce = nonce_from_public(&self.local_public);
+            self.local_nonce = self.key_exchange.handshake_nonce();
+            if self.local_nonce == [0; HANDSHAKE_NONCE_LEN] {
+                self.failed = Some(HandshakeError::TranscriptMismatch);
+                return out;
+            }
+            self.t1 = transcript_t1(
+                &transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305),
+                &self.local_public,
+                &self.local_nonce,
+            );
             self.started_at = now;
             self.started = true;
             self.last_sent = now;
@@ -265,54 +347,82 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let mut w = Writer::new();
         w.write_u8(KIND_HELLO);
         w.write_u16(PROTOCOL_VERSION);
+        w.write_u8(AUTH_SUITE_ED25519_PINNED);
+        w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
         w.write_raw(&self.local_nonce);
         w.write_varint(self.local_public.len() as u32);
         w.write_raw(&self.local_public);
         w.into_inner()
     }
 
-    fn build_welcome(&self) -> Vec<u8> {
+    fn build_welcome(&self) -> Option<Vec<u8>> {
+        let identity = self.identity.as_ref()?;
+        let identity_pk = identity.public_key();
+        let signature = identity.sign(&welcome_signature_message(&self.transcript))?;
         let mut w = Writer::new();
         w.write_u8(KIND_WELCOME);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_u8(AUTH_SUITE_ED25519_PINNED);
+        w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
         w.write_u32(self.session_id);
         w.write_raw(&self.local_nonce);
         w.write_varint(self.local_public.len() as u32);
         w.write_raw(&self.local_public);
-        w.into_inner()
+        w.write_raw(&identity_pk);
+        w.write_raw(&signature);
+        Some(w.into_inner())
     }
 
-    fn salt(&self) -> Vec<u8> {
-        let mut salt = Vec::with_capacity(32);
-        match self.role {
-            SessionRole::Client => {
-                salt.extend_from_slice(&self.local_nonce);
-                salt.extend_from_slice(&self.remote_nonce);
-            }
-            SessionRole::Server => {
-                salt.extend_from_slice(&self.remote_nonce);
-                salt.extend_from_slice(&self.local_nonce);
-            }
-        }
-        salt
+    /// HKDF salt: the final transcript, so every handshake field feeds the key.
+    fn salt(&self) -> [u8; 32] {
+        self.transcript
     }
 
-    /// Derives and installs the session key, or reports failure.
+    fn key_info(&self) -> Vec<u8> {
+        session_key_info(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305)
+    }
+
+    /// Derives and installs the session key from an already validated shared
+    /// secret, or reports failure.
     ///
-    /// A key is installed only when the peer key produced a non-empty shared
-    /// secret and the AEAD could derive a key from it. Callers must abort the
-    /// handshake on `false` and never proceed with an empty key.
-    fn derive_key(&mut self) -> bool {
-        let Some(shared) = self.key_exchange.shared_secret(&self.peer_public) else {
-            return false;
-        };
-        let Some(key) = self.aead.derive_key(&shared, &self.salt(), KEY_LABEL) else {
+    /// A key is installed only when the AEAD could derive a non-empty key from
+    /// a non-empty shared secret. Callers must abort the handshake on `false`
+    /// and never proceed with an empty key.
+    fn install_key(&mut self, shared: &[u8]) -> bool {
+        let Some(key) = self.aead.derive_key(shared, &self.salt(), &self.key_info()) else {
+            self.key_exchange.forget_secret();
             return false;
         };
         if key.is_empty() {
+            self.key_exchange.forget_secret();
             return false;
         }
         self.key = key;
+        self.key_exchange.forget_secret();
         true
+    }
+
+    /// Records a local handshake failure and reports it. The wire stays silent.
+    fn fail(&mut self, error: HandshakeError, close: bool) -> Vec<SessionOutput> {
+        self.failed = Some(error);
+        self.key.clear();
+        if close {
+            self.state = State::Closed;
+        }
+        vec![SessionOutput::Failed(error)]
+    }
+
+    /// Clears material from an aborted HELLO so a forged message leaves no
+    /// half-initialized session behind.
+    fn reset_handshake(&mut self) {
+        self.key.clear();
+        self.peer_public.clear();
+        self.local_public.clear();
+        self.remote_nonce = [0; HANDSHAKE_NONCE_LEN];
+        self.local_nonce = [0; HANDSHAKE_NONCE_LEN];
+        self.t1 = [0; 32];
+        self.transcript = [0; 32];
+        self.session_id = 0;
     }
 
     /// Whether `public` is acceptable for the configured key exchange.
@@ -373,73 +483,188 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     return out;
                 };
                 if version != PROTOCOL_VERSION {
-                    return out;
+                    return self.fail(HandshakeError::UnsupportedVersion, false);
                 }
-                let Ok(nonce) = reader.read_raw(16) else {
+                let (Ok(auth_suite), Ok(cipher_suite)) = (reader.read_u8(), reader.read_u8()) else {
                     return out;
                 };
+                if auth_suite != AUTH_SUITE_ED25519_PINNED
+                    || cipher_suite != CIPHER_SUITE_CHACHA20POLY1305
+                {
+                    return self.fail(HandshakeError::SuiteMismatch, false);
+                }
+                let Ok(nonce) = reader.read_raw(HANDSHAKE_NONCE_LEN) else {
+                    return out;
+                };
+                let nonce: [u8; HANDSHAKE_NONCE_LEN] = nonce.try_into().expect("32 bytes");
                 let Ok(length) = reader.read_varint() else {
                     return out;
                 };
                 let Ok(public) = reader.read_raw(length as usize) else {
                     return out;
                 };
-                if !self.valid_peer_public(public) || !reader.is_empty() {
+                if !reader.is_empty() {
                     return out;
                 }
-                self.remote_nonce.copy_from_slice(nonce);
+                if self.identity.is_none() {
+                    return self.fail(HandshakeError::IdentityRequired, false);
+                }
+                if !self.valid_peer_public(public) {
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, false);
+                }
+                if nonce == [0; HANDSHAKE_NONCE_LEN] {
+                    return self.fail(HandshakeError::TranscriptMismatch, false);
+                }
+                self.remote_nonce = nonce;
                 self.peer_public = public.to_vec();
-                self.local_public = self.key_exchange.generate();
-                self.local_nonce = nonce_from_public(&self.local_public);
+                // From here on the message was plausible enough to start the
+                // handshake deadline, even if the key turns out unusable.
                 self.started_at = now;
                 self.started = true;
+                self.local_public = self.key_exchange.generate();
+                self.local_nonce = self.key_exchange.handshake_nonce();
+                if self.local_nonce == [0; HANDSHAKE_NONCE_LEN]
+                    || self.local_nonce == self.remote_nonce
+                {
+                    self.reset_handshake();
+                    return self.fail(HandshakeError::TranscriptMismatch, false);
+                }
+                // The peer key must be contributory before anything is signed:
+                // never sign a handshake that cannot derive a key.
+                let Some(shared) = self.key_exchange.shared_secret(&self.peer_public) else {
+                    self.reset_handshake();
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, false);
+                };
+                self.t1 = transcript_t1(
+                    &transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305),
+                    &self.peer_public,
+                    &self.remote_nonce,
+                );
+                let Some(identity_pk) = self.identity.as_ref().map(|identity| identity.public_key())
+                else {
+                    self.reset_handshake();
+                    return self.fail(HandshakeError::IdentityRequired, false);
+                };
+                self.transcript = transcript_t2(
+                    &self.t1,
+                    &self.local_public,
+                    &self.local_nonce,
+                    &identity_pk,
+                );
+                self.session_id = derive_session_id(&self.transcript);
+                if !self.install_key(&shared) {
+                    self.reset_handshake();
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, false);
+                }
                 self.last_received = now;
                 self.last_sent = now;
-                // Abort before WELCOME if the peer key yields no usable secret.
-                // No session id is assigned on failure, so a forged HELLO can
-                // never occupy a slot in a SessionTable.
-                if !self.derive_key() {
-                    self.peer_public.clear();
-                    self.local_public.clear();
-                    self.remote_nonce = [0; 16];
-                    self.local_nonce = [0; 16];
-                    return out;
-                }
-                self.session_id = derive_session_id(&self.local_nonce, &self.remote_nonce);
+                let Some(welcome) = self.build_welcome() else {                    self.reset_handshake();
+                    return self.fail(HandshakeError::IdentityRequired, false);
+                };
                 self.state = State::WelcomeSent;
-                out.push(SessionOutput::Send(self.build_welcome()));
+                out.push(SessionOutput::Send(welcome));
             }
             KIND_WELCOME => {
                 if self.role != SessionRole::Client || self.state != State::HelloSent {
                     return out;
                 }
+                let Ok(version) = reader.read_u16() else {
+                    return out;
+                };
+                if version != PROTOCOL_VERSION {
+                    return self.fail(HandshakeError::UnsupportedVersion, true);
+                }
+                let (Ok(auth_suite), Ok(cipher_suite)) = (reader.read_u8(), reader.read_u8()) else {
+                    return out;
+                };
+                if auth_suite != AUTH_SUITE_ED25519_PINNED
+                    || cipher_suite != CIPHER_SUITE_CHACHA20POLY1305
+                {
+                    return self.fail(HandshakeError::SuiteMismatch, true);
+                }
                 let Ok(session_id) = reader.read_u32() else {
                     return out;
                 };
-                let Ok(nonce) = reader.read_raw(16) else {
+                let Ok(nonce) = reader.read_raw(HANDSHAKE_NONCE_LEN) else {
                     return out;
                 };
+                let nonce: [u8; HANDSHAKE_NONCE_LEN] = nonce.try_into().expect("32 bytes");
                 let Ok(length) = reader.read_varint() else {
                     return out;
                 };
                 let Ok(public) = reader.read_raw(length as usize) else {
                     return out;
                 };
-                if !self.valid_peer_public(public) || !reader.is_empty() {
+                let Ok(identity_pk) = reader.read_raw(32) else {
+                    return out;
+                };
+                let Ok(signature) = reader.read_raw(64) else {
+                    return out;
+                };
+                if !reader.is_empty() {
                     return out;
                 }
-                self.remote_nonce.copy_from_slice(nonce);
+                if !self.valid_peer_public(public) {
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, true);
+                }
+                if nonce == [0; HANDSHAKE_NONCE_LEN] || nonce == self.local_nonce {
+                    return self.fail(HandshakeError::TranscriptMismatch, true);
+                }
+                let identity_pk: [u8; 32] = identity_pk.try_into().expect("32 bytes");
+                let signature: [u8; 64] = signature.try_into().expect("64 bytes");
+                let Some(trust) = self.trust.as_ref() else {
+                    return self.fail(HandshakeError::IdentityRequired, true);
+                };
+                // The pin/store decides first; a mismatch never falls back.
+                let trust_decision = match trust {
+                    TrustPolicy::Pinned(pin) => {
+                        if *pin != identity_pk {
+                            Err(HandshakeError::PinnedKeyMismatch)
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    TrustPolicy::Tofu(store) => store.check(&identity_pk),
+                    TrustPolicy::Ephemeral => Ok(false),
+                };
+                let store_after_verify = match trust_decision {
+                    Ok(store) => store,
+                    Err(error) => return self.fail(error, true),
+                };
+                let Some(verifier) = self.identity.clone() else {
+                    return self.fail(HandshakeError::IdentityRequired, true);
+                };
+                // Re-derive T2 and the session id: never trust the header.
+                let transcript = transcript_t2(&self.t1, public, &nonce, &identity_pk);
+                let derived_session_id = derive_session_id(&transcript);
+                if derived_session_id != session_id {
+                    return self.fail(HandshakeError::TranscriptMismatch, true);
+                }
+                let signature_message = welcome_signature_message(&transcript);
+                if !verifier.verify(&identity_pk, &signature_message, &signature) {
+                    return self.fail(HandshakeError::BadServerSignature, true);
+                }
+                // Only a key whose signature verified may be remembered, and
+                // only once the session key was actually derived.
+                let Some(shared) = self.key_exchange.shared_secret(public) else {
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, true);
+                };
                 self.peer_public = public.to_vec();
-                self.session_id = session_id;
-                self.last_received = now;
-                // Abort before CONFIRM if the WELCOME key yields no usable secret.
-                if !self.derive_key() {
-                    self.peer_public.clear();
-                    self.session_id = 0;
-                    return out;
+                self.remote_nonce = nonce;
+                self.transcript = transcript;
+                if !self.install_key(&shared) {
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, true);
                 }
+                self.session_id = derived_session_id;
+                if store_after_verify {
+                    if let Some(TrustPolicy::Tofu(store)) = self.trust.as_mut() {
+                        store.store(identity_pk);
+                    }
+                }
+                self.last_received = now;
                 self.state = State::Handshaking;
-                if let Some(confirm) = self.seal_frame(TAG_CONFIRM, &[]) {
+                let body = confirm_body(&self.transcript, self.session_id, ConfirmRole::Client);
+                if let Some(confirm) = self.seal_frame(TAG_CONFIRM, &body) {
                     self.last_sent = now;
                     out.push(SessionOutput::Send(confirm));
                 }
@@ -500,9 +725,22 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 match tag {
                     TAG_CONFIRM => {
                         if self.role == SessionRole::Server && self.state == State::WelcomeSent {
+                            let expected = confirm_body(
+                                &self.transcript,
+                                self.session_id,
+                                ConfirmRole::Client,
+                            );
+                            if body != expected.as_slice() {
+                                return self.fail(HandshakeError::TranscriptMismatch, true);
+                            }
                             self.state = State::Established;
                             out.push(SessionOutput::Established);
-                            if let Some(ack) = self.seal_frame(TAG_CONFIRM_ACK, &[]) {
+                            let ack_body = confirm_body(
+                                &self.transcript,
+                                self.session_id,
+                                ConfirmRole::Server,
+                            );
+                            if let Some(ack) = self.seal_frame(TAG_CONFIRM_ACK, &ack_body) {
                                 self.last_sent = now;
                                 out.push(SessionOutput::Send(ack));
                             }
@@ -510,6 +748,14 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     }
                     TAG_CONFIRM_ACK => {
                         if self.role == SessionRole::Client && self.state == State::Handshaking {
+                            let expected = confirm_body(
+                                &self.transcript,
+                                self.session_id,
+                                ConfirmRole::Server,
+                            );
+                            if body != expected.as_slice() {
+                                return self.fail(HandshakeError::TranscriptMismatch, true);
+                            }
                             self.state = State::Established;
                             out.push(SessionOutput::Established);
                         }
@@ -710,6 +956,7 @@ pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     config: SessionConfig,
     aead: A,
     key_exchange: K,
+    identity: Option<Arc<dyn Identity>>,
     sessions: std::collections::BTreeMap<u32, Session<A, K>>,
     max_sessions: usize,
 }
@@ -718,8 +965,21 @@ pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
 pub const DEFAULT_MAX_SESSIONS: usize = 64;
 
 impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
+    /// Table without a server identity: it rejects every HELLO (fail closed).
     pub fn new(config: SessionConfig, aead: A, key_exchange: K) -> Self {
         Self::with_capacity(config, aead, key_exchange, DEFAULT_MAX_SESSIONS)
+    }
+
+    /// Table that authenticates WELCOMEs with `identity`.
+    pub fn with_identity(
+        config: SessionConfig,
+        aead: A,
+        key_exchange: K,
+        identity: Arc<dyn Identity>,
+    ) -> Self {
+        let mut table = Self::with_capacity(config, aead, key_exchange, DEFAULT_MAX_SESSIONS);
+        table.identity = Some(identity);
+        table
     }
 
     /// Builds a table that holds at most `max_sessions` sessions.
@@ -733,9 +993,23 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             config,
             aead,
             key_exchange,
+            identity: None,
             sessions: std::collections::BTreeMap::new(),
             max_sessions,
         }
+    }
+
+    /// Builds a capped table that authenticates WELCOMEs with `identity`.
+    pub fn with_capacity_and_identity(
+        config: SessionConfig,
+        aead: A,
+        key_exchange: K,
+        max_sessions: usize,
+        identity: Arc<dyn Identity>,
+    ) -> Self {
+        let mut table = Self::with_capacity(config, aead, key_exchange, max_sessions);
+        table.identity = Some(identity);
+        table
     }
 
     pub fn max_sessions(&self) -> usize {
@@ -769,11 +1043,19 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             return out;
         };
         if kind == KIND_HELLO {
-            let mut session = Session::server(
-                self.config,
-                self.aead.clone(),
-                self.key_exchange.clone(),
-            );
+            let mut session = match self.identity.clone() {
+                Some(identity) => Session::server_with_identity(
+                    self.config,
+                    self.aead.clone(),
+                    self.key_exchange.clone(),
+                    identity,
+                ),
+                None => Session::server(
+                    self.config,
+                    self.aead.clone(),
+                    self.key_exchange.clone(),
+                ),
+            };
             let outputs = session.receive(message, now);
             // Only a session that actually completed the HELLO (and holds a
             // key) may occupy a table slot; forged HELLOs are never inserted.
@@ -876,34 +1158,10 @@ fn aad_for(session_id: u32, epoch: u16, sequence: u32) -> [u8; 10] {
     aad
 }
 
-fn nonce_from_public(public: &[u8]) -> [u8; 16] {
-    let mut nonce = [0u8; 16];
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in public {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    nonce[..8].copy_from_slice(&hash.to_le_bytes());
-    nonce[8..].copy_from_slice(&hash.rotate_left(32).to_le_bytes());
-    nonce
-}
-
-fn derive_session_id(local: &[u8; 16], remote: &[u8; 16]) -> u32 {
-    let mut value = 0x4647_5247u32;
-    for (index, byte) in local.iter().chain(remote.iter()).enumerate() {
-        value ^= (*byte as u32) << ((index % 4) * 8);
-        value = value.rotate_left(5);
-    }
-    if value == 0 {
-        1
-    } else {
-        value
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::test_identity::TestIdentity;
     use crate::transport::{LinkConfig, Loopback, ReliableChannelConfig};
 
     /// A 32-byte low-order X25519 point (order 8): DH with it is non-contributory.
@@ -1046,6 +1304,39 @@ mod tests {
         fn public_key_len(&self) -> Option<usize> {
             Some(32)
         }
+
+        fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
+            // Deterministic per endpoint, independent of the public key:
+            // distinct seeds give distinct nonces, the same seed reproduces
+            // the same handshake (needed by the duplicate-id regression).
+            let mut nonce = [0u8; HANDSHAKE_NONCE_LEN];
+            nonce[0] = self.private[0];
+            nonce[HANDSHAKE_NONCE_LEN - 1] = self.private[0].wrapping_mul(31).wrapping_add(7);
+            nonce
+        }
+    }
+
+    fn identity(seed: u8) -> Arc<dyn Identity> {
+        Arc::new(TestIdentity::new(seed))
+    }
+
+    fn client_session(seed: u8) -> Session<TestAead, TestKeyExchange> {
+        Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(seed),
+            TrustPolicy::Ephemeral,
+            identity(seed.wrapping_add(100)),
+        )
+    }
+
+    fn server_session(seed: u8) -> Session<TestAead, TestKeyExchange> {
+        Session::server_with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(seed),
+            identity(seed),
+        )
     }
 
     fn config() -> SessionConfig {
@@ -1068,8 +1359,8 @@ mod tests {
             },
             0xBEEF,
         );
-        let client = Session::client(config(), TestAead, TestKeyExchange::new(1));
-        let server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let client = client_session(1);
+        let server = server_session(2);
         (loopback, client, server)
     }
 
@@ -1175,13 +1466,16 @@ mod tests {
     /// advance the handshake, in either direction.
     #[test]
     fn forged_handshake_keys_never_advance_the_handshake() {
+        use crate::auth::SESSION_KEY_LABEL;
         use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange, PUBLIC_KEY_LEN};
 
         fn hello_with_key(public: &[u8]) -> Vec<u8> {
             let mut w = Writer::new();
             w.write_u8(KIND_HELLO);
             w.write_u16(PROTOCOL_VERSION);
-            w.write_raw(&[0x11; 16]);
+            w.write_u8(AUTH_SUITE_ED25519_PINNED);
+            w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
+            w.write_raw(&[0x11; HANDSHAKE_NONCE_LEN]);
             w.write_varint(public.len() as u32);
             w.write_raw(public);
             w.into_inner()
@@ -1190,16 +1484,21 @@ mod tests {
         fn welcome_with_key(session_id: u32, public: &[u8]) -> Vec<u8> {
             let mut w = Writer::new();
             w.write_u8(KIND_WELCOME);
+            w.write_u16(PROTOCOL_VERSION);
+            w.write_u8(AUTH_SUITE_ED25519_PINNED);
+            w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
             w.write_u32(session_id);
-            w.write_raw(&[0x22; 16]);
+            w.write_raw(&[0x22; HANDSHAKE_NONCE_LEN]);
             w.write_varint(public.len() as u32);
             w.write_raw(public);
+            w.write_raw(&[0x33; 32]);
+            w.write_raw(&[0x44; 64]);
             w.into_inner()
         }
 
         let aead = ChaCha20Poly1305Aead::new();
         // The key an attacker would get by running HKDF over the empty IKM.
-        assert_eq!(aead.derive_key(&[], b"salt", KEY_LABEL), None);
+        assert_eq!(aead.derive_key(&[], b"salt", SESSION_KEY_LABEL), None);
 
         let mut one = [0u8; PUBLIC_KEY_LEN];
         one[0] = 1;
@@ -1214,14 +1513,15 @@ mod tests {
 
         for key in keys {
             // Server: a forged HELLO must not produce a WELCOME or a key.
-            let mut server = Session::server(
+            let mut server = Session::server_with_identity(
                 config(),
                 ChaCha20Poly1305Aead::new(),
                 X25519KeyExchange::new(),
+                identity(2),
             );
             let outputs = server.receive(&hello_with_key(key), 1.0);
             assert!(
-                outputs.is_empty(),
+                !outputs.iter().any(|output| matches!(output, SessionOutput::Send(_))),
                 "forged HELLO with a {}-byte key produced {outputs:?}",
                 key.len()
             );
@@ -1235,19 +1535,20 @@ mod tests {
             assert!(!server.is_established());
 
             // Client: a forged WELCOME must not produce a CONFIRM or a key.
-            let mut client = Session::client(
+            let mut client = Session::client_with_trust(
                 config(),
                 ChaCha20Poly1305Aead::new(),
                 X25519KeyExchange::new(),
+                TrustPolicy::Ephemeral,
+                identity(3),
             );
             assert_eq!(client.start(1.0).len(), 1);
             let outputs = client.receive(&welcome_with_key(7, key), 1.1);
             assert!(
-                outputs.is_empty(),
+                !outputs.iter().any(|output| matches!(output, SessionOutput::Send(_))),
                 "forged WELCOME with a {}-byte key produced {outputs:?}",
                 key.len()
             );
-            assert_eq!(client.state, State::HelloSent);
             assert!(client.key.is_empty());
             assert_eq!(client.session_id(), None);
             assert!(!client.is_established());
@@ -1354,9 +1655,9 @@ mod tests {
 
     #[test]
     fn session_table_routes_multiple_clients() {
-        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
+        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
         let mut clients: Vec<Session<TestAead, TestKeyExchange>> = (0..2)
-            .map(|i| Session::client(config(), TestAead, TestKeyExchange::new(10 + i)))
+            .map(|i| client_session(10 + i))
             .collect();
         let now = 0.0;
         let mut ids = Vec::new();
@@ -1405,11 +1706,11 @@ mod tests {
     #[test]
     fn session_table_never_exceeds_its_capacity() {
         let mut table =
-            SessionTable::with_capacity(config(), TestAead, TestKeyExchange::new(7), 4);
+            SessionTable::with_capacity_and_identity(config(), TestAead, TestKeyExchange::new(7), 4, identity(2));
         assert_eq!(table.max_sessions(), 4);
         let now = 0.0;
         for seed in 0..32u8 {
-            let mut client = Session::client(config(), TestAead, TestKeyExchange::new(seed));
+            let mut client = client_session(seed);
             let hello = client.start(now).pop().unwrap();
             table.handle(&hello, now);
             assert!(table.len() <= 4, "table grew past its cap");
@@ -1419,9 +1720,9 @@ mod tests {
 
     #[test]
     fn duplicate_session_id_does_not_replace_the_established_session() {
-        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
+        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
         let now = 0.0;
-        let mut first = Session::client(config(), TestAead, TestKeyExchange::new(10));
+        let mut first = client_session(10);
         let hello = first.start(now).pop().unwrap();
         let (id, welcome) = first_send(table.handle(&hello, now)).expect("welcome");
         let confirm = first
@@ -1436,7 +1737,7 @@ mod tests {
         assert!(table.is_established(id));
 
         // Same key material derives the same session id.
-        let mut second = Session::client(config(), TestAead, TestKeyExchange::new(10));
+        let mut second = client_session(10);
         let hello = second.start(now).pop().unwrap();
         assert!(
             table.handle(&hello, now).is_empty(),
@@ -1468,8 +1769,8 @@ mod tests {
             ReliableChannelConfig::default(),
         );
 
-        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
-        let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let mut client = client_session(1);
+        let mut server = server_session(2);
         let mut now = 0.0;
         for message in client.start(now) {
             client_link.queue(message).unwrap();
@@ -1630,8 +1931,8 @@ mod tests {
         Session<TestAead, TestKeyExchange>,
         Vec<u8>,
     ) {
-        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
-        let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let mut client = client_session(1);
+        let mut server = server_session(2);
         let hello = client.start(0.0).pop().unwrap();
         let welcome = server
             .receive(&hello, 0.0)
@@ -1713,8 +2014,8 @@ mod tests {
 
     #[test]
     fn hello_and_welcome_with_trailing_bytes_are_rejected() {
-        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
-        let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let mut client = client_session(1);
+        let mut server = server_session(2);
         let hello = client.start(0.0).pop().unwrap();
 
         let mut padded = hello.clone();
@@ -1816,7 +2117,7 @@ mod tests {
     fn session_table_close_at_exhaustion_evicts_the_session() {
         let (_loopback, _client, server, now) = establish();
         let id = server.session_id().unwrap();
-        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
+        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
         table.sessions.insert(id, server);
         table.sessions.get_mut(&id).unwrap().send_sequence = u32::MAX;
         assert!(table.close(id, now).is_none());
@@ -1840,17 +2141,20 @@ mod tests {
             let mut w = Writer::new();
             w.write_u8(KIND_HELLO);
             w.write_u16(PROTOCOL_VERSION);
-            w.write_raw(&[nonce; 16]);
+            w.write_u8(AUTH_SUITE_ED25519_PINNED);
+            w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
+            w.write_raw(&[nonce; HANDSHAKE_NONCE_LEN]);
             w.write_varint(public.len() as u32);
             w.write_raw(public);
             w.into_inner()
         }
 
-        let mut table = SessionTable::with_capacity(
+        let mut table = SessionTable::with_capacity_and_identity(
             config(),
             ChaCha20Poly1305Aead::new(),
             X25519KeyExchange::new(),
             4,
+            identity(2),
         );
         for i in 0..1000u32 {
             let outputs = table.handle(&hello((i % 251) as u8, &LOW_ORDER_POINT), 0.0);
@@ -1860,10 +2164,12 @@ mod tests {
         assert!(table.tick(1000.0).is_empty());
 
         // A legitimate client still connects after the flood.
-        let mut client = Session::client(
+        let mut client = Session::client_with_trust(
             config(),
             ChaCha20Poly1305Aead::new(),
             X25519KeyExchange::new(),
+            TrustPolicy::Ephemeral,
+            identity(3),
         );
         let hello = client.start(0.0).pop().unwrap();
         let (id, welcome) = first_send(table.handle(&hello, 0.0))
@@ -1886,18 +2192,24 @@ mod tests {
     fn idle_half_open_sessions_time_out() {
         use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
 
-        let mut server = Session::server(
+        let mut server = Session::server_with_identity(
             config(),
             ChaCha20Poly1305Aead::new(),
             X25519KeyExchange::new(),
+            identity(2),
         );
         let mut w = Writer::new();
         w.write_u8(KIND_HELLO);
         w.write_u16(PROTOCOL_VERSION);
-        w.write_raw(&[7; 16]);
+        w.write_u8(AUTH_SUITE_ED25519_PINNED);
+        w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
+        w.write_raw(&[7; HANDSHAKE_NONCE_LEN]);
         w.write_varint(LOW_ORDER_POINT.len() as u32);
         w.write_raw(&LOW_ORDER_POINT);
-        assert!(server.receive(&w.into_inner(), 0.0).is_empty());
+        let outputs = server.receive(&w.into_inner(), 0.0);
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
         assert_eq!(server.state, State::Idle);
 
         assert!(server.tick(1.0).is_empty(), "not timed out yet");
@@ -1909,7 +2221,7 @@ mod tests {
 
     #[test]
     fn close_from_a_pre_established_state_closes_locally() {
-        let mut idle = Session::client(config(), TestAead, TestKeyExchange::new(1));
+        let mut idle = client_session(1);
         assert!(idle.close(0.0).is_none());
         assert!(idle.is_closed());
         assert!(idle.close(0.0).is_none(), "closing twice is a no-op");
@@ -1922,8 +2234,8 @@ mod tests {
 
     #[test]
     fn session_table_close_evicts_a_half_open_session() {
-        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
-        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(10));
+        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        let mut client = client_session(10);
         let hello = client.start(0.0).pop().unwrap();
         let (id, _welcome) = first_send(table.handle(&hello, 0.0)).expect("welcome");
         assert_eq!(table.len(), 1);
@@ -1957,5 +2269,535 @@ mod tests {
         client.send_sequence = u32::MAX;
         assert!(client.rekey(now).is_none());
         assert!(client.is_closed());
+    }
+
+    // -- v2 authentication tests -------------------------------------------
+
+    /// Identity that claims one public key but signs with another: the
+    /// WELCOME looks well-formed yet the signature cannot verify.
+    struct WrongSigner {
+        claimed: TestIdentity,
+        signer: TestIdentity,
+    }
+
+    impl Identity for WrongSigner {
+        fn public_key(&self) -> [u8; 32] {
+            self.claimed.public_key()
+        }
+
+        fn sign(&self, message: &[u8]) -> Option<[u8; 64]> {
+            self.signer.sign(message)
+        }
+
+        fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+            self.claimed.verify(public_key, message, signature)
+        }
+    }
+
+    fn sent(outputs: Vec<SessionOutput>) -> Option<Vec<u8>> {
+        outputs.into_iter().find_map(|output| match output {
+            SessionOutput::Send(message) => Some(message),
+            _ => None,
+        })
+    }
+
+    fn identity_pk(seed: u8) -> [u8; 32] {
+        TestIdentity::new(seed).public_key_bytes()
+    }
+
+    fn hello_message(nonce: &[u8; HANDSHAKE_NONCE_LEN], public: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_u8(AUTH_SUITE_ED25519_PINNED);
+        w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
+        w.write_raw(nonce);
+        w.write_varint(public.len() as u32);
+        w.write_raw(public);
+        w.into_inner()
+    }
+
+    fn welcome_for(
+        client: &mut Session<TestAead, TestKeyExchange>,
+        server: &mut Session<TestAead, TestKeyExchange>,
+        now: f64,
+    ) -> Vec<u8> {
+        let hello = client.start(now).pop().expect("hello");
+        sent(server.receive(&hello, now)).expect("welcome")
+    }
+
+    fn pinned_client(server_seed: u8) -> Session<TestAead, TestKeyExchange> {
+        Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Pinned(identity_pk(server_seed)),
+            identity(100),
+        )
+    }
+
+    #[test]
+    fn pinned_identity_handshake_establishes_and_roundtrips() {
+        let mut client = pinned_client(2);
+        let mut server = server_session(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).expect("welcome");
+        let confirm = sent(client.receive(&welcome, 0.1)).expect("confirm");
+        let outputs = server.receive(&confirm, 0.2);
+        assert!(outputs.contains(&SessionOutput::Established));
+        let ack = sent(outputs).expect("ack");
+        assert!(client
+            .receive(&ack, 0.3)
+            .contains(&SessionOutput::Established));
+        assert_eq!(client.session_id(), server.session_id());
+
+        let sealed = client.seal(b"pinned data", 0.4).unwrap();
+        assert!(server
+            .receive(&sealed, 0.5)
+            .contains(&SessionOutput::Payload(b"pinned data".to_vec())));
+    }
+
+    #[test]
+    fn welcome_signed_by_the_wrong_key_is_rejected() {
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::default(),
+            identity(100),
+        );
+        let mut server = Session::server_with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(2),
+            Arc::new(WrongSigner {
+                claimed: TestIdentity::new(2),
+                signer: TestIdentity::new(99),
+            }),
+        );
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).expect("welcome");
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::BadServerSignature)));
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, SessionOutput::Send(_))),
+            "no CONFIRM after a bad signature"
+        );
+        assert!(!client.is_established());
+        // TOFU must not remember a key whose signature did not verify.
+        match client.trust.as_ref().unwrap() {
+            TrustPolicy::Tofu(store) => assert_eq!(store.trusted(), None),
+            other => panic!("unexpected trust: {other:?}"),
+        }
+
+        // The real server never receives a CONFIRM and times out unestablished.
+        assert!(!server.is_established());
+        assert!(server
+            .tick(config().handshake_timeout + 1.0)
+            .contains(&SessionOutput::TimedOut));
+    }
+
+    /// WELCOME layout with a 32-byte ephemeral key:
+    /// kind(1) version(2) auth(1) cipher(1) session_id(4) nonce(32) len(1)
+    /// e_server(32) identity(32) signature(64).
+    #[test]
+    fn every_welcome_field_is_authenticated() {
+        let cases: [(usize, HandshakeError); 8] = [
+            (1, HandshakeError::UnsupportedVersion), // version
+            (3, HandshakeError::SuiteMismatch),       // auth suite
+            (4, HandshakeError::SuiteMismatch),       // cipher suite
+            (5, HandshakeError::TranscriptMismatch),  // session id
+            (9, HandshakeError::TranscriptMismatch),  // n_server
+            (42, HandshakeError::TranscriptMismatch), // e_server
+            (74, HandshakeError::TranscriptMismatch), // server identity
+            (106, HandshakeError::BadServerSignature), // signature
+        ];
+        for (offset, expected) in cases {
+            let mut client = Session::client_with_trust(
+                config(),
+                TestAead,
+                TestKeyExchange::new(1),
+                TrustPolicy::Ephemeral,
+                identity(100),
+            );
+            let mut server = server_session(2);
+            let mut welcome = welcome_for(&mut client, &mut server, 0.0);
+            welcome[offset] ^= 0x01;
+            let outputs = client.receive(&welcome, 0.1);
+            assert!(
+                !outputs
+                    .iter()
+                    .any(|output| matches!(output, SessionOutput::Send(_))),
+                "tampering at byte {offset} still produced a CONFIRM"
+            );
+            assert!(!client.is_established());
+            assert!(
+                outputs.contains(&SessionOutput::Failed(expected)),
+                "byte {offset}: expected {expected:?}, got {outputs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hello_tampering_makes_the_client_reject_the_welcome() {
+        // HELLO: kind(1) version(2) auth(1) cipher(1) nonce(32) len(1) key(32).
+        for offset in [5usize, 38] {
+            let mut client = client_session(1);
+            let mut server = server_session(2);
+            let mut hello = client.start(0.0).pop().unwrap();
+            hello[offset] ^= 0x01;
+            let welcome = sent(server.receive(&hello, 0.0))
+                .expect("a structurally valid HELLO still gets a WELCOME");
+            let outputs = client.receive(&welcome, 0.1);
+            assert!(
+                outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+                "HELLO byte {offset}: {outputs:?}"
+            );
+            assert!(!outputs
+                .iter()
+                .any(|output| matches!(output, SessionOutput::Send(_))));
+        }
+    }
+
+    #[test]
+    fn cross_session_and_relayed_welcomes_are_rejected() {
+        // A genuine WELCOME is bound to the client ephemeral/nonce it answered.
+        let mut client_a = client_session(1);
+        let mut server_a = server_session(2);
+        let welcome = welcome_for(&mut client_a, &mut server_a, 0.0);
+        let mut client_b = client_session(3);
+        let _hello_b = client_b.start(0.0);
+        let outputs = client_b.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        // A HELLO relayed to a different, pinned server is rejected by the pin.
+        let mut client = pinned_client(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let mut other_server = server_session(3);
+        let welcome = sent(other_server.receive(&hello, 0.0)).expect("welcome");
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+    }
+
+    #[test]
+    fn confirm_bodies_cannot_be_reflected_between_roles() {
+        // A client CONFIRM body resealed as a server ACK must be rejected by
+        // the role label even though the AEAD opens.
+        let (mut client, mut server, _confirm) = partial_handshake();
+        let client_body = confirm_body(&client.transcript, client.session_id, ConfirmRole::Client);
+        let reflected = server.seal_frame(TAG_CONFIRM_ACK, &client_body).unwrap();
+        let outputs = client.receive(&reflected, 1.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!outputs.contains(&SessionOutput::Established));
+
+        // A client cannot ACK itself: an ACK-shaped frame from the client is
+        // not meaningful on the server.
+        let (mut client, mut server, _confirm) = partial_handshake();
+        let server_body = confirm_body(&server.transcript, server.session_id, ConfirmRole::Server);
+        let ack_shaped = client.seal_frame(TAG_CONFIRM_ACK, &server_body).unwrap();
+        let outputs = server.receive(&ack_shaped, 1.0);
+        assert!(!outputs.contains(&SessionOutput::Established));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+    }
+
+    #[test]
+    fn a_forged_session_id_is_rejected_even_with_a_valid_signature() {
+        let mut client = pinned_client(2);
+        let mut server = server_session(2);
+        let mut welcome = welcome_for(&mut client, &mut server, 0.0);
+        // The signature covers T2, not the transmitted id: only the
+        // client-side re-derivation catches this.
+        welcome[5] ^= 0xFF;
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+    }
+
+    #[test]
+    fn test_nonce_is_not_derived_from_the_public_key() {
+        let mut exchange = TestKeyExchange::new(1);
+        let public = exchange.generate();
+        let nonce = exchange.handshake_nonce();
+        // The removed v1 derivation was FNV-1a over the public key.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in &public {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        let mut fnv_nonce = [0u8; 16];
+        fnv_nonce[..8].copy_from_slice(&hash.to_le_bytes());
+        fnv_nonce[8..].copy_from_slice(&hash.rotate_left(32).to_le_bytes());
+        assert_ne!(nonce[..16], fnv_nonce[..]);
+    }
+
+    #[test]
+    fn zero_or_reflected_nonces_are_rejected() {
+        // Zero client nonce.
+        let mut server = server_session(2);
+        let outputs = server.receive(&hello_message(&[0; HANDSHAKE_NONCE_LEN], &[0x11; 32]), 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        // Client nonce equal to the server's (predictable in the test double).
+        let server_nonce = TestKeyExchange::new(2).handshake_nonce();
+        let mut server = server_session(2);
+        let outputs = server.receive(&hello_message(&server_nonce, &[0x11; 32]), 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        // Zero and reflected server nonces.
+        for zero in [true, false] {
+            let mut client = pinned_client(2);
+            let mut server = server_session(2);
+            let hello = client.start(0.0).pop().unwrap();
+            let mut welcome = sent(server.receive(&hello, 0.0)).expect("welcome");
+            let bad = if zero {
+                [0u8; HANDSHAKE_NONCE_LEN]
+            } else {
+                client.local_nonce
+            };
+            welcome[9..41].copy_from_slice(&bad);
+            let outputs = client.receive(&welcome, 0.1);
+            assert!(
+                outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+                "nonce {bad:?} was not rejected: {outputs:?}"
+            );
+            assert!(!outputs
+                .iter()
+                .any(|output| matches!(output, SessionOutput::Send(_))));
+        }
+    }
+
+    #[test]
+    fn confirm_and_ack_body_mismatches_abort() {
+        // Valid AEAD, wrong CONFIRM body.
+        let (mut client, mut server, _confirm) = partial_handshake();
+        let mut bad_body =
+            confirm_body(&client.transcript, client.session_id, ConfirmRole::Client);
+        bad_body[0] ^= 1;
+        let bad_confirm = client.seal_frame(TAG_CONFIRM, &bad_body).unwrap();
+        let outputs = server.receive(&bad_confirm, 1.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!outputs.contains(&SessionOutput::Established));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        // Symmetric: wrong ACK body on the client.
+        let (mut client, mut server, confirm) = partial_handshake();
+        let outputs = server.receive(&confirm, 1.0);
+        assert!(outputs.contains(&SessionOutput::Established));
+        let mut bad_body =
+            confirm_body(&server.transcript, server.session_id, ConfirmRole::Server);
+        bad_body[0] ^= 1;
+        let bad_ack = server.seal_frame(TAG_CONFIRM_ACK, &bad_body).unwrap();
+        let outputs = client.receive(&bad_ack, 1.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!outputs.contains(&SessionOutput::Established));
+    }
+
+    #[test]
+    fn version_one_and_suite_downgrades_are_rejected() {
+        // v1 HELLO: the v2 server sends nothing.
+        let mut server = server_session(2);
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(1);
+        w.write_raw(&[0x11; 16]);
+        w.write_varint(32);
+        w.write_raw(&[0x22; 32]);
+        let outputs = server.receive(&w.into_inner(), 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::UnsupportedVersion)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+        assert_eq!(server.session_id(), None);
+
+        // v1-shaped WELCOME: the v2 client aborts without a CONFIRM.
+        let mut client = client_session(1);
+        assert_eq!(client.start(0.0).len(), 1);
+        let mut w = Writer::new();
+        w.write_u8(KIND_WELCOME);
+        w.write_u32(7); // read back as version 7
+        w.write_raw(&[0x22; 16]);
+        w.write_varint(32);
+        w.write_raw(&[0x33; 32]);
+        let outputs = client.receive(&w.into_inner(), 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::UnsupportedVersion)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        // A suite flip in HELLO is rejected, never negotiated down.
+        let mut client = client_session(1);
+        let mut server = server_session(2);
+        let mut hello = client.start(0.0).pop().unwrap();
+        hello[3] = 0xFF;
+        let outputs = server.receive(&hello, 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::SuiteMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+    }
+
+    #[test]
+    fn truncated_welcome_fields_are_rejected() {
+        // One byte short: the signature no longer fits.
+        let mut client = client_session(1);
+        let mut server = server_session(2);
+        let welcome = welcome_for(&mut client, &mut server, 0.0);
+        let outputs = client.receive(&welcome[..welcome.len() - 1], 0.1);
+        assert!(
+            outputs.is_empty(),
+            "malformed WELCOME must be dropped: {outputs:?}"
+        );
+        assert!(!client.is_established());
+        assert!(client.key.is_empty());
+
+        // A one-byte-short identity key shifts the signature and is rejected.
+        let mut client = client_session(1);
+        let mut server = server_session(2);
+        let welcome = welcome_for(&mut client, &mut server, 0.0);
+        let mut shortened = welcome[..74].to_vec();
+        shortened.extend_from_slice(&welcome[75..]);
+        let outputs = client.receive(&shortened, 0.1);
+        assert!(
+            outputs.is_empty(),
+            "short identity key must be dropped: {outputs:?}"
+        );
+        assert!(!client.is_established());
+    }
+
+    #[test]
+    fn tofu_pins_first_use_and_never_overwrites() {
+        // First connect stores the key.
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::default(),
+            identity(100),
+        );
+        let mut server = server_session(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        let confirm = sent(client.receive(&welcome, 0.1)).unwrap();
+        let outputs = server.receive(&confirm, 0.2);
+        let ack = sent(outputs).unwrap();
+        assert!(client
+            .receive(&ack, 0.3)
+            .contains(&SessionOutput::Established));
+        let store = match client.trust.take().unwrap() {
+            TrustPolicy::Tofu(store) => store,
+            other => panic!("unexpected trust: {other:?}"),
+        };
+        assert_eq!(store.trusted(), Some(identity_pk(2)));
+
+        // Second connect with the same key succeeds.
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Tofu(store.clone()),
+            identity(100),
+        );
+        let mut server = server_session(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        assert!(client
+            .receive(&welcome, 0.1)
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        // A changed key hard-fails and does not overwrite the store.
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Tofu(store.clone()),
+            identity(100),
+        );
+        let mut server = server_session(3);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+        match client.trust.as_ref().unwrap() {
+            TrustPolicy::Tofu(store) => assert_eq!(store.trusted(), Some(identity_pk(2))),
+            other => panic!("unexpected trust: {other:?}"),
+        }
+
+        // An explicit pin accepts only its own key.
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Pinned(identity_pk(3)),
+            identity(100),
+        );
+        let mut server = server_session(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)));
+    }
+
+    #[test]
+    fn sessions_without_identity_or_trust_fail_closed() {
+        // Server without an identity never welcomes.
+        let mut server = Session::server(config(), TestAead, TestKeyExchange::new(2));
+        let mut client = client_session(1);
+        let hello = client.start(0.0).pop().unwrap();
+        let outputs = server.receive(&hello, 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::IdentityRequired)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+        assert!(!server.is_established());
+
+        // Client without a trust policy or verifier never confirms.
+        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(1));
+        let mut server = server_session(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::IdentityRequired)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+        assert!(!client.is_established());
+        assert!(client.seal(b"never", 0.2).is_none());
+    }
+
+    #[test]
+    fn a_pinned_identity_rejects_a_rotated_server_key() {
+        let mut client = pinned_client(2);
+        let mut server = server_session(3);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
     }
 }
