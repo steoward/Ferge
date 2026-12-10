@@ -5,24 +5,19 @@
 //! it independent of the window makes the navigation and option editing fully
 //! testable without a desktop session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use ow_input::action::{Action, ActionBinding, ActionMap, Key, RebindError};
 use ow_platform::NativeWindow;
 
 use crate::ui::{
     Easing, SettingsKind, SettingsPage, SettingsRouter, SettingsRow, SettingsSection, Tween,
 };
 
-/// The engine's pure-std action model, shared verbatim with `ow-input`.
-///
-/// `ferge-prologue` does not depend on `ow-input` (its input path is the
-/// window-driven [`crate::input::InputState`]); including the module keeps one
-/// binding model instead of a diverging copy. `action.rs` only uses `std`, so
-/// it compiles unchanged in either crate.
-#[path = "../../crates/input/src/action.rs"]
-pub mod action;
-
-pub use action::{Action, ActionBinding, ActionMap, Key, RebindError};
+// The binding model is the real `ow-input` crate type (no `#[path]` copy), so
+// the prologue and the engine share one `Action`/`Key`/`ActionMap` and a future
+// `crate::` reference or feature flag in `action.rs` cannot break this crate.
+pub use ow_input::action;
 
 /// Seconds the pause menu takes to fade in or out.
 pub const MENU_FADE_SECONDS: f32 = 0.15;
@@ -55,6 +50,28 @@ pub const REBINDABLE_ACTIONS: [Action; 10] = [
     Action::Aim,
     Action::Reload,
 ];
+
+/// Keys the prologue hard-codes outside the binding map.
+///
+/// `F` is `enter_exit` in [`crate::input::InputState`], and Tab/Enter drive
+/// the pause menu itself; Escape is the capture cancel key. Capture refuses
+/// these so a rebind can never double-trigger one of those actions. The
+/// default Interact key `E` is also a menu confirm key, but it is a normal
+/// binding and stays capturable.
+pub const RESERVED_KEYS: &[(Key, &str)] = &[
+    (Key::Escape, "PAUSE MENU"),
+    (Key::F, "ENTER/EXIT"),
+    (Key::Tab, "SETTINGS PAGES"),
+    (Key::Enter, "MENU CONFIRM"),
+];
+
+/// Why `key` cannot be bound in the prologue, if it is reserved.
+fn reserved_label(key: Key) -> Option<&'static str> {
+    RESERVED_KEYS
+        .iter()
+        .find(|(reserved, _)| *reserved == key)
+        .map(|(_, label)| *label)
+}
 
 /// Builds the default action map from [`DEFAULT_BINDINGS`].
 pub fn default_action_map() -> ActionMap {
@@ -127,7 +144,10 @@ pub enum BindingMessage {
     Cancelled,
     Bound { action: Action, key: Key },
     Conflict { key: Key, action: Action },
+    Reserved { key: Key, purpose: &'static str },
     DefaultsRestored,
+    /// The persisted overrides had entries the prologue could not use.
+    LoadWarning,
 }
 
 impl BindingMessage {
@@ -140,8 +160,69 @@ impl BindingMessage {
             BindingMessage::Conflict { key, action } => {
                 format!("{} IS USED BY {}", key.display_name(), action.display_name())
             }
+            BindingMessage::Reserved { key, purpose } => {
+                format!("{} IS RESERVED FOR {}", key.display_name(), purpose)
+            }
             BindingMessage::DefaultsRestored => "DEFAULTS RESTORED".to_string(),
+            BindingMessage::LoadWarning => "SOME SAVED BINDINGS WERE IGNORED".to_string(),
         }
+    }
+}
+
+/// Problems found while loading persisted bindings.
+///
+/// Every entry is kept in the settings file by [`PauseMenu::merge_binding_overrides`]
+/// unless the player later rebinds that action, so a newer build's entries are
+/// never silently erased by an unrelated save.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BindingLoadReport {
+    /// Action names the input vocabulary does not know.
+    pub unknown_actions: Vec<String>,
+    /// Key names the input vocabulary does not know.
+    pub unknown_keys: Vec<String>,
+    /// Overrides refused because another prologue action already owns the key.
+    pub conflicts: Vec<(String, Key, Action)>,
+    /// Overrides refused because the key is reserved outside the binding map.
+    pub reserved: Vec<(String, Key)>,
+    /// Overrides refused because the key has no prologue input path (gamepad).
+    pub unsupported_devices: Vec<(String, Key)>,
+}
+
+impl BindingLoadReport {
+    pub fn is_empty(&self) -> bool {
+        self.unknown_actions.is_empty()
+            && self.unknown_keys.is_empty()
+            && self.conflicts.is_empty()
+            && self.reserved.is_empty()
+            && self.unsupported_devices.is_empty()
+    }
+
+    /// One-line human readable summary, or `None` when everything loaded.
+    pub fn summary(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !self.unknown_actions.is_empty() {
+            parts.push(format!("unknown actions: {}", self.unknown_actions.join(", ")));
+        }
+        if !self.unknown_keys.is_empty() {
+            parts.push(format!("unknown keys: {}", self.unknown_keys.join(", ")));
+        }
+        for (action, key, other) in &self.conflicts {
+            parts.push(format!(
+                "{action}={} refused: used by {}",
+                key.name(),
+                other.name()
+            ));
+        }
+        for (action, key) in &self.reserved {
+            parts.push(format!("{action}={} refused: reserved", key.name()));
+        }
+        for (action, key) in &self.unsupported_devices {
+            parts.push(format!("{action}={} refused: no prologue input", key.name()));
+        }
+        Some(parts.join("; "))
     }
 }
 
@@ -250,15 +331,26 @@ impl MenuKeys {
                 }
             }
         }
+        Self::from_held(held)
+    }
+
+    /// Derives every discrete field from one held-key snapshot.
+    ///
+    /// Reading the navigation keys with separate `is_key_down` calls let the
+    /// held mask and the edges disagree within one frame (Enter could start a
+    /// capture without its bit being in `held`). One snapshot makes the
+    /// struct internally consistent by construction.
+    fn from_held(held: u128) -> Self {
+        let is_held = |key: Key| held & (1u128 << key.key_code()) != 0;
         Self {
-            esc: window.is_key_down(0x1B),
-            up: window.is_key_down(0x26) || window.is_w_down(),
-            down: window.is_key_down(0x28) || window.is_s_down(),
-            left: window.is_key_down(0x25) || window.is_a_down(),
-            right: window.is_key_down(0x27) || window.is_d_down(),
-            enter: window.is_key_down(0x0D) || window.is_key_down(0x45),
-            tab: window.is_key_down(0x09),
-            shift: window.is_key_down(0x10),
+            esc: is_held(Key::Escape),
+            up: is_held(Key::ArrowUp) || is_held(Key::W),
+            down: is_held(Key::ArrowDown) || is_held(Key::S),
+            left: is_held(Key::ArrowLeft) || is_held(Key::A),
+            right: is_held(Key::ArrowRight) || is_held(Key::D),
+            enter: is_held(Key::Enter) || is_held(Key::E),
+            tab: is_held(Key::Tab),
+            shift: is_held(Key::ShiftLeft) || is_held(Key::ShiftRight),
             held,
         }
     }
@@ -284,6 +376,14 @@ pub struct PauseMenu {
     binding_message: Option<BindingMessage>,
     /// Previous held state of the edge-triggered bound actions.
     binding_edges: BindingEdges,
+    /// Actions changed through the UI since the last merge into settings.
+    binding_touched: BTreeSet<String>,
+    /// RESET DEFAULTS was confirmed; persisted entries for known actions go.
+    bindings_reset: bool,
+    /// Problems found by the last [`PauseMenu::load_bindings`].
+    binding_load_report: BindingLoadReport,
+    /// RESET DEFAULTS waits for a second Enter.
+    reset_armed: bool,
     prev: MenuKeys,
     dirty: bool,
     fade: Tween,
@@ -314,6 +414,7 @@ pub struct MenuFingerprint {
     binding_action: usize,
     capturing: bool,
     binding_message: Option<BindingMessage>,
+    reset_armed: bool,
     restart_enabled: bool,
 }
 
@@ -335,6 +436,10 @@ impl PauseMenu {
             capturing: false,
             binding_message: None,
             binding_edges: BindingEdges::default(),
+            binding_touched: BTreeSet::new(),
+            bindings_reset: false,
+            binding_load_report: BindingLoadReport::default(),
+            reset_armed: false,
             prev: MenuKeys::default(),
             dirty: false,
             fade: Tween::new(0.0, 0.0, 0.0, Easing::Smoothstep),
@@ -376,6 +481,7 @@ impl PauseMenu {
         self.settings_page = AUDIO_PAGE;
         self.settings_selected = 0;
         self.capturing = false;
+        self.reset_armed = false;
         self.binding_message = None;
     }
 
@@ -468,7 +574,11 @@ impl PauseMenu {
                             },
                             SettingsRow {
                                 label: "RESET DEFAULTS".to_string(),
-                                value: String::new(),
+                                value: if self.reset_armed {
+                                    "PRESS ENTER AGAIN".to_string()
+                                } else {
+                                    String::new()
+                                },
                                 kind: SettingsKind::Action,
                             },
                         ],
@@ -564,6 +674,7 @@ impl PauseMenu {
             binding_action: self.binding_action,
             capturing: self.capturing,
             binding_message: self.binding_message,
+            reset_armed: self.reset_armed,
             restart_enabled,
         }
     }
@@ -587,15 +698,30 @@ impl PauseMenu {
         self.prev = keys;
 
         // Capture mode swallows every key: Escape cancels, anything else is
-        // the new binding. Navigation resumes on the next frame.
+        // the new binding. Navigation resumes on the next frame. A capture can
+        // never outlive its menu: a closed menu drops it instead of consuming
+        // keys invisibly (the menu's `open` field is public).
         if self.capturing {
-            if esc {
+            if !self.open {
                 self.capturing = false;
-                self.binding_message = Some(BindingMessage::Cancelled);
-            } else if let Some(key) = first_pressed_key(pressed) {
-                self.finish_capture(key);
+            } else {
+                if esc {
+                    self.capturing = false;
+                    self.binding_message = Some(BindingMessage::Cancelled);
+                } else if let Some(key) = first_pressed_key(pressed) {
+                    self.finish_capture(key);
+                }
+                return MenuAction::None;
             }
-            return MenuAction::None;
+        }
+
+        // RESET DEFAULTS is armed by the first Enter and only fires on the
+        // second; any other key press disarms it. Both the held-mask diff and
+        // the discrete navigation edges count, since synthetic key frames
+        // (menu callers, tests) may set one without the other.
+        let any_press = pressed != 0 || esc || up || down || left || right || tab || enter;
+        if self.reset_armed && any_press && !enter {
+            self.reset_armed = false;
         }
 
         if esc {
@@ -741,10 +867,18 @@ impl PauseMenu {
             }
             MenuItem::ResetBindings => {
                 if enter {
-                    self.bindings = default_action_map();
-                    self.binding_edges = BindingEdges::default();
-                    self.binding_message = Some(BindingMessage::DefaultsRestored);
-                    self.dirty = true;
+                    if self.reset_armed {
+                        self.reset_armed = false;
+                        self.bindings = default_action_map();
+                        self.binding_load_report = BindingLoadReport::default();
+                        self.binding_touched.clear();
+                        self.bindings_reset = true;
+                        self.arm_edges_from_held();
+                        self.binding_message = Some(BindingMessage::DefaultsRestored);
+                        self.dirty = true;
+                    } else {
+                        self.reset_armed = true;
+                    }
                 }
             }
         }
@@ -758,23 +892,129 @@ impl PauseMenu {
 
     /// Replaces the binding map with the defaults plus persisted overrides.
     ///
-    /// Unknown action or key names are ignored by the action map, so a file
-    /// from a newer build still loads its known entries.
+    /// Entries are applied one at a time in name order. Unknown names are
+    /// reported and skipped; a hand-edited INI cannot silently put two
+    /// prologue actions on one key (the first action keeps the key, the later
+    /// override is refused and reported); reserved keys and gamepad keys (no
+    /// prologue input path) are refused so an entry can never silently unbind
+    /// an action. The report is available through
+    /// [`PauseMenu::binding_load_report`] and summarized on the BINDINGS row.
     pub fn load_bindings(&mut self, overrides: &BTreeMap<String, String>) {
         self.bindings = default_action_map();
-        self.bindings.apply_overrides(
-            overrides
-                .iter()
-                .map(|(action, key)| (action.as_str(), key.as_str())),
-        );
+        self.binding_touched.clear();
+        self.bindings_reset = false;
+        self.reset_armed = false;
+        self.binding_load_report = BindingLoadReport::default();
+
+        // Actions outside the prologue's rebindable set are loaded last: they
+        // are never resolved by the prologue input path, so letting them share
+        // a key must not refuse a legitimate prologue override.
+        let mut unmanaged: Vec<(&str, &str)> = Vec::new();
+        for (action_name, key_name) in overrides {
+            let action = Action::from_name(action_name);
+            let key = Key::from_name(key_name);
+            let (Some(action), Some(key)) = (action, key) else {
+                if action.is_none() {
+                    self.binding_load_report
+                        .unknown_actions
+                        .push(action_name.clone());
+                }
+                if key.is_none() {
+                    self.binding_load_report
+                        .unknown_keys
+                        .push(key_name.clone());
+                }
+                continue;
+            };
+            if reserved_label(key).is_some() {
+                self.binding_load_report
+                    .reserved
+                    .push((action_name.clone(), key));
+                continue;
+            }
+            if key_vkey(key).is_none() {
+                self.binding_load_report
+                    .unsupported_devices
+                    .push((action_name.clone(), key));
+                continue;
+            }
+            if !REBINDABLE_ACTIONS.contains(&action) {
+                unmanaged.push((action_name.as_str(), key_name.as_str()));
+                continue;
+            }
+            if let Some(other) = self.bindings.conflicting_action(key, action) {
+                self.binding_load_report
+                    .conflicts
+                    .push((action_name.clone(), key, other));
+                continue;
+            }
+            // The conflict was checked above, so this cannot fail.
+            let _ = self.bindings.rebind_action(action, key);
+        }
+        if !unmanaged.is_empty() {
+            self.bindings.apply_overrides(unmanaged);
+        }
+
+        let by_name_and_key = |a: &(String, Key), b: &(String, Key)| {
+            (a.0.as_str(), a.1.key_code()).cmp(&(b.0.as_str(), b.1.key_code()))
+        };
+        self.binding_load_report.unknown_actions.sort();
+        self.binding_load_report.unknown_actions.dedup();
+        self.binding_load_report.unknown_keys.sort();
+        self.binding_load_report.unknown_keys.dedup();
+        self.binding_load_report.conflicts.sort_by(|a, b| {
+            (a.0.as_str(), a.1.key_code(), a.2.name())
+                .cmp(&(b.0.as_str(), b.1.key_code(), b.2.name()))
+        });
+        self.binding_load_report.conflicts.dedup();
+        self.binding_load_report.reserved.sort_by(by_name_and_key);
+        self.binding_load_report.reserved.dedup();
+        self.binding_load_report.unsupported_devices.sort_by(by_name_and_key);
+        self.binding_load_report.unsupported_devices.dedup();
+
+        self.binding_message = if self.binding_load_report.is_empty() {
+            None
+        } else {
+            Some(BindingMessage::LoadWarning)
+        };
         self.binding_edges = BindingEdges::default();
         self.capturing = false;
-        self.binding_message = None;
+    }
+
+    /// Problems found by the last [`PauseMenu::load_bindings`].
+    pub fn binding_load_report(&self) -> &BindingLoadReport {
+        &self.binding_load_report
     }
 
     /// Minimal binding overrides relative to the defaults, sorted by action.
+    ///
+    /// The persisted format stores one key per action, so a multi-key action
+    /// is represented by its first key (see
+    /// [`ActionMap::binding_overrides`]).
     pub fn binding_overrides(&self) -> Vec<(String, String)> {
         self.bindings.binding_overrides(&default_action_map())
+    }
+
+    /// Folds the live binding state into persisted overrides without dropping
+    /// entries the live map does not manage.
+    ///
+    /// Only actions the player actually rebound (or every known action after a
+    /// confirmed RESET) are replaced; unknown action names, unknown key names,
+    /// gamepad entries and other forward-compatible lines survive an unrelated
+    /// save such as a volume change.
+    pub fn merge_binding_overrides(&mut self, persisted: &mut BTreeMap<String, String>) {
+        if self.bindings_reset {
+            persisted.retain(|action, _| Action::from_name(action).is_none());
+        } else {
+            for action in &self.binding_touched {
+                persisted.remove(action);
+            }
+        }
+        for (action, key) in self.binding_overrides() {
+            persisted.insert(action, key);
+        }
+        self.binding_touched.clear();
+        self.bindings_reset = false;
     }
 
     /// Action currently shown on the BINDINGS row.
@@ -782,13 +1022,36 @@ impl PauseMenu {
         REBINDABLE_ACTIONS[self.binding_action.min(REBINDABLE_ACTIONS.len() - 1)]
     }
 
+    /// Whether the next key press is being captured.
+    pub fn is_capturing(&self) -> bool {
+        self.capturing
+    }
+
     /// Applies a captured key to the selected action and records the outcome.
+    ///
+    /// Re-capturing a key the action already owns keeps every other key: the
+    /// most common capture is pressing the key that is already bound, and it
+    /// must not silently collapse Move Forward's `W`+`Arrow Up` to one key.
+    /// A genuinely new key replaces the action's key set; the persisted format
+    /// stores one key per action, so that limit is shown in the message.
     fn finish_capture(&mut self, key: Key) {
         let action = self.selected_binding_action();
+        if let Some(purpose) = reserved_label(key) {
+            self.binding_message = Some(BindingMessage::Reserved { key, purpose });
+            self.capturing = false;
+            return;
+        }
+        if self.bindings.is_bound(action, key) {
+            self.binding_message = Some(BindingMessage::Bound { action, key });
+            self.arm_edges_from_held();
+            self.capturing = false;
+            return;
+        }
         match self.bindings.rebind_action(action, key) {
             Ok(()) => {
                 self.binding_message = Some(BindingMessage::Bound { action, key });
-                self.binding_edges = BindingEdges::default();
+                self.binding_touched.insert(action.name());
+                self.arm_edges_from_held();
                 self.dirty = true;
             }
             Err(RebindError::Conflict { action: other }) => {
@@ -796,6 +1059,37 @@ impl PauseMenu {
             }
         }
         self.capturing = false;
+    }
+
+    /// Seeds the edge-trigger state from the keys already held this frame, so
+    /// finishing a capture (or resetting/loading bindings) cannot manufacture
+    /// a press of Jump/Interact/Reload on the frame the mission resumes.
+    fn arm_edges_from_held(&mut self) {
+        let edge = |action: Action| {
+            self.bindings
+                .keys_for_action(action)
+                .into_iter()
+                .any(|key| self.prev.held & (1u128 << key.key_code()) != 0)
+        };
+        let edges = BindingEdges {
+            jump: edge(Action::Jump),
+            interact: edge(Action::Interact),
+            reload: edge(Action::Reload),
+        };
+        self.binding_edges = edges;
+    }
+
+    /// Every effective key of `action`, joined for display.
+    fn keys_display(&self, action: Action) -> String {
+        let keys = self.bindings.keys_for_action(action);
+        if keys.is_empty() {
+            "UNBOUND".to_string()
+        } else {
+            keys.iter()
+                .map(|key| key.display_name())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        }
     }
 
     /// Right-hand text of the BINDINGS row.
@@ -806,20 +1100,16 @@ impl PauseMenu {
                 self.selected_binding_action().display_name()
             );
         }
+        // A successful capture shows the resulting key set, not just the key
+        // that was pressed (which may have been added to a multi-key action).
+        if let Some(BindingMessage::Bound { action, .. }) = self.binding_message {
+            return format!("{}: {}", action.display_name(), self.keys_display(action));
+        }
         if let Some(message) = self.binding_message {
             return message.text();
         }
         let action = self.selected_binding_action();
-        let keys = self.bindings.keys_for_action(action);
-        let keys = if keys.is_empty() {
-            "UNBOUND".to_string()
-        } else {
-            keys.iter()
-                .map(|key| key.display_name())
-                .collect::<Vec<_>>()
-                .join(" / ")
-        };
-        format!("{}: {}", action.display_name(), keys)
+        format!("{}: {}", action.display_name(), self.keys_display(action))
     }
 
     /// Digital input resolved through the live binding map.
@@ -1560,12 +1850,50 @@ mod tests {
         menu.handle(keys(false, false, true, false, false, false)); // RESET DEFAULTS
         menu.handle(MenuKeys::default());
         menu.handle(keys(false, false, false, false, false, true));
+        assert!(menu.reset_armed, "the first Enter only arms the reset");
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::J],
+            "nothing is restored before confirmation"
+        );
+        assert!(!menu.take_dirty(), "arming must not persist");
+
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true));
         assert_eq!(
             menu.bindings().keys_for_action(Action::MoveForward),
             vec![Key::W, Key::ArrowUp]
         );
         assert_eq!(menu.binding_message, Some(BindingMessage::DefaultsRestored));
         assert!(menu.take_dirty());
+    }
+
+    #[test]
+    fn reset_confirmation_is_disarmed_by_another_key() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true)); // start capture
+        menu.handle(MenuKeys::default());
+        press(&mut menu, Key::J);
+        menu.take_dirty();
+
+        menu.handle(keys(false, false, true, false, false, false)); // RESET DEFAULTS
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true)); // arm
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, true, false, false, false, false)); // Up
+        assert!(!menu.reset_armed);
+        menu.handle(MenuKeys::default());
+
+        // A later Enter on the row only arms again instead of resetting.
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true));
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::J]
+        );
     }
 
     #[test]
@@ -1637,5 +1965,246 @@ mod tests {
         let input = menu.resolve_input(|key| held.contains(&key));
         assert!(input.jump);
         assert_eq!(input.forward, 1.0);
+    }
+
+    #[test]
+    fn recapturing_an_existing_key_keeps_the_other_keys() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+
+        // Move Forward already owns W and Arrow Up: pressing W again must not
+        // collapse it to one key, and it must not mark the settings dirty.
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        press(&mut menu, Key::W);
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::W, Key::ArrowUp]
+        );
+        assert!(!menu.take_dirty(), "a same-key recapture is a no-op");
+
+        // Sprint has two shifts; re-capturing either keeps both.
+        menu.binding_action = 5;
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        press(&mut menu, Key::ShiftRight);
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::Sprint),
+            vec![Key::ShiftLeft, Key::ShiftRight]
+        );
+        assert!(!menu.take_dirty());
+    }
+
+    #[test]
+    fn capturing_a_new_key_replaces_the_set_and_reports_it() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+
+        press(&mut menu, Key::J);
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::J]
+        );
+        assert_eq!(
+            menu.binding_row_value(),
+            "MOVE FORWARD: J",
+            "the row shows the resulting key set"
+        );
+        assert!(menu.take_dirty());
+    }
+
+    #[test]
+    fn reserved_keys_are_refused_by_capture() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+
+        // F is enter_exit in InputState; binding it would double-trigger.
+        press(&mut menu, Key::F);
+        assert_eq!(
+            menu.binding_message,
+            Some(BindingMessage::Reserved {
+                key: Key::F,
+                purpose: "ENTER/EXIT"
+            })
+        );
+        assert!(menu.binding_message.unwrap().text().contains("RESERVED"));
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::W, Key::ArrowUp]
+        );
+        assert!(!menu.take_dirty());
+    }
+
+    #[test]
+    fn loading_refuses_gamepad_and_reserved_overrides() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.load_bindings(&BTreeMap::from([
+            ("jump".to_string(), "gamepad_a".to_string()),
+            ("attack".to_string(), "f".to_string()),
+        ]));
+
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::Jump),
+            vec![Key::Space],
+            "a dead gamepad key must not unbind jump"
+        );
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::Attack),
+            vec![Key::MouseLeft],
+            "the reserved F key must not be bound"
+        );
+        let report = menu.binding_load_report();
+        assert_eq!(
+            report.unsupported_devices,
+            vec![("jump".to_string(), Key::GamepadA)]
+        );
+        assert_eq!(report.reserved, vec![("attack".to_string(), Key::F)]);
+        assert_eq!(menu.binding_message, Some(BindingMessage::LoadWarning));
+    }
+
+    #[test]
+    fn loading_refuses_a_shared_key_override() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.load_bindings(&BTreeMap::from([(
+            "move_forward".to_string(),
+            "space".to_string(),
+        )]));
+
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::W, Key::ArrowUp],
+            "the later override is refused, the default stays"
+        );
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::Jump),
+            vec![Key::Space]
+        );
+        assert_eq!(
+            menu.binding_load_report().conflicts,
+            vec![("move_forward".to_string(), Key::Space, Action::Jump)]
+        );
+        assert!(menu.binding_load_report().summary().is_some());
+    }
+
+    #[test]
+    fn merge_keeps_entries_the_live_map_does_not_manage() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let mut persisted = BTreeMap::from([
+            ("jump".to_string(), "k".to_string()),
+            ("future_action".to_string(), "q".to_string()),
+            ("reload".to_string(), "not_a_key".to_string()),
+        ]);
+        menu.load_bindings(&persisted);
+        assert_eq!(menu.bindings().keys_for_action(Action::Jump), vec![Key::K]);
+
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        press(&mut menu, Key::J); // rebind Move Forward only
+        assert!(menu.take_dirty());
+
+        menu.merge_binding_overrides(&mut persisted);
+        assert_eq!(persisted.get("move_forward"), Some(&"j".to_string()));
+        assert_eq!(persisted.get("jump"), Some(&"k".to_string()));
+        assert_eq!(
+            persisted.get("future_action"),
+            Some(&"q".to_string()),
+            "unknown actions survive an unrelated save"
+        );
+        assert_eq!(
+            persisted.get("reload"),
+            Some(&"not_a_key".to_string()),
+            "unknown keys survive an unrelated save"
+        );
+    }
+
+    #[test]
+    fn confirmed_reset_drops_known_entries_but_keeps_future_ones() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let mut persisted = BTreeMap::from([
+            ("jump".to_string(), "j".to_string()),
+            ("future_action".to_string(), "q".to_string()),
+        ]);
+        menu.load_bindings(&persisted);
+        assert_eq!(menu.bindings().keys_for_action(Action::Jump), vec![Key::J]);
+
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, true, false, false, false)); // RESET DEFAULTS
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true)); // arm
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true)); // confirm
+        assert!(menu.take_dirty());
+
+        menu.merge_binding_overrides(&mut persisted);
+        assert!(!persisted.contains_key("jump"), "{persisted:?}");
+        assert_eq!(persisted.get("future_action"), Some(&"q".to_string()));
+    }
+
+    #[test]
+    fn menu_keys_derive_every_edge_from_one_snapshot() {
+        let held = |keys: &[Key]| {
+            keys.iter()
+                .fold(0u128, |mask, key| mask | (1u128 << key.key_code()))
+        };
+
+        let keys = MenuKeys::from_held(held(&[Key::W]));
+        assert!(keys.up && !keys.down);
+        let keys = MenuKeys::from_held(held(&[Key::ArrowDown, Key::A]));
+        assert!(keys.down && keys.left && !keys.up);
+        let keys = MenuKeys::from_held(held(&[Key::Enter, Key::Tab, Key::ShiftLeft]));
+        assert!(keys.enter && keys.tab && keys.shift);
+        let keys = MenuKeys::from_held(held(&[Key::E]));
+        assert!(keys.enter, "E is the alternate confirm key");
+        let keys = MenuKeys::from_held(held(&[Key::Escape]));
+        assert!(keys.esc);
+    }
+
+    #[test]
+    fn capture_does_not_leak_a_jump_edge_on_resume() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.binding_action = 4; // Jump
+
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        press(&mut menu, Key::J);
+        assert_eq!(menu.bindings().keys_for_action(Action::Jump), vec![Key::J]);
+
+        // J is still held on the frames after the capture: no fresh jump edge.
+        let mut held = std::collections::HashSet::from([Key::J]);
+        assert!(!menu.resolve_input(|key| held.contains(&key)).jump);
+        assert!(!menu.resolve_input(|key| held.contains(&key)).jump);
+
+        held.clear();
+        menu.resolve_input(|key| held.contains(&key));
+        held.insert(Key::J);
+        assert!(menu.resolve_input(|key| held.contains(&key)).jump);
+    }
+
+    #[test]
+    fn closed_menu_drops_a_zombie_capture() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true));
+        assert!(menu.is_capturing());
+
+        menu.open = false; // external close, bypassing close_menu
+        menu.handle(MenuKeys::default());
+        assert!(
+            !menu.is_capturing(),
+            "a capture must not consume keys while the menu is hidden"
+        );
     }
 }

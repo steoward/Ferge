@@ -6,8 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ow_gameplay::save::{GameMode, SaveGame, VehicleSnapshot, MAX_SLOTS};
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
-use ow_platform::settings::{default_settings_path, EngineSettings};
+use ow_platform::pacing::{FramePacer, PacerConfig};
+use ow_platform::settings::{
+    default_settings_path, user_data_dir, EngineSettings, GameModePreference,
+};
+use ow_platform::xinput::{Gamepad, GamepadButton};
 use ow_platform::NativeWindow;
 
 use crate::{
@@ -18,10 +23,10 @@ use crate::{
     fx::Fx,
     geom::MeshBuf,
     hud::{self, HudState},
-    input::{InputState, PlayerInput},
+    input::{InputState, PlayerInput, Rumble},
     level::{Level, CASH_REQUIRED},
-    menu::{key_vkey, MenuAction, MenuFingerprint, PauseMenu},
-    mission::{Mission, MissionEvent, Stage},
+    menu::{key_vkey, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
+    mission::{Checkpoint, Mission, MissionEvent, Stage},
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
@@ -93,7 +98,6 @@ pub struct App {
 
     frames: u64,
     frame_time_sum: f64,
-    last_frame: Instant,
 
     smoke: Option<SmokeRun>,
     pending_shot: Option<PathBuf>,
@@ -112,6 +116,43 @@ pub struct App {
     ui: ui::ScreenStack,
     settings: EngineSettings,
     settings_path: PathBuf,
+
+    /// Fixed-timestep simulation clock and presentation limiter.
+    pacer: FramePacer,
+    /// XInput pad merged into the keyboard/mouse input.
+    gamepad: Gamepad,
+    /// Decaying rumble envelope applied to the pad motors.
+    rumble: Rumble,
+    /// Short on-screen confirmation for quick keys.
+    toast: Option<Toast>,
+    prev_quick_save: bool,
+    prev_quick_load: bool,
+    prev_frame_cap: bool,
+    prev_dead_zone: bool,
+    /// Directory holding the per-mode quick-save slots.
+    save_dir: PathBuf,
+}
+
+/// Short-lived confirmation line for a quick key.
+struct Toast {
+    text: String,
+    remaining: f32,
+}
+
+impl Toast {
+    const SECONDS: f32 = 2.5;
+
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            remaining: Self::SECONDS,
+        }
+    }
+
+    /// Opacity in `0..=1`, fading out over the last half second.
+    fn alpha(&self) -> f32 {
+        (self.remaining / 0.5).clamp(0.0, 1.0)
+    }
 }
 
 impl App {
@@ -164,6 +205,9 @@ impl App {
 
         let settings_path = default_settings_path("Ferge");
         let settings = EngineSettings::load_or_default(&settings_path);
+        // Apply the persisted presentation preference once it is known; the
+        // window was created with vsync off so GL init never blocks on it.
+        window.set_vsync(settings.video.vsync);
         audio.set_master_volume(if settings.audio.muted {
             0.0
         } else {
@@ -178,6 +222,9 @@ impl App {
         menu.invert_y = settings.input.invert_y;
         // Defaults live in code; the file only carries the player's overrides.
         menu.load_bindings(&settings.input.bindings);
+        if let Some(summary) = menu.binding_load_report().summary() {
+            eprintln!("[BINDINGS] {summary}");
+        }
         renderer.set_taa_enabled(settings.video.taa);
 
         let mut input = InputState::new();
@@ -186,6 +233,14 @@ impl App {
 
         let mission = Mission::with_suv_handling(&level, assets.vehicle_handling("rancherxl"));
         let camera = CameraRig::new();
+
+        let pacer = FramePacer::with_config(PacerConfig {
+            cap: settings.video.frame_cap,
+            simulation_hz: 60,
+            ..PacerConfig::default()
+        });
+        let gamepad = Gamepad::new(0).with_dead_zone(settings.input.gamepad_dead_zone);
+        let save_dir = save_directory();
 
         let smoke = if opts.smoke {
             Some(SmokeRun::new(
@@ -208,9 +263,7 @@ impl App {
             input,
             frames: 0,
             frame_time_sum: 0.0,
-            last_frame: Instant::now(),
-            smoke,
-            pending_shot: None,
+            smoke,            pending_shot: None,
             shot_every: opts.shot_every,
             shot_prefix: opts.shot_prefix.clone(),
             exit_requested: false,
@@ -222,6 +275,15 @@ impl App {
             ui: ui::ScreenStack::new(),
             settings,
             settings_path,
+            pacer,
+            gamepad,
+            rumble: Rumble::default(),
+            toast: None,
+            prev_quick_save: false,
+            prev_quick_load: false,
+            prev_frame_cap: false,
+            prev_dead_zone: false,
+            save_dir,
         })
     }
 
@@ -237,19 +299,47 @@ impl App {
         }
 
         let frame_limit = opts.frames;
-        let pace = !opts.smoke && frame_limit.is_none();
+        let paced = !opts.smoke && frame_limit.is_none();
+        if paced {
+            // Asset loading and the splash card happened before the loop; do
+            // not let their wall time arrive as one giant simulation frame.
+            self.pacer.reset();
+        }
 
         while self.window.process_messages() && self.window.is_open() {
             if self.exit_requested {
                 break;
             }
 
-            let input = match self.smoke.as_mut() {
-                Some(s) => s.input(&self.mission, &self.level, &self.camera),
-                None => self.sample_player_input(),
-            };
+            self.handle_hotkeys();
 
-            self.step(&input);
+            if paced {
+                // Fixed 60 Hz simulation, presentation limited by the
+                // configured frame cap (or by vsync when it is enabled).
+                let timing = self.pacer.begin_frame();
+                if timing.steps > 0 {
+                    let input = self.sample_player_input();
+                    for index in 0..timing.steps {
+                        let mut step_input = input;
+                        if index > 0 {
+                            step_input.clear_edges();
+                        }
+                        self.simulate(&step_input);
+                    }
+                    self.present(&input);
+                } else {
+                    // Nothing to simulate yet at a high refresh rate: redraw
+                    // the current state so the window keeps presenting.
+                    self.present(&PlayerInput::default());
+                }
+                self.pacer.end_frame();
+            } else {
+                let input = match self.smoke.as_mut() {
+                    Some(s) => s.input(&self.mission, &self.level, &self.camera),
+                    None => self.sample_player_input(),
+                };
+                self.step(&input);
+            }
             self.frames += 1;
 
             if let Some(s) = self.smoke.as_mut() {
@@ -265,15 +355,12 @@ impl App {
                     break;
                 }
             }
-
-            if pace {
-                self.pace_frame();
-            }
         }
 
-        if !opts.smoke {
-            self.persist_settings();
-        }
+        // Settings are persisted where they change (menu edits, quick keys),
+        // not on exit: an unconditional exit save rewrites the file even for a
+        // launch-and-quit, discarding hand edits, comments and unknown
+        // sections and bumping the mtime for nothing.
 
         // One final frame so a screenshot requested on the last simulated frame
         // is captured even when the frame budget ran out first. A smoke run
@@ -312,9 +399,15 @@ impl App {
         0
     }
 
-    /// One simulation + render step.
+    /// One simulation + render step, kept for smoke runs and the final
+    /// screenshot frame.
     pub fn step(&mut self, input: &PlayerInput) {
-        let frame_start = Instant::now();
+        self.simulate(input);
+        self.present(input);
+    }
+
+    /// One fixed simulation step: menu, mission, effects, audio and rumble.
+    pub fn simulate(&mut self, input: &PlayerInput) {
         let dt = FIXED_DT;
 
         // --- Pause / settings menu ---
@@ -333,7 +426,10 @@ impl App {
             self.settings.audio.muted = self.menu.muted;
             self.settings.input.mouse_sensitivity = self.menu.sensitivity;
             self.settings.input.invert_y = self.menu.invert_y;
-            self.settings.input.bindings = self.menu.binding_overrides().into_iter().collect();
+            // Merge instead of replacing: unknown/future bind.* entries (and
+            // entries the prologue rejected on load) survive a volume change.
+            self.menu
+                .merge_binding_overrides(&mut self.settings.input.bindings);
             self.settings.video.taa = self.menu.taa;
             self.renderer.set_taa_enabled(self.menu.taa);
             self.input.set_invert_y(self.menu.invert_y);
@@ -380,6 +476,14 @@ impl App {
             self.fx.update(dt, focus);
             self.update_audio();
         }
+
+        self.tick_toast(dt);
+        self.tick_rumble(dt);
+    }
+
+    /// Renders the current state and presents one frame.
+    pub fn present(&mut self, input: &PlayerInput) {
+        let frame_start = Instant::now();
 
         // --- Frame assembly ---
         self.renderer.begin_frame();
@@ -450,7 +554,6 @@ impl App {
 
         let elapsed = frame_start.elapsed().as_secs_f64();
         self.frame_time_sum += elapsed;
-        self.last_frame = frame_start;
 
         if self.print_fps && self.frames.is_multiple_of(120) {
             self.window.set_title(&format!(
@@ -466,9 +569,13 @@ impl App {
     /// Samples the window and resolves the rebindable digital actions
     /// through the menu's live binding map.
     ///
-    /// Look and mouse fields still come from [`InputState`]; the binding map
+    /// Look and mouse fields come from [`InputState`]; the binding map
     /// replaces the fixed key table for movement and combat so a rebind takes
-    /// effect on the next frame.
+    /// effect on the next frame. `enter_exit` stays hard-coded (`F`) in
+    /// [`InputState`]; [`crate::menu::RESERVED_KEYS`] keeps it (and the menu
+    /// keys) out of capture so the two can never double-trigger. The XInput
+    /// pad is then merged into the same [`PlayerInput`], so both sources feed
+    /// one action stream.
     fn sample_player_input(&mut self) -> PlayerInput {
         let mut input = self.input.sample(&self.window);
         let resolved = self.menu.resolve_input(|key| {
@@ -482,6 +589,25 @@ impl App {
         input.reload = resolved.reload;
         input.shoot = resolved.attack;
         input.aim = resolved.aim;
+
+        let pad = self.gamepad.poll();
+        let previous = self.gamepad.previous();
+        crate::input::merge_gamepad(
+            &previous,
+            &pad,
+            FIXED_DT,
+            self.menu.invert_y,
+            &mut input,
+        );
+        // Start opens and closes the pause menu exactly like Escape. The menu
+        // owns its own edge state, so injecting one synthetic key frame is
+        // enough and the next real poll clears it again.
+        if pad.just_pressed(&previous, GamepadButton::Start) {
+            self.menu.handle(MenuKeys {
+                esc: true,
+                ..MenuKeys::default()
+            });
+        }
         input
     }
 
@@ -521,7 +647,7 @@ impl App {
     /// [`PlayerInput`] moves a virtual cursor instead. Hovering focuses a row
     /// and a left click selects it; activation stays on the keyboard.
     fn update_menu_pointer(&mut self, viewport: Vec2, input: &PlayerInput) {
-        if !self.menu.open || self.smoke.is_some() {
+        if !self.menu.open || self.menu.is_capturing() || self.smoke.is_some() {
             self.menu_cursor = None;
             self.menu_click_held = false;
             return;
@@ -634,6 +760,18 @@ impl App {
             if self.mission.fade > 0.002 {
                 hud::draw_fade(w as f32, h as f32, self.mission.fade);
             }
+
+            if let Some(toast) = &self.toast {
+                let scale = 2.0;
+                let width = hud::text_width(&toast.text, scale);
+                hud::text_shadow(
+                    &toast.text,
+                    (w as f32 - width) * 0.5,
+                    h as f32 - 96.0,
+                    scale,
+                    [1.0, 0.95, 0.55, toast.alpha()],
+                );
+            }
         }
     }
 
@@ -702,12 +840,23 @@ impl App {
                 MissionEvent::Explosion(pos) => {
                     self.fx.explosion(pos);
                     self.camera.add_shake(0.9);
+                    self.rumble.kick(1.0, 1.0, 0.35);
                 }
                 MissionEvent::CashBurst(pos) => self.fx.cash_burst(pos),
                 MissionEvent::MuzzleFlash(origin, dir) => self.fx.muzzle_smoke(origin, dir),
-                MissionEvent::Blood(pos, dir) => self.fx.blood(pos, dir),
-                MissionEvent::Impact(pos, n) => self.fx.impact_sparks(pos, n),
-                MissionEvent::Shake(a) => self.camera.add_shake(a),
+                MissionEvent::Blood(pos, dir) => {
+                    self.fx.blood(pos, dir);
+                    self.rumble.kick(0.20, 0.10, 0.08);
+                }
+                MissionEvent::Impact(pos, n) => {
+                    self.fx.impact_sparks(pos, n);
+                    self.rumble.kick(0.35, 0.15, 0.12);
+                }
+                MissionEvent::Shake(a) => {
+                    self.camera.add_shake(a);
+                    let a = a.clamp(0.0, 1.0);
+                    self.rumble.kick(a, a * 0.6, 0.18);
+                }
                 MissionEvent::Flash(f) => self.fx.flash = (self.fx.flash + f).min(1.0),
                 MissionEvent::LevelDirty => self.renderer.upload_level(&self.level),
             }
@@ -789,12 +938,132 @@ impl App {
         }
     }
 
-    fn pace_frame(&self) {
-        let target = Duration::from_secs_f64(1.0 / 60.0);
-        let spent = self.last_frame.elapsed();
-        if spent < target {
-            std::thread::sleep(target - spent);
+    // -- Quick keys, saves and feedback -------------------------------------
+
+    /// Edge-detects the quick keys once per presented frame.
+    ///
+    /// F5/F9 quick save and load into the active per-mode slot, F3 cycles the
+    /// frame cap and F4 the gamepad dead zone; both are written back to
+    /// `settings.ini` exactly like a menu edit.
+    fn handle_hotkeys(&mut self) {
+        if self.smoke.is_some() {
+            return;
         }
+        let f3 = self.window.is_key_down(0x72);
+        let f4 = self.window.is_key_down(0x73);
+        let f5 = self.window.is_key_down(0x74);
+        let f9 = self.window.is_key_down(0x78);
+
+        if f5 && !self.prev_quick_save && !self.menu.open {
+            self.quick_save();
+        }
+        if f9 && !self.prev_quick_load && !self.menu.open {
+            self.quick_load();
+        }
+        if f3 && !self.prev_frame_cap {
+            let cap = self.settings.video.frame_cap.next();
+            self.settings.video.frame_cap = cap;
+            self.pacer.set_cap(cap);
+            self.persist_settings();
+            self.flash(format!("FRAME CAP: {cap}"));
+        }
+        if f4 && !self.prev_dead_zone {
+            let dead_zone = next_dead_zone(self.settings.input.gamepad_dead_zone);
+            self.settings.input.gamepad_dead_zone = dead_zone;
+            self.gamepad.set_dead_zone(dead_zone);
+            self.persist_settings();
+            self.flash(format!("GAMEPAD DEAD ZONE: {dead_zone:.2}"));
+        }
+
+        self.prev_frame_cap = f3;
+        self.prev_dead_zone = f4;
+        self.prev_quick_save = f5;
+        self.prev_quick_load = f9;
+    }
+
+    /// Writes the current mission to the active slot of the active mode.
+    fn quick_save(&mut self) {
+        let (mode, slot) = quick_slot(&self.settings);
+        let save = save_from_mission(&self.mission, mode, slot);
+        match save.write_slot(&self.save_dir) {
+            Ok(_) => {
+                self.settings.last_mode = mode_preference(mode);
+                self.settings.last_slot = slot;
+                self.persist_settings();
+                self.flash(format!(
+                    "SAVED {} SLOT {}",
+                    mode.as_str().to_ascii_uppercase(),
+                    slot
+                ));
+            }
+            Err(err) => {
+                eprintln!("[SAVE] failed to write slot: {err}");
+                self.flash(format!("SAVE FAILED: {err}"));
+            }
+        }
+    }
+
+    /// Restores the active slot, or the newest slot of the mode when the
+    /// active one is empty. Reports instead of failing when nothing exists.
+    fn quick_load(&mut self) {
+        let (mode, slot) = quick_slot(&self.settings);
+        let save = match SaveGame::read_slot(&self.save_dir, mode, slot) {
+            Ok(save) => save,
+            Err(_) => match SaveGame::load_latest(&self.save_dir, mode) {
+                Some(save) => save,
+                None => {
+                    self.flash(format!(
+                        "NO {} SAVE TO LOAD",
+                        mode.as_str().to_ascii_uppercase()
+                    ));
+                    return;
+                }
+            },
+        };
+        let loaded_slot = save.slot;
+        let loaded_mode = save.mode;
+        self.apply_save(&save);
+        self.settings.last_mode = mode_preference(loaded_mode);
+        self.settings.last_slot = loaded_slot;
+        self.persist_settings();
+        self.flash(format!(
+            "LOADED {} SLOT {}",
+            loaded_mode.as_str().to_ascii_uppercase(),
+            loaded_slot
+        ));
+    }
+
+    /// Rebuilds the mission from a loaded save through the checkpoint path,
+    /// which also re-enters the stage, restores the vault and respawns police.
+    fn apply_save(&mut self, save: &SaveGame) {
+        self.mission.checkpoint = Some(checkpoint_from_save(save));
+        let events = self.mission.restart_from_checkpoint(&mut self.level);
+        self.apply_events(events);
+        self.camera.set_mode(CameraMode::ThirdPerson);
+    }
+
+    fn flash(&mut self, text: String) {
+        println!("[QUICK] {text}");
+        self.toast = Some(Toast::new(text));
+    }
+
+    fn tick_toast(&mut self, dt: f32) {
+        if let Some(toast) = self.toast.as_mut() {
+            toast.remaining -= dt;
+            if toast.remaining <= 0.0 {
+                self.toast = None;
+            }
+        }
+    }
+
+    /// Advances and applies the rumble envelope. Only talks to XInput while a
+    /// pulse is alive, so an idle pad is never spammed with zero vibrations.
+    fn tick_rumble(&mut self, dt: f32) {
+        if !self.rumble.is_active() {
+            return;
+        }
+        let (left, right) = self.rumble.tick(dt);
+        self.gamepad.rumble(left, right);
     }
 
     pub fn mission(&self) -> &Mission {
@@ -828,6 +1097,235 @@ fn camera_basis(view: &CameraView) -> (Vec3, Vec3) {
     (right, up)
 }
 
+// ---------------------------------------------------------------------------
+// Saves
+// ---------------------------------------------------------------------------
+
+/// Stage order used by `SaveGame::mission_stage`.
+///
+/// Appending is safe; existing indices must never be reordered or an old save
+/// would resume on the wrong stage.
+const SAVE_STAGES: [Stage; 12] = [
+    Stage::ColdOpen,
+    Stage::FollowTrevor,
+    Stage::HostageControl,
+    Stage::PlantC4,
+    Stage::BlowVault,
+    Stage::CollectCash,
+    Stage::PoliceArrival,
+    Stage::StreetShootout,
+    Stage::Getaway,
+    Stage::TrainCrossing,
+    Stage::Passed,
+    Stage::Failed,
+];
+
+fn stage_index(stage: Stage) -> u32 {
+    SAVE_STAGES
+        .iter()
+        .position(|&candidate| candidate == stage)
+        .unwrap_or(0) as u32
+}
+
+fn stage_from_index(index: u32) -> Stage {
+    SAVE_STAGES
+        .get(index as usize)
+        .copied()
+        .unwrap_or(Stage::ColdOpen)
+}
+
+/// Active quick-save slot: the mode and slot the settings remember.
+fn quick_slot(settings: &EngineSettings) -> (GameMode, u8) {
+    (
+        game_mode(settings.last_mode),
+        settings.last_slot.clamp(1, MAX_SLOTS),
+    )
+}
+
+fn game_mode(preference: GameModePreference) -> GameMode {
+    match preference {
+        GameModePreference::Story => GameMode::Story,
+        GameModePreference::Sandbox => GameMode::Sandbox,
+    }
+}
+
+fn mode_preference(mode: GameMode) -> GameModePreference {
+    match mode {
+        GameMode::Story => GameModePreference::Story,
+        GameMode::Sandbox => GameModePreference::Sandbox,
+    }
+}
+
+/// Per-user directory holding the quick-save slots.
+fn save_directory() -> PathBuf {
+    user_data_dir("Ferge").join("saves")
+}
+
+// Prologue-specific progress packed into `SaveGame::flags`. `ow-gameplay`
+// owns the file format, but only the prologue knows which mission state has
+// to come back, so the extra fields ride in the free-form flags word.
+const MAGAZINE_SHIFT: u32 = 0;
+const RESERVE_SHIFT: u32 = 16;
+const COLLECTED_SHIFT: u32 = 32;
+const COPS_SHIFT: u32 = 40;
+const WANTED_SHIFT: u32 = 48;
+const IN_VEHICLE_BIT: u32 = 52;
+const VAULT_OPEN_BIT: u32 = 53;
+
+/// Mission state that `SaveGame` has no dedicated field for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SaveProgress {
+    magazine: u32,
+    reserve: u32,
+    collected: [bool; 3],
+    cops_killed: u32,
+    wanted: u32,
+    in_vehicle: bool,
+    vault_open: bool,
+}
+
+impl SaveProgress {
+    fn encode(self) -> u64 {
+        let mut flags = 0u64;
+        flags |= (self.magazine.min(0xFFFF) as u64) << MAGAZINE_SHIFT;
+        flags |= (self.reserve.min(0xFFFF) as u64) << RESERVE_SHIFT;
+        for (index, collected) in self.collected.iter().enumerate() {
+            if *collected {
+                flags |= 1 << (COLLECTED_SHIFT + index as u32);
+            }
+        }
+        flags |= (self.cops_killed.min(0xFF) as u64) << COPS_SHIFT;
+        flags |= (self.wanted.min(0x7) as u64) << WANTED_SHIFT;
+        if self.in_vehicle {
+            flags |= 1 << IN_VEHICLE_BIT;
+        }
+        if self.vault_open {
+            flags |= 1 << VAULT_OPEN_BIT;
+        }
+        flags
+    }
+
+    fn decode(flags: u64) -> Self {
+        Self {
+            magazine: ((flags >> MAGAZINE_SHIFT) & 0xFFFF) as u32,
+            reserve: ((flags >> RESERVE_SHIFT) & 0xFFFF) as u32,
+            collected: [
+                flags & (1 << COLLECTED_SHIFT) != 0,
+                flags & (1 << (COLLECTED_SHIFT + 1)) != 0,
+                flags & (1 << (COLLECTED_SHIFT + 2)) != 0,
+            ],
+            cops_killed: ((flags >> COPS_SHIFT) & 0xFF) as u32,
+            wanted: ((flags >> WANTED_SHIFT) & 0x7) as u32,
+            in_vehicle: flags & (1 << IN_VEHICLE_BIT) != 0,
+            vault_open: flags & (1 << VAULT_OPEN_BIT) != 0,
+        }
+    }
+}
+
+/// Snapshots the mission into the engine's versioned save format.
+fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
+    let mut save = SaveGame::new(mode, slot);
+    let position = mission.player.position();
+    save.playtime_secs = mission.total_time.max(0.0) as f64;
+    save.mission_stage = stage_index(mission.stage);
+    save.player_position = [position.x, position.y, position.z];
+    save.player_yaw = mission.player.actor.yaw;
+    save.player_health = mission.player.health;
+    save.cash = mission.cash;
+    save.weather = 0;
+    save.time_hours = 12.0;
+    save.drift_score = 0;
+    save.flags = SaveProgress {
+        magazine: mission.weapon.in_magazine,
+        reserve: mission.weapon.reserve,
+        collected: mission.cash_collected,
+        cops_killed: mission.cops_killed,
+        wanted: mission.wanted,
+        in_vehicle: mission.in_vehicle,
+        vault_open: mission.vault_open,
+    }
+    .encode();
+
+    // The SUV is stored even on foot: the checkpoint needs its parking spot
+    // when the mission resumes.
+    let car = mission.car.pos();
+    let yaw = mission.car.yaw;
+    let speed = mission.car.speed();
+    save.vehicle = Some(VehicleSnapshot {
+        position: [car.x, car.y, car.z],
+        rotation: yaw_to_quat(yaw),
+        linear_velocity: [yaw.sin() * speed, 0.0, yaw.cos() * speed],
+        angular_velocity: [0.0; 3],
+        gear: 1,
+        engine_rpm: 800.0,
+        engine_running: !mission.car.destroyed,
+    });
+    save
+}
+
+/// Rebuilds a mission checkpoint from a save, restoring the stage, player,
+/// weapon, cash, vault and vehicle state the mission needs to resume.
+fn checkpoint_from_save(save: &SaveGame) -> Checkpoint {
+    let progress = SaveProgress::decode(save.flags);
+    let (car_pos, car_yaw) = match save.vehicle {
+        Some(vehicle) => (
+            Vec3::new(
+                vehicle.position[0],
+                vehicle.position[1],
+                vehicle.position[2],
+            ),
+            quat_yaw(vehicle.rotation),
+        ),
+        None => (Vec3::ZERO, 0.0),
+    };
+    let health = if save.player_health.is_finite() {
+        save.player_health.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    Checkpoint {
+        stage: stage_from_index(save.mission_stage),
+        pos: Vec3::new(
+            save.player_position[0],
+            save.player_position[1],
+            save.player_position[2],
+        ),
+        yaw: save.player_yaw,
+        health,
+        cash: save.cash,
+        magazine: progress.magazine,
+        reserve: progress.reserve,
+        vault_open: progress.vault_open,
+        collected: progress.collected,
+        cops_killed: progress.cops_killed,
+        in_vehicle: progress.in_vehicle,
+        car_pos,
+        car_yaw,
+        wanted: progress.wanted.min(5),
+    }
+}
+
+fn yaw_to_quat(yaw: f32) -> [f32; 4] {
+    let half = yaw * 0.5;
+    [0.0, half.sin(), 0.0, half.cos()]
+}
+
+fn quat_yaw(rotation: [f32; 4]) -> f32 {
+    let [_, y, _, w] = rotation;
+    2.0 * y.atan2(w)
+}
+
+/// Dead-zone values F4 cycles through, from raw to heavily filtered.
+const DEAD_ZONE_STEPS: [f32; 6] = [0.0, 0.10, 0.18, 0.25, 0.35, 0.50];
+
+fn next_dead_zone(current: f32) -> f32 {
+    DEAD_ZONE_STEPS
+        .iter()
+        .copied()
+        .find(|&value| value > current + 1e-4)
+        .unwrap_or(DEAD_ZONE_STEPS[0])
+}
+
 /// Entry point used by `main.rs`.
 pub fn run(opts: Options) -> i32 {
     let mut app = match App::new(&opts) {
@@ -838,4 +1336,196 @@ pub fn run(opts: Options) -> i32 {
         }
     };
     app.run(&opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::level::Level;
+
+    #[test]
+    fn stage_indices_round_trip() {
+        for (index, stage) in SAVE_STAGES.iter().enumerate() {
+            assert_eq!(stage_index(*stage), index as u32, "{stage:?}");
+            assert_eq!(stage_from_index(index as u32), *stage, "{stage:?}");
+        }
+        assert_eq!(stage_from_index(u32::MAX), Stage::ColdOpen);
+    }
+
+    #[test]
+    fn quick_slot_maps_the_mode_preference_and_clamps() {
+        let mut settings = EngineSettings::default();
+        assert_eq!(quick_slot(&settings), (GameMode::Story, 1));
+
+        settings.last_mode = GameModePreference::Sandbox;
+        settings.last_slot = 12;
+        assert_eq!(quick_slot(&settings), (GameMode::Sandbox, MAX_SLOTS));
+
+        settings.last_slot = 0;
+        assert_eq!(quick_slot(&settings).1, 1);
+    }
+
+    #[test]
+    fn mode_preference_round_trips() {
+        for mode in [GameMode::Story, GameMode::Sandbox] {
+            assert_eq!(game_mode(mode_preference(mode)), mode);
+        }
+    }
+
+    #[test]
+    fn save_progress_round_trips() {
+        let progress = SaveProgress {
+            magazine: 21,
+            reserve: 240,
+            collected: [true, false, true],
+            cops_killed: 5,
+            wanted: 4,
+            in_vehicle: true,
+            vault_open: true,
+        };
+        assert_eq!(SaveProgress::decode(progress.encode()), progress);
+
+        let empty = SaveProgress::default();
+        assert_eq!(SaveProgress::decode(empty.encode()), empty);
+    }
+
+    #[test]
+    fn save_progress_saturates_out_of_range_values() {
+        let progress = SaveProgress {
+            magazine: 1_000_000,
+            reserve: 70_000,
+            collected: [true, true, true],
+            cops_killed: 999,
+            wanted: 99,
+            in_vehicle: false,
+            vault_open: false,
+        };
+        let decoded = SaveProgress::decode(progress.encode());
+        assert_eq!(decoded.magazine, 0xFFFF);
+        assert_eq!(decoded.reserve, 0xFFFF);
+        assert_eq!(decoded.cops_killed, 0xFF);
+        assert_eq!(decoded.wanted, 0x7);
+
+        // Bits outside the layout are ignored.
+        assert_eq!(SaveProgress::decode(u64::MAX).magazine, 0xFFFF);
+        assert!(SaveProgress::decode(u64::MAX).vault_open);
+    }
+
+    #[test]
+    fn vehicle_yaw_round_trips_through_the_saved_quaternion() {
+        for yaw in [-3.0f32, -1.2, 0.0, 0.5, 2.9] {
+            let restored = quat_yaw(yaw_to_quat(yaw));
+            assert!(
+                crate::camera::wrap_angle(restored - yaw).abs() < 1e-5,
+                "{yaw} -> {restored}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_from_mission_captures_progress() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.cash = 4321;
+        mission.player.health = 66.0;
+        mission.weapon.in_magazine = 12;
+        mission.weapon.reserve = 34;
+        mission.cops_killed = 3;
+        mission.wanted = 2;
+        mission.vault_open = true;
+        mission.in_vehicle = true;
+        mission.total_time = 99.5;
+
+        let save = save_from_mission(&mission, GameMode::Sandbox, 4);
+        assert_eq!(save.mode, GameMode::Sandbox);
+        assert_eq!(save.slot, 4);
+        assert_eq!(save.mission_stage, stage_index(Stage::ColdOpen));
+        assert_eq!(save.cash, 4321);
+        assert!((save.player_health - 66.0).abs() < 1e-6);
+        assert!((save.playtime_secs - 99.5).abs() < 1e-6);
+        let position = mission.player.position();
+        assert_eq!(save.player_position, [position.x, position.y, position.z]);
+
+        let progress = SaveProgress::decode(save.flags);
+        assert_eq!(progress.magazine, 12);
+        assert_eq!(progress.reserve, 34);
+        assert_eq!(progress.cops_killed, 3);
+        assert_eq!(progress.wanted, 2);
+        assert!(progress.in_vehicle);
+        assert!(progress.vault_open);
+        assert!(save.vehicle.is_some(), "the SUV position is always saved");
+    }
+
+    #[test]
+    fn checkpoint_from_save_restores_the_fields() {
+        let level = Level::procedural();
+        let mission = Mission::new(&level);
+        let save = save_from_mission(&mission, GameMode::Story, 1);
+        let checkpoint = checkpoint_from_save(&save);
+
+        assert_eq!(checkpoint.stage, Stage::ColdOpen);
+        assert_eq!(checkpoint.cash, mission.cash);
+        assert_eq!(checkpoint.magazine, mission.weapon.in_magazine);
+        assert_eq!(checkpoint.reserve, mission.weapon.reserve);
+        assert_eq!(checkpoint.collected, mission.cash_collected);
+        assert!(!checkpoint.in_vehicle);
+    }
+
+    #[test]
+    fn restoring_a_save_resumes_the_mission() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.stage = Stage::Getaway;
+        mission.cash = 777;
+        mission.player.health = 55.0;
+        mission.player.actor.health = 55.0;
+        mission.weapon.in_magazine = 7;
+        mission.weapon.reserve = 70;
+        mission.in_vehicle = true;
+
+        let save = save_from_mission(&mission, GameMode::Story, 2);
+
+        let mut fresh = Mission::new(&level);
+        fresh.checkpoint = Some(checkpoint_from_save(&save));
+        let events = fresh.restart_from_checkpoint(&mut level);
+
+        assert_eq!(fresh.stage, Stage::Getaway);
+        assert!(fresh.in_vehicle);
+        assert_eq!(fresh.cash, 777);
+        assert!((fresh.player.health - 55.0).abs() < 1e-3);
+        assert_eq!(fresh.weapon.in_magazine, 7);
+        assert_eq!(fresh.weapon.reserve, 70);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, MissionEvent::LevelDirty)));
+    }
+
+    #[test]
+    fn dead_zone_cycle_visits_every_step_and_wraps() {
+        let mut value = DEAD_ZONE_STEPS[0];
+        let mut seen = vec![value];
+        for _ in 0..DEAD_ZONE_STEPS.len() - 1 {
+            value = next_dead_zone(value);
+            seen.push(value);
+        }
+        assert_eq!(seen, DEAD_ZONE_STEPS.to_vec());
+        assert_eq!(next_dead_zone(value), DEAD_ZONE_STEPS[0], "wraps around");
+        assert_eq!(next_dead_zone(0.19), 0.25, "snaps to the next step");
+    }
+
+    #[test]
+    fn toast_fades_out_over_its_last_half_second() {
+        let mut toast = Toast::new("SAVED STORY SLOT 1".to_string());
+        assert_eq!(toast.alpha(), 1.0);
+        toast.remaining = 0.25;
+        assert!((toast.alpha() - 0.5).abs() < 1e-6);
+        toast.remaining = 0.0;
+        assert_eq!(toast.alpha(), 0.0);
+    }
+
+    #[test]
+    fn save_directory_lives_under_the_user_data_dir() {
+        let dir = save_directory();
+        assert!(dir.ends_with(Path::new("Ferge").join("saves")), "{dir:?}");
+    }
 }

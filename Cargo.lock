@@ -216,6 +216,7 @@ dependencies = [
  "ow-audio",
  "ow-core",
  "ow-gameplay",
+ "ow-input",
  "ow-math",
  "ow-memory",
  "ow-physics",
