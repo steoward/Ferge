@@ -957,7 +957,10 @@ impl Rasterizer {
         let mut area = (sv1.screen.x - sv0.screen.x) * (sv2.screen.y - sv0.screen.y)
             - (sv1.screen.y - sv0.screen.y) * (sv2.screen.x - sv0.screen.x);
 
-        if area.abs() < 1e-6 {
+        // Finite screen coordinates can still overflow the area to infinity
+        // (two vertices far apart on both axes): every downstream barycentric
+        // term then becomes inf or NaN.
+        if !area.is_finite() || area.abs() < 1e-6 {
             return false;
         }
 
@@ -1018,12 +1021,23 @@ impl Rasterizer {
         }
 
         let inv_area = 1.0 / area;
+        // One step short of overflow can still leave an edge difference at
+        // infinity; the per-fragment guards below would then see NaN weights.
+        if !inv_area.is_finite() {
+            return false;
+        }
         let dx12 = sv2.screen.x - sv1.screen.x;
         let dy12 = sv2.screen.y - sv1.screen.y;
         let dx20 = sv0.screen.x - sv2.screen.x;
         let dy20 = sv0.screen.y - sv2.screen.y;
         let dx01 = sv1.screen.x - sv0.screen.x;
         let dy01 = sv1.screen.y - sv0.screen.y;
+        if ![dx12, dy12, dx20, dy20, dx01, dy01]
+            .iter()
+            .all(|delta| delta.is_finite())
+        {
+            return false;
+        }
 
         // Precompute Gouraud vertex colors if requested
         let (color0, color1, color2) = if self.shading_model == ShadingModel::Gouraud {
@@ -1198,7 +1212,10 @@ impl Rasterizer {
 
                 // Perspective-correct interpolation: 1/w
                 let inv_w = p0 + p1 + p2;
-                if inv_w <= 0.0 {
+                // A NaN sum (inf * 0 weights) fails every comparison, so it
+                // must be rejected explicitly; an infinite sum is equally
+                // degenerate.
+                if !inv_w.is_finite() || inv_w <= 0.0 {
                     continue;
                 }
                 let w = 1.0 / inv_w;
@@ -1206,6 +1223,12 @@ impl Rasterizer {
                 // Depth interpolation: (z / w) * w
                 let z_over_w = lambda0 * z0iw + lambda1 * z1iw + lambda2 * z2iw;
                 let depth = z_over_w * w;
+                // inf * 0 can still produce a non-finite depth with a finite
+                // positive 1/w; never let it reach the depth buffer, where
+                // `DepthTest::Always` would accept and store it.
+                if !depth.is_finite() {
+                    continue;
+                }
 
                 // Fused depth test and write: compare once against the raw depth
                 // buffer instead of testing and then testing again on write.
@@ -1725,6 +1748,62 @@ pub fn extract_camera_position(view_matrix: &Mat4) -> Vec3 {
     )
 }
 
+/// Clips a depth-carrying line segment to the inclusive pixel rectangle
+/// `0..=max_x` × `0..=max_y` (Liang-Barsky in f64).
+///
+/// Returns the clipped endpoints with their depth, or `None` when the segment
+/// misses the rectangle. Endpoints already inside are returned unchanged, so
+/// the common case is bit-exact.
+#[allow(clippy::too_many_arguments)]
+fn clip_line_to_rect(
+    x0: i32,
+    y0: i32,
+    z0: f32,
+    x1: i32,
+    y1: i32,
+    z1: f32,
+    max_x: i32,
+    max_y: i32,
+) -> Option<(i32, i32, f32, i32, i32, f32)> {
+    if max_x < 0 || max_y < 0 {
+        return None;
+    }
+    let (dx, dy) = (x1 as f64 - x0 as f64, y1 as f64 - y0 as f64);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [
+        (-dx, x0 as f64),
+        (dx, max_x as f64 - x0 as f64),
+        (-dy, y0 as f64),
+        (dy, max_y as f64 - y0 as f64),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            t0 = t0.max(r);
+        } else {
+            t1 = t1.min(r);
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    let at = |t: f64| {
+        (
+            (x0 as f64 + dx * t).round() as i32,
+            (y0 as f64 + dy * t).round() as i32,
+            (z0 as f64 + (z1 as f64 - z0 as f64) * t) as f32,
+        )
+    };
+    let (ax, ay, az) = at(t0);
+    let (bx, by, bz) = at(t1);
+    Some((ax, ay, az, bx, by, bz))
+}
+
 /// Bresenham line rasterization algorithm with depth interpolation.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_bresenham_line(
@@ -1738,6 +1817,21 @@ pub fn draw_bresenham_line(
     color: u32,
     stats: &mut RasterizerStats,
 ) {
+    // Clip before walking: the loop is linear in the segment length, and
+    // screen coordinates cast from huge projections saturate near i32::MAX,
+    // i.e. billions of iterations per edge for pixels that are all off-screen.
+    let Some((x0, y0, z0, x1, y1, z1)) = clip_line_to_rect(
+        x0,
+        y0,
+        z0,
+        x1,
+        y1,
+        z1,
+        fb.width as i32 - 1,
+        fb.height as i32 - 1,
+    ) else {
+        return;
+    };
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -1756,7 +1850,7 @@ pub fn draw_bresenham_line(
         if curr_x >= 0 && curr_x < fb.width as i32 && curr_y >= 0 && curr_y < fb.height as i32 {
             stats.fragments_processed += 1;
             // Bias depth slightly by -1e-4 so wireframe lines sit cleanly on top of triangle surfaces
-            if fb.set_pixel(curr_x as u32, curr_y as u32, color, z - 0.0001) {
+            if z.is_finite() && fb.set_pixel(curr_x as u32, curr_y as u32, color, z - 0.0001) {
                 stats.fragments_passed += 1;
             }
         }
@@ -2375,7 +2469,7 @@ mod tests {
         let mut area = (sv1.screen.x - sv0.screen.x) * (sv2.screen.y - sv0.screen.y)
             - (sv1.screen.y - sv0.screen.y) * (sv2.screen.x - sv0.screen.x);
 
-        if area.abs() < 1e-6 {
+        if !area.is_finite() || area.abs() < 1e-6 {
             return;
         }
 
@@ -2476,12 +2570,21 @@ mod tests {
         }
 
         let inv_area = 1.0 / area;
+        if !inv_area.is_finite() {
+            return;
+        }
         let dx12 = sv2.screen.x - sv1.screen.x;
         let dy12 = sv2.screen.y - sv1.screen.y;
         let dx20 = sv0.screen.x - sv2.screen.x;
         let dy20 = sv0.screen.y - sv2.screen.y;
         let dx01 = sv1.screen.x - sv0.screen.x;
         let dy01 = sv1.screen.y - sv0.screen.y;
+        if ![dx12, dy12, dx20, dy20, dx01, dy01]
+            .iter()
+            .all(|delta| delta.is_finite())
+        {
+            return;
+        }
 
         // Precompute Gouraud vertex colors if requested
         let (color0, color1, color2) = if rasterizer.shading_model == ShadingModel::Gouraud {
@@ -2568,7 +2671,7 @@ mod tests {
 
                 // Perspective-correct interpolation: 1/w
                 let inv_w = lambda0 * sv0.inv_w + lambda1 * sv1.inv_w + lambda2 * sv2.inv_w;
-                if inv_w <= 0.0 {
+                if !inv_w.is_finite() || inv_w <= 0.0 {
                     continue;
                 }
                 let w = 1.0 / inv_w;
@@ -2578,6 +2681,9 @@ mod tests {
                     + lambda1 * (sv1.screen.z * sv1.inv_w)
                     + lambda2 * (sv2.screen.z * sv2.inv_w);
                 let depth = z_over_w * w;
+                if !depth.is_finite() {
+                    continue;
+                }
 
                 // Early depth rejection test
                 if !fb.test_depth(x, y, depth) {
@@ -3508,6 +3614,152 @@ mod tests {
             assert_eq!(stats.fragments_processed, 0, "fragment accepted: {depth_test:?}");
             assert_eq!(stats.triangles_rendered, 0, "triangle counted: {depth_test:?}");
         }
+    }
+
+    // ---- Overflow past the non-finite guard --------------------------------
+
+    fn overflow_vertex(x: f32, y: f32) -> TransformedVertex {
+        TransformedVertex {
+            clip_pos: Vec4::new(x, y, 0.0, 0.001),
+            world_pos: Vec3::ZERO,
+            world_normal: Vec3::UP,
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+        }
+    }
+
+    fn in_range_vertex(x: f32, y: f32) -> TransformedVertex {
+        TransformedVertex {
+            clip_pos: Vec4::new(x, y, 0.0, 0.8),
+            world_pos: Vec3::ZERO,
+            world_normal: Vec3::UP,
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+        }
+    }
+
+    #[test]
+    fn overflowing_projection_never_poisons_the_framebuffer() {
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.parallel = false;
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+        let light = LightSetup::new(Vec3::UP, Vec3::ONE, 0.2);
+
+        // Finite clip coordinates with a tiny w project to screen coordinates
+        // around 4e20: still finite, so the screen-coordinate guard passes,
+        // but area and edge terms overflow f32 downstream.
+        let huge_x = overflow_vertex(1.0e17, 0.0);
+        let huge_y = overflow_vertex(0.0, 1.0e17);
+        let huge_both = overflow_vertex(1.0e17, 1.0e17);
+        let small_a = in_range_vertex(-0.5, -0.5);
+        let small_b = in_range_vertex(0.5, -0.5);
+        let cases = [
+            [huge_x, huge_y, small_a],
+            [huge_x, small_a, huge_y],
+            [small_a, huge_x, huge_y],
+            [huge_x, huge_y, huge_both],
+            [huge_x, small_a, small_b],
+            [huge_y, small_a, small_b],
+        ];
+
+        for (case_index, [v0, v1, v2]) in cases.into_iter().enumerate() {
+            for depth_test in [
+                DepthTest::Less,
+                DepthTest::LessEqual,
+                DepthTest::Always,
+                DepthTest::None,
+            ] {
+                let mut fb = FrameBuffer::new(8, 8);
+                fb.clear(rgba_to_u32(10, 20, 30, 255), 0.5);
+                fb.set_depth_test(depth_test);
+                let mut stats = RasterizerStats::default();
+                rasterizer.rasterize_triangle(
+                    &mut fb,
+                    &v0,
+                    &v1,
+                    &v2,
+                    &light,
+                    Vec3::ZERO,
+                    None,
+                    None,
+                    &mut stats,
+                    TileBounds::full(8, 8),
+                );
+
+                assert!(
+                    fb.depth_buffer.iter().all(|depth| depth.is_finite()),
+                    "non-finite depth written for case {case_index} under {depth_test:?}"
+                );
+                // The NaN colour cast rounds to a fully transparent black, which
+                // an opaque shaded fragment can never produce.
+                assert!(
+                    fb.color_buffer.iter().all(|&color| color != 0),
+                    "NaN-cast colour written for case {case_index} under {depth_test:?}"
+                );
+            }
+
+            // Wireframe walks the same saturated coordinates with Bresenham;
+            // it must stay finite and touch no pixel outside the target.
+            // Wireframe-only shading returns right after the edges, so the
+            // fragment count measures the walk alone.
+            rasterizer.shading_model = ShadingModel::Wireframe;
+            let mut fb = FrameBuffer::new(8, 8);
+            fb.clear(rgba_to_u32(10, 20, 30, 255), 0.5);
+            fb.set_depth_test(DepthTest::Always);
+            let mut stats = RasterizerStats::default();
+            rasterizer.rasterize_triangle(
+                &mut fb,
+                &v0,
+                &v1,
+                &v2,
+                &light,
+                Vec3::ZERO,
+                None,
+                None,
+                &mut stats,
+                TileBounds::full(8, 8),
+            );
+            rasterizer.shading_model = ShadingModel::Flat;
+            assert!(
+                fb.depth_buffer.iter().all(|depth| depth.is_finite()),
+                "non-finite wireframe depth for case {case_index}"
+            );
+            assert!(
+                stats.fragments_processed <= 3 * (8 + 8) as u64,
+                "wireframe walk was not clipped to the target: {} fragments for case {case_index}",
+                stats.fragments_processed
+            );
+        }
+    }
+
+    #[test]
+    fn wireframe_segments_are_clipped_to_the_framebuffer_before_walking() {
+        // i32::MAX is what a 4e20 screen coordinate saturates to.
+        let far = i32::MAX;
+        let (ax, ay, _, bx, by, _) = clip_line_to_rect(far, 4, 0.5, 2, 6, 0.9, 7, 7)
+            .expect("a crossing segment must be clipped, not dropped");
+        for (x, y) in [(ax, ay), (bx, by)] {
+            assert!(
+                (0..=7).contains(&x) && (0..=7).contains(&y),
+                "endpoint ({x}, {y}) outside the framebuffer"
+            );
+        }
+        let walk = (bx - ax).abs().max((by - ay).abs());
+        assert!(
+            walk <= 14,
+            "clipped walk must be bounded by the framebuffer, got {walk}"
+        );
+
+        // In-bounds segments are returned bit-exactly.
+        assert_eq!(
+            clip_line_to_rect(1, 2, 0.25, 6, 5, 0.75, 7, 7),
+            Some((1, 2, 0.25, 6, 5, 0.75))
+        );
+        // A segment that misses the rectangle is dropped.
+        assert_eq!(clip_line_to_rect(-10, -10, 0.0, -1, -1, 1.0, 7, 7), None);
+        // A zero-sized target draws nothing.
+        assert_eq!(clip_line_to_rect(0, 0, 0.0, 5, 5, 1.0, -1, 7), None);
     }
 
     // ---- Panic-safe draw state ----------------------------------------------
