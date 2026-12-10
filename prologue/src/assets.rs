@@ -127,6 +127,27 @@ impl GtaMaterial {
         }
     }
 
+    /// Ensures a diffuse map exists, inserting the 1x1 white placeholder that
+    /// stands in for both a missing `<prefix>_diff*.ytd` and a drawable with no
+    /// embedded diffuse.
+    ///
+    /// Applied after every real map is stored so the placeholder can never
+    /// shadow a decoded texture.
+    fn ensure_diffuse_fallback(&mut self, prefix: &str) {
+        if self.diffuse.is_none() {
+            self.diffuse = Some(TextureAsset {
+                name: format!("{prefix}_fallback"),
+                texture: TextureRgba {
+                    width: 1,
+                    height: 1,
+                    data: vec![255, 255, 255, 255],
+                },
+                gl_id: 0,
+                source: None,
+            });
+        }
+    }
+
     /// GL texture id bound to `slot` (`0` when absent).
     pub fn gl_texture(&self, slot: PedTextureMap) -> u32 {
         match slot {
@@ -550,42 +571,31 @@ impl AssetLibrary {
                 .unwrap_or("")
                 .to_string();
             let texture_path = diffuse_paths[index].clone();
-            let mut material = GtaMaterial {
-                diffuse: Some(texture_path
-                    .and_then(|texture_path| {
-                        let bytes = fetched.remove(&(base + 1))?.ok()?;
-                        let image = RageImage::decode(&bytes).ok()?;
-                        let dictionary = RageTextureDictionary::parse(&image).ok()?;
-                        let (texture, rgba) =
-                            dictionary.textures.iter().find_map(|texture| {
-                                texture.decode_rgba().map(|rgba| (texture, rgba))
-                            })?;
-                        Some(TextureAsset {
-                            name: texture
-                                .name
-                                .clone()
-                                .unwrap_or_else(|| format!("{prefix}_diffuse")),
-                            texture: TextureRgba {
-                                width: texture.width as u32,
-                                height: texture.height as u32,
-                                data: rgba,
-                            },
-                            gl_id: 0,
-                            source: Some(texture_path.display().to_string()),
-                        })
-                    })
-                    .unwrap_or_else(|| TextureAsset {
-                        name: format!("{prefix}_fallback"),
-                        texture: TextureRgba {
-                            width: 1,
-                            height: 1,
-                            data: vec![255, 255, 255, 255],
-                        },
-                        gl_id: 0,
-                        source: None,
-                    })),
-                ..GtaMaterial::default()
-            };
+            let mut material = GtaMaterial::default();
+            if let Some(asset) = texture_path.and_then(|texture_path| {
+                let bytes = fetched.remove(&(base + 1))?.ok()?;
+                let image = RageImage::decode(&bytes).ok()?;
+                let dictionary = RageTextureDictionary::parse(&image).ok()?;
+                let (texture, rgba) = dictionary
+                    .textures
+                    .iter()
+                    .find_map(|texture| texture.decode_rgba().map(|rgba| (texture, rgba)))?;
+                Some(TextureAsset {
+                    name: texture
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("{prefix}_diffuse")),
+                    texture: TextureRgba {
+                        width: texture.width as u32,
+                        height: texture.height as u32,
+                        data: rgba,
+                    },
+                    gl_id: 0,
+                    source: Some(texture_path.display().to_string()),
+                })
+            }) {
+                material.set_map(PedTextureMap::Diffuse, asset);
+            }
 
             // Normal, specular, detail and wrinkle maps are embedded in the
             // drawable's shader group texture dictionary.
@@ -618,6 +628,7 @@ impl AssetLibrary {
                     material.set_map(slot, asset);
                 }
             }
+            material.ensure_diffuse_fallback(&prefix);
 
             let material_index = self.gta_materials.len() as u16;
             self.gta_materials.push(material);
@@ -721,13 +732,24 @@ impl AssetLibrary {
                             Some(v) => v,
                             None => continue,
                         };
-                        let normals = prim.normals().and_then(|i| loaded.accessor_f32(i));
-                        let uvs = prim.uvs().and_then(|i| loaded.accessor_f32(i));
+                        let vcount = positions.len() / 3;
+                        // A malformed file can give an attribute accessor a
+                        // different element count than POSITION; indexing it
+                        // per position would panic, so short attributes fall
+                        // back to the defaults below.
+                        let normals = prim
+                            .normals()
+                            .and_then(|i| loaded.accessor_f32(i))
+                            .filter(|normals| normals.len() >= vcount * 3);
+                        let uvs = prim
+                            .uvs()
+                            .and_then(|i| loaded.accessor_f32(i))
+                            .filter(|uvs| uvs.len() >= vcount * 2);
                         let colors = prim.attributes.iter()
                             .find(|(k, _)| k == "COLOR_0")
-                            .and_then(|(_, i)| loaded.accessor_f32(*i));
+                            .and_then(|(_, i)| loaded.accessor_f32(*i))
+                            .filter(|colors| colors.len() >= vcount * 4);
 
-                        let vcount = positions.len() / 3;
                         let base = mesh.verts.len() as u32;
                         for i in 0..vcount {
                             let p = Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
@@ -751,6 +773,13 @@ impl AssetLibrary {
                         }
                         if let Some(ii) = prim.indices {
                             if let Some(idx) = loaded.accessor_u32(ii) {
+                                // Indices past the primitive's vertices would
+                                // make the GPU read outside the vertex buffer.
+                                if let Some(bad) = idx.iter().find(|i| **i >= vcount as u32) {
+                                    return Err(format!(
+                                        "GLB primitive index {bad} exceeds its {vcount} vertices"
+                                    ));
+                                }
                                 mesh.indices.extend(idx.iter().map(|i| i + base));
                             }
                         } else {
@@ -1156,23 +1185,34 @@ impl AssetLibrary {
 /// drained until all of them arrived, and the streamer is shut down. Results
 /// come back in submission order; ids are caller-chosen and need not be unique.
 fn read_many(paths: &[(u64, PathBuf, f32)]) -> Vec<(u64, PathBuf, Result<Vec<u8>, String>)> {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get())
+        .clamp(1, 8);
+    read_many_with_workers(paths, workers)
+}
+
+/// [`read_many`] with an explicit worker count (tests pin it).
+///
+/// Completions arrive in finish order, not submission order, so each one is
+/// matched to its slot by `(id, path)` instead of by id alone: with duplicate
+/// ids an id-only FIFO would hand a fast later read's bytes to an earlier slot.
+/// Two requests with the same id *and* path are interchangeable (same file).
+fn read_many_with_workers(
+    paths: &[(u64, PathBuf, f32)],
+    workers: usize,
+) -> Vec<(u64, PathBuf, Result<Vec<u8>, String>)> {
     if paths.is_empty() {
         return Vec::new();
     }
 
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |count| count.get())
-        .clamp(1, 8);
-    let mut streamer = AsyncStreamer::new(workers);
+    let streamer = AsyncStreamer::new(workers);
 
-    // Remember every submission index per id so duplicate ids still map back
-    // to the right slot.
-    let mut indices: HashMap<u64, std::collections::VecDeque<usize>> = HashMap::new();
+    let mut indices: HashMap<(u64, PathBuf), std::collections::VecDeque<usize>> = HashMap::new();
     let mut slots: Vec<Option<Result<Vec<u8>, String>>> = paths.iter().map(|_| None).collect();
     let mut outstanding = 0usize;
     for (index, (id, path, priority)) in paths.iter().enumerate() {
-        indices.entry(*id).or_default().push_back(index);
         if streamer.submit(ReadRequest::new(*id, path.clone(), *priority)) {
+            indices.entry((*id, path.clone())).or_default().push_back(index);
             outstanding += 1;
         } else {
             slots[index] = Some(Err("async streamer rejected the request".to_string()));
@@ -1182,7 +1222,7 @@ fn read_many(paths: &[(u64, PathBuf, f32)]) -> Vec<(u64, PathBuf, Result<Vec<u8>
     let mut received = 0usize;
     while received < outstanding {
         for completed in streamer.poll() {
-            let Some(queue) = indices.get_mut(&completed.id) else {
+            let Some(queue) = indices.get_mut(&(completed.id, completed.path)) else {
                 continue;
             };
             let Some(index) = queue.pop_front() else {
@@ -1235,6 +1275,20 @@ fn decode_bmp(bytes: &[u8]) -> Result<TextureRgba, String> {
         return Err(format!(
             "Unsupported BMP bpp: {} (only 24 and 32 supported)",
             bpp
+        ));
+    }
+
+    // `TextureRgba` sizes its buffer with 32-bit arithmetic, so a crafted or
+    // corrupt header must not overflow it: in debug that is an arithmetic
+    // panic, and in release it wraps to an undersized buffer that a huge GL
+    // upload would then read past. `load_from_bmp` shares the unchecked
+    // multiplication; this copy is the one fed untrusted local files.
+    let pixel_bytes = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if pixel_bytes.is_none_or(|bytes| bytes > u32::MAX as u64) {
+        return Err(format!(
+            "BMP dimensions {width}x{height} overflow the texture buffer"
         ));
     }
 
@@ -1526,5 +1580,177 @@ mod tests {
         let stored = &material.specular.as_ref().unwrap().texture.data;
         // (r, g, b) -> (255 - g, b, r), opaque.
         assert_eq!(stored, &[235, 30, 10, 255]);
+    }
+
+    #[test]
+    fn diffuse_fallback_only_fills_an_empty_slot() {
+        let mut material = GtaMaterial::default();
+        material.ensure_diffuse_fallback("head");
+        let fallback = material.diffuse.as_ref().expect("fallback inserted");
+        assert_eq!(fallback.name, "head_fallback");
+        assert_eq!(fallback.texture.data, vec![255, 255, 255, 255]);
+        assert!(fallback.source.is_none());
+
+        // A decoded embedded diffuse is never shadowed by the placeholder.
+        let mut material = GtaMaterial::default();
+        material.set_map(PedTextureMap::Diffuse, texture_asset("head_diff", 7));
+        material.ensure_diffuse_fallback("head");
+        assert_eq!(material.gl_texture(PedTextureMap::Diffuse), 7);
+        assert_eq!(material.diffuse.as_ref().unwrap().name, "head_diff");
+    }
+
+    #[test]
+    fn decode_bmp_rejects_dimensions_that_overflow_the_texture_buffer() {
+        // A 65536x65536 header: `width * height * 4` wraps the u32 buffer
+        // arithmetic inside TextureRgba - a debug panic here, and in release
+        // an empty allocation that a huge GL upload would read past.
+        let mut header = [0u8; 54];
+        header[0..2].copy_from_slice(b"BM");
+        header[10..14].copy_from_slice(&54u32.to_le_bytes());
+        header[18..22].copy_from_slice(&65_536i32.to_le_bytes());
+        header[22..26].copy_from_slice(&65_536i32.to_le_bytes());
+        header[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let error = decode_bmp(&header).unwrap_err();
+        assert!(error.contains("overflow"), "{error}");
+
+        // A small header with no pixel data still decodes (as an empty
+        // texture), exactly like the disk decoder.
+        header[18..22].copy_from_slice(&1i32.to_le_bytes());
+        header[22..26].copy_from_slice(&1i32.to_le_bytes());
+        let tex = decode_bmp(&header).unwrap();
+        assert_eq!((tex.width, tex.height), (1, 1));
+    }
+
+    #[test]
+    fn decode_bmp_matches_the_disk_decoder_for_32_bit_top_down_data() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let (width, height) = (2u32, 2u32);
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(width as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(height as i32)).to_le_bytes()); // top-down
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(width * height * 4).to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        for value in 0..(width * height * 4) as u8 {
+            bmp.push(value);
+        }
+
+        let path = dir.path().join("probe32.bmp");
+        std::fs::write(&path, &bmp).unwrap();
+        let decoded = decode_bmp(&bmp).unwrap();
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        assert_eq!(decoded, TextureRgba::load_from_bmp(&path).unwrap());
+    }
+
+    #[test]
+    fn read_many_routes_duplicate_ids_by_path() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let present = dir.path().join("present.bin");
+        let data = vec![0xABu8; 64 * 1024];
+        std::fs::write(&present, &data).unwrap();
+        let missing = dir.path().join("missing.bin");
+
+        // One worker serves the higher priority first, so the missing file
+        // completes before the present one: FIFO-per-id routing would hand
+        // its error to the present file's slot.
+        let paths = [
+            (7u64, present.clone(), 0.0f32),
+            (7u64, missing.clone(), 1.0f32),
+        ];
+        let results = read_many_with_workers(&paths, 1);
+        assert_eq!(results[0].1, present);
+        assert_eq!(results[0].2.as_deref().unwrap(), data.as_slice());
+        assert_eq!(results[1].1, missing);
+        assert!(results[1].2.is_err());
+    }
+
+    /// Minimal GLB container: a JSON chunk and a BIN chunk, both padded to a
+    /// multiple of four bytes.
+    fn glb(json: &str, binary: &[u8]) -> Vec<u8> {
+        let mut json = json.as_bytes().to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut binary = binary.to_vec();
+        while !binary.len().is_multiple_of(4) {
+            binary.push(0);
+        }
+        let total = 12 + 8 + json.len() + 8 + binary.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&(binary.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        out.extend_from_slice(&binary);
+        out
+    }
+
+    #[test]
+    fn glb_short_attribute_accessors_fall_back_instead_of_panicking() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        // Three positions but one normal: indexing the normal accessor per
+        // position would panic.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":48}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}]}"#;
+        let mut binary = Vec::new();
+        for value in [
+            0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, // positions
+            0.5, 0.5, 0.5, // one normal
+        ] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = dir.path().join("short_normal.glb");
+        std::fs::write(&path, glb(json, &binary)).unwrap();
+
+        let model = AssetLibrary::read_model("probe", &path, "glb").unwrap();
+        assert_eq!(model.mesh.verts.len(), 3);
+        assert!(model
+            .mesh
+            .verts
+            .iter()
+            .all(|vertex| vertex.normal == Vec3::UP));
+    }
+
+    #[test]
+    fn glb_out_of_range_indices_are_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        // Three positions and the index 9, which no vertex provides.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":42}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#;
+        let mut binary = Vec::new();
+        for value in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        for index in [0u16, 1, 9] {
+            binary.extend_from_slice(&index.to_le_bytes());
+        }
+        let path = dir.path().join("bad_index.glb");
+        std::fs::write(&path, glb(json, &binary)).unwrap();
+
+        match AssetLibrary::read_model("probe", &path, "glb") {
+            Ok(_) => panic!("out-of-range indices must be rejected"),
+            Err(error) => assert!(error.contains("exceeds"), "{error}"),
+        }
     }
 }
