@@ -595,10 +595,20 @@ mod tests {
         assert!((via_vec4.xyz() / via_vec4.w - via_point).length() < 1e-6);
 
         // `w == 0` (the plane at infinity) is returned undivided by contract.
+        // Clearing `m[15]` makes the chosen point actually hit `w == 0`: with
+        // the identity's `m[15] = 1` the homogeneous `w` would be `z + 1 = 1`,
+        // the divide branch would be taken, and even an always-divide
+        // implementation would pass this subcase.
         let mut on_camera_plane = Mat4::IDENTITY;
         on_camera_plane.m[11] = 1.0; // w = z
-        let undivided = on_camera_plane.transform_point(Vec3::new(1.0, 2.0, 0.0));
-        assert_eq!(undivided, Vec3::new(1.0, 2.0, 0.0));
+        on_camera_plane.m[15] = 0.0;
+        let point_on_camera_plane = Vec3::new(1.0, 2.0, 0.0);
+        let homogeneous = on_camera_plane * Vec4::new(1.0, 2.0, 0.0, 1.0);
+        assert_eq!(homogeneous.w, 0.0);
+        assert_eq!(
+            on_camera_plane.transform_point(point_on_camera_plane),
+            point_on_camera_plane
+        );
     }
 
     fn diagonal(values: [f32; 4]) -> Mat4 {
