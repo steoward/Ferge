@@ -26,6 +26,11 @@ const HANDLING_RELATIVE_PATHS: &[&str] = &[
 #[cfg(windows)]
 const DEFAULT_GTA_ROOT: &str = r"D:\Games\Grand Theft Auto V";
 
+/// Upper bound on the handling file read. Real `handling.dat` tables are a few
+/// megabytes; anything past this is not one, and reading it whole would let a
+/// hostile or corrupt file exhaust memory before the parser can reject it.
+const MAX_HANDLING_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Every file that could hold handling data, in priority order: the
 /// repository's GTA asset pool, the prologue assets, then user-owned GTA
 /// installs (`FERGE_GTA_ROOT` before the default location).
@@ -47,6 +52,12 @@ pub fn handling_candidates(roots: &AssetRoots) -> Vec<PathBuf> {
 }
 
 fn push_under(candidates: &mut Vec<PathBuf>, dir: &Path) {
+    // An empty root (unset environment variable, blank setting) would join to
+    // bare relative paths and silently pick up a handling.dat from whatever
+    // directory the game happens to run in.
+    if dir.as_os_str().is_empty() {
+        return;
+    }
     for relative in HANDLING_RELATIVE_PATHS {
         let path = dir.join(relative);
         if !candidates.contains(&path) {
@@ -66,7 +77,7 @@ pub fn resolve_handling_path(roots: &AssetRoots) -> Option<PathBuf> {
 /// unreadable or malformed file is reported and also falls back.
 pub fn load(roots: &AssetRoots) -> Option<HandlingData> {
     let path = resolve_handling_path(roots)?;
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_bounded(&path, MAX_HANDLING_BYTES) {
         Ok(text) => text,
         Err(error) => {
             eprintln!("[ASSETS] handling {}: {}", path.display(), error);
@@ -87,6 +98,23 @@ pub fn load(roots: &AssetRoots) -> Option<HandlingData> {
             None
         }
     }
+}
+
+/// Reads a text file, refusing anything larger than `limit` bytes.
+///
+/// The size is checked before allocating the string so a huge or special file
+/// cannot exhaust memory; a file that grows between the check and the read is
+/// still bounded by `read_to_string`'s own growth, but the metadata check
+/// covers the ordinary case.
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<String> {
+    let size = std::fs::metadata(path)?.len();
+    if size > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file is {size} bytes (limit {limit})"),
+        ));
+    }
+    std::fs::read_to_string(path)
 }
 
 /// Looks up `model` in a parsed table, returning `None` when no table was
@@ -154,6 +182,30 @@ ADDER     1000.0 1.0 85 0.0 0.0 -0.1 0.0 5 0.5 1.0 150.0 1.0 0.35 1.0 35.0 1.8 1
         assert_eq!(resolve_handling_path(&roots), Some(legacy.join("handling.dat")));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bounded_read_refuses_oversized_files() {
+        let root = std::env::temp_dir().join(format!("ferge-handling-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("handling.dat");
+        std::fs::write(&path, "RANCHERXL 1.0\n").unwrap();
+
+        assert_eq!(read_bounded(&path, 64).unwrap(), "RANCHERXL 1.0\n");
+        let error = read_bounded(&path, 4).expect_err("a file past the cap must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn empty_asset_root_does_not_resolve_against_the_working_directory() {
+        let mut candidates = Vec::new();
+        push_under(&mut candidates, Path::new(""));
+        assert!(
+            candidates.is_empty(),
+            "an empty root must not produce relative candidates: {candidates:?}"
+        );
     }
 
     #[test]

@@ -365,6 +365,9 @@ pub struct Car {
     pub brake_light: f32,
     /// Headlights (and their ground light pool) are on at night.
     pub headlights_on: bool,
+    /// Ground height under the car from the last [`Car::drive`], so overlays
+    /// (the headlight pool) sit on the road instead of a fixed plane.
+    pub ground_y: f32,
 }
 
 impl Car {
@@ -410,6 +413,7 @@ impl Car {
             last_skid: [None; 4],
             brake_light: 0.0,
             headlights_on: true,
+            ground_y: 0.0,
         }
     }
 
@@ -428,10 +432,23 @@ impl Car {
 
     /// Applies throttle/steer from the player and steps the sim.
     pub fn drive(&mut self, dt: f32, throttle: f32, brake: f32, handbrake: bool, steer: f32, ground_y: f32) {
+        // Hostile frames (negative, NaN, infinite) must not poison the state:
+        // a zero step is a no-op for the sim and the light smoothing, while a
+        // NaN ground height would leak into the suspension arms.
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let ground_y = if ground_y.is_finite() { ground_y } else { 0.0 };
+        self.ground_y = ground_y;
         if self.destroyed {
+            // A wreck keeps sliding on its own momentum: drop the driver
+            // inputs, let the brake light fade, and keep the odometer honest
+            // so the wheels roll instead of freezing at the crash angle.
+            self.throttle = 0.0;
+            self.steer = 0.0;
             self.update_brake_light(dt, false);
             self.vehicle.set_inputs(0.0, 1.0, true, 0.0);
+            let before = self.vehicle.position;
             self.vehicle.update(dt, ground_y);
+            self.odometer += (self.vehicle.position - before).length();
             self.emit_skids();
             self.update_wear(dt);
             return;
@@ -447,14 +464,22 @@ impl Car {
         self.odometer += moved;
 
         // Keep the yaw in sync with the physics rotation (yaw-only projection).
+        // A poisoned solver result must not overwrite a good yaw with NaN.
         let fwd = self.vehicle.forward_vector();
-        self.yaw = fwd.x.atan2(fwd.z);
+        if fwd.x.is_finite() && fwd.z.is_finite() {
+            self.yaw = fwd.x.atan2(fwd.z);
+        }
 
         // Damage comes from impacts, not from travelling fast. Only a violent
         // stop counts (a head-on hit), measured before the kerb helpers below
         // scrub velocity — otherwise rubbing a kerb at speed would wreck the
-        // truck during the scripted escape.
-        let decel = (vel_before.length() - self.vehicle.linear_velocity.length()) / dt.max(1e-4);
+        // truck during the scripted escape. A zero-length frame has no
+        // deceleration to measure (dividing by a floor would fabricate one).
+        let decel = if dt > 0.0 {
+            (vel_before.length() - self.vehicle.linear_velocity.length()) / dt
+        } else {
+            0.0
+        };
         let severity = (decel - IMPACT_THRESHOLD).max(0.0);
         let damage = impact_damage(severity);
         if damage > 0.0 {
@@ -576,10 +601,19 @@ impl Car {
 
     /// Eases the brake light on quickly when braking and off more slowly.
     fn update_brake_light(&mut self, dt: f32, braking: bool) {
+        // A hostile frame must not snap the light: negative time would move it
+        // away from the target and NaN would collapse to a full step.
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
         let target = if braking { 1.0 } else { 0.0 };
         let rate = if braking { 18.0 } else { 6.0 };
         self.brake_light += (target - self.brake_light) * (dt * rate).min(1.0);
         self.brake_light = self.brake_light.clamp(0.0, 1.0);
+    }
+
+    /// Whether the model drawn for this car is the procedural silhouette.
+    /// Real GTA models carry their own wheels, lamps and light bar.
+    pub fn is_procedural(&self, assets: Option<&crate::assets::AssetLibrary>) -> bool {
+        assets.is_none_or(|lib| lib.model(self.model).procedural)
     }
 
     pub fn build(&self, out: &mut MeshBuf, assets: Option<&crate::assets::AssetLibrary>) {
@@ -590,11 +624,9 @@ impl Car {
         // wheel contact plane, so lift it by the ride height.
         let anchor = Vec3::new(p.x, 0.0, p.z);
         let first = out.verts.len();
-        let mut procedural = true;
+        let procedural = self.is_procedural(assets);
         if let Some(lib) = assets {
-            let model = lib.model(self.model);
-            procedural = model.procedural;
-            model.append(out, anchor, self.yaw, 1.0, tint);
+            lib.model(self.model).append(out, anchor, self.yaw, 1.0, tint);
         } else {
             let mesh = crate::geom::build_fallback_suv(Vec4::new(0.16, 0.20, 0.26, 1.0));
             out.append_transformed(
@@ -606,12 +638,21 @@ impl Car {
             );
         }
         self.apply_dents(&mut out.verts[first..], anchor);
-        self.append_damage(out, anchor);
-        self.append_lights(out, anchor);
-        // Real models carry their wheels, but a detached wheel still needs a
-        // mesh of its own, so the overlay runs for every model.
-        self.append_wheels(out, anchor, procedural);
+        self.append_overlays(out, anchor, procedural);
         self.append_skids(out);
+    }
+
+    /// Damage, lamps and wheels that the procedural silhouette needs.
+    ///
+    /// The light overlay uses offsets tuned to the procedural body, so real
+    /// models (which bake their lamps) skip it; a detached wheel still needs a
+    /// mesh of its own, so the wheel overlay runs for every model.
+    fn append_overlays(&self, out: &mut MeshBuf, anchor: Vec3, procedural: bool) {
+        self.append_damage(out, anchor);
+        if procedural {
+            self.append_lights(out, anchor);
+        }
+        self.append_wheels(out, anchor, procedural);
     }
 
     /// Crumples body panels inwards. The displacement is deterministic per
@@ -771,6 +812,52 @@ impl Car {
         }
     }
 
+    /// Rolling angle of the wheels, wrapped to one turn so a long odometer
+    /// does not eat the spoke precision.
+    fn wheel_spin(&self, radius: f32) -> f32 {
+        (self.odometer / radius.max(0.05)).rem_euclid(std::f32::consts::TAU)
+    }
+
+    /// One wheel: a treaded cylinder closed on both sidewalls, hub caps and
+    /// crossed spokes on each face so the roll reads from either side.
+    fn wheel_mesh(draw_radius: f32) -> MeshBuf {
+        let tyre = Vec4::new(0.045, 0.045, 0.05, 1.0);
+        let hub = Vec4::new(0.42, 0.43, 0.46, 1.0);
+        let spoke = Vec4::new(0.16, 0.16, 0.18, 1.0);
+        let mut wheel = MeshBuf::new();
+        wheel.cylinder(
+            Vec3::new(-0.12, 0.0, 0.0),
+            Vec3::new(0.12, 0.0, 0.0),
+            draw_radius,
+            draw_radius,
+            12,
+            tyre,
+        );
+        // Close the tread: the cylinder is open, so with backface culling on
+        // you could see through the sidewall annulus into the wheel.
+        wheel.disc(Vec3::new(0.12, 0.0, 0.0), Vec3::RIGHT, draw_radius, 12, tyre);
+        wheel.disc(Vec3::new(-0.12, 0.0, 0.0), Vec3::LEFT, draw_radius, 12, tyre);
+        wheel.disc(Vec3::new(0.125, 0.0, 0.0), Vec3::RIGHT, draw_radius * 0.5, 8, hub);
+        wheel.disc(Vec3::new(-0.125, 0.0, 0.0), Vec3::LEFT, draw_radius * 0.5, 8, hub);
+        // Two crossed spokes on both faces make the rolling rotation visible
+        // from either side of the car.
+        for face in [0.135f32, -0.135] {
+            wheel.aabb(
+                Vec3::new(face, 0.0, 0.0),
+                Vec3::new(0.012, draw_radius * 0.72, 0.04),
+                spoke,
+                1.0,
+            );
+            wheel.aabb(
+                Vec3::new(face, 0.0, 0.0),
+                Vec3::new(0.012, 0.04, draw_radius * 0.72),
+                spoke,
+                1.0,
+            );
+        }
+        wheel
+    }
+
     /// Draws one steerable, rolling wheel per corner over the baked wheels of
     /// the procedural car. With `overlay_attached` false (real models), only
     /// wheels that have been torn off are drawn.
@@ -781,12 +868,12 @@ impl Car {
         let draw_radius = radius + 0.02;
         // Rolling angle from distance travelled (the axle points along +X and
         // +Z is forward, so rolling forward is a positive rotation about X).
-        let spin = self.odometer / radius.max(0.05);
+        let spin = self.wheel_spin(radius);
         let steer = self.steer.clamp(-1.0, 1.0) * 0.5;
-        let tyre = Vec4::new(0.045, 0.045, 0.05, 1.0);
-        let hub = Vec4::new(0.42, 0.43, 0.46, 1.0);
-        let spoke = Vec4::new(0.16, 0.16, 0.18, 1.0);
         let body_rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
+        // The mesh depends only on the radius, so build it once per car
+        // instead of allocating four buffers every frame.
+        let wheel = Self::wheel_mesh(draw_radius);
 
         for (index, (side, along)) in [
             (-1.0f32, 1.0f32),
@@ -812,31 +899,6 @@ impl Car {
             if !visual.attached {
                 center += body_rotation.rotate_vector(visual.offset);
             }
-
-            let mut wheel = MeshBuf::new();
-            wheel.cylinder(
-                Vec3::new(-0.12, 0.0, 0.0),
-                Vec3::new(0.12, 0.0, 0.0),
-                draw_radius,
-                draw_radius,
-                12,
-                tyre,
-            );
-            wheel.disc(Vec3::new(0.125, 0.0, 0.0), Vec3::RIGHT, draw_radius * 0.5, 8, hub);
-            wheel.disc(Vec3::new(-0.125, 0.0, 0.0), Vec3::LEFT, draw_radius * 0.5, 8, hub);
-            // Two crossed spokes make the rolling rotation visible.
-            wheel.aabb(
-                Vec3::new(0.135, 0.0, 0.0),
-                Vec3::new(0.012, draw_radius * 0.72, 0.04),
-                spoke,
-                1.0,
-            );
-            wheel.aabb(
-                Vec3::new(0.135, 0.0, 0.0),
-                Vec3::new(0.012, 0.04, draw_radius * 0.72),
-                spoke,
-                1.0,
-            );
 
             let transform = ow_math::Mat4::IDENTITY
                 .translate(center)
@@ -909,13 +971,18 @@ impl Car {
             (9.0, 15.0, 3.6, 5.4, Vec4::new(0.55, 0.53, 0.42, 1.0)),
             (15.0, 20.0, 5.4, 7.2, Vec4::new(0.32, 0.31, 0.26, 1.0)),
         ];
+        // One texel for the whole band: the actor pass binds the snow atlas, so
+        // uv 0..1 would streak building/asphalt texels across the light pool.
+        let pool_uv = Vec2::new(0.5, 0.5);
         for (near, far, near_half, far_half, color) in bands {
-            let y = 0.035f32;
+            // Ride the ground the car last drove on instead of a fixed plane
+            // that slices through snow banks.
+            let y = self.ground_y + 0.035;
             let a = place(Vec3::new(-near_half, y, near));
             let b = place(Vec3::new(near_half, y, near));
             let c = place(Vec3::new(far_half, y, far));
             let d = place(Vec3::new(-far_half, y, far));
-            out.quad_uv(a, d, c, b, Vec3::UP, Vec2::ZERO, Vec2::ONE, color);
+            out.quad_uv(a, d, c, b, Vec3::UP, pool_uv, pool_uv, color);
         }
     }
 }
@@ -952,6 +1019,9 @@ impl PursuitCar {
 
     /// Pure pursuit: aim at a lookahead point on the path.
     pub fn update(&mut self, dt: f32, target: Vec3, target_speed: f32, ground_y: f32) {
+        // The car's own destroyed flag is the single source of truth; the
+        // cached flag only exists so the siren can stop without borrowing it.
+        self.wrecked = self.car.destroyed;
         if self.wrecked {
             self.car.drive(dt, 0.0, 1.0, true, 0.0, ground_y);
             return;
@@ -982,16 +1052,43 @@ impl PursuitCar {
         let brake = if speed > want + 3.0 { 0.55 } else { 0.0 };
 
         self.car.drive(dt, throttle, brake, false, steer, ground_y);
-        self.siren_phase += dt * 6.0;
+        if dt.is_finite() {
+            // Wrapped so the phase keeps its precision after a long pursuit.
+            self.siren_phase =
+                (self.siren_phase + dt * 6.0).rem_euclid(std::f32::consts::TAU);
+        }
     }
 
     pub fn build(&self, out: &mut MeshBuf, assets: Option<&crate::assets::AssetLibrary>) {
         self.car.build(out, assets);
+        self.append_siren(out, assets);
+    }
+
+    /// The pulsing light bar. The procedural police silhouette bakes a static
+    /// red/blue bar, so the dynamic one sits just above it; real models carry
+    /// their own bar and are left alone.
+    fn append_siren(&self, out: &mut MeshBuf, assets: Option<&crate::assets::AssetLibrary>) {
+        if self.wrecked || self.car.destroyed || !self.car.is_procedural(assets) {
+            return;
+        }
+        let color = self.siren_color();
+        if color.w <= 0.0 {
+            return;
+        }
+        let anchor = Vec3::new(self.car.pos().x, self.car.ground_y, self.car.pos().z);
+        let rotation = Quat::from_axis_angle(Vec3::UP, self.car.yaw);
+        out.oriented_box(
+            anchor + rotation.rotate_vector(Vec3::new(0.0, 1.47, 0.15)),
+            Vec3::new(0.30, 0.05, 0.16),
+            rotation,
+            color,
+            1.0,
+        );
     }
 
     /// Pulsing red/blue light bar colour.
     pub fn siren_color(&self) -> Vec4 {
-        if self.wrecked {
+        if self.wrecked || self.car.destroyed {
             return Vec4::new(0.0, 0.0, 0.0, 0.0);
         }
         let p = self.siren_phase.sin();
@@ -1345,6 +1442,191 @@ mod tests {
         let mut again = pristine.clone();
         car.apply_dents(&mut again, Vec3::ZERO);
         assert_eq!(again, mesh.verts);
+    }
+
+    #[test]
+    fn hostile_dt_does_not_move_the_car_or_snap_the_brake_light() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        let pos = car.pos();
+
+        car.drive(f32::NAN, 1.0, 1.0, false, 1.0, f32::NAN);
+        assert_eq!(
+            car.brake_light, 0.0,
+            "a NaN frame must not snap the brake light on"
+        );
+        assert_eq!(car.pos(), pos, "a NaN frame must not move the car");
+        assert!(car.yaw.is_finite());
+
+        // Negative time used to push the light away from its target.
+        car.brake_light = 0.5;
+        car.drive(-1.0 / 60.0, 0.0, 0.0, false, 0.0, 0.0);
+        assert_eq!(car.brake_light, 0.5, "a negative frame must not change the light");
+        assert_eq!(car.pos(), pos);
+    }
+
+    #[test]
+    fn destroyed_car_drops_inputs_and_keeps_rolling() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        car.destroyed = true;
+        car.health = 0.0;
+        car.throttle = 1.0;
+        car.steer = 0.8;
+        car.brake_light = 1.0;
+        car.vehicle.linear_velocity = Vec3::new(0.0, 0.0, 6.0);
+        let odometer = car.odometer;
+
+        car.drive(1.0 / 60.0, 1.0, 0.0, false, 1.0, 0.0);
+
+        assert_eq!(car.throttle, 0.0, "a wreck ignores the throttle");
+        assert_eq!(car.steer, 0.0, "a wreck must not stay steered at the crash angle");
+        assert!(car.brake_light < 1.0, "the brake light fades on a wreck");
+        assert!(
+            car.odometer > odometer,
+            "a sliding wreck still rolls its wheels"
+        );
+    }
+
+    #[test]
+    fn pursuit_wrecked_tracks_the_destroyed_car() {
+        let mut pursuit = PursuitCar::new(Vec3::ZERO, 0.0, vec![Vec3::ZERO], 0.0);
+        pursuit.car.destroyed = true;
+        pursuit.car.health = 0.0;
+
+        pursuit.update(1.0 / 60.0, Vec3::new(0.0, 0.0, 10.0), 10.0, 0.0);
+
+        assert!(pursuit.wrecked, "the cached flag must follow the car");
+        assert_eq!(
+            pursuit.siren_color().w,
+            0.0,
+            "a wrecked cruiser's siren is off"
+        );
+    }
+
+    #[test]
+    fn pursuit_siren_bar_pulses_and_goes_dark_when_wrecked() {
+        let mut pursuit = PursuitCar::new(Vec3::ZERO, 0.0, vec![], 0.0);
+
+        pursuit.siren_phase = std::f32::consts::FRAC_PI_2;
+        assert_eq!(pursuit.siren_color(), Vec4::new(0.95, 0.10, 0.10, 1.0));
+        let mut red = MeshBuf::new();
+        pursuit.build(&mut red, None);
+        assert!(
+            red.verts
+                .iter()
+                .any(|v| v.color.x > 0.9 && v.color.y < 0.2 && v.color.w > 0.5),
+            "a live cruiser carries a red siren bar"
+        );
+
+        pursuit.siren_phase = -std::f32::consts::FRAC_PI_2;
+        let mut blue = MeshBuf::new();
+        pursuit.build(&mut blue, None);
+        assert!(
+            blue.verts
+                .iter()
+                .any(|v| v.color.z > 0.9 && v.color.x < 0.2),
+            "the other half of the cycle is blue"
+        );
+
+        pursuit.wrecked = true;
+        let mut dark = MeshBuf::new();
+        pursuit.build(&mut dark, None);
+        assert!(
+            dark.verts.len() < red.verts.len(),
+            "a wrecked cruiser drops the siren bar"
+        );
+    }
+
+    #[test]
+    fn wheel_mesh_has_spokes_on_both_faces_and_a_closed_tread() {
+        let radius = 0.44;
+        let wheel = Car::wheel_mesh(radius);
+        let spoke = Vec4::new(0.16, 0.16, 0.18, 1.0);
+        let tyre = Vec4::new(0.045, 0.045, 0.05, 1.0);
+
+        for side in [-1.0f32, 1.0] {
+            assert!(
+                wheel
+                    .verts
+                    .iter()
+                    .any(|v| v.color == spoke && v.position.x * side > 0.13),
+                "spokes must be visible from both sides (side {side})"
+            );
+            let cap = wheel
+                .verts
+                .iter()
+                .filter(|v| v.color == tyre && v.position.x * side >= 0.119)
+                .count();
+            assert!(
+                cap >= 12,
+                "the tyre annulus must be capped (side {side}): {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn headlight_pool_samples_one_texel_and_rides_the_ground() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        car.ground_y = 1.5;
+        let mut mesh = MeshBuf::new();
+        car.append_lights(&mut mesh, Vec3::ZERO);
+
+        let pool: Vec<_> = mesh
+            .verts
+            .iter()
+            .filter(|v| v.position.z > 2.5)
+            .collect();
+        assert_eq!(pool.len(), 12, "three bands of four vertices");
+        for v in pool {
+            assert_eq!(
+                v.uv0,
+                Vec2::new(0.5, 0.5),
+                "the pool must not stretch the whole atlas across a band"
+            );
+            assert!(
+                (v.position.y - 1.535).abs() < 1e-5,
+                "the pool must follow the ground height: {}",
+                v.position.y
+            );
+        }
+    }
+
+    #[test]
+    fn real_models_skip_procedural_lights_but_keep_detached_wheels() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        let _ = car.damage_wheel(0, WHEEL_MAX_HEALTH);
+
+        let mut procedural = MeshBuf::new();
+        car.append_overlays(&mut procedural, Vec3::ZERO, true);
+        let mut real = MeshBuf::new();
+        car.append_overlays(&mut real, Vec3::ZERO, false);
+
+        assert!(
+            bounds(&procedural).1.z > 15.0,
+            "the procedural car gets the headlight pool"
+        );
+        assert!(
+            bounds(&real).1.z < 3.0,
+            "a real model must not get lights at procedural offsets"
+        );
+        assert!(
+            !real.is_empty(),
+            "a torn-off wheel still needs its overlay on a real model"
+        );
+    }
+
+    #[test]
+    fn wheel_spin_wraps_with_the_odometer() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        let radius = car.wheel_setup().3;
+        car.odometer = 1234.5;
+        let before = car.wheel_spin(radius);
+        assert!((0.0..std::f32::consts::TAU).contains(&before));
+        car.odometer += radius * std::f32::consts::TAU;
+        let after = car.wheel_spin(radius);
+        assert!(
+            (before - after).abs() < 1e-2,
+            "a full turn must not change the spin: {before} vs {after}"
+        );
     }
 
     #[test]
