@@ -3,27 +3,58 @@
 //! [`AsyncStreamer`] owns a pool of named worker threads that pull requests
 //! from a shared priority queue (highest priority first, FIFO within the same
 //! priority) and read whole files with [`std::fs::read`]. Completed reads are
-//! buffered in a channel until the caller drains them with
-//! [`AsyncStreamer::poll`], blocks for them with [`AsyncStreamer::wait`], or
-//! waits with a timeout via [`AsyncStreamer::wait_timeout`].
+//! buffered until the caller drains them with [`AsyncStreamer::poll`], blocks
+//! for them with [`AsyncStreamer::wait`], or waits with a timeout via
+//! [`AsyncStreamer::wait_timeout`].
 //!
-//! Work distribution uses [`std::sync::Mutex`] and [`std::sync::Condvar`];
-//! finished reads travel to the handle over a [`std::sync::mpsc`] channel, so
-//! the module needs no `unsafe` and no extra dependencies. Archive-aware reads
-//! (opening RPF/RSC7 containers per worker) can be layered on top later; this
-//! version is intentionally file-based.
+//! All shared state (queue, counters, completed reads) lives behind one
+//! [`std::sync::Mutex`] and two [`std::sync::Condvar`]s: one wakes parked
+//! workers, the other wakes parked consumers. Blocking consumers park on the
+//! completion condvar and release the mutex while parked, so a parked `wait`
+//! never blocks `poll`, another `wait_timeout`, or a submission.
 //!
-//! [`AsyncStreamer::shutdown`] is graceful: workers finish everything already
-//! in the queue before exiting, then the worker threads are joined. [`Drop`]
-//! calls it, so dropping the streamer never leaves detached readers behind.
+//! # Completion order
+//!
+//! Completions are delivered in *finish order*, not submission or priority
+//! order: with more than one worker, two requests can be popped in priority
+//! order and still complete in either order. [`CompletedRead::sequence`] is the
+//! request's submission sequence, so callers that reuse ids can map a
+//! completion back to the exact request that produced it.
+//!
+//! # Shutdown
+//!
+//! [`AsyncStreamer::shutdown`] is graceful and takes `&self`: it stops new
+//! submissions, lets workers finish everything already queued, joins them, and
+//! only then closes the completion stream. It can therefore be called from
+//! another thread while a consumer is parked in [`AsyncStreamer::wait`], which
+//! then drains the remaining completions and returns `None`. [`Drop`] calls it,
+//! so dropping the streamer never leaves detached readers behind. Because it
+//! waits for queued reads, `Drop` (and `shutdown`) can block for as long as a
+//! worker is stuck in the underlying read (a stalled network file system, a
+//! FIFO, a stuck device); there is deliberately no cancel/abandon variant.
+//!
+//! # Buffering
+//!
+//! [`AsyncStreamer::new`] keeps the pending queue unbounded, while
+//! [`AsyncStreamer::new_with_capacity`] bounds it and rejects submissions once
+//! it is full. Completed reads are always buffered without a bound: a consumer
+//! that stops draining while submissions continue will accumulate completed
+//! file contents in memory. Draining completions is the consumer's job.
 
+use std::any::Any;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::collections::{BinaryHeap, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Largest worker pool the streamer will spawn.
+///
+/// Keeps `AsyncStreamer::new` from trying to reserve or spawn an absurd number
+/// of threads; anything above this is clamped down.
+const MAX_WORKERS: usize = 256;
 
 /// Coarse priority levels for read requests.
 ///
@@ -68,6 +99,9 @@ pub struct ReadRequest {
     /// File to read.
     pub path: PathBuf,
     /// Higher values are read first; ties are served in submission order.
+    ///
+    /// Non-finite values are sanitized by [`AsyncStreamer::submit`]: `NaN`
+    /// becomes `0.0`, `+∞` becomes `f32::MAX`, and `-∞` becomes `f32::MIN`.
     pub priority: f32,
 }
 
@@ -86,6 +120,14 @@ impl ReadRequest {
 /// Result of one finished read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedRead {
+    /// Submission sequence of the originating request.
+    ///
+    /// Sequences start at zero for a fresh streamer and increase by one per
+    /// accepted submission. They disambiguate completions whose [`id`] is not
+    /// unique; completion order itself is unspecified (finish order).
+    ///
+    /// [`id`]: CompletedRead::id
+    pub sequence: u64,
     /// Identifier of the originating [`ReadRequest`].
     pub id: u64,
     /// File that was read.
@@ -93,6 +135,27 @@ pub struct CompletedRead {
     /// File contents, or a description of the I/O error.
     pub result: Result<Vec<u8>, String>,
 }
+
+/// Why [`AsyncStreamer::try_submit`] rejected a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitError {
+    /// The streamer has been shut down and accepts no new work.
+    Shutdown,
+    /// A bounded pending queue is full; retry after completions are drained
+    /// or in-flight reads finish.
+    Full,
+}
+
+impl fmt::Display for SubmitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shutdown => formatter.write_str("async asset streamer is shut down"),
+            Self::Full => formatter.write_str("async asset streamer queue is full"),
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
 
 /// A request plus its submission sequence, used to break priority ties FIFO.
 struct QueuedRequest {
@@ -117,7 +180,8 @@ impl PartialOrd for QueuedRequest {
 impl Ord for QueuedRequest {
     fn cmp(&self, other: &Self) -> Ordering {
         // `BinaryHeap` is a max-heap, so the highest priority pops first.
-        // `total_cmp` keeps the ordering deterministic even for NaN weights.
+        // `total_cmp` keeps the ordering deterministic even for NaN weights
+        // (which `submit` sanitizes away anyway).
         // For equal priorities, the earlier submission is greater, so it pops
         // first (FIFO).
         self.request
@@ -129,69 +193,174 @@ impl Ord for QueuedRequest {
 
 /// State shared between the streamer handle and its workers.
 struct Shared {
-    /// Pending work and worker bookkeeping, signalled through `work_available`.
-    queue: Mutex<QueueState>,
+    /// Queue, counters and buffered completions, guarded by one mutex so every
+    /// snapshot is consistent (in particular a completion is buffered and
+    /// `in_flight` decremented in one critical section).
+    state: Mutex<State>,
     /// Wakes parked workers when work arrives or the streamer shuts down.
     work_available: Condvar,
-    /// Completed reads flow from the workers to the handle over this channel.
-    /// The receiver lives behind a mutex so `poll`/`wait` can take `&self`.
-    completions: Mutex<Receiver<CompletedRead>>,
+    /// Wakes parked consumers when a read completes or the stream closes.
+    completions_available: Condvar,
+    /// Test-only injection point for the read itself, so gated reads and
+    /// worker panics can be exercised deterministically.
+    #[cfg(test)]
+    read_hook: Mutex<Option<TestReader>>,
 }
 
+#[cfg(test)]
+type TestReader = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
+
 #[derive(Default)]
-struct QueueState {
+struct State {
     queue: BinaryHeap<QueuedRequest>,
     in_flight: usize,
     next_sequence: u64,
-    /// Workers currently parked on `work_available` (or waking up from it).
-    idle_workers: usize,
-    /// Wakeups delivered to parked workers that have not reacquired the lock
-    /// yet. Burst submissions use it to avoid signalling the same worker while
-    /// another one is still asleep.
-    wake_pending: usize,
     shutdown: bool,
+    completions: VecDeque<CompletedRead>,
+    /// Set once every worker has exited; `wait` then returns `None` after the
+    /// buffered completions are drained.
+    completions_closed: bool,
+    /// Optional bound on queued (not yet popped) requests.
+    max_pending: Option<usize>,
 }
 
+/// Clamps a requested pool size into `1..=MAX_WORKERS`.
+fn clamped_worker_count(requested: usize) -> usize {
+    requested.clamp(1, MAX_WORKERS)
+}
+
+/// Maps arbitrary weights onto a total order: `NaN` is treated as the default
+/// `0.0` and infinities are capped at the finite extremes.
+fn sanitize_priority(priority: f32) -> f32 {
+    if priority.is_nan() {
+        0.0
+    } else {
+        priority.clamp(f32::MIN, f32::MAX)
+    }
+}
+
+/// Locks a mutex, recovering from poisoning.
+///
+/// The guarded state is plain counters, queues and buffered values, and every
+/// update is either infallible or leaves the state consistent, so a panicked
+/// holder does not justify turning one fault into a cascading failure across
+/// every worker and caller.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().expect("async asset streamer lock poisoned")
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn worker_loop(shared: Arc<Shared>, completions: Sender<CompletedRead>) {
+/// Waits on a condvar, recovering from poisoning like [`lock`].
+fn wait_on<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar
+        .wait(guard)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`Condvar::wait_timeout`] with poison recovery; returns `true` on timeout.
+fn wait_timeout_on<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    timeout: Duration,
+) -> (MutexGuard<'a, T>, bool) {
+    match condvar.wait_timeout(guard, timeout) {
+        Ok((guard, result)) => (guard, result.timed_out()),
+        Err(poisoned) => {
+            let (guard, result) = poisoned.into_inner();
+            (guard, result.timed_out())
+        }
+    }
+}
+
+/// Best-effort text for a panic payload.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+/// Performs the actual read, honoring the test-only injection hook.
+fn read_request(shared: &Shared, path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    {
+        let hook = lock(&shared.read_hook).clone();
+        if let Some(hook) = hook {
+            return hook(path);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = shared;
+    std::fs::read(path)
+}
+
+/// Decrements `in_flight` on drop, so a fault after a pop cannot leak the
+/// counter. It is dropped *after* the completion is buffered.
+struct InFlightGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.shared.state);
+        // Saturating: the guard is the only decrement path, so underflow would
+        // be a bug, but it must never wrap or panic while unwinding.
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
+fn worker_loop(shared: Arc<Shared>) {
     loop {
-        let request = {
-            let mut state = lock(&shared.queue);
+        let queued = {
+            let mut state = lock(&shared.state);
             loop {
                 if let Some(queued) = state.queue.pop() {
-                    state.in_flight += 1;
-                    break queued.request;
+                    state.in_flight = state.in_flight.saturating_add(1);
+                    break queued;
                 }
                 if state.shutdown {
                     return;
                 }
-                state.idle_workers += 1;
-                state = shared
-                    .work_available
-                    .wait(state)
-                    .expect("async asset streamer condvar poisoned");
-                state.idle_workers -= 1;
-                state.wake_pending = state.wake_pending.saturating_sub(1);
+                // No idle/wake token bookkeeping is needed: push+notify and
+                // pop-check+park share this mutex, so a submission cannot slip
+                // between the empty check and the wait.
+                state = wait_on(&shared.work_available, state);
             }
         };
 
-        // The read happens outside every lock; only the bookkeeping is guarded.
-        let result = std::fs::read(&request.path).map_err(|error| error.to_string());
+        let in_flight = InFlightGuard { shared: &shared };
+        let QueuedRequest { request, sequence } = queued;
 
+        // The read happens outside every lock. A panic becomes an `Err`
+        // completion instead of silently losing the already-popped request.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_request(&shared, &request.path).map_err(|error| error.to_string())
+        })) {
+            Ok(result) => result,
+            Err(payload) => Err(format!(
+                "asset read worker panicked while reading {}: {}",
+                request.path.display(),
+                panic_message(payload.as_ref())
+            )),
+        };
+
+        // Buffer the completion before dropping the guard: anyone who observes
+        // `in_flight() == 0` can already receive this read.
         {
-            let mut state = lock(&shared.queue);
-            state.in_flight -= 1;
+            let mut state = lock(&shared.state);
+            state.completions.push_back(CompletedRead {
+                sequence,
+                id: request.id,
+                path: request.path,
+                result,
+            });
+            shared.completions_available.notify_one();
         }
-        // The channel is unbounded and the receiver outlives the workers, so a
-        // send can only fail if the handle was dropped mid-shutdown.
-        let _ = completions.send(CompletedRead {
-            id: request.id,
-            path: request.path,
-            result,
-        });
+        drop(in_flight);
     }
 }
 
@@ -203,113 +372,219 @@ fn worker_loop(shared: Arc<Shared>, completions: Sender<CompletedRead>) {
 /// queue, joins the workers, and is also invoked by [`Drop`].
 pub struct AsyncStreamer {
     shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+    /// Taken exactly once by [`AsyncStreamer::shutdown`]; the mutex serializes
+    /// concurrent shutdowns so late callers wait for the joins to finish.
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl AsyncStreamer {
-    /// Spawns `worker_count` named worker threads (at least one).
+    /// Spawns `worker_count` named worker threads (at least one, at most
+    /// [`MAX_WORKERS`]) with an unbounded pending queue.
     pub fn new(worker_count: usize) -> Self {
-        let (completions, completed) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            queue: Mutex::new(QueueState::default()),
-            work_available: Condvar::new(),
-            completions: Mutex::new(completed),
-        });
-
-        let worker_count = worker_count.max(1);
-        let mut workers = Vec::with_capacity(worker_count);
-        for index in 0..worker_count {
-            let shared = Arc::clone(&shared);
-            let completions = completions.clone();
-            let worker = thread::Builder::new()
-                .name(format!("ow-asset-streamer-{index}"))
-                .spawn(move || worker_loop(shared, completions))
-                .expect("failed to spawn async asset streamer worker");
-            workers.push(worker);
-        }
-        // Only the workers keep senders alive; dropping ours lets the channel
-        // disconnect once every worker has exited.
-        drop(completions);
-
-        Self { shared, workers }
+        Self::build(worker_count, None)
     }
 
-    /// Queues a request. Returns `false` when the streamer has been shut down.
+    /// Like [`new`](Self::new), but rejects submissions once `max_pending`
+    /// requests are queued and not yet picked up by a worker.
+    ///
+    /// This is producer-side backpressure: [`submit`](Self::submit) returns
+    /// `false` and [`try_submit`](Self::try_submit) returns
+    /// [`SubmitError::Full`] while the queue is full. `max_pending` is clamped
+    /// to at least one. Completed reads are still buffered without a bound (see
+    /// the module docs).
+    pub fn new_with_capacity(worker_count: usize, max_pending: usize) -> Self {
+        Self::build(worker_count, Some(max_pending.max(1)))
+    }
+
+    fn build(worker_count: usize, max_pending: Option<usize>) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                max_pending,
+                ..State::default()
+            }),
+            work_available: Condvar::new(),
+            completions_available: Condvar::new(),
+            #[cfg(test)]
+            read_hook: Mutex::new(None),
+        });
+
+        let worker_count = clamped_worker_count(worker_count);
+        let mut workers = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let worker_shared = Arc::clone(&shared);
+            match thread::Builder::new()
+                .name(format!("ow-asset-streamer-{index}"))
+                .spawn(move || worker_loop(worker_shared))
+            {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    // Stop the workers that did spawn before unwinding; a bare
+                    // panic here would detach them and they would park forever
+                    // holding the pool.
+                    {
+                        let mut state = lock(&shared.state);
+                        state.shutdown = true;
+                    }
+                    shared.work_available.notify_all();
+                    for worker in workers.drain(..) {
+                        let _ = worker.join();
+                    }
+                    panic!("failed to spawn async asset streamer worker {index}: {error}");
+                }
+            }
+        }
+
+        Self {
+            shared,
+            workers: Mutex::new(workers),
+        }
+    }
+
+    /// Queues a request.
+    ///
+    /// Returns `false` when the streamer has been shut down or a bounded queue
+    /// (see [`new_with_capacity`](Self::new_with_capacity)) is full. Use
+    /// [`try_submit`](Self::try_submit) to distinguish the two.
     pub fn submit(&self, request: ReadRequest) -> bool {
-        let mut state = lock(&self.shared.queue);
+        self.try_submit(request).is_ok()
+    }
+
+    /// Queues a request, reporting why it was rejected.
+    ///
+    /// Non-finite priorities are sanitized before queueing (see
+    /// [`ReadRequest::priority`]). There is no aging: sustained higher-priority
+    /// load can starve lower priorities indefinitely.
+    pub fn try_submit(&self, request: ReadRequest) -> Result<(), SubmitError> {
+        let mut state = lock(&self.shared.state);
         if state.shutdown {
-            return false;
+            return Err(SubmitError::Shutdown);
+        }
+        if state
+            .max_pending
+            .is_some_and(|max_pending| state.queue.len() >= max_pending)
+        {
+            return Err(SubmitError::Full);
         }
         let sequence = state.next_sequence;
-        state.next_sequence += 1;
-        state.queue.push(QueuedRequest { request, sequence });
-
-        // Wake at most one parked worker per queued item, and never more than
-        // the workers that are actually parked. A woken worker drains the queue
-        // before parking again, so no wakeup can be lost: a worker only parks
-        // after seeing the queue empty under this same lock, and a submission
-        // that finds it empty afterwards signals a worker that is still parked.
-        let parked = state.idle_workers.saturating_sub(state.wake_pending);
-        let to_wake = parked.min(state.queue.len());
-        for _ in 0..to_wake {
-            self.shared.work_available.notify_one();
-        }
-        state.wake_pending += to_wake;
-        true
+        // Wrapping is the documented overflow policy: after 2^64 submissions
+        // FIFO tie-breaking restarts, but the lock is never poisoned by an
+        // arithmetic panic.
+        state.next_sequence = state.next_sequence.wrapping_add(1);
+        state.queue.push(QueuedRequest {
+            request: ReadRequest {
+                priority: sanitize_priority(request.priority),
+                ..request
+            },
+            sequence,
+        });
+        self.shared.work_available.notify_one();
+        Ok(())
     }
 
     /// Drains every read that has completed since the last call.
+    ///
+    /// This never blocks on a parked [`wait`](Self::wait). Completions are in
+    /// finish order, which is neither submission nor priority order; use
+    /// [`CompletedRead::sequence`] to match them to requests.
     pub fn poll(&self) -> Vec<CompletedRead> {
-        let completions = lock(&self.shared.completions);
-        let mut drained = Vec::new();
-        while let Ok(read) = completions.try_recv() {
-            drained.push(read);
-        }
-        drained
+        lock(&self.shared.state).completions.drain(..).collect()
     }
 
     /// Blocks until one read completes and returns it.
     ///
     /// Returns `None` once the streamer has been shut down and every completed
-    /// read has already been drained. While this call is blocked the completion
-    /// receiver is held, so other drains on the same streamer must wait.
+    /// read has already been drained. The state lock is released while this
+    /// call is parked, so concurrent drains and submissions are not blocked.
     pub fn wait(&self) -> Option<CompletedRead> {
-        lock(&self.shared.completions).recv().ok()
+        let mut state = lock(&self.shared.state);
+        loop {
+            if let Some(read) = state.completions.pop_front() {
+                return Some(read);
+            }
+            if state.completions_closed {
+                return None;
+            }
+            state = wait_on(&self.shared.completions_available, state);
+        }
     }
 
     /// Like [`wait`](Self::wait), but gives up after `timeout`.
     ///
+    /// The deadline is measured from the call, including any time spent
+    /// acquiring the lock, so another parked waiter cannot extend it.
     /// `None` means the timeout elapsed, or the streamer was shut down and
     /// every completion has already been drained.
     pub fn wait_timeout(&self, timeout: Duration) -> Option<CompletedRead> {
-        lock(&self.shared.completions)
-            .recv_timeout(timeout)
-            .ok()
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = lock(&self.shared.state);
+        loop {
+            if let Some(read) = state.completions.pop_front() {
+                return Some(read);
+            }
+            if state.completions_closed {
+                return None;
+            }
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    let (next, _timed_out) =
+                        wait_timeout_on(&self.shared.completions_available, state, deadline - now);
+                    state = next;
+                }
+                // `timeout` overflowed the clock: wait effectively forever.
+                None => state = wait_on(&self.shared.completions_available, state),
+            }
+        }
     }
 
     /// Requests queued but not yet picked up by a worker.
     pub fn pending(&self) -> usize {
-        lock(&self.shared.queue).queue.len()
+        lock(&self.shared.state).queue.len()
     }
 
     /// Requests currently being read by a worker.
+    ///
+    /// Decremented only after the completion has been buffered, so
+    /// `in_flight() == 0` guarantees every completed read is receivable.
     pub fn in_flight(&self) -> usize {
-        lock(&self.shared.queue).in_flight
+        lock(&self.shared.state).in_flight
     }
 
     /// Stops accepting requests, lets workers drain the queue, and joins them.
     ///
-    /// Idempotent. Completed reads remain available through [`poll`](Self::poll)
-    /// and [`wait`](Self::wait) until drained.
-    pub fn shutdown(&mut self) {
+    /// Takes `&self`, so it can run concurrently with a parked
+    /// [`wait`](Self::wait) (and with other shutdown calls). Idempotent.
+    /// Completed reads remain available through [`poll`](Self::poll) and
+    /// [`wait`](Self::wait) until drained. Blocks until the queued reads finish;
+    /// see the module docs for the `Drop` caveat on stuck reads.
+    pub fn shutdown(&self) {
         {
-            let mut state = lock(&self.shared.queue);
+            let mut state = lock(&self.shared.state);
             state.shutdown = true;
         }
         self.shared.work_available.notify_all();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+
+        // Hold the worker list while joining so a concurrent shutdown waits
+        // for the pool to be joined instead of returning early.
+        let mut workers = lock(&self.workers);
+        for worker in workers.drain(..) {
+            if worker.join().is_err() {
+                // Read panics are recovered into `Err` completions, so a join
+                // error means a bookkeeping invariant broke. Surface it in
+                // debug builds; never swallow it silently in the type system.
+                debug_assert!(false, "async asset streamer worker panicked");
+            }
         }
+        drop(workers);
+
+        {
+            let mut state = lock(&self.shared.state);
+            state.completions_closed = true;
+        }
+        self.shared.completions_available.notify_all();
     }
 }
 
@@ -325,6 +600,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     /// Unique scratch directory removed on drop.
@@ -368,10 +644,68 @@ mod tests {
         }
     }
 
+    /// One-shot gate for the injected reader: reads of `path` block until
+    /// [`Gate::release`] is called, while [`Gate::wait_started`] observes how
+    /// many have entered. Other paths are read normally.
+    struct Gate {
+        path: PathBuf,
+        started: (Mutex<usize>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    impl Gate {
+        fn new(path: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                path,
+                started: (Mutex::new(0), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+            })
+        }
+
+        fn hook(self: &Arc<Self>) -> TestReader {
+            let gate = Arc::clone(self);
+            Arc::new(move |path: &Path| {
+                if path != gate.path {
+                    return std::fs::read(path);
+                }
+                {
+                    let mut started = lock(&gate.started.0);
+                    *started += 1;
+                    gate.started.1.notify_all();
+                }
+                let mut released = lock(&gate.release.0);
+                while !*released {
+                    released = gate
+                        .release
+                        .1
+                        .wait(released)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                Ok(b"gate".to_vec())
+            })
+        }
+
+        fn wait_started(&self, expected: usize) {
+            let mut started = lock(&self.started.0);
+            while *started < expected {
+                started = self
+                    .started
+                    .1
+                    .wait(started)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn release(&self) {
+            *lock(&self.release.0) = true;
+            self.release.1.notify_all();
+        }
+    }
+
     #[test]
     fn reads_every_submitted_file_exactly_once() {
         let dir = TempDir::new();
-        let mut streamer = AsyncStreamer::new(4);
+        let streamer = AsyncStreamer::new(4);
         let mut expected = HashMap::new();
 
         for id in 0..32 {
@@ -401,24 +735,23 @@ mod tests {
     }
 
     /// Priority ordering is only observable while every worker is busy. The
-    /// gate file is large enough that the single worker cannot finish reading
-    /// it during the handful of submissions that follow, so the assertion is
-    /// effectively deterministic in practice. It is not a hard real-time
-    /// guarantee: an extremely slow scheduler could let the gate complete
-    /// early and weaken the observation, hence the generous gate size.
+    /// injected reader parks the single worker on the gate, so the ordering
+    /// below is deterministic instead of depending on a large file and timing.
     #[test]
     fn higher_priority_finishes_before_lower_priority_queued_behind_busy_workers() {
         let dir = TempDir::new();
-        let gate = dir.path().join("gate.bin");
-        std::fs::write(&gate, vec![0u8; 32 * 1024 * 1024]).unwrap();
+        let gate_path = dir.path().join("gate.bin");
+        std::fs::write(&gate_path, b"gate").unwrap();
+        let gate = Gate::new(gate_path.clone());
         let low = dir.path().join("low.bin");
         std::fs::write(&low, b"low").unwrap();
         let high = dir.path().join("high.bin");
         std::fs::write(&high, b"high").unwrap();
 
-        let mut streamer = AsyncStreamer::new(1);
-        assert!(streamer.submit(ReadRequest::new(0, gate, ReadPriority::Low)));
-        wait_until(|| streamer.in_flight() == 1);
+        let streamer = AsyncStreamer::new(1);
+        *lock(&streamer.shared.read_hook) = Some(gate.hook());
+        assert!(streamer.submit(ReadRequest::new(0, gate_path, ReadPriority::Low)));
+        gate.wait_started(1);
 
         // Submitted while the only worker is busy with the gate read.
         for id in 1..=32 {
@@ -426,6 +759,7 @@ mod tests {
         }
         assert!(streamer.submit(ReadRequest::new(999, high, 100.0)));
 
+        gate.release();
         streamer.shutdown();
         let completed = streamer.poll();
         assert_eq!(completed.len(), 34);
@@ -440,7 +774,7 @@ mod tests {
     fn missing_file_yields_an_error_instead_of_panicking() {
         let dir = TempDir::new();
         let missing = dir.path().join("missing.bin");
-        let mut streamer = AsyncStreamer::new(2);
+        let streamer = AsyncStreamer::new(2);
         assert!(streamer.submit(ReadRequest::new(7, missing.clone(), ReadPriority::Normal)));
 
         streamer.shutdown();
@@ -454,7 +788,7 @@ mod tests {
     #[test]
     fn shutdown_drains_queued_reads_and_joins_workers() {
         let dir = TempDir::new();
-        let mut streamer = AsyncStreamer::new(3);
+        let streamer = AsyncStreamer::new(3);
         for id in 0..64 {
             let path = dir.path().join(format!("drain-{id}.bin"));
             std::fs::write(&path, format!("{id}")).unwrap();
@@ -493,18 +827,23 @@ mod tests {
 
     /// A burst bigger than any plausible worker pool: every request must come
     /// back exactly once even though submitters race the workers' wakeups.
+    /// All files exist before the burst starts, so submissions really do back
+    /// up instead of being spread out by per-item file creation.
     #[test]
     fn burst_submission_of_1000_requests_completes_exactly_once_each() {
         let dir = TempDir::new();
-        let mut streamer = AsyncStreamer::new(8);
+        let streamer = AsyncStreamer::new(8);
         let mut expected = HashMap::new();
 
         for id in 0..1000u64 {
             let path = dir.path().join(format!("burst-{id}.bin"));
             let data = format!("burst-payload-{id}").into_bytes();
             std::fs::write(&path, &data).unwrap();
-            expected.insert(id, (path.clone(), data));
-            assert!(streamer.submit(ReadRequest::new(id, path, (id % 4) as f32)));
+            expected.insert(id, (path, data));
+        }
+        for id in 0..1000u64 {
+            let (path, _) = expected.get(&id).unwrap();
+            assert!(streamer.submit(ReadRequest::new(id, path.clone(), (id % 4) as f32)));
         }
 
         let mut seen = HashSet::new();
@@ -529,6 +868,97 @@ mod tests {
         );
     }
 
+    /// Multiple submitting threads share one handle while workers race them;
+    /// every request still completes exactly once with the right contents.
+    #[test]
+    fn multi_submitter_burst_completes_exactly_once_each() {
+        let dir = TempDir::new();
+        let streamer = AsyncStreamer::new(8);
+        let total = 400u64;
+        let mut expected = HashMap::new();
+        for id in 0..total {
+            let path = dir.path().join(format!("multi-{id}.bin"));
+            let data = format!("multi-payload-{id}").into_bytes();
+            std::fs::write(&path, &data).unwrap();
+            expected.insert(id, (path, data));
+        }
+
+        std::thread::scope(|scope| {
+            for submitter in 0..4u64 {
+                let streamer = &streamer;
+                let expected = &expected;
+                scope.spawn(move || {
+                    for id in (submitter..total).step_by(4) {
+                        let (path, _) = expected.get(&id).unwrap();
+                        assert!(streamer
+                            .submit(ReadRequest::new(id, path.clone(), (id % 4) as f32)));
+                    }
+                });
+            }
+        });
+
+        let mut seen = HashSet::new();
+        while seen.len() < expected.len() {
+            let read = streamer
+                .wait_timeout(Duration::from_secs(30))
+                .expect("all burst reads should complete");
+            assert!(seen.insert(read.id), "id {} completed more than once", read.id);
+            let (path, data) = expected.get(&read.id).expect("unknown id");
+            assert_eq!(&read.path, path);
+            assert_eq!(read.result.unwrap(), *data);
+        }
+        streamer.shutdown();
+    }
+
+    /// With every worker parked on the gate, the queue really backs up. This
+    /// exercises the deep-queue drain path and the plain one-notify-per-submit
+    /// wakeup policy (no idle/wake token accounting).
+    #[test]
+    fn burst_against_busy_workers_forms_a_deep_queue_and_completes_exactly_once() {
+        let dir = TempDir::new();
+        let gate_path = dir.path().join("deep-gate.bin");
+        std::fs::write(&gate_path, b"gate").unwrap();
+        let gate = Gate::new(gate_path.clone());
+        let streamer = AsyncStreamer::new(2);
+        *lock(&streamer.shared.read_hook) = Some(gate.hook());
+
+        assert!(streamer.submit(ReadRequest::new(0, gate_path.clone(), ReadPriority::Low)));
+        assert!(streamer.submit(ReadRequest::new(1, gate_path, ReadPriority::Low)));
+        gate.wait_started(2);
+
+        let mut expected = HashMap::new();
+        for id in 2..202u64 {
+            let path = dir.path().join(format!("deep-{id}.bin"));
+            let data = format!("deep-payload-{id}").into_bytes();
+            std::fs::write(&path, &data).unwrap();
+            expected.insert(id, (path.clone(), data));
+            assert!(streamer.submit(ReadRequest::new(id, path, (id % 4) as f32)));
+        }
+        assert!(
+            streamer.pending() > 2,
+            "the queue should be deeper than the worker pool, got {}",
+            streamer.pending()
+        );
+
+        gate.release();
+        let mut seen = HashSet::new();
+        while seen.len() < 202 {
+            let read = streamer
+                .wait_timeout(Duration::from_secs(30))
+                .expect("all reads should complete");
+            assert!(seen.insert(read.id), "id {} completed more than once", read.id);
+            if read.id < 2 {
+                assert_eq!(read.result.unwrap(), b"gate".to_vec());
+            } else {
+                let (path, data) = expected.get(&read.id).expect("unknown id");
+                assert_eq!(&read.path, path);
+                assert_eq!(read.result.unwrap(), *data);
+            }
+        }
+        streamer.shutdown();
+        assert!(streamer.poll().is_empty());
+    }
+
     /// A caller parked on the completion wait must be woken by a worker, not
     /// by a polling loop.
     #[test]
@@ -536,7 +966,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("parked.bin");
         std::fs::write(&path, b"parked").unwrap();
-        let mut streamer = AsyncStreamer::new(1);
+        let streamer = AsyncStreamer::new(1);
 
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| streamer.wait_timeout(Duration::from_secs(10)));
@@ -563,7 +993,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("timed.bin");
         std::fs::write(&path, b"timed").unwrap();
-        let mut streamer = AsyncStreamer::new(2);
+        let streamer = AsyncStreamer::new(2);
         assert!(streamer.submit(ReadRequest::new(5, path, ReadPriority::Normal)));
 
         let started = Instant::now();
@@ -588,7 +1018,7 @@ mod tests {
     #[test]
     fn wait_drains_completions_after_shutdown_then_returns_none() {
         let dir = TempDir::new();
-        let mut streamer = AsyncStreamer::new(3);
+        let streamer = AsyncStreamer::new(3);
         for id in 0..32 {
             let path = dir.path().join(format!("wait-drain-{id}.bin"));
             std::fs::write(&path, format!("{id}")).unwrap();
@@ -606,5 +1036,297 @@ mod tests {
             streamer.wait().is_none(),
             "a closed and drained streamer keeps returning None"
         );
+    }
+
+    /// F1 regression: a parked `wait` must not hold the completion state lock,
+    /// so `poll` returns immediately and a second `wait_timeout` still honors
+    /// its own deadline.
+    #[test]
+    fn poll_and_wait_timeout_are_not_blocked_by_a_parked_wait() {
+        let dir = TempDir::new();
+        let path = dir.path().join("after-wait.bin");
+        std::fs::write(&path, b"after").unwrap();
+        let streamer = Arc::new(AsyncStreamer::new(2));
+
+        let waiter = {
+            let streamer = Arc::clone(&streamer);
+            std::thread::spawn(move || streamer.wait_timeout(Duration::from_secs(30)))
+        };
+        // Give the waiter time to park.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let (polled_tx, polled_rx) = mpsc::channel();
+        {
+            let streamer = Arc::clone(&streamer);
+            std::thread::spawn(move || {
+                let _ = polled_tx.send(streamer.poll());
+            });
+        }
+        let polled = polled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("poll must not block behind a parked wait");
+        assert!(polled.is_empty());
+
+        let started = Instant::now();
+        assert!(
+            streamer.wait_timeout(Duration::from_millis(150)).is_none(),
+            "an idle streamer times out even with another waiter parked"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wait_timeout must honour its deadline while another waiter is parked"
+        );
+
+        assert!(streamer.submit(ReadRequest::new(1, path, ReadPriority::Normal)));
+        let read = waiter.join().expect("waiter panicked").expect("completion");
+        assert_eq!(read.id, 1);
+        streamer.shutdown();
+    }
+
+    /// F2 regression: `shutdown(&self)` from another thread releases a parked
+    /// `wait`, which drains what is left and returns `None`.
+    #[test]
+    fn shutdown_from_another_thread_releases_a_parked_wait() {
+        let streamer = Arc::new(AsyncStreamer::new(2));
+        let (result_tx, result_rx) = mpsc::channel();
+        {
+            let streamer = Arc::clone(&streamer);
+            std::thread::spawn(move || {
+                let _ = result_tx.send(streamer.wait());
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        streamer.shutdown();
+        assert!(result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wait should return after shutdown")
+            .is_none());
+    }
+
+    /// F4 regression: once `in_flight()` reaches zero the completion must
+    /// already be receivable through `poll`.
+    #[test]
+    fn a_completed_read_is_visible_before_in_flight_reaches_zero() {
+        let dir = TempDir::new();
+        let gate_path = dir.path().join("accounting-gate.bin");
+        std::fs::write(&gate_path, b"gate").unwrap();
+        let gate = Gate::new(gate_path.clone());
+        let streamer = AsyncStreamer::new(1);
+        *lock(&streamer.shared.read_hook) = Some(gate.hook());
+
+        assert!(streamer.submit(ReadRequest::new(9, gate_path, ReadPriority::High)));
+        gate.wait_started(1);
+        assert_eq!(streamer.pending(), 0);
+        assert_eq!(streamer.in_flight(), 1);
+
+        gate.release();
+        wait_until(|| streamer.in_flight() == 0);
+        let completed = streamer.poll();
+        assert_eq!(
+            completed.len(),
+            1,
+            "the completion must be handed off before in_flight drops"
+        );
+        assert_eq!(completed[0].id, 9);
+        streamer.shutdown();
+    }
+
+    /// F5 regression: a panicking read surfaces as an `Err` completion and the
+    /// pool keeps serving work afterwards.
+    #[test]
+    fn panicking_read_completes_with_an_error_and_keeps_the_pool_usable() {
+        let dir = TempDir::new();
+        let streamer = AsyncStreamer::new(2);
+        *lock(&streamer.shared.read_hook) = Some(Arc::new(
+            |_path: &Path| -> std::io::Result<Vec<u8>> { panic!("injected read panic") },
+        ));
+
+        assert!(streamer.submit(ReadRequest::new(1, dir.path().join("boom.bin"), ReadPriority::High)));
+        let read = streamer
+            .wait_timeout(Duration::from_secs(10))
+            .expect("fault must still complete");
+        assert_eq!(read.id, 1);
+        assert!(
+            read.result.is_err(),
+            "a panicked read must surface as an error"
+        );
+        wait_until(|| streamer.in_flight() == 0);
+
+        *lock(&streamer.shared.read_hook) = None;
+        let path = dir.path().join("ok.bin");
+        std::fs::write(&path, b"ok").unwrap();
+        assert!(streamer.submit(ReadRequest::new(2, path, ReadPriority::Normal)));
+        let read = streamer
+            .wait_timeout(Duration::from_secs(10))
+            .expect("pool must keep working");
+        assert_eq!(read.id, 2);
+        assert_eq!(read.result.unwrap(), b"ok".to_vec());
+        streamer.shutdown();
+    }
+
+    /// F5 regression: a poisoned state lock is recovered instead of cascading.
+    #[test]
+    fn poisoned_state_lock_is_recovered_instead_of_cascading() {
+        let dir = TempDir::new();
+        let streamer = AsyncStreamer::new(1);
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = streamer.shared.state.lock().expect("fresh lock");
+            panic!("poison the streamer state on purpose");
+        }));
+        assert!(poison.is_err());
+        assert!(streamer.shared.state.is_poisoned());
+
+        let path = dir.path().join("after-poison.bin");
+        std::fs::write(&path, b"alive").unwrap();
+        assert!(streamer.submit(ReadRequest::new(3, path, ReadPriority::Normal)));
+        let read = streamer
+            .wait_timeout(Duration::from_secs(10))
+            .expect("recovered streamer must still work");
+        assert_eq!(read.id, 3);
+        assert_eq!(read.result.unwrap(), b"alive".to_vec());
+        streamer.shutdown();
+    }
+
+    /// F6 regression: a bounded pending queue rejects with `Full` until space
+    /// frees up.
+    #[test]
+    fn bounded_capacity_rejects_until_space_is_available() {
+        let dir = TempDir::new();
+        let gate_path = dir.path().join("capacity-gate.bin");
+        std::fs::write(&gate_path, b"gate").unwrap();
+        let gate = Gate::new(gate_path.clone());
+        let streamer = AsyncStreamer::new_with_capacity(1, 1);
+        *lock(&streamer.shared.read_hook) = Some(gate.hook());
+
+        // Occupy the only worker so the queue cannot drain while we probe.
+        assert!(streamer.submit(ReadRequest::new(0, gate_path, ReadPriority::Low)));
+        gate.wait_started(1);
+
+        let queued = dir.path().join("queued.bin");
+        std::fs::write(&queued, b"queued").unwrap();
+        assert!(streamer.submit(ReadRequest::new(1, queued.clone(), ReadPriority::Normal)));
+        assert_eq!(
+            streamer.try_submit(ReadRequest::new(2, queued.clone(), ReadPriority::Normal)),
+            Err(SubmitError::Full)
+        );
+
+        gate.release();
+        for _ in 0..2 {
+            streamer
+                .wait_timeout(Duration::from_secs(10))
+                .expect("accepted read");
+        }
+        assert!(streamer.submit(ReadRequest::new(3, queued, ReadPriority::Normal)));
+        assert!(streamer.wait_timeout(Duration::from_secs(10)).is_some());
+        streamer.shutdown();
+    }
+
+    /// F7 regression: duplicate ids are disambiguated by the echoed
+    /// submission sequence.
+    #[test]
+    fn completions_carry_the_submission_sequence_for_duplicate_ids() {
+        let dir = TempDir::new();
+        let first = dir.path().join("dup-first.bin");
+        let second = dir.path().join("dup-second.bin");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let streamer = AsyncStreamer::new(2);
+        assert!(streamer.submit(ReadRequest::new(7, first.clone(), ReadPriority::Normal)));
+        assert!(streamer.submit(ReadRequest::new(7, second.clone(), ReadPriority::Normal)));
+
+        streamer.shutdown();
+        let completed = streamer.poll();
+        assert_eq!(completed.len(), 2);
+        let mut by_sequence: Vec<_> = completed
+            .into_iter()
+            .map(|read| (read.sequence, read.path, read.result.unwrap()))
+            .collect();
+        by_sequence.sort_by_key(|(sequence, ..)| *sequence);
+        assert_eq!(by_sequence[0].0, 0);
+        assert_eq!(by_sequence[1].0, 1);
+        assert_eq!(by_sequence[0].1, first);
+        assert_eq!(by_sequence[0].2, b"first".to_vec());
+        assert_eq!(by_sequence[1].1, second);
+        assert_eq!(by_sequence[1].2, b"second".to_vec());
+    }
+
+    /// F8 regression: `NaN`/infinite weights are sanitized before queueing so
+    /// a `NaN` request cannot outrank `Critical`.
+    #[test]
+    fn non_finite_priorities_are_sanitized_before_queueing() {
+        assert_eq!(sanitize_priority(f32::NAN), 0.0);
+        assert_eq!(sanitize_priority(f32::INFINITY), f32::MAX);
+        assert_eq!(sanitize_priority(f32::NEG_INFINITY), f32::MIN);
+        assert_eq!(sanitize_priority(-3.5), -3.5);
+        assert_eq!(sanitize_priority(2.0), 2.0);
+
+        let dir = TempDir::new();
+        let gate_path = dir.path().join("priority-gate.bin");
+        std::fs::write(&gate_path, b"gate").unwrap();
+        let gate = Gate::new(gate_path.clone());
+        let streamer = AsyncStreamer::new(1);
+        *lock(&streamer.shared.read_hook) = Some(gate.hook());
+        assert!(streamer.submit(ReadRequest::new(0, gate_path, ReadPriority::Low)));
+        gate.wait_started(1);
+
+        assert!(streamer.submit(ReadRequest::new(1, dir.path().join("nan.bin"), f32::NAN)));
+        assert!(streamer.submit(ReadRequest::new(2, dir.path().join("inf.bin"), f32::INFINITY)));
+        {
+            let state = lock(&streamer.shared.state);
+            let mut priorities: Vec<f32> =
+                state.queue.iter().map(|queued| queued.request.priority).collect();
+            priorities.sort_by(f32::total_cmp);
+            assert_eq!(priorities, vec![0.0, f32::MAX]);
+        }
+        gate.release();
+        streamer.shutdown();
+    }
+
+    /// F10 regression: pool sizes are clamped into a sane range.
+    #[test]
+    fn worker_count_is_clamped_to_a_sane_range() {
+        assert_eq!(clamped_worker_count(0), 1);
+        assert_eq!(clamped_worker_count(3), 3);
+        assert_eq!(clamped_worker_count(usize::MAX), MAX_WORKERS);
+    }
+
+    /// F10 regression: `new(0)` still spawns one worker and reads.
+    #[test]
+    fn zero_workers_is_clamped_to_one_and_still_reads() {
+        let dir = TempDir::new();
+        let path = dir.path().join("zero.bin");
+        std::fs::write(&path, b"zero").unwrap();
+        let streamer = AsyncStreamer::new(0);
+        assert!(streamer.submit(ReadRequest::new(1, path, ReadPriority::Normal)));
+        let read = streamer
+            .wait_timeout(Duration::from_secs(10))
+            .expect("completion");
+        assert_eq!(read.result.unwrap(), b"zero".to_vec());
+        streamer.shutdown();
+    }
+
+    /// F10 regression: the submission sequence wraps instead of panicking
+    /// under the state lock.
+    #[test]
+    fn sequence_wraps_without_panicking_under_the_lock() {
+        let dir = TempDir::new();
+        let streamer = AsyncStreamer::new(1);
+        {
+            let mut state = lock(&streamer.shared.state);
+            state.next_sequence = u64::MAX;
+        }
+        let path = dir.path().join("wrap.bin");
+        std::fs::write(&path, b"wrap").unwrap();
+        assert!(streamer.submit(ReadRequest::new(1, path, ReadPriority::Normal)));
+        {
+            let state = lock(&streamer.shared.state);
+            assert_eq!(
+                state.next_sequence, 0,
+                "wrapping is the documented overflow policy"
+            );
+        }
+        streamer.shutdown();
+        assert_eq!(streamer.poll().len(), 1);
     }
 }
