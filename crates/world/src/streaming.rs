@@ -157,9 +157,13 @@ pub struct StreamingManager {
     current_frame: u64,
     /// Sectors requested by the latest update, used to cancel stale loads.
     desired_sectors: HashSet<SectorId>,
-    /// Distance from the latest focus point to each desired sector, kept for
-    /// deterministic budget eviction.
-    focus_distances: HashMap<SectorId, f32>,
+    /// Camera position from the latest update. Eviction protects the chunk
+    /// containing it and orders the rest by distance to it, so the chunk the
+    /// player is actually looking from is never evicted in favour of a
+    /// predicted one.
+    last_camera_point: Vec3,
+    /// Predicted focus from the latest update. Eviction protects its chunk
+    /// too, but only after the camera chunk.
     last_focus_point: Vec3,
 }
 
@@ -183,7 +187,7 @@ impl StreamingManager {
             load_queue: VecDeque::new(),
             current_frame: 0,
             desired_sectors: HashSet::new(),
-            focus_distances: HashMap::new(),
+            last_camera_point: Vec3::ZERO,
             last_focus_point: Vec3::ZERO,
         }
     }
@@ -238,6 +242,7 @@ impl StreamingManager {
     /// Updates the streaming state machine based on the camera position and velocity.
     pub fn update(&mut self, camera_pos: Vec3, velocity: Vec3, frame: u64) {
         self.current_frame = frame;
+        self.last_camera_point = camera_pos;
         let focus_point = self.predict_focus_point(camera_pos, velocity);
         self.last_focus_point = focus_point;
 
@@ -256,10 +261,6 @@ impl StreamingManager {
             }
         }
 
-        self.focus_distances = desired_sectors
-            .iter()
-            .map(|(&id, &(_, distance))| (id, distance))
-            .collect();
         self.desired_sectors = desired_sectors.keys().copied().collect();
 
         // Process newly requested or LOD-changed chunks
@@ -268,8 +269,15 @@ impl StreamingManager {
             .map(|(&id, &(lod, dist))| (id, lod, dist))
             .collect();
 
-        // Sort by distance ascending so closer chunks load first
-        sorted_requests.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        // Sort by distance ascending so closer chunks load first. Equal
+        // distances break on the sector id: the requests come from a
+        // `HashMap`, so without the tiebreak the load order would change from
+        // one manager instance to the next.
+        sorted_requests.sort_by(|a, b| {
+            a.2.partial_cmp(&b.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
 
         for (id, target_lod, _) in sorted_requests {
             if let Some(chunk) = self.chunks.get_mut(&id) {
@@ -332,7 +340,12 @@ impl StreamingManager {
                     if chunk.state == ChunkState::Queued {
                         chunk.state = ChunkState::Loaded;
                         chunk.current_lod = chunk.target_lod;
-                        self.budget.current_memory_bytes += chunk.memory_size_bytes;
+                        // Saturating: absurd chunk sizes must not panic in
+                        // debug or wrap the budget to a tiny number in release.
+                        self.budget.current_memory_bytes = self
+                            .budget
+                            .current_memory_bytes
+                            .saturating_add(chunk.memory_size_bytes);
                         self.active_sectors.insert(id);
                         loaded_this_frame += 1;
                     }
@@ -361,26 +374,32 @@ impl StreamingManager {
     }
 
     /// Enforces the memory budget by evicting the least valuable chunks first:
-    /// chunks not containing the focus point, then oldest access, then
-    /// furthest from the focus.
+    /// chunks containing neither the camera nor the predicted focus, then
+    /// oldest access, then furthest from the camera. The camera chunk is
+    /// protected ahead of the predicted-focus chunk, so anticipation velocity
+    /// can never evict the terrain under the player.
     fn enforce_memory_budget(&mut self) {
         if self.budget.current_memory_bytes <= self.budget.max_memory_bytes {
             return;
         }
 
-        let mut candidates: Vec<(SectorId, u64, f32, bool)> = self
+        let mut candidates: Vec<(SectorId, u64, f32, u8)> = self
             .active_sectors
             .iter()
             .filter_map(|&id| {
                 self.chunks.get(&id).map(|c| {
+                    let protection = if c.bounds.contains_point(self.last_camera_point) {
+                        2
+                    } else if c.bounds.contains_point(self.last_focus_point) {
+                        1
+                    } else {
+                        0
+                    };
                     (
                         id,
                         c.last_accessed_frame,
-                        self.focus_distances
-                            .get(&id)
-                            .copied()
-                            .unwrap_or(f32::INFINITY),
-                        c.bounds.contains_point(self.last_focus_point),
+                        distance_to_bounds(&c.bounds, self.last_camera_point),
+                        protection,
                     )
                 })
             })
@@ -575,5 +594,75 @@ mod tests {
         // contains the camera, so it must stream in.
         m.update(Vec3::new(10.0, 10.0, 10.0), Vec3::ZERO, 1);
         assert_eq!(m.active_chunk_count(), 1);
+    }
+
+    #[test]
+    fn eviction_protects_camera_chunk_ahead_of_predicted_focus() {
+        for trial in 0..30 {
+            let mut m = manager(10_000.0, 150);
+            m.config.velocity_anticipation_seconds = 10.0;
+            for x in 0..3 {
+                m.register_chunk(WorldChunk::new(SectorId::new(x, 0), 100.0, -10.0, 10.0, 100));
+            }
+            // Camera over chunk 0; 20 m/s for 10 s predicts a focus over
+            // chunk 2. The budget fits one chunk: the camera chunk must win.
+            m.update(
+                Vec3::new(50.0, 0.0, 50.0),
+                Vec3::new(20.0, 0.0, 0.0),
+                1,
+            );
+            assert_eq!(m.active_chunk_count(), 1);
+            assert!(
+                m.get_chunk(SectorId::new(0, 0)).unwrap().is_resident(),
+                "trial {trial}: camera chunk must survive eviction"
+            );
+        }
+    }
+
+    #[test]
+    fn equidistant_load_priority_is_deterministic() {
+        for trial in 0..30 {
+            let mut m = manager(10_000.0, usize::MAX);
+            m.budget.max_loading_per_frame = 1;
+            m.register_chunk(WorldChunk::new(SectorId::new(0, 0), 100.0, -10.0, 10.0, 100));
+            m.register_chunk(WorldChunk::new(SectorId::new(1, 0), 100.0, -10.0, 10.0, 100));
+            // Camera on the shared border: both chunks are distance 0 away.
+            m.update(Vec3::new(100.0, 0.0, 50.0), Vec3::ZERO, 1);
+            assert_eq!(
+                m.get_chunk(SectorId::new(0, 0)).unwrap().state,
+                ChunkState::Loaded,
+                "trial {trial}: ties break on the sector id"
+            );
+            assert_eq!(
+                m.get_chunk(SectorId::new(1, 0)).unwrap().state,
+                ChunkState::Queued,
+                "trial {trial}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_accounting_saturates_instead_of_overflowing() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.register_chunk(WorldChunk::new(
+            SectorId::new(0, 0),
+            100.0,
+            -10.0,
+            10.0,
+            usize::MAX,
+        ));
+        m.register_chunk(WorldChunk::new(
+            SectorId::new(1, 0),
+            100.0,
+            -10.0,
+            10.0,
+            usize::MAX,
+        ));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(
+            m.budget.current_memory_bytes,
+            usize::MAX,
+            "accounting saturates instead of panicking or wrapping"
+        );
     }
 }

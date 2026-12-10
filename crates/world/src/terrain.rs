@@ -141,6 +141,11 @@ impl TerrainChunk {
 
     /// Surface normal at a world-space position from central differences
     /// (one-sided at the chunk border).
+    ///
+    /// This is an intra-chunk stencil: it only sees this chunk's samples, so at
+    /// a border the two neighbouring chunks disagree (each computes a one-sided
+    /// slope from its own side). Use [`TerrainStreamer::normal_at`] for queries
+    /// at or near chunk borders.
     pub fn normal_at(&self, world_pos: Vec3) -> Option<Vec3> {
         if !self.contains_xz(world_pos) {
             return None;
@@ -339,11 +344,25 @@ impl TerrainStreamer {
         })
     }
 
+    /// Height query across *all registered* terrain chunks, ignoring streaming
+    /// residency.
+    ///
+    /// Only the normal stencil uses this: a normal is pure geometry, and
+    /// gating the stencil on residency made a border normal change value when a
+    /// neighbour chunk loaded or evicted.
+    fn height_at_registered(&self, world_pos: Vec3) -> Option<f32> {
+        self.chunks
+            .values()
+            .find_map(|chunk| chunk.height_at(world_pos))
+    }
+
     /// Surface normal query across resident terrain chunks.
     ///
     /// Uses a central-difference stencil that reaches into neighbouring chunks,
     /// so chunk borders produce the same normal on both sides instead of two
-    /// one-sided values.
+    /// one-sided values. The stencil reads registered chunk data regardless of
+    /// residency, so the result does not change as neighbours stream in or
+    /// out; only the queried centre must be resident.
     pub fn normal_at(&self, world_pos: Vec3) -> Option<Vec3> {
         let chunk = self
             .chunks
@@ -357,8 +376,8 @@ impl TerrainStreamer {
         let z0 = world_pos.z - e;
         let z1 = world_pos.z + e;
         let dx = match (
-            self.height_at(Vec3::new(x0, 0.0, world_pos.z)),
-            self.height_at(Vec3::new(x1, 0.0, world_pos.z)),
+            self.height_at_registered(Vec3::new(x0, 0.0, world_pos.z)),
+            self.height_at_registered(Vec3::new(x1, 0.0, world_pos.z)),
         ) {
             (Some(l), Some(r)) => (r - l) / (x1 - x0),
             (Some(l), None) => (h_center - l) / e,
@@ -366,8 +385,8 @@ impl TerrainStreamer {
             (None, None) => 0.0,
         };
         let dz = match (
-            self.height_at(Vec3::new(world_pos.x, 0.0, z0)),
-            self.height_at(Vec3::new(world_pos.x, 0.0, z1)),
+            self.height_at_registered(Vec3::new(world_pos.x, 0.0, z0)),
+            self.height_at_registered(Vec3::new(world_pos.x, 0.0, z1)),
         ) {
             (Some(l), Some(r)) => (r - l) / (z1 - z0),
             (Some(l), None) => (h_center - l) / e,
@@ -656,6 +675,52 @@ mod tests {
 
         let n = s.normal_at(Vec3::new(4.0, 0.0, 2.0)).unwrap();
         // h = x^2 has slope 8 at x = 4.
+        let expected = Vec3::new(-8.0, 1.0, 0.0).normalize();
+        approx(n.x, expected.x);
+        approx(n.y, expected.y);
+        approx(n.z, expected.z);
+    }
+
+    #[test]
+    fn border_normal_is_independent_of_neighbour_residency() {
+        let heights_a: Vec<f32> = (0..5)
+            .flat_map(|_z| (0..5).map(|x| (x * x) as f32))
+            .collect();
+        let heights_b: Vec<f32> = (0..5)
+            .flat_map(|_z| (0..5).map(|x| ((4 + x) * (4 + x)) as f32))
+            .collect();
+        let chunk_a = TerrainChunk::new(SectorId::new(0, 0), Vec3::ZERO, 5, 1.0, heights_a);
+        let chunk_b = TerrainChunk::new(SectorId::new(1, 0), Vec3::new(4.0, 0.0, 0.0), 5, 1.0, heights_b);
+        let chunk_bytes = chunk_a.memory_size_bytes();
+
+        let config = StreamingConfig {
+            sector_size: 200.0,
+            high_lod_radius: 10_000.0,
+            medium_lod_radius: 10_000.0,
+            low_lod_radius: 10_000.0,
+            max_streaming_radius: 10_000.0,
+            velocity_anticipation_seconds: 0.0,
+        };
+        let budget = StreamingBudget {
+            max_memory_bytes: chunk_bytes + chunk_bytes / 2,
+            current_memory_bytes: 0,
+            max_loading_per_frame: 8,
+        };
+        let mut s = TerrainStreamer::new(config, budget);
+        s.register_chunk(chunk_a);
+        s.register_chunk(chunk_b);
+        s.update(Vec3::new(4.0, 1.0, 2.0), Vec3::ZERO, 1);
+
+        // The budget fits one chunk; the left chunk wins the tie.
+        assert!(s.is_resident(SectorId::new(0, 0)));
+        assert!(
+            !s.is_resident(SectorId::new(1, 0)),
+            "the neighbour must be non-resident for this regression"
+        );
+
+        // h = x^2 still has slope 8 at x = 4: the stencil must read the
+        // registered neighbour even though it is not streamed in.
+        let n = s.normal_at(Vec3::new(4.0, 0.0, 2.0)).unwrap();
         let expected = Vec3::new(-8.0, 1.0, 0.0).normalize();
         approx(n.x, expected.x);
         approx(n.y, expected.y);
