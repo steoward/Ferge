@@ -661,12 +661,16 @@ impl App {
         }
         let restart_enabled = self.mission.stage.is_playing() || self.mission.is_failed();
         let fingerprint = self.menu.fingerprint(restart_enabled);
-        if self.pause_key == Some((fingerprint, viewport)) {
+        let pause_on_stack = self
+            .ui
+            .current()
+            .is_some_and(|current| current.name == "pause");
+        if pause_cache_hit(self.pause_key, fingerprint, viewport, pause_on_stack) {
             return;
         }
         let model = self.menu.model(restart_enabled);
         let screen = ui::pause_menu_screen(model, viewport);
-        if self.ui.current().is_some_and(|current| current.name == "pause") {
+        if pause_on_stack {
             self.ui.pop();
         }
         self.ui.push(screen);
@@ -937,33 +941,21 @@ impl App {
         apply_master_bus(&mut self.audio, &self.menu.master_bus);
     }
 
-    /// Keeps the mixer's listener on the camera and moving loops on their
-    /// emitters.
+    /// Keeps the mixer's listener on the camera, moves the looping emitters to
+    /// where they are this frame and only then refreshes occlusion.
     fn update_audio(&mut self) {
         let forward = (self.camera.look - self.camera.pos).normalize();
-        self.audio.set_listener(self.camera.pos, forward);
-        self.audio.update_occlusion(&self.level);
-
-        if let Some(p) = self.nearest_pursuit() {
-            self.audio.set_loop_position(Sound::Siren, p);
-        }
-        if self.mission.c4_planted {
-            self.audio.set_loop_position(Sound::Alarm, self.mission.c4_pos);
-        }
-    }
-
-    fn nearest_pursuit(&self) -> Option<Vec3> {
-        let listener = self.camera.pos;
-        self.mission
-            .pursuits
-            .iter()
-            .map(|p| p.car.pos())
-            .min_by(|a, b| {
-                (*a - listener)
-                    .length_squared()
-                    .partial_cmp(&(*b - listener).length_squared())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        let siren = nearest_pursuit(&self.mission, self.camera.pos);
+        let alarm = self.mission.c4_planted.then_some(self.mission.c4_pos);
+        maintain_positional_audio(
+            &mut self.audio,
+            self.camera.pos,
+            forward,
+            siren,
+            alarm,
+            &self.level,
+        );
+        sync_radio(&mut self.audio, self.mission.stage);
     }
 
     /// World position for a one-shot sound, so gunfire, explosions and the
@@ -972,8 +964,7 @@ impl App {
         match s {
             // Ambient wind is a non-positional bed.
             Sound::Wind => None,
-            Sound::Siren => self
-                .nearest_pursuit()
+            Sound::Siren => nearest_pursuit(&self.mission, self.camera.pos)
                 .or_else(|| Some(self.mission.car.pos())),
             Sound::Alarm => Some(self.mission.c4_pos),
             Sound::Explosion => Some(if self.mission.c4_planted {
@@ -1206,6 +1197,88 @@ fn apply_master_bus(audio: &mut Audio, options: &MasterBusOptions) {
     audio.set_limiter_threshold(options.limiter_threshold);
 }
 
+/// World position of the closest pursuit car to `listener`.
+fn nearest_pursuit(mission: &Mission, listener: Vec3) -> Option<Vec3> {
+    mission
+        .pursuits
+        .iter()
+        .map(|p| p.car.pos())
+        .min_by(|a, b| {
+            (*a - listener)
+                .length_squared()
+                .partial_cmp(&(*b - listener).length_squared())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+/// Mixer operations performed in a fixed order every frame.
+///
+/// The seam keeps the ordering testable without a live audio device: the
+/// regression test records the call sequence.
+trait PositionalAudio {
+    fn set_listener(&mut self, position: Vec3, forward: Vec3);
+    fn move_loop(&mut self, sound: Sound, position: Vec3);
+    fn refresh_occlusion(&mut self, level: &Level);
+}
+
+impl PositionalAudio for Audio {
+    fn set_listener(&mut self, position: Vec3, forward: Vec3) {
+        Audio::set_listener(self, position, forward);
+    }
+
+    fn move_loop(&mut self, sound: Sound, position: Vec3) {
+        Audio::set_loop_position(self, sound, position);
+    }
+
+    fn refresh_occlusion(&mut self, level: &Level) {
+        Audio::update_occlusion(self, level);
+    }
+}
+
+/// One frame of positional-audio maintenance, in the only correct order:
+/// listener, moving emitters, then occlusion raycasts.
+///
+/// Raycasting before moving would test the previous frame's siren position
+/// and cache its factor for the new voice.
+fn maintain_positional_audio(
+    audio: &mut impl PositionalAudio,
+    listener: Vec3,
+    forward: Vec3,
+    siren: Option<Vec3>,
+    alarm: Option<Vec3>,
+    level: &Level,
+) {
+    audio.set_listener(listener, forward);
+    if let Some(position) = siren {
+        audio.move_loop(Sound::Siren, position);
+    }
+    if let Some(position) = alarm {
+        audio.move_loop(Sound::Alarm, position);
+    }
+    audio.refresh_occlusion(level);
+}
+
+/// Whether the radio bed underscores `stage`.
+///
+/// It follows the police response and the chase that ends the mission; the
+/// bank interior, the opening drive and the end screens stay dry.
+fn radio_stage(stage: Stage) -> bool {
+    matches!(
+        stage,
+        Stage::PoliceArrival | Stage::StreetShootout | Stage::Getaway | Stage::TrainCrossing
+    )
+}
+
+/// Starts or stops the radio bed to match `stage`; both calls are no-ops when
+/// nothing changes.
+fn sync_radio(audio: &mut Audio, stage: Stage) {
+    if radio_stage(stage) {
+        audio.start_radio();
+    } else {
+        audio.stop_radio();
+    }
+}
+
 /// Asset base directory (the parent of `local/`), used for `level.json` + audio.
 fn assets_base(assets: &AssetLibrary) -> PathBuf {
     assets
@@ -1214,6 +1287,19 @@ fn assets_base(assets: &AssetLibrary) -> PathBuf {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("prologue/assets"))
+}
+
+/// Whether the cached pause screen still describes the current stack.
+///
+/// The key alone is not enough: if the pause screen was popped or replaced,
+/// a matching fingerprint would skip the rebuild forever.
+fn pause_cache_hit(
+    cached: Option<(MenuFingerprint, Vec2)>,
+    fingerprint: MenuFingerprint,
+    viewport: Vec2,
+    pause_on_stack: bool,
+) -> bool {
+    pause_on_stack && cached == Some((fingerprint, viewport))
 }
 
 /// Whether the window's client size differs from the renderer's framebuffer.
@@ -1521,6 +1607,103 @@ mod tests {
         // A minimised window reports 0x0; `Renderer::resize` clamps it to
         // 1x1, so it still counts as a change.
         assert!(client_size_changed((1280, 720), (0, 0)));
+    }
+
+    #[test]
+    fn pause_cache_is_only_trusted_while_the_pause_screen_is_on_the_stack() {
+        let menu = PauseMenu::new(0.8, false, 1.0);
+        let fingerprint = menu.fingerprint(true);
+        let viewport = Vec2::new(1280.0, 720.0);
+        let cached = Some((fingerprint, viewport));
+
+        assert!(pause_cache_hit(cached, fingerprint, viewport, true));
+        assert!(
+            !pause_cache_hit(cached, fingerprint, viewport, false),
+            "a popped pause screen must be rebuilt, not skipped"
+        );
+        assert!(!pause_cache_hit(None, fingerprint, viewport, true));
+        assert!(!pause_cache_hit(
+            cached,
+            fingerprint,
+            Vec2::new(800.0, 600.0),
+            true
+        ));
+    }
+
+    #[derive(Default)]
+    struct RecordedAudio {
+        calls: Vec<&'static str>,
+        loops: Vec<(Sound, Vec3)>,
+    }
+
+    impl PositionalAudio for RecordedAudio {
+        fn set_listener(&mut self, _position: Vec3, _forward: Vec3) {
+            self.calls.push("listener");
+        }
+
+        fn move_loop(&mut self, sound: Sound, position: Vec3) {
+            self.calls.push("loop");
+            self.loops.push((sound, position));
+        }
+
+        fn refresh_occlusion(&mut self, _level: &Level) {
+            self.calls.push("occlusion");
+        }
+    }
+
+    #[test]
+    fn positional_audio_moves_the_loops_before_refreshing_occlusion() {
+        let level = Level::procedural();
+        assert_eq!(nearest_pursuit(&Mission::new(&level), Vec3::ZERO), None);
+
+        let siren = Vec3::new(4.0, 1.0, -2.0);
+        let alarm = Vec3::new(-3.0, 0.5, 8.0);
+        let mut audio = RecordedAudio::default();
+        maintain_positional_audio(
+            &mut audio,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::UP,
+            Some(siren),
+            Some(alarm),
+            &level,
+        );
+
+        assert_eq!(audio.calls, ["listener", "loop", "loop", "occlusion"]);
+        assert_eq!(audio.loops, [(Sound::Siren, siren), (Sound::Alarm, alarm)]);
+    }
+
+    #[test]
+    fn radio_follows_the_police_sequence_and_stops_at_the_end_screens() {
+        for stage in [
+            Stage::ColdOpen,
+            Stage::FollowTrevor,
+            Stage::HostageControl,
+            Stage::PlantC4,
+            Stage::BlowVault,
+            Stage::CollectCash,
+            Stage::Passed,
+            Stage::Failed,
+        ] {
+            assert!(!radio_stage(stage), "{stage:?}");
+        }
+        for stage in [
+            Stage::PoliceArrival,
+            Stage::StreetShootout,
+            Stage::Getaway,
+            Stage::TrainCrossing,
+        ] {
+            assert!(radio_stage(stage), "{stage:?}");
+        }
+
+        let mut audio = Audio::new(Path::new("__missing_audio_assets__"), true);
+        sync_radio(&mut audio, Stage::CollectCash);
+        assert!(!audio.radio_playing());
+        sync_radio(&mut audio, Stage::Getaway);
+        assert!(audio.radio_playing());
+        sync_radio(&mut audio, Stage::Getaway);
+        assert!(audio.radio_playing(), "a repeated sync keeps the bed alive");
+        sync_radio(&mut audio, Stage::Failed);
+        assert!(!audio.radio_playing());
     }
 
     #[test]
