@@ -11,7 +11,8 @@
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::Vertex;
-use ow_render::gpu_deferred::{GpuDeferred, GpuLighting, GpuMaterial, GpuObject};
+use ow_render::gpu_deferred::{GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject};
+use ow_render::pass::ShadowPass;
 use ow_render::{
     GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
@@ -39,6 +40,27 @@ const PROPS_METALLIC: f32 = 0.45;
 const PROPS_ROUGHNESS: f32 = 0.45;
 const ACTOR_METALLIC: f32 = 0.10;
 const ACTOR_ROUGHNESS: f32 = 0.55;
+
+// ---------------------------------------------------------------------------
+// Camera and shadow cascades
+// ---------------------------------------------------------------------------
+
+/// Camera near plane. Shared by the projection and the cascade split scheme so
+/// the fitted shadow slices match what is on screen.
+const CAMERA_NEAR: f32 = 0.08;
+/// Camera far plane, also covering the sky dome distance.
+const CAMERA_FAR: f32 = 900.0;
+/// Directional shadow cascades fitted every frame.
+///
+/// `ow-render` renders two or more cascades as a depth texture array; zero or
+/// one keeps the legacy single shadow map. This is the value a future
+/// `video.shadow_cascades` setting would drive through
+/// [`Renderer::set_shadow_cascade_count`].
+const SHADOW_CASCADE_COUNT: u32 = 4;
+/// Resolution of the directional shadow map allocated by [`GpuDeferred`].
+const SHADOW_MAP_SIZE: u32 = 1024;
+// CSM only engages on the GPU with two or more cascades.
+const _: () = assert!(SHADOW_CASCADE_COUNT >= 2);
 
 // ---------------------------------------------------------------------------
 // Water surface
@@ -510,6 +532,8 @@ pub struct Renderer {
     pub use_gpu_skinning: bool,
     /// Temporal anti-aliasing requested for the deferred path.
     taa: bool,
+    /// Per-frame cascaded shadow fitting for the GPU deferred path.
+    shadow_pass: ShadowPass,
     /// World bounds of the loaded level, used to fit the GPU light volume.
     scene_bounds: (Vec3, Vec3),
 
@@ -581,6 +605,7 @@ impl Renderer {
             use_gpu_deferred: false,
             use_gpu_skinning: false,
             taa: false,
+            shadow_pass: ShadowPass::new(SHADOW_MAP_SIZE, SHADOW_CASCADE_COUNT),
             scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
             water,
             water_normal_tex,
@@ -604,6 +629,12 @@ impl Renderer {
             level.bounds_min - Vec3::splat(10.0),
             level.bounds_max + Vec3::splat(10.0),
         );
+        // Cascade fitting clips against the scene AABB, so a level swap must
+        // rebuild the pass with the new bounds; the cached matrices belong to
+        // the old level and are refitted from the camera on the next frame.
+        let cascade_count = self.shadow_pass.cascade_count();
+        self.shadow_pass = ShadowPass::new(SHADOW_MAP_SIZE, cascade_count)
+            .with_scene_bounds(self.scene_bounds.0, self.scene_bounds.1);
         self.bank_static.clear();
         self.street_static.clear();
         self.props_static.clear();
@@ -677,6 +708,48 @@ impl Renderer {
         self.width as f32 / self.height.max(1) as f32
     }
 
+    /// Number of directional shadow cascades fitted per frame.
+    ///
+    /// Zero or one keeps the GPU's legacy single shadow map; two or more use
+    /// the cascade depth array.
+    pub fn shadow_cascade_count(&self) -> u32 {
+        self.shadow_pass.cascade_count()
+    }
+
+    /// Sets the cascade count; the next frame refits with the new splits.
+    ///
+    /// Counts above [`ow_render::shadow_map::MAX_CASCADES`] are capped by the
+    /// shadow pass. This is the hook a `video.shadow_cascades` setting calls.
+    pub fn set_shadow_cascade_count(&mut self, cascade_count: u32) {
+        self.shadow_pass.set_cascade_count(cascade_count);
+    }
+
+    /// Refits the cascaded shadow maps from the frame camera and converts
+    /// them into the GPU inputs.
+    ///
+    /// The returned list is empty until a cascade has been fitted, which keeps
+    /// the GPU's legacy single-shadow-map path; two or more entries enable its
+    /// texture-array cascade path.
+    fn update_shadow_cascades(
+        &mut self,
+        view: &Mat4,
+        fov_deg: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+        light_direction: Vec3,
+    ) -> Vec<GpuCascade> {
+        self.shadow_pass.update_cascades(
+            view,
+            fov_deg.to_radians(),
+            aspect,
+            near,
+            far,
+            light_direction,
+        );
+        GpuCascade::from_shadow_pass(&self.shadow_pass)
+    }
+
     pub fn begin_frame(&mut self) {
         self.dyn_actors.clear();
         self.dyn_textured.clear();
@@ -725,10 +798,21 @@ impl Renderer {
         let proj = Mat4::perspective(
             camera.fov_deg.to_radians(),
             self.aspect(),
-            0.08,
-            900.0,
+            CAMERA_NEAR,
+            CAMERA_FAR,
         );
         let view = Mat4::look_at(camera.pos, camera.look, Vec3::UP);
+
+        // Refit the cascades from this frame's camera once. The GPU deferred
+        // path below consumes them; the forward path ignores them.
+        let shadow_cascades = self.update_shadow_cascades(
+            &view,
+            camera.fov_deg,
+            self.aspect(),
+            CAMERA_NEAR,
+            CAMERA_FAR,
+            -p.sun_dir,
+        );
 
         // Optional GPU deferred path: the same opaque scene through the
         // G-buffer/lighting/post pipeline in `ow-render::gpu_deferred`.
@@ -832,7 +916,10 @@ impl Renderer {
                         fog_color: p.fog_color,
                         fog_density: p.fog_density,
                         ..GpuLighting::new(light_direction, light_color, camera.pos, background)
-                    };
+                    }
+                    // Empty (or a single cascade) keeps the legacy single
+                    // shadow map inside the GPU pipeline.
+                    .with_cascades(&shadow_cascades);
                     gpu.render_with_bounds(&objects, &view, &proj, &lighting, self.scene_bounds);
                     self.draw_calls += objects.len() as u32;
                     self.triangles += objects
@@ -1467,6 +1554,7 @@ fn build_ground_shadow(hw: f32, hl: f32) -> (Vec<Vertex>, Vec<u32>) {
 mod tests {
     use super::*;
     use crate::level::BoxCollider;
+    use ow_render::gpu_deferred::select_cascade_layer;
 
     fn vertex_index_at(surface: &WaterSurface, x: f32, z: f32) -> usize {
         let col = ((x - surface.min.x) / (surface.max.x - surface.min.x)
@@ -1811,5 +1899,59 @@ mod tests {
             deep_alpha > shore_alpha,
             "deep water should be more opaque: {deep_alpha} vs {shore_alpha}"
         );
+    }
+
+    #[test]
+    fn shadow_cascades_convert_to_gpu_layers() {
+        // Nothing fitted yet: the conversion is empty and the GPU keeps the
+        // legacy single shadow map.
+        let mut pass = ShadowPass::new(SHADOW_MAP_SIZE, SHADOW_CASCADE_COUNT);
+        assert!(GpuCascade::from_shadow_pass(&pass).is_empty());
+
+        let view = Mat4::look_at(
+            Vec3::new(0.0, 2.6, -2.0),
+            Vec3::new(0.0, 1.4, 8.0),
+            Vec3::UP,
+        );
+        // Direction the sunlight travels (from the sun towards the scene).
+        let light = Vec3::new(-0.42, -0.32, 0.85).normalize();
+        pass.update_cascades(
+            &view,
+            58f32.to_radians(),
+            16.0 / 9.0,
+            CAMERA_NEAR,
+            CAMERA_FAR,
+            light,
+        );
+        assert_eq!(pass.cascades().len(), SHADOW_CASCADE_COUNT as usize);
+
+        let gpu = GpuCascade::from_shadow_pass(&pass);
+        assert_eq!(gpu.len(), pass.cascades().len());
+        let split_fars: Vec<f32> = gpu.iter().map(|cascade| cascade.split_far).collect();
+        for (layer, cascade) in gpu.iter().enumerate() {
+            let fitted = &pass.cascades()[layer];
+            assert_eq!(cascade.view_projection, fitted.view_projection);
+            // Split i+1 is the far boundary of layer i.
+            assert_eq!(cascade.split_far, pass.cascade_splits()[layer + 1]);
+            assert_eq!(cascade.split_far, fitted.split_far);
+            assert_eq!(cascade.texel_world, fitted.texel_world);
+            assert_eq!(cascade.depth_range, fitted.far - fitted.near);
+            assert_eq!(cascade.shadow_map_size, SHADOW_MAP_SIZE);
+
+            // A receiver in the middle of this layer's slice selects exactly
+            // this layer, mirroring the lighting shader's selection.
+            let mid = (pass.cascade_splits()[layer] + cascade.split_far) * 0.5;
+            assert_eq!(select_cascade_layer(mid, &split_fars), layer);
+        }
+        // Past the last split the selection clamps to the last layer.
+        let last_split = *split_fars.last().unwrap();
+        assert_eq!(select_cascade_layer(last_split, &split_fars), gpu.len() - 1);
+        assert_eq!(select_cascade_layer(1.0e9, &split_fars), gpu.len() - 1);
+
+        // The lighting struct carries the fitted layers into the GPU frame.
+        let lighting = GpuLighting::new(-light, Vec3::splat(1.5), Vec3::ZERO, Vec3::ZERO)
+            .with_cascades(&gpu);
+        assert_eq!(lighting.cascades.len(), gpu.len());
+        assert_eq!(lighting.cascades[2], gpu[2]);
     }
 }
