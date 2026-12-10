@@ -25,8 +25,8 @@ pub use skeleton::{local_to_model, local_to_model_into, Skeleton, Bone, BoneFlag
 pub use track::{
     Keyframe, VectorTrack, QuaternionTrack, TransformTrack, Interpolation, MorphTrack, VisemeTrack,
 };
-pub use clip::{AnimationClip, ClipSample};
-pub use blend::{Pose, pose_blend, pose_additive, cross_fade};
+pub use clip::{map_playback_time, AnimationClip, ClipSample, WrapMode};
+pub use blend::{cross_fade, pose_additive, pose_blend, BlendMask, Pose};
 pub use ik::{solve_two_bone_ik, aim_constraint};
 pub use skinning::{
     compute_skinning_matrices, decompose_matrix, pack_skinning_matrices_flat, apply_skinning,

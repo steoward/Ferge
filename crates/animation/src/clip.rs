@@ -180,11 +180,31 @@ impl AnimationClip {
 /// speed maps to `0`; infinite times map to the end for [`WrapMode::Once`] and
 /// to `0` for the wrapping modes.
 pub fn map_playback_time(duration: f32, speed: f32, wrap_mode: WrapMode, time: f32) -> f32 {
+    // Keep the f32 multiplication so existing callers see exactly the same
+    // overflow/rounding behaviour, then map in f64.
+    let t = time * speed;
+    map_time_value(duration as f64, t as f64, wrap_mode) as f32
+}
+
+/// f64 variant of [`map_playback_time`], used by long-running state-machine
+/// clocks where accumulating in f32 would overflow to infinity or lose small
+/// frame deltas to the ULP.
+pub(crate) fn map_playback_time_f64(
+    duration: f64,
+    speed: f64,
+    wrap_mode: WrapMode,
+    time: f64,
+) -> f64 {
+    map_time_value(duration, time * speed, wrap_mode)
+}
+
+/// Shared mapping for the f32 and f64 entry points, computed in f64 so huge
+/// durations cannot overflow the Loop remainder.
+fn map_time_value(duration: f64, t: f64, wrap_mode: WrapMode) -> f64 {
     let d = duration;
     if !d.is_finite() || d <= 0.0 {
         return 0.0;
     }
-    let t = time * speed;
     if t.is_nan() {
         return 0.0;
     }
@@ -194,19 +214,17 @@ pub fn map_playback_time(duration: f32, speed: f32, wrap_mode: WrapMode, time: f
             if !t.is_finite() {
                 return 0.0;
             }
-            ((t % d) + d) % d
+            t.rem_euclid(d)
         }
         WrapMode::PingPong => {
             if !t.is_finite() {
                 return 0.0;
             }
-            // Work in f64 so `2 * d` cannot overflow for huge durations.
-            let d = d as f64;
-            let m = (t as f64).rem_euclid(2.0 * d);
+            let m = t.rem_euclid(2.0 * d);
             if m <= d {
-                m as f32
+                m
             } else {
-                (2.0 * d - m) as f32
+                2.0 * d - m
             }
         }
     }
@@ -375,6 +393,20 @@ mod tests {
                 clip.wrap_mode = mode;
                 assert_eq!(clip.map_time(1.0), 0.0, "{mode:?} duration {duration}");
             }
+        }
+    }
+
+    #[test]
+    fn map_time_loop_stays_finite_for_huge_durations() {
+        let mut clip = AnimationClip::new("huge");
+        clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 1.0));
+        clip.duration = f32::MAX;
+        clip.wrap_mode = WrapMode::Loop;
+
+        for time in [0.0, 0.5, f32::MAX, f32::MAX / 2.0, -f32::MAX] {
+            let mapped = clip.map_time(time);
+            assert!(mapped.is_finite(), "time {time} mapped to {mapped}");
+            assert!((0.0..=clip.duration).contains(&mapped), "time {time}");
         }
     }
 
