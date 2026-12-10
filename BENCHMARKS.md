@@ -4,13 +4,11 @@
 
 </div>
 
-# Ferge Engine (Fe Rust Game Engine) Benchmarks & Fair Comparative Analysis
+# Ferge Benchmarks & Fair Comparative Analysis
 
 This document provides **empirical benchmark figures** measured directly from **Ferge** (built with pure Rust), paired with an **honest, objective architectural comparison** against **Subject A** (`GTA5.exe` / Rockstar Advanced Game Engine), complete with **high-contrast vector charts, color-coded legends, and spacious comparative tables**.
 
 > **Subject-A figures are illustrative estimates, not measurements.** Ferge figures come from past runs of this repo's benchmark binary on the development machine. There is no in-repo methodology that can instrument GTA5.exe's internal vector-math, pool, ECS, suspension, RPF or RSC7 throughput, so every Subject-A value in the charts and side-by-side tables below — and every ratio derived from it — is an illustrative estimate for architectural context, not a measured head-to-head result or a measured fact about the original engine's internals.
-
-> **Origin of Name**: **Ferge** merges the chemical symbol of Iron (**Fe**, representing **Rust**) with **RAGE**, forming the acronym: **(Fe Rust Game Engine)**.
 
 ---
 

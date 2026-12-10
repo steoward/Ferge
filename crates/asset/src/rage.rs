@@ -2596,29 +2596,29 @@ fn walk_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
 /// importer must treat it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoneFamily {
-    /// `SKEL_*` â€” the core humanoid skeleton.
+    /// `SKEL_*` — the core humanoid skeleton.
     Skeleton,
-    /// `FACIAL_*` â€” face morph targets (not bones).
+    /// `FACIAL_*` — face morph targets (not bones).
     Facial,
-    /// `IK_*` â€” inverse-kinematics targets.
+    /// `IK_*` — inverse-kinematics targets.
     Ik,
-    /// `PH_*` â€” physics bones.
+    /// `PH_*` — physics bones.
     Physics,
-    /// `MH_*` â€” clothing (shirt / trousers) bones.
+    /// `MH_*` — clothing (shirt / trousers) bones.
     Clothing,
-    /// `SM_*` â€” shirt accessory bones.
+    /// `SM_*` — shirt accessory bones.
     Shirt,
-    /// `SPR_*` â€” sprayer / prop bones.
+    /// `SPR_*` — sprayer / prop bones.
     Sprayer,
-    /// `RB_*` â€” ribbon bones.
+    /// `RB_*` — ribbon bones.
     Ribbon,
-    /// `Trap_*` â€” trapezius helper bones.
+    /// `Trap_*` — trapezius helper bones.
     Trapezius,
-    /// `FX_*` â€” effect bones.
+    /// `FX_*` — effect bones.
     Effect,
-    /// `Bag*` â€” bag bones.
+    /// `Bag*` — bag bones.
     Bag,
-    /// `Harness_*` â€” harness bones.
+    /// `Harness_*` — harness bones.
     Harness,
     /// Anything else.
     Other,
