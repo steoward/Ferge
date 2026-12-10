@@ -16,7 +16,7 @@ use ow_render::{
     GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
 };
-use ow_world::{ShoreZone, WaterBody};
+use ow_world::WaterBody;
 
 use crate::geom::MeshBuf;
 use crate::level::{Level, TextureSlot};
@@ -44,9 +44,16 @@ const ACTOR_ROUGHNESS: f32 = 0.55;
 // Water surface
 // ---------------------------------------------------------------------------
 
-/// Water sits just above the snow ground (y = -0.02) and below the kerb top,
-/// so the street stays dry while the bank reads as a shallow shore.
-const WATER_LEVEL: f32 = 0.02;
+/// Water sits just above the snow ground mesh (y = -0.02) and below the kerb
+/// top, so the street stays dry while the bank reads as a shallow shore.
+const WATER_LEVEL: f32 = 0.03;
+/// Peak wave displacement. Kept below the freeboard to the opaque snow mesh
+/// (`WATER_LEVEL - -0.02`), so a wave trough can never sink under the snow and
+/// erase the river.
+const WATER_WAVE_AMPLITUDE: f32 = 0.025;
+// The trough must stay above the walkable ground; the snow mesh is another
+// 2 cm lower, so this also keeps the river visible for every wave phase.
+const _: () = assert!(WATER_LEVEL - WATER_WAVE_AMPLITUDE >= 0.0);
 /// Grid spacing of the water mesh, in metres.
 const WATER_CELL: f32 = 2.0;
 /// Water depth at which the surface reaches its full deep-water shade.
@@ -54,12 +61,20 @@ const WATER_DEPTH_FALLOFF: f32 = 2.4;
 /// Shallow band on both sides of the waterline fed to the shore
 /// classification.
 const WATER_SHORE_WIDTH: f32 = 1.0;
-/// Width of the shoreline foam band.
+/// Width of the shoreline foam band, measured horizontally from the shore.
 const WATER_FOAM_WIDTH: f32 = 2.2;
+/// Alpha fade over the outer metres of the basin so the plane does not end on
+/// a hard rectangle.
+const WATER_EDGE_FADE: f32 = 3.0;
 /// Depth of the river channel below the surrounding terrain.
 const RIVER_CHANNEL_DEPTH: f32 = 2.2;
 /// Inset from the basin edge over which the channel reaches full depth.
 const RIVER_CHANNEL_WIDTH: f32 = 16.0;
+
+const WATER_SHALLOW: Vec3 = Vec3::new(0.42, 0.50, 0.56);
+const WATER_DEEP: Vec3 = Vec3::new(0.05, 0.11, 0.16);
+const WATER_FOAM: Vec3 = Vec3::new(0.92, 0.95, 0.98);
+const WATER_FOAM_BEACH: Vec3 = Vec3::new(0.84, 0.87, 0.92);
 
 /// The water body: a river along the west side of the escape road that runs
 /// under the railway at the far end.
@@ -76,7 +91,7 @@ fn water_bounds() -> (Vec2, Vec2) {
 /// gentle wave field travelling with the current.
 fn river_water() -> WaterBody {
     let mut water = WaterBody::river(WATER_LEVEL, Vec3::new(0.0, 0.0, -1.0), 0.6);
-    water.wave_amplitude = 0.05;
+    water.wave_amplitude = WATER_WAVE_AMPLITUDE;
     water.wave_length = 7.0;
     water.wave_speed = 0.9;
     water.wave_direction = Vec3::new(0.0, 0.0, -1.0);
@@ -98,6 +113,9 @@ struct WaterVertexBase {
     terrain: f32,
     /// Modelled river bed: the terrain incised by the channel.
     bed: f32,
+    /// Horizontal distance in metres to the nearest shore (basin edge,
+    /// terrain above the waterline, or an obstacle footprint).
+    shore_inset: f32,
     /// Extra foam from geometry crossing the surface.
     splat_foam: f32,
 }
@@ -107,17 +125,29 @@ struct WaterVertexBase {
 struct WaterShade {
     /// Animated surface height.
     surface: f32,
+    /// Signed vertical distance from the surface to the bed (positive in water).
+    shore_distance: f32,
     /// 0 on the shore, 1 in open water: drives colour absorption and opacity.
     depth: f32,
     /// Shoreline foam weight.
     foam: f32,
-    /// Shore classification at the waterline.
-    zone: ShoreZone,
 }
 
 /// Opacity of the water surface for a depth/foam pair.
 fn water_alpha(depth: f32, foam: f32) -> f32 {
     (0.28 + 0.52 * depth + 0.18 * foam).min(0.96)
+}
+
+/// Final colour and opacity for one shaded vertex. The foam tint is blended
+/// continuously across the waterline instead of stepping with the shore zone.
+fn water_surface_color(shade: &WaterShade, shore_inset: f32) -> (Vec3, f32) {
+    let beach_mix = 1.0 - smoothstep(-0.6, 0.6, shade.shore_distance);
+    let foam_color = WATER_FOAM.lerp(&WATER_FOAM_BEACH, beach_mix);
+    let color = WATER_SHALLOW
+        .lerp(&WATER_DEEP, shade.depth)
+        .lerp(&foam_color, shade.foam);
+    let edge_fade = smoothstep(0.0, WATER_EDGE_FADE, shore_inset);
+    (color, water_alpha(shade.depth, shade.foam) * edge_fade)
 }
 
 /// Animated water plane.
@@ -151,6 +181,7 @@ impl WaterSurface {
                     z,
                     terrain: 0.0,
                     bed: 0.0,
+                    shore_inset: 0.0,
                     splat_foam: 0.0,
                 });
             }
@@ -182,6 +213,7 @@ impl WaterSurface {
 
     fn apply_level(&mut self, level: &Level) {
         self.sample_bed(level);
+        self.sample_shore_inset(level);
         self.splat_obstacle_foam(level);
         self.animate(0.0);
     }
@@ -190,6 +222,9 @@ impl WaterSurface {
     /// bed. The heightfield only knows the flat snow plane (plus the kerb and
     /// building floors), so the channel cross-section is incised into it:
     /// depth grows from the waterline at the basin banks towards the thalweg.
+    ///
+    /// Also clears the obstacle foam so a re-uploaded level cannot keep foam
+    /// from geometry that no longer exists.
     fn sample_bed(&mut self, level: &Level) {
         for v in &mut self.base {
             let terrain = level.terrain_height(v.x, v.z).unwrap_or(self.water.level);
@@ -200,6 +235,59 @@ impl WaterSurface {
                 .max(0.0);
             v.terrain = terrain;
             v.bed = terrain - RIVER_CHANNEL_DEPTH * smoothstep(0.0, RIVER_CHANNEL_WIDTH, inset);
+            v.shore_inset = 0.0;
+            v.splat_foam = 0.0;
+        }
+    }
+
+    /// Horizontal distance from every vertex to the nearest shore, in metres.
+    ///
+    /// The shore is the basin edge, terrain rising above the waterline (the
+    /// kerb/promenade on the east side), or a collider that pierces the
+    /// surface. This is the distance foam and the edge fade are measured
+    /// against; the vertical depth is only used for colour absorption.
+    fn sample_shore_inset(&mut self, level: &Level) {
+        /// Terrain march step, in metres.
+        const MARCH_STEP: f32 = 1.0;
+
+        for v in &mut self.base {
+            let mut inset = (v.x - self.min.x)
+                .min(self.max.x - v.x)
+                .min(v.z - self.min.y)
+                .min(self.max.y - v.z)
+                .max(0.0);
+
+            // Walk outward along the axes until the ground rises out of the
+            // water. A vertex already on dry land has no waterline distance.
+            if v.terrain > self.water.level {
+                inset = 0.0;
+            } else {
+                for (dx, dz) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let mut d = 0.0;
+                    while d < inset {
+                        d += MARCH_STEP;
+                        if level
+                            .terrain_height(v.x + dx * d, v.z + dz * d)
+                            .is_some_and(|h| h > self.water.level)
+                        {
+                            inset = inset.min(d);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Obstacles standing in the water are shores too.
+            for c in &level.colliders {
+                let (min, max) = (c.min(), c.max());
+                if min.y > WATER_LEVEL || max.y <= WATER_LEVEL + 0.01 {
+                    continue;
+                }
+                let dx = (min.x - v.x).max(0.0).max(v.x - max.x);
+                let dz = (min.z - v.z).max(0.0).max(v.z - max.z);
+                inset = inset.min((dx * dx + dz * dz).sqrt());
+            }
+            v.shore_inset = inset;
         }
     }
 
@@ -208,7 +296,9 @@ impl WaterSurface {
     /// posts) whose colliders either do not exist or only cover the large
     /// structures.
     fn splat_obstacle_foam(&mut self, level: &Level) {
-        const SPLAT_RADIUS: f32 = 1.5;
+        // At least one grid cell, so a thin obstacle between vertices still
+        // produces a continuous foam line instead of dots.
+        const SPLAT_RADIUS: f32 = 2.0;
 
         for vertex in &mut self.base {
             for c in &level.colliders {
@@ -265,20 +355,25 @@ impl WaterSurface {
         }
     }
 
-    /// Water depth, classification and foam at one vertex for `time`.
+    /// Water depth and foam at one vertex for `time`.
     fn shade(&self, base: &WaterVertexBase, time: f32) -> WaterShade {
         let pos = Vec3::new(base.x, 0.0, base.z);
         let surface = self.water.surface_height(pos, time);
         let shore_distance = self.water.shore_distance(pos, base.bed, time);
-        let zone = self.water.classify_shore(pos, base.bed, time);
         let depth = smoothstep(0.0, WATER_DEPTH_FALLOFF, shore_distance.max(0.0));
-        let waterline_foam = 1.0 - smoothstep(0.0, WATER_FOAM_WIDTH, shore_distance.abs());
-        let foam = waterline_foam.max(base.splat_foam).clamp(0.0, 1.0);
+
+        // Foam is a horizontal band around the shoreline, not a vertical
+        // depth: a depth-based band would be many metres wide because the bed
+        // drops slowly near the banks.
+        let foam = (1.0 - smoothstep(0.0, WATER_FOAM_WIDTH, base.shore_inset))
+            .max(base.splat_foam)
+            .clamp(0.0, 1.0);
+
         WaterShade {
             surface,
+            shore_distance,
             depth,
             foam,
-            zone,
         }
     }
 
@@ -286,20 +381,9 @@ impl WaterSurface {
     fn animate(&mut self, time: f32) {
         self.verts.clear();
         let flow = self.water.flow_velocity();
-        let shallow = Vec3::new(0.42, 0.50, 0.56);
-        let deep = Vec3::new(0.05, 0.11, 0.16);
-        let foam_water = Vec3::new(0.92, 0.95, 0.98);
-        let foam_beach = Vec3::new(0.84, 0.87, 0.92);
         for base in &self.base {
             let shade = self.shade(base, time);
-            let foam_color = match shade.zone {
-                ShoreZone::Beach | ShoreZone::Inland => foam_beach,
-                ShoreZone::Shoreline | ShoreZone::Underwater => foam_water,
-            };
-            let color = shallow
-                .lerp(&deep, shade.depth)
-                .lerp(&foam_color, shade.foam);
-            let alpha = water_alpha(shade.depth, shade.foam);
+            let (color, alpha) = water_surface_color(&shade, base.shore_inset);
             let uv = Vec2::new(
                 base.x * 0.045 + flow.x * time * 0.02,
                 base.z * 0.045 + flow.z * time * 0.02,
@@ -538,9 +622,21 @@ impl Renderer {
         self.water.apply_level(level);
     }
 
+    /// Resizes the viewport and rebuilds the size-dependent deferred targets.
+    ///
+    /// The old pipeline is only replaced once the new one has been created, so
+    /// a failed recreation keeps the working pipeline instead of leaving the
+    /// renderer without one.
+    ///
+    /// `app.rs::present` must call this when the window's client size changes;
+    /// it currently reads `client_size()` for overlays but never resizes the
+    /// renderer, so a resized window still stretches the deferred image.
     pub fn resize(&mut self, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);
+        if self.width == width as i32 && self.height == height as i32 {
+            return;
+        }
         self.width = width as i32;
         self.height = height as i32;
         unsafe { gl::glViewport(0, 0, self.width, self.height) };
@@ -559,10 +655,9 @@ impl Renderer {
             // A fresh pipeline starts with TAA off, but `render` re-applies
             // `self.taa` before every frame, so no restore is needed here.
             Ok(gpu) => self.gpu_deferred = Some(gpu),
-            Err(e) => {
-                eprintln!("[RENDER] GPU deferred resize failed: {e}");
-                self.gpu_deferred = None;
-            }
+            Err(e) => eprintln!(
+                "[RENDER] GPU deferred resize failed, keeping the old pipeline: {e}"
+            ),
         }
     }
 
@@ -747,8 +842,10 @@ impl Renderer {
                 }
                 unsafe {
                     self.pbr.bind();
+                    // Overlay draws need the camera/light block even when the
+                    // water (which uploads it itself) is empty.
+                    self.upload_scene_uniforms(&proj, &view, env, camera.pos);
                     self.draw_ground_shadows(&proj, &view);
-                    self.pbr.bind();
                     self.draw_emissive();
                     self.draw_water(&proj, &view, env, camera.pos);
                     self.draw_particles();
@@ -769,23 +866,7 @@ impl Renderer {
 
             // ---- PBR ----
             self.pbr.bind();
-            self.pbr.set_uniform_mat4("u_proj", &proj);
-            self.pbr.set_uniform_mat4("u_view", &view);
-            self.pbr.set_uniform_vec3("u_cam_pos", camera.pos);
-            self.pbr.set_uniform_vec3("u_sun_dir", p.sun_dir);
-            self.pbr.set_uniform_vec3("u_sun_color", p.sun_color);
-            self.pbr.set_uniform_1f("u_sun_intensity", p.sun_intensity);
-            self.pbr.set_uniform_3f("u_ambient_sky", p.ambient_sky.x, p.ambient_sky.y, p.ambient_sky.z);
-            self.pbr.set_uniform_3f(
-                "u_ambient_ground",
-                p.ambient_ground.x,
-                p.ambient_ground.y,
-                p.ambient_ground.z,
-            );
-            self.pbr.set_uniform_1f("u_fog_density", p.fog_density);
-            self.pbr.set_uniform_3f("u_fog_color", p.fog_color.x, p.fog_color.y, p.fog_color.z);
-            self.pbr.set_uniform_1i("u_env_mode", env as i32);
-            self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+            self.upload_scene_uniforms(&proj, &view, env, camera.pos);
             self.pbr.set_uniform_1i("u_has_texture", 1);
             self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
             self.pbr.set_uniform_1f("u_alpha", 1.0);
@@ -852,13 +933,45 @@ impl Renderer {
         }
     }
 
+    /// Uploads the per-frame scene uniforms shared by every PBR pass.
+    ///
+    /// The deferred path never uploads these for its overlay passes, so they
+    /// would otherwise be the GL defaults (or last frame's camera) when the
+    /// water is empty and does not upload them itself.
+    fn upload_scene_uniforms(&self, proj: &Mat4, view: &Mat4, env: Env, camera_pos: Vec3) {
+        let p = env.params();
+        self.pbr.set_uniform_mat4("u_proj", proj);
+        self.pbr.set_uniform_mat4("u_view", view);
+        self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+        self.pbr.set_uniform_vec3("u_cam_pos", camera_pos);
+        self.pbr.set_uniform_vec3("u_sun_dir", p.sun_dir);
+        self.pbr.set_uniform_vec3("u_sun_color", p.sun_color);
+        self.pbr.set_uniform_1f("u_sun_intensity", p.sun_intensity);
+        self.pbr.set_uniform_3f("u_ambient_sky", p.ambient_sky.x, p.ambient_sky.y, p.ambient_sky.z);
+        self.pbr.set_uniform_3f(
+            "u_ambient_ground",
+            p.ambient_ground.x,
+            p.ambient_ground.y,
+            p.ambient_ground.z,
+        );
+        self.pbr.set_uniform_1f("u_fog_density", p.fog_density);
+        self.pbr.set_uniform_3f("u_fog_color", p.fog_color.x, p.fog_color.y, p.fog_color.z);
+        self.pbr.set_uniform_1i("u_env_mode", env as i32);
+    }
+
     /// Neutral PBR material state, re-applied after every blended pass so the
     /// next pass never inherits the previous one's texture flags.
+    ///
+    /// The program is bound first because uniforms are written to whatever
+    /// program is current. Samplers keep their conventional units (albedo 0,
+    /// normal 1, specular 2), so an enabled map flag can never sample another
+    /// map's texture.
     fn reset_material_state(&self) {
+        self.pbr.bind();
         self.pbr.set_uniform_1i("u_has_texture", 0);
         self.pbr.set_uniform_1i("u_albedo_map", 0);
-        self.pbr.set_uniform_1i("u_normal_map", 0);
-        self.pbr.set_uniform_1i("u_specular_map", 0);
+        self.pbr.set_uniform_1i("u_normal_map", 1);
+        self.pbr.set_uniform_1i("u_specular_map", 2);
         self.pbr.set_uniform_1i("u_has_normal_map", 0);
         self.pbr.set_uniform_1i("u_has_specular_map", 0);
         self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
@@ -866,6 +979,7 @@ impl Renderer {
         self.pbr.set_uniform_1f("u_metallic", 0.0);
         self.pbr.set_uniform_1f("u_roughness", 0.5);
         self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+        self.pbr.set_uniform_1i("u_num_point_lights", 0);
     }
 
     /// Blended, depth-tested particles and snow.
@@ -873,6 +987,7 @@ impl Renderer {
         if self.dyn_particles.is_empty() {
             return;
         }
+        self.pbr.bind();
         gl::glDisable(gl::GL_CULL_FACE);
         gl::glEnable(gl::GL_BLEND);
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
@@ -899,7 +1014,11 @@ impl Renderer {
         if self.dyn_emissive.is_empty() {
             return;
         }
+        self.pbr.bind();
         gl::glDisable(gl::GL_CULL_FACE);
+        gl::glEnable(gl::GL_BLEND);
+        gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE);
+        gl::glDepthMask(0);
         self.pbr.set_uniform_1i("u_has_texture", 0);
         self.pbr.set_uniform_1i("u_has_normal_map", 0);
         self.pbr.set_uniform_1i("u_has_specular_map", 0);
@@ -911,6 +1030,8 @@ impl Renderer {
         self.draw_calls += 1;
         self.triangles += self.dyn_emissive.indices.len() as u32 / 3;
         self.reset_material_state();
+        gl::glDepthMask(1);
+        gl::glDisable(gl::GL_BLEND);
         gl::glEnable(gl::GL_CULL_FACE);
     }
 
@@ -930,23 +1051,7 @@ impl Renderer {
         gl::glDisable(gl::GL_CULL_FACE);
 
         self.pbr.bind();
-        self.pbr.set_uniform_mat4("u_proj", proj);
-        self.pbr.set_uniform_mat4("u_view", view);
-        self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
-        self.pbr.set_uniform_vec3("u_cam_pos", camera_pos);
-        self.pbr.set_uniform_vec3("u_sun_dir", p.sun_dir);
-        self.pbr.set_uniform_vec3("u_sun_color", p.sun_color);
-        self.pbr.set_uniform_1f("u_sun_intensity", p.sun_intensity);
-        self.pbr.set_uniform_3f("u_ambient_sky", p.ambient_sky.x, p.ambient_sky.y, p.ambient_sky.z);
-        self.pbr.set_uniform_3f(
-            "u_ambient_ground",
-            p.ambient_ground.x,
-            p.ambient_ground.y,
-            p.ambient_ground.z,
-        );
-        self.pbr.set_uniform_1f("u_fog_density", p.fog_density);
-        self.pbr.set_uniform_3f("u_fog_color", p.fog_color.x, p.fog_color.y, p.fog_color.z);
-        self.pbr.set_uniform_1i("u_env_mode", env as i32);
+        self.upload_scene_uniforms(proj, view, env, camera_pos);
 
         self.pbr.set_uniform_1i("u_has_texture", 0);
         self.pbr.set_uniform_1i("u_albedo_map", 0);
@@ -1377,16 +1482,6 @@ mod tests {
         surface.base[vertex_index_at(surface, x, z)]
     }
 
-    /// Orders the shore zones from dry land to open water.
-    fn zone_rank(zone: ShoreZone) -> i32 {
-        match zone {
-            ShoreZone::Inland => 0,
-            ShoreZone::Beach => 1,
-            ShoreZone::Shoreline => 2,
-            ShoreZone::Underwater => 3,
-        }
-    }
-
     /// Procedural level with all decorative geometry removed, so the water
     /// field depends only on the heightfield and the channel model.
     fn bare_level() -> Level {
@@ -1435,6 +1530,29 @@ mod tests {
     }
 
     #[test]
+    fn river_surface_never_sinks_under_the_snow() {
+        let level = Level::procedural();
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+
+        // The snow ground quad is at y = -0.02 (its floor collider top is 0),
+        // so even the walkable ground is a stricter floor than the snow mesh.
+        let period = 1.0 / surface.water.wave_speed;
+        for k in 0..32 {
+            let time = k as f32 / 32.0 * period;
+            surface.animate(time);
+            for (i, v) in surface.verts.iter().enumerate() {
+                assert!(
+                    v.position.y >= 0.0,
+                    "water vertex {i} sank to {} at t={time}",
+                    v.position.y
+                );
+            }
+        }
+    }
+
+    #[test]
     fn procedural_level_gives_the_river_a_shore_and_open_water() {
         let level = Level::procedural();
         let (min, max) = water_bounds();
@@ -1478,11 +1596,12 @@ mod tests {
                 v.terrain
             );
             // Wherever the bank is not already dry land, the water level
-            // clears the bed.
+            // clears the bed (equality only where the bank is exactly at the
+            // level and the channel has not cut in yet).
             if v.terrain <= surface.water.level {
                 assert!(
-                    surface.water.level > v.bed,
-                    "dry bed at ({}, {}): level {} <= bed {}",
+                    surface.water.level >= v.bed,
+                    "dry bed at ({}, {}): level {} < bed {}",
                     v.x,
                     v.z,
                     surface.water.level,
@@ -1516,14 +1635,13 @@ mod tests {
         let time = 2.5;
         surface.animate(time);
 
-        let mut previous: Option<(f32, f32, f32, i32)> = None;
+        let mut previous: Option<(f32, f32, f32)> = None;
         for k in 0..=samples {
             let x = min.x + (mid_x - min.x) * k as f32 / samples as f32;
             let index = vertex_index_at(&surface, x, z);
             let shade = surface.shade(&surface.base[index], time);
             let alpha = surface.verts[index].color.w;
-            let rank = zone_rank(shade.zone);
-            if let Some((depth, prev_alpha, foam, prev_rank)) = previous {
+            if let Some((depth, prev_alpha, foam)) = previous {
                 assert!(
                     shade.depth >= depth - 1e-4,
                     "depth dipped at x={x}: {} < {depth}",
@@ -1538,15 +1656,109 @@ mod tests {
                     "foam rose at x={x}: {} > {foam}",
                     shade.foam
                 );
-                assert!(rank >= prev_rank, "shore zone went backwards at x={x}");
             }
-            previous = Some((shade.depth, alpha, shade.foam, rank));
+            previous = Some((shade.depth, alpha, shade.foam));
         }
 
         let mid = vertex_index_at(&surface, mid_x, z);
         assert!(
             surface.shade(&surface.base[mid], time).depth > 0.9,
             "midstream did not reach deep water"
+        );
+    }
+
+    #[test]
+    fn foam_band_is_horizontal_and_the_edge_fades() {
+        let level = bare_level();
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+
+        for v in &surface.base {
+            let shade = surface.shade(v, 0.0);
+            let alpha = water_surface_color(&shade, v.shore_inset).1;
+            if v.shore_inset <= 1e-4 {
+                assert!(shade.foam > 0.99, "the shoreline itself must foam");
+                assert!(alpha < 1e-3, "the basin edge must fade out, alpha {alpha}");
+            }
+            if v.shore_inset >= WATER_FOAM_WIDTH + 0.5 {
+                assert!(
+                    shade.foam < 1e-3,
+                    "foam reaches past its {} m band: inset {}",
+                    WATER_FOAM_WIDTH,
+                    v.shore_inset
+                );
+            }
+            if v.shore_inset >= WATER_EDGE_FADE {
+                assert!(
+                    alpha > 0.2,
+                    "edge fade reaches past {} m: inset {}",
+                    WATER_EDGE_FADE,
+                    v.shore_inset
+                );
+            }
+        }
+
+        // The old vertical-depth foam would still have been strong here: the
+        // bed is well below the surface while the horizontal band is over.
+        let open = vertex_at(&surface, min.x + 4.0, (min.y + max.y) * 0.5);
+        let pos = Vec3::new(open.x, 0.0, open.z);
+        assert!(
+            surface.water.shore_distance(pos, open.bed, 0.0) > 0.3,
+            "expected real depth at 4 m from shore: {}",
+            surface.water.shore_distance(pos, open.bed, 0.0)
+        );
+        assert!(surface.shade(&open, 0.0).foam < 0.05);
+    }
+
+    #[test]
+    fn foam_colour_is_continuous_across_the_waterline() {
+        let level = Level::procedural();
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+
+        // Put a shore vertex's bed exactly at the mean level: the wave then
+        // crosses the waterline twice per period, which is where the old
+        // ShoreZone colour match stepped.
+        let mut v = vertex_at(&surface, min.x, (min.y + max.y) * 0.5);
+        assert!(v.shore_inset <= 1e-4, "expected a shoreline vertex");
+        v.bed = surface.water.level;
+
+        let period = 1.0 / surface.water.wave_speed;
+        let first = water_surface_color(&surface.shade(&v, 0.0), v.shore_inset).0;
+        let mut previous = first;
+        let mut spread = 0.0f32;
+        for k in 1..=64 {
+            let shade = surface.shade(&v, k as f32 / 64.0 * period);
+            let colour = water_surface_color(&shade, v.shore_inset).0;
+            let delta = (colour - previous).length();
+            assert!(delta < 0.02, "foam colour jumped {delta} at the waterline");
+            spread = spread.max((colour - first).length());
+            previous = colour;
+        }
+        assert!(
+            spread > 0.002,
+            "the foam tint never changed, the waterline was not crossed"
+        );
+    }
+
+    #[test]
+    fn reuploading_a_level_clears_stale_foam() {
+        let mut level = bare_level();
+        level.colliders = vec![BoxCollider::solid(
+            Vec3::new(40.0, 0.5, 40.0),
+            Vec3::new(2.0, 1.0, 2.0),
+        )];
+        let mut surface = WaterSurface::new(Vec2::new(0.0, 0.0), Vec2::new(80.0, 80.0));
+        surface.apply_level(&level);
+        assert!(vertex_at(&surface, 40.0, 40.0).splat_foam > 0.99);
+
+        level.colliders.clear();
+        surface.apply_level(&level);
+        assert!(
+            vertex_at(&surface, 40.0, 40.0).splat_foam < 0.01,
+            "foam from removed geometry survived the re-upload"
         );
     }
 
