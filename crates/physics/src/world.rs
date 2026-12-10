@@ -233,7 +233,9 @@ impl PhysicsWorld {
     /// Only colliders intersecting a mover's swept AABB are considered, so a
     /// decorative 1 mm sphere on the other side of the map cannot force the
     /// whole world into hundreds of substeps. The global minimum extent is
-    /// used as a cheap pre-filter so ordinary scenes stay O(n).
+    /// used as a cheap pre-filter, and the remaining scan runs against a
+    /// once-per-step AABB snapshot sorted on X instead of re-deriving every
+    /// body AABB for every mover.
     fn needed_substeps(&self, dt: f32, base: usize) -> Option<usize> {
         let global_min = self
             .bodies
@@ -241,6 +243,33 @@ impl PhysicsWorld {
             .filter_map(|b| collider_extent(b.collider_shape.as_ref()))
             .filter(|e| e.is_finite() && *e > 0.0)
             .fold(None, |acc: Option<f32>, e| Some(acc.map_or(e, |a| a.min(e))));
+
+        // Snapshot AABBs once: `get_aabb()` per mover x body pair was the
+        // quadratic cost this pre-scan used to pay. NaN boxes are dropped
+        // (they can never overlap and would break the X-sort predicate).
+        let mut snapshot: Vec<(u32, Vec3, Vec3, Option<f32>)> = self
+            .bodies
+            .iter()
+            .filter_map(|b| {
+                let (min, max) = b.get_aabb()?;
+                if min.x.is_nan()
+                    || min.y.is_nan()
+                    || min.z.is_nan()
+                    || max.x.is_nan()
+                    || max.y.is_nan()
+                    || max.z.is_nan()
+                {
+                    return None;
+                }
+                Some((
+                    b.id,
+                    min,
+                    max,
+                    collider_extent(b.collider_shape.as_ref()),
+                ))
+            })
+            .collect();
+        snapshot.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
 
         let mut needed: Option<usize> = None;
         for mover in self.bodies.iter() {
@@ -274,24 +303,25 @@ impl PhysicsWorld {
             );
             let mover_extent = collider_extent(mover.collider_shape.as_ref());
 
+            // X-sorted snapshot: only the prefix with min.x <= swept_max.x can
+            // overlap, then exact Y/Z tests reject the rest.
+            let end = snapshot.partition_point(|b| b.1.x <= swept_max.x);
             let mut smallest: Option<f32> = None;
-            for other in self.bodies.iter() {
-                if other.id == mover.id {
+            for (id, other_min, other_max, other_extent) in &snapshot[..end] {
+                if *id == mover.id {
                     continue;
                 }
-                let Some((other_min, other_max)) = other.get_aabb() else {
-                    continue;
-                };
-                if swept_max.x < other_min.x
-                    || swept_min.x > other_max.x
-                    || swept_max.y < other_min.y
-                    || swept_min.y > other_max.y
-                    || swept_max.z < other_min.z
-                    || swept_min.z > other_max.z
+                // Positive overlap test (NaN AABBs reject on both paths).
+                if !(swept_max.x >= other_min.x
+                    && swept_min.x <= other_max.x
+                    && swept_max.y >= other_min.y
+                    && swept_min.y <= other_max.y
+                    && swept_max.z >= other_min.z
+                    && swept_min.z <= other_max.z)
                 {
                     continue;
                 }
-                let Some(other_extent) = collider_extent(other.collider_shape.as_ref()) else {
+                let Some(other_extent) = *other_extent else {
                     continue;
                 };
                 if !other_extent.is_finite() || other_extent <= 0.0 {
@@ -1361,5 +1391,136 @@ mod tests {
             velocity.x.is_finite() && velocity.y.is_finite() && velocity.z.is_finite(),
             "velocity poisoned: {velocity:?}"
         );
+    }
+
+    /// Exhaustive O(n²) reference for the substep decision.
+    fn brute_substep_count(world: &PhysicsWorld, dt: f32, time_step: f32) -> usize {
+        let base = ((dt / time_step).ceil() as usize).max(1);
+        let mut needed = 0usize;
+        for mover in world.bodies.iter() {
+            if mover.body_type != BodyType::Dynamic || mover.is_sleeping {
+                continue;
+            }
+            let speed = mover.velocity.length();
+            if !speed.is_finite() || speed <= 0.0 {
+                continue;
+            }
+            let Some((mover_min, mover_max)) = mover.get_aabb() else {
+                continue;
+            };
+            let displacement = mover.velocity * dt;
+            let swept_min = Vec3::new(
+                mover_min.x.min(mover_min.x + displacement.x),
+                mover_min.y.min(mover_min.y + displacement.y),
+                mover_min.z.min(mover_min.z + displacement.z),
+            );
+            let swept_max = Vec3::new(
+                mover_max.x.max(mover_max.x + displacement.x),
+                mover_max.y.max(mover_max.y + displacement.y),
+                mover_max.z.max(mover_max.z + displacement.z),
+            );
+            let mover_extent = collider_extent(mover.collider_shape.as_ref());
+
+            let mut smallest: Option<f32> = None;
+            for other in world.bodies.iter() {
+                if other.id == mover.id {
+                    continue;
+                }
+                let Some((other_min, other_max)) = other.get_aabb() else {
+                    continue;
+                };
+                if !(swept_max.x >= other_min.x
+                    && swept_min.x <= other_max.x
+                    && swept_max.y >= other_min.y
+                    && swept_min.y <= other_max.y
+                    && swept_max.z >= other_min.z
+                    && swept_min.z <= other_max.z)
+                {
+                    continue;
+                }
+                let Some(other_extent) = collider_extent(other.collider_shape.as_ref()) else {
+                    continue;
+                };
+                if !other_extent.is_finite() || other_extent <= 0.0 {
+                    continue;
+                }
+                let width = mover_extent
+                    .map(|e| e.min(other_extent))
+                    .unwrap_or(other_extent);
+                smallest = Some(smallest.map_or(width, |s: f32| s.min(width)));
+            }
+            if let Some(smallest) = smallest {
+                needed = needed.max((speed * dt / smallest).ceil() as usize);
+            }
+        }
+        base.max(needed).clamp(1, MAX_SUBSTEPS)
+    }
+
+    /// F11 (qa-wave2-merges): the X-sorted, cached-AABB pre-scan must choose
+    /// exactly the same substep count as the exhaustive scan.
+    #[test]
+    fn substep_prefilter_matches_exhaustive_scan() {
+        let mut lcg = Lcg::new(2026);
+        let dt = 1.0 / 60.0;
+        let time_step = 1.0 / 60.0;
+        let mut max_seen = 1;
+        for scene in 0..40 {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            let count = 1 + (lcg.next_u32() % 40) as usize;
+            for i in 0..count {
+                let body_type = match i % 5 {
+                    0 => BodyType::Static,
+                    1 => BodyType::Kinematic,
+                    _ => BodyType::Dynamic,
+                };
+                let id = world.create_body(body_type);
+                let body = world.get_body_mut(id).unwrap();
+                body.position = Vec3::new(
+                    lcg.range(-50.0, 50.0),
+                    lcg.range(-5.0, 5.0),
+                    lcg.range(-50.0, 50.0),
+                );
+                body.velocity = Vec3::new(
+                    lcg.range(-400.0, 400.0),
+                    lcg.range(-50.0, 50.0),
+                    lcg.range(-400.0, 400.0),
+                );
+                body.is_sleeping = i % 7 == 0;
+                body.collider_shape = Some(match i % 4 {
+                    0 => ColliderShape::Sphere(lcg.range(0.001, 2.0)),
+                    1 => ColliderShape::Box(Vec3::new(
+                        lcg.range(0.01, 2.0),
+                        lcg.range(0.01, 2.0),
+                        lcg.range(0.01, 2.0),
+                    )),
+                    2 => ColliderShape::Capsule(lcg.range(0.01, 1.0), lcg.range(0.01, 1.0)),
+                    _ => ColliderShape::Plane(Vec3::UP, lcg.range(-2.0, 2.0)),
+                });
+            }
+            // The distant tiny collider that used to defeat the pre-filter.
+            let tiny = world.create_body(BodyType::Static);
+            {
+                let body = world.get_body_mut(tiny).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(0.001));
+                body.position = Vec3::new(10_000.0, 10_000.0, 10_000.0);
+            }
+            // A NaN-positioned body must be ignored identically on both paths.
+            let poisoned = world.create_body(BodyType::Dynamic);
+            {
+                let body = world.get_body_mut(poisoned).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(0.5));
+                body.position = Vec3::new(f32::NAN, 0.0, 0.0);
+                body.velocity = Vec3::new(1.0, 0.0, 0.0);
+            }
+
+            let got = world.substep_count(dt, time_step);
+            max_seen = max_seen.max(got);
+            assert_eq!(
+                got,
+                brute_substep_count(&world, dt, time_step),
+                "scene {scene}"
+            );
+        }
+        assert!(max_seen > 1, "scenes never exercised adaptive substepping");
     }
 }

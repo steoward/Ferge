@@ -286,7 +286,7 @@ impl Heightfield {
         let world_scale = ray.origin.x.abs().max(ray.origin.z.abs()).max(1.0);
         let rounding = world_scale * f32::EPSILON * 4.0;
         let epsilon = self.cell_size * 1.0e-3 + rounding;
-        let bary_epsilon = TRIANGLE_EPSILON + 2.0 * rounding / self.cell_size;
+        let bary_epsilon = ray_barycentric_epsilon(world_scale, self.cell_size);
         let extent = self.extent();
         let raw = self.bounds();
         let bounds = AABB::new(
@@ -618,6 +618,18 @@ impl Heightfield {
             _ => None,
         }
     }
+}
+
+/// Barycentric tolerance for edge-rounded rays.
+///
+/// Widened by the world-coordinate rounding (an f32 ULP at large offsets can
+/// exceed a whole cell), but capped at a quarter cell: an uncapped value
+/// (≈95 at offset 1e7 with cell 0.1) accepts plane hits arbitrarily far
+/// outside the triangle.
+fn ray_barycentric_epsilon(world_scale: f32, cell_size: f32) -> f32 {
+    let rounding = world_scale * f32::EPSILON * 4.0;
+    let cell = cell_size.abs().max(f32::MIN_POSITIVE);
+    (TRIANGLE_EPSILON + 2.0 * rounding / cell).min(0.25)
 }
 
 /// Slab test returning the ray parameter range inside `aabb`.
@@ -1438,5 +1450,28 @@ mod tests {
         {
             assert!(finite(contact.normal) && contact.penetration.is_finite());
         }
+    }
+
+    /// F10 (qa-wave2-merges): at extreme world offsets the barycentric
+    /// tolerance grew without bound (≈95 at offset 1e7, cell 0.1), accepting
+    /// plane hits far outside the footprint. A ray one world unit past the
+    /// far edge must miss.
+    #[test]
+    fn raycast_far_outside_footprint_still_misses_at_large_offsets() {
+        let origin = Vec3::new(1.0e7, 0.0, 1.0e7);
+        let field = Heightfield::flat(origin, 8, 0.1, 0.0);
+        let extent = field.extent();
+        let ray = Ray::new(
+            Vec3::new(origin.x + extent + 1.0, 5.0, origin.z + extent * 0.5),
+            Vec3::DOWN,
+        );
+        assert!(
+            field.raycast(&ray).is_none(),
+            "ray far outside the footprint must not hit"
+        );
+        // The tolerance itself stays bounded no matter how large the offset is.
+        assert!(ray_barycentric_epsilon(1.0e7, 0.1) <= 0.25);
+        assert!(ray_barycentric_epsilon(1.0e30, 1.0e-3) <= 0.25);
+        assert!(ray_barycentric_epsilon(0.0, 1.0) < 0.25);
     }
 }
