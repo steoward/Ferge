@@ -509,10 +509,52 @@ impl Rasterizer {
         }));
 
         // Move the textures out so they can be borrowed while `self` is
-        // mutably borrowed by the rasterization methods.
+        // mutably borrowed by the rasterization methods. The guard owns the
+        // taken state and restores it on drop, so a panic mid-draw (possible
+        // with a hand-built `FrameBuffer`: its buffers are public) cannot
+        // silently clear the active texture or the scratch buffer.
         let texture = self.active_texture.take();
         let normal_map = self.active_normal_map.take();
+        let restore = DrawRestore {
+            rasterizer: self,
+            scratch: transformed,
+            texture,
+            normal_map,
+        };
+        let stats = {
+            let this: &Rasterizer = &*restore.rasterizer;
+            this.rasterize_draw(
+                fb,
+                &restore.scratch,
+                indices,
+                &light,
+                cam_pos,
+                restore.texture.as_ref(),
+                restore.normal_map.as_ref(),
+            )
+        };
+        restore.rasterizer.stats.triangles_rendered += stats.triangles_rendered;
+        restore.rasterizer.stats.fragments_processed += stats.fragments_processed;
+        restore.rasterizer.stats.fragments_passed += stats.fragments_passed;
+    }
 
+    /// Rasterizes pre-transformed vertices, returning this draw's statistics.
+    ///
+    /// Split out of [`Rasterizer::draw_mesh`] so the draw itself needs only a
+    /// shared borrow of `self`: the caller's [`DrawRestore`] guard owns the
+    /// scratch buffer and the active textures and puts them back on drop, even
+    /// while a panic unwinds.
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_draw(
+        &self,
+        fb: &mut FrameBuffer,
+        transformed: &[TransformedVertex],
+        indices: &[u32],
+        light: &LightSetup,
+        cam_pos: Vec3,
+        texture: Option<&Texture>,
+        normal_map: Option<&Texture>,
+    ) -> RasterizerStats {
         let mut stats = RasterizerStats::default();
         let width = fb.width;
         let height = fb.height;
@@ -605,13 +647,12 @@ impl Rasterizer {
 
             let results: Vec<(TileBounds, FrameBuffer, RasterizerStats, Vec<u8>)> =
                 std::thread::scope(|scope| {
-                    let this: &Rasterizer = &*self;
+                    let this: &Rasterizer = self;
                     let fb_ref: &FrameBuffer = &*fb;
                     let tri_ref: &[[usize; 3]] = &triangles;
-                    let verts: &[TransformedVertex] = &transformed;
-                    let tex = texture.as_ref();
-                    let nmap = normal_map.as_ref();
-                    let light = &light;
+                    let verts: &[TransformedVertex] = transformed;
+                    let tex = texture;
+                    let nmap = normal_map;
                     let mut handles = Vec::with_capacity(tiles.len());
                     for (tile, tri_list) in tiles.iter().zip(&per_stripe) {
                         let tile = *tile;
@@ -669,10 +710,10 @@ impl Rasterizer {
                     &chunk[0],
                     &chunk[1],
                     &chunk[2],
-                    &light,
+                    light,
                     cam_pos,
-                    texture.as_ref(),
-                    normal_map.as_ref(),
+                    texture,
+                    normal_map,
                     &mut stats,
                     tile,
                 );
@@ -687,10 +728,10 @@ impl Rasterizer {
                         &transformed[i0],
                         &transformed[i1],
                         &transformed[i2],
-                        &light,
+                        light,
                         cam_pos,
-                        texture.as_ref(),
-                        normal_map.as_ref(),
+                        texture,
+                        normal_map,
                         &mut stats,
                         tile,
                     );
@@ -698,12 +739,7 @@ impl Rasterizer {
             }
         }
 
-        self.stats.triangles_rendered += stats.triangles_rendered;
-        self.stats.fragments_processed += stats.fragments_processed;
-        self.stats.fragments_passed += stats.fragments_passed;
-        self.active_texture = texture;
-        self.active_normal_map = normal_map;
-        self.scratch = transformed;
+        stats
     }
 
     /// Performs near-plane clipping against w >= epsilon and rasterizes resulting triangles.
@@ -910,6 +946,14 @@ impl Rasterizer {
         let mut sv1 = self.to_screen(v1, fb.width as f32, fb.height as f32);
         let mut sv2 = self.to_screen(v2, fb.width as f32, fb.height as f32);
 
+        // A degenerate projection (w == 0) produces non-finite screen
+        // coordinates. Every NaN comparison below is false, so without this
+        // guard a NaN triangle slips past the edge tests and can poison the
+        // depth buffer under `DepthTest::Always`.
+        if !finite_vec3(sv0.screen) || !finite_vec3(sv1.screen) || !finite_vec3(sv2.screen) {
+            return false;
+        }
+
         let mut area = (sv1.screen.x - sv0.screen.x) * (sv2.screen.y - sv0.screen.y)
             - (sv1.screen.y - sv0.screen.y) * (sv2.screen.x - sv0.screen.x);
 
@@ -1046,9 +1090,10 @@ impl Rasterizer {
             let py = y as f32 + 0.5;
 
             // Edge functions at the start of the row. The x-dependent term is
-            // incremented along the scanline; the exact f64 accumulator is
-            // rounded to f32 per pixel so the result is bit-identical to direct
-            // evaluation.
+            // incremented in f64 along the scanline (exact for the integer
+            // steps while coordinates stay in f32 range) and rounded to f32
+            // per pixel; the equivalence test compares the result against
+            // direct f32 evaluation, extreme coordinates included.
             let a0 = dx12 * (py - sv1.screen.y);
             let a1 = dx20 * (py - sv2.screen.y);
             let a2 = dx01 * (py - sv0.screen.y);
@@ -1265,6 +1310,24 @@ impl Rasterizer {
     }
 }
 
+/// Restores the scratch buffer and active textures taken by
+/// [`Rasterizer::draw_mesh`] when the draw ends - on the normal path and while
+/// a panic unwinds.
+struct DrawRestore<'a> {
+    rasterizer: &'a mut Rasterizer,
+    scratch: Vec<TransformedVertex>,
+    texture: Option<Texture>,
+    normal_map: Option<Texture>,
+}
+
+impl Drop for DrawRestore<'_> {
+    fn drop(&mut self) {
+        self.rasterizer.scratch = std::mem::take(&mut self.scratch);
+        self.rasterizer.active_texture = self.texture.take();
+        self.rasterizer.active_normal_map = self.normal_map.take();
+    }
+}
+
 /// Evaluates Blinn-Phong lighting with the material parameters passed by value,
 /// so the fragment loop keeps them in registers instead of reloading them from
 /// the rasterizer for every pixel.
@@ -1341,6 +1404,12 @@ pub struct ScreenVertex {
     pub world_normal: Vec3,
     pub uv: Vec2,
     pub color: Vec4,
+}
+
+/// True when every component of `v` is finite.
+#[inline]
+fn finite_vec3(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
 /// Normalizes `v` unless it is already exactly unit length; degenerate vectors
@@ -2299,6 +2368,10 @@ mod tests {
         let mut sv1 = rasterizer.to_screen(v1, fb.width as f32, fb.height as f32);
         let mut sv2 = rasterizer.to_screen(v2, fb.width as f32, fb.height as f32);
 
+        if !finite_vec3(sv0.screen) || !finite_vec3(sv1.screen) || !finite_vec3(sv2.screen) {
+            return;
+        }
+
         let mut area = (sv1.screen.x - sv0.screen.x) * (sv2.screen.y - sv0.screen.y)
             - (sv1.screen.y - sv0.screen.y) * (sv2.screen.x - sv0.screen.x);
 
@@ -2712,14 +2785,30 @@ mod tests {
         Texture::new("random", width, height, format).with_data(data)
     }
 
-    fn random_vertex(rng: &mut Lcg) -> TransformedVertex {
-        TransformedVertex {
-            clip_pos: Vec4::new(
+    fn random_vertex(rng: &mut Lcg, extreme: bool) -> TransformedVertex {
+        // Extreme vertices use a tiny (but still positive) w with |ndc| far
+        // beyond the screen. The incremental edge accumulator is exact only
+        // while coordinates stay in f32 range, so this pins it against direct
+        // evaluation at the extremes as well. Kept opt-in because the
+        // wireframe Bresenham walk is linear in the on-screen segment length,
+        // which is huge for these coordinates.
+        let clip_pos = if extreme {
+            Vec4::new(
+                rng.range(-1.0e4, 1.0e4),
+                rng.range(-1.0e4, 1.0e4),
+                rng.range(-1.0, 1.0),
+                rng.range(0.001, 0.01),
+            )
+        } else {
+            Vec4::new(
                 rng.range(-2.0, 2.0),
                 rng.range(-2.0, 2.0),
                 rng.range(-1.0, 1.0),
                 rng.range(0.2, 4.0),
-            ),
+            )
+        };
+        TransformedVertex {
+            clip_pos,
             world_pos: Vec3::new(
                 rng.range(-3.0, 3.0),
                 rng.range(-3.0, 3.0),
@@ -2896,6 +2985,16 @@ mod tests {
 
                 let mut fb_reference = FrameBuffer::new(width, height);
                 fb_reference.clear(rng.next_u32(), rng.range(0.5, 1.5));
+                // Every depth mode, including the fused colour-only `None`
+                // path, must agree with the reference `set_pixel` semantics.
+                fb_reference.set_depth_test(
+                    [
+                        DepthTest::Less,
+                        DepthTest::LessEqual,
+                        DepthTest::Always,
+                        DepthTest::None,
+                    ][rng.below(4) as usize],
+                );
                 let mut fb_optimized = fb_reference.clone();
 
                 let cam_pos = Vec3::new(
@@ -2917,10 +3016,18 @@ mod tests {
                 let texture = rasterizer.active_texture.clone();
                 let normal_map = rasterizer.active_normal_map.clone();
 
-                for _ in 0..5 {
-                    let v0 = random_vertex(&mut rng);
-                    let v1 = random_vertex(&mut rng);
-                    let v2 = random_vertex(&mut rng);
+                for triangle in 0..8 {
+                    // Combined wireframe + filled output is a separate code
+                    // path from wireframe-only shading, so it is randomized.
+                    // Extreme coordinates are drawn without wireframe: the
+                    // Bresenham walk is linear in the off-screen segment
+                    // length, and the line drawing is shared by both paths.
+                    let extreme = triangle >= 4
+                        && rasterizer.shading_model != ShadingModel::Wireframe;
+                    rasterizer.wireframe = !extreme && rng.chance();
+                    let v0 = random_vertex(&mut rng, extreme);
+                    let v1 = random_vertex(&mut rng, extreme);
+                    let v2 = random_vertex(&mut rng, extreme);
 
                     let mut optimized_stats = RasterizerStats::default();
                     let mut reference_stats = RasterizerStats::default();
@@ -3136,5 +3243,348 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- Near-plane clipping equivalence ------------------------------------
+
+    /// Reference near-plane clipping: verbatim copy of `process_triangle`'s
+    /// splitting, with each sub-triangle sent to the reference rasterizer.
+    #[allow(clippy::too_many_arguments)]
+    fn process_triangle_reference(
+        rasterizer: &Rasterizer,
+        fb: &mut FrameBuffer,
+        v0: &TransformedVertex,
+        v1: &TransformedVertex,
+        v2: &TransformedVertex,
+        light_dir: Vec3,
+        light_color: Vec3,
+        cam_pos: Vec3,
+        stats: &mut RasterizerStats,
+    ) {
+        let near_eps = 0.001f32;
+        let in0 = v0.clip_pos.w >= near_eps;
+        let in1 = v1.clip_pos.w >= near_eps;
+        let in2 = v2.clip_pos.w >= near_eps;
+        match (in0 as u8) + (in1 as u8) + (in2 as u8) {
+            0 => {}
+            3 => rasterize_triangle_reference(
+                rasterizer, fb, v0, v1, v2, light_dir, light_color, cam_pos, stats,
+            ),
+            1 => {
+                let (v_in, v_out1, v_out2) = if in0 {
+                    (v0, v1, v2)
+                } else if in1 {
+                    (v1, v2, v0)
+                } else {
+                    (v2, v0, v1)
+                };
+                let t1 = (near_eps - v_in.clip_pos.w) / (v_out1.clip_pos.w - v_in.clip_pos.w);
+                let t2 = (near_eps - v_in.clip_pos.w) / (v_out2.clip_pos.w - v_in.clip_pos.w);
+                let new_v1 = lerp_transformed(v_in, v_out1, t1);
+                let new_v2 = lerp_transformed(v_in, v_out2, t2);
+                rasterize_triangle_reference(
+                    rasterizer, fb, v_in, &new_v1, &new_v2, light_dir, light_color, cam_pos,
+                    stats,
+                );
+            }
+            2 => {
+                let (v_in1, v_in2, v_out) = if !in0 {
+                    (v1, v2, v0)
+                } else if !in1 {
+                    (v2, v0, v1)
+                } else {
+                    (v0, v1, v2)
+                };
+                let t1 = (near_eps - v_in1.clip_pos.w) / (v_out.clip_pos.w - v_in1.clip_pos.w);
+                let t2 = (near_eps - v_in2.clip_pos.w) / (v_out.clip_pos.w - v_in2.clip_pos.w);
+                let new_v1 = lerp_transformed(v_in1, v_out, t1);
+                let new_v2 = lerp_transformed(v_in2, v_out, t2);
+                rasterize_triangle_reference(
+                    rasterizer, fb, v_in1, v_in2, &new_v2, light_dir, light_color, cam_pos,
+                    stats,
+                );
+                rasterize_triangle_reference(
+                    rasterizer, fb, v_in1, &new_v2, &new_v1, light_dir, light_color, cam_pos,
+                    stats,
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn random_clip_vertex(rng: &mut Lcg) -> TransformedVertex {
+        TransformedVertex {
+            // w spans both sides of the near plane so 1- and 2-vertex
+            // clipping cases occur.
+            clip_pos: Vec4::new(
+                rng.range(-2.0, 2.0),
+                rng.range(-2.0, 2.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-2.0, 2.0),
+            ),
+            world_pos: Vec3::new(
+                rng.range(-3.0, 3.0),
+                rng.range(-3.0, 3.0),
+                rng.range(-3.0, 3.0),
+            ),
+            world_normal: Vec3::new(
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+            ),
+            uv: Vec2::new(rng.range(-3.0, 3.0), rng.range(-3.0, 3.0)),
+            color: Vec4::new(
+                rng.range(0.0, 1.0),
+                rng.range(0.0, 1.0),
+                rng.range(0.0, 1.0),
+                rng.range(0.0, 1.0),
+            ),
+        }
+    }
+
+    #[test]
+    fn test_optimized_clipping_matches_reference_on_near_plane_triangles() {
+        let mut rng = Lcg::seeded(0xC11F_1234_5678_9ABC);
+        let shading_models = [
+            ShadingModel::Flat,
+            ShadingModel::Gouraud,
+            ShadingModel::Phong,
+        ];
+        let depth_tests = [
+            DepthTest::Less,
+            DepthTest::LessEqual,
+            DepthTest::Always,
+            DepthTest::None,
+        ];
+        let (width, height) = (37u32, 29u32);
+        let mut clipped_triangles = 0;
+
+        for _ in 0..24 {
+            let mut rasterizer = Rasterizer::new();
+            rasterizer.parallel = false;
+            rasterizer.shading_model = shading_models[rng.below(3) as usize];
+            rasterizer.cull_mode = [CullMode::None, CullMode::Back, CullMode::Front]
+                [rng.below(3) as usize];
+            rasterizer.ambient_intensity = rng.range(0.0, 0.8);
+            rasterizer.active_texture = if rng.chance() {
+                Some(random_texture(&mut rng, true))
+            } else {
+                None
+            };
+            rasterizer.active_normal_map = if rng.chance() {
+                Some(random_texture(&mut rng, true))
+            } else {
+                None
+            };
+
+            let mut fb_reference = FrameBuffer::new(width, height);
+            fb_reference.clear(rng.next_u32(), rng.range(0.5, 1.5));
+            fb_reference.set_depth_test(depth_tests[rng.below(4) as usize]);
+            let mut fb_optimized = fb_reference.clone();
+
+            let cam_pos = Vec3::new(
+                rng.range(-4.0, 4.0),
+                rng.range(-4.0, 4.0),
+                rng.range(-4.0, 4.0),
+            );
+            let light_dir = Vec3::new(
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+            );
+            let light_color = Vec3::new(
+                rng.range(0.0, 1.5),
+                rng.range(0.0, 1.5),
+                rng.range(0.0, 1.5),
+            );
+            let light = LightSetup::new(light_dir, light_color, rasterizer.ambient_intensity);
+
+            for _ in 0..8 {
+                let v0 = random_clip_vertex(&mut rng);
+                let v1 = random_clip_vertex(&mut rng);
+                let v2 = random_clip_vertex(&mut rng);
+                let in_count = [&v0, &v1, &v2]
+                    .iter()
+                    .filter(|v| v.clip_pos.w >= 0.001)
+                    .count();
+                if in_count == 1 || in_count == 2 {
+                    clipped_triangles += 1;
+                }
+
+                let mut reference_stats = RasterizerStats::default();
+                let mut optimized_stats = RasterizerStats::default();
+                process_triangle_reference(
+                    &rasterizer,
+                    &mut fb_reference,
+                    &v0,
+                    &v1,
+                    &v2,
+                    light_dir,
+                    light_color,
+                    cam_pos,
+                    &mut reference_stats,
+                );
+                rasterizer.process_triangle(
+                    &mut fb_optimized,
+                    &v0,
+                    &v1,
+                    &v2,
+                    &light,
+                    cam_pos,
+                    rasterizer.active_texture.as_ref(),
+                    rasterizer.active_normal_map.as_ref(),
+                    &mut optimized_stats,
+                    TileBounds::full(width, height),
+                );
+                assert_eq!(
+                    optimized_stats, reference_stats,
+                    "clipping stats mismatch for {width}x{height}"
+                );
+            }
+
+            assert_eq!(
+                fb_reference.color_buffer, fb_optimized.color_buffer,
+                "clipping color mismatch for {width}x{height}"
+            );
+            assert_eq!(
+                fb_reference.depth_buffer, fb_optimized.depth_buffer,
+                "clipping depth mismatch for {width}x{height}"
+            );
+        }
+
+        assert!(
+            clipped_triangles > 0,
+            "the test must exercise near-plane clipping"
+        );
+    }
+
+    // ---- Non-finite coordinate rejection ------------------------------------
+
+    #[test]
+    fn non_finite_screen_coordinates_are_rejected() {
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+        let light = LightSetup::new(Vec3::UP, Vec3::ONE, 0.2);
+        // w == 0 makes 1/w infinite and every NDC component 0 * inf = NaN.
+        let vertex = TransformedVertex {
+            clip_pos: Vec4::new(0.0, 0.0, 0.0, 0.0),
+            world_pos: Vec3::ZERO,
+            world_normal: Vec3::UP,
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+        };
+        assert!(
+            !finite_vec3(rasterizer.to_screen(&vertex, 8.0, 8.0).screen),
+            "the test vertex must produce non-finite screen coordinates"
+        );
+
+        for depth_test in [
+            DepthTest::Less,
+            DepthTest::LessEqual,
+            DepthTest::Always,
+            DepthTest::None,
+        ] {
+            let mut fb = FrameBuffer::new(8, 8);
+            fb.clear(rgba_to_u32(1, 2, 3, 255), 0.5);
+            fb.set_depth_test(depth_test);
+            let color_before = fb.color_buffer.clone();
+            let depth_before = fb.depth_buffer.clone();
+            let mut stats = RasterizerStats::default();
+            rasterizer.rasterize_triangle(
+                &mut fb,
+                &vertex,
+                &vertex,
+                &vertex,
+                &light,
+                Vec3::ZERO,
+                None,
+                None,
+                &mut stats,
+                TileBounds::full(8, 8),
+            );
+            assert_eq!(fb.color_buffer, color_before, "color written: {depth_test:?}");
+            assert_eq!(fb.depth_buffer, depth_before, "depth written: {depth_test:?}");
+            assert_eq!(stats.fragments_processed, 0, "fragment accepted: {depth_test:?}");
+            assert_eq!(stats.triangles_rendered, 0, "triangle counted: {depth_test:?}");
+        }
+    }
+
+    // ---- Panic-safe draw state ----------------------------------------------
+
+    #[test]
+    fn test_draw_mesh_restores_state_when_rasterization_panics() {
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.parallel = false;
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+        rasterizer.active_texture = Some(Texture::new("panic-tex", 4, 4, TextureFormat::RGBA8));
+        rasterizer.active_normal_map =
+            Some(Texture::new("panic-normal", 4, 4, TextureFormat::RGBA8));
+
+        let ortho = Mat4::orthographic(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+        let vertices = vec![
+            Vertex::new(Vec3::new(0.0, 0.5, 0.0)),
+            Vertex::new(Vec3::new(-0.5, -0.5, 0.0)),
+            Vertex::new(Vec3::new(0.5, -0.5, 0.0)),
+        ];
+        let mut fb = FrameBuffer::new(16, 16);
+        rasterizer.draw_mesh(
+            &mut fb,
+            &vertices,
+            &[0, 1, 2],
+            &Mat4::identity(),
+            &Mat4::identity(),
+            &ortho,
+            Vec3::UP,
+            Vec3::ONE,
+        );
+        let scratch_capacity = rasterizer.scratch.capacity();
+        assert!(scratch_capacity >= vertices.len());
+
+        // The framebuffer fields are public, so a short buffer is constructible;
+        // writing a fragment then panics mid-draw.
+        let mut short = FrameBuffer::new(16, 16);
+        short.color_buffer.clear();
+        short.depth_buffer.clear();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rasterizer.draw_mesh(
+                &mut short,
+                &vertices,
+                &[0, 1, 2],
+                &Mat4::identity(),
+                &Mat4::identity(),
+                &ortho,
+                Vec3::UP,
+                Vec3::ONE,
+            );
+        }));
+        assert!(result.is_err(), "the short framebuffer must panic");
+        assert!(
+            rasterizer.active_texture.is_some(),
+            "active texture lost during unwind"
+        );
+        assert!(
+            rasterizer.active_normal_map.is_some(),
+            "active normal map lost during unwind"
+        );
+        assert_eq!(
+            rasterizer.scratch.capacity(),
+            scratch_capacity,
+            "scratch buffer lost during unwind"
+        );
+
+        // The restored state must still be usable for the next draw.
+        rasterizer.draw_mesh(
+            &mut fb,
+            &vertices,
+            &[0, 1, 2],
+            &Mat4::identity(),
+            &Mat4::identity(),
+            &ortho,
+            Vec3::UP,
+            Vec3::ONE,
+        );
+        assert_eq!(rasterizer.stats().triangles_rendered, 2);
     }
 }

@@ -177,6 +177,14 @@ impl ParticleInstance {
         Vec2::new(1.0, 1.0),
     ];
 
+    /// Triangle-list index buffer for the four corners of [`Self::QUAD_OFFSETS`]
+    /// (bottom-left, bottom-right, top-left, top-right).
+    ///
+    /// The winding is counter-clockwise seen from the side the billboard faces,
+    /// so a camera-facing basis produced the front faces under OpenGL's default
+    /// `GL_CCW` front-face rule: `[0, 1, 3]` and `[0, 3, 2]`.
+    pub const QUAD_INDICES: [u32; 6] = [0, 1, 3, 0, 3, 2];
+
     /// Expands the instance into its four quad corners on the billboard plane
     /// spanned by the camera's `right` and `up` axes.
     ///
@@ -406,7 +414,9 @@ impl ParticleSystem {
     ///
     /// Expired particles are culled, then the list is stable-sorted by
     /// `material` and back-to-front camera depth (squared distance), so equal
-    /// keys keep their pool order.
+    /// keys keep their pool order. Pair each instance with
+    /// [`ParticleInstance::QUAD_INDICES`] (or expand it with
+    /// [`ParticleInstance::expand`]) to draw the billboard.
     pub fn build_instances(&self, material: u32, camera_position: Vec3) -> Vec<ParticleInstance> {
         let mut entries: Vec<(u32, f32, ParticleInstance)> = self
             .live_particles()
@@ -616,6 +626,35 @@ mod tests {
             assert_eq!(corner.color, instance.color);
             assert_eq!(corner.size, instance.size);
         }
+    }
+
+    #[test]
+    fn quad_indices_wind_towards_a_camera_facing_basis() {
+        let instance = ParticleInstance {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+            size: 2.0,
+        };
+        let (right, up) = (Vec3::RIGHT, Vec3::UP);
+        let corners = instance.expand(right, up);
+        let facing = right.cross(up);
+        for triangle in ParticleInstance::QUAD_INDICES.chunks_exact(3) {
+            let a = corners[triangle[0] as usize].position;
+            let b = corners[triangle[1] as usize].position;
+            let c = corners[triangle[2] as usize].position;
+            let normal = (b - a).cross(c - a);
+            assert!(
+                normal.dot(&facing) > 0.0,
+                "triangle {triangle:?} must be counter-clockwise seen from the camera side"
+            );
+        }
+
+        // The six indices cover both halves of the quad: corners 1 and 2 are
+        // shared, 0 and 3 are used by two triangles each.
+        let mut used = ParticleInstance::QUAD_INDICES;
+        used.sort_unstable();
+        assert_eq!(used, [0, 0, 1, 2, 3, 3]);
     }
 
     #[test]
