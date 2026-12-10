@@ -44,6 +44,10 @@ const INTERSECTION_STOP_OFFSET: f32 = 6.0;
 const INTERSECTION_EXIT: f32 = 6.0;
 /// Free space required in the downstream lane before entering an intersection.
 const INTERSECTION_CLEARANCE: f32 = 14.0;
+/// Largest simulation delta fed to one vehicle or pedestrian step (s).
+const MAX_STEP_DT: f32 = 0.05;
+/// Largest frame delta accepted by the simulation (s); longer frames are clamped.
+const MAX_FRAME_DT: f32 = 0.25;
 
 // ---------------------------------------------------------------------------
 // Pedestrian tuning
@@ -71,6 +75,8 @@ const SIDEWALK_STEER: f32 = 0.15;
 const PED_WANDER_RADIUS: f32 = 10.0;
 /// Distance at which a wander target counts as reached (m).
 const PED_ARRIVE_RADIUS: f32 = 1.5;
+/// Minimum centre distance a pedestrian is pushed out to from a vehicle (m).
+const PED_VEHICLE_MIN_DISTANCE: f32 = 1.2;
 
 // ---------------------------------------------------------------------------
 // Geometry helpers
@@ -80,11 +86,29 @@ const PED_ARRIVE_RADIUS: f32 = 1.5;
 fn closest_point_on_segment(point: Vec3, start: Vec3, end: Vec3) -> Vec3 {
     let segment = end - start;
     let length_sq = segment.length_squared();
-    if length_sq <= f32::EPSILON {
+    if !length_sq.is_finite() || length_sq <= f32::EPSILON {
         return start;
     }
     let t = (point - start).dot(&segment) / length_sq;
+    if !t.is_finite() {
+        return start;
+    }
     start + segment * t.clamp(0.0, 1.0)
+}
+
+/// True when every component of `value` is finite.
+fn is_finite(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+/// Sanitises a frame delta: non-finite values become zero and long frames are
+/// clamped to [`MAX_FRAME_DT`] so a hitch cannot tunnel through the graph.
+fn sanitize_dt(dt: f32) -> f32 {
+    if dt.is_finite() {
+        dt.clamp(0.0, MAX_FRAME_DT)
+    } else {
+        0.0
+    }
 }
 
 /// Horizontal right-hand vector of a travel direction.
@@ -92,37 +116,75 @@ fn right_of(direction: Vec3) -> Vec3 {
     Vec3::new(direction.z, 0.0, -direction.x)
 }
 
-/// `(start, unit direction, length)` of a lane, or `None` for degenerate lanes.
+/// Rotates `current` toward `desired` by at most `max_angle` radians.
+///
+/// Unlike a linear interpolation this cannot get pinned on the exact opposite
+/// heading: the signed angle is wrapped to `(-pi, pi]` and always applied.
+fn steer_toward(current: Vec3, desired: Vec3, max_angle: f32) -> Vec3 {
+    let current_flat = Vec3::new(current.x, 0.0, current.z);
+    let desired_flat = Vec3::new(desired.x, 0.0, desired.z);
+    if current_flat.length_squared() < 1.0e-8 {
+        return desired.normalize();
+    }
+    if desired_flat.length_squared() < 1.0e-8 {
+        return current_flat.normalize();
+    }
+    let current_angle = current_flat.z.atan2(current_flat.x);
+    let desired_angle = desired_flat.z.atan2(desired_flat.x);
+    let delta = (desired_angle - current_angle + std::f32::consts::PI)
+        .rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    let angle = current_angle + delta.clamp(-max_angle, max_angle);
+    Vec3::new(angle.cos(), 0.0, angle.sin())
+}
+
+/// `(start, unit direction, length)` of a lane, or `None` for degenerate or
+/// non-finite lanes.
 fn lane_frame(network: &RoadNetwork, lane_id: u32) -> Option<(Vec3, Vec3, f32)> {
     let lane = network.lanes.get(&lane_id)?;
     let start = network.nodes.get(&lane.start_node_id)?.position;
     let end = network.nodes.get(&lane.end_node_id)?.position;
+    if !is_finite(start) || !is_finite(end) {
+        return None;
+    }
     let delta = end - start;
     let length = delta.length();
-    if length <= 1.0e-3 {
+    if !length.is_finite() || length <= 1.0e-3 {
         return None;
     }
     Some((start, delta / length, length))
 }
 
-/// Deterministic lane choice at a waypoint: lowest id, avoiding a U-turn when
-/// another outgoing lane exists.
+/// Deterministic lane choice at a waypoint: rotate through the outgoing lanes
+/// (avoiding a U-turn when possible) and skip degenerate lanes.
 fn choose_next_lane(network: &RoadNetwork, current_lane_id: u32) -> Option<u32> {
     let lane = network.lanes.get(&current_lane_id)?;
     let node = network.nodes.get(&lane.end_node_id)?;
+
+    // Trust the node registry, but also scan lanes directly so a lane added
+    // before its start node is still reachable.
     let mut candidates = node.connected_lane_ids.clone();
+    for other in network.lanes.values() {
+        if other.start_node_id == node.id {
+            candidates.push(other.id);
+        }
+    }
     candidates.sort_unstable();
     candidates.dedup();
 
     let mut fallback = None;
     let mut forward = Vec::new();
     for id in candidates {
-        if let Some(next) = network.lanes.get(&id) {
-            if next.end_node_id != lane.start_node_id {
-                forward.push(id);
-            } else {
-                fallback = Some(id);
-            }
+        if lane_frame(network, id).is_none() {
+            continue;
+        }
+        let Some(next) = network.lanes.get(&id) else {
+            continue;
+        };
+        if next.end_node_id != lane.start_node_id {
+            forward.push(id);
+        } else {
+            fallback = Some(id);
         }
     }
     if forward.is_empty() {
@@ -137,6 +199,16 @@ fn choose_next_lane(network: &RoadNetwork, current_lane_id: u32) -> Option<u32> 
 fn deterministic_escape(id: u64, index: usize) -> Vec3 {
     let angle = (id as f32 * 0.618 + index as f32 * 1.37).sin() * std::f32::consts::TAU;
     Vec3::new(angle.cos(), 0.0, angle.sin())
+}
+
+/// Deterministic wander bearing that changes as the pedestrian moves.
+fn wander_angle(id: u64, position: Vec3) -> f32 {
+    let mut hash = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for component in [position.x, position.y, position.z] {
+        hash ^= (component.to_bits() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash = hash.rotate_left(27);
+    }
+    (hash % 62_832) as f32 / 10_000.0
 }
 
 /// Distance-based eviction: drops the farthest items until `max` remain.
@@ -181,12 +253,20 @@ pub struct RoadLane {
 impl RoadLane {
     /// Lateral offset of a vehicle keeping right within this lane.
     pub fn lane_offset(&self) -> f32 {
-        self.width * LANE_OFFSET_FRACTION
+        if self.width.is_finite() {
+            self.width.max(0.0) * LANE_OFFSET_FRACTION
+        } else {
+            0.0
+        }
     }
 
     /// Speed limit converted to metres per second.
     pub fn speed_limit_mps(&self) -> f32 {
-        self.speed_limit_kmh.max(0.0) / 3.6
+        if self.speed_limit_kmh.is_finite() {
+            self.speed_limit_kmh.max(0.0) / 3.6
+        } else {
+            0.0
+        }
     }
 }
 
@@ -203,18 +283,39 @@ impl RoadNetwork {
     }
 
     pub fn add_node(&mut self, id: u32, position: Vec3, is_intersection: bool) {
-        self.nodes.insert(
-            id,
-            RoadNode {
-                id,
-                position,
-                is_intersection,
-                connected_lane_ids: Vec::new(),
-            },
-        );
+        if !is_finite(position) {
+            // Never corrupt an existing node with NaN geometry.
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.is_intersection = is_intersection;
+            }
+            return;
+        }
+        match self.nodes.get_mut(&id) {
+            // Preserve lane registrations when a node is re-added.
+            Some(node) => {
+                node.position = position;
+                node.is_intersection = is_intersection;
+            }
+            None => {
+                self.nodes.insert(
+                    id,
+                    RoadNode {
+                        id,
+                        position,
+                        is_intersection,
+                        connected_lane_ids: Vec::new(),
+                    },
+                );
+            }
+        }
     }
 
     pub fn add_lane(&mut self, id: u32, start_node: u32, end_node: u32, speed_limit_kmh: f32) {
+        let speed_limit_kmh = if speed_limit_kmh.is_finite() {
+            speed_limit_kmh.max(0.0)
+        } else {
+            0.0
+        };
         self.lanes.insert(
             id,
             RoadLane {
@@ -226,23 +327,39 @@ impl RoadNetwork {
             },
         );
         if let Some(node) = self.nodes.get_mut(&start_node) {
-            node.connected_lane_ids.push(id);
+            if !node.connected_lane_ids.contains(&id) {
+                node.connected_lane_ids.push(id);
+            }
         }
     }
 
     /// Finds the closest road lane to a given point in space.
     ///
     /// Ties are broken by lane id so the result does not depend on the
-    /// iteration order of the internal `HashMap`.
+    /// iteration order of the internal `HashMap`. Degenerate lanes are skipped
+    /// and a non-finite query returns `None`.
     pub fn find_nearest_lane(&self, point: Vec3) -> Option<&RoadLane> {
+        if !is_finite(point) {
+            return None;
+        }
         let mut best: Option<(f32, u32)> = None;
         for lane in self.lanes.values() {
             if let (Some(start), Some(end)) = (
                 self.nodes.get(&lane.start_node_id),
                 self.nodes.get(&lane.end_node_id),
             ) {
+                if !is_finite(start.position) || !is_finite(end.position) {
+                    continue;
+                }
+                let segment = end.position - start.position;
+                if !segment.length_squared().is_finite() || segment.length_squared() <= 1.0e-6 {
+                    continue;
+                }
                 let closest = closest_point_on_segment(point, start.position, end.position);
                 let dist_sq = (closest - point).length_squared();
+                if !dist_sq.is_finite() {
+                    continue;
+                }
                 let better = match best {
                     None => true,
                     Some((best_dist, best_id)) => {
@@ -271,6 +388,30 @@ struct LeaderInfo {
     speed: f32,
 }
 
+/// Traffic ahead of a vehicle: the nearest leader overall plus the nearest
+/// vehicle in the lane just past the waypoint.
+#[derive(Debug, Clone, Copy, Default)]
+struct TrafficAhead {
+    leader: Option<LeaderInfo>,
+    next_lane: Option<LeaderInfo>,
+}
+
+impl TrafficAhead {
+    fn consider(&mut self, gap: f32, speed: f32, next_lane: bool) {
+        let info = LeaderInfo { gap, speed };
+        self.leader = Some(match self.leader {
+            Some(current) if current.gap <= gap => current,
+            _ => info,
+        });
+        if next_lane {
+            self.next_lane = Some(match self.next_lane {
+                Some(current) if current.gap <= gap => current,
+                _ => info,
+            });
+        }
+    }
+}
+
 /// An ambient AI vehicle driving in traffic.
 #[derive(Debug, Clone)]
 pub struct AmbientVehicle {
@@ -287,20 +428,57 @@ pub struct AmbientVehicle {
 impl AmbientVehicle {
     /// Advances along the road graph without considering other traffic.
     pub fn update(&mut self, dt: f32, road_network: &RoadNetwork) {
-        self.step(dt, road_network, None, true);
+        let dt = sanitize_dt(dt);
+        if dt <= 0.0 {
+            return;
+        }
+        let substeps = (dt / MAX_STEP_DT).ceil().max(1.0) as usize;
+        let sub_dt = dt / substeps as f32;
+        for _ in 0..substeps {
+            self.step(sub_dt, road_network, TrafficAhead::default(), true);
+        }
     }
 
-    /// One simulation step with optional leader and right-of-way gating.
+    /// Moves a vehicle that sits on a degenerate lane onto the next valid lane.
+    fn recover_from_degenerate_lane(&mut self, network: &RoadNetwork) {
+        let Some(next_id) = choose_next_lane(network, self.current_lane_id) else {
+            self.speed = 0.0;
+            self.velocity = Vec3::ZERO;
+            return;
+        };
+        let Some((start, direction, _)) = lane_frame(network, next_id) else {
+            return;
+        };
+        let Some(next_lane) = network.lanes.get(&next_id) else {
+            return;
+        };
+        self.current_lane_id = next_id;
+        self.target_node_id = next_lane.end_node_id;
+        self.position = start + direction * 0.05 + right_of(direction) * next_lane.lane_offset();
+        self.speed = self.speed.min(next_lane.speed_limit_mps());
+        self.velocity = direction * self.speed;
+    }
+
+    /// One simulation step with optional traffic ahead and right-of-way gating.
     fn step(
         &mut self,
         dt: f32,
         road_network: &RoadNetwork,
-        leader: Option<LeaderInfo>,
+        traffic: TrafficAhead,
         may_enter: bool,
     ) {
-        let dt = dt.max(0.0);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_STEP_DT)
+        } else {
+            0.0
+        };
+        if dt <= 0.0 {
+            return;
+        }
+
         let Some((start, direction, length)) = lane_frame(road_network, self.current_lane_id)
         else {
+            self.recover_from_degenerate_lane(road_network);
             return;
         };
         let Some(lane) = road_network.lanes.get(&self.current_lane_id) else {
@@ -339,14 +517,19 @@ impl AmbientVehicle {
             target_speed = 0.0;
         }
 
-        // Car following: brake for the leader, keeping a time headway.
-        if let Some(leader) = leader {
+        // Car following: brake for the leader relative to its own speed.
+        if let Some(leader) = traffic.leader {
             let free = (leader.gap - MIN_GAP).max(0.0);
-            let braking_speed = (2.0 * COMFORT_DECEL * free).sqrt();
-            let following_speed = leader.speed.max(0.0) + free / HEADWAY;
+            let leader_speed = leader.speed.max(0.0);
+            let braking_speed = (leader_speed * leader_speed + 2.0 * COMFORT_DECEL * free).sqrt();
+            let following_speed = leader_speed + free / HEADWAY;
             target_speed = target_speed.min(braking_speed).min(following_speed);
         }
-        target_speed = target_speed.max(0.0);
+        target_speed = if target_speed.is_finite() {
+            target_speed.max(0.0)
+        } else {
+            0.0
+        };
 
         let delta_v = target_speed - self.speed;
         let rate = if delta_v >= 0.0 {
@@ -355,10 +538,19 @@ impl AmbientVehicle {
             COMFORT_DECEL
         };
         self.speed = (self.speed + delta_v.clamp(-rate * dt, rate * dt)).max(0.0);
+        if !self.speed.is_finite() {
+            self.speed = 0.0;
+        }
 
         // Smooth steering toward a look-ahead point on the lane.
         let stop_line = (length - INTERSECTION_STOP_OFFSET).max(0.0);
-        let hard_limit = if waiting { stop_line } else { length };
+        // Never move backwards to reach the stop line: a vehicle already past
+        // it simply stops where it is.
+        let hard_limit = if waiting {
+            stop_line.max(progress)
+        } else {
+            length
+        };
         let max_lookahead = (hard_limit - progress + 2.0).max(1.0);
         let lookahead = (5.0 + self.speed * 0.6).clamp(1.0, max_lookahead);
         let aim_progress = (progress + lookahead).min(hard_limit);
@@ -374,15 +566,14 @@ impl AmbientVehicle {
         } else {
             direction
         };
-        let mut heading = current_heading.lerp(&desired_heading, (STEER_RATE * dt).clamp(0.0, 1.0));
-        heading = if heading.length_squared() > 1.0e-6 {
-            heading.normalize()
-        } else {
-            direction
-        };
+        let heading = steer_toward(current_heading, desired_heading, STEER_RATE * dt);
 
         let new_position = self.position + heading * (self.speed * dt);
-        let mut new_progress = (new_position - start).dot(&direction).clamp(0.0, length);
+        let mut new_progress = (new_position - start).dot(&direction);
+        if !new_progress.is_finite() {
+            new_progress = progress;
+        }
+        new_progress = new_progress.clamp(0.0, length);
 
         // Hard stop at the stop line without right-of-way.
         if new_progress > hard_limit {
@@ -391,7 +582,7 @@ impl AmbientVehicle {
         }
 
         // Hard gap clamp: never pass through the leader.
-        if let Some(leader) = leader {
+        if let Some(leader) = traffic.leader {
             let max_progress = progress + (leader.gap - MIN_GAP).max(0.0);
             if new_progress > max_progress {
                 new_progress = max_progress.max(progress.min(length));
@@ -401,58 +592,88 @@ impl AmbientVehicle {
 
         // Keep to the lane offset with a gentle lateral correction.
         let lateral = (new_position - start).dot(&right);
+        let lateral = if lateral.is_finite() {
+            lateral
+        } else {
+            target_offset
+        };
         let corrected_lateral =
             lateral + (target_offset - lateral) * (LANE_KEEP_RATE * dt).clamp(0.0, 1.0);
         self.position = start + direction * new_progress + right * corrected_lateral;
         self.position.y = start.y + direction.y * new_progress;
         self.velocity = heading * self.speed;
 
-        // Waypoint transition.
+        // Waypoint transition, gated on the next lane's leader.
         if new_progress >= length - WAYPOINT_ARRIVE && may_enter {
-            match next_lane_id.and_then(|id| {
-                lane_frame(road_network, id)
-                    .map(|(next_start, next_dir, next_len)| (id, next_start, next_dir, next_len))
-            }) {
-                Some((next_id, next_start, next_dir, next_len)) if next_len > WAYPOINT_ARRIVE => {
-                    let next_lane = road_network.lanes.get(&next_id);
-                    let next_offset = next_lane.map_or(target_offset, RoadLane::lane_offset);
-                    let next_target = next_lane.map_or(self.target_node_id, |l| l.end_node_id);
-                    let next_limit = next_lane.map_or(speed_limit, RoadLane::speed_limit_mps);
-                    self.current_lane_id = next_id;
-                    self.target_node_id = next_target;
-                    self.position = next_start
-                        + next_dir * (WAYPOINT_ARRIVE * 0.25)
-                        + right_of(next_dir) * next_offset;
-                    self.speed = self.speed.min(next_limit);
-                }
-                _ => {
-                    // Dead end: stop at the end of the lane.
-                    self.speed = 0.0;
-                    self.velocity = Vec3::ZERO;
-                }
+            self.try_transition(
+                road_network,
+                traffic.next_lane,
+                next_lane_id,
+                length,
+                distance_to_end,
+                new_progress,
+            );
+        }
+    }
+
+    /// Carries the longitudinal overshoot into the next lane, but only when the
+    /// placement keeps a minimum gap to that lane's leader.
+    fn try_transition(
+        &mut self,
+        network: &RoadNetwork,
+        next_lane_leader: Option<LeaderInfo>,
+        next_lane_id: Option<u32>,
+        length: f32,
+        distance_to_end: f32,
+        new_progress: f32,
+    ) {
+        let Some(next_id) = next_lane_id else {
+            // True dead end: stop. The manager recycles stranded vehicles.
+            self.speed = 0.0;
+            self.velocity = Vec3::ZERO;
+            return;
+        };
+        let Some((next_start, next_dir, next_len)) = lane_frame(network, next_id) else {
+            self.speed = 0.0;
+            self.velocity = Vec3::ZERO;
+            return;
+        };
+
+        let overshoot = (new_progress - (length - WAYPOINT_ARRIVE)).max(0.0);
+        let placed = overshoot.clamp(0.0, (next_len - 0.05).max(0.0));
+
+        if let Some(leader) = next_lane_leader {
+            let gap_after = leader.gap - distance_to_end - placed;
+            if gap_after < MIN_GAP {
+                // Hold at the end of the current lane until the next one clears.
+                self.speed = 0.0;
+                return;
             }
         }
+
+        let Some(next_lane) = network.lanes.get(&next_id) else {
+            return;
+        };
+        self.current_lane_id = next_id;
+        self.target_node_id = next_lane.end_node_id;
+        self.position =
+            next_start + next_dir * placed + right_of(next_dir) * next_lane.lane_offset();
+        self.position.y = next_start.y + next_dir.y * placed;
+        self.speed = self.speed.min(next_lane.speed_limit_mps());
+        // Reset the heading onto the new lane so a 180-degree turn cannot pin us.
+        self.velocity = next_dir * self.speed;
     }
 }
 
 /// Nearest vehicle ahead of `index`, including one just past the waypoint in
 /// the next lane when close to the end of the current lane.
-fn leader_for(
-    vehicles: &[AmbientVehicle],
-    network: &RoadNetwork,
-    index: usize,
-) -> Option<LeaderInfo> {
+fn leader_for(vehicles: &[AmbientVehicle], network: &RoadNetwork, index: usize) -> TrafficAhead {
+    let mut traffic = TrafficAhead::default();
     let me = &vehicles[index];
-    let (start, direction, length) = lane_frame(network, me.current_lane_id)?;
-    let my_progress = (me.position - start).dot(&direction).clamp(0.0, length);
-    let mut leader: Option<LeaderInfo> = None;
-
-    let mut consider = |gap: f32, speed: f32| {
-        leader = Some(match leader {
-            Some(current) if current.gap <= gap => current,
-            _ => LeaderInfo { gap, speed },
-        });
+    let Some((start, direction, length)) = lane_frame(network, me.current_lane_id) else {
+        return traffic;
     };
+    let my_progress = (me.position - start).dot(&direction).clamp(0.0, length);
 
     for (other_index, other) in vehicles.iter().enumerate() {
         if other_index == index || other.current_lane_id != me.current_lane_id {
@@ -462,7 +683,7 @@ fn leader_for(
         if progress <= my_progress {
             continue;
         }
-        consider(progress - my_progress - VEHICLE_LENGTH, other.speed);
+        traffic.consider(progress - my_progress - VEHICLE_LENGTH, other.speed, false);
     }
 
     let distance_to_end = length - my_progress;
@@ -477,13 +698,17 @@ fn leader_for(
                     if progress >= CROSS_LOOKAHEAD {
                         continue;
                     }
-                    consider(distance_to_end + progress - VEHICLE_LENGTH, other.speed);
+                    traffic.consider(
+                        distance_to_end + progress - VEHICLE_LENGTH,
+                        other.speed,
+                        true,
+                    );
                 }
             }
         }
     }
 
-    leader
+    traffic
 }
 
 // ---------------------------------------------------------------------------
@@ -519,15 +744,19 @@ impl AmbientPedestrian {
     fn step(
         &mut self,
         dt: f32,
-        neighbors: &[Vec3],
+        neighbors: &[(Vec3, u64)],
         self_index: usize,
-        vehicles: &[Vec3],
+        vehicles: &[(Vec3, Vec3)],
         sidewalk: Option<SidewalkHint>,
     ) {
-        let dt = dt.max(0.0);
+        let dt = sanitize_dt(dt);
+        if dt <= 0.0 {
+            return;
+        }
+
         let to_target = self.wander_target - self.position;
-        if to_target.length() < PED_ARRIVE_RADIUS {
-            let angle = (self.id as f32 * 1.618) * std::f32::consts::PI;
+        if !is_finite(self.wander_target) || to_target.length() < PED_ARRIVE_RADIUS {
+            let angle = wander_angle(self.id, self.position);
             self.wander_target = self.position
                 + Vec3::new(
                     angle.cos() * PED_WANDER_RADIUS,
@@ -537,39 +766,69 @@ impl AmbientPedestrian {
         }
 
         let to_target = self.wander_target - self.position;
-        let mut desired = to_target.normalize();
+        let wander_dir = to_target.normalize();
+        let mut desired = wander_dir;
 
-        // Separation from other pedestrians.
-        for (index, other) in neighbors.iter().enumerate() {
+        // Separation from other pedestrians. The perpendicular sidestep keeps
+        // head-on pairs from sliding straight through each other.
+        for (index, (other, other_id)) in neighbors.iter().enumerate() {
             if index == self_index {
                 continue;
             }
-            let away = self.position - *other;
+            let mut away = self.position - *other;
             let distance = away.length();
-            let direction = if distance > 1.0e-3 {
-                away / distance
+            if distance > 1.0e-2 {
+                away = away / distance;
             } else {
-                deterministic_escape(self.id, index)
-            };
+                // Antisymmetric escape: the two sides of a pair get opposite
+                // directions regardless of Vec order.
+                let low = self.id.min(*other_id);
+                let high = self.id.max(*other_id);
+                let angle = (low as f32 * 0.618 + high as f32 * 1.37).sin() * std::f32::consts::TAU;
+                let base = Vec3::new(angle.cos(), 0.0, angle.sin());
+                away = if self.id < *other_id { base } else { -base };
+            }
             if distance < PED_SEPARATION_RADIUS {
                 let strength = (PED_SEPARATION_RADIUS - distance) / PED_SEPARATION_RADIUS;
-                desired += direction * (strength * PED_SEPARATION_WEIGHT);
+                let sidestep = right_of(wander_dir) * 0.75;
+                let escape = (away + sidestep).normalize();
+                desired += escape * (strength * PED_SEPARATION_WEIGHT);
             }
         }
 
-        // Stronger avoidance of vehicles.
-        for vehicle in vehicles {
-            let away = self.position - *vehicle;
-            let distance = away.length();
-            if distance < PED_VEHICLE_RADIUS {
-                let direction = if distance > 1.0e-3 {
-                    away / distance
-                } else {
-                    deterministic_escape(self.id, 0)
-                };
-                let strength = (PED_VEHICLE_RADIUS - distance) / PED_VEHICLE_RADIUS;
-                desired += direction * (strength * PED_VEHICLE_WEIGHT);
+        // Stronger avoidance of vehicles, using the vehicle heading so a ped
+        // directly in front steps aside instead of being run over.
+        for (vehicle_pos, vehicle_heading) in vehicles {
+            let to_ped = self.position - *vehicle_pos;
+            let distance = to_ped.length();
+            if distance >= PED_VEHICLE_RADIUS {
+                continue;
             }
+            let heading = if vehicle_heading.length_squared() > 1.0e-6 {
+                vehicle_heading.normalize()
+            } else {
+                Vec3::FORWARD
+            };
+            let right = right_of(heading);
+            let lateral = to_ped.dot(&right);
+            let side = if lateral.abs() > 0.3 {
+                lateral.signum()
+            } else if self.id.is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            let mut escape = right * side + heading * 0.25;
+            if distance > 1.0e-3 {
+                escape += (to_ped / distance) * 0.5;
+            }
+            let escape = if escape.length_squared() > 1.0e-6 {
+                escape.normalize()
+            } else {
+                deterministic_escape(self.id, 0)
+            };
+            let strength = (PED_VEHICLE_RADIUS - distance) / PED_VEHICLE_RADIUS;
+            desired += escape * (strength * PED_VEHICLE_WEIGHT);
         }
 
         // Prefer walking on the sidewalk when one is available.
@@ -582,24 +841,24 @@ impl AmbientPedestrian {
         let desired = if desired.length_squared() > 1.0e-6 {
             desired.normalize()
         } else {
-            to_target.normalize()
+            wander_dir
         };
         let heading = if self.velocity.length_squared() > 1.0e-4 {
             self.velocity.normalize()
         } else {
             desired
         };
-        let mut heading = heading.lerp(&desired, (PED_TURN_RATE * dt).clamp(0.0, 1.0));
-        heading = if heading.length_squared() > 1.0e-6 {
-            heading.normalize()
-        } else {
-            desired
-        };
+        let heading = steer_toward(heading, desired, PED_TURN_RATE * dt);
 
         let speed = if self.is_panicked {
             self.walk_speed * 3.0
         } else {
             self.walk_speed
+        };
+        let speed = if speed.is_finite() {
+            speed.max(0.0)
+        } else {
+            0.0
         };
         self.velocity = heading * speed;
         self.position += self.velocity * dt;
@@ -608,7 +867,7 @@ impl AmbientPedestrian {
     pub fn trigger_panic(&mut self, threat_source: Vec3) {
         self.is_panicked = true;
         let mut away = self.position - threat_source;
-        if away.length_squared() < 1.0e-6 {
+        if !is_finite(away) || away.length_squared() < 1.0e-6 {
             away = deterministic_escape(self.id, 0);
         }
         self.wander_target = self.position + away.normalize() * 30.0;
@@ -618,6 +877,9 @@ impl AmbientPedestrian {
 /// Sidewalk hint for the nearest road: the point is on the outer edge of the
 /// lane on the pedestrian's current side, the direction follows the lane.
 fn sidewalk_hint(network: &RoadNetwork, position: Vec3, target: Vec3) -> Option<SidewalkHint> {
+    if !is_finite(position) {
+        return None;
+    }
     let lane = network.find_nearest_lane(position)?;
     let (start, direction, length) = lane_frame(network, lane.id)?;
     let progress = (position - start).dot(&direction).clamp(0.0, length);
@@ -632,12 +894,19 @@ fn sidewalk_hint(network: &RoadNetwork, position: Vec3, target: Vec3) -> Option<
         1.0
     };
     let point = centre + right * ((lane.width * 0.5 + SIDEWALK_OFFSET) * side);
-    let direction = if (target - position).dot(&direction) >= 0.0 {
-        direction
+
+    // Scale the directional pull by alignment instead of a bang-bang sign:
+    // a perpendicular target no longer flips the direction every frame.
+    let to_target = target - position;
+    let alignment = if is_finite(target) && to_target.length_squared() > 1.0e-6 {
+        to_target.normalize().dot(&direction).clamp(-1.0, 1.0)
     } else {
-        -direction
+        1.0
     };
-    Some(SidewalkHint { point, direction })
+    Some(SidewalkHint {
+        point,
+        direction: direction * alignment,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -693,18 +962,33 @@ impl PopulationManager {
 
     /// Updates existing ambient entities and spawns/despawns according to proximity.
     pub fn update(&mut self, dt: f32, player_pos: Vec3, player_forward: Vec3) {
-        // 1. Update active entities.
-        self.update_vehicles(dt);
-        self.update_pedestrians(dt);
+        // A NaN or absurd frame delta must not poison the simulation.
+        let dt = sanitize_dt(dt);
 
-        // 2. Despawn entities exceeding despawn distance.
+        // 1. Update active entities in bounded substeps.
+        if dt > 0.0 {
+            let substeps = (dt / MAX_STEP_DT).ceil().max(1.0) as usize;
+            let sub_dt = dt / substeps as f32;
+            for _ in 0..substeps {
+                self.update_vehicles(sub_dt);
+                self.update_pedestrians(sub_dt);
+            }
+        }
+
+        // 2. Recycle vehicles that reached a dead end so lanes never clog.
+        {
+            let network = &self.road_network;
+            self.vehicles.retain(|v| !vehicle_is_stranded(v, network));
+        }
+
+        // 3. Despawn entities exceeding despawn distance.
         let despawn_dist_sq = self.config.despawn_radius * self.config.despawn_radius;
         self.vehicles
             .retain(|v| (v.position - player_pos).length_squared() <= despawn_dist_sq);
         self.pedestrians
             .retain(|p| (p.position - player_pos).length_squared() <= despawn_dist_sq);
 
-        // 3. Evict by distance if capacity was exceeded (e.g. config changed).
+        // 4. Evict by distance if capacity was exceeded (e.g. config changed).
         evict_farthest(
             &mut self.vehicles,
             self.config.max_vehicles,
@@ -718,21 +1002,42 @@ impl PopulationManager {
             |p| p.position,
         );
 
-        // 4. Periodic spawning in the forward annulus.
+        // 5. Periodic spawning in the forward annulus.
         self.spawn_timer += dt;
         if self.spawn_timer >= 1.0 {
-            self.spawn_timer = 0.0;
+            self.spawn_timer -= 1.0;
             self.attempt_spawn(player_pos, player_forward);
+        }
+    }
+
+    /// Allocates an entity id that collides with nothing already alive.
+    fn allocate_entity_id(&mut self) -> u64 {
+        loop {
+            let id = self.next_entity_id;
+            self.next_entity_id = self.next_entity_id.saturating_add(1);
+            let used = self.vehicles.iter().any(|v| v.id == id)
+                || self.pedestrians.iter().any(|p| p.id == id);
+            if !used {
+                return id;
+            }
         }
     }
 
     /// Moves every vehicle one step with car following and intersection
     /// right-of-way.
     fn update_vehicles(&mut self, dt: f32) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_STEP_DT)
+        } else {
+            0.0
+        };
         self.release_finished_reservations();
         self.grant_intersection_right_of_way();
+        if dt <= 0.0 {
+            return;
+        }
 
-        let leaders: Vec<Option<LeaderInfo>> = (0..self.vehicles.len())
+        let traffic: Vec<TrafficAhead> = (0..self.vehicles.len())
             .map(|index| leader_for(&self.vehicles, &self.road_network, index))
             .collect();
 
@@ -748,7 +1053,7 @@ impl PopulationManager {
                 },
                 None => true,
             };
-            vehicle.step(dt, network, leaders[index], may_enter);
+            vehicle.step(dt, network, traffic[index], may_enter);
         }
     }
 
@@ -766,8 +1071,21 @@ impl PopulationManager {
                     return false;
                 };
                 if lane.end_node_id == *node_id {
-                    // Still approaching or waiting at the stop line.
-                    return true;
+                    // Keep the reservation only while the holder is still the
+                    // frontmost vehicle on this approach. A holder stuck behind
+                    // a non-holder must yield or the intersection deadlocks.
+                    let Some((start, direction, length)) = lane_frame(network, lane.id) else {
+                        return false;
+                    };
+                    let holder_progress = (vehicle.position - start)
+                        .dot(&direction)
+                        .clamp(0.0, length);
+                    let blocked = vehicles.iter().any(|other| {
+                        other.id != vehicle.id
+                            && other.current_lane_id == vehicle.current_lane_id
+                            && (other.position - start).dot(&direction) > holder_progress + 0.01
+                    });
+                    return !blocked;
                 }
                 if lane.start_node_id == *node_id {
                     // Just crossed: hold until the box is clear.
@@ -821,6 +1139,15 @@ impl PopulationManager {
                 if distance > INTERSECTION_APPROACH {
                     continue;
                 }
+                // Only the frontmost vehicle of an approach may be granted.
+                let is_front = self.vehicles.iter().all(|other| {
+                    other.id == vehicle.id
+                        || other.current_lane_id != vehicle.current_lane_id
+                        || (other.position - start).dot(&direction) <= progress + 0.01
+                });
+                if !is_front {
+                    continue;
+                }
                 let Some(next_lane_id) =
                     choose_next_lane(&self.road_network, vehicle.current_lane_id)
                 else {
@@ -855,18 +1182,48 @@ impl PopulationManager {
 
     /// Moves every pedestrian with separation forces and sidewalk preference.
     fn update_pedestrians(&mut self, dt: f32) {
-        let ped_positions: Vec<Vec3> = self.pedestrians.iter().map(|p| p.position).collect();
-        let vehicle_positions: Vec<Vec3> = self.vehicles.iter().map(|v| v.position).collect();
+        let dt = sanitize_dt(dt);
+        if dt <= 0.0 {
+            return;
+        }
+
+        let ped_state: Vec<(Vec3, u64)> = self
+            .pedestrians
+            .iter()
+            .map(|p| (p.position, p.id))
+            .collect();
+        let vehicle_state: Vec<(Vec3, Vec3)> = self
+            .vehicles
+            .iter()
+            .map(|v| (v.position, vehicle_heading(v, &self.road_network)))
+            .collect();
+
         let network = &self.road_network;
         for (index, ped) in self.pedestrians.iter_mut().enumerate() {
             let hint = sidewalk_hint(network, ped.position, ped.wander_target);
-            ped.step(dt, &ped_positions, index, &vehicle_positions, hint);
+            ped.step(dt, &ped_state, index, &vehicle_state, hint);
+        }
+
+        // Hard projection: a vehicle can never end a frame inside a pedestrian.
+        for ped in &mut self.pedestrians {
+            for vehicle in &self.vehicles {
+                let delta = ped.position - vehicle.position;
+                let distance = delta.length();
+                if distance < PED_VEHICLE_MIN_DISTANCE {
+                    let push = if distance > 1.0e-3 {
+                        delta / distance
+                    } else {
+                        deterministic_escape(ped.id, 0)
+                    };
+                    ped.position += push * (PED_VEHICLE_MIN_DISTANCE - distance);
+                }
+            }
         }
     }
 
     /// Spawns ambient vehicles and pedestrians in the camera's forward field of interest.
     fn attempt_spawn(&mut self, player_pos: Vec3, player_forward: Vec3) {
-        let forward = if player_forward.length_squared() > 1.0e-6 {
+        let forward = if is_finite(player_forward) && player_forward.length_squared() > 1.0e-6 {
             player_forward.normalize()
         } else {
             Vec3::FORWARD
@@ -886,52 +1243,52 @@ impl PopulationManager {
                 if let Some((start, direction, length)) = lane_frame(&self.road_network, lane_id) {
                     let closest =
                         closest_point_on_segment(candidate_pos, start, start + direction * length);
-                    let distance = (closest - player_pos).length();
+                    let progress = (closest - start)
+                        .dot(&direction)
+                        .clamp(0.0, (length - 6.0).max(0.0));
+                    let (limit, end_node, start_node, offset) =
+                        match self.road_network.lanes.get(&lane_id) {
+                            Some(lane) => (
+                                lane.speed_limit_mps(),
+                                lane.end_node_id,
+                                lane.start_node_id,
+                                lane.lane_offset(),
+                            ),
+                            None => (0.0, 0, 0, 0.0),
+                        };
+                    let position = start + direction * progress + right_of(direction) * offset;
+
+                    // Check the annulus on the final placed position, not on
+                    // the pre-clamp closest point.
+                    let distance = (position - player_pos).length();
                     let in_annulus = distance >= self.config.spawn_inner_radius
                         && distance <= self.config.spawn_outer_radius;
                     let clear = self
                         .vehicles
                         .iter()
-                        .all(|v| (v.position - closest).length_squared() > 8.0 * 8.0);
-                    if in_annulus && clear {
-                        if let Some(lane) = self.road_network.lanes.get(&lane_id) {
-                            let progress = (closest - start)
-                                .dot(&direction)
-                                .clamp(0.0, (length - 6.0).max(0.0));
-                            // Never materialise inside an intersection box.
-                            let near_intersection = self
-                                .road_network
-                                .nodes
-                                .get(&lane.end_node_id)
-                                .is_some_and(|n| {
-                                    n.is_intersection && progress > length - INTERSECTION_APPROACH
-                                })
-                                || self
-                                    .road_network
-                                    .nodes
-                                    .get(&lane.start_node_id)
-                                    .is_some_and(|n| {
-                                        n.is_intersection && progress < INTERSECTION_EXIT
-                                    });
-                            if !near_intersection {
-                                let vehicle_id = self.next_entity_id;
-                                self.next_entity_id += 1;
-                                let limit = lane.speed_limit_mps();
-                                let position = start
-                                    + direction * progress
-                                    + right_of(direction) * lane.lane_offset();
-                                self.vehicles.push(AmbientVehicle {
-                                    id: vehicle_id,
-                                    position,
-                                    velocity: Vec3::ZERO,
-                                    speed: limit * 0.5,
-                                    target_speed: limit,
-                                    current_lane_id: lane_id,
-                                    target_node_id: lane.end_node_id,
-                                    model_id: (vehicle_id % 5) as u32,
-                                });
-                            }
-                        }
+                        .all(|v| (v.position - position).length_squared() > 8.0 * 8.0);
+                    // Never materialise inside an intersection box.
+                    let near_intersection =
+                        self.road_network.nodes.get(&end_node).is_some_and(|n| {
+                            n.is_intersection && progress > length - INTERSECTION_APPROACH
+                        }) || self
+                            .road_network
+                            .nodes
+                            .get(&start_node)
+                            .is_some_and(|n| n.is_intersection && progress < INTERSECTION_EXIT);
+
+                    if in_annulus && clear && !near_intersection {
+                        let vehicle_id = self.allocate_entity_id();
+                        self.vehicles.push(AmbientVehicle {
+                            id: vehicle_id,
+                            position,
+                            velocity: Vec3::ZERO,
+                            speed: limit * 0.5,
+                            target_speed: limit,
+                            current_lane_id: lane_id,
+                            target_node_id: end_node,
+                            model_id: (vehicle_id % 5) as u32,
+                        });
                     }
                 }
             }
@@ -939,10 +1296,10 @@ impl PopulationManager {
 
         // Spawn pedestrian if below capacity.
         if self.pedestrians.len() < self.config.max_pedestrians {
-            let ped_id = self.next_entity_id;
-            self.next_entity_id += 1;
-
-            let angle = (ped_id as f32 * 0.77).sin() * 0.8; // Bias toward player front
+            // Use a provisional id for the deterministic spawn bearing so a
+            // blocked spawn does not consume an id.
+            let provisional_id = self.next_entity_id;
+            let angle = (provisional_id as f32 * 0.77).sin() * 0.8; // Bias toward player front
             let lateral_offset = Vec3::new(-forward.z, 0.0, forward.x) * (angle * 25.0);
             let mut spawn_pos =
                 player_pos + forward * self.config.spawn_inner_radius + lateral_offset;
@@ -959,8 +1316,13 @@ impl PopulationManager {
             let clear = self
                 .pedestrians
                 .iter()
-                .all(|p| (p.position - spawn_pos).length_squared() > 1.0);
+                .all(|p| (p.position - spawn_pos).length_squared() > 1.0)
+                && self
+                    .vehicles
+                    .iter()
+                    .all(|v| (v.position - spawn_pos).length_squared() > 1.5 * 1.5);
             if clear {
+                let ped_id = self.allocate_entity_id();
                 self.pedestrians.push(AmbientPedestrian {
                     id: ped_id,
                     position: spawn_pos,
@@ -979,6 +1341,32 @@ impl PopulationManager {
 
     pub fn pedestrian_count(&self) -> usize {
         self.pedestrians.len()
+    }
+}
+
+/// Heading of a vehicle, falling back to its lane direction when it is parked.
+fn vehicle_heading(vehicle: &AmbientVehicle, network: &RoadNetwork) -> Vec3 {
+    if vehicle.velocity.length_squared() > 1.0e-4 {
+        vehicle.velocity.normalize()
+    } else if let Some((_, direction, _)) = lane_frame(network, vehicle.current_lane_id) {
+        direction
+    } else {
+        Vec3::FORWARD
+    }
+}
+
+/// True when a vehicle has reached a dead end (or sits on a degenerate lane
+/// with no way out) and should be recycled by the manager.
+fn vehicle_is_stranded(vehicle: &AmbientVehicle, network: &RoadNetwork) -> bool {
+    match lane_frame(network, vehicle.current_lane_id) {
+        None => choose_next_lane(network, vehicle.current_lane_id).is_none(),
+        Some((start, direction, length)) => {
+            let progress = (vehicle.position - start)
+                .dot(&direction)
+                .clamp(0.0, length);
+            progress >= length - WAYPOINT_ARRIVE
+                && choose_next_lane(network, vehicle.current_lane_id).is_none()
+        }
     }
 }
 
@@ -1408,5 +1796,531 @@ mod tests {
         let second = seeded_run(0x5EED_2026);
         assert!(!first.is_empty(), "scenario should produce vehicles");
         assert_eq!(first, second, "same seed must produce the same simulation");
+    }
+
+    // --- Regression tests for the QA population review -------------------
+
+    fn long_straight_network(length: f32) -> RoadNetwork {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, length), false);
+        network.add_lane(10, 1, 2, 50.0);
+        network
+    }
+
+    #[test]
+    fn waypoint_transition_keeps_gap_to_next_lane_leader() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        // Leader barely into the second lane; follower about to reach the end
+        // of the first lane at speed.
+        manager
+            .vehicles
+            .push(test_vehicle(1, 11, 3, Vec3::new(0.875, 0.0, 125.0), 0.0));
+        manager
+            .vehicles
+            .push(test_vehicle(2, 10, 2, Vec3::new(0.875, 0.0, 118.0), 10.0));
+
+        let mut transition_gap = None;
+        for _ in 0..600 {
+            let was_lane = manager.vehicles[1].current_lane_id;
+            manager.update_vehicles(DT);
+            let gap = (manager.vehicles[0].position - manager.vehicles[1].position).length()
+                - VEHICLE_LENGTH;
+            assert!(gap >= MIN_GAP - 0.1, "gap dropped to {gap}");
+            if was_lane == 10 && manager.vehicles[1].current_lane_id == 11 {
+                transition_gap = Some(gap);
+            }
+        }
+        let transition_gap = transition_gap.expect("follower should eventually enter lane 11");
+        assert!(
+            transition_gap >= MIN_GAP - 0.1,
+            "transitioned at gap {transition_gap}"
+        );
+    }
+
+    #[test]
+    fn blocked_reservation_holder_yields() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 30.0), true);
+        network.add_node(3, Vec3::new(0.0, 0.0, 200.0), false);
+        network.add_lane(10, 1, 2, 40.0);
+        network.add_lane(20, 2, 3, 40.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 20.0), 5.0));
+        // A non-holder ahead of the holder on the same approach.
+        manager
+            .vehicles
+            .push(test_vehicle(2, 10, 2, Vec3::new(0.875, 0.0, 25.0), 5.0));
+        manager.intersection_reservations.insert(2, 1);
+
+        manager.release_finished_reservations();
+        assert!(
+            !manager.intersection_reservations.contains_key(&2),
+            "blocked holder kept the reservation"
+        );
+
+        manager.grant_intersection_right_of_way();
+        assert_eq!(
+            manager.intersection_reservations.get(&2),
+            Some(&2),
+            "frontmost waiter should get right-of-way"
+        );
+    }
+
+    #[test]
+    fn hairpin_turn_is_not_pinned() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_lane(10, 1, 2, 50.0);
+        network.add_lane(11, 2, 1, 50.0); // only a U-turn back
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 95.0), 12.0));
+
+        for _ in 0..200 {
+            manager.update_vehicles(DT);
+        }
+
+        let vehicle = &manager.vehicles[0];
+        assert_eq!(
+            vehicle.current_lane_id, 11,
+            "vehicle should U-turn onto lane 11"
+        );
+        let (start, direction, length) = lane_frame(&manager.road_network, 11).unwrap();
+        let progress = (vehicle.position - start)
+            .dot(&direction)
+            .clamp(0.0, length);
+        assert!(progress > 5.0, "vehicle pinned at lane start ({progress})");
+        assert!(
+            vehicle.position.z < 95.0,
+            "vehicle should be heading back, z={}",
+            vehicle.position.z
+        );
+    }
+
+    #[test]
+    fn lone_pedestrian_turns_around() {
+        let mut ped = test_ped(3, Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0));
+        ped.velocity = Vec3::new(-1.4, 0.0, 0.0);
+        for _ in 0..600 {
+            ped.update(DT);
+        }
+        assert!(
+            ped.position.x > 5.0,
+            "pedestrian walked away to x={}",
+            ped.position.x
+        );
+    }
+
+    #[test]
+    fn fast_leader_at_min_gap_does_not_brake() {
+        let network = long_straight_network(1000.0);
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        let leader_z = 100.0;
+        let cruise = 13.889;
+        manager.vehicles.push(test_vehicle(
+            1,
+            10,
+            2,
+            Vec3::new(0.875, 0.0, leader_z),
+            cruise,
+        ));
+        manager.vehicles.push(test_vehicle(
+            2,
+            10,
+            2,
+            Vec3::new(0.875, 0.0, leader_z - VEHICLE_LENGTH - MIN_GAP),
+            cruise,
+        ));
+
+        let mut min_speed = f32::MAX;
+        for _ in 0..300 {
+            manager.update_vehicles(DT);
+            min_speed = min_speed.min(manager.vehicles[1].speed);
+        }
+        assert!(
+            min_speed > 12.5,
+            "follower braked to {min_speed} behind a fast leader"
+        );
+    }
+
+    #[test]
+    fn short_next_lane_is_traversed() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_node(3, Vec3::new(0.0, 0.0, 101.2), false);
+        network.add_node(4, Vec3::new(0.0, 0.0, 300.0), false);
+        network.add_lane(10, 1, 2, 50.0);
+        network.add_lane(11, 2, 3, 50.0); // 1.2 m lane
+        network.add_lane(12, 3, 4, 50.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 95.0), 10.0));
+        for _ in 0..300 {
+            manager.update_vehicles(DT);
+        }
+        assert_eq!(
+            manager.vehicles[0].current_lane_id, 12,
+            "vehicle should cross the short lane"
+        );
+    }
+
+    #[test]
+    fn dead_end_vehicle_is_recycled() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_lane(10, 1, 2, 50.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 99.5), 0.0));
+        manager.update(DT, Vec3::ZERO, Vec3::FORWARD);
+        assert!(
+            manager.vehicles.is_empty(),
+            "dead-ended vehicle must be recycled"
+        );
+    }
+
+    #[test]
+    fn degenerate_lane_recovers_to_next_lane() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::ZERO, false);
+        network.add_node(3, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_lane(10, 1, 2, 50.0); // zero length
+        network.add_lane(20, 2, 3, 50.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::ZERO, 5.0));
+        manager.update_vehicles(DT);
+        assert_eq!(manager.vehicles[0].current_lane_id, 20);
+    }
+
+    #[test]
+    fn pedestrian_sidesteps_vehicle_in_lane() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager.pedestrians.push(test_ped(
+            1,
+            Vec3::new(0.0, 0.0, 50.0),
+            Vec3::new(0.0, 0.0, 150.0),
+        ));
+        manager
+            .vehicles
+            .push(test_vehicle(9, 10, 2, Vec3::new(0.0, 0.0, 52.0), 0.0));
+
+        let mut max_lateral: f32 = 0.0;
+        for _ in 0..300 {
+            manager.update_pedestrians(DT);
+            max_lateral = max_lateral.max(manager.pedestrians[0].position.x.abs());
+        }
+        assert!(
+            max_lateral > 0.5,
+            "pedestrian never sidestepped (max lateral {max_lateral})"
+        );
+    }
+
+    #[test]
+    fn pedestrian_is_never_left_inside_a_vehicle() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager.pedestrians.push(test_ped(
+            2,
+            Vec3::new(0.0, 0.0, 50.0),
+            Vec3::new(0.0, 0.0, 80.0),
+        ));
+        manager
+            .vehicles
+            .push(test_vehicle(9, 10, 2, Vec3::new(0.0, 0.0, 50.0), 0.0));
+
+        manager.update_pedestrians(DT);
+        let distance = (manager.pedestrians[0].position - manager.vehicles[0].position).length();
+        assert!(
+            distance >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3,
+            "pedestrian left {distance} m from the vehicle"
+        );
+    }
+
+    #[test]
+    fn waiting_vehicle_never_snaps_back_past_stop_line() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 10.0), true);
+        network.add_node(3, Vec3::new(0.0, 0.0, 110.0), false);
+        network.add_lane(10, 1, 2, 30.0);
+        network.add_lane(20, 2, 3, 30.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        // Block the exit so no right-of-way is granted.
+        manager
+            .vehicles
+            .push(test_vehicle(9, 20, 3, Vec3::new(0.875, 0.0, 10.0), 0.0));
+        // Waiter is already beyond the stop line (short approach).
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 9.0), 5.0));
+
+        let start_z = manager.vehicles[1].position.z;
+        let mut min_z = start_z;
+        for _ in 0..30 {
+            manager.update_vehicles(DT);
+            min_z = min_z.min(manager.vehicles[1].position.z);
+        }
+        assert!(
+            min_z >= start_z - 0.05,
+            "waiter snapped back from {start_z} to {min_z}"
+        );
+    }
+
+    #[test]
+    fn non_finite_and_huge_dt_are_sanitized() {
+        let network = long_straight_network(1000.0);
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 10.0), 13.0));
+
+        manager.vehicles[0].update(f32::INFINITY, &manager.road_network);
+        assert!(is_finite(manager.vehicles[0].position));
+        assert!((manager.vehicles[0].position.z - 10.0).abs() < 1.0e-3);
+
+        manager.vehicles[0].update(1.0e30, &manager.road_network);
+        assert!(is_finite(manager.vehicles[0].position));
+        assert!(
+            manager.vehicles[0].position.z < 20.0,
+            "huge dt tunnelled to {}",
+            manager.vehicles[0].position.z
+        );
+
+        manager.update(f32::NAN, Vec3::new(0.0, 0.0, 50.0), Vec3::FORWARD);
+        assert!(manager.spawn_timer.is_finite());
+        assert!(manager.vehicles.iter().all(|v| is_finite(v.position)));
+    }
+
+    #[test]
+    fn nan_dt_does_not_poison_spawning() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        let player = Vec3::new(0.0, 0.0, 50.0);
+        for _ in 0..30 {
+            manager.update(DT, player, Vec3::FORWARD);
+        }
+        manager.update(f32::NAN, player, Vec3::FORWARD);
+        for _ in 0..120 {
+            manager.update(DT, player, Vec3::FORWARD);
+        }
+        assert!(manager.spawn_timer.is_finite());
+        assert!(manager.vehicle_count() > 0, "vehicles stopped spawning");
+        assert!(
+            manager.pedestrian_count() > 0,
+            "pedestrians stopped spawning"
+        );
+    }
+
+    #[test]
+    fn non_finite_geometry_does_not_panic() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::new(f32::NAN, 0.0, 0.0), false);
+        network.add_node(2, Vec3::ZERO, false);
+        network.add_lane(10, 1, 2, f32::NAN);
+        network.add_lane(11, 2, 1, -10.0);
+        assert!(network
+            .find_nearest_lane(Vec3::new(f32::NAN, 0.0, 0.0))
+            .is_none());
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::ZERO, 5.0));
+        manager.update(DT, Vec3::ZERO, Vec3::FORWARD);
+        assert!(manager
+            .vehicles
+            .iter()
+            .all(|v| is_finite(v.position) && v.speed.is_finite()));
+    }
+
+    #[test]
+    fn head_on_pedestrians_sidestep() {
+        let mut a = test_ped(1, Vec3::new(-5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0));
+        let mut b = test_ped(2, Vec3::new(5.0, 0.0, 0.0), Vec3::new(-5.0, 0.0, 0.0));
+        let mut min_distance = f32::MAX;
+        for _ in 0..600 {
+            let state = vec![(a.position, a.id), (b.position, b.id)];
+            a.step(DT, &state, 0, &[], None);
+            let state = vec![(a.position, a.id), (b.position, b.id)];
+            b.step(DT, &state, 1, &[], None);
+            min_distance = min_distance.min((a.position - b.position).length());
+        }
+        assert!(
+            min_distance > 0.3,
+            "head-on pedestrians passed through ({min_distance})"
+        );
+    }
+
+    #[test]
+    fn sidewalk_direction_fades_for_perpendicular_targets() {
+        let network = straight_network();
+        let position = Vec3::new(2.65, 0.0, 50.0);
+        let along = sidewalk_hint(&network, position, Vec3::new(2.65, 0.0, 100.0)).unwrap();
+        assert!(
+            along.direction.z > 0.9,
+            "along-lane pull {:?}",
+            along.direction
+        );
+        let across = sidewalk_hint(&network, position, Vec3::new(50.0, 0.0, 50.0)).unwrap();
+        assert!(
+            across.direction.length() < 0.1,
+            "perpendicular pull {:?}",
+            across.direction
+        );
+    }
+
+    #[test]
+    fn nan_nearest_lane_is_deterministic() {
+        for _ in 0..10 {
+            let network = straight_network();
+            assert!(network
+                .find_nearest_lane(Vec3::new(f32::NAN, 0.0, 0.0))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn spawn_annulus_is_checked_after_clamping() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_lane(10, 1, 2, 50.0);
+        let config = PopulationConfig {
+            spawn_inner_radius: 90.0,
+            spawn_outer_radius: 101.0,
+            despawn_radius: 200.0,
+            max_vehicles: 5,
+            max_pedestrians: 5,
+        };
+        let mut manager = PopulationManager::new(config, network);
+        // The player is 100 m past the lane end: the pre-clamp closest point is
+        // inside the annulus but the clamped spawn position is not.
+        manager.attempt_spawn(Vec3::new(0.0, 0.0, 200.0), Vec3::FORWARD);
+        assert_eq!(
+            manager.vehicle_count(),
+            0,
+            "spawned outside the annulus after clamping"
+        );
+    }
+
+    #[test]
+    fn spawn_ids_never_collide_with_seeded_entities() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        // Seed entities with the ids the allocator would hand out next.
+        manager
+            .vehicles
+            .push(test_vehicle(1000, 10, 2, Vec3::new(0.875, 0.0, 0.0), 0.0));
+        manager.pedestrians.push(test_ped(
+            1001,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 10.0),
+        ));
+
+        manager.attempt_spawn(Vec3::new(0.0, 0.0, 50.0), Vec3::FORWARD);
+
+        let mut ids: Vec<u64> = manager
+            .vehicles
+            .iter()
+            .map(|v| v.id)
+            .chain(manager.pedestrians.iter().map(|p| p.id))
+            .collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate entity ids");
+        assert!(manager.vehicles.iter().any(|v| v.id > 1001));
+    }
+
+    #[test]
+    fn wander_bearing_changes_between_arrivals() {
+        let position = Vec3::new(3.0, 0.0, 7.0);
+        let mut ped = test_ped(7, position, position);
+        ped.update(DT);
+        let first = (ped.wander_target - position).normalize();
+
+        let second_origin = ped.wander_target;
+        ped.position = second_origin;
+        ped.wander_target = second_origin;
+        ped.update(DT);
+        let second = (ped.wander_target - second_origin).normalize();
+
+        assert!(
+            first.dot(&second) < 0.999,
+            "wander bearing repeated ({first:?} then {second:?})"
+        );
+    }
+
+    #[test]
+    fn degenerate_lane_does_not_suppress_spawn() {
+        let mut network = RoadNetwork::new();
+        network.add_node(10, Vec3::new(0.0, 0.0, 72.5), false);
+        network.add_node(11, Vec3::new(30.0, 0.0, 0.0), false);
+        network.add_node(12, Vec3::new(30.0, 0.0, 200.0), false);
+        network.add_lane(5, 10, 10, 50.0); // zero length at the candidate point
+        network.add_lane(6, 11, 12, 50.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager.attempt_spawn(Vec3::ZERO, Vec3::FORWARD);
+        assert_eq!(manager.vehicle_count(), 1);
+        assert_eq!(manager.vehicles[0].current_lane_id, 6);
+    }
+
+    #[test]
+    fn readding_node_preserves_connected_lanes() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_node(3, Vec3::new(0.0, 0.0, 200.0), false);
+        network.add_lane(10, 1, 2, 50.0);
+        network.add_lane(11, 2, 3, 50.0);
+        assert!(network
+            .nodes
+            .get(&2)
+            .unwrap()
+            .connected_lane_ids
+            .contains(&11));
+
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        assert!(
+            network
+                .nodes
+                .get(&2)
+                .unwrap()
+                .connected_lane_ids
+                .contains(&11),
+            "re-adding a node wiped its lanes"
+        );
+        assert_eq!(choose_next_lane(&network, 10), Some(11));
+
+        // A lane added before its start node is still discoverable.
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(3, Vec3::new(0.0, 0.0, 200.0), false);
+        network.add_lane(10, 1, 2, 50.0);
+        network.add_lane(11, 2, 3, 50.0);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        assert_eq!(choose_next_lane(&network, 10), Some(11));
     }
 }
