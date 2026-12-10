@@ -48,6 +48,74 @@ fn safe_normalize(v: Vec3, fallback: Vec3) -> Vec3 {
     }
 }
 
+fn is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Returns a finite, unit-length rotation, falling back to identity so a
+/// numerically poisoned quaternion can never leak into a pose.
+fn sanitize_rotation(q: Quat) -> Quat {
+    if q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite() {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Shortest-arc rotation taking `from` to `to`.
+///
+/// The dot product is clamped before `acos`: rounding can push a normalized
+/// dot slightly outside `[-1, 1]`, and `acos` outside its domain is NaN.
+/// Returns `None` when the vectors already point the same way.
+fn rotation_between(from: Vec3, to: Vec3) -> Option<Quat> {
+    let dot = from.dot(&to).clamp(-1.0, 1.0);
+    let axis = from.cross(to);
+    let sin = axis.length();
+
+    if sin < 1e-9 {
+        if dot >= 0.0 {
+            return None;
+        }
+        // Exactly opposite: any 180° turn works, so pick a stable
+        // perpendicular axis instead of dividing by a vanishing sine.
+        let reference = if from.x.abs() < 0.9 {
+            Vec3::RIGHT
+        } else {
+            Vec3::UP
+        };
+        let axis = safe_normalize(from.cross(reference), Vec3::UP);
+        return Some(sanitize_rotation(Quat::from_axis_angle(
+            axis,
+            std::f32::consts::PI,
+        )));
+    }
+
+    Some(sanitize_rotation(Quat::from_axis_angle(
+        axis / sin,
+        dot.acos(),
+    )))
+}
+
+/// Replaces non-finite joints with a finite reconstruction so the solver can
+/// never hand NaN back to callers, even on pathological input.
+fn sanitize_joints(positions: &mut [Vec3], lengths: &[f32]) {
+    for i in 0..positions.len() {
+        if is_finite(positions[i]) {
+            continue;
+        }
+        positions[i] = if i == 0 {
+            Vec3::ZERO
+        } else {
+            let length = lengths
+                .get(i - 1)
+                .copied()
+                .filter(|l| l.is_finite())
+                .unwrap_or(0.0);
+            positions[i - 1] + Vec3::UP * length
+        };
+    }
+}
+
 /// Solves a two-bone chain so its end-effector reaches `target`.
 ///
 /// The interior angle at the middle joint comes from the law of cosines, so
@@ -105,7 +173,7 @@ pub fn solve_two_bone_ik(chain: &TwoBoneChain, target: Vec3) -> TwoBoneSolution 
 /// Returns identity when the target coincides with the bone position.
 pub fn aim_constraint(from: Vec3, to: Vec3, fallback_up: Vec3) -> Quat {
     let dir = safe_normalize(to - from, Vec3::FORWARD);
-    let forward = safe_normalize(Vec3::FORWARD, Vec3::FORWARD);
+    let forward = Vec3::FORWARD;
 
     if (dir - forward).length_squared() < 1e-8 {
         return Quat::IDENTITY;
@@ -116,10 +184,11 @@ pub fn aim_constraint(from: Vec3, to: Vec3, fallback_up: Vec3) -> Quat {
         return Quat::from_axis_angle(axis, std::f32::consts::PI);
     }
 
-    // Shortest-arc rotation from `forward` to `dir`.
-    let axis = forward.cross(dir);
-    let angle = forward.dot(&dir).acos().clamp(0.0, std::f32::consts::PI);
-    Quat::from_axis_angle(axis.normalize(), angle)
+    // Shortest-arc rotation from `forward` to `dir`. Clamp the dot product
+    // before `acos` so rounding can never push it outside the domain.
+    let dot = forward.dot(&dir).clamp(-1.0, 1.0);
+    let axis = safe_normalize(forward.cross(dir), fallback_up);
+    sanitize_rotation(Quat::from_axis_angle(axis, dot.acos()))
 }
 
 /// Iterative cyclic-coordinate-descent IK for chains longer than two bones.
@@ -135,11 +204,14 @@ pub fn solve_ccd_ik(
     iterations: usize,
     tolerance: f32,
 ) -> f32 {
+    if positions.is_empty() {
+        return f32::INFINITY;
+    }
     if positions.len() != lengths.len() + 1 {
         return (positions[positions.len() - 1] - target).length();
     }
 
-    let mut best_error = f32::INFINITY;
+    let mut best_error = (positions[positions.len() - 1] - target).length();
 
     for _ in 0..iterations {
         let mut error = (positions[positions.len() - 1] - target).length();
@@ -151,9 +223,15 @@ pub fn solve_ccd_ik(
         for i in (0..lengths.len()).rev() {
             let joint = positions[i];
             let end = positions[i + 1];
+            if !is_finite(joint) || !is_finite(end) {
+                continue;
+            }
+
             let to_target = target - joint;
             let to_end = end - joint;
 
+            // Degenerate segment: there is no direction to rotate, so keep
+            // the previous configuration instead of normalizing to NaN.
             if to_target.length_squared() < 1e-12 || to_end.length_squared() < 1e-12 {
                 continue;
             }
@@ -161,15 +239,10 @@ pub fn solve_ccd_ik(
             let to_target = to_target.normalize();
             let to_end = to_end.normalize();
 
-            let axis = to_end.cross(to_target);
-            let sin = axis.length();
-            if sin < 1e-9 {
+            let Some(rotation) = rotation_between(to_end, to_target) else {
                 continue;
-            }
-            let angle = to_end.dot(&to_target).acos().clamp(-1.0, 1.0);
-            let axis = axis / sin;
+            };
 
-            let rotation = Quat::from_axis_angle(axis, angle);
             // Rotate every joint downstream of `i`.
             for downstream in positions[(i + 1)..].iter_mut() {
                 let rel = *downstream - joint;
@@ -188,5 +261,138 @@ pub fn solve_ccd_ik(
         }
     }
 
-    best_error
+    sanitize_joints(positions, lengths);
+
+    let final_error = (positions[positions.len() - 1] - target).length();
+    if final_error.is_finite() {
+        best_error = best_error.min(final_error);
+    }
+    if best_error.is_finite() {
+        best_error
+    } else {
+        f32::INFINITY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_finite_joints(positions: &[Vec3]) {
+        for (i, p) in positions.iter().enumerate() {
+            assert!(
+                p.x.is_finite() && p.y.is_finite() && p.z.is_finite(),
+                "joint {i} became non-finite: {p:?}"
+            );
+        }
+    }
+
+    fn assert_segment_lengths(positions: &[Vec3], lengths: &[f32]) {
+        for (i, &length) in lengths.iter().enumerate() {
+            let d = (positions[i + 1] - positions[i]).length();
+            assert!(d.is_finite(), "segment {i} stretched to {d}");
+            assert!((d - length).abs() < 1e-3, "segment {i} stretched to {d}");
+        }
+    }
+
+    #[test]
+    fn ccd_ik_converges_for_three_bone_chain() {
+        // Regression: a normalized dot slightly above 1 used to make `acos`
+        // return NaN, poisoning every downstream joint.
+        let mut positions = vec![
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.0, 3.0, 0.0),
+        ];
+        let lengths = [1.0, 1.0, 1.0];
+        let target = Vec3::new(2.5, 1.0, 0.0);
+
+        let error = solve_ccd_ik(&mut positions, &lengths, target, 64, 1e-4);
+
+        assert!(error.is_finite(), "error became non-finite");
+        assert_finite_joints(&positions);
+        assert_segment_lengths(&positions, &lengths);
+        assert!(error < 0.5, "CCD should converge, got error {error}");
+    }
+
+    #[test]
+    fn ccd_ik_degenerate_inputs_stay_finite() {
+        // Zero-length segments cannot be normalized; the solver must keep the
+        // previous configuration rather than produce NaN.
+        let lengths = [0.0, 0.0, 0.0];
+        let mut positions = vec![Vec3::ZERO; 4];
+        let error = solve_ccd_ik(
+            &mut positions,
+            &lengths,
+            Vec3::new(1.0, -2.0, 3.0),
+            32,
+            1e-4,
+        );
+        assert!(error.is_finite());
+        assert_finite_joints(&positions);
+
+        // A zero-length middle segment with the target exactly on a joint.
+        let lengths = [1.0, 0.0, 1.0];
+        let mut positions = vec![
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ];
+        let error = solve_ccd_ik(&mut positions, &lengths, Vec3::ZERO, 32, 1e-4);
+        assert!(error.is_finite());
+        assert_finite_joints(&positions);
+
+        // Fully degenerate: every segment has zero length and the target sits
+        // on the chain root.
+        let mut positions = vec![Vec3::ZERO; 4];
+        let error = solve_ccd_ik(&mut positions, &[0.0; 3], Vec3::ZERO, 8, 0.0);
+        assert!(error == 0.0, "expected zero error, got {error}");
+        assert_finite_joints(&positions);
+    }
+
+    #[test]
+    fn ccd_ik_repeated_solves_are_stable() {
+        let lengths = [1.0, 1.0, 1.0];
+        let target = Vec3::new(2.0, 1.5, 0.5);
+        let rest = [
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.0, 3.0, 0.0),
+        ];
+
+        let mut first = rest.to_vec();
+        let first_error = solve_ccd_ik(&mut first, &lengths, target, 64, 1e-4);
+
+        // Solving again from the converged pose must not diverge or produce NaN.
+        let mut second = first.clone();
+        let second_error = solve_ccd_ik(&mut second, &lengths, target, 64, 1e-4);
+        assert!(first_error.is_finite() && second_error.is_finite());
+        assert!(
+            second_error <= first_error + 1e-3,
+            "repeated solve diverged: {first_error} -> {second_error}"
+        );
+        assert_finite_joints(&second);
+        assert_segment_lengths(&second, &lengths);
+
+        // Same input, same output: the solver is deterministic.
+        let mut again = rest.to_vec();
+        let again_error = solve_ccd_ik(&mut again, &lengths, target, 64, 1e-4);
+        assert!(again_error == first_error);
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn aim_constraint_stays_finite_for_degenerate_directions() {
+        let q = aim_constraint(Vec3::ZERO, Vec3::ZERO, Vec3::UP);
+        assert_eq!(q, Quat::IDENTITY);
+
+        let q = aim_constraint(Vec3::ZERO, Vec3::FORWARD * -3.0, Vec3::UP);
+        assert!(
+            q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite(),
+            "opposite aim produced a non-finite rotation: {q:?}"
+        );
+    }
 }
