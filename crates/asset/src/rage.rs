@@ -205,12 +205,16 @@ impl RageImage {
 
     /// Resolves a virtual pointer into a system-segment offset.
     ///
-    /// Accepts both 32-bit and 64-bit encodings of the pointer.
+    /// Accepts both 32-bit and 64-bit encodings of the pointer, but rejects
+    /// values whose upper 32 bits are set.
     pub fn system_ptr(&self, pointer: u64) -> Option<usize> {
         self.resolve(pointer, RAGE_SYSTEM_BASE)
     }
 
     /// Resolves a virtual pointer into a graphics-segment offset.
+    ///
+    /// Accepts both 32-bit and 64-bit encodings of the pointer, but rejects
+    /// values whose upper 32 bits are set.
     pub fn graphics_ptr(&self, pointer: u64) -> Option<usize> {
         self.resolve(pointer, RAGE_GRAPHICS_BASE)
     }
@@ -228,8 +232,13 @@ impl RageImage {
         if pointer == 0 {
             return None;
         }
-        // RAGE stores 64-bit pointers whose upper half is zero on x64.
-        let address = pointer & 0xFFFF_FFFF;
+        // RAGE stores 64-bit pointers whose upper half is zero on x64. A
+        // value with the upper half set is malformed: masking it would make
+        // it resolve to an unrelated address, so it is rejected instead.
+        if pointer >> 32 != 0 {
+            return None;
+        }
+        let address = pointer;
         if address < base {
             return None;
         }
@@ -592,6 +601,10 @@ fn decode_channels(flags: u32, packed: u64) -> Option<Vec<VertexChannel>> {
 }
 
 /// A decoded vertex in the engine-neutral layout.
+///
+/// Channel values are decoded bit-for-bit from the resource: non-finite floats
+/// (NaN / infinity) are preserved rather than sanitised, so callers must
+/// validate them before feeding a vertex into transforms or rendering.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RageVertex {
     /// Object-space position.
@@ -1974,10 +1987,12 @@ fn parse_lods(image: &RageImage, lod_array_offset: usize) -> Vec<Vec<RageGeometr
         if lod_ptr == 0 {
             break;
         }
-        let Some(lod_offset) = image.system_ptr(lod_ptr) else {
-            break;
-        };
-        lods.push(parse_lod_geometry(image, lod_offset, lod));
+        match image.system_ptr(lod_ptr) {
+            Some(lod_offset) => lods.push(parse_lod_geometry(image, lod_offset, lod)),
+            // The LOD index is this slot, so a bad pointer keeps an empty
+            // slot instead of shifting every later LOD down.
+            None => lods.push(Vec::new()),
+        }
     }
     lods
 }
@@ -2000,7 +2015,9 @@ fn parse_lod_geometry(image: &RageImage, lod_offset: usize, lod_index: usize) ->
             break;
         }
         let Some(geo_offset) = image.system_ptr(geo_ptr) else {
-            break;
+            // Each slot is independent: skipping a bad pointer keeps the
+            // later geometries, whose slot index is passed through.
+            continue;
         };
         if let Some(geometry) = parse_geometry(image, geo_offset, lod_index, geo) {
             out.push(geometry);
@@ -2222,6 +2239,9 @@ fn read_vertex_channel(
 }
 
 /// Reads and decodes vertices from a vertex buffer.
+///
+/// Values are decoded bit-for-bit: non-finite floats are preserved (see
+/// [`RageVertex`]), not sanitised.
 fn read_vertices(
     image: &RageImage,
     vertex_buffer_ptr: u64,
@@ -2767,6 +2787,24 @@ mod tests {
         assert_eq!(image.graphics_ptr(RAGE_GRAPHICS_BASE + 0x20), Some(0x20));
         assert_eq!(image.system_ptr(RAGE_SYSTEM_BASE + 0x10_0000), None);
         assert_eq!(image.system_ptr(0), None);
+    }
+
+    #[test]
+    fn pointers_with_non_zero_upper_bits_are_rejected() {
+        let image = synthetic_image(RAGE_PAGE_SIZE);
+        assert_eq!(image.system_ptr(RAGE_SYSTEM_BASE + 0x10), Some(0x10));
+        assert_eq!(image.graphics_ptr(RAGE_GRAPHICS_BASE + 0x20), Some(0x20));
+        // Masking the upper half would resolve these to the same offsets as
+        // the low halves; they are malformed pointers and must be rejected.
+        assert_eq!(
+            image.system_ptr(0x1_0000_0000 | (RAGE_SYSTEM_BASE + 0x10)),
+            None
+        );
+        assert_eq!(
+            image.graphics_ptr(0x1_0000_0000 | (RAGE_GRAPHICS_BASE + 0x20)),
+            None
+        );
+        assert_eq!(image.resolve_any(0xFFFF_FFFF_5000_0010), None);
     }
 
     #[test]
@@ -3462,6 +3500,113 @@ mod tests {
     }
 
     #[test]
+    fn channel_decoding_follows_the_declared_format_width() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x10, system_pointer(0x400));
+        let declaration = VertexDeclaration {
+            flags: 0,
+            stride: 24,
+            channels: vec![
+                // Short4 is eight bytes wide but carries four components.
+                VertexChannel {
+                    semantic: VertexSemantic::Normal,
+                    format: VertexFormat::Short4,
+                    offset: 0,
+                },
+                // Float4 is sixteen bytes wide: the weights must decode as
+                // floats, not as the first four raw bytes reinterpreted.
+                VertexChannel {
+                    semantic: VertexSemantic::BlendWeights,
+                    format: VertexFormat::Float4,
+                    offset: 8,
+                },
+            ],
+        };
+        // Vertex 0: shorts 1, 2, 3, 4 and weights 0.5, 0.25, 0.125, 0.125.
+        for (index, value) in [1i16, 2, 3, 4].iter().enumerate() {
+            let at = 0x400 + index * 2;
+            image.image[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, value) in [0.5f32, 0.25, 0.125, 0.125].iter().enumerate() {
+            put_f32(&mut image, 0x400 + 8 + index * 4, *value);
+        }
+        // Vertex 1: sentinels a cross-boundary read would pick up.
+        for (index, value) in [10i16, 20, 30, 40].iter().enumerate() {
+            let at = 0x400 + 24 + index * 2;
+            image.image[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, value) in [9.0f32, 8.0, 7.0, 6.0].iter().enumerate() {
+            put_f32(&mut image, 0x400 + 24 + 8 + index * 4, *value);
+        }
+
+        let vertices = read_vertices(&image, system_pointer(0x80), &declaration, 2);
+        assert_eq!(vertices.len(), 2);
+        assert_eq!(
+            vertices[0].normal,
+            Vec3::new(1.0, 2.0, 3.0),
+            "Short4 reads its own eight bytes"
+        );
+        assert_eq!(vertices[0].blend_weights, [0.5, 0.25, 0.125, 0.125]);
+        assert_eq!(vertices[1].normal, Vec3::new(10.0, 20.0, 30.0));
+    }
+
+    #[test]
+    fn non_finite_vertex_channels_are_preserved_for_the_caller() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut image, 0x80 + 0x10, system_pointer(0x400));
+        let declaration = VertexDeclaration {
+            flags: 0,
+            stride: 48,
+            channels: vec![
+                VertexChannel {
+                    semantic: VertexSemantic::Position,
+                    format: VertexFormat::Float3,
+                    offset: 0,
+                },
+                VertexChannel {
+                    semantic: VertexSemantic::Normal,
+                    format: VertexFormat::Float3,
+                    offset: 12,
+                },
+                VertexChannel {
+                    semantic: VertexSemantic::TexCoord0,
+                    format: VertexFormat::Float2,
+                    offset: 24,
+                },
+                VertexChannel {
+                    semantic: VertexSemantic::Tangent,
+                    format: VertexFormat::Float4,
+                    offset: 32,
+                },
+            ],
+        };
+        // NaN and infinite components must survive the reader unchanged: the
+        // assembly layer uses them to reject bad parts, so sanitising them
+        // here would hide the corruption.
+        put_f32(&mut image, 0x400, f32::NAN);
+        put_f32(&mut image, 0x404, 1.0);
+        put_f32(&mut image, 0x408, 2.0);
+        put_f32(&mut image, 0x40C, f32::INFINITY);
+        put_f32(&mut image, 0x410, 0.0);
+        put_f32(&mut image, 0x414, 1.0);
+        put_f32(&mut image, 0x418, 0.25);
+        put_f32(&mut image, 0x41C, 0.75);
+        put_f32(&mut image, 0x420, 1.0);
+        put_f32(&mut image, 0x424, 0.0);
+        put_f32(&mut image, 0x428, 0.0);
+        put_f32(&mut image, 0x42C, f32::NEG_INFINITY);
+
+        let vertices = read_vertices(&image, system_pointer(0x80), &declaration, 1);
+        assert_eq!(vertices.len(), 1);
+        let vertex = vertices[0];
+        assert!(vertex.position.x.is_nan());
+        assert_eq!(vertex.position.y, 1.0);
+        assert_eq!(vertex.normal.x, f32::INFINITY);
+        assert_eq!(vertex.uv0, Vec2::new(0.25, 0.75));
+        assert_eq!(vertex.tangent.w, f32::NEG_INFINITY);
+    }
+
+    #[test]
     fn huge_counts_reserve_only_what_the_buffer_holds() {
         let mut image = synthetic_image(RAGE_PAGE_SIZE);
         put_u64(&mut image, 0x80 + 0x18, system_pointer(0x100));
@@ -3702,6 +3847,54 @@ mod tests {
             vec![1, 2],
             "one bad pointer must not discard later entries"
         );
+    }
+
+    /// Lays out a minimal one-vertex geometry record.
+    fn put_geometry(
+        image: &mut RageImage,
+        geo: usize,
+        vb: usize,
+        ib: usize,
+        data: usize,
+        indices: usize,
+    ) {
+        put_u64(image, geo + 0x18, system_pointer(vb));
+        put_u64(image, geo + 0x38, system_pointer(ib));
+        put_u16(image, vb + 0x08, 60);
+        put_u64(image, vb + 0x10, graphics_pointer(data));
+        put_u32(image, vb + 0x18, 1);
+        put_u32(image, ib + 0x08, 3);
+        put_u64(image, ib + 0x10, graphics_pointer(indices));
+        for index in 0..3u16 {
+            put_u16(image, indices + index as usize * 2, index);
+        }
+    }
+
+    #[test]
+    fn lods_keep_their_slot_when_a_pointer_is_bad() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        // LOD array at 0x100 -> LOD pointer list at 0x200.
+        put_u64(&mut image, 0x100 + 0x10, system_pointer(0x200));
+        // Slot 0 is unresolvable, slot 1 is a valid LOD, slot 2 terminates.
+        put_u64(&mut image, 0x200, 0xDEAD_BEEF);
+        put_u64(&mut image, 0x208, system_pointer(0x300));
+        put_u64(&mut image, 0x210, 0);
+
+        // LOD 1: geometry list at 0x400; slot 0 is bad, slot 1 is a valid
+        // geometry, slot 2 terminates.
+        put_u64(&mut image, 0x300 + 0x10, system_pointer(0x400));
+        put_u64(&mut image, 0x400, 0xDEAD_BEEF);
+        put_u64(&mut image, 0x408, system_pointer(0x500));
+        put_u64(&mut image, 0x410, 0);
+        put_geometry(&mut image, 0x500, 0x600, 0x700, 0x800, 0x900);
+
+        let lods = parse_lods(&image, 0x100);
+        assert_eq!(lods.len(), 2, "a bad LOD pointer keeps its slot");
+        assert!(lods[0].is_empty());
+        assert_eq!(lods[1].len(), 1, "the geometry after a bad pointer is kept");
+        assert_eq!(lods[1][0].lod_index, 1);
+        assert_eq!(lods[1][0].geometry_index, 1);
+        assert_eq!(lods[1][0].vertices.len(), 1);
     }
 
     #[test]
