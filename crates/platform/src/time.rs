@@ -133,7 +133,9 @@ impl Stopwatch {
     ///
     /// While running, the interval and the new lap boundary come from the same
     /// clock reading, so consecutive laps do not lose time. On a stopped
-    /// stopwatch this is a pure read: the banked time is returned and kept.
+    /// stopwatch this is a pure read: the banked time is returned and kept. A
+    /// stopped `lap()` does not start a new lap, so do not sum it together with
+    /// laps taken after a later `start()`.
     pub fn lap(&mut self) -> Duration {
         match self.started_at {
             Some(started_at) => {

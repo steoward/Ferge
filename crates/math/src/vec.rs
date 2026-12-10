@@ -14,13 +14,21 @@ impl Vec2 {
     pub const ONE: Self = Self::new(1.0, 1.0);
 
     pub fn length(&self) -> f32 {
-        (self.x * self.x + self.y * self.y).sqrt()
+        (self.x as f64).hypot(self.y as f64) as f32
     }
 
+    /// Returns a unit vector in the same direction.
+    ///
+    /// Scale-safe: zero-length and non-finite vectors are returned unchanged.
     pub fn normalize(&self) -> Self {
-        let len = self.length();
+        let largest = self.x.abs().max(self.y.abs());
+        if largest == 0.0 || !largest.is_finite() {
+            return *self;
+        }
+        let scaled = *self / largest;
+        let len = scaled.length();
         if len > 0.0 {
-            *self / len
+            scaled * (1.0 / len)
         } else {
             *self
         }
@@ -86,17 +94,29 @@ impl Vec3 {
     }
 
     pub fn length(&self) -> f32 {
-        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+        (self.x as f64)
+            .hypot(self.y as f64)
+            .hypot(self.z as f64) as f32
     }
 
+    /// Squared length. Fast, but overflows to `inf` for very large vectors;
+    /// use [`Self::length`] when scale matters.
     pub fn length_squared(&self) -> f32 {
         self.x * self.x + self.y * self.y + self.z * self.z
     }
 
+    /// Returns a unit vector in the same direction.
+    ///
+    /// Scale-safe: zero-length and non-finite vectors are returned unchanged.
     pub fn normalize(&self) -> Self {
-        let len = self.length();
+        let largest = self.x.abs().max(self.y.abs()).max(self.z.abs());
+        if largest == 0.0 || !largest.is_finite() {
+            return *self;
+        }
+        let scaled = *self / largest;
+        let len = scaled.length();
         if len > 0.0 {
-            *self / len
+            scaled * (1.0 / len)
         } else {
             *self
         }
@@ -139,8 +159,9 @@ impl Vec3 {
     ///
     /// Returns [`Vec3::ZERO`] on total internal reflection, and also for
     /// degenerate input instead of inventing a ray: a zero-length incident or
-    /// normal, any non-finite component, or a `eta` that is not finite and
-    /// positive.
+    /// normal, any non-finite component, or an `eta` that is not finite and
+    /// positive. Debug builds assert that non-degenerate inputs are unit
+    /// length; release behaviour for non-unit inputs is unspecified.
     pub fn refract(&self, normal: &Self, eta: f32) -> Self {
         if !eta.is_finite() || eta <= 0.0 {
             return Self::ZERO;
@@ -153,13 +174,32 @@ impl Vec3 {
         {
             return Self::ZERO;
         }
-        let cos_i = self.dot(normal);
+        debug_assert!(
+            (self.length_squared() - 1.0).abs() < 1e-3,
+            "refract expects a unit incident vector, got {self:?}"
+        );
+        debug_assert!(
+            (normal.length_squared() - 1.0).abs() < 1e-3,
+            "refract expects a unit normal, got {normal:?}"
+        );
+
+        // Factored form in f64: η(I − N·cosᵢ) − N·√k. The textbook
+        // η·I − N(η·cosᵢ + √k) cancels catastrophically for large η, and f64
+        // keeps η² from overflowing.
+        let cos_i = self.dot(normal) as f64;
+        let eta = eta as f64;
         let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
         // A NaN discriminant counts as total internal reflection.
         if k.is_nan() || k < 0.0 {
             Self::ZERO
         } else {
-            *self * eta - *normal * (eta * cos_i + k.sqrt())
+            let root = k.sqrt();
+            let (nx, ny, nz) = (normal.x as f64, normal.y as f64, normal.z as f64);
+            Vec3::new(
+                (eta * (self.x as f64 - nx * cos_i) - nx * root) as f32,
+                (eta * (self.y as f64 - ny * cos_i) - ny * root) as f32,
+                (eta * (self.z as f64 - nz * cos_i) - nz * root) as f32,
+            )
         }
     }
 
@@ -503,6 +543,41 @@ mod tests {
 
         // Valid input still refracts.
         assert_close(Vec3::RIGHT.refract(&up, 1.0), Vec3::RIGHT);
+    }
+
+    #[test]
+    fn refract_straight_through_survives_huge_eta() {
+        // Regression (F7): the textbook form cancelled catastrophically here.
+        let incident = Vec3::new(0.0, -1.0, 0.0);
+        for eta in [1e9f32, 1e12, 1e18, 1e20, 3e38] {
+            assert_close(incident.refract(&Vec3::UP, eta), incident);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unit normal")]
+    fn refract_debug_asserts_unit_normal() {
+        let _ = Vec3::new(0.0, -1.0, 0.0).refract(&(Vec3::UP * 2.0), 0.5);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unit incident")]
+    fn refract_debug_asserts_unit_incident() {
+        let _ = Vec3::new(0.0, -2.0, 0.0).refract(&Vec3::UP, 0.5);
+    }
+
+    #[test]
+    fn normalize_and_length_are_scale_safe() {
+        assert_close(Vec3::new(1e30, 0.0, 0.0).normalize(), Vec3::RIGHT);
+        assert_close(Vec3::new(1e-30, 0.0, 0.0).normalize(), Vec3::RIGHT);
+        assert!((Vec3::new(1e30, 0.0, 0.0).length() / 1e30 - 1.0).abs() < 1e-5);
+        assert_eq!(Vec3::new(3.0, 4.0, 0.0).length(), 5.0);
+
+        assert_eq!(Vec2::new(1e30, 0.0).normalize(), Vec2::new(1.0, 0.0));
+        assert_eq!(Vec2::new(1e-30, 0.0).normalize(), Vec2::new(1.0, 0.0));
+        assert_eq!(Vec2::new(3.0, 4.0).length(), 5.0);
     }
 
     #[test]

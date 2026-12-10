@@ -178,7 +178,8 @@ impl FileSystem {
     /// hard links to the old file are broken, open handles keep reading the
     /// old file, and the old file's permissions/ACLs are not carried over. On
     /// Windows a read-only target makes the rename fail; on Unix it would be
-    /// replaced.
+    /// replaced. A process crash between temp creation and rename can orphan a
+    /// hidden `.ferge-tmp-*` file; nothing sweeps those automatically.
     ///
     /// The temporary file lives in the same directory as `path` (one volume),
     /// with a fixed-length unpredictable name created exclusively: it cannot
@@ -317,11 +318,16 @@ mod tests {
         FileSystem::write_string_atomic(&path, "second").unwrap();
         assert_eq!(FileSystem::read_to_string(&path).unwrap(), "second");
 
-        // No temporary files are left behind.
+        // No temporary files are left behind. Temp names are dot-hidden and
+        // have no extension, so match the prefix rather than ".tmp".
         let leftovers: Vec<PathBuf> = FileSystem::list_dir(&dir)
             .unwrap()
             .into_iter()
-            .filter(|entry| entry.extension().is_some_and(|ext| ext == "tmp"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".ferge-tmp-"))
+            })
             .collect();
         assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
 

@@ -234,8 +234,8 @@ impl EngineSettings {
     ///
     /// Missing entries keep their defaults. A value that fails to parse is
     /// ignored, so an earlier well-formed duplicate still applies; numeric
-    /// values are then clamped by [`Self::sanitized`]. A leading UTF-8 BOM is
-    /// stripped before the first section header.
+    /// values must be finite and are then clamped by [`Self::sanitized`]. A
+    /// UTF-8 BOM is stripped from the start of the file and from each line.
     pub fn from_ini(text: &str) -> Self {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut settings = EngineSettings::default();
@@ -243,6 +243,7 @@ impl EngineSettings {
 
         for raw_line in text.lines() {
             let line = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            let line = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
             if line.is_empty() {
                 continue;
             }
@@ -298,7 +299,7 @@ impl EngineSettings {
                     }
                 }
                 ("video", "render_scale") => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         settings.video.render_scale = v;
                     }
                 }
@@ -306,17 +307,17 @@ impl EngineSettings {
                     settings.video.taa = parse_bool(value).unwrap_or(settings.video.taa);
                 }
                 ("audio", "master_volume") => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         settings.audio.master_volume = v;
                     }
                 }
                 ("audio", "music_volume") => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         settings.audio.music_volume = v;
                     }
                 }
                 ("audio", "effects_volume") => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         settings.audio.effects_volume = v;
                     }
                 }
@@ -324,7 +325,7 @@ impl EngineSettings {
                     settings.audio.muted = parse_bool(value).unwrap_or(settings.audio.muted);
                 }
                 ("input", "mouse_sensitivity") => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         settings.input.mouse_sensitivity = v;
                     }
                 }
@@ -332,7 +333,7 @@ impl EngineSettings {
                     settings.input.invert_y = parse_bool(value).unwrap_or(settings.input.invert_y);
                 }
                 ("input", "gamepad_dead_zone") => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         settings.input.gamepad_dead_zone = v;
                     }
                 }
@@ -631,6 +632,36 @@ last_slot=0
         assert!(settings.video.taa);
         assert_eq!(settings.video.width, 1600);
         assert!(settings.audio.muted);
+    }
+
+    #[test]
+    fn non_finite_duplicates_keep_the_earlier_valid_value() {
+        let text = "\
+[audio]
+master_volume=0.42
+master_volume=NaN
+music_volume=0.3
+music_volume=inf
+[video]
+render_scale=0.5
+render_scale=1e999
+[input]
+mouse_sensitivity=2.0
+mouse_sensitivity=-inf
+";
+        let settings = EngineSettings::from_ini(text);
+        assert_eq!(settings.audio.master_volume, 0.42);
+        assert_eq!(settings.audio.music_volume, 0.3);
+        assert_eq!(settings.video.render_scale, 0.5);
+        assert_eq!(settings.input.mouse_sensitivity, 2.0);
+    }
+
+    #[test]
+    fn bom_after_a_leading_comment_is_stripped_per_line() {
+        let text = "; comment\n\u{feff}[audio]\nmuted=1\nmaster_volume=0.11\n";
+        let settings = EngineSettings::from_ini(text);
+        assert!(settings.audio.muted);
+        assert_eq!(settings.audio.master_volume, 0.11);
     }
 
     #[test]

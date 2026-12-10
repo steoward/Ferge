@@ -153,11 +153,12 @@ impl Mat4 {
     /// Inverts a general 4x4 matrix.
     ///
     /// Returns `None` for singular or near-singular matrices, for any
-    /// non-finite entry, and if the result would not be finite. Singularity is
-    /// judged relative to each row's magnitude (scaled partial pivoting), so a
-    /// matrix and its scalar multiple get the same verdict regardless of
-    /// scale. The elimination runs in `f64` to keep the error low for the long
-    /// transform chains skeletons and cameras build up.
+    /// non-finite entry, and if the result would not be finite. Rows and
+    /// columns are equilibrated before elimination, so the verdict does not
+    /// depend on row or column scaling (including translation columns) as long
+    /// as the inverse is representable in `f32`. The elimination runs in `f64`
+    /// to keep the error low for the long transform chains skeletons and
+    /// cameras build up.
     pub fn inverse(&self) -> Option<Self> {
         if self.m.iter().any(|value| !value.is_finite()) {
             return None;
@@ -170,43 +171,60 @@ impl Mat4 {
                 *value = self.m[col * 4 + row] as f64;
             }
         }
+
+        // Two-sided equilibration, two Sinkhorn passes. `self = R * a * C`
+        // with `R = diag(row_scale)` and `C = diag(col_scale)`; equilibrating
+        // both sides is what keeps a translation column (or any other
+        // one-sided scaling) from masquerading as singularity.
+        let mut row_scale = [1.0f64; 4];
+        let mut col_scale = [1.0f64; 4];
+        for _ in 0..2 {
+            for (row, scale) in row_scale.iter_mut().enumerate() {
+                let largest = a[row].iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+                if largest == 0.0 {
+                    return None;
+                }
+                for value in &mut a[row] {
+                    *value /= largest;
+                }
+                *scale *= largest;
+            }
+            for (col, scale) in col_scale.iter_mut().enumerate() {
+                let largest = a
+                    .iter()
+                    .fold(0.0f64, |acc, row| acc.max(row[col].abs()));
+                if largest == 0.0 {
+                    return None;
+                }
+                for row in &mut a {
+                    row[col] /= largest;
+                }
+                *scale *= largest;
+            }
+        }
+
         let mut inv = [[0.0f64; 4]; 4];
         for (i, row) in inv.iter_mut().enumerate() {
             row[i] = 1.0;
         }
 
-        // Row scales for scaled partial pivoting: pivots are compared against
-        // the largest entry of their own row, which makes both the pivot choice
-        // and the singularity test invariant under uniform scaling.
-        let mut row_scale = [0.0f64; 4];
-        for (row, values) in a.iter().enumerate() {
-            row_scale[row] = values.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
-        }
-        if row_scale.contains(&0.0) {
-            return None;
-        }
-
-        // A pivot this small relative to its row means the matrix is singular
-        // to working precision.
-        const RELATIVE_EPSILON: f64 = 1e-12;
+        // Entries of the equilibrated matrix are O(1), so an absolute pivot
+        // bound is a scale-invariant singularity test again.
+        const PIVOT_EPSILON: f64 = 1e-12;
 
         for col in 0..4 {
             let mut pivot = col;
-            let mut best = a[col][col].abs() / row_scale[col];
             for row in (col + 1)..4 {
-                let ratio = a[row][col].abs() / row_scale[row];
-                if ratio > best {
-                    best = ratio;
+                if a[row][col].abs() > a[pivot][col].abs() {
                     pivot = row;
                 }
             }
-            if best <= RELATIVE_EPSILON {
+            if a[pivot][col].abs() <= PIVOT_EPSILON {
                 return None;
             }
             if pivot != col {
                 a.swap(pivot, col);
                 inv.swap(pivot, col);
-                row_scale.swap(pivot, col);
             }
 
             let diag = a[col][col];
@@ -229,10 +247,11 @@ impl Mat4 {
             }
         }
 
+        // Undo the equilibration: A⁻¹ = C⁻¹ · Aeq⁻¹ · R⁻¹.
         let mut m = [0.0f32; 16];
         for row in 0..4 {
             for col in 0..4 {
-                let value = inv[row][col] as f32;
+                let value = (inv[row][col] / (col_scale[row] * row_scale[col])) as f32;
                 if !value.is_finite() {
                     return None;
                 }
@@ -485,6 +504,87 @@ mod tests {
         for scale in [1e-20f32, 1.0, 1e20] {
             let matrix = diagonal([scale, 0.0, scale, scale]);
             assert_eq!(matrix.inverse(), None, "scale {scale}");
+        }
+    }
+
+    /// `|A·B − I| / (|A|·|B| + 1)` in f64, the componentwise backward error.
+    fn componentwise_backward_error(a: Mat4, b: Mat4) -> f64 {
+        let mut worst = 0.0f64;
+        for row in 0..4 {
+            for col in 0..4 {
+                let mut product = 0.0f64;
+                let mut magnitude = 0.0f64;
+                for k in 0..4 {
+                    let av = a.m[k * 4 + row] as f64;
+                    let bv = b.m[col * 4 + k] as f64;
+                    product += av * bv;
+                    magnitude += av.abs() * bv.abs();
+                }
+                let expected = if row == col { 1.0 } else { 0.0 };
+                worst = worst.max((product - expected).abs() / (magnitude + 1.0));
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn inverse_handles_translation_and_column_scaling() {
+        // Regression (F3): a translation column inflates its row's scale, so
+        // row-only equilibration rejected perfectly representable inverses.
+        for translation in [1e3f32, 1e6, 1e9, 1e11, 1e13] {
+            for scale in [1e-6f32, 1e-3, 1.0, 1e6] {
+                let matrix =
+                    Mat4::translation(Vec3::splat(translation)).scale(Vec3::splat(scale));
+                let inverse = matrix.inverse().unwrap_or_else(|| {
+                    panic!("T={translation:e} S={scale:e} should be invertible")
+                });
+                assert!(
+                    componentwise_backward_error(matrix, inverse) < 1e-4,
+                    "T={translation:e} S={scale:e}"
+                );
+
+                // (T·S)⁻¹ = S⁻¹·T⁻¹: linear 1/S, translation −T/S.
+                assert!(
+                    (inverse.m[0] - 1.0 / scale).abs() <= (1.0 / scale).abs() * 1e-4,
+                    "T={translation:e} S={scale:e} linear {:e}",
+                    inverse.m[0]
+                );
+                let expected = -translation / scale;
+                assert!(
+                    (inverse.m[12] - expected).abs() <= expected.abs() * 1e-4 + 1e-3,
+                    "T={translation:e} S={scale:e} translation {:e} vs {expected:e}",
+                    inverse.m[12]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_accepts_column_scaled_random_matrices() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for sample in 0..120 {
+            let mut base = Mat4 { m: [0.0; 16] };
+            for value in &mut base.m {
+                *value = next_random(&mut state);
+            }
+            for row in 0..4 {
+                base.m[row * 4 + row] += 4.0;
+            }
+
+            let row_scale = 2f32.powi((sample % 5 - 2) * 20);
+            let col_scale = 2f32.powi((sample % 3 - 1) * 20);
+            let mut scaled = base;
+            for row in 0..4 {
+                for col in 0..4 {
+                    scaled.m[col * 4 + row] *= row_scale * col_scale;
+                }
+            }
+
+            let inverse = scaled.inverse().unwrap_or_else(|| {
+                panic!("sample {sample} (row {row_scale:e}, col {col_scale:e}) rejected")
+            });
+            let error = componentwise_backward_error(scaled, inverse);
+            assert!(error < 1e-5, "sample {sample}: backward error {error:e}");
         }
     }
 

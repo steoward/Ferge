@@ -42,11 +42,12 @@ impl Quat {
     ///
     /// Uses the same convention as `from_euler`: `roll` rotates about X,
     /// `pitch` about Y and `yaw` about Z, composed as `yaw * pitch * roll`.
-    /// `pitch` is always in `-π/2..=π/2`. At the poles (gimbal lock) `roll` is
-    /// reported as zero and the remaining twist is folded into `yaw`, so the
-    /// returned triple still reconstructs the original rotation. A zero or
-    /// non-finite quaternion has no rotation to report and yields
-    /// `(0.0, 0.0, 0.0)`.
+    /// `pitch` is always in `-π/2..=π/2` and `roll`/`yaw` are wrapped to
+    /// `[-π, π]`. At the exact poles (gimbal lock) the decomposition is not
+    /// unique: the twist is carried by `yaw` and `roll` may be arbitrary
+    /// (near a pole `roll` can be noisy), but the triple always reconstructs
+    /// the original rotation. A zero or non-finite quaternion has no rotation
+    /// to report and yields `(0.0, 0.0, 0.0)`.
     pub fn to_euler(&self) -> (f32, f32, f32) {
         if ![self.x, self.y, self.z, self.w]
             .iter()
@@ -75,11 +76,17 @@ impl Quat {
         let roll = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
         let delta = (2.0 * (w * z - x * y)).atan2(1.0 - 2.0 * (x * x + z * z));
         let phi = (sin_pitch * roll.sin()).atan2(roll.cos());
-        (roll, pitch, delta + phi)
+        // Keep yaw canonical even though delta + phi can exceed π.
+        let yaw = (delta + phi + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        (roll, pitch, yaw)
     }
 
     pub fn length(&self) -> f32 {
-        (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt()
+        (self.x as f64)
+            .hypot(self.y as f64)
+            .hypot(self.z as f64)
+            .hypot(self.w as f64) as f32
     }
 
     pub fn normalize(&self) -> Self {
@@ -415,6 +422,27 @@ mod tests {
     }
 
     #[test]
+    fn to_euler_angles_are_in_canonical_range() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+
+        for (roll, pitch, yaw) in [
+            (0.8, FRAC_PI_2, -0.5),
+            (2.0, FRAC_PI_2, 1.0),
+            (-2.0, -FRAC_PI_2, 1.3),
+            (PI + 0.1, 0.2, -PI + 0.2),
+            (7.0, -1.57, 6.0),
+            (-3.0, 0.4, 3.0),
+        ] {
+            let original = Quat::from_euler(roll, pitch, yaw);
+            let (r, p, y) = original.to_euler();
+            assert!((-PI..=PI).contains(&r), "roll {r} out of range");
+            assert!((-FRAC_PI_2..=FRAC_PI_2).contains(&p), "pitch {p} out of range");
+            assert!((-PI..=PI).contains(&y), "yaw {y} out of range");
+            assert_mat3_close(Quat::from_euler(r, p, y).to_mat3(), original.to_mat3());
+        }
+    }
+
+    #[test]
     fn normalize_handles_extreme_scales() {
         let reference = Quat::from_euler(0.3, 0.7, -1.1);
         for scale in [1e20f32, 1e30, 1e-20, 1e-30] {
@@ -425,6 +453,10 @@ mod tests {
                 "scale {scale}"
             );
         }
+
+        // `length` itself must not overflow for large quaternions.
+        let huge = reference * 1e20;
+        assert!((huge.length() / 1e20 - 1.0).abs() < 1e-5);
     }
 }
 

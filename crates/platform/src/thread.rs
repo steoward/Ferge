@@ -81,7 +81,7 @@ impl Drop for WorkerScope {
 }
 
 pub struct ThreadPool {
-    workers: Vec<std::thread::JoinHandle<()>>,
+    workers: Vec<(std::thread::ThreadId, std::thread::JoinHandle<()>)>,
     sender: Option<Sender<Job>>,
     worker_count: usize,
 }
@@ -133,6 +133,12 @@ pub struct JobHandle {
 }
 
 impl JobHandle {
+    /// Blocks until the job has finished, re-raising its panic in this thread.
+    ///
+    /// The panic payload is delivered to the first waiter to observe it; other
+    /// clones of the handle then return normally. Never call this from a pool
+    /// worker for a job queued to the same pool: the waiting worker may be the
+    /// only thread able to run it. Waiting on another pool's handle is fine.
     pub fn wait(&self) {
         self.done.wait();
     }
@@ -239,7 +245,7 @@ impl ThreadPool {
                     Err(_) => break,
                 }
             });
-            workers.push(handle);
+            workers.push((handle.thread().id(), handle));
         }
 
         Self {
@@ -316,10 +322,16 @@ impl ThreadPool {
             return;
         }
         // Fast path: already inside a parallel region or on a pool worker, run
-        // inline instead of queueing recursive helpers.
+        // inline instead of queueing recursive helpers. It keeps the same
+        // contract as the parallel path: every item runs, then the first panic
+        // is re-raised.
         let Some(_scope) = ParallelScope::enter() else {
+            let completion = Completion::new(count);
             for i in 0..count {
-                f(i);
+                run_item(&f, i, &completion);
+            }
+            if let Some(payload) = completion.take_panic() {
+                resume_unwind(payload);
             }
             return;
         };
@@ -368,8 +380,17 @@ impl Drop for ThreadPool {
         // Closing the queue lets workers drain the remaining jobs and exit;
         // joining makes "pool dropped" mean "all queued work finished".
         self.sender.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        let current = std::thread::current().id();
+        for (id, worker) in self.workers.drain(..) {
+            if id == current {
+                // The last reference was dropped on this worker itself (a job
+                // captured an `Arc<ThreadPool>`). Joining would deadlock;
+                // detaching is safe because the queue is already closed and
+                // this thread exits after the current job.
+                drop(worker);
+            } else {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -688,5 +709,69 @@ mod tests {
             });
         }
         assert_eq!(flag.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn dropping_the_last_pool_reference_on_a_worker_does_not_self_join() {
+        // Regression (F1): the job holds the last `Arc<ThreadPool>`, so `Drop`
+        // runs on the worker thread itself and must not join that thread.
+        let pool = Arc::new(ThreadPool::new(1));
+        let inner = Arc::clone(&pool);
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+
+        pool.submit(move || {
+            wait_for_release.recv().unwrap();
+            drop(inner); // last reference: ThreadPool::drop runs here
+            done.send(()).unwrap();
+        });
+        drop(pool);
+        release.send(()).unwrap();
+        finished
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("ThreadPool::drop self-joined its worker");
+    }
+
+    #[test]
+    fn nested_parallel_for_finishes_all_items_before_panicking() {
+        // Regression (F2): the inline fast path used to skip the remaining
+        // items when one panicked.
+        let pool = Arc::new(ThreadPool::new(2));
+        let inner = Arc::clone(&pool);
+        let ran = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&ran);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            pool.parallel_for(1, move |_| {
+                let counter = Arc::clone(&counter);
+                inner.parallel_for(10, move |i| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    if i == 3 {
+                        panic!("nested boom");
+                    }
+                });
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(ran.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn worker_fast_path_finishes_all_items_before_panicking() {
+        let pool = Arc::new(ThreadPool::new(1));
+        let inner = Arc::clone(&pool);
+        let ran = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&ran);
+        let handle = pool.submit(move || {
+            let counter = Arc::clone(&counter);
+            inner.parallel_for(10, move |i| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                if i == 3 {
+                    panic!("worker boom");
+                }
+            });
+        });
+        let result = catch_unwind(AssertUnwindSafe(|| handle.wait()));
+        assert!(result.is_err());
+        assert_eq!(ran.load(Ordering::Relaxed), 10);
     }
 }
