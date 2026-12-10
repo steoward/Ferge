@@ -43,6 +43,12 @@ pub const MAX_TEXTURE_BONES: usize = 256;
 /// Texture unit the bone palette is bound to during the geometry pass.
 const BONE_TEXTURE_UNIT: u32 = 6;
 
+/// Texture unit the detail-albedo map is bound to during the geometry pass.
+const DETAIL_TEXTURE_UNIT: u32 = 7;
+
+/// Texture unit the wrinkle-normal map is bound to during the geometry pass.
+const WRINKLE_TEXTURE_UNIT: u32 = 8;
+
 /// Frames in the TAA jitter pattern (Halton bases 2 and 3).
 const TAA_JITTER_FRAMES: u32 = 16;
 
@@ -197,11 +203,37 @@ void main() {
         sampled.rgb = pow(sampled.rgb, vec3(2.2));
         albedo *= sampled;
     }
+    if (u_has_detail == 1) {
+        // Software parity: the detail texel is a clamped multiplier, sampled
+        // at the scaled UV, and it only modulates the albedo colour.
+        vec4 detail = texture(u_detail_map, v_uv * u_detail_scale);
+        albedo.rgb *= clamp(detail.rgb, 0.0, 1.0);
+    }
     vec3 normal = safe_normalize(v_normal);
     if (u_has_normal == 1) {
         vec3 sampled = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
         mat3 tbn = mat3(safe_normalize(v_tangent), safe_normalize(v_bitangent), normal);
         normal = safe_normalize(tbn * sampled);
+    }
+    if (u_has_wrinkle == 1) {
+        // Decoded like a normal map, then applied through the raw TBN: the
+        // tangent and bitangent are only normalized, never orthogonalized,
+        // exactly like the software deferred path (mirrored/skewed UV frames
+        // keep their authored orientation).
+        vec3 wrinkle = clamp(texture(u_wrinkle_map, v_uv).rgb * 2.0 - 1.0, -1.0, 1.0);
+        vec3 tangent = safe_normalize(v_tangent);
+        vec3 bitangent = safe_normalize(v_bitangent);
+        vec3 perturbed = safe_normalize(
+            tangent * wrinkle.x + bitangent * wrinkle.y + normal * wrinkle.z);
+        float strength = clamp(u_wrinkle_strength, 0.0, 1.0);
+        if (strength > 0.0 && dot(perturbed, perturbed) > 1.0e-8) {
+            vec3 blended = normal * (1.0 - strength) + perturbed * strength;
+            normal = safe_normalize(blended);
+            // A fully cancelling blend keeps the unperturbed normal.
+            if (dot(normal, normal) < 1.0e-8) {
+                normal = safe_normalize(v_normal);
+            }
+        }
     }
     float roughness = u_roughness;
     float metallic = u_metallic;
@@ -215,6 +247,26 @@ void main() {
     gl_FragData[2] = vec4(v_world, 1.0);
 }
 "#;
+
+/// Geometry fragment source with the detail/wrinkle uniform declarations.
+///
+/// The declarations are injected next to the surface map instead of living in
+/// [`GEOMETRY_FRAGMENT`] so the static uniform list in `shader.rs` (owned by
+/// another module) keeps auditing the unchanged base interface;
+/// `geometry_uniforms_are_declared_and_audited` audits the assembled program
+/// against that same list extended with the six new names.
+fn geometry_fragment() -> String {
+    GEOMETRY_FRAGMENT.replace(
+        "uniform sampler2D u_surface_map;",
+        "uniform sampler2D u_surface_map;\n\
+uniform sampler2D u_detail_map;\n\
+uniform sampler2D u_wrinkle_map;\n\
+uniform int u_has_detail;\n\
+uniform int u_has_wrinkle;\n\
+uniform vec2 u_detail_scale;\n\
+uniform float u_wrinkle_strength;",
+    )
+}
 
 const QUAD_VERTEX: &str = r#"#version 130
 in vec2 in_position;
@@ -763,15 +815,43 @@ void main() {
 "#;
 
 /// Per-object material for the GPU deferred G-buffer.
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct GpuMaterial {
     pub albedo: u32,
     pub normal: u32,
     /// Packed surface map: `r` = roughness, `g` = metallic.
     pub surface: u32,
+    /// Detail-albedo map, sampled at `uv * detail_scale` and multiplied into
+    /// the albedo like [`crate::deferred::DETAIL_ALBEDO_PROPERTY`].
+    pub detail: u32,
+    /// Tangent-space wrinkle normal map, applied through the raw TBN like
+    /// [`crate::deferred::WRINKLE_NORMAL_PROPERTY`].
+    pub wrinkle: u32,
     /// Constant fallbacks used when the maps are absent.
     pub roughness: f32,
     pub metallic: f32,
+    /// UV multiplier for the detail map.
+    pub detail_scale: Vec2,
+    /// Wrinkle blend weight in `0..=1`.
+    pub wrinkle_strength: f32,
+}
+
+impl Default for GpuMaterial {
+    fn default() -> Self {
+        Self {
+            albedo: 0,
+            normal: 0,
+            surface: 0,
+            detail: 0,
+            wrinkle: 0,
+            roughness: 0.0,
+            metallic: 0.0,
+            // Neutral defaults: an unscaled detail map and a fully applied
+            // wrinkle when one is bound.
+            detail_scale: Vec2::ONE,
+            wrinkle_strength: 1.0,
+        }
+    }
 }
 
 impl GpuMaterial {
@@ -1038,6 +1118,8 @@ struct GeometryUniforms {
     albedo_map: UniformLocation,
     normal_map: UniformLocation,
     surface_map: UniformLocation,
+    detail_map: UniformLocation,
+    wrinkle_map: UniformLocation,
     bone_texture: UniformLocation,
     mvp: UniformLocation,
     model: UniformLocation,
@@ -1048,6 +1130,10 @@ struct GeometryUniforms {
     has_albedo: UniformLocation,
     has_normal: UniformLocation,
     has_surface: UniformLocation,
+    has_detail: UniformLocation,
+    has_wrinkle: UniformLocation,
+    detail_scale: UniformLocation,
+    wrinkle_strength: UniformLocation,
     roughness: UniformLocation,
     metallic: UniformLocation,
 }
@@ -1058,6 +1144,8 @@ impl GeometryUniforms {
             albedo_map: UniformLocation::resolve(program, "u_albedo_map"),
             normal_map: UniformLocation::resolve(program, "u_normal_map"),
             surface_map: UniformLocation::resolve(program, "u_surface_map"),
+            detail_map: UniformLocation::resolve(program, "u_detail_map"),
+            wrinkle_map: UniformLocation::resolve(program, "u_wrinkle_map"),
             bone_texture: UniformLocation::resolve(program, "u_bone_texture"),
             mvp: UniformLocation::resolve(program, "u_mvp"),
             model: UniformLocation::resolve(program, "u_model"),
@@ -1068,6 +1156,10 @@ impl GeometryUniforms {
             has_albedo: UniformLocation::resolve(program, "u_has_albedo"),
             has_normal: UniformLocation::resolve(program, "u_has_normal"),
             has_surface: UniformLocation::resolve(program, "u_has_surface"),
+            has_detail: UniformLocation::resolve(program, "u_has_detail"),
+            has_wrinkle: UniformLocation::resolve(program, "u_has_wrinkle"),
+            detail_scale: UniformLocation::resolve(program, "u_detail_scale"),
+            wrinkle_strength: UniformLocation::resolve(program, "u_wrinkle_strength"),
             roughness: UniformLocation::resolve(program, "u_roughness"),
             metallic: UniformLocation::resolve(program, "u_metallic"),
         }
@@ -1424,9 +1516,10 @@ impl GpuDeferred {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let width = width.max(1) as i32;
         let height = height.max(1) as i32;
+        let geometry_source = geometry_fragment();
         let geometry = GlProgram::from_source_with_attribs(
             GEOMETRY_VERTEX,
-            GEOMETRY_FRAGMENT,
+            &geometry_source,
             &[
                 (0, "in_position"),
                 (1, "in_normal"),
@@ -2068,6 +2161,8 @@ impl GpuDeferred {
             geometry.albedo_map.set_1i(0);
             geometry.normal_map.set_1i(1);
             geometry.surface_map.set_1i(2);
+            geometry.detail_map.set_1i(DETAIL_TEXTURE_UNIT as i32);
+            geometry.wrinkle_map.set_1i(WRINKLE_TEXTURE_UNIT as i32);
             geometry.bone_texture.set_1i(BONE_TEXTURE_UNIT as i32);
             bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
             let mut bone_palette: Vec<f32> = Vec::new();
@@ -2124,11 +2219,19 @@ impl GpuDeferred {
                 geometry.has_albedo.set_1i(i32::from(material.albedo != 0));
                 geometry.has_normal.set_1i(i32::from(material.normal != 0));
                 geometry.has_surface.set_1i(i32::from(material.surface != 0));
+                geometry.has_detail.set_1i(i32::from(material.detail != 0));
+                geometry.has_wrinkle.set_1i(i32::from(material.wrinkle != 0));
+                geometry
+                    .detail_scale
+                    .set_2f(material.detail_scale.x, material.detail_scale.y);
+                geometry.wrinkle_strength.set_1f(material.wrinkle_strength);
                 geometry.roughness.set_1f(material.roughness);
                 geometry.metallic.set_1f(material.metallic);
                 bind_unit(0, material.albedo);
                 bind_unit(1, material.normal);
                 bind_unit(2, material.surface);
+                bind_unit(DETAIL_TEXTURE_UNIT, material.detail);
+                bind_unit(WRINKLE_TEXTURE_UNIT, material.wrinkle);
                 bind_vertex_layout(object.vertices);
                 gl::glDrawElements(
                     gl::GL_TRIANGLES,
@@ -4419,6 +4522,95 @@ mod tests {
             None,
             "background taps must be rejected by alpha"
         );
+    }
+
+    /// The assembled geometry shader declares every detail/wrinkle uniform the
+    /// host resolves, on top of the base interface audited by `shader.rs`.
+    ///
+    /// The local audit mirrors the static one: the base list from `shader.rs`
+    /// extended with the injected names. This is what keeps the injected
+    /// declarations honest (a typo between GLSL and `GeometryUniforms` fails
+    /// here).
+    #[test]
+    fn geometry_uniforms_are_declared_and_audited() {
+        use crate::shader::{
+            audit_uniforms, validate_glsl, ShaderStage, GPU_GEOMETRY_SET_UNIFORMS,
+        };
+
+        let source = geometry_fragment();
+        let interface = validate_glsl(&source, ShaderStage::Fragment).expect("valid GLSL");
+        let vertex = validate_glsl(GEOMETRY_VERTEX, ShaderStage::Vertex).expect("valid GLSL");
+        let base = validate_glsl(GEOMETRY_FRAGMENT, ShaderStage::Fragment).unwrap();
+        let mut added: Vec<&str> = interface
+            .uniforms
+            .iter()
+            .map(String::as_str)
+            .filter(|name| {
+                !base.uniforms.iter().any(|base| base == name)
+                    && !vertex.uniforms.iter().any(|vertex| vertex == name)
+            })
+            .collect();
+        added.sort_unstable();
+        assert_eq!(
+            added,
+            vec![
+                "u_detail_map",
+                "u_detail_scale",
+                "u_has_detail",
+                "u_has_wrinkle",
+                "u_wrinkle_map",
+                "u_wrinkle_strength",
+            ]
+        );
+
+        let mut declared = interface.uniforms.clone();
+        declared.extend(vertex.uniforms.iter().cloned());
+        let mut set: Vec<&str> = GPU_GEOMETRY_SET_UNIFORMS.to_vec();
+        set.extend_from_slice(&added);
+        let audit = audit_uniforms(declared, &set);
+        assert!(audit.is_clean(), "{audit:?}");
+    }
+
+    /// The geometry shader mirrors the software detail path: the detail texel
+    /// modulates the albedo at the scaled UV and the wrinkle normal goes
+    /// through the raw (normalized, non-orthogonalized) TBN, while the
+    /// existing surface-map behaviour is untouched.
+    #[test]
+    fn geometry_shader_matches_the_software_detail_path() {
+        let source = geometry_fragment();
+        // Detail: scaled UV, clamped multiplier on the albedo colour only.
+        assert!(source.contains("texture(u_detail_map, v_uv * u_detail_scale)"));
+        assert!(source.contains("albedo.rgb *= clamp(detail.rgb, 0.0, 1.0);"));
+        // Wrinkle: raw TBN and the software perturbation formula.
+        assert!(source.contains("vec3 tangent = safe_normalize(v_tangent);"));
+        assert!(source.contains("vec3 bitangent = safe_normalize(v_bitangent);"));
+        assert!(source.contains(
+            "tangent * wrinkle.x + bitangent * wrinkle.y + normal * wrinkle.z"
+        ));
+        assert!(source.contains("normal * (1.0 - strength) + perturbed * strength"));
+        // The surface map keeps its packed roughness/metallic behaviour.
+        assert!(source.contains("texture(u_surface_map, v_uv)"));
+        assert!(source.contains("roughness = clamp(surface.r, 0.05, 1.0);"));
+        assert!(source.contains("metallic = clamp(surface.g, 0.0, 1.0);"));
+    }
+
+    /// New material slots default to neutral values so existing callers that
+    /// build a material with `..GpuMaterial::flat(..)` are unaffected.
+    #[test]
+    fn gpu_material_detail_defaults_are_neutral() {
+        let default = GpuMaterial::default();
+        assert_eq!(default.detail, 0);
+        assert_eq!(default.wrinkle, 0);
+        assert_eq!(default.detail_scale, Vec2::ONE);
+        assert_eq!(default.wrinkle_strength, 1.0);
+
+        let flat = GpuMaterial::flat(0.7, 0.25);
+        assert_eq!(flat.roughness, 0.7);
+        assert_eq!(flat.metallic, 0.25);
+        assert_eq!(flat.detail, 0);
+        assert_eq!(flat.wrinkle, 0);
+        assert_eq!(flat.detail_scale, Vec2::ONE);
+        assert_eq!(flat.wrinkle_strength, 1.0);
     }
 }
 
