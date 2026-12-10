@@ -59,21 +59,21 @@ impl RigidBody {
     }
 
     pub fn apply_force(&mut self, force: Vec3) {
-        if self.body_type != BodyType::Dynamic || self.is_sleeping {
+        if self.body_type != BodyType::Dynamic || self.is_sleeping || !self.inv_mass.is_finite() {
             return;
         }
         self.velocity += force * self.inv_mass;
     }
 
     pub fn apply_impulse(&mut self, impulse: Vec3) {
-        if self.body_type != BodyType::Dynamic || self.is_sleeping {
+        if self.body_type != BodyType::Dynamic || self.is_sleeping || !self.inv_mass.is_finite() {
             return;
         }
         self.velocity += impulse * self.inv_mass;
     }
 
     pub fn apply_torque(&mut self, torque: Vec3) {
-        if self.body_type != BodyType::Dynamic || self.is_sleeping {
+        if self.body_type != BodyType::Dynamic || self.is_sleeping || !self.inv_mass.is_finite() {
             return;
         }
         self.angular_velocity += torque * self.inv_mass;

@@ -48,10 +48,14 @@ pub struct Aabb {
 
 impl Aabb {
     /// Builds an AABB, normalising the inputs so `min` really is the minimum.
+    ///
+    /// NaN endpoints are propagated rather than silently discarded by
+    /// `f32::min`/`max`, so a NaN box stays rejectable by [`SpatialHash::insert`]
+    /// instead of becoming a finite phantom.
     pub fn new(a: Vec3, b: Vec3) -> Self {
         Self {
-            min: Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)),
-            max: Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)),
+            min: Vec3::new(axis_min(a.x, b.x), axis_min(a.y, b.y), axis_min(a.z, b.z)),
+            max: Vec3::new(axis_max(a.x, b.x), axis_max(a.y, b.y), axis_max(a.z, b.z)),
         }
     }
 
@@ -111,6 +115,22 @@ fn mark_seen(
     if *mark != generation {
         *mark = generation;
         found.push(id);
+    }
+}
+
+fn axis_min(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.min(b)
+    }
+}
+
+fn axis_max(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
     }
 }
 
@@ -178,7 +198,12 @@ impl SpatialHash {
         let max = self.cell_of(bounds.max);
 
         let span = |a: i64, b: i64| b as i128 - a as i128 + 1;
-        let cell_count = span(min.0, max.0) * span(min.1, max.1) * span(min.2, max.2);
+        // Saturating: spans can each reach 2^64 for extreme AABBs, and the
+        // plain i128 product overflows (panic in debug, wrap-to-0 in release
+        // which then enumerates i64::MIN..=i64::MAX).
+        let cell_count = span(min.0, max.0)
+            .saturating_mul(span(min.1, max.1))
+            .saturating_mul(span(min.2, max.2));
         if cell_count > MAX_CELLS_PER_BODY {
             self.large_bodies.insert(body_id, bounds);
             return;
@@ -279,6 +304,9 @@ impl SpatialHash {
                 mark_seen(&mut marks, generation, id, &mut found);
             }
         }
+        // HashMap order is not stable across instances; callers rely on the
+        // query result being reproducible.
+        found.sort_unstable();
         found
     }
 
@@ -324,7 +352,9 @@ impl SpatialHash {
             }
         }
 
-        // Oversized bodies are paired against every other body.
+        // Oversized bodies are paired against every body in the caller's
+        // `aabbs` map. That map is authoritative for the large-object path:
+        // unlike the cell path it may contain ids not inserted into the hash.
         for (&large_id, large) in &self.large_bodies {
             for (&other_id, other) in aabbs {
                 if large_id == other_id {
@@ -488,5 +518,72 @@ mod tests {
         assert_eq!(pairs, vec![(1, 2)]);
         assert_eq!(hash.stats().pairs_found, 1);
         assert_eq!(hash.stats().candidates_checked, 1);
+    }
+
+    /// V2-07: all-axis spans reach 2^64 each; the i128 product must saturate,
+    /// not overflow (debug panic / release wrap into a full-range loop).
+    #[test]
+    fn saturating_span_uses_large_path() {
+        let mut hash = SpatialHash::new(1.0);
+        hash.insert(1, Aabb::new(Vec3::splat(-1.0e30), Vec3::splat(1.0e30)));
+        assert_eq!(hash.body_count(), 1);
+        assert_eq!(hash.occupied_cell_count(), 0);
+        assert!(hash.query(Vec3::ZERO).contains(&1));
+
+        let mut aabbs = HashMap::new();
+        aabbs.insert(1, Aabb::new(Vec3::splat(-1.0e30), Vec3::splat(1.0e30)));
+        aabbs.insert(2, Aabb::new(Vec3::ZERO, Vec3::ONE));
+        hash.insert(2, aabbs[&2]);
+        assert_eq!(hash.candidate_pairs(&aabbs), vec![(1, 2)]);
+    }
+
+    /// V2-20: `query` used to return large bodies in HashMap iteration order.
+    #[test]
+    fn query_order_is_deterministic_for_large_bodies() {
+        let large = Aabb::new(Vec3::splat(-1.0e9), Vec3::splat(1.0e9));
+        let ids = [10u32, 20, 30, 40, 50];
+        let mut results = Vec::new();
+        for order in [
+            [10u32, 20, 30, 40, 50],
+            [50, 10, 40, 20, 30],
+            [30, 40, 50, 10, 20],
+        ] {
+            let mut hash = SpatialHash::new(1.0);
+            for id in order {
+                hash.insert(id, large);
+            }
+            results.push(hash.query(Vec3::ZERO));
+        }
+        for r in &results {
+            assert_eq!(r, &results[0]);
+        }
+        assert_eq!(results[0], ids);
+    }
+
+    /// V2-21: a NaN endpoint must not collapse into a finite phantom box.
+    #[test]
+    fn aabb_new_propagates_nan() {
+        let phantom = Aabb::new(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::ONE);
+        assert!(phantom.min.x.is_nan());
+        assert!(phantom.max.x.is_nan());
+
+        let mut hash = SpatialHash::new(1.0);
+        hash.insert(9, phantom);
+        assert_eq!(hash.body_count(), 0);
+        assert!(!hash.query(Vec3::new(1.0, 0.0, 0.0)).contains(&9));
+    }
+
+    /// V2-21: the large-object path deliberately treats the caller's map as
+    /// authoritative (documented contract), unlike the cell path.
+    #[test]
+    fn large_path_uses_caller_map() {
+        let mut hash = SpatialHash::new(1.0);
+        let huge = Aabb::new(Vec3::splat(-1.0e9), Vec3::splat(1.0e9));
+        hash.insert(1, huge);
+
+        let mut aabbs = HashMap::new();
+        aabbs.insert(1, huge);
+        aabbs.insert(4, Aabb::new(Vec3::ZERO, Vec3::ONE));
+        assert_eq!(hash.candidate_pairs(&aabbs), vec![(1, 4)]);
     }
 }

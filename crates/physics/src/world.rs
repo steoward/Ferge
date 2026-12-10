@@ -186,16 +186,7 @@ impl PhysicsWorld {
             1.0 / 60.0
         };
 
-        let mut sub_steps = ((dt / time_step).ceil() as usize).max(1);
-        // Adaptive substepping keeps per-substep displacement below the
-        // smallest collider extent, which prevents fast bodies from tunnelling
-        // through thin geometry without a full CCD implementation.
-        if let Some(min_extent) = self.min_collider_extent() {
-            let displacement = self.max_dynamic_speed() * dt;
-            let needed = (displacement / min_extent).ceil() as usize;
-            sub_steps = sub_steps.max(needed).max(1);
-        }
-        let sub_steps = sub_steps.min(MAX_SUBSTEPS);
+        let sub_steps = self.substep_count(dt, time_step);
         let sub_dt = dt / sub_steps as f32;
 
         for _ in 0..sub_steps {
@@ -204,6 +195,10 @@ impl PhysicsWorld {
             self.narrow_phase();
             self.resolve_contacts();
         }
+
+        // One physical touch can be seen by every substep; report it once,
+        // keeping the deepest contact.
+        self.dedup_collision_events();
 
         for event in &self.collision_events {
             for callback in &self.collision_callbacks {
@@ -215,32 +210,106 @@ impl PhysicsWorld {
         self.collision_events.clear();
     }
 
-    /// Smallest positive collider extent in the world, used to bound
-    /// per-substep displacement.
-    fn min_collider_extent(&self) -> Option<f32> {
-        let mut smallest: Option<f32> = None;
-        for body in self.bodies.iter() {
-            let extent = match body.collider_shape.as_ref() {
-                Some(ColliderShape::Sphere(radius)) => radius.abs(),
-                Some(ColliderShape::Box(half)) => {
-                    half.x.abs().min(half.y.abs()).min(half.z.abs())
-                }
-                Some(ColliderShape::Capsule(radius, _)) => radius.abs(),
-                _ => continue,
-            };
-            if extent > 0.0 && extent.is_finite() {
-                smallest = Some(smallest.map_or(extent, |s: f32| s.min(extent)));
-            }
+    /// Number of substeps for this frame, including the anti-tunnelling
+    /// adaptive count and the `MAX_SUBSTEPS` safety cap.
+    fn substep_count(&self, dt: f32, time_step: f32) -> usize {
+        let mut sub_steps = ((dt / time_step).ceil() as usize).max(1);
+        // Adaptive substepping keeps per-substep displacement below the
+        // smallest collider extent each fast body can actually reach, which
+        // prevents tunnelling through thin geometry without a full CCD
+        // implementation.
+        if let Some(needed) = self.needed_substeps(dt, sub_steps) {
+            sub_steps = sub_steps.max(needed).max(1);
         }
-        smallest
+        // The cap is a frame-safety limit, not a guarantee: above roughly
+        // `MAX_SUBSTEPS * min_extent / dt` (e.g. ~20 km/s against a 0.05 m
+        // wall) a body can still tunnel.
+        sub_steps.min(MAX_SUBSTEPS)
     }
 
-    fn max_dynamic_speed(&self) -> f32 {
-        self.bodies
+    /// Substep count required so no moving body travels further than the
+    /// smallest collider extent it can reach this frame.
+    ///
+    /// Only colliders intersecting a mover's swept AABB are considered, so a
+    /// decorative 1 mm sphere on the other side of the map cannot force the
+    /// whole world into hundreds of substeps. The global minimum extent is
+    /// used as a cheap pre-filter so ordinary scenes stay O(n).
+    fn needed_substeps(&self, dt: f32, base: usize) -> Option<usize> {
+        let global_min = self
+            .bodies
             .iter()
-            .filter(|b| b.body_type == BodyType::Dynamic && !b.is_sleeping)
-            .map(|b| b.velocity.length())
-            .fold(0.0f32, f32::max)
+            .filter_map(|b| collider_extent(b.collider_shape.as_ref()))
+            .filter(|e| e.is_finite() && *e > 0.0)
+            .fold(None, |acc: Option<f32>, e| Some(acc.map_or(e, |a| a.min(e))));
+
+        let mut needed: Option<usize> = None;
+        for mover in self.bodies.iter() {
+            if mover.body_type != BodyType::Dynamic || mover.is_sleeping {
+                continue;
+            }
+            let speed = mover.velocity.length();
+            if !speed.is_finite() || speed <= 0.0 {
+                continue;
+            }
+            // Cannot beat the current requirement even against the globally
+            // smallest collider: skip the swept scan.
+            if let Some(global_min) = global_min {
+                if speed * dt / global_min <= base as f32 {
+                    continue;
+                }
+            }
+            let Some((mover_min, mover_max)) = mover.get_aabb() else {
+                continue;
+            };
+            let displacement = mover.velocity * dt;
+            let swept_min = Vec3::new(
+                mover_min.x.min(mover_min.x + displacement.x),
+                mover_min.y.min(mover_min.y + displacement.y),
+                mover_min.z.min(mover_min.z + displacement.z),
+            );
+            let swept_max = Vec3::new(
+                mover_max.x.max(mover_max.x + displacement.x),
+                mover_max.y.max(mover_max.y + displacement.y),
+                mover_max.z.max(mover_max.z + displacement.z),
+            );
+            let mover_extent = collider_extent(mover.collider_shape.as_ref());
+
+            let mut smallest: Option<f32> = None;
+            for other in self.bodies.iter() {
+                if other.id == mover.id {
+                    continue;
+                }
+                let Some((other_min, other_max)) = other.get_aabb() else {
+                    continue;
+                };
+                if swept_max.x < other_min.x
+                    || swept_min.x > other_max.x
+                    || swept_max.y < other_min.y
+                    || swept_min.y > other_max.y
+                    || swept_max.z < other_min.z
+                    || swept_min.z > other_max.z
+                {
+                    continue;
+                }
+                let Some(other_extent) = collider_extent(other.collider_shape.as_ref()) else {
+                    continue;
+                };
+                if !other_extent.is_finite() || other_extent <= 0.0 {
+                    continue;
+                }
+                // Interaction width is the thinner of the two shapes.
+                let width = mover_extent
+                    .map(|e| e.min(other_extent))
+                    .unwrap_or(other_extent);
+                smallest = Some(smallest.map_or(width, |s: f32| s.min(width)));
+            }
+
+            if let Some(smallest) = smallest {
+                let steps = (speed * dt / smallest).ceil() as usize;
+                needed = Some(needed.map_or(steps, |n| n.max(steps)));
+            }
+        }
+        needed
     }
 
     fn integrate(&mut self, dt: f32) {
@@ -274,7 +343,23 @@ impl PhysicsWorld {
         }
         let mut pairs = self.broadphase.candidate_pairs(&aabbs);
         for plane_id in planes {
+            let Some(plane) = self.bodies.get(plane_id) else {
+                continue;
+            };
+            let Some(ColliderShape::Plane(normal, distance)) = plane.collider_shape.as_ref()
+            else {
+                continue;
+            };
             for &other in aabbs.keys() {
+                let Some(shape) = self.bodies.get(other) else {
+                    continue;
+                };
+                // Same support-radius / signed-distance test the narrowphase
+                // will run, applied inline: a plane far from every body no
+                // longer pays sort/narrowphase/event cost for each of them.
+                if plane_contact(plane, *normal, *distance, shape).is_none() {
+                    continue;
+                }
                 let (lo, hi) = if plane_id < other {
                     (plane_id, other)
                 } else {
@@ -290,6 +375,7 @@ impl PhysicsWorld {
 
     fn narrow_phase(&mut self) {
         let pairs = std::mem::take(&mut self.candidate_pairs);
+        let first_new_contact = self.contacts.len();
         for (id_a, id_b) in pairs {
             let (Some(body_a), Some(body_b)) = (self.bodies.get(id_a), self.bodies.get(id_b))
             else {
@@ -309,6 +395,50 @@ impl PhysicsWorld {
                 self.contacts.push(contact);
             }
         }
+        self.wake_impacted_sleepers(first_new_contact);
+    }
+
+    /// Wakes sleeping bodies hit by an awake mover so impacts propagate
+    /// through sleeping islands instead of treating them as immovable walls.
+    fn wake_impacted_sleepers(&mut self, first_contact: usize) {
+        let mut wake: Vec<u32> = Vec::new();
+        for contact in &self.contacts[first_contact..] {
+            let (Some(a), Some(b)) =
+                (self.bodies.get(contact.body_a), self.bodies.get(contact.body_b))
+            else {
+                continue;
+            };
+            let closing = (a.velocity - b.velocity).dot(&contact.normal);
+            let impactful = closing < -0.01 || contact.penetration > 0.05;
+            if !impactful {
+                continue;
+            }
+            // A static body never wakes anything; a mover does.
+            if a.is_sleeping && !b.is_sleeping && b.body_type != BodyType::Static {
+                wake.push(a.id);
+            }
+            if b.is_sleeping && !a.is_sleeping && a.body_type != BodyType::Static {
+                wake.push(b.id);
+            }
+        }
+        wake.sort_unstable();
+        wake.dedup();
+        for id in wake {
+            if let Some(body) = self.bodies.get_mut(id) {
+                body.wake_up();
+            }
+        }
+    }
+
+    /// Keeps only the deepest contact per body pair across substeps.
+    fn dedup_collision_events(&mut self) {
+        self.collision_events.sort_by(|a, b| {
+            (a.body_a, a.body_b)
+                .cmp(&(b.body_a, b.body_b))
+                .then_with(|| b.contact.penetration.total_cmp(&a.contact.penetration))
+        });
+        self.collision_events
+            .dedup_by(|a, b| a.body_a == b.body_a && a.body_b == b.body_b);
     }
 
     fn resolve_contacts(&mut self) {
@@ -381,8 +511,7 @@ impl PhysicsWorld {
     }
 
     fn solve_position_contact(&mut self, index: usize) {
-        let contact = self.contacts[index].clone();
-        let (body_a, body_b) = (contact.body_a, contact.body_b);
+        let (body_a, body_b) = (self.contacts[index].body_a, self.contacts[index].body_b);
 
         let (inv_a, inv_b) = match (self.bodies.get(body_a), self.bodies.get(body_b)) {
             (Some(a), Some(b)) => (effective_inv_mass(a), effective_inv_mass(b)),
@@ -392,6 +521,17 @@ impl PhysicsWorld {
         if inv_sum <= 0.0 {
             return;
         }
+
+        // Recompute the contact from the bodies' current positions: applying
+        // the stale penetration on every iteration made the total correction
+        // linear in the iteration count and ejected bodies past the surface.
+        let contact = match (self.bodies.get(body_a), self.bodies.get(body_b)) {
+            (Some(a), Some(b)) => collide_bodies(a, b),
+            _ => None,
+        };
+        let Some(contact) = contact else {
+            return;
+        };
 
         // Positional correction is applied even when the bodies are already
         // separating: a spawned overlap must still be pushed apart.
@@ -422,12 +562,28 @@ impl PhysicsWorld {
 }
 
 /// Inverse mass the solver may actually use: kinematic/static and sleeping
-/// bodies are immovable regardless of their raw `inv_mass` field.
+/// bodies are immovable regardless of their raw `inv_mass` field, and a
+/// non-finite or negative field (it is public) is treated as immovable too so
+/// it cannot poison the solver.
 fn effective_inv_mass(body: &RigidBody) -> f32 {
-    if body.body_type == BodyType::Dynamic && !body.is_sleeping {
+    if body.body_type == BodyType::Dynamic
+        && !body.is_sleeping
+        && body.inv_mass.is_finite()
+        && body.inv_mass > 0.0
+    {
         body.inv_mass
     } else {
         0.0
+    }
+}
+
+/// Smallest half-extent of a collider shape, used to bound substep travel.
+fn collider_extent(shape: Option<&ColliderShape>) -> Option<f32> {
+    match shape? {
+        ColliderShape::Sphere(radius) => Some(radius.abs()),
+        ColliderShape::Box(half) => Some(half.x.abs().min(half.y.abs()).min(half.z.abs())),
+        ColliderShape::Capsule(radius, _) => Some(radius.abs()),
+        ColliderShape::Plane(..) => None,
     }
 }
 
@@ -1000,5 +1156,210 @@ mod tests {
         world.config.max_bodies = 1;
         world.create_body(BodyType::Dynamic);
         world.create_body(BodyType::Dynamic);
+    }
+
+    /// V2-08: planes must only be paired with bodies they can actually touch.
+    #[test]
+    fn plane_broadphase_only_pairs_touching_bodies() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+
+        let far = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(far).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 100.0, 0.0);
+        }
+        let near = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(near).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 0.5, 0.0);
+        }
+
+        world.broad_phase();
+        assert_eq!(world.candidate_pairs, vec![(plane, near)]);
+
+        // A large crowd of far bodies produces no plane pairs at all.
+        for i in 0..100 {
+            let id = world.create_body(BodyType::Dynamic);
+            let body = world.get_body_mut(id).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(0.5));
+            body.position = Vec3::new(500.0 + i as f32 * 10.0, 100.0, 500.0);
+        }
+        world.broad_phase();
+        assert!(
+            world
+                .candidate_pairs
+                .iter()
+                .filter(|&&(a, b)| a == plane || b == plane)
+                .all(|&pair| pair == (plane, near)),
+            "unexpected plane pairs: {:?}",
+            world.candidate_pairs
+        );
+        assert!(far != near);
+    }
+
+    /// V2-09: repeated position iterations used to re-apply the stale
+    /// penetration and eject the body. They must converge instead.
+    #[test]
+    fn position_iterations_converge_without_overshoot() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        world.config.position_iterations = 20;
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 0.1, 0.0);
+            body.sleep_threshold = 0.0;
+            body.gravity_scale = 0.0;
+        }
+
+        world.step(1.0 / 60.0);
+        let y = world.get_body(sphere).unwrap().position.y;
+        assert!(y > 0.9, "did not converge: y = {y}");
+        assert!(y < 1.1, "overshot past the surface: y = {y}");
+    }
+
+    /// V2-10: a distant tiny collider used to force hundreds of substeps.
+    #[test]
+    fn distant_tiny_collider_does_not_force_substeps() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let mover = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(mover).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(0.5));
+            body.velocity = Vec3::new(10.0, 0.0, 0.0);
+        }
+        let tiny = world.create_body(BodyType::Static);
+        {
+            let body = world.get_body_mut(tiny).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(0.001));
+            body.position = Vec3::new(10_000.0, 10_000.0, 0.0);
+        }
+
+        assert_eq!(world.substep_count(1.0 / 60.0, 1.0 / 60.0), 1);
+    }
+
+    /// V2-10: thin geometry actually in a fast body's path still forces
+    /// substeps, and the safety cap bounds pathological speeds.
+    #[test]
+    fn thin_geometry_in_path_forces_substeps() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let mover = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(mover).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(0.1));
+            body.velocity = Vec3::new(10.0, 0.0, 0.0);
+        }
+        let wall = world.create_body(BodyType::Static);
+        {
+            let body = world.get_body_mut(wall).unwrap();
+            body.collider_shape = Some(ColliderShape::Box(Vec3::new(0.05, 5.0, 5.0)));
+            body.position = Vec3::new(0.1, 0.0, 0.0);
+        }
+        assert!(world.substep_count(1.0 / 60.0, 1.0 / 60.0) >= 4);
+
+        world.get_body_mut(mover).unwrap().velocity = Vec3::new(1.0e30, 0.0, 0.0);
+        assert_eq!(
+            world.substep_count(1.0 / 60.0, 1.0 / 60.0),
+            MAX_SUBSTEPS
+        );
+    }
+
+    /// V2-11: one corner touch across substeps must report one event per pair.
+    #[test]
+    fn collision_events_are_deduplicated_across_substeps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        world.add_collision_callback(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        for normal in [Vec3::UP, Vec3::RIGHT] {
+            let plane = world.create_body(BodyType::Static);
+            world.get_body_mut(plane).unwrap().collider_shape =
+                Some(ColliderShape::Plane(normal, 0.0));
+        }
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            // Deeply embedded so every substep sees both plane contacts.
+            body.position = Vec3::new(-10.0, -10.0, 0.0);
+            body.sleep_threshold = 0.0;
+            body.gravity_scale = 0.0;
+        }
+
+        // 8 base substeps; before dedup this produced one event per pair per
+        // substep (up to 16).
+        world.step(8.0 / 60.0);
+        let count = hits.load(Ordering::Relaxed);
+        assert!(count > 0, "no events at all");
+        assert!(count <= 2, "events multiplied by substeps: {count}");
+    }
+
+    /// V2-12: a sleeping body must wake when an awake body hits it.
+    #[test]
+    fn sleeping_body_wakes_on_impact() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let sleeper = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sleeper).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.is_sleeping = true;
+            body.velocity = Vec3::ZERO;
+        }
+        let attacker = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(attacker).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(-3.0, 0.0, 0.0);
+            body.velocity = Vec3::new(10.0, 0.0, 0.0);
+            body.gravity_scale = 0.0;
+        }
+
+        for _ in 0..60 {
+            world.step(1.0 / 60.0);
+        }
+        let sleeper = world.get_body(sleeper).unwrap();
+        assert!(!sleeper.is_sleeping, "sleeper never woke");
+        assert!(
+            sleeper.position.x > 0.5,
+            "sleeper was an immovable wall: x = {}",
+            sleeper.position.x
+        );
+    }
+
+    /// V2-18: a NaN `inv_mass` (public field) must not poison the solver.
+    #[test]
+    fn nan_inv_mass_does_not_poison_velocity() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 0.5, 0.0);
+            body.velocity = Vec3::new(0.0, -1.0, 0.0);
+            body.inv_mass = f32::NAN;
+        }
+
+        world.step(1.0 / 60.0);
+        let velocity = world.get_body(sphere).unwrap().velocity;
+        assert!(
+            velocity.x.is_finite() && velocity.y.is_finite() && velocity.z.is_finite(),
+            "velocity poisoned: {velocity:?}"
+        );
     }
 }
