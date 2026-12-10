@@ -117,7 +117,14 @@ pub fn plan_packets(
 
     let bytes = packets
         .iter()
-        .map(|p| p.to_bytes().map_or(0, |bytes| bytes.len()))
+        .map(|p| {
+            let encoded = p.to_bytes();
+            debug_assert!(
+                encoded.is_ok(),
+                "the planner must only emit encodable deltas"
+            );
+            encoded.map_or(0, |bytes| bytes.len())
+        })
         .sum();
     PacketPlan {
         entities_sent: full.added.len() + full.updated.len(),

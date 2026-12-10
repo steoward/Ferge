@@ -40,6 +40,8 @@ const FAST_RETRANSMIT_THRESHOLD: u32 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
     PayloadTooLarge { size: usize, max: usize },
+    /// An empty payload can never be delivered as reliable data.
+    EmptyPayload,
     /// The send queue is at its configured datagram or byte bound.
     QueueFull { queued: usize, max: usize },
     /// Unacknowledged data outlived the configured pending lifetime.
@@ -55,6 +57,9 @@ impl fmt::Display for TransportError {
         match self {
             TransportError::PayloadTooLarge { size, max } => {
                 write!(f, "payload of {size} bytes exceeds the {max}-byte datagram budget")
+            }
+            TransportError::EmptyPayload => {
+                f.write_str("empty payloads cannot be sent as reliable data")
             }
             TransportError::QueueFull { queued, max } => {
                 write!(f, "send queue holds {queued} (limit {max}): apply backpressure")
@@ -210,16 +215,34 @@ impl ReliableChannel {
     /// Builds a channel, clamping degenerate configuration to values that can
     /// still make progress.
     pub fn new(mut config: ReliableChannelConfig) -> Self {
+        let defaults = ReliableChannelConfig::default();
         config.receive_window = config.receive_window.max(1);
         config.max_outgoing_per_poll = config.max_outgoing_per_poll.max(1);
         config.max_queued_datagrams = config.max_queued_datagrams.max(1);
         config.max_pending_datagrams = config.max_pending_datagrams.max(1);
         config.max_delivered = config.max_delivered.max(1);
         config.max_datagrams_per_receive = config.max_datagrams_per_receive.max(1);
+        config.max_payload = config.max_payload.max(1);
+        config.max_queued_bytes = config.max_queued_bytes.max(1);
+        config.max_pending_bytes = config.max_pending_bytes.max(1);
         // A NaN or non-positive lifetime would never expire or expire
         // instantly; fall back to the documented default.
         if !config.max_pending_lifetime.is_finite() || config.max_pending_lifetime <= 0.0 {
-            config.max_pending_lifetime = ReliableChannelConfig::default().max_pending_lifetime;
+            config.max_pending_lifetime = defaults.max_pending_lifetime;
+        }
+        // RTO bounds must be finite, positive, and ordered: `f64::clamp`
+        // panics when min > max after the first RTT sample.
+        if !config.rto_base.is_finite() || config.rto_base <= 0.0 {
+            config.rto_base = defaults.rto_base;
+        }
+        if !config.rto_min.is_finite() || config.rto_min <= 0.0 {
+            config.rto_min = defaults.rto_min;
+        }
+        if !config.rto_max.is_finite() || config.rto_max <= 0.0 {
+            config.rto_max = defaults.rto_max;
+        }
+        if config.rto_min > config.rto_max {
+            config.rto_max = config.rto_min;
         }
         Self {
             config,
@@ -263,6 +286,11 @@ impl ReliableChannel {
     /// failed (see [`Self::take_error`]) refuses everything with
     /// [`TransportError::PeerUnresponsive`].
     pub fn queue(&mut self, payload: Vec<u8>) -> Result<(), TransportError> {
+        if payload.is_empty() {
+            // Empty payloads are pure-ACK datagrams on the wire; they can never
+            // be delivered as data and would retransmit until the channel dies.
+            return Err(TransportError::EmptyPayload);
+        }
         if self.failed {
             return Err(TransportError::PeerUnresponsive);
         }
@@ -368,14 +396,15 @@ impl ReliableChannel {
         // unresponsive peer must not pin memory or wedge the channel forever.
         // Expiry latches the channel dead: the dropped sequence is a permanent
         // hole, so continuing to send would only buffer undeliverable data.
-        let expired: Vec<u32> = self
+        let expired = self
             .pending
-            .iter()
-            .filter(|(_, packet)| now - packet.first_sent >= self.config.max_pending_lifetime)
-            .map(|(&sequence, _)| sequence)
-            .collect();
-        if !expired.is_empty() {
-            for sequence in expired {
+            .values()
+            .any(|packet| now - packet.first_sent >= self.config.max_pending_lifetime);
+        if expired {
+            // The channel is dead: abandon every in-flight packet, not only
+            // the aged ones, so `pending_bytes` reflects the failed state.
+            let sequences: Vec<u32> = self.pending.keys().copied().collect();
+            for sequence in sequences {
                 if self.remove_pending(sequence).is_some() {
                     self.stats.dropped += 1;
                 }
@@ -451,14 +480,25 @@ impl ReliableChannel {
                 }
             }
             if give_up {
+                // A dropped sequence is a permanent in-order hole: latch the
+                // channel dead exactly like pending-lifetime expiry.
                 self.remove_pending(sequence);
                 self.stats.dropped += 1;
+                self.failed = true;
+                if self.error.is_none() {
+                    self.error = Some(TransportError::PeerUnresponsive);
+                }
                 continue;
             }
             out.push(self.datagram(sequence, &payload));
             self.stats.sent += 1;
             self.stats.retransmitted += 1;
             sent += 1;
+        }
+
+        if self.failed {
+            // A give-up in this call must not be followed by new payloads.
+            return out;
         }
 
         // New payloads, bounded by the pacing budget, the congestion window and
@@ -839,7 +879,14 @@ pub struct UdpLink {
     endpoint: UdpEndpoint,
     peer: SocketAddr,
     channel: ReliableChannel,
+    /// Receive buffer sized for a full transport datagram.
+    buffer: Vec<u8>,
+    /// First receive error not yet drained by [`Self::take_error`].
+    receive_error: Option<TransportError>,
 }
+
+/// Largest payload a single UDP datagram can carry (IPv4: 65,507 bytes).
+const MAX_UDP_PAYLOAD: usize = 65_507;
 
 impl UdpLink {
     /// Binds a local UDP socket and targets `peer`.
@@ -848,22 +895,24 @@ impl UdpLink {
         peer: SocketAddr,
         config: ReliableChannelConfig,
     ) -> std::io::Result<Self> {
-        Ok(Self {
-            endpoint: UdpEndpoint::bind(local)?,
-            peer,
-            channel: ReliableChannel::new(config),
-        })
+        Ok(Self::from_endpoint(UdpEndpoint::bind(local)?, peer, config))
     }
 
     pub fn from_endpoint(
         endpoint: UdpEndpoint,
         peer: SocketAddr,
-        config: ReliableChannelConfig,
+        mut config: ReliableChannelConfig,
     ) -> Self {
+        // No UDP datagram can carry more than this, and the receive buffer
+        // must fit one full transport datagram (header plus payload).
+        config.max_payload = config.max_payload.min(MAX_UDP_PAYLOAD);
+        let buffer = vec![0u8; HEADER_BYTES + config.max_payload];
         Self {
             endpoint,
             peer,
             channel: ReliableChannel::new(config),
+            buffer,
+            receive_error: None,
         }
     }
 
@@ -887,12 +936,17 @@ impl UdpLink {
         &mut self.channel
     }
 
-    /// Last pressure or disconnect condition from the channel, if any.
+    /// Last pressure or disconnect condition from the channel or the receive
+    /// path, if any.
     ///
-    /// Callers should drain this after [`Self::poll`]: it reports queue
-    /// backpressure, delivered-queue pressure and peer-unresponsive failures.
+    /// Callers should drain this after [`Self::poll`] and [`Self::receive`]:
+    /// it reports queue backpressure, delivered-queue pressure, oversized or
+    /// malformed incoming datagrams, and peer-unresponsive failures.
     pub fn take_error(&mut self) -> Option<TransportError> {
-        self.channel.take_error()
+        if let Some(error) = self.channel.take_error() {
+            return Some(error);
+        }
+        self.receive_error.take()
     }
 
     pub fn take_delivered(&mut self) -> Vec<Vec<u8>> {
@@ -911,22 +965,27 @@ impl UdpLink {
 
     /// Drains the socket into the channel, ignoring datagrams from others.
     ///
-    /// At most `max_datagrams_per_receive` datagrams are read per call
-    /// (foreign datagrams count too, so a flood cannot spin one call forever);
-    /// the rest stay in the socket buffer for the next call.
+    /// The receive buffer is sized from `max_payload`, so any configured
+    /// payload fits. At most `max_datagrams_per_receive` datagrams are read per
+    /// call (foreign datagrams count too, so a flood cannot spin one call
+    /// forever); the rest stay in the socket buffer for the next call.
     pub fn receive(&mut self, now: f64) -> std::io::Result<usize> {
-        let mut buffer = [0u8; 2048];
         let mut count = 0usize;
         let limit = self.channel.config().max_datagrams_per_receive.max(1);
         while count < limit {
-            match self.endpoint.recv_from(&mut buffer) {
+            match self.endpoint.recv_from(&mut self.buffer) {
                 Ok((length, from)) => {
                     count += 1;
                     if from != self.peer {
                         continue;
                     }
-                    // A malformed datagram is dropped exactly like UDP would.
-                    let _ = self.channel.receive(&buffer[..length], now);
+                    // A malformed datagram is dropped like UDP would, but the
+                    // error is kept so pressure is visible through take_error.
+                    if let Err(error) = self.channel.receive(&self.buffer[..length], now) {
+                        if self.receive_error.is_none() {
+                            self.receive_error = Some(error);
+                        }
+                    }
                 }
                 Err(error)
                     if matches!(
@@ -1130,6 +1189,9 @@ impl SimulatedLink {
 // Loopback
 // ---------------------------------------------------------------------------
 
+/// Errors a [`Loopback`] retains between drains.
+const MAX_LOOPBACK_ERRORS: usize = 16;
+
 /// Two reliable channels connected through a [`SimulatedLink`].
 pub struct Loopback {
     pub client: ReliableChannel,
@@ -1172,14 +1234,20 @@ impl Loopback {
             };
             if let Err(error) = result {
                 // A malformed datagram is dropped exactly like UDP would, but
-                // pressure/disconnect errors are kept for the caller.
-                self.errors.push((direction, error));
+                // pressure/disconnect errors are kept for the caller. The
+                // buffer is bounded so an undrained loop cannot grow forever.
+                if self.errors.len() < MAX_LOOPBACK_ERRORS {
+                    self.errors.push((direction, error));
+                }
             }
         }
     }
 
     /// Errors raised since the last call: datagrams the receiving channel
     /// rejected plus any latched channel conditions (e.g. peer unresponsive).
+    ///
+    /// Retention between calls is bounded, so an undrained [`Loopback`] cannot
+    /// grow without limit; later errors are coalesced away rather than kept.
     pub fn take_errors(&mut self) -> Vec<(Direction, TransportError)> {
         let mut out = std::mem::take(&mut self.errors);
         if let Some(error) = self.client.take_error() {
@@ -1468,6 +1536,35 @@ mod tests {
     }
 
     #[test]
+    fn retransmit_give_up_latches_the_channel_dead() {
+        let mut channel = ReliableChannel::new(ReliableChannelConfig {
+            max_retransmits: 1,
+            ..channel()
+        });
+        channel.queue(b"lost".to_vec()).unwrap();
+        assert_eq!(channel.poll_outgoing(0.0).len(), 1);
+
+        // Never acknowledged: the RTO retransmission gives up and latches.
+        let rto = channel.rto();
+        assert!(channel.poll_outgoing(rto + 0.001).is_empty());
+        assert!(channel.is_failed());
+        assert_eq!(channel.pending_bytes(), 0);
+        assert_eq!(channel.take_error(), Some(TransportError::PeerUnresponsive));
+        assert_eq!(
+            channel.queue(b"more".to_vec()),
+            Err(TransportError::PeerUnresponsive)
+        );
+    }
+
+    #[test]
+    fn empty_payloads_are_rejected() {
+        let mut channel = ReliableChannel::new(channel());
+        assert_eq!(channel.queue(Vec::new()), Err(TransportError::EmptyPayload));
+        assert_eq!(channel.queued_len(), 0);
+        assert!(channel.poll_outgoing(0.0).is_empty());
+    }
+
+    #[test]
     fn payloads_that_can_never_fit_in_flight_are_rejected_at_queue_time() {
         let mut channel = ReliableChannel::new(ReliableChannelConfig {
             max_pending_bytes: 2,
@@ -1528,8 +1625,14 @@ mod tests {
 
     #[test]
     fn degenerate_configs_are_clamped_to_progress() {
-        let default = ReliableChannelConfig::default();
-        let clamped = ReliableChannel::new(ReliableChannelConfig {
+        let defaults = ReliableChannelConfig::default();
+        let mut clamped = ReliableChannel::new(ReliableChannelConfig {
+            max_payload: 0,
+            max_queued_bytes: 0,
+            max_pending_bytes: 0,
+            rto_base: 0.0,
+            rto_min: 2.0,
+            rto_max: 1.0,
             receive_window: 0,
             max_outgoing_per_poll: 0,
             max_queued_datagrams: 0,
@@ -1540,19 +1643,42 @@ mod tests {
             ..channel()
         });
         let config = clamped.config();
+        assert_eq!(config.max_payload, 1);
+        assert_eq!(config.max_queued_bytes, 1);
+        assert_eq!(config.max_pending_bytes, 1);
         assert_eq!(config.receive_window, 1);
         assert_eq!(config.max_outgoing_per_poll, 1);
         assert_eq!(config.max_queued_datagrams, 1);
         assert_eq!(config.max_pending_datagrams, 1);
         assert_eq!(config.max_delivered, 1);
         assert_eq!(config.max_datagrams_per_receive, 1);
-        assert_eq!(config.max_pending_lifetime, default.max_pending_lifetime);
+        assert_eq!(config.max_pending_lifetime, defaults.max_pending_lifetime);
+        assert_eq!(config.rto_base, defaults.rto_base);
+        assert_eq!(config.rto_min, 2.0);
+        assert!(config.rto_max >= config.rto_min, "RTO bounds must stay ordered");
+
+        // One byte still moves end to end, and the first RTT sample must not
+        // panic in `f64::clamp`.
+        clamped.queue(vec![0]).unwrap();
+        let datagram = clamped.poll_outgoing(1.0).pop().unwrap();
+        let mut receiver = ReliableChannel::new(channel());
+        receiver.receive(&datagram, 1.01).unwrap();
+        let ack = receiver.poll_outgoing(1.02).pop().unwrap();
+        clamped.receive(&ack, 1.03).unwrap();
+        assert_eq!(clamped.rto(), 2.0);
 
         let negative = ReliableChannel::new(ReliableChannelConfig {
             max_pending_lifetime: -1.0,
             ..channel()
         });
-        assert_eq!(negative.config().max_pending_lifetime, default.max_pending_lifetime);
+        assert_eq!(negative.config().max_pending_lifetime, defaults.max_pending_lifetime);
+
+        let nan_rto = ReliableChannel::new(ReliableChannelConfig {
+            rto_min: f64::NAN,
+            rto_max: f64::NAN,
+            ..channel()
+        });
+        assert!(nan_rto.config().rto_min <= nan_rto.config().rto_max);
     }
 
     #[test]
@@ -1686,6 +1812,33 @@ mod tests {
     }
 
     #[test]
+    fn loopback_error_collection_is_bounded() {
+        let mut loopback = Loopback::new(
+            ReliableChannelConfig {
+                max_delivered: 1,
+                ..channel()
+            },
+            LinkConfig::default(),
+            0x22,
+        );
+        for i in 0..4u8 {
+            loopback.client.queue(vec![i]).unwrap();
+        }
+        // Never drain: retransmissions of refused datagrams must not grow the
+        // error collection without bound.
+        for _ in 0..600 {
+            loopback.step(1.0 / 120.0);
+        }
+        let errors = loopback.take_errors();
+        assert!(!errors.is_empty());
+        assert!(
+            errors.len() <= MAX_LOOPBACK_ERRORS,
+            "collected {} errors",
+            errors.len()
+        );
+    }
+
+    #[test]
     fn udp_receive_processes_a_bounded_number_of_datagrams_per_call() {
         let sender = UdpEndpoint::bind("127.0.0.1:0").unwrap();
         let receiver = UdpEndpoint::bind("127.0.0.1:0").unwrap();
@@ -1716,6 +1869,88 @@ mod tests {
                 );
                 std::thread::yield_now();
             }
+        }
+    }
+
+    #[test]
+    fn udp_link_exposes_delivered_full() {
+        let sender_endpoint = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let receiver_endpoint = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let sender_addr = sender_endpoint.local_addr().unwrap();
+        let receiver_addr = receiver_endpoint.local_addr().unwrap();
+        let mut sender = UdpLink::from_endpoint(sender_endpoint, receiver_addr, channel());
+        let mut receiver = UdpLink::from_endpoint(
+            receiver_endpoint,
+            sender_addr,
+            ReliableChannelConfig {
+                max_delivered: 1,
+                ..channel()
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+
+        // First payload fills the single delivered slot.
+        sender.queue(vec![0]).unwrap();
+        sender.poll(0.0).unwrap();
+        while receiver.channel().delivered_count() == 0 {
+            receiver.receive(0.0).unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first datagram never arrived"
+            );
+            std::thread::yield_now();
+        }
+
+        // The second cannot be buffered: the link must report the pressure.
+        sender.queue(vec![1]).unwrap();
+        sender.poll(0.1).unwrap();
+        let mut seen = None;
+        while seen.is_none() {
+            receiver.receive(0.0).unwrap();
+            seen = receiver.take_error();
+            if seen.is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "delivered pressure was never reported"
+                );
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            matches!(seen, Some(TransportError::DeliveredFull { .. })),
+            "expected delivered pressure, got {seen:?}"
+        );
+    }
+
+    #[test]
+    fn udp_receives_payloads_larger_than_the_old_fixed_buffer() {
+        let a = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let b = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let addr_a = a.local_addr().unwrap();
+        let addr_b = b.local_addr().unwrap();
+        let config = ReliableChannelConfig {
+            max_payload: 3000,
+            ..channel()
+        };
+        let mut sender = UdpLink::from_endpoint(a, addr_b, config.clone());
+        let mut receiver = UdpLink::from_endpoint(b, addr_a, config);
+        let payload = vec![0xAB; 3000];
+        sender.queue(payload.clone()).unwrap();
+        sender.poll(0.0).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            receiver.receive(0.0).unwrap();
+            let delivered = receiver.take_delivered();
+            if !delivered.is_empty() {
+                assert_eq!(delivered, vec![payload]);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "large datagram never arrived"
+            );
+            std::thread::yield_now();
         }
     }
 

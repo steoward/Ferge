@@ -188,6 +188,8 @@ pub struct Session<A: Aead, K: KeyExchange> {
     local_public: Vec<u8>,
     peer_public: Vec<u8>,
     started_at: f64,
+    /// Whether `started_at` is meaningful (a start/HELLO was processed).
+    started: bool,
     last_received: f64,
     last_sent: f64,
 }
@@ -221,6 +223,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             local_public: Vec::new(),
             peer_public: Vec::new(),
             started_at: 0.0,
+            started: false,
             last_received: 0.0,
             last_sent: 0.0,
         }
@@ -250,6 +253,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             self.local_public = self.key_exchange.generate();
             self.local_nonce = nonce_from_public(&self.local_public);
             self.started_at = now;
+            self.started = true;
             self.last_sent = now;
             self.state = State::HelloSent;
             out.push(self.build_hello());
@@ -387,15 +391,21 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 self.peer_public = public.to_vec();
                 self.local_public = self.key_exchange.generate();
                 self.local_nonce = nonce_from_public(&self.local_public);
-                self.session_id = derive_session_id(&self.local_nonce, &self.remote_nonce);
                 self.started_at = now;
+                self.started = true;
                 self.last_received = now;
                 self.last_sent = now;
                 // Abort before WELCOME if the peer key yields no usable secret.
+                // No session id is assigned on failure, so a forged HELLO can
+                // never occupy a slot in a SessionTable.
                 if !self.derive_key() {
                     self.peer_public.clear();
+                    self.local_public.clear();
+                    self.remote_nonce = [0; 16];
+                    self.local_nonce = [0; 16];
                     return out;
                 }
+                self.session_id = derive_session_id(&self.local_nonce, &self.remote_nonce);
                 self.state = State::WelcomeSent;
                 out.push(SessionOutput::Send(self.build_welcome()));
             }
@@ -478,9 +488,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     TAG_CONFIRM_ACK => {
                         self.role == SessionRole::Client && self.state == State::Handshaking
                     }
-                    TAG_DATA | TAG_PING | TAG_PONG | TAG_REKEY | TAG_CLOSE => {
+                    TAG_DATA | TAG_PING | TAG_PONG | TAG_CLOSE => {
                         self.state == State::Established
                     }
+                    TAG_REKEY => self.state == State::Established && epoch == self.epoch,
                     _ => false,
                 };
                 if meaningful {
@@ -507,7 +518,14 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                         out.push(SessionOutput::Payload(body.to_vec()));
                     }
                     TAG_PING if self.state == State::Established => {
-                        if let Some(pong) = self.seal_frame(TAG_PONG, &[]) {
+                        // PONGs must not consume the sequences reserved for the
+                        // REKEY announcement; above the mark, tick() rotates.
+                        let pong = if self.send_sequence < REKEY_HIGH_WATER {
+                            self.seal_frame(TAG_PONG, &[])
+                        } else {
+                            None
+                        };
+                        if let Some(pong) = pong {
                             self.last_sent = now;
                             out.push(SessionOutput::Send(pong));
                         }
@@ -548,15 +566,20 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         Some(message)
     }
 
-    /// Announces a clean close and moves to the closed state.
+    /// Announces a clean close and moves to the closed state from any state.
     ///
-    /// The local state always ends closed, even when no CLOSE frame could be
-    /// sealed because the sequence space is exhausted.
+    /// A CLOSE frame is only produced from `Established` (and only when one can
+    /// be sealed); every other state closes locally so a caller treating
+    /// `close()` as terminal never leaves a half-open session behind.
     pub fn close(&mut self, now: f64) -> Option<Vec<u8>> {
-        if self.state != State::Established {
+        if self.state == State::Closed {
             return None;
         }
-        let message = self.seal_frame(TAG_CLOSE, &[]);
+        let message = if self.state == State::Established {
+            self.seal_frame(TAG_CLOSE, &[])
+        } else {
+            None
+        };
         self.last_sent = now;
         self.state = State::Closed;
         message
@@ -577,6 +600,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     /// Installs an already-derived epoch key, keeping the previous key for
     /// frames that were already in flight, and resets the current replay window.
     fn install_next_epoch(&mut self, next: Vec<u8>) {
+        debug_assert!(self.epoch < u16::MAX, "the epoch must not wrap");
         self.previous_key = std::mem::take(&mut self.key);
         self.previous_epoch = self.epoch;
         self.previous_window = std::mem::take(&mut self.receive_window);
@@ -617,7 +641,15 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         // Derive before announcing: if no next key exists both sides must stay
         // on the current epoch.
         let next = self.next_key()?;
-        let message = self.seal_frame(TAG_REKEY, &[])?;
+        let message = match self.seal_frame(TAG_REKEY, &[]) {
+            Some(message) => message,
+            None => {
+                // Sequence space exhausted: nothing can be announced, so the
+                // session is terminal rather than silently mute.
+                self.state = State::Closed;
+                return None;
+            }
+        };
         self.last_sent = now;
         self.install_next_epoch(next);
         Some(message)
@@ -648,6 +680,14 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                         self.last_sent = now;
                         out.push(SessionOutput::Send(ping));
                     }
+                }
+            }
+            State::Idle => {
+                // Defense in depth: a half-open session that was fed a HELLO
+                // but never completed it is abandoned after the timeout.
+                if self.started && now - self.started_at > self.config.handshake_timeout {
+                    self.state = State::Closed;
+                    out.push(SessionOutput::TimedOut);
                 }
             }
             State::HelloSent | State::Handshaking | State::WelcomeSent => {
@@ -735,6 +775,11 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
                 self.key_exchange.clone(),
             );
             let outputs = session.receive(message, now);
+            // Only a session that actually completed the HELLO (and holds a
+            // key) may occupy a table slot; forged HELLOs are never inserted.
+            if session.state != State::WelcomeSent {
+                return out;
+            }
             let Some(session_id) = session.session_id() else {
                 return out;
             };
@@ -860,6 +905,13 @@ fn derive_session_id(local: &[u8; 16], remote: &[u8; 16]) -> u32 {
 mod tests {
     use super::*;
     use crate::transport::{LinkConfig, Loopback, ReliableChannelConfig};
+
+    /// A 32-byte low-order X25519 point (order 8): DH with it is non-contributory.
+    const LOW_ORDER_POINT: [u8; 32] = [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ];
 
     // -- Intentionally insecure primitives, for state-machine tests only ----
 
@@ -1125,13 +1177,6 @@ mod tests {
     fn forged_handshake_keys_never_advance_the_handshake() {
         use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange, PUBLIC_KEY_LEN};
 
-        // A 32-byte low-order X25519 point (order 8).
-        const LOW_ORDER: [u8; PUBLIC_KEY_LEN] = [
-            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
-            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
-            0x5f, 0x49, 0xb8, 0x00,
-        ];
-
         fn hello_with_key(public: &[u8]) -> Vec<u8> {
             let mut w = Writer::new();
             w.write_u8(KIND_HELLO);
@@ -1163,7 +1208,7 @@ mod tests {
             &[0xAA; PUBLIC_KEY_LEN - 1],
             &[0xAA; PUBLIC_KEY_LEN + 1],
             &[0u8; PUBLIC_KEY_LEN],
-            &LOW_ORDER,
+            &LOW_ORDER_POINT,
             &one,
         ];
 
@@ -1182,6 +1227,11 @@ mod tests {
             );
             assert_eq!(server.state, State::Idle);
             assert!(server.key.is_empty());
+            assert_eq!(
+                server.session_id(),
+                None,
+                "a forged HELLO must not reserve a session id"
+            );
             assert!(!server.is_established());
 
             // Client: a forged WELCOME must not produce a CONFIRM or a key.
@@ -1779,6 +1829,133 @@ mod tests {
         client.send_sequence = u32::MAX;
         let outputs = client.tick(now + config().timeout + 1.0);
         assert!(outputs.contains(&SessionOutput::TimedOut));
+        assert!(client.is_closed());
+    }
+
+    #[test]
+    fn forged_hello_flood_does_not_lock_out_legitimate_clients() {
+        use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
+
+        fn hello(nonce: u8, public: &[u8]) -> Vec<u8> {
+            let mut w = Writer::new();
+            w.write_u8(KIND_HELLO);
+            w.write_u16(PROTOCOL_VERSION);
+            w.write_raw(&[nonce; 16]);
+            w.write_varint(public.len() as u32);
+            w.write_raw(public);
+            w.into_inner()
+        }
+
+        let mut table = SessionTable::with_capacity(
+            config(),
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+            4,
+        );
+        for i in 0..1000u32 {
+            let outputs = table.handle(&hello((i % 251) as u8, &LOW_ORDER_POINT), 0.0);
+            assert!(outputs.is_empty(), "forged HELLO {i} produced a response");
+        }
+        assert!(table.is_empty(), "forged HELLOs must not occupy table slots");
+        assert!(table.tick(1000.0).is_empty());
+
+        // A legitimate client still connects after the flood.
+        let mut client = Session::client(
+            config(),
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+        );
+        let hello = client.start(0.0).pop().unwrap();
+        let (id, welcome) = first_send(table.handle(&hello, 0.0))
+            .expect("a legitimate client must still connect");
+        let confirm = client
+            .receive(&welcome, 0.0)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("confirm");
+        let (_, ack) = first_send(table.handle(&confirm, 0.0)).expect("ack");
+        client.receive(&ack, 0.0);
+        assert!(client.is_established());
+        assert!(table.is_established(id));
+    }
+
+    #[test]
+    fn idle_half_open_sessions_time_out() {
+        use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
+
+        let mut server = Session::server(
+            config(),
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+        );
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_raw(&[7; 16]);
+        w.write_varint(LOW_ORDER_POINT.len() as u32);
+        w.write_raw(&LOW_ORDER_POINT);
+        assert!(server.receive(&w.into_inner(), 0.0).is_empty());
+        assert_eq!(server.state, State::Idle);
+
+        assert!(server.tick(1.0).is_empty(), "not timed out yet");
+        assert!(server
+            .tick(config().handshake_timeout + 1.0)
+            .contains(&SessionOutput::TimedOut));
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn close_from_a_pre_established_state_closes_locally() {
+        let mut idle = Session::client(config(), TestAead, TestKeyExchange::new(1));
+        assert!(idle.close(0.0).is_none());
+        assert!(idle.is_closed());
+        assert!(idle.close(0.0).is_none(), "closing twice is a no-op");
+
+        let (_client, mut server, _confirm) = partial_handshake();
+        assert_eq!(server.state, State::WelcomeSent);
+        assert!(server.close(1.0).is_none());
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn session_table_close_evicts_a_half_open_session() {
+        let mut table = SessionTable::new(config(), TestAead, TestKeyExchange::new(7));
+        let mut client = Session::client(config(), TestAead, TestKeyExchange::new(10));
+        let hello = client.start(0.0).pop().unwrap();
+        let (id, _welcome) = first_send(table.handle(&hello, 0.0)).expect("welcome");
+        assert_eq!(table.len(), 1);
+        assert!(table.close(id, 0.0).is_none());
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn pongs_cannot_consume_the_reserved_rekey_window() {
+        let (_loopback, mut client, mut server, now) = establish();
+        client.send_sequence = REKEY_HIGH_WATER;
+        let ping = server.seal_frame(TAG_PING, &[]).unwrap();
+        let outputs = client.receive(&ping, now);
+        assert!(
+            outputs.is_empty(),
+            "the PONG must be dropped in the reserved window: {outputs:?}"
+        );
+        assert_eq!(client.send_sequence, REKEY_HIGH_WATER);
+
+        // tick() can still announce the rekey.
+        let outputs = client.tick(now);
+        assert!(outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+        assert_eq!(client.epoch(), 1);
+    }
+
+    #[test]
+    fn rekey_at_sequence_exhaustion_latches_closed() {
+        let (_loopback, mut client, _server, now) = establish();
+        client.send_sequence = u32::MAX;
+        assert!(client.rekey(now).is_none());
         assert!(client.is_closed());
     }
 }
