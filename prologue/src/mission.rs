@@ -119,7 +119,7 @@ pub enum MissionEvent {
 // Checkpoint
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
     pub stage: Stage,
     pub pos: Vec3,
@@ -191,8 +191,14 @@ pub struct Mission {
     /// change is added and the aim recovers as it settles.
     applied_recoil: (f32, f32),
     /// Part of [`Self::applied_recoil`] that actually reached the camera, so a
-    /// checkpoint restart can give exactly that punch back.
+    /// checkpoint restart can give exactly that punch back. While a vehicle or
+    /// cutscene owns the camera this is the punch still sitting in the dormant
+    /// pitch/yaw fields; [`Self::recoil_gated`] marks that tracking gap.
     camera_recoil: (f32, f32),
+    /// Set while a vehicle or cutscene owns the camera: `applied_recoil`
+    /// tracks the spring but `camera_recoil` is out of sync with it, and the
+    /// difference is given back when the aim camera regains ownership.
+    recoil_gated: bool,
     /// Camera yaw queued by a checkpoint restart, applied by the next update
     /// (a restart has no camera parameter).
     camera_aim_reset: Option<f32>,
@@ -201,6 +207,11 @@ pub struct Mission {
     /// screen. They live beside [`Checkpoint`] because the save layer builds
     /// checkpoints from its own literals.
     checkpoint_shots: (u32, u32),
+    /// The checkpoint [`Self::checkpoint_shots`] were captured with. A
+    /// checkpoint replaced from outside (a save load) no longer matches, so
+    /// the loaded mission starts from zero instead of inheriting the previous
+    /// mission's accuracy.
+    checkpoint_shots_source: Option<Checkpoint>,
     /// Slow-motion factor applied by the train finale.
     pub time_scale: f32,
     /// Screen fade 0..1 (black).
@@ -288,8 +299,10 @@ impl Mission {
             aim_hold: 0.0,
             applied_recoil: (0.0, 0.0),
             camera_recoil: (0.0, 0.0),
+            recoil_gated: false,
             camera_aim_reset: None,
             checkpoint_shots: (0, 0),
+            checkpoint_shots_source: None,
             time_scale: 1.0,
             fade: 1.0,
             crash_done: false,
@@ -432,8 +445,7 @@ impl Mission {
 
     fn save_checkpoint(&mut self, stage: Stage) {
         self.last_checkpoint_name = stage.checkpoint();
-        self.checkpoint_shots = (self.weapon.shots_fired, self.weapon.shots_hit);
-        self.checkpoint = Some(Checkpoint {
+        let checkpoint = Checkpoint {
             stage,
             pos: self.player.position(),
             yaw: self.player.actor.yaw,
@@ -448,7 +460,10 @@ impl Mission {
             car_pos: self.car.pos(),
             car_yaw: self.car.yaw,
             wanted: self.wanted,
-        });
+        };
+        self.checkpoint_shots = (self.weapon.shots_fired, self.weapon.shots_hit);
+        self.checkpoint_shots_source = Some(checkpoint.clone());
+        self.checkpoint = Some(checkpoint);
     }
 
     /// Restores the last checkpoint (R on the fail screen).
@@ -482,6 +497,12 @@ impl Mission {
         self.weapon.reserve = cp.reserve;
         // The shootout statistics belong to the checkpoint too: dying in the
         // getaway must not wipe the accuracy of the shootout that preceded it.
+        // A checkpoint the mission did not save itself (loaded from a save
+        // file, which carries no shot statistics) must not inherit the
+        // previous mission's accuracy instead.
+        if self.checkpoint_shots_source.as_ref() != Some(&cp) {
+            self.checkpoint_shots = (0, 0);
+        }
         (self.weapon.shots_fired, self.weapon.shots_hit) = self.checkpoint_shots;
         // The camera still carries the recoil applied before the restart and
         // the restored player faces `cp.yaw`. A restart has no camera, so the
@@ -1389,13 +1410,25 @@ impl Mission {
     /// the discarded excess into permanent drift.
     fn apply_recoil(&mut self, camera: &mut CameraRig) {
         let (pitch, yaw) = self.weapon.recoil_offset();
-        let (dpitch, dyaw) = (pitch - self.applied_recoil.0, yaw - self.applied_recoil.1);
-        // Vehicles and cutscenes own the camera. Keep tracking the offset so
-        // returning to the aim camera cannot replay a stale delta.
+        // Vehicles and cutscenes own the camera: never move it, but keep
+        // tracking the spring so returning to the aim camera cannot replay a
+        // stale delta. The punch already booked in `camera_recoil` stays in
+        // the dormant pitch/yaw fields, so remember that the tracking is out
+        // of sync with them.
         if self.in_vehicle || camera.mode == CameraMode::Cutscene {
             self.applied_recoil = (pitch, yaw);
+            self.recoil_gated = true;
             return;
         }
+        if self.recoil_gated {
+            // The aim camera owns the view again: re-base the tracking on the
+            // punch actually in the camera, so the recovery that ran while it
+            // was dormant is applied as one catch-up delta instead of being
+            // lost (which would leave the aim permanently displaced).
+            self.recoil_gated = false;
+            self.applied_recoil = self.camera_recoil;
+        }
+        let (dpitch, dyaw) = (pitch - self.applied_recoil.0, yaw - self.applied_recoil.1);
         if dpitch == 0.0 && dyaw == 0.0 {
             return;
         }
@@ -2141,6 +2174,100 @@ mod tests {
         assert_eq!(mission.weapon.shots_fired, 12, "accuracy must survive a restart");
         assert_eq!(mission.weapon.shots_hit, 9);
         assert!((mission.accuracy() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loading_a_save_does_not_inherit_the_previous_missions_accuracy() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::Getaway;
+        mission.weapon.shots_fired = 12;
+        mission.weapon.shots_hit = 9;
+        mission.save_checkpoint(Stage::Getaway);
+
+        // Quick-loading replaces the checkpoint from outside
+        // (app::apply_save -> checkpoint_from_save); the save format carries
+        // no shot statistics at all.
+        mission.checkpoint = Some(Checkpoint {
+            stage: Stage::Getaway,
+            pos: Vec3::new(4.0, 0.0, -20.0),
+            yaw: 0.5,
+            health: 80.0,
+            cash: 1_000,
+            magazine: 7,
+            reserve: 30,
+            vault_open: true,
+            collected: [true; 3],
+            cops_killed: 2,
+            in_vehicle: true,
+            car_pos: Vec3::new(4.0, 0.4, -24.0),
+            car_yaw: 0.5,
+            wanted: 2,
+        });
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(
+            mission.weapon.shots_fired, 0,
+            "a loaded mission must not inherit the previous mission's shots"
+        );
+        assert_eq!(mission.weapon.shots_hit, 0);
+        assert_eq!(mission.accuracy(), 0.0);
+
+        // The stale stats must not return through the checkpoint the restart
+        // re-captured.
+        mission.weapon.shots_fired = 5;
+        mission.weapon.shots_hit = 5;
+        let mut events = Vec::new();
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(
+            mission.weapon.shots_fired, 0,
+            "the inherited stats were re-captured permanently"
+        );
+    }
+
+    #[test]
+    fn recoil_accounting_survives_a_vehicle_interval() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        let baseline = camera.pitch;
+        let baseline_yaw = camera.yaw;
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        for _ in 0..4 {
+            mission.apply_recoil(&mut camera);
+            mission.weapon.tick(DT);
+        }
+        let punched = camera.pitch;
+        assert!(punched > baseline + 1e-4, "the shot must punch the aim");
+
+        // Driving owns the camera while the spring fully recovers.
+        mission.in_vehicle = true;
+        for _ in 0..240 {
+            mission.weapon.tick(DT);
+            mission.apply_recoil(&mut camera);
+        }
+        assert_eq!(camera.pitch, punched, "a vehicle must not move the aim");
+        assert!(mission.weapon.recoil_settled(), "the spring should have recovered");
+
+        // Back on foot, the punch that recovered meanwhile is given back.
+        mission.in_vehicle = false;
+        mission.apply_recoil(&mut camera);
+        assert!(
+            (camera.pitch - baseline).abs() < 1e-4,
+            "the aim did not return: {} vs {}",
+            camera.pitch,
+            baseline
+        );
+        assert!(
+            (camera.yaw - baseline_yaw).abs() < 1e-4,
+            "the yaw punch did not return: {} vs {}",
+            camera.yaw,
+            baseline_yaw
+        );
     }
 
     #[test]
