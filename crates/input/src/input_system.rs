@@ -510,21 +510,37 @@ fn device_matches(binding: &ActionBinding, device_id: u32) -> bool {
         .is_none_or(|wanted| wanted == device_id)
 }
 
-fn modifiers_match(keyboards: &[Keyboard], modifiers: &Modifiers) -> bool {
+/// Whether any of `keys` is down on a keyboard, or - when tap latching is
+/// enabled - was tapped this frame or held in the previous snapshot.
+///
+/// The tap/previous fallbacks keep a modifier chord alive across a sub-frame
+/// press+release: at the update after the tap the modifier itself is already
+/// up, but its `pending_tap` (press frame) or synthesized `prev_keys` (release
+/// frame) still prove the chord was pressed. Without latching the check is
+/// exactly the current key state.
+fn modifier_held(keyboards: &[Keyboard], keys: &[Key], latch_taps: bool) -> bool {
+    keyboards.iter().any(|keyboard| {
+        keys.iter().any(|key| {
+            let code = key.key_code() as u8;
+            keyboard.is_pressed(code)
+                || (latch_taps
+                    && (keyboard.pending_tap(code)
+                        || keyboard
+                            .prev_keys
+                            .get(code as usize)
+                            .copied()
+                            .unwrap_or(false)))
+        })
+    })
+}
+
+fn modifiers_match(keyboards: &[Keyboard], modifiers: &Modifiers, latch_taps: bool) -> bool {
     if !modifiers.shift && !modifiers.ctrl && !modifiers.alt {
         return true;
     }
-    let mut shift = false;
-    let mut ctrl = false;
-    let mut alt = false;
-    for keyboard in keyboards {
-        shift |= keyboard.is_pressed(Key::ShiftLeft.key_code() as u8)
-            || keyboard.is_pressed(Key::ShiftRight.key_code() as u8);
-        ctrl |= keyboard.is_pressed(Key::ControlLeft.key_code() as u8)
-            || keyboard.is_pressed(Key::ControlRight.key_code() as u8);
-        alt |= keyboard.is_pressed(Key::AltLeft.key_code() as u8)
-            || keyboard.is_pressed(Key::AltRight.key_code() as u8);
-    }
+    let shift = modifier_held(keyboards, &[Key::ShiftLeft, Key::ShiftRight], latch_taps);
+    let ctrl = modifier_held(keyboards, &[Key::ControlLeft, Key::ControlRight], latch_taps);
+    let alt = modifier_held(keyboards, &[Key::AltLeft, Key::AltRight], latch_taps);
     (!modifiers.shift || shift) && (!modifiers.ctrl || ctrl) && (!modifiers.alt || alt)
 }
 
@@ -650,7 +666,7 @@ fn binding_state(
     binding: &ActionBinding,
     latch_taps: bool,
 ) -> Option<ActionState> {
-    if !modifiers_match(keyboards, &binding.modifiers) {
+    if !modifiers_match(keyboards, &binding.modifiers, latch_taps) {
         return None;
     }
 
@@ -956,6 +972,55 @@ mod tests {
 
         system.update();
         assert!(system.is_action_just_released(Action::Jump));
+    }
+
+    #[test]
+    fn sub_frame_chord_tap_keeps_the_modifier() {
+        let system = system_with_keyboard();
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+            }),
+        );
+        system.set_latch_sub_frame_taps(true);
+
+        press(&system, Key::ControlLeft);
+        press(&system, Key::Space);
+        release(&system, Key::Space);
+        release(&system, Key::ControlLeft);
+        system.update();
+        assert!(
+            system.is_action_just_pressed(Action::Jump),
+            "the latched chord must still satisfy its modifier"
+        );
+
+        system.update();
+        assert!(
+            system.is_action_just_released(Action::Jump),
+            "the chord's release follows one frame later"
+        );
+
+        system.update();
+        assert!(!system.is_action_just_released(Action::Jump));
+
+        // Default contract: without latching the chord tap is still dropped.
+        let plain = system_with_keyboard();
+        plain.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+            }),
+        );
+        press(&plain, Key::ControlLeft);
+        press(&plain, Key::Space);
+        release(&plain, Key::Space);
+        release(&plain, Key::ControlLeft);
+        plain.update();
+        assert!(!plain.is_action_pressed(Action::Jump));
+        assert!(!plain.is_action_just_pressed(Action::Jump));
     }
 
     #[test]
