@@ -7,9 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ow_audio::EqBand;
 use ow_input::action::{Action, ActionBinding, ActionMap, Key, RebindError};
 use ow_platform::NativeWindow;
 
+use crate::audio::{MasterChainSettings, DEFAULT_LIMITER_THRESHOLD};
 use crate::ui::{
     Easing, SettingsKind, SettingsPage, SettingsRouter, SettingsRow, SettingsSection, Tween,
 };
@@ -272,6 +274,13 @@ pub enum MenuItem {
     Bindings,
     /// Settings-page-only binding reset.
     ResetBindings,
+    /// Master-bus EQ bands, limiter and chain bypass (AUDIO page only).
+    EqLow,
+    EqMid,
+    EqHigh,
+    Limiter,
+    LimiterThreshold,
+    MasterBus,
 }
 
 pub const MENU_ITEMS: [MenuItem; 6] = [
@@ -296,7 +305,242 @@ impl MenuItem {
             MenuItem::InvertY => "INVERT Y",
             MenuItem::Bindings => "BINDINGS",
             MenuItem::ResetBindings => "RESET DEFAULTS",
+            MenuItem::EqLow => "EQ LOW",
+            MenuItem::EqMid => "EQ MID",
+            MenuItem::EqHigh => "EQ HIGH",
+            MenuItem::Limiter => "LIMITER",
+            MenuItem::LimiterThreshold => "LIMITER THRESHOLD",
+            MenuItem::MasterBus => "MASTER BUS",
         }
+    }
+}
+
+/// Editable state of the prologue's master bus: EQ gains, limiter and bypass.
+///
+/// Defaults mirror [`MasterChainSettings::game_default`], the profile the
+/// audio module applies when the chain is activated. The values are persisted
+/// as extra keys in the settings INI's `[audio]` section (see
+/// [`MasterBusOptions::merge_into_ini`]) next to the typed engine audio
+/// settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MasterBusOptions {
+    /// Whether the whole chain is applied; `false` bypasses every section.
+    pub enabled: bool,
+    /// Low-shelf gain in dB.
+    pub eq_low_db: f32,
+    /// Peak (mid) gain in dB.
+    pub eq_mid_db: f32,
+    /// High-shelf gain in dB.
+    pub eq_high_db: f32,
+    /// Whether the limiter shapes peaks.
+    pub limiter: bool,
+    /// Limiter threshold in linear amplitude.
+    pub limiter_threshold: f32,
+}
+
+/// Gain range and step of the master-bus EQ rows, in dB.
+pub const EQ_GAIN_MIN_DB: f32 = -24.0;
+pub const EQ_GAIN_MAX_DB: f32 = 24.0;
+pub const EQ_GAIN_STEP_DB: f32 = 0.5;
+/// Limiter threshold range and step (linear amplitude).
+pub const LIMITER_THRESHOLD_MIN: f32 = 0.05;
+pub const LIMITER_THRESHOLD_MAX: f32 = 0.99;
+pub const LIMITER_THRESHOLD_STEP: f32 = 0.01;
+
+/// Keys written under `[audio]` for the master-bus values.
+const MASTER_BUS_INI_KEYS: [&str; 6] = [
+    "master_bus",
+    "eq_low_db",
+    "eq_mid_db",
+    "eq_high_db",
+    "limiter",
+    "limiter_threshold",
+];
+
+impl Default for MasterBusOptions {
+    fn default() -> Self {
+        Self::from_chain(MasterChainSettings::game_default())
+    }
+}
+
+impl MasterBusOptions {
+    /// Reads the values out of a master-chain configuration.
+    pub fn from_chain(chain: MasterChainSettings) -> Self {
+        Self {
+            enabled: !chain.is_bypassed(),
+            eq_low_db: chain.eq.band(EqBand::LowShelf).gain_db,
+            eq_mid_db: chain.eq.band(EqBand::Peak).gain_db,
+            eq_high_db: chain.eq.band(EqBand::HighShelf).gain_db,
+            limiter: chain.limiter.enabled,
+            limiter_threshold: chain.limiter.threshold,
+        }
+    }
+
+    /// Slider fraction (`0..=1`) for an EQ gain.
+    pub fn eq_fraction(gain_db: f32) -> f32 {
+        ((gain_db - EQ_GAIN_MIN_DB) / (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB)).clamp(0.0, 1.0)
+    }
+
+    /// Slider fraction (`0..=1`) for the limiter threshold.
+    pub fn threshold_fraction(threshold: f32) -> f32 {
+        ((threshold - LIMITER_THRESHOLD_MIN) / (LIMITER_THRESHOLD_MAX - LIMITER_THRESHOLD_MIN))
+            .clamp(0.0, 1.0)
+    }
+
+    fn ini_pairs(&self) -> [(&'static str, String); 6] {
+        [
+            ("master_bus", u8::from(self.enabled).to_string()),
+            ("eq_low_db", format!("{:.2}", self.eq_low_db)),
+            ("eq_mid_db", format!("{:.2}", self.eq_mid_db)),
+            ("eq_high_db", format!("{:.2}", self.eq_high_db)),
+            ("limiter", u8::from(self.limiter).to_string()),
+            (
+                "limiter_threshold",
+                format!("{:.2}", self.limiter_threshold),
+            ),
+        ]
+    }
+
+    /// Reads the master-bus values from the `[audio]` section of an INI text.
+    ///
+    /// Missing or malformed entries keep the defaults, exactly like
+    /// [`EngineSettings::from_ini`](ow_platform::settings::EngineSettings::from_ini).
+    pub fn from_ini(text: &str) -> Self {
+        let mut options = Self::default();
+        let mut section = String::new();
+        for raw_line in text.lines() {
+            let line = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.trim().to_ascii_lowercase();
+                continue;
+            }
+            if section != "audio" {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "master_bus" => {
+                    if let Some(v) = parse_ini_bool(value) {
+                        options.enabled = v;
+                    }
+                }
+                "eq_low_db" => {
+                    if let Some(v) = parse_ini_f32(value) {
+                        options.eq_low_db = snap_eq_gain(v);
+                    }
+                }
+                "eq_mid_db" => {
+                    if let Some(v) = parse_ini_f32(value) {
+                        options.eq_mid_db = snap_eq_gain(v);
+                    }
+                }
+                "eq_high_db" => {
+                    if let Some(v) = parse_ini_f32(value) {
+                        options.eq_high_db = snap_eq_gain(v);
+                    }
+                }
+                "limiter" => {
+                    if let Some(v) = parse_ini_bool(value) {
+                        options.limiter = v;
+                    }
+                }
+                "limiter_threshold" => {
+                    if let Some(v) = parse_ini_f32(value) {
+                        options.limiter_threshold = snap_limiter_threshold(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        options
+    }
+
+    /// Rewrites the `[audio]` section of `text` with the current values.
+    ///
+    /// Existing master-bus lines are replaced instead of duplicated, other
+    /// keys, comments and sections are preserved, and a missing `[audio]`
+    /// section is appended.
+    pub fn merge_into_ini(&self, text: &str) -> String {
+        let pairs = self.ini_pairs();
+        let write_pairs = |out: &mut String| {
+            for (key, value) in &pairs {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(value);
+                out.push('\n');
+            }
+        };
+
+        let mut out = String::with_capacity(text.len() + 160);
+        let mut section = String::new();
+        let mut audio_seen = false;
+        let mut audio_written = false;
+        for raw_line in text.lines() {
+            let code = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            if let Some(name) = code.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                if section == "audio" && !audio_written {
+                    write_pairs(&mut out);
+                    audio_written = true;
+                }
+                section = name.trim().to_ascii_lowercase();
+                audio_seen |= section == "audio";
+                out.push_str(raw_line);
+                out.push('\n');
+                continue;
+            }
+            if section == "audio" && !code.is_empty() {
+                if let Some((key, _)) = code.split_once('=') {
+                    if MASTER_BUS_INI_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()) {
+                        continue;
+                    }
+                }
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+        }
+        if section == "audio" && !audio_written {
+            write_pairs(&mut out);
+        } else if !audio_seen {
+            out.push_str("\n[audio]\n");
+            write_pairs(&mut out);
+        }
+        out
+    }
+}
+
+/// Clamps an EQ gain into the range the audio bus accepts.
+fn snap_eq_gain(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let clamped = value.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB);
+    (clamped * 10.0).round() / 10.0
+}
+
+/// Clamps a limiter threshold into the range the audio bus accepts.
+fn snap_limiter_threshold(value: f32) -> f32 {
+    if !value.is_finite() {
+        return DEFAULT_LIMITER_THRESHOLD;
+    }
+    let clamped = value.clamp(LIMITER_THRESHOLD_MIN, LIMITER_THRESHOLD_MAX);
+    (clamped * 100.0).round() / 100.0
+}
+
+fn parse_ini_f32(value: &str) -> Option<f32> {
+    value.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_ini_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -366,6 +610,8 @@ pub struct PauseMenu {
     pub taa: bool,
     /// Inverted Y-axis toggle, mirrored into the engine settings.
     pub invert_y: bool,
+    /// Master-bus EQ/limiter/bypass values edited on the AUDIO page.
+    pub master_bus: MasterBusOptions,
     /// Live binding map: prologue defaults plus persisted overrides.
     bindings: ActionMap,
     /// Index into [`REBINDABLE_ACTIONS`] shown on the BINDINGS row.
@@ -411,6 +657,12 @@ pub struct MenuFingerprint {
     sensitivity: u32,
     taa: bool,
     invert_y: bool,
+    master_bus: bool,
+    eq_low_db: u32,
+    eq_mid_db: u32,
+    eq_high_db: u32,
+    limiter: bool,
+    limiter_threshold: u32,
     binding_action: usize,
     capturing: bool,
     binding_message: Option<BindingMessage>,
@@ -431,6 +683,7 @@ impl PauseMenu {
             sensitivity: sensitivity.clamp(0.25, 3.0),
             taa: false,
             invert_y: false,
+            master_bus: MasterBusOptions::default(),
             bindings: default_action_map(),
             binding_action: 0,
             capturing: false,
@@ -492,38 +745,99 @@ impl PauseMenu {
         vec![
             SettingsPage {
                 title: "AUDIO".to_string(),
-                sections: vec![SettingsSection {
-                    header: "SOUND".to_string(),
-                    rows: vec![
-                        SettingsRow {
-                            label: "MASTER VOLUME".to_string(),
-                            value: if self.muted {
-                                "MUTED".to_string()
-                            } else {
-                                format!("{:.0}%", self.master_volume * 100.0)
+                sections: vec![
+                    SettingsSection {
+                        header: "SOUND".to_string(),
+                        rows: vec![
+                            SettingsRow {
+                                label: "MASTER VOLUME".to_string(),
+                                value: if self.muted {
+                                    "MUTED".to_string()
+                                } else {
+                                    format!("{:.0}%", self.master_volume * 100.0)
+                                },
+                                kind: SettingsKind::Slider {
+                                    value: self.effective_volume(),
+                                },
                             },
-                            kind: SettingsKind::Slider {
-                                value: self.effective_volume(),
+                            SettingsRow {
+                                label: "MUTE".to_string(),
+                                value: if self.muted {
+                                    "OFF".to_string()
+                                } else {
+                                    "ON".to_string()
+                                },
+                                kind: SettingsKind::Toggle,
                             },
-                        },
-                        SettingsRow {
-                            label: "MUTE".to_string(),
-                            value: if self.muted {
-                                "OFF".to_string()
-                            } else {
-                                "ON".to_string()
+                            SettingsRow {
+                                label: "MOUSE SENSITIVITY".to_string(),
+                                value: format!("{:.2}X", self.sensitivity),
+                                kind: SettingsKind::Slider {
+                                    value: sensitivity_fraction,
+                                },
                             },
-                            kind: SettingsKind::Toggle,
-                        },
-                        SettingsRow {
-                            label: "MOUSE SENSITIVITY".to_string(),
-                            value: format!("{:.2}X", self.sensitivity),
-                            kind: SettingsKind::Slider {
-                                value: sensitivity_fraction,
+                        ],
+                    },
+                    SettingsSection {
+                        header: "MASTER BUS".to_string(),
+                        rows: vec![
+                            SettingsRow {
+                                label: "EQ LOW".to_string(),
+                                value: format!("{:+.1} DB", self.master_bus.eq_low_db),
+                                kind: SettingsKind::Slider {
+                                    value: MasterBusOptions::eq_fraction(
+                                        self.master_bus.eq_low_db,
+                                    ),
+                                },
                             },
-                        },
-                    ],
-                }],
+                            SettingsRow {
+                                label: "EQ MID".to_string(),
+                                value: format!("{:+.1} DB", self.master_bus.eq_mid_db),
+                                kind: SettingsKind::Slider {
+                                    value: MasterBusOptions::eq_fraction(
+                                        self.master_bus.eq_mid_db,
+                                    ),
+                                },
+                            },
+                            SettingsRow {
+                                label: "EQ HIGH".to_string(),
+                                value: format!("{:+.1} DB", self.master_bus.eq_high_db),
+                                kind: SettingsKind::Slider {
+                                    value: MasterBusOptions::eq_fraction(
+                                        self.master_bus.eq_high_db,
+                                    ),
+                                },
+                            },
+                            SettingsRow {
+                                label: "LIMITER".to_string(),
+                                value: if self.master_bus.limiter {
+                                    "ON".to_string()
+                                } else {
+                                    "OFF".to_string()
+                                },
+                                kind: SettingsKind::Toggle,
+                            },
+                            SettingsRow {
+                                label: "LIMITER THRESHOLD".to_string(),
+                                value: format!("{:.2}", self.master_bus.limiter_threshold),
+                                kind: SettingsKind::Slider {
+                                    value: MasterBusOptions::threshold_fraction(
+                                        self.master_bus.limiter_threshold,
+                                    ),
+                                },
+                            },
+                            SettingsRow {
+                                label: "MASTER BUS".to_string(),
+                                value: if self.master_bus.enabled {
+                                    "ON".to_string()
+                                } else {
+                                    "OFF".to_string()
+                                },
+                                kind: SettingsKind::Toggle,
+                            },
+                        ],
+                    },
+                ],
             },
             SettingsPage {
                 title: "VIDEO".to_string(),
@@ -626,6 +940,12 @@ impl PauseMenu {
                 MenuItem::InvertY,
                 MenuItem::Bindings,
                 MenuItem::ResetBindings,
+                MenuItem::EqLow,
+                MenuItem::EqMid,
+                MenuItem::EqHigh,
+                MenuItem::Limiter,
+                MenuItem::LimiterThreshold,
+                MenuItem::MasterBus,
             ])
             .find(|item| item.label() == label)
     }
@@ -671,6 +991,12 @@ impl PauseMenu {
             sensitivity: self.sensitivity.to_bits(),
             taa: self.taa,
             invert_y: self.invert_y,
+            master_bus: self.master_bus.enabled,
+            eq_low_db: self.master_bus.eq_low_db.to_bits(),
+            eq_mid_db: self.master_bus.eq_mid_db.to_bits(),
+            eq_high_db: self.master_bus.eq_high_db.to_bits(),
+            limiter: self.master_bus.limiter,
+            limiter_threshold: self.master_bus.limiter_threshold.to_bits(),
             binding_action: self.binding_action,
             capturing: self.capturing,
             binding_message: self.binding_message,
@@ -879,6 +1205,51 @@ impl PauseMenu {
                     } else {
                         self.reset_armed = true;
                     }
+                }
+            }
+            MenuItem::EqLow => {
+                if left || right {
+                    let delta = if right { EQ_GAIN_STEP_DB } else { -EQ_GAIN_STEP_DB };
+                    self.master_bus.eq_low_db = snap_eq_gain(self.master_bus.eq_low_db + delta);
+                    self.dirty = true;
+                }
+            }
+            MenuItem::EqMid => {
+                if left || right {
+                    let delta = if right { EQ_GAIN_STEP_DB } else { -EQ_GAIN_STEP_DB };
+                    self.master_bus.eq_mid_db = snap_eq_gain(self.master_bus.eq_mid_db + delta);
+                    self.dirty = true;
+                }
+            }
+            MenuItem::EqHigh => {
+                if left || right {
+                    let delta = if right { EQ_GAIN_STEP_DB } else { -EQ_GAIN_STEP_DB };
+                    self.master_bus.eq_high_db = snap_eq_gain(self.master_bus.eq_high_db + delta);
+                    self.dirty = true;
+                }
+            }
+            MenuItem::Limiter => {
+                if enter || left || right {
+                    self.master_bus.limiter = !self.master_bus.limiter;
+                    self.dirty = true;
+                }
+            }
+            MenuItem::LimiterThreshold => {
+                if left || right {
+                    let delta = if right {
+                        LIMITER_THRESHOLD_STEP
+                    } else {
+                        -LIMITER_THRESHOLD_STEP
+                    };
+                    self.master_bus.limiter_threshold =
+                        snap_limiter_threshold(self.master_bus.limiter_threshold + delta);
+                    self.dirty = true;
+                }
+            }
+            MenuItem::MasterBus => {
+                if enter || left || right {
+                    self.master_bus.enabled = !self.master_bus.enabled;
+                    self.dirty = true;
                 }
             }
         }
@@ -1481,6 +1852,138 @@ mod tests {
     }
 
     #[test]
+    fn audio_page_renders_the_master_bus_rows() {
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        menu.handle(tab_keys(false));
+        menu.handle(MenuKeys::default());
+
+        let page = texts(&menu, viewport);
+        for expected in [
+            "MASTER BUS",
+            "EQ LOW",
+            "EQ MID",
+            "EQ HIGH",
+            "LIMITER",
+            "LIMITER THRESHOLD",
+            "-2.5 DB",
+            "-1.0 DB",
+            "+0.5 DB",
+            "0.80",
+        ] {
+            assert!(
+                page.iter().any(|text| text == expected),
+                "missing {expected}: {page:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn master_bus_rows_edit_sliders_and_toggles() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        menu.handle(tab_keys(false));
+        menu.handle(MenuKeys::default());
+
+        // Rows 3..=8 are EQ LOW, EQ MID, EQ HIGH, LIMITER, THRESHOLD, MASTER BUS.
+        select_row(&mut menu, 3);
+        let before = menu.fingerprint(true);
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!((menu.master_bus.eq_low_db - -2.0).abs() < 1e-5);
+        assert!(menu.take_dirty());
+        assert_ne!(before, menu.fingerprint(true), "fingerprint tracks EQ low");
+
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!((menu.master_bus.eq_mid_db - -0.5).abs() < 1e-5);
+
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, true, false, false));
+        menu.handle(MenuKeys::default());
+        assert!((menu.master_bus.eq_high_db - 0.0).abs() < 1e-5);
+
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        assert!(!menu.master_bus.limiter, "Enter toggles the limiter");
+
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!((menu.master_bus.limiter_threshold - 0.81).abs() < 1e-5);
+
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        assert!(!menu.master_bus.enabled, "Enter toggles the master bus");
+        assert!(menu.take_dirty());
+    }
+
+    #[test]
+    fn master_bus_values_round_trip_through_the_settings_ini() {
+        use ow_platform::settings::EngineSettings;
+
+        let options = MasterBusOptions {
+            enabled: false,
+            eq_low_db: -6.0,
+            eq_mid_db: 3.5,
+            eq_high_db: 1.0,
+            limiter: false,
+            limiter_threshold: 0.55,
+        };
+        let base = EngineSettings::default();
+        let text = options.merge_into_ini(&base.to_ini());
+
+        // The engine still parses its own values from the merged file.
+        let parsed = EngineSettings::from_ini(&text);
+        assert_eq!(parsed.audio.master_volume, base.audio.master_volume);
+        assert_eq!(parsed.audio.muted, base.audio.muted);
+        // The master-bus keys live in the audio section and round-trip.
+        assert_eq!(MasterBusOptions::from_ini(&text), options);
+
+        // Merging again replaces the keys instead of duplicating them.
+        let again = options.merge_into_ini(&text);
+        assert_eq!(again.matches("eq_low_db=").count(), 1, "{again}");
+        assert_eq!(MasterBusOptions::from_ini(&again), options);
+
+        // A file without an audio section gains one.
+        let bare = options.merge_into_ini("[engine]\nlast_slot=2\n");
+        assert!(bare.contains("[audio]"), "{bare}");
+        assert_eq!(MasterBusOptions::from_ini(&bare), options);
+    }
+
+    #[test]
+    fn master_bus_ini_ignores_malformed_values_and_clamps() {
+        let defaults = MasterBusOptions::default();
+        let text = "\
+[audio]
+master_bus=maybe
+eq_low_db=not_a_number
+eq_mid_db=99
+limiter_threshold=NaN
+limiter=yes
+";
+        let options = MasterBusOptions::from_ini(text);
+        assert_eq!(options.enabled, defaults.enabled);
+        assert_eq!(options.eq_low_db, defaults.eq_low_db);
+        assert_eq!(options.eq_mid_db, EQ_GAIN_MAX_DB, "out of range gains clamp");
+        assert_eq!(options.limiter_threshold, defaults.limiter_threshold);
+        assert!(options.limiter);
+
+        // Keys outside [audio] are not ours and stay ignored.
+        let elsewhere = MasterBusOptions::from_ini("[input]\nmaster_bus=0\n");
+        assert_eq!(elsewhere.enabled, defaults.enabled);
+    }
+
+    #[test]
     fn video_settings_page_toggles_temporal_aa() {
         let viewport = ow_math::Vec2::new(1280.0, 720.0);
         let mut menu = PauseMenu::new(0.8, false, 1.0);
@@ -1632,6 +2135,30 @@ mod tests {
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.invert_y = true;
         assert_ne!(base, menu.fingerprint(true), "invert_y");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.master_bus.enabled = false;
+        assert_ne!(base, menu.fingerprint(true), "master_bus");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.master_bus.eq_low_db = 1.0;
+        assert_ne!(base, menu.fingerprint(true), "eq_low_db");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.master_bus.eq_mid_db = 1.0;
+        assert_ne!(base, menu.fingerprint(true), "eq_mid_db");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.master_bus.eq_high_db = 1.0;
+        assert_ne!(base, menu.fingerprint(true), "eq_high_db");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.master_bus.limiter = false;
+        assert_ne!(base, menu.fingerprint(true), "limiter");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.master_bus.limiter_threshold = 0.5;
+        assert_ne!(base, menu.fingerprint(true), "limiter_threshold");
 
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.binding_action = 1;

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ow_audio::EqBand;
 use ow_gameplay::save::{GameMode, SaveGame, VehicleSnapshot, MAX_SLOTS};
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::pacing::{FramePacer, PacerConfig};
@@ -13,7 +14,7 @@ use ow_platform::settings::{
     default_settings_path, user_data_dir, EngineSettings, GameModePreference,
 };
 use ow_platform::xinput::{Gamepad, GamepadButton};
-use ow_platform::NativeWindow;
+use ow_platform::{FileSystem, NativeWindow};
 
 use crate::{
     actors::ActorState,
@@ -25,7 +26,7 @@ use crate::{
     hud::{self, HudState},
     input::{InputState, PlayerInput, Rumble},
     level::{Level, CASH_REQUIRED},
-    menu::{key_vkey, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
+    menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{Checkpoint, Mission, MissionEvent, Stage},
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
@@ -205,6 +206,9 @@ impl App {
 
         let settings_path = default_settings_path("Ferge");
         let settings = EngineSettings::load_or_default(&settings_path);
+        // The master-bus values live as extra keys in the same INI's [audio]
+        // section, so they are read from the raw text next to the typed ones.
+        let settings_text = std::fs::read_to_string(&settings_path).unwrap_or_default();
         // Apply the persisted presentation preference once it is known; the
         // window was created with vsync off so GL init never blocks on it.
         window.set_vsync(settings.video.vsync);
@@ -220,12 +224,21 @@ impl App {
         );
         menu.taa = settings.video.taa;
         menu.invert_y = settings.input.invert_y;
+        menu.master_bus = MasterBusOptions::from_ini(&settings_text);
         // Defaults live in code; the file only carries the player's overrides.
         menu.load_bindings(&settings.input.bindings);
         if let Some(summary) = menu.binding_load_report().summary() {
             eprintln!("[BINDINGS] {summary}");
         }
         renderer.set_taa_enabled(settings.video.taa);
+
+        // The audio module starts with the master chain bypassed; activate the
+        // prologue profile once here, then the menu values take over (they may
+        // bypass it again if the player switched the MASTER BUS row off).
+        if audio.is_enabled() {
+            audio.apply_default_master_chain();
+        }
+        apply_master_bus(&mut audio, &menu.master_bus);
 
         let mut input = InputState::new();
         input.set_sensitivity(0.0022 * settings.input.mouse_sensitivity);
@@ -437,6 +450,7 @@ impl App {
         }
         let master = self.menu.effective_volume();
         self.audio.set_master_volume(master);
+        self.sync_master_bus();
         let sensitivity = self.menu.sensitivity;
         self.input.set_sensitivity(0.0022 * sensitivity);
         match menu_action {
@@ -864,13 +878,38 @@ impl App {
     }
 
     /// Writes the settings file, reporting a failure instead of dropping it.
+    ///
+    /// `EngineSettings` does not model the prologue's master-bus values, so
+    /// the INI it generates is merged with them before the atomic write.
     fn persist_settings(&self) {
-        if let Err(err) = self.settings.save(&self.settings_path) {
+        let text = self
+            .menu
+            .master_bus
+            .merge_into_ini(&self.settings.clone().sanitized().to_ini());
+        if let Some(parent) = self
+            .settings_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                eprintln!(
+                    "[SETTINGS] failed to create {}: {err}",
+                    parent.display()
+                );
+                return;
+            }
+        }
+        if let Err(err) = FileSystem::write_bytes_atomic(&self.settings_path, text.as_bytes()) {
             eprintln!(
                 "[SETTINGS] failed to save {}: {err}",
                 self.settings_path.display()
             );
         }
+    }
+
+    /// Pushes the menu's master-bus values into the live audio chain.
+    fn sync_master_bus(&mut self) {
+        apply_master_bus(&mut self.audio, &self.menu.master_bus);
     }
 
     /// Keeps the mixer's listener on the camera and moving loops on their
@@ -1073,6 +1112,29 @@ impl App {
     pub fn level(&self) -> &Level {
         &self.level
     }
+}
+
+/// Mirrors the menu's master-bus options into the audio chain.
+///
+/// The chain is activated with the prologue profile the first time the toggle
+/// needs it, then the menu values override the individual EQ bands and the
+/// limiter. Turning the toggle off bypasses every section instead of leaving
+/// stale processing enabled.
+fn apply_master_bus(audio: &mut Audio, options: &MasterBusOptions) {
+    if !options.enabled {
+        if audio.master_chain_active() {
+            audio.bypass_master_chain();
+        }
+        return;
+    }
+    if !audio.master_chain_active() {
+        audio.apply_default_master_chain();
+    }
+    audio.set_eq_gain(EqBand::LowShelf, options.eq_low_db);
+    audio.set_eq_gain(EqBand::Peak, options.eq_mid_db);
+    audio.set_eq_gain(EqBand::HighShelf, options.eq_high_db);
+    audio.set_limiter_enabled(options.limiter);
+    audio.set_limiter_threshold(options.limiter_threshold);
 }
 
 /// Asset base directory (the parent of `local/`), used for `level.json` + audio.
@@ -1498,6 +1560,40 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, MissionEvent::LevelDirty)));
+    }
+
+    #[test]
+    fn master_bus_options_drive_the_audio_chain() {
+        let mut audio = Audio::new(Path::new("__missing_audio_assets__"), false);
+        let options = MasterBusOptions {
+            enabled: true,
+            eq_low_db: 6.0,
+            eq_mid_db: -3.0,
+            eq_high_db: 1.5,
+            limiter: false,
+            limiter_threshold: 0.5,
+        };
+        apply_master_bus(&mut audio, &options);
+        assert!(audio.master_chain_active());
+        assert_eq!(audio.eq_band(EqBand::LowShelf).gain_db, 6.0);
+        assert_eq!(audio.eq_band(EqBand::Peak).gain_db, -3.0);
+        assert_eq!(audio.eq_band(EqBand::HighShelf).gain_db, 1.5);
+        assert!(!audio.limiter().enabled);
+        assert_eq!(audio.limiter().threshold, 0.5);
+
+        // Turning the toggle off bypasses the whole chain.
+        let off = MasterBusOptions {
+            enabled: false,
+            ..options
+        };
+        apply_master_bus(&mut audio, &off);
+        assert!(!audio.master_chain_active());
+
+        // Turning it back on re-activates the default profile and re-applies
+        // the edited values.
+        apply_master_bus(&mut audio, &options);
+        assert!(audio.master_chain_active());
+        assert_eq!(audio.eq_band(EqBand::LowShelf).gain_db, 6.0);
     }
 
     #[test]
