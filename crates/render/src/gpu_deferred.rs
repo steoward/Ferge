@@ -70,6 +70,11 @@ const MAX_SPOT_LIGHTS: usize = 4;
 /// slice of a `GL_TEXTURE_2D_ARRAY`.
 pub const MAX_GPU_CASCADES: usize = 8;
 
+/// Warned once when more cascades are submitted than the array holds.
+const CASCADE_WARNING_TRUNCATED: u32 = 1;
+/// Warned once when a cascade was fitted for a different map size.
+const CASCADE_WARNING_MAP_SIZE: u32 = 2;
+
 // Framebuffer / texture constants (core GL 3.x values).
 const GL_FRAMEBUFFER: u32 = 0x8D40;
 const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
@@ -481,20 +486,55 @@ void main() {
 }
 "#;
 
+/// Smallest world-space normal offset applied before projecting a receiver.
+///
+/// The single-map path uses this constant directly; the cascade path keeps it
+/// as a floor and grows the offset to one shadow texel for far cascades, where
+/// a texel is much wider than the legacy offset.
+const MIN_SHADOW_NORMAL_OFFSET: f32 = 0.02;
+
+/// The single-map directional shadow function of [`LIGHTING_FRAGMENT`].
+///
+/// The cascade variant replaces exactly this text; a test asserts it stays in
+/// sync with the shader literal so the replacement can never silently no-op.
+const SINGLE_SHADOW_FACTOR: &str = r#"float shadow_factor(vec3 world) {
+    vec4 clip = u_light_view_proj * vec4(world, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+    vec3 proj = clip.xyz / clip.w * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+        return 1.0;
+    }
+    float lit = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float stored = texture(u_shadow_map, proj.xy + vec2(x, y) * u_shadow_inv_size * 1.5).r;
+            lit += (proj.z - u_shadow_bias <= stored) ? 1.0 : 0.0;
+        }
+    }
+    return lit / 9.0;
+}"#;
+
 /// Builds the cascade lighting variant from [`LIGHTING_FRAGMENT`].
 ///
 /// Only the directional shadow lookup changes: the layer is selected from the
-/// fragment's camera-space view depth and the PCF taps read the matching slice
-/// of the depth array. Everything else (PBR, point/spot lights, fog) stays
-/// byte-for-byte the single-map shader, which is also why the legacy path keeps
-/// sampling `u_shadow_map` with `u_light_view_proj` unchanged.
+/// fragment's camera-space view depth (from the render view matrix, so it
+/// cannot disagree with the matrix the splits were fitted with), the receiver
+/// is offset by at least one cascade texel, and the PCF taps read the matching
+/// slice of the depth array with a per-cascade depth bias. Everything else
+/// (PBR, point/spot lights, fog) stays byte-for-byte the single-map shader,
+/// which is also why the legacy path keeps sampling `u_shadow_map` with
+/// `u_light_view_proj` unchanged.
 fn cascade_lighting_fragment() -> String {
     let declarations = format!(
         r#"uniform sampler2DArray u_cascade_shadow_map;
 uniform mat4 u_cascade_light_vp[{max}];
 uniform float u_cascade_splits[{max}];
+uniform float u_cascade_bias[{max}];
+uniform float u_cascade_texel[{max}];
 uniform int u_cascade_count;
-uniform vec3 u_cascade_view_dir;
+uniform mat4 u_cascade_view;
 // Layer of the cascade whose split range contains a camera-space view depth:
 // the last cascade whose far boundary is below it (0 before the first).
 int cascade_layer(float view_depth) {{
@@ -512,19 +552,38 @@ int cascade_layer(float view_depth) {{
 "#,
         max = MAX_GPU_CASCADES
     );
+    let shadow_factor = format!(
+        r#"float shadow_factor(vec3 world, vec3 normal) {{
+    int layer = cascade_layer(-(u_cascade_view * vec4(world, 1.0)).z);
+    vec3 offset_world = world + normal * max({normal_offset}, u_cascade_texel[layer]);
+    vec4 clip = u_cascade_light_vp[layer] * vec4(offset_world, 1.0);
+    if (clip.w <= 0.0) {{
+        return 1.0;
+    }}
+    vec3 proj = clip.xyz / clip.w * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {{
+        return 1.0;
+    }}
+    float lit = 0.0;
+    for (int y = -1; y <= 1; y++) {{
+        for (int x = -1; x <= 1; x++) {{
+            float stored = texture(u_cascade_shadow_map, vec3(proj.xy + vec2(x, y) * u_shadow_inv_size * 1.5, float(layer))).r;
+            lit += (proj.z - u_cascade_bias[layer] <= stored) ? 1.0 : 0.0;
+        }}
+    }}
+    return lit / 9.0;
+}}"#,
+        normal_offset = MIN_SHADOW_NORMAL_OFFSET
+    );
     LIGHTING_FRAGMENT
         .replace(
             "uniform sampler2D u_shadow_map;",
             &format!("uniform sampler2D u_shadow_map;\n{declarations}"),
         )
+        .replace(SINGLE_SHADOW_FACTOR, &shadow_factor)
         .replace(
-            "    vec4 clip = u_light_view_proj * vec4(world, 1.0);",
-            "    int layer = cascade_layer(dot(world - u_eye, u_cascade_view_dir));\n    \
-             vec4 clip = u_cascade_light_vp[layer] * vec4(world, 1.0);",
-        )
-        .replace(
-            "float stored = texture(u_shadow_map, proj.xy + vec2(x, y) * u_shadow_inv_size * 1.5).r;",
-            "float stored = texture(u_cascade_shadow_map, vec3(proj.xy + vec2(x, y) * u_shadow_inv_size * 1.5, float(layer))).r;",
+            "float shadow = shadow_factor(world + normal * 0.02);",
+            "float shadow = shadow_factor(world, normal);",
         )
 }
 
@@ -753,35 +812,87 @@ pub struct GpuSpotLight {
 ///
 /// `view_projection` is the light matrix that renders casters into (and
 /// projects receivers out of) this cascade's depth layer; `split_far` is the
-/// camera-space view depth where the next cascade starts. Build the slice with
-/// [`GpuCascade::from_shadow_pass`] after fitting a
-/// [`crate::pass::ShadowPass`].
+/// camera-space view depth where the next cascade starts. `texel_world`,
+/// `depth_range` and `shadow_map_size` describe the fitted map so the lighting
+/// pass can scale its bias and normal offset per cascade and detect a map-size
+/// mismatch. Build the slice with [`GpuCascade::from_shadow_pass`] after
+/// fitting a [`crate::pass::ShadowPass`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuCascade {
     pub view_projection: Mat4,
     pub split_far: f32,
+    /// World units covered by one shadow texel in this cascade.
+    pub texel_world: f32,
+    /// Light-space depth extent of the fitted ortho volume.
+    pub depth_range: f32,
+    /// Resolution the cascade was fitted for; must match the pipeline's.
+    pub shadow_map_size: u32,
 }
 
 impl GpuCascade {
     /// Converts a fitted [`crate::pass::ShadowPass`] into GPU cascade inputs.
     ///
-    /// [`crate::pass::ShadowPass::cascade_view_projections`] supplies the
-    /// matrices and [`crate::pass::ShadowPass::cascade_splits`] the `N + 1`
-    /// split boundaries; each cascade keeps its far boundary. The result is
-    /// empty until the pass has fitted at least one cascade.
+    /// Every [`crate::shadow_map::Cascade`] supplies its view-projection, far
+    /// split, texel size and depth range; the shadow map size comes from
+    /// [`crate::pass::ShadowPass::shadow_map_size`]. The result is empty until
+    /// the pass has fitted at least one cascade.
     pub fn from_shadow_pass(pass: &crate::pass::ShadowPass) -> Vec<Self> {
-        let matrices = pass.cascade_view_projections();
-        let splits = pass.cascade_splits();
-        matrices
+        let size = pass.shadow_map_size();
+        pass.cascades()
             .iter()
-            .enumerate()
-            .map(|(index, view_projection)| Self {
-                view_projection: *view_projection,
-                split_far: splits.get(index + 1).copied().unwrap_or(f32::MAX),
+            .map(|cascade| Self {
+                view_projection: cascade.view_projection,
+                split_far: cascade.split_far,
+                texel_world: cascade.texel_world,
+                depth_range: (cascade.far - cascade.near).max(0.0),
+                shadow_map_size: size,
             })
             .collect()
     }
 }
+
+/// Normalised depth bias for one cascade that preserves the single-map texel
+/// safety margin.
+///
+/// The legacy map fits a `6 * radius` deep ortho volume, so `directional_bias`
+/// spans `bias * 6 * shadow_map_size` texels of its depth range. A cascade's
+/// depth range is far tighter, so the same normalised bias would cover only a
+/// couple of texels and grazing receivers would acne (CSM-5). Scaling by
+/// `texel_world / depth_range` reproduces the legacy margin; the depth range is
+/// floored at the map's own footprint so a degenerate fit can grow the bias by
+/// at most 6x.
+pub fn cascade_shadow_bias(
+    directional_bias: f32,
+    texel_world: f32,
+    depth_range: f32,
+    shadow_map_size: u32,
+) -> f32 {
+    let bias = if directional_bias.is_finite() {
+        directional_bias.max(0.0)
+    } else {
+        0.0
+    };
+    let texel = if texel_world.is_finite() {
+        texel_world.max(0.0)
+    } else {
+        0.0
+    };
+    let size = shadow_map_size.max(1) as f32;
+    let margin_texels = bias * LEGACY_SHADOW_DEPTH_FACTOR * size;
+    // One map diameter is the smallest sensible depth range: clamping there
+    // bounds the bias at 6x the requested value.
+    let depth_range = if depth_range.is_finite() {
+        depth_range.max(texel * size)
+    } else {
+        texel * size
+    };
+    let depth_range = depth_range.max(1.0e-4);
+    (margin_texels * texel / depth_range).max(bias)
+}
+
+/// Depth extent of the legacy directional light volume in units of the fitted
+/// ortho radius (`Mat4::orthographic(.., 0.05, radius * 6.0)`).
+const LEGACY_SHADOW_DEPTH_FACTOR: f32 = 6.0;
 
 /// Index of the cascade containing a camera-space `view_depth`, mirroring the
 /// lighting shader's layer selection.
@@ -1115,8 +1226,10 @@ struct CascadeLightingUniforms {
     shadow_map: UniformLocation,
     light_vp: [UniformLocation; MAX_GPU_CASCADES],
     splits: [UniformLocation; MAX_GPU_CASCADES],
+    bias: [UniformLocation; MAX_GPU_CASCADES],
+    texel: [UniformLocation; MAX_GPU_CASCADES],
     count: UniformLocation,
-    view_dir: UniformLocation,
+    view: UniformLocation,
 }
 
 impl CascadeLightingUniforms {
@@ -1129,10 +1242,27 @@ impl CascadeLightingUniforms {
             splits: std::array::from_fn(|index| {
                 UniformLocation::resolve(program, &format!("u_cascade_splits[{index}]"))
             }),
+            bias: std::array::from_fn(|index| {
+                UniformLocation::resolve(program, &format!("u_cascade_bias[{index}]"))
+            }),
+            texel: std::array::from_fn(|index| {
+                UniformLocation::resolve(program, &format!("u_cascade_texel[{index}]"))
+            }),
             count: UniformLocation::resolve(program, "u_cascade_count"),
-            view_dir: UniformLocation::resolve(program, "u_cascade_view_dir"),
+            view: UniformLocation::resolve(program, "u_cascade_view"),
         }
     }
+}
+
+/// The cascade lighting program together with its cached locations.
+///
+/// Compiled on first use rather than in [`GpuDeferred::new`], so a driver that
+/// rejects the variant only disables the cascade path instead of breaking
+/// single-map users (CSM-12).
+struct CascadeLighting {
+    program: GlProgram,
+    uniforms: LightingUniforms,
+    cascade: CascadeLightingUniforms,
 }
 
 /// Values shared by the single-map and cascade lighting programs, collected
@@ -1240,8 +1370,6 @@ pub struct GpuDeferred {
     geometry: GlProgram,
     shadow_program: GlProgram,
     lighting_program: GlProgram,
-    /// Lighting variant that selects a cascade layer by view depth.
-    cascade_lighting_program: GlProgram,
     bright_program: GlProgram,
     downsample_program: GlProgram,
     post: GlProgram,
@@ -1254,8 +1382,13 @@ pub struct GpuDeferred {
     shadow_uniforms: ShadowUniforms,
     point_shadow_uniforms: ShadowUniforms,
     lighting_uniforms: LightingUniforms,
-    cascade_lighting_uniforms: LightingUniforms,
-    cascade_uniforms: CascadeLightingUniforms,
+    /// Cascade lighting variant, compiled lazily on the first frame that
+    /// actually needs it.
+    cascade_lighting: RefCell<Option<CascadeLighting>>,
+    /// Latches a failed cascade compile so it is not retried every frame.
+    cascade_compile_failed: Cell<bool>,
+    /// One-time cascade warnings, as a bitmask of `CASCADE_WARNING_*`.
+    cascade_warnings: Cell<u32>,
     taa_uniforms: TaaUniforms,
     bright_source: UniformLocation,
     downsample_source: UniformLocation,
@@ -1315,14 +1448,6 @@ impl GpuDeferred {
             &[(0, "in_position")],
         )
         .map_err(|e| format!("lighting: {e}"))?;
-        // The cascade variant is derived from the same source, so it compiles
-        // exactly when the single-map shader does.
-        let cascade_lighting_program = GlProgram::from_source_with_attribs(
-            QUAD_VERTEX,
-            &cascade_lighting_fragment(),
-            &[(0, "in_position")],
-        )
-        .map_err(|e| format!("cascade lighting: {e}"))?;
         let bright_program = GlProgram::from_source_with_attribs(
             QUAD_VERTEX,
             BRIGHT_FRAGMENT,
@@ -1350,8 +1475,6 @@ impl GpuDeferred {
         let shadow_uniforms = ShadowUniforms::resolve(&shadow_program);
         let point_shadow_uniforms = ShadowUniforms::resolve(&point_shadow_program);
         let lighting_uniforms = LightingUniforms::resolve(&lighting_program);
-        let cascade_lighting_uniforms = LightingUniforms::resolve(&cascade_lighting_program);
-        let cascade_uniforms = CascadeLightingUniforms::resolve(&cascade_lighting_program);
         let taa_uniforms = TaaUniforms::resolve(&taa_program);
         let bright_source = UniformLocation::resolve(&bright_program, "u_source");
         let downsample_source = UniformLocation::resolve(&downsample_program, "u_source");
@@ -1587,7 +1710,6 @@ impl GpuDeferred {
                 geometry,
                 shadow_program,
                 lighting_program,
-                cascade_lighting_program,
                 bright_program,
                 downsample_program,
                 post,
@@ -1598,8 +1720,9 @@ impl GpuDeferred {
                 shadow_uniforms,
                 point_shadow_uniforms,
                 lighting_uniforms,
-                cascade_lighting_uniforms,
-                cascade_uniforms,
+                cascade_lighting: RefCell::new(None),
+                cascade_compile_failed: Cell::new(false),
+                cascade_warnings: Cell::new(0),
                 taa_uniforms,
                 bright_source,
                 downsample_source,
@@ -1780,9 +1903,36 @@ impl GpuDeferred {
         let light_view_projection = light_view_projection(bounds, light_direction);
         // Cascades past the array cap are dropped; one cascade (or none)
         // keeps the legacy single-map path untouched.
-        let cascade_count = lighting.cascades.len().min(MAX_GPU_CASCADES);
-        let cascades_active =
-            cascade_count >= 2 && self.ensure_cascade_targets(cascade_count as u32);
+        let submitted_cascades = lighting.cascades.len();
+        let cascade_count = submitted_cascades.min(MAX_GPU_CASCADES);
+        if submitted_cascades > MAX_GPU_CASCADES {
+            self.warn_once(CASCADE_WARNING_TRUNCATED, || {
+                format!(
+                    "[GPU] {submitted_cascades} directional cascades submitted, only \
+                     {MAX_GPU_CASCADES} fit the shadow array: receivers past split {:.1} clamp \
+                     to the last layer and may lose shadows",
+                    lighting.cascades[MAX_GPU_CASCADES - 1].split_far
+                )
+            });
+        }
+        let cascades_active = cascade_count >= 2
+            && self.ensure_cascade_program()
+            && self.ensure_cascade_targets(cascade_count as u32);
+        if cascades_active {
+            let gpu_size = self.shadow_size as u32;
+            if let Some(mismatched) = lighting.cascades[..cascade_count]
+                .iter()
+                .find(|cascade| cascade.shadow_map_size != gpu_size)
+            {
+                let fitted = mismatched.shadow_map_size;
+                self.warn_once(CASCADE_WARNING_MAP_SIZE, || {
+                    format!(
+                        "[GPU] cascades fitted for a {fitted}px shadow map but rendered at \
+                         {gpu_size}px: texel snapping no longer aligns with the GPU grid"
+                    )
+                });
+            }
+        }
         stage("light-volume");
         unsafe {
             // -- Directional shadow map(s) --
@@ -2013,26 +2163,31 @@ impl GpuDeferred {
                 point_shadow_index,
             };
             if cascades_active {
-                self.cascade_lighting_program.bind();
-                self.upload_lighting(&self.cascade_lighting_uniforms, &upload);
+                let cascade_lighting = self.cascade_lighting.borrow();
+                let cascade_lighting = cascade_lighting
+                    .as_ref()
+                    .expect("the cascade program exists once cascades are active");
+                cascade_lighting.program.bind();
+                self.upload_lighting(&cascade_lighting.uniforms, &upload);
                 bind_array_unit(3, self.cascade_targets.borrow().texture);
-                self.cascade_uniforms.shadow_map.set_1i(3);
+                cascade_lighting.cascade.shadow_map.set_1i(3);
+                let gpu_size = self.shadow_size as u32;
                 for (layer, cascade) in lighting.cascades.iter().take(cascade_count).enumerate() {
-                    self.cascade_uniforms.light_vp[layer]
+                    cascade_lighting.cascade.light_vp[layer]
                         .set_mat4(&cascade.view_projection);
-                    self.cascade_uniforms.splits[layer].set_1f(cascade.split_far);
+                    cascade_lighting.cascade.splits[layer].set_1f(cascade.split_far);
+                    cascade_lighting.cascade.texel[layer].set_1f(cascade.texel_world);
+                    cascade_lighting.cascade.bias[layer].set_1f(cascade_shadow_bias(
+                        lighting.shadow_bias,
+                        cascade.texel_world,
+                        cascade.depth_range,
+                        gpu_size,
+                    ));
                 }
-                self.cascade_uniforms.count.set_1i(cascade_count as i32);
-                // Row 2 of the view matrix is the negated camera forward.
-                let forward = Vec3::new(-view.m[2], -view.m[6], -view.m[10]);
-                let forward = if forward.length_squared() > 1.0e-12 {
-                    forward.normalize()
-                } else {
-                    Vec3::FORWARD
-                };
-                self.cascade_uniforms
-                    .view_dir
-                    .set_3f(forward.x, forward.y, forward.z);
+                cascade_lighting.cascade.count.set_1i(cascade_count as i32);
+                // The view matrix is authoritative for the split distances,
+                // so layer selection uses it rather than a separate eye.
+                cascade_lighting.cascade.view.set_mat4(view);
             } else {
                 self.lighting_program.bind();
                 bind_unit(3, self.shadow_depth);
@@ -2300,6 +2455,53 @@ impl GpuDeferred {
             disable_vertex_layout();
         }
         gl::glColorMask(1, 1, 1, 1);
+    }
+
+    /// Prints a warning at most once per `flag`.
+    fn warn_once(&self, flag: u32, message: impl FnOnce() -> String) {
+        let warned = self.cascade_warnings.get();
+        if warned & flag != 0 {
+            return;
+        }
+        self.cascade_warnings.set(warned | flag);
+        eprintln!("{}", message());
+    }
+
+    /// Compiles the cascade lighting variant on first use.
+    ///
+    /// A driver that rejects it disables the cascade path instead of failing
+    /// [`GpuDeferred::new`], so single-map users are unaffected (CSM-12). The
+    /// failure is latched: the program is not retried every frame.
+    fn ensure_cascade_program(&self) -> bool {
+        if self.cascade_lighting.borrow().is_some() {
+            return true;
+        }
+        if self.cascade_compile_failed.get() {
+            return false;
+        }
+        match GlProgram::from_source_with_attribs(
+            QUAD_VERTEX,
+            &cascade_lighting_fragment(),
+            &[(0, "in_position")],
+        ) {
+            Ok(program) => {
+                let uniforms = LightingUniforms::resolve(&program);
+                let cascade = CascadeLightingUniforms::resolve(&program);
+                *self.cascade_lighting.borrow_mut() = Some(CascadeLighting {
+                    program,
+                    uniforms,
+                    cascade,
+                });
+                true
+            }
+            Err(error) => {
+                self.cascade_compile_failed.set(true);
+                eprintln!(
+                    "[GPU] cascade lighting disabled, keeping the single shadow map: {error}"
+                );
+                false
+            }
+        }
     }
 
     /// Makes the cascade depth array hold `layers` slices, recreating it when
@@ -2957,11 +3159,13 @@ impl Drop for GlResources {
             return;
         }
         unsafe {
-            for texture in &self.textures {
-                gl::glDeleteTextures(1, texture);
-            }
+            // Framebuffers first: a texture must not be deleted while an FBO
+            // still references it (CSM-18).
             for framebuffer in &self.framebuffers {
                 gl::glDeleteFramebuffers(1, framebuffer);
+            }
+            for texture in &self.textures {
+                gl::glDeleteTextures(1, texture);
             }
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
@@ -3823,6 +4027,40 @@ mod tests {
         for (index, cascade) in converted.iter().enumerate() {
             assert_eq!(cascade.view_projection, matrices[index]);
             assert_eq!(cascade.split_far, pass.cascade_splits()[index + 1]);
+            let fitted = &pass.cascades()[index];
+            assert_eq!(cascade.texel_world, fitted.texel_world);
+            assert_eq!(cascade.depth_range, fitted.far - fitted.near);
+            assert_eq!(cascade.shadow_map_size, pass.shadow_map_size());
+        }
+    }
+
+    #[test]
+    fn cascade_bias_preserves_the_single_map_texel_margin() {
+        let size = 1024u32;
+        let base = 0.005f32;
+        // Legacy single map: 6 radii of depth over the map.
+        let legacy_margin = base * LEGACY_SHADOW_DEPTH_FACTOR * size as f32;
+        for (texel, depth_range) in [(0.01, 20.0), (0.05, 100.0), (0.2, 400.0)] {
+            let bias = cascade_shadow_bias(base, texel, depth_range, size);
+            let margin = bias * depth_range / texel;
+            assert!(
+                (margin - legacy_margin).abs() <= legacy_margin * 1.0e-3,
+                "texel margin {margin} != legacy {legacy_margin} for texel {texel}, range {depth_range}"
+            );
+            // Never weaker than the requested bias, and bounded by the 6x
+            // floor on the depth range.
+            assert!(bias >= base);
+            assert!(bias <= base * LEGACY_SHADOW_DEPTH_FACTOR + 1.0e-6);
+        }
+        // A far cascade with the same depth range needs more bias than a near
+        // one: that is the whole point of the per-cascade scale.
+        let near = cascade_shadow_bias(base, 0.01, 50.0, size);
+        let far = cascade_shadow_bias(base, 0.1, 50.0, size);
+        assert!(far > near, "far cascade {far} must bias more than near {near}");
+        // Degenerate inputs stay finite and at least the requested bias.
+        for (texel, range) in [(0.0, 0.0), (f32::NAN, 10.0), (0.05, f32::NAN), (0.05, 10.0)] {
+            let bias = cascade_shadow_bias(base, texel, range, size);
+            assert!(bias.is_finite() && bias >= base, "bad bias {bias}");
         }
     }
 
@@ -3843,11 +4081,13 @@ mod tests {
         assert_eq!(
             added,
             vec![
+                "u_cascade_bias",
                 "u_cascade_count",
                 "u_cascade_light_vp",
                 "u_cascade_shadow_map",
                 "u_cascade_splits",
-                "u_cascade_view_dir",
+                "u_cascade_texel",
+                "u_cascade_view",
             ]
         );
         // The variant really samples the array through the selected layer and
@@ -3855,6 +4095,15 @@ mod tests {
         assert!(source.contains("texture(u_cascade_shadow_map"));
         assert!(source.contains("float(layer)"));
         assert!(source.contains("* u_shadow_inv_size * 1.5"));
+        // Layer selection comes from the view matrix, and the receiver offset
+        // and bias are per cascade.
+        assert!(source.contains("-(u_cascade_view * vec4(world, 1.0)).z"));
+        assert!(source.contains("u_cascade_texel[layer]"));
+        assert!(source.contains("u_cascade_bias[layer]"));
+        // The single-map function really was replaced (its replacement is
+        // what keeps this test honest against a shader edit).
+        assert!(LIGHTING_FRAGMENT.contains(SINGLE_SHADOW_FACTOR));
+        assert!(!source.contains(SINGLE_SHADOW_FACTOR));
         assert!(!source.contains("vec4 clip = u_light_view_proj * vec4(world, 1.0);"));
         // Every new uniform has a resolved location.
         let audit = audit_uniforms(
@@ -3863,8 +4112,10 @@ mod tests {
                 "u_cascade_shadow_map",
                 "u_cascade_light_vp",
                 "u_cascade_splits",
+                "u_cascade_bias",
+                "u_cascade_texel",
                 "u_cascade_count",
-                "u_cascade_view_dir",
+                "u_cascade_view",
             ],
         );
         assert!(audit.set_not_declared.is_empty(), "{audit:?}");
@@ -3890,6 +4141,10 @@ mod tests {
         window.init_gl_context().expect("GL context");
         let gpu = GpuDeferred::new(128, 128).expect("GPU deferred pipeline");
         assert_eq!(gpu.cascade_layer_count(), 0, "the array is allocated lazily");
+        assert!(
+            gpu.cascade_lighting.borrow().is_none(),
+            "the cascade program must not compile in GpuDeferred::new"
+        );
 
         // Ground plane plus a horizontal occluder far down -Z.
         let floor_vertices = [
@@ -3964,6 +4219,32 @@ mod tests {
         let (far_x, far_y) = texel_of(&cascades[1], occluder_center);
         let shadowed = render(true, &cascades);
         assert_eq!(gpu.cascade_layer_count(), 2);
+        // The first multi-cascade frame compiled the program, and every
+        // cascade uniform the host resolves exists in it (a typo would be -1).
+        {
+            assert!(!gpu.cascade_compile_failed.get());
+            let binding = gpu.cascade_lighting.borrow();
+            let cascade = &binding
+                .as_ref()
+                .expect("the cascade program compiles on first use")
+                .cascade;
+            for location in [cascade.shadow_map, cascade.count, cascade.view] {
+                assert!(location.0 >= 0, "cascade uniform missing from the program");
+            }
+            for index in 0..2 {
+                for location in [
+                    cascade.light_vp[index],
+                    cascade.splits[index],
+                    cascade.bias[index],
+                    cascade.texel[index],
+                ] {
+                    assert!(
+                        location.0 >= 0,
+                        "cascade uniform {index} missing from the program"
+                    );
+                }
+            }
+        }
         let near_with = gpu.read_cascade_depth(0, near_x, near_y);
         let far_with = gpu.read_cascade_depth(1, far_x, far_y);
         let unshadowed = render(false, &cascades);
@@ -4424,35 +4705,49 @@ type GlTexImage3D = unsafe extern "system" fn(
 type GlFramebufferTextureLayer =
     unsafe extern "system" fn(target: u32, attachment: u32, texture: u32, level: i32, layer: i32);
 
-/// Loads one GL entry point once; `None` on platforms or drivers without it.
-fn gl_proc<T>(name: &str) -> Option<T> {
-    let pointer = gl::get_proc_address(name);
+/// Loads one GL entry point; `None` on platforms or drivers without it.
+///
+/// Only successful lookups are latched: a query made before a context is
+/// current must not disable the entry point for the rest of the process
+/// (CSM-17).
+fn gl_proc<T: Copy>(
+    name: &str,
+    cache: &std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+) -> Option<T> {
+    let mut pointer = cache.load(std::sync::atomic::Ordering::Relaxed);
     if pointer.is_null() {
-        return None;
+        pointer = gl::get_proc_address(name) as *mut std::ffi::c_void;
+        if pointer.is_null() {
+            return None;
+        }
+        cache.store(pointer, std::sync::atomic::Ordering::Relaxed);
     }
+    let pointer = pointer as *const std::ffi::c_void;
     // Every supported target uses the platform's C ABI for GL entry points.
     Some(unsafe { std::mem::transmute_copy::<*const std::ffi::c_void, T>(&pointer) })
 }
 
 fn tex_image_3d() -> Option<GlTexImage3D> {
-    use std::sync::OnceLock;
-    static PROC: OnceLock<Option<GlTexImage3D>> = OnceLock::new();
-    *PROC.get_or_init(|| gl_proc("glTexImage3D"))
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glTexImage3D", &PROC)
 }
 
 fn framebuffer_texture_layer() -> Option<GlFramebufferTextureLayer> {
-    use std::sync::OnceLock;
-    static PROC: OnceLock<Option<GlFramebufferTextureLayer>> = OnceLock::new();
-    *PROC.get_or_init(|| gl_proc("glFramebufferTextureLayer"))
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glFramebufferTextureLayer", &PROC)
 }
 
 /// Deletes a cascade array and its per-layer framebuffers.
 unsafe fn delete_cascade_targets(targets: &CascadeTargets) {
-    if targets.texture != 0 {
-        gl::glDeleteTextures(1, &targets.texture);
-    }
+    // Detach first: deleting a texture still bound to live framebuffers is
+    // the fragile order (CSM-18).
     for framebuffer in &targets.framebuffers {
         gl::glDeleteFramebuffers(1, framebuffer);
+    }
+    if targets.texture != 0 {
+        gl::glDeleteTextures(1, &targets.texture);
     }
 }
 
