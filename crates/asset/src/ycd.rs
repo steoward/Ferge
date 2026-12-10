@@ -235,7 +235,9 @@ impl YcdDictionary {
     /// when its record parses, its entry hash equals the Jenkins-OAT hash of
     /// its basename, and its hash has not been claimed by another clip.
     /// Malformed scan hits are skipped and the root's declared clip count is
-    /// the final gate.
+    /// the final gate. When that gate fails, the first candidate record error
+    /// is returned instead of the count mismatch, so the specific cause (e.g.
+    /// [`YcdError::BadClipNameEncoding`]) stays visible through this API.
     pub fn parse(image: &RageImage) -> Result<Self, YcdError> {
         if !image.header.is_rsc7() {
             return Err(YcdError::Rage(RageError::BadMagic(image.header.magic)));
@@ -269,6 +271,10 @@ impl YcdDictionary {
         // Parsing a target once is enough; different entries may reference the
         // same record with different (possibly bogus) hashes.
         let mut parsed: HashMap<usize, Option<(YcdClip, u32)>> = HashMap::new();
+        // The first candidate whose record failed validation. A scan hit can be
+        // a phantom, so this is not fatal by itself, but if the clip count never
+        // resolves it explains more than the count mismatch.
+        let mut first_clip_error: Option<YcdError> = None;
 
         for entry in scan_hash_entries(image) {
             if accepted_targets.contains(&entry.target) {
@@ -280,12 +286,19 @@ impl YcdDictionary {
             if image.u32_at(entry.target) != Some(ANIM_CLIP_VFTABLE) {
                 continue;
             }
-            let Some((clip, expected_hash)) = parsed.entry(entry.target).or_insert_with(|| {
-                parse_clip(image, entry.target).ok().map(|clip| {
-                    let hash = jenkins_one_at_a_time(clip.basename().as_bytes());
-                    (clip, hash)
-                })
-            }) else {
+            let parsed_target = parsed.entry(entry.target).or_insert_with(|| {
+                match parse_clip(image, entry.target) {
+                    Ok(clip) => {
+                        let hash = jenkins_one_at_a_time(clip.basename().as_bytes());
+                        Some((clip, hash))
+                    }
+                    Err(error) => {
+                        first_clip_error.get_or_insert(error);
+                        None
+                    }
+                }
+            });
+            let Some((clip, expected_hash)) = parsed_target.as_ref() else {
                 // A phantom scan hit, not a fatal dictionary error.
                 continue;
             };
@@ -304,11 +317,14 @@ impl YcdDictionary {
             // The count can never come back down: stop past the largest
             // plausible declaration instead of parsing every remaining hit.
             if clips.len() > max_declared {
-                return Err(clip_count_mismatch(count_bytes, clips.len()));
+                return Err(first_clip_error
+                    .unwrap_or_else(|| clip_count_mismatch(count_bytes, clips.len())));
             }
         }
 
-        resolve_clip_count(count_bytes, clips.len())?;
+        if let Err(count_error) = resolve_clip_count(count_bytes, clips.len()) {
+            return Err(first_clip_error.unwrap_or(count_error));
+        }
         Ok(YcdDictionary { clips, hash_index })
     }
 
@@ -1420,6 +1436,47 @@ mod tests {
         image[NAME_AT + long.len()] = 0;
         let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
+    }
+
+    #[test]
+    fn parse_surfaces_the_first_clip_error_when_the_count_cannot_resolve() {
+        // The only clip has a terminated but non-UTF-8 name, so nothing is
+        // recovered and the declared count (1) cannot resolve. The public API
+        // must report the specific record error, not just the count mismatch.
+        let mut image = roof_image();
+        image[NAME_AT] = 0xFF;
+        image[NAME_AT + 1] = 0;
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(
+            matches!(error, YcdError::BadClipNameEncoding(_)),
+            "{error}"
+        );
+
+        // Same for a name with no terminator inside the cap.
+        let mut image = roof_image();
+        let long = vec![b'a'; MAX_CLIP_NAME_LEN + 100];
+        image[NAME_AT..NAME_AT + long.len()].copy_from_slice(&long);
+        image[NAME_AT + long.len()] = 0;
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
+    }
+
+    #[test]
+    fn parse_prefers_a_resolved_count_over_a_phantom_error() {
+        // The phantom fails record validation but the genuine clip resolves the
+        // declared count, so the phantom error stays discarded.
+        let mut image = roof_image();
+        let phantom = CHUNK_BASE + 0x80;
+        write_u32(&mut image, phantom, ANIM_CLIP_VFTABLE);
+        write_u32(&mut image, phantom + 4, 1);
+        write_entry(
+            &mut image,
+            ENTRY_BASE + 0x20,
+            jenkins_one_at_a_time(b"phantom"),
+            phantom,
+        );
+        let dictionary = YcdDictionary::parse(&synthetic_image(image)).expect("parses");
+        assert_eq!(dictionary.len(), 1);
     }
 
     #[test]
