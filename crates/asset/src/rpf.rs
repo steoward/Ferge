@@ -74,6 +74,9 @@ pub enum RpfError {
     Io(std::io::Error),
     InvalidMagic(u32),
     UnsupportedEncryption(RpfEncryption),
+    /// A single TOC entry is flagged encrypted inside an otherwise readable
+    /// archive. Its payload is ciphertext; NG/AES decryption is out of scope.
+    EncryptedEntry(String),
     InvalidTOC(String),
     EntryNotFound(String),
     DecompressionFailed(String),
@@ -99,6 +102,11 @@ impl std::fmt::Display for RpfError {
             RpfError::Io(e) => write!(f, "RPF IO error: {}", e),
             RpfError::InvalidMagic(m) => write!(f, "Invalid RPF magic: 0x{:08X} (expected RPF7)", m),
             RpfError::UnsupportedEncryption(enc) => write!(f, "Unsupported RPF encryption: {:?}", enc),
+            RpfError::EncryptedEntry(name) => write!(
+                f,
+                "RPF entry '{}' is encrypted; NG/AES decryption is unsupported",
+                name
+            ),
             RpfError::InvalidTOC(msg) => write!(f, "Corrupted RPF Table of Contents: {}", msg),
             RpfError::EntryNotFound(path) => write!(f, "RPF entry not found: {}", path),
             RpfError::DecompressionFailed(msg) => write!(f, "RPF decompression failed: {}", msg),
@@ -240,8 +248,43 @@ fn normalized_path_bytes(path: &str) -> impl Iterator<Item = u8> + '_ {
 }
 
 /// Case-insensitive, separator-insensitive virtual path equality.
+///
+/// Fast path only: ASCII case is folded, `\` and `/` are equivalent, but
+/// segments are not normalized and non-ASCII letters are compared verbatim.
+/// [`normalize_path_full`] is the slow-path superset used on lookup misses.
 fn paths_eq(a: &str, b: &str) -> bool {
     normalized_path_bytes(a).eq(normalized_path_bytes(b))
+}
+
+/// Whether `path` needs the allocating normalizer instead of the byte-wise
+/// fast path: non-ASCII text, a leading/trailing separator, an empty segment
+/// or a `.`/`..` segment.
+fn needs_slow_normalization(path: &str) -> bool {
+    !path.is_ascii()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+        || path
+            .split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..")
+}
+
+/// Fully normalizes a path for the slow lookup path: separators folded,
+/// empty/`.` segments dropped, `..` resolved lexically, and every character
+/// lowercased with Unicode rules. Allocates, so only used after a fast-path
+/// miss. Unicode normalization (NFC) is not applied.
+fn normalize_path_full(path: &str) -> String {
+    let mut segments: Vec<String> = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other.to_lowercase()),
+        }
+    }
+    segments.join("/")
 }
 
 /// FNV-1a hash of the normalized path, computed without allocating.
@@ -264,9 +307,19 @@ pub struct RpfArchive<R> {
     reader: R,
     encryption: RpfEncryption,
     entries: Vec<RpfEntry>,
-    /// Normalized-path hash -> entry index. Keys are hashed once at load and
-    /// lookups hash the query in place, so path resolution allocates nothing.
-    path_map: HashMap<u64, usize>,
+    /// Normalized-path hash -> entry indices sharing that hash. Keys are
+    /// hashed once at load and lookups hash the query in place, so path
+    /// resolution allocates nothing. A bucket holds more than one index only
+    /// on a hash collision (or a duplicate path), and every candidate is
+    /// verified with `paths_eq`, so a collision never resolves to the wrong
+    /// entry.
+    path_map: HashMap<u64, Vec<usize>>,
+    /// Total length of the underlying stream, measured once at load. Payload
+    /// ranges are validated against it before anything is allocated.
+    stream_len: u64,
+    /// Logical stream position, tracked so sequential entry reads do not pay
+    /// a seek that would discard the buffered reader's window.
+    pos: u64,
     total_files: usize,
     total_folders: usize,
 }
@@ -358,8 +411,6 @@ impl<R: Read + Seek> RpfArchive<R> {
         };
 
         let mut raw_entries: Vec<RpfEntry> = Vec::with_capacity(entry_count);
-        let mut total_files = 0;
-        let mut total_folders = 0;
 
         for i in 0..entry_count {
             let chunk = &entries_data[i * 16..(i + 1) * 16];
@@ -378,7 +429,6 @@ impl<R: Read + Seek> RpfArchive<R> {
                     entries_count: w3,
                     virtual_path: String::new(),
                 }));
-                total_folders += 1;
             } else if (w1 & 0x8000_0000) == 0 {
                 // Binary File Entry
                 let buf = u64::from_le_bytes([
@@ -402,7 +452,6 @@ impl<R: Read + Seek> RpfArchive<R> {
                     is_encrypted,
                     virtual_path: String::new(),
                 }));
-                total_files += 1;
             } else {
                 // Resource File Entry
                 let name_off = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
@@ -420,16 +469,18 @@ impl<R: Read + Seek> RpfArchive<R> {
                     graphics_flags: w3,
                     virtual_path: String::new(),
                 }));
-                total_files += 1;
             }
         }
 
         // Reconstruct Virtual Path Hierarchy
-        let mut path_map = HashMap::with_capacity(entry_count);
+        let mut path_map: HashMap<u64, Vec<usize>> = HashMap::with_capacity(entry_count);
         if !raw_entries.is_empty() {
-            // Root directory is always index 0
-            if let RpfEntry::Directory(ref mut root) = raw_entries[0] {
-                root.virtual_path = String::new();
+            // The root of the virtual tree is entry 0 and must be a directory;
+            // otherwise every entry below it would be silently unreachable.
+            if !matches!(raw_entries[0], RpfEntry::Directory(_)) {
+                return Err(RpfError::InvalidTOC(
+                    "root TOC entry is not a directory".into(),
+                ));
             }
 
             // A crafted TOC can make a directory's range include itself. The
@@ -464,29 +515,78 @@ impl<R: Read + Seek> RpfArchive<R> {
                         format!("{}/{}", current_path, child_name)
                     };
 
-                    // Hash the normalized path once at load; the entry keeps
-                    // its original-case path for display and verification.
-                    path_map.insert(path_hash(&child_path), i);
+                    // The first parent to reach an entry owns its path: a
+                    // crafted TOC where two directories claim the same child
+                    // must not rewrite it (which would leave one path key
+                    // pointing at an entry with a different `virtual_path`).
                     match &mut raw_entries[i] {
                         RpfEntry::Directory(d) => {
-                            d.virtual_path = child_path.clone();
-                            stack.push((i, child_path));
+                            if d.virtual_path.is_empty() {
+                                d.virtual_path = child_path.clone();
+                                stack.push((i, child_path.clone()));
+                            }
                         }
-                        RpfEntry::BinaryFile(b) => b.virtual_path = child_path,
-                        RpfEntry::ResourceFile(r) => r.virtual_path = child_path,
+                        RpfEntry::BinaryFile(b) => {
+                            if b.virtual_path.is_empty() {
+                                b.virtual_path = child_path.clone();
+                            }
+                        }
+                        RpfEntry::ResourceFile(r) => {
+                            if r.virtual_path.is_empty() {
+                                r.virtual_path = child_path.clone();
+                            }
+                        }
+                    }
+
+                    // Index only the path the entry actually kept, and only
+                    // once per normalized path: duplicates are first-wins and
+                    // the later entry stays unaddressable instead of silently
+                    // replacing the earlier one. Hash the normalized path
+                    // once at load; the entry keeps its original-case path for
+                    // display and verification.
+                    if raw_entries[i].virtual_path() == child_path {
+                        let bucket = path_map.entry(path_hash(&child_path)).or_default();
+                        if !bucket
+                            .iter()
+                            .any(|&index| paths_eq(raw_entries[index].virtual_path(), &child_path))
+                        {
+                            bucket.push(i);
+                        }
                     }
                 }
             }
         }
 
-        Ok(Self {
+        let mut archive = Self {
             reader,
             encryption,
             entries: raw_entries,
             path_map,
-            total_files,
-            total_folders,
-        })
+            stream_len,
+            pos: 16 + toc_bytes as u64 + names_length as u64,
+            total_files: 0,
+            total_folders: 0,
+        };
+
+        // Count only entries that are actually addressable. An orphan (not in
+        // any directory range) or a duplicate path is reachable by no query,
+        // so counting it as a file would overstate the archive contents.
+        for index in 0..archive.entries.len() {
+            if archive.entries[index].is_file() && archive.is_addressable(index) {
+                archive.total_files += 1;
+            }
+        }
+        // The root directory is the archive itself and has the empty path.
+        archive.total_folders = usize::from(!archive.entries.is_empty());
+        for index in 1..archive.entries.len() {
+            if matches!(archive.entries[index], RpfEntry::Directory(_))
+                && archive.is_addressable(index)
+            {
+                archive.total_folders += 1;
+            }
+        }
+
+        Ok(archive)
     }
 
     #[inline]
@@ -511,31 +611,40 @@ impl<R: Read + Seek> RpfArchive<R> {
 
     /// Resolves an entry by its virtual hierarchy path (case-insensitive).
     ///
-    /// The query is hashed in place with backslashes folded to `/` and ASCII
-    /// case ignored, so resolving a path allocates nothing.
+    /// The fast path hashes the query in place with backslashes folded to `/`
+    /// and ASCII case ignored, so resolving a canonical path allocates
+    /// nothing. Queries that need richer normalization (non-ASCII case,
+    /// redundant separators, `.`/`..` segments) fall back to an allocating
+    /// scan instead of silently missing.
     pub fn get_entry(&self, path: &str) -> Option<&RpfEntry> {
         self.lookup_index(path).map(|index| &self.entries[index])
     }
 
-    /// Resolves `path` to an entry index without allocating.
+    /// Whether `index` is reachable through its own virtual path.
+    fn is_addressable(&self, index: usize) -> bool {
+        let path = self.entries[index].virtual_path();
+        !path.is_empty() && self.lookup_index(path) == Some(index)
+    }
+
+    /// Resolves `path` to an entry index without allocating on the fast path.
     fn lookup_index(&self, path: &str) -> Option<usize> {
-        let index = *self.path_map.get(&path_hash(path))?;
-        if paths_eq(self.entries[index].virtual_path(), path) {
-            return Some(index);
+        if let Some(bucket) = self.path_map.get(&path_hash(path)) {
+            for &index in bucket {
+                if paths_eq(self.entries[index].virtual_path(), path) {
+                    return Some(index);
+                }
+            }
         }
-        // A hash collision must never resolve to the wrong entry. Scan in
-        // reverse so duplicate paths keep the last-inserted entry, matching
-        // the map's overwrite semantics; index 0 is the root directory, which
-        // is not addressable by path.
-        self.entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(index, entry)| {
-                (*index != 0 || !entry.virtual_path().is_empty())
-                    && paths_eq(entry.virtual_path(), path)
-            })
-            .map(|(index, _)| index)
+        if !needs_slow_normalization(path) {
+            return None;
+        }
+        // Slow path: fully normalize the query and every stored path. Only
+        // reached for queries the byte-wise fast path cannot represent.
+        let normalized = normalize_path_full(path);
+        (0..self.entries.len()).rev().find(|&index| {
+            (index != 0 || !self.entries[index].virtual_path().is_empty())
+                && normalize_path_full(self.entries[index].virtual_path()) == normalized
+        })
     }
 
     fn lookup_index_or_err(&self, path: &str) -> Result<usize, RpfError> {
@@ -580,11 +689,54 @@ impl<R: Read + Seek> RpfArchive<R> {
         self.read_payload(offset, size)
     }
 
+    /// Seeks only when needed, so a sequential entry read keeps the buffered
+    /// reader's window instead of paying a `SeekFrom::Start` that discards it.
+    ///
+    /// A short forward gap is skipped by reading instead of seeking: for a
+    /// buffered reader those bytes are already in memory, while any absolute
+    /// seek would throw the whole buffer away.
+    fn seek_to(&mut self, offset: u64) -> Result<(), RpfError> {
+        if self.pos == offset {
+            return Ok(());
+        }
+        if offset > self.pos && offset - self.pos <= RPF_READ_BUFFER_SIZE as u64 {
+            let mut scratch = [0u8; 8192];
+            let mut remaining = offset - self.pos;
+            while remaining > 0 {
+                let chunk = remaining.min(scratch.len() as u64) as usize;
+                self.reader.read_exact(&mut scratch[..chunk])?;
+                remaining -= chunk as u64;
+            }
+            self.pos = offset;
+            return Ok(());
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.pos = offset;
+        Ok(())
+    }
+
+    /// Validates that `[offset, offset + size)` lies inside the stream before
+    /// anything is allocated or read.
+    fn checked_payload_end(&self, offset: u64, size: u64) -> Result<u64, RpfError> {
+        let end = offset.checked_add(size).ok_or_else(|| {
+            RpfError::InvalidTOC(format!("payload range {offset}+{size} overflows u64"))
+        })?;
+        if end > self.stream_len {
+            return Err(RpfError::InvalidTOC(format!(
+                "payload range {offset}..{end} lies beyond the {}-byte archive",
+                self.stream_len
+            )));
+        }
+        Ok(end)
+    }
+
     /// Seeks once and reads exactly `size` bytes at an absolute archive offset.
     fn read_payload(&mut self, offset: u64, size: usize) -> Result<Vec<u8>, RpfError> {
-        self.reader.seek(SeekFrom::Start(offset))?;
+        let end = self.checked_payload_end(offset, size as u64)?;
+        self.seek_to(offset)?;
         let mut buf = vec![0u8; size];
         self.reader.read_exact(&mut buf)?;
+        self.pos = end;
         Ok(buf)
     }
 
@@ -596,9 +748,10 @@ impl<R: Read + Seek> RpfArchive<R> {
         match entry {
             RpfEntry::Directory(_) => Err(RpfError::InvalidTOC("Cannot decompress directory".into())),
             RpfEntry::BinaryFile(bin) => {
+                self.ensure_binary_unencrypted(&bin.name, bin.is_encrypted)?;
                 let raw = self.read_entry_raw(entry)?;
                 if bin.is_compressed() {
-                    inflate_binary(&raw)
+                    inflate_binary(&raw, bin.uncompressed_size as usize)
                 } else {
                     Ok(raw)
                 }
@@ -620,15 +773,21 @@ impl<R: Read + Seek> RpfArchive<R> {
                 return Err(RpfError::InvalidTOC("Cannot decompress directory".into()))
             }
             RpfEntry::BinaryFile(bin) => {
-                Some((bin.file_offset, bin.on_disk_size() as usize, bin.is_compressed()))
+                self.ensure_binary_unencrypted(&bin.name, bin.is_encrypted)?;
+                Some((
+                    bin.file_offset,
+                    bin.on_disk_size() as usize,
+                    bin.is_compressed(),
+                    bin.uncompressed_size as usize,
+                ))
             }
             RpfEntry::ResourceFile(_) => None,
         };
         match binary {
-            Some((offset, size, compressed)) => {
+            Some((offset, size, compressed, uncompressed_size)) => {
                 let raw = self.read_payload(offset, size)?;
                 if compressed {
-                    inflate_binary(&raw)
+                    inflate_binary(&raw, uncompressed_size)
                 } else {
                     Ok(raw)
                 }
@@ -639,14 +798,28 @@ impl<R: Read + Seek> RpfArchive<R> {
 
     /// Rejects archives whose payloads are encrypted.
     ///
-    /// AES/NG archives cannot be decoded without the archive key, so resource
-    /// reads fail loudly instead of inflating ciphertext into garbage.
+    /// AES/NG archives cannot be decoded without the archive key, so reads
+    /// fail loudly instead of inflating ciphertext into garbage.
     fn ensure_unencrypted(&self) -> Result<(), RpfError> {
         if self.encryption.is_unencrypted() {
             Ok(())
         } else {
             Err(RpfError::UnsupportedEncryption(self.encryption))
         }
+    }
+
+    /// Rejects a binary entry whose payload is ciphertext: either the archive
+    /// itself is encrypted or the individual TOC entry is flagged encrypted.
+    fn ensure_binary_unencrypted(
+        &self,
+        entry_name: &str,
+        entry_encrypted: bool,
+    ) -> Result<(), RpfError> {
+        self.ensure_unencrypted()?;
+        if entry_encrypted {
+            return Err(RpfError::EncryptedEntry(entry_name.to_string()));
+        }
+        Ok(())
     }
 
     /// Decodes an RPF-resident resource into a [`RageImage`].
@@ -716,6 +889,11 @@ impl<R: Read + Seek> RpfArchive<R> {
             )));
         }
 
+        // The body is everything after the opaque 16-byte prefix. Validate the
+        // whole stored extent against the stream before allocating `container`.
+        let body_offset = file_offset + RSC7_HEADER_SIZE as u64;
+        let end = self.checked_payload_end(body_offset, (stored_size - RSC7_HEADER_SIZE) as u64)?;
+
         let mut container = vec![0u8; stored_size];
         container[0..4].copy_from_slice(&header.magic.to_le_bytes());
         container[4..8].copy_from_slice(&header.version.to_le_bytes());
@@ -724,10 +902,10 @@ impl<R: Read + Seek> RpfArchive<R> {
 
         // The 16-byte prefix is opaque metadata, not an RSC7 header; the
         // DEFLATE stream starts right after it.
-        self.reader
-            .seek(SeekFrom::Start(file_offset + RSC7_HEADER_SIZE as u64))?;
+        self.seek_to(body_offset)?;
         self.reader
             .read_exact(&mut container[RSC7_HEADER_SIZE..])?;
+        self.pos = end;
 
         RageImage::decode_with_limit(&container, max_image_size).map_err(RpfError::Resource)
     }
@@ -748,6 +926,9 @@ impl<R: Read + Seek> RpfArchive<R> {
     }
 
     /// Streams raw entry bytes into any Write destination with zero redundant allocations.
+    ///
+    /// This is a raw API: for an encrypted entry it returns the stored
+    /// (ciphertext) bytes unchanged, exactly like [`RpfArchive::read_entry_raw`].
     pub fn stream_entry_raw<W: Write>(&mut self, entry: &RpfEntry, writer: &mut W) -> Result<usize, RpfError> {
         let (offset, size) = match entry {
             RpfEntry::Directory(_) => return Err(RpfError::InvalidTOC("Cannot stream directory".into())),
@@ -755,7 +936,8 @@ impl<R: Read + Seek> RpfArchive<R> {
             RpfEntry::ResourceFile(r) => (r.file_offset, r.file_size as usize),
         };
 
-        self.reader.seek(SeekFrom::Start(offset))?;
+        self.checked_payload_end(offset, size as u64)?;
+        self.seek_to(offset)?;
         let mut buffer = [0u8; 64 * 1024]; // 64 KB streaming buffer
         let mut remaining = size;
         let mut total_written = 0;
@@ -764,6 +946,7 @@ impl<R: Read + Seek> RpfArchive<R> {
             let to_read = remaining.min(buffer.len());
             self.reader.read_exact(&mut buffer[..to_read])?;
             writer.write_all(&buffer[..to_read])?;
+            self.pos += to_read as u64;
             remaining -= to_read;
             total_written += to_read;
         }
@@ -772,34 +955,68 @@ impl<R: Read + Seek> RpfArchive<R> {
     }
 }
 
-/// Inflates a stored binary payload.
+/// Inflates a stored binary payload, rejecting output larger than `limit`.
 ///
 /// GTA 5 entries are either zlib-wrapped or raw DEFLATE. The zlib header is
 /// sniffed first so a raw stream goes straight to the raw inflater instead of
-/// paying a failed zlib attempt (and its allocation) on every file.
-fn inflate_binary(raw: &[u8]) -> Result<Vec<u8>, RpfError> {
+/// paying a failed zlib attempt (and its allocation) on every file. Every
+/// attempt is bounded by `limit` (the TOC's `uncompressed_size`), so a
+/// decompression bomb is a typed error instead of an OOM abort.
+fn inflate_binary(raw: &[u8], limit: usize) -> Result<Vec<u8>, RpfError> {
+    use miniz_oxide::inflate::TINFLStatus;
+
+    let mut first_status = None;
     if has_zlib_header(raw) {
-        match miniz_oxide::inflate::decompress_to_vec_zlib(raw) {
-            Ok(decompressed) => Ok(decompressed),
-            // Some community tools mislabel raw DEFLATE with a zlib-looking
-            // prefix; keep the raw fallback for those.
-            Err(_) => miniz_oxide::inflate::decompress_to_vec(raw)
-                .map_err(|e| RpfError::DecompressionFailed(format!("{:?}", e))),
+        match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, limit) {
+            Ok(decompressed) => return Ok(decompressed),
+            Err(error) => first_status = Some(error.status),
         }
-    } else {
-        miniz_oxide::inflate::decompress_to_vec(raw)
-            .map_err(|e| RpfError::DecompressionFailed(format!("{:?}", e)))
+        // Some community tools mislabel raw DEFLATE with a zlib-looking
+        // prefix; retry the raw inflater on the payload without that prefix.
+        if let Some(body) = raw.get(2..) {
+            match miniz_oxide::inflate::decompress_to_vec_with_limit(body, limit) {
+                Ok(decompressed) => return Ok(decompressed),
+                Err(error) => {
+                    first_status.get_or_insert(error.status);
+                }
+            }
+        }
+    }
+    match miniz_oxide::inflate::decompress_to_vec_with_limit(raw, limit) {
+        Ok(decompressed) => Ok(decompressed),
+        Err(error) => {
+            let status = error.status;
+            // `DecompressError` owns the partial output; never Debug-format it
+            // (that would materialise the whole buffer as text). The status is
+            // enough to classify the failure.
+            drop(error);
+            let bomb = status == TINFLStatus::HasMoreOutput
+                || first_status == Some(TINFLStatus::HasMoreOutput);
+            if bomb {
+                Err(RpfError::DecompressionFailed(format!(
+                    "decompressed payload exceeds the {limit} bytes claimed by the archive TOC"
+                )))
+            } else {
+                Err(RpfError::DecompressionFailed(format!(
+                    "invalid DEFLATE stream ({status:?})"
+                )))
+            }
+        }
     }
 }
 
 /// Whether `data` starts with a well-formed zlib (RFC 1950) header.
 ///
-/// This is the same two-byte validity test zlib itself performs: a DEFLATE
-/// compression method and a header checksum divisible by 31.
+/// Mirrors the two-byte validity test zlib performs: DEFLATE compression
+/// method, a window size no larger than 32 KiB (`CINFO <= 7`), no preset
+/// dictionary, and a header checksum divisible by 31.
 fn has_zlib_header(data: &[u8]) -> bool {
     match data {
         [cmf, flg, ..] => {
-            cmf & 0x0F == 8 && (u16::from(*cmf) << 8 | u16::from(*flg)) % 31 == 0
+            cmf & 0x0F == 8
+                && (cmf >> 4) <= 7
+                && (flg & 0x20) == 0
+                && (u16::from(*cmf) << 8 | u16::from(*flg)) % 31 == 0
         }
         _ => false,
     }
@@ -1032,6 +1249,69 @@ mod tests {
         let entry = &archive[32..48];
         let raw = (entry[5] as u64) | ((entry[6] as u64) << 8) | ((entry[7] as u64) << 16);
         ((raw & 0x7FFFFF) * RPF7_SECTOR_SIZE) as usize
+    }
+
+    /// Patches one 32-bit TOC word of `entry_index` (0 = root directory).
+    fn set_toc_word(archive: &mut [u8], entry_index: usize, word: usize, value: u32) {
+        let at = 16 + entry_index * 16 + word * 4;
+        archive[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Counts the underlying `Read`/`Seek` calls made through it.
+    struct CountingReader<R> {
+        inner: R,
+        seeks: std::rc::Rc<std::cell::Cell<u64>>,
+        reads: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.read(buf)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.seeks.set(self.seeks.get() + 1);
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Minimal nested archive: root -> Textures -> {Diffuse_2K.DDS, ÄRGER.dds}.
+    fn nested_archive() -> Vec<u8> {
+        let mut names = vec![0u8]; // root ""
+        let textures = names.len() as u32;
+        names.extend_from_slice(b"Textures\0");
+        let diffuse = names.len() as u32;
+        names.extend_from_slice(b"Diffuse_2K.DDS\0");
+        let umlaut = names.len() as u32;
+        names.extend_from_slice("ÄRGER.dds\0".as_bytes());
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&RPF7_OPEN_ENCRYPTION.to_le_bytes());
+
+        // Entry 0: root directory, range 1..2 (the Textures directory).
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&RPF7_DIRECTORY_IDENT.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        // Entry 1: Textures directory, range 2..4 (both files).
+        bytes.extend_from_slice(&textures.to_le_bytes());
+        bytes.extend_from_slice(&RPF7_DIRECTORY_IDENT.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        // Entries 2 and 3: zero-size binary files.
+        for name in [diffuse, umlaut] {
+            bytes.extend_from_slice(&(name as u64).to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        bytes.extend_from_slice(&names);
+        bytes
     }
 
     #[test]
@@ -1396,16 +1676,30 @@ mod tests {
         assert!(has_zlib_header(&[0x78, 0x01])); // zlib fastest
         assert!(!has_zlib_header(&[0x78, 0x9D])); // bad FCHECK
         assert!(!has_zlib_header(&[0x77, 0x9C])); // not DEFLATE
+        assert!(!has_zlib_header(&[0x88, 0x1C])); // CINFO = 8, window > 32 KiB
+        assert!(!has_zlib_header(&[0x78, 0xBB])); // FDICT set, needs a dictionary
         assert!(!has_zlib_header(&[]));
         assert!(!has_zlib_header(&[0x78]));
 
         let data: Vec<u8> = (0..4096).map(|i| (i * 7 % 251) as u8).collect();
         let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
         let raw = miniz_oxide::deflate::compress_to_vec(&data, 6);
-        assert_eq!(inflate_binary(&zlib).expect("zlib inflates"), data);
-        // Raw DEFLATE is inflated even if its first bytes happen to look like
-        // a zlib header (the fallback keeps that case working).
-        assert_eq!(inflate_binary(&raw).expect("raw inflates"), data);
+        assert!(!has_zlib_header(&raw), "canonical raw DEFLATE must not sniff as zlib");
+        assert_eq!(inflate_binary(&zlib, data.len()).expect("zlib inflates"), data);
+        assert_eq!(inflate_binary(&raw, data.len()).expect("raw inflates"), data);
+
+        // Community tools sometimes prefix raw DEFLATE with a zlib-looking
+        // header but no Adler-32; the fallback must strip that prefix.
+        let mut prefixed = vec![0x78, 0x9C];
+        prefixed.extend_from_slice(&raw);
+        assert_eq!(
+            inflate_binary(&prefixed, data.len()).expect("header-prefixed raw inflates"),
+            data
+        );
+
+        // The cap is enforced on every fallback attempt.
+        let err = inflate_binary(&zlib, 16).expect_err("oversized output must be capped");
+        assert!(matches!(err, RpfError::DecompressionFailed(_)), "{err:?}");
     }
 
     #[test]
@@ -1433,11 +1727,202 @@ mod tests {
     fn test_hash_collision_never_aliases_another_entry() {
         let archive_bytes = create_synthetic_rpf(&[("real.bin", b"real", false)]);
         let mut archive = RpfArchive::from_bytes(archive_bytes).expect("synthetic RPF parses");
-        let real_index = archive.path_map[&path_hash("real.bin")];
+        let real_index = archive.path_map[&path_hash("real.bin")][0];
         // Force a collision: "other.bin" now maps to the "real.bin" slot.
-        archive.path_map.insert(path_hash("other.bin"), real_index);
+        archive.path_map.insert(path_hash("other.bin"), vec![real_index]);
 
         assert!(archive.get_entry("other.bin").is_none());
         assert!(archive.get_entry("real.bin").is_some());
+    }
+
+    #[test]
+    fn test_collision_bucket_recovers_the_victim() {
+        let archive_bytes =
+            create_synthetic_rpf(&[("real.bin", b"real", false), ("other.bin", b"other", false)]);
+        let mut archive = RpfArchive::from_bytes(archive_bytes).expect("synthetic RPF parses");
+        let real = archive.path_map[&path_hash("real.bin")][0];
+        let other = archive.path_map[&path_hash("other.bin")][0];
+        // Simulate a collision where the victim was pushed behind another
+        // entry: the bucket must still resolve each path to its own entry.
+        archive.path_map.insert(path_hash("real.bin"), vec![other, real]);
+
+        assert_eq!(archive.get_entry("real.bin").map(RpfEntry::name), Some("real.bin"));
+        assert_eq!(archive.get_entry("other.bin").map(RpfEntry::name), Some("other.bin"));
+    }
+
+    #[test]
+    fn test_binary_inflate_is_bounded_by_toc_size() {
+        let data = vec![0x41u8; 64 * 1024];
+        let mut bytes = create_synthetic_rpf(&[("bomb.bin", &data, true)]);
+        // Entry 1's `w2` is its uncompressed size: claim 16 bytes for a 64 KiB
+        // output, which must be a typed error instead of an unbounded inflate.
+        set_toc_word(&mut bytes, 1, 2, 16);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+        let err = archive
+            .read_decompressed_by_path("bomb.bin")
+            .expect_err("TOC size must cap the output");
+        assert!(matches!(err, RpfError::DecompressionFailed(_)), "{err:?}");
+
+        // With the true size the same entry decodes through both binary APIs.
+        let mut bytes = create_synthetic_rpf(&[("bomb.bin", &data, true)]);
+        set_toc_word(&mut bytes, 1, 2, data.len() as u32);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+        assert_eq!(
+            archive.read_decompressed_by_path("bomb.bin").expect("bounded inflate"),
+            data
+        );
+        let entry = archive.get_entry("bomb.bin").expect("entry").clone();
+        assert_eq!(
+            archive.read_entry_decompressed(&entry).expect("bounded inflate by entry"),
+            data
+        );
+    }
+
+    #[test]
+    fn test_binary_entry_encryption_is_rejected() {
+        // Archive-level encryption word: the binary path must reject it too.
+        let mut bytes = create_synthetic_rpf(&[("plain.bin", b"secret-plain", false)]);
+        bytes[12..16].copy_from_slice(&0x0FEFFFFFu32.to_le_bytes());
+        let mut archive =
+            RpfArchive::from_bytes(bytes).expect("TOC is plaintext in this synthetic archive");
+        let err = archive
+            .read_decompressed_by_path("plain.bin")
+            .expect_err("encrypted archive must be rejected");
+        assert!(matches!(err, RpfError::UnsupportedEncryption(_)), "{err:?}");
+
+        // Per-entry encryption flag inside an OPEN archive.
+        let compressed = vec![0x42u8; 8 * 1024];
+        let mut bytes = create_synthetic_rpf(&[
+            ("plain.bin", b"secret-plain", false),
+            ("packed.bin", &compressed, true),
+        ]);
+        set_toc_word(&mut bytes, 1, 3, 1);
+        set_toc_word(&mut bytes, 2, 3, 1);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+        for name in ["plain.bin", "packed.bin"] {
+            let err = archive
+                .read_decompressed_by_path(name)
+                .expect_err("encrypted entry must be rejected");
+            assert!(matches!(err, RpfError::EncryptedEntry(_)), "{name}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn test_payload_extent_is_validated_before_allocation() {
+        // A binary entry claiming ~4 GiB must fail before `vec![0; size]`.
+        let mut bytes = create_synthetic_rpf(&[("huge.bin", b"tiny", false)]);
+        set_toc_word(&mut bytes, 1, 2, u32::MAX);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+        let err = archive
+            .read_raw_by_path("huge.bin")
+            .expect_err("oversized payload must be rejected");
+        assert!(matches!(err, RpfError::InvalidTOC(_)), "{err:?}");
+
+        // An offset past the end of the stream is rejected the same way.
+        let mut bytes = create_synthetic_rpf(&[("far.bin", b"tiny", false)]);
+        let mut word = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        word = (word & 0x0000_00FF_FFFF_FFFF) | (0x00FF_FFFFu64 << 40);
+        bytes[32..40].copy_from_slice(&word.to_le_bytes());
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+        let err = archive
+            .read_raw_by_path("far.bin")
+            .expect_err("out-of-stream offset must be rejected");
+        assert!(matches!(err, RpfError::InvalidTOC(_)), "{err:?}");
+
+        // A resource whose stored size runs past EOF is a typed TOC error,
+        // not a 16 MiB allocation followed by UnexpectedEof.
+        let image = vec![0u8; RAGE_PAGE_SIZE];
+        let mut bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "past.ycd",
+            system_flags: 0x20020000,
+            graphics_flags: 0xE0000000,
+            image: &image,
+        }]);
+        bytes[34] = 0xFF;
+        bytes[35] = 0xFF;
+        bytes[36] = 0x0F;
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+        let err = archive
+            .read_resource_image_by_path("past.ycd")
+            .expect_err("out-of-stream resource must be rejected");
+        assert!(matches!(err, RpfError::InvalidTOC(_)), "{err:?}");
+    }
+
+    #[test]
+    fn test_sequential_entry_reads_do_not_reseek() {
+        let bytes =
+            create_synthetic_rpf(&[("a.bin", b"first", false), ("b.bin", b"second", false)]);
+        let seeks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reader = CountingReader {
+            inner: Cursor::new(bytes),
+            seeks: seeks.clone(),
+            reads: reads.clone(),
+        };
+        let mut archive = RpfArchive::from_reader(reader).expect("counting archive parses");
+
+        assert_eq!(archive.read_raw_by_path("a.bin").expect("read a"), b"first");
+        seeks.set(0);
+        reads.set(0);
+        assert_eq!(archive.read_raw_by_path("b.bin").expect("read b"), b"second");
+        assert_eq!(seeks.get(), 0, "a contiguous read must not seek");
+        assert_eq!(reads.get(), 2, "one skip plus one payload read");
+    }
+
+    #[test]
+    fn test_nested_lookup_normalizes_segments_and_unicode_case() {
+        let archive = RpfArchive::from_bytes(nested_archive()).expect("nested archive parses");
+        assert_eq!(archive.total_files(), 2);
+        assert_eq!(archive.total_directories(), 2);
+
+        for path in [
+            "Textures/Diffuse_2K.DDS",
+            "textures/diffuse_2k.dds",
+            "TEXTURES\\DIFFUSE_2K.DDS",
+            "/textures/diffuse_2k.dds",
+            "textures/diffuse_2k.dds/",
+            "textures//diffuse_2k.dds",
+            "./textures/diffuse_2k.dds",
+            "textures/./diffuse_2k.dds",
+            "textures/../textures/diffuse_2k.dds",
+        ] {
+            assert!(archive.get_entry(path).is_some(), "lookup failed for {path}");
+        }
+        for path in ["Textures/ÄRGER.dds", "textures/ärger.dds"] {
+            assert!(archive.get_entry(path).is_some(), "lookup failed for {path}");
+        }
+    }
+
+    #[test]
+    fn test_non_directory_root_is_rejected() {
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"file.bin\0");
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // entry 0 only
+        bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&RPF7_OPEN_ENCRYPTION.to_le_bytes());
+        // Entry 0 is a binary file instead of the root directory.
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&names);
+
+        let error = match RpfArchive::from_bytes(bytes) {
+            Ok(_) => panic!("a non-directory root must be rejected"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, RpfError::InvalidTOC(_)), "{error:?}");
+    }
+
+    #[test]
+    fn test_duplicate_paths_are_first_wins() {
+        let bytes = create_synthetic_rpf(&[("A.bin", b"first", false), ("a.bin", b"second", false)]);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+
+        assert_eq!(archive.total_files(), 1, "the shadowed duplicate is not addressable");
+        assert_eq!(archive.get_entry("a.bin").map(RpfEntry::name), Some("A.bin"));
+        assert_eq!(archive.read_raw_by_path("a.bin").expect("reads first"), b"first");
     }
 }
