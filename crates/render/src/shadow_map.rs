@@ -161,10 +161,34 @@ impl Drop for ShadowMapFbo {
 /// Default weight between the uniform and logarithmic split schemes.
 pub const DEFAULT_SPLIT_LAMBDA: f32 = 0.75;
 
+/// Hard upper bound on cascades accepted by the split and fitting math.
+///
+/// The GPU path uploads at most 8 layers and the software frame keeps at most
+/// 8 maps, so larger requests are clamped before any allocation.
+pub const MAX_CASCADES: u32 = 8;
+
+/// Clamps a requested cascade count to [`MAX_CASCADES`], warning when the
+/// request is truncated.
+///
+/// Construction sites (`ShadowPass`, the deferred frame) use this so an
+/// oversized request is reported instead of silently producing a scheme whose
+/// far cascades are dropped later.
+pub fn capped_cascade_count(cascade_count: u32) -> u32 {
+    if cascade_count > MAX_CASCADES {
+        eprintln!(
+            "ow-render: {cascade_count} shadow cascades requested, capped at {MAX_CASCADES}"
+        );
+        MAX_CASCADES
+    } else {
+        cascade_count
+    }
+}
+
 /// Tuning for [`fit_cascades`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CascadeConfig {
-    /// Number of cascades. `0` produces an empty cascade list.
+    /// Number of cascades. `0` produces an empty cascade list; values above
+    /// [`MAX_CASCADES`] are clamped.
     pub cascade_count: u32,
     /// Practical split weight: `0` is uniform, `1` is logarithmic.
     pub split_lambda: f32,
@@ -261,14 +285,16 @@ pub struct Cascade {
 /// equal when `near == far`). Interior boundaries are rounded to `1e-4` of the
 /// range so a slowly changing far plane does not reshuffle cascades every
 /// frame. Invalid input is sanitized: non-finite distances become `0`, a far
-/// plane below the near plane is raised to it, and an out-of-range `lambda`
-/// falls back to [`DEFAULT_SPLIT_LAMBDA`].
+/// plane below the near plane is raised to it, an out-of-range `lambda` falls
+/// back to [`DEFAULT_SPLIT_LAMBDA`], and counts above [`MAX_CASCADES`] are
+/// clamped.
 pub fn compute_cascade_splits(
     near: f32,
     far: f32,
     cascade_count: u32,
     lambda: f32,
 ) -> Vec<f32> {
+    let cascade_count = cascade_count.min(MAX_CASCADES);
     if cascade_count == 0 {
         return Vec::new();
     }
@@ -362,11 +388,17 @@ pub fn frustum_slice_corners(
 ///
 /// For every split the frustum slice is bounded by a sphere (stable under
 /// camera motion), the sphere center is snapped to the shadow texel grid, and
-/// the depth range is fitted to the slice clipped by `scene_bounds`. The
-/// resulting [`Cascade::view_projection`] matrices can be uploaded directly to
-/// per-cascade shadow uniforms.
+/// the depth range covers the slice plus any `scene_bounds` casters on the sun
+/// side. `scene_bounds` also widens the light-space box so off-slice casters
+/// whose shadows fall into the frustum are not clipped; it never shrinks the
+/// receiver slice itself.
+///
+/// The resulting [`Cascade::view_projection`] matrices can be uploaded
+/// directly to per-cascade shadow uniforms. Counts above [`MAX_CASCADES`] are
+/// clamped.
 pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Cascade> {
-    if config.cascade_count == 0 {
+    let cascade_count = config.cascade_count.min(MAX_CASCADES);
+    if cascade_count == 0 {
         return Vec::new();
     }
 
@@ -376,17 +408,18 @@ pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Casca
     let splits = compute_cascade_splits(
         params.near,
         params.far,
-        config.cascade_count,
+        cascade_count,
         config.split_lambda,
     );
     let scene_bounds = valid_scene_bounds(params.scene_bounds);
+    let caster_corners = scene_bounds.map(|(min, max)| aabb_corners(min, max));
     // Fixed-orientation basis. Its translation along the light direction does
     // not affect the x/y light-space coordinates that get snapped.
     let base_view = Mat4::look_at(-direction, Vec3::ZERO, up);
     let base_view_inverse = base_view.inverse().unwrap_or(Mat4::IDENTITY);
 
-    let mut cascades = Vec::with_capacity(config.cascade_count as usize);
-    for index in 0..config.cascade_count as usize {
+    let mut cascades = Vec::with_capacity(cascade_count as usize);
+    for index in 0..cascade_count as usize {
         let split_near = splits[index];
         let split_far = splits[index + 1];
         let corners = frustum_slice_corners(
@@ -396,14 +429,31 @@ pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Casca
             split_near,
             split_far,
         );
-        let (sphere_center, sphere_radius) = bounding_sphere(&corners);
-        let sphere_radius = sphere_radius.max(1.0e-3);
+        let (sphere_center, slice_radius) = bounding_sphere(&corners);
+        let slice_radius = slice_radius.max(1.0e-3);
+
+        // Casters outside the slice laterally still cast into it, so the
+        // light-space box covers the scene bounds too. Depth towards the sun
+        // is tracked separately so the light eye can be placed beyond them.
+        let mut extent = slice_radius;
+        let mut caster_sun_distance = 0.0f32;
+        if let Some(caster_corners) = &caster_corners {
+            let light_center = base_view.transform_point(sphere_center);
+            for corner in caster_corners {
+                let p = base_view.transform_point(*corner);
+                extent = extent
+                    .max((p.x - light_center.x).abs())
+                    .max((p.y - light_center.y).abs());
+                caster_sun_distance =
+                    caster_sun_distance.max((*corner - sphere_center).dot(&(-direction)));
+            }
+        }
         // Enlarge by half a texel so snapping the center can never push a
-        // slice corner outside the ortho box.
+        // covered corner outside the ortho box.
         let radius = if config.stabilize && map_size > 1.0 {
-            sphere_radius / (1.0 - 1.0 / map_size)
+            extent / (1.0 - 1.0 / map_size)
         } else {
-            sphere_radius
+            extent
         };
         let texel = 2.0 * radius / map_size;
 
@@ -414,7 +464,8 @@ pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Casca
         }
         let center = base_view_inverse.transform_point(light_center);
 
-        let eye_distance = split_far.max(0.0) + sphere_radius * 2.0 + 1.0;
+        let eye_distance =
+            split_far.max(0.0) + slice_radius * 2.0 + 1.0 + caster_sun_distance.max(0.0);
         let view = Mat4::look_at(center - direction * eye_distance, center, up);
 
         let mut z_min = f32::INFINITY;
@@ -424,23 +475,13 @@ pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Casca
             z_min = z_min.min(z);
             z_max = z_max.max(z);
         }
-        if let Some(bounds) = scene_bounds {
-            if let Some(clipped) = intersect_bounds(bounds_of(&corners), bounds) {
-                let mut clipped_z_min = f32::INFINITY;
-                let mut clipped_z_max = f32::NEG_INFINITY;
-                for corner in aabb_corners(clipped.0, clipped.1) {
-                    let z = view.transform_point(corner).z;
-                    clipped_z_min = clipped_z_min.min(z);
-                    clipped_z_max = clipped_z_max.max(z);
-                }
-                // The intersection is a subset of both volumes, so its depth
-                // range is the overlap of the two ranges.
-                let low = z_min.max(clipped_z_min);
-                let high = z_max.min(clipped_z_max);
-                if low <= high {
-                    z_min = low;
-                    z_max = high;
-                }
+        if let Some(caster_corners) = &caster_corners {
+            // Only casters between the light and the slice can shadow it, so
+            // grow the depth range towards the light (the z_max side) and
+            // never past the receiver slice on the far side.
+            for corner in caster_corners {
+                let z = view.transform_point(*corner).z;
+                z_max = z_max.max(z);
             }
         }
 
@@ -521,30 +562,10 @@ fn bounding_sphere(points: &[Vec3]) -> (Vec3, f32) {
     (center, radius)
 }
 
-fn bounds_of(points: &[Vec3]) -> (Vec3, Vec3) {
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for point in points {
-        min = Vec3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
-        max = Vec3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
-    }
-    (min, max)
-}
-
 fn valid_scene_bounds(bounds: Option<(Vec3, Vec3)>) -> Option<(Vec3, Vec3)> {
     let (min, max) = bounds?;
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
     if finite(min) && finite(max) && min.x <= max.x && min.y <= max.y && min.z <= max.z {
-        Some((min, max))
-    } else {
-        None
-    }
-}
-
-fn intersect_bounds(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> Option<(Vec3, Vec3)> {
-    let min = Vec3::new(a.0.x.max(b.0.x), a.0.y.max(b.0.y), a.0.z.max(b.0.z));
-    let max = Vec3::new(a.1.x.min(b.1.x), a.1.y.min(b.1.y), a.1.z.min(b.1.z));
-    if min.x <= max.x && min.y <= max.y && min.z <= max.z {
         Some((min, max))
     } else {
         None
@@ -803,29 +824,101 @@ mod tests {
     }
 
     #[test]
-    fn scene_bounds_tighten_the_depth_range() {
+    fn scene_bounds_extend_the_depth_range_towards_casters() {
         let view = view_at(Vec3::new(0.0, 30.0, 30.0), Vec3::ZERO);
         let light = Vec3::new(0.0, -1.0, 0.0);
         let open = fit(view, 0.1, 300.0, light, None, 3, 1024);
-        let clipped = fit(
-            view,
-            0.1,
-            300.0,
-            light,
-            Some((Vec3::splat(-5.0), Vec3::splat(5.0))),
-            3,
-            1024,
-        );
-        for (open, clipped) in open.iter().zip(clipped.iter()) {
-            let open_range = open.far - open.near;
-            let clipped_range = clipped.far - clipped.near;
+        // Casters far on the sun side of every slice.
+        let bounds = (Vec3::new(-4.0, 1000.0, -4.0), Vec3::new(4.0, 1010.0, 4.0));
+        let with_casters = fit(view, 0.1, 300.0, light, Some(bounds), 3, 1024);
+        for (open, casters) in open.iter().zip(with_casters.iter()) {
+            let caster_corners = aabb_corners(bounds.0, bounds.1);
+            // The open fit really would clip a caster corner, otherwise this
+            // test proves nothing.
             assert!(
-                clipped_range <= open_range + 1.0e-3,
-                "cascade {} grew: {} -> {}",
-                open.index,
-                open_range,
-                clipped_range
+                caster_corners.iter().any(|corner| {
+                    let depth = -open.view.transform_point(*corner).z;
+                    depth < open.near || depth > open.far
+                }),
+                "cascade {}: the caster box is inside the open fit already",
+                open.index
             );
+            // The caster-aware fit keeps every caster corner.
+            for corner in caster_corners {
+                let depth = -casters.view.transform_point(corner).z;
+                assert!(
+                    depth >= casters.near - 1.0e-2 && depth <= casters.far + 1.0e-2,
+                    "cascade {} clips a caster at depth {depth} outside {}..{}",
+                    casters.index,
+                    casters.near,
+                    casters.far
+                );
+            }
+            // And the receiver slice stays enclosed.
+            let corners = frustum_slice_corners(
+                &view,
+                FOV,
+                ASPECT,
+                casters.split_near,
+                casters.split_far,
+            );
+            for corner in corners {
+                let depth = -casters.view.transform_point(corner).z;
+                assert!(
+                    depth >= casters.near - 1.0e-2 && depth <= casters.far + 1.0e-2,
+                    "cascade {} clips a receiver at depth {depth} outside {}..{}",
+                    casters.index,
+                    casters.near,
+                    casters.far
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scene_bounds_widen_the_lateral_box() {
+        let view = view_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO);
+        let light = Vec3::new(0.0, -1.0, 0.0);
+        let open = fit(view, 0.1, 100.0, light, None, 2, 1024);
+        // Off-slice casters far to the side of the frustum.
+        let bounds = (Vec3::new(500.0, -2.0, -2.0), Vec3::new(502.0, 2.0, 2.0));
+        let widened = fit(view, 0.1, 100.0, light, Some(bounds), 2, 1024);
+        for (open, wide) in open.iter().zip(widened.iter()) {
+            assert!(
+                wide.radius > open.radius * 1.5,
+                "cascade {}: off-slice casters must widen the box: {} -> {}",
+                open.index,
+                open.radius,
+                wide.radius
+            );
+            for corner in aabb_corners(bounds.0, bounds.1) {
+                assert_contains(wide, corner, 2.0e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn cascade_count_is_capped_before_allocating() {
+        assert_eq!(MAX_CASCADES, 8);
+        assert_eq!(capped_cascade_count(3), 3);
+        assert_eq!(capped_cascade_count(u32::MAX), MAX_CASCADES);
+
+        let splits = compute_cascade_splits(0.1, 100.0, u32::MAX, 0.75);
+        assert_eq!(splits.len(), MAX_CASCADES as usize + 1);
+        assert_eq!(*splits.last().unwrap(), 100.0);
+        let cascades = fit(
+            view_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO),
+            0.1,
+            100.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            None,
+            u32::MAX,
+            512,
+        );
+        assert_eq!(cascades.len(), MAX_CASCADES as usize);
+        for pair in cascades.windows(2) {
+            assert_eq!(pair[0].split_far, pair[1].split_near);
+            assert!(pair[0].split_far < pair[1].split_far);
         }
     }
 

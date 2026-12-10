@@ -3,8 +3,8 @@ use ow_math::{Mat4, Vec3};
 use crate::camera::Camera;
 use crate::renderer::Renderer;
 use crate::shadow_map::{
-    compute_cascade_splits, fit_cascades, Cascade, CascadeConfig, CascadeParams,
-    DEFAULT_SPLIT_LAMBDA,
+    capped_cascade_count, compute_cascade_splits, fit_cascades, Cascade, CascadeConfig,
+    CascadeParams, DEFAULT_SPLIT_LAMBDA,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,23 +27,19 @@ pub trait RenderPass: Send + Sync {
 
 /// Shadow pass with optional cascaded shadow map fitting.
 ///
-/// `ShadowPass::new(size, 1)` keeps the original single-cascade behaviour:
-/// [`RenderPass::execute`] renders one directional shadow map through the
-/// deferred frame. Multi-cascade rendering needs the deferred/GPU passes to
-/// consume the fitted volumes explicitly:
+/// `ShadowPass::new(size, 1)` keeps the original single-cascade behaviour.
+/// [`RenderPass::execute`] forwards the pass configuration (cascade count,
+/// split weight, scene bounds, depth padding, stabilization) to the deferred
+/// frame, which refits one cascade per split from camera 0 every frame. The
+/// GPU path consumes the same fit through [`ShadowPass::update_from_camera`]
+/// (or [`ShadowPass::update_cascades`]) and
+/// [`ShadowPass::cascade_view_projections`].
 ///
-/// 1. Once per frame, call [`ShadowPass::update_from_camera`] (or
-///    [`ShadowPass::update_cascades`]) with the active camera and the sun
-///    direction.
-/// 2. For each [`Cascade`] render casters with `cascade.view_projection` into
-///    its own depth target (texture array slice or atlas tile of
-///    `shadow_map_size`).
-/// 3. Upload every `cascade.view_projection`, `cascade.split_far` and
-///    `cascade.texel_world` to the lighting shader. The shader picks a cascade
-///    with [`crate::shadow_map::select_cascade`] semantics (view-space depth
-///    against the split distances) and samples the matching depth target.
-/// 4. Keep per-cascade light uniforms in sync with the same split list so the
-///    shadow-receiver test and the caster pass use identical matrices.
+/// Cached cascades are cleared whenever a setting changes, so a matrix can
+/// never be paired with a stale split list.
+///
+/// Counts above [`crate::shadow_map::MAX_CASCADES`] are clamped with a
+/// warning at construction.
 pub struct ShadowPass {
     enabled: bool,
     shadow_map_size: u32,
@@ -68,7 +64,7 @@ impl ShadowPass {
         let mut pass = Self {
             enabled: true,
             shadow_map_size,
-            cascade_count,
+            cascade_count: capped_cascade_count(cascade_count),
             cascade_splits: Vec::new(),
             split_lambda: DEFAULT_SPLIT_LAMBDA,
             scene_bounds: None,
@@ -160,13 +156,14 @@ impl ShadowPass {
     }
 
     pub fn set_cascade_count(&mut self, cascade_count: u32) {
-        self.cascade_count = cascade_count;
-        self.cascades.clear();
+        self.cascade_count = capped_cascade_count(cascade_count);
         self.refresh_splits();
     }
 
     pub fn set_shadow_map_size(&mut self, shadow_map_size: u32) {
         self.shadow_map_size = shadow_map_size;
+        // Fitted matrices and texel sizes belong to the old resolution.
+        self.cascades.clear();
     }
 
     /// Updates the camera range and recomputes split distances.
@@ -222,6 +219,10 @@ impl ShadowPass {
             self.cascade_count,
             self.split_lambda,
         );
+        // New splits invalidate every cached matrix: callers zip
+        // `cascades()` with `cascade_splits()`, so keeping old cascades would
+        // pair a matrix fitted for one slice with another slice's boundary.
+        self.cascades.clear();
     }
 
     fn config(&self) -> CascadeConfig {
@@ -252,9 +253,12 @@ impl RenderPass for ShadowPass {
         if !self.enabled {
             return;
         }
-        renderer
-            .deferred_frame()
-            .render_shadows(renderer, self.shadow_map_size);
+        let frame = renderer.deferred_frame();
+        // The deferred frame owns the maps; give it the same configuration the
+        // pass reports so both fit identical volumes.
+        frame.set_cascade_config(self.config());
+        frame.set_cascade_scene_bounds(self.scene_bounds);
+        frame.render_shadows(renderer, self.shadow_map_size);
     }
 
     fn is_enabled(&self) -> bool {
@@ -487,6 +491,8 @@ impl RenderPass for PostProcessPass {
 mod tests {
     use super::*;
     use crate::camera::Viewport;
+    use crate::light::{Light, LightType};
+    use crate::renderer::{RenderConfig, Renderer};
     use crate::shadow_map::select_cascade;
 
     fn camera() -> Camera {
@@ -554,6 +560,79 @@ mod tests {
         assert_eq!(pass.cascade_splits().len(), 5);
         assert_eq!(pass.cascade_count(), 4);
         assert!(pass.cascades().is_empty());
+    }
+
+    #[test]
+    fn cascade_count_is_capped_at_construction_and_update() {
+        assert_eq!(ShadowPass::new(512, u32::MAX).cascade_count(), 8);
+        let mut pass = ShadowPass::new(512, 2);
+        pass.set_cascade_count(1000);
+        assert_eq!(pass.cascade_count(), 8);
+        assert_eq!(pass.cascade_splits().len(), 9);
+    }
+
+    #[test]
+    fn split_changes_clear_cached_cascades() {
+        let camera = camera();
+        let light = Vec3::new(0.0, -1.0, 0.0);
+        let mut pass = ShadowPass::new(1024, 3);
+        pass.update_from_camera(&camera, light);
+        assert_eq!(pass.cascades().len(), 3);
+
+        pass.set_camera_range(0.1, 200.0);
+        assert!(
+            pass.cascades().is_empty(),
+            "new splits must not stay paired with old matrices"
+        );
+        pass.update_from_camera(&camera, light);
+        assert_eq!(pass.cascades().len(), 3);
+
+        pass = pass.with_split_lambda(0.5);
+        assert!(pass.cascades().is_empty());
+    }
+
+    #[test]
+    fn set_shadow_map_size_clears_cached_cascades() {
+        let camera = camera();
+        let mut pass = ShadowPass::new(1024, 3);
+        pass.update_from_camera(&camera, Vec3::new(0.0, -1.0, 0.0));
+        assert_eq!(pass.cascades().len(), 3);
+        pass.set_shadow_map_size(512);
+        assert!(
+            pass.cascades().is_empty(),
+            "texel sizes belong to the old map resolution"
+        );
+    }
+
+    #[test]
+    fn execute_forwards_the_pass_configuration_to_the_frame() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        renderer.add_light(
+            Light::new("sun", LightType::Directional).with_shadows(true),
+        );
+        let frame = renderer.deferred_frame();
+        let bounds = (Vec3::splat(-5.0), Vec3::splat(5.0));
+        let pass = ShadowPass::new(256, 3)
+            .with_split_lambda(0.5)
+            .with_depth_padding(0.25)
+            .with_stabilization(false)
+            .with_scene_bounds(bounds.0, bounds.1);
+        pass.execute(&renderer);
+
+        assert_eq!(frame.cascade_count(), 3);
+        let config = frame.cascade_config();
+        assert_eq!(config.cascade_count, 3);
+        assert_eq!(config.split_lambda, 0.5);
+        assert_eq!(config.depth_padding, 0.25);
+        assert!(!config.stabilize);
+        assert_eq!(frame.cascade_scene_bounds(), Some(bounds));
+        assert_eq!(frame.cascades().len(), 3);
     }
 
     #[test]

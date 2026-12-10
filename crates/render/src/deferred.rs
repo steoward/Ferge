@@ -40,7 +40,7 @@ pub const BLOOM_MIPS: usize = 4;
 ///
 /// [`crate::pass::ShadowPass`] accepts any count, but each cascade owns a full
 /// depth map, so the deferred frame bounds the vector to keep memory finite.
-pub const MAX_SHADOW_CASCADES: u32 = 8;
+pub const MAX_SHADOW_CASCADES: u32 = crate::shadow_map::MAX_CASCADES;
 
 // ---------------------------------------------------------------------------
 // Targets
@@ -712,9 +712,10 @@ impl DerefMut for ShadowCascades {
     }
 }
 
-/// Clamps a requested cascade count into the supported `1..=MAX` range.
+/// Clamps a requested cascade count into the supported `1..=MAX` range,
+/// warning when the upper bound truncates the request.
 fn sanitized_cascade_count(count: u32) -> u32 {
-    count.clamp(1, MAX_SHADOW_CASCADES)
+    crate::shadow_map::capped_cascade_count(count).max(1)
 }
 
 /// Fits cascades for a camera and sun direction at `map_size` resolution.
@@ -722,44 +723,83 @@ fn fit_cascades_for(
     camera: &Camera,
     light_direction: Vec3,
     map_size: u32,
-    cascade_count: u32,
+    config: &CascadeConfig,
+    scene_bounds: Option<(Vec3, Vec3)>,
 ) -> Vec<Cascade> {
-    let cascade_count = sanitized_cascade_count(cascade_count);
+    let cascade_count = sanitized_cascade_count(config.cascade_count);
     if cascade_count <= 1 {
         return Vec::new();
     }
     fit_cascades(
-        &CascadeParams::from_camera(camera, light_direction),
+        &CascadeParams {
+            scene_bounds,
+            ..CascadeParams::from_camera(camera, light_direction)
+        },
         &CascadeConfig {
             cascade_count,
             shadow_map_size: map_size,
-            ..CascadeConfig::default()
+            ..*config
         },
     )
+}
+
+/// Maximum factor applied to the shadow bias and normal offset of far
+/// cascades, relative to cascade 0.
+const MAX_CASCADE_BIAS_SCALE: f32 = 16.0;
+
+/// Bias/offset scale for one cascade: its texel size relative to cascade 0.
+///
+/// A fixed normalized-depth bias covers fewer texels as the cascade's texels
+/// grow, and the fixed world normal offset shrinks in texel units the same
+/// way. Scaling both by `texel_world_i / texel_world_0` keeps the margin
+/// roughly constant; the factor is clamped so a far cascade cannot balloon
+/// the offset without bound. Cascade 0 always scales by exactly 1.
+fn cascade_bias_scale(cascades: &[Cascade], index: usize) -> f32 {
+    let base = cascades.first().map(|cascade| cascade.texel_world).unwrap_or(0.0);
+    let texel = cascades
+        .get(index)
+        .map(|cascade| cascade.texel_world)
+        .unwrap_or(base);
+    if base.is_finite() && base > 1.0e-6 && texel.is_finite() {
+        (texel / base).clamp(1.0, MAX_CASCADE_BIAS_SCALE)
+    } else {
+        1.0
+    }
 }
 
 /// Directional shadow factor for a world point.
 ///
 /// Selects the cascade containing the point by camera-space view depth and
-/// samples that cascade's map with the same fractional PCF and normal offset as
-/// the single-map path. Without fitted cascades (or with just one) this is
-/// exactly [`ShadowMap::directional_factor`] on the first map.
+/// samples that cascade's map with the same fractional PCF as the single-map
+/// path. The normal offset and the depth bias are scaled by the selected
+/// cascade's texel size relative to cascade 0. Without fitted cascades (or
+/// with just one) this is exactly [`ShadowMap::directional_factor`] on the
+/// first map with the original `world + normal * 0.02` offset.
 fn directional_shadow_factor(
     shadow: &ShadowCascades,
     camera: Option<&Camera>,
     world: Vec3,
+    normal: Vec3,
     bias: f32,
 ) -> f32 {
+    let offset_world = world + normal * 0.02;
     if shadow.cascades().len() <= 1 {
-        return shadow.first().directional_factor(world, bias);
+        return shadow.first().directional_factor(offset_world, bias);
     }
     let view_depth = camera
         .map(|camera| {
-            let view = camera.view_matrix * Vec4::new(world.x, world.y, world.z, 1.0);
+            let view = camera.view_matrix * Vec4::new(offset_world.x, offset_world.y, offset_world.z, 1.0);
             -view.z
         })
         .unwrap_or(0.0);
-    shadow.directional_factor_at_depth(world, bias, view_depth)
+    let index = select_cascade(shadow.cascades(), view_depth)
+        .map(|cascade| cascade.index as usize)
+        .unwrap_or(0);
+    let scale = cascade_bias_scale(shadow.cascades(), index);
+    shadow.map(index).directional_factor(
+        world + normal * 0.02 * scale,
+        bias * scale,
+    )
 }
 
 /// All deferred targets for one renderer, shared by the four passes.
@@ -778,6 +818,10 @@ pub struct DeferredFrame {
     pub post: RwLock<PostTargets>,
     /// Distance fog applied by [`DeferredFrame::render_lighting`].
     pub fog: RwLock<FogSettings>,
+    /// Fitting knobs for the software cascaded shadow path.
+    cascade_config: RwLock<CascadeConfig>,
+    /// Optional scene AABB used to include off-slice casters in cascade fits.
+    cascade_scene_bounds: RwLock<Option<(Vec3, Vec3)>>,
     /// CPU-side texture store for material properties that reference a
     /// texture id (detail, wrinkle and surface maps).
     pub textures: RwLock<HashMap<u32, Texture>>,
@@ -807,6 +851,12 @@ impl DeferredFrame {
             lighting: RwLock::new(RenderTarget::new(width, height, Vec4::ZERO)),
             post: RwLock::new(PostTargets::new(width, height)),
             fog: RwLock::new(FogSettings::NONE),
+            cascade_config: RwLock::new(CascadeConfig {
+                cascade_count: 1,
+                shadow_map_size,
+                ..CascadeConfig::default()
+            }),
+            cascade_scene_bounds: RwLock::new(None),
             textures: RwLock::new(HashMap::new()),
             next_texture_id: AtomicU32::new(0),
         }
@@ -852,9 +902,45 @@ impl DeferredFrame {
     /// Resizes the per-cascade maps immediately and drops any fitted
     /// cascades; the next [`DeferredFrame::render_shadows`] refits them.
     pub fn set_cascade_count(&self, cascade_count: u32) {
+        let count = sanitized_cascade_count(cascade_count);
+        self.cascade_config.write().cascade_count = count;
         let mut shadow = self.shadow.write();
         let size = shadow.first().size;
-        shadow.resize(size, cascade_count);
+        shadow.resize(size, count);
+    }
+
+    /// Current cascade fitting configuration.
+    pub fn cascade_config(&self) -> CascadeConfig {
+        *self.cascade_config.read()
+    }
+
+    /// Replaces the cascade fitting configuration.
+    ///
+    /// The count is clamped to `1..=MAX_SHADOW_CASCADES` (warning above the
+    /// cap) and the per-cascade maps are resized to match; fitted cascades are
+    /// dropped until the next shadow update.
+    pub fn set_cascade_config(&self, config: CascadeConfig) {
+        let count = sanitized_cascade_count(config.cascade_count);
+        let stored = CascadeConfig {
+            cascade_count: count,
+            ..config
+        };
+        *self.cascade_config.write() = stored;
+        let mut shadow = self.shadow.write();
+        let size = shadow.first().size;
+        shadow.resize(size, count);
+    }
+
+    /// Optional world-space scene AABB used by cascade fitting.
+    ///
+    /// Casters inside these bounds are kept in every cascade they can shadow,
+    /// even when they lie outside the receiver slice.
+    pub fn cascade_scene_bounds(&self) -> Option<(Vec3, Vec3)> {
+        *self.cascade_scene_bounds.read()
+    }
+
+    pub fn set_cascade_scene_bounds(&self, bounds: Option<(Vec3, Vec3)>) {
+        *self.cascade_scene_bounds.write() = bounds;
     }
 
     /// Cascades fitted by the last shadow update; empty on the single-map
@@ -883,14 +969,15 @@ impl DeferredFrame {
     /// (and lets callers fit without rendering). With fewer than two cascades
     /// the list is cleared and an empty slice is returned.
     pub fn update_cascades(&self, camera: &Camera, light_direction: Vec3) -> Vec<Cascade> {
+        let config = self.cascade_config();
+        let scene_bounds = self.cascade_scene_bounds();
         let mut shadow = self.shadow.write();
         if shadow.len() <= 1 {
             shadow.clear_cascades();
             return Vec::new();
         }
         let size = shadow.first().size;
-        let count = shadow.len() as u32;
-        let cascades = fit_cascades_for(camera, light_direction, size, count);
+        let cascades = fit_cascades_for(camera, light_direction, size, &config, scene_bounds);
         for (map, cascade) in shadow.maps_mut().iter_mut().zip(&cascades) {
             map.light_view_proj = cascade.view_projection;
         }
@@ -920,12 +1007,19 @@ impl DeferredFrame {
                 .map(|l| (l.position, l.range));
             (directional_direction, spot_light, point_light)
         });
-        let cascade_count = self.cascade_count();
-        let cascades = if cascade_count > 1 {
+        let config = self.cascade_config();
+        let scene_bounds = self.cascade_scene_bounds();
+        let cascades = if config.cascade_count > 1 {
             directional_direction
                 .and_then(|direction| {
                     renderer.get_camera(0).map(|camera| {
-                        fit_cascades_for(&camera, direction, requested_size, cascade_count)
+                        fit_cascades_for(
+                            &camera,
+                            direction,
+                            requested_size,
+                            &config,
+                            scene_bounds,
+                        )
                     })
                 })
                 .unwrap_or_default()
@@ -1120,7 +1214,7 @@ impl DeferredFrame {
             cube.ensure_size(requested_size.clamp(64, 256));
             cube.set_position(position, 0.1, range.max(1.0));
             for face in 0..6 {
-                self.rasterize_shadow(renderer, &mut cube.faces[face]);
+                self.rasterize_shadow(renderer, &mut cube.faces[face], true);
             }
         } else {
             // No casting point light: clear the previous frame's cube.
@@ -1144,13 +1238,22 @@ impl DeferredFrame {
         shadow.resize(requested_size, cascades.len() as u32);
         for (map, cascade) in shadow.maps_mut().iter_mut().zip(cascades) {
             map.light_view_proj = cascade.view_projection;
-            self.rasterize_shadow(renderer, map);
+            // Orthographic: keep straddling triangles and clip per pixel.
+            self.rasterize_shadow(renderer, map, false);
         }
         shadow.set_cascades(cascades.to_vec());
     }
 
     /// Rasterises every submitted triangle into one shadow map.
-    fn rasterize_shadow(&self, renderer: &Renderer, shadow: &mut ShadowMap) {
+    ///
+    /// `clip_depth` rejects vertices whose normalized depth falls outside the
+    /// map. Perspective cube faces need it (a triangle crossing the light
+    /// plane must be clipped, not projected); the orthographic cascade
+    /// matrices do not: their screen-space depth is affine, so out-of-range
+    /// vertices are left to the per-pixel depth clip instead of dropping the
+    /// whole triangle. Dropping would leak light from any large caster whose
+    /// vertices straddle a cascade's tight depth range.
+    fn rasterize_shadow(&self, renderer: &Renderer, shadow: &mut ShadowMap, clip_depth: bool) {
         let light_view_proj = shadow.light_view_proj;
         let size = shadow.size as usize;
         renderer.for_each_object(|mesh, _, transform| {
@@ -1183,7 +1286,7 @@ impl DeferredFrame {
                     let inv = 1.0 / clip.w;
                     let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
                     let depth = (ndc.z + 1.0) * 0.5;
-                    if !(0.0..=1.0).contains(&depth) {
+                    if clip_depth && !(0.0..=1.0).contains(&depth) {
                         return None;
                     }
                     Some((
@@ -1439,7 +1542,8 @@ impl DeferredFrame {
                     directional_shadow_factor(
                         &shadow,
                         camera.as_ref(),
-                        world + normal * 0.02,
+                        world,
+                        normal,
                         light.shadow_bias,
                     )
                 } else {
@@ -3726,7 +3830,9 @@ mod tests {
         let shadow = frame.shadow.read();
         points
             .iter()
-            .map(|point| directional_shadow_factor(&shadow, Some(camera), *point, 0.002))
+            .map(|point| {
+                directional_shadow_factor(&shadow, Some(camera), *point, Vec3::UP, 0.002)
+            })
             .sum::<f32>()
             / points.len() as f32
     }
@@ -3825,7 +3931,7 @@ mod tests {
         }
         let factor = |world: Vec3| {
             let shadow = frame.shadow.read();
-            directional_shadow_factor(&shadow, Some(&camera), world, 0.0)
+            directional_shadow_factor(&shadow, Some(&camera), world, Vec3::UP, 0.0)
         };
         assert!(factor(points[0]) > 0.99, "cascade 0 is untouched");
         assert_eq!(factor(points[1]), 0.0, "cascade 1 is fully occluded");
@@ -3906,7 +4012,10 @@ mod tests {
         }
         let shadow = frame.shadow.read();
         assert!(shadow.cascades().is_empty());
-        assert_eq!(directional_shadow_factor(&shadow, None, Vec3::ZERO, 0.0), 0.0);
+        assert_eq!(
+            directional_shadow_factor(&shadow, None, Vec3::ZERO, Vec3::UP, 0.0),
+            0.0
+        );
         assert_eq!(shadow.directional_factor_at_depth(Vec3::ZERO, 0.0, 1.0), 0.0);
     }
 
@@ -3937,6 +4046,202 @@ mod tests {
         assert!(
             cascaded < 0.1,
             "the near cascade should be fully shadowed: {cascaded}"
+        );
+    }
+
+    // -- Cascade rasterisation and bias ------------------------------------
+
+    #[test]
+    fn straddling_triangle_is_clipped_not_dropped() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 32,
+            ..RenderConfig::default()
+        });
+        // One triangle whose vertices sit on both sides of the light's
+        // near/far range while its interior crosses it.
+        let mesh = renderer.register_mesh(Mesh::new("straddle").with_vertices(vec![
+            Vertex::new(Vec3::new(-4.0, -4.0, 8.0)),
+            Vertex::new(Vec3::new(4.0, -4.0, 8.0)),
+            Vertex::new(Vec3::new(0.0, 4.0, 4.0)),
+        ]));
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()));
+        let frame = renderer.deferred_frame();
+
+        let light_view = Mat4::look_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::UP);
+        // Valid light depth is 3..=5 world units.
+        let light_projection = Mat4::orthographic(-5.0, 5.0, -5.0, 5.0, 3.0, 5.0);
+
+        let mut clipped = ShadowMap::new(32);
+        clipped.light_view_proj = light_projection * light_view;
+        frame.rasterize_shadow(&renderer, &mut clipped, false);
+        assert!(
+            clipped.occluded_fraction() > 0.0,
+            "the straddling interior must rasterise"
+        );
+        assert!(
+            !clipped.is_lit(Vec3::new(0.0, -1.0, 5.5), 0.0),
+            "a receiver behind the triangle must be shadowed"
+        );
+
+        // The pre-fix vertex-depth rejection drops the whole triangle.
+        let mut dropped = ShadowMap::new(32);
+        dropped.light_view_proj = light_projection * light_view;
+        frame.rasterize_shadow(&renderer, &mut dropped, true);
+        assert_eq!(
+            dropped.occluded_fraction(),
+            0.0,
+            "perspective clipping still drops fully out-of-range triangles"
+        );
+    }
+
+    #[test]
+    fn straddling_caster_writes_every_cascade() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 128,
+            ..RenderConfig::default()
+        });
+        let mut camera = Camera::new_perspective(Vec3::ZERO, 60f32.to_radians(), 0.1, 30.0);
+        camera.set_viewport(Viewport::new(0, 0, 64, 64));
+        camera.view_matrix =
+            Mat4::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::UP);
+        camera.projection_matrix =
+            Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 30.0);
+        renderer.add_camera(camera);
+
+        let vertices = vec![
+            Vertex::new(Vec3::new(-100.0, -100.0, 100.0)),
+            Vertex::new(Vec3::new(100.0, -100.0, 100.0)),
+            Vertex::new(Vec3::new(0.0, 100.0, -100.0)),
+        ];
+        let mesh = renderer.register_mesh(Mesh::new("straddle").with_vertices(vertices.clone()));
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()));
+        renderer.add_light(
+            Light::new("sun", LightType::Directional)
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_shadows(true),
+        );
+
+        let frame = renderer.deferred_frame();
+        frame.set_cascade_count(3);
+        frame.render_shadows(&renderer, 128);
+
+        let shadow = frame.shadow.read();
+        assert_eq!(shadow.maps().len(), 3);
+        for (map, cascade) in shadow.maps().iter().zip(shadow.cascades()) {
+            // Every vertex is outside this cascade's tight depth range...
+            let depths: Vec<f32> = vertices
+                .iter()
+                .map(|vertex| {
+                    let clip = cascade.view_projection
+                        * Vec4::new(vertex.position.x, vertex.position.y, vertex.position.z, 1.0);
+                    (clip.z / clip.w) * 0.5 + 0.5
+                })
+                .collect();
+            assert!(
+                depths.iter().any(|depth| !(0.0..=1.0).contains(depth)),
+                "cascade {} is not a straddle: {depths:?}",
+                cascade.index
+            );
+            // ...yet the clipped interior still wrote depth.
+            assert!(
+                map.occluded_fraction() > 0.0,
+                "cascade {} leaked the straddling caster",
+                cascade.index
+            );
+        }
+    }
+
+    #[test]
+    fn cascade_bias_and_offset_scale_with_texel_size() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        frame.set_cascade_count(4);
+        let camera = renderer.get_camera(0).expect("camera");
+        let cascades = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(cascades.len(), 4);
+        assert_eq!(cascade_bias_scale(&cascades, 0), 1.0);
+        let mut previous = 1.0;
+        for index in 1..cascades.len() {
+            let scale = cascade_bias_scale(&cascades, index);
+            assert!(
+                scale >= previous,
+                "scale must not shrink: {previous} -> {scale}"
+            );
+            assert!(scale <= MAX_CASCADE_BIAS_SCALE);
+            previous = scale;
+        }
+        assert!(previous > 1.0, "far cascades have larger texels");
+    }
+
+    #[test]
+    fn scaled_cascade_bias_keeps_a_grazing_receiver_lit() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        frame.set_cascade_count(4);
+        let camera = renderer.get_camera(0).expect("camera");
+        let cascades = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        let index = cascades.len() - 1;
+        let cascade = cascades[index];
+        let depth = (cascade.split_near + cascade.split_far) * 0.5;
+        let world = camera.position + Vec3::new(0.0, 0.0, -depth);
+        let bias = 0.001f32;
+        let scale = cascade_bias_scale(&cascades, index);
+        assert!(scale > 2.0, "far cascade needs a meaningful scale: {scale}");
+
+        {
+            let mut shadow = frame.shadow.write();
+            let map = &mut shadow.maps_mut()[index];
+            map.light_view_proj = cascade.view_projection;
+            let (_, _, receiver_depth) = map.project(world).expect("receiver projects");
+            // Too close for the base bias, inside the scaled bias.
+            map.depth.fill(receiver_depth - bias * (1.0 + scale) * 0.5);
+        }
+        let shadow = frame.shadow.read();
+        assert_eq!(
+            shadow.directional_factor_at_depth(world, bias, depth),
+            0.0,
+            "the base bias treats the receiver as shadowed"
+        );
+        assert!(
+            directional_shadow_factor(&shadow, Some(&camera), world, Vec3::UP, bias) > 0.5,
+            "the per-cascade bias must keep it lit"
+        );
+    }
+
+    #[test]
+    fn cascade_config_controls_the_software_fit() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        let camera = renderer.get_camera(0).expect("camera");
+        frame.set_cascade_count(3);
+        let default = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        frame.set_cascade_config(CascadeConfig {
+            cascade_count: 3,
+            split_lambda: 0.0,
+            shadow_map_size: 256,
+            depth_padding: 1.0,
+            stabilize: true,
+        });
+        let uniform = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(default.len(), 3);
+        assert_eq!(uniform.len(), 3);
+        // lambda = 0 is the uniform scheme: the first split sits at
+        // near + (far - near) / 3.
+        let expected = 0.1 + (200.0 - 0.1) / 3.0;
+        assert!(
+            (uniform[0].split_far - expected).abs() < 0.1,
+            "uniform split {} vs {expected}",
+            uniform[0].split_far
+        );
+        assert!(
+            uniform[0].split_far > default[0].split_far + 1.0,
+            "the configured lambda must change the fit: {} vs {}",
+            uniform[0].split_far,
+            default[0].split_far
         );
     }
 }
