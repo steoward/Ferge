@@ -65,6 +65,8 @@ pub enum HandshakeError {
     TranscriptMismatch,
     /// The peer ephemeral key was malformed or non-contributory.
     InvalidPeerPublicKey,
+    /// A local cryptographic operation (key generation or sealing) failed.
+    CryptoFailure,
 }
 
 impl fmt::Display for HandshakeError {
@@ -77,6 +79,7 @@ impl fmt::Display for HandshakeError {
             Self::IdentityRequired => "an identity or trust policy is required",
             Self::TranscriptMismatch => "handshake transcript mismatch",
             Self::InvalidPeerPublicKey => "invalid peer public key",
+            Self::CryptoFailure => "local cryptographic operation failed",
         };
         f.write_str(text)
     }

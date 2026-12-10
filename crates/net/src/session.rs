@@ -64,6 +64,19 @@ const REKEY_LABEL: &[u8] = b"ferge-net-rekey-v1";
 /// leaving room for the REKEY frame and in-flight frames before `u32::MAX`.
 pub const REKEY_HIGH_WATER: u32 = u32::MAX - 1024;
 
+/// Overwrites secret bytes before releasing them.
+///
+/// The crate has no `zeroize` dependency (the dependency list is shared with
+/// the rest of the workspace), so key material is wiped by hand: every byte is
+/// overwritten with zero and the length is cleared. The retained capacity
+/// therefore holds only zeros. `black_box` keeps the wipe observable so the
+/// optimizer cannot elide it.
+fn wipe_secret(bytes: &mut Vec<u8>) {
+    bytes.fill(0);
+    std::hint::black_box(bytes.as_mut_slice());
+    bytes.clear();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
     Client,
@@ -324,6 +337,12 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let mut out = Vec::new();
         if self.role == SessionRole::Client && self.state == State::Idle {
             self.local_public = self.key_exchange.generate();
+            if self.local_public.is_empty() {
+                // OS randomness failed: fail closed instead of panicking or
+                // sending a HELLO with no ephemeral key.
+                self.failed = Some(HandshakeError::CryptoFailure);
+                return out;
+            }
             self.local_nonce = self.key_exchange.handshake_nonce();
             if self.local_nonce == [0; HANDSHAKE_NONCE_LEN] {
                 self.failed = Some(HandshakeError::TranscriptMismatch);
@@ -397,6 +416,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             self.key_exchange.forget_secret();
             return false;
         }
+        wipe_secret(&mut self.key);
         self.key = key;
         self.key_exchange.forget_secret();
         true
@@ -405,17 +425,28 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     /// Records a local handshake failure and reports it. The wire stays silent.
     fn fail(&mut self, error: HandshakeError, close: bool) -> Vec<SessionOutput> {
         self.failed = Some(error);
-        self.key.clear();
+        self.forget_secrets();
         if close {
             self.state = State::Closed;
         }
         vec![SessionOutput::Failed(error)]
     }
 
+    /// Releases every piece of secret material this session holds.
+    ///
+    /// Called on every terminal path (failure, close, timeout, rotation) and
+    /// from `Drop`, so a retained `Session` never keeps a usable key.
+    fn forget_secrets(&mut self) {
+        self.key_exchange.forget_secret();
+        wipe_secret(&mut self.key);
+        wipe_secret(&mut self.previous_key);
+    }
+
     /// Clears material from an aborted HELLO so a forged message leaves no
     /// half-initialized session behind.
     fn reset_handshake(&mut self) {
-        self.key.clear();
+        wipe_secret(&mut self.key);
+        self.key_exchange.forget_secret();
         self.peer_public.clear();
         self.local_public.clear();
         self.remote_nonce = [0; HANDSHAKE_NONCE_LEN];
@@ -454,6 +485,11 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         plaintext.push(tag);
         plaintext.extend_from_slice(body);
         let ciphertext = self.aead.seal(&self.key, &nonce, &aad, &plaintext);
+        if ciphertext.is_empty() {
+            // The AEAD refused the key or input. Never emit a tagless body:
+            // the frame fails, and the consumed sequence is never reused.
+            return None;
+        }
 
         let mut w = Writer::new();
         w.write_u8(KIND_SEALED);
@@ -522,6 +558,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 self.started_at = now;
                 self.started = true;
                 self.local_public = self.key_exchange.generate();
+                if self.local_public.is_empty() {
+                    self.reset_handshake();
+                    return self.fail(HandshakeError::CryptoFailure, false);
+                }
                 self.local_nonce = self.key_exchange.handshake_nonce();
                 if self.local_nonce == [0; HANDSHAKE_NONCE_LEN]
                     || self.local_nonce == self.remote_nonce
@@ -531,7 +571,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 }
                 // The peer key must be contributory before anything is signed:
                 // never sign a handshake that cannot derive a key.
-                let Some(shared) = self.key_exchange.shared_secret(&self.peer_public) else {
+                let Some(mut shared) = self.key_exchange.shared_secret(&self.peer_public) else {
                     self.reset_handshake();
                     return self.fail(HandshakeError::InvalidPeerPublicKey, false);
                 };
@@ -552,7 +592,9 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     &identity_pk,
                 );
                 self.session_id = derive_session_id(&self.transcript);
-                if !self.install_key(&shared) {
+                let installed = self.install_key(&shared);
+                wipe_secret(&mut shared);
+                if !installed {
                     self.reset_handshake();
                     return self.fail(HandshakeError::InvalidPeerPublicKey, false);
                 }
@@ -646,13 +688,15 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 }
                 // Only a key whose signature verified may be remembered, and
                 // only once the session key was actually derived.
-                let Some(shared) = self.key_exchange.shared_secret(public) else {
+                let Some(mut shared) = self.key_exchange.shared_secret(public) else {
                     return self.fail(HandshakeError::InvalidPeerPublicKey, true);
                 };
                 self.peer_public = public.to_vec();
                 self.remote_nonce = nonce;
                 self.transcript = transcript;
-                if !self.install_key(&shared) {
+                let installed = self.install_key(&shared);
+                wipe_secret(&mut shared);
+                if !installed {
                     return self.fail(HandshakeError::InvalidPeerPublicKey, true);
                 }
                 self.session_id = derived_session_id;
@@ -786,6 +830,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     }
                     TAG_CLOSE if self.state == State::Established => {
                         self.state = State::Closed;
+                        self.forget_secrets();
                         out.push(SessionOutput::Closed);
                     }
                     _ => {}
@@ -819,6 +864,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     /// `close()` as terminal never leaves a half-open session behind.
     pub fn close(&mut self, now: f64) -> Option<Vec<u8>> {
         if self.state == State::Closed {
+            self.forget_secrets();
             return None;
         }
         let message = if self.state == State::Established {
@@ -828,6 +874,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         };
         self.last_sent = now;
         self.state = State::Closed;
+        self.forget_secrets();
         message
     }
 
@@ -847,6 +894,9 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     /// frames that were already in flight, and resets the current replay window.
     fn install_next_epoch(&mut self, next: Vec<u8>) {
         debug_assert!(self.epoch < u16::MAX, "the epoch must not wrap");
+        // The previous epoch's key is no longer needed once another rotation
+        // happens; wipe it rather than dropping it untouched.
+        wipe_secret(&mut self.previous_key);
         self.previous_key = std::mem::take(&mut self.key);
         self.previous_epoch = self.epoch;
         self.previous_window = std::mem::take(&mut self.receive_window);
@@ -882,17 +932,20 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         }
         if self.epoch == u16::MAX {
             self.state = State::Closed;
+            self.forget_secrets();
             return None;
         }
         // Derive before announcing: if no next key exists both sides must stay
         // on the current epoch.
-        let next = self.next_key()?;
+        let mut next = self.next_key()?;
         let message = match self.seal_frame(TAG_REKEY, &[]) {
             Some(message) => message,
             None => {
                 // Sequence space exhausted: nothing can be announced, so the
                 // session is terminal rather than silently mute.
+                wipe_secret(&mut next);
                 self.state = State::Closed;
+                self.forget_secrets();
                 return None;
             }
         };
@@ -910,6 +963,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 // TimedOut even when the sequence space is also exhausted.
                 if now - self.last_received > self.config.timeout {
                     self.state = State::Closed;
+                    self.forget_secrets();
                     out.push(SessionOutput::TimedOut);
                 } else if self.send_sequence >= REKEY_HIGH_WATER {
                     // Rotate well before the u32 sequence space runs out; if no
@@ -918,6 +972,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                         Some(message) => out.push(SessionOutput::Send(message)),
                         None => {
                             self.state = State::Closed;
+                            self.forget_secrets();
                             out.push(SessionOutput::Closed);
                         }
                     }
@@ -933,18 +988,26 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 // but never completed it is abandoned after the timeout.
                 if self.started && now - self.started_at > self.config.handshake_timeout {
                     self.state = State::Closed;
+                    self.forget_secrets();
                     out.push(SessionOutput::TimedOut);
                 }
             }
             State::HelloSent | State::Handshaking | State::WelcomeSent => {
                 if now - self.started_at > self.config.handshake_timeout {
                     self.state = State::Closed;
+                    self.forget_secrets();
                     out.push(SessionOutput::TimedOut);
                 }
             }
             _ => {}
         }
         out
+    }
+}
+
+impl<A: Aead, K: KeyExchange> Drop for Session<A, K> {
+    fn drop(&mut self) {
+        self.forget_secrets();
     }
 }
 
@@ -1318,6 +1381,92 @@ mod tests {
 
     fn identity(seed: u8) -> Arc<dyn Identity> {
         Arc::new(TestIdentity::new(seed))
+    }
+
+    /// Key exchange whose generation always fails, like OS randomness failure.
+    #[derive(Clone, Copy)]
+    struct EmptyKeyExchange;
+
+    impl KeyExchange for EmptyKeyExchange {
+        fn generate(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn shared_secret(&self, _peer_public: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn public_key_len(&self) -> Option<usize> {
+            Some(32)
+        }
+
+        fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
+            [0x5A; HANDSHAKE_NONCE_LEN]
+        }
+    }
+
+    /// AEAD that derives a key but always refuses to seal.
+    #[derive(Clone, Copy)]
+    struct SilentSealAead;
+
+    impl Aead for SilentSealAead {
+        fn derive_key(
+            &self,
+            shared_secret: &[u8],
+            _salt: &[u8],
+            _info: &[u8],
+        ) -> Option<Vec<u8>> {
+            (!shared_secret.is_empty()).then(|| vec![0x11; 16])
+        }
+
+        fn seal(
+            &self,
+            _key: &[u8],
+            _nonce: &[u8; NONCE_LEN],
+            _aad: &[u8],
+            _plaintext: &[u8],
+        ) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn open(
+            &self,
+            _key: &[u8],
+            _nonce: &[u8; NONCE_LEN],
+            _aad: &[u8],
+            _ciphertext: &[u8],
+        ) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    /// Key exchange that records how often its secret was released.
+    #[derive(Clone)]
+    struct TrackingKeyExchange {
+        forgotten: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl KeyExchange for TrackingKeyExchange {
+        fn generate(&mut self) -> Vec<u8> {
+            vec![1; 32]
+        }
+
+        fn shared_secret(&self, _peer_public: &[u8]) -> Option<Vec<u8>> {
+            Some(vec![2; 32])
+        }
+
+        fn public_key_len(&self) -> Option<usize> {
+            Some(32)
+        }
+
+        fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
+            [3; HANDSHAKE_NONCE_LEN]
+        }
+
+        fn forget_secret(&mut self) {
+            self.forgotten
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn client_session(seed: u8) -> Session<TestAead, TestKeyExchange> {
@@ -2269,6 +2418,120 @@ mod tests {
         client.send_sequence = u32::MAX;
         assert!(client.rekey(now).is_none());
         assert!(client.is_closed());
+    }
+
+    #[test]
+    fn failed_key_generation_fails_the_client_start() {
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            EmptyKeyExchange,
+            TrustPolicy::Ephemeral,
+            identity(1),
+        );
+        assert!(client.start(0.0).is_empty());
+        assert_eq!(client.failure(), Some(HandshakeError::CryptoFailure));
+        assert_eq!(client.state, State::Idle);
+        assert!(client.key.is_empty());
+    }
+
+    #[test]
+    fn failed_key_generation_leaves_no_half_open_session() {
+        let mut server =
+            Session::server_with_identity(config(), TestAead, EmptyKeyExchange, identity(2));
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_u8(AUTH_SUITE_ED25519_PINNED);
+        w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
+        w.write_raw(&[7; HANDSHAKE_NONCE_LEN]);
+        w.write_varint(32);
+        w.write_raw(&[9; 32]);
+        let outputs = server.receive(&w.into_inner(), 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::CryptoFailure)));
+        assert_eq!(server.state, State::Idle);
+        assert_eq!(server.session_id(), None);
+    }
+
+    #[test]
+    fn failed_seal_fails_the_frame_and_never_reuses_the_sequence() {
+        let mut session = Session::client_with_trust(
+            config(),
+            SilentSealAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Ephemeral,
+            identity(1),
+        );
+        session.key = vec![0x42; 16];
+        assert!(session.seal_frame(TAG_DATA, b"payload").is_none());
+        assert_eq!(
+            session.send_sequence, 1,
+            "the refused sequence is consumed, never reused"
+        );
+    }
+
+    #[test]
+    fn terminal_paths_release_session_keys() {
+        let (_loopback, mut client, mut server, now) = establish();
+        assert!(!server.key.is_empty());
+        server.close(now);
+        assert!(server.key.is_empty(), "close must wipe the session key");
+        assert!(server.previous_key.is_empty());
+
+        assert!(!client.key.is_empty());
+        client.tick(now + config().timeout + 1.0);
+        assert!(client.is_closed());
+        assert!(client.key.is_empty(), "timeout must wipe the session key");
+    }
+
+    #[test]
+    fn failed_handshake_forgets_the_ephemeral_secret() {
+        use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
+
+        let mut server = Session::server_with_identity(
+            config(),
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+            identity(2),
+        );
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_u8(AUTH_SUITE_ED25519_PINNED);
+        w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
+        w.write_raw(&[7; HANDSHAKE_NONCE_LEN]);
+        w.write_varint(LOW_ORDER_POINT.len() as u32);
+        w.write_raw(&LOW_ORDER_POINT);
+        let outputs = server.receive(&w.into_inner(), 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(
+            HandshakeError::InvalidPeerPublicKey
+        )));
+        assert!(
+            !server.key_exchange.retains_secret(),
+            "the ephemeral secret must not outlive the failed handshake"
+        );
+        assert!(server.key.is_empty());
+    }
+
+    #[test]
+    fn dropping_a_session_forgets_its_secrets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let forgotten = Arc::new(AtomicUsize::new(0));
+        let exchange = TrackingKeyExchange {
+            forgotten: forgotten.clone(),
+        };
+        let mut session = Session::client_with_trust(
+            config(),
+            TestAead,
+            exchange,
+            TrustPolicy::Ephemeral,
+            identity(1),
+        );
+        session.key = vec![7; 16];
+        session.previous_key = vec![9; 16];
+        drop(session);
+        assert_eq!(forgotten.load(Ordering::Relaxed), 1);
     }
 
     // -- v2 authentication tests -------------------------------------------

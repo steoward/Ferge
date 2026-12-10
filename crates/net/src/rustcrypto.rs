@@ -54,8 +54,12 @@ impl Aead for ChaCha20Poly1305Aead {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Vec<u8> {
-        let cipher = ChaCha20Poly1305::new_from_slice(key)
-            .expect("ChaCha20-Poly1305 keys are 32 bytes");
+        // Fallible wrapper: a wrong key length or an oversized input must fail
+        // the frame, not panic the process. An empty ciphertext is the failure
+        // sentinel (a successful seal always carries a 16-byte tag).
+        let Ok(cipher) = ChaCha20Poly1305::new_from_slice(key) else {
+            return Vec::new();
+        };
         cipher
             .encrypt(
                 Nonce::from_slice(nonce),
@@ -64,7 +68,7 @@ impl Aead for ChaCha20Poly1305Aead {
                     aad,
                 },
             )
-            .expect("ChaCha20-Poly1305 encryption only fails on oversized input")
+            .unwrap_or_default()
     }
 
     fn open(
@@ -93,10 +97,30 @@ impl Aead for ChaCha20Poly1305Aead {
 /// [`KeyExchange::shared_secret`]. Invalid peer keys (wrong length or
 /// low-order points yielding an all-zero secret) return `None`, which callers
 /// must treat as a failed handshake.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct X25519KeyExchange {
     secret: Option<StaticSecret>,
     public: Option<PublicKey>,
+}
+
+impl Clone for X25519KeyExchange {
+    fn clone(&self) -> Self {
+        // A clone is a fresh template for a new session: never duplicate live
+        // private material. `SessionTable` only ever clones a template that
+        // holds no secret; a generated exchange must not be copied.
+        Self {
+            secret: None,
+            public: self.public,
+        }
+    }
+}
+
+impl Drop for X25519KeyExchange {
+    fn drop(&mut self) {
+        // `StaticSecret` zeroizes on drop (x25519-dalek's zeroize feature is
+        // enabled by default); releasing it here makes that happen promptly.
+        self.secret = None;
+    }
 }
 
 impl X25519KeyExchange {
@@ -128,7 +152,14 @@ impl fmt::Debug for X25519KeyExchange {
 impl KeyExchange for X25519KeyExchange {
     fn generate(&mut self) -> Vec<u8> {
         let mut bytes = [0u8; PUBLIC_KEY_LEN];
-        getrandom::getrandom(&mut bytes).expect("operating system randomness unavailable");
+        // Fallible wrapper: OS randomness failure must fail the handshake, not
+        // panic. An empty public key is the failure sentinel (a real X25519
+        // public key is always 32 bytes); callers check for it.
+        if getrandom::getrandom(&mut bytes).is_err() {
+            self.secret = None;
+            self.public = None;
+            return Vec::new();
+        }
         let secret = StaticSecret::from(bytes);
         let public = PublicKey::from(&secret);
         self.secret = Some(secret);
@@ -201,6 +232,28 @@ mod tests {
         let mut wrong_nonce = NONCE;
         wrong_nonce[0] ^= 0x01;
         assert!(aead.open(&KEY, &wrong_nonce, aad, &sealed).is_none());
+    }
+
+    #[test]
+    fn seal_with_an_invalid_key_fails_instead_of_panicking() {
+        let aead = ChaCha20Poly1305Aead::new();
+        let short = [0u8; KEY_LEN - 1];
+        assert!(aead.seal(&short, &NONCE, b"aad", b"payload").is_empty());
+        assert_eq!(aead.open(&short, &NONCE, b"aad", b"sealed"), None);
+    }
+
+    #[test]
+    fn cloning_a_generated_exchange_never_copies_the_secret() {
+        let mut exchange = X25519KeyExchange::new();
+        let public = exchange.generate();
+        assert!(exchange.retains_secret());
+        let template = exchange.clone();
+        assert!(
+            !template.retains_secret(),
+            "a clone must not duplicate the ephemeral secret"
+        );
+        assert_eq!(template.public_key().map(|key| key.to_vec()), Some(public));
+        assert!(exchange.retains_secret(), "the original keeps its own secret");
     }
 
     #[test]

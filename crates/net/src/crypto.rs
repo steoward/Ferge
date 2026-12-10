@@ -55,6 +55,11 @@ pub trait Aead {
     fn derive_key(&self, shared_secret: &[u8], salt: &[u8], info: &[u8]) -> Option<Vec<u8>>;
 
     /// Encrypts and authenticates `plaintext`, binding `aad`.
+    ///
+    /// Returns an empty `Vec` when the operation cannot be performed (for
+    /// example a wrong key length or an oversized input): callers treat an
+    /// empty ciphertext as failure. Implementations must not panic on such
+    /// inputs.
     fn seal(
         &self,
         key: &[u8],
@@ -76,6 +81,9 @@ pub trait Aead {
 /// Diffie-Hellman-style key agreement.
 pub trait KeyExchange {
     /// Generates a fresh key pair and returns the public half.
+    ///
+    /// Returns an empty `Vec` when generation fails (for example OS randomness
+    /// unavailable); callers must abort the handshake instead of proceeding.
     fn generate(&mut self) -> Vec<u8>;
 
     /// Computes the shared secret with the peer's public key.
@@ -97,7 +105,11 @@ pub trait KeyExchange {
     /// must not exist is a production nonce derived from the public key.
     fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
         let mut nonce = [0u8; HANDSHAKE_NONCE_LEN];
-        getrandom::getrandom(&mut nonce).expect("operating system randomness unavailable");
+        // Fallible: on OS randomness failure return the all-zero nonce, which
+        // both handshake sides already reject, instead of panicking.
+        if getrandom::getrandom(&mut nonce).is_err() {
+            return [0; HANDSHAKE_NONCE_LEN];
+        }
         nonce
     }
 

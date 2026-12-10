@@ -46,6 +46,9 @@ pub enum TransportError {
     QueueFull { queued: usize, max: usize },
     /// Unacknowledged data outlived the configured pending lifetime.
     PeerUnresponsive,
+    /// The 32-bit transport sequence space is exhausted; the channel must be
+    /// discarded and recreated.
+    SequenceExhausted,
     /// Delivered payloads were not drained by the application.
     DeliveredFull { delivered: usize, max: usize },
     Malformed,
@@ -66,6 +69,9 @@ impl fmt::Display for TransportError {
             }
             TransportError::PeerUnresponsive => {
                 f.write_str("peer did not acknowledge in-flight data before its lifetime expired")
+            }
+            TransportError::SequenceExhausted => {
+                f.write_str("the 32-bit sequence space is exhausted; recreate the channel")
             }
             TransportError::DeliveredFull { delivered, max } => {
                 write!(f, "{delivered} delivered payloads are waiting (limit {max})")
@@ -504,6 +510,15 @@ impl ReliableChannel {
         // New payloads, bounded by the pacing budget, the congestion window and
         // the configured in-flight caps.
         while sent < budget {
+            if self.next_sequence == u32::MAX {
+                // Never wrap the sequence space: a reused sequence would
+                // overwrite a still-pending entry (leaking its byte count) and
+                // make the peer's window arithmetic treat new data as ancient
+                // duplicates. Latch dead instead; the session above rekeys long
+                // before this ceiling.
+                self.latch_sequence_exhaustion();
+                break;
+            }
             if self.pending.len() as f64 >= self.cwnd {
                 break;
             }
@@ -627,7 +642,11 @@ impl ReliableChannel {
             let sequence = header.sequence;
             let mut acknowledged = false;
             if sequence >= self.next_expected {
-                let window_end = self.next_expected.wrapping_add(self.config.receive_window as u32);
+                // Saturate instead of wrapping near the sequence ceiling: a
+                // wrapped window would accept ancient sequences as fresh.
+                let window_end = self
+                    .next_expected
+                    .saturating_add(self.config.receive_window as u32);
                 if sequence < window_end {
                     match self.received.entry(sequence) {
                         std::collections::btree_map::Entry::Occupied(_) => {
@@ -778,8 +797,29 @@ impl ReliableChannel {
         Some(packet)
     }
 
+    /// Latches the channel dead when the 32-bit sequence space would wrap.
+    ///
+    /// There is no rekey at this layer: after the wrap, `sequence >=
+    /// next_expected` and the 32-bit ACK deltas misjudge wrapped values, which
+    /// can silently retire undelivered data or overwrite still-pending
+    /// entries. Failing closed is the only behaviour that keeps the
+    /// reliability and replay guarantees; the channel must be recreated.
+    fn latch_sequence_exhaustion(&mut self) {
+        self.failed = true;
+        if self.error.is_none() {
+            self.error = Some(TransportError::SequenceExhausted);
+        }
+    }
+
     fn advance_delivery(&mut self) {
         while self.delivered.len() < self.config.max_delivered {
+            if self.next_expected == u32::MAX {
+                // Delivering this sequence would wrap `next_expected` back to
+                // zero, making every buffered/duplicate old sequence look
+                // fresh again. Stop at the ceiling instead.
+                self.latch_sequence_exhaustion();
+                break;
+            }
             let Some(payload) = self.received.remove(&self.next_expected) else {
                 break;
             };
@@ -1554,6 +1594,35 @@ mod tests {
             channel.queue(b"more".to_vec()),
             Err(TransportError::PeerUnresponsive)
         );
+    }
+
+    #[test]
+    fn sequence_exhaustion_latches_the_sender_instead_of_wrapping() {
+        let mut channel = ReliableChannel::new(channel());
+        // The last sequence is never allocated: wrapping would reuse sequence
+        // numbers that the peer's window arithmetic cannot distinguish.
+        channel.next_sequence = u32::MAX;
+        channel.queue(b"last".to_vec()).unwrap();
+        assert!(channel.poll_outgoing(0.0).is_empty());
+        assert!(channel.is_failed());
+        assert_eq!(channel.take_error(), Some(TransportError::SequenceExhausted));
+        assert_eq!(channel.queued_len(), 1, "no payload is dequeued at the ceiling");
+        assert_eq!(
+            channel.queue(b"more".to_vec()),
+            Err(TransportError::PeerUnresponsive)
+        );
+    }
+
+    #[test]
+    fn sequence_exhaustion_latches_the_receiver_instead_of_wrapping() {
+        let mut channel = ReliableChannel::new(channel());
+        channel.next_expected = u32::MAX;
+        // A payload buffered exactly at the ceiling would wrap next_expected.
+        channel.received.insert(u32::MAX, vec![1u8]);
+        assert!(channel.take_delivered().is_empty());
+        assert!(channel.is_failed());
+        assert_eq!(channel.take_error(), Some(TransportError::SequenceExhausted));
+        assert_eq!(channel.next_expected(), u32::MAX);
     }
 
     #[test]
