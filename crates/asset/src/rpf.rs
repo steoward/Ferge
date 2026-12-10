@@ -257,16 +257,15 @@ fn paths_eq(a: &str, b: &str) -> bool {
 }
 
 /// Whether `path` needs the allocating normalizer instead of the byte-wise
-/// fast path: non-ASCII text, a leading/trailing separator, an empty segment
-/// or a `.`/`..` segment.
+/// fast path: non-ASCII text, a leading/trailing separator (either kind), an
+/// empty segment (repeated or mixed separators) or a `.`/`..` segment.
 fn needs_slow_normalization(path: &str) -> bool {
     !path.is_ascii()
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.contains("//")
+        || path.starts_with(['/', '\\'])
+        || path.ends_with(['/', '\\'])
         || path
             .split(['/', '\\'])
-            .any(|segment| segment == "." || segment == "..")
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
 }
 
 /// Fully normalizes a path for the slow lookup path: separators folded,
@@ -317,9 +316,9 @@ pub struct RpfArchive<R> {
     /// Total length of the underlying stream, measured once at load. Payload
     /// ranges are validated against it before anything is allocated.
     stream_len: u64,
-    /// Logical stream position, tracked so sequential entry reads do not pay
-    /// a seek that would discard the buffered reader's window.
-    pos: u64,
+    /// Logical stream position. `None` means it is unknown after an I/O error,
+    /// which forces the next access to seek absolutely.
+    pos: Option<u64>,
     total_files: usize,
     total_folders: usize,
 }
@@ -563,7 +562,7 @@ impl<R: Read + Seek> RpfArchive<R> {
             entries: raw_entries,
             path_map,
             stream_len,
-            pos: 16 + toc_bytes as u64 + names_length as u64,
+            pos: Some(16 + toc_bytes as u64 + names_length as u64),
             total_files: 0,
             total_folders: 0,
         };
@@ -695,24 +694,41 @@ impl<R: Read + Seek> RpfArchive<R> {
     /// A short forward gap is skipped by reading instead of seeking: for a
     /// buffered reader those bytes are already in memory, while any absolute
     /// seek would throw the whole buffer away.
+    ///
+    /// Any I/O error clears [`Self::pos`]: a failed read may already have
+    /// consumed bytes, so the tracked position can no longer be trusted and
+    /// the next access must seek absolutely instead of silently reading from
+    /// the middle of an entry.
     fn seek_to(&mut self, offset: u64) -> Result<(), RpfError> {
-        if self.pos == offset {
+        if self.pos == Some(offset) {
             return Ok(());
         }
-        if offset > self.pos && offset - self.pos <= RPF_READ_BUFFER_SIZE as u64 {
-            let mut scratch = [0u8; 8192];
-            let mut remaining = offset - self.pos;
-            while remaining > 0 {
-                let chunk = remaining.min(scratch.len() as u64) as usize;
-                self.reader.read_exact(&mut scratch[..chunk])?;
-                remaining -= chunk as u64;
+        if let Some(position) = self.pos {
+            if offset > position && offset - position <= RPF_READ_BUFFER_SIZE as u64 {
+                let mut scratch = [0u8; 8192];
+                let mut remaining = offset - position;
+                while remaining > 0 {
+                    let chunk = remaining.min(scratch.len() as u64) as usize;
+                    if let Err(error) = self.reader.read_exact(&mut scratch[..chunk]) {
+                        self.pos = None;
+                        return Err(error.into());
+                    }
+                    remaining -= chunk as u64;
+                }
+                self.pos = Some(offset);
+                return Ok(());
             }
-            self.pos = offset;
-            return Ok(());
         }
-        self.reader.seek(SeekFrom::Start(offset))?;
-        self.pos = offset;
-        Ok(())
+        match self.reader.seek(SeekFrom::Start(offset)) {
+            Ok(_) => {
+                self.pos = Some(offset);
+                Ok(())
+            }
+            Err(error) => {
+                self.pos = None;
+                Err(error.into())
+            }
+        }
     }
 
     /// Validates that `[offset, offset + size)` lies inside the stream before
@@ -735,8 +751,12 @@ impl<R: Read + Seek> RpfArchive<R> {
         let end = self.checked_payload_end(offset, size as u64)?;
         self.seek_to(offset)?;
         let mut buf = vec![0u8; size];
-        self.reader.read_exact(&mut buf)?;
-        self.pos = end;
+        if let Err(error) = self.reader.read_exact(&mut buf) {
+            // A partial read leaves the physical cursor inside the payload.
+            self.pos = None;
+            return Err(error.into());
+        }
+        self.pos = Some(end);
         Ok(buf)
     }
 
@@ -903,9 +923,12 @@ impl<R: Read + Seek> RpfArchive<R> {
         // The 16-byte prefix is opaque metadata, not an RSC7 header; the
         // DEFLATE stream starts right after it.
         self.seek_to(body_offset)?;
-        self.reader
-            .read_exact(&mut container[RSC7_HEADER_SIZE..])?;
-        self.pos = end;
+        if let Err(error) = self.reader.read_exact(&mut container[RSC7_HEADER_SIZE..]) {
+            // A partial read leaves the physical cursor inside the payload.
+            self.pos = None;
+            return Err(error.into());
+        }
+        self.pos = Some(end);
 
         RageImage::decode_with_limit(&container, max_image_size).map_err(RpfError::Resource)
     }
@@ -944,9 +967,18 @@ impl<R: Read + Seek> RpfArchive<R> {
 
         while remaining > 0 {
             let to_read = remaining.min(buffer.len());
-            self.reader.read_exact(&mut buffer[..to_read])?;
-            writer.write_all(&buffer[..to_read])?;
-            self.pos += to_read as u64;
+            if let Err(error) = self.reader.read_exact(&mut buffer[..to_read]) {
+                self.pos = None;
+                return Err(error.into());
+            }
+            if let Err(error) = writer.write_all(&buffer[..to_read]) {
+                // The chunk was consumed from the reader but not delivered.
+                self.pos = None;
+                return Err(error.into());
+            }
+            if let Some(position) = self.pos.as_mut() {
+                *position += to_read as u64;
+            }
             remaining -= to_read;
             total_written += to_read;
         }
@@ -1275,6 +1307,50 @@ mod tests {
         fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
             self.seeks.set(self.seeks.get() + 1);
             self.inner.seek(pos)
+        }
+    }
+
+    /// Lets reads through up to `fail_at`, then fails once. `read_exact` sees a
+    /// partial read followed by an error, exactly like a truncated file or a
+    /// network filesystem error.
+    struct FailOnceReader {
+        inner: Cursor<Vec<u8>>,
+        fail_at: u64,
+        failed: bool,
+    }
+
+    impl Read for FailOnceReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.failed {
+                return self.inner.read(buf);
+            }
+            let position = self.inner.position();
+            if position >= self.fail_at {
+                self.failed = true;
+                return Err(std::io::Error::other("injected read failure"));
+            }
+            let allowed = (self.fail_at - position) as usize;
+            let take = buf.len().min(allowed);
+            self.inner.read(&mut buf[..take])
+        }
+    }
+
+    impl Seek for FailOnceReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Fails every write.
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected write failure"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
@@ -1870,6 +1946,71 @@ mod tests {
     }
 
     #[test]
+    fn test_io_failure_does_not_shift_the_next_read() {
+        // Binary payload: the first read fails after two bytes were consumed.
+        let bytes = create_synthetic_rpf(&[("a.bin", b"payload", false)]);
+        let word = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let payload_offset = ((word >> 40) & 0xFF_FFFF) * RPF7_SECTOR_SIZE;
+        let reader = FailOnceReader {
+            inner: Cursor::new(bytes),
+            fail_at: payload_offset + 2,
+            failed: false,
+        };
+        let mut archive = RpfArchive::from_reader(reader).expect("archive parses");
+        let err = archive
+            .read_raw_by_path("a.bin")
+            .expect_err("injected read failure");
+        assert!(matches!(err, RpfError::Io(_)), "{err:?}");
+        // A stale `pos` would make this read start at payload_offset + 2.
+        assert_eq!(
+            archive.read_raw_by_path("a.bin").expect("second read"),
+            b"payload"
+        );
+
+        // Resource payload: same failure shape inside the DEFLATE body read.
+        let image = vec![0x5Au8; 2 * RAGE_PAGE_SIZE];
+        let bytes = create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+            name: "va_test.ycd",
+            system_flags: 0x20020000,
+            graphics_flags: 0xE0000000,
+            image: &image,
+        }]);
+        let body_offset = first_resource_payload_offset(&bytes) + RSC7_HEADER_SIZE;
+        let reader = FailOnceReader {
+            inner: Cursor::new(bytes),
+            fail_at: body_offset as u64 + 2,
+            failed: false,
+        };
+        let mut archive = RpfArchive::from_reader(reader).expect("archive parses");
+        let err = archive
+            .read_resource_image_by_path("va_test.ycd")
+            .expect_err("injected read failure");
+        assert!(matches!(err, RpfError::Io(_)), "{err:?}");
+        assert_eq!(
+            archive
+                .read_resource_image_by_path("va_test.ycd")
+                .expect("second read resyncs")
+                .image,
+            image
+        );
+    }
+
+    #[test]
+    fn test_stream_write_failure_does_not_shift_the_next_read() {
+        let data = vec![0x7Eu8; 128 * 1024];
+        let bytes = create_synthetic_rpf(&[("big.bin", &data, false)]);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("archive parses");
+        let entry = archive.get_entry("big.bin").expect("entry").clone();
+
+        let err = archive
+            .stream_entry_raw(&entry, &mut FailingWriter)
+            .expect_err("injected write failure");
+        assert!(matches!(err, RpfError::Io(_)), "{err:?}");
+        // One chunk was consumed from the reader before the write failed.
+        assert_eq!(archive.read_raw_by_path("big.bin").expect("read after failure"), data);
+    }
+
+    #[test]
     fn test_nested_lookup_normalizes_segments_and_unicode_case() {
         let archive = RpfArchive::from_bytes(nested_archive()).expect("nested archive parses");
         assert_eq!(archive.total_files(), 2);
@@ -1885,6 +2026,9 @@ mod tests {
             "./textures/diffuse_2k.dds",
             "textures/./diffuse_2k.dds",
             "textures/../textures/diffuse_2k.dds",
+            "\\textures\\diffuse_2k.dds",
+            "textures\\diffuse_2k.dds\\",
+            "textures\\/diffuse_2k.dds",
         ] {
             assert!(archive.get_entry(path).is_some(), "lookup failed for {path}");
         }
