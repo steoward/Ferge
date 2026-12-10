@@ -153,24 +153,27 @@ impl Mat4 {
     /// Inverts a general 4x4 matrix.
     ///
     /// Returns `None` for singular or near-singular matrices, for any
-    /// non-finite entry, and if the result would not be finite. Rows and
-    /// columns are equilibrated before elimination, so the verdict does not
-    /// depend on row or column scaling (including translation columns) as long
-    /// as the inverse is representable in `f32`. The elimination runs in `f64`
-    /// to keep the error low for the long transform chains skeletons and
-    /// cameras build up.
+    /// non-finite entry, and when no candidate inverse can be certified. Rows
+    /// and columns are equilibrated before elimination, so the verdict does
+    /// not depend on row or column scaling (including translation columns) as
+    /// long as the inverse is representable in `f32`. The elimination runs in
+    /// `f64`; every candidate is checked by its componentwise backward error
+    /// against the original matrix and Newton-refined before being returned,
+    /// so an uncertifiable result is rejected instead of returned as garbage.
     pub fn inverse(&self) -> Option<Self> {
         if self.m.iter().any(|value| !value.is_finite()) {
             return None;
         }
 
-        // Row-major working copy: `a[row][col]`.
-        let mut a = [[0.0f64; 4]; 4];
-        for (row, values) in a.iter_mut().enumerate() {
+        // Row-major working copy. `original` is kept in f64 for the residual
+        // check; `a` is equilibrated in place.
+        let mut original = [[0.0f64; 4]; 4];
+        for (row, values) in original.iter_mut().enumerate() {
             for (col, value) in values.iter_mut().enumerate() {
                 *value = self.m[col * 4 + row] as f64;
             }
         }
+        let mut a = original;
 
         // Two-sided equilibration, two Sinkhorn passes. `self = R * a * C`
         // with `R = diag(row_scale)` and `C = diag(col_scale)`; equilibrating
@@ -203,62 +206,20 @@ impl Mat4 {
             }
         }
 
-        let mut inv = [[0.0f64; 4]; 4];
-        for (i, row) in inv.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-
-        // Entries of the equilibrated matrix are O(1), so an absolute pivot
-        // bound is a scale-invariant singularity test again.
-        const PIVOT_EPSILON: f64 = 1e-12;
-
-        for col in 0..4 {
-            let mut pivot = col;
-            for row in (col + 1)..4 {
-                if a[row][col].abs() > a[pivot][col].abs() {
-                    pivot = row;
-                }
-            }
-            if a[pivot][col].abs() <= PIVOT_EPSILON {
-                return None;
-            }
-            if pivot != col {
-                a.swap(pivot, col);
-                inv.swap(pivot, col);
-            }
-
-            let diag = a[col][col];
-            for k in 0..4 {
-                a[col][k] /= diag;
-                inv[col][k] /= diag;
-            }
-
-            for row in 0..4 {
-                if row == col {
-                    continue;
-                }
-                let factor = a[row][col];
-                if factor != 0.0 {
-                    for k in 0..4 {
-                        a[row][k] -= factor * a[col][k];
-                        inv[row][k] -= factor * inv[col][k];
-                    }
-                }
+        // First the strict pivot test. If it rejects, retry with a permissive
+        // one: the residual certification below is the real acceptance test,
+        // so a normwise-ill-conditioned but componentwise-accurate inverse is
+        // not lost. Anything that cannot be certified is rejected.
+        for pivot_epsilon in [PIVOT_EPSILON, FALLBACK_PIVOT_EPSILON] {
+            let Some(equilibrated_inverse) = gauss_jordan(&a, pivot_epsilon) else {
+                continue;
+            };
+            let candidate = unscale(&equilibrated_inverse, &row_scale, &col_scale);
+            if let Some(certified) = refine_and_certify(&original, candidate) {
+                return Some(certified);
             }
         }
-
-        // Undo the equilibration: A⁻¹ = C⁻¹ · Aeq⁻¹ · R⁻¹.
-        let mut m = [0.0f32; 16];
-        for row in 0..4 {
-            for col in 0..4 {
-                let value = (inv[row][col] / (col_scale[row] * row_scale[col])) as f32;
-                if !value.is_finite() {
-                    return None;
-                }
-                m[col * 4 + row] = value;
-            }
-        }
-        Some(Self { m })
+        None
     }
 
     pub fn transpose(&self) -> Self {
@@ -344,6 +305,162 @@ impl Mat3 {
             ],
         }
     }
+}
+
+/// Pivot bound for the strict pass on an equilibrated matrix.
+const PIVOT_EPSILON: f64 = 1e-12;
+/// Pivot bound for the retry pass. Certification, not this bound, decides
+/// whether the candidate is returned.
+const FALLBACK_PIVOT_EPSILON: f64 = 1e-30;
+/// Largest componentwise backward error `|AB−I| / (|A||B| + 1)` accepted.
+const CERTIFIED_BACKWARD_ERROR: f64 = 1e-4;
+
+/// Gauss-Jordan elimination on a row-major matrix. Returns the row-major
+/// inverse, or `None` when a pivot is at or below `pivot_epsilon` (or the
+/// elimination produces non-finite values).
+fn gauss_jordan(matrix: &[[f64; 4]; 4], pivot_epsilon: f64) -> Option<[[f64; 4]; 4]> {
+    let mut a = *matrix;
+    let mut inverse = [[0.0f64; 4]; 4];
+    for (i, row) in inverse.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+
+    for col in 0..4 {
+        let mut pivot = col;
+        for row in (col + 1)..4 {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        let pivot_value = a[pivot][col].abs();
+        if pivot_value.is_nan() || pivot_value <= pivot_epsilon {
+            return None;
+        }
+        if pivot != col {
+            a.swap(pivot, col);
+            inverse.swap(pivot, col);
+        }
+
+        let diag = a[col][col];
+        for k in 0..4 {
+            a[col][k] /= diag;
+            inverse[col][k] /= diag;
+        }
+
+        for row in 0..4 {
+            if row == col {
+                continue;
+            }
+            let factor = a[row][col];
+            if factor != 0.0 {
+                for k in 0..4 {
+                    a[row][k] -= factor * a[col][k];
+                    inverse[row][k] -= factor * inverse[col][k];
+                }
+            }
+        }
+    }
+
+    if inverse.iter().flatten().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some(inverse)
+}
+
+/// Undoes the equilibration: `A⁻¹ = C⁻¹ · Aeq⁻¹ · R⁻¹`.
+fn unscale(
+    inverse: &[[f64; 4]; 4],
+    row_scale: &[f64; 4],
+    col_scale: &[f64; 4],
+) -> [[f64; 4]; 4] {
+    let mut out = [[0.0f64; 4]; 4];
+    for (row, values) in out.iter_mut().enumerate() {
+        for (col, value) in values.iter_mut().enumerate() {
+            *value = inverse[row][col] / (col_scale[row] * row_scale[col]);
+        }
+    }
+    out
+}
+
+fn mul_4x4(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0f64; 4]; 4];
+    for (row, values) in out.iter_mut().enumerate() {
+        for (col, value) in values.iter_mut().enumerate() {
+            let mut sum = 0.0f64;
+            for k in 0..4 {
+                sum += a[row][k] * b[k][col];
+            }
+            *value = sum;
+        }
+    }
+    out
+}
+
+/// Rounds the candidate to f32 and accepts it only when its componentwise
+/// backward error against the original matrix is small.
+fn certify(original: &[[f64; 4]; 4], candidate: &[[f64; 4]; 4]) -> Option<Mat4> {
+    let mut m = [0.0f32; 16];
+    for (row, values) in candidate.iter().enumerate() {
+        for (col, value) in values.iter().enumerate() {
+            let rounded = *value as f32;
+            if !rounded.is_finite() {
+                return None;
+            }
+            m[col * 4 + row] = rounded;
+        }
+    }
+
+    let mut worst = 0.0f64;
+    for (row, original_row) in original.iter().enumerate() {
+        for col in 0..4 {
+            let mut product = 0.0f64;
+            let mut magnitude = 0.0f64;
+            for (k, a) in original_row.iter().enumerate() {
+                let b = m[col * 4 + k] as f64;
+                product += a * b;
+                magnitude += a.abs() * b.abs();
+            }
+            let expected = if row == col { 1.0 } else { 0.0 };
+            worst = worst.max((product - expected).abs() / (magnitude + 1.0));
+        }
+    }
+
+    if worst <= CERTIFIED_BACKWARD_ERROR {
+        Some(Mat4 { m })
+    } else {
+        None
+    }
+}
+
+/// Newton refinement on the inverse (`B ← B(2I − A·B)`) with certification
+/// after each step. Returns `None` when no iterate is trustworthy.
+fn refine_and_certify(
+    original: &[[f64; 4]; 4],
+    mut candidate: [[f64; 4]; 4],
+) -> Option<Mat4> {
+    for _ in 0..4 {
+        if let Some(matrix) = certify(original, &candidate) {
+            return Some(matrix);
+        }
+
+        let product = mul_4x4(original, &candidate);
+        let mut residual = [[0.0f64; 4]; 4];
+        for (row, values) in residual.iter_mut().enumerate() {
+            for (col, value) in values.iter_mut().enumerate() {
+                *value = if row == col { 1.0 } else { 0.0 } - product[row][col];
+            }
+        }
+        let correction = mul_4x4(&candidate, &residual);
+        for (row, values) in candidate.iter_mut().enumerate() {
+            for (col, value) in values.iter_mut().enumerate() {
+                *value += correction[row][col];
+            }
+        }
+        if candidate.iter().flatten().any(|value| !value.is_finite()) {
+            return None;
+        }
+    }
+    certify(original, &candidate)
 }
 
 #[cfg(test)]
@@ -585,6 +702,84 @@ mod tests {
             });
             let error = componentwise_backward_error(scaled, inverse);
             assert!(error < 1e-5, "sample {sample}: backward error {error:e}");
+        }
+    }
+
+    #[test]
+    fn permissive_elimination_accepts_tiny_but_nonzero_pivots() {
+        // Regression (MATH-2): the strict pivot test rejects this, but the
+        // inverse exists and is representable.
+        let matrix = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1e-20, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert!(gauss_jordan(&matrix, PIVOT_EPSILON).is_none());
+        let inverse =
+            gauss_jordan(&matrix, FALLBACK_PIVOT_EPSILON).expect("tiny pivot is invertible");
+        assert!((inverse[1][1] - 1e20).abs() / 1e20 < 1e-6);
+    }
+
+    #[test]
+    fn refinement_certifies_a_perturbed_inverse() {
+        let original = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 3.0, 0.0],
+            [0.0, 0.0, 0.0, 4.0],
+        ];
+        let perturbed = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+            [0.0, 0.0, 1.0 / 3.0 + 1e-3, 0.0],
+            [0.0, 0.0, 0.0, 0.25],
+        ];
+        assert!(certify(&original, &perturbed).is_none());
+        let certified = refine_and_certify(&original, perturbed).expect("refinement should fix it");
+        assert!((certified.m[10] - 1.0 / 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn inverse_never_returns_an_uncertified_result_for_log_scaled_matrices() {
+        // Regression (MATH-1): dense matrices with entries spanning 1e±30 used
+        // to yield `Some` with componentwise backward error up to 1.0.
+        let mut mantissa_state = 0x0123_4567_89ab_cdefu64;
+        let mut exponent_state = 0xdead_beef_cafe_f00du64;
+        for sample in 0..1000 {
+            let mut m = [0.0f32; 16];
+            for value in &mut m {
+                let mantissa = next_random(&mut mantissa_state) * 3.0;
+                exponent_state = exponent_state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let exponent = ((exponent_state >> 40) % 61) as i32 - 30;
+                *value = mantissa * 10f32.powi(exponent);
+            }
+            let matrix = Mat4 { m };
+            if let Some(inverse) = matrix.inverse() {
+                let error = componentwise_backward_error(matrix, inverse);
+                assert!(
+                    error <= 1e-4,
+                    "sample {sample}: returned an uncertified inverse (error {error:e})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_rejects_or_certifies_the_reported_garbage_case() {
+        let matrix = Mat4 {
+            m: [
+                2.3107686e-23, 1.5779084e20, -5.109033e18, 7.064359e19,
+                4.3098995e-16, 4.4681284e-25, -4.761343e-20, -3.8386046e-25,
+                -9.312534e28, 2.1683756e-18, -1.1674307e29, -2.3467044e19,
+                3.7430233e-15, 2.281377e16, -3.7294985e-21, 148_922_930.0,
+            ],
+        };
+        if let Some(inverse) = matrix.inverse() {
+            let error = componentwise_backward_error(matrix, inverse);
+            assert!(error <= 1e-4, "returned an uncertified inverse (error {error:e})");
         }
     }
 

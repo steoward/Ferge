@@ -16,8 +16,8 @@
 //!
 //! A panic in a job is contained at the job boundary: workers survive, a
 //! [`JobHandle`] always becomes complete and re-raises the panic in `wait`,
-//! and `parallel_for` finishes all items before re-raising the first panic in
-//! its caller.
+//! and `parallel_for` finishes all items before re-raising the lowest-index
+//! panic in its caller.
 
 use std::any::Any;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -28,6 +28,10 @@ use crossbeam::channel::{unbounded, Sender};
 use parking_lot::{Condvar, Mutex};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// The pool's job queue. Shared with workers and with waiters that help run
+/// queued work while they block.
+type SharedQueue = Arc<Mutex<crossbeam::channel::Receiver<Job>>>;
 
 thread_local! {
     /// True while this thread participates in a `parallel_for`. Nested calls
@@ -83,39 +87,85 @@ impl Drop for WorkerScope {
 pub struct ThreadPool {
     workers: Vec<(std::thread::ThreadId, std::thread::JoinHandle<()>)>,
     sender: Option<Sender<Job>>,
+    queue: SharedQueue,
     worker_count: usize,
 }
 
-/// Job state shared with a [`JobHandle`]. `panic` is the payload of the job's
-/// panic, if it panicked; `wait` re-raises it in the waiting thread.
+/// Job state shared with a [`JobHandle`].
+///
+/// `panic` is the original payload, delivered to the first waiter. The
+/// message is kept so every later waiter can re-raise an equivalent panic
+/// instead of silently observing success.
 struct JobState {
     completed: bool,
     panic: Option<Box<dyn Any + Send>>,
+    panic_message: Option<String>,
 }
 
 struct JobDone {
     state: Mutex<JobState>,
     ready: Condvar,
+    /// The queue this job belongs to, if any. `wait` helps run queued jobs so
+    /// that a waiter cannot be the only thread able to make progress.
+    queue: Option<SharedQueue>,
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "job panicked".to_string()
+    }
 }
 
 impl JobDone {
     fn complete(&self, panic: Option<Box<dyn Any + Send>>) {
+        let message = panic.as_deref().map(panic_message);
         let mut state = self.state.lock();
         state.completed = true;
-        if state.panic.is_none() {
-            state.panic = panic;
-        }
+        state.panic = panic;
+        state.panic_message = message;
         self.ready.notify_all();
     }
 
     fn wait(&self) {
-        let mut state = self.state.lock();
-        while !state.completed {
-            self.ready.wait(&mut state);
-        }
-        if let Some(payload) = state.panic.take() {
-            drop(state);
-            resume_unwind(payload);
+        loop {
+            // Help one queued job when no idle worker holds the queue lock:
+            // if every worker is busy (or blocked waiting on us), the waiter
+            // may be the only thread able to run the job it needs.
+            if let Some(queue) = &self.queue {
+                if let Some(receiver) = queue.try_lock() {
+                    match receiver.try_recv() {
+                        Ok(job) => {
+                            drop(receiver);
+                            let _worker = WorkerScope::enter();
+                            let _ = catch_unwind(AssertUnwindSafe(job));
+                            continue;
+                        }
+                        Err(crossbeam::channel::TryRecvError::Empty)
+                        | Err(crossbeam::channel::TryRecvError::Disconnected) => {}
+                    }
+                }
+            }
+
+            let mut state = self.state.lock();
+            if state.completed {
+                if let Some(payload) = state.panic.take() {
+                    drop(state);
+                    resume_unwind(payload);
+                }
+                if let Some(message) = state.panic_message.clone() {
+                    drop(state);
+                    resume_unwind(Box::new(message));
+                }
+                return;
+            }
+            // Bounded wait so a job queued after the last check is still
+            // noticed even if no worker is around to run it.
+            self.ready
+                .wait_for(&mut state, std::time::Duration::from_millis(1));
         }
     }
 
@@ -126,7 +176,9 @@ impl JobDone {
 
 /// Completion handle returned by [`ThreadPool::submit`].
 ///
-/// [`JobHandle::wait`] re-raises a panic from the job in the caller.
+/// [`JobHandle::wait`] re-raises a panic from the job in every caller: the
+/// first waiter gets the original payload, later waiters get an equivalent
+/// panic carrying the retained message.
 #[derive(Clone)]
 pub struct JobHandle {
     done: Arc<JobDone>,
@@ -135,10 +187,13 @@ pub struct JobHandle {
 impl JobHandle {
     /// Blocks until the job has finished, re-raising its panic in this thread.
     ///
-    /// The panic payload is delivered to the first waiter to observe it; other
-    /// clones of the handle then return normally. Never call this from a pool
-    /// worker for a job queued to the same pool: the waiting worker may be the
-    /// only thread able to run it. Waiting on another pool's handle is fine.
+    /// While waiting, this call helps run jobs queued to the handle's pool, so
+    /// a waiter cannot be the only thread able to make progress. Every waiter
+    /// observes a panic: the first gets the original payload, later ones get
+    /// the retained message. A wait cycle where each running job waits for the
+    /// other can still deadlock (there is no job left to help with), so avoid
+    /// such cycles. Waiting is safe from workers, spawned threads and other
+    /// pools.
     pub fn wait(&self) {
         self.done.wait();
     }
@@ -155,7 +210,9 @@ struct Completion {
     done: AtomicUsize,
     waiters: Mutex<()>,
     ready: Condvar,
-    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// Lowest panicking item index and its payload, so the delivered panic is
+    /// deterministic instead of whichever thread locked first.
+    panic: Mutex<Option<(usize, Box<dyn Any + Send>)>>,
 }
 
 impl Completion {
@@ -179,10 +236,14 @@ impl Completion {
         }
     }
 
-    fn record_panic(&self, payload: Box<dyn Any + Send>) {
+    fn record_panic(&self, index: usize, payload: Box<dyn Any + Send>) {
         let mut panic = self.panic.lock();
-        if panic.is_none() {
-            *panic = Some(payload);
+        let replace = match panic.as_ref() {
+            Some((current, _)) => index < *current,
+            None => true,
+        };
+        if replace {
+            *panic = Some((index, payload));
         }
     }
 
@@ -197,7 +258,7 @@ impl Completion {
     }
 
     fn take_panic(&self) -> Option<Box<dyn Any + Send>> {
-        self.panic.lock().take()
+        self.panic.lock().take().map(|(_, payload)| payload)
     }
 }
 
@@ -216,7 +277,7 @@ impl Drop for ItemGuard<'_> {
 fn run_item<F: Fn(usize)>(f: &F, index: usize, completion: &Completion) {
     let _guard = ItemGuard { completion };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f(index))) {
-        completion.record_panic(payload);
+        completion.record_panic(index, payload);
     }
 }
 
@@ -251,6 +312,7 @@ impl ThreadPool {
         Self {
             workers,
             sender: Some(sender),
+            queue: Arc::clone(&receiver),
             worker_count: num_threads,
         }
     }
@@ -296,8 +358,10 @@ impl ThreadPool {
             state: Mutex::new(JobState {
                 completed: false,
                 panic: None,
+                panic_message: None,
             }),
             ready: Condvar::new(),
+            queue: Some(Arc::clone(&self.queue)),
         });
         let signal = Arc::clone(&done);
         self.execute(move || {
@@ -313,7 +377,8 @@ impl ThreadPool {
     /// Completion is counted per item, so the call returns as soon as the work
     /// is done even if helper jobs are still queued behind a saturated pool.
     /// A panic in one item does not cancel the rest: every index still runs
-    /// exactly once and the first panic is re-raised in the caller afterwards.
+    /// exactly once and the lowest-index panic is re-raised in the caller
+    /// afterwards (deterministic even when several items panic).
     pub fn parallel_for<F>(&self, count: usize, f: F)
     where
         F: Fn(usize) + Send + Sync + 'static,
@@ -323,8 +388,8 @@ impl ThreadPool {
         }
         // Fast path: already inside a parallel region or on a pool worker, run
         // inline instead of queueing recursive helpers. It keeps the same
-        // contract as the parallel path: every item runs, then the first panic
-        // is re-raised.
+        // contract as the parallel path: every item runs, then the lowest-index
+        // panic is re-raised.
         let Some(_scope) = ParallelScope::enter() else {
             let completion = Completion::new(count);
             for i in 0..count {
@@ -377,16 +442,18 @@ impl ThreadPool {
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        // Closing the queue lets workers drain the remaining jobs and exit;
-        // joining makes "pool dropped" mean "all queued work finished".
+        // Closing the queue lets workers drain the remaining jobs and exit.
         self.sender.take();
         let current = std::thread::current().id();
-        for (id, worker) in self.workers.drain(..) {
-            if id == current {
-                // The last reference was dropped on this worker itself (a job
-                // captured an `Arc<ThreadPool>`). Joining would deadlock;
-                // detaching is safe because the queue is already closed and
-                // this thread exits after the current job.
+        // A job (or a waiter helping one) may drop the last reference while
+        // running on a pool thread. Joining peers then risks a cycle: a peer
+        // job can be waiting for the dropping job to return. Detach every
+        // worker in that case; the closed queue still makes them drain and
+        // exit, but `drop` no longer promises that peers have finished.
+        let on_worker = IS_POOL_WORKER.with(|flag| flag.get())
+            || self.workers.iter().any(|(id, _)| *id == current);
+        for (_, worker) in self.workers.drain(..) {
+            if on_worker {
                 drop(worker);
             } else {
                 let _ = worker.join();
@@ -730,6 +797,173 @@ mod tests {
         finished
             .recv_timeout(std::time::Duration::from_secs(15))
             .expect("ThreadPool::drop self-joined its worker");
+    }
+
+    #[test]
+    fn dropping_the_last_pool_reference_on_a_worker_does_not_join_peers() {
+        // Regression (TP-1): the dropping worker must detach every worker,
+        // because a peer job may be waiting for the dropping job to return.
+        let pool = Arc::new(ThreadPool::new(2));
+        let inner = Arc::clone(&pool);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let peer_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        let peer_gate = Arc::clone(&gate);
+        let peer_started_flag = Arc::clone(&peer_started);
+        let peer_sender = sender.clone();
+        pool.submit(move || {
+            *peer_started_flag.0.lock() = true;
+            peer_started_flag.1.notify_all();
+            let (lock, ready) = &*peer_gate;
+            let mut open = lock.lock();
+            while !*open {
+                ready.wait(&mut open);
+            }
+            peer_sender.send("peer").unwrap();
+        });
+
+        // Wait until the peer occupies the other worker.
+        {
+            let (lock, ready) = &*peer_started;
+            let mut started = lock.lock();
+            while !*started {
+                ready.wait(&mut started);
+            }
+        }
+
+        let dropper_sender = sender.clone();
+        pool.submit(move || {
+            drop(inner); // last Arc once the main thread drops its own
+            // Post-drop code must run even though the peer is blocked.
+            *gate.0.lock() = true;
+            gate.1.notify_all();
+            dropper_sender.send("dropper").unwrap();
+        });
+        drop(pool);
+
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            finished.push(
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("a job never finished: drop joined a peer"),
+            );
+        }
+        finished.sort();
+        assert_eq!(finished, ["dropper", "peer"]);
+    }
+
+    #[test]
+    fn spawned_thread_can_submit_and_wait_on_the_same_pool() {
+        // Regression (TP-2): the spawned thread is not a pool worker, so the
+        // old pure-condvar wait could never run the job it waited for.
+        let pool = Arc::new(ThreadPool::new(1));
+        let inner = Arc::clone(&pool);
+        let handle = pool.submit(move || {
+            std::thread::spawn(move || {
+                inner.submit(|| {}).wait();
+            })
+            .join()
+            .unwrap();
+        });
+        with_watchdog("spawned submit+wait", move || handle.wait());
+    }
+
+    #[test]
+    fn worker_can_submit_and_wait_on_the_same_pool() {
+        let pool = Arc::new(ThreadPool::new(1));
+        let inner = Arc::clone(&pool);
+        let handle = pool.submit(move || {
+            inner.submit(|| {}).wait();
+        });
+        with_watchdog("worker submit+wait", move || handle.wait());
+    }
+
+    #[test]
+    fn waiting_helps_another_pools_queue() {
+        let pool_a = Arc::new(ThreadPool::new(1));
+        let pool_b = Arc::new(ThreadPool::new(1));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let blocker_gate = Arc::clone(&gate);
+        let blocker = pool_b.submit(move || {
+            let (lock, ready) = &*blocker_gate;
+            let mut open = lock.lock();
+            while !*open {
+                ready.wait(&mut open);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let pool_b_inner = Arc::clone(&pool_b);
+        let outer = pool_a.submit(move || {
+            // B's only worker is blocked, so the waiter must run this itself.
+            pool_b_inner.submit(|| {}).wait();
+        });
+
+        with_watchdog("cross-pool wait", move || {
+            outer.wait();
+            let (lock, ready) = &*gate;
+            *lock.lock() = true;
+            ready.notify_all();
+            blocker.wait();
+        });
+    }
+
+    #[test]
+    fn every_waiter_observes_a_job_panic() {
+        // Regression (TP-3): later waiters used to return normally.
+        let pool = ThreadPool::new(1);
+        let handle = pool.submit(|| panic!("job boom"));
+        for waiter in 0..3 {
+            let result = catch_unwind(AssertUnwindSafe(|| handle.wait()));
+            assert!(result.is_err(), "waiter {waiter} missed the panic");
+        }
+    }
+
+    #[test]
+    fn concurrent_waiters_all_observe_a_job_panic() {
+        let pool = ThreadPool::new(1);
+        let handle = pool.submit(|| panic!("concurrent boom"));
+        let observed = Arc::new(AtomicU64::new(0));
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                let handle = handle.clone();
+                let observed = Arc::clone(&observed);
+                std::thread::spawn(move || {
+                    if catch_unwind(AssertUnwindSafe(|| handle.wait())).is_err() {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert_eq!(observed.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn parallel_for_delivers_the_lowest_panicking_item() {
+        // Regression (TP-4): item 0 panics late, so temporal order used to
+        // deliver a different item's panic.
+        let pool = ThreadPool::new(4);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.parallel_for(8, |i| {
+                if i == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                panic!("item {i}");
+            });
+        }));
+        let payload = result.expect_err("a panic must be re-raised");
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|message| message.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert_eq!(message, "item 0");
     }
 
     #[test]
