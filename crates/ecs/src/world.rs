@@ -218,6 +218,19 @@ mod tests {
     }
 
     #[test]
+    fn entity_id_exhaustion_panics_instead_of_reusing_ids() {
+        let world = World::new();
+        *world.next_entity_id.write() = u64::MAX;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            world.create_entity()
+        }));
+        assert!(result.is_err());
+        assert_eq!(world.entity_count(), 0);
+        assert_eq!(*world.next_entity_id.read(), u64::MAX);
+    }
+
+    #[test]
     fn destroying_twice_is_a_no_op() {
         let world = World::new();
         let id = world.create_entity();

@@ -297,6 +297,21 @@ mod tests {
     }
 
     #[test]
+    fn resource_id_exhaustion_panics_instead_of_reusing_ids() {
+        let manager = ResourceManager::new();
+        *manager.next_id.write() = u64::MAX;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            manager.register(TestResource::new("exhausted", 1))
+        }));
+        assert!(result.is_err());
+        // Nothing was inserted or accounted and the counter did not wrap.
+        assert_eq!(manager.resource_count(), 0);
+        assert_eq!(manager.total_memory(), 0);
+        assert_eq!(*manager.next_id.read(), u64::MAX);
+    }
+
+    #[test]
     fn size_changes_do_not_underflow_memory_accounting() {
         let manager = ResourceManager::new();
         let size = Arc::new(AtomicUsize::new(10));

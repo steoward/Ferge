@@ -310,6 +310,20 @@ mod tests {
     }
 
     #[test]
+    fn node_id_exhaustion_panics_instead_of_reusing_ids() {
+        let scene = Scene::new("exhaust");
+        scene.inner.write().next_node_id = u64::MAX;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scene.create_node("doomed")
+        }));
+        assert!(result.is_err());
+        // The panic happens before insertion and the counter does not wrap.
+        assert_eq!(scene.node_count(), 0);
+        assert_eq!(scene.inner.read().next_node_id, u64::MAX);
+    }
+
+    #[test]
     fn get_node_mut_returns_a_live_guard() {
         let scene = Scene::new("s");
         let id = scene.create_node("orig");

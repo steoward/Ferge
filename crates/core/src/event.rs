@@ -41,11 +41,19 @@ impl EventBus {
     }
 
     /// Adds a listener and returns the id needed to [`Self::unsubscribe`] it.
+    ///
+    /// Panics if the `u64` subscription id space is exhausted: wrapping would
+    /// hand out an id that is already live and make `unsubscribe` remove the
+    /// wrong listener.
     pub fn subscribe<F>(&self, listener: F) -> SubscriptionId
     where
         F: Fn(&dyn Event) + Send + Sync + 'static,
     {
-        let id = SubscriptionId(self.next_subscription.fetch_add(1, Ordering::Relaxed));
+        let id = SubscriptionId(
+            self.next_subscription
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("EventBus: subscription id space exhausted"),
+        );
         let listener: ListenerFn = Box::new(listener);
         self.listeners.write().push((id, Arc::from(listener)));
         id
@@ -377,6 +385,23 @@ mod tests {
         bus.emit(TestEvent { value: 7 });
         bus.process_events();
         assert_eq!(*seen.lock().unwrap(), vec!["TestEvent"]);
+    }
+
+    #[test]
+    fn subscription_id_exhaustion_panics_instead_of_reusing_ids() {
+        let bus = EventBus::new();
+        bus.next_subscription
+            .store(u64::MAX - 1, Ordering::Relaxed);
+
+        let last = bus.subscribe(|_| {});
+        assert_eq!(last.0, u64::MAX - 1);
+        assert_eq!(bus.next_subscription.load(Ordering::Relaxed), u64::MAX);
+
+        // No wrap: the next subscribe fails instead of reusing id 0.
+        let result = catch_unwind(AssertUnwindSafe(|| bus.subscribe(|_| {})));
+        assert!(result.is_err());
+        assert_eq!(bus.listener_count(), 1);
+        assert_eq!(bus.next_subscription.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]

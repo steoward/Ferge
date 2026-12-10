@@ -99,6 +99,14 @@ impl Entity {
 /// two default builders never produce the same `EntityId`.
 static NEXT_BUILDER_ENTITY_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Hands out the next fallback id. Panics instead of wrapping on exhaustion:
+/// a wrapped id would collide with a live builder entity id.
+fn allocate_builder_id(counter: &AtomicU64) -> u64 {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("EntityBuilder: entity id space exhausted")
+}
+
 pub struct EntityBuilder {
     entity_id: Option<EntityId>,
     components: Vec<Box<dyn Any + Send + Sync>>,
@@ -123,9 +131,9 @@ impl EntityBuilder {
     }
 
     pub fn build(self) -> (EntityId, Vec<Box<dyn Any + Send + Sync>>) {
-        let id = self.entity_id.unwrap_or_else(|| {
-            EntityId::new(NEXT_BUILDER_ENTITY_ID.fetch_add(1, Ordering::Relaxed))
-        });
+        let id = self
+            .entity_id
+            .unwrap_or_else(|| EntityId::new(allocate_builder_id(&NEXT_BUILDER_ENTITY_ID)));
         (id, self.components)
     }
 }
@@ -226,5 +234,17 @@ mod tests {
         assert_ne!(first, second, "default builder ids must not collide");
         assert_eq!(first.generation, 0);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn builder_id_exhaustion_panics_instead_of_wrapping() {
+        // Local counter: never touch the global one from a parallel test.
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_builder_id(&counter), u64::MAX - 1);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+
+        let result = std::panic::catch_unwind(|| allocate_builder_id(&counter));
+        assert!(result.is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 }
