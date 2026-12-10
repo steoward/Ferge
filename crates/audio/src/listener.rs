@@ -52,12 +52,43 @@ impl AudioListener {
     }
 
     pub fn get_right(&self) -> Vec3 {
-        sanitize_direction(self.forward.cross(self.up), Vec3::RIGHT)
+        // Degenerate orientations fall back to zero (centre pan) instead of an
+        // arbitrary world axis, which would pan hard right regardless of the
+        // listener's actual facing.
+        sanitize_direction(self.forward.cross(self.up), Vec3::ZERO)
     }
 }
 
 impl Default for AudioListener {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_right_is_unit_for_a_huge_forward() {
+        // AV2-13: a huge finite direction must not collapse to zero.
+        let listener = AudioListener::new().with_orientation(Vec3::new(1.0e30, 0.0, 0.0), Vec3::UP);
+        let right = listener.get_right();
+        assert!(
+            (right.length() - 1.0).abs() < 1.0e-5,
+            "not unit length: {right:?}"
+        );
+    }
+
+    #[test]
+    fn degenerate_orientation_pans_to_the_centre() {
+        // AV2-13: a parallel forward/up pair used to fall back to world +X,
+        // which panned every source hard right regardless of facing.
+        let listener = AudioListener::new().with_orientation(Vec3::UP, Vec3::UP);
+        assert_eq!(listener.get_right(), Vec3::ZERO);
+        assert_eq!(
+            crate::mixer::spatial_pan(Vec3::new(5.0, 0.0, 0.0), listener.get_right()),
+            0.0
+        );
     }
 }

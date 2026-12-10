@@ -85,8 +85,10 @@ impl Sound {
     }
 
     pub fn with_samples(mut self, samples: Vec<f32>) -> Self {
-        // A zero rate or channel count would make the duration infinite and
-        // the playback step zero; `frame_count` already treats channels as 1.
+        // A zero rate or channel count would make the duration infinite; the
+        // duration computation treats them as 1 (the frame count does not:
+        // `frame_count` is 0 when `channels` is 0, so such a sound is rejected
+        // by the mixer).
         let rate = self.sample_rate.max(1) as f32;
         let channels = self.channels.max(1) as f32;
         self.duration = samples.len() as f32 / (rate * channels);
@@ -118,19 +120,38 @@ impl Sound {
         self
     }
 
+    /// Sets the distance range; non-finite values fall back to the defaults
+    /// (`1` m and `100` m), so a raw store cannot bypass the attenuation curve.
     pub fn with_distance_range(mut self, min: f32, max: f32) -> Self {
-        self.min_distance = min;
-        self.max_distance = max;
+        self.min_distance = if min.is_finite() { min.max(0.0) } else { 1.0 };
+        self.max_distance = if max.is_finite() { max.max(0.0) } else { 100.0 };
         self
     }
 
+    /// Sets the world position; non-finite components keep the previous
+    /// value (matching [`crate::AudioListener::with_position`]).
     pub fn with_position(mut self, position: Vec3) -> Self {
-        self.position = position;
+        self.position = if position.x.is_finite()
+            && position.y.is_finite()
+            && position.z.is_finite()
+        {
+            position
+        } else {
+            self.position
+        };
         self
     }
 
+    /// Sets the world velocity; non-finite components become zero.
     pub fn with_velocity(mut self, velocity: Vec3) -> Self {
-        self.velocity = velocity;
+        self.velocity = if velocity.x.is_finite()
+            && velocity.y.is_finite()
+            && velocity.z.is_finite()
+        {
+            velocity
+        } else {
+            Vec3::ZERO
+        };
         self
     }
 
@@ -189,11 +210,66 @@ impl Sound {
         if channels == 0 {
             return 0.0;
         }
-        let index = frame * channels + channel.min(channels - 1);
+        // `frame * channels` overflows for absurd frames before the bounds
+        // check could reject them; an overflowing index is out of range.
+        let Some(base) = frame.checked_mul(channels) else {
+            return 0.0;
+        };
+        let index = base + channel.min(channels - 1);
         self.samples.get(index).copied().unwrap_or(0.0)
     }
 
     pub fn size_in_bytes(&self) -> usize {
         self.samples.len() * std::mem::size_of::<f32>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_at_saturates_instead_of_overflowing() {
+        // AV2-14: `frame * channels` overflowed before the bounds check.
+        let sound = Sound::new("x", SoundFormat::PCM16, 48_000, 2)
+            .with_samples(vec![0.25, -0.25, 0.5, -0.5]);
+        assert_eq!(sound.sample_at(0, 0), 0.25);
+        assert_eq!(sound.sample_at(0, 1), -0.25);
+        assert_eq!(sound.sample_at(1, 1), -0.5);
+        // A channel beyond the layout reads the last channel.
+        assert_eq!(sound.sample_at(0, 9), -0.25);
+        // Absurd frames are out of range, not a debug-build panic.
+        assert_eq!(sound.sample_at(usize::MAX, 0), 0.0);
+        assert_eq!(sound.sample_at(usize::MAX / 2 + 1, 1), 0.0);
+        assert_eq!(sound.sample_at(2, 0), 0.0);
+    }
+
+    #[test]
+    fn distance_range_builder_rejects_non_finite_bounds() {
+        // AV2-11: the builders used to store raw values.
+        let sound = Sound::new("x", SoundFormat::PCM16, 48_000, 1)
+            .with_distance_range(f32::NAN, f32::INFINITY);
+        assert_eq!(sound.min_distance, 1.0);
+        assert_eq!(sound.max_distance, 100.0);
+
+        let negative = sound.with_distance_range(-5.0, -1.0);
+        assert_eq!(negative.min_distance, 0.0);
+        assert_eq!(negative.max_distance, 0.0);
+    }
+
+    #[test]
+    fn position_and_velocity_builders_sanitise() {
+        let sound = Sound::new("x", SoundFormat::PCM16, 48_000, 1)
+            .with_position(Vec3::new(f32::NAN, 1.0, 2.0));
+        assert_eq!(sound.position, Vec3::ZERO, "garbage keeps the previous value");
+
+        let sound = sound
+            .with_position(Vec3::new(1.0, 2.0, 3.0))
+            .with_velocity(Vec3::splat(f32::INFINITY));
+        assert_eq!(sound.position, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(sound.velocity, Vec3::ZERO);
+
+        let sound = sound.with_velocity(Vec3::new(-1.0, 0.5, 2.0));
+        assert_eq!(sound.velocity, Vec3::new(-1.0, 0.5, 2.0));
     }
 }

@@ -27,6 +27,26 @@ impl Default for OcclusionParams {
     }
 }
 
+impl OcclusionParams {
+    /// The same parameters with every value forced into the range
+    /// [`occlusion_effect`] uses: attenuation in `0..=1` and cutoff in
+    /// `20..=20_000` Hz. Non-finite values become the clear-voice defaults.
+    pub fn sanitized(self) -> Self {
+        Self {
+            max_attenuation: if self.max_attenuation.is_finite() {
+                self.max_attenuation.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            min_cutoff_hz: if self.min_cutoff_hz.is_finite() {
+                self.min_cutoff_hz.clamp(20.0, 20_000.0)
+            } else {
+                20_000.0
+            },
+        }
+    }
+}
+
 /// Gain multiplier and low-pass cutoff for an occlusion factor in `0..=1`.
 ///
 /// `0` is clear (unity gain, no filtering) and `1` is fully blocked (the
@@ -38,16 +58,9 @@ pub fn occlusion_effect(factor: f32, params: OcclusionParams) -> (f32, f32) {
     } else {
         0.0
     };
-    let floor = if params.max_attenuation.is_finite() {
-        params.max_attenuation.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let min_cutoff = if params.min_cutoff_hz.is_finite() {
-        params.min_cutoff_hz.clamp(20.0, 20_000.0)
-    } else {
-        20_000.0
-    };
+    let params = params.sanitized();
+    let floor = params.max_attenuation;
+    let min_cutoff = params.min_cutoff_hz;
     let gain = 1.0 - (1.0 - floor) * factor;
     let cutoff = 20_000.0 * (min_cutoff / 20_000.0).powf(factor);
     (gain, cutoff)
@@ -140,11 +153,17 @@ pub(crate) fn sanitize_vec3(value: Vec3, fallback: Vec3) -> Vec3 {
 
 /// A usable unit direction: sanitized, normalized, or `fallback` when it
 /// degenerates.
+///
+/// The magnitude gate and the normalization are scale-safe: `Vec3::normalize`
+/// divides out the largest component first, so huge finite magnitudes (where
+/// `length_squared` would overflow to infinity and collapse the result to the
+/// zero vector) still normalize to a unit direction, and vanishingly small
+/// vectors keep falling back.
 pub(crate) fn sanitize_direction(value: Vec3, fallback: Vec3) -> Vec3 {
     let value = sanitize_vec3(value, fallback);
-    let length_squared = value.length_squared();
-    if length_squared > 1.0e-12 {
-        value / length_squared.sqrt()
+    let largest = value.x.abs().max(value.y.abs()).max(value.z.abs());
+    if largest > 1.0e-6 {
+        value.normalize()
     } else {
         fallback
     }
@@ -197,19 +216,30 @@ pub fn doppler_pitch(
     }
     let to_source = source_position - listener_position;
     let distance = to_source.length();
-    if distance < 1.0e-4 {
+    // The inputs are finite, but the derived values need not be: the
+    // difference of two huge positions overflows to infinity, which makes
+    // `direction` and the radial term NaN. Treat that as neutral.
+    if !distance.is_finite() || distance < 1.0e-4 {
         return 1.0;
     }
     let direction = to_source / distance;
     // Positive when the source and listener separate.
     let radial = (source_velocity - listener_velocity).dot(&direction);
     let denominator = speed_of_sound + radial * doppler_factor.max(0.0);
+    if !radial.is_finite() || !denominator.is_finite() {
+        return 1.0;
+    }
     if denominator <= speed_of_sound * 1.0e-3 {
         // Approaching at or beyond Mach 1: saturate at the upper clamp rather
         // than letting the sign flip jump to the lower one.
         return 2.0;
     }
-    (speed_of_sound / denominator).clamp(0.5, 2.0)
+    let pitch = speed_of_sound / denominator;
+    if pitch.is_finite() {
+        pitch.clamp(0.5, 2.0)
+    } else {
+        1.0
+    }
 }
 
 /// One-pole low-pass filter memory for a stereo voice.
@@ -426,5 +456,76 @@ mod tests {
             doppler_pitch(source, Vec3::splat(f32::NAN), Vec3::ZERO, Vec3::ZERO, 343.0, 1.0),
             1.0
         );
+    }
+
+    #[test]
+    fn doppler_is_neutral_when_derived_values_overflow() {
+        // AV2-3: finite inputs whose difference overflows f32 used to produce
+        // NaN (distance = inf, direction = inf/inf).
+        let overflowing = doppler_pitch(
+            Vec3::new(3.0e38, 0.0, 0.0),
+            Vec3::new(-100.0, 0.0, 0.0),
+            Vec3::new(-3.0e38, 0.0, 0.0),
+            Vec3::ZERO,
+            343.0,
+            1.0,
+        );
+        assert_eq!(overflowing, 1.0, "overflow-derived NaN must be neutral");
+
+        // A huge but representable separation still shifts normally.
+        let huge = doppler_pitch(
+            Vec3::new(1.0e20, 0.0, 0.0),
+            Vec3::new(-100.0, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            343.0,
+            1.0,
+        );
+        assert!(huge.is_finite() && huge > 1.0, "approaching at 1e20: {huge}");
+    }
+
+    #[test]
+    fn huge_directions_still_normalize_to_a_unit_vector() {
+        // AV2-13: `length_squared` overflows to infinity above ~1.8e19, which
+        // used to collapse the normalized direction to the zero vector.
+        let normalized = sanitize_direction(Vec3::new(1.0e30, 1.0e30, 0.0), Vec3::ZERO);
+        assert!(
+            (normalized.length() - 1.0).abs() < 1.0e-5,
+            "not unit length: {normalized:?}"
+        );
+        assert!(normalized.x > 0.5 && normalized.y > 0.5);
+
+        // Degenerate input still falls back.
+        assert_eq!(sanitize_direction(Vec3::ZERO, Vec3::RIGHT), Vec3::RIGHT);
+        assert_eq!(
+            sanitize_direction(Vec3::splat(f32::NAN), Vec3::UP),
+            Vec3::UP
+        );
+        assert_eq!(
+            sanitize_direction(Vec3::new(1.0e-30, 0.0, 0.0), Vec3::FORWARD),
+            Vec3::FORWARD,
+            "vanishingly small vectors are degenerate"
+        );
+    }
+
+    #[test]
+    fn occlusion_params_sanitize_to_the_ranges_the_mix_uses() {
+        // AV2-11: the params are a public struct, so the setter and the effect
+        // must agree on the sanitised values.
+        let hostile = OcclusionParams {
+            max_attenuation: f32::NAN,
+            min_cutoff_hz: -10.0,
+        };
+        let clean = hostile.sanitized();
+        assert_eq!(clean.max_attenuation, 0.0);
+        assert_eq!(clean.min_cutoff_hz, 20.0);
+        assert_eq!(occlusion_effect(1.0, hostile), occlusion_effect(1.0, clean));
+
+        let clamped = OcclusionParams {
+            max_attenuation: 4.0,
+            min_cutoff_hz: 1.0e9,
+        };
+        assert_eq!(clamped.sanitized().max_attenuation, 1.0);
+        assert_eq!(clamped.sanitized().min_cutoff_hz, 20_000.0);
     }
 }

@@ -93,11 +93,17 @@ impl AudioChannel {
         !self.is_muted && self.volume > 0.0
     }
 
+    /// Effective volume in `0..=1`: zero when muted, otherwise the channel
+    /// volume sanitised at the point of use (the field is public, so a raw
+    /// write could otherwise leak a NaN or an out-of-range gain).
     pub fn get_effective_volume(&self) -> f32 {
         if self.is_muted {
-            0.0
+            return 0.0;
+        }
+        if self.volume.is_finite() {
+            self.volume.clamp(0.0, 1.0)
         } else {
-            self.volume
+            0.0
         }
     }
 }
@@ -166,5 +172,24 @@ impl ChannelManager {
 impl Default for ChannelManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_volume_sanitises_raw_fields() {
+        // AV2-11: `volume` is public, so a raw NaN write must not leak.
+        let mut channel = AudioChannel::new("ui", ChannelGroup::UI);
+        channel.volume = f32::NAN;
+        assert_eq!(channel.get_effective_volume(), 0.0);
+        channel.volume = 4.0;
+        assert_eq!(channel.get_effective_volume(), 1.0);
+        channel.volume = 0.5;
+        assert_eq!(channel.get_effective_volume(), 0.5);
+        channel.mute();
+        assert_eq!(channel.get_effective_volume(), 0.0);
     }
 }

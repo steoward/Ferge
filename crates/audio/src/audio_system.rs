@@ -249,8 +249,10 @@ impl AudioSystem {
                 return false;
             };
             // A zero sample rate would make the playback step zero and freeze
-            // the voice forever.
-            if sound.samples.is_empty() || sound.sample_rate == 0 {
+            // the voice forever; a zero frame count (empty samples or
+            // `channels == 0`) would only be stopped again on the first mix,
+            // so it must not be admitted in the first place.
+            if sound.sample_rate == 0 || sound.frame_count() == 0 {
                 return false;
             }
             (
@@ -574,8 +576,10 @@ impl AudioSystem {
         }
     }
 
-    /// Sets the occlusion mapping for every voice of `id`.
+    /// Sets the occlusion mapping for every voice of `id`; hostile values are
+    /// sanitised to the same ranges the mix uses.
     pub fn set_sound_occlusion_params(&self, id: u32, params: OcclusionParams) {
+        let params = params.sanitized();
         for voice in self.voices.write().iter_mut() {
             if voice.sound_id == id {
                 voice.occlusion_params = params;
@@ -832,6 +836,12 @@ impl AudioSystem {
         self.sounds.read().len()
     }
 
+    /// The configuration as it was supplied.
+    ///
+    /// Fields are stored raw: `master_volume`, `doppler_factor` and
+    /// `speed_of_sound` are sanitised at the point of use in the mix, so this
+    /// getter can still report a non-finite value a caller wrote into the
+    /// config before construction.
     pub fn config(&self) -> &AudioConfig {
         &self.config
     }
@@ -994,15 +1004,18 @@ impl AudioSystem {
 
         // Always called: with `wet == 0` the reverb itself is a no-op unless a
         // tail is still decaying, which it advances so the tail cannot
-        // resurface stale when the wet control returns.
+        // resurface stale when the wet control returns. Only whole frames are
+        // processed: a partial trailing chunk is not part of the returned
+        // frame count and must not advance the reverb or the bus.
+        let rendered = &mut out[..frames * channels];
         let mut reverb = self.reverb.write();
         if channels == 1 {
-            for sample in out.iter_mut() {
+            for sample in rendered.iter_mut() {
                 let (left, right) = reverb.process_with_send(*sample, *sample, zone_send);
                 *sample = (left + right) * 0.5;
             }
         } else {
-            for frame in out.chunks_mut(channels) {
+            for frame in rendered.chunks_mut(channels) {
                 if frame.len() < 2 {
                     break;
                 }
@@ -1025,11 +1038,11 @@ impl AudioSystem {
         {
             let mut bus = self.master_bus.write();
             if channels == 1 {
-                for sample in out.iter_mut() {
+                for sample in rendered.iter_mut() {
                     *sample = bus.process_frame(*sample, *sample).0;
                 }
             } else {
-                for frame in out.chunks_mut(channels) {
+                for frame in rendered.chunks_mut(channels) {
                     if frame.len() < 2 {
                         break;
                     }
@@ -1626,6 +1639,48 @@ mod tests {
         );
         assert!(!system.play_sound(id, None));
         assert_eq!(system.voice_count(), 0);
+    }
+
+    #[test]
+    fn a_zero_channel_sound_is_rejected() {
+        // AV2-8: `channels = 0` used to be admitted and then stopped on the
+        // first mix, so `play_sound` lied about starting a voice.
+        let system = AudioSystem::default();
+        let id = system.register_sound(
+            Sound::new("bad", SoundFormat::PCM16, 48_000, 0).with_samples(vec![0.5; 64]),
+        );
+        assert!(!system.play_sound(id, None));
+        assert_eq!(system.voice_count(), 0);
+    }
+
+    #[test]
+    fn a_partial_trailing_chunk_is_not_rendered() {
+        // AV2-10: a buffer whose length is not a multiple of `channels` used
+        // to run the reverb (and the master bus) over the trailing samples as
+        // an extra frame, advancing state for samples that are not returned.
+        let system = AudioSystem::new(AudioConfig {
+            channels: 4,
+            ..Default::default()
+        });
+        system.set_reverb_wet(1.0);
+        let id = system.register_sound(tone(48_000, 2.0, 440.0));
+        assert!(system.play_sound(id, None));
+        // Prime a strong tail so the extra frame would definitely be nonzero.
+        let mut prime = vec![0.0; 4_096 * 4];
+        system.mix_interleaved(&mut prime);
+
+        let mut partial = vec![0.0; 6];
+        assert_eq!(
+            system.mix_interleaved(&mut partial),
+            1,
+            "6 samples at 4 channels is one frame"
+        );
+        assert_ne!(partial[0], 0.0, "the rendered frame must be audible");
+        assert_eq!(
+            &partial[4..],
+            &[0.0, 0.0],
+            "the partial trailing chunk must stay untouched"
+        );
     }
 
     #[test]
