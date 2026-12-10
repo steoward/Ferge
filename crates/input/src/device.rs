@@ -34,6 +34,12 @@ pub struct Keyboard {
     /// A key that was down in the previous frame and is pressed again before
     /// the next update (focus loss + re-press, release + re-press).
     pub(crate) pending_press: [bool; 256],
+    /// A key press that started since the last update, even if it was already
+    /// released again (a sub-frame tap). Consumed by an update that opts into
+    /// tap latching, see [`InputSystem::set_latch_sub_frame_taps`].
+    ///
+    /// [`InputSystem::set_latch_sub_frame_taps`]: crate::InputSystem::set_latch_sub_frame_taps
+    pub(crate) pending_tap: [bool; 256],
 }
 
 impl Keyboard {
@@ -43,6 +49,7 @@ impl Keyboard {
             keys: [false; 256],
             prev_keys: [false; 256],
             pending_press: [false; 256],
+            pending_tap: [false; 256],
         }
     }
 
@@ -70,15 +77,38 @@ impl Keyboard {
             .unwrap_or(false)
     }
 
+    /// Whether a press started since the last update, even one that was
+    /// already released again (a tap shorter than a frame).
+    pub fn pending_tap(&self, key: u8) -> bool {
+        self.pending_tap
+            .get(key as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub fn update(&mut self) {
-        self.prev_keys = self.keys;
+        self.update_with_taps(false);
+    }
+
+    /// Snapshots the frame. With `latch_taps` a press that was released before
+    /// this update is remembered as pressed for one more frame, so the next
+    /// update reports its release instead of losing the whole tap.
+    pub(crate) fn update_with_taps(&mut self, latch_taps: bool) {
+        for index in 0..self.keys.len() {
+            self.prev_keys[index] =
+                self.keys[index] || (latch_taps && self.pending_tap[index]);
+        }
         self.pending_press = [false; 256];
+        self.pending_tap = [false; 256];
     }
 
     pub fn set_key(&mut self, key: u8, pressed: bool) {
         let index = key as usize;
-        if pressed && !self.keys[index] && self.prev_keys[index] {
-            self.pending_press[index] = true;
+        if pressed && !self.keys[index] {
+            self.pending_tap[index] = true;
+            if self.prev_keys[index] {
+                self.pending_press[index] = true;
+            }
         }
         self.keys[index] = pressed;
     }
@@ -90,6 +120,7 @@ impl Keyboard {
     pub fn clear(&mut self) {
         self.keys = [false; 256];
         self.pending_press = [false; 256];
+        self.pending_tap = [false; 256];
     }
 
     pub fn any_pressed(&self) -> bool {
@@ -119,6 +150,9 @@ pub struct Mouse {
     /// A button that was down in the previous frame and is pressed again
     /// before the next update.
     pub(crate) pending_press: [bool; 8],
+    /// A button press that started since the last update, even if already
+    /// released again (a sub-frame tap).
+    pub(crate) pending_tap: [bool; 8],
 }
 
 fn is_finite_vec2(value: Vec2) -> bool {
@@ -141,6 +175,7 @@ impl Mouse {
             consumed_released: [false; 8],
             position_primed: false,
             pending_press: [false; 8],
+            pending_tap: [false; 8],
         }
     }
 
@@ -184,6 +219,15 @@ impl Mouse {
             .unwrap_or(false)
     }
 
+    /// Whether a press started since the last update, even one that was
+    /// already released again (a tap shorter than a frame).
+    pub fn pending_tap(&self, button: u8) -> bool {
+        self.pending_tap
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Wheel for the most recent input, whether or not an update consumed it.
     pub fn wheel_value(&self) -> f32 {
         let pending = if self.wheel.is_finite() { self.wheel } else { 0.0 };
@@ -196,6 +240,13 @@ impl Mouse {
     }
 
     pub fn update(&mut self) {
+        self.update_with_taps(false);
+    }
+
+    /// Snapshots the frame. With `latch_taps` a press that was released before
+    /// this update is remembered as pressed for one more frame, so the next
+    /// update reports its release instead of losing the whole tap.
+    pub(crate) fn update_with_taps(&mut self, latch_taps: bool) {
         // Public fields can be written directly: repair non-finite poison
         // before it can leak into `delta` (and from there into `prev_position`
         // for another frame).
@@ -232,12 +283,14 @@ impl Mouse {
         for index in 0..self.buttons.len() {
             self.consumed_pressed[index] = self.buttons[index] && !self.prev_buttons[index];
             self.consumed_released[index] = !self.buttons[index] && self.prev_buttons[index];
+            self.prev_buttons[index] =
+                self.buttons[index] || (latch_taps && self.pending_tap[index]);
         }
         self.consumed_wheel = self.wheel;
-        self.prev_buttons = self.buttons;
         self.prev_wheel = self.wheel;
         self.wheel = 0.0;
         self.pending_press = [false; 8];
+        self.pending_tap = [false; 8];
     }
 
     /// Sets an absolute cursor position. Non-finite components are rejected.
@@ -279,8 +332,11 @@ impl Mouse {
         let index = button as usize;
         if let Some(slot) = self.buttons.get_mut(index) {
             if *slot != pressed {
-                if pressed && self.prev_buttons[index] {
-                    self.pending_press[index] = true;
+                if pressed && !*slot {
+                    self.pending_tap[index] = true;
+                    if self.prev_buttons[index] {
+                        self.pending_press[index] = true;
+                    }
                 }
                 *slot = pressed;
                 self.consumed_pressed[index] = false;
@@ -302,6 +358,7 @@ impl Mouse {
         self.consumed_pressed = [false; 8];
         self.consumed_released = [false; 8];
         self.pending_press = [false; 8];
+        self.pending_tap = [false; 8];
         self.wheel = 0.0;
         self.consumed_wheel = 0.0;
         self.delta = Vec2::ZERO;
@@ -348,6 +405,9 @@ pub struct Gamepad {
     /// A button that was down in the previous frame and is pressed again
     /// before the next update.
     pub(crate) pending_press: [bool; 16],
+    /// A button press that started since the last update, even if already
+    /// released again (a sub-frame tap).
+    pub(crate) pending_tap: [bool; 16],
 }
 
 /// Applies a radial dead zone and rescales the remaining range so that the
@@ -406,6 +466,7 @@ impl Gamepad {
             consumed_pressed: [false; 16],
             consumed_released: [false; 16],
             pending_press: [false; 16],
+            pending_tap: [false; 16],
         }
     }
 
@@ -444,6 +505,15 @@ impl Gamepad {
     /// Whether a re-press was latched since the last update.
     pub fn pending_press(&self, button: u8) -> bool {
         self.pending_press
+            .get(button as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether a press started since the last update, even one that was
+    /// already released again (a tap shorter than a frame).
+    pub fn pending_tap(&self, button: u8) -> bool {
+        self.pending_tap
             .get(button as usize)
             .copied()
             .unwrap_or(false)
@@ -492,6 +562,13 @@ impl Gamepad {
     }
 
     pub fn update(&mut self) {
+        self.update_with_taps(false);
+    }
+
+    /// Snapshots the frame. With `latch_taps` a press that was released before
+    /// this update is remembered as pressed for one more frame, so the next
+    /// update reports its release instead of losing the whole tap.
+    pub(crate) fn update_with_taps(&mut self, latch_taps: bool) {
         // Repair direct field writes before latching anything.
         self.left_stick = Vec2::new(clamp_axis(self.left_stick.x), clamp_axis(self.left_stick.y));
         self.right_stick = Vec2::new(clamp_axis(self.right_stick.x), clamp_axis(self.right_stick.y));
@@ -501,21 +578,26 @@ impl Gamepad {
         for index in 0..self.buttons.len() {
             self.consumed_pressed[index] = self.buttons[index] && !self.prev_buttons[index];
             self.consumed_released[index] = !self.buttons[index] && self.prev_buttons[index];
+            self.prev_buttons[index] =
+                self.buttons[index] || (latch_taps && self.pending_tap[index]);
         }
-        self.prev_buttons = self.buttons;
         self.prev_left_stick = self.left_stick;
         self.prev_right_stick = self.right_stick;
         self.prev_left_trigger = self.left_trigger;
         self.prev_right_trigger = self.right_trigger;
         self.pending_press = [false; 16];
+        self.pending_tap = [false; 16];
     }
 
     pub fn set_button(&mut self, button: u8, pressed: bool) {
         let index = button as usize;
         if let Some(slot) = self.buttons.get_mut(index) {
             if *slot != pressed {
-                if pressed && self.prev_buttons[index] {
-                    self.pending_press[index] = true;
+                if pressed && !*slot {
+                    self.pending_tap[index] = true;
+                    if self.prev_buttons[index] {
+                        self.pending_press[index] = true;
+                    }
                 }
                 *slot = pressed;
                 self.consumed_pressed[index] = false;
@@ -545,6 +627,7 @@ impl Gamepad {
         self.consumed_pressed = [false; 16];
         self.consumed_released = [false; 16];
         self.pending_press = [false; 16];
+        self.pending_tap = [false; 16];
         self.left_stick = Vec2::ZERO;
         self.right_stick = Vec2::ZERO;
         self.left_trigger = 0.0;
@@ -929,5 +1012,64 @@ mod tests {
         assert!(gamepad.pending_press(1));
         gamepad.update();
         assert!(!gamepad.pending_press(1));
+    }
+
+    #[test]
+    fn repress_while_held_latches_pending_for_keyboard() {
+        let mut keyboard = Keyboard::new(0);
+        keyboard.set_key(7, true);
+        keyboard.update();
+        keyboard.set_key(7, false);
+        keyboard.set_key(7, true);
+        assert!(keyboard.pending_press(7));
+        keyboard.update();
+        assert!(!keyboard.pending_press(7));
+    }
+
+    #[test]
+    fn sub_frame_taps_stay_latched_until_update() {
+        let mut keyboard = Keyboard::new(0);
+        keyboard.set_key(4, true);
+        keyboard.set_key(4, false);
+        assert!(keyboard.pending_tap(4), "a released tap stays latched");
+        keyboard.update();
+        assert!(!keyboard.pending_tap(4), "update consumes the tap");
+
+        let mut mouse = Mouse::new(0);
+        mouse.set_button(2, true);
+        mouse.set_button(2, false);
+        assert!(mouse.pending_tap(2));
+        mouse.update();
+        assert!(!mouse.pending_tap(2));
+
+        let mut gamepad = Gamepad::new(0);
+        gamepad.set_button(3, true);
+        gamepad.set_button(3, false);
+        assert!(gamepad.pending_tap(3));
+        gamepad.update();
+        assert!(!gamepad.pending_tap(3));
+    }
+
+    #[test]
+    fn latching_update_keeps_a_released_tap_pressed_for_one_frame() {
+        let mut keyboard = Keyboard::new(0);
+        keyboard.set_key(4, true);
+        keyboard.set_key(4, false);
+        keyboard.update_with_taps(true);
+        assert!(!keyboard.keys[4]);
+        assert!(
+            keyboard.prev_keys[4],
+            "the tap's release must be reported on the next update"
+        );
+
+        keyboard.update_with_taps(true);
+        assert!(!keyboard.prev_keys[4], "the synthetic press is consumed");
+
+        // Without latching a tap leaves no trace in the snapshot.
+        let mut mouse = Mouse::new(0);
+        mouse.set_button(1, true);
+        mouse.set_button(1, false);
+        mouse.update();
+        assert!(!mouse.prev_buttons[1]);
     }
 }

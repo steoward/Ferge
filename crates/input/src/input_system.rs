@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::RwLock;
 use crate::action::{Action, ActionBinding, ActionMap, ActionState, Key, Modifiers};
 use crate::device::{sanitize_trigger, Gamepad, Keyboard, Mouse};
@@ -11,6 +12,9 @@ pub struct InputSystem {
     action_map: RwLock<ActionMap>,
     action_states: RwLock<HashMap<Action, ActionState>>,
     text_input: RwLock<String>,
+    /// Report sub-frame taps as `Pressed` then `Released` instead of dropping
+    /// them, see [`InputSystem::set_latch_sub_frame_taps`].
+    latch_taps: AtomicBool,
 }
 
 impl InputSystem {
@@ -22,6 +26,7 @@ impl InputSystem {
             action_map: RwLock::new(ActionMap::new()),
             action_states: RwLock::new(HashMap::new()),
             text_input: RwLock::new(String::new()),
+            latch_taps: AtomicBool::new(false),
         }
     }
 
@@ -35,6 +40,21 @@ impl InputSystem {
 
     pub fn add_gamepad(&self, gamepad: Gamepad) {
         self.gamepads.write().push(gamepad);
+    }
+
+    /// Whether sub-frame taps are reported instead of dropped (off by default).
+    ///
+    /// A tap shorter than a frame (press and release between two
+    /// [`InputSystem::update`] calls) normally collapses to the endpoint
+    /// state. With latching enabled it reports `Pressed` on the next update and
+    /// `Released` on the one after, so a discrete action never misses it.
+    /// Digital keys and buttons are covered; analog trigger/stick taps are not.
+    pub fn set_latch_sub_frame_taps(&self, enabled: bool) {
+        self.latch_taps.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn latches_sub_frame_taps(&self) -> bool {
+        self.latch_taps.load(Ordering::Relaxed)
     }
 
     /// Snapshot of a registered keyboard, for inspection by callers.
@@ -362,12 +382,15 @@ impl InputSystem {
     ///
     /// Polling contract: devices are sampled once per call, so a transition
     /// that starts and ends entirely between two calls (a tap shorter than a
-    /// frame) collapses to the endpoint state and is not reported. Re-presses
-    /// that happen while the device snapshot still says "down" (focus loss +
-    /// re-press, release + re-press) are latched and reported as `Pressed`.
-    /// Use an event queue upstream if lossless sub-frame input is required.
+    /// frame) collapses to the endpoint state and is not reported unless
+    /// [`InputSystem::set_latch_sub_frame_taps`] is enabled. Re-presses that
+    /// happen while the device snapshot still says "down" (focus loss +
+    /// re-press, release + re-press) are always latched and reported as
+    /// `Pressed`. Use an event queue upstream if lossless sub-frame input is
+    /// required for analog values too.
     pub fn update(&self) {
         let previous = self.action_states.read().clone();
+        let latch_taps = self.latch_taps.load(Ordering::Relaxed);
 
         {
             let keyboards = self.keyboards.read();
@@ -385,7 +408,7 @@ impl InputSystem {
                 for binding in bindings.iter_mut() {
                     let was_fresh = binding.fresh;
                     let Some(mut state) =
-                        binding_state(&keyboards, &mice, &gamepads, binding)
+                        binding_state(&keyboards, &mice, &gamepads, binding, latch_taps)
                     else {
                         continue;
                     };
@@ -413,13 +436,13 @@ impl InputSystem {
         // Snapshot the devices only after this frame's edges have been
         // resolved and the consumed values have been latched.
         for keyboard in self.keyboards.write().iter_mut() {
-            keyboard.update();
+            keyboard.update_with_taps(latch_taps);
         }
         for mouse in self.mice.write().iter_mut() {
-            mouse.update();
+            mouse.update_with_taps(latch_taps);
         }
         for gamepad in self.gamepads.write().iter_mut() {
-            gamepad.update();
+            gamepad.update_with_taps(latch_taps);
         }
     }
 }
@@ -505,8 +528,11 @@ fn modifiers_match(keyboards: &[Keyboard], modifiers: &Modifiers) -> bool {
     (!modifiers.shift || shift) && (!modifiers.ctrl || ctrl) && (!modifiers.alt || alt)
 }
 
-fn keyboard_key_state(keyboard: &Keyboard, index: usize) -> Option<ActionState> {
+fn keyboard_key_state(keyboard: &Keyboard, index: usize, latch_taps: bool) -> Option<ActionState> {
     if keyboard.pending_press(index as u8) {
+        return Some(ActionState::Pressed);
+    }
+    if latch_taps && keyboard.pending_tap(index as u8) {
         return Some(ActionState::Pressed);
     }
     let pressed = keyboard.keys.get(index).copied().unwrap_or(false);
@@ -514,8 +540,11 @@ fn keyboard_key_state(keyboard: &Keyboard, index: usize) -> Option<ActionState> 
     edge_state(pressed, previous)
 }
 
-fn mouse_key_state(mouse: &Mouse, button: usize) -> Option<ActionState> {
+fn mouse_key_state(mouse: &Mouse, button: usize, latch_taps: bool) -> Option<ActionState> {
     if mouse.pending_press(button as u8) {
+        return Some(ActionState::Pressed);
+    }
+    if latch_taps && mouse.pending_tap(button as u8) {
         return Some(ActionState::Pressed);
     }
     let pressed = mouse.buttons.get(button).copied().unwrap_or(false);
@@ -541,12 +570,18 @@ fn analog_state(
     edge_state(pressed, was_pressed)
 }
 
-fn gamepad_key_state(gamepad: &Gamepad, key_code: u32, dead_zone: f32) -> Option<ActionState> {
+fn gamepad_key_state(
+    gamepad: &Gamepad,
+    key_code: u32,
+    dead_zone: f32,
+    latch_taps: bool,
+) -> Option<ActionState> {
     let first = Key::GamepadA.key_code();
     let index = (key_code - first) as usize;
     if gamepad.pending_press(index as u8) {
         return Some(ActionState::Pressed);
     }
+    let tapped = latch_taps && gamepad.pending_tap(index as u8);
     let clicked = gamepad.buttons.get(index).copied().unwrap_or(false);
     let was_clicked = gamepad.prev_buttons.get(index).copied().unwrap_or(false);
 
@@ -564,7 +599,7 @@ fn gamepad_key_state(gamepad: &Gamepad, key_code: u32, dead_zone: f32) -> Option
                 sanitize_trigger(gamepad.prev_right_trigger),
             )
         };
-        return analog_state(current, previous, clicked, was_clicked, dead_zone);
+        return analog_state(current, previous, clicked || tapped, was_clicked, dead_zone);
     }
 
     if key_code == Key::GamepadLeftStick.key_code()
@@ -591,9 +626,12 @@ fn gamepad_key_state(gamepad: &Gamepad, key_code: u32, dead_zone: f32) -> Option
         } else {
             return None;
         };
-        return analog_state(current, previous, clicked, was_clicked, threshold);
+        return analog_state(current, previous, clicked || tapped, was_clicked, threshold);
     }
 
+    if tapped {
+        return Some(ActionState::Pressed);
+    }
     edge_state(clicked, was_clicked)
 }
 
@@ -610,6 +648,7 @@ fn binding_state(
     mice: &[Mouse],
     gamepads: &[Gamepad],
     binding: &ActionBinding,
+    latch_taps: bool,
 ) -> Option<ActionState> {
     if !modifiers_match(keyboards, &binding.modifiers) {
         return None;
@@ -626,7 +665,7 @@ fn binding_state(
             if !device_matches(binding, keyboard.device.id) {
                 continue;
             }
-            if let Some(next) = keyboard_key_state(keyboard, index) {
+            if let Some(next) = keyboard_key_state(keyboard, index, latch_taps) {
                 state = merge_state(state, next);
             }
         }
@@ -636,7 +675,7 @@ fn binding_state(
             if !device_matches(binding, mouse.device.id) {
                 continue;
             }
-            if let Some(next) = mouse_key_state(mouse, button) {
+            if let Some(next) = mouse_key_state(mouse, button, latch_taps) {
                 state = merge_state(state, next);
             }
         }
@@ -645,7 +684,9 @@ fn binding_state(
             if !device_matches(binding, gamepad.device.id) {
                 continue;
             }
-            if let Some(next) = gamepad_key_state(gamepad, key_code, binding.dead_zone) {
+            if let Some(next) =
+                gamepad_key_state(gamepad, key_code, binding.dead_zone, latch_taps)
+            {
                 state = merge_state(state, next);
             }
         }
@@ -846,6 +887,110 @@ mod tests {
         assert!(!system.is_action_pressed(Action::Jump));
         assert!(!system.is_action_just_pressed(Action::Jump));
         assert!(!system.is_action_just_released(Action::Jump));
+    }
+
+    #[test]
+    fn sub_frame_tap_latching_reports_press_then_release() {
+        let system = system_with_keyboard();
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+        assert!(!system.latches_sub_frame_taps(), "off by default");
+        system.set_latch_sub_frame_taps(true);
+        assert!(system.latches_sub_frame_taps());
+
+        press(&system, Key::Space);
+        release(&system, Key::Space);
+        system.update();
+        assert!(
+            system.is_action_just_pressed(Action::Jump),
+            "the tap must not be lost when latching is requested"
+        );
+
+        system.update();
+        assert!(system.is_action_just_released(Action::Jump));
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        system.update();
+        assert!(!system.is_action_just_released(Action::Jump));
+    }
+
+    #[test]
+    fn sub_frame_tap_latching_covers_mouse_and_gamepad() {
+        let system = InputSystem::new();
+        system.add_mouse(Mouse::new(0));
+        system.add_gamepad(Gamepad::new(0));
+        system.bind_action(ActionBinding::new(Action::Attack, Key::MouseLeft));
+        system.bind_action(ActionBinding::new(Action::Jump, Key::GamepadA));
+        system.set_latch_sub_frame_taps(true);
+
+        system.set_mouse_button(0, true);
+        system.set_mouse_button(0, false);
+        system.set_gamepad_button(0, 0, true);
+        system.set_gamepad_button(0, 0, false);
+        system.update();
+        assert!(system.is_action_just_pressed(Action::Attack));
+        assert!(system.is_action_just_pressed(Action::Jump));
+
+        system.update();
+        assert!(system.is_action_just_released(Action::Attack));
+        assert!(system.is_action_just_released(Action::Jump));
+    }
+
+    #[test]
+    fn latched_tap_after_a_held_press_reports_release() {
+        let system = system_with_keyboard();
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+        system.set_latch_sub_frame_taps(true);
+
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+
+        release(&system, Key::Space);
+        press(&system, Key::Space);
+        release(&system, Key::Space);
+        system.update();
+        assert!(
+            system.is_action_just_pressed(Action::Jump),
+            "the re-press wins over the swallowed release"
+        );
+
+        system.update();
+        assert!(system.is_action_just_released(Action::Jump));
+    }
+
+    #[test]
+    fn gamepad_bind_while_held_reports_pressed_once() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+        system.set_gamepad_button(0, 0, true);
+        system.update();
+
+        system.bind_action(ActionBinding::new(Action::Jump, Key::GamepadA));
+        system.update();
+        assert!(system.is_action_just_pressed(Action::Jump));
+
+        system.update();
+        assert!(!system.is_action_just_pressed(Action::Jump));
+        assert!(system.is_action_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn gamepad_trigger_getter_sanitizes_poisoned_public_fields() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+        {
+            let mut gamepads = system.gamepads.write();
+            gamepads[0].left_trigger = f32::NAN;
+            gamepads[0].right_trigger = f32::INFINITY;
+        }
+        assert_eq!(system.get_gamepad_trigger(0, false), 0.0);
+        assert_eq!(system.get_gamepad_trigger(0, true), 0.0);
+
+        system.gamepads.write()[0].left_trigger = 2.0;
+        assert_eq!(system.get_gamepad_trigger(0, false), 1.0);
+        let gamepad = system.gamepad(0).unwrap();
+        assert!(!gamepad.is_left_trigger_pressed(f32::NAN));
+        assert_eq!(gamepad.get_left_stick(), Vec2::ZERO);
     }
 
     #[test]
