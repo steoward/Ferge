@@ -315,6 +315,24 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         self.failed
     }
 
+    /// The configured trust policy, including the TOFU store.
+    ///
+    /// A [`crate::auth::TofuStore`] is shared by clones, so a pin stored during
+    /// the handshake stays readable here (and from the caller's copy) after the
+    /// session is done; persist it with
+    /// [`crate::auth::TofuStore::to_persisted`].
+    pub fn trust_policy(&self) -> Option<&TrustPolicy> {
+        self.trust.as_ref()
+    }
+
+    /// The server identity key currently remembered by a TOFU policy, if any.
+    pub fn trusted_server_key(&self) -> Option<[u8; 32]> {
+        match self.trust.as_ref()? {
+            TrustPolicy::Tofu(store) => store.trusted(),
+            TrustPolicy::Pinned(_) | TrustPolicy::Ephemeral => None,
+        }
+    }
+
     pub fn role(&self) -> SessionRole {
         self.role
     }
@@ -340,11 +358,16 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             if self.local_public.is_empty() {
                 // OS randomness failed: fail closed instead of panicking or
                 // sending a HELLO with no ephemeral key.
+                self.key_exchange.forget_secret();
                 self.failed = Some(HandshakeError::CryptoFailure);
                 return out;
             }
             self.local_nonce = self.key_exchange.handshake_nonce();
             if self.local_nonce == [0; HANDSHAKE_NONCE_LEN] {
+                // No HELLO can be built from a zero nonce; release the
+                // just-generated ephemeral instead of leaving it in an Idle,
+                // retryable session.
+                self.reset_handshake();
                 self.failed = Some(HandshakeError::TranscriptMismatch);
                 return out;
             }
@@ -1100,7 +1123,34 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
 
     /// Feeds one message from any client. Outputs are tagged with the session
     /// they belong to.
+    ///
+    /// Local handshake failures of rejected HELLOs are dropped here so a
+    /// forged-message flood produces no response; use
+    /// [`Self::handle_with_failures`] to observe them.
     pub fn handle(&mut self, message: &[u8], now: f64) -> Vec<(u32, SessionOutput)> {
+        self.handle_message(message, now, false)
+    }
+
+    /// Like [`Self::handle`], but also surfaces the local handshake failures
+    /// of rejected HELLOs.
+    ///
+    /// Such diagnostics are tagged with session id 0 because no session was
+    /// created for them. The wire stays silent either way: nothing is
+    /// returned that should be sent to the peer.
+    pub fn handle_with_failures(
+        &mut self,
+        message: &[u8],
+        now: f64,
+    ) -> Vec<(u32, SessionOutput)> {
+        self.handle_message(message, now, true)
+    }
+
+    fn handle_message(
+        &mut self,
+        message: &[u8],
+        now: f64,
+        report_hello_failures: bool,
+    ) -> Vec<(u32, SessionOutput)> {
         let mut out = Vec::new();
         let Some(&kind) = message.first() else {
             return out;
@@ -1123,6 +1173,12 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             // Only a session that actually completed the HELLO (and holds a
             // key) may occupy a table slot; forged HELLOs are never inserted.
             if session.state != State::WelcomeSent {
+                if report_hello_failures {
+                    out.extend(outputs.into_iter().filter_map(|output| match output {
+                        SessionOutput::Failed(_) => Some((0, output)),
+                        _ => None,
+                    }));
+                }
                 return out;
             }
             let Some(session_id) = session.session_id() else {
@@ -3062,5 +3118,142 @@ mod tests {
         assert!(!outputs
             .iter()
             .any(|output| matches!(output, SessionOutput::Send(_))));
+    }
+
+    #[test]
+    fn tofu_pin_is_readable_from_the_session_and_reloads_as_a_rejection() {
+        use crate::auth::TofuStore;
+
+        let caller_store = TofuStore::new();
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Tofu(caller_store.clone()),
+            identity(100),
+        );
+        let mut server = server_session(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        assert!(
+            sent(client.receive(&welcome, 0.1)).is_some(),
+            "a first-use key must continue the handshake"
+        );
+        // The pin is observable from the session...
+        assert_eq!(client.trusted_server_key(), Some(identity_pk(2)));
+        // ...and from the caller's clone, which is the whole point: no split
+        // brain between the store handed in and the store the session used.
+        assert_eq!(caller_store.trusted(), Some(identity_pk(2)));
+
+        let persisted = match client.trust_policy().unwrap() {
+            TrustPolicy::Tofu(store) => store.to_persisted(),
+            other => panic!("unexpected trust: {other:?}"),
+        };
+        let loaded = TofuStore::from_persisted(&persisted).unwrap();
+        assert_eq!(loaded.check(&identity_pk(2)), Ok(false));
+        assert_eq!(
+            loaded.check(&identity_pk(3)),
+            Err(HandshakeError::PinnedKeyMismatch)
+        );
+
+        // A reloaded pin rejects a different server before any CONFIRM.
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Tofu(loaded),
+            identity(100),
+        );
+        let mut server = server_session(3);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)));
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+    }
+
+    /// Key exchange with a zero handshake nonce, counting secret releases.
+    struct ZeroNonceExchange {
+        forgotten: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl KeyExchange for ZeroNonceExchange {
+        fn generate(&mut self) -> Vec<u8> {
+            vec![9; 32]
+        }
+
+        fn shared_secret(&self, _peer_public: &[u8]) -> Option<Vec<u8>> {
+            Some(vec![1; 32])
+        }
+
+        fn public_key_len(&self) -> Option<usize> {
+            Some(32)
+        }
+
+        fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
+            [0; HANDSHAKE_NONCE_LEN]
+        }
+
+        fn forget_secret(&mut self) {
+            self.forgotten
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn zero_nonce_start_releases_the_generated_secret() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let forgotten = Arc::new(AtomicUsize::new(0));
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            ZeroNonceExchange {
+                forgotten: forgotten.clone(),
+            },
+            TrustPolicy::Ephemeral,
+            identity(1),
+        );
+        assert!(client.start(0.0).is_empty());
+        assert_eq!(client.failure(), Some(HandshakeError::TranscriptMismatch));
+        assert_eq!(
+            forgotten.load(Ordering::Relaxed),
+            1,
+            "the generated ephemeral must be released on the zero-nonce path"
+        );
+        assert!(client.local_public.is_empty());
+    }
+
+    #[test]
+    fn session_table_can_report_rejected_hello_failures() {
+        // A version-1 HELLO is rejected before any crypto is touched.
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(1);
+        w.write_raw(&[0x11; 16]);
+        w.write_varint(32);
+        w.write_raw(&[0x22; 32]);
+        let hello = w.into_inner();
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+
+        // The default stays response-free (the forged-flood contract).
+        assert!(table.handle(&hello, 0.0).is_empty());
+
+        // The opt-in API surfaces the local failure, tagged 0 (no session).
+        let reported = table.handle_with_failures(&hello, 0.0);
+        assert!(
+            reported.contains(&(0, SessionOutput::Failed(HandshakeError::UnsupportedVersion))),
+            "{reported:?}"
+        );
+        assert!(
+            !reported
+                .iter()
+                .any(|(_, output)| matches!(output, SessionOutput::Send(_))),
+            "diagnostics must never be sent on the wire"
+        );
+        assert!(table.is_empty(), "a rejected HELLO must not reserve a slot");
     }
 }

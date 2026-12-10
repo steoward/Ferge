@@ -15,8 +15,17 @@
 //! T1 = SHA256(T0 ‖ e_client ‖ n_client)
 //! T2 = SHA256(T1 ‖ e_server ‖ n_server ‖ server_identity_pk)
 //! ```
+//!
+//! # Known gap: no production Ed25519 identity
+//!
+//! This crate defines the [`crate::crypto::Identity`] seam but ships no real
+//! Ed25519 implementation (that needs a new dependency, decision D4). The only
+//! in-tree signers are `#[cfg(test)]` doubles, so the authenticated handshake
+//! is not deployable until a vetted identity type lands. Do not hand-roll one
+//! here.
 
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
 
@@ -112,6 +121,10 @@ impl ConfirmRole {
 /// [`TrustPolicy::Tofu`] or [`TrustPolicy::Ephemeral`]: a mismatch always
 /// fails. [`TrustPolicy::Ephemeral`] is an explicit opt-in to unauthenticated
 /// encryption and must be labelled as such by its user.
+///
+/// The default remains first-use trust ([`TrustPolicy::Tofu`]) so existing
+/// callers keep working; a caller that persists its store gets continuity
+/// across reconnects instead of a fresh first-use window per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustPolicy {
     /// Only this exact server identity key is accepted.
@@ -128,24 +141,62 @@ impl Default for TrustPolicy {
     }
 }
 
-/// In-memory TOFU pin storage.
+/// A TOFU pin store that is shared by clones and can be persisted as text.
 ///
-/// Persistent format and location are a human decision (D3). This type keeps
-/// the mandatory guarantee instead: a mismatch is an error and never
-/// overwrites the stored key.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Cloning a store shares one underlying pin instead of copying it, so the
+/// caller that handed a store to a [`crate::session::Session`] still observes
+/// the pin the session accepted (no split-brain). Persistence is deliberately
+/// dependency-free text: [`Self::to_persisted`] emits 64 lowercase hex digits,
+/// and the platform settings layer stores that text under
+/// `[net] known_host.<server>`. [`Self::from_persisted`] is strict: a corrupt
+/// pin is an error, never a silent fall back to first-use trust.
+///
+/// A mismatch is always an error and never overwrites the stored key.
+#[derive(Clone, Default)]
 pub struct TofuStore {
-    trusted: Option<[u8; 32]>,
+    trusted: Arc<Mutex<Option<[u8; 32]>>>,
 }
+
+impl fmt::Debug for TofuStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The identity key is public handshake material, so showing it is safe.
+        f.debug_struct("TofuStore")
+            .field("trusted", &self.trusted())
+            .finish()
+    }
+}
+
+impl PartialEq for TofuStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.trusted() == other.trusted()
+    }
+}
+
+impl Eq for TofuStore {}
 
 impl TofuStore {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A store that already trusts `key` (for loading a persisted pin).
+    pub fn with_pin(key: [u8; 32]) -> Self {
+        let store = Self::new();
+        *store.pin() = Some(key);
+        store
+    }
+
+    fn pin(&self) -> MutexGuard<'_, Option<[u8; 32]>> {
+        // A panic while holding the lock cannot leave a half-written pin
+        // (only one assignment happens under it), so recover the value.
+        self.trusted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The stored identity key, if any.
     pub fn trusted(&self) -> Option<[u8; 32]> {
-        self.trusted
+        *self.pin()
     }
 
     /// Checks `key` against the store.
@@ -153,7 +204,7 @@ impl TofuStore {
     /// Returns `Ok(true)` when the caller must store `key` after the signature
     /// verified, `Ok(false)` when it already matches, and an error on mismatch.
     pub fn check(&self, key: &[u8; 32]) -> Result<bool, HandshakeError> {
-        match self.trusted {
+        match *self.pin() {
             Some(existing) if existing != *key => Err(HandshakeError::PinnedKeyMismatch),
             Some(_) => Ok(false),
             None => Ok(true),
@@ -162,10 +213,66 @@ impl TofuStore {
 
     /// Stores `key` if the store is empty. Never overwrites.
     pub fn store(&mut self, key: [u8; 32]) {
-        if self.trusted.is_none() {
-            self.trusted = Some(key);
+        let mut pin = self.pin();
+        if pin.is_none() {
+            *pin = Some(key);
         }
     }
+
+    /// Persisted form: the pin as 64 lowercase hex digits, or an empty string
+    /// when nothing is pinned yet.
+    pub fn to_persisted(&self) -> String {
+        match self.trusted() {
+            Some(key) => key.iter().map(|byte| format!("{byte:02x}")).collect(),
+            None => String::new(),
+        }
+    }
+
+    /// Parses the form produced by [`Self::to_persisted`].
+    ///
+    /// Empty/whitespace-only text is an unpinned store (first use). Exactly 64
+    /// hex digits are trusted. Anything else is [`TofuStoreError::InvalidPin`]:
+    /// a truncated or corrupt pin must fail closed, not downgrade to TOFU.
+    pub fn from_persisted(text: &str) -> Result<Self, TofuStoreError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Self::new());
+        }
+        parse_pin_hex(text)
+            .map(Self::with_pin)
+            .ok_or(TofuStoreError::InvalidPin)
+    }
+}
+
+/// Why persisted pin text was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TofuStoreError {
+    /// The stored pin was not 64 hex digits (or was otherwise malformed).
+    InvalidPin,
+}
+
+impl fmt::Display for TofuStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPin => f.write_str("invalid stored server pin"),
+        }
+    }
+}
+
+impl std::error::Error for TofuStoreError {}
+
+/// Strictly decodes exactly 64 hex digits into a 32-byte pin.
+fn parse_pin_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut pin = [0u8; 32];
+    for (slot, pair) in pin.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        *slot = (high * 16 + low) as u8;
+    }
+    Some(pin)
 }
 
 fn digest(parts: &[&[u8]]) -> [u8; 32] {
@@ -418,5 +525,64 @@ mod tests {
     #[test]
     fn trust_policy_defaults_to_tofu() {
         assert!(matches!(TrustPolicy::default(), TrustPolicy::Tofu(_)));
+    }
+
+    #[test]
+    fn tofu_pin_round_trips_through_its_persisted_form() {
+        let mut store = TofuStore::new();
+        assert_eq!(store.to_persisted(), "");
+        assert_eq!(store.check(&IDENTITY), Ok(true));
+        store.store(IDENTITY);
+
+        let text = store.to_persisted();
+        assert_eq!(text.len(), 64);
+        assert!(text.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let loaded = TofuStore::from_persisted(&text).unwrap();
+        assert_eq!(loaded.trusted(), Some(IDENTITY));
+        // The loaded pin is enforced, not merely displayed.
+        assert_eq!(loaded.check(&IDENTITY), Ok(false));
+        let mut other = IDENTITY;
+        other[0] ^= 1;
+        assert_eq!(loaded.check(&other), Err(HandshakeError::PinnedKeyMismatch));
+
+        // Empty text is first use, never a pin.
+        assert_eq!(TofuStore::from_persisted("  \n").unwrap().trusted(), None);
+    }
+
+    #[test]
+    fn corrupt_persisted_pins_fail_closed_instead_of_downgrading_to_tofu() {
+        let short = "0".repeat(63);
+        let long = "0".repeat(65);
+        // A valid prefix followed by junk must not be truncated into a pin.
+        let junk = format!("{}junk", "11".repeat(31));
+        for text in [
+            "zz",
+            "not-a-pin",
+            // Right alphabet, wrong length.
+            "ab",
+            short.as_str(),
+            long.as_str(),
+            junk.as_str(),
+        ] {
+            assert_eq!(
+                TofuStore::from_persisted(text),
+                Err(TofuStoreError::InvalidPin),
+                "{text:?} must be rejected, not treated as first use"
+            );
+        }
+    }
+
+    #[test]
+    fn cloned_tofu_stores_share_one_pin() {
+        let caller = TofuStore::new();
+        let mut in_session = caller.clone();
+        in_session.store(IDENTITY);
+        assert_eq!(
+            caller.trusted(),
+            Some(IDENTITY),
+            "a clone must not diverge from the caller's store"
+        );
+        assert_eq!(caller, in_session);
     }
 }

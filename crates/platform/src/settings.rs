@@ -91,6 +91,52 @@ impl Default for InputSettings {
     }
 }
 
+/// Persistent network trust state.
+///
+/// Known-host pins are stored as opaque text because the networking layer
+/// (`ow-net`) owns their format: a TOFU pin is 64 lowercase hex digits
+/// (`TofuStore::to_persisted`). Keeping them opaque avoids a dependency edge
+/// between the two crates and, importantly, means a corrupt pin is preserved
+/// for the networking layer to reject instead of being silently dropped here
+/// (which would downgrade the next connection to first-use trust).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetSettings {
+    /// Pin text keyed by server name, written as `known_host.<name>=<pin>`
+    /// under `[net]`. Host names are stored lowercased by the INI parser.
+    pub known_hosts: BTreeMap<String, String>,
+}
+
+impl NetSettings {
+    /// Pin text stored for `server`, if any.
+    ///
+    /// Server names are normalized the same way the INI parser does it
+    /// (trimmed, lowercased), so callers can look up the address they dialed.
+    pub fn known_host(&self, server: &str) -> Option<&str> {
+        self.known_hosts
+            .get(&normalize_host(server))
+            .map(String::as_str)
+    }
+
+    /// Stores opaque pin text for `server`; empty text removes the entry.
+    ///
+    /// The text is not validated here on purpose: a corrupt pin must be kept
+    /// (and later rejected by the networking layer), not treated as absent.
+    pub fn set_known_host(&mut self, server: &str, pin: &str) {
+        let server = normalize_host(server);
+        let pin = pin.trim();
+        if pin.is_empty() {
+            self.known_hosts.remove(&server);
+        } else {
+            self.known_hosts.insert(server, pin.to_string());
+        }
+    }
+}
+
+/// Canonical spelling of a server name for pin lookup.
+fn normalize_host(server: &str) -> String {
+    server.trim().to_ascii_lowercase()
+}
+
 /// Newest mode the player used, so the launcher can resume it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GameModePreference {
@@ -123,6 +169,7 @@ pub struct EngineSettings {
     pub video: VideoSettings,
     pub audio: AudioSettings,
     pub input: InputSettings,
+    pub net: NetSettings,
     pub last_mode: GameModePreference,
     pub last_slot: u8,
     pub show_performance: bool,
@@ -135,6 +182,7 @@ impl Default for EngineSettings {
             video: VideoSettings::default(),
             audio: AudioSettings::default(),
             input: InputSettings::default(),
+            net: NetSettings::default(),
             last_mode: GameModePreference::default(),
             last_slot: 1,
             show_performance: true,
@@ -156,6 +204,7 @@ impl EngineSettings {
         self.input.gamepad_dead_zone =
             clamp_finite(self.input.gamepad_dead_zone, 0.0, 0.9, 0.18);
         self.input.bindings = clean_bindings(std::mem::take(&mut self.input.bindings));
+        self.net.known_hosts = clean_known_hosts(std::mem::take(&mut self.net.known_hosts));
         self.last_slot = self.last_slot.clamp(1, 9);
         self
     }
@@ -226,6 +275,12 @@ impl EngineSettings {
         // action: a multi-key binding set collapses to its persisted entry.
         for (action, key) in clean_bindings(self.input.bindings.clone()) {
             let _ = writeln!(out, "bind.{action}={key}");
+        }
+
+        out.push_str("\n[net]\n");
+        // Pins stay opaque here; the networking layer validates the text.
+        for (host, pin) in clean_known_hosts(self.net.known_hosts.clone()) {
+            let _ = writeln!(out, "known_host.{host}={pin}");
         }
         out
     }
@@ -355,6 +410,18 @@ impl EngineSettings {
                             .insert(action.to_string(), value.to_string());
                     }
                 }
+                ("net", key) if key.starts_with("known_host.") => {
+                    let host = key["known_host.".len()..].trim();
+                    if !host.is_empty() && !value.is_empty() {
+                        // Opaque pin text: malformed values are kept so the
+                        // networking layer can fail closed on them instead of
+                        // silently trusting the host on first use.
+                        settings
+                            .net
+                            .known_hosts
+                            .insert(host.to_string(), value.to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -370,23 +437,57 @@ impl EngineSettings {
 /// keeping a hand-edited file from smuggling megabyte-long names around.
 const MAX_BINDING_NAME_LEN: usize = 64;
 
+/// Longest accepted server name or pin text in `[net]`.
+const MAX_KNOWN_HOST_LEN: usize = 255;
+
+/// Whether `text` can be written as an INI key/value without corrupting the
+/// file or the parser.
+fn valid_ini_token(text: &str, max_len: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max_len
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '=' | ';' | '#' | '[' | ']'))
+}
+
+/// Whether `text` can be written as an INI *value*. Values may contain `=`
+/// and brackets (only `;`/`#` start a comment and control characters break
+/// lines), so opaque pin text is preserved as far as the format allows.
+fn valid_ini_value(text: &str, max_len: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max_len
+        && !text.chars().any(|c| c.is_control() || matches!(c, ';' | '#'))
+}
+
 /// Normalizes binding override names and drops entries that would corrupt
 /// the INI or the parser: empty names, `=`/`;`/`#`/brackets, control
 /// characters (including line breaks) and oversized names.
 fn clean_bindings(bindings: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let valid = |text: &str| {
-        !text.is_empty()
-            && text.len() <= MAX_BINDING_NAME_LEN
-            && !text
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '=' | ';' | '#' | '[' | ']'))
-    };
     bindings
         .into_iter()
         .filter_map(|(action, key)| {
             let action = action.trim().to_ascii_lowercase();
             let key = key.trim().to_ascii_lowercase();
-            (valid(&action) && valid(&key)).then_some((action, key))
+            (valid_ini_token(&action, MAX_BINDING_NAME_LEN)
+                && valid_ini_token(&key, MAX_BINDING_NAME_LEN))
+            .then_some((action, key))
+        })
+        .collect()
+}
+
+/// Normalizes known-host entries and drops only those that cannot be written
+/// safely. Pin text itself is not validated here: a malformed pin must reach
+/// the networking layer, which rejects it, rather than disappearing and
+/// silently re-enabling first-use trust.
+fn clean_known_hosts(known_hosts: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    known_hosts
+        .into_iter()
+        .filter_map(|(host, pin)| {
+            let host = host.trim().to_ascii_lowercase();
+            let pin = pin.trim().to_string();
+            (valid_ini_token(&host, MAX_KNOWN_HOST_LEN)
+                && valid_ini_value(&pin, MAX_KNOWN_HOST_LEN))
+            .then_some((host, pin))
         })
         .collect()
 }
@@ -762,5 +863,96 @@ mouse_sensitivity=-inf
         // The emitted file parses back without inventing a section.
         let parsed = EngineSettings::from_ini(&text);
         assert_eq!(parsed.input.bindings.len(), 1);
+    }
+
+    #[test]
+    fn known_host_pins_round_trip_through_ini() {
+        let pin = "0123456789abcdef".repeat(4);
+        let mut settings = EngineSettings::default();
+        assert!(
+            !settings.to_ini().contains("known_host."),
+            "defaults must not write pin lines"
+        );
+        settings
+            .net
+            .known_hosts
+            .insert("Example.Test:7777".to_string(), pin.clone());
+
+        let text = settings.to_ini();
+        assert!(text.contains("[net]"), "{text}");
+        let parsed = EngineSettings::from_ini(&text);
+        // The INI parser lowercases keys, like every other section.
+        assert_eq!(parsed.net.known_hosts.get("example.test:7777"), Some(&pin));
+        assert_eq!(parsed, settings.sanitized());
+    }
+
+    #[test]
+    fn net_settings_load_and_store_pins_by_server_name() {
+        let pin = "ab".repeat(32);
+        let mut settings = EngineSettings::default();
+        assert_eq!(settings.net.known_host(" Example.Test "), None);
+
+        settings.net.set_known_host("Example.Test", &pin);
+        assert_eq!(settings.net.known_host("example.test"), Some(pin.as_str()));
+        assert_eq!(settings.net.known_host("other.test"), None);
+
+        // The stored pin survives disk-shaped serialization.
+        let parsed = EngineSettings::from_ini(&settings.to_ini());
+        assert_eq!(parsed.net.known_host("EXAMPLE.TEST"), Some(pin.as_str()));
+
+        // Empty text is "no pin", not an empty-string pin.
+        settings.net.set_known_host("example.test", " ");
+        assert_eq!(settings.net.known_host("example.test"), None);
+        assert!(settings.net.known_hosts.is_empty());
+    }
+
+    #[test]
+    fn malformed_pin_text_survives_the_round_trip_for_the_net_layer() {
+        let text = "\
+[net]
+known_host.good=not-a-valid-pin
+known_host.short=ab
+known_host.bad=action=x
+known_host.=emptyhost
+";
+        let settings = EngineSettings::from_ini(text);
+        // Opaque pin text is preserved verbatim: the networking layer must be
+        // able to reject it instead of seeing "no pin" and trusting on first
+        // use.
+        assert_eq!(
+            settings.net.known_hosts.get("good"),
+            Some(&"not-a-valid-pin".to_string())
+        );
+        assert_eq!(settings.net.known_hosts.get("short"), Some(&"ab".to_string()));
+        // Even `=` survives in the opaque value: only comment markers and
+        // line breaks would corrupt the INI.
+        assert_eq!(
+            settings.net.known_hosts.get("bad"),
+            Some(&"action=x".to_string())
+        );
+        assert!(!settings.net.known_hosts.contains_key(""));
+        // The preserved text survives a write/parse cycle unchanged.
+        assert_eq!(EngineSettings::from_ini(&settings.to_ini()), settings);
+    }
+
+    #[test]
+    fn known_host_entries_that_would_corrupt_the_ini_are_dropped_directly() {
+        let mut settings = EngineSettings::default();
+        settings
+            .net
+            .known_hosts
+            .insert("host[evil]".to_string(), "aa".to_string());
+        settings
+            .net
+            .known_hosts
+            .insert("host".to_string(), "bb\n[evil]".to_string());
+        settings
+            .net
+            .known_hosts
+            .insert(" ok ".to_string(), " cc ".to_string());
+
+        let clean = settings.sanitized();
+        assert_eq!(clean.net.known_hosts.len(), 1, "{:?}", clean.net.known_hosts);
+        assert_eq!(clean.net.known_hosts.get("ok"), Some(&"cc".to_string()));
     }
 }
