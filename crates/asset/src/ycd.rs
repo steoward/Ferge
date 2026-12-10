@@ -401,8 +401,10 @@ pub enum YcdError {
     },
     /// Two distinct clip records carry the same Jenkins-OAT name hash.
     DuplicateClipHash(u32),
-    /// A clip name is not a NUL-terminated UTF-8 string within the length cap.
+    /// A clip name has no NUL terminator within the length cap.
     BadClipName(u64),
+    /// A clip name is NUL-terminated within the cap but is not valid UTF-8.
+    BadClipNameEncoding(u64),
     /// The hierarchy's chunk array header is inconsistent.
     BadChunkArray {
         /// Array count.
@@ -500,8 +502,12 @@ impl fmt::Display for YcdError {
             ),
             YcdError::BadClipName(pointer) => write!(
                 f,
-                "YCD clip name at 0x{pointer:016X} is not a NUL-terminated UTF-8 string \
-                 of at most {MAX_CLIP_NAME_LEN} bytes"
+                "YCD clip name at 0x{pointer:016X} has no NUL terminator within \
+                 {MAX_CLIP_NAME_LEN} bytes"
+            ),
+            YcdError::BadClipNameEncoding(pointer) => write!(
+                f,
+                "YCD clip name at 0x{pointer:016X} is not valid UTF-8"
             ),
             YcdError::BadChunkArray { count, capacity } => {
                 write!(
@@ -692,9 +698,11 @@ fn parse_clip(image: &RageImage, offset: usize) -> Result<YcdClip, YcdError> {
 ///
 /// The pointer must be a zero-extended system-arena pointer (the only arena
 /// observed for dictionary records) and the NUL terminator must occur within
-/// [`MAX_CLIP_NAME_LEN`] bytes. A pointer that does not resolve is reported as
-/// [`YcdError::BadPointer`]; a resolved pointer whose bytes are not a bounded
-/// NUL-terminated UTF-8 string is [`YcdError::BadClipName`].
+/// [`MAX_CLIP_NAME_LEN`] bytes. A pointer that does not resolve (or carries
+/// non-zero high bits) is reported as [`YcdError::BadPointer`]; a resolved
+/// pointer with no terminator inside the cap is [`YcdError::BadClipName`], and
+/// a terminated but non-UTF-8 name is [`YcdError::BadClipNameEncoding`], so the
+/// two faults stay distinguishable during corrupted-image triage.
 fn read_clip_name(image: &RageImage, pointer: u64) -> Result<String, YcdError> {
     let offset = resolve_system(image, pointer, "clip name pointer")?;
     let rest = &image.image[offset..];
@@ -705,7 +713,7 @@ fn read_clip_name(image: &RageImage, pointer: u64) -> Result<String, YcdError> {
         .ok_or(YcdError::BadClipName(pointer))?;
     std::str::from_utf8(&window[..end])
         .map(str::to_string)
-        .map_err(|_| YcdError::BadClipName(pointer))
+        .map_err(|_| YcdError::BadClipNameEncoding(pointer))
 }
 
 /// Parses one 40-byte chunk header.
@@ -1304,7 +1312,11 @@ mod tests {
         image[NAME_AT] = 0xFF;
         image[NAME_AT + 1] = 0;
         let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
-        assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
+        // Terminated but invalid UTF-8 is its own variant, not the missing-NUL one.
+        assert!(
+            matches!(error, YcdError::BadClipNameEncoding(_)),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1343,6 +1355,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_name_pointer_with_nonzero_high_bits() {
+        let mut image = roof_image();
+        let low = (RAGE_SYSTEM_BASE + NAME_AT as u64) as u32;
+        write_u64(&mut image, CLIP_AT + 0x18, 0xFFFF_FFFF_0000_0000 | u64::from(low));
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::BadPointer { .. }), "{error}");
+    }
+
+    #[test]
+    fn hash_entry_pointer_with_nonzero_high_bits_is_not_accepted() {
+        let mut image = roof_image();
+        // Same hash and target as the genuine entry, but garbage in the high
+        // half of the pointer: the scan must not accept it.
+        let pointer = system_pointer(CLIP_AT) | 0xDEAD_BEEF_0000_0000;
+        write_u32(&mut image, ENTRY_BASE, jenkins_one_at_a_time(b"roof"));
+        write_u32(&mut image, ENTRY_BASE + 4, 0);
+        write_u64(&mut image, ENTRY_BASE + 8, pointer);
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(
+            matches!(error, YcdError::ClipCountMismatch { recovered: 0, .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn rejects_name_pointer_in_the_graphics_arena() {
         let mut image = roof_image();
         write_u64(
@@ -1352,6 +1389,37 @@ mod tests {
         );
         let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
         assert!(matches!(error, YcdError::BadPointer { .. }), "{error}");
+    }
+
+    #[test]
+    fn clip_name_faults_map_to_distinct_error_variants() {
+        // Unresolvable pointer.
+        let mut image = roof_image();
+        write_u64(
+            &mut image,
+            CLIP_AT + 0x18,
+            RAGE_SYSTEM_BASE + IMAGE_SIZE as u64,
+        );
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::BadPointer { .. }), "{error}");
+
+        // Terminated but invalid UTF-8.
+        let mut image = roof_image();
+        image[NAME_AT] = 0xFF;
+        image[NAME_AT + 1] = 0;
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(
+            matches!(error, YcdError::BadClipNameEncoding(_)),
+            "{error}"
+        );
+
+        // No NUL terminator within the cap.
+        let mut image = roof_image();
+        let long = vec![b'a'; MAX_CLIP_NAME_LEN + 100];
+        image[NAME_AT..NAME_AT + long.len()].copy_from_slice(&long);
+        image[NAME_AT + long.len()] = 0;
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
     }
 
     #[test]
@@ -1423,6 +1491,50 @@ mod tests {
         assert_eq!(expected_frame_count(-1.0), None);
         assert_eq!(expected_frame_count(f32::INFINITY), None);
         assert_eq!(expected_frame_count(1e30), None);
+    }
+
+    #[test]
+    fn clip_name_length_cap_is_exact() {
+        // Exactly MAX_CLIP_NAME_LEN bytes followed by a NUL is accepted.
+        let mut image = roof_image();
+        let name = vec![b'a'; MAX_CLIP_NAME_LEN];
+        image[NAME_AT..NAME_AT + name.len()].copy_from_slice(&name);
+        image[NAME_AT + name.len()] = 0;
+        let clip = parse_clip(&synthetic_image(image), CLIP_AT).expect("cap-length name parses");
+        assert_eq!(clip.name.len(), MAX_CLIP_NAME_LEN);
+
+        // One byte more is rejected: the terminator falls outside the cap.
+        let mut image = roof_image();
+        let name = vec![b'a'; MAX_CLIP_NAME_LEN + 1];
+        image[NAME_AT..NAME_AT + name.len()].copy_from_slice(&name);
+        image[NAME_AT + name.len()] = 0;
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::BadClipName(_)), "{error}");
+    }
+
+    #[test]
+    fn rejects_huge_duration_with_a_typed_malformed_error() {
+        // 1e30 s is finite and positive, but has no representable frame count;
+        // it must not reach the frame-count comparison as a saturated u32.
+        let mut image = roof_image();
+        write_f32(&mut image, CLIP_AT + 0x5C, 1e30);
+        write_f32(&mut image, HIERARCHY_AT + 0x18, 1e30);
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+        assert_eq!(expected_frame_count(1e30), None);
+    }
+
+    #[test]
+    fn clip_by_hash_tolerates_a_stale_private_index() {
+        // `clips` is public; a caller can shrink it while the private index
+        // still points past the end. Lookup must degrade to None, not panic.
+        let hash = jenkins_one_at_a_time(b"roof");
+        let dictionary = YcdDictionary {
+            clips: Vec::new(),
+            hash_index: vec![(hash, 7)],
+        };
+        assert!(dictionary.clip_by_hash(hash).is_none());
+        assert!(dictionary.clip_by_name("roof").is_none());
     }
 
     #[test]
@@ -1608,6 +1720,22 @@ mod tests {
         let mut archive = RpfArchive::from_bytes(archive_bytes).expect("synthetic RPF parses");
         let error = YcdDictionary::from_rpf_path(&mut archive, "evil.ytd").unwrap_err();
         assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+    }
+
+    #[test]
+    fn rpf_open_validates_toc_claims_before_allocating() {
+        // A 16-byte archive claiming 10M entries and a 1 MiB name table must be
+        // rejected on the claim itself, not after reserving ~160 MiB.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&crate::rpf::RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&10_000_000u32.to_le_bytes());
+        bytes.extend_from_slice(&1_048_576u32.to_le_bytes());
+        bytes.extend_from_slice(&crate::rpf::RPF7_OPEN_ENCRYPTION.to_le_bytes());
+        let error = match RpfArchive::from_bytes(bytes) {
+            Ok(_) => panic!("a 16-byte archive cannot back a huge TOC claim"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, crate::rpf::RpfError::InvalidTOC(_)), "{error}");
     }
 
     #[test]
