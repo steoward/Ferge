@@ -382,8 +382,12 @@ impl CubeShadowMap {
                 let map = &self.faces[sample_face];
                 // CPU face rows are stored top-down (`v = 1 - t`), the flip of
                 // the GL cube-map `t`; sample the same texel `texture()` would.
-                let tx = ((s * map.size as f32) as u32).min(map.size - 1);
-                let ty = (((1.0 - t) * map.size as f32) as u32).min(map.size - 1);
+                // `size` is a public field, so a hand-built zero-size map must
+                // degrade to "lit" through the guarded `get` instead of
+                // underflowing `size - 1` in a debug build.
+                let last = map.size.saturating_sub(1);
+                let tx = ((s * map.size as f32) as u32).min(last);
+                let ty = (((1.0 - t) * map.size as f32) as u32).min(last);
                 if fragment_depth - bias <= map.get(tx, ty) {
                     lit += 1;
                 }
@@ -2912,6 +2916,20 @@ mod tests {
         assert!((u - 0.5).abs() < 0.01 && (v - 0.5).abs() < 0.01);
         assert!(depth > 0.0 && depth < 1.0);
         assert_eq!(cube.project(Vec3::new(0.0, 0.0, -5.0)).unwrap().0, 5);
+    }
+
+    #[test]
+    fn cube_shadow_tolerates_a_hand_built_zero_size_face() {
+        // `ShadowMap::size` is public, so callers can bypass the `max(1)`
+        // invariant of `ShadowMap::new`. Sampling must then degrade to the
+        // bounds-guarded "lit" path instead of underflowing `size - 1`.
+        let mut cube = CubeShadowMap::new(1);
+        cube.set_position(Vec3::ZERO, 0.1, 50.0);
+        for face in &mut cube.faces {
+            face.size = 0;
+            face.depth.clear();
+        }
+        assert!(cube.is_lit(Vec3::new(5.0, 0.0, 0.0), 0.001));
     }
 
     #[test]
