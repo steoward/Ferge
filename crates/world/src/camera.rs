@@ -1,5 +1,34 @@
 use ow_math::{Mat4, Quat, Vec3};
 use ow_physics::AABB;
+use std::f32::consts::TAU;
+
+/// Longest frame delta the rig integrates in one step. Hitches and hostile
+/// inputs are clamped so the exponential smoothers never extrapolate.
+const MAX_FRAME_DT: f32 = 1.0;
+
+fn finite_vec(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// Pitch limits are public tuning fields: they may be reversed or non-finite,
+/// and `f32::clamp` panics when `min > max`.
+fn pitch_bounds(min: f32, max: f32) -> (f32, f32) {
+    let lo = finite_or(min, -std::f32::consts::FRAC_PI_2);
+    let hi = finite_or(max, std::f32::consts::FRAC_PI_2);
+    if lo <= hi {
+        (lo, hi)
+    } else {
+        (hi, lo)
+    }
+}
 
 /// Camera operation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +69,12 @@ pub struct OrbitCameraRig {
     pub collision_radius: f32,
     /// Field of view in degrees.
     pub fov_degrees: f32,
+    /// Distance saved on entering vehicle mode, restored when leaving it.
+    vehicle_base_distance: f32,
+    /// FOV saved on entering vehicle mode, restored when leaving it.
+    vehicle_base_fov: f32,
+    /// Mode seen on the previous update, used to detect mode changes.
+    last_mode: CameraMode,
 }
 
 impl Default for OrbitCameraRig {
@@ -56,7 +91,7 @@ impl OrbitCameraRig {
             current_position: Vec3::new(0.0, 2.0, -4.5),
             current_rotation: Quat::IDENTITY,
             yaw: 0.0,
-            pitch: 0.2, // Slight downward angle
+            pitch: 0.2,      // Slight downward angle
             min_pitch: -1.2, // ~ -70 degrees
             max_pitch: 1.4,  // ~ +80 degrees
             target_distance: 4.5,
@@ -68,54 +103,108 @@ impl OrbitCameraRig {
             rotation_damping: 10.0,
             collision_radius: 0.25,
             fov_degrees: 65.0,
+            vehicle_base_distance: 4.5,
+            vehicle_base_fov: 65.0,
+            last_mode: CameraMode::Character,
         }
     }
 
     /// Handles mouse / right stick look input.
     pub fn rotate(&mut self, delta_yaw: f32, delta_pitch: f32) {
-        self.yaw += delta_yaw;
-        self.pitch = (self.pitch + delta_pitch).clamp(self.min_pitch, self.max_pitch);
+        // Hostile deltas used to stick NaN into yaw/pitch permanently.
+        if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
+            return;
+        }
+        let yaw = finite_or(self.yaw, 0.0);
+        // Keep yaw bounded: at 1e7 rad an f32 ulp is about 1 rad, so an
+        // unbounded accumulator silently loses the look direction.
+        self.yaw = (yaw + delta_yaw).rem_euclid(TAU);
+        let (lo, hi) = pitch_bounds(self.min_pitch, self.max_pitch);
+        self.pitch = (finite_or(self.pitch, 0.0) + delta_pitch).clamp(lo, hi);
+    }
+
+    /// Yaw used for math, wrapped to one turn and sanitized.
+    fn effective_yaw(&self) -> f32 {
+        if self.yaw.is_finite() {
+            self.yaw.rem_euclid(TAU)
+        } else {
+            0.0
+        }
+    }
+
+    /// Pitch used for math, clamped to the (sanitized) configured limits.
+    fn effective_pitch(&self) -> f32 {
+        let (lo, hi) = pitch_bounds(self.min_pitch, self.max_pitch);
+        finite_or(self.pitch, 0.0).clamp(lo, hi)
+    }
+
+    fn effective_min_distance(&self) -> f32 {
+        finite_or(self.min_distance, 0.0).max(0.0)
+    }
+
+    fn effective_target_distance(&self) -> f32 {
+        self.effective_min_distance()
+            .max(finite_or(self.target_distance, 0.0))
+    }
+
+    fn effective_collision_radius(&self) -> f32 {
+        finite_or(self.collision_radius, 0.0).max(0.0)
     }
 
     /// Computes the look-at pivot point from the target position and offsets.
     pub fn compute_pivot(&self) -> Vec3 {
-        let base_pivot = self.target_position + Vec3::new(0.0, self.height_offset, 0.0);
-        let right_dir = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize();
-        base_pivot + right_dir * self.shoulder_offset
+        let target = if finite_vec(self.target_position) {
+            self.target_position
+        } else {
+            Vec3::ZERO
+        };
+        let base_pivot = target + Vec3::new(0.0, finite_or(self.height_offset, 0.0), 0.0);
+        let yaw = self.effective_yaw();
+        let right_dir = Vec3::new(yaw.cos(), 0.0, -yaw.sin()).normalize();
+        base_pivot + right_dir * finite_or(self.shoulder_offset, 0.0)
     }
 
     /// Computes the ideal unobstructed camera position based on yaw, pitch, and target distance.
     pub fn compute_ideal_position(&self, pivot: Vec3, distance: f32) -> Vec3 {
-        let cos_p = self.pitch.cos();
-        let sin_p = self.pitch.sin();
-        let cos_y = self.yaw.cos();
-        let sin_y = self.yaw.sin();
+        let distance = finite_or(distance, 0.0).max(0.0);
+        let pitch = self.effective_pitch();
+        let yaw = self.effective_yaw();
+        let cos_p = pitch.cos();
+        let sin_p = pitch.sin();
+        let cos_y = yaw.cos();
+        let sin_y = yaw.sin();
 
         // Direction pointing back toward the camera from the pivot
-        let offset_dir = Vec3::new(
-            sin_y * cos_p,
-            sin_p,
-            cos_y * cos_p,
-        );
+        let offset_dir = Vec3::new(sin_y * cos_p, sin_p, cos_y * cos_p);
 
         pivot + offset_dir * distance
     }
 
     /// Performs raycast obstacle inspection against world bounding boxes to prevent clipping inside walls.
     pub fn resolve_collision_distance(&self, pivot: Vec3, colliders: &[AABB]) -> f32 {
-        let ideal_pos = self.compute_ideal_position(pivot, self.target_distance);
+        let min_distance = self.effective_min_distance();
+        let target_distance = self.effective_target_distance();
+
+        if !finite_vec(pivot) {
+            return target_distance;
+        }
+
+        let ideal_pos = self.compute_ideal_position(pivot, target_distance);
         let ray_dir = ideal_pos - pivot;
         let total_dist = ray_dir.length();
 
-        if total_dist < 1e-4 {
-            return self.target_distance;
+        if !total_dist.is_finite() || total_dist < 1e-4 {
+            return target_distance;
         }
 
         let dir_norm = ray_dir.normalize();
-        let mut nearest_hit = self.target_distance;
+        let mut nearest_hit = target_distance;
+        let padding = Vec3::splat(self.effective_collision_radius());
 
         for aabb in colliders {
-            let padding = Vec3::new(self.collision_radius, self.collision_radius, self.collision_radius);
+            if !finite_vec(aabb.min) || !finite_vec(aabb.max) {
+                continue;
+            }
             let expanded_min = aabb.min - padding;
             let expanded_max = aabb.max + padding;
 
@@ -126,7 +215,7 @@ impl OrbitCameraRig {
             }
         }
 
-        nearest_hit.clamp(self.min_distance, self.target_distance)
+        nearest_hit.clamp(min_distance, target_distance)
     }
 
     /// Updates camera positioning, damping, and collision resolution each frame.
@@ -137,20 +226,52 @@ impl OrbitCameraRig {
         target_velocity: Vec3,
         world_colliders: &[AABB],
     ) {
-        self.target_position = target_pos;
+        // Hostile frame deltas used to produce NaN or negative blends in the
+        // exponential smoothers, corrupting the rig state permanently.
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_FRAME_DT)
+        } else {
+            0.0
+        };
 
-        // In vehicle mode, dynamically adjust follow distance and FOV based on speed
-        if self.mode == CameraMode::Vehicle {
-            let speed_kmh = target_velocity.length() * 3.6;
-            let speed_factor = (speed_kmh / 150.0).clamp(0.0, 1.0);
-            self.target_distance = 6.0 + speed_factor * 3.0; // Distance extends at high speeds
-            self.fov_degrees = 65.0 + speed_factor * 15.0;  // High-speed FOV rush
+        if finite_vec(target_pos) {
+            self.target_position = target_pos;
         }
+        let target_velocity = if finite_vec(target_velocity) {
+            target_velocity
+        } else {
+            Vec3::ZERO
+        };
+
+        // Vehicle mode derives distance/FOV from the tuning present on entry
+        // and restores it on exit, instead of leaking the last speed's values.
+        if self.mode == CameraMode::Vehicle {
+            if self.last_mode != CameraMode::Vehicle {
+                self.vehicle_base_distance = finite_or(self.target_distance, 4.5);
+                self.vehicle_base_fov = finite_or(self.fov_degrees, 65.0);
+            }
+            let speed_kmh = target_velocity.length() * 3.6;
+            let speed_factor = if speed_kmh.is_finite() {
+                (speed_kmh / 150.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.target_distance = self.vehicle_base_distance + speed_factor * 3.0; // Distance extends at high speeds
+            self.fov_degrees = self.vehicle_base_fov + speed_factor * 15.0; // High-speed FOV rush
+        } else if self.last_mode == CameraMode::Vehicle {
+            self.target_distance = self.vehicle_base_distance;
+            self.fov_degrees = self.vehicle_base_fov;
+        }
+        self.last_mode = self.mode;
 
         let pivot = self.compute_pivot();
 
         // Check for physical obstacles between pivot and camera
         let clamped_dist = self.resolve_collision_distance(pivot, world_colliders);
+
+        if !self.current_distance.is_finite() {
+            self.current_distance = clamped_dist;
+        }
 
         // Exponential smoothing toward the clamped distance
         let dist_speed = if clamped_dist < self.current_distance {
@@ -160,53 +281,257 @@ impl OrbitCameraRig {
             // Smooth release back to full distance
             4.0
         };
-        self.current_distance += (clamped_dist - self.current_distance) * (dist_speed * dt).min(1.0);
+        let dist_blend = (dist_speed * dt).clamp(0.0, 1.0);
+        self.current_distance += (clamped_dist - self.current_distance) * dist_blend;
+        self.current_distance = self.current_distance.clamp(
+            self.effective_min_distance(),
+            self.effective_target_distance(),
+        );
 
         let ideal_pos = self.compute_ideal_position(pivot, self.current_distance);
 
         // Smooth camera translation
-        let pos_blend = (self.position_damping * dt).min(1.0);
-        self.current_position = self.current_position + (ideal_pos - self.current_position) * pos_blend;
+        let position_damping = finite_or(self.position_damping, 0.0).max(0.0);
+        let pos_blend = (position_damping * dt).clamp(0.0, 1.0);
+        self.current_position = if finite_vec(self.current_position) {
+            self.current_position + (ideal_pos - self.current_position) * pos_blend
+        } else {
+            ideal_pos
+        };
 
         // Compute rotation matching yaw and pitch
-        let target_rot = Quat::from_euler(0.0, self.pitch, self.yaw);
-        self.current_rotation = self.current_rotation.slerp(&target_rot, (self.rotation_damping * dt).min(1.0));
+        let target_rot = Quat::from_euler(0.0, self.effective_pitch(), self.effective_yaw());
+        let rotation_damping = finite_or(self.rotation_damping, 0.0).max(0.0);
+        let rot_blend = (rotation_damping * dt).clamp(0.0, 1.0);
+        let blended = self.current_rotation.slerp(&target_rot, rot_blend);
+        self.current_rotation = if blended.length().is_finite() && blended.length() > 0.0 {
+            blended.normalize()
+        } else {
+            target_rot
+        };
     }
 
     /// Computes the view matrix corresponding to the current camera state.
     pub fn compute_view_matrix(&self) -> Mat4 {
         let pivot = self.compute_pivot();
-        Mat4::look_at(self.current_position, pivot, Vec3::UP)
+        let pivot = if finite_vec(pivot) { pivot } else { Vec3::ZERO };
+        let eye = if finite_vec(self.current_position) {
+            self.current_position
+        } else {
+            pivot
+        };
+
+        // `look_at` normalizes (target - eye): a coincident pair collapses to
+        // a degenerate basis, so fall back to a deterministic forward offset.
+        let forward = pivot - eye;
+        if forward.length() < 1e-4 {
+            return Mat4::look_at(eye, eye + Vec3::FORWARD, Vec3::UP);
+        }
+
+        // Looking straight up/down makes `up.cross(forward)` vanish; pick a
+        // different up vector for those poses.
+        let up = if forward.normalize().dot(&Vec3::UP).abs() > 0.999 {
+            Vec3::FORWARD
+        } else {
+            Vec3::UP
+        };
+        Mat4::look_at(eye, pivot, up)
     }
 }
 
 /// Helper function implementing ray-AABB slab intersection.
 fn intersect_ray_box(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
-    let inv_dir_x = if dir.x.abs() > 1e-6 { 1.0 / dir.x } else { f32::INFINITY };
-    let inv_dir_y = if dir.y.abs() > 1e-6 { 1.0 / dir.y } else { f32::INFINITY };
-    let inv_dir_z = if dir.z.abs() > 1e-6 { 1.0 / dir.z } else { f32::INFINITY };
+    let mut tmin = f32::NEG_INFINITY;
+    let mut tmax = f32::INFINITY;
 
-    let mut tmin = (min.x - origin.x) * inv_dir_x;
-    let mut tmax = (max.x - origin.x) * inv_dir_x;
-    if tmin > tmax { std::mem::swap(&mut tmin, &mut tmax); }
+    for (o, d, lo, hi) in [
+        (origin.x, dir.x, min.x, max.x),
+        (origin.y, dir.y, min.y, max.y),
+        (origin.z, dir.z, min.z, max.z),
+    ] {
+        if d.abs() < 1e-6 {
+            // Parallel to this slab: miss unless the origin is inside it.
+            // This avoids the `0 * inf = NaN` of the reciprocal form.
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (lo - o) * inv;
+            let mut t2 = (hi - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
 
-    let mut tymin = (min.y - origin.y) * inv_dir_y;
-    let mut tymax = (max.y - origin.y) * inv_dir_y;
-    if tymin > tymax { std::mem::swap(&mut tymin, &mut tymax); }
-
-    if tmin > tymax || tymin > tmax { return None; }
-    if tymin > tmin { tmin = tymin; }
-    if tymax < tmax { tmax = tymax; }
-
-    let mut tzmin = (min.z - origin.z) * inv_dir_z;
-    let mut tzmax = (max.z - origin.z) * inv_dir_z;
-    if tzmin > tzmax { std::mem::swap(&mut tzmin, &mut tzmax); }
-
-    if tmin > tzmax || tzmin > tmax { return None; }
-    if tzmin > tmin { tmin = tzmin; }
-    if tzmax < tmax { tmax = tzmax; }
-
-    if tmax < 0.0 { return None; }
-    Some(if tmin < 0.0 { tmax } else { tmin })
+    if tmax < 0.0 {
+        return None;
+    }
+    // An origin inside the box is already occluded: report the entry as 0
+    // instead of the exit distance, so the caller clamps to its minimum.
+    Some(tmin.max(0.0))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_ignores_non_finite_and_keeps_yaw_bounded() {
+        let mut cam = OrbitCameraRig::new();
+
+        cam.rotate(f32::NAN, 0.1);
+        assert_eq!(cam.yaw, 0.0, "NaN yaw delta must be ignored");
+        cam.rotate(0.1, f32::NAN);
+        assert_eq!(cam.pitch, 0.2, "NaN pitch delta must be ignored");
+
+        // At 1e7 rad an f32 step is ~1 rad; wrapping keeps precision.
+        cam.rotate(1.0e7, 0.0);
+        assert!(cam.yaw >= 0.0 && cam.yaw < TAU, "yaw = {}", cam.yaw);
+    }
+
+    #[test]
+    fn rotate_handles_reversed_and_non_finite_pitch_limits() {
+        let mut cam = OrbitCameraRig::new();
+        cam.min_pitch = 1.0;
+        cam.max_pitch = -1.0;
+        cam.rotate(0.0, 0.5); // f32::clamp would panic with min > max
+        assert!((-1.0..=1.0).contains(&cam.pitch), "pitch = {}", cam.pitch);
+
+        cam.min_pitch = f32::NAN;
+        cam.max_pitch = f32::NAN;
+        cam.rotate(0.0, 2.0);
+        assert!(cam.pitch.is_finite());
+        assert!(cam.pitch <= std::f32::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn ideal_position_is_finite_for_hostile_orientation() {
+        let mut cam = OrbitCameraRig::new();
+        cam.yaw = f32::NAN;
+        cam.pitch = f32::INFINITY;
+        let p = cam.compute_ideal_position(cam.compute_pivot(), f32::NAN);
+        assert!(finite_vec(p), "ideal position = {p:?}");
+    }
+
+    #[test]
+    fn origin_inside_collider_clamps_to_min_distance() {
+        let mut cam = OrbitCameraRig::new();
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+        cam.target_distance = 6.0;
+        cam.min_distance = 0.8;
+
+        let pivot = cam.compute_pivot();
+        let collider = AABB::new(Vec3::splat(-2.0), Vec3::splat(2.0));
+        let d = cam.resolve_collision_distance(pivot, &[collider]);
+        // The old code reported the box exit distance here and missed the hit.
+        assert!((d - cam.min_distance).abs() < 1e-6, "distance = {d}");
+    }
+
+    #[test]
+    fn reversed_distance_limits_and_nan_target_do_not_panic() {
+        let mut cam = OrbitCameraRig::new();
+        cam.min_distance = 10.0;
+        cam.target_distance = 1.0;
+        let d = cam.resolve_collision_distance(Vec3::ZERO, &[]);
+        assert!(d.is_finite() && d >= 10.0 - 1e-6, "distance = {d}");
+
+        cam.target_distance = f32::NAN;
+        let d = cam.resolve_collision_distance(Vec3::ZERO, &[]);
+        assert!(d.is_finite(), "distance = {d}");
+    }
+
+    #[test]
+    fn non_finite_collider_is_ignored() {
+        let mut cam = OrbitCameraRig::new();
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+        let bad = AABB::new(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+        let d = cam.resolve_collision_distance(cam.compute_pivot(), &[bad]);
+        assert_eq!(d, cam.target_distance);
+    }
+
+    #[test]
+    fn ray_box_parallel_to_slab_plane_has_no_nan() {
+        // Origin exactly on the min-x plane, ray parallel to x: the reciprocal
+        // form produced 0 * inf = NaN and missed the box.
+        let hit = intersect_ray_box(
+            Vec3::new(0.0, 0.5, 0.5),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::ZERO,
+            Vec3::new(1.0, 1.0, 1.0),
+        );
+        assert!(hit.is_some());
+        assert!(hit.unwrap().is_finite(), "hit = {:?}", hit);
+    }
+
+    #[test]
+    fn update_sanitizes_hostile_inputs() {
+        let mut cam = OrbitCameraRig::new();
+        cam.update(
+            f32::NAN,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::NAN, f32::INFINITY, 0.0),
+            &[],
+        );
+        assert!(finite_vec(cam.target_position));
+        assert!(finite_vec(cam.current_position));
+        assert!(cam.current_distance.is_finite());
+        assert!(cam.current_rotation.length().is_finite());
+
+        cam.update(-1.0, Vec3::ZERO, Vec3::ZERO, &[]);
+        assert!(finite_vec(cam.current_position));
+        assert!(cam.current_distance.is_finite());
+
+        cam.position_damping = f32::NAN;
+        cam.rotation_damping = f32::INFINITY;
+        cam.update(1.0 / 60.0, Vec3::ZERO, Vec3::ZERO, &[]);
+        assert!(finite_vec(cam.current_position));
+        assert!(cam.current_rotation.length().is_finite());
+    }
+
+    #[test]
+    fn vehicle_mode_does_not_leak_distance_or_fov() {
+        let mut cam = OrbitCameraRig::new();
+        let base_distance = cam.target_distance;
+        let base_fov = cam.fov_degrees;
+
+        cam.mode = CameraMode::Vehicle;
+        cam.update(1.0 / 60.0, Vec3::ZERO, Vec3::new(0.0, 0.0, 50.0), &[]);
+        assert!(cam.target_distance > base_distance);
+        assert!(cam.fov_degrees > base_fov);
+
+        cam.mode = CameraMode::Character;
+        cam.update(1.0 / 60.0, Vec3::ZERO, Vec3::ZERO, &[]);
+        assert_eq!(cam.target_distance, base_distance);
+        assert_eq!(cam.fov_degrees, base_fov);
+    }
+
+    #[test]
+    fn view_matrix_is_finite_for_degenerate_poses() {
+        let mut cam = OrbitCameraRig::new();
+        cam.target_position = Vec3::ZERO;
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+
+        // Coincident eye and pivot used to collapse the look-at basis.
+        cam.current_position = cam.compute_pivot();
+        let view = cam.compute_view_matrix();
+        assert!(view.m.iter().all(|v| v.is_finite()));
+        assert_eq!(view.m[15], 1.0);
+
+        // Looking exactly at the pole makes `up.cross(forward)` vanish.
+        cam.max_pitch = std::f32::consts::FRAC_PI_2;
+        cam.pitch = std::f32::consts::FRAC_PI_2;
+        cam.current_position = Vec3::new(0.0, -1.0, 0.0);
+        let view = cam.compute_view_matrix();
+        assert!(view.m.iter().all(|v| v.is_finite()));
+    }
+}

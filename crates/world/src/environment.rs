@@ -1,5 +1,8 @@
 use ow_math::Vec3;
 
+/// Number of seconds in a full astronomical day.
+const SECONDS_PER_DAY: f32 = 86_400.0;
+
 /// 24-hour astronomical clock driving the daylight cycle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimeOfDay {
@@ -32,19 +35,34 @@ impl TimeOfDay {
     }
 
     /// Advances the in-game clock by real delta time in seconds.
+    ///
+    /// The update is wrapped in a single step, so any finite `dt` is O(1)
+    /// (the old carry loop iterated `dt / 60` times and never terminated for
+    /// `dt = inf`). Non-finite `dt` or `time_scale` is ignored instead of
+    /// poisoning the clock, and backwards steps wrap through midnight.
     pub fn advance(&mut self, dt: f32) {
-        self.seconds += dt * self.time_scale;
-        while self.seconds >= 60.0 {
-            self.seconds -= 60.0;
-            self.minutes += 1.0;
+        if !dt.is_finite() || !self.time_scale.is_finite() {
+            return;
         }
-        while self.minutes >= 60.0 {
-            self.minutes -= 60.0;
-            self.hours += 1.0;
+
+        let scaled = f64::from(dt) * f64::from(self.time_scale);
+        if !scaled.is_finite() {
+            return;
         }
-        while self.hours >= 24.0 {
-            self.hours -= 24.0;
-        }
+
+        let base = f64::from(self.hours) * 3600.0
+            + f64::from(self.minutes) * 60.0
+            + f64::from(self.seconds);
+        let base = if base.is_finite() { base } else { 0.0 };
+
+        let total = (base + scaled).rem_euclid(f64::from(SECONDS_PER_DAY));
+        let hours = (total / 3600.0).floor();
+        let minutes = ((total - hours * 3600.0) / 60.0).floor();
+        let seconds = total - hours * 3600.0 - minutes * 60.0;
+
+        self.hours = hours as f32;
+        self.minutes = minutes as f32;
+        self.seconds = seconds as f32;
     }
 
     pub fn total_seconds(&self) -> f32 {
@@ -54,7 +72,22 @@ impl TimeOfDay {
     /// Normalized progress through the day in the range [0.0, 1.0).
     /// 0.0 = 00:00 (Midnight), 0.25 = 06:00 (Sunrise), 0.50 = 12:00 (Noon), 0.75 = 18:00 (Sunset).
     pub fn normalized(&self) -> f32 {
-        (self.total_seconds() / 86400.0).fract()
+        // Accumulate in f64: the f32 sum overflows for times near f32::MAX.
+        let total = f64::from(self.hours) * 3600.0
+            + f64::from(self.minutes) * 60.0
+            + f64::from(self.seconds);
+        if !total.is_finite() {
+            return 0.0;
+        }
+        // `fract` returned a negative fraction for times before midnight;
+        // `rem_euclid` keeps the documented [0, 1) range for any finite input.
+        let normalized =
+            (total.rem_euclid(f64::from(SECONDS_PER_DAY)) / f64::from(SECONDS_PER_DAY)) as f32;
+        if normalized < 1.0 {
+            normalized
+        } else {
+            0.0
+        }
     }
 
     pub fn is_daytime(&self) -> bool {
@@ -73,11 +106,7 @@ impl TimeOfDay {
         let angle = (norm - 0.25) * std::f32::consts::TAU;
 
         let inclination = 0.35f32; // Axial tilt
-        let sun_dir = Vec3::new(
-            -angle.cos(),
-            angle.sin(),
-            angle.cos() * inclination,
-        ).normalize();
+        let sun_dir = Vec3::new(-angle.cos(), angle.sin(), angle.cos() * inclination).normalize();
 
         // Moon orbits directly opposite to the sun
         let moon_dir = (-sun_dir).normalize();
@@ -256,7 +285,13 @@ impl EnvironmentSystem {
         }
         self.current_weather = self.sample_interpolated_preset();
         self.target_weather = target;
-        self.transition_duration = duration_secs.max(0.1);
+        // A non-finite duration can never elapse, which used to leave the
+        // system transitioning forever. Fall back to the minimum instead.
+        self.transition_duration = if duration_secs.is_finite() {
+            duration_secs.max(0.1)
+        } else {
+            0.1
+        };
         self.transition_progress = 0.0;
     }
 
@@ -270,10 +305,34 @@ impl EnvironmentSystem {
 
     /// Advances simulation time, weather interpolation, and surface puddle physics.
     pub fn update(&mut self, dt: f32) {
+        // Sanitize once: NaN used to stick in `transition_progress` forever
+        // (every comparison with NaN is false) and negative steps rewound it.
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.time.advance(dt);
 
+        if !self.surface_wetness.is_finite() {
+            self.surface_wetness = 0.0;
+        }
+
+        if !self.transition_progress.is_finite() {
+            self.transition_progress = 1.0;
+            self.current_weather = self.target_weather;
+        }
+        self.transition_progress = self.transition_progress.clamp(0.0, 1.0);
+
         if self.transition_progress < 1.0 {
-            self.transition_progress += dt / self.transition_duration;
+            let step = if self.transition_duration.is_finite() && self.transition_duration > 0.0 {
+                dt / self.transition_duration
+            } else {
+                // Degenerate duration: complete on the next update.
+                1.0
+            };
+            let next = self.transition_progress + step;
+            self.transition_progress = if next.is_finite() {
+                next.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             if self.transition_progress >= 1.0 {
                 self.transition_progress = 1.0;
                 self.current_weather = self.target_weather;
@@ -293,6 +352,7 @@ impl EnvironmentSystem {
             let drying_rate = if self.time.is_daytime() { 0.03 } else { 0.01 };
             self.surface_wetness = (self.surface_wetness - drying_rate * dt).max(0.0);
         }
+        self.surface_wetness = self.surface_wetness.clamp(0.0, 1.0);
     }
 
     /// Computes the complete evaluated atmosphere state for the current frame.
@@ -301,12 +361,19 @@ impl EnvironmentSystem {
 
         let profile_a = self.current_weather.profile();
         let profile_b = self.target_weather.profile();
-        let t = self.transition_progress.clamp(0.0, 1.0);
+        // A hostile `transition_progress` assignment must not turn every
+        // colour in the atmosphere into NaN.
+        let t = if self.transition_progress.is_finite() {
+            self.transition_progress.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
         // Interpolate weather factors
         let sun_mult = profile_a.sun_intensity_mult * (1.0 - t) + profile_b.sun_intensity_mult * t;
         let sun_tint = profile_a.sun_color_tint * (1.0 - t) + profile_b.sun_color_tint * t;
-        let ambient_tint = profile_a.ambient_color_tint * (1.0 - t) + profile_b.ambient_color_tint * t;
+        let ambient_tint =
+            profile_a.ambient_color_tint * (1.0 - t) + profile_b.ambient_color_tint * t;
         let fog_density = profile_a.fog_density * (1.0 - t) + profile_b.fog_density * t;
         let fog_start = profile_a.fog_start * (1.0 - t) + profile_b.fog_start * t;
         let fog_end = profile_a.fog_end * (1.0 - t) + profile_b.fog_end * t;
@@ -340,6 +407,21 @@ impl EnvironmentSystem {
             Vec3::new(0.02, 0.03, 0.07)
         };
 
+        let wind_direction = if self.wind_direction.x.is_finite()
+            && self.wind_direction.y.is_finite()
+            && self.wind_direction.z.is_finite()
+        {
+            self.wind_direction
+        } else {
+            Vec3::ZERO
+        };
+
+        let surface_wetness = if self.surface_wetness.is_finite() {
+            self.surface_wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         AtmosphereState {
             sun_direction: sun_dir,
             moon_direction: moon_dir,
@@ -353,9 +435,198 @@ impl EnvironmentSystem {
             fog_start,
             fog_end,
             rain_intensity,
-            wind_direction: self.wind_direction,
+            wind_direction,
             wind_speed,
-            surface_wetness: self.surface_wetness,
+            surface_wetness,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_finite_clock(t: &TimeOfDay) {
+        assert!(
+            t.hours.is_finite(),
+            "hours must stay finite, got {}",
+            t.hours
+        );
+        assert!(
+            t.minutes.is_finite(),
+            "minutes must stay finite, got {}",
+            t.minutes
+        );
+        assert!(
+            t.seconds.is_finite(),
+            "seconds must stay finite, got {}",
+            t.seconds
+        );
+        assert!(
+            (0.0..24.0).contains(&t.hours),
+            "hours out of range: {}",
+            t.hours
+        );
+        assert!(
+            (0.0..60.0).contains(&t.minutes),
+            "minutes out of range: {}",
+            t.minutes
+        );
+        assert!(
+            (0.0..60.0).contains(&t.seconds),
+            "seconds out of range: {}",
+            t.seconds
+        );
+    }
+
+    fn assert_vec_finite(v: Vec3, what: &str) {
+        assert!(
+            v.x.is_finite() && v.y.is_finite() && v.z.is_finite(),
+            "{what} must stay finite, got {v:?}"
+        );
+    }
+
+    #[test]
+    fn advance_wraps_huge_and_infinite_steps_without_hanging() {
+        let mut t = TimeOfDay::new(0.0, 0.0, 0.0);
+        t.advance(86_400.0); // exactly one day
+        assert!(t.normalized() < 1e-4, "one day must wrap to midnight");
+
+        // The old carry loop iterated dt / 60 times: f32::MAX never returned
+        // and inf looped forever.
+        t.advance(f32::MAX);
+        assert_finite_clock(&t);
+
+        let before = (t.hours, t.minutes, t.seconds);
+        t.advance(f32::INFINITY);
+        t.advance(f32::NAN);
+        assert_eq!(before, (t.hours, t.minutes, t.seconds));
+    }
+
+    #[test]
+    fn advance_wraps_backwards_and_normalizes_fields() {
+        let mut t = TimeOfDay::new(0.0, 10.0, 0.0);
+        t.time_scale = 1.0;
+        t.advance(-20.0 * 60.0); // 20 minutes before midnight
+        assert!((t.hours - 23.0).abs() < 1e-3, "hours = {}", t.hours);
+        assert!((t.minutes - 50.0).abs() < 1e-3, "minutes = {}", t.minutes);
+
+        // Out-of-range pub fields are normalized by any step, including zero.
+        t.hours = 25.0;
+        t.minutes = 61.0;
+        t.seconds = 61.0;
+        t.advance(0.0);
+        assert_finite_clock(&t);
+    }
+
+    #[test]
+    fn normalized_is_always_in_unit_range() {
+        let mut t = TimeOfDay::new(-1.0, 0.0, 0.0);
+        let n = t.normalized();
+        assert!((0.0..1.0).contains(&n), "negative time normalized to {n}");
+
+        t.hours = 1e30;
+        let n = t.normalized();
+        assert!(
+            n.is_finite() && (0.0..1.0).contains(&n),
+            "huge time normalized to {n}"
+        );
+
+        t.hours = f32::MAX;
+        let n = t.normalized();
+        assert!(
+            n.is_finite() && (0.0..1.0).contains(&n),
+            "max time normalized to {n}"
+        );
+
+        t.hours = f32::NAN;
+        assert_eq!(t.normalized(), 0.0);
+    }
+
+    #[test]
+    fn celestial_vectors_stay_finite_for_hostile_times() {
+        let mut t = TimeOfDay::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+        let (sun, moon) = t.compute_celestial_vectors();
+        assert_vec_finite(sun, "sun direction");
+        assert_vec_finite(moon, "moon direction");
+        assert!(
+            (sun.length() - 1.0).abs() < 1e-3,
+            "sun not unit: {}",
+            sun.length()
+        );
+
+        t.hours = 1e30;
+        t.minutes = 0.0;
+        t.seconds = 0.0;
+        let (sun, moon) = t.compute_celestial_vectors();
+        assert_vec_finite(sun, "sun direction at huge time");
+        assert_vec_finite(moon, "moon direction at huge time");
+    }
+
+    #[test]
+    fn non_finite_frame_time_cannot_poison_the_weather_transition() {
+        let mut env = EnvironmentSystem::new();
+        env.set_weather(WeatherPreset::Rain, 1.0);
+
+        env.update(f32::NAN);
+        assert!(env.transition_progress.is_finite());
+        assert_eq!(env.transition_progress, 0.0);
+
+        env.update(-5.0); // must not rewind the blend
+        assert_eq!(env.transition_progress, 0.0);
+
+        env.update(1.0);
+        assert_eq!(env.transition_progress, 1.0);
+        assert_eq!(env.current_weather, WeatherPreset::Rain);
+    }
+
+    #[test]
+    fn non_finite_transition_duration_still_completes() {
+        let mut env = EnvironmentSystem::new();
+        env.set_weather(WeatherPreset::Foggy, f32::INFINITY);
+        assert!(env.transition_duration.is_finite());
+
+        env.update(0.1);
+        assert_eq!(env.transition_progress, 1.0);
+        assert_eq!(env.current_weather, WeatherPreset::Foggy);
+    }
+
+    #[test]
+    fn wetness_stays_bounded_under_extreme_frame_times() {
+        let mut env = EnvironmentSystem::new();
+        env.set_weather(WeatherPreset::Thunderstorm, 0.1);
+        env.update(f32::MAX);
+        assert!((0.0..=1.0).contains(&env.surface_wetness));
+
+        env.surface_wetness = f32::NAN;
+        env.update(f32::NAN);
+        assert!(env.surface_wetness.is_finite());
+        assert!((0.0..=1.0).contains(&env.surface_wetness));
+    }
+
+    #[test]
+    fn atmosphere_stays_finite_under_hostile_state() {
+        let mut env = EnvironmentSystem::new();
+        env.transition_progress = f32::NAN;
+        env.surface_wetness = f32::NAN;
+        env.wind_direction = Vec3::new(f32::NAN, 0.0, 0.0);
+        env.time.hours = f32::NAN;
+
+        let a = env.evaluate_atmosphere();
+        assert_vec_finite(a.sun_direction, "sun direction");
+        assert_vec_finite(a.moon_direction, "moon direction");
+        assert_vec_finite(a.sun_color, "sun color");
+        assert_vec_finite(a.ambient_color, "ambient color");
+        assert_vec_finite(a.sky_zenith_color, "sky zenith");
+        assert_vec_finite(a.sky_horizon_color, "sky horizon");
+        assert_vec_finite(a.fog_color, "fog color");
+        assert_vec_finite(a.wind_direction, "wind direction");
+        assert!(a.sun_intensity.is_finite());
+        assert!(a.fog_density.is_finite());
+        assert!(a.fog_start.is_finite());
+        assert!(a.fog_end.is_finite());
+        assert!(a.rain_intensity.is_finite());
+        assert!(a.wind_speed.is_finite());
+        assert!((0.0..=1.0).contains(&a.surface_wetness));
     }
 }
