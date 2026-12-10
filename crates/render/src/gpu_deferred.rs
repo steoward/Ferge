@@ -12,6 +12,15 @@
 //! It requires a current OpenGL context (the Prologue window or a hidden
 //! benchmark window). All GL constants that the platform binding does not
 //! expose are declared locally so the pipeline stays self-contained.
+//!
+//! The pipeline draws from client-side vertex arrays through attribute 0-8,
+//! so it needs a compatibility profile (or a pre-3.2 context). It owns one
+//! vertex array object for that layout and puts the caller's back after every
+//! frame.
+//!
+//! Particle instancing stays in the software path ([`crate::particles`]): it
+//! emits CPU-side instance quads, and this module has no particle vertex
+//! stream or shader to consume them (qa-soft-deferred F11).
 
 // The test module sits next to the shadow helpers it covers; the remaining
 // free functions after it are GL wrappers that predate it.
@@ -80,6 +89,10 @@ pub const MAX_GPU_CASCADES: usize = 8;
 const CASCADE_WARNING_TRUNCATED: u32 = 1;
 /// Warned once when a cascade was fitted for a different map size.
 const CASCADE_WARNING_MAP_SIZE: u32 = 2;
+/// Warned once when the forward-overlay depth blit is unavailable or fails.
+const WARNING_DEPTH_BLIT: u32 = 4;
+/// Warned once when a deferred frame leaves a GL error behind.
+const WARNING_FRAME_ERROR: u32 = 8;
 
 // Framebuffer / texture constants (core GL 3.x values).
 const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -99,6 +112,13 @@ const GL_TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
 const GL_TEXTURE_WRAP_R: u32 = 0x8072;
 const GL_TEXTURE_2D_ARRAY: u32 = 0x8C1A;
 const GL_NONE: u32 = 0;
+
+// State queries used to save and restore the caller's GL state.
+const GL_READ_BUFFER: u32 = 0x0C02;
+const GL_DEPTH_BITS: u32 = 0x0D56;
+const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
+const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 
 const GEOMETRY_VERTEX: &str = r#"#version 130
 in vec3 in_position;
@@ -1424,6 +1444,24 @@ struct TaaTargets {
     positions: [u32; 2],
 }
 
+/// Runs a restore action when dropped, so GL state is put back on every exit
+/// path - normal return, early return or panic - instead of only the happy one.
+struct RestoreGuard<F: FnMut()> {
+    restore: F,
+}
+
+impl<F: FnMut()> RestoreGuard<F> {
+    fn new(restore: F) -> Self {
+        Self { restore }
+    }
+}
+
+impl<F: FnMut()> Drop for RestoreGuard<F> {
+    fn drop(&mut self) {
+        (self.restore)();
+    }
+}
+
 /// Deferred GPU pipeline owning its framebuffers and programs.
 pub struct GpuDeferred {
     width: i32,
@@ -1459,6 +1497,8 @@ pub struct GpuDeferred {
     ldr: u32,
     /// RGBA32F bone palette: 4 texels per bone (mat4 columns), one row per bone.
     bone_texture: u32,
+    /// Vertex array object holding the client-array attribute layout.
+    vertex_array: u32,
     geometry: GlProgram,
     shadow_program: GlProgram,
     lighting_program: GlProgram,
@@ -1581,6 +1621,11 @@ impl GpuDeferred {
 
         unsafe {
             let mut resources = GlResources::new();
+            // The attribute layout is client-array based, but drivers may
+            // insist on a non-zero VAO even in compatibility profiles.
+            let mut vertex_array = 0u32;
+            gl::glGenVertexArrays(1, &mut vertex_array);
+            resources.vertex_array(vertex_array);
             let bone_texture = create_bone_texture();
             resources.texture(bone_texture);
             let mut framebuffer = 0u32;
@@ -1800,6 +1845,7 @@ impl GpuDeferred {
                 ldr_framebuffer,
                 ldr,
                 bone_texture,
+                vertex_array,
                 geometry,
                 shadow_program,
                 lighting_program,
@@ -2028,6 +2074,25 @@ impl GpuDeferred {
         }
         stage("light-volume");
         unsafe {
+            // Culling is disabled for the shadow and geometry passes and the
+            // VAO is swapped for this pipeline's own; capture the caller's
+            // state and put it back on every exit path, including a panic
+            // (qa-render-final F12).
+            let mut cull_enabled = 0;
+            let mut previous_array = 0;
+            // Boolean GL state variables are returned as 1/0 by glGetIntegerv.
+            gl::glGetIntegerv(gl::GL_CULL_FACE, &mut cull_enabled);
+            gl::glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &mut previous_array);
+            gl::glBindVertexArray(self.vertex_array);
+            let _draw_state = RestoreGuard::new(move || {
+                if cull_enabled != 0 {
+                    gl::glEnable(gl::GL_CULL_FACE);
+                } else {
+                    gl::glDisable(gl::GL_CULL_FACE);
+                }
+                gl::glBindVertexArray(previous_array as u32);
+            });
+
             // -- Directional shadow map(s) --
             if cascades_active {
                 self.render_cascade_shadows(objects, lighting.cascades);
@@ -2350,20 +2415,38 @@ impl GpuDeferred {
             stage("post");
 
             // -- Copy depth for forward overlays, then FXAA over the image --
-            gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, self.framebuffer);
-            gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            gl::glBlitFramebuffer(
-                0,
-                0,
-                self.width,
-                self.height,
-                0,
-                0,
-                self.width,
-                self.height,
-                gl::GL_DEPTH_BUFFER_BIT,
-                gl::GL_NEAREST,
-            );
+            // A window without a depth buffer silently drops the blit, so
+            // check the destination first and report GL failures instead of
+            // leaving overlays to depth-test against stale depth. The query
+            // reads the default framebuffer, not the last FBO rendered into.
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            let mut depth_bits = 0;
+            gl::glGetIntegerv(GL_DEPTH_BITS, &mut depth_bits);
+            if can_blit_depth(depth_bits) {
+                gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, self.framebuffer);
+                gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                // Only errors raised by the blit itself are attributed to it.
+                let _ = take_gl_error();
+                gl::glBlitFramebuffer(
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    gl::GL_DEPTH_BUFFER_BIT,
+                    gl::GL_NEAREST,
+                );
+                self.report_gl_error(WARNING_DEPTH_BLIT, "forward-overlay depth blit");
+            } else {
+                self.warn_once(WARNING_DEPTH_BLIT, || {
+                    "[GPU] default framebuffer has no depth buffer: forward overlays \
+                     cannot depth-test against the deferred image"
+                        .to_string()
+                });
+            }
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             gl::glViewport(0, 0, self.width, self.height);
             gl::glEnable(gl::GL_BLEND);
@@ -2389,6 +2472,7 @@ impl GpuDeferred {
             gl::glEnable(gl::GL_DEPTH_TEST);
             gl::glDepthFunc(gl::GL_LEQUAL);
             stage("fxaa");
+            self.report_gl_error(WARNING_FRAME_ERROR, "deferred frame");
         }
         if taa_active {
             self.taa_prev_view.set(*view);
@@ -2570,6 +2654,17 @@ impl GpuDeferred {
         eprintln!("{}", message());
     }
 
+    /// Drains the GL error queue and warns once per `flag`; used where a GL
+    /// call can fail silently instead of returning an error.
+    fn report_gl_error(&self, flag: u32, scope: &str) {
+        let error = unsafe { take_gl_error() };
+        if error != 0 {
+            self.warn_once(flag, || {
+                format!("[GPU] {scope} failed: {} ({error:#x})", gl_error_name(error))
+            });
+        }
+    }
+
     /// Compiles the cascade lighting variant on first use.
     ///
     /// A driver that rejects it disables the cascade path instead of failing
@@ -2704,17 +2799,17 @@ impl GpuDeferred {
         };
         let mut depth = 0f32;
         unsafe {
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-            gl::glReadPixels(
-                x,
-                y,
-                1,
-                1,
-                GL_DEPTH_COMPONENT,
-                GL_FLOAT,
-                &mut depth as *mut f32 as *mut _,
-            );
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            with_read_framebuffer(framebuffer, || {
+                gl::glReadPixels(
+                    x,
+                    y,
+                    1,
+                    1,
+                    GL_DEPTH_COMPONENT,
+                    GL_FLOAT,
+                    &mut depth as *mut f32 as *mut _,
+                );
+            });
         }
         depth
     }
@@ -2776,18 +2871,18 @@ impl GpuDeferred {
         let height = self.height as usize;
         let mut raw = vec![0f32; width * height * 4];
         unsafe {
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, targets.framebuffers[self.taa_history.get()]);
-            gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
-            gl::glReadPixels(
-                0,
-                0,
-                self.width,
-                self.height,
-                gl::GL_RGBA,
-                GL_FLOAT,
-                raw.as_mut_ptr() as *mut _,
-            );
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            with_read_framebuffer(targets.framebuffers[self.taa_history.get()], || {
+                gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
+                gl::glReadPixels(
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    gl::GL_RGBA,
+                    GL_FLOAT,
+                    raw.as_mut_ptr() as *mut _,
+                );
+            });
         }
         let mut out = vec![Vec4::ZERO; width * height];
         for y in 0..height {
@@ -2806,17 +2901,17 @@ impl GpuDeferred {
         let height = self.height as usize;
         let mut raw = vec![0f32; width * height * 4];
         unsafe {
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.lighting_framebuffer);
-            gl::glReadPixels(
-                0,
-                0,
-                self.width,
-                self.height,
-                gl::GL_RGBA,
-                GL_FLOAT,
-                raw.as_mut_ptr() as *mut _,
-            );
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            with_read_framebuffer(self.lighting_framebuffer, || {
+                gl::glReadPixels(
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    gl::GL_RGBA,
+                    GL_FLOAT,
+                    raw.as_mut_ptr() as *mut _,
+                );
+            });
         }
         let mut out = vec![Vec4::ZERO; width * height];
         for y in 0..height {
@@ -2833,54 +2928,56 @@ impl GpuDeferred {
     pub fn read_gbuffer_pixel(&self, x: i32, y: i32) -> [Vec4; 3] {
         let mut out = [Vec4::ZERO; 3];
         unsafe {
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer);
-            for (index, slot) in out.iter_mut().enumerate() {
-                gl::glReadBuffer(GL_COLOR_ATTACHMENT0 + index as u32);
-                let mut pixel = [0f32; 4];
-                gl::glReadPixels(
-                    x,
-                    y,
-                    1,
-                    1,
-                    gl::GL_RGBA,
-                    GL_FLOAT,
-                    pixel.as_mut_ptr() as *mut _,
-                );
-                *slot = Vec4::new(pixel[0], pixel[1], pixel[2], pixel[3]);
-            }
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            with_read_framebuffer(self.framebuffer, || {
+                for (index, slot) in out.iter_mut().enumerate() {
+                    gl::glReadBuffer(GL_COLOR_ATTACHMENT0 + index as u32);
+                    let mut pixel = [0f32; 4];
+                    gl::glReadPixels(
+                        x,
+                        y,
+                        1,
+                        1,
+                        gl::GL_RGBA,
+                        GL_FLOAT,
+                        pixel.as_mut_ptr() as *mut _,
+                    );
+                    *slot = Vec4::new(pixel[0], pixel[1], pixel[2], pixel[3]);
+                }
+            });
         }
         out
     }
 
-    /// Reads the stored depth of one cube face pixel.
+    /// Reads the stored depth of one cube face pixel (`1.0` if it cannot be
+    /// read).
     ///
-    /// The requested face is attached as the read framebuffer's depth
-    /// attachment and read back as `GL_DEPTH_COMPONENT`. The shared 2D colour
-    /// attachment only holds the most recently rasterised face, so it cannot
-    /// answer per-face queries; the depth attachment is exactly the value the
-    /// cube sampler reads anyway.
+    /// The face is attached to a scratch depth-only framebuffer instead of the
+    /// pipeline's point-shadow framebuffer and read back as
+    /// `GL_DEPTH_COMPONENT`, so the renderer's attached face is never
+    /// disturbed. The shared 2D colour attachment only holds the most recently
+    /// rasterised face, so it cannot answer per-face queries; the depth
+    /// attachment is exactly the value the cube sampler reads anyway.
     pub fn read_point_shadow_face(&self, face: u32, x: i32, y: i32) -> f32 {
         let mut depth = 0f32;
-        unsafe {
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.point_shadow_framebuffer);
-            gl::glFramebufferTexture2D(
-                GL_FRAMEBUFFER,
-                GL_DEPTH_ATTACHMENT,
-                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+        let read = unsafe {
+            with_depth_readback(
                 self.point_shadow_cube,
-                0,
-            );
-            gl::glReadPixels(
-                x,
-                y,
-                1,
-                1,
-                gl::GL_DEPTH_COMPONENT,
-                GL_FLOAT,
-                &mut depth as *mut f32 as *mut _,
-            );
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                || {
+                    gl::glReadPixels(
+                        x,
+                        y,
+                        1,
+                        1,
+                        gl::GL_DEPTH_COMPONENT,
+                        GL_FLOAT,
+                        &mut depth as *mut f32 as *mut _,
+                    );
+                },
+            )
+        };
+        if read.is_none() {
+            return 1.0;
         }
         depth
     }
@@ -2906,6 +3003,44 @@ impl GpuDeferred {
         }
         pixel
     }
+}
+
+/// Drains the GL error queue, returning the first error code (0 when clean).
+///
+/// GL errors are sticky until read, so every check must clear the whole queue
+/// or a later check would report an older failure.
+unsafe fn take_gl_error() -> u32 {
+    let mut first = 0;
+    loop {
+        let error = gl::glGetError();
+        if error == 0 {
+            return first;
+        }
+        if first == 0 {
+            first = error;
+        }
+    }
+}
+
+/// Name of a GL error code, for actionable diagnostics.
+fn gl_error_name(error: u32) -> &'static str {
+    match error {
+        0 => "GL_NO_ERROR",
+        0x0500 => "GL_INVALID_ENUM",
+        0x0501 => "GL_INVALID_VALUE",
+        0x0502 => "GL_INVALID_OPERATION",
+        0x0503 => "GL_STACK_OVERFLOW",
+        0x0504 => "GL_STACK_UNDERFLOW",
+        0x0505 => "GL_OUT_OF_MEMORY",
+        0x0506 => "GL_INVALID_FRAMEBUFFER_OPERATION",
+        _ => "unknown GL error",
+    }
+}
+
+/// Whether the default framebuffer can receive the forward-overlay depth
+/// blit. A window created without a depth buffer silently discards it.
+fn can_blit_depth(depth_bits: i32) -> bool {
+    depth_bits > 0
 }
 
 /// Whether per-stage GPU timing is requested (cached once per process).
@@ -3230,6 +3365,7 @@ pub fn ao_tap_contribution(
 struct GlResources {
     textures: Vec<u32>,
     framebuffers: Vec<u32>,
+    vertex_arrays: Vec<u32>,
 }
 
 impl GlResources {
@@ -3237,12 +3373,20 @@ impl GlResources {
         Self {
             textures: Vec::new(),
             framebuffers: Vec::new(),
+            vertex_arrays: Vec::new(),
         }
     }
 
     fn texture(&mut self, texture: u32) -> u32 {
         self.textures.push(texture);
         texture
+    }
+
+    fn vertex_array(&mut self, array: u32) -> u32 {
+        if array != 0 {
+            self.vertex_arrays.push(array);
+        }
+        array
     }
 
     fn framebuffer(&mut self, framebuffer: u32) -> u32 {
@@ -3253,12 +3397,14 @@ impl GlResources {
     fn disarm(&mut self) {
         self.textures.clear();
         self.framebuffers.clear();
+        self.vertex_arrays.clear();
     }
 }
 
 impl Drop for GlResources {
     fn drop(&mut self) {
-        if self.textures.is_empty() && self.framebuffers.is_empty() {
+        if self.textures.is_empty() && self.framebuffers.is_empty() && self.vertex_arrays.is_empty()
+        {
             return;
         }
         unsafe {
@@ -3269,6 +3415,9 @@ impl Drop for GlResources {
             }
             for texture in &self.textures {
                 gl::glDeleteTextures(1, texture);
+            }
+            for array in &self.vertex_arrays {
+                gl::glDeleteVertexArrays(1, array);
             }
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
@@ -4612,6 +4761,173 @@ mod tests {
         assert_eq!(flat.detail_scale, Vec2::ONE);
         assert_eq!(flat.wrinkle_strength, 1.0);
     }
+
+    #[test]
+    fn restore_guard_puts_state_back_on_drop_and_unwind() {
+        use std::cell::Cell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let state = Cell::new(true);
+        {
+            let _guard = RestoreGuard::new(|| state.set(true));
+            state.set(false);
+        }
+        assert!(state.get(), "drop must restore the captured state");
+
+        let state = Cell::new(false);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = RestoreGuard::new(|| state.set(false));
+            state.set(true);
+            panic!("simulated pass failure");
+        }));
+        assert!(result.is_err());
+        assert!(!state.get(), "unwind must restore the captured state");
+    }
+
+    #[test]
+    fn cull_state_is_restored_after_nested_passes() {
+        use std::cell::Cell;
+
+        // The caller had culling enabled; the shadow and geometry passes both
+        // disable it, and only the outermost guard may restore it.
+        let enabled = Cell::new(true);
+        {
+            let saved = enabled.get();
+            let _outer = RestoreGuard::new(|| enabled.set(saved));
+            enabled.set(false);
+            {
+                let saved = enabled.get();
+                let _inner = RestoreGuard::new(|| enabled.set(saved));
+                enabled.set(false);
+            }
+            assert!(!enabled.get(), "the inner pass restores the outer pass state");
+        }
+        assert!(enabled.get(), "the caller's culling state is restored");
+
+        // A caller that had culling off must not suddenly get it enabled.
+        let enabled = Cell::new(false);
+        {
+            let saved = enabled.get();
+            let _outer = RestoreGuard::new(|| enabled.set(saved));
+            enabled.set(false);
+        }
+        assert!(!enabled.get());
+    }
+
+    #[test]
+    fn readback_restores_the_callers_bindings() {
+        use std::cell::Cell;
+
+        // Stand-in for the read framebuffer / read buffer pair: a readback
+        // must put back exactly what the caller had, not the default state.
+        let framebuffer = Cell::new(7u32);
+        let read_buffer = Cell::new(gl::GL_BACK);
+        {
+            let saved = (framebuffer.get(), read_buffer.get());
+            let _restore = RestoreGuard::new(|| {
+                framebuffer.set(saved.0);
+                read_buffer.set(saved.1);
+            });
+            // What a readback helper does to the state.
+            framebuffer.set(42);
+            read_buffer.set(GL_COLOR_ATTACHMENT0);
+        }
+        assert_eq!(framebuffer.get(), 7);
+        assert_eq!(read_buffer.get(), gl::GL_BACK);
+    }
+
+    #[test]
+    fn gl_error_names_are_distinct_and_known() {
+        let codes = [0x0500, 0x0501, 0x0502, 0x0503, 0x0504, 0x0505, 0x0506];
+        let names: Vec<&str> = codes.iter().map(|code| gl_error_name(*code)).collect();
+        for name in &names {
+            assert_ne!(*name, "unknown GL error", "unmapped GL error code");
+        }
+        for (index, name) in names.iter().enumerate() {
+            assert!(
+                !names[..index].contains(name),
+                "two GL error codes share the name {name}"
+            );
+        }
+        assert_eq!(gl_error_name(0), "GL_NO_ERROR");
+        assert_eq!(gl_error_name(0xDEAD), "unknown GL error");
+    }
+
+    #[test]
+    fn depth_blit_requires_a_depth_buffer() {
+        assert!(!can_blit_depth(0));
+        assert!(!can_blit_depth(-1));
+        assert!(can_blit_depth(16));
+        assert!(can_blit_depth(24));
+    }
+
+    #[test]
+    fn only_a_real_vertex_array_is_owned() {
+        // A driver without glGenVertexArrays leaves the id at 0; that must not
+        // be registered for deletion (and deleting 0 is meaningless).
+        let mut resources = GlResources::new();
+        assert_eq!(resources.vertex_array(0), 0);
+        assert!(resources.vertex_arrays.is_empty());
+        assert_eq!(resources.vertex_array(9), 9);
+        assert_eq!(resources.vertex_arrays, vec![9]);
+        // Disarm before drop: the test has no GL context to delete in.
+        resources.disarm();
+        assert!(resources.vertex_arrays.is_empty());
+    }
+
+    /// The GPU cascade upload and the software cascade fit consume the same
+    /// configuration, so for identical settings every cascade matrix and split
+    /// must agree. The benchmark parity harness only covers the single-map
+    /// path (CSM-4); this is the multi-cascade parity check that needs no GL
+    /// context.
+    #[test]
+    fn gpu_and_software_fit_the_same_multi_cascade_scheme() {
+        use crate::camera::{Camera, Viewport};
+        use crate::deferred::DeferredFrame;
+        use crate::pass::ShadowPass;
+        use crate::shadow_map::CascadeConfig;
+
+        let mut camera = Camera::new_perspective(
+            Vec3::new(4.0, 6.0, 18.0),
+            55f32.to_radians(),
+            0.1,
+            150.0,
+        );
+        camera.set_viewport(Viewport::new(0, 0, 1280, 720));
+        camera.update();
+        let light_direction = Vec3::new(-0.35, -1.0, -0.25).normalize();
+        let config = CascadeConfig {
+            cascade_count: 4,
+            shadow_map_size: 1024,
+            ..Default::default()
+        };
+
+        // GPU side: what ShadowPass::execute fits and GpuCascade uploads.
+        let mut pass = ShadowPass::new(config.shadow_map_size, config.cascade_count);
+        pass.set_camera_range(camera.near, camera.far);
+        pass.update_from_camera(&camera, light_direction);
+        let gpu_cascades = GpuCascade::from_shadow_pass(&pass);
+
+        // Software side: the same configuration through DeferredFrame's fit.
+        let frame = DeferredFrame::new(320, 180, config.shadow_map_size);
+        frame.set_cascade_config(config);
+        let software = frame.update_cascades(&camera, light_direction);
+
+        assert_eq!(gpu_cascades.len(), software.len());
+        assert!(gpu_cascades.len() >= 2, "a real multi-cascade scheme");
+        for (index, (gpu, cpu)) in gpu_cascades.iter().zip(&software).enumerate() {
+            assert_eq!(gpu.split_far, cpu.split_far, "cascade {index} split");
+            assert_eq!(gpu.shadow_map_size, config.shadow_map_size);
+            for (gpu_value, cpu_value) in
+                gpu.view_projection.m.iter().zip(cpu.view_projection.m.iter())
+            {
+                assert!(
+                    (gpu_value - cpu_value).abs() <= 1.0e-5,
+                    "cascade {index} matrix differs: {gpu_value} vs {cpu_value}"
+                );
+            }
+        }
+    }
 }
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
@@ -4691,6 +5007,9 @@ impl Drop for GpuDeferred {
                 self.ldr_framebuffer,
             ] {
                 gl::glDeleteFramebuffers(1, &framebuffer);
+            }
+            if self.vertex_array != 0 {
+                gl::glDeleteVertexArrays(1, &self.vertex_array);
             }
             // The cascade array is allocated lazily, so it may be absent.
             let cascades = self.cascade_targets.replace(CascadeTargets::default());
@@ -4946,6 +5265,57 @@ unsafe fn delete_cascade_targets(targets: &CascadeTargets) {
 unsafe fn bind_unit(unit: u32, texture: u32) {
     gl::glActiveTexture(GL_TEXTURE0 + unit);
     gl::glBindTexture(gl::GL_TEXTURE_2D, texture);
+}
+
+/// Runs `read` with `framebuffer` bound as the read target and restores the
+/// caller's read framebuffer and read buffer afterwards (qa-render-parity 2.3).
+unsafe fn with_read_framebuffer<R>(framebuffer: u32, read: impl FnOnce() -> R) -> R {
+    let mut previous_framebuffer = 0;
+    let mut previous_buffer = 0;
+    gl::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &mut previous_framebuffer);
+    gl::glGetIntegerv(GL_READ_BUFFER, &mut previous_buffer);
+    gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    let _restore = RestoreGuard::new(move || {
+        gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_framebuffer as u32);
+        gl::glReadBuffer(previous_buffer as u32);
+    });
+    read()
+}
+
+/// Runs `read` against a scratch depth-only framebuffer holding `attachment`
+/// of `texture`, then deletes it and restores the caller's bindings. Returns
+/// `None` when the scratch framebuffer cannot be made complete.
+unsafe fn with_depth_readback<R>(
+    texture: u32,
+    attachment: u32,
+    read: impl FnOnce() -> R,
+) -> Option<R> {
+    let mut framebuffer = 0u32;
+    gl::glGenFramebuffers(1, &mut framebuffer);
+    if framebuffer == 0 {
+        return None;
+    }
+    let mut previous_read = 0;
+    let mut previous_draw = 0;
+    let mut previous_buffer = 0;
+    gl::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &mut previous_read);
+    gl::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &mut previous_draw);
+    gl::glGetIntegerv(GL_READ_BUFFER, &mut previous_buffer);
+    gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    // Depth-only: the default draw buffer names a colour attachment that does
+    // not exist, which would leave the framebuffer incomplete.
+    gl::glDrawBuffers(1, [GL_NONE].as_ptr());
+    gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, attachment, texture, 0);
+    let result = if gl::glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE {
+        Some(read())
+    } else {
+        None
+    };
+    gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read as u32);
+    gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw as u32);
+    gl::glReadBuffer(previous_buffer as u32);
+    gl::glDeleteFramebuffers(1, &framebuffer);
+    result
 }
 
 /// Binds a 2D texture array to `unit`; `sampler2DArray` reads this target.
