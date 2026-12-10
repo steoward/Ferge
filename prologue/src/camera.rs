@@ -52,7 +52,8 @@ pub enum CameraMode {
 const SHAKE_TRANSLATION: f32 = 0.16;
 /// Peak rotational shake at full trauma, in radians.
 const SHAKE_ROTATION: f32 = 0.030;
-/// Shake clock wraps here so long sessions keep float precision.
+/// Shake clock wraps here. The noise is periodic over the wrap, so there is no
+/// seam, and the value stays small enough to keep float precision.
 const SHAKE_TIME_WRAP: f32 = 1024.0;
 /// Default linear trauma decay, trauma units per second.
 const SHAKE_DECAY: f32 = 1.6;
@@ -62,7 +63,7 @@ const SHAKE_DECAY: f32 = 1.6;
 /// The translation moves the whole eye (and therefore the look point with it);
 /// the yaw/pitch rotate the look direction around the eye. Both scale with
 /// `trauma²` and are recomputed from a hash-based value noise, so replaying the
-/// same timesteps always produces the same shake.
+/// same timesteps *and the same trauma events* always produces the same shake.
 #[derive(Clone, Copy, Debug)]
 pub struct ShakeOffset {
     /// World-space translation applied to both the eye and the look point.
@@ -100,6 +101,10 @@ pub struct FovKick {
     /// Maximum speed widening, in degrees.
     pub max_speed_kick: f32,
     /// Degrees narrowed at full aim.
+    ///
+    /// [`CameraMode::Aim`] derives its base FOV as `48° + aim_narrow` in
+    /// [`CameraRig::set_mode`], so the steady-state aim FOV stays 48° when this
+    /// is tuned.
     pub aim_narrow: f32,
     /// Hard floor for the final FOV.
     pub min_fov: f32,
@@ -167,8 +172,12 @@ impl FovKick {
     }
 
     fn limits(&self) -> (f32, f32) {
-        let lo = if self.min_fov.is_finite() { self.min_fov } else { 30.0 };
-        let hi = if self.max_fov.is_finite() { self.max_fov } else { 100.0 };
+        // Keep the envelope projectable even for hostile configs: 0° collapses
+        // the frustum and ≥180° flips or diverges the projection matrix.
+        const MIN: f32 = 1.0;
+        const MAX: f32 = 179.0;
+        let lo = if self.min_fov.is_finite() { self.min_fov } else { 30.0 }.clamp(MIN, MAX);
+        let hi = if self.max_fov.is_finite() { self.max_fov } else { 100.0 }.clamp(MIN, MAX);
         if lo <= hi {
             (lo, hi)
         } else {
@@ -180,6 +189,9 @@ impl FovKick {
 // ---------------------------------------------------------------------------
 // Look-at blending
 // ---------------------------------------------------------------------------
+
+/// Default easing rate of the look-at weight, per second.
+const LOOK_AT_RATE: f32 = 8.0;
 
 /// Smooth aim-at-a-point modifier.
 ///
@@ -209,7 +221,7 @@ impl Default for LookAtBlend {
             target: Vec3::ZERO,
             weight: 0.0,
             target_weight: 0.0,
-            rate: 8.0,
+            rate: LOOK_AT_RATE,
             enabled: false,
         }
     }
@@ -219,15 +231,22 @@ impl LookAtBlend {
     /// Rotates `look` (seen from `pos`) toward [`Self::target`] by the current
     /// weight, keeping the original look distance.
     ///
-    /// Hostile inputs (non-finite target/pose, target on top of the eye, target
-    /// exactly behind) leave `look` untouched instead of producing NaN.
+    /// Only applies while [`Self::enabled`]. Hostile inputs (non-finite
+    /// target/pose, target on top of the eye) leave `look` untouched instead of
+    /// producing NaN, and the result is kept away from straight up/down so the
+    /// renderer's look-at basis cannot collapse.
     pub fn blend(&self, pos: Vec3, look: Vec3) -> Vec3 {
         let weight = if self.weight.is_finite() {
             self.weight.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        if weight <= 0.0 || !vec_finite(self.target) || !vec_finite(pos) || !vec_finite(look) {
+        if !self.enabled
+            || weight <= 0.0
+            || !vec_finite(self.target)
+            || !vec_finite(pos)
+            || !vec_finite(look)
+        {
             return look;
         }
         let offset = look - pos;
@@ -248,17 +267,30 @@ impl LookAtBlend {
         }
         let step = (angle * weight).clamp(0.0, angle);
         let axis = from.cross(to);
-        let rotated = if axis.length_squared() <= 1e-12 {
-            // Target is exactly behind the eye: any perpendicular axis is valid,
-            // but refusing to spin is the deterministic choice.
-            from
+        let axis = if axis.length_squared() > 1e-12 {
+            axis.normalize()
         } else {
-            rotate_axis(from, axis.normalize(), step)
+            // Antipode: every perpendicular axis is equally valid, so pick one
+            // deterministically instead of refusing to rotate.
+            let hint = if from.cross(Vec3::UP).length_squared() > 1e-8 {
+                from.cross(Vec3::UP)
+            } else {
+                from.cross(Vec3::RIGHT)
+            };
+            if hint.length_squared() > 1e-8 {
+                hint.normalize()
+            } else {
+                Vec3::RIGHT
+            }
         };
+        let rotated = safe_view_dir(rotate_axis(from, axis, step), from);
         pos + rotated * len
     }
 
     /// Eases the applied weight toward the requested weight.
+    ///
+    /// A non-finite [`rate`](Self::rate) falls back to the default instead of
+    /// freezing the weight.
     pub fn tick(&mut self, dt: f32) {
         let dt = sanitize_dt(dt);
         let goal = if self.enabled && self.target_weight.is_finite() {
@@ -266,7 +298,11 @@ impl LookAtBlend {
         } else {
             0.0
         };
-        let rate = if self.rate.is_finite() { self.rate.max(0.0) } else { 0.0 };
+        let rate = if self.rate.is_finite() {
+            self.rate.max(0.0)
+        } else {
+            LOOK_AT_RATE
+        };
         let k = (1.0 - (-rate * dt).exp()).clamp(0.0, 1.0);
         if !self.weight.is_finite() {
             self.weight = 0.0;
@@ -328,8 +364,16 @@ pub struct CameraRail {
     /// Total seconds played, never wrapped (drives the fade-in across loops).
     pub played: f32,
     /// Restart after the path ends instead of returning to gameplay.
+    ///
+    /// Looping cross-fades into the first key over the last
+    /// [`blend_out`](Self::blend_out) seconds of each pass, so authored paths
+    /// do not have to be closed loops (though a closed loop keeps velocity).
     pub looped: bool,
     /// Easing applied to normalized progress.
+    ///
+    /// This is composed on top of [`CameraPath::sample`], which already
+    /// smoothsteps between keys: `Ease::Linear` still decelerates into every
+    /// key, and `Ease::Smooth` compounds two smoothsteps.
     pub ease: Ease,
     /// Seconds spent fading in from the gameplay camera.
     pub blend_in: f32,
@@ -440,6 +484,82 @@ impl CameraRig {
         trauma * trauma
     }
 
+    /// Clears transient camera effects so a checkpoint restart cannot leak a
+    /// cinematic, look-at or shake into the new spawn.
+    ///
+    /// Call this from the restart path in addition to [`CameraMode`] changes.
+    pub fn reset_effects(&mut self) {
+        self.shake = 0.0;
+        self.shake_time = 0.0;
+        self.shake_offset = ShakeOffset::default();
+        self.look_at = LookAtBlend::default();
+        self.rail = None;
+        self.cut_pos = Vec3::ZERO;
+        self.cut_look = Vec3::ZERO;
+        self.fov = self.fov_kick.clamp(self.target_fov);
+    }
+
+    /// Restores non-finite pose/effect fields to safe defaults.
+    ///
+    /// One hostile frame must not brick the camera forever: `lerp` from a NaN
+    /// never recovers on its own, so every update repairs the pose first.
+    fn repair_pose(&mut self) {
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
+        if !self.pitch.is_finite() {
+            self.pitch = -0.12;
+        }
+        if !self.distance.is_finite() {
+            self.distance = 4.2;
+        }
+        if !self.target_distance.is_finite() {
+            self.target_distance = 4.2;
+        }
+        if !self.fov.is_finite() {
+            self.fov = 62.0;
+        }
+        if !self.target_fov.is_finite() {
+            self.target_fov = 62.0;
+        }
+        if !vec_finite(self.pos) {
+            self.pos = Vec3::new(0.0, 2.4, -4.0);
+        }
+        if !vec_finite(self.look) {
+            self.look = Vec3::new(0.0, 1.4, 4.0);
+        }
+        if !vec_finite(self.pivot) {
+            self.pivot = Vec3::new(0.0, 1.4, 6.0);
+        }
+        if !self.shake.is_finite() {
+            self.shake = 0.0;
+        }
+        if !self.shake_time.is_finite() {
+            self.shake_time = 0.0;
+        }
+        if !self.shake_decay.is_finite() {
+            self.shake_decay = SHAKE_DECAY;
+        }
+        if !vec_finite(self.shake_offset.translation) {
+            self.shake_offset.translation = Vec3::ZERO;
+        }
+        if !self.shake_offset.yaw.is_finite() {
+            self.shake_offset.yaw = 0.0;
+        }
+        if !self.shake_offset.pitch.is_finite() {
+            self.shake_offset.pitch = 0.0;
+        }
+        if !self.look_at.weight.is_finite() {
+            self.look_at.weight = 0.0;
+        }
+        if !self.look_at.target_weight.is_finite() {
+            self.look_at.target_weight = 0.0;
+        }
+        if !self.look_at.rate.is_finite() {
+            self.look_at.rate = LOOK_AT_RATE;
+        }
+    }
+
     /// Requests a look-at blend toward `target` with `weight` in `0..=1`.
     ///
     /// A non-finite target is stored but never applied, and disables the blend.
@@ -495,10 +615,13 @@ impl CameraRig {
     /// [`CameraRig::view`] blends over the gameplay camera.
     ///
     /// Returns `true` while the rail is still active. `path` usually comes from
-    /// [`Level::camera_path`]; an empty path just ends the rail. Hostile input
-    /// (NaN timestep, zero-length path, non-finite keys) never poisons the
-    /// camera.
+    /// [`Level::camera_path`]. Malformed paths (empty, non-finite keys,
+    /// non-increasing timestamps) or a path whose name does not match
+    /// [`CameraRail::path_name`] end the rail explicitly instead of freezing or
+    /// vanishing it. Hostile input (NaN timestep, zero-length path) never
+    /// poisons the camera.
     pub fn update_rail(&mut self, dt: f32, path: &CameraPath) -> bool {
+        self.repair_pose();
         let dt = sanitize_dt(dt);
         let Some(rail) = self.rail.as_mut() else {
             return false;
@@ -506,17 +629,28 @@ impl CameraRig {
         if !rail.active {
             return false;
         }
+        // A rail is bound to the path it was started for; a swapped path would
+        // silently reinterpret the timeline.
+        if !rail.path_name.is_empty() && !path.name.is_empty() && rail.path_name != path.name {
+            rail.active = false;
+            rail.weight = 0.0;
+            return false;
+        }
+        // Reject malformed paths instead of freezing on a key or rendering
+        // nothing for the whole playback.
+        if !path_is_valid(path) {
+            rail.active = false;
+            rail.weight = 0.0;
+            return false;
+        }
         let (Some(first), Some(last)) = (path.keys.first(), path.keys.last()) else {
             rail.active = false;
             rail.weight = 0.0;
             return false;
         };
-        let span = if first.t.is_finite() && last.t.is_finite() {
-            (last.t - first.t).max(0.0)
-        } else {
-            0.0
-        };
-        let duration = if rail.duration > 0.0 { rail.duration } else { span };
+        let span = (last.t - first.t).max(0.0);
+        // Cap at the clock limit so an exotic long rail can still reach its end.
+        let duration = (if rail.duration > 0.0 { rail.duration } else { span }).min(RAIL_MAX_TIME);
 
         if !rail.elapsed.is_finite() {
             rail.elapsed = 0.0;
@@ -528,7 +662,7 @@ impl CameraRig {
         rail.played = (rail.played + dt).min(RAIL_MAX_TIME);
 
         let mut sample_t = first.t;
-        let mut weight = 1.0_f32;
+        let mut weight;
         if duration > 0.0 {
             if rail.looped {
                 rail.elapsed = rail.elapsed.rem_euclid(duration);
@@ -538,8 +672,17 @@ impl CameraRig {
             let u = (rail.elapsed / duration).clamp(0.0, 1.0);
             sample_t = first.t + span * rail.ease.apply(u);
 
-            let blend_in = rail.blend_in.max(0.0).min(duration);
-            let blend_out = rail.blend_out.max(0.0).min((duration - blend_in).max(0.0));
+            // Fit the blend windows into the duration, preserving their ratio
+            // and leaving at least 20% of the rail at full weight, so even
+            // short rails actually arrive before fading out.
+            let mut blend_in = rail.blend_in.max(0.0);
+            let mut blend_out = rail.blend_out.max(0.0);
+            let total = blend_in + blend_out;
+            if total.is_finite() && total > duration * 0.8 {
+                let scale = duration * 0.8 / total;
+                blend_in *= scale;
+                blend_out *= scale;
+            }
             let fade_in = if blend_in > 1e-4 {
                 (rail.played / blend_in).clamp(0.0, 1.0)
             } else {
@@ -558,13 +701,34 @@ impl CameraRig {
                 weight = 0.0;
             }
         } else {
-            // Degenerate path (single key or identical timestamps): hold it once.
+            // Zero-span path (single key or identical timestamps) with no
+            // explicit duration: finish on arrival instead of leaving a
+            // full-weight pose stuck in view().
             rail.active = false;
+            weight = 0.0;
         }
+
+        // Loop seam: cross-fade into the first key over the last `blend_out`
+        // seconds of each pass so looping never teleports across the level.
+        let mut pose = path.sample(sample_t);
+        if rail.looped && duration > 0.0 && weight > 0.0 {
+            let seam = (rail.blend_out.max(0.0) / duration).clamp(0.0, 0.25);
+            let progress = rail.elapsed / duration;
+            if seam > 1e-4 && progress > 1.0 - seam {
+                if let (Some(a), Some(start)) = (pose, path.sample(first.t)) {
+                    let w = smoothstep((progress - (1.0 - seam)) / seam);
+                    pose = Some((
+                        a.0.lerp(&start.0, w),
+                        a.1.lerp(&start.1, w),
+                        a.2 + (start.2 - a.2) * w,
+                    ));
+                }
+            }
+        }
+
         rail.weight = weight;
         let active = rail.active;
-
-        let Some((rail_pos, rail_look, rail_fov)) = path.sample(sample_t) else {
+        let Some((rail_pos, rail_look, rail_fov)) = pose else {
             return active;
         };
         if weight <= 0.0 || !vec_finite(rail_pos) || !vec_finite(rail_look) || !rail_fov.is_finite() {
@@ -583,12 +747,25 @@ impl CameraRig {
     }
 
     /// Applies raw mouse look.
+    ///
+    /// Non-finite deltas are ignored, and a yaw/pitch that was already
+    /// poisoned is repaired instead of staying NaN forever.
     pub fn apply_look(&mut self, dyaw: f32, dpitch: f32) {
         if self.mode == CameraMode::Cutscene {
             return;
         }
-        self.yaw = (self.yaw + dyaw).rem_euclid(std::f32::consts::TAU);
-        self.pitch = (self.pitch + dpitch).clamp(-1.15, 0.85);
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
+        if !self.pitch.is_finite() {
+            self.pitch = -0.12;
+        }
+        if dyaw.is_finite() {
+            self.yaw = (self.yaw + dyaw).rem_euclid(std::f32::consts::TAU);
+        }
+        if dpitch.is_finite() {
+            self.pitch = (self.pitch + dpitch).clamp(-1.15, 0.85);
+        }
     }
 
     pub fn set_mode(&mut self, mode: CameraMode) {
@@ -599,8 +776,14 @@ impl CameraRig {
         match mode {
             CameraMode::Aim => {
                 self.target_distance = 1.9;
-                // Neutral aim base; FovKick.aim_narrow brings it down to 48°.
-                self.target_fov = 56.0;
+                // Keep the steady-state aim FOV at 48° whatever the kick
+                // tuning is: FovKick subtracts `aim_narrow` from this base.
+                let narrow = if self.fov_kick.aim_narrow.is_finite() {
+                    self.fov_kick.aim_narrow.max(0.0)
+                } else {
+                    8.0
+                };
+                self.target_fov = 48.0 + narrow;
             }
             CameraMode::ThirdPerson => {
                 self.target_distance = 4.2;
@@ -618,15 +801,22 @@ impl CameraRig {
     }
 
     /// Per-frame update for a ground subject at `feet` with `yaw` facing.
+    ///
+    /// Non-finite subject data is ignored component-wise (the last pose is
+    /// kept) and a previously poisoned pose is repaired first.
     pub fn update_follow(&mut self, dt: f32, level: &Level, feet: Vec3, subject_yaw: f32, speed: f32) {
+        self.repair_pose();
         let dt = sanitize_dt(dt);
+        let speed = if speed.is_finite() { speed } else { 0.0 };
         // Pivot follows the chest with a slight lag.
-        let target_pivot = feet + Vec3::new(0.0, 1.42, 0.0);
-        let k = (1.0 - (-14.0 * dt).exp()).clamp(0.0, 1.0);
-        self.pivot = self.pivot.lerp(&target_pivot, k);
+        if vec_finite(feet) {
+            let target_pivot = feet + Vec3::new(0.0, 1.42, 0.0);
+            let k = (1.0 - (-14.0 * dt).exp()).clamp(0.0, 1.0);
+            self.pivot = self.pivot.lerp(&target_pivot, k);
+        }
 
         // When aiming, bias the yaw toward the movement facing.
-        if self.mode == CameraMode::Aim {
+        if self.mode == CameraMode::Aim && subject_yaw.is_finite() {
             let d = wrap_angle(subject_yaw - self.yaw);
             self.yaw += d * (1.0 - (-9.0 * dt).exp()).clamp(0.0, 1.0);
         }
@@ -660,7 +850,7 @@ impl CameraRig {
             0.0
         };
         self.pos += toward * follow.clamp(0.0, 1.0);
-        if self.pos.y < feet.y + 0.35 {
+        if vec_finite(feet) && self.pos.y < feet.y + 0.35 {
             self.pos.y = feet.y + 0.35;
         }
 
@@ -672,17 +862,25 @@ impl CameraRig {
     }
 
     /// Vehicle chase: lags behind the car heading, widens with speed.
+    ///
+    /// Non-finite car data is ignored component-wise and a poisoned pose is
+    /// repaired first.
     pub fn update_vehicle(&mut self, dt: f32, level: &Level, car_pos: Vec3, car_yaw: f32, speed: f32) {
+        self.repair_pose();
         let dt = sanitize_dt(dt);
-        let target_pivot = car_pos + Vec3::new(0.0, 1.35, 0.0);
-        let k = (1.0 - (-9.0 * dt).exp()).clamp(0.0, 1.0);
-        self.pivot = self.pivot.lerp(&target_pivot, k);
+        let speed = if speed.is_finite() { speed } else { 0.0 };
+        if vec_finite(car_pos) {
+            let target_pivot = car_pos + Vec3::new(0.0, 1.35, 0.0);
+            let k = (1.0 - (-9.0 * dt).exp()).clamp(0.0, 1.0);
+            self.pivot = self.pivot.lerp(&target_pivot, k);
+        }
 
         // Blend the rig yaw toward the car heading while driving.
-        let target_yaw = car_yaw;
-        let d = wrap_angle(target_yaw - self.yaw);
-        let follow = if speed.abs() > 3.0 { 1.0 - (-3.2 * dt).exp() } else { 1.0 - (-1.2 * dt).exp() };
-        self.yaw += d * follow.clamp(0.0, 1.0);
+        if car_yaw.is_finite() {
+            let d = wrap_angle(car_yaw - self.yaw);
+            let follow = if speed.abs() > 3.0 { 1.0 - (-3.2 * dt).exp() } else { 1.0 - (-1.2 * dt).exp() };
+            self.yaw += d * follow.clamp(0.0, 1.0);
+        }
 
         let want = 6.4 + (speed.abs() * 0.075).min(2.4);
         self.distance += (want - self.distance) * (1.0 - (-5.0 * dt).exp()).clamp(0.0, 1.0);
@@ -711,7 +909,11 @@ impl CameraRig {
     }
 
     /// Scripted camera: position/look driven externally.
+    ///
+    /// Non-finite components are ignored and a previously poisoned pose is
+    /// repaired first, so one hostile frame cannot brick the rig.
     pub fn update_cutscene(&mut self, dt: f32, pos: Vec3, look: Vec3, fov: f32) {
+        self.repair_pose();
         let dt = sanitize_dt(dt);
         let k = (1.0 - (-22.0 * dt).exp()).clamp(0.0, 1.0);
         if vec_finite(pos) {
@@ -758,29 +960,49 @@ impl CameraRig {
         }
         let t = self.shake_time;
         let amp = self.shake * self.shake;
+        // Each channel is periodic over the clock wrap, so the wrap is seamless.
+        let noise = |freq: f32, seed: u32| {
+            shake_noise(t * freq, seed, (SHAKE_TIME_WRAP * freq) as i32)
+        };
         self.shake_offset = ShakeOffset {
             translation: Vec3::new(
-                shake_noise(t * 47.0, 1),
-                shake_noise(t * 61.0, 2) * 0.8,
-                shake_noise(t * 53.0, 3),
+                noise(47.0, 1),
+                noise(61.0, 2) * 0.8,
+                noise(53.0, 3),
             ) * (SHAKE_TRANSLATION * amp),
-            yaw: shake_noise(t * 31.0, 4) * SHAKE_ROTATION * amp,
-            pitch: shake_noise(t * 37.0, 5) * SHAKE_ROTATION * amp * 0.7,
+            yaw: noise(31.0, 4) * SHAKE_ROTATION * amp,
+            pitch: noise(37.0, 5) * SHAKE_ROTATION * amp * 0.7,
         };
     }
 
+    /// Composes the final view: rail override, look-at and trauma shake on top
+    /// of the rig pose.
+    ///
+    /// This is the sanitisation boundary: non-finite pose/offset state falls
+    /// back to safe values, and the look direction is kept finite, non-zero and
+    /// away from straight up/down so the renderer's look-at basis cannot
+    /// collapse. Shake translation is applied after the rig's obstacle clamp
+    /// (known cosmetic limit: near a wall the shaken eye can sit slightly
+    /// inside geometry).
     pub fn view(&self) -> CameraView {
-        // Layer 3: cinematic rail override.
-        let mut pos = self.pos;
-        let mut look = self.look;
-        let mut fov = self.fov;
+        let defaults = CameraRig::default();
+        let mut pos = if vec_finite(self.pos) { self.pos } else { defaults.pos };
+        let mut look = if vec_finite(self.look) {
+            self.look
+        } else {
+            pos + (defaults.look - defaults.pos)
+        };
+        let mut fov = self.fov_kick.clamp(self.fov);
+
+        // Layer 3: cinematic rail override, only while it is actually playing.
         if let Some(rail) = &self.rail {
             let weight = if rail.weight.is_finite() {
                 rail.weight.clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            if weight > 0.0
+            if rail.active
+                && weight > 0.0
                 && vec_finite(rail.sample_pos)
                 && vec_finite(rail.sample_look)
                 && rail.sample_fov.is_finite()
@@ -790,15 +1012,32 @@ impl CameraRig {
                 fov += (rail.sample_fov - fov) * weight;
             }
         }
+        if !vec_finite(pos) || !vec_finite(look) {
+            pos = defaults.pos;
+            look = defaults.look;
+        }
+
         // Layer 4: look-at rotates the current look direction.
         let aimed = self.look_at.blend(pos, look);
         // Layer 5: trauma shake translates the eye and rotates the look.
-        let eye = pos + self.shake_offset.translation;
-        let shaken = self.shaken_look(pos, aimed) + self.shake_offset.translation;
+        let translation = if vec_finite(self.shake_offset.translation) {
+            self.shake_offset.translation
+        } else {
+            Vec3::ZERO
+        };
+        let eye = pos + translation;
+        let shaken = self.shaken_look(pos, aimed) + translation;
+
+        // Final guard: a zero-length or polar look direction would collapse
+        // the renderer's look-at basis.
+        let offset = shaken - eye;
+        let len = offset.length();
+        let dir = safe_view_dir(offset, look - pos);
+        let len = if len.is_finite() && len > 1e-4 { len } else { 12.0 };
         CameraView {
             pos: eye,
-            look: shaken,
-            fov_deg: fov,
+            look: eye + dir * len,
+            fov_deg: self.fov_kick.clamp(fov),
         }
     }
 
@@ -881,16 +1120,72 @@ fn vec_finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
+/// Keeps a view direction usable by the renderer: finite, non-zero and at
+/// least ~5° away from straight up/down so `Mat4::look_at` cannot collapse.
+fn safe_view_dir(dir: Vec3, fallback: Vec3) -> Vec3 {
+    let fallback = if vec_finite(fallback) && fallback.length() > 1e-4 {
+        fallback.normalize()
+    } else {
+        Vec3::FORWARD
+    };
+    if !vec_finite(dir) {
+        return fallback;
+    }
+    let len = dir.length();
+    if len <= 1e-4 {
+        return fallback;
+    }
+    let mut d = dir / len;
+    // cos(5°): stay off the poles where `up × forward` degenerates.
+    const MAX_Y: f32 = 0.996;
+    if d.y.abs() > MAX_Y {
+        let y = MAX_Y.copysign(d.y);
+        let mut horizontal = Vec3::new(d.x, 0.0, d.z);
+        if horizontal.length() <= 1e-4 {
+            horizontal = Vec3::new(fallback.x, 0.0, fallback.z);
+        }
+        if horizontal.length() <= 1e-4 {
+            horizontal = Vec3::FORWARD;
+        }
+        let h = horizontal.normalize();
+        let scale = (1.0 - y * y).sqrt();
+        d = Vec3::new(h.x * scale, y, h.z * scale);
+    }
+    d
+}
+
+/// A path a rail can play: non-empty, finite keys with strictly increasing
+/// timestamps.
+fn path_is_valid(path: &CameraPath) -> bool {
+    if path.keys.is_empty() {
+        return false;
+    }
+    let mut previous = f32::NEG_INFINITY;
+    path.keys.iter().all(|key| {
+        let valid = key.t.is_finite()
+            && key.t > previous
+            && vec_finite(key.pos)
+            && vec_finite(key.look)
+            && key.fov.is_finite();
+        previous = key.t;
+        valid
+    })
+}
+
 /// Deterministic 1-D value noise in `-1..=1`, smoothstep-interpolated.
-fn shake_noise(x: f32, seed: u32) -> f32 {
+///
+/// `period_cells` makes the noise periodic: the hash of a cell index wraps at
+/// that period, so sampling across the shake clock wrap is seamless.
+fn shake_noise(x: f32, seed: u32, period_cells: i32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    let i = x.floor();
-    let f = x - i;
+    let i = x.floor() as i32;
+    let f = x - x.floor();
     let u = f * f * (3.0 - 2.0 * f);
-    let a = hash_unit(i as i32, seed);
-    let b = hash_unit(i as i32 + 1, seed);
+    let period = period_cells.max(1);
+    let a = hash_unit(i.rem_euclid(period), seed);
+    let b = hash_unit((i + 1).rem_euclid(period), seed);
     a + (b - a) * u
 }
 
@@ -1050,6 +1345,37 @@ mod tests {
         assert_finite(&c.view());
     }
 
+    #[test]
+    fn poked_shake_offset_and_base_fields_are_sanitized_in_view() {
+        let mut c = camera();
+        c.shake_offset.translation = Vec3::new(f32::NAN, f32::INFINITY, 1.0);
+        c.shake_offset.yaw = f32::NAN;
+        c.shake_offset.pitch = f32::INFINITY;
+        c.fov = f32::NAN;
+        c.pos = Vec3::new(f32::NAN, 0.0, 0.0);
+        c.look = Vec3::new(f32::NAN, f32::NAN, f32::NAN);
+        let view = c.view();
+        assert_finite(&view);
+        assert!((c.fov_kick.min_fov..=c.fov_kick.max_fov).contains(&view.fov_deg));
+    }
+
+    #[test]
+    fn shake_noise_is_continuous_across_the_clock_wrap() {
+        let mut c = CameraRig::new();
+        c.shake = 1.0;
+        c.shake_decay = 0.0;
+        let just_below = f32::from_bits(SHAKE_TIME_WRAP.to_bits() - 1);
+        c.shake_time = just_below;
+        c.apply_shake(0.0);
+        let before = c.shake_offset;
+        c.shake_time = 0.0;
+        c.apply_shake(0.0);
+        let after = c.shake_offset;
+        assert!((before.translation - after.translation).length() < 1e-3);
+        assert!((before.yaw - after.yaw).abs() < 1e-3);
+        assert!((before.pitch - after.pitch).abs() < 1e-3);
+    }
+
     // -- FOV kick ----------------------------------------------------------
 
     #[test]
@@ -1106,6 +1432,35 @@ mod tests {
         let fov = inverted.apply(62.0, 0.0, 0.0);
         assert!(fov.is_finite());
         assert!((20.0..=120.0).contains(&fov));
+    }
+
+    #[test]
+    fn fov_limits_are_bounded_to_a_projectable_range() {
+        let absurd = FovKick {
+            min_fov: -90.0,
+            max_fov: 270.0,
+            ..FovKick::default()
+        };
+        assert!((absurd.clamp(62.0) - 62.0).abs() < 1e-6);
+        assert!((absurd.clamp(-1000.0) - 1.0).abs() < 1e-6);
+        assert!((absurd.clamp(1000.0) - 179.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn aim_fov_is_pinned_to_48_degrees() {
+        let mut c = CameraRig::new();
+        c.set_mode(CameraMode::Aim);
+        assert!((c.fov_kick.apply(c.target_fov, 0.0, 1.0) - 48.0).abs() < 1e-4);
+        // Tuning the narrowing keeps the steady aim FOV fixed.
+        c.fov_kick.aim_narrow = 14.0;
+        c.set_mode(CameraMode::ThirdPerson);
+        c.set_mode(CameraMode::Aim);
+        assert!((c.fov_kick.apply(c.target_fov, 0.0, 1.0) - 48.0).abs() < 1e-4);
+        // Hostile tuning is sanitised.
+        c.fov_kick.aim_narrow = f32::NAN;
+        c.set_mode(CameraMode::ThirdPerson);
+        c.set_mode(CameraMode::Aim);
+        assert!(c.target_fov.is_finite());
     }
 
     // -- Cinematic rail ----------------------------------------------------
@@ -1196,7 +1551,7 @@ mod tests {
             50.0,
         )]);
         let mut c = camera();
-        c.play_rail("hold", 0.0, false, Ease::Smooth);
+        c.play_rail("test", 0.0, false, Ease::Smooth);
         c.update_rail(f32::MAX, &p);
         assert_finite(&c.view());
 
@@ -1227,9 +1582,93 @@ mod tests {
             ),
         ]);
         let mut c = camera();
-        c.play_rail("nan", 1.0, false, Ease::Linear);
-        c.update_rail(0.25, &p);
+        c.play_rail("test", 1.0, false, Ease::Linear);
+        assert!(!c.update_rail(0.25, &p));
         assert_finite(&c.view());
+    }
+
+    #[test]
+    fn zero_span_rail_does_not_stick() {
+        let p = path(vec![(
+            4.0,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(1.0, 2.0, 4.0),
+            50.0,
+        )]);
+        let mut c = camera();
+        let gameplay = (c.pos, c.look);
+        c.play_rail("test", 0.0, false, Ease::Smooth);
+        assert!(!c.update_rail(0.1, &p));
+        assert_eq!(c.rail.as_ref().unwrap().weight, 0.0);
+        assert!((c.view().pos - gameplay.0).length() < 1e-5);
+        assert!((c.view().look - gameplay.1).length() < 1e-5);
+        // A second update cannot resurrect the stuck pose either.
+        assert!(!c.update_rail(0.1, &p));
+        assert!((c.view().pos - gameplay.0).length() < 1e-5);
+    }
+
+    #[test]
+    fn rail_rejects_nan_and_unsorted_keys() {
+        let mut c = camera();
+        let gameplay = c.pos;
+
+        let nan_t = path(vec![
+            (f32::NAN, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 40.0),
+            (1.0, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 1.0), 40.0),
+        ]);
+        c.play_rail("test", 1.0, false, Ease::Linear);
+        assert!(!c.update_rail(0.1, &nan_t));
+        assert_eq!(c.rail.as_ref().unwrap().weight, 0.0);
+
+        let unsorted = path(vec![
+            (5.0, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 40.0),
+            (1.0, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 1.0), 40.0),
+        ]);
+        c.play_rail("test", 1.0, false, Ease::Linear);
+        assert!(!c.update_rail(0.1, &unsorted));
+
+        assert!((c.view().pos - gameplay).length() < 1e-5);
+    }
+
+    #[test]
+    fn rail_path_name_mismatch_ends_playback() {
+        let mut c = camera();
+        c.play_rail("cold_open", 1.0, false, Ease::Linear);
+        assert!(!c.update_rail(0.1, &two_key_path()));
+        assert!(!c.rail.as_ref().unwrap().active);
+    }
+
+    #[test]
+    fn short_rail_reaches_full_weight() {
+        let p = two_key_path();
+        let mut c = camera();
+        c.play_rail("test", 0.5, false, Ease::Linear);
+        c.update_rail(0.25, &p);
+        let rail = c.rail.as_ref().unwrap();
+        assert!(rail.active);
+        assert!((rail.weight - 1.0).abs() < 1e-5, "weight {}", rail.weight);
+    }
+
+    #[test]
+    fn rail_loop_seam_crossfades_to_start() {
+        let p = two_key_path();
+        let mut c = camera();
+        c.play_rail("test", 1.0, true, Ease::Linear);
+        {
+            let rail = c.rail.as_mut().unwrap();
+            rail.blend_in = 0.0;
+            rail.blend_out = 0.2;
+        }
+        c.update_rail(0.99, &p);
+        let view = c.view();
+        let start = p.sample(0.0).unwrap();
+        let raw = p.sample(9.9).unwrap();
+        let to_start = (view.pos - start.0).length();
+        let to_raw = (view.pos - raw.0).length();
+        assert!(
+            to_start < to_raw * 0.2,
+            "seam not cross-faded: start {to_start}, raw {to_raw}"
+        );
     }
 
     // -- Look-at blending --------------------------------------------------
@@ -1317,7 +1756,126 @@ mod tests {
         assert!(!c.look_at.enabled);
         c.look_at.weight = 1.0;
         assert_finite(&c.view());
-        assert_eq!(c.view().look, base);
+        assert!((c.view().look - base).length() < 1e-5);
+    }
+
+    #[test]
+    fn look_at_disabled_does_not_rotate() {
+        let blend = LookAtBlend {
+            target: Vec3::new(10.0, 0.0, 0.0),
+            weight: 1.0,
+            enabled: false,
+            ..LookAtBlend::default()
+        };
+        let look = Vec3::new(0.0, 0.0, 10.0);
+        assert_eq!(blend.blend(Vec3::ZERO, look), look);
+    }
+
+    #[test]
+    fn look_at_nan_rate_still_ticks() {
+        let mut blend = LookAtBlend {
+            target: Vec3::new(1.0, 0.0, 0.0),
+            rate: f32::NAN,
+            enabled: true,
+            target_weight: 1.0,
+            ..LookAtBlend::default()
+        };
+        blend.tick(0.1);
+        assert!(blend.weight > 0.0, "a hostile rate must not freeze the weight");
+    }
+
+    #[test]
+    fn look_at_elevation_is_clamped() {
+        let blend = LookAtBlend {
+            target: Vec3::new(0.0, 100.0, 0.0),
+            weight: 1.0,
+            enabled: true,
+            ..LookAtBlend::default()
+        };
+        let out = blend.blend(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0));
+        let dir = out.normalize();
+        assert!(dir.y.is_finite() && dir.y <= 0.9961, "y {}", dir.y);
+        assert!(dir.length() > 0.99);
+    }
+
+    #[test]
+    fn view_look_is_never_vertical() {
+        let mut c = camera();
+        c.look = c.pos + Vec3::UP * 10.0;
+        let view = c.view();
+        let dir = (view.look - view.pos).normalize();
+        assert!(dir.y.abs() <= 0.9961, "y {}", dir.y);
+    }
+
+    #[test]
+    fn look_at_antipode_is_continuous_in_rotation() {
+        // Sweep the target through the antipode: the rotation magnitude must
+        // stay at pi*weight instead of dropping to zero at exactly 180°.
+        // Weight 0.25 keeps the result off the pole, away from the pitch clamp.
+        let from = Vec3::new(0.0, 0.0, 1.0);
+        for degrees in [179.0_f32, 180.0, 181.0] {
+            let a = degrees.to_radians();
+            let blend = LookAtBlend {
+                target: Vec3::new(a.sin(), 0.0, a.cos()),
+                weight: 0.25,
+                enabled: true,
+                ..LookAtBlend::default()
+            };
+            let out = blend.blend(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0));
+            let dir = out.normalize();
+            let rotated = from.dot(&dir).clamp(-1.0, 1.0).acos();
+            assert!(
+                (rotated - std::f32::consts::FRAC_PI_4).abs() < 0.02,
+                "{degrees}° rotated {rotated}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_look_ignores_non_finite_deltas() {
+        let mut c = camera();
+        let (yaw, pitch) = (c.yaw, c.pitch);
+        c.apply_look(f32::NAN, f32::INFINITY);
+        assert_eq!(c.yaw, yaw);
+        assert_eq!(c.pitch, pitch);
+        // A poisoned yaw is repaired by the next finite input.
+        c.yaw = f32::NAN;
+        c.apply_look(0.1, 0.0);
+        assert!(c.yaw.is_finite());
+    }
+
+    #[test]
+    fn update_recovers_a_poisoned_pose() {
+        let mut c = camera();
+        c.pos = Vec3::new(f32::NAN, f32::NAN, f32::NAN);
+        c.look = Vec3::new(f32::NAN, f32::NAN, f32::NAN);
+        c.pivot = Vec3::new(f32::NAN, f32::NAN, f32::NAN);
+        c.yaw = f32::NAN;
+        c.pitch = f32::NAN;
+        c.update_cutscene(
+            1.0 / 60.0,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(1.0, 2.0, 20.0),
+            50.0,
+        );
+        assert!(vec_finite(c.pos) && vec_finite(c.look) && vec_finite(c.pivot));
+        assert!(c.yaw.is_finite() && c.pitch.is_finite());
+    }
+
+    #[test]
+    fn reset_effects_clears_transient_state() {
+        let mut c = camera();
+        c.add_shake(1.0);
+        c.set_look_at(Vec3::new(1.0, 2.0, 3.0), 1.0);
+        c.play_rail("test", 1.0, false, Ease::Linear);
+        c.fov = 20.0;
+        c.reset_effects();
+        assert_eq!(c.shake, 0.0);
+        assert_eq!(c.shake_offset.translation, Vec3::ZERO);
+        assert!(c.rail.is_none());
+        assert!(!c.look_at.enabled);
+        assert_eq!(c.look_at.weight, 0.0);
+        assert!((c.fov - c.fov_kick.clamp(c.target_fov)).abs() < 1e-6);
     }
 
     // -- Hostile timesteps -------------------------------------------------
