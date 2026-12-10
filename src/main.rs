@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use ow_core::engine::{Engine, EngineConfig};
@@ -12,16 +15,25 @@ use ow_gameplay::script::{
     Instruction, NativeContext, NativeRegistry, ScriptContext, ScriptManager,
     ScriptProgramBuilder, ScriptValue, ScriptVm, ScriptYield, VmStatus,
 };
+use ow_animation::{
+    AnimState, AnimationClip, BlendMask, Condition, Interpolation, Keyframe, LayeredStateMachine,
+    ParameterSet, StateLayer, StateMachine, TransformTrack, Transition,
+};
 use ow_physics::{AABB, Heightfield, Ray};
-use ow_audio::{AudioConfig, AudioSystem, ReverbZone, Sound, SoundFormat};
+use ow_audio::{
+    AudioConfig, AudioSystem, CompressorSettings, EqBand, MasterBus, ReverbZone, Sound,
+    SoundFormat,
+};
 use ow_world::camera::OrbitCameraRig;
 use ow_world::environment::{EnvironmentSystem, WeatherPreset};
 use ow_world::population::{PopulationConfig, PopulationManager, RoadNetwork};
 use ow_world::streaming::{
     SectorId, StreamingBudget, StreamingConfig, StreamingManager, WorldChunk,
 };
-use ow_world::{TerrainChunk, TerrainStreamer, WaterBody};
+use ow_world::{NavGrid, TerrainChunk, TerrainStreamer, WaterBody};
+use ow_asset::rpf::{RpfArchive, RpfEntry};
 use ow_asset::rsc7::{create_synthetic_rsc7_drawable, Rsc7Drawable};
+use ow_asset::ycd::YcdDictionary;
 use ow_render::mesh::{Mesh, Vertex};
 use ow_render::renderer::{Renderer, RenderConfig as OwRenderConfig};
 use ow_render::camera::Camera;
@@ -85,6 +97,7 @@ fn main() {
     verify_open_world_systems();
     demonstrate_3d_pipeline();
     verify_newest_subsystems();
+    verify_latest_subsystems();
 
     println!("Starting engine loop (10 frames full simulation)...");
     for _ in 0..10 {
@@ -532,4 +545,620 @@ fn verify_newest_subsystems() {
         inside, far, clear_rms, blocked_rms
     );
     println!();
+}
+
+fn verify_latest_subsystems() {
+    println!("--- Animation Layers, Master Bus, Navigation, Population & YCD Integration ---");
+    verify_animation_layers();
+    verify_master_bus();
+    verify_navigation();
+    verify_population_traffic();
+    verify_ycd_metadata();
+    println!();
+}
+
+/// Two-layer animation state machine: locomotion on bone 0, a masked upper
+/// body on bone 1, driven through a cross-fading transition with an event.
+fn verify_animation_layers() {
+    // Two synthetic body clips plus an upper-body clip. Bone 0 is the root,
+    // bone 1 the chest.
+    let mut idle_clip = AnimationClip::new("idle");
+    idle_clip.add_channel(
+        0,
+        TransformTrack::new(Interpolation::Step)
+            .with_translation_keys(vec![Keyframe::new(0.0, Vec3::new(1.0, 0.0, 0.0))]),
+    );
+    let mut run_clip = AnimationClip::new("run");
+    run_clip.add_channel(
+        0,
+        TransformTrack::new(Interpolation::Linear).with_translation_keys(vec![
+            Keyframe::new(0.0, Vec3::new(5.0, 0.0, 0.0)),
+            Keyframe::new(2.0, Vec3::new(5.0, 0.0, 0.0)),
+        ]),
+    );
+    let mut upper_clip = AnimationClip::new("upper");
+    for (bone, position) in [(0usize, Vec3::new(9.0, 0.0, 0.0)), (1, Vec3::new(7.0, 0.0, 0.0))] {
+        upper_clip.add_channel(
+            bone,
+            TransformTrack::new(Interpolation::Step)
+                .with_translation_keys(vec![Keyframe::new(0.0, position)]),
+        );
+    }
+    let clips = vec![idle_clip, run_clip, upper_clip];
+
+    let mut locomotion = StateMachine::new(&clips, 2);
+    let idle = locomotion.add_state(AnimState::new("idle", 0));
+    let run = locomotion.add_state(AnimState::new("run", 1).with_event("footstep", 0.5));
+    locomotion.add_transition(
+        Transition::new(idle, run)
+            .with_duration(1.0)
+            .with_condition(Condition::flag("sprint")),
+    );
+
+    let mut upper = StateMachine::new(&clips, 2);
+    upper.add_state(AnimState::new("upper", 2));
+
+    // The upper layer may only write the chest bone.
+    let mut mask = BlendMask::filled(2, 0.0);
+    mask.set_weight(1, 1.0);
+
+    let mut layered = LayeredStateMachine::new(vec![
+        StateLayer::new("locomotion", locomotion),
+        StateLayer::new("upper", upper).with_mask(mask),
+    ]);
+    assert_eq!(layered.layer_count(), 2, "two-layer machine");
+
+    let mut params = ParameterSet::new();
+    let mut events = Vec::new();
+
+    let rest = layered.update(0.0, &params);
+    assert!((rest.pose.locals[0].position.x - 1.0).abs() < 1.0e-6);
+    events.extend(rest.events);
+
+    params.set_flag("sprint", true);
+    let start = layered.update(0.0, &params);
+    assert!(
+        (start.pose.locals[0].position.x - 1.0).abs() < 1.0e-6,
+        "a cross-fade starts on the source pose"
+    );
+
+    let mid = layered.update(0.5, &params);
+    assert!(
+        (mid.pose.locals[0].position.x - 3.0).abs() < 1.0e-5,
+        "smoothstep midpoint should blend 1 and 5 to 3, got {}",
+        mid.pose.locals[0].position.x
+    );
+    events.extend(mid.events);
+
+    let settled = layered.update(0.5, &params);
+    events.extend(settled.events);
+    assert!(
+        (settled.pose.locals[0].position.x - 5.0).abs() < 1.0e-5,
+        "the fade must land on the run pose"
+    );
+
+    let footstep = events
+        .iter()
+        .find(|event| event.event.event == "footstep")
+        .expect("the run state's footstep event must fire");
+    assert_eq!(footstep.layer, 0, "the event belongs to the locomotion layer");
+    assert_eq!(footstep.event.state, "run");
+
+    // Mask isolation: the upper clip authors both bones, but the mask only
+    // lets bone 1 through, so bone 0 keeps the locomotion value.
+    assert!(
+        (settled.pose.locals[0].position.x - 5.0).abs() < 1.0e-5,
+        "mask must isolate bone 0, got {}",
+        settled.pose.locals[0].position.x
+    );
+    assert!(
+        (settled.pose.locals[1].position.x - 7.0).abs() < 1.0e-5,
+        "the upper layer owns bone 1, got {}",
+        settled.pose.locals[1].position.x
+    );
+
+    println!(
+        "  [PASS] Animation state machine: layers=2 blended_bone0={:.2} final_bone0={:.2} event={:?} mask_bone1={:.1}",
+        mid.pose.locals[0].position.x,
+        settled.pose.locals[0].position.x,
+        footstep.event.event,
+        settled.pose.locals[1].position.x
+    );
+}
+
+/// Master bus: a loud sine through the EQ, compressor and limiter must stay
+/// bounded, finite and quieter than the input, while a bypassed bus is
+/// bit-identical.
+fn verify_master_bus() {
+    const RATE: f32 = 48_000.0;
+    let mut bus = MasterBus::new(RATE);
+    assert!(!bus.is_active(), "the master bus starts fully bypassed");
+
+    let corpus = [
+        0.0f32, -0.0, 0.5, -0.5, 1.0e-30, 3.0e38, -3.0e38, 0.123_456_79,
+    ];
+    for &left in &corpus {
+        for &right in &corpus {
+            let (out_left, out_right) = bus.process_frame(left, right);
+            assert_eq!(out_left.to_bits(), left.to_bits(), "bypass changed {left}");
+            assert_eq!(out_right.to_bits(), right.to_bits(), "bypass changed {right}");
+        }
+    }
+
+    bus.eq_mut(EqBand::Peak).configure(440.0, 12.0, 1.0);
+    bus.eq_mut(EqBand::Peak).set_enabled(true);
+    bus.compressor_mut().set_settings(CompressorSettings {
+        enabled: true,
+        threshold_db: -18.0,
+        ratio: 8.0,
+        attack_seconds: 0.002,
+        release_seconds: 0.05,
+        knee_db: 3.0,
+        makeup_db: 0.0,
+    });
+    bus.limiter_mut().set_enabled(true);
+    bus.limiter_mut().set_threshold(0.8);
+    assert!(bus.is_active());
+
+    let amplitude = 0.9f32;
+    let settle = RATE as usize / 2;
+    let (mut input_peak, mut output_peak) = (0.0f32, 0.0f32);
+    let (mut settled_output_peak, mut input_energy, mut output_energy) = (0.0f32, 0.0f64, 0.0f64);
+    for index in 0..RATE as usize {
+        let sample =
+            (index as f32 / RATE * 440.0 * std::f32::consts::TAU).sin() * amplitude;
+        input_peak = input_peak.max(sample.abs());
+        let (left, right) = bus.process_frame(sample, sample);
+        assert!(left.is_finite() && right.is_finite(), "frame {index} is not finite");
+        assert!(
+            left.abs() <= 1.0 && right.abs() <= 1.0,
+            "frame {index} escaped the limiter: {left}/{right}"
+        );
+        output_peak = output_peak.max(left.abs()).max(right.abs());
+        if index >= settle {
+            settled_output_peak = settled_output_peak.max(left.abs()).max(right.abs());
+        }
+        input_energy += f64::from(sample) * f64::from(sample);
+        output_energy += f64::from(left) * f64::from(left);
+    }
+    assert!(output_peak <= 1.0, "the chain must stay bounded: {output_peak}");
+    assert!(
+        settled_output_peak < input_peak,
+        "the settled chain must be quieter than the input peak: {settled_output_peak} vs {input_peak}"
+    );
+    assert!(
+        output_energy < input_energy,
+        "the chain must remove energy: {output_energy} vs {input_energy}"
+    );
+    assert!(
+        bus.compressor().gain_reduction_db() > 0.0,
+        "the compressor meter must show gain reduction"
+    );
+
+    println!(
+        "  [PASS] Master bus: in_peak={:.3} peak={:.3} settled={:.3} gr={:.1}dB bounded+finite (bypass bit-identical)",
+        input_peak,
+        output_peak,
+        settled_output_peak,
+        bus.compressor().gain_reduction_db()
+    );
+}
+
+/// Navigation: a walled grid bridged by a portal, then hierarchical A* against
+/// an independent plain A* on a larger grid.
+fn verify_navigation() {
+    let mut grid = NavGrid::new(10, 10, 1.0, Vec3::ZERO);
+    for z in 0..10 {
+        grid.set_blocked(5, z, true);
+    }
+    assert!(
+        grid.find_path_cells((2, 5), (8, 5)).is_none(),
+        "the wall must sever the grid"
+    );
+
+    grid.add_portal((4, 5), (6, 5), 1.0);
+    assert_eq!(grid.portal_count(), 2, "a portal is bidirectional");
+
+    let path = grid
+        .find_path_cells((2, 5), (8, 5))
+        .expect("the portal must reconnect the grid");
+    assert!(
+        path.cells.iter().all(|&(x, z)| grid.is_walkable(x, z)),
+        "the path crosses a wall"
+    );
+    for pair in path.cells.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let adjacent = a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1;
+        let portal_step = (a == (4, 5) && b == (6, 5)) || (a == (6, 5) && b == (4, 5));
+        assert!(
+            adjacent || portal_step,
+            "invalid step {a:?} -> {b:?}"
+        );
+    }
+    assert!(
+        path.cells.contains(&(4, 5)) && path.cells.contains(&(6, 5)),
+        "the path must use the portal"
+    );
+    assert!(!grid.line_walkable((4, 5), (6, 5)), "the portal spans a wall");
+    assert!(
+        (path.cost - 6.0).abs() < 1.0e-3,
+        "2 cells + portal(2) + 2 cells should cost 6, got {}",
+        path.cost
+    );
+    assert!(path.points.len() >= 2 && path.length > 0.0 && path.length.is_finite());
+
+    // Large grid: NavGrid switches to its cluster heuristic here. The optimum
+    // must still equal an independent plain A*.
+    let mut large = NavGrid::new(120, 120, 1.0, Vec3::ZERO);
+    for z in 0..100 {
+        if z != 40 {
+            large.set_blocked(60, z, true);
+        }
+    }
+    for x in 20..90 {
+        if x != 55 {
+            large.set_blocked(x, 80, true);
+        }
+    }
+    let hierarchical = large
+        .find_path_cells((1, 1), (118, 118))
+        .expect("hierarchical path");
+    let plain = plain_astar_cost(&large, (1, 1), (118, 118)).expect("plain A* path");
+    assert!(
+        (hierarchical.cost - plain).abs() < 1.0e-3,
+        "hierarchical cost {} differs from plain A* {}",
+        hierarchical.cost,
+        plain
+    );
+    assert!(
+        hierarchical.cells.iter().all(|&(x, z)| large.is_walkable(x, z)),
+        "the hierarchical path crosses a wall"
+    );
+
+    println!(
+        "  [PASS] Navigation: portal path cells={} cost={:.2} | 120x120 hierarchical={:.2} == plain A*={:.2}",
+        path.cells.len(),
+        path.cost,
+        hierarchical.cost,
+        plain
+    );
+}
+
+/// An independent plain A* over the public NavGrid API, mirroring the module's
+/// octile heuristic and step costs. Used as the reference for the hierarchical
+/// search.
+fn plain_astar_cost(grid: &NavGrid, start: (usize, usize), goal: (usize, usize)) -> Option<f32> {
+    let width = grid.width();
+    let index = |(x, z): (usize, usize)| z * width + x;
+    let heuristic = |(x, z): (usize, usize)| {
+        let dx = x.abs_diff(goal.0) as f32;
+        let dz = z.abs_diff(goal.1) as f32;
+        let (max, min) = (dx.max(dz), dx.min(dz));
+        (max + (std::f32::consts::SQRT_2 - 1.0) * min) * grid.cell_size()
+    };
+
+    let mut distance = vec![f32::INFINITY; grid.cell_count()];
+    let mut heap = BinaryHeap::new();
+    if !grid.is_walkable(start.0, start.1) || !grid.is_walkable(goal.0, goal.1) {
+        return None;
+    }
+    distance[index(start)] = 0.0;
+    heap.push(Open {
+        f: heuristic(start),
+        index: index(start),
+    });
+
+    while let Some(Open { f, index: current }) = heap.pop() {
+        let cost_so_far = distance[current];
+        if f > cost_so_far + heuristic((current % width, current / width)) + 1.0e-4 {
+            continue;
+        }
+        if current == index(goal) {
+            return Some(cost_so_far);
+        }
+        let (x, z) = (current % width, current / width);
+        for dz in -1isize..=1 {
+            for dx in -1isize..=1 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let (nx, nz) = (x as isize + dx, z as isize + dz);
+                if nx < 0 || nz < 0 {
+                    continue;
+                }
+                let (nx, nz) = (nx as usize, nz as usize);
+                if !grid.is_walkable(nx, nz) {
+                    continue;
+                }
+                let diagonal = dx != 0 && dz != 0;
+                if diagonal && (!grid.is_walkable(nx, z) || !grid.is_walkable(x, nz)) {
+                    continue;
+                }
+                let step = if diagonal {
+                    std::f32::consts::SQRT_2
+                } else {
+                    1.0
+                } * grid.cost(nx, nz)
+                    * grid.cell_size();
+                let next = cost_so_far + step;
+                let neighbour = index((nx, nz));
+                if next + 1.0e-5 < distance[neighbour] {
+                    distance[neighbour] = next;
+                    heap.push(Open {
+                        f: next + heuristic((nx, nz)),
+                        index: neighbour,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Min-heap entry for plain A*.
+struct Open {
+    f: f32,
+    index: usize,
+}
+
+impl PartialEq for Open {
+    fn eq(&self, other: &Self) -> bool {
+        self.f == other.f && self.index == other.index
+    }
+}
+
+impl Eq for Open {}
+
+impl Ord for Open {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .partial_cmp(&self.f)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| other.index.cmp(&self.index))
+    }
+}
+
+impl PartialOrd for Open {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Ambient population: a closed traffic loop stepped for a few hundred frames.
+/// Counts must stay within capacity and same-lane vehicles must keep their
+/// bumper gap.
+fn verify_population_traffic() {
+    let mut roads = RoadNetwork::new();
+    roads.add_node(1, Vec3::new(0.0, 0.0, 0.0), false);
+    roads.add_node(2, Vec3::new(0.0, 0.0, 200.0), false);
+    roads.add_node(3, Vec3::new(200.0, 0.0, 200.0), false);
+    roads.add_node(4, Vec3::new(200.0, 0.0, 0.0), false);
+    roads.add_lane(10, 1, 2, 70.0);
+    roads.add_lane(11, 2, 3, 70.0);
+    roads.add_lane(12, 3, 4, 70.0);
+    roads.add_lane(13, 4, 1, 70.0);
+
+    let config = PopulationConfig {
+        max_vehicles: 12,
+        max_pedestrians: 8,
+        despawn_radius: 400.0,
+        ..PopulationConfig::default()
+    };
+    let (max_vehicles, max_pedestrians) = (config.max_vehicles, config.max_pedestrians);
+    let mut population = PopulationManager::new(config, roads);
+    let player = Vec3::new(100.0, 0.0, 100.0);
+    let forward = Vec3::new(0.0, 0.0, 1.0);
+
+    let mut peak_vehicles = 0usize;
+    let mut peak_pedestrians = 0usize;
+    for frame in 0..400 {
+        population.update(1.0 / 60.0, player, forward);
+
+        assert!(
+            population.vehicle_count() <= max_vehicles,
+            "frame {frame}: {} vehicles over capacity {max_vehicles}",
+            population.vehicle_count()
+        );
+        assert!(
+            population.pedestrian_count() <= max_pedestrians,
+            "frame {frame}: {} pedestrians over capacity {max_pedestrians}",
+            population.pedestrian_count()
+        );
+        peak_vehicles = peak_vehicles.max(population.vehicle_count());
+        peak_pedestrians = peak_pedestrians.max(population.pedestrian_count());
+
+        for vehicle in &population.vehicles {
+            assert!(
+                vehicle.position.x.is_finite()
+                    && vehicle.position.y.is_finite()
+                    && vehicle.position.z.is_finite(),
+                "frame {frame}: non-finite vehicle position {:?}",
+                vehicle.position
+            );
+            assert!(
+                vehicle.speed.is_finite() && vehicle.speed >= 0.0,
+                "frame {frame}: bad vehicle speed {}",
+                vehicle.speed
+            );
+        }
+
+        // Bumper gap between vehicles sharing a lane: 4.4 m vehicle length plus
+        // the 2 m minimum following gap.
+        let network = &population.road_network;
+        for lane in network.lanes.values() {
+            let (Some(start_node), Some(end_node)) =
+                (network.nodes.get(&lane.start_node_id), network.nodes.get(&lane.end_node_id))
+            else {
+                continue;
+            };
+            let delta = end_node.position - start_node.position;
+            let length = delta.length();
+            if length <= 1.0e-3 {
+                continue;
+            }
+            let direction = delta / length;
+            let mut progress: Vec<f32> = population
+                .vehicles
+                .iter()
+                .filter(|vehicle| vehicle.current_lane_id == lane.id)
+                .map(|vehicle| (vehicle.position - start_node.position).dot(&direction))
+                .collect();
+            progress.sort_by(f32::total_cmp);
+            for pair in progress.windows(2) {
+                let bumper_gap = pair[1] - pair[0] - 4.4;
+                assert!(
+                    bumper_gap >= 2.0 - 1.0e-2,
+                    "frame {frame}: lane {} bumper gap {bumper_gap} below the 2 m minimum",
+                    lane.id
+                );
+            }
+        }
+    }
+    assert!(peak_vehicles > 0, "traffic never spawned");
+    assert!(peak_pedestrians > 0, "pedestrians never spawned");
+
+    println!(
+        "  [PASS] Population: 400 frames peak_vehicles={peak_vehicles}/{max_vehicles} peak_peds={peak_pedestrians}/{max_pedestrians} min-gap>={:.1}m",
+        2.0
+    );
+}
+
+/// YCD metadata: parse one local vehicle clip dictionary and check the
+/// frame-count identity. Skips explicitly when no local archive is readable.
+fn verify_ycd_metadata() {
+    const FRAMES_PER_SECOND: f64 = 30.0;
+    let in_repo = Path::new("game/assets/extracted/levels/gta5/vehicles.rpf");
+    let install = Path::new(r"D:\Games\Grand Theft Auto V\mods\x64e.rpf");
+    let mut found: Option<(String, String, u16, f32)> = None;
+
+    if in_repo.exists() {
+        if let Ok(mut archive) = RpfArchive::open(in_repo) {
+            found = first_vehicle_clip(&mut archive);
+        }
+    }
+    if found.is_none() && install.exists() {
+        if let Ok(outer) = RpfArchive::open(install) {
+            if let Some(RpfEntry::BinaryFile(file)) =
+                outer.get_entry("levels/gta5/vehicles.rpf").cloned()
+            {
+                if !file.is_compressed() {
+                    if let Ok(reader) =
+                        BoundedFile::open(install, file.file_offset, file.on_disk_size())
+                    {
+                        if let Ok(mut inner) = RpfArchive::from_reader(reader) {
+                            found = first_vehicle_clip(&mut inner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match found {
+        Some((path, name, frame_count, duration)) => {
+            let expected = (f64::from(duration) * FRAMES_PER_SECOND + 1.0).round() as u32;
+            assert_eq!(
+                u32::from(frame_count),
+                expected,
+                "{path}: frameCount {frame_count} != round({duration} * 30 + 1) = {expected}"
+            );
+            println!(
+                "  [PASS] YCD metadata: {path} clip={name} frameCount={frame_count} duration={duration:.4}s == round(duration*30+1)"
+            );
+        }
+        None => {
+            println!(
+                "  [SKIP] YCD metadata: no readable local vehicle clip dictionary (vehicles.rpf absent, encrypted or unreadable)"
+            );
+        }
+    }
+}
+
+/// Parses the first readable `va_*.ycd` of a vehicles archive, returning
+/// `(path, clip name, frame count, duration)`.
+fn first_vehicle_clip<R: Read + Seek>(archive: &mut RpfArchive<R>) -> Option<(String, String, u16, f32)> {
+    if !archive.encryption().is_unencrypted() {
+        return None;
+    }
+    let mut paths: Vec<String> = archive
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry, RpfEntry::ResourceFile(_)))
+        .filter(|entry| {
+            let name = entry.name().to_ascii_lowercase();
+            name.starts_with("va_") && name.ends_with(".ycd")
+        })
+        .map(|entry| entry.virtual_path().to_string())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Ok(dictionary) = YcdDictionary::from_rpf_path(archive, &path) else {
+            continue;
+        };
+        if let Some(clip) = dictionary.clips.first() {
+            return Some((
+                path,
+                clip.basename().to_string(),
+                clip.frame_count,
+                clip.duration,
+            ));
+        }
+    }
+    None
+}
+
+/// Bounded read-only view over a region of a file, so the inner
+/// `vehicles.rpf` can be parsed without materialising the whole archive.
+struct BoundedFile {
+    file: std::fs::File,
+    start: u64,
+    len: u64,
+    position: u64,
+}
+
+impl BoundedFile {
+    fn open(path: &Path, start: u64, len: u64) -> std::io::Result<Self> {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            file,
+            start,
+            len,
+            position: 0,
+        })
+    }
+}
+
+impl Read for BoundedFile {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.position);
+        if remaining == 0 || buffer.is_empty() {
+            return Ok(0);
+        }
+        let wanted = buffer.len().min(remaining as usize);
+        let read = self.file.read(&mut buffer[..wanted])?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for BoundedFile {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let target: i128 = match from {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::Current(delta) => i128::from(self.position) + i128::from(delta),
+            SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+        };
+        if target < 0 || target > i128::from(self.len) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek outside the bounded RPF region",
+            ));
+        }
+        self.position = target as u64;
+        self.file.seek(SeekFrom::Start(self.start + self.position))?;
+        Ok(self.position)
+    }
 }
