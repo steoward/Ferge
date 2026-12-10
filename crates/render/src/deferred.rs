@@ -1629,12 +1629,31 @@ impl DeferredFrame {
     /// a half-resolution bright pass, a quarter-resolution downsample, an
     /// additive composite with weight 0.6 per mip, Reinhard + gamma 2.2 tone
     /// mapping, then FXAA with the GPU's neighbour-only edge test. Vignette,
-    /// film grain and chromatic aberration are software-only extras. Remaining
-    /// known divergences: the GPU stores the tone-mapped image in an RGBA8
-    /// target before FXAA, so it is clamped and quantized to 8 bits there (the
-    /// software path keeps f32 until the final presentation copy), and the GPU
-    /// carries the lighting alpha through post while the software presentation
-    /// is opaque.
+    /// film grain and chromatic aberration are software-only extras.
+    ///
+    /// HDR is sanitised once before bloom ([`sanitize_hdr`]): NaN and negative
+    /// radiance become 0, and infinities saturate to the half-float maximum.
+    ///
+    /// Remaining known divergences from the GPU:
+    /// - Storage precision: the GPU keeps lighting and both bloom mips in
+    ///   RGBA16F (`gpu_deferred.rs` `create_target`) and the tone-mapped image
+    ///   in RGBA8 before FXAA; the software path keeps f32 until the final
+    ///   presentation copy. Half quantization can flip the bright threshold
+    ///   near luma = 1, and HDR above 65504 saturates on the GPU.
+    /// - Effect gating: the GPU always runs bloom and tone mapping, and FXAA
+    ///   unless TAA replaces it. The software gates each stage on `effects`
+    ///   (the defaults in `pass.rs` match). With tone mapping removed, FXAA
+    ///   thresholds unbounded HDR instead of the tone-mapped range.
+    /// - TAA: with TAA on the GPU bloom/post sample a linear-filtered resolved
+    ///   texture and FXAA becomes a copy; the software has no TAA path. The
+    ///   `GL_NEAREST` point sampling above is the TAA-off parity configuration.
+    /// - Negative HDR: the software clamps it to 0; the GPU's `pow` on a
+    ///   negative base is undefined (for x = -2 it happens to store white).
+    /// - Alpha: the software carries the lighting alpha through post (tone
+    ///   mapping and FXAA keep it and `final_target` stores it), like the GPU's
+    ///   LDR target. The GPU's final `SRC_ALPHA` draw over the cleared
+    ///   framebuffer is left to the presentation; an opaque presentation shows
+    ///   bloom halos around silhouettes that the GPU blend would clip.
     pub fn render_post(&self, effects: &[PostProcessEffect]) {
         let has = |effect: PostProcessEffect| effects.contains(&effect);
         let lighting = self.lighting.read();
@@ -1657,6 +1676,23 @@ impl DeferredFrame {
         hdr.copy_from_slice(&lighting.pixels);
         drop(lighting);
 
+        // One HDR policy for every stage, before bloom. The GPU stores HDR in
+        // RGBA16F, so what its shaders see is finite and non-negative; doing
+        // this once keeps the bright pass, composite, tone map and FXAA
+        // consistent for the same input pixel instead of depending on which
+        // effects are enabled.
+        parallel_bands(
+            hdr.as_mut_slice(),
+            worker_bands().min(height),
+            |_, _, part| {
+                for pixel in part {
+                    pixel.x = sanitize_hdr(pixel.x);
+                    pixel.y = sanitize_hdr(pixel.y);
+                    pixel.z = sanitize_hdr(pixel.z);
+                }
+            },
+        );
+
         if has(PostProcessEffect::Bloom) {
             build_bloom(hdr, width, height, bloom);
             // GPU composite: hdr + 0.6 * half + 0.6 * quarter. The bloom
@@ -1673,13 +1709,11 @@ impl DeferredFrame {
                     let first_row = offset / width;
                     for (local_row, row) in part.chunks_mut(width).enumerate() {
                         let y = first_row + local_row;
-                        let v = (y as f32 + 0.5) / height as f32;
-                        let half_y = nearest_texel(v, half_h);
-                        let quarter_y = nearest_texel(v, quarter_h);
+                        let half_y = nearest_texel(y, height, half_h);
+                        let quarter_y = nearest_texel(y, height, quarter_h);
                         for (x, pixel) in row.iter_mut().enumerate() {
-                            let u = (x as f32 + 0.5) / width as f32;
-                            let half_x = nearest_texel(u, half_w);
-                            let quarter_x = nearest_texel(u, quarter_w);
+                            let half_x = nearest_texel(x, width, half_w);
+                            let quarter_x = nearest_texel(x, width, quarter_w);
                             let h = half.pixels[half_y * half_w + half_x];
                             let q = quarter.pixels[quarter_y * quarter_w + quarter_x];
                             // Only rgb is composited; the shader keeps the
@@ -1709,7 +1743,9 @@ impl DeferredFrame {
                         for (x, pixel) in row.iter_mut().enumerate() {
                             let r = source[y * width + x.saturating_sub(1)];
                             let b = source[y * width + (x + 1).min(width - 1)];
-                            *pixel = Vec4::new(r.x, source[y * width + x].y, b.z, 1.0);
+                            // Software-only effect: keep the centre alpha.
+                            *pixel =
+                                Vec4::new(r.x, source[y * width + x].y, b.z, source[y * width + x].w);
                         }
                     }
                 },
@@ -1725,7 +1761,8 @@ impl DeferredFrame {
                         pixel.x = tonemap_gpu(pixel.x);
                         pixel.y = tonemap_gpu(pixel.y);
                         pixel.z = tonemap_gpu(pixel.z);
-                        pixel.w = 1.0;
+                        // `POST_FRAGMENT` keeps the source alpha; only rgb is
+                        // tone mapped.
                     }
                 },
             );
@@ -1755,7 +1792,10 @@ impl DeferredFrame {
                             let dx = (x as f32 / width as f32 - 0.5) * 2.0;
                             let falloff =
                                 (1.0 - 0.35 * (dx * dx + dy * dy).min(1.0)).clamp(0.0, 1.0);
-                            *pixel = *pixel * falloff;
+                            // Software-only effect: modulate rgb, keep alpha.
+                            pixel.x *= falloff;
+                            pixel.y *= falloff;
+                            pixel.z *= falloff;
                         }
                     }
                 },
@@ -1772,7 +1812,10 @@ impl DeferredFrame {
                         let y = first_row + local_row;
                         for (x, pixel) in row.iter_mut().enumerate() {
                             let n = hash01(x as u32, y as u32) - 0.5;
-                            *pixel += Vec4::splat(n * 0.02);
+                            // Software-only effect: jitter rgb, keep alpha.
+                            pixel.x += n * 0.02;
+                            pixel.y += n * 0.02;
+                            pixel.z += n * 0.02;
                         }
                     }
                 },
@@ -2466,6 +2509,25 @@ fn raster_depth_triangle(
 // Post helpers
 // ---------------------------------------------------------------------------
 
+/// Largest finite value the GPU's RGBA16F HDR targets can store.
+const HDR_MAX: f32 = 65504.0;
+
+/// Sanitises one HDR channel into the range the GPU's RGBA16F targets can
+/// represent: NaN and negative radiance become 0, and infinities saturate to
+/// [`HDR_MAX`] (the half-float maximum).
+///
+/// Applied once at post entry so every stage sees the same value for the same
+/// input pixel; otherwise `+inf` rendered white without bloom but black with
+/// it (the bright pass turned `inf / inf` into NaN).
+#[inline]
+fn sanitize_hdr(x: f32) -> f32 {
+    if x.is_nan() {
+        0.0
+    } else {
+        x.clamp(0.0, HDR_MAX)
+    }
+}
+
 /// GPU tone map, per channel: Reinhard compression followed by gamma 2.2,
 /// exactly `color = color / (color + 1.0); color = pow(color, 1.0 / 2.2)` from
 /// `POST_FRAGMENT` in `gpu_deferred.rs`.
@@ -2483,12 +2545,29 @@ fn tonemap_gpu(x: f32) -> f32 {
     (x / (1.0 + x)).powf(1.0 / 2.2)
 }
 
-/// Nearest texel index for a normalized texture coordinate, matching GL
-/// `NEAREST` sampling (`floor(u * size)`) with `CLAMP_TO_EDGE`.
+/// Nearest texel index for destination pixel `x` of `dst` texels sampling a
+/// `size`-texel texture, matching GL `NEAREST` sampling with `CLAMP_TO_EDGE`.
+///
+/// The fragment centre is `u = (x + 0.5) / dst`, so the sample lands on
+/// `floor(u * size)`. That fraction is evaluated exactly in integer
+/// arithmetic: the f32 divide-then-multiply round trip lands just below the
+/// integer boundary at many non-power-of-two sizes (for example
+/// `(0.5 / 41) * 82 = 0.9999999`, which `floor`s to texel 0 instead of 1), so
+/// real resolutions such as 720p and 1080p would sample the neighbouring
+/// texel. Power-of-two sizes are exact in binary floating point, which is why
+/// that bug was invisible to the original tests.
+///
+/// `u64` cannot overflow for any `u32` render-target size that can actually be
+/// allocated: the product is at most `(2 * 2^32) * 2^32 = 2^65`, and reaching
+/// that would require both dimensions near `u32::MAX`.
 #[inline]
-fn nearest_texel(u: f32, size: usize) -> usize {
-    let last = size.saturating_sub(1) as isize;
-    ((u * size as f32) as isize).clamp(0, last) as usize
+fn nearest_texel(x: usize, dst: usize, size: usize) -> usize {
+    if dst == 0 || size == 0 {
+        return 0;
+    }
+    let numerator = (2 * x as u64 + 1) * size as u64;
+    let index = (numerator / (2 * dst as u64)) as usize;
+    index.min(size - 1)
 }
 
 /// Bright pass plus the bloom mip chain, mirroring the GPU post shaders.
@@ -2498,11 +2577,21 @@ fn nearest_texel(u: f32, size: usize) -> usize {
 /// HDR image at the half-resolution fragment centre (it is not a box average)
 /// and applies the luma threshold *after* sampling. With TAA off (the parity
 /// configuration) the HDR lighting source is `GL_NEAREST` too, so the sample is
-/// exactly the odd full-resolution texel. The quarter mip is the GPU
-/// downsample: four `NEAREST` taps half a source texel around the destination
-/// centre, which for even sizes is exactly the 2x2 box average of the half
-/// mip. There is no upsample-add chain; the composite adds both mips with
-/// weight 0.6 in [`DeferredFrame::render_post`].
+/// exactly the odd full-resolution texel.
+///
+/// The quarter mip is the GPU downsample: four `NEAREST` taps at the
+/// destination centre offset by half a `u_texel`, where `u_texel` is derived
+/// from the *full* resolution (`2 / full_size`, matching the GPU uniform) and
+/// not from the truncated half mip. For even sizes that is exactly the 2x2 box
+/// average of the half mip; for odd sizes the taps sit slightly inside half a
+/// source texel, matching the GPU.
+///
+/// When a GPU viewport would be empty (full size < 2 for the bright pass,
+/// < 4 for the quarter downsample) the corresponding mip stays cleared, as on
+/// the GPU.
+///
+/// There is no upsample-add chain; the composite adds both mips with weight
+/// 0.6 in [`DeferredFrame::render_post`].
 fn build_bloom(hdr: &[Vec4], width: usize, height: usize, mips: &mut [RenderTarget]) {
     let Some(first) = mips.first_mut() else {
         return;
@@ -2510,29 +2599,33 @@ fn build_bloom(hdr: &[Vec4], width: usize, height: usize, mips: &mut [RenderTarg
     // Bright pass into the half-resolution mip.
     let dst_width = first.width as usize;
     let dst_height = first.height as usize;
-    parallel_bands(
-        first.pixels.as_mut_slice(),
-        worker_bands().min(dst_height),
-        |_, offset, part| {
-            let first_row = offset / dst_width;
-            for (local_row, row) in part.chunks_mut(dst_width).enumerate() {
-                let y = first_row + local_row;
-                let v = (y as f32 + 0.5) / dst_height as f32;
-                let sy = nearest_texel(v, height);
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    let u = (x as f32 + 0.5) / dst_width as f32;
-                    let c = hdr[sy * width + nearest_texel(u, width)];
-                    let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
-                    let bright = if luma > 1.0 {
-                        Vec3::new(c.x, c.y, c.z) * ((luma - 1.0) / luma)
-                    } else {
-                        Vec3::ZERO
-                    };
-                    *pixel = Vec4::new(bright.x, bright.y, bright.z, 1.0);
+    // The GPU bright-pass viewport is `width / 2` by `height / 2`; when either
+    // is zero no fragment is drawn.
+    if width / 2 == 0 || height / 2 == 0 {
+        first.pixels.fill(Vec4::ZERO);
+    } else {
+        parallel_bands(
+            first.pixels.as_mut_slice(),
+            worker_bands().min(dst_height),
+            |_, offset, part| {
+                let first_row = offset / dst_width;
+                for (local_row, row) in part.chunks_mut(dst_width).enumerate() {
+                    let y = first_row + local_row;
+                    let sy = nearest_texel(y, dst_height, height);
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let c = hdr[sy * width + nearest_texel(x, dst_width, width)];
+                        let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+                        let bright = if luma > 1.0 {
+                            Vec3::new(c.x, c.y, c.z) * ((luma - 1.0) / luma)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        *pixel = Vec4::new(bright.x, bright.y, bright.z, 1.0);
+                    }
                 }
-            }
-        },
-    );
+            },
+        );
+    }
     // Progressive 2x2 box downsample, matching the GPU's four-tap
     // `DOWNSAMPLE_FRAGMENT` under NEAREST filtering.
     for level in 1..mips.len() {
@@ -2541,6 +2634,15 @@ fn build_bloom(hdr: &[Vec4], width: usize, height: usize, mips: &mut [RenderTarg
         let dst = &mut upper[0];
         let (src_w, src_h) = (src.width as usize, src.height as usize);
         let (dst_w, dst_h) = (dst.width as usize, dst.height as usize);
+        // The GPU quarter viewport is `width / 4` by `height / 4`.
+        if width / 4 == 0 || height / 4 == 0 {
+            dst.pixels.fill(Vec4::ZERO);
+            continue;
+        }
+        // The GPU sets `u_texel` from the full resolution, not from the
+        // truncated half texture.
+        let texel_x = 2.0 / width as f32;
+        let texel_y = 2.0 / height as f32;
         parallel_bands(
             dst.pixels.as_mut_slice(),
             worker_bands().min(dst_h),
@@ -2548,16 +2650,16 @@ fn build_bloom(hdr: &[Vec4], width: usize, height: usize, mips: &mut [RenderTarg
                 let first_row = offset / dst_w;
                 for (local_row, row) in part.chunks_mut(dst_w).enumerate() {
                     let y = first_row + local_row;
-                    let centre_y = (y as f32 + 0.5) / dst_h as f32 * src_h as f32;
+                    let centre_y = (y as f32 + 0.5) / dst_h as f32;
                     for (x, pixel) in row.iter_mut().enumerate() {
-                        let centre_x = (x as f32 + 0.5) / dst_w as f32 * src_w as f32;
+                        let centre_x = (x as f32 + 0.5) / dst_w as f32;
                         let mut acc = Vec4::ZERO;
                         for dy in [-0.5f32, 0.5] {
-                            let sy = (centre_y + dy)
+                            let sy = ((centre_y + dy * texel_y) * src_h as f32)
                                 .floor()
                                 .clamp(0.0, src_h as f32 - 1.0) as usize;
                             for dx in [-0.5f32, 0.5] {
-                                let sx = (centre_x + dx)
+                                let sx = ((centre_x + dx * texel_x) * src_w as f32)
                                     .floor()
                                     .clamp(0.0, src_w as f32 - 1.0) as usize;
                                 acc += src.pixels[sy * src_w + sx];
@@ -2609,16 +2711,21 @@ fn fxaa_into(input: &[Vec4], width: usize, height: usize, out: &mut [Vec4], luma
 }
 
 /// Final LDR conversion: clamp into the normalized `[0, 1]` range that the
-/// GPU's RGBA8 LDR target and default framebuffer store, with opaque alpha.
+/// GPU's RGBA8 LDR target and default framebuffer store.
 ///
-/// Non-finite values degrade to black (the GPU's float-to-unorm conversion is
+/// RGB and alpha are clamped the same way; the GPU's LDR target keeps the
+/// post alpha and its final `SRC_ALPHA` draw applies it, so alpha is preserved
+/// here for the presentation to blend with (see [`DeferredFrame::render_post`]).
+/// Non-finite values degrade to zero (the GPU's float-to-unorm conversion is
 /// undefined for them). The GPU additionally quantizes to 8 bits at those
 /// targets; the software path keeps f32 precision, differing by at most half
-/// an 8-bit step.
+/// an 8-bit step per stored value. With FXAA enabled the GPU quantizes twice
+/// (RGBA8 LDR, then the default framebuffer), so against the final byte the
+/// bound is a full step.
 #[inline]
 fn to_ldr(pixel: Vec4) -> Vec4 {
     let channel = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
-    Vec4::new(channel(pixel.x), channel(pixel.y), channel(pixel.z), 1.0)
+    Vec4::new(channel(pixel.x), channel(pixel.y), channel(pixel.z), channel(pixel.w))
 }
 
 fn hash01(x: u32, y: u32) -> f32 {
@@ -3013,6 +3120,10 @@ mod tests {
     /// `DOWNSAMPLE_FRAGMENT`, `POST_FRAGMENT`, `FXAA_FRAGMENT` in
     /// `gpu_deferred.rs`) with `GL_NEAREST` + `CLAMP_TO_EDGE` sampling. This is
     /// the parity oracle for the tests below.
+    ///
+    /// The fixtures must be finite and non-negative: the shader's `pow` is
+    /// undefined outside that range, and [`sanitize_hdr`] (F4 policy) handles
+    /// it in the implementation, not here.
     fn gpu_post_reference(
         hdr: &[Vec4],
         width: usize,
@@ -3021,8 +3132,10 @@ mod tests {
         tonemap: bool,
         fxaa: bool,
     ) -> Vec<Vec4> {
-        let nearest = |u: f32, size: usize| -> usize {
-            ((u * size as f32) as isize).clamp(0, size as isize - 1) as usize
+        // GL NEAREST at the fragment centre: floor((x + 0.5) / dst * size),
+        // evaluated exactly in integer arithmetic (see `nearest_texel`).
+        let nearest = |x: usize, dst: usize, size: usize| -> usize {
+            (((2 * x as u64 + 1) * size as u64) / (2 * dst as u64)) as usize
         };
         let luma = |c: Vec4| c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
         let half_w = (width / 2).max(1);
@@ -3030,49 +3143,63 @@ mod tests {
         let quarter_w = (half_w / 2).max(1);
         let quarter_h = (half_h / 2).max(1);
 
-        // BRIGHT_FRAGMENT into the half target.
+        // BRIGHT_FRAGMENT into the half target (viewport width/2 x height/2).
         let mut half = vec![Vec4::ZERO; half_w * half_h];
-        for y in 0..half_h {
-            for x in 0..half_w {
-                let u = (x as f32 + 0.5) / half_w as f32;
-                let v = (y as f32 + 0.5) / half_h as f32;
-                let c = hdr[nearest(v, height) * width + nearest(u, width)];
-                let l = luma(c);
-                half[y * half_w + x] = if l > 1.0 {
-                    Vec4::new(c.x * (l - 1.0) / l, c.y * (l - 1.0) / l, c.z * (l - 1.0) / l, 1.0)
-                } else {
-                    Vec4::new(0.0, 0.0, 0.0, 1.0)
-                };
-            }
-        }
-
-        // DOWNSAMPLE_FRAGMENT into the quarter target.
-        let mut quarter = vec![Vec4::ZERO; quarter_w * quarter_h];
-        for y in 0..quarter_h {
-            for x in 0..quarter_w {
-                let cy = (y as f32 + 0.5) / quarter_h as f32 * half_h as f32;
-                let cx = (x as f32 + 0.5) / quarter_w as f32 * half_w as f32;
-                let mut acc = Vec4::ZERO;
-                for dy in [-0.5f32, 0.5] {
-                    let sy = (cy + dy).floor().clamp(0.0, half_h as f32 - 1.0) as usize;
-                    for dx in [-0.5f32, 0.5] {
-                        let sx = (cx + dx).floor().clamp(0.0, half_w as f32 - 1.0) as usize;
-                        acc += half[sy * half_w + sx];
-                    }
+        if width / 2 > 0 && height / 2 > 0 {
+            for y in 0..half_h {
+                for x in 0..half_w {
+                    let c = hdr[nearest(y, half_h, height) * width + nearest(x, half_w, width)];
+                    let l = luma(c);
+                    half[y * half_w + x] = if l > 1.0 {
+                        Vec4::new(
+                            c.x * (l - 1.0) / l,
+                            c.y * (l - 1.0) / l,
+                            c.z * (l - 1.0) / l,
+                            1.0,
+                        )
+                    } else {
+                        Vec4::new(0.0, 0.0, 0.0, 1.0)
+                    };
                 }
-                quarter[y * quarter_w + x] = acc * 0.25;
             }
         }
 
-        // POST_FRAGMENT: composite, Reinhard, gamma.
+        // DOWNSAMPLE_FRAGMENT into the quarter target: taps at the fragment
+        // centre offset by half a `u_texel`, and the GPU sets `u_texel` from
+        // the full resolution (2 / width), not from the half texture.
+        let mut quarter = vec![Vec4::ZERO; quarter_w * quarter_h];
+        if width / 4 > 0 && height / 4 > 0 {
+            let texel_x = 2.0 / width as f32;
+            let texel_y = 2.0 / height as f32;
+            for y in 0..quarter_h {
+                for x in 0..quarter_w {
+                    let u = (x as f32 + 0.5) / quarter_w as f32;
+                    let v = (y as f32 + 0.5) / quarter_h as f32;
+                    let mut acc = Vec4::ZERO;
+                    for dy in [-0.5f32, 0.5] {
+                        let sy = ((v + dy * texel_y) * half_h as f32)
+                            .floor()
+                            .clamp(0.0, half_h as f32 - 1.0) as usize;
+                        for dx in [-0.5f32, 0.5] {
+                            let sx = ((u + dx * texel_x) * half_w as f32)
+                                .floor()
+                                .clamp(0.0, half_w as f32 - 1.0) as usize;
+                            acc += half[sy * half_w + sx];
+                        }
+                    }
+                    quarter[y * quarter_w + x] = acc * 0.25;
+                }
+            }
+        }
+
+        // POST_FRAGMENT: composite, Reinhard, gamma. Alpha is carried through.
         let mut image = hdr.to_vec();
         if bloom {
             for y in 0..height {
                 for x in 0..width {
-                    let u = (x as f32 + 0.5) / width as f32;
-                    let v = (y as f32 + 0.5) / height as f32;
-                    let h = half[nearest(v, half_h) * half_w + nearest(u, half_w)];
-                    let q = quarter[nearest(v, quarter_h) * quarter_w + nearest(u, quarter_w)];
+                    let h = half[nearest(y, height, half_h) * half_w + nearest(x, width, half_w)];
+                    let q =
+                        quarter[nearest(y, height, quarter_h) * quarter_w + nearest(x, width, quarter_w)];
                     let pixel = &mut image[y * width + x];
                     pixel.x = pixel.x + h.x * 0.6 + q.x * 0.6;
                     pixel.y = pixel.y + h.y * 0.6 + q.y * 0.6;
@@ -3083,10 +3210,9 @@ mod tests {
         if tonemap {
             for pixel in &mut image {
                 for c in [&mut pixel.x, &mut pixel.y, &mut pixel.z] {
-                    let x = (*c).max(0.0);
+                    let x = *c;
                     *c = (x / (1.0 + x)).powf(1.0 / 2.2);
                 }
-                pixel.w = 1.0;
             }
         }
 
@@ -3179,6 +3305,139 @@ mod tests {
     }
 
     #[test]
+    fn nearest_texel_maps_exactly_at_non_power_of_two_sizes() {
+        // The bright pass at even sizes samples the odd texels: that is the
+        // GPU's half-resolution fragment centre under GL_NEAREST.
+        for (dst, size) in [(41usize, 82usize), (360, 720), (683, 1366), (960, 1920)] {
+            for x in 0..dst {
+                assert_eq!(nearest_texel(x, dst, size), 2 * x + 1, "{dst}->{size} x {x}");
+            }
+        }
+        // The composite samples a half-resolution mip in 2x2 blocks.
+        for size in [82usize, 720, 1366, 1920] {
+            for x in 0..size {
+                assert_eq!(nearest_texel(x, size, size / 2), x / 2, "{size} x {x}");
+            }
+        }
+        // The old f32 divide-then-multiply formula flipped the first column
+        // of an 82-wide bright pass to texel 0; the exact mapping keeps 1.
+        let old =
+            |x: usize, dst: usize, size: usize| ((x as f32 + 0.5) / dst as f32 * size as f32) as usize;
+        assert_eq!(old(0, 41, 82), 0);
+        assert_eq!(nearest_texel(0, 41, 82), 1);
+    }
+
+    #[test]
+    fn bloom_bright_pass_maps_exactly_at_non_power_of_two_sizes() {
+        // 82x720 is the review counterexample: (0.5 / 41) * 82 rounds to
+        // 0.9999999 in f32, so the old mapping sampled texel 0 instead of the
+        // intended odd texel 1. Power-of-two fixtures cannot see this.
+        let (width, height) = (82usize, 720usize);
+        let hdr: Vec<Vec4> = (0..width * height)
+            .map(|i| Vec4::new((i % 1000) as f32 + 2.0, 0.0, 0.0, 1.0))
+            .collect();
+        let mut mips = [
+            RenderTarget::new(41, 360, Vec4::ZERO),
+            RenderTarget::new(20, 180, Vec4::ZERO),
+        ];
+        build_bloom(&hdr, width, height, &mut mips);
+        let bright = |c: Vec4| {
+            let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+            if luma > 1.0 {
+                c.x * ((luma - 1.0) / luma)
+            } else {
+                0.0
+            }
+        };
+        for y in 0..360 {
+            for x in 0..41 {
+                let source = hdr[(2 * y + 1) * width + 2 * x + 1];
+                assert_eq!(mips[0].pixels[y * 41 + x].x, bright(source), "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn bloom_quarter_mip_matches_the_gpu_texel_uniform_at_odd_sizes() {
+        // The GPU derives u_texel from the full resolution (2 / width), not
+        // from the truncated half mip, so at odd sizes the four taps sit
+        // slightly inside half a source texel. The old software centred them
+        // at exactly +/-0.5 source texels and sampled different texels.
+        for (width, height) in [(7usize, 7usize), (15, 15), (9, 13)] {
+            let half_w = (width / 2).max(1);
+            let half_h = (height / 2).max(1);
+            let quarter_w = (half_w / 2).max(1);
+            let quarter_h = (half_h / 2).max(1);
+            let hdr: Vec<Vec4> = (0..width * height)
+                .map(|i| Vec4::new((i % 97) as f32, ((i * 7) % 89) as f32, (i % 13) as f32, 1.0))
+                .collect();
+            let mut mips = [
+                RenderTarget::new(half_w as u32, half_h as u32, Vec4::ZERO),
+                RenderTarget::new(quarter_w as u32, quarter_h as u32, Vec4::ZERO),
+            ];
+            build_bloom(&hdr, width, height, &mut mips);
+            let half = mips[0].clone();
+            let texel_x = 2.0 / width as f32;
+            let texel_y = 2.0 / height as f32;
+            for y in 0..quarter_h {
+                for x in 0..quarter_w {
+                    let u = (x as f32 + 0.5) / quarter_w as f32;
+                    let v = (y as f32 + 0.5) / quarter_h as f32;
+                    let mut expected = Vec4::ZERO;
+                    for dy in [-0.5f32, 0.5] {
+                        let sy = ((v + dy * texel_y) * half_h as f32)
+                            .floor()
+                            .clamp(0.0, half_h as f32 - 1.0) as usize;
+                        for dx in [-0.5f32, 0.5] {
+                            let sx = ((u + dx * texel_x) * half_w as f32)
+                                .floor()
+                                .clamp(0.0, half_w as f32 - 1.0) as usize;
+                            expected += half.pixels[sy * half_w + sx];
+                        }
+                    }
+                    let expected = expected * 0.25;
+                    let got = mips[1].pixels[y * quarter_w + x];
+                    assert!(
+                        (got.x - expected.x).abs() < 1.0e-6
+                            && (got.y - expected.y).abs() < 1.0e-6
+                            && (got.z - expected.z).abs() < 1.0e-6,
+                        "{width}x{height} ({x},{y}): {got:?} vs {expected:?}"
+                    );
+                }
+            }
+            if width == 7 || width == 15 {
+                // The two formulas really do disagree here, so the test above
+                // is a regression test and not a tautology.
+                let gpu = ((0.5f32 + 0.5 * texel_x) * half_w as f32).floor() as usize;
+                let old = (0.5f32 * half_w as f32 + 0.5).floor() as usize;
+                assert_ne!(gpu, old, "{width}: tap formulas must differ");
+            }
+        }
+    }
+
+    #[test]
+    fn bloom_mips_stay_clear_when_the_gpu_viewport_is_empty() {
+        // Quarter viewport is width/4: empty below 4.
+        let hdr = vec![Vec4::new(8.0, 8.0, 8.0, 1.0); 3 * 3];
+        let mut mips = [
+            RenderTarget::new(1, 1, Vec4::ZERO),
+            RenderTarget::new(1, 1, Vec4::ZERO),
+        ];
+        build_bloom(&hdr, 3, 3, &mut mips);
+        assert!(mips[0].pixels[0].x > 0.0, "the bright pass drew at 3x3");
+        assert_eq!(mips[1].pixels[0], Vec4::ZERO, "quarter viewport is empty");
+
+        // Half viewport is width/2: empty below 2.
+        let hdr = vec![Vec4::new(8.0, 8.0, 8.0, 1.0)];
+        let mut mips = [
+            RenderTarget::new(1, 1, Vec4::ZERO),
+            RenderTarget::new(1, 1, Vec4::ZERO),
+        ];
+        build_bloom(&hdr, 1, 1, &mut mips);
+        assert_eq!(mips[0].pixels[0], Vec4::ZERO, "half viewport is empty");
+    }
+
+    #[test]
     fn bloom_quarter_mip_is_the_gpu_two_by_two_downsample() {
         let (width, height) = (8usize, 8usize);
         let hdr: Vec<Vec4> = (0..width * height)
@@ -3226,15 +3485,14 @@ mod tests {
         let quarter = &post.bloom[1];
         let (half_w, half_h) = (half.width as usize, half.height as usize);
         let (quarter_w, quarter_h) = (quarter.width as usize, quarter.height as usize);
-        let nearest = |u: f32, size: usize| -> usize {
-            ((u * size as f32) as isize).clamp(0, size as isize - 1) as usize
+        let nearest = |x: usize, dst: usize, size: usize| -> usize {
+            (((2 * x as u64 + 1) * size as u64) / (2 * dst as u64)) as usize
         };
         for y in 0..height {
             for x in 0..width {
-                let u = (x as f32 + 0.5) / width as f32;
-                let v = (y as f32 + 0.5) / height as f32;
-                let h = half.pixels[nearest(v, half_h) * half_w + nearest(u, half_w)];
-                let q = quarter.pixels[nearest(v, quarter_h) * quarter_w + nearest(u, quarter_w)];
+                let h = half.pixels[nearest(y, height, half_h) * half_w + nearest(x, width, half_w)];
+                let q = quarter
+                    .pixels[nearest(y, height, quarter_h) * quarter_w + nearest(x, width, quarter_w)];
                 let source = input[y * width + x];
                 let expected = Vec4::new(source.x + h.x * 0.6 + q.x * 0.6, source.y + h.y * 0.6 + q.y * 0.6, source.z + h.z * 0.6 + q.z * 0.6, source.w);
                 let got = post.hdr[y * width + x];
@@ -3345,6 +3603,114 @@ mod tests {
         // Bright spots, at least one on an odd texel so the bright pass sees it.
         hdr[33 * width + 33] = Vec4::new(24.0, 18.0, 12.0, 1.0);
         hdr[20 * width + 21] = Vec4::new(9.0, 9.0, 9.0, 1.0);
+        frame.lighting.write().pixels.copy_from_slice(&hdr);
+        frame.render_post(&[
+            PostProcessEffect::Bloom,
+            PostProcessEffect::ToneMapping,
+            PostProcessEffect::FXAA,
+        ]);
+
+        let expected = gpu_post_reference(&hdr, width, height, true, true, true);
+        let post = frame.post.read();
+        for y in 0..height {
+            for x in 0..width {
+                let got = post.final_target.get(x as u32, y as u32);
+                let want = expected[y * width + x];
+                assert!(
+                    (got.x - want.x).abs() < 1.0e-5
+                        && (got.y - want.y).abs() < 1.0e-5
+                        && (got.z - want.z).abs() < 1.0e-5
+                        && (got.w - want.w).abs() < 1.0e-5,
+                    "({x},{y}): {got:?} vs {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn post_chain_preserves_alpha_and_masks_bloom_halos() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        let (width, height) = (64usize, 64usize);
+        // Alpha 0 everywhere (background), one bright geometry texel with
+        // alpha 1 on an odd texel so the bright pass sees it.
+        let mut hdr = vec![Vec4::new(0.0, 0.0, 0.0, 0.0); width * height];
+        hdr[33 * width + 33] = Vec4::new(16.0, 16.0, 16.0, 1.0);
+        frame.lighting.write().pixels.copy_from_slice(&hdr);
+        frame.render_post(&[
+            PostProcessEffect::Bloom,
+            PostProcessEffect::ToneMapping,
+            PostProcessEffect::FXAA,
+        ]);
+
+        let post = frame.post.read();
+        let bright = post.final_target.get(33, 33);
+        assert!((bright.w - 1.0).abs() < 1.0e-6, "geometry keeps alpha 1: {bright:?}");
+        let halo = post.final_target.get(34, 33);
+        assert!(halo.x > 0.0, "bloom energy still bleeds into rgb: {halo:?}");
+        assert_eq!(halo.w, 0.0, "background alpha must mask the halo: {halo:?}");
+        assert_eq!(post.final_target.get(0, 0).w, 0.0);
+    }
+
+    #[test]
+    fn post_chain_applies_one_hdr_policy_to_non_finite_inputs() {
+        let (width, height) = (64usize, 64usize);
+        let run = |value: Vec4, bloom: bool| -> Vec4 {
+            let renderer = scene();
+            let frame = renderer.deferred_frame();
+            let mut hdr = vec![Vec4::new(0.0, 0.0, 0.0, 0.0); width * height];
+            hdr[33 * width + 33] = value;
+            frame.lighting.write().pixels.copy_from_slice(&hdr);
+            let mut effects = vec![PostProcessEffect::ToneMapping];
+            if bloom {
+                effects.push(PostProcessEffect::Bloom);
+            }
+            frame.render_post(&effects);
+            let post = frame.post.read();
+            post.final_target.get(33, 33)
+        };
+        // +inf saturates to white whether or not bloom runs (it used to be
+        // white without bloom and black with it, through inf/inf = NaN).
+        for bloom in [false, true] {
+            let pixel = run(Vec4::new(f32::INFINITY, f32::INFINITY, f32::INFINITY, 1.0), bloom);
+            assert!(pixel.x > 0.99, "bloom {bloom}: {pixel:?}");
+        }
+        // NaN and negative radiance degrade to black.
+        for bloom in [false, true] {
+            let pixel = run(Vec4::new(f32::NAN, f32::NAN, f32::NAN, 1.0), bloom);
+            assert_eq!(pixel.x, 0.0, "bloom {bloom}: {pixel:?}");
+            let pixel = run(Vec4::new(-2.0, -2.0, -2.0, 1.0), bloom);
+            assert_eq!(pixel.x, 0.0, "bloom {bloom}: {pixel:?}");
+        }
+    }
+
+    #[test]
+    fn post_chain_matches_the_gpu_formula_at_an_odd_size() {
+        // 37x23: odd, non-power-of-two, so the bright pass, the quarter
+        // downsample and the composite all hit the non-exact ratios.
+        let (width, height) = (37usize, 23usize);
+        let renderer = Renderer::new(RenderConfig {
+            width: width as u32,
+            height: height as u32,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        let frame = renderer.deferred_frame();
+        let mut hdr = vec![Vec4::ZERO; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let fx = x as f32 / width as f32;
+                let fy = y as f32 / height as f32;
+                hdr[y * width + x] = Vec4::new(
+                    0.05 + 3.0 * fx * fx,
+                    0.05 + 2.0 * fy,
+                    0.05 + 1.5 * (fx + fy),
+                    1.0,
+                );
+            }
+        }
+        hdr[11 * width + 11] = Vec4::new(24.0, 18.0, 12.0, 1.0);
         frame.lighting.write().pixels.copy_from_slice(&hdr);
         frame.render_post(&[
             PostProcessEffect::Bloom,
