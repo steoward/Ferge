@@ -16,6 +16,9 @@ Claims below carry per-section status labels (reconciliation per
   files are named), but not encoded as a regression test.
 * **[inference]** — an interpretation consistent with the observations, not
   directly established.
+* **[unverified - inference]** — could not be checked against local code or
+  files in the reconciliation (`docs/reviews/clean-room-reconcile.md`);
+  retained only with this label, never asserted as fact.
 
 Where this document and the code still differ, the document says so rather
 than smoothing it over.
@@ -25,7 +28,9 @@ than smoothing it over.
 ## 1. Tooling and provenance
 
 **Status:** [observed once] — project/provenance record, not a format claim
-encoded in tests.
+encoded in tests. Tool versions are as recorded at investigation time and
+were not re-run in the reconciliation; only the local paths and the
+`GTA5.exe` size (54,386,152 bytes) were spot-checked there.
 
 | Tool | Version | Use |
 | --- | --- | --- |
@@ -103,6 +108,13 @@ a zlib-wrapped body as a fallback (`inflate_resource_body`).
 | `w_ar_carbinerifle.ydr` | `0xA0020011` | `0x50000000` | `0x44000` (68 pages) |
 | `rancherxl.yft` | `0xA3162A12` | `0x20000000` | `0x1AE000` (430 pages) |
 
+All seven rows were re-verified against the local copies in the
+reconciliation (see `docs/reviews/clean-room-reconcile.md`); the
+`head_000_r.ydd` / `uppr_000_u.ydd` rows are the `peds_loose/player_zero/`
+copies — other local copies of those names differ. The code also accepts an
+alternative magic `0x07435352` (`RSC\x07`) alongside `RSC7`
+(`crates/asset/src/rage.rs:40-41,141-144`).
+
 ### Virtual address model
 
 The decompressed image is one flat buffer that is simultaneously the
@@ -137,7 +149,7 @@ The drawable record sits at image offset `0x08` (`RageDrawable::parse` in
 | `+0x34` | `u32` | sentinel `0x7F800001` (the `w` slot of the box-min vec4) |
 | `+0x38` | `vec3` | bounding box maximum (so `+0x40` is box-max **z**) |
 | `+0x44` | `u32` | sentinel `0x7F800001` (the `w` slot of the box-max vec4) |
-| `+0x48` | `u64` | bound pointer |
+| `+0x48` | `u64` | pointer slot — **[unverified - inference]** "bound pointer": nothing in `rage.rs` reads `+0x48`; the value resolves inside the carbine image in the reconciliation probe, but the target's role is not established |
 | `+0x68` | `f32[4]` | LOD switch distances (high → very low) |
 | `+0x78` | `u32` | packed LOD flags |
 
@@ -174,8 +186,11 @@ Ped component `.ydd` files are `pgDictionary<grmDrawable>` resources rather than
 single drawables. The dictionary header holds two `atArray` records: `hashes`
 at `+0x20` and drawable `entries` at `+0x30`, each laid out as
 `{ u64 data; u16 count; u16 capacity; }`. Each entry points at a `grmDrawable`.
-(The current parser, `RageDrawableDictionary::parse`, reads only the entries
-array — data pointer at `+0x30`, count as u16 at `+0x38`.)
+**[observed once]** The `+0x20` hashes array resolves with count/capacity 1 in
+the `cs_brad/head_000_r.ydd` probe, but the current parser
+(`RageDrawableDictionary::parse`, `crates/asset/src/rage.rs:837-861`) reads
+only the entries array — data pointer at `+0x30`, count as u16 at `+0x38` —
+so the hashes array's semantics are not exercised by the code.
 
 Settled vs heuristic fields of the `grmDrawable` record — keep these apart:
 
@@ -184,9 +199,11 @@ Settled vs heuristic fields of the `grmDrawable` record — keep these apart:
   vec4 pattern shifted +8 vs `.ydr`: sphere centre `+0x20`, radius `+0x2C`,
   box min `+0x30`, sentinel `0x7F800001` at `+0x3C`, box max `+0x40`
   (max z at `+0x48`), sentinel at `+0x4C` [observed once on 43 ped
-  drawables, `docs/re/format-gaps.md` §3]. A skeleton pointer sits at
-  `+0x18` in the layout, but the current ped parser does **not** read the
-  skeleton or the bounding volume from `grmDrawable` at all.
+  drawables, `docs/re/format-gaps.md` §3]. A pointer value sits at
+  `+0x18` (it resolves inside the image in the `cs_brad/head_000_r.ydd`
+  probe) — **[unverified - inference]** calling it a skeleton pointer: the
+  current ped parser does **not** read the skeleton or the bounding volume
+  from `grmDrawable` at all, and the `+0x18` target's role is not established.
 * **Heuristic (code):** geometry is found by `parse_ped_drawable` probing
   model-list header fields `0x50, 0x58, 0x60, 0x68, 0x48` in that order and
   taking the first that yields geometry (the code comment says the exact
@@ -200,12 +217,14 @@ Buffer facts (as implemented in `rage.rs::parse_geometry`):
 
 - `VertexBuffer` stride (u16 at buffer `+0x08`) and vertex count (u32 at
   `+0x18`) are authoritative, as is `IndexBuffer` count (u32 at `+0x08`);
-  the geometry record's copies (`+0x58` index count etc.) are only a
-  fallback. The code trusts a larger buffer stride over a smaller declared
-  one, with a comment assuming padding — for ped meshes that assumption is
-  wrong: the 72-byte stride is fully declared by the ped declaration
-  itself (§5). Index width is 16-bit when the vertex count is at most
-  65,535 and 32-bit above.
+  the geometry record's copies (`+0x58`/`+0x5C` index/vertex count) are only
+  a fallback (`crates/asset/src/rage.rs:2046-2063`). The buffer stride also
+  wins over the declaration's stride for stepping between vertices, while
+  channel offsets stay declaration-derived (surplus bytes belong to
+  undecoded channels, not assumed padding; `rage.rs:2065-2070,2090-2092`) —
+  for ped meshes the 72-byte stride is fully declared anyway (§5). Index
+  width is 16-bit when the vertex count is at most 65,535 and 32-bit above
+  (`rage.rs:2349-2352`).
 - Vertex and index buffer pointers may live in either arena, so resolution
   tries both (`resolve_any` over the one flat image).
 
@@ -220,11 +239,14 @@ The shader group is reached through the drawable's `+0x08` pointer for
 `.ydr` (ped `grmDrawable` uses `+0x10`). The group record carries a pointer
 at `+0x10` to a list of per-LOD entry pointers. **[O]** In the carbine each
 list pointer addresses a *single* 48-byte entry (pointers `0x41610`,
-`0x41640`, `0x41670` in the image); `rage.rs::parse_shader_group` instead
-reads each pointer as a contiguous run of 48-byte entries — which recovers
-the same three carbine entries only because they sit back-to-back in the
-pool, then runs past them. There is one corrected entry table (this section;
-the former §7 duplicate is removed):
+`0x41640`, `0x41670` in the image — re-verified in the reconciliation
+probe). `rage.rs::parse_shader_group` (`crates/asset/src/rage.rs:1897-1968`)
+reads the entry count as a u16 at group `+0x18` (falling back to 8 slots,
+capped at 64) and each slot as one independent 48-byte entry — the same
+one-entry-per-pointer reading; a bad slot is skipped without discarding
+later entries. The legacy `rsc7.rs` reader does the same per-slot reading
+(`crates/asset/src/rsc7.rs:958-1005`). There is one corrected entry table
+(this section; the former §7 duplicate is removed):
 
 Shader entry layout (48 bytes), reconciled:
 
@@ -245,6 +267,12 @@ Shader entry layout (48 bytes), reconciled:
 | `+0x22..+0x26` | — | 0 in all 78 entries |
 | `+0x27` | `u8` | **texture** parameter count (1…13 observed) |
 | `+0x28..+0x2F` | — | 0 in all 78 entries (reserved tail) |
+
+Code-side naming differs from this table: `RageShader` calls the `+0x0C`
+word `flags` and the `+0x11`/`+0x12` pair `bucket`/`unknown_u16`
+(`crates/asset/src/rage.rs:672-689,1947-1953`). `flags` is 0 in every
+corpus entry, so the table's `+0x0C` "padding/reserved" reading stands;
+treat the struct field names as labels, not semantics.
 
 On `+0x12`: bytes `+0x10..+0x13` are `[paramCount, bucket, 0x00, 0x80]` in
 every corpus entry, i.e. as one u32 `0x80000000 | bucket<<8 | paramCount`
@@ -271,11 +299,16 @@ share the same name hash [observed once].
 ## 5. Vertex layout — "GTAV1"
 
 **Status:** GTAV1 channel offsets [observed once] against the CodeWalker XML
-for the carbine — note the test named
+for the carbine — note the integration test named
 `gta_v1_vertex_layout_matches_the_observed_resource_bytes` only asserts the
 hardcoded `VertexDeclaration::gta_v1()` layout and does not decode asset
-bytes. The declaration *record* encoding below is **provisional**
-[observed once on 254 records; `docs/re/format-gaps.md` §2].
+bytes (`tests/rage_real_assets.rs:229-263`). The declaration *record*
+encoding below is now implemented in `rage.rs` and covered by unit tests
+(pointer from vertex-buffer `+0x30`, bit-indexed nibbles, `0x405F` flag
+word) plus a real-asset ped test asserting the `0x40FF`/72-byte layout when
+the local assets are present (`crates/asset/src/rage.rs:3325-3420,4083-4150`);
+the underlying 254-record corpus evidence remains
+[observed once; `docs/re/format-gaps.md` §2].
 
 The CodeWalker layout declaration is:
 
@@ -287,8 +320,9 @@ The CodeWalker layout declaration is:
 ```
 
 with a **60-byte stride**. Decoding real resource bytes with that layout
-reproduces the XML's blend weights, blend indices, vertex colour and texture
-coordinates exactly:
+reproduced the XML's blend weights, blend indices, vertex colour and texture
+coordinates in the original investigation [observed once; corroborated by
+`docs/re/format-gaps.md` §2.4 on the carbine LOD-0 geometry sampled there]:
 
 | Channel | Type | Bytes | Offset |
 | --- | --- | --- | --- |
@@ -306,22 +340,30 @@ Because blend weights and blend indices are present, a GTA 5 mesh is
 **skinned**: four bone influences per vertex, exactly what the engine's
 `ow-animation` skinning model expects **[I]**.
 
-### Vertex declaration record (provisional)
+### Vertex declaration record
 
-The code asserts a `gr::VertexDeclaration` encoding in two places, and they
-disagree with each other — treat the encoding as provisional pending a
-reader fix:
+Both in-tree readers now implement the encoding below:
 
-* `rage.rs::read_vertex_declaration` reads the declaration pointer from
-  **geometry+0x30** and assigns packed format nibbles with a sequential
-  cursor over set bits; on fallback it returns hardcoded GTAV1 (flags
-  `0x0059`). In real records geometry+0x30 is 0, so this path in practice
-  always falls back.
-* `rsc7.rs::parse_vertex_declaration` (legacy parser) reads the pointer
-  from **vertex-buffer+0x30** and indexes nibbles **by semantic bit** —
-  matching the findings below — but its synthetic writer lays the record
-  out differently again (count byte at `+0x06`), so it is not evidence
-  either.
+* `rage.rs::parse_geometry` reads the declaration pointer from
+  **vertex-buffer+0x30** (`crates/asset/src/rage.rs:2075-2077`), and
+  `decode_channels` indexes packed nibbles **by semantic bit**
+  (`rage.rs:569-601`). The hardcoded fallback `VertexDeclaration::gta_v1()`
+  carries the real GTAV1 flag word `0x405F` (`rage.rs:532-561`), used only
+  when no declaration pointer is present, or when an unreadable declaration
+  has a 60-byte buffer stride (`rage.rs:2078-2088`); geometry+0x30 is 0 in
+  real records and is ignored (unit-tested decoy,
+  `vertex_declaration_is_read_from_the_vertex_buffer`).
+* `rsc7.rs::parse_vertex_declaration` (legacy parser) likewise reads the
+  pointer from **vertex-buffer+0x30** (`crates/asset/src/rsc7.rs:886`) and
+  indexes nibbles **by semantic bit** (`rsc7.rs:929-946`). Its *synthetic
+  writer* lays the count byte at `vd+0x06` (`rsc7.rs:1292`), which disagrees
+  with the observed `+0x07` byte below, so the writer is not evidence for
+  the real layout.
+
+(An earlier revision of this document described `rage.rs` as reading from
+geometry+0x30 with a sequential cursor and a `0x0059` fallback; that
+described superseded code and has been removed — see the reconciliation
+log.)
 
 Findings from 254 declaration records across 53 loose files
 (`docs/re/format-gaps.md` §2) **[O]**: the record is 16 bytes at
@@ -341,7 +383,9 @@ stride **72 = sum of declared channel sizes** — GTAV1 (real flag word
 `0x405F`, 60 B) plus Colour1 at offset 36 and TexCoord1 at offset 48
 (Tangent moves 44 → 56). There is no stride padding. Validation on sampled
 vertices: blend-weight bytes sum to 255, normals are unit length, tangent
-xyz is unit length with `w = ±1` exactly.
+xyz is unit length with `w = ±1` exactly — now also asserted on the real
+`cs_brad/head_000_r.ydd` by `real_ped_mesh_decodes_with_the_full_72_byte_declaration`
+(`crates/asset/src/rage.rs:4083-4150`, skip-pass without the local assets).
 
 Residual unknowns: the exact role of bit 8 ("TexCoord2" is **[I]** by
 contiguity; sampled values are a centred pair, not classic UVs), bits
@@ -352,16 +396,21 @@ contiguity; sampled values are a centred pair, not classic UVs), bits
 
 ## 6. `gr::Skeleton` and the character fragment
 
-**Status:** name pool, parent indices, translations and unit bind
-quaternions [test-verified] on `player_zero.yft`
-(`real_character_fragment_recovers_the_full_bone_hierarchy`); bind scale
-[observed once]; channel mask [inference] (Blender convention, below).
+**Status:** name pool, parent indices, translations, bind scales and unit
+bind quaternions [test-verified] on `player_zero.yft` when the local assets
+are present (`real_character_fragment_recovers_the_full_bone_hierarchy`,
+`tests/rage_real_assets.rs:308-355`, and
+`real_player_skeleton_reads_scale_and_keeps_the_hierarchy`,
+`crates/asset/src/rage.rs:4175-4224`); channel mask
+[unverified - inference] (Blender convention, below).
 
-A character `.yft` fragment carries a `gr::Skeleton`. The bone pool is a
-contiguous run of NUL-terminated names in the system segment, and the bone
-records are 80 bytes (`0x50`). The layout below was verified against
-`player_zero.yft` (353 records; every parent index valid, every bind quaternion
-unit length):
+A character `.yft` fragment carries a `gr::Skeleton`. `scan_bone_names`
+finds the names by scanning NUL-separated strings in the flat image
+(`crates/asset/src/rage.rs:2718-2739`), and the bone records are 80 bytes
+(`0x50`). The layout below was verified against `player_zero.yft` (353
+records recovered by the reconciliation probe mirroring `walk_bone_array`;
+the tests assert ≥300, every parent index valid, every bind quaternion
+unit length, and every bind scale exactly `(1,1,1)` in this file):
 
 | Offset | Type | Field |
 | --- | --- | --- |
@@ -370,26 +419,40 @@ unit length):
 | `+0x10` | `vec3` | bind scale (`1,1,1` in the player skeleton) |
 | `+0x1C` | pad | |
 | `+0x20` | `u32` | `parent << 16 \| flags` — reading this as a plain `i32` yields nonsense parents |
-| `+0x24` | `u32` | zero / unknown |
+| `+0x24` | `u32` | not read by the parser (earlier "zero/unknown" wording unverified) |
 | `+0x28` | `u64` | bone name pointer |
 | `+0x30` | `u32` | bone tag |
-| `+0x38` | `u32` | packed index/flags (high 16 matches the record ordinal) |
+| `+0x38` | `u32` | not read by the parser — **[unverified - inference]** earlier "packed index/flags, high 16 = ordinal" claim |
 | `+0x40` | `vec4` | local bind rotation (quaternion) |
 
-What the current parser does with that record (`rage.rs::walk_bone_array`):
-it reads translation (`+0x00`), parent (high 16 of `+0x20`), name pointer
-(`+0x28`), tag (`+0x30`) and rotation (`+0x40`) — and **discards** the rest
-by hardcoding: `scale = Vec3::ONE` (the `+0x10` field is never read),
-`sibling_index = -1`, and `channel_mask = 0`. The low-16 flags of `+0x20`
-and the `+0x38` packed field are likewise not read.
+What the current parser does with that record (`rage.rs::walk_bone_array`,
+`crates/asset/src/rage.rs:2534-2610`): it reads translation (`+0x00`), bind
+scale (`+0x10`, validated finite and in a magnitude band), parent (high 16
+of `+0x20`), name pointer (`+0x28`), tag (`+0x30`) and rotation (`+0x40`,
+validated unit length). Two fields are still hardcoded rather than read:
+`sibling_index = -1` and `channel_mask = BoneChannelMask(0)`
+(`rage.rs:2602-2603`). (An earlier revision stated the `+0x10` scale was
+never read and hardcoded to `(1,1,1)`; that described superseded code —
+the scale is read now, and in `player_zero.yft` it happens to be
+`(1,1,1)` for all 353 probed records.) The low-16 flags of `+0x20`, `+0x24`
+and the `+0x38` packed field are not read.
 
 ### Channel mask
 
-The Blender pipeline uses the documented per-bone channel table
-(`RotX RotY RotZ TransX TransY TransZ Unk0` = `1 2 4 8 16 32 64`), but the
-mask's location inside the 80-byte record is **not established**. An earlier
-note claimed `+0x70`, which lies beyond the record and is therefore wrong. The
-recovered parser leaves the mask at zero rather than inventing a value.
+**[unverified - inference — documented convention (DOC-9)]** The Blender
+pipeline uses its per-bone channel table (`RotX RotY RotZ TransX TransY
+TransZ Unk0` = `1 2 4 8 16 32 64`,
+`tools/blender_mcp/blender_addon/ferge_gta_pipeline.py:68-77,321-325`; the
+same bit assignments exist as constants in `rage.rs:2382-2394`). No
+evidence in this repo establishes that this table — or any mask — is
+stored in the 80-byte `player_zero.yft` bone record: the mask's location
+inside the record is **not established**, and an earlier note claiming
+`+0x70` lies beyond the record and is therefore wrong. The parser leaves
+the mask at zero rather than inventing a value. The Blender clip-layout
+statements built on this convention (per-bone channel payloads,
+`ferge_gta_pipeline.py:644-693`) inherit the same unverified status; the
+real clip on-disk layout is covered to chunk level in
+`docs/re/format-gaps.md` §1, with per-frame encoding still open (§9).
 
 ### Bone naming families
 
@@ -426,9 +489,12 @@ each texture record's name pointer (record `+0x28`, below).
 ### Embedded material dictionaries
 
 Ped drawables embed a `pgDictionary<grcTexture>` inside their `gr::ShaderGroup`
-rather than shipping every map as a separate `.ytd`. The ShaderGroup record is
-`{ vft, refcount, textureDictionary u64 at +0x08, shaders u64 at +0x10,
-shaderCount u16 at +0x18, ... }`; the embedded dictionary has the same layout
+rather than shipping every map as a separate `.ytd`. The ShaderGroup fields
+the code reads are: textureDictionary pointer (u64 at `+0x08`), shaders
+pointer (u64 at `+0x10`), shaderCount (u16 at `+0x18`)
+(`crates/asset/src/rage.rs:866-877,1908-1918`); the names of the leading
+fields are not established (an earlier "`vft, refcount`" naming was
+unverified and is removed). The embedded dictionary has the same layout
 as a `.ytd` but sits at an arbitrary image offset (use
 `RageTextureDictionary::parse_at`).
 
@@ -453,20 +519,29 @@ Each texture record (`TextureBase` + `Texture`) carries:
 | Offset | Field |
 | --- | --- |
 | `+0x28` | name pointer (`u64`, NUL-terminated string) |
-| `+0x50` | width (`u16`), `+0x52` height, `+0x54` depth, `+0x56` stride |
+| `+0x50` | width (`u16`), `+0x52` height, `+0x56` stride (all read by the parser); `+0x54` depth is **not** read (value 1 in every probed record) |
 | `+0x58` | D3D format code (`u32`) |
 | `+0x5D` | mip levels (`u8`) |
 | `+0x70` | mip data pointer (`u64`) |
+
+(The parser reads only the `+0x30` pointer array of the dictionary table
+above — `crates/asset/src/rage.rs:1167-1240`; the `+0x20` hashes row is
+[observed once] from the CodeWalker layout, not exercised by the code.)
 
 Mip data length is `stride * height` for level 0, quartered for each further
 level. Verified on `cs_brad/head_diff_000_a_whi.ytd`: `head_diff_000_a_whi`,
 **1024x1024**, 9 levels, **DXT1** (`0x31545844`), stride 512, 699,048 bytes.
 
-Supported decodes in `ow-asset`: DXT1/BC1, DXT3/BC2, DXT5/BC3, **BC7/BPTC
+Supported decodes in `ow-asset` (dispatch in `RageTexture::decode_rgba` and
+`is_supported_texture_format`, `crates/asset/src/rage.rs:994-1066`):
+DXT1/BC1, DXT3/BC2, DXT5/BC3, ATI1/BC4, ATI2/BC5, **BC7/BPTC
 (fully decoded — all eight modes incl. P-bits, partitions and rotations in
 `decode_bc7`/`decode_bc7_block`, unit-tested against independent reference
-vectors)**, and uncompressed `A8R8G8B8`, `X8R8G8B8`, `A8B8G8R8`, `L8`, `A8`.
-(BC7 is not asserted on a real BC7 texture by `rage_real_assets.rs`.)
+vectors)**, and uncompressed `A1R5G5B5`, `A8R8G8B8`, `X8R8G8B8`, `A8B8G8R8`,
+`L8`, `A8`. (BC7 has no real-texture assertion in `rage_real_assets.rs`;
+the `rage.rs` unit test `real_bc7_texture_decodes_if_present` asserts a
+decode only when a sampled local `.ytd` contains a BC7 texture — it
+skipped in the reconciliation run, finding none in the sample.)
 
 ### ShaderFX offsets
 
@@ -496,8 +571,10 @@ Real examples from the carbine: `W_AR_CarbineRifle`, `W_AR_CarbineRifle_n`,
 
 **Status:** [inference] from the axis definitions below, confirmed in code
 (DOC-5(f)): the Blender pipeline's glTF exporter writes positions as
-`(world.x, world.z, −world.y)`
-(`tools/blender_mcp/blender_addon/ferge_gta_pipeline.py`).
+`(world.x, world.z, −world.y)` (`ferge_gta_pipeline.py:956`, read — not
+executed — in the reconciliation; `bpy` is unavailable outside Blender).
+The axis table itself is a pipeline **convention** [unverified - inference
+as a claim about the games' internal frames; DOC-9].
 
 | Frame | Axes |
 | --- | --- |
@@ -506,8 +583,9 @@ Real examples from the carbine: `W_AR_CarbineRifle`, `W_AR_CarbineRifle_n`,
 | glTF 2.0 | X right, Y up, Z toward the viewer |
 | Ferge engine | X right, Y up, Z forward |
 
-Blender therefore needs no re-orientation before authoring: a model built in
-Blender is already in the RAGE frame. Converting to glTF is the single axis
+By this convention table, Blender therefore needs no re-orientation before
+authoring: a model built in Blender is already in the RAGE frame.
+Converting to glTF is the single axis
 swap `(x, y, z) → (x, z, −y)` (negating y keeps the frame right-handed when
 z-forward becomes y-up). The Ferge engine reads glTF directly, so the
 engine-side transform is `(x, y, z)_gta → (x, z, −y)_ferge` — **not**
@@ -520,8 +598,8 @@ engine-side transform is `(x, y, z)_gta → (x, z, −y)_ferge` — **not**
 Recorded so the next investigation starts from facts, not guesses.
 (Resolved since the previous revision — removed from this list: drawable
 `+0x40/+0x44` (§3), shader `+0x12`/reserved map (§4), the ped
-`gr::VertexDeclaration` encoding in outline (§5, provisional), and the
-container/hierarchy levels of the animation-clip layout (§1 of
+`gr::VertexDeclaration` encoding in outline (§5; residuals remain below),
+and the container/hierarchy levels of the animation-clip layout (§1 of
 `docs/re/format-gaps.md`).)
 
 * the interpretation of the `system_flags` / `graphics_flags` page-allocation
@@ -533,14 +611,17 @@ container/hierarchy levels of the animation-clip layout (§1 of
   0xFF` byte, whether bit 31 of the `+0x10` word ever clears, and the
   parameter-object layout at entry `+0x00`;
 * the skeleton channel-mask location inside the 80-byte bone record (the
-  parser hardcodes mask 0, scale `ONE` and sibling `−1` — §6), and the
-  `+0x24`/`+0x38` bone fields;
+  parser hardcodes mask 0 and sibling `−1`; bind scale is read from
+  `+0x10` — §6), and the `+0x24`/`+0x38` bone fields;
 * vertex-declaration residuals: bit-8 channel role, never-set bits 9–13/15,
   whether the packed word ever differs from `0x7755555555996996`, and the
-  stride field width — plus fixing `rage.rs` to the provisional encoding
-  (§5);
+  stride field width (the reader now implements the §5 encoding);
 * the canonical `.ydd` model-list slot (code probes five slots, first win —
-  §3), and the `.ydr` `+0x00` pointer's exact role;
+  §3), and the `.ydr` `+0x00` pointer's exact role (in the carbine probe
+  the pointed-to record has 0 at `+0x10`, where `parse_lods` expects a LOD
+  list pointer — follow-up needed), plus the `.ydr` `+0x48` and
+  `grmDrawable` `+0x18` pointer roles (labelled
+  [unverified - inference] in §3);
 * animation clips below the chunk level: per-frame packed encoding
   (channel application, quantisation, bone mapping), hash-map bucket
   algorithm, hierarchy `Y`/`+0x1C` hash/`+0x50` array, chunk-header
