@@ -76,6 +76,12 @@ const KEYFRAME_MAX_VALUE: f32 = 1.0e6;
 const KEYFRAME_MIN_PAIRS: usize = 3;
 /// Upper bound on a single run, so pathological input stays bounded.
 const KEYFRAME_MAX_PAIRS: usize = 4096;
+/// Smallest accepted non-zero time or value magnitude.
+///
+/// Subnormal floats (below `f32::MIN_POSITIVE`, ~1.18e-38) are what a
+/// byte-shifted read of ordinary keyframe data produces, and they are never
+/// meaningful seconds, velocities or colours.
+const KEYFRAME_MIN_MAGNITUDE: f32 = 1.0e-30;
 
 /// Largest supported component count of a vector keyframe record.
 const MAX_VECTOR_COMPONENTS: usize = 4;
@@ -341,8 +347,8 @@ pub struct PtfxRule {
     /// Scalar keyframe samples recovered for this rule.
     ///
     /// At most one run is stored per rule, so the times are strictly
-    /// increasing and the first time is zero within `1e-3`. A vector curve for
-    /// the same window replaces these samples.
+    /// increasing and the first time is zero within `1e-3`. A vector curve
+    /// replaces these samples only when their byte ranges overlap.
     pub keyframes: Vec<PtfxKeyframe>,
     /// Multi-component curves recovered for this rule.
     pub curves: Vec<PtfxCurve>,
@@ -405,7 +411,9 @@ impl PtfxDictionary {
             .collect();
         let runs = scan_keyframe_runs_with_offsets(&image.image)
             .into_iter()
-            .filter(|(offset, run)| !overlaps_any(*offset, run.len() * 8, &claimed))
+            .filter(|(offset, run)| {
+                !overlaps_any(*offset, run.len().saturating_mul(8), &claimed)
+            })
             .collect();
         Self {
             version: image.header.version,
@@ -545,17 +553,15 @@ fn is_ptfx_name(candidate: &[u8]) -> bool {
     if !first.is_ascii_alphabetic() || last == b'_' {
         return false;
     }
-    if !candidate
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-    {
-        return false;
-    }
-    if candidate
-        .windows(2)
-        .any(|pair| pair[0] == b'_' && pair[1] == b'_')
-    {
-        return false;
+    let mut previous = 0u8;
+    for &byte in candidate {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+            return false;
+        }
+        if byte == b'_' && previous == b'_' {
+            return false;
+        }
+        previous = byte;
     }
     // Underscored names are self-evidently identifiers; without one, demand a
     // little more length so accidental binary ASCII runs are less likely.
@@ -622,14 +628,31 @@ fn scan_name_runs(chunk: &[u8], base_offset: usize, out: &mut Vec<(usize, String
         }
         // Longest suffix first: the tail of an over-long run is the most
         // likely name, and shorter suffixes are more likely to be noise.
-        for len in (MIN_NAME_LEN..=MAX_NAME_LEN).rev() {
-            let suffix = &run[run.len() - len..];
-            if is_ptfx_name(suffix) {
+        //
+        // The run is already known to consist of name bytes, so the only
+        // rejection reasons left are a doubled underscore, a leading
+        // non-letter, a trailing underscore and the short-name rule. A valid
+        // suffix must start after the *last* doubled underscore, which prunes
+        // nearly every suffix without rescanning the run for each length.
+        let min_start = run
+            .windows(2)
+            .rposition(|pair| pair[0] == b'_' && pair[1] == b'_')
+            .map(|position| position + 1)
+            .unwrap_or(0);
+        let mut suffix_start = run.len().saturating_sub(MAX_NAME_LEN).max(min_start);
+        while suffix_start + MIN_NAME_LEN <= run.len() {
+            let suffix = &run[suffix_start..];
+            let last = suffix[suffix.len() - 1];
+            if suffix[0].is_ascii_alphabetic()
+                && last != b'_'
+                && (suffix.len() >= 4 || suffix.contains(&b'_'))
+            {
                 if let Ok(name) = std::str::from_utf8(suffix) {
-                    out.push((base_offset + start + run.len() - len, name.to_owned()));
+                    out.push((base_offset + start + suffix_start, name.to_owned()));
                 }
                 break;
             }
+            suffix_start += 1;
         }
     }
 }
@@ -641,10 +664,20 @@ fn f32_at(bytes: &[u8], offset: usize) -> Option<f32> {
     Some(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
+/// True when a float is meaningful keyframe data: exactly zero or a magnitude
+/// of at least [`KEYFRAME_MIN_MAGNITUDE`]. The floor sits far above the
+/// subnormal range, so byte-shifted garbage is rejected while any physically
+/// meaningful second, velocity or colour survives.
+fn is_meaningful(value: f32) -> bool {
+    value == 0.0 || value.abs() >= KEYFRAME_MIN_MAGNITUDE
+}
+
 /// True when a float pair could be part of a keyframe curve.
 fn is_plausible_keyframe(time: f32, value: f32) -> bool {
     time.is_finite()
         && value.is_finite()
+        && is_meaningful(time)
+        && is_meaningful(value)
         && (0.0..=KEYFRAME_MAX_TIME).contains(&time)
         && value.abs() <= KEYFRAME_MAX_VALUE
 }
@@ -666,8 +699,17 @@ fn keyframe_run_at(bytes: &[u8], start: usize) -> Option<Vec<PtfxKeyframe>> {
 
     let mut run: Vec<PtfxKeyframe> = Vec::new();
     let mut offset = start;
-    while offset + 8 <= bytes.len() && run.len() < KEYFRAME_MAX_PAIRS {
-        let (Some(time), Some(value)) = (f32_at(bytes, offset), f32_at(bytes, offset + 4)) else {
+    while offset
+        .checked_add(8)
+        .is_some_and(|record_end| record_end <= bytes.len())
+        && run.len() < KEYFRAME_MAX_PAIRS
+    {
+        let (Some(time), Some(value)) = (
+            f32_at(bytes, offset),
+            offset
+                .checked_add(4)
+                .and_then(|value_offset| f32_at(bytes, value_offset)),
+        ) else {
             break;
         };
         if !is_plausible_keyframe(time, value) {
@@ -689,12 +731,16 @@ fn keyframe_run_at(bytes: &[u8], start: usize) -> Option<Vec<PtfxKeyframe>> {
 fn scan_keyframe_runs_with_offsets(bytes: &[u8]) -> Vec<(usize, Vec<PtfxKeyframe>)> {
     let mut out = Vec::new();
     let mut offset = 0usize;
-    while offset + 8 <= bytes.len() {
+    while offset
+        .checked_add(8)
+        .is_some_and(|record_end| record_end <= bytes.len())
+    {
         if let Some(run) = keyframe_run_at(bytes, offset) {
-            offset += run.len() * 8;
-            out.push((offset - run.len() * 8, run));
+            let run_len = run.len().saturating_mul(8);
+            out.push((offset, run));
+            offset = offset.saturating_add(run_len);
         } else {
-            offset += 4;
+            offset = offset.saturating_add(4);
         }
     }
     out
@@ -719,17 +765,21 @@ fn vector_run_at(
         return None;
     }
     let first_time = f32_at(bytes, start)?;
-    if !(0.0..=KEYFRAME_TIME_EPSILON).contains(&first_time) {
+    if !(0.0..=KEYFRAME_TIME_EPSILON).contains(&first_time) || !is_meaningful(first_time) {
         return None;
     }
 
     let mut run: Vec<PtfxVectorKeyframe> = Vec::new();
     let mut offset = start;
-    while offset + record_size <= end && run.len() < KEYFRAME_MAX_PAIRS {
+    while offset
+        .checked_add(record_size)
+        .is_some_and(|record_end| record_end <= end)
+        && run.len() < KEYFRAME_MAX_PAIRS
+    {
         let Some(time) = f32_at(bytes, offset) else {
             break;
         };
-        if !time.is_finite() || !(0.0..=KEYFRAME_MAX_TIME).contains(&time) {
+        if !time.is_finite() || !(0.0..=KEYFRAME_MAX_TIME).contains(&time) || !is_meaningful(time) {
             break;
         }
         if let Some(previous) = run.last() {
@@ -741,11 +791,15 @@ fn vector_run_at(
         let mut values = Vec::with_capacity(components);
         let mut valid = true;
         for component in 0..components {
-            let Some(value) = f32_at(bytes, offset + 4 + component * 4) else {
+            let Some(value_offset) = offset.checked_add(4 + component * 4) else {
                 valid = false;
                 break;
             };
-            if !value.is_finite() || value.abs() > KEYFRAME_MAX_VALUE {
+            let Some(value) = f32_at(bytes, value_offset) else {
+                valid = false;
+                break;
+            };
+            if !value.is_finite() || value.abs() > KEYFRAME_MAX_VALUE || !is_meaningful(value) {
                 valid = false;
                 break;
             }
@@ -801,12 +855,18 @@ fn decode_channel_curves(
 ) -> Vec<(usize, PtfxCurve)> {
     let mut out = Vec::new();
     for (index, (offset, name)) in names.iter().enumerate() {
-        let channel = PtfxChannel::from_rule_name(name);
+        // Emitter names win over channel words during assembly, so they must
+        // not anchor a curve here either.
+        let PtfxNameKind::Rule(channel) = classify_ptfx_name(name) else {
+            continue;
+        };
         let components = channel.preferred_components();
         if components < 2 {
             continue;
         }
-        let name_end = *offset + name.len() + 1;
+        let name_end = offset
+            .saturating_add(name.len())
+            .saturating_add(1);
         let next_name = names
             .get(index + 1)
             .map(|(next, _)| *next)
@@ -819,16 +879,26 @@ fn decode_channel_curves(
             continue;
         }
 
+        // A phase is an alignment hypothesis, not a priority: collect every
+        // phase's first run and keep the one at the earliest offset.
         let mut found: Option<(usize, Vec<PtfxVectorKeyframe>)> = None;
-        // First phase with a valid run wins, keeping the result deterministic.
-        'phases: for phase in 0..4 {
-            let mut cursor = name_end + phase;
-            while cursor + record_size <= window_end {
+        for phase in 0..4 {
+            let mut cursor = name_end.saturating_add(phase);
+            while cursor
+                .checked_add(record_size)
+                .is_some_and(|record_end| record_end <= window_end)
+            {
                 if let Some(keyframes) = vector_run_at(bytes, cursor, components, window_end) {
-                    found = Some((cursor, keyframes));
-                    break 'phases;
+                    if found
+                        .as_ref()
+                        .map(|(best, _)| cursor < *best)
+                        .unwrap_or(true)
+                    {
+                        found = Some((cursor, keyframes));
+                    }
+                    break;
                 }
-                cursor += 4;
+                cursor = cursor.saturating_add(4);
             }
         }
 
@@ -888,13 +958,13 @@ fn push_rule(
 /// Merges names, scalar runs and vector curves in address order.
 ///
 /// Each name opens the structure its naming convention suggests
-/// ([`classify_ptfx_name`]). A scalar run is attached to the most recently
-/// opened rule only while that rule is still empty; every further run becomes
-/// a fresh unnamed rule, so one rule never holds two runs whose time restarts
-/// at zero. A vector curve replaces scalar samples previously attached to its
-/// rule (they are the scalar interpretation of the same anchor window) and
-/// closes the rule. Runs before the first name are kept under an unnamed
-/// effect. This grouping is a convenience, not decoded nesting.
+/// ([`classify_ptfx_name`]). A scalar run is attached to the pending rule only
+/// while that rule is still empty; otherwise it opens a new rule which becomes
+/// pending, so one rule never holds two runs whose time restarts at zero. A
+/// vector curve attaches to the pending rule and replaces scalar samples only
+/// when their byte range overlaps the curve, so a disjoint run is preserved.
+/// Runs before the first name are kept under an unnamed effect. This grouping
+/// is a convenience, not decoded nesting.
 fn assemble_effects(
     names: Vec<(usize, String)>,
     runs: Vec<(usize, Vec<PtfxKeyframe>)>,
@@ -905,6 +975,8 @@ fn assemble_effects(
     let mut run_index = 0usize;
     let mut curve_index = 0usize;
     let mut pending: Option<(usize, usize, usize)> = None;
+    // Byte range of the scalar run stored in the pending rule, if any.
+    let mut pending_scalar: Option<(usize, usize)> = None;
 
     while name_index < names.len() || run_index < runs.len() || curve_index < curves.len() {
         let name_offset = names.get(name_index).map(|(offset, _)| *offset);
@@ -944,10 +1016,12 @@ fn assemble_effects(
                         pending = None;
                     }
                 }
+                pending_scalar = None;
                 name_index += 1;
             }
             Some(1) => {
-                let (_, keyframes) = runs[run_index].clone();
+                let (run_offset, keyframes) = runs[run_index].clone();
+                let run_len = keyframes.len().saturating_mul(8);
                 let reusable = pending.filter(|&(effect, emitter, rule)| {
                     let target = &effects[effect].emitters[emitter].rules[rule];
                     target.keyframes.is_empty() && target.curves.is_empty()
@@ -955,34 +1029,45 @@ fn assemble_effects(
                 match reusable {
                     Some((effect, emitter, rule)) => {
                         effects[effect].emitters[emitter].rules[rule].keyframes = keyframes;
+                        pending_scalar = Some((run_offset, run_len));
                     }
                     None => {
                         let effect = ensure_effect(&mut effects);
                         let emitter = ensure_emitter(&mut effects, effect);
-                        push_rule(
+                        // The new rule becomes pending so a following curve is
+                        // attributed to it, not to a stale earlier rule.
+                        pending = Some(push_rule(
                             &mut effects,
                             effect,
                             emitter,
                             None,
                             keyframes,
                             Vec::new(),
-                        );
+                        ));
+                        pending_scalar = Some((run_offset, run_len));
                     }
                 }
                 run_index += 1;
             }
             Some(2) => {
-                let (_, curve) = curves[curve_index].clone();
+                let (curve_offset, curve) = curves[curve_index].clone();
+                let curve_len = curve.byte_len();
                 match pending {
                     Some((effect, emitter, rule)) => {
+                        let overlaps = pending_scalar
+                            .map(|(start, len)| {
+                                overlaps_any(start, len, &[(curve_offset, curve_len)])
+                            })
+                            .unwrap_or(false);
                         let target = &mut effects[effect].emitters[emitter].rules[rule];
-                        if target.curves.is_empty() {
-                            // Scalar samples in the same window are another
-                            // interpretation of the same neighbourhood data.
+                        if overlaps {
+                            // Only scalar samples that interpret the same bytes
+                            // are replaced; disjoint runs are kept.
                             target.keyframes.clear();
                         }
                         target.curves.push(curve);
                         pending = None;
+                        pending_scalar = None;
                     }
                     None => {
                         let effect = ensure_effect(&mut effects);
@@ -1069,6 +1154,27 @@ mod tests {
 
     fn kf(time: f32, value: f32) -> PtfxKeyframe {
         PtfxKeyframe { time, value }
+    }
+
+    fn velocity_curve() -> PtfxCurve {
+        PtfxCurve {
+            channel: PtfxChannel::Velocity,
+            components: 3,
+            keyframes: vec![
+                PtfxVectorKeyframe {
+                    time: 0.0,
+                    values: vec![0.0, 1.0, 0.0],
+                },
+                PtfxVectorKeyframe {
+                    time: 0.5,
+                    values: vec![0.0, 2.0, 0.0],
+                },
+                PtfxVectorKeyframe {
+                    time: 1.0,
+                    values: vec![0.0, 3.0, 0.0],
+                },
+            ],
+        }
     }
 
     fn velocity_records() -> Vec<(f32, &'static [f32])> {
@@ -1658,7 +1764,7 @@ mod tests {
             vec![kf(0.0, 1.0), kf(0.5, 1.0), kf(1.0, 1.0)],
         )];
         let curves = vec![(
-            40usize,
+            32usize,
             PtfxCurve {
                 channel: PtfxChannel::Velocity,
                 components: 3,
@@ -1744,10 +1850,162 @@ mod tests {
     }
 
     #[test]
+    fn denormal_floats_are_not_keyframe_data() {
+        assert!(is_meaningful(0.0));
+        assert!(is_meaningful(-0.0));
+        assert!(is_meaningful(1.0e-29));
+        assert!(is_meaningful(1.0e-6));
+        assert!(!is_meaningful(f32::MIN_POSITIVE));
+        assert!(!is_meaningful(1.0e-40));
+        assert!(!is_meaningful(-1.0e-40));
+        assert!(!is_meaningful(f32::NAN));
+
+        let mut scalar = Vec::new();
+        push_pairs(&mut scalar, &[(0.0, 1.0), (1.0e-39, 1.0), (2.0e-39, 1.0)]);
+        assert!(detect_keyframe_runs(&scalar).is_empty());
+
+        let mut vector = Vec::new();
+        push_vector_records(
+            &mut vector,
+            &[
+                (1.0e-39, &[1.0, 1.0, 1.0]),
+                (2.0e-39, &[1.0, 1.0, 1.0]),
+                (3.0e-39, &[1.0, 1.0, 1.0]),
+            ],
+        );
+        assert!(detect_vector_keyframe_runs(&vector, 3).is_empty());
+
+        // A denormal value also stops an otherwise valid run.
+        let mut mixed = Vec::new();
+        push_vector_records(
+            &mut mixed,
+            &[
+                (0.0, &[1.0, 1.0, 1.0]),
+                (0.5, &[1.0, 1.0, 1.0]),
+                (1.0, &[1.0e-39, 1.0, 1.0]),
+            ],
+        );
+        assert!(detect_vector_keyframe_runs(&mixed, 3).is_empty());
+    }
+
+    #[test]
+    fn misaligned_phases_do_not_report_denormal_curves() {
+        // velocity name, two scalar segments, then a genuine vector segment.
+        let mut image = Vec::new();
+        push_name(&mut image, "velocity");
+        image.resize(align4(image.len()), 0);
+        push_pairs(&mut image, &[(0.0, 1.0), (0.1, 1.0), (0.2, 1.0)]);
+        push_pairs(&mut image, &[(0.0, 2.0), (0.1, 2.0), (0.2, 2.0)]);
+        push_vector_records(&mut image, &velocity_records());
+
+        let dictionary = PtfxDictionary::from_image(&synthetic_image(image));
+        assert!(!dictionary.curves().is_empty());
+        for curve in dictionary.curves() {
+            for frame in &curve.keyframes {
+                assert!(
+                    frame.time == 0.0 || frame.time >= KEYFRAME_MIN_MAGNITUDE,
+                    "denormal time {}",
+                    frame.time
+                );
+                for value in &frame.values {
+                    assert!(
+                        *value == 0.0 || value.abs() >= KEYFRAME_MIN_MAGNITUDE,
+                        "denormal value {value}"
+                    );
+                }
+            }
+        }
+        // The first scalar segment is disjoint from every curve and survives.
+        let scalar_samples: usize = dictionary
+            .rules()
+            .iter()
+            .map(|rule| rule.keyframes.len())
+            .sum();
+        assert!(scalar_samples >= 3, "scalar runs were suppressed");
+    }
+
+    #[test]
+    fn a_curve_keeps_a_disjoint_scalar_run() {
+        let names = vec![(0usize, "velocity".to_string())];
+        let runs = vec![(
+            16usize,
+            vec![kf(0.0, 1.0), kf(0.5, 1.0), kf(1.0, 1.0)],
+        )];
+        let curves = vec![(64usize, velocity_curve())];
+
+        let effects = assemble_effects(names, runs, curves);
+        let rule = &effects[0].emitters[0].rules[0];
+        assert_eq!(rule.name.as_deref(), Some("velocity"));
+        assert_eq!(rule.keyframes.len(), 3);
+        assert_eq!(rule.curves.len(), 1);
+    }
+
+    #[test]
+    fn a_curve_does_not_steal_a_later_scalar_run() {
+        let names = vec![(0usize, "velocity".to_string())];
+        let runs = vec![
+            (16usize, vec![kf(0.0, 1.0), kf(0.5, 1.0), kf(1.0, 1.0)]),
+            (40usize, vec![kf(0.0, 2.0), kf(0.5, 2.0), kf(1.0, 2.0)]),
+        ];
+        let curves = vec![(64usize, velocity_curve())];
+
+        let effects = assemble_effects(names, runs, curves);
+        let rules = &effects[0].emitters[0].rules;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].keyframes.len(), 3);
+        assert!(rules[0].curves.is_empty());
+        assert_eq!(rules[1].keyframes.len(), 3);
+        assert_eq!(rules[1].curves.len(), 1);
+    }
+
+    #[test]
+    fn emitter_names_do_not_anchor_curves() {
+        let mut image = Vec::new();
+        push_name(&mut image, "velocity_emitter");
+        image.resize(align4(image.len()), 0);
+        push_vector_records(&mut image, &velocity_records());
+
+        let dictionary = PtfxDictionary::from_image(&synthetic_image(image));
+        assert!(dictionary.curves().is_empty());
+    }
+
+    #[test]
+    fn long_name_runs_do_not_amplify_the_suffix_scan() {
+        let mut bytes = Vec::new();
+        for _ in 0..200 {
+            bytes.extend_from_slice(&[b'a'; 62]);
+            bytes.extend_from_slice(b"__a");
+            bytes.push(0xFF);
+        }
+        bytes.push(0);
+        assert!(scan_ptfx_name_pool(&bytes).is_empty());
+
+        // A valid tail behind a doubled underscore is still recovered.
+        let mut tail = vec![b'a'; 70];
+        tail.extend_from_slice(b"__velocity");
+        tail.push(0);
+        let names = scan_ptfx_name_pool(&tail);
+        assert_eq!(names, vec!["velocity".to_string()]);
+    }
+
+    #[test]
     fn hardening_arithmetic_on_hostile_values_does_not_overflow() {
         assert_eq!(f32_at(&[0u8; 4], usize::MAX), None);
         assert!(!overlaps_any(usize::MAX, 4, &[(usize::MAX - 2, 8)]));
         assert!(overlaps_any(usize::MAX - 3, 4, &[(usize::MAX - 2, 8)]));
+        assert_eq!(keyframe_run_at(&[0u8; 8], usize::MAX), None);
+        assert!(vector_run_at(&[0u8; 8], usize::MAX, 3, usize::MAX).is_none());
+        assert!(decode_channel_curves(
+            &[0u8; 8],
+            &[(usize::MAX, "velocity".to_string())]
+        )
+        .is_empty());
+        let effects = assemble_effects(
+            vec![(usize::MAX, "velocity".to_string())],
+            vec![(usize::MAX, vec![kf(0.0, 1.0)])],
+            Vec::new(),
+        );
+        assert_eq!(effects.len(), 1);
 
         let curve = PtfxCurve {
             channel: PtfxChannel::Color,
