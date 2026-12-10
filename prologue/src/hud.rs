@@ -1,8 +1,10 @@
 //! Bitmap 5x7 font and the mission HUD overlay.
 //!
 //! All drawing happens inside an orthographic 2D projection set up by
-//! [`crate::render::begin_2d`]. Nothing here allocates per frame except the
-//! formatted `String`s, which are reused.
+//! [`crate::render::begin_2d`]. The retained HUD panels reuse their widget
+//! trees and command buffer between frames, and the ammo text formats into a
+//! reused thread-local buffer. The only other per-frame allocations are the
+//! panel `String`s rebuilt before the cache check.
 
 // These are thin wrappers over OpenGL entry points: every one requires a
 // current GL context. That single contract is documented here instead of on
@@ -261,8 +263,6 @@ impl DamageVignette {
     pub const FADE_RATE: f32 = 1.0 / Self::FADE_SECONDS;
     /// Width of the edge band as a share of the shorter viewport side.
     pub const BAND_SHARE: f32 = 0.18;
-    /// The band never covers more than this share of the shorter side.
-    pub const MAX_BAND_SHARE: f32 = 0.35;
     /// Peak alpha of the red edge.
     pub const PEAK_ALPHA: f32 = 0.45;
 
@@ -270,22 +270,20 @@ impl DamageVignette {
         Self::default()
     }
 
-    /// Adds `amount` to the current intensity, clamped to 0..=1. Non-finite
-    /// amounts are ignored. Returns the new intensity.
+    /// Adds `amount` to the current intensity, clamped to 0..=1. NaN is
+    /// ignored; infinite magnitudes clamp to full. Returns the new intensity.
     pub fn kick(&mut self, amount: f32) -> f32 {
-        let amount = if amount.is_finite() {
-            amount.max(0.0)
-        } else {
-            0.0
-        };
-        self.intensity = (self.intensity + amount).clamp(0.0, 1.0);
+        if !amount.is_nan() {
+            self.intensity = (self.intensity + amount.max(0.0)).clamp(0.0, 1.0);
+        }
         self.intensity
     }
 
     /// Raises the intensity to at least `amount` (a live damage value can
-    /// drive the vignette without re-kicking it every frame).
+    /// drive the vignette without re-kicking it every frame). NaN is ignored;
+    /// infinite magnitudes clamp to full.
     pub fn raise_to(&mut self, amount: f32) -> f32 {
-        if amount.is_finite() {
+        if !amount.is_nan() {
             self.intensity = self.intensity.max(amount.clamp(0.0, 1.0));
         }
         self.intensity
@@ -318,26 +316,34 @@ impl DamageVignette {
     }
 
     /// Edge band width in pixels for `viewport`.
+    ///
+    /// The width follows the linear intensity while the colour alpha follows
+    /// [`Self::alpha`], so the perceived edge strength falls off quadratically.
     pub fn band_width(&self, viewport: Vec2) -> f32 {
         let short = viewport.x.min(viewport.y).max(0.0);
-        (short * Self::BAND_SHARE * self.alpha()).clamp(0.0, short * Self::MAX_BAND_SHARE)
+        (short * Self::BAND_SHARE * self.intensity).clamp(0.0, short)
     }
 
     /// Four edge bands (top, bottom, left, right) at the full band width.
+    ///
+    /// The side bands are inset by the band width so the corners are drawn
+    /// exactly once.
     pub fn bands(&self, viewport: Vec2) -> [Rect; 4] {
         self.bands_at(viewport, 1.0)
     }
 
     /// Edge bands scaled by `scale` (used for the soft inner falloff).
+    /// The scaled width is clamped to the viewport.
     pub fn bands_at(&self, viewport: Vec2, scale: f32) -> [Rect; 4] {
-        let w = self.band_width(viewport) * scale.max(0.0);
         let vw = viewport.x.max(0.0);
         let vh = viewport.y.max(0.0);
+        let w = (self.band_width(viewport) * scale.max(0.0)).min(vw).min(vh);
+        let side_h = (vh - 2.0 * w).max(0.0);
         [
             Rect::new(0.0, 0.0, vw, w),
             Rect::new(0.0, vh - w, vw, w),
-            Rect::new(0.0, 0.0, w, vh),
-            Rect::new(vw - w, 0.0, w, vh),
+            Rect::new(0.0, w, w, side_h),
+            Rect::new(vw - w, w, w, side_h),
         ]
     }
 }
@@ -415,6 +421,16 @@ impl HitMarker {
         }
     }
 
+    /// Line width of the ticks, kept next to the length and colour so the
+    /// headshot variant has one definition.
+    pub fn tick_width(&self) -> f32 {
+        if self.headshot {
+            2.4
+        } else {
+            1.8
+        }
+    }
+
     pub fn color(&self) -> [f32; 4] {
         if self.headshot {
             [0.95, 0.32, 0.26, self.alpha()]
@@ -469,8 +485,11 @@ impl HitMarkers {
         self.slots.iter().all(Option::is_none)
     }
 
+    /// Marks in insertion order (oldest first), so drawing in this order puts
+    /// the newest tick on top.
     pub fn iter(&self) -> impl Iterator<Item = &HitMarker> {
-        self.slots.iter().flatten()
+        (0..Self::CAPACITY)
+            .filter_map(move |i| self.slots[(self.next + i) % Self::CAPACITY].as_ref())
     }
 
     pub fn clear(&mut self) {
@@ -540,9 +559,14 @@ pub struct StarSlot {
 
 /// Wanted-star display state: pulses when the level changes and maps a
 /// fractional level onto full/half/empty stars.
+///
+/// The pulse is anchored to the level it was last triggered at, so sub-pixel
+/// jitter cannot pin it at full scale while a slow drift still eventually
+/// retriggers it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WantedStars {
-    last_level: Option<f32>,
+    /// Level at the last pulse (or the first sample), for hysteresis.
+    anchor: Option<f32>,
     pulse: f32,
 }
 
@@ -554,6 +578,8 @@ impl WantedStars {
     pub const PULSE_SECONDS: f32 = 0.6;
     /// Extra scale at the peak of the pulse.
     pub const PULSE_SCALE: f32 = 0.35;
+    /// Level change needed to restart the pulse, measured from the anchor.
+    pub const PULSE_RETRIGGER: f32 = 0.25;
     /// Fraction of a level needed before the next star shows as half full.
     pub const HALF_FILL_THRESHOLD: f32 = 0.5;
 
@@ -561,7 +587,14 @@ impl WantedStars {
         Self::default()
     }
 
+    /// Largest on-screen star radius, including the pulse peak.
+    pub fn max_radius() -> f32 {
+        Self::BASE_SCALE * 7.0 * (1.0 + Self::PULSE_SCALE)
+    }
+
     /// Fill of star `index` for a fractional `level`.
+    ///
+    /// `level` clamps to 0..=5; NaN reads as 0 and +infinity as 5.
     pub fn star_fill(level: f32, index: u32) -> f32 {
         let level = sanitize_wanted(level);
         let whole = level.floor();
@@ -576,18 +609,27 @@ impl WantedStars {
         }
     }
 
-    /// Feeds the current level: a change restarts the pulse, then the pulse
-    /// decays by `dt`. Returns the pulse 0..=1.
+    /// Feeds the current level: a change past [`Self::PULSE_RETRIGGER`]
+    /// restarts the pulse, then the pulse decays by `dt`. Non-finite levels
+    /// are ignored (state is preserved). Returns the pulse 0..=1.
     pub fn observe(&mut self, level: f32, dt: f32) -> f32 {
-        let level = sanitize_wanted(level);
-        let changed = match self.last_level {
-            Some(previous) => (previous - level).abs() > 1e-4,
-            None => level > 0.0,
-        };
-        if changed {
-            self.pulse = 1.0;
+        if level.is_finite() {
+            let level = level.clamp(0.0, Self::COUNT as f32);
+            match self.anchor {
+                Some(anchor) => {
+                    if (anchor - level).abs() > Self::PULSE_RETRIGGER {
+                        self.anchor = Some(level);
+                        self.pulse = 1.0;
+                    }
+                }
+                None => {
+                    self.anchor = Some(level);
+                    if level > 0.0 {
+                        self.pulse = 1.0;
+                    }
+                }
+            }
         }
-        self.last_level = Some(level);
         self.update(dt)
     }
 
@@ -602,6 +644,11 @@ impl WantedStars {
         self.pulse
     }
 
+    /// Level the pulse is anchored to, for tests and diagnostics.
+    pub fn anchor(&self) -> Option<f32> {
+        self.anchor
+    }
+
     /// Scale multiplier for a star: filled stars pulse, empty ones do not.
     pub fn star_scale(&self, fill: f32) -> f32 {
         if fill > 0.0 {
@@ -611,34 +658,101 @@ impl WantedStars {
         }
     }
 
-    /// Top-right row origin for `viewport`, clamped onto the screen.
+    /// Top-right row origin for `viewport`, fitted onto the screen.
     pub fn origin_for_viewport(viewport: Vec2) -> Vec2 {
-        Vec2::new(
-            (viewport.x - 18.0 - 5.0 * Self::STAR_SPACING).max(8.0),
-            96.0,
+        WantedRowLayout::for_viewport(viewport).origin
+    }
+
+    /// Lays the five stars out from `origin` at the natural spacing.
+    pub fn layout(&self, origin: Vec2, level: f32) -> [StarSlot; Self::COUNT as usize] {
+        self.layout_in(
+            &WantedRowLayout {
+                origin,
+                spacing: Self::STAR_SPACING,
+                fit: 1.0,
+            },
+            level,
         )
     }
 
-    /// Lays the five stars out from `origin`.
-    pub fn layout(&self, origin: Vec2, level: f32) -> [StarSlot; Self::COUNT as usize] {
+    /// Lays the five stars out in a fitted row.
+    pub fn layout_in(
+        &self,
+        row: &WantedRowLayout,
+        level: f32,
+    ) -> [StarSlot; Self::COUNT as usize] {
         std::array::from_fn(|index| {
             let index = index as u32;
             let fill = Self::star_fill(level, index);
             StarSlot {
                 center: Vec2::new(
-                    origin.x + 8.0 + index as f32 * Self::STAR_SPACING,
-                    origin.y + 12.0,
+                    row.origin.x + 8.0 * row.fit + index as f32 * row.spacing,
+                    row.origin.y + 12.0,
                 ),
                 fill,
-                scale: Self::BASE_SCALE * self.star_scale(fill),
+                scale: Self::BASE_SCALE * row.fit * self.star_scale(fill),
             }
         })
     }
 }
 
 fn sanitize_wanted(level: f32) -> f32 {
-    if level.is_finite() {
+    if level.is_nan() {
+        0.0
+    } else {
         level.clamp(0.0, WantedStars::COUNT as f32)
+    }
+}
+
+/// Fitted placement of the wanted star row, kept on screen at any viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WantedRowLayout {
+    pub origin: Vec2,
+    /// Horizontal distance between star centres.
+    pub spacing: f32,
+    /// Uniform fit factor applied to the spacing and the star scale, 0..=1.
+    pub fit: f32,
+}
+
+impl WantedRowLayout {
+    pub const MARGIN: f32 = 8.0;
+    /// Vertical centre of the row at natural scale.
+    pub const DEFAULT_CENTER_Y: f32 = 108.0;
+
+    /// Fits the five-star row into `viewport`.
+    ///
+    /// The row keeps its natural size when it fits and shrinks uniformly
+    /// (spacing and star scale together) when it does not, so no star can
+    /// leave the viewport. At a degenerate viewport the fit is zero.
+    pub fn for_viewport(viewport: Vec2) -> Self {
+        let vw = sanitize_extent(viewport.x);
+        let vh = sanitize_extent(viewport.y);
+        let max_radius = WantedStars::max_radius();
+        let natural = 4.0 * WantedStars::STAR_SPACING + 2.0 * max_radius;
+        let fit = if natural > 0.0 {
+            ((vw - 2.0 * Self::MARGIN).max(0.0) / natural).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let spacing = WantedStars::STAR_SPACING * fit;
+        let radius = max_radius * fit;
+        let origin_x = (vw - Self::MARGIN - radius - 4.0 * spacing - 8.0 * fit)
+            .max(Self::MARGIN + radius - 8.0 * fit);
+        let center_y = Self::DEFAULT_CENTER_Y.clamp(
+            Self::MARGIN + radius,
+            (vh - Self::MARGIN - radius).max(Self::MARGIN + radius),
+        );
+        Self {
+            origin: Vec2::new(origin_x, center_y - 12.0),
+            spacing,
+            fit,
+        }
+    }
+}
+
+fn sanitize_extent(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
     } else {
         0.0
     }
@@ -657,33 +771,69 @@ impl MinimapLayout {
     /// Inset of the north marker and blips from the rim.
     pub const RIM_INSET: f32 = 8.0;
 
-    /// Bottom-left placement for `viewport`.
+    /// Bottom-left placement for `viewport`, shrunk and clamped so the disc
+    /// always stays on screen.
     pub fn for_viewport(viewport: Vec2) -> Self {
-        Self {
-            center: Vec2::new(
-                Self::MARGIN + Self::RADIUS,
-                viewport.y - Self::MARGIN - Self::RADIUS,
-            ),
-            radius: Self::RADIUS,
-        }
+        let vw = sanitize_extent(viewport.x);
+        let vh = sanitize_extent(viewport.y);
+        let radius = Self::RADIUS
+            .min(((vw.min(vh) - 2.0 * Self::MARGIN) * 0.5).max(0.0));
+        let center = Vec2::new(
+            (Self::MARGIN + radius).clamp(0.0, (vw - radius).max(0.0)),
+            (vh - Self::MARGIN - radius).clamp(0.0, (vh - radius).max(0.0)),
+        );
+        Self { center, radius }
     }
 
-    /// Rotates a world-space offset into the player-relative screen frame.
+    /// Rotates a world-space offset into the player-up screen frame.
     ///
-    /// Matches the legacy blip transform: `x' = dx*cos - dz*sin`,
-    /// `y' = dx*sin + dz*cos`, so yaw 0 keeps world north (-Z) up.
+    /// The game's forward vector is `(sin yaw, cos yaw)` in (x, z)
+    /// (`crate::actors::forward`), and a player-up map must plot it straight
+    /// up: `x' = dx·cos − dz·sin`, `y' = −(dx·sin + dz·cos)`. The player's
+    /// right `(cos yaw, −sin yaw)` maps to +X. Non-finite inputs yield zero.
     pub fn project_offset(&self, world: Vec2, player: Vec2, yaw: f32, scale: f32) -> Vec2 {
+        if !(world.x.is_finite()
+            && world.y.is_finite()
+            && player.x.is_finite()
+            && player.y.is_finite()
+            && yaw.is_finite()
+            && scale.is_finite())
+        {
+            return Vec2::ZERO;
+        }
         let dx = world.x - player.x;
         let dz = world.y - player.y;
         let (sin, cos) = yaw.sin_cos();
-        Vec2::new((dx * cos - dz * sin) * scale, (dx * sin + dz * cos) * scale)
+        Vec2::new(
+            (dx * cos - dz * sin) * scale,
+            -(dx * sin + dz * cos) * scale,
+        )
     }
 
     /// Clamps a screen offset onto the map disc, keeping its bearing.
+    ///
+    /// The length is computed overflow-safely, so huge finite offsets still
+    /// pin to the rim instead of collapsing to the centre. Non-finite
+    /// offsets pin to the rim using their signs (an infinite axis wins).
     /// Returns the absolute point and whether it was clamped.
     pub fn clamp_to_disc(&self, offset: Vec2, inset: f32) -> (Vec2, bool) {
         let limit = (self.radius - inset.max(0.0)).max(0.0);
-        let length = offset.length();
+        if !offset.x.is_finite() || !offset.y.is_finite() {
+            // signum(0.0) is 1.0, so zero components are pinned explicitly.
+            let axis = |value: f32| {
+                if value.is_nan() || (value.is_finite() && value == 0.0) {
+                    0.0
+                } else {
+                    value.signum()
+                }
+            };
+            let mut dir = Vec2::new(axis(offset.x), axis(offset.y));
+            if dir.length() <= f32::EPSILON {
+                dir = Vec2::new(0.0, -1.0);
+            }
+            return (self.center + dir.normalize() * limit, true);
+        }
+        let length = overflow_safe_length(offset);
         if length <= limit || length <= f32::EPSILON {
             (self.center + offset, false)
         } else {
@@ -691,11 +841,30 @@ impl MinimapLayout {
         }
     }
 
-    /// Mission marker for an absolute world position: on the disc when in
-    /// range, pinned to the rim (same bearing) when out of it.
+    /// Marker for an absolute world position: on the disc when in range,
+    /// pinned to the rim (same bearing) when out of it.
     pub fn blip(&self, world: Vec2, player: Vec2, yaw: f32, scale: f32) -> (Vec2, bool) {
         let offset = self.project_offset(world, player, yaw, scale);
         self.clamp_to_disc(offset, Self::RIM_INSET)
+    }
+
+    /// Marker for an already player-relative offset, matching the blips in
+    /// [`HudState::blips`] (do not subtract the player twice).
+    pub fn blip_relative(&self, offset: Vec2, yaw: f32, scale: f32) -> (Vec2, bool) {
+        let rotated = self.project_offset(offset, Vec2::ZERO, yaw, scale);
+        self.clamp_to_disc(rotated, Self::RIM_INSET)
+    }
+
+    /// Colour of a blip kind: 0 objective, 1 police, 2 ally, 3 enemy,
+    /// anything else neutral.
+    pub fn blip_color(kind: u8) -> [f32; 4] {
+        match kind {
+            0 => [0.95, 0.82, 0.30, 1.0],
+            1 => [0.35, 0.62, 0.96, 1.0],
+            2 => [0.45, 0.85, 0.45, 1.0],
+            3 => [0.90, 0.30, 0.28, 1.0],
+            _ => [0.72, 0.72, 0.76, 1.0],
+        }
     }
 
     /// North (world -Z) marker on the rim, rotated with the player.
@@ -716,6 +885,21 @@ impl MinimapLayout {
     }
 }
 
+/// Facing cone of the player-up minimap. The map rotates under the player, so
+/// the cone is fixed at the top: centre `start + sweep / 2 == -90` (up).
+pub const FACING_CONE_START_DEG: f32 = -118.0;
+pub const FACING_CONE_SWEEP_DEG: f32 = 56.0;
+
+/// `hypot` without overflow: scales by the largest component first.
+fn overflow_safe_length(v: Vec2) -> f32 {
+    let largest = v.x.abs().max(v.y.abs());
+    if largest <= f32::MIN_POSITIVE {
+        0.0
+    } else {
+        largest * ((v.x / largest).hypot(v.y / largest))
+    }
+}
+
 /// Arc geometry for a radial gauge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RingArc {
@@ -728,22 +912,30 @@ pub struct RingArc {
 }
 
 impl RingArc {
-    /// Arc of `fraction` starting at the top (90 degrees) and sweeping
-    /// clockwise.
+    /// Arc of `fraction` starting at the top and sweeping clockwise.
+    ///
+    /// Screen space is y-down, so the top is -90 degrees and increasing
+    /// angles turn clockwise (top -> right -> bottom). NaN reads as empty;
+    /// infinite magnitudes clamp to a full turn.
     pub fn from_top(cx: f32, cy: f32, r_in: f32, r_out: f32, fraction: f32) -> Self {
-        let fraction = if fraction.is_finite() {
-            fraction.clamp(0.0, 1.0)
-        } else {
+        let fraction = if fraction.is_nan() {
             0.0
+        } else {
+            fraction.clamp(0.0, 1.0)
         };
         Self {
             cx,
             cy,
             r_in: r_in.max(0.0),
             r_out: r_out.max(0.0),
-            start_deg: 90.0,
-            sweep_deg: -360.0 * fraction,
+            start_deg: -90.0,
+            sweep_deg: 360.0 * fraction,
         }
+    }
+
+    /// Angle in degrees at `t` (0..=1) along the arc.
+    pub fn angle_at(&self, t: f32) -> f32 {
+        self.start_deg + t.clamp(0.0, 1.0) * self.sweep_deg
     }
 
     /// Fraction of a full turn the arc covers.
@@ -758,8 +950,10 @@ pub struct AmmoGauge {
     pub magazine: u32,
     pub capacity: u32,
     pub reserve: u32,
-    /// Reload progress 0..=1 while reloading, `None` otherwise.
-    pub reload: Option<f32>,
+    /// Reload progress while reloading, `None` otherwise. Read it through
+    /// [`Self::reload_progress`], which sanitises it once for the bar and the
+    /// ring alike.
+    reload: Option<f32>,
 }
 
 impl AmmoGauge {
@@ -774,16 +968,22 @@ impl AmmoGauge {
 
     /// Attaches a clamped reload progress.
     pub fn reloading(mut self, progress: f32) -> Self {
-        self.reload = Some(if progress.is_finite() {
-            progress.clamp(0.0, 1.0)
-        } else {
+        self.reload = Some(if progress.is_nan() {
             0.0
+        } else {
+            progress.clamp(0.0, 1.0)
         });
         self
     }
 
     pub fn is_reloading(&self) -> bool {
         self.reload.is_some()
+    }
+
+    /// Sanitised reload progress: NaN reads as 0, ±infinity clamps to 0/1.
+    pub fn reload_progress(&self) -> Option<f32> {
+        self.reload
+            .map(|progress| if progress.is_nan() { 0.0 } else { progress.clamp(0.0, 1.0) })
     }
 
     pub fn magazine_fraction(&self) -> f32 {
@@ -794,8 +994,17 @@ impl AmmoGauge {
         }
     }
 
+    /// Formats the readout into `out`, reusing its capacity.
+    pub fn write_text(&self, out: &mut String) {
+        use std::fmt::Write;
+        out.clear();
+        let _ = write!(out, "{} / {}", self.magazine, self.reserve);
+    }
+
     pub fn text(&self) -> String {
-        format!("{} / {}", self.magazine, self.reserve)
+        let mut out = String::new();
+        self.write_text(&mut out);
+        out
     }
 
     /// Magazine ring, always available.
@@ -805,7 +1014,7 @@ impl AmmoGauge {
 
     /// Reload ring, only while a reload is in progress.
     pub fn reload_arc(&self, cx: f32, cy: f32, r_in: f32, r_out: f32) -> Option<RingArc> {
-        self.reload
+        self.reload_progress()
             .map(|progress| RingArc::from_top(cx, cy, r_in, r_out, progress))
     }
 
@@ -821,6 +1030,11 @@ impl AmmoGauge {
 }
 
 /// Corner placement of the ammo gauge (above the retained weapon panel).
+///
+/// The bar, text and ring are laid out with mutual constraints: the bar ends
+/// before the ring, the text sits above the bar and the ring stays fully on
+/// screen. On narrow windows the bar shrinks instead of running under the
+/// ring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AmmoLayout {
     pub text: Vec2,
@@ -828,43 +1042,78 @@ pub struct AmmoLayout {
     pub ring_center: Vec2,
     pub ring_in: f32,
     pub ring_out: f32,
+    /// Position of the "RELOADING" label when it fits on screen.
+    pub reload_label: Option<Vec2>,
 }
 
 impl AmmoLayout {
     pub const MARGIN: f32 = 18.0;
+    pub const RELOAD_LABEL: &'static str = "RELOADING";
 
     pub fn for_viewport(viewport: Vec2) -> Self {
-        let x = (viewport.x - 240.0).max(8.0);
-        let bar_y = (viewport.y - 94.0).max(8.0);
-        let bar_w = 180.0_f32.min((viewport.x - x - 8.0).max(0.0));
+        let vw = sanitize_extent(viewport.x);
+        let vh = sanitize_extent(viewport.y);
+        let ring_out = 14.0;
+        let ring_in = 10.0;
+        let edge = 8.0;
+        let margin = Self::MARGIN.min(vw * 0.25);
+
+        // Ring on the right, fully inside the viewport.
+        let ring_x = (vw - margin - ring_out)
+            .clamp(ring_out + edge, (vw - ring_out).max(ring_out + edge));
+        let bar_y = (vh - 94.0).max(22.0).min((vh - 6.0).max(0.0));
+        let ring_center = Vec2::new(ring_x, bar_y + 3.0);
+
+        // Bar ends 8 px before the ring; text sits above the bar.
+        let bar_room = (ring_x - ring_out - 8.0 - edge).max(0.0);
+        let bar_w = 180.0_f32.min(bar_room);
+        let bar_x = (ring_x - ring_out - 8.0 - bar_w).max(edge);
+        let text = Vec2::new(bar_x, (bar_y - 11.0).max(0.0));
+
+        let label_width = text_width(Self::RELOAD_LABEL, 1.0);
+        let label_x = text.x + 72.0;
+        let reload_label = if label_x + label_width <= vw - 4.0 {
+            Some(Vec2::new(label_x, text.y))
+        } else {
+            None
+        };
+
         Self {
-            text: Vec2::new(x, (bar_y - 18.0).max(8.0)),
-            bar: Rect::new(x, bar_y, bar_w, 6.0),
-            ring_center: Vec2::new((viewport.x - 40.0).max(8.0), bar_y + 3.0),
-            ring_in: 10.0,
-            ring_out: 14.0,
+            text,
+            bar: Rect::new(bar_x, bar_y, bar_w, 6.0),
+            ring_center,
+            ring_in,
+            ring_out,
+            reload_label,
         }
     }
 }
 
 /// Optional HUD inputs the retained app state does not carry.
 ///
-/// [`draw`] uses a fresh default (no hit markers, no ammo gauge); the app can
-/// keep one of these across frames and pass it to [`draw_with_extras`] to feed
-/// damage, fractional wanted levels, hit markers and reload progress.
+/// This is the complete per-frame animation state: damage watch, wanted pulse,
+/// hit markers, ammo gauge and the frame step. [`draw`] keeps one in a
+/// thread-local for the simple path; an app that wants hit markers, the ammo
+/// gauge or fractional wanted levels should own one, feed it as events happen
+/// and pass it to [`draw_with_extras`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudExtras {
     /// Recent damage 0..=1 (raises the health-drop vignette).
     pub damage: f32,
     /// Fractional wanted level for half stars; `None` uses [`HudState::wanted`].
+    /// Ignored while `HudState::wanted` is 0, which keeps the end-screen rule.
     pub wanted_exact: Option<f32>,
     /// Ammo/reload readout; `None` draws nothing extra.
     pub ammo: Option<AmmoGauge>,
     /// Recent hits, aged by `dt` on every draw.
     pub hits: HitMarkers,
-    /// Fixed step for HUD animations; non-positive values fall back to
-    /// [`crate::FIXED_DT`].
+    /// Frame step in seconds. Non-finite and negative values freeze the
+    /// animations (they read as 0).
     pub dt: f32,
+    /// Health-drop driven damage vignette.
+    pub damage_watch: DamageWatcher,
+    /// Wanted-star pulse state.
+    pub wanted_stars: WantedStars,
 }
 
 impl Default for HudExtras {
@@ -875,6 +1124,8 @@ impl Default for HudExtras {
             ammo: None,
             hits: HitMarkers::default(),
             dt: crate::FIXED_DT,
+            damage_watch: DamageWatcher::default(),
+            wanted_stars: WantedStars::default(),
         }
     }
 }
@@ -884,26 +1135,38 @@ impl HudExtras {
         Self::default()
     }
 
-    /// Sanitised frame step.
+    /// Sanitised frame step: finite values clamp to >= 0, everything else
+    /// freezes at 0 (matching the pure `update` helpers).
     pub fn dt(&self) -> f32 {
-        if self.dt.is_finite() && self.dt > 0.0 {
-            self.dt
+        if self.dt.is_finite() {
+            self.dt.max(0.0)
         } else {
-            crate::FIXED_DT
+            0.0
         }
+    }
+
+    /// Clears every animation: call on mission start, checkpoint restart or
+    /// a wanted-level reset so a new mission cannot inherit the old state.
+    pub fn reset_animations(&mut self) {
+        self.damage = 0.0;
+        self.hits.clear();
+        self.damage_watch = DamageWatcher::default();
+        self.wanted_stars = WantedStars::default();
     }
 }
 
-/// Animation state that must survive between immediate-mode HUD frames.
-#[derive(Default)]
-struct HudAnimations {
-    damage: DamageWatcher,
-    wanted: WantedStars,
+thread_local! {
+    /// Extras kept for the simple [`draw`] entry point, so its fades and
+    /// pulses survive between frames. Reset through [`reset_hud_animations`].
+    static HUD_EXTRAS: std::cell::RefCell<HudExtras> =
+        std::cell::RefCell::new(HudExtras::default());
 }
 
-thread_local! {
-    static HUD_ANIM: std::cell::RefCell<HudAnimations> =
-        std::cell::RefCell::new(HudAnimations::default());
+/// Resets the animation state behind [`draw`] (mission start, restart, or a
+/// wanted-level reset). Caller-owned [`HudExtras`] reset themselves through
+/// [`HudExtras::reset_animations`].
+pub fn reset_hud_animations() {
+    HUD_EXTRAS.with(|cell| *cell.borrow_mut() = HudExtras::default());
 }
 
 // ---------------------------------------------------------------------------
@@ -932,10 +1195,14 @@ pub struct HudState<'a> {
     pub crosshair_spread: f32,
     pub show_crosshair: bool,
     pub interact_prompt: Option<&'a str>,
-    /// Compass heading in degrees (0 = north / -Z).
+    /// Compass heading in degrees as supplied by the app (`-yaw`). The
+    /// minimap derives its north marker from `player_yaw` instead.
     pub heading_deg: f32,
-    /// Blips as (x, z) world positions relative to the player, plus player yaw.
+    /// Player yaw in radians; forward is `(sin yaw, cos yaw)` in (x, z).
     pub player_yaw: f32,
+    /// Player-relative blips as `(x, z, kind)`; kind 0 objective, 1 police,
+    /// 2 ally, 3 enemy, anything else neutral. Consumed by
+    /// [`MinimapLayout::blip_relative`], never by the world-space [`MinimapLayout::blip`].
     pub blips: &'a [(f32, f32, u8)],
 }
 
@@ -952,11 +1219,29 @@ thread_local! {
         crate::ui::HudTreeCache,
         Vec<crate::ui::UiCommand>,
     )> = std::cell::RefCell::new((crate::ui::HudTreeCache::new(), Vec::new()));
+    /// Reused buffer for the ammo readout, so it allocates only when it grows.
+    static AMMO_TEXT: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
 }
 
+/// Draws the HUD with the per-thread extras advanced by one fixed 60 Hz step.
+///
+/// This is the simple path: hit markers and the ammo gauge stay empty because
+/// nothing feeds them here, and the wanted row only ever sees the integer
+/// [`HudState::wanted`]. Use [`draw_with_dt`] for a real frame step and
+/// [`draw_with_extras`] when the app owns the extras state.
 pub unsafe fn draw(h: &HudState) {
-    let mut extras = HudExtras::default();
-    draw_with_extras(h, &mut extras);
+    draw_with_dt(h, crate::FIXED_DT);
+}
+
+/// [`draw`], advancing the fades and pulses by `dt` seconds instead of a fixed
+/// step. Call it once per frame with the real frame time.
+pub unsafe fn draw_with_dt(h: &HudState, dt: f32) {
+    HUD_EXTRAS.with(|cell| {
+        let mut extras = cell.borrow_mut();
+        extras.dt = dt;
+        draw_with_extras(h, &mut extras);
+    });
 }
 
 /// Draws the HUD, feeding the optional widgets from `extras`.
@@ -965,7 +1250,13 @@ pub unsafe fn draw(h: &HudState) {
 /// immediate-mode and laid out from the pure helpers above. `extras` is
 /// mutable so hit markers age and the caller can keep the state across frames.
 pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
-    // Retained-mode panels: objective, money/police, health and weapon.
+    // A zero or non-finite viewport would divide by zero in the ortho setup.
+    if !(h.win_w.is_finite() && h.win_h.is_finite()) || h.win_w <= 0.0 || h.win_h <= 0.0 {
+        return;
+    }
+    // Retained-mode panels: objective, money/police, health and weapon. The
+    // wanted text is suppressed because the star row below is the single
+    // wanted display (it can show half stars).
     let panels = crate::ui::HudPanels {
         objective: h.objective.to_string(),
         objective_sub: h.objective_sub.map(str::to_string),
@@ -976,7 +1267,7 @@ pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
         weapon: h.weapon.to_string(),
         ammo: h.ammo,
         magazine: h.magazine,
-        wanted: h.wanted,
+        wanted: 0,
         cops_remaining: h.cops_remaining,
     };
     let viewport = ow_math::Vec2::new(h.win_w, h.win_h);
@@ -998,22 +1289,24 @@ pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
 
     let dt = extras.dt();
     extras.hits.update(dt);
-    let (vignette, stars) = HUD_ANIM.with(|cell| {
-        let mut anim = cell.borrow_mut();
-        anim.damage.vignette.raise_to(extras.damage);
-        anim.damage.observe(h.health, dt);
-        anim.wanted
-            .observe(extras.wanted_exact.unwrap_or(h.wanted as f32), dt);
-        (anim.damage.vignette, anim.wanted)
-    });
-    let wanted_level = extras.wanted_exact.unwrap_or(h.wanted as f32);
+    extras.damage_watch.vignette.raise_to(extras.damage);
+    extras.damage_watch.observe(h.health, dt);
+    let wanted_level = wanted_display_level(h, extras);
+    extras.wanted_stars.observe(wanted_level, dt);
+    let vignette = extras.damage_watch.vignette;
+    let stars = extras.wanted_stars;
 
     draw_damage_vignette(h, &vignette);
     draw_crosshair(h);
-    draw_hit_markers(extras.hits, h.win_w * 0.5, h.win_h * 0.5);
-    if stars.pulse() > 0.001 {
-        draw_wanted_flash(h, &stars, wanted_level);
+    if h.show_crosshair {
+        draw_hit_markers(
+            &extras.hits,
+            h.win_w * 0.5,
+            h.win_h * 0.5,
+            crosshair_gap(h.crosshair_spread),
+        );
     }
+    draw_wanted_stars(h, &stars, wanted_level);
     if h.in_vehicle {
         draw_speedo(h);
     }
@@ -1028,6 +1321,29 @@ pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
     gl::glDisable(gl::GL_BLEND);
     gl::glEnable(gl::GL_DEPTH_TEST);
     end_2d();
+}
+
+/// Wanted level shown this frame: fractional when supplied and wanted is
+/// live, zero on end screens (mirrors [`wanted_stars`]).
+fn wanted_display_level(h: &HudState, extras: &HudExtras) -> f32 {
+    if h.wanted == 0 {
+        return 0.0;
+    }
+    extras
+        .wanted_exact
+        .filter(|level| level.is_finite())
+        .map(|level| level.max(0.0))
+        .unwrap_or(h.wanted as f32)
+}
+
+/// Gap in pixels between the crosshair centre and its arms.
+pub fn crosshair_gap(spread: f32) -> f32 {
+    let spread = if spread.is_finite() {
+        spread.max(0.0)
+    } else {
+        0.0
+    };
+    5.0 + spread * 16.0
 }
 
 /// Mission banner: gold title plus a white objective line, top-left.
@@ -1051,7 +1367,7 @@ unsafe fn draw_crosshair(h: &HudState) {
     }
     let cx = h.win_w * 0.5;
     let cy = h.win_h * 0.5;
-    let gap = 5.0 + h.crosshair_spread * 16.0;
+    let gap = crosshair_gap(h.crosshair_spread);
     let len = 8.0;
     let col = [1.0, 1.0, 1.0, 0.85];
     line(cx - gap - len, cy, cx - gap, cy, 1.6, col);
@@ -1078,19 +1394,35 @@ unsafe fn draw_damage_vignette(h: &HudState, vignette: &DamageVignette) {
 }
 
 /// Crosshair tick burst for each recent hit.
-unsafe fn draw_hit_markers(markers: HitMarkers, cx: f32, cy: f32) {
+///
+/// Markers are drawn oldest first, so the newest tick lands on top, and the
+/// ticks start where the crosshair arms end.
+unsafe fn draw_hit_markers(markers: &HitMarkers, cx: f32, cy: f32, gap: f32) {
     for marker in markers.iter() {
-        let width = if marker.headshot { 2.4 } else { 1.8 };
-        for tick in hit_marker_segments(cx, cy, 9.0, marker.tick_len()) {
-            line(tick.x0, tick.y0, tick.x1, tick.y1, width, marker.color());
+        for tick in hit_marker_segments(cx, cy, gap, marker.tick_len()) {
+            line(
+                tick.x0,
+                tick.y0,
+                tick.x1,
+                tick.y1,
+                marker.tick_width(),
+                marker.color(),
+            );
         }
     }
 }
 
-/// Transient wanted-star row shown while the level-change pulse is active.
-unsafe fn draw_wanted_flash(h: &HudState, stars: &WantedStars, level: f32) {
-    let origin = WantedStars::origin_for_viewport(Vec2::new(h.win_w, h.win_h));
-    for slot in stars.layout(origin, level) {
+/// Wanted-star row, drawn whenever a level is live. The level-change pulse
+/// scales the filled stars instead of hiding the row.
+unsafe fn draw_wanted_stars(h: &HudState, stars: &WantedStars, level: f32) {
+    if level <= 0.0 {
+        return;
+    }
+    let row = WantedRowLayout::for_viewport(Vec2::new(h.win_w, h.win_h));
+    if row.fit <= 0.0 {
+        return;
+    }
+    for slot in stars.layout_in(&row, level) {
         draw_star_shape(
             slot.center.x,
             slot.center.y,
@@ -1104,13 +1436,19 @@ unsafe fn draw_wanted_flash(h: &HudState, stars: &WantedStars, level: f32) {
     }
 }
 
-/// Five-point star filled from the left: `fill` 0 is empty, 0.5 is the left
-/// half and 1 is the whole star.
+/// Five-point star filled from the left.
+///
+/// Vertex clamping is exact for the fills the HUD produces (0, 0.5 and 1), so
+/// `fill` is snapped to the nearest of those; the half star is the star
+/// clipped at its vertical axis.
 unsafe fn draw_star_shape(cx: f32, cy: f32, s: f32, fill: f32, color: [f32; 4]) {
     if fill <= 0.0 || s <= 0.0 {
         return;
     }
-    let fill = fill.clamp(0.0, 1.0);
+    let fill = ((fill.clamp(0.0, 1.0) * 2.0).round() / 2.0).clamp(0.0, 1.0);
+    if fill <= 0.0 {
+        return;
+    }
     // Horizontal split: 0 -> left edge, 0.5 -> centre, 1 -> right edge.
     let split = cx + (fill * 2.0 - 1.0) * s * 7.0;
     gl::glColor4f(color[0], color[1], color[2], color[3]);
@@ -1136,27 +1474,32 @@ unsafe fn draw_star_shape(cx: f32, cy: f32, s: f32, fill: f32, color: [f32; 4]) 
 
 /// Ammo text, magazine bar and reload ring in the bottom-right corner.
 unsafe fn draw_ammo_gauge(h: &HudState, gauge: &AmmoGauge) {
+    // Below this the bar and ring cannot be separated; skip rather than
+    // paint a degenerate cluster.
+    if h.win_w < 40.0 || h.win_h < 40.0 {
+        return;
+    }
     let layout = AmmoLayout::for_viewport(Vec2::new(h.win_w, h.win_h));
     let color = if gauge.magazine == 0 { RED } else { GOLD };
-    text_shadow(&gauge.text(), layout.text.x, layout.text.y, 1.3, color);
+    AMMO_TEXT.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        gauge.write_text(&mut buffer);
+        text_shadow(buffer.as_str(), layout.text.x, layout.text.y, 1.3, color);
+    });
     if gauge.is_reloading() {
-        text_shadow(
-            "RELOADING",
-            layout.text.x + 72.0,
-            layout.text.y,
-            1.0,
-            BLUE,
-        );
+        if let Some(label) = layout.reload_label {
+            text_shadow(AmmoLayout::RELOAD_LABEL, label.x, label.y, 1.0, BLUE);
+        }
     }
 
     let [track, fill] = gauge.bar(layout.bar.x, layout.bar.y, layout.bar.w, layout.bar.h);
     rect(track.x, track.y, track.w, track.h, [0.10, 0.10, 0.12, 0.9]);
     rect(fill.x, fill.y, fill.w, fill.h, color);
-    if let Some(reload) = gauge.reload {
+    if let Some(reload) = gauge.reload_progress() {
         rect(
             track.x,
             track.y,
-            track.w * reload.clamp(0.0, 1.0),
+            track.w * reload,
             track.h,
             [0.35, 0.62, 0.96, 0.6],
         );
@@ -1305,20 +1648,22 @@ unsafe fn draw_minimap(h: &HudState) {
     }
     gl::glEnd();
 
-    // Facing cone
-    wedge(cx, cy, 26.0, -yaw.to_degrees() - 118.0, 56.0, 12, [0.95, 0.95, 0.98, 0.16]);
+    // Facing cone: fixed at the top because the map rotates under the player.
+    wedge(
+        cx,
+        cy,
+        26.0,
+        FACING_CONE_START_DEG,
+        FACING_CONE_SWEEP_DEG,
+        12,
+        [0.95, 0.95, 0.98, 0.16],
+    );
 
-    // Blips: world offsets relative to the player, rotated into the map
-    // frame and pinned to the rim when out of range so the bearing survives.
+    // Blips are already player-relative offsets (HudState::blips), rotated
+    // into the map frame and pinned to the rim when out of range.
     for (bx, bz, kind) in h.blips {
-        let offset = map.project_offset(Vec2::new(*bx, *bz), Vec2::ZERO, yaw, scale);
-        let (position, clamped) = map.clamp_to_disc(offset, MinimapLayout::RIM_INSET);
-        let col = match kind {
-            0 => [0.95, 0.82, 0.30, 1.0],  // objective
-            1 => [0.35, 0.62, 0.96, 1.0],  // police
-            2 => [0.45, 0.85, 0.45, 1.0],  // ally
-            _ => [0.90, 0.30, 0.28, 1.0],  // enemy
-        };
+        let (position, clamped) = map.blip_relative(Vec2::new(*bx, *bz), yaw, scale);
+        let col = MinimapLayout::blip_color(*kind);
         if clamped {
             circle(position.x, position.y, 3.0, 8, col);
         } else {
@@ -1664,6 +2009,7 @@ mod tests {
 
         assert_eq!(vignette.kick(1.0), 1.0); // clamped to full
         assert_eq!(vignette.kick(f32::NAN), 1.0); // ignored
+        assert_eq!(vignette.kick(f32::INFINITY), 1.0); // magnitude clamps to full
 
         vignette.update(DamageVignette::FADE_SECONDS * 0.5);
         approx(vignette.intensity(), 0.5);
@@ -1687,14 +2033,21 @@ mod tests {
         let bands = vignette.bands(viewport);
         approx_rect(bands[0], Rect::new(0.0, 0.0, 800.0, 108.0));
         approx_rect(bands[1], Rect::new(0.0, 492.0, 800.0, 108.0));
-        approx_rect(bands[2], Rect::new(0.0, 0.0, 108.0, 600.0));
-        approx_rect(bands[3], Rect::new(692.0, 0.0, 108.0, 600.0));
+        // Side bands are inset so the corners are drawn exactly once.
+        approx_rect(bands[2], Rect::new(0.0, 108.0, 108.0, 384.0));
+        approx_rect(bands[3], Rect::new(692.0, 108.0, 108.0, 384.0));
         approx(vignette.bands_at(viewport, 0.5)[0].h, 54.0);
+        // A huge falloff scale is clamped to the viewport.
+        approx(vignette.bands_at(viewport, 3.0)[0].h, 324.0);
 
         // The band is proportional to the shorter side and never vanishes.
         approx(vignette.band_width(Vec2::new(100.0, 40.0)), 7.2);
         assert_eq!(vignette.band_width(Vec2::ZERO), 0.0);
         assert_eq!(vignette.bands(Vec2::ZERO)[0], Rect::new(0.0, 0.0, 0.0, 0.0));
+
+        // The band follows the linear intensity, not its square.
+        vignette.update(DamageVignette::FADE_SECONDS * 0.5);
+        approx(vignette.band_width(viewport), 54.0);
 
         // An inactive vignette has no bands at all.
         vignette.update(10.0);
@@ -1878,15 +2231,60 @@ mod tests {
     }
 
     #[test]
-    fn wanted_row_origin_stays_on_screen() {
-        assert_eq!(
-            WantedStars::origin_for_viewport(Vec2::new(1280.0, 720.0)),
-            Vec2::new(1162.0, 96.0)
+    fn wanted_row_fits_every_viewport() {
+        for viewport in [
+            Vec2::new(50.0, 40.0),
+            Vec2::new(100.0, 100.0),
+            Vec2::new(200.0, 120.0),
+            Vec2::new(1280.0, 720.0),
+        ] {
+            let row = WantedRowLayout::for_viewport(viewport);
+            assert!(row.fit > 0.0, "fit at {viewport:?}");
+            let stars = WantedStars::new();
+            for slot in stars.layout_in(&row, 5.0) {
+                let radius = slot.scale * 7.0;
+                assert!(slot.center.x - radius >= -0.01, "left at {viewport:?}");
+                assert!(slot.center.x + radius <= viewport.x + 0.01, "right at {viewport:?}");
+                assert!(slot.center.y - radius >= -0.01, "top at {viewport:?}");
+                assert!(slot.center.y + radius <= viewport.y + 0.01, "bottom at {viewport:?}");
+            }
+        }
+
+        // Natural size on a normal viewport: right-aligned, 8 px margin.
+        let row = WantedRowLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        assert_eq!(row.fit, 1.0);
+        approx(row.origin.y, 96.0);
+        approx(
+            row.origin.x + 8.0 + 4.0 * row.spacing + WantedStars::max_radius(),
+            1272.0,
         );
-        assert_eq!(
-            WantedStars::origin_for_viewport(Vec2::new(50.0, 40.0)).x,
-            8.0
-        );
+
+        // Degenerate viewports never produce a negative or NaN fit.
+        let row = WantedRowLayout::for_viewport(Vec2::new(0.0, f32::NAN));
+        assert_eq!(row.fit, 0.0);
+        assert!(row.origin.x.is_finite() && row.origin.y.is_finite());
+    }
+
+    #[test]
+    fn wanted_pulse_ignores_nan_and_jitter_but_follows_drift() {
+        let mut stars = WantedStars::new();
+        stars.observe(2.0, 0.0);
+        stars.update(10.0); // pulse spent
+
+        // NaN preserves the anchor instead of retriggering.
+        assert_eq!(stars.observe(f32::NAN, 0.0), 0.0);
+        assert_eq!(stars.anchor(), Some(2.0));
+
+        // Sub-threshold jitter does not pin the pulse.
+        assert_eq!(stars.observe(2.0002, 0.0), 0.0);
+        assert_eq!(stars.observe(1.9998, 0.0), 0.0);
+        assert_eq!(stars.observe(2.0002, 0.0), 0.0);
+        stars.update(10.0);
+
+        // A slow drift eventually crosses the anchored threshold.
+        assert_eq!(stars.observe(2.2, 0.0), 0.0);
+        assert_eq!(stars.observe(2.3, 0.0), 1.0);
+        assert_eq!(stars.anchor(), Some(2.3));
     }
 
     // -- Minimap -----------------------------------------------------------
@@ -1900,30 +2298,87 @@ mod tests {
         let identity = map.project_offset(Vec2::new(10.0, 0.0), Vec2::ZERO, 0.0, 1.0);
         assert_eq!(identity, Vec2::new(10.0, 0.0));
 
+        // Facing east (+X at yaw 90) puts the east offset on the right.
         let quarter =
             map.project_offset(Vec2::new(10.0, 0.0), Vec2::ZERO, std::f32::consts::FRAC_PI_2, 1.0);
         approx(quarter.x, 0.0);
-        approx(quarter.y, 10.0);
+        approx(quarter.y, -10.0);
 
         // Player position is subtracted before rotating, and scale applies.
         let relative = map.project_offset(Vec2::new(15.0, 5.0), Vec2::new(5.0, 5.0), 0.0, 2.0);
         assert_eq!(relative, Vec2::new(20.0, 0.0));
+
+        // Non-finite inputs collapse to zero instead of producing NaN.
+        assert_eq!(
+            map.project_offset(Vec2::new(f32::NAN, 0.0), Vec2::ZERO, 0.0, 1.0),
+            Vec2::ZERO
+        );
+        assert_eq!(
+            map.project_offset(Vec2::new(1.0, 0.0), Vec2::ZERO, f32::INFINITY, 1.0),
+            Vec2::ZERO
+        );
+    }
+
+    #[test]
+    fn minimap_forward_is_up_and_north_is_consistent() {
+        let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        for yaw in [0.0, 0.7, std::f32::consts::FRAC_PI_2, 2.4, -1.1] {
+            // The game's own forward vector: (sin yaw, cos yaw) in (x, z).
+            let forward = Vec2::new(yaw.sin(), yaw.cos());
+            let plotted = map.project_offset(forward, Vec2::ZERO, yaw, 1.0);
+            approx(plotted.x, 0.0);
+            approx(plotted.y, -1.0);
+
+            // The player's right (cos, -sin) plots to the right.
+            let right = Vec2::new(yaw.cos(), -yaw.sin());
+            let plotted = map.project_offset(right, Vec2::ZERO, yaw, 1.0);
+            approx(plotted.x, 1.0);
+            approx(plotted.y, 0.0);
+
+            // North marker shares the projection of world north (-Z).
+            let expected = map.center
+                + map.project_offset(Vec2::new(0.0, -1.0), Vec2::ZERO, yaw, 1.0)
+                    * (map.radius - MinimapLayout::RIM_INSET);
+            let north = map.north(yaw);
+            approx(north.x, expected.x);
+            approx(north.y, expected.y);
+        }
+
+        // The cone is fixed at the top of the player-up map, like the arrow.
+        approx(
+            FACING_CONE_START_DEG + FACING_CONE_SWEEP_DEG * 0.5,
+            -90.0,
+        );
+        let arrow = map.player_arrow();
+        assert!(arrow[0].y < arrow[1].y);
     }
 
     #[test]
     fn minimap_blips_clamp_to_the_rim_and_keep_their_bearing() {
         let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
 
+        // Yaw 0 faces +Z, so a nearby +Z target is above the player.
         let (near, clamped) = map.blip(Vec2::new(3.0, 4.0), Vec2::ZERO, 0.0, 1.0);
         assert!(!clamped);
-        assert_eq!(near, map.center + Vec2::new(3.0, 4.0));
+        assert_eq!(near, map.center + Vec2::new(3.0, -4.0));
 
-        let (far, clamped) = map.blip(Vec2::new(0.0, -1000.0), Vec2::ZERO, 0.0, 1.0);
+        let (ahead, clamped) = map.blip(Vec2::new(0.0, 1000.0), Vec2::ZERO, 0.0, 1.0);
         assert!(clamped);
-        let offset = far - map.center;
+        let offset = ahead - map.center;
         approx(offset.length(), map.radius - MinimapLayout::RIM_INSET);
         approx(offset.x, 0.0);
-        assert!(offset.y < 0.0); // still north
+        assert!(offset.y < 0.0);
+
+        // World north (-Z) is behind at yaw 0 and still clamps to the rim.
+        let (behind, clamped) = map.blip(Vec2::new(0.0, -1000.0), Vec2::ZERO, 0.0, 1.0);
+        assert!(clamped);
+        assert!((behind - map.center).y > 0.0);
+
+        // The relative helper matches HudState::blips and does not subtract a
+        // player twice.
+        let (relative, _) = map.blip_relative(Vec2::new(0.0, 100.0), 0.0, 1.0);
+        let (absolute, _) = map.blip(Vec2::new(0.0, 100.0), Vec2::ZERO, 0.0, 1.0);
+        assert_eq!(relative, absolute);
 
         // A zero offset never divides by zero.
         let (centre, clamped) = map.clamp_to_disc(Vec2::ZERO, 8.0);
@@ -1932,20 +2387,79 @@ mod tests {
     }
 
     #[test]
+    fn minimap_clamp_survives_huge_and_infinite_offsets() {
+        let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        let limit = map.radius - MinimapLayout::RIM_INSET;
+
+        // Huge finite offsets keep their bearing instead of collapsing.
+        let (point, clamped) = map.clamp_to_disc(Vec2::new(1e20, 0.0), 8.0);
+        assert!(clamped);
+        approx((point - map.center).x, limit);
+        approx((point - map.center).y, 0.0);
+
+        let (point, clamped) = map.clamp_to_disc(Vec2::new(0.0, -3e38), 8.0);
+        assert!(clamped);
+        approx((point - map.center).x, 0.0);
+        approx((point - map.center).y, -limit);
+
+        // Infinite components pin the rim along their sign.
+        let (point, clamped) = map.clamp_to_disc(Vec2::new(f32::INFINITY, 0.0), 8.0);
+        assert!(clamped);
+        approx((point - map.center).x, limit);
+        approx((point - map.center).y, 0.0);
+
+        // NaN has no bearing, so it falls back to a stable direction.
+        let (point, clamped) = map.clamp_to_disc(Vec2::new(f32::NAN, f32::NAN), 8.0);
+        assert!(clamped);
+        assert!(point.x.is_finite() && point.y.is_finite());
+        approx((point - map.center).length(), limit);
+    }
+
+    #[test]
+    fn minimap_shrinks_into_small_viewports() {
+        let full = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        assert_eq!(full.radius, MinimapLayout::RADIUS);
+
+        let short = MinimapLayout::for_viewport(Vec2::new(1280.0, 100.0));
+        assert!(short.radius < MinimapLayout::RADIUS);
+        assert!(short.center.y + short.radius <= 100.0);
+        assert!(short.center.y - short.radius >= 0.0);
+
+        let tiny = MinimapLayout::for_viewport(Vec2::new(50.0, 40.0));
+        assert_eq!(tiny.radius, 0.0);
+        assert!((0.0..=50.0).contains(&tiny.center.x));
+        assert!((0.0..=40.0).contains(&tiny.center.y));
+
+        let zero = MinimapLayout::for_viewport(Vec2::ZERO);
+        assert_eq!(zero.radius, 0.0);
+        assert_eq!(zero.center, Vec2::ZERO);
+        let nan = MinimapLayout::for_viewport(Vec2::new(f32::NAN, f32::INFINITY));
+        assert_eq!(nan.radius, 0.0);
+        assert!(nan.center.x.is_finite() && nan.center.y.is_finite());
+    }
+
+    #[test]
     fn minimap_north_marker_rotates_with_the_player() {
         let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
 
+        // At yaw 0 the player faces +Z, so north (-Z) is behind: below centre.
         let north = map.north(0.0);
         approx(north.x, map.center.x);
-        assert!(north.y < map.center.y);
+        assert!(north.y > map.center.y);
         approx(
             (north - map.center).length(),
             map.radius - MinimapLayout::RIM_INSET,
         );
 
+        // The marker follows the same rotation as the blips.
         let turned = map.north(std::f32::consts::FRAC_PI_2);
-        assert!(turned.x > map.center.x);
         approx(turned.y, map.center.y);
+        assert!(turned.x > map.center.x);
+
+        // Facing north (yaw pi), the marker is straight up.
+        let facing_north = map.north(std::f32::consts::PI);
+        approx(facing_north.x, map.center.x);
+        assert!(facing_north.y < map.center.y);
     }
 
     #[test]
@@ -1971,11 +2485,29 @@ mod tests {
         approx(AmmoGauge::new(99, 30, 0).magazine_fraction(), 1.0);
         assert_eq!(AmmoGauge::new(3, 0, 0).magazine_fraction(), 0.0);
 
-        assert_eq!(gauge.reloading(0.25).reload, Some(0.25));
-        assert_eq!(gauge.reloading(2.0).reload, Some(1.0));
-        assert_eq!(gauge.reloading(-1.0).reload, Some(0.0));
-        assert_eq!(gauge.reloading(f32::NAN).reload, Some(0.0));
+        assert_eq!(gauge.reloading(0.25).reload_progress(), Some(0.25));
+        assert_eq!(gauge.reloading(2.0).reload_progress(), Some(1.0));
+        assert_eq!(gauge.reloading(-1.0).reload_progress(), Some(0.0));
+        assert_eq!(gauge.reloading(f32::NAN).reload_progress(), Some(0.0));
+        assert_eq!(
+            gauge.reloading(f32::INFINITY).reload_progress(),
+            Some(1.0)
+        );
         assert!(gauge.reloading(0.25).is_reloading());
+    }
+
+    #[test]
+    fn reload_text_reuses_the_output_buffer() {
+        let gauge = AmmoGauge::new(7, 12, 30);
+        let mut buffer = String::from("stale contents");
+        gauge.write_text(&mut buffer);
+        assert_eq!(buffer, "7 / 30");
+        // The same allocation is reused on the next write.
+        let capacity = buffer.capacity();
+        gauge.write_text(&mut buffer);
+        assert_eq!(buffer, "7 / 30");
+        assert_eq!(buffer.capacity(), capacity);
+        assert_eq!(gauge.text(), buffer);
     }
 
     #[test]
@@ -1991,35 +2523,69 @@ mod tests {
         assert_eq!(fill, Rect::new(5.0, 6.0, 0.0, 0.0));
 
         let arc = gauge.magazine_arc(100.0, 100.0, 10.0, 14.0);
-        assert_eq!(arc.start_deg, 90.0);
-        approx(arc.sweep_deg, -180.0);
+        assert_eq!(arc.start_deg, -90.0); // top in y-down screen space
+        approx(arc.sweep_deg, 180.0); // clockwise
         approx(arc.fraction(), 0.5);
+        approx(arc.angle_at(0.0), -90.0);
+        approx(arc.angle_at(1.0), 90.0); // half turn ends at the bottom
         assert!(gauge.reload_arc(100.0, 100.0, 10.0, 14.0).is_none());
+
+        // A quarter turn runs top -> right (north-east), not bottom -> right.
+        let quarter = RingArc::from_top(100.0, 100.0, 10.0, 14.0, 0.25);
+        approx(quarter.angle_at(0.0), -90.0);
+        approx(quarter.angle_at(1.0), 0.0);
 
         let reload = gauge
             .reloading(0.25)
             .reload_arc(100.0, 100.0, 10.0, 14.0)
             .unwrap();
-        approx(reload.sweep_deg, -90.0);
+        approx(reload.sweep_deg, 90.0);
+        // Non-finite fractions sanitise like the rest of the HUD.
+        approx(RingArc::from_top(0.0, 0.0, 1.0, 2.0, f32::NAN).fraction(), 0.0);
+        approx(
+            RingArc::from_top(0.0, 0.0, 1.0, 2.0, f32::INFINITY).fraction(),
+            1.0,
+        );
     }
 
     #[test]
-    fn ammo_layout_anchors_bottom_right_and_clamps_on_small_windows() {
+    fn ammo_layout_keeps_text_bar_and_ring_apart() {
         let layout = AmmoLayout::for_viewport(Vec2::new(1280.0, 720.0));
-        assert_eq!(layout.text, Vec2::new(1040.0, 608.0));
-        assert_eq!(layout.bar, Rect::new(1040.0, 626.0, 180.0, 6.0));
-        assert_eq!(layout.ring_center, Vec2::new(1240.0, 629.0));
+        assert_eq!(layout.text, Vec2::new(1046.0, 615.0));
+        assert_eq!(layout.bar, Rect::new(1046.0, 626.0, 180.0, 6.0));
+        assert_eq!(layout.ring_center, Vec2::new(1248.0, 629.0));
+        assert_eq!(layout.reload_label, Some(Vec2::new(1118.0, 615.0)));
 
-        let small = AmmoLayout::for_viewport(Vec2::new(120.0, 80.0));
-        assert_eq!(small.bar.x, 8.0);
-        assert_eq!(small.bar.y, 8.0);
-        assert_eq!(small.bar.w, 104.0);
-        assert!(small.text.y >= 8.0);
-        assert!(small.ring_center.x >= 8.0);
+        for viewport in [Vec2::new(200.0, 100.0), Vec2::new(120.0, 80.0)] {
+            let layout = AmmoLayout::for_viewport(viewport);
+            // Bar ends before the ring.
+            assert!(
+                layout.bar.x + layout.bar.w <= layout.ring_center.x - layout.ring_out + 1e-3,
+                "bar overlaps ring at {viewport:?}"
+            );
+            // Text sits above the bar.
+            assert!(
+                layout.text.y + CHAR_H * 1.3 <= layout.bar.y + 1e-3,
+                "text overlaps bar at {viewport:?}"
+            );
+            // Ring and bar stay on screen.
+            assert!(layout.ring_center.x - layout.ring_out >= 0.0);
+            assert!(layout.ring_center.x + layout.ring_out <= viewport.x);
+            assert!(layout.ring_center.y - layout.ring_out >= 0.0);
+            assert!(layout.ring_center.y + layout.ring_out <= viewport.y);
+            assert!(layout.bar.x >= 0.0);
+            assert!(layout.bar.x + layout.bar.w <= viewport.x);
+            if let Some(label) = layout.reload_label {
+                assert!(label.x + text_width(AmmoLayout::RELOAD_LABEL, 1.0) <= viewport.x);
+            }
+        }
+
+        // The reload label is dropped when it cannot fit.
+        assert_eq!(AmmoLayout::for_viewport(Vec2::new(120.0, 80.0)).reload_label, None);
     }
 
     #[test]
-    fn hud_extras_dt_falls_back_to_the_fixed_step() {
+    fn hud_extras_dt_sanitizes_and_animations_reset() {
         let extras = HudExtras::default();
         approx(extras.dt(), crate::FIXED_DT);
         approx(extras.dt(), 1.0 / 60.0);
@@ -2028,10 +2594,49 @@ mod tests {
             dt: f32::NAN,
             ..HudExtras::default()
         };
-        approx(broken.dt(), crate::FIXED_DT);
+        // Non-finite and negative steps freeze instead of advancing.
+        approx(broken.dt(), 0.0);
+        broken.dt = f32::INFINITY;
+        approx(broken.dt(), 0.0);
+        broken.dt = -1.0;
+        approx(broken.dt(), 0.0);
         broken.dt = 0.0;
-        approx(broken.dt(), crate::FIXED_DT);
+        approx(broken.dt(), 0.0);
         broken.dt = 0.02;
         approx(broken.dt(), 0.02);
+
+        // Reset clears the carried animation state.
+        let mut extras = HudExtras {
+            damage: 0.8,
+            ..HudExtras::default()
+        };
+        extras.hits.hit(true);
+        extras.damage_watch.observe(100.0, 0.0);
+        extras.damage_watch.observe(50.0, 0.0);
+        extras.wanted_stars.observe(4.0, 0.0);
+        assert!(extras.damage_watch.vignette.is_active());
+        extras.reset_animations();
+        assert_eq!(extras.damage, 0.0);
+        assert!(extras.hits.is_empty());
+        assert_eq!(extras.damage_watch.vignette.intensity(), 0.0);
+        assert_eq!(extras.wanted_stars.pulse(), 0.0);
+        assert_eq!(extras.wanted_stars.anchor(), None);
+    }
+
+    #[test]
+    fn hit_markers_draw_oldest_first() {
+        let mut markers = HitMarkers::new();
+        markers.hit(false);
+        markers.hit(true);
+        let order: Vec<bool> = markers.iter().map(|m| m.headshot).collect();
+        assert_eq!(order, vec![false, true]);
+    }
+
+    #[test]
+    fn crosshair_gap_clamps_and_matches_the_arms() {
+        assert_eq!(crosshair_gap(0.0), 5.0);
+        assert_eq!(crosshair_gap(0.5), 13.0);
+        assert_eq!(crosshair_gap(-1.0), 5.0);
+        assert_eq!(crosshair_gap(f32::NAN), 5.0);
     }
 }
