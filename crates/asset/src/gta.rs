@@ -1357,6 +1357,10 @@ const MAX_VEHICLE_BONES: usize = 1024;
 /// Record layout matches [`crate::rage::RageBone`]: translation `Vec3` at
 /// `+0x00`, bind scale `Vec3` at `+0x10`, packed `parent<<16 | flags` at
 /// `+0x20`, name pointer at `+0x28`, tag at `+0x30`, local rotation at `+0x40`.
+///
+/// The walk stops at the first invalid record (records are a contiguous array
+/// with no hole markers), but the bones already accepted are kept: a truncated
+/// tail must not discard the chassis and wheels recovered before it.
 fn walk_vehicle_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
     let mut bones = Vec::new();
     for index in 0..MAX_VEHICLE_BONES {
@@ -1378,7 +1382,8 @@ fn walk_vehicle_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
             break;
         };
         // Finiteness must be checked before the length: a NaN component makes
-        // every comparison false and would slip through as a "unit" quaternion.
+        // every comparison false and would slip through as a "unit" quaternion
+        // (and `Quat::normalize` returns it unchanged, poisoning descendants).
         if !rotation.x.is_finite()
             || !rotation.y.is_finite()
             || !rotation.z.is_finite()
@@ -3777,6 +3782,21 @@ mod tests {
         assert_eq!(json_number(1.5), "1.5");
     }
 
+    #[test]
+    fn nan_in_a_later_bone_keeps_the_recovered_prefix() {
+        let mut image = synthetic_vehicle_fragment();
+        // wheel_rr (bone 4) carries a NaN rotation: the walk must stop there
+        // while keeping the chassis and the three wheels before it.
+        put_f32(&mut image.image, 0x2000 + 4 * 0x50 + 0x40, f32::NAN);
+        let bones = recover_vehicle_bones(&image);
+        assert_eq!(bones.len(), 4, "the valid prefix must survive the NaN bone");
+        let vehicle = GtaVehicle::from_fragment("nan-tail", &image, 3).expect("assemble prefix");
+        assert_eq!(vehicle.bone_count, 4);
+        assert!(vehicle.missing_parts.contains(&"wheel_rr".to_string()));
+        // The NaN never reaches the GLB JSON.
+        assert!(load_glb(&vehicle.to_glb()).is_ok());
+    }
+
     // --- QA-GTA-04/05: bone-space math ------------------------------------
 
     #[test]
@@ -3977,6 +3997,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn primary_drawable_requires_the_sentinel_bounds() {
+        let mut image = synthetic_vehicle_fragment();
+        // Break the second sentinel of the header-reached drawable (base 0x108).
+        put_u32(&mut image.image, 0x108 + 0x44, 0);
+        assert!(primary_fragment_drawable(&image).is_none());
+        // Neither path may accept it: the fragment record exists but carries
+        // no valid drawable.
+        assert_eq!(
+            GtaVehicle::from_fragment("no-sentinels", &image, 100).unwrap_err(),
+            GtaVehicleError::NoGeometry
+        );
+    }
+
     // --- QA-GTA-07: LOD fallback order and effective counts ----------------
 
     #[test]
@@ -4141,12 +4175,48 @@ mod tests {
     }
 
     #[test]
+    fn malformed_skinning_drops_triangles_instead_of_welding_them_to_the_chassis() {
+        let mut image = synthetic_vehicle_fragment();
+        // Every wheel vertex references bone 200, far beyond the five bones.
+        for vertex in 0..3 {
+            image.image[0x1880 + vertex * TEST_VEHICLE_STRIDE + 16] = 200;
+        }
+        let vehicle = GtaVehicle::from_fragment("oob-blend", &image, 3).unwrap();
+        assert!(vehicle.part("wheel_fl").is_none());
+        // The unclassified triangle is not smuggled into the chassis part.
+        assert_eq!(vehicle.part("chassis").unwrap().triangle_count(), 2);
+    }
+
+    #[test]
     fn vehicle_assembly_is_deterministic() {
         let image = synthetic_vehicle_fragment();
         let first = GtaVehicle::from_fragment("det", &image, 3).unwrap();
         let second = GtaVehicle::from_fragment("det", &image, 3).unwrap();
         assert_eq!(first.to_glb(), second.to_glb());
         assert_eq!(first.to_binary(), second.to_binary());
+    }
+
+    /// Seeded single-byte mutation sweep over the synthetic fragment: malformed
+    /// scans, LOD lists, skeletons and geometry must degrade, never panic.
+    #[test]
+    fn malformed_fragment_mutations_never_panic() {
+        let mut state = 0x1234_5678u32;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for iteration in 0..500 {
+            let mut image = synthetic_vehicle_fragment();
+            let mutations = 1 + (rng() % 32) as usize;
+            for _ in 0..mutations {
+                let offset = (rng() as usize) % image.image.len();
+                image.image[offset] = rng() as u8;
+            }
+            let result = std::panic::catch_unwind(|| GtaVehicle::from_fragment("fuzz", &image, 100));
+            assert!(result.is_ok(), "panic at iteration {iteration}");
+        }
     }
 
     #[test]
