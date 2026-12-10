@@ -499,6 +499,14 @@ impl App {
     pub fn present(&mut self, input: &PlayerInput) {
         let frame_start = Instant::now();
 
+        // Keep the viewport and the deferred targets in step with the window.
+        // `Renderer::resize` is transactional, so a failed rebuild keeps the
+        // working pipeline.
+        let (w, h) = self.window.client_size();
+        if client_size_changed((self.renderer.width, self.renderer.height), (w, h)) {
+            self.renderer.resize(w, h);
+        }
+
         // --- Frame assembly ---
         self.renderer.begin_frame();
         self.build_dynamic_geometry();
@@ -523,7 +531,6 @@ impl App {
             .render(&view, env, bank_tex, snow_tex, realbank_tex);
 
         // --- Overlays ---
-        let (w, h) = self.window.client_size();
         self.draw_overlays(w, h);
         let viewport = Vec2::new(w as f32, h as f32);
         // Pointer first so a hovered row is rebuilt into the screen this frame.
@@ -1147,6 +1154,15 @@ fn assets_base(assets: &AssetLibrary) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("prologue/assets"))
 }
 
+/// Whether the window's client size differs from the renderer's framebuffer.
+///
+/// [`Renderer::resize`] needs a live GL context because it rebuilds the
+/// deferred targets, so this predicate is the part of the resize path that is
+/// testable headless.
+fn client_size_changed(renderer: (i32, i32), client: (u32, u32)) -> bool {
+    (client.0 as i32, client.1 as i32) != renderer
+}
+
 /// Camera right/up vectors used to billboard particles and snow.
 fn camera_basis(view: &CameraView) -> (Vec3, Vec3) {
     let fwd = (view.look - view.pos).normalize();
@@ -1432,6 +1448,17 @@ mod tests {
         for mode in [GameMode::Story, GameMode::Sandbox] {
             assert_eq!(game_mode(mode_preference(mode)), mode);
         }
+    }
+
+    #[test]
+    fn client_size_changes_are_detected() {
+        assert!(!client_size_changed((1280, 720), (1280, 720)));
+        assert!(client_size_changed((1280, 720), (1920, 1080)));
+        assert!(client_size_changed((1280, 720), (1280, 719)));
+        assert!(client_size_changed((1280, 720), (1281, 720)));
+        // A minimised window reports 0x0; `Renderer::resize` clamps it to
+        // 1x1, so it still counts as a change.
+        assert!(client_size_changed((1280, 720), (0, 0)));
     }
 
     #[test]
