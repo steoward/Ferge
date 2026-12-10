@@ -404,12 +404,23 @@ impl PtfxDictionary {
     /// Explores an already decoded RAGE image.
     pub fn from_image(image: &RageImage) -> Self {
         let names = scan_names_with_offsets(&image.image);
-        let curves = dedup_curves(decode_channel_curves(&image.image, &names));
+        // Scalar runs are scanned first so curve anchoring can prefer an
+        // alignment hypothesis that does not reinterpret their bytes.
+        let scalar_runs = scan_keyframe_runs_with_offsets(&image.image);
+        let scalar_ranges: Vec<(usize, usize)> = scalar_runs
+            .iter()
+            .map(|(offset, run)| (*offset, run.len().saturating_mul(8)))
+            .collect();
+        let curves = dedup_curves(decode_channel_curves(
+            &image.image,
+            &names,
+            &scalar_ranges,
+        ));
         let claimed: Vec<(usize, usize)> = curves
             .iter()
             .map(|(offset, curve)| (*offset, curve.byte_len()))
             .collect();
-        let runs = scan_keyframe_runs_with_offsets(&image.image)
+        let runs = scalar_runs
             .into_iter()
             .filter(|(offset, run)| {
                 !overlaps_any(*offset, run.len().saturating_mul(8), &claimed)
@@ -849,9 +860,15 @@ fn dedup_curves(curves: Vec<(usize, PtfxCurve)>) -> Vec<(usize, PtfxCurve)> {
 /// the accepted run cannot read past that bound either. All four alignment
 /// phases are tried, because records may be packed directly behind the name's
 /// NUL terminator without padding.
+///
+/// A phase is an alignment hypothesis, not a priority. `scalar_ranges` are the
+/// byte ranges of the independently detected scalar runs: a candidate that
+/// overlaps one of them is reinterpreting known scalar data, so it ranks below
+/// every candidate that does not. Ties keep the earliest offset.
 fn decode_channel_curves(
     bytes: &[u8],
     names: &[(usize, String)],
+    scalar_ranges: &[(usize, usize)],
 ) -> Vec<(usize, PtfxCurve)> {
     let mut out = Vec::new();
     for (index, (offset, name)) in names.iter().enumerate() {
@@ -879,23 +896,35 @@ fn decode_channel_curves(
             continue;
         }
 
-        // A phase is an alignment hypothesis, not a priority: collect every
-        // phase's first run and keep the one at the earliest offset.
+        // Rank every phase's first run by (collides with a scalar run, offset):
+        // the earliest run that does not reinterpret scalar data wins. Within a
+        // phase a colliding run is skipped by four bytes (not by its length, so
+        // a candidate nested inside it is still reachable) and the first clean
+        // run of a phase is the best it can offer. A colliding run is only
+        // accepted when no phase yields a clean one.
         let mut found: Option<(usize, Vec<PtfxVectorKeyframe>)> = None;
+        let mut found_collides = false;
         for phase in 0..4 {
             let mut cursor = name_end.saturating_add(phase);
             while cursor
                 .checked_add(record_size)
                 .is_some_and(|record_end| record_end <= window_end)
             {
-                if let Some(keyframes) = vector_run_at(bytes, cursor, components, window_end) {
-                    if found
-                        .as_ref()
-                        .map(|(best, _)| cursor < *best)
-                        .unwrap_or(true)
-                    {
-                        found = Some((cursor, keyframes));
-                    }
+                let Some(keyframes) = vector_run_at(bytes, cursor, components, window_end) else {
+                    cursor = cursor.saturating_add(4);
+                    continue;
+                };
+                let len = keyframes.len().saturating_mul(record_size);
+                let collides = overlaps_any(cursor, len, scalar_ranges);
+                let better = match &found {
+                    None => true,
+                    Some((best, _)) => (collides, cursor) < (found_collides, *best),
+                };
+                if better {
+                    found = Some((cursor, keyframes));
+                    found_collides = collides;
+                }
+                if !collides {
                     break;
                 }
                 cursor = cursor.saturating_add(4);
@@ -1728,11 +1757,11 @@ mod tests {
             (0usize, "velocity".to_string()),
             (32usize, "ABcD".to_string()),
         ];
-        assert!(decode_channel_curves(&bytes, &names).is_empty());
+        assert!(decode_channel_curves(&bytes, &names, &[]).is_empty());
 
         // Without the second name the same bytes decode as a full curve.
         let names = vec![(0usize, "velocity".to_string())];
-        let curves = decode_channel_curves(&bytes, &names);
+        let curves = decode_channel_curves(&bytes, &names, &[]);
         assert_eq!(curves.len(), 1);
         assert_eq!(curves[0].1.record_count(), 3);
     }
@@ -1925,6 +1954,58 @@ mod tests {
     }
 
     #[test]
+    fn misaligned_phases_still_recover_the_true_curve() {
+        // velocity name, two scalar segments, then a genuine vector segment.
+        // The scalar segments force phases 0..2 to read misaligned bytes; the
+        // true curve must still win over any garbage found there.
+        let mut image = Vec::new();
+        push_name(&mut image, "velocity");
+        image.resize(align4(image.len()), 0);
+        push_pairs(&mut image, &[(0.0, 1.0), (0.1, 1.0), (0.2, 1.0)]);
+        push_pairs(&mut image, &[(0.0, 2.0), (0.1, 2.0), (0.2, 2.0)]);
+        push_vector_records(&mut image, &velocity_records());
+
+        let dictionary = PtfxDictionary::from_image(&synthetic_image(image));
+        let curves = dictionary.curves();
+        assert_eq!(curves.len(), 1, "expected exactly the true velocity curve");
+        let times: Vec<f32> = curves[0].keyframes.iter().map(|frame| frame.time).collect();
+        assert_eq!(times, vec![0.0, 0.5, 1.0]);
+        assert_eq!(curves[0].keyframes[1].values, vec![0.0, 2.0, 0.0]);
+        assert_eq!(curves[0].keyframes[2].values, vec![0.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn curve_anchoring_prefers_a_clean_run_over_a_colliding_one() {
+        // A velocity anchor whose window contains a genuine curve at a later
+        // phase, while an earlier phase decodes a plausible run out of the
+        // scalar segment's bytes.
+        let mut image = Vec::new();
+        push_name(&mut image, "velocity");
+        image.resize(align4(image.len()), 0);
+        push_pairs(&mut image, &[(0.0, 1.0), (0.1, 1.0), (0.2, 1.0)]);
+        push_vector_records(&mut image, &velocity_records());
+
+        let names = scan_names_with_offsets(&image);
+        let scalar_ranges: Vec<(usize, usize)> = scan_keyframe_runs_with_offsets(&image)
+            .iter()
+            .map(|(offset, run)| (*offset, run.len().saturating_mul(8)))
+            .collect();
+        assert!(!scalar_ranges.is_empty());
+
+        let curves = decode_channel_curves(&image, &names, &scalar_ranges);
+        assert_eq!(curves.len(), 1);
+        let (offset, curve) = &curves[0];
+        assert!(
+            !overlaps_any(*offset, curve.byte_len(), &scalar_ranges),
+            "accepted curve at {offset} reinterprets scalar bytes"
+        );
+        assert_eq!(
+            curve.keyframes.iter().map(|frame| frame.time).collect::<Vec<_>>(),
+            vec![0.0, 0.5, 1.0]
+        );
+    }
+
+    #[test]
     fn a_curve_keeps_a_disjoint_scalar_run() {
         let names = vec![(0usize, "velocity".to_string())];
         let runs = vec![(
@@ -1997,7 +2078,8 @@ mod tests {
         assert!(vector_run_at(&[0u8; 8], usize::MAX, 3, usize::MAX).is_none());
         assert!(decode_channel_curves(
             &[0u8; 8],
-            &[(usize::MAX, "velocity".to_string())]
+            &[(usize::MAX, "velocity".to_string())],
+            &[(usize::MAX - 2, 8)],
         )
         .is_empty());
         let effects = assemble_effects(
