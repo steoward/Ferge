@@ -165,11 +165,11 @@ impl WeaponSpec {
     /// Damage after distance falloff: full damage up close, then a linear
     /// drop to 45% at maximum range.
     ///
-    /// Hostile values are contained: non-finite damage returns zero, an
-    /// unusable range disables falloff, and a non-finite distance counts as
-    /// point blank.
+    /// Hostile values are contained: non-finite or non-positive damage returns
+    /// zero, an unusable range disables falloff, and a non-finite distance
+    /// counts as point blank.
     pub fn damage_at(&self, distance: f32) -> f32 {
-        if !self.damage.is_finite() {
+        if !self.damage.is_finite() || self.damage <= 0.0 {
             return 0.0;
         }
         let range = if self.range.is_finite() && self.range > 0.0 {
@@ -547,11 +547,12 @@ impl Weapon {
     /// Fires respecting the selected [`FireMode`]. `trigger` is the held state:
     /// semi-auto needs a fresh press, automatic keeps firing while held.
     ///
-    /// One press is buffered: a semi-auto press made while the weapon is on
-    /// cooldown or reloading fires as soon as it is ready. A failed attempt
-    /// only emits [`WeaponEvent::DryFire`] when the magazine is empty and there
-    /// is no reserve, at most once per trigger hold; an empty weapon with
-    /// reserve starts a reload instead.
+    /// One press is buffered while the trigger stays held: a semi-auto press
+    /// made during cooldown or reloading fires as soon as it is ready, unless
+    /// it is released first. A failed attempt only emits
+    /// [`WeaponEvent::DryFire`] when the magazine is empty and there is no
+    /// reserve, at most once per trigger hold; an empty weapon with reserve
+    /// starts a reload instead.
     pub fn try_fire(&mut self, aiming: bool, trigger: bool) -> Option<f32> {
         let pressed = trigger && !self.trigger_latch;
         self.trigger_latch = trigger;
@@ -560,15 +561,14 @@ impl Weapon {
         }
         if !trigger {
             self.dry_reported = false;
+            // A buffered press is only wanted while the trigger stays down:
+            // a tap released during a reload or cooldown must not fire later.
+            self.queued_press = false;
         }
         let wants = match self.mode {
             FireMode::Semi => self.queued_press,
             FireMode::Auto => trigger,
         };
-        if self.mode == FireMode::Auto && !trigger {
-            // Auto is hold-to-fire: a buffered tap must not fire on release.
-            self.queued_press = false;
-        }
         if !wants {
             return None;
         }
@@ -591,6 +591,18 @@ impl Weapon {
         }
         // Cooldown or reload: the buffered press survives until it can fire.
         None
+    }
+
+    /// Re-bases the trigger state without firing.
+    ///
+    /// Call once per frame while the weapon is outside its firing stage: the
+    /// latch is set to the held state and any buffered press or dry-fire
+    /// report is dropped, so a press made elsewhere (or a trigger held through
+    /// a stage transition) cannot fire on re-entry.
+    pub fn sync_trigger(&mut self, held: bool) {
+        self.trigger_latch = held;
+        self.queued_press = false;
+        self.dry_reported = false;
     }
 
     /// Instantaneous recoil magnitudes derived from bloom. Kept for callers
@@ -1807,6 +1819,57 @@ mod tests {
             w.try_fire(false, true).is_some(),
             "the buffered press fires after the cooldown"
         );
+    }
+
+    #[test]
+    fn semi_buffered_press_is_dropped_on_release() {
+        let mut w = Weapon::new(WeaponKind::Pistol);
+        assert!(w.try_fire(false, true).is_some());
+        w.begin_reload();
+        w.tick(w.fire_interval());
+        assert!(
+            w.try_fire(false, true).is_none(),
+            "the press is buffered while the reload runs"
+        );
+        assert!(w.try_fire(false, false).is_none(), "release");
+        w.tick(w.spec().reload_time);
+        assert!(
+            w.try_fire(false, false).is_none(),
+            "a buffered press released during the reload must not fire"
+        );
+        assert!(
+            w.try_fire(false, true).is_some(),
+            "a fresh press after the reload fires"
+        );
+    }
+
+    #[test]
+    fn synced_trigger_requires_a_fresh_press() {
+        let mut w = Weapon::new(WeaponKind::Pistol);
+        // The trigger was already held before this stage: no fresh press.
+        w.sync_trigger(true);
+        assert!(w.try_fire(false, true).is_none());
+        assert!(w.try_fire(false, false).is_none());
+        assert!(w.try_fire(false, true).is_some(), "a new press fires");
+
+        // A press buffered during the cooldown is discarded by the re-base.
+        w.try_fire(false, false); // release
+        w.try_fire(false, true); // press while cooling down: buffered
+        w.sync_trigger(false);
+        w.tick(w.fire_interval());
+        assert!(
+            w.try_fire(false, false).is_none(),
+            "sync must clear the buffered press"
+        );
+        assert!(w.try_fire(false, true).is_some(), "a fresh press fires");
+    }
+
+    #[test]
+    fn damage_at_rejects_negative_damage() {
+        let mut spec = WeaponKind::Rifle.spec();
+        spec.damage = -10.0;
+        assert_eq!(spec.damage_at(0.0), 0.0);
+        assert_eq!(spec.damage_at(spec.range), 0.0);
     }
 
     #[test]

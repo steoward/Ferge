@@ -187,9 +187,20 @@ pub struct Mission {
     grounded: bool,
     /// Cumulative aim time for HostageControl.
     aim_hold: f32,
-    /// Recoil offset already applied to the camera, so each frame only the
-    /// spring's change is added and the aim recovers as it settles.
+    /// Recoil offset already accounted for, so each frame only the spring's
+    /// change is added and the aim recovers as it settles.
     applied_recoil: (f32, f32),
+    /// Part of [`Self::applied_recoil`] that actually reached the camera, so a
+    /// checkpoint restart can give exactly that punch back.
+    camera_recoil: (f32, f32),
+    /// Camera yaw queued by a checkpoint restart, applied by the next update
+    /// (a restart has no camera parameter).
+    camera_aim_reset: Option<f32>,
+    /// Weapon statistics captured with the current checkpoint, restored on
+    /// restart so a completed shootout keeps its accuracy on the Passed
+    /// screen. They live beside [`Checkpoint`] because the save layer builds
+    /// checkpoints from its own literals.
+    checkpoint_shots: (u32, u32),
     /// Slow-motion factor applied by the train finale.
     pub time_scale: f32,
     /// Screen fade 0..1 (black).
@@ -276,6 +287,9 @@ impl Mission {
             grounded: true,
             aim_hold: 0.0,
             applied_recoil: (0.0, 0.0),
+            camera_recoil: (0.0, 0.0),
+            camera_aim_reset: None,
+            checkpoint_shots: (0, 0),
             time_scale: 1.0,
             fade: 1.0,
             crash_done: false,
@@ -325,6 +339,13 @@ impl Mission {
         self.stage_time = 0.0;
         self.stage_log.push(stage);
         println!("[MISSION] stage -> {}", stage.name());
+
+        // A stage transition ends any beat from the previous stage: only the
+        // police arrival owns one, and a stale beat could otherwise escalate
+        // the wanted level after this stage's checkpoint was captured.
+        if stage != Stage::PoliceArrival {
+            self.script_beat = None;
+        }
 
         self.objective = self.objective_for(stage).to_string();
         self.interact_prompt = None;
@@ -411,6 +432,7 @@ impl Mission {
 
     fn save_checkpoint(&mut self, stage: Stage) {
         self.last_checkpoint_name = stage.checkpoint();
+        self.checkpoint_shots = (self.weapon.shots_fired, self.weapon.shots_hit);
         self.checkpoint = Some(Checkpoint {
             stage,
             pos: self.player.position(),
@@ -458,6 +480,13 @@ impl Mission {
         self.weapon = Weapon::new(WeaponKind::Rifle);
         self.weapon.in_magazine = cp.magazine;
         self.weapon.reserve = cp.reserve;
+        // The shootout statistics belong to the checkpoint too: dying in the
+        // getaway must not wipe the accuracy of the shootout that preceded it.
+        (self.weapon.shots_fired, self.weapon.shots_hit) = self.checkpoint_shots;
+        // The camera still carries the recoil applied before the restart and
+        // the restored player faces `cp.yaw`. A restart has no camera, so the
+        // correction is queued for the next update instead of being lost.
+        self.camera_aim_reset = Some(cp.yaw);
         self.applied_recoil = (0.0, 0.0);
         self.vel = Vec3::ZERO;
         self.grounded = true;
@@ -487,7 +516,7 @@ impl Mission {
         self.camera_paths = level.camera_paths.clone();
 
         if cp.vault_open {
-            open_vault(level, &mut events);
+            open_vault(level);
         }
         self.vault_open = cp.vault_open;
         self.c4_planted = cp.vault_open;
@@ -498,6 +527,8 @@ impl Mission {
             self.spawn_police(level);
         }
 
+        // Exactly one level re-upload per restart, whether or not the vault
+        // was re-opened above.
         events.push(MissionEvent::LevelDirty);
 
         self.enter_stage(cp.stage);
@@ -512,6 +543,11 @@ impl Mission {
         self.failed_reason = reason.to_string();
         self.stage = Stage::Failed;
         self.script_beat = None;
+        // Nothing decays on the fail screen (update returns early), so the
+        // last line and prompt would stay frozen under "MISSION FAILED".
+        self.subtitle.clear();
+        self.subtitle_time = 0.0;
+        self.interact_prompt = None;
         // The fail screen shows no wanted stars; a checkpoint restart restores
         // the level captured with the checkpoint.
         self.wanted = 0;
@@ -547,10 +583,20 @@ impl Mission {
             return;
         }
 
+        // A restart queued the aim correction (it has no camera): return the
+        // recoil the camera absorbed and face the restored player.
+        self.apply_queued_aim_reset(camera);
+
         // Camera look is always live (cutscenes ignore it internally).
         camera.apply_look(input.look_yaw, input.look_pitch);
 
         self.weapon.tick(dt);
+        // Outside the shootout nothing feeds the trigger latch, so re-base it
+        // on the held state: a press made elsewhere (or a trigger held through
+        // a stage transition) must not fire when the shootout starts.
+        if self.stage != Stage::StreetShootout {
+            self.weapon.sync_trigger(input.shoot);
+        }
         self.player.tick(dt);
         for h in &mut self.hostages {
             h.update(dt, level, self.player.position());
@@ -569,6 +615,16 @@ impl Mission {
             Stage::TrainCrossing => self.update_train_crossing(dt, input, level, camera, events),
             Stage::Passed | Stage::Failed => {}
         }
+
+        // Weapon events are queued by `tick` in every stage (reload start and
+        // finish, dry fire), so drain them once per frame: the bounded queue
+        // must not sit stale outside the shootout until a restart discards it.
+        // In the shootout `try_player_shot` already drained them with the
+        // fired direction, so this only picks up leftovers (e.g. a manual
+        // reload started after the shot).
+        let origin = self.player.eye();
+        let dir = camera.aim_dir();
+        self.drain_weapon_events(origin, dir, events);
 
         // Apply the spring-damper recoil as a delta: the shot punches the aim,
         // and the recovery gives it back without double-counting the offset.
@@ -631,6 +687,10 @@ impl Mission {
 
         if beat.manager.active_fiber_count() > 0 {
             self.script_beat = Some(beat);
+        } else {
+            // The manager drops finished fibers (and any VM error with them),
+            // so this is the only place the end of the beat is observable.
+            println!("[MISSION] script beat ended (wanted {})", self.wanted);
         }
     }
 
@@ -763,14 +823,15 @@ impl Mission {
         let clear = dist > 4.5;
 
         self.interact_prompt = Some(if clear {
-            "PRESS [F] TO DETONATE".into()
+            "PRESS [F] OR FIRE TO DETONATE".into()
         } else {
             "GET BACK FROM THE DOOR".into()
         });
 
         let fired = input.shoot && self.weapon.can_fire();
         if clear && (input.enter_exit || fired) {
-            open_vault(level, events);
+            open_vault(level);
+            events.push(MissionEvent::LevelDirty);
             self.vault_open = true;
             self.set_stage(Stage::CollectCash);
         }
@@ -974,7 +1035,13 @@ impl Mission {
             self.player.actor.yaw = camera.yaw;
             self.player.actor.state = ActorState::Aim;
         }
-        if input.shoot && self.weapon.can_fire() && !self.weapon.is_reloading() {
+        // Only the shootout can actually fire: elsewhere the Shoot pose would
+        // mime a shot with no ammo, sound or FX.
+        if self.stage == Stage::StreetShootout
+            && input.shoot
+            && self.weapon.can_fire()
+            && !self.weapon.is_reloading()
+        {
             self.player.actor.state = ActorState::Shoot;
         }
 
@@ -1109,6 +1176,13 @@ impl Mission {
         if dt <= 0.0 {
             return;
         }
+        // Combat only belongs to the street shootout: once the player leaves
+        // in the truck, a companion must not keep killing cops (which would
+        // inflate the final count and play rifle audio at the player's eye).
+        if self.stage != Stage::StreetShootout {
+            self.trevor.fighting = false;
+            self.brad.fighting = false;
+        }
         let cops: Vec<(Vec3, bool)> = self
             .cops
             .iter()
@@ -1209,11 +1283,10 @@ impl Mission {
     /// Fires the player's weapon for this frame and resolves the shot.
     ///
     /// [`Weapon::try_fire`] owns the trigger semantics (semi needs a fresh
-    /// press, auto keeps firing), the fire rate and the reload gate. Its spread
-    /// is [`Weapon::current_spread`], so bloom from sustained fire widens the
-    /// cone while the first shot keeps full accuracy. [`hitscan`] resolves the
-    /// level and every live cop at once and returns only the nearest hit, so
-    /// damage is applied exactly once.
+    /// press, auto keeps firing), the fire rate and the reload gate, and
+    /// returns the spread it sampled, so the mission's cone is exactly the
+    /// weapon's. [`hitscan`] resolves the level and every live cop at once and
+    /// returns only the nearest hit, so damage is applied exactly once.
     fn try_player_shot(
         &mut self,
         aiming: bool,
@@ -1222,17 +1295,26 @@ impl Mission {
         camera: &CameraRig,
         events: &mut Vec<MissionEvent>,
     ) {
+        // Defense in depth, independent of the caller's stage: a dead player,
+        // or one the vehicle camera owns, cannot fire.
+        if !self.player.alive || self.in_vehicle {
+            self.weapon.sync_trigger(trigger);
+            return;
+        }
         let origin = self.player.eye();
         let forward = camera.aim_dir();
-        let spread = self.weapon.current_spread(aiming);
-        let fired = self.weapon.try_fire(aiming, trigger).is_some();
-        // Muzzle flash, dry fire and reload events are queued either way.
-        self.drain_weapon_events(origin, forward, events);
-        if !fired {
+        let spread = self.weapon.try_fire(aiming, trigger);
+        let dir = match spread {
+            Some(spread) => spread_dir(forward, spread, &mut self.rng),
+            None => forward,
+        };
+        // Muzzle flash, dry fire and reload events are queued either way; the
+        // muzzle sits on the fired ray, not on the camera axis.
+        self.drain_weapon_events(origin, dir, events);
+        if spread.is_none() {
             return;
         }
 
-        let dir = spread_dir(forward, spread, &mut self.rng);
         let spec = self.weapon.spec();
         let targets: Vec<(Vec3, f32, f32, bool)> = self
             .cops
@@ -1302,21 +1384,48 @@ impl Mission {
     ///
     /// Only the delta is added each frame: a shot kicks the offset up and the
     /// view climbs with it, while the spring's recovery lowers it again. Adding
-    /// the absolute offset every shot would double-count the residual.
+    /// the absolute offset every shot would double-count the residual. Only the
+    /// pitch the camera actually accepted is booked, so the clamp cannot turn
+    /// the discarded excess into permanent drift.
     fn apply_recoil(&mut self, camera: &mut CameraRig) {
         let (pitch, yaw) = self.weapon.recoil_offset();
         let (dpitch, dyaw) = (pitch - self.applied_recoil.0, yaw - self.applied_recoil.1);
-        self.applied_recoil = (pitch, yaw);
         // Vehicles and cutscenes own the camera. Keep tracking the offset so
         // returning to the aim camera cannot replay a stale delta.
         if self.in_vehicle || camera.mode == CameraMode::Cutscene {
+            self.applied_recoil = (pitch, yaw);
             return;
         }
         if dpitch == 0.0 && dyaw == 0.0 {
             return;
         }
+        let before = camera.pitch;
         camera.pitch = (camera.pitch + dpitch).clamp(-1.15, 0.85);
         camera.yaw += dyaw;
+        let applied_pitch = camera.pitch - before;
+        self.applied_recoil = (
+            self.applied_recoil.0 + applied_pitch,
+            self.applied_recoil.1 + dyaw,
+        );
+        self.camera_recoil = (
+            self.camera_recoil.0 + applied_pitch,
+            self.camera_recoil.1 + dyaw,
+        );
+    }
+
+    /// Applies the camera correction queued by a checkpoint restart.
+    ///
+    /// The restart itself has no camera parameter, so it hands over the
+    /// restored player yaw; this first update gives back exactly the recoil
+    /// the camera absorbed (returning the aim to where it was before the
+    /// shots) and then faces the camera at the restored player.
+    fn apply_queued_aim_reset(&mut self, camera: &mut CameraRig) {
+        let Some(yaw) = self.camera_aim_reset.take() else {
+            return;
+        };
+        camera.pitch = (camera.pitch - self.camera_recoil.0).clamp(-1.15, 0.85);
+        camera.yaw = yaw;
+        self.camera_recoil = (0.0, 0.0);
     }
 
     // -- Spawning ----------------------------------------------------------
@@ -1332,6 +1441,11 @@ impl Mission {
             self.police_cars.push(car);
         }
         self.cops = actors::spawn_cops(level);
+        if self.cops.is_empty() {
+            eprintln!(
+                "[MISSION] no cop spawn markers in the level: the shootout will be skipped"
+            );
+        }
         self.cops_required = 6.min(self.cops.len() as u32);
     }
 
@@ -1528,7 +1642,10 @@ fn beat_native_registry(bridge: Arc<Mutex<BeatBridge>>) -> NativeRegistry {
 
 /// Detonates the vault: the door collider becomes walkable and its geometry is
 /// dropped from the static batches.
-fn open_vault(level: &mut Level, events: &mut Vec<MissionEvent>) {
+///
+/// Does not emit [`MissionEvent::LevelDirty`]: callers own the event so a
+/// restart that also re-opens the level still uploads it exactly once.
+fn open_vault(level: &mut Level) {
     for c in &mut level.colliders {
         if c.tag == ColliderTag::Door {
             c.tag = ColliderTag::Floor;
@@ -1539,7 +1656,6 @@ fn open_vault(level: &mut Level, events: &mut Vec<MissionEvent>) {
     level
         .batches
         .retain(|b| b.name != "vault_door" && !b.name.starts_with("vault_door_"));
-    events.push(MissionEvent::LevelDirty);
 }
 
 #[cfg(test)]
@@ -1933,5 +2049,362 @@ mod tests {
             .iter()
             .any(|e| matches!(e, MissionEvent::Impact(..))));
         assert!(!events.iter().any(|e| matches!(e, MissionEvent::Blood(..))));
+    }
+
+    // -- Review regressions (qa-mission-weapons / qa-prologue-v2) ------------
+
+    #[test]
+    fn checkpoint_restart_gives_back_applied_recoil_and_resets_aim() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.player.actor.yaw = 1.25;
+        mission.enter_stage(Stage::StreetShootout);
+        let cp_yaw = mission.checkpoint.as_ref().expect("checkpoint").yaw;
+        assert!((cp_yaw - 1.25).abs() < 1e-6);
+
+        let mut camera = test_camera();
+        camera.yaw = 0.4;
+        let start_pitch = camera.pitch;
+        let mut events = Vec::new();
+
+        // Fire and let the spring punch reach the camera.
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        for _ in 0..4 {
+            mission.apply_recoil(&mut camera);
+            mission.weapon.tick(DT);
+        }
+        assert!(
+            camera.pitch > start_pitch + 1e-4,
+            "the shot must punch the aim: {} vs {}",
+            camera.pitch,
+            start_pitch
+        );
+
+        // Death + restart: the restart has no camera, so the correction is
+        // applied by the next update.
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        assert_eq!(mission.stage, Stage::Failed);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        assert!(
+            (camera.pitch - start_pitch).abs() < 1e-4,
+            "recoil was not returned: {} vs {}",
+            camera.pitch,
+            start_pitch
+        );
+        assert!(
+            (camera.yaw - cp_yaw).abs() < 1e-4,
+            "the camera was not reset to the checkpoint yaw: {} vs {}",
+            camera.yaw,
+            cp_yaw
+        );
+    }
+
+    #[test]
+    fn recoil_at_the_pitch_clamp_does_not_drift_the_aim() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        camera.pitch = 0.85; // pitch ceiling
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        for _ in 0..240 {
+            mission.weapon.tick(DT);
+            mission.apply_recoil(&mut camera);
+        }
+        assert!(
+            (camera.pitch - 0.85).abs() < 1e-4,
+            "clamped recoil drifted the aim to {}",
+            camera.pitch
+        );
+    }
+
+    #[test]
+    fn checkpoint_restart_keeps_shooting_statistics() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::Getaway;
+        mission.weapon.shots_fired = 12;
+        mission.weapon.shots_hit = 9;
+        mission.save_checkpoint(Stage::Getaway);
+        assert!((mission.accuracy() - 0.75).abs() < 1e-6);
+
+        let mut events = Vec::new();
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(mission.stage, Stage::Getaway);
+        assert_eq!(mission.weapon.shots_fired, 12, "accuracy must survive a restart");
+        assert_eq!(mission.weapon.shots_hit, 9);
+        assert!((mission.accuracy() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn held_trigger_outside_the_shootout_does_not_fire_on_entry() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.weapon = Weapon::new(WeaponKind::Pistol); // semi: latch matters
+        mission.stage = Stage::CollectCash;
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        let held = PlayerInput {
+            shoot: true,
+            ..PlayerInput::default()
+        };
+
+        // Holding the trigger through a non-shootout stage (e.g. the C4
+        // detonation) must not turn into a shot when the shootout starts.
+        mission.update(DT, &held, &mut level, &mut camera, &mut events);
+        mission.stage = Stage::StreetShootout;
+        mission.update(DT, &held, &mut level, &mut camera, &mut events);
+        assert_eq!(
+            mission.weapon.shots_fired, 0,
+            "a held trigger must not fire without a fresh press"
+        );
+    }
+
+    #[test]
+    fn companions_stop_fighting_after_the_shootout() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.enter_stage(Stage::StreetShootout);
+        assert!(mission.trevor.fighting && mission.brad.fighting);
+        mission.trevor.actor.feet = Vec3::ZERO;
+        mission.brad.actor.feet = Vec3::new(1.0, 0.0, 0.0);
+        let mut events = Vec::new();
+
+        // Control: in the shootout the companions do engage the cop.
+        mission.cops = vec![test_cop(2.0)];
+        for _ in 0..600 {
+            mission.update_companions(DT, &level, &mut events);
+        }
+        assert!(
+            mission.cops[0].actor.health < 100.0,
+            "the control run must show companion fire in the shootout"
+        );
+
+        // Once the stage is over the same cop must be safe.
+        mission.stage = Stage::Getaway;
+        mission.cops = vec![test_cop(2.0)];
+        for _ in 0..600 {
+            mission.update_companions(DT, &level, &mut events);
+        }
+        assert!(!mission.trevor.fighting && !mission.brad.fighting);
+        assert_eq!(
+            mission.cops[0].actor.health, 100.0,
+            "companions must not keep killing cops in the getaway"
+        );
+    }
+
+    #[test]
+    fn dead_or_driving_player_cannot_fire() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.player.alive = false;
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert_eq!(mission.weapon.shots_fired, 0, "a dead player cannot shoot");
+
+        mission.player.alive = true;
+        mission.in_vehicle = true;
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert_eq!(
+            mission.weapon.shots_fired, 0,
+            "the vehicle camera owns the aim: no shot"
+        );
+    }
+
+    #[test]
+    fn weapon_events_are_drained_outside_the_shootout() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::Getaway;
+        mission.in_vehicle = true;
+        mission.weapon.in_magazine = 1;
+        mission.weapon.begin_reload();
+        let _ = mission.weapon.take_events();
+
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        // Long enough for the reload to finish during the getaway.
+        for frame in 0..140 {
+            mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+            assert!(
+                mission.weapon.events().is_empty(),
+                "queued weapon events must be drained every frame (frame {frame})"
+            );
+        }
+        assert!(!mission.weapon.is_reloading());
+    }
+
+    #[test]
+    fn muzzle_flash_follows_the_fired_direction() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let camera = test_camera();
+        let origin = mission.player.eye();
+        let mut events = Vec::new();
+        let mut worst = 1.0f32;
+
+        // Several shots: the random cone guarantees at least one measurable
+        // deviation from the camera axis if the flash uses it instead.
+        for _ in 0..10 {
+            mission.cops = vec![test_cop(3.0)];
+            mission.weapon.bloom = 1.0;
+            mission.weapon.tick(mission.weapon.fire_interval());
+            events.clear();
+            mission.try_player_shot(false, true, &level, &camera, &mut events);
+
+            let flash_dir = events
+                .iter()
+                .find_map(|e| match e {
+                    MissionEvent::MuzzleFlash(_, dir) => Some(*dir),
+                    _ => None,
+                })
+                .expect("muzzle flash");
+            let hit_point = events
+                .iter()
+                .find_map(|e| match e {
+                    MissionEvent::Blood(point, _) => Some(*point),
+                    _ => None,
+                })
+                .expect("blood");
+            let hit_dir = (hit_point - origin).normalize();
+            worst = worst.min(flash_dir.dot(&hit_dir));
+        }
+        assert!(
+            worst > 0.9999,
+            "the muzzle flash must sit on the fired ray, worst dot {worst}"
+        );
+    }
+
+    #[test]
+    fn vault_checkpoint_restart_uploads_the_level_once() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.vault_open = true;
+        mission.save_checkpoint(Stage::CollectCash);
+
+        let events = mission.restart_from_checkpoint(&mut level);
+        let dirty = events
+            .iter()
+            .filter(|e| matches!(e, MissionEvent::LevelDirty))
+            .count();
+        assert_eq!(dirty, 1, "the level must be uploaded exactly once per restart");
+    }
+
+    #[test]
+    fn shoot_pose_only_plays_in_the_shootout() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        let shoot = PlayerInput {
+            shoot: true,
+            ..PlayerInput::default()
+        };
+
+        mission.stage = Stage::CollectCash;
+        mission.update(DT, &shoot, &mut level, &mut camera, &mut events);
+        assert_ne!(
+            mission.player.actor.state,
+            ActorState::Shoot,
+            "no mime shooting outside the shootout"
+        );
+
+        mission.stage = Stage::StreetShootout;
+        mission.update(DT, &shoot, &mut level, &mut camera, &mut events);
+        assert_eq!(
+            mission.player.actor.state,
+            ActorState::Shoot,
+            "the shootout plays the shoot pose"
+        );
+    }
+
+    #[test]
+    fn blow_vault_prompt_advertises_the_shoot_detonator() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::BlowVault;
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        let prompt = mission.interact_prompt().unwrap_or_default();
+        assert!(
+            prompt.contains("[F]") && prompt.contains("FIRE"),
+            "the prompt must mention both detonators, got {prompt:?}"
+        );
+    }
+
+    #[test]
+    fn empty_police_line_degrades_gracefully() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.spawn_police(&level);
+        assert!(mission.cops.is_empty());
+        assert_eq!(mission.cops_required, 0);
+
+        mission.stage = Stage::StreetShootout;
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        assert_eq!(mission.interact_prompt(), Some("HEAD FOR THE GETAWAY TRUCK"));
+    }
+
+    #[test]
+    fn entering_the_shootout_drops_a_live_beat_before_the_checkpoint() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut events = Vec::new();
+
+        mission.enter_stage(Stage::PoliceArrival);
+        let mut ticks = 0;
+        while mission.wanted == 0 && ticks < 600 {
+            mission.tick_script(DT, &mut events);
+            ticks += 1;
+        }
+        assert_eq!(mission.wanted, 3);
+        assert!(mission.script_beat.is_some());
+
+        mission.enter_stage(Stage::StreetShootout);
+        assert!(
+            mission.script_beat.is_none(),
+            "a stale beat must not outlive its stage"
+        );
+        let cp = mission.checkpoint.clone().expect("checkpoint");
+        assert_eq!(cp.stage, Stage::StreetShootout);
+        assert_eq!(cp.wanted, mission.wanted);
+
+        // The beat is gone, so it cannot escalate past the checkpoint.
+        for _ in 0..180 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, cp.wanted);
+    }
+
+    #[test]
+    fn failing_clears_the_frozen_subtitle_and_prompt() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::CollectCash;
+        mission.say("HOLD THE LINE", 3.0);
+        mission.interact_prompt = Some("PROMPT".into());
+
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        mission.player.alive = false;
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+
+        assert_eq!(mission.stage, Stage::Failed);
+        assert!(mission.subtitle.is_empty(), "subtitle = {:?}", mission.subtitle);
+        assert_eq!(mission.subtitle_time, 0.0);
+        assert!(mission.interact_prompt.is_none());
     }
 }
