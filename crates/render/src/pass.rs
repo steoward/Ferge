@@ -88,12 +88,17 @@ impl ShadowPass {
     /// Restricts cascade fitting to a world-space scene AABB.
     pub fn with_scene_bounds(mut self, min: Vec3, max: Vec3) -> Self {
         self.scene_bounds = Some((min, max));
+        // Every fitting knob invalidates cached matrices: callers zip
+        // `cascades()` with `cascade_splits()`, so a matrix fitted under the
+        // old settings must never be paired with the new ones.
+        self.cascades.clear();
         self
     }
 
     /// Clears scene bounds and fits cascades to the full frustum slice.
     pub fn without_scene_bounds(mut self) -> Self {
         self.scene_bounds = None;
+        self.cascades.clear();
         self
     }
 
@@ -104,12 +109,14 @@ impl ShadowPass {
         } else {
             1.0
         };
+        self.cascades.clear();
         self
     }
 
     /// Enables or disables texel snapping of the light-space origin.
     pub fn with_stabilization(mut self, enabled: bool) -> Self {
         self.stabilize = enabled;
+        self.cascades.clear();
         self
     }
 
@@ -589,6 +596,28 @@ mod tests {
 
         pass = pass.with_split_lambda(0.5);
         assert!(pass.cascades().is_empty());
+    }
+
+    #[test]
+    fn every_fitting_setting_clears_cached_cascades() {
+        let camera = camera();
+        let light = Vec3::new(0.0, -1.0, 0.0);
+        let mutations: [fn(ShadowPass) -> ShadowPass; 4] = [
+            |pass| pass.with_scene_bounds(Vec3::splat(-5.0), Vec3::splat(5.0)),
+            |pass| pass.without_scene_bounds(),
+            |pass| pass.with_depth_padding(0.5),
+            |pass| pass.with_stabilization(false),
+        ];
+        for mutate in mutations {
+            let mut pass = ShadowPass::new(1024, 3);
+            pass.update_from_camera(&camera, light);
+            assert_eq!(pass.cascades().len(), 3);
+            pass = mutate(pass);
+            assert!(
+                pass.cascades().is_empty(),
+                "a fitting change must drop matrices fitted under the old settings"
+            );
+        }
     }
 
     #[test]

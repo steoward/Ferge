@@ -13,8 +13,10 @@
 //!   (uniform/logarithmic blend) for a camera range.
 //! - [`fit_cascades`] turns a camera ([`CascadeParams`]) into one
 //!   [`Cascade`] per split, each carrying a texel-snapped light-space
-//!   orthographic view-projection.
-//! - [`frustum_slice_corners`] exposes the eight corners of a frustum slice.
+//!   orthographic view-projection. [`fit_cascades_orthographic`] does the same
+//!   for the rectangular slices of an orthographic camera.
+//! - [`frustum_slice_corners`] and [`frustum_slice_corners_orthographic`]
+//!   expose the eight corners of a perspective or orthographic frustum slice.
 //!
 //! Render passes consume the result through [`Cascade::view_projection`],
 //! [`Cascade::split_far`] and [`Cascade::texel_world`]. See the `ShadowPass`
@@ -160,6 +162,17 @@ impl Drop for ShadowMapFbo {
 
 /// Default weight between the uniform and logarithmic split schemes.
 pub const DEFAULT_SPLIT_LAMBDA: f32 = 0.75;
+
+/// Smallest viewport aspect ratio accepted by the slice-corner math.
+const MIN_ASPECT: f32 = 1.0e-3;
+/// Largest viewport aspect ratio accepted by the slice-corner math.
+///
+/// A finite but absurd aspect (e.g. `f32::MAX`) would overflow the corner
+/// coordinates into infinities, whose means are NaN; clamping keeps the
+/// fitted matrices finite for any input.
+const MAX_ASPECT: f32 = 1.0e4;
+/// Largest half extent of one frustum-slice corner, in world units.
+const MAX_SLICE_EXTENT: f32 = 1.0e30;
 
 /// Hard upper bound on cascades accepted by the split and fitting math.
 ///
@@ -359,29 +372,111 @@ pub fn frustum_slice_corners(
     } else {
         std::f32::consts::FRAC_PI_3
     };
+    let near = if slice_near.is_finite() { slice_near.max(0.0) } else { 0.0 };
+    let far = if slice_far.is_finite() { slice_far.max(near) } else { near };
+    slice_corners(&inverse_view, fov, aspect, near, far)
+}
+
+/// Returns the eight world-space corners of an orthographic camera's frustum
+/// slice between `slice_near` and `slice_far`.
+///
+/// `bounds` is the camera's `(left, right, bottom, top)` orthographic box. The
+/// corners are ordered like [`frustum_slice_corners`]'s. Non-finite or
+/// inverted bounds are reordered and clamped, and the aspect ratio is not
+/// used: an orthographic slice is a rectangular prism, not a cone.
+pub fn frustum_slice_corners_orthographic(
+    view: &Mat4,
+    bounds: (f32, f32, f32, f32),
+    slice_near: f32,
+    slice_far: f32,
+) -> [Vec3; 8] {
+    let inverse_view = view.inverse().unwrap_or(Mat4::IDENTITY);
+    let near = if slice_near.is_finite() { slice_near.max(0.0) } else { 0.0 };
+    let far = if slice_far.is_finite() { slice_far.max(near) } else { near };
+    let (left, right, bottom, top) = sanitized_ortho_bounds(bounds);
+    let mut corners = [Vec3::ZERO; 8];
+    for (plane, distance) in [near, far].into_iter().enumerate() {
+        let base = plane * 4;
+        for (index, (x, y)) in [
+            (left, bottom),
+            (right, bottom),
+            (right, top),
+            (left, top),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            corners[base + index] =
+                inverse_view.transform_point(Vec3::new(x, y, -distance));
+        }
+    }
+    corners
+}
+
+/// Perspective slice corners.
+///
+/// The aspect ratio is clamped into `MIN_ASPECT..=MAX_ASPECT` and every
+/// coordinate is clamped to a finite magnitude before transformation, so no
+/// input can produce a non-finite corner.
+fn slice_corners(
+    inverse_view: &Mat4,
+    fov: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> [Vec3; 8] {
+    let tan_half = (fov * 0.5).tan();
     let aspect = if aspect.is_finite() && aspect > 0.0 {
-        aspect
+        aspect.clamp(MIN_ASPECT, MAX_ASPECT)
     } else {
         1.0
     };
-    let near = if slice_near.is_finite() { slice_near.max(0.0) } else { 0.0 };
-    let far = if slice_far.is_finite() { slice_far.max(near) } else { near };
-    let tan_half = (fov * 0.5).tan();
-
     let mut corners = [Vec3::ZERO; 8];
     for (plane, distance) in [near, far].into_iter().enumerate() {
-        let half_height = distance * tan_half;
-        let half_width = half_height * aspect;
+        let half_height = bounded_extent(distance * tan_half);
+        let half_width = bounded_extent(half_height * aspect);
         let base = plane * 4;
-        corners[base] = inverse_view.transform_point(Vec3::new(-half_width, -half_height, -distance));
-        corners[base + 1] =
-            inverse_view.transform_point(Vec3::new(half_width, -half_height, -distance));
-        corners[base + 2] =
-            inverse_view.transform_point(Vec3::new(half_width, half_height, -distance));
-        corners[base + 3] =
-            inverse_view.transform_point(Vec3::new(-half_width, half_height, -distance));
+        for (index, (sx, sy)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .into_iter()
+            .enumerate()
+        {
+            corners[base + index] =
+                inverse_view.transform_point(Vec3::new(sx * half_width, sy * half_height, -distance));
+        }
     }
     corners
+}
+
+/// Clamps a coordinate magnitude into `[-MAX_SLICE_EXTENT, MAX_SLICE_EXTENT]`,
+/// mapping non-finite values to the bound's sign (or zero).
+fn bounded_extent(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-MAX_SLICE_EXTENT, MAX_SLICE_EXTENT)
+    }
+}
+
+/// Orders and clamps an orthographic `(left, right, bottom, top)` box.
+fn sanitized_ortho_bounds(bounds: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let sanitize = |low: f32, high: f32| {
+        let (low, high) = if low.is_finite() && high.is_finite() {
+            (low.min(high), low.max(high))
+        } else if low.is_finite() {
+            (low, low + 1.0)
+        } else if high.is_finite() {
+            (high - 1.0, high)
+        } else {
+            (-1.0, 1.0)
+        };
+        (
+            low.clamp(-MAX_SLICE_EXTENT, MAX_SLICE_EXTENT),
+            high.clamp(-MAX_SLICE_EXTENT, MAX_SLICE_EXTENT),
+        )
+    };
+    let (left, right) = sanitize(bounds.0, bounds.1);
+    let (bottom, top) = sanitize(bounds.2, bounds.3);
+    (left, right, bottom, top)
 }
 
 /// Fits one light-space orthographic volume per cascade.
@@ -397,6 +492,35 @@ pub fn frustum_slice_corners(
 /// directly to per-cascade shadow uniforms. Counts above [`MAX_CASCADES`] are
 /// clamped.
 pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Cascade> {
+    fit_cascades_with(params, config, &|near, far| {
+        frustum_slice_corners(&params.view, params.fov_y, params.aspect, near, far)
+    })
+}
+
+/// Fits one light-space orthographic volume per cascade for an **orthographic**
+/// camera.
+///
+/// `bounds` is the camera's `(left, right, bottom, top)` box; the slices are
+/// rectangular prisms between consecutive splits of the camera near..far range.
+/// Everything else (texel snapping, caster-inclusive depth range, enclosure)
+/// matches [`fit_cascades`], which must not be used for orthographic cameras:
+/// it builds a perspective cone from `fov_y`, and an orthographic camera
+/// stores `fov_y = 0`, which the cone clamps to a 0.001 rad needle.
+pub fn fit_cascades_orthographic(
+    params: &CascadeParams,
+    config: &CascadeConfig,
+    bounds: (f32, f32, f32, f32),
+) -> Vec<Cascade> {
+    fit_cascades_with(params, config, &|near, far| {
+        frustum_slice_corners_orthographic(&params.view, bounds, near, far)
+    })
+}
+
+fn fit_cascades_with(
+    params: &CascadeParams,
+    config: &CascadeConfig,
+    slice: &dyn Fn(f32, f32) -> [Vec3; 8],
+) -> Vec<Cascade> {
     let cascade_count = config.cascade_count.min(MAX_CASCADES);
     if cascade_count == 0 {
         return Vec::new();
@@ -422,13 +546,7 @@ pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Casca
     for index in 0..cascade_count as usize {
         let split_near = splits[index];
         let split_far = splits[index + 1];
-        let corners = frustum_slice_corners(
-            &params.view,
-            params.fov_y,
-            params.aspect,
-            split_near,
-            split_far,
-        );
+        let corners = slice(split_near, split_far);
         let (sphere_center, slice_radius) = bounding_sphere(&corners);
         let slice_radius = slice_radius.max(1.0e-3);
 
@@ -458,7 +576,10 @@ pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Casca
         let texel = 2.0 * radius / map_size;
 
         let mut light_center = base_view.transform_point(sphere_center);
-        if config.stabilize && texel.is_finite() && texel > 0.0 {
+        // With a 1-texel map the snap step equals the whole box width, so
+        // snapping could push a covered corner a full radius outside the
+        // ortho box (the half-texel enlargement is skipped there too).
+        if config.stabilize && map_size > 1.0 && texel.is_finite() && texel > 0.0 {
             light_center.x = (light_center.x / texel).round() * texel;
             light_center.y = (light_center.y / texel).round() * texel;
         }
@@ -517,20 +638,26 @@ pub fn fit_cascades(params: &CascadeParams, config: &CascadeConfig) -> Vec<Casca
 ///
 /// Distances before the first split select cascade `0`; distances at or past
 /// the last split select the final cascade. An empty slice returns `None`.
+///
+/// The choice is the upper bound over `split_far` (the count of boundaries at
+/// or below `view_depth`, clamped to the last cascade), exactly like the GPU
+/// helper `select_cascade_layer` and the lighting shader. For the monotonic
+/// splits produced by [`compute_cascade_splits`] this is also the walk over
+/// `split_near`; for hand-built non-monotonic input it stays consistent with
+/// the GPU instead of breaking at the first boundary.
 pub fn select_cascade(cascades: &[Cascade], view_depth: f32) -> Option<&Cascade> {
     if cascades.is_empty() {
         return None;
     }
-    let mut selected = &cascades[0];
-    for cascade in cascades {
-        if view_depth >= cascade.split_near {
-            selected = cascade;
-        }
-        if view_depth < cascade.split_far {
-            break;
-        }
-    }
-    Some(selected)
+    // Counting (not an early break) keeps this identical to the GPU helper
+    // even for hand-built non-monotonic boundaries; the count is at most
+    // MAX_CASCADES.
+    let index = cascades
+        .iter()
+        .filter(|cascade| view_depth >= cascade.split_far)
+        .count()
+        .min(cascades.len() - 1);
+    Some(&cascades[index])
 }
 
 fn sanitized_light_direction(direction: Vec3) -> Vec3 {
@@ -550,11 +677,24 @@ fn light_up(direction: Vec3) -> Vec3 {
 }
 
 fn bounding_sphere(points: &[Vec3]) -> (Vec3, f32) {
-    let mut center = Vec3::ZERO;
-    for point in points {
-        center += *point;
+    if points.is_empty() {
+        return (Vec3::ZERO, 0.0);
     }
-    center = center / points.len().max(1) as f32;
+    // f64 accumulation: eight corners at the slice-extent clamp would already
+    // overflow a naive f32 sum, and a non-finite centre poisons every
+    // downstream matrix.
+    let mut center = [0.0f64; 3];
+    for point in points {
+        center[0] += point.x as f64;
+        center[1] += point.y as f64;
+        center[2] += point.z as f64;
+    }
+    let count = points.len() as f64;
+    let center = Vec3::new(
+        (center[0] / count) as f32,
+        (center[1] / count) as f32,
+        (center[2] / count) as f32,
+    );
     let mut radius: f32 = 0.0;
     for point in points {
         radius = radius.max((*point - center).length());
@@ -989,6 +1129,185 @@ mod tests {
         );
         assert_eq!(select_cascade(&cascades, 1.0e9).unwrap().index, 2);
         assert!(select_cascade(&[], 1.0).is_none());
+    }
+
+    #[test]
+    fn selector_matches_the_gpu_count_rule_for_non_monotonic_boundaries() {
+        let view = view_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO);
+        let mut cascades = fit(view, 0.1, 100.0, Vec3::new(0.0, -1.0, 0.0), None, 3, 256);
+        // Hand-built boundaries out of order (off-contract input).
+        cascades[0].split_far = 30.0;
+        cascades[1].split_far = 10.0;
+        cascades[2].split_far = 20.0;
+        let fars = [30.0f32, 10.0, 20.0];
+        for depth in [0.0f32, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 45.0] {
+            // The GPU helper counts boundaries at or below the depth.
+            let expected = fars.iter().filter(|far| depth >= **far).count().min(2);
+            assert_eq!(
+                select_cascade(&cascades, depth).unwrap().index as usize,
+                expected,
+                "depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn orthographic_slice_corners_lie_on_their_planes() {
+        let view = view_at(Vec3::new(1.0, 2.0, 3.0), Vec3::new(-1.0, 0.0, 2.0));
+        let bounds = (-4.0f32, 6.0f32, -2.0f32, 3.0f32);
+        let corners = frustum_slice_corners_orthographic(&view, bounds, 2.0, 9.0);
+        for (index, corner) in corners.iter().enumerate() {
+            let view_space = view.transform_point(*corner);
+            let plane = if index < 4 { 2.0 } else { 9.0 };
+            assert!((view_space.z + plane).abs() < 1.0e-4, "corner {index}: {view_space:?}");
+            assert!(
+                view_space.x >= bounds.0 - 1.0e-4
+                    && view_space.x <= bounds.1 + 1.0e-4
+                    && view_space.y >= bounds.2 - 1.0e-4
+                    && view_space.y <= bounds.3 + 1.0e-4,
+                "corner {index} outside the ortho box: {view_space:?}"
+            );
+        }
+        // Inverted and non-finite bounds are reordered and clamped.
+        let sanitized =
+            frustum_slice_corners_orthographic(&view, (6.0, -4.0, f32::NAN, f32::INFINITY), 2.0, 9.0);
+        assert!(sanitized
+            .iter()
+            .all(|corner| corner.x.is_finite() && corner.y.is_finite() && corner.z.is_finite()));
+    }
+
+    #[test]
+    fn orthographic_cameras_fit_rectangular_slices_not_a_needle_cone() {
+        let view = view_at(Vec3::new(0.0, 0.0, 20.0), Vec3::ZERO);
+        let light = Vec3::new(0.3, -1.0, 0.2);
+        let bounds = (-40.0f32, 40.0f32, -10.0f32, 10.0f32);
+        // An orthographic camera stores fov_y = 0.
+        let params = CascadeParams {
+            view,
+            fov_y: 0.0,
+            aspect: 4.0,
+            near: 0.1,
+            far: 100.0,
+            light_direction: light,
+            scene_bounds: None,
+        };
+        let config = CascadeConfig {
+            cascade_count: 3,
+            shadow_map_size: 512,
+            ..Default::default()
+        };
+        let ortho = fit_cascades_orthographic(&params, &config, bounds);
+        assert_eq!(ortho.len(), 3);
+        for cascade in &ortho {
+            let corners = frustum_slice_corners_orthographic(
+                &view,
+                bounds,
+                cascade.split_near,
+                cascade.split_far,
+            );
+            for corner in corners {
+                assert_contains(cascade, corner, 2.0e-3);
+            }
+        }
+        assert!(
+            ortho[0].radius > 10.0,
+            "ortho slice is tens of units wide: {}",
+            ortho[0].radius
+        );
+        // The perspective fit reads fov_y = 0 as a 0.001 rad needle cone: it
+        // cannot enclose the off-axis corners of the same ortho slice.
+        let perspective = fit_cascades(&params, &config);
+        let needle_corners = frustum_slice_corners_orthographic(
+            &view,
+            bounds,
+            perspective[0].split_near,
+            perspective[0].split_far,
+        );
+        let outside = needle_corners
+            .iter()
+            .filter(|corner| {
+                let ndc = ndc(&perspective[0], **corner);
+                ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0
+            })
+            .count();
+        assert!(
+            outside > 0,
+            "the needle-cone fit must not enclose an ortho slice"
+        );
+    }
+
+    #[test]
+    fn absurd_aspect_and_lens_inputs_stay_finite() {
+        let view = view_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+        for aspect in [f32::MAX, f32::MIN_POSITIVE, 1.0e-30, 1.0e30, f32::NAN] {
+            let corners = frustum_slice_corners(&view, FOV, aspect, 1.0, 10.0);
+            assert!(
+                corners
+                    .iter()
+                    .flat_map(|corner| [corner.x, corner.y, corner.z])
+                    .all(|value| value.is_finite()),
+                "aspect {aspect} produced a non-finite corner"
+            );
+        }
+        let params = CascadeParams {
+            view,
+            fov_y: FOV,
+            aspect: f32::MAX,
+            near: 0.1,
+            far: 1.0e6,
+            light_direction: Vec3::new(0.0, -1.0, 0.0),
+            scene_bounds: None,
+        };
+        let cascades = fit_cascades(
+            &params,
+            &CascadeConfig {
+                cascade_count: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cascades.len(), 3);
+        for cascade in &cascades {
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+            assert!(cascade.radius.is_finite() && cascade.radius > 0.0);
+            assert!(cascade.texel_world.is_finite());
+        }
+    }
+
+    #[test]
+    fn map_size_one_skips_texel_snapping_and_still_encloses_the_slice() {
+        let view = view_at(Vec3::new(3.0, 4.0, -5.0), Vec3::new(0.0, 1.0, 2.0));
+        let light = Vec3::new(0.3, -1.0, 0.2);
+        let snapped = fit(view, 0.1, 200.0, light, None, 2, 1);
+        let unsnapped = fit_cascades(
+            &CascadeParams {
+                view,
+                fov_y: FOV,
+                aspect: ASPECT,
+                near: 0.1,
+                far: 200.0,
+                light_direction: light,
+                scene_bounds: None,
+            },
+            &CascadeConfig {
+                cascade_count: 2,
+                shadow_map_size: 1,
+                stabilize: false,
+                ..Default::default()
+            },
+        );
+        for (snapped, unsnapped) in snapped.iter().zip(&unsnapped) {
+            assert_eq!(
+                snapped.center, unsnapped.center,
+                "a 1x1 map must not snap: its snap step is the whole box"
+            );
+        }
+        for cascade in &snapped {
+            let corners =
+                frustum_slice_corners(&view, FOV, ASPECT, cascade.split_near, cascade.split_far);
+            for corner in corners {
+                assert_contains(cascade, corner, 2.0e-3);
+            }
+        }
     }
 }
 
