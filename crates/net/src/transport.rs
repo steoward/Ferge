@@ -510,15 +510,6 @@ impl ReliableChannel {
         // New payloads, bounded by the pacing budget, the congestion window and
         // the configured in-flight caps.
         while sent < budget {
-            if self.next_sequence == u32::MAX {
-                // Never wrap the sequence space: a reused sequence would
-                // overwrite a still-pending entry (leaking its byte count) and
-                // make the peer's window arithmetic treat new data as ancient
-                // duplicates. Latch dead instead; the session above rekeys long
-                // before this ceiling.
-                self.latch_sequence_exhaustion();
-                break;
-            }
             if self.pending.len() as f64 >= self.cwnd {
                 break;
             }
@@ -535,6 +526,19 @@ impl ReliableChannel {
                 // No room in flight for this one: leave the queue intact.
                 self.queued_byte_count += payload.len();
                 self.queued.push_front(payload);
+                break;
+            }
+            if self.next_sequence == u32::MAX {
+                // Never wrap the sequence space: a reused sequence would
+                // overwrite a still-pending entry (leaking its byte count) and
+                // make the peer's window arithmetic treat new data as ancient
+                // duplicates. Latch dead instead; the session above rekeys long
+                // before this ceiling. This is checked only once a payload is
+                // actually ready to consume a sequence: with nothing to send,
+                // retransmissions and ACK retirement continue normally.
+                self.queued_byte_count += payload.len();
+                self.queued.push_front(payload);
+                self.latch_sequence_exhaustion();
                 break;
             }
             self.pending_byte_count += payload.len();
@@ -1611,6 +1615,49 @@ mod tests {
             channel.queue(b"more".to_vec()),
             Err(TransportError::PeerUnresponsive)
         );
+    }
+
+    #[test]
+    fn sequence_latch_waits_until_a_payload_actually_needs_a_sequence() {
+        let mut channel = ReliableChannel::new(channel());
+        channel.next_sequence = u32::MAX;
+        // Nothing queued: there is no sequence to consume, so the channel must
+        // stay usable for retransmissions and ACK retirement.
+        assert!(channel.poll_outgoing(0.0).is_empty());
+        assert!(!channel.is_failed());
+        assert_eq!(channel.take_error(), None);
+
+        // Only a payload that would actually allocate a sequence latches it.
+        channel.queue(b"last".to_vec()).unwrap();
+        assert!(channel.poll_outgoing(0.0).is_empty());
+        assert!(channel.is_failed());
+        assert_eq!(channel.take_error(), Some(TransportError::SequenceExhausted));
+        assert_eq!(channel.queued_len(), 1, "the payload is never dequeued");
+    }
+
+    #[test]
+    fn sequence_latch_does_not_suppress_retransmits_of_the_last_in_flight() {
+        let mut channel = ReliableChannel::new(channel());
+        channel.next_sequence = u32::MAX;
+        channel.pending.insert(
+            u32::MAX - 1,
+            SentPacket {
+                payload: b"last".to_vec(),
+                first_sent: 0.0,
+                last_sent: 0.0,
+                attempts: 1,
+                sack_evidence: 0,
+                fast_retransmit: false,
+            },
+        );
+        channel.pending_byte_count = 4;
+
+        let rto = channel.rto();
+        let out = channel.poll_outgoing(rto + 0.001);
+        assert_eq!(out.len(), 1, "the last in-flight packet is retransmitted");
+        assert!(!channel.is_failed());
+        assert_eq!(channel.take_error(), None);
+        assert_eq!(channel.pending_count(), 1, "the packet stays pending for its ACK");
     }
 
     #[test]
