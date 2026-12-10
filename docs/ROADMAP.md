@@ -160,9 +160,10 @@ at HEAD `90fcf58`):
 - HEAD `90fcf58` (`perf(asset): buffered RPF I/O, allocation-free hashed
   path lookup and decompressor sniffing`); previous roadmap sync `3ac7337`.
   The tree can be dirty during the wave (see In flight above).
-- Last measured full suite: **1295 passing** at `69ac385` (README count
-  note; includes the local gitignored `gta_extract` test). Not re-measured
-  for this sync.
+- Last measured full suite: **1856 passing, 0 failed, 8 ignored** at
+  `556d0ed` (`cargo test --workspace --no-fail-fast`, 52 test binaries;
+  includes the local gitignored `gta_extract` test). The 1295 count at
+  `69ac385` is superseded.
 - Model resolution in this environment: `opencode/muse-ember-1.1-free` and
   `opencode/subq-savant-1.4-free` are the variants available on the opencode
   provider. The paid `opencode/muse-ember-1.1` is not used; Savant for
