@@ -102,6 +102,15 @@ pub const OCCLUSION_REFRESH_FRAMES: u32 = 6;
 /// One-shot sources stop being considered this many frames after they play.
 const OCCLUSION_ONE_SHOT_TTL_FRAMES: u32 = 360;
 
+/// A tracked source that jumps farther than this (metres) is treated as a new
+/// emitter, not as the old one drifting, so its cached ray is discarded.
+const OCCLUSION_TELEPORT_DISTANCE: f32 = 10.0;
+
+/// Whether every component of `value` is finite.
+fn finite_position(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
 /// Occlusion reached when the first blocker hugs the source.
 const OCCLUSION_MIN: f32 = 0.35;
 /// Occlusion reached when the first blocker sits at the listener.
@@ -130,15 +139,26 @@ struct OcclusionCache {
 
 impl OcclusionCache {
     /// Records where a source is emitting from and how long it lives.
+    ///
+    /// Non-finite positions are ignored (the mixer treats them as a 2D bed),
+    /// and a one-shot always starts a fresh ray slot: its cached factor belongs
+    /// to the previous emission, not to the new voice at the new position.
     fn track(&mut self, sound: Sound, position: Vec3, ttl: Option<u32>) {
+        if !finite_position(position) {
+            return;
+        }
         let source = self.sources.entry(sound).or_insert(OcclusionSource {
             position,
             factor: 0.0,
             last_ray_frame: None,
             ttl,
         });
+        let moved = (position - source.position).length();
         source.position = position;
         source.ttl = ttl;
+        if ttl.is_some() || moved > OCCLUSION_TELEPORT_DISTANCE {
+            source.last_ray_frame = None;
+        }
     }
 
     fn untrack(&mut self, sound: Sound) {
@@ -149,8 +169,14 @@ impl OcclusionCache {
         self.sources.clear();
     }
 
+    /// The last factor, but only if it was measured at the tracked position.
+    /// A source whose ray slot was invalidated reports `None` until the next
+    /// [`Self::advance`] re-raycasts it.
     fn factor(&self, sound: Sound) -> Option<f32> {
-        self.sources.get(&sound).map(|source| source.factor)
+        self.sources
+            .get(&sound)
+            .filter(|source| source.last_ray_frame.is_some())
+            .map(|source| source.factor)
     }
 
     /// Advances one frame, drops expired one-shots and returns the factors
@@ -173,6 +199,12 @@ impl OcclusionCache {
             }
             true
         });
+
+        // A non-finite listener cannot produce a meaningful ray; keep aging
+        // one-shots but skip the raycasts until a real position arrives.
+        if !finite_position(listener) {
+            return Vec::new();
+        }
 
         let mut updates = Vec::new();
         for (sound, source) in self.sources.iter_mut() {
@@ -229,6 +261,11 @@ pub const BANK_INTERIOR_REVERB_FADE: f32 = 2.0;
 
 /// Length of the synthesized radio loop, in seconds.
 const RADIO_LOOP_SECONDS: f32 = 4.0;
+
+/// Stealing priority of the radio bed. It is a persistent music voice, so
+/// ordinary SFX must not evict it while [`Audio::radio_active`] still reports
+/// it as playing.
+const RADIO_PRIORITY: f32 = 10.0;
 
 /// Reverb zone covering the bank interior: a wet AABB that fades out through
 /// the walls so the street stays dry.
@@ -539,7 +576,7 @@ impl Audio {
             None
         };
 
-        let mut audio = Self {
+        Self {
             root: root.to_path_buf(),
             enabled,
             ids,
@@ -555,11 +592,10 @@ impl Audio {
             radio_active: false,
             played: Vec::new(),
             loaded,
-        };
-        // Seed the interior cross-fade from the listener's starting spot; the
-        // chain itself stays bypassed until `apply_default_master_chain`.
-        audio.update_interior_profile();
-        audio
+        }
+        // The listener is not known during construction (the default origin is
+        // not the player's starting spot), so the interior cross-fade starts
+        // outdoors and is derived by the first `set_listener` call.
     }
 
     /// Audio root used by the launcher: `<assets>/audio`.
@@ -590,6 +626,13 @@ impl Audio {
     /// Updates the listener used by every positional voice. Also re-derives
     /// the bank interior EQ cross-fade from the same reverb zone.
     pub fn set_listener(&mut self, position: Vec3, forward: Vec3) {
+        // Mirror the mixer's own rule: a non-finite position keeps the last
+        // good listener instead of poisoning occlusion or the interior blend.
+        let position = if finite_position(position) {
+            position
+        } else {
+            self.listener_position
+        };
         self.listener_position = position;
         self.system.set_listener_position(position);
         self.system.set_listener_orientation(forward, Vec3::UP);
@@ -788,8 +831,8 @@ impl Audio {
         } else {
             0.0
         };
-        if (target - self.interior_blend).abs() > 1.0e-4 {
-            self.interior_blend = target;
+        if target.is_finite() && (target - self.interior_blend).abs() > 1.0e-4 {
+            self.interior_blend = target.clamp(0.0, 1.0);
             self.apply_eq();
         }
     }
@@ -945,6 +988,8 @@ impl Audio {
             .system
             .play_looping_sound_on(self.radio_id, None, ChannelGroup::Music)
         {
+            self.system
+                .set_sound_priority(self.radio_id, RADIO_PRIORITY);
             self.radio_active = true;
             self.played.push("radio");
             true
@@ -1450,5 +1495,109 @@ mod tests {
         assert!(clamped.frequency_hz <= 48_000.0 * 0.45 + 1.0e-3);
         assert_eq!(clamped.gain_db, 24.0);
         assert_eq!(clamped.q, 0.1);
+    }
+
+    #[test]
+    fn one_shot_reemission_does_not_reuse_the_previous_occlusion() {
+        let mut cache = OcclusionCache::default();
+        cache.track(Sound::Explosion, Vec3::new(10.0, 0.0, 0.0), Some(60));
+        cache.advance(Vec3::ZERO, |_, _| Some(0.0));
+        assert_eq!(cache.factor(Sound::Explosion), Some(OCCLUSION_MAX));
+
+        // The same Sound fired from a new spot is a new emitter: the old
+        // factor must not be applied to the new voice.
+        let second = Vec3::new(-12.0, 0.0, 0.0);
+        cache.track(Sound::Explosion, second, Some(60));
+        assert_eq!(
+            cache.factor(Sound::Explosion),
+            None,
+            "the cached factor belongs to the previous emission"
+        );
+
+        let mut ray_target = None;
+        cache.advance(Vec3::ZERO, |_, to| {
+            ray_target = Some(to);
+            None
+        });
+        assert_eq!(ray_target, Some(second), "the next ray uses the new spot");
+        assert_eq!(cache.factor(Sound::Explosion), Some(0.0));
+    }
+
+    #[test]
+    fn occlusion_track_ignores_non_finite_positions() {
+        let mut cache = OcclusionCache::default();
+        cache.track(Sound::Siren, Vec3::new(f32::NAN, 0.0, 0.0), None);
+        assert!(cache.sources.is_empty(), "a NaN emitter is not tracked");
+
+        let good = Vec3::new(4.0, 0.0, 0.0);
+        cache.track(Sound::Siren, good, None);
+        cache.track(Sound::Siren, Vec3::new(f32::INFINITY, 0.0, 0.0), None);
+        assert_eq!(cache.sources[&Sound::Siren].position, good);
+    }
+
+    #[test]
+    fn loop_teleport_invalidates_the_cached_ray() {
+        let mut cache = OcclusionCache::default();
+        cache.track(Sound::Siren, Vec3::new(10.0, 0.0, 0.0), None);
+        cache.advance(Vec3::ZERO, |_, _| None);
+        assert_eq!(cache.factor(Sound::Siren), Some(0.0));
+
+        // Ordinary drift keeps the refresh slot.
+        cache.track(Sound::Siren, Vec3::new(11.0, 0.0, 0.0), None);
+        assert_eq!(cache.factor(Sound::Siren), Some(0.0));
+
+        // A teleport is a different source, not the old one moving.
+        cache.track(Sound::Siren, Vec3::new(500.0, 0.0, 0.0), None);
+        assert_eq!(cache.factor(Sound::Siren), None);
+    }
+
+    #[test]
+    fn non_finite_listener_is_ignored() {
+        let mut audio = silent_audio(false);
+        let inside = Vec3::new(0.0, CEILING_Y * 0.5, 20.0);
+        audio.set_listener(inside, Vec3::FORWARD);
+        assert_eq!(audio.listener_position, inside);
+        assert!((audio.interior_blend() - 1.0).abs() < 1.0e-6);
+
+        audio.set_listener(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::FORWARD);
+        assert_eq!(audio.listener_position, inside);
+        assert_eq!(audio.system.get_listener().position, inside);
+        assert!(
+            (audio.interior_blend() - 1.0).abs() < 1.0e-6,
+            "a garbage position must not move the listener out of the bank"
+        );
+
+        audio.set_listener(Vec3::new(0.0, f32::INFINITY, 0.0), Vec3::FORWARD);
+        assert_eq!(audio.listener_position, inside);
+        assert_eq!(audio.system.get_listener().position, inside);
+    }
+
+    #[test]
+    fn new_audio_starts_outdoors_until_a_listener_is_set() {
+        // The default listener origin sits on the bank AABB's faces, but it is
+        // not the player's starting spot, so it must not seed the EQ.
+        assert!((bank_interior_zone().weight_at(Vec3::ZERO) - 0.5).abs() < 1.0e-6);
+        let mut audio = silent_audio(false);
+        assert_eq!(audio.interior_blend(), 0.0);
+
+        audio.set_listener(Vec3::new(0.0, CEILING_Y * 0.5, 20.0), Vec3::FORWARD);
+        assert!((audio.interior_blend() - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn radio_bed_survives_voice_stealing() {
+        let mut audio = silent_audio(true);
+        audio.system.set_voice_cap(1);
+        assert!(audio.start_radio());
+
+        let loud = ow_audio::Sound::new("loud", ow_audio::SoundFormat::PCM16, 48_000, 1)
+            .with_samples(vec![1.0; 64]);
+        let id = audio.system.register_sound(loud);
+        assert!(
+            !audio.system.play_sound_on(id, None, ChannelGroup::SFX),
+            "ordinary SFX must not evict the music bed"
+        );
+        assert_eq!(audio.system.voice_count(), 1);
+        assert!(audio.radio_playing());
     }
 }
