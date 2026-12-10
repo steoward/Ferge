@@ -191,7 +191,16 @@ pub mod scr {
             }
         }
 
+        /// Natives exchange values through 64-bit slots, so `T` must fit one.
+        fn assert_slot_sized<T>() {
+            assert!(
+                std::mem::size_of::<T>() <= 8,
+                "native values must fit a 64-bit slot"
+            );
+        }
+
         pub fn push_arg<T: Copy>(&mut self, val: T) {
+            Self::assert_slot_sized::<T>();
             if self.arg_count < self.args.len() {
                 let size = std::mem::size_of::<T>();
                 let mut slot = 0u64;
@@ -199,7 +208,7 @@ pub mod scr {
                     std::ptr::copy_nonoverlapping(
                         &val as *const T as *const u8,
                         &mut slot as *mut u64 as *mut u8,
-                        size.min(8),
+                        size,
                     );
                 }
                 self.args[self.arg_count] = slot;
@@ -208,6 +217,7 @@ pub mod scr {
         }
 
         pub fn get_arg<T: Copy>(&self, index: usize) -> T {
+            Self::assert_slot_sized::<T>();
             assert!(index < self.arg_count);
             let mut out = std::mem::MaybeUninit::<T>::uninit();
             let size = std::mem::size_of::<T>();
@@ -215,33 +225,35 @@ pub mod scr {
                 std::ptr::copy_nonoverlapping(
                     &self.args[index] as *const u64 as *const u8,
                     out.as_mut_ptr() as *mut u8,
-                    size.min(8),
+                    size,
                 );
                 out.assume_init()
             }
         }
 
         pub fn set_return<T: Copy>(&mut self, val: T) {
+            Self::assert_slot_sized::<T>();
             let size = std::mem::size_of::<T>();
             let mut slot = 0u64;
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     &val as *const T as *const u8,
                     &mut slot as *mut u64 as *mut u8,
-                    size.min(8),
+                    size,
                 );
             }
             self.return_value = slot;
         }
 
         pub fn get_return<T: Copy>(&self) -> T {
+            Self::assert_slot_sized::<T>();
             let mut out = std::mem::MaybeUninit::<T>::uninit();
             let size = std::mem::size_of::<T>();
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     &self.return_value as *const u64 as *const u8,
                     out.as_mut_ptr() as *mut u8,
-                    size.min(8),
+                    size,
                 );
                 out.assume_init()
             }
@@ -550,7 +562,25 @@ pub mod ph {
         }
 
         /// Tests raycast against this bound. Returns hit distance `t` if hit.
+        ///
+        /// `dir` need not be unit length: it is normalized here (both the
+        /// sphere and slab tests assume a unit direction). A zero, non-finite
+        /// or NaN direction, a non-finite origin, or a NaN `max_dist` is
+        /// reported as a miss.
         pub fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+            if !origin.x.is_finite()
+                || !origin.y.is_finite()
+                || !origin.z.is_finite()
+                || max_dist.is_nan()
+            {
+                return None;
+            }
+            let dir = dir.normalize();
+            let dir_len_sq = dir.length_squared();
+            if dir_len_sq <= 0.0 || !dir_len_sq.is_finite() {
+                return None;
+            }
+
             match self.bound_type {
                 RageBoundType::Sphere => {
                     let m = origin - self.center;
@@ -563,7 +593,12 @@ pub mod ph {
                     if discr < 0.0 {
                         return None;
                     }
-                    let t = -b - discr.sqrt();
+                    let root = discr.sqrt();
+                    let near = -b - root;
+                    let far = -b + root;
+                    // When the origin is inside the sphere the near root is
+                    // negative; the first real hit is the exit at the far root.
+                    let t = if near >= 0.0 { near } else { far };
                     if t >= 0.0 && t <= max_dist {
                         Some(t)
                     } else {
@@ -724,14 +759,29 @@ pub mod aud {
             sample_rate: u32,
             buffer: &mut [f32],
         ) {
+            if sample_rate == 0 {
+                buffer.fill(0.0);
+                return;
+            }
+            let rpm = if rpm.is_finite() { rpm.max(0.0) } else { 0.0 };
+            let throttle = if throttle.is_finite() {
+                throttle.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let base_freq = 38.0 + rpm * 180.0; // 38 Hz idle to 218 Hz redline
             let dt = 1.0 / sample_rate as f32;
 
             for sample in buffer.iter_mut() {
-                self.phase += base_freq * dt;
-                if self.phase > 1.0 {
-                    self.phase -= 1.0;
-                }
+                // `rem_euclid` keeps the phase in `0.0..1.0` even when one
+                // sample advances more than a full cycle (high RPM), which the
+                // single subtraction used to leak.
+                let advance = base_freq * dt;
+                self.phase = if advance.is_finite() {
+                    (self.phase + advance).rem_euclid(1.0)
+                } else {
+                    0.0
+                };
 
                 // Fundamental + V8/W16 engine exhaust harmonics
                 let p = self.phase * TAU;
@@ -786,6 +836,40 @@ pub mod aud {
                 *sample = (noise * 0.75 + rumble * 0.45) * env;
                 self.time_elapsed += dt;
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn engine_phase_stays_wrapped_and_output_finite() {
+            let mut engine = VehicleEngineAcoustic::new();
+            let mut buffer = [0.0f32; 512];
+
+            engine.generate_samples(800.0, 0.5, 44_100, &mut buffer);
+            assert!(buffer.iter().all(|sample| sample.is_finite()));
+            assert!((0.0..1.0).contains(&engine.phase));
+
+            // High RPM advances the phase by several cycles per sample.
+            for _ in 0..8 {
+                engine.generate_samples(12_000.0, 1.0, 44_100, &mut buffer);
+                assert!((0.0..1.0).contains(&engine.phase));
+                assert!(buffer.iter().all(|sample| sample.is_finite()));
+            }
+        }
+
+        #[test]
+        fn engine_handles_invalid_input() {
+            let mut engine = VehicleEngineAcoustic::new();
+            let mut buffer = [1.0f32; 64];
+            engine.generate_samples(f32::NAN, f32::NAN, 44_100, &mut buffer);
+            assert!(buffer.iter().all(|sample| sample.is_finite()));
+
+            let mut silence = [1.0f32; 8];
+            engine.generate_samples(800.0, 1.0, 0, &mut silence);
+            assert_eq!(silence, [0.0; 8]);
         }
     }
 }
@@ -864,5 +948,86 @@ pub mod ai {
 
             self.pos += self.velocity * dt;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material() -> ph::PhysMaterial {
+        ph::PhysMaterial::new(ph::SurfaceMaterialType::Asphalt)
+    }
+
+    fn assert_close(actual: Option<f32>, expected: f32) {
+        let actual = actual.expect("expected a hit");
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "hit distance {actual} != {expected}"
+        );
+    }
+
+    #[test]
+    fn raycast_normalizes_arbitrary_directions() {
+        // The sphere test assumes |dir| == 1.
+        let sphere = ph::RageBound::new_sphere(Vec3::ZERO, 2.0, material());
+        assert_close(
+            sphere.raycast(Vec3::new(0.0, 0.0, -5.0), Vec3::new(0.0, 0.0, 10.0), 10.0),
+            3.0,
+        );
+
+        // The slab test compared per-axis `t` values, so a non-unit direction
+        // on one axis used to produce a false miss.
+        let bound = ph::RageBound::new_box(Vec3::new(0.0, 0.0, 5.0), Vec3::splat(1.0), material());
+        assert_close(
+            bound.raycast(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 10.0),
+            4.0,
+        );
+    }
+
+    #[test]
+    fn raycast_from_inside_a_sphere_reports_the_exit() {
+        let sphere = ph::RageBound::new_sphere(Vec3::ZERO, 2.0, material());
+        assert_close(
+            sphere.raycast(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 10.0),
+            2.0,
+        );
+    }
+
+    #[test]
+    fn raycast_rejects_degenerate_input() {
+        let bound = ph::RageBound::new_box(Vec3::ZERO, Vec3::splat(1.0), material());
+        assert_eq!(bound.raycast(Vec3::ZERO, Vec3::ZERO, 10.0), None);
+        assert_eq!(
+            bound.raycast(Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0), 10.0),
+            None
+        );
+        assert_eq!(bound.raycast(Vec3::ZERO, Vec3::FORWARD, f32::NAN), None);
+        assert_eq!(
+            bound.raycast(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::FORWARD, 10.0),
+            None
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "64-bit")]
+    fn native_push_arg_rejects_types_wider_than_a_slot() {
+        let mut ctx = scr::NativeCallContext::new();
+        ctx.push_arg([0u8; 16]);
+    }
+
+    #[test]
+    #[should_panic(expected = "64-bit")]
+    fn native_get_arg_rejects_types_wider_than_a_slot() {
+        let mut ctx = scr::NativeCallContext::new();
+        ctx.push_arg(7u64);
+        let _ = ctx.get_arg::<u128>(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "64-bit")]
+    fn native_get_return_rejects_types_wider_than_a_slot() {
+        let ctx = scr::NativeCallContext::new();
+        let _ = ctx.get_return::<u128>();
     }
 }

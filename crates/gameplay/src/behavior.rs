@@ -309,7 +309,9 @@ pub fn perceives(
     }
 
     let range = max_distance.max(0.0);
-    if distance_squared > range * range {
+    // `length()` is scale-safe; squaring here would overflow to `inf` for
+    // large coordinates and let an out-of-range target through.
+    if offset.length() > range {
         return false;
     }
 
@@ -577,6 +579,27 @@ mod tests {
             90.0,
             10.0,
             Vec3::new(0.0, 0.0, -5.0)
+        ));
+    }
+
+    #[test]
+    fn perception_range_does_not_overflow_for_large_coordinates() {
+        // Squared distance overflows to infinity here; the range check must
+        // still reject a target that is farther than max_distance.
+        assert!(!perceives(
+            Vec3::ZERO,
+            Vec3::FORWARD,
+            360.0,
+            1.0e30,
+            Vec3::new(0.0, 0.0, 1.0e35),
+        ));
+        // ...and still accept one that is inside it.
+        assert!(perceives(
+            Vec3::ZERO,
+            Vec3::FORWARD,
+            360.0,
+            1.0e30,
+            Vec3::new(0.0, 0.0, 1.0e25),
         ));
     }
 

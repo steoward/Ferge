@@ -206,7 +206,11 @@ impl SaveGame {
         let payload_end = payload_start
             .checked_add(length)
             .ok_or(SaveError::Corrupt("payload length overflow"))?;
-        if payload_end + 4 > bytes.len() {
+        // Checked so a hostile length cannot overflow `usize` on 32-bit targets.
+        let checksum_end = payload_end
+            .checked_add(4)
+            .ok_or(SaveError::Corrupt("payload length overflow"))?;
+        if checksum_end > bytes.len() {
             return Err(SaveError::Corrupt("payload extends past end of file"));
         }
         let payload = &bytes[payload_start..payload_end];
@@ -296,6 +300,7 @@ impl SaveGame {
     /// poison the simulation.
     pub fn sanitize(&mut self) {
         self.slot = self.slot.clamp(1, MAX_SLOTS);
+        self.character = self.character.min(1);
         if !self.playtime_secs.is_finite() || self.playtime_secs < 0.0 {
             self.playtime_secs = 0.0;
         }
@@ -313,11 +318,17 @@ impl SaveGame {
             for value in &mut vehicle.position {
                 *value = finite_or(*value, 0.0);
             }
-            for value in &mut vehicle.rotation {
-                *value = finite_or(*value, 0.0);
-            }
-            if vehicle.rotation[3] == 0.0 {
+            // Normalize instead of component-wise fallback: a valid 180-degree
+            // turn has w == 0 and must not collapse to identity, while a
+            // non-finite or zero quaternion has no direction and does.
+            let rotation_len_sq: f32 = vehicle.rotation.iter().map(|c| c * c).sum();
+            if !rotation_len_sq.is_finite() || rotation_len_sq <= f32::EPSILON {
                 vehicle.rotation = [0.0, 0.0, 0.0, 1.0];
+            } else {
+                let inv_len = 1.0 / rotation_len_sq.sqrt();
+                for component in &mut vehicle.rotation {
+                    *component *= inv_len;
+                }
             }
             for value in &mut vehicle.linear_velocity {
                 *value = finite_or(*value, 0.0);
@@ -332,7 +343,8 @@ impl SaveGame {
 
     /// Writes the slot atomically and returns its path.
     pub fn write_slot(&self, directory: &Path) -> Result<PathBuf, SaveError> {
-        let path = slot_path(directory, self.mode, self.slot);
+        let slot = checked_slot(self.slot)?;
+        let path = slot_path(directory, self.mode, slot);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -347,11 +359,12 @@ impl SaveGame {
     }
 
     pub fn read_slot(directory: &Path, mode: GameMode, slot: u8) -> Result<Self, SaveError> {
+        let slot = checked_slot(slot)?;
         let path = slot_path(directory, mode, slot);
         let bytes = std::fs::read(&path)?;
         let mut save = Self::decode(&bytes)?;
         save.mode = mode;
-        save.slot = slot.clamp(1, MAX_SLOTS);
+        save.slot = slot;
         Ok(save)
     }
 
@@ -398,8 +411,20 @@ fn write_vec3(out: &mut Vec<u8>, values: [f32; 3]) {
 }
 
 /// File name of one slot. Story and Sandbox never collide.
+///
+/// `slot` is used verbatim; callers that touch the filesystem validate it
+/// first so an out-of-range slot cannot create an orphan file.
 pub fn slot_path(directory: &Path, mode: GameMode, slot: u8) -> PathBuf {
     directory.join(format!("{}_{:02}.fgs", mode.as_str(), slot))
+}
+
+/// Validates a slot number against the `1..=MAX_SLOTS` range of the format.
+fn checked_slot(slot: u8) -> Result<u8, SaveError> {
+    if (1..=MAX_SLOTS).contains(&slot) {
+        Ok(slot)
+    } else {
+        Err(SaveError::CorruptValue("slot", slot as u32))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -436,6 +461,7 @@ pub fn list_slots(directory: &Path, mode: GameMode) -> Vec<SlotInfo> {
 }
 
 pub fn delete_slot(directory: &Path, mode: GameMode, slot: u8) -> Result<(), SaveError> {
+    let slot = checked_slot(slot)?;
     let path = slot_path(directory, mode, slot);
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -561,5 +587,126 @@ impl std::error::Error for SaveError {
 impl From<io::Error> for SaveError {
     fn from(err: io::Error) -> Self {
         SaveError::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "ferge_save_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn out_of_range_slots_are_rejected_instead_of_written() {
+        let dir = temp_dir("slot_range");
+        for slot in [0u8, MAX_SLOTS + 1] {
+            let save = SaveGame::new(GameMode::Story, slot);
+            assert!(matches!(
+                save.write_slot(&dir),
+                Err(SaveError::CorruptValue("slot", _))
+            ));
+            // No orphan file the rest of the API could never list or load.
+            assert!(!slot_path(&dir, GameMode::Story, slot).exists());
+            assert!(matches!(
+                SaveGame::read_slot(&dir, GameMode::Story, slot),
+                Err(SaveError::CorruptValue("slot", _))
+            ));
+            assert!(matches!(
+                delete_slot(&dir, GameMode::Story, slot),
+                Err(SaveError::CorruptValue("slot", _))
+            ));
+        }
+
+        // A valid slot still round-trips.
+        let mut save = SaveGame::new(GameMode::Story, 3);
+        save.mission_stage = 5;
+        save.write_slot(&dir).expect("write valid slot");
+        assert_eq!(
+            SaveGame::read_slot(&dir, GameMode::Story, 3)
+                .expect("read valid slot")
+                .mission_stage,
+            5
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vehicle_orientation_is_normalized_not_discarded() {
+        let mut save = SaveGame::new(GameMode::Story, 1);
+
+        // 180 degrees around Y: unit length but w == 0, a real orientation.
+        save.vehicle = Some(VehicleSnapshot {
+            rotation: [0.0, 1.0, 0.0, 0.0],
+            ..VehicleSnapshot::default()
+        });
+        let rotation = SaveGame::decode(&save.encode())
+            .expect("decode")
+            .vehicle
+            .expect("vehicle")
+            .rotation;
+        assert!((rotation[1] - 1.0).abs() < 1e-6);
+        assert!(rotation[3].abs() < 1e-6);
+
+        // Non-unit quaternions are renormalized.
+        save.vehicle = Some(VehicleSnapshot {
+            rotation: [0.0, 0.0, 0.0, 2.0],
+            ..VehicleSnapshot::default()
+        });
+        let rotation = SaveGame::decode(&save.encode())
+            .expect("decode")
+            .vehicle
+            .expect("vehicle")
+            .rotation;
+        assert_eq!(rotation, [0.0, 0.0, 0.0, 1.0]);
+
+        // Degenerate or non-finite orientations fall back to identity.
+        for bad in [
+            [0.0; 4],
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [f32::INFINITY, 0.0, 0.0, 1.0],
+        ] {
+            save.vehicle = Some(VehicleSnapshot {
+                rotation: bad,
+                ..VehicleSnapshot::default()
+            });
+            let rotation = SaveGame::decode(&save.encode())
+                .expect("decode")
+                .vehicle
+                .expect("vehicle")
+                .rotation;
+            assert_eq!(rotation, [0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn character_is_clamped_to_the_documented_range() {
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        save.character = 7;
+        assert_eq!(SaveGame::decode(&save.encode()).expect("decode").character, 1);
+    }
+
+    #[test]
+    fn hostile_payload_length_is_rejected_without_overflow() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&SAVE_MAGIC);
+        bytes.extend_from_slice(&SAVE_FORMAT_VERSION.to_le_bytes());
+        // On 32-bit targets `10 + length` lands on usize::MAX, so the
+        // following `+ 4` for the checksum must be checked, not wrapped.
+        bytes.extend_from_slice(&(u32::MAX - 10).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        assert!(matches!(SaveGame::decode(&bytes), Err(SaveError::Corrupt(_))));
     }
 }
