@@ -1,0 +1,366 @@
+# Net authentication design — findings 2 & 5
+
+Status: **design only, awaiting human decisions (§9).** No code changes proposed
+by this document itself. Inputs: `docs/reviews/security-net.md` findings 2
+(unauthenticated ephemeral DH → impersonation either way) and 5 (weak
+transcript/session-id binding), read against `crates/net/src/{session,secure,
+crypto,rustcrypto}.rs` at time of writing.
+
+Out of scope (dependencies, not solved here): finding 3 (stateless cookie
+before HELLO crypto), 4 (transport ACK auth), 6 (pre-establishment gating,
+partly landed), 7–8 (rekey resync / post-compromise recovery — see §6).
+
+---
+
+## 1. Where the current handshake stands
+
+Wire today (`session.rs:260-278, 432, 494`):
+
+```
+HELLO   { kind, version:u16=1, nonce[16], len, e_client }
+WELCOME { kind, session_id:u32, nonce[16], len, e_server }          // no version, no auth
+CONFIRM / CONFIRM_ACK: sealed, empty body                          // key possession only
+key = HKDF(shared_secret, salt = nonce_c‖nonce_s, "ferge-net-session-v1")
+```
+
+Defects this design must remove:
+
+1. **No identity at all (finding 2).** Nothing proves either ephemeral belongs
+   to the intended peer; an on-path attacker terminates two DHs and relays.
+2. **Nonces are not nonces.** `nonce_from_public` (`session.rs:834-844`) derives
+   each 16-byte "nonce" by FNV-1a over the public key (receivers never even
+   check the transmitted nonce matches its public key, `session.rs:386,421`).
+3. **Transcript is almost empty (finding 5).** HKDF salt is nonce‖nonce in
+   role order (`session.rs:280-293`); version, roles-as-such, cipher/auth
+   suite, and both ephemeral *public keys* are not bound. WELCOME carries no
+   version, yet its `session_id` is trusted as transmitted (`session.rs:423`).
+4. **Session id is a custom 32-bit fold** of the two FNV hashes
+   (`session.rs:846-857`) — collision-searchable, and identical key material
+   deterministically collides (there is a shipped test for exactly that).
+5. **CONFIRM proves only “same derived key”** (empty body, AAD =
+   session_id‖epoch‖seq, `session.rs:826-832`) — not agreement on the
+   transcript that produced the key.
+
+Primitives already in the tree and kept: X25519 + contributory check
+(`rustcrypto.rs:122-148`), HKDF-SHA256, ChaCha20-Poly1305
+(`rustcrypto.rs:36-88`), OS randomness for ephemerals, sealed-frame
+nonce/AAD/replay machinery (`session.rs:325-351, 818-832`). Finding 1's fix
+(empty-δIKM rejection, `derive_key` `session.rs:300-312`) is retained as-is.
+
+## 2. Options compared
+
+| | **A. Pinned server key + signed ephemeral** | **B. Noise IK / XX** | **C. PAKE (SPAKE2 / OPAQUE)** |
+|---|---|---|---|
+| Authenticates | Server→client (pinned Ed25519 signs `e_server`+transcript). Client→server: key possession only (any client may connect; app-layer authz still needed) | IK: server→client via static X25519 known in advance. XX: neither side until fingerprints compared out-of-band (TOFU). Neither gives client identity by itself | Both sides, by shared *password/room code* |
+| Forward secrecy | Yes (ephemeral X25519, if secrets dropped after derive — §6) | Yes (ephemeral in pattern) | Yes for session key if composed with ephemeral DH (OPAQUE does; SPAKE2 alone: FS w.r.t. password file depends on construction) |
+| Pre-shared material | Server identity public key pinned on client (build/config) | IK: server static public key pre-distributed. XX: none, but fingerprint UX mandatory | Password/code per room/session; OPAQUE: server stores verifier, never password |
+| Offline-guess resistance | N/A (public-key) | N/A | OPAQUE: strong (asymmetric). SPAKE2: server file compromise ⇒ offline dictionary attack |
+| New dependencies | `ed25519-dalek` — same RustCrypto family/audit posture as `x25519-dalek`, `sha2`, `hkdf` already used | `snow` (Noise) — capable, test vectors exist, but a new, non-RustCrypto dependency whose maintenance status must be verified (D4) | Rust PAKE crates are immature/sparse; any choice needs an audit decision (D4). **Hand-rolling SPAKE2/OPAQUE over our X25519/SHA-2 is explicitly ruled out** |
+| Code delta vs today | Small: +sign/verify in WELCOME, transcript hash, CONFIRM bodies; HELLO/WELCOME gains ~100 B; `Session` keeps its AEAD/replay/epoch machinery | Large: Noise handshake replaces HELLO/WELCOME/CONFIRM and the transport-state ownership (or is tunnelled through them, which keeps both state machines) | Medium–large: PAKE exchange + composition with existing DH/HKDF transcript must be designed and proven not to downgrade either; password UX + server-side online-guess rate limiting are new subsystems |
+| Clean-room posture | Clean: signatures from a vetted crate (as with all current primitives); no hand-rolled crypto | Clean *if* using a vetted Noise implementation; unacceptable if hand-rolled from the spec under time pressure | Clean only via a vetted crate; highest temptation to hand-roll ⇒ highest risk |
+| Main failure mode | Pin distribution/rotation (D2, D5) | XX-without-fingerprint-check = silent TOFU; IK static-key distribution same as pinning | Weak/human room codes ⇒ online guessing; provisioning UX |
+
+**Recommendation: A, as `PROTOCOL_VERSION = 2`**, because the deployed shape
+is one server (`SessionTable`, `session.rs:669-816`) facing many ephemeral
+clients — exactly A's model — with the smallest delta to tested machinery.
+Choose **B-IK** instead if the human decision (D1) is “no signatures, static
+X25519 identity, and we accept replacing the handshake state machine.”
+Choose **C (OPAQUE-preferred)** only if the product requirement becomes
+password/room-code joining with mutual authentication and no pinnable keys.
+The transcript/CONFIRM/error/test specification in §3–§8 is written for A;
+§2's table and the test list note where B/C substitute equivalents (Noise's
+built-in transcript hash and payload authentication replace §3–§4 wholesale;
+a PAKE must export a key bound into the *same* §3 transcript).
+
+Mutual client identity is **not** in A-by-default. If D1 requires it, A
+extends cleanly: client long-term Ed25519 key signs its HELLO transcript
+half (§3, `client_identity_pk` field reserved in T0 but empty in A-default),
+server verifies against an allowlist — or take B-IK-pattern static keys for
+both sides. Do not pretend CONFIRM key-possession is client authentication.
+
+## 3. Transcript binding (v2, option A)
+
+All hashing is SHA-256 over public values, computed in `session.rs` directly
+with the already-present `sha2` crate (not via the generic `Aead` trait, so
+the test doubles keep working — §8). Integers are little-endian (matching
+`aad_for`). Fields are fixed-order, fixed-length except where noted; the
+transcript binds the *decoded field values*, never their wire encodings.
+
+```
+T0 = SHA256( "ferge-net-auth-v2"
+           ‖ u16le PROTOCOL_VERSION (=2)
+           ‖ u8  auth_suite        (1 = A/ed25519-pinned; reserved: 2 = Noise-IK, 3 = PAKE)
+           ‖ u8  cipher_suite      (1 = ChaCha20Poly1305+HKDF-SHA256, as today)
+           ‖ u8  role_initiator    (1 = Client)
+           ‖ u8  role_responder    (2 = Server) )
+     -- appended as handshake proceeds, each step re-hashed:
+T1 = SHA256( T0 ‖ e_client[32] ‖ n_client[32] )                      // after HELLO
+T2 = SHA256( T1 ‖ e_server[32] ‖ n_server[32] ‖ server_identity_pk[32] )
+session_id = u32le(SHA256("ferge-net-session-id-v2" ‖ T2)[0..4])     // ≠ 0, as today
+salt    = T2                        // replaces nonce‖nonce salt()
+info    = "ferge-net-session-v2" ‖ u8 auth_suite ‖ u8 cipher_suite
+key     = Aead::derive_key(shared_secret, salt, info)               // existing trait call
+sig     = server_sign( SHA256("ferge-net-welcome-sig-v2" ‖ T2) )    // Ed25519, RFC 8032
+```
+
+Rules:
+
+- **Nonces become real nonces:** 32 OS-random bytes each side (production:
+  `getrandom`, already a dependency), transmitted, included in T2. Delete
+  `nonce_from_public`. Reject all-zero or peer-equal nonces. (Keeping 16-byte
+  nonces is acceptable — D7 — but they must be independent randomness, and a
+  test double must draw distinct per-endpoint values; see §8 seam note.)
+- **Both ephemeral public keys, both nonces, version, both roles, both suite
+  ids, and the server identity public key are inside T2.** Any tamper in
+  HELLO or WELCOME changes T2, the session id, the HKDF salt and the
+  signature — one mechanism, no field left trusted-as-transmitted.
+- **Session id is derived, never trusted.** Server computes it from T2 when
+  building WELCOME; client recomputes from received fields and rejects on
+  mismatch *before* trusting the header value. `SessionTable` routing by the
+  (now verified-on-the-client, server-derived) id is unchanged.
+- **WELCOME v2** = `{ kind, version:u16, auth_suite:u8, cipher_suite:u8,
+  session_id:u32, n_server[32], len, e_server, server_identity_pk[32],
+  sig[64] }`, exact-consumption parsed (finding 15 discipline), length-checked
+  before any allocation. HELLO v2 additionally echoes `auth_suite` it requires
+  (no negotiation in v2: the field exists for binding/future use; mismatch ⇒
+  reject, §5). Version is present in *both* messages (today WELCOME has none).
+- **Verify before derive on the client:** parse → `valid_peer_public` →
+  recompute T2/session_id → verify `sig` against the pinned/TOFU key (§4) →
+  only then `shared_secret`/`derive_key`/CONFIRM. On the server: `valid_peer_
+  public` + contributory check (finding 1) before *signing* — never sign for
+  a handshake that cannot derive a key.
+- AAD for sealed frames is unchanged (session_id‖epoch‖seq): version/suite/
+  transcript binding is achieved through the derived key + CONFIRM (§4),
+  which is equivalent and avoids touching the hot path.
+
+## 4. CONFIRM contents
+
+CONFIRM/CONFIRM_ACK stop being empty (today `session.rs:432, 494`):
+
+```
+CONFIRM      body = SHA256("ferge-net-confirm-client-v2" ‖ T2 ‖ u32le session_id)   [32 B]
+CONFIRM_ACK  body = SHA256("ferge-net-confirm-server-v2" ‖ T2 ‖ u32le session_id)   [32 B]
+```
+
+(sent as the body of the existing sealed `TAG_CONFIRM`/`TAG_CONFIRM_ACK`
+frames, sequence 0 of epoch 0 in each direction).
+
+Semantics: AEAD-open success proves possession of the T2-derived key;
+body equality proves *agreement on the transcript* (catches field-ordering or
+suite divergences between implementations that mere key agreement would
+mask). Distinct labels prevent reflecting a client's CONFIRM back as the
+server's ACK. Neither side emits `SessionOutput::Established` or `Payload`
+before the peer's CONFIRM body verifies — the existing state gating
+(`session.rs:472-505`) is the hook; a body mismatch aborts the handshake
+(§5) and consumes nothing beyond the frame's sequence. CONFIRM_ACK loss
+behaviour is unchanged from today (client waits for `handshake_timeout`,
+`session.rs:653-657`); retransmission policy is out of scope here.
+
+For B (Noise) the equivalent is already inside the pattern's payload
+authentication — do not add a second CONFIRM. For C, the PAKE's own
+key-confirmation must be bound to the same T2 or it does not count.
+
+## 5. Errors, downgrade, mismatch
+
+New internal error taxonomy (names are today's working titles; exact API is
+D9). **Wire behaviour for every pre-auth failure is silent drop** (today's
+style, `session.rs:371-373` etc.) — no plaintext alerts to oracle against;
+failures surface locally (new `SessionOutput::Failed`-style variant or a
+returned error — D9) and the handshake then dies by the existing timeout.
+
+| Error | Trigger | Wire effect |
+|---|---|---|
+| `UnsupportedVersion` | HELLO/WELCOME version ≠ 2 | server: no WELCOME; client: abort, no CONFIRM |
+| `SuiteMismatch` | suite byte missing/≠ local suite, either direction | drop/abort; **never negotiate down** |
+| `BadServerSignature` | §3 verify fails | client abort; no key installed, no CONFIRM |
+| `PinnedKeyMismatch` | TOFU store ≠ presented identity (§4→§5 trust rules) | client abort; store **not** overwritten |
+| `IdentityRequired` | production client/server constructed without pin/identity | fail at construction/handshake start — no opportunistic fallback |
+| `TranscriptMismatch` | session_id ≠ derived, or CONFIRM body ≠ expected | abort; no `Established` |
+| `InvalidPeerPublicKey` | wrong length / non-contributory (finding 1) | abort before sign/derive, both directions (existing tests) |
+
+Anti-downgrade invariants: v1 has no authentication, so **v2 never accepts
+v1 in either direction** (D10 decides flag-day vs dual-stack; dual-stack
+would mean the listener deliberately offers an unauthenticated mode and
+must be labelled as such). Suite confusion is impossible because both suite
+ids sit inside T0/T2, the signature, the HKDF info, and (via the key) every
+sealed frame. A missing pin is an error, not a fallback (§5 policy enum has
+no silent path from `Pinned` to `Tofu`).
+
+Residual: authentication does not fix finding 3 — an attacker HELLO still
+costs the server a sign+DH until a stateless cookie/cap pre-check exists.
+Sequence the work accordingly (D11): do not sign before the §5 pre-checks in
+the eventual implementation, and keep `SessionTable`'s cap-before-insert
+behaviour (`session.rs:746-762`) intact.
+
+## 6. Rekey vs key rotation (do not conflate)
+
+- **Rekey (in-session, exists):** epoch ratchet `HKDF(key, epoch, REKEY_LABEL)`
+  (`session.rs:570-624`), announced sealed, no fresh DH, no post-compromise
+  recovery (finding 8). Authentication adds nothing per-epoch: REKEY frames
+  are already AEAD-authenticated under the transcript-bound key, and the
+  transcript deliberately does **not** change across epochs. Keep the
+  high-water trigger; finding 7's lost-REKEY wedge is a separate fix.
+- **Ephemeral rotation (exists, per handshake):** both X25519 ephemerals are
+  fresh per session. For the forward-secrecy claim to be real, each side must
+  **drop its ephemeral secret immediately after `derive_key`** — today
+  `X25519KeyExchange` retains it for the session (`rustcrypto.rs:92-126`;
+  also finding 13). Spec: clear on derive (test doubles exempt, §8); past
+  sessions then survive a later identity-key compromise.
+- **Identity rotation (new):** rotating the server's long-term Ed25519 key
+  invalidates every pin simultaneously. Options: (i) manual — redeploy pins
+  with the app/config (simplest; downtime = pin-update propagation); (ii)
+  grace cross-signing — during a window WELCOME carries the new identity key
+  with `sig_new(T2)` and `sig_old("rotate" ‖ new_pk ‖ T2)`, pinned clients
+  accept and then re-pin. (ii) is specified only if D5 chooses it; without
+  it, rotation = (i) and the test in §7.12 reduces to “old pin rejects new
+  key”. Session keys are never derived from the identity key, so identity
+  compromise does not decrypt past sessions (given ephemeral deletion
+  above) — but it *does* allow impersonation until pins are updated.
+
+## 7. Exact test cases the implementation must pass
+
+New tests (option A names; B/C translate per §2). “Reject” = no `Established`,
+no `Payload`, no key installed where observable, no CONFIRM/WELCOME emitted
+beyond the specified point.
+
+1. **Pinned happy path:** generated server identity, client pinned to its
+   public key → both `Established`, equal derived session ids, data
+   round-trips (extends `secure_handshake_…` in `secure.rs:128-240`).
+2. **Wrong signer:** valid ephemeral DH but WELCOME signed by a different key
+   → client rejects (`BadServerSignature`), sends no CONFIRM, real server
+   times out unestablished.
+3. **Field tampering:** flip one byte in turn in WELCOME's version, suite,
+   `e_server`, `n_server`, `server_identity_pk`, `session_id`, signature →
+   each rejected; flip `e_client`/`n_client` in HELLO → server signs a
+   different T2 and the client rejects (transcript mismatch surfaces there).
+4. **Relay/cross-session:** capture a genuine WELCOME, deliver to a *different*
+   client session (different `e_client`/`n_client`) → signature/transcript
+   reject. Capture genuine HELLO, replay to a fresh server session with a
+   different server ephemeral → client rejects the resulting WELCOME.
+5. **Reflection/roles:** deliver the server's ACK-shaped frame to the server
+   and vice-versa; replay client CONFIRM body as CONFIRM_ACK (validly sealed
+   under the attacker's own leg) → role-label mismatch reject.
+6. **Forged session id:** correctly-signed WELCOME whose `session_id` is not
+   the derived value (test signs it with the real test identity) →
+   `TranscriptMismatch`, no CONFIRM.
+7. **Nonce independence:** honest nonce that is *not* `FNV(pubkey)` works;
+   zero nonce and nonce equal to peer's are rejected. (Kills
+   `nonce_from_public` regression.)
+8. **CONFIRM body:** flip one body byte but keep AEAD valid (re-seal with the
+   session key in-test) → server does not establish, sends no ACK; symmetric
+   test for ACK body on the client.
+9. **Downgrade:** v1 HELLO → v2 server sends nothing; v1-shaped WELCOME →
+   v2 client aborts; suite byte flipped in HELLO and in WELCOME → reject;
+   truncated signature / trailing bytes / wrong-length identity key → reject
+   (exact-consumption).
+10. **Trust policy:** TOFU first-connect stores the pin and succeeds; second
+    connect same key succeeds; changed key for the same server name hard-
+    fails and does not overwrite the store; explicit configured pin overrides
+    the store; corrupt/missing store behaves per policy (error, not silent
+    accept) — *only the cases D3 elects to support are mandatory; the
+    “mismatch never overwrites” case is mandatory if TOFU exists at all.*
+11. **Fail-closed construction:** production client without a pin (and server
+    without an identity) cannot reach `Established`.
+12. **Rotation:** per D5 — either cross-signed grace accept-then-repin +
+    post-grace old-key reject, or old-pin/new-key reject (see §6).
+13. **Retained regressions, adapted not deleted:** low-order/empty peer keys
+    both directions (`forged_handshake_keys_never_advance_the_handshake`),
+    lossy-loopback handshake + replay/tamper/cross-session sealed frames,
+    heartbeat/timeout, close, sequence-exhaustion + rekey epoch flow,
+    `SessionTable` multi-client routing, capacity cap, duplicate-session-id
+    protection, real-UDP loopback — all still green (§8).
+14. **Test-double honesty:** the fake-signer test path passes 1–9 in
+    state-machine-analogous form *or* is `#[cfg(test)]`-only and unreachable
+    from `secure.rs` constructors (type-level: `SecureSession`'s identity
+    parameter cannot be the no-auth/fake type in non-test builds).
+15. **Golden vectors:** fixed T0/T1/T2, session id, CONFIRM and ACK digests
+    for fixed test inputs are pinned in-repo, so any field reordering breaks
+    a test loudly.
+16. **Ephemeral hygiene:** after `derive_key`, the production
+    `X25519KeyExchange` reports no retained secret (accessor/debug assert,
+    following the existing no-secret-in-`Debug` pattern, `rustcrypto.rs:113-120`).
+
+## 8. Migration plan (keeping current tests meaningful)
+
+Current callers are internal only (grep: `secure.rs` constructors + tests in
+`session.rs`/`secure.rs`; no prologue/app call sites), so a clean API break
+is cheap and preferred over a defaulted generic:
+
+1. **Trait seam.** Add an identity trait to `crypto.rs`, e.g.
+   `trait Identity { fn public_key(&self)->[u8;32]; fn sign(&self,msg)->[u8;64]; }`
+   and a verifier side on the client trust type (§5 policy enum:
+   `Pinned([u8;32])` / `Tofu{store}` / test-only ephemeral). Production impls
+   in `rustcrypto.rs` over `ed25519-dalek` (`SigningKey`/`VerifyingKey`,
+   secret never `Debug`-printed, cloned only behind the existing patterns).
+   Test impl in `session.rs` tests: deterministic fake (seeded, e.g.
+   SHA-256-based MAC labelled INSECURE/`#[cfg(test)]`) — it must be able to
+   produce *wrong-key* signatures so tests 2–9 exercise rejection logic, and
+   must not be constructible from `secure.rs`.
+2. **Constructors.** `SecureSession::client_secure(config, trust)`,
+   `server_secure(config, server_identity)`,
+   `SecureSessionTable::secure(config, server_identity)` (one identity
+   shared by the table; sessions created per-HELLO at `session.rs:732`
+   receive a clone/Arc of the *signing capability*, never a serialisable
+   copy). Decide whether the generic `Session::client/server` become
+   `pub(crate)` (security review conditional A) — recommended once nothing
+   external uses them.
+3. **Nonce seam.** Production nonces from `getrandom`; for the generic test
+   path, draw nonces through a small `KeyExchange`-adjacent hook or derive
+   from the test exchange's seed+counter **inside the test double** (distinct
+   per endpoint because seeds differ). What must not survive is
+   `nonce_from_public` in production code.
+4. **Wire v2.** Bump `PROTOCOL_VERSION` to 2 and `KEY_LABEL` to
+   `ferge-net-session-v2`; rewrite `build_hello`/`build_welcome`/`salt()` per
+   §3; delete `nonce_from_public`/`derive_session_id` (FNV versions);
+   update test helpers (`hello_with_key` @ `session.rs:1135`) to the v2 layout.
+5. **CONFIRM bodies** per §4; keep all existing state gating.
+6. **Tests:** same test names/flows with builders updated to inject a
+   generated test identity + pin (§7.13), plus the §7.1–12, 15–16 additions
+   in `session.rs`/`secure.rs`/`rustcrypto.rs` test modules as appropriate.
+   The full `cargo test -p ow-net` suite (57 today) must stay green; the
+   insecure `TestAead`/`TestKeyExchange` remain state-machine doubles and
+   are never promoted by this change.
+7. **Dependency:** add `ed25519-dalek` pinned to a version compatible with the
+   existing RustCrypto set (D4 confirms); `cargo test -p ow-net` + clippy.
+
+Rollback is a revert (v2 is wire-incompatible by design, §5/D10).
+
+## 9. Human decisions required
+
+- **D1 — Authentication goal:** server-only (option A as specified), mutual
+  client identity (A+client signing, or B), or password/room-code (C)?
+  This gates everything below.
+- **D2 — Pin distribution:** embedded in the binary, config file, pushed by a
+  server admin, per-server-name pins? Who rotates them (D5)?
+- **D3 — TOFU:** permitted in any shipped profile? If yes: first-use MITM
+  window accepted?, trust-store location/format, fingerprint display +
+  user-confirmation UX. If no: `Pinned` only, and dev/LAN story is
+  ephemeral-pinned-by-flag.
+- **D4 — Dependency approvals:** `ed25519-dalek` (A) / `snow` (B) / named PAKE
+  crate (C) — versions, maintenance audit. Hand-rolled protocol crypto is
+  not an option under any branch.
+- **D5 — Identity custody & rotation:** operator-generated key file (path,
+  permissions) vs app-generated on first run; cross-signed grace rotation
+  (§6.ii) or manual re-pin (§6.i); compromise runbook.
+- **D6 — Session-id width:** keep derived `u32` (API-stable; collision
+  handling already exists) or widen to `u64` (touches `SessionTable` keys,
+  headers, and every `session_id` call site)?
+- **D7 — Wire details:** nonce size 16 vs 32, or drop nonces entirely
+  (ephemeral keys already carry the entropy)? Any answer must keep §3's
+  binding; v2 is breaking regardless.
+- **D8 — Client identity timing:** reserve-only now (A-default) vs sign-HELLO
+  mutual auth in v2; if later, what stable client identifier do signatures
+  bind to?
+- **D9 — Error observability:** add `Failed(reason)` outputs? Which reasons
+  are user-facing (fingerprint mismatch) vs telemetry-only? (Wire stays
+  silent regardless, §5.)
+- **D10 — Downgrade policy:** flag-day v2-only (recommended) vs dual-stack
+  v1 listener (explicitly unauthenticated mode)?
+- **D11 — Sequencing with findings 3/4:** land stateless-cookie (3) and/or
+  transport auth (4) before, with, or after v2? (§5 residual.)
+- **D12 — If B or C:** Noise pattern IK vs XX (+ fingerprint UX), or PAKE
+  choice, password/room-code provisioning, and server-side online-guessing
+  rate limits.
+- **D13 — Rekey assurance:** accept the HKDF ratchet (no post-compromise
+  recovery, finding 8) for v2, or require a fresh-DH rekey in scope?
+
