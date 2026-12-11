@@ -165,7 +165,13 @@ impl<'a> Reader<'a> {
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// Unsigned LEB128, rejecting overflow and overlong encodings.
+    /// Unsigned LEB128, rejecting overflow and non-minimal (overlong)
+    /// encodings.
+    ///
+    /// The decoder is canonical: a value has exactly one accepted encoding,
+    /// the one [`Writer::write_varint`] produces. A terminating byte whose
+    /// payload is zero after the first byte would decode to a value that fits
+    /// in fewer bytes, so it is rejected rather than silently normalised.
     pub fn read_varint(&mut self) -> Result<u32, NetError> {
         let mut value = 0u32;
         let mut shift = 0u32;
@@ -176,6 +182,11 @@ impl<'a> Reader<'a> {
             }
             value |= ((byte & 0x7F) as u32) << shift;
             if byte & 0x80 == 0 {
+                if byte == 0 && shift > 0 {
+                    // Trailing zero group: the same value is encodable in
+                    // fewer bytes, so this is an overlong encoding.
+                    return Err(NetError::InvalidField("varint is not minimal"));
+                }
                 return Ok(value);
             }
             shift += 7;
@@ -226,8 +237,51 @@ mod tests {
 
     #[test]
     fn overlong_varint_is_rejected() {
+        // Genuinely overlong encodings: the terminating byte adds no bits.
+        for bytes in [
+            &[0x80u8, 0x00][..],             // 0 in two bytes
+            &[0x81, 0x00],                   // 1 in two bytes
+            &[0xFF, 0x00],                   // 127 in two bytes
+            &[0x80, 0x80, 0x00],             // 0 in three bytes
+            &[0x80, 0x80, 0x80, 0x80, 0x00], // 0 at the 32-bit width
+        ] {
+            let mut r = Reader::new(bytes);
+            assert_eq!(
+                r.read_varint(),
+                Err(NetError::InvalidField("varint is not minimal")),
+                "accepted overlong encoding {bytes:02X?}"
+            );
+        }
+
+        // Overflow is rejected as well (the original case this test covered).
         let bytes = [0xFF, 0xFF, 0xFF, 0xFF, 0x7F];
         let mut r = Reader::new(&bytes);
-        assert!(r.read_varint().is_err());
+        assert_eq!(
+            r.read_varint(),
+            Err(NetError::InvalidField("varint overflow"))
+        );
+    }
+
+    #[test]
+    fn canonical_varint_boundaries_are_accepted() {
+        // Every value at a width boundary round-trips exactly once.
+        for value in [
+            0,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            (1 << 21) - 1,
+            1 << 21,
+            u32::MAX,
+        ] {
+            let mut w = Writer::new();
+            w.write_varint(value);
+            let encoded = w.as_slice().to_vec();
+            let mut r = Reader::new(&encoded);
+            assert_eq!(r.read_varint(), Ok(value));
+            assert!(r.is_empty(), "canonical encoding consumed exactly");
+        }
     }
 }
