@@ -51,7 +51,17 @@ impl Library {
     /// static).
     ///
     /// The resolved address is only valid while this `Library` is alive.
-    pub fn get_symbol<T>(&self, name: impl AsRef<std::ffi::OsStr>) -> Result<T, String> {
+    ///
+    /// # Safety
+    ///
+    /// `T` must be a type that is valid to reinterpret from a raw address of
+    /// exactly pointer size: a function pointer, a raw pointer, a reference
+    /// (`&T`/`&mut T`), or a transparent wrapper around one. It must never be a
+    /// type with a `Drop` impl or one whose validity invariant the address does
+    /// not satisfy (for example `Box<T>`, or a `&mut T` that aliases another
+    /// live reference). The caller also guarantees the symbol really has the
+    /// signature `T` describes and outlives every use of the returned value.
+    pub unsafe fn get_symbol<T>(&self, name: impl AsRef<std::ffi::OsStr>) -> Result<T, String> {
         // `transmute_copy` reads `size_of::<T>()` bytes from a pointer-sized
         // address; a larger T would read past it (UB).
         if std::mem::size_of::<T>() != std::mem::size_of::<*const std::ffi::c_void>() {
@@ -137,12 +147,12 @@ mod tests {
 
         let lib = Library::new("kernel32.dll").expect("kernel32 loads");
         let get_pid: GetCurrentProcessId =
-            lib.get_symbol("GetCurrentProcessId").expect("symbol");
+            unsafe { lib.get_symbol("GetCurrentProcessId") }.expect("symbol");
         assert_ne!(unsafe { get_pid() }, 0);
 
-        assert!(lib.get_symbol::<usize>("DefinitelyNotASymbol").is_err());
+        assert!(unsafe { lib.get_symbol::<usize>("DefinitelyNotASymbol") }.is_err());
         // An oversized T used to be copied out of a pointer-sized local (UB).
-        assert!(lib.get_symbol::<[u8; 32]>("GetCurrentProcessId").is_err());
+        assert!(unsafe { lib.get_symbol::<[u8; 32]>("GetCurrentProcessId") }.is_err());
     }
 
     #[test]
