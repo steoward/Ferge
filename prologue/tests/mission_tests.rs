@@ -552,6 +552,69 @@ fn checkpoint_restores_a_switched_inventory() {
 }
 
 #[test]
+fn a_street_quick_load_does_not_respawn_an_owned_pickup() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    let owned = Checkpoint {
+        stage: Stage::StreetShootout,
+        pos: Vec3::new(0.0, 0.0, -10.0),
+        yaw: 1.25,
+        health: 63.0,
+        cash: 123_456,
+        magazine: 6,
+        reserve: 36,
+        inventory: Some(InventorySnapshot {
+            slots: [
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Pistol,
+                    magazine: 12,
+                    reserve: 120,
+                }),
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Rifle,
+                    magazine: 30,
+                    reserve: 240,
+                }),
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Shotgun,
+                    magazine: 6,
+                    reserve: 36,
+                }),
+            ],
+            current: WeaponSlot::Pickup,
+        }),
+        vault_open: true,
+        collected: [true, false, true],
+        cops_killed: 4,
+        in_vehicle: false,
+        car_pos: Vec3::new(1.0, 0.4, -40.0),
+        car_yaw: 0.5,
+        wanted: 4,
+    };
+    mission.checkpoint = Some(owned.clone());
+    let _ = mission.restart_from_checkpoint(&mut level);
+    assert!(
+        mission.pickups.is_empty(),
+        "a restored inventory that owns the shotgun must not respawn the pickup: {:?}",
+        mission.pickups
+    );
+
+    // A legacy checkpoint (no inventory) keeps the old behaviour: the
+    // pickup spawns again.
+    let mut legacy = owned;
+    legacy.inventory = None;
+    mission.checkpoint = Some(legacy);
+    let _ = mission.restart_from_checkpoint(&mut level);
+    assert!(
+        mission
+            .pickups
+            .iter()
+            .any(|p| p.kind == WeaponKind::Shotgun),
+        "a legacy checkpoint must keep the old spawn"
+    );
+}
+
+#[test]
 fn destroyed_getaway_truck_fails_with_an_explosion_and_restart_rebuilds_it() {
     let mut level = level();
     let mut mission = Mission::new(&level);

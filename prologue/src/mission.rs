@@ -321,10 +321,13 @@ pub struct Mission {
     /// Camera yaw queued by a checkpoint restart, applied by the next update
     /// (a restart has no camera parameter).
     camera_aim_reset: Option<f32>,
-    /// Weapon statistics captured with the current checkpoint, restored on
-    /// restart so a completed shootout keeps its accuracy on the Passed
-    /// screen. They live beside [`Checkpoint`] because the save layer builds
-    /// checkpoints from its own literals.
+    /// Weapon statistics aggregated over the whole inventory when the current
+    /// checkpoint was captured, restored on restart so a completed shootout
+    /// keeps its accuracy on the Passed screen even after switching weapons.
+    /// They live beside [`Checkpoint`] because the save layer builds
+    /// checkpoints from its own literals; restart puts the aggregate on the
+    /// equipped weapon, so the totals survive but per-weapon attribution does
+    /// not.
     checkpoint_shots: (u32, u32),
     /// Reload progress (0..1) captured with the current checkpoint, so a
     /// checkpoint saved mid-reload does not restore an empty magazine with no
@@ -477,8 +480,32 @@ impl Mission {
         self.stage == Stage::Failed
     }
 
+    /// Shots fired and hit summed over every carried weapon.
+    ///
+    /// Statistics belong to the inventory, not the equipped slot: shots
+    /// fired with a weapon that is holstered afterwards must survive a
+    /// checkpoint, and the accuracy on the result screen must cover the whole
+    /// shootout instead of only whatever happens to be equipped at the end.
+    pub fn inventory_shots(&self) -> (u32, u32) {
+        WeaponSlot::ALL
+            .into_iter()
+            .filter_map(|slot| self.inventory.slot(slot))
+            .fold((0u32, 0u32), |(fired, hit), weapon| {
+                (
+                    fired.saturating_add(weapon.shots_fired),
+                    hit.saturating_add(weapon.shots_hit),
+                )
+            })
+    }
+
+    /// Accuracy over every carried weapon; zero before any shot was fired.
     pub fn accuracy(&self) -> f32 {
-        self.weapon().accuracy()
+        let (fired, hit) = self.inventory_shots();
+        if fired == 0 {
+            0.0
+        } else {
+            hit as f32 / fired as f32
+        }
     }
 
     // -- Stage plumbing ----------------------------------------------------
@@ -547,8 +574,12 @@ impl Mission {
                 self.brad.fighting = true;
                 // A shotgun waits by the getaway truck: reaching it after the
                 // fight is the natural moment to pick it up, and it cannot
-                // change the balance of the shootout itself.
-                if !self.pickups.iter().any(|p| p.kind == WeaponKind::Shotgun) {
+                // change the balance of the shootout itself. A restored
+                // inventory that already owns it suppresses the spawn, so a
+                // quick-load cannot farm its ammo reserve again.
+                if !self.inventory.has_kind(WeaponKind::Shotgun)
+                    && !self.pickups.iter().any(|p| p.kind == WeaponKind::Shotgun)
+                {
                     self.pickups.push(WeaponPickup::new(
                         WeaponKind::Shotgun,
                         SUV_SPAWN + Vec3::new(2.0, 0.0, 0.0),
@@ -614,7 +645,7 @@ impl Mission {
             car_yaw: self.car.yaw,
             wanted: self.wanted,
         };
-        self.checkpoint_shots = (self.weapon().shots_fired, self.weapon().shots_hit);
+        self.checkpoint_shots = self.inventory_shots();
         self.checkpoint_reload = if self.weapon().is_reloading() {
             self.weapon().reload_progress()
         } else {
@@ -1730,29 +1761,39 @@ impl Mission {
 
     /// Ticks the world pickups and collects the ones the player stands on.
     ///
-    /// Only an alive player on foot can collect. A newly granted weapon is
-    /// equipped immediately (cancelling a reload), so a pickup is felt
-    /// without a separate menu; the granted event itself is drained into FX
-    /// by the normal weapon-event pass later in the frame.
+    /// Only an alive player on foot can collect. A pickup that grants a NEW
+    /// weapon equips it immediately (cancelling a reload), so it is felt
+    /// without a separate menu; an ammo-only pickup just tops up its slot and
+    /// never switches weapons or cancels a reload. The granted event itself is
+    /// drained into FX by the normal weapon-event pass later in the frame.
     fn update_pickups(&mut self, dt: f32, camera: &mut CameraRig) {
         if self.pickups.is_empty() {
             return;
         }
         let player = self.player.position();
         let can_collect = self.player.alive && !self.in_vehicle;
-        let mut granted: Vec<WeaponEvent> = Vec::new();
+        let mut granted: Vec<(WeaponEvent, bool)> = Vec::new();
         for pickup in &mut self.pickups {
             pickup.tick(dt);
             if can_collect {
+                // The event's `ammo` alone cannot tell a new weapon from an
+                // ammo top-up (a saturated reserve grants zero), so the
+                // carried state is sampled before collecting.
+                let already_carried = self.inventory.has_kind(pickup.kind);
                 if let Some(event) = pickup.try_collect(&mut self.inventory, player) {
-                    granted.push(event);
+                    granted.push((event, already_carried));
                 }
             }
         }
-        for event in granted {
+        for (event, already_carried) in granted {
             let WeaponEvent::Pickup { slot, .. } = event else {
                 continue;
             };
+            if already_carried {
+                // Ammo-only pickup: the slot was topped up in place. Switching
+                // would also cancel the reload the player may be running.
+                continue;
+            }
             let mut result = self.inventory.switch_to_cancelling_reload(slot);
             if matches!(result, SwitchResult::CoolingDown { .. }) {
                 // A pickup must not silently stay holstered because a switch
@@ -3178,5 +3219,112 @@ mod tests {
                 .is_reloading(),
             "holstered weapons must keep ticking"
         );
+    }
+
+    // -- Wave-11 QA regressions (M1/M2/M3) --------------------------------
+
+    #[test]
+    fn the_street_pickup_respawns_only_when_the_inventory_lacks_it() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+
+        mission.enter_stage(Stage::StreetShootout);
+        assert!(
+            mission.pickups.iter().any(|p| p.kind == WeaponKind::Shotgun),
+            "a fresh mission gets the street pickup"
+        );
+
+        // A quick-load restored an inventory that already owns the weapon:
+        // the spawn is suppressed, so it cannot be farmed for reserve ammo.
+        mission.pickups.clear();
+        mission.inventory.give_weapon(WeaponKind::Shotgun);
+        mission.enter_stage(Stage::StreetShootout);
+        assert!(mission.pickups.is_empty(), "pickups = {:?}", mission.pickups);
+    }
+
+    #[test]
+    fn ammo_pickups_do_not_switch_or_cancel_a_reload() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        mission.inventory.give_weapon(WeaponKind::Shotgun);
+        {
+            let rifle = mission.inventory.current_mut();
+            rifle.in_magazine = 5;
+            rifle.begin_reload();
+            assert!(rifle.is_reloading());
+        }
+        let reserve = mission
+            .inventory
+            .slot(WeaponSlot::Pickup)
+            .expect("shotgun")
+            .reserve;
+        mission
+            .pickups
+            .push(WeaponPickup::new(WeaponKind::Shotgun, Vec3::new(0.5, 0.0, 0.0)));
+
+        mission.update_pickups(DT, &mut camera);
+
+        assert_eq!(
+            mission.inventory.current_slot(),
+            WeaponSlot::Carbine,
+            "an ammo pickup must not equip its slot"
+        );
+        assert!(
+            mission.weapon().is_reloading(),
+            "an ammo pickup must not cancel the equipped reload"
+        );
+        assert_eq!(
+            mission
+                .inventory
+                .slot(WeaponSlot::Pickup)
+                .expect("shotgun")
+                .reserve,
+            reserve + WeaponPickup::DEFAULT_AMMO,
+            "the ammo still lands in the slot"
+        );
+    }
+
+    #[test]
+    fn checkpoint_keeps_holstered_shot_statistics() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::Getaway;
+        mission.weapon_mut().shots_fired = 12;
+        mission.weapon_mut().shots_hit = 9;
+        let mut camera = test_camera();
+        assert!(mission.switch_weapon(WeaponSlot::Pistol, &mut camera).switched());
+        mission.weapon_mut().shots_fired = 3;
+        mission.weapon_mut().shots_hit = 1;
+        mission.save_checkpoint(Stage::Getaway);
+
+        // Wreck the live state and restart: the aggregate must come back.
+        mission.inventory = Inventory::with_only(WeaponKind::Rifle);
+        mission.player.alive = false;
+        let mut events = Vec::new();
+        mission.check_death(&mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(
+            mission.inventory_shots(),
+            (15, 10),
+            "the holstered rifle's shots were lost"
+        );
+        assert!((mission.accuracy() - 10.0 / 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn accuracy_aggregates_every_carried_weapon() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.weapon_mut().shots_fired = 10;
+        mission.weapon_mut().shots_hit = 5;
+        let mut camera = test_camera();
+        assert!(mission.switch_weapon(WeaponSlot::Pistol, &mut camera).switched());
+        mission.weapon_mut().shots_fired = 2;
+        mission.weapon_mut().shots_hit = 2;
+
+        assert_eq!(mission.inventory_shots(), (12, 7));
+        assert!((mission.accuracy() - 7.0 / 12.0).abs() < 1e-6);
     }
 }
