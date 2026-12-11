@@ -13,7 +13,34 @@
 //! This handles Mixamo (`mixamorig:*`) -> GTA (`SKEL_*`) rigs whose bones point
 //! along different axes, as long as the names can be matched to a common
 //! humanoid identity.
+//!
+//! ## Matching policy
+//!
+//! Only core skeleton bones are matched. GTA helper/attachment families
+//! (`IK_*`, `FACIAL_*`, `RB_*`, `PH_*`, `MH_*`, `SM_*`, `SPR_*`, `TRAP_*`,
+//! `FX_*`, `Bag*`, `Harness_*`) often repeat a humanoid word in their names
+//! (`IK_Head`, `RB_Neck_1`), but they are targets/attachments rather than the
+//! joints the mesh is skinned to, so they never resolve to a humanoid identity.
+//! When a skeleton contains several core bones for one identity, `SKEL_*`
+//! wins over `mixamorig:*`, which wins over a generic name, and the rig's
+//! primary spelling wins over an alias (e.g. `SKEL_Neck_1` over `SKEL_Neck`).
+//!
+//! ## Coverage gaps
+//!
+//! Mixamo has no root joint (its hierarchy starts at `Hips`, which maps to
+//! [`HumanoidBone::Pelvis`]) and only three spine bones (`Spine`, `Spine1`,
+//! `Spine2`). GTA has `SKEL_ROOT` and four spine bones. When a Mixamo clip is
+//! retargeted onto a GTA skeleton:
+//!
+//! - `Root` has no source bone and keeps its bind transform.
+//! - `Spine3` has no source bone and keeps its bind transform; the Mixamo
+//!   chest rotation is applied at `Spine2` and still propagates to the neck
+//!   through the hierarchy.
+//!
+//! Both are deliberate one-to-one matches rather than guesses. A source rig
+//! that does provide `Root` or `Spine3` is matched normally.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use ow_math::{Quat, Transform};
@@ -51,12 +78,68 @@ pub enum HumanoidBone {
 
 /// Resolves a bone name from either family to its humanoid identity.
 pub fn canonical_bone(name: &str) -> Option<HumanoidBone> {
+    canonical_candidate(name).map(|(bone, _)| bone)
+}
+
+/// Resolves a bone name to its identity plus a family preference rank.
+///
+/// Lower ranks win when several bones resolve to the same identity:
+/// `0` = GTA core (`SKEL_*`), `1` = Mixamo (`mixamorig:*`), `2` = generic.
+/// Helper families are rejected before matching.
+fn canonical_candidate(name: &str) -> Option<(HumanoidBone, BoneRank)> {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("skel_") {
-        canonical_gta(&lower)
-    } else {
-        canonical_mixamo(&lower)
+    if is_helper_family(&lower) {
+        return None;
     }
+    let (bone, family) = if lower.starts_with("skel_") {
+        (canonical_gta(&lower)?, 0)
+    } else if lower.starts_with("mixamorig:") {
+        (canonical_mixamo(&lower)?, 1)
+    } else {
+        (canonical_mixamo(&lower)?, 2)
+    };
+    Some((
+        bone,
+        BoneRank {
+            family,
+            variant: bone_variant(&lower),
+        },
+    ))
+}
+
+/// Ordering key for bones that resolve to the same humanoid identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BoneRank {
+    /// Lower is better: GTA core, then Mixamo, then a generic name.
+    family: u8,
+    /// Lower is better: the rig's primary spelling of a joint beats an alias.
+    variant: u8,
+}
+
+/// Within a family, prefer the joint spelling the real rigs use.
+///
+/// GTA names its deforming neck joint `SKEL_Neck_1`; the bare `SKEL_Neck` is
+/// only an alias. Every other joint has a single spelling today.
+fn bone_variant(lower: &str) -> u8 {
+    if lower == "skel_neck" {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether `lower` belongs to a GTA helper/attachment family rather than the
+/// deforming core skeleton.
+///
+/// These bones may share a joint word with the core skeleton (`IK_Head`,
+/// `RB_Neck_1`, `FACIAL_*`) but are never the joint a mesh is skinned to.
+fn is_helper_family(lower: &str) -> bool {
+    const HELPER_PREFIXES: [&str; 11] = [
+        "facial_", "ik_", "ph_", "mh_", "sm_", "spr_", "rb_", "trap_", "fx_", "bag", "harness_",
+    ];
+    HELPER_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 fn side_of(rest: &str) -> Option<bool> {
@@ -114,11 +197,16 @@ fn canonical_mixamo(lower: &str) -> Option<HumanoidBone> {
     if lower.contains("finger") || lower.contains("thumb") || lower.contains("index") {
         return None;
     }
+    if lower == "root" || lower.ends_with(":root") || lower.ends_with("|root") {
+        return Some(HumanoidBone::Root);
+    }
     if lower.contains("hips") {
         return Some(HumanoidBone::Pelvis);
     }
     if lower.contains("spine") {
-        // Mixamo has Spine, Spine1, Spine2; GTA has four spine bones.
+        // Mixamo has Spine, Spine1, Spine2; GTA has four spine bones, so the
+        // third Mixamo spine drives GTA Spine2 and Spine3 keeps its bind
+        // pose. A longer source chain drives Spine3 directly.
         let index = lower
             .chars()
             .rfind(|c| c.is_ascii_digit())
@@ -127,7 +215,8 @@ fn canonical_mixamo(lower: &str) -> Option<HumanoidBone> {
         return Some(match index {
             0 => HumanoidBone::Spine0,
             1 => HumanoidBone::Spine1,
-            _ => HumanoidBone::Spine2,
+            2 => HumanoidBone::Spine2,
+            _ => HumanoidBone::Spine3,
         });
     }
     if lower.contains("neck") {
@@ -203,23 +292,23 @@ pub struct BoneMapping {
 
 impl BoneMapping {
     /// Matches the humanoid bones of two skeletons by canonical identity.
+    ///
+    /// Each identity is paired at most once. Helper bones are ignored, and
+    /// when several core bones share an identity the best family wins
+    /// (`SKEL_*` over `mixamorig:*` over a generic name), then the preferred
+    /// spelling, regardless of the order the bones appear in.
     pub fn humanoid(source: &Skeleton, target: &Skeleton) -> Self {
-        let mut targets: HashMap<HumanoidBone, usize> = HashMap::new();
-        for (index, bone) in target.bones.iter().enumerate() {
-            if let Some(canonical) = canonical_bone(&bone.name) {
-                targets.entry(canonical).or_insert(index);
-            }
-        }
-        let mut pairs = Vec::new();
-        for (index, bone) in source.bones.iter().enumerate() {
-            if let Some(canonical) = canonical_bone(&bone.name) {
-                if let Some(&target_index) = targets.get(&canonical) {
-                    pairs.push((index, target_index));
-                }
-            }
-        }
+        let sources = best_humanoid_bones(source);
+        let targets = best_humanoid_bones(target);
+        let mut pairs: Vec<(usize, usize)> = sources
+            .iter()
+            .filter_map(|(joint, &source_index)| {
+                targets
+                    .get(joint)
+                    .map(|&target_index| (source_index, target_index))
+            })
+            .collect();
         pairs.sort_by_key(|pair| pair.1);
-        pairs.dedup_by_key(|pair| pair.1);
         Self { pairs }
     }
 
@@ -230,6 +319,34 @@ impl BoneMapping {
     pub fn is_empty(&self) -> bool {
         self.pairs.is_empty()
     }
+}
+
+/// The preferred bone index for every humanoid identity in `skeleton`.
+///
+/// Candidates are ordered by [`BoneRank`], then by name, then by bone index,
+/// so the choice does not depend on the order the skeleton lists its bones.
+/// Helper families can never win over core bones.
+fn best_humanoid_bones(skeleton: &Skeleton) -> HashMap<HumanoidBone, usize> {
+    let mut best: HashMap<HumanoidBone, (BoneRank, &str, usize)> = HashMap::new();
+    for (index, bone) in skeleton.bones.iter().enumerate() {
+        let Some((joint, rank)) = canonical_candidate(&bone.name) else {
+            continue;
+        };
+        let candidate = (rank, bone.name.as_str(), index);
+        match best.entry(joint) {
+            Entry::Vacant(entry) => {
+                entry.insert(candidate);
+            }
+            Entry::Occupied(mut entry) => {
+                if candidate < *entry.get() {
+                    entry.insert(candidate);
+                }
+            }
+        }
+    }
+    best.into_iter()
+        .map(|(joint, (_, _, index))| (joint, index))
+        .collect()
 }
 
 /// Transfers a source pose onto the target rig.
@@ -397,5 +514,194 @@ mod tests {
         locals[0].position = Vec3::new(2.0, 0.0, 0.0);
         let retargeted = retarget_pose(&source, &locals, &target, &mapping, 0.5);
         assert!((retargeted[0].position - Vec3::new(1.0, 1.0, 0.0)).length() < 1.0e-5);
+    }
+
+    /// Name of the target bone paired with `source_name`, if any.
+    fn mapped_target_name(
+        source: &Skeleton,
+        target: &Skeleton,
+        source_name: &str,
+    ) -> Option<String> {
+        let mapping = BoneMapping::humanoid(source, target);
+        let source_index = source.bone_index(source_name)?;
+        let &(_, target_index) = mapping
+            .pairs
+            .iter()
+            .find(|&&(index, _)| index == source_index)?;
+        Some(target.bones[target_index].name.clone())
+    }
+
+    #[test]
+    fn helper_bone_families_are_never_humanoid() {
+        for name in [
+            "IK_Head",
+            "IK_L_Hand",
+            "FACIAL_JAW",
+            "FACIAL_L_EyelidUpper",
+            "RB_Neck_1",
+            "RB_Neck",
+            "PH_Head",
+            "MH_Head",
+            "SM_Head",
+            "SPR_Head",
+            "TRAP_Head",
+            "FX_Head",
+            "Bag_Head",
+            "Harness_Head",
+        ] {
+            assert_eq!(canonical_bone(name), None, "{name}");
+            assert_eq!(canonical_bone(&name.to_ascii_lowercase()), None, "{name}");
+        }
+
+        // Core bones with the same joint word still resolve.
+        assert_eq!(canonical_bone("SKEL_Head"), Some(HumanoidBone::Head));
+        assert_eq!(canonical_bone("mixamorig:Head"), Some(HumanoidBone::Head));
+    }
+
+    #[test]
+    fn duplicate_targets_prefer_core_bones_regardless_of_order() {
+        let source = chain(&[
+            ("mixamorig:Hips", Vec3::ZERO),
+            ("mixamorig:Neck", Vec3::new(0.0, 0.2, 0.0)),
+            ("mixamorig:Head", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+
+        let helper_first = chain(&[
+            ("IK_Head", Vec3::ZERO),
+            ("RB_Neck_1", Vec3::new(0.0, 0.1, 0.0)),
+            ("RB_Neck", Vec3::new(0.0, 0.1, 0.0)),
+            ("FACIAL_JAW", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_ROOT", Vec3::ZERO),
+            ("SKEL_Pelvis", Vec3::new(0.0, 1.0, 0.0)),
+            ("SKEL_Neck_1", Vec3::new(0.0, 0.2, 0.0)),
+            ("SKEL_Head", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+        let core_first = chain(&[
+            ("SKEL_ROOT", Vec3::ZERO),
+            ("SKEL_Pelvis", Vec3::new(0.0, 1.0, 0.0)),
+            ("SKEL_Neck_1", Vec3::new(0.0, 0.2, 0.0)),
+            ("SKEL_Head", Vec3::new(0.0, 0.1, 0.0)),
+            ("IK_Head", Vec3::new(0.0, 0.1, 0.0)),
+            ("RB_Neck_1", Vec3::new(0.0, 0.1, 0.0)),
+            ("RB_Neck", Vec3::new(0.0, 0.1, 0.0)),
+            ("FACIAL_JAW", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+
+        for target in [&helper_first, &core_first] {
+            assert_eq!(
+                mapped_target_name(&source, target, "mixamorig:Head").as_deref(),
+                Some("SKEL_Head")
+            );
+            assert_eq!(
+                mapped_target_name(&source, target, "mixamorig:Neck").as_deref(),
+                Some("SKEL_Neck_1")
+            );
+
+            // Helper bones never appear on either side of a pair.
+            let mapping = BoneMapping::humanoid(&source, target);
+            for &(source_index, target_index) in &mapping.pairs {
+                assert!(
+                    canonical_bone(&source.bones[source_index].name).is_some(),
+                    "helper source {}",
+                    source.bones[source_index].name
+                );
+                assert!(
+                    canonical_bone(&target.bones[target_index].name).is_some(),
+                    "helper target {}",
+                    target.bones[target_index].name
+                );
+            }
+        }
+
+        // A helper-only source provides no humanoid bones at all.
+        let helper_only = chain(&[
+            ("IK_Head", Vec3::ZERO),
+            ("RB_Neck", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+        assert!(BoneMapping::humanoid(&helper_only, &helper_first).is_empty());
+
+        // Same-family duplicates are order independent too: the primary
+        // spelling SKEL_Neck_1 wins over the SKEL_Neck alias in both orders.
+        let alias_after = chain(&[
+            ("SKEL_Pelvis", Vec3::ZERO),
+            ("SKEL_Neck_1", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_Neck", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+        let alias_before = chain(&[
+            ("SKEL_Pelvis", Vec3::ZERO),
+            ("SKEL_Neck", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_Neck_1", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+        for target in [&alias_after, &alias_before] {
+            assert_eq!(
+                mapped_target_name(&source, target, "mixamorig:Neck").as_deref(),
+                Some("SKEL_Neck_1")
+            );
+        }
+    }
+
+    #[test]
+    fn mixamo_source_leaves_gta_root_and_spine3_undriven() {
+        let source = chain(&[
+            ("mixamorig:Hips", Vec3::ZERO),
+            ("mixamorig:Spine", Vec3::new(0.0, 0.1, 0.0)),
+            ("mixamorig:Spine1", Vec3::new(0.0, 0.1, 0.0)),
+            ("mixamorig:Spine2", Vec3::new(0.0, 0.1, 0.0)),
+            ("mixamorig:Neck", Vec3::new(0.0, 0.1, 0.0)),
+            ("mixamorig:Head", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+        let target = chain(&[
+            ("SKEL_ROOT", Vec3::ZERO),
+            ("SKEL_Pelvis", Vec3::new(0.0, 1.0, 0.0)),
+            ("SKEL_Spine0", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_Spine1", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_Spine2", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_Spine3", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_Neck_1", Vec3::new(0.0, 0.1, 0.0)),
+            ("SKEL_Head", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+
+        let mapping = BoneMapping::humanoid(&source, &target);
+        let mapped: std::collections::HashSet<usize> =
+            mapping.pairs.iter().map(|&(_, target)| target).collect();
+        let root = target.bone_index("SKEL_ROOT").expect("root");
+        let spine3 = target.bone_index("SKEL_Spine3").expect("spine3");
+        for name in [
+            "SKEL_Pelvis",
+            "SKEL_Spine0",
+            "SKEL_Spine1",
+            "SKEL_Spine2",
+            "SKEL_Neck_1",
+            "SKEL_Head",
+        ] {
+            assert!(
+                mapped.contains(&target.bone_index(name).expect(name)),
+                "missing {name}"
+            );
+        }
+        assert!(!mapped.contains(&root), "Mixamo has no root source");
+        assert!(!mapped.contains(&spine3), "Mixamo has only three spines");
+
+        // Unmapped bones keep their bind locals through a retarget.
+        let mut locals: Vec<Transform> = source.bones.iter().map(|b| b.bind_local).collect();
+        locals[5].rotation = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), 0.4);
+        let retargeted = retarget_pose(&source, &locals, &target, &mapping, 1.0);
+        assert_eq!(retargeted[root], target.bones[root].bind_local);
+        assert_eq!(retargeted[spine3], target.bones[spine3].bind_local);
+
+        // A source that does provide a root and a fourth spine is matched.
+        let four_spine_source = chain(&[
+            ("Root", Vec3::ZERO),
+            ("mixamorig:Hips", Vec3::new(0.0, 1.0, 0.0)),
+            ("mixamorig:Spine", Vec3::new(0.0, 0.1, 0.0)),
+            ("mixamorig:Spine1", Vec3::new(0.0, 0.1, 0.0)),
+            ("mixamorig:Spine2", Vec3::new(0.0, 0.1, 0.0)),
+            ("mixamorig:Spine3", Vec3::new(0.0, 0.1, 0.0)),
+        ]);
+        let mapping = BoneMapping::humanoid(&four_spine_source, &target);
+        let mapped: std::collections::HashSet<usize> =
+            mapping.pairs.iter().map(|&(_, target)| target).collect();
+        assert!(mapped.contains(&root));
+        assert!(mapped.contains(&spine3));
     }
 }
