@@ -323,8 +323,12 @@ impl EngineSettings {
             // would silently downgrade the host to first-use trust.
             if section == "net" {
                 const PIN_PREFIX: &str = "known_host.";
-                if raw.len() >= PIN_PREFIX.len()
-                    && raw[..PIN_PREFIX.len()].eq_ignore_ascii_case(PIN_PREFIX)
+                // `get` (not a str slice): the prefix length may split a
+                // multibyte character, which must fall through to the generic
+                // parser instead of panicking.
+                if raw
+                    .get(..PIN_PREFIX.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PIN_PREFIX))
                 {
                     let rest = &raw[PIN_PREFIX.len()..];
                     if let Some((host, value)) = rest.split_once('=') {
@@ -1080,5 +1084,15 @@ Known_Host.mixed=#also-corrupt
         let settings = EngineSettings::from_ini(text);
         assert_eq!(settings.net.known_host("upper"), Some(";corrupt-pin"));
         assert_eq!(settings.net.known_host("mixed"), Some("#also-corrupt"));
+    }
+
+    #[test]
+    fn multibyte_text_before_a_pin_prefix_does_not_panic() {
+        // Byte 11 of this line lands inside the sixth 'é' (5 x 2 + 1), so a
+        // str slice at the prefix length would panic. It must fall through to
+        // the generic parser instead.
+        let text = "[net]\nééééééx=pin\n";
+        let settings = EngineSettings::from_ini(text);
+        assert!(settings.net.known_hosts.is_empty());
     }
 }

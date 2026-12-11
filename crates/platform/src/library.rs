@@ -61,6 +61,11 @@ impl Library {
     /// not satisfy (for example `Box<T>`, or a `&mut T` that aliases another
     /// live reference). The caller also guarantees the symbol really has the
     /// signature `T` describes and outlives every use of the returned value.
+    ///
+    /// ```compile_fail
+    /// let library = ow_platform::Library::new("kernel32.dll").unwrap();
+    /// let _symbol: usize = library.get_symbol("GetCurrentProcessId").unwrap();
+    /// ```
     pub unsafe fn get_symbol<T>(&self, name: impl AsRef<std::ffi::OsStr>) -> Result<T, String> {
         // `transmute_copy` reads `size_of::<T>()` bytes from a pointer-sized
         // address; a larger T would read past it (UB).
