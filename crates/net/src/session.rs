@@ -38,9 +38,9 @@
 use std::sync::Arc;
 
 use crate::auth::{
-    confirm_body, derive_session_id, session_key_info, transcript_t0, transcript_t1,
-    transcript_t2, welcome_signature_message, ConfirmRole, HandshakeError, TrustPolicy,
-    AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305,
+    confirm_body, derive_session_id, session_key_info, transcript_key, transcript_t0,
+    transcript_t1, transcript_t2, welcome_signature_message, ConfirmRole, HandshakeError,
+    TrustPolicy, AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305,
 };
 use crate::crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 use crate::serialize::{Reader, Writer};
@@ -345,6 +345,19 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         self.state == State::Closed
     }
 
+    /// Whether this session still holds secret key material.
+    ///
+    /// True while the current or previous-epoch session key is retained. Every
+    /// terminal path (handshake failure, [`Self::close`], timeout, exhausted
+    /// rotation) wipes both, and `Drop` wipes them as a backstop, so a retained
+    /// session can be checked for zeroization. The key-exchange ephemeral
+    /// secret is released through `KeyExchange::forget_secret` on the same
+    /// paths, but the generic trait cannot observe it, so it is not part of
+    /// this answer.
+    pub fn retains_secret(&self) -> bool {
+        !self.key.is_empty() || !self.previous_key.is_empty()
+    }
+
     pub fn session_id(&self) -> Option<u32> {
         (self.session_id != 0).then_some(self.session_id)
     }
@@ -371,9 +384,16 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 self.failed = Some(HandshakeError::TranscriptMismatch);
                 return out;
             }
+            let Some(local_key) = transcript_key(&self.local_public).copied() else {
+                // A key of any other width cannot be bound into the
+                // fixed-width transcript unambiguously.
+                self.reset_handshake();
+                self.failed = Some(HandshakeError::CryptoFailure);
+                return out;
+            };
             self.t1 = transcript_t1(
                 &transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305),
-                &self.local_public,
+                &local_key,
                 &self.local_nonce,
             );
             self.started_at = now;
@@ -574,6 +594,11 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 if nonce == [0; HANDSHAKE_NONCE_LEN] {
                     return self.fail(HandshakeError::TranscriptMismatch, false);
                 }
+                let Some(peer_key) = transcript_key(public).copied() else {
+                    // `public_key_len() == None` admits any length, but the
+                    // fixed-width transcript can only bind exactly 32 bytes.
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, false);
+                };
                 self.remote_nonce = nonce;
                 self.peer_public = public.to_vec();
                 // From here on the message was plausible enough to start the
@@ -600,7 +625,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 };
                 self.t1 = transcript_t1(
                     &transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305),
-                    &self.peer_public,
+                    &peer_key,
                     &self.remote_nonce,
                 );
                 let Some(identity_pk) = self.identity.as_ref().map(|identity| identity.public_key())
@@ -608,9 +633,13 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     self.reset_handshake();
                     return self.fail(HandshakeError::IdentityRequired, false);
                 };
+                let Some(local_key) = transcript_key(&self.local_public).copied() else {
+                    self.reset_handshake();
+                    return self.fail(HandshakeError::CryptoFailure, false);
+                };
                 self.transcript = transcript_t2(
                     &self.t1,
-                    &self.local_public,
+                    &local_key,
                     &self.local_nonce,
                     &identity_pk,
                 );
@@ -675,6 +704,11 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 if nonce == [0; HANDSHAKE_NONCE_LEN] || nonce == self.local_nonce {
                     return self.fail(HandshakeError::TranscriptMismatch, true);
                 }
+                let Some(peer_key) = transcript_key(public).copied() else {
+                    // `public_key_len() == None` admits any length, but the
+                    // fixed-width transcript can only bind exactly 32 bytes.
+                    return self.fail(HandshakeError::InvalidPeerPublicKey, true);
+                };
                 let identity_pk: [u8; 32] = identity_pk.try_into().expect("32 bytes");
                 let signature: [u8; 64] = signature.try_into().expect("64 bytes");
                 let Some(trust) = self.trust.as_ref() else {
@@ -701,7 +735,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     return self.fail(HandshakeError::IdentityRequired, true);
                 };
                 // Re-derive T2 and the session id: never trust the header.
-                let transcript = transcript_t2(&self.t1, public, &nonce, &identity_pk);
+                let transcript = transcript_t2(&self.t1, &peer_key, &nonce, &identity_pk);
                 let derived_session_id = derive_session_id(&transcript);
                 if derived_session_id != session_id {
                     return self.fail(HandshakeError::TranscriptMismatch, true);
@@ -712,10 +746,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 }
                 // Only a key whose signature verified may be remembered, and
                 // only once the session key was actually derived.
-                let Some(mut shared) = self.key_exchange.shared_secret(public) else {
+                let Some(mut shared) = self.key_exchange.shared_secret(&peer_key) else {
                     return self.fail(HandshakeError::InvalidPeerPublicKey, true);
                 };
-                self.peer_public = public.to_vec();
+                self.peer_public = peer_key.to_vec();
                 self.remote_nonce = nonce;
                 self.transcript = transcript;
                 let installed = self.install_key(&shared);
@@ -1460,6 +1494,28 @@ mod tests {
 
         fn public_key_len(&self) -> Option<usize> {
             Some(32)
+        }
+
+        fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
+            [0x5A; HANDSHAKE_NONCE_LEN]
+        }
+    }
+
+    /// Key exchange that admits variable-length peer keys (`None` policy).
+    #[derive(Clone, Copy)]
+    struct VariableKeyExchange;
+
+    impl KeyExchange for VariableKeyExchange {
+        fn generate(&mut self) -> Vec<u8> {
+            vec![0xAB; 32]
+        }
+
+        fn shared_secret(&self, peer_public: &[u8]) -> Option<Vec<u8>> {
+            (!peer_public.is_empty()).then(|| vec![0xCD; 32])
+        }
+
+        fn public_key_len(&self) -> Option<usize> {
+            None
         }
 
         fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
@@ -2544,6 +2600,62 @@ mod tests {
         client.tick(now + config().timeout + 1.0);
         assert!(client.is_closed());
         assert!(client.key.is_empty(), "timeout must wipe the session key");
+    }
+
+    #[test]
+    fn retains_secret_tracks_key_material_across_terminal_paths() {
+        let (_loopback, mut client, mut server, now) = establish();
+        assert!(client.retains_secret(), "an established session holds a key");
+        assert!(server.retains_secret());
+
+        // A rekey keeps the previous epoch key for late frames.
+        assert!(client.rekey(now).is_some());
+        assert!(client.retains_secret());
+
+        client.close(now);
+        assert!(
+            !client.retains_secret(),
+            "close must wipe current and previous keys"
+        );
+
+        server.tick(now + config().timeout + 1.0);
+        assert!(server.is_closed());
+        assert!(!server.retains_secret(), "timeout must wipe the session key");
+    }
+
+    #[test]
+    fn retains_secret_is_false_after_a_failed_handshake() {
+        let mut server = server_session(2);
+        let outputs = server.receive(&hello_message(&[0; HANDSHAKE_NONCE_LEN], &[0x11; 32]), 0.0);
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert!(!server.retains_secret());
+    }
+
+    #[test]
+    fn variable_length_peer_keys_are_rejected_before_the_transcript() {
+        for len in [1usize, 31, 33, 64] {
+            let mut server = Session::server_with_identity(
+                config(),
+                TestAead,
+                VariableKeyExchange,
+                identity(2),
+            );
+            // `public_key_len() == None` used to admit any length; the
+            // fixed-width transcript must reject it rather than hash an
+            // ambiguous concatenation.
+            let public = [0x11u8; 64];
+            let outputs =
+                server.receive(&hello_message(&[7; HANDSHAKE_NONCE_LEN], &public[..len]), 0.0);
+            assert!(
+                outputs.contains(&SessionOutput::Failed(HandshakeError::InvalidPeerPublicKey)),
+                "{len}-byte peer key: {outputs:?}"
+            );
+            assert!(!outputs
+                .iter()
+                .any(|output| matches!(output, SessionOutput::Send(_))));
+            assert_eq!(server.state, State::Idle);
+            assert_eq!(server.session_id(), None);
+        }
     }
 
     #[test]

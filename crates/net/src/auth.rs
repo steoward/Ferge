@@ -12,9 +12,14 @@
 //!
 //! ```text
 //! T0 = SHA256(domain ‖ u16le version ‖ auth ‖ cipher ‖ initiator ‖ responder)
-//! T1 = SHA256(T0 ‖ e_client ‖ n_client)
-//! T2 = SHA256(T1 ‖ e_server ‖ n_server ‖ server_identity_pk)
+//! T1 = SHA256(T0 ‖ e_client[32] ‖ n_client[32])
+//! T2 = SHA256(T1 ‖ e_server[32] ‖ n_server[32] ‖ server_identity_pk[32])
 //! ```
+//!
+//! Every transcript field is fixed-width (32 bytes). Concatenating fixed-width
+//! fields is injective: the input is split at multiples of 32, so distinct field
+//! tuples can never produce the same preimage. Variable-length keys are rejected
+//! at the session boundary instead of being hashed ambiguously.
 //!
 //! # Known gap: no production Ed25519 identity
 //!
@@ -119,11 +124,21 @@ impl ConfirmRole {
 ///
 /// There is deliberately no implicit path from [`TrustPolicy::Pinned`] to
 /// [`TrustPolicy::Tofu`] or [`TrustPolicy::Ephemeral`]: a mismatch always
-/// fails. [`TrustPolicy::Ephemeral`] is an explicit opt-in to unauthenticated
-/// encryption and must be labelled as such by its user.
+/// fails.
 ///
-/// The default remains first-use trust ([`TrustPolicy::Tofu`]) so existing
-/// callers keep working; a caller that persists its store gets continuity
+/// [`TrustPolicy::Ephemeral`] is the only policy that provides **no server
+/// authentication**: it accepts any correctly signed identity, so an on-path
+/// attacker that completes its own self-consistent handshake is
+/// indistinguishable from the real server. It is meant to be reached only
+/// through an explicitly named opt-in (for example
+/// `SecureSession::client_unauthenticated`); the secure client constructor
+/// takes `AuthenticatedTrust`, which cannot represent it. Never make it a
+/// default or a fallback.
+///
+/// [`Default`] is implemented **only for tests** (`#[cfg(test)]`): production
+/// callers must choose a policy explicitly. In tests it is first-use trust
+/// ([`TrustPolicy::Tofu`]) with an empty store, never
+/// [`TrustPolicy::Ephemeral`]. A caller that persists its store gets continuity
 /// across reconnects instead of a fresh first-use window per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustPolicy {
@@ -131,10 +146,30 @@ pub enum TrustPolicy {
     Pinned([u8; 32]),
     /// Trust on first use: the first key is stored, later ones must match.
     Tofu(TofuStore),
-    /// Accept any correctly-signed identity. Explicitly unauthenticated.
+    /// Accept any correctly-signed identity. Explicitly unauthenticated: this
+    /// disables server authentication and must be an explicit opt-in, never a
+    /// default or a fallback. See the type-level docs.
     Ephemeral,
 }
 
+impl TrustPolicy {
+    /// Whether this policy provides no server authentication.
+    ///
+    /// True only for [`TrustPolicy::Ephemeral`]. Callers can use it to refuse
+    /// or loudly label an unauthenticated configuration instead of silently
+    /// treating it like a pinned or TOFU policy.
+    pub fn is_unauthenticated(&self) -> bool {
+        matches!(self, Self::Ephemeral)
+    }
+}
+
+/// First-use trust, for tests only.
+///
+/// Production code must not get a trust policy implicitly: it has to name
+/// [`TrustPolicy::Pinned`], [`TrustPolicy::Tofu`] or (deliberately)
+/// [`TrustPolicy::Ephemeral`]. The test default stays TOFU so the existing
+/// state-machine tests keep exercising the authenticated path.
+#[cfg(test)]
 impl Default for TrustPolicy {
     fn default() -> Self {
         Self::Tofu(TofuStore::new())
@@ -321,17 +356,36 @@ pub fn transcript_t0(auth_suite: u8, cipher_suite: u8) -> [u8; 32] {
     ])
 }
 
+/// Narrows a public key to the fixed-width transcript field.
+///
+/// The transcript functions only accept 32-byte arrays, so a key exchange that
+/// produces or admits a key of any other width is rejected here instead of
+/// being hashed into an ambiguous concatenation.
+pub(crate) fn transcript_key(public: &[u8]) -> Option<&[u8; 32]> {
+    public.try_into().ok()
+}
+
 /// Second transcript stage, after HELLO: binds the client ephemeral key and
 /// its independent nonce.
-pub fn transcript_t1(t0: &[u8; 32], e_client: &[u8], n_client: &[u8; 32]) -> [u8; 32] {
+///
+/// All three fields are fixed-width 32-byte arrays. Concatenating fixed-width
+/// fields is injective: the preimage parses as 32-byte `t0`, then 32-byte
+/// `e_client`, then 32-byte `n_client`, so distinct field tuples can never
+/// produce the same input. A variable-length key would let a different
+/// `(key, nonce)` split hash identically, which is why the session rejects keys
+/// that are not exactly 32 bytes before calling this.
+pub fn transcript_t1(t0: &[u8; 32], e_client: &[u8; 32], n_client: &[u8; 32]) -> [u8; 32] {
     digest(&[t0, e_client, n_client])
 }
 
 /// Third transcript stage, after WELCOME: binds the server ephemeral key, its
 /// independent nonce and the server identity key.
+///
+/// Like [`transcript_t1`], every field is fixed-width (32 bytes), so the
+/// concatenation is unambiguous by construction.
 pub fn transcript_t2(
     t1: &[u8; 32],
-    e_server: &[u8],
+    e_server: &[u8; 32],
     n_server: &[u8; 32],
     server_identity_pk: &[u8; 32],
 ) -> [u8; 32] {
@@ -554,6 +608,29 @@ mod tests {
     #[test]
     fn trust_policy_defaults_to_tofu() {
         assert!(matches!(TrustPolicy::default(), TrustPolicy::Tofu(_)));
+    }
+
+    #[test]
+    fn ephemeral_is_the_only_unauthenticated_policy() {
+        assert!(TrustPolicy::Ephemeral.is_unauthenticated());
+        assert!(!TrustPolicy::Pinned(IDENTITY).is_unauthenticated());
+        assert!(!TrustPolicy::Tofu(TofuStore::new()).is_unauthenticated());
+        // The test-only default is first-use trust, never the unauthenticated
+        // policy: no production path can silently downgrade by defaulting.
+        let default = TrustPolicy::default();
+        assert!(!default.is_unauthenticated());
+        assert!(matches!(default, TrustPolicy::Tofu(_)));
+    }
+
+    #[test]
+    fn variable_length_keys_are_rejected_by_the_transcript_boundary() {
+        assert!(transcript_key(&E_CLIENT).is_some());
+        for len in [0usize, 1, 31, 33, 64] {
+            assert!(
+                transcript_key(&vec![0xAA; len]).is_none(),
+                "a {len}-byte key must not be bound into the fixed-width transcript"
+            );
+        }
     }
 
     #[test]
