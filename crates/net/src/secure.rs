@@ -18,10 +18,16 @@
 //! to unauthenticated encryption.
 //!
 //! [`AuthenticatedTrust`] is deliberately a strict subset of [`TrustPolicy`]:
-//! it cannot express [`TrustPolicy::Ephemeral`], so the secure constructor has
-//! no way to silently run an unauthenticated handshake. A caller that really
-//! wants opportunistic encryption has to name it: see
-//! [`SecureSession::client_unauthenticated`].
+//! it cannot express [`TrustPolicy::Ephemeral`], so
+//! [`SecureSession::client_secure`] has no way to silently run an
+//! unauthenticated handshake. A caller that really wants opportunistic
+//! encryption has to name it: see [`SecureSession::client_unauthenticated`].
+//!
+//! [`SecureSession`] is a type alias for the generic [`Session`], so the
+//! generic constructors ([`Session::client_with_trust`] and friends) remain
+//! callable on the alias with any [`TrustPolicy`], including `Ephemeral`. The
+//! type-level guarantee above covers the secure constructors, not the alias:
+//! use [`SecureSession::client_secure`] when the guarantee matters.
 //!
 //! [`Aead`]: crate::crypto::Aead
 //! [`KeyExchange`]: crate::crypto::KeyExchange
@@ -175,8 +181,17 @@ impl SecureSessionTable {
 mod tests {
     use super::*;
     use crate::auth::test_identity::TestIdentity;
+    use crate::auth::HandshakeError;
     use crate::session::SessionOutput;
     use crate::transport::{LinkConfig, Loopback, ReliableChannelConfig};
+
+    /// First `Send` output, i.e. the message that goes on the wire.
+    fn sent(outputs: Vec<SessionOutput>) -> Option<Vec<u8>> {
+        outputs.into_iter().find_map(|output| match output {
+            SessionOutput::Send(message) => Some(message),
+            _ => None,
+        })
+    }
 
     fn config() -> SessionConfig {
         SessionConfig {
@@ -517,5 +532,90 @@ mod tests {
             })
             .expect("confirm");
         assert!(server.receive(&confirm, now).contains(&SessionOutput::Established));
+    }
+
+    /// A pinned client must reject a server presenting another identity key,
+    /// even when that server signs its own WELCOME correctly: the pin is
+    /// checked before any key is derived and no CONFIRM is emitted.
+    #[test]
+    fn pinned_client_rejects_a_different_server_identity() {
+        let now = 0.0;
+        let pin = TestIdentity::new(12).public_key_bytes();
+        let mut client = SecureSession::client_secure(
+            config(),
+            AuthenticatedTrust::Pinned(pin),
+            Arc::new(TestIdentity::new(11)),
+        );
+        let mut impostor =
+            SecureSession::server_secure(config(), Arc::new(TestIdentity::new(13)));
+
+        let hello = client.start(now).pop().expect("hello");
+        let welcome = sent(impostor.receive(&hello, now)).expect("self-consistent welcome");
+        let outputs = client.receive(&welcome, now);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)),
+            "a different identity must fail the pin, not fall back: {outputs:?}"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, SessionOutput::Send(_))),
+            "no CONFIRM may be sent after a pin mismatch"
+        );
+        assert!(!client.is_established());
+    }
+
+    /// The TOFU store handed to the secure constructor is shared with the
+    /// caller: a pin accepted during a real handshake stays observable
+    /// afterwards (so it can be persisted instead of reopening first use on
+    /// the next connection).
+    #[test]
+    fn tofu_pin_is_shared_with_the_caller_through_a_handshake() {
+        let now = 0.0;
+        let store = TofuStore::new();
+        let mut client = SecureSession::client_secure(
+            config(),
+            AuthenticatedTrust::Tofu(store.clone()),
+            Arc::new(TestIdentity::new(11)),
+        );
+        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+
+        let hello = client.start(now).pop().expect("hello");
+        let welcome = sent(server.receive(&hello, now)).expect("welcome");
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        assert!(server.receive(&confirm, now).contains(&SessionOutput::Established));
+
+        let server_key = TestIdentity::new(12).public_key_bytes();
+        assert_eq!(store.trusted(), Some(server_key));
+        assert_eq!(client.trusted_server_key(), Some(server_key));
+    }
+
+    /// A TOFU store that is already pinned to another key must fail the
+    /// handshake and keep its pin: never a silent downgrade to first use.
+    #[test]
+    fn tofu_store_pinned_to_another_key_never_downgrades_to_first_use() {
+        let now = 0.0;
+        let existing = [0xAB; 32];
+        let store = TofuStore::with_pin(existing);
+        let mut client = SecureSession::client_secure(
+            config(),
+            AuthenticatedTrust::Tofu(store.clone()),
+            Arc::new(TestIdentity::new(11)),
+        );
+        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+
+        let hello = client.start(now).pop().expect("hello");
+        let welcome = sent(server.receive(&hello, now)).expect("welcome");
+        let outputs = client.receive(&welcome, now);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)),
+            "a stored pin mismatch must fail closed: {outputs:?}"
+        );
+        assert_eq!(
+            store.trusted(),
+            Some(existing),
+            "the rejected key must never replace the stored pin"
+        );
+        assert!(!client.is_established());
     }
 }
