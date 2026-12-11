@@ -582,6 +582,72 @@ mod tests {
     }
 
     #[test]
+    fn free_list_randomized_high_alignment_matches_model() {
+        let capacity = 4096;
+        let mut free_list = FreeListAllocator::new(capacity);
+        let base = free_list
+            .alloc(Layout::from_size_align(1, 8).unwrap())
+            .unwrap()
+            .as_ptr() as usize;
+        free_list.dealloc(
+            NonNull::new(base as *mut u8).unwrap(),
+            Layout::from_size_align(1, 8).unwrap(),
+        );
+        assert_eq!(free_list.used(), 0);
+
+        // (address, size, align) of every live allocation.
+        let mut live: Vec<(usize, usize, usize)> = Vec::new();
+        let mut rng = Lcg::new(0x00A1_1CE5);
+
+        for _ in 0..6000 {
+            let do_alloc = live.is_empty() || rng.below(100) < 55;
+            if do_alloc {
+                let size = 1 + rng.below(96) as usize;
+                let align = 1usize << rng.below(13); // up to 4096
+                let layout = Layout::from_size_align(size, align).unwrap();
+                if let Some(ptr) = free_list.alloc(layout) {
+                    let address = ptr.as_ptr() as usize;
+                    assert_eq!(address % align, 0);
+                    assert!(address >= base && address + size <= base + capacity);
+                    for &(other, other_size, _) in &live {
+                        assert!(
+                            address + size <= other || other + other_size <= address,
+                            "allocations must not overlap"
+                        );
+                    }
+                    live.push((address, size, align));
+                }
+            } else {
+                let index = rng.below(live.len() as u32) as usize;
+                let (address, size, align) = live.swap_remove(index);
+                if rng.below(3) == 0 {
+                    // Wrong-layout free must be a no-op: the block stays live.
+                    free_list.dealloc(
+                        NonNull::new(address as *mut u8).unwrap(),
+                        Layout::from_size_align(size + 1, align).unwrap(),
+                    );
+                    let still_live: usize = live.iter().map(|&(_, size, _)| size).sum();
+                    assert_eq!(free_list.used(), still_live + size);
+                }
+                free_list.dealloc(
+                    NonNull::new(address as *mut u8).unwrap(),
+                    Layout::from_size_align(size, align).unwrap(),
+                );
+            }
+            let expected: usize = live.iter().map(|&(_, size, _)| size).sum();
+            assert_eq!(free_list.used(), expected);
+        }
+
+        for (address, size, align) in live {
+            free_list.dealloc(
+                NonNull::new(address as *mut u8).unwrap(),
+                Layout::from_size_align(size, align).unwrap(),
+            );
+        }
+        assert_eq!(free_list.used(), 0);
+    }
+
+    #[test]
     fn free_list_randomized_alloc_dealloc() {
         let capacity = 1024;
         let mut free_list = FreeListAllocator::new(capacity);

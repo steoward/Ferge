@@ -36,6 +36,12 @@ impl<T> Pool<T> {
         }
     }
 
+    /// Inserts `item`, reusing the lowest free slot when one exists.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slot index space is exhausted (more than `u32::MAX`
+    /// slots); handles are `u32`-indexed, so a silent wrap is not an option.
     pub fn insert(&mut self, item: T) -> PoolHandle {
         if let Some(index) = self.free_list.pop() {
             let index = index as usize;
@@ -243,6 +249,67 @@ mod tests {
         assert!(pool.is_empty());
         let handle = pool.insert(1);
         assert_eq!(pool.get(handle), Some(&1));
+    }
+
+    #[test]
+    fn generation_exhaustion_retires_the_slot_instead_of_wrapping() {
+        let mut pool = Pool::new();
+        let first = pool.insert("first");
+        // Force the slot to the last usable generation (tests have private
+        // access; 2^32 real remove/insert cycles are not runtime-reachable).
+        pool.generations[first.index as usize] = u32::MAX - 1;
+        let near_max = PoolHandle {
+            index: first.index,
+            generation: u32::MAX - 1,
+        };
+        assert_eq!(pool.remove(near_max), Some("first"));
+
+        // Recycled exactly once at generation MAX...
+        let last = pool.insert("last");
+        assert_eq!(
+            last,
+            PoolHandle {
+                index: first.index,
+                generation: u32::MAX,
+            }
+        );
+        assert_eq!(pool.get(last), Some(&"last"));
+
+        // ...then retired: a fresh insert must use a new slot and every old
+        // handle stays invalid.
+        assert_eq!(pool.remove(last), Some("last"));
+        assert_eq!(pool.remove(last), None);
+        let fresh = pool.insert("fresh");
+        assert_ne!(fresh.index, first.index);
+        assert!(pool.get(last).is_none());
+        assert!(pool.get(first).is_none());
+        assert_eq!(pool.get(fresh), Some(&"fresh"));
+    }
+
+    #[test]
+    fn clear_retires_an_exhausted_generation_slot() {
+        let mut pool = Pool::new();
+        let handle = pool.insert(1u32);
+        pool.generations[handle.index as usize] = u32::MAX;
+        let forged = PoolHandle {
+            index: handle.index,
+            generation: u32::MAX,
+        };
+        assert_eq!(pool.get(forged), Some(&1));
+
+        pool.clear();
+        assert!(pool.get(forged).is_none());
+        // A retired slot is never handed out again.
+        let fresh = pool.insert(2u32);
+        assert_ne!(fresh.index, handle.index);
+        assert_eq!(pool.get(fresh), Some(&2));
+    }
+
+    #[test]
+    fn pool_is_send_and_sync_when_items_are() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Pool<u32>>();
+        assert_send_sync::<PoolHandle>();
     }
 
     #[test]

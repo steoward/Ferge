@@ -552,12 +552,16 @@ impl ActionMap {
             let removed = self.take_binding(action, old_key).is_some();
             // The surviving binding on `new_key` is re-armed so a key that is
             // still held reports one fresh press instead of staying `Held`.
-            if let Some(bindings) = self.bindings.get_mut(&new_key.key_code()) {
-                for binding in bindings
-                    .iter_mut()
-                    .filter(|binding| binding.action == action)
-                {
-                    binding.fresh = true;
+            // Only an actual move re-arms it: an unchanged rebind must not
+            // manufacture a press edge.
+            if removed {
+                if let Some(bindings) = self.bindings.get_mut(&new_key.key_code()) {
+                    for binding in bindings
+                        .iter_mut()
+                        .filter(|binding| binding.action == action)
+                    {
+                        binding.fresh = true;
+                    }
                 }
             }
             return Ok(if removed {
@@ -584,7 +588,8 @@ impl ActionMap {
     ///
     /// The replacement keeps the modifiers, dead zone and device restriction
     /// of the binding it replaces: the one already on `new_key` when present,
-    /// otherwise the action's first binding. Only the key changes.
+    /// otherwise the action's binding with the lowest key code. Only the key
+    /// changes.
     ///
     /// Refused with [`RebindError::Conflict`] when `new_key` belongs to a
     /// different action; the map is unchanged on error.
@@ -602,18 +607,30 @@ impl ActionMap {
     }
 
     /// Binding whose shape (modifiers/dead zone/device) a collapsed rebind
-    /// keeps: the one on `target` if it exists, else the action's first.
+    /// keeps: the one on `target` if it exists, else the action's binding with
+    /// the lowest key code (the first one in [`ActionMap::keys_for_action`]
+    /// order).
+    ///
+    /// The fallback is ordered explicitly instead of taking the first entry of
+    /// the internal `HashMap`, whose iteration order is not stable.
     fn shape_for(&self, action: Action, target: Key) -> Option<ActionBinding> {
-        self.bindings
+        if let Some(binding) = self
+            .bindings
             .get(&target.key_code())
             .and_then(|bindings| bindings.iter().find(|binding| binding.action == action))
-            .or_else(|| {
-                self.bindings
-                    .values()
-                    .flatten()
+        {
+            return Some(binding.clone());
+        }
+        self.bindings
+            .iter()
+            .filter_map(|(key_code, bindings)| {
+                bindings
+                    .iter()
                     .find(|binding| binding.action == action)
+                    .map(|binding| (*key_code, binding))
             })
-            .cloned()
+            .min_by_key(|(key_code, _)| *key_code)
+            .map(|(_, binding)| binding.clone())
     }
 
     /// Removes every binding of `action` on `key`, returning the first one.
@@ -1140,5 +1157,40 @@ mod tests {
         let surviving = &map.get_bindings(Key::Space.key_code()).unwrap()[0];
         assert_eq!(surviving.action, Action::Jump);
         assert!(surviving.fresh, "the dedup target must report a fresh press");
+    }
+
+    #[test]
+    fn unchanged_rebind_does_not_rearm_the_target_binding() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.get_bindings_mut(Key::Space.key_code()).unwrap()[0].fresh = false;
+
+        // `J` is not bound, so this is a no-op on the already-bound target.
+        let outcome = map.rebind(Action::Jump, Key::J, Key::Space).unwrap();
+        assert_eq!(outcome, RebindOutcome::Unchanged);
+        let untouched = &map.get_bindings(Key::Space.key_code()).unwrap()[0];
+        assert!(
+            !untouched.fresh,
+            "an unchanged rebind must not manufacture a press edge"
+        );
+    }
+
+    #[test]
+    fn collapsed_rebind_uses_the_lowest_key_shape() {
+        // The HashMap behind the map has no stable order; the preserved shape
+        // must be the one on the lowest key code (the first key in
+        // `keys_for_action` order), not an arbitrary entry.
+        for _ in 0..64 {
+            let mut map = ActionMap::new();
+            map.bind(ActionBinding::new(Action::Aim, Key::Z).with_dead_zone(0.9));
+            map.bind(ActionBinding::new(Action::Aim, Key::A).with_dead_zone(0.2));
+
+            map.rebind_action(Action::Aim, Key::Q).unwrap();
+            let moved = &map.get_bindings(Key::Q.key_code()).unwrap()[0];
+            assert_eq!(
+                moved.dead_zone, 0.2,
+                "the shape of the lowest key code is canonical"
+            );
+        }
     }
 }

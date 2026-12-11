@@ -163,8 +163,9 @@ pub struct Mouse {
     /// Button edges latched by the last [`Mouse::update`].
     pub consumed_pressed: [bool; 8],
     pub consumed_released: [bool; 8],
-    /// Whether an absolute position has ever been supplied. The first one
-    /// primes the delta origin instead of producing a jump from `(0, 0)`.
+    /// Whether the delta origin has been established, by an absolute position
+    /// or by the first relative move. Until then [`Mouse::update`] reports a
+    /// zero delta instead of jumping from `(0, 0)`.
     pub position_primed: bool,
     /// A button that was down in the previous frame and is pressed again
     /// before the next update.
@@ -289,10 +290,10 @@ impl Mouse {
         if self.position_primed {
             self.delta = self.position - self.prev_position;
         } else {
-            // First frame: consume the initial placement instead of reporting
-            // the whole distance from the origin.
+            // No origin yet: consume the initial placement instead of
+            // reporting the whole distance from `(0, 0)`. The origin stays
+            // unprimed so the first absolute placement still primes it.
             self.delta = Vec2::ZERO;
-            self.position_primed = true;
         }
         if !is_finite_vec2(self.delta) {
             self.delta = Vec2::ZERO;
@@ -315,13 +316,14 @@ impl Mouse {
     /// Sets an absolute cursor position. Non-finite components are rejected.
     ///
     /// The first accepted position primes the delta origin, so it does not
-    /// produce a delta measured from `(0, 0)`.
+    /// produce a delta measured from `(0, 0)`. A non-finite delta origin left
+    /// by a direct field write is repaired the same way.
     pub fn set_position(&mut self, x: f32, y: f32) {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
         let next = Vec2::new(x, y);
-        if !self.position_primed {
+        if !self.position_primed || !is_finite_vec2(self.prev_position) {
             self.prev_position = next;
             self.position_primed = true;
             self.delta = Vec2::ZERO;
@@ -331,14 +333,18 @@ impl Mouse {
 
     /// Moves the cursor relative to its current position.
     ///
-    /// Non-finite components are ignored.
+    /// Non-finite components are ignored. A non-finite current position (only
+    /// possible through a direct field write) is recovered from the previous
+    /// one so the move is not swallowed.
     pub fn move_by(&mut self, dx: f32, dy: f32) {
-        if !self.position_primed {
-            self.position = if is_finite_vec2(self.position) {
-                self.position
+        if !is_finite_vec2(self.position) {
+            self.position = if is_finite_vec2(self.prev_position) {
+                self.prev_position
             } else {
                 Vec2::ZERO
             };
+        }
+        if !self.position_primed {
             self.prev_position = self.position;
             self.position_primed = true;
         }
@@ -368,8 +374,10 @@ impl Mouse {
         self.buttons = [false; 8];
     }
 
-    /// Releases buttons and pending wheel, and re-primes the delta origin.
+    /// Releases buttons and pending wheel, and invalidates the delta origin.
     ///
+    /// The next absolute placement (or relative move) primes the origin again,
+    /// so cursor travel while unfocused is not reported as a delta.
     /// `prev_buttons` is intentionally kept so the next update reports the
     /// releases exactly once.
     pub fn clear(&mut self) {
@@ -387,7 +395,7 @@ impl Mouse {
             Vec2::ZERO
         };
         self.prev_position = self.position;
-        self.position_primed = true;
+        self.position_primed = false;
     }
 
     pub fn add_wheel(&mut self, delta: f32) {
@@ -919,6 +927,62 @@ mod tests {
         mouse.position = Vec2::new(8.0, 9.0);
         mouse.update();
         assert_eq!(mouse.delta, Vec2::new(3.0, 4.0));
+    }
+
+    #[test]
+    fn update_before_any_position_keeps_the_origin_unprimed() {
+        let mut mouse = Mouse::new(0);
+        mouse.update();
+        assert!(
+            !mouse.position_primed,
+            "an update is not an absolute placement"
+        );
+
+        mouse.set_position(960.0, 540.0);
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::ZERO, "the placement primes the origin");
+    }
+
+    #[test]
+    fn clear_invalidates_the_origin_so_the_next_placement_primes_it() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_position(100.0, 100.0);
+        mouse.update();
+
+        mouse.clear();
+        mouse.set_position(960.0, 540.0);
+        mouse.update();
+        assert_eq!(
+            mouse.delta,
+            Vec2::ZERO,
+            "cursor travel while unfocused is not a look delta"
+        );
+    }
+
+    #[test]
+    fn set_position_repairs_a_poisoned_origin() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_position(5.0, 5.0);
+        mouse.update();
+
+        mouse.prev_position = Vec2::new(f32::NAN, 0.0);
+        mouse.set_position(10.0, 10.0);
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::ZERO, "no jump from a poisoned origin");
+        assert!(mouse.prev_position.x.is_finite());
+    }
+
+    #[test]
+    fn move_by_recovers_from_a_poisoned_position() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_position(10.0, 10.0);
+        mouse.update();
+
+        mouse.position = Vec2::new(f32::NAN, f32::NAN);
+        mouse.move_by(2.0, 3.0);
+        assert_eq!(mouse.position, Vec2::new(12.0, 13.0));
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::new(2.0, 3.0));
     }
 
     #[test]

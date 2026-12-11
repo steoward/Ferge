@@ -173,6 +173,40 @@ mod tests {
     }
 
     #[test]
+    fn zero_sized_allocations_do_not_move_the_marker() {
+        let mut stack = StackAllocator::new(16);
+        let marker = stack.get_marker();
+        let zero = stack.alloc(Layout::from_size_align(0, 64).unwrap()).unwrap();
+        assert_eq!(zero.as_ptr() as usize % 64, 0);
+        assert_eq!(stack.get_marker(), marker);
+        assert_eq!(stack.used(), 0);
+    }
+
+    #[test]
+    fn forged_in_range_markers_cannot_escape_the_arena() {
+        let mut stack = StackAllocator::new(64);
+        stack
+            .alloc(Layout::from_size_align(16, 8).unwrap())
+            .unwrap();
+        let before = stack.used();
+        // Markers are documented as opaque tokens; even an arithmetic
+        // derivative may only rewind, never advance.
+        stack.free_to_marker(stack.get_marker().wrapping_sub(4));
+        assert!(stack.used() <= before);
+
+        // Every later allocation stays inside the arena and aligned.
+        for align in [1usize, 2, 4, 8, 16, 32] {
+            if let Some(ptr) = stack.alloc(Layout::from_size_align(8, align).unwrap()) {
+                let address = ptr.as_ptr() as usize;
+                assert!(address >= stack.start as usize);
+                assert!(address + 8 <= stack.end as usize);
+                assert_eq!(address % align, 0);
+            }
+        }
+        assert!(stack.used() <= stack.capacity());
+    }
+
+    #[test]
     fn randomized_matches_model() {
         let capacity = 512;
         let mut stack = StackAllocator::new(capacity);
