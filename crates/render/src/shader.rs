@@ -1569,6 +1569,22 @@ pub const GPU_LIGHTING_SET_UNIFORMS: &[&str] = &[
     "u_point_shadow_index",
 ];
 
+/// Extra uniforms resolved for the cascade lighting variant of the lighting
+/// program in `gpu_deferred.rs`, on top of [`GPU_LIGHTING_SET_UNIFORMS`].
+///
+/// The variant is generated from the lighting fragment at runtime, so it has
+/// no embedded source literal to list in `gpu_deferred_programs`; the
+/// validation tests audit its declarations straight from the generator source.
+pub const GPU_CASCADE_LIGHTING_EXTRA_UNIFORMS: &[&str] = &[
+    "u_cascade_bias",
+    "u_cascade_count",
+    "u_cascade_light_vp",
+    "u_cascade_shadow_map",
+    "u_cascade_splits",
+    "u_cascade_texel",
+    "u_cascade_view",
+];
+
 /// Uniforms resolved by `TaaUniforms` in `gpu_deferred.rs`.
 pub const GPU_TAA_SET_UNIFORMS: &[&str] = &[
     "u_current",
@@ -1591,6 +1607,9 @@ pub const GPU_POST_SET_UNIFORMS: &[&str] = &["u_hdr", "u_bloom_half", "u_bloom_q
 
 /// Uniforms resolved for the FXAA program in `gpu_deferred.rs`.
 pub const GPU_FXAA_SET_UNIFORMS: &[&str] = &["u_source", "u_inv_resolution"];
+
+/// Uniforms resolved for the copy/blit program in `gpu_deferred.rs`.
+pub const GPU_COPY_SET_UNIFORMS: &[&str] = &["u_source"];
 
 #[cfg(test)]
 mod tests {
@@ -1706,6 +1725,45 @@ mod validation_tests {
         }
     }
 
+    /// Returns the braced block that starts at `opener` (inclusive), e.g.
+    /// `impl LightingUniforms { ... }`.
+    fn braced_block<'a>(text: &'a str, opener: &str) -> &'a str {
+        let start = text
+            .find(opener)
+            .unwrap_or_else(|| panic!("missing `{opener}` in gpu_deferred.rs"));
+        let mut depth = 0i32;
+        for (offset, character) in text[start..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[start..start + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced block for `{opener}` in gpu_deferred.rs");
+    }
+
+    /// Uniform base names looked up through `UniformLocation::resolve` in a
+    /// host block, with array indices collapsed (`u_bones[0]` -> `u_bones`).
+    fn resolved_uniform_names(block: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = block;
+        while let Some(offset) = rest.find("\"u_") {
+            let literal = &rest[offset + 1..];
+            let end = literal.find('"').expect("unterminated uniform literal");
+            let name = literal[..end].split('[').next().unwrap_or_default();
+            names.push(name.to_string());
+            rest = &literal[end + 1..];
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// Program pairs embedded in `gpu_deferred.rs` and the uniform names its
     /// `UniformLocation::resolve` calls look up for them.
     fn gpu_deferred_programs() -> Vec<(&'static str, Vec<&'static str>, &'static [&'static str])>
@@ -1747,6 +1805,11 @@ mod validation_tests {
                 "fxaa",
                 vec!["QUAD_VERTEX", "FXAA_FRAGMENT"],
                 GPU_FXAA_SET_UNIFORMS,
+            ),
+            (
+                "copy",
+                vec!["QUAD_VERTEX", "COPY_FRAGMENT"],
+                GPU_COPY_SET_UNIFORMS,
             ),
         ]
     }
@@ -1902,6 +1965,131 @@ void main() { FragColor = vec4(v_uv, 0.0, 1.0); }\n";
             "gpu_deferred uniform mismatches:\n{}",
             failures.join("\n")
         );
+    }
+
+    /// Pins the audited program list: dropping an entry (as happened for the
+    /// copy and cascade programs) loses coverage silently, so it must fail a
+    /// test. The cascade variant is generated at runtime and is audited by
+    /// `generated_cascade_lighting_program_uniforms_match_resolved_locations`.
+    #[test]
+    fn gpu_deferred_audit_lists_every_shipped_program() {
+        let audited: Vec<&str> = gpu_deferred_programs()
+            .iter()
+            .map(|program| program.0)
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                "geometry",
+                "shadow",
+                "point shadow",
+                "lighting",
+                "taa",
+                "bright",
+                "downsample",
+                "post",
+                "fxaa",
+                "copy",
+            ]
+        );
+    }
+
+    /// The cascade lighting program is generated from `LIGHTING_FRAGMENT` at
+    /// runtime, so it has no embedded literal to list in
+    /// `gpu_deferred_programs`. Its interface is still audited here against the
+    /// names `gpu_deferred.rs` actually resolves: both the injected GLSL
+    /// declarations and the host-side `UniformLocation::resolve` names are read
+    /// from the generating source, so a typo on either side fails this test
+    /// instead of only the ignored GPU test (CSM-6).
+    #[test]
+    fn generated_cascade_lighting_program_uniforms_match_resolved_locations() {
+        use crate::gpu_deferred::MAX_GPU_CASCADES;
+
+        let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
+            .expect("read gpu_deferred.rs");
+        let sources: BTreeMap<String, String> = extract_glsl_literals(&text).into_iter().collect();
+        let lighting = sources.get("LIGHTING_FRAGMENT").expect("LIGHTING_FRAGMENT");
+        let quad = sources.get("QUAD_VERTEX").expect("QUAD_VERTEX");
+
+        // The declarations the variant injects next to `u_shadow_map`. The
+        // first one shares its line with the opening `r#"`, so locate the
+        // `uniform` keyword instead of requiring it at the start of the line.
+        let declarations: Vec<String> = text
+            .lines()
+            .filter_map(|line| {
+                let declaration = &line[line.find("uniform ")?..];
+                let declaration = &declaration[..=declaration.find(';')?];
+                declaration.contains("u_cascade_").then(|| {
+                    declaration.replace("{max}", &MAX_GPU_CASCADES.to_string())
+                })
+            })
+            .collect();
+        assert_eq!(
+            declarations.len(),
+            GPU_CASCADE_LIGHTING_EXTRA_UNIFORMS.len(),
+            "cascade declarations: {declarations:?}"
+        );
+        let cascade_source = lighting.replacen(
+            "uniform sampler2D u_shadow_map;",
+            &format!(
+                "uniform sampler2D u_shadow_map;\n{}",
+                declarations.join("\n")
+            ),
+            1,
+        );
+
+        // Names the host resolves for the variant: the shared lighting setters
+        // plus the cascade-specific ones.
+        let mut resolved = resolved_uniform_names(braced_block(&text, "impl LightingUniforms {"));
+        resolved.extend(resolved_uniform_names(braced_block(
+            &text,
+            "impl CascadeLightingUniforms {",
+        )));
+        resolved.sort_unstable();
+        resolved.dedup();
+        let mut expected: Vec<String> = GPU_LIGHTING_SET_UNIFORMS
+            .iter()
+            .chain(GPU_CASCADE_LIGHTING_EXTRA_UNIFORMS)
+            .map(|name| name.to_string())
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(
+            resolved, expected,
+            "host resolve names drifted from the audit lists"
+        );
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+
+        let report = validate_program(
+            &[
+                (quad, ShaderStage::Vertex),
+                (cascade_source.as_str(), ShaderStage::Fragment),
+            ],
+            &expected_refs,
+        )
+        .expect("the generated cascade lighting program validates");
+        assert!(report.audit.is_clean(), "{:?}", report.audit);
+        let declared_extra: Vec<&str> = report.interfaces[1]
+            .uniforms
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !GPU_LIGHTING_SET_UNIFORMS.contains(name))
+            .collect();
+        assert_eq!(
+            declared_extra,
+            GPU_CASCADE_LIGHTING_EXTRA_UNIFORMS.to_vec()
+        );
+
+        // Regression for the CSM-6 failure class: the audit must flag a typo on
+        // either side rather than passing silently.
+        let mut typo = expected_refs.clone();
+        *typo
+            .iter_mut()
+            .find(|name| **name == "u_cascade_splits")
+            .expect("u_cascade_splits audited") = "u_cascade_split";
+        let audit = audit_uniforms(report.interfaces[1].uniforms.clone(), &typo);
+        assert_eq!(audit.set_not_declared, vec!["u_cascade_split"]);
+        assert_eq!(audit.declared_not_set, vec!["u_cascade_splits"]);
     }
 
     #[test]
