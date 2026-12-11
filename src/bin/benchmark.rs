@@ -1030,83 +1030,57 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
     }
 
     // Difference histogram split by surface interior vs depth edges.
+    let mut probed: HashMap<usize, [Vec4; 3]> = HashMap::new();
     {
         let frame = reference.deferred_frame();
         let gbuffer = frame.gbuffer.read();
-        let (mut interior_error, mut interior_count) = (0.0f64, 0usize);
-        let (mut edge_error, mut edge_count) = (0.0f64, 0usize);
-        let (mut max_interior_diff, mut max_interior_at) = (0.0f64, 0usize);
-        let mut surface_excluded = 0usize;
-        let mut buckets = [0usize; 5];
-        for y in 2..478usize {
-            for x in 2..638usize {
-                let index = y * 640 + x;
-                if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
-                    continue;
+        let classification = classify_parity(
+            640,
+            480,
+            &software,
+            &gpu_lighting,
+            &software_depth,
+            &gbuffer.normal.pixels,
+            |index| {
+                let x = index % 640;
+                let y = index / 640;
+                let gpu_pixel = *probed
+                    .entry(index)
+                    .or_insert_with(|| gpu.read_gbuffer_pixel(x as i32, 479 - y as i32));
+                SurfaceSample {
+                    software_normal: gbuffer.normal.pixels[index],
+                    gpu_normal: gpu_pixel[1],
+                    software_position: gbuffer.position.pixels[index],
+                    gpu_position: gpu_pixel[2],
                 }
-                if !gbuffer_surface_agrees(
-                    &gpu,
-                    gbuffer.normal.get(x as u32, y as u32),
-                    x,
-                    y,
-                    480,
-                ) {
-                    surface_excluded += 1;
-                    continue;
-                }
-                let depth = software_depth[index];
-                let flat = [index - 2, index + 2, index - 2 * 640, index + 2 * 640]
-                    .iter()
-                    .all(|neighbor| (software_depth[*neighbor] - depth).abs() < 1.0e-4);
-                let diff = ((software[index].x - gpu_lighting[index].x).abs()
-                    + (software[index].y - gpu_lighting[index].y).abs()
-                    + (software[index].z - gpu_lighting[index].z).abs())
-                    as f64
-                    / 3.0;
-                if flat {
-                    interior_error += diff;
-                    interior_count += 1;
-                    if diff > max_interior_diff {
-                        max_interior_diff = diff;
-                        max_interior_at = index;
-                    }
-                } else {
-                    edge_error += diff;
-                    edge_count += 1;
-                }
-                let bucket = if diff < 0.02 {
-                    0
-                } else if diff < 0.05 {
-                    1
-                } else if diff < 0.1 {
-                    2
-                } else if diff < 0.2 {
-                    3
-                } else {
-                    4
-                };
-                buckets[bucket] += 1;
-            }
-        }
-        let interior_mae = interior_error / interior_count.max(1) as f64;
-        let edge_mae = edge_error / edge_count.max(1) as f64;
+            },
+        );
+        let interior_mae = classification.interior_error / classification.interior_count.max(1) as f64;
+        let edge_mae = classification.edge_error / classification.edge_count.max(1) as f64;
         println!(
-            "  interior MAE {interior_mae:.4} ({} px) | edge MAE {edge_mae:.4} ({} px) | interior max diff {max_interior_diff:.4} at ({}, {})",
-            interior_count,
-            edge_count,
-            max_interior_at % 640,
-            max_interior_at / 640
+            "  interior MAE {interior_mae:.4} ({} px) | edge MAE {edge_mae:.4} ({} px) | interior max diff {:.4} at ({}, {})",
+            classification.interior_count,
+            classification.edge_count,
+            classification.max_interior_diff,
+            classification.max_interior_at % 640,
+            classification.max_interior_at / 640
         );
         println!(
             "  diff histogram: <0.02 {} | <0.05 {} | <0.1 {} | <0.2 {} | >=0.2 {}",
-            buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]
+            classification.buckets[0],
+            classification.buckets[1],
+            classification.buckets[2],
+            classification.buckets[3],
+            classification.buckets[4]
         );
         println!(
-            "  surface-identity excluded: {surface_excluded} px (G-buffer normal dot < 0.9)"
+            "  surface-identity excluded: {} px (corner: G-buffer normal dot < 0.9, positions agree)",
+            classification.surface_excluded
         );
-        if max_interior_diff >= 0.1 {
+        if classification.max_interior_diff >= 0.1 {
             // Never relax the bound: report the offending pixel with both
             // surfaces so a real divergence stays diagnosable.
+            let max_interior_at = classification.max_interior_at;
             let x = max_interior_at % 640;
             let y = max_interior_at / 640;
             let software_normal = gbuffer.normal.get(x as u32, y as u32);
@@ -1127,18 +1101,30 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
         }
         assert!(
             edge_mae < 0.01,
-            "edge-region lighting diverges: edge MAE {edge_mae:.4} over {edge_count} px"
+            "edge-region lighting diverges: edge MAE {edge_mae:.4} over {} px",
+            classification.edge_count
         );
         assert!(
             interior_mae < 0.005,
-            "interior lighting diverges: interior MAE {interior_mae:.4} over {interior_count} px"
+            "interior lighting diverges: interior MAE {interior_mae:.4} over {} px",
+            classification.interior_count
         );
         assert!(
-            max_interior_diff < 0.1,
-            "interior max diff {max_interior_diff:.4} at ({}, {}) exceeds 0.1",
-            max_interior_at % 640,
-            max_interior_at / 640
+            classification.max_interior_diff < 0.1,
+            "interior max diff {:.4} at ({}, {}) exceeds 0.1",
+            classification.max_interior_diff,
+            classification.max_interior_at % 640,
+            classification.max_interior_at / 640
         );
+        let guard = surface_exclusion_failures(
+            "base",
+            classification.covered,
+            classification.surface_excluded,
+            classification.interior_count,
+            classification.excluded_interior,
+            classification.edge_count,
+        );
+        assert!(guard.is_empty(), "{}", guard.join("\n"));
     }
 
     // Does the two paths' geometry even agree? Sample a grid and compare world positions.
@@ -1152,7 +1138,10 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
                 if gbuffer.depth.depth[index] >= 1.0 {
                     continue;
                 }
-                let gpu_pixel = gpu.read_gbuffer_pixel(x as i32, 479 - y as i32);
+                let gpu_pixel = match probed.get(&index) {
+                    Some(pixel) => *pixel,
+                    None => gpu.read_gbuffer_pixel(x as i32, 479 - y as i32),
+                };
                 if gpu_pixel[2].w < 0.5 {
                     continue;
                 }
@@ -1655,23 +1644,240 @@ fn parity_reference(eye: Vec3, view: Mat4, projection: Mat4) -> DeferredRenderer
     reference
 }
 
-/// Whether the software and GPU G-buffers agree on the surface at a pixel.
+/// Minimum per-pixel lighting difference worth a G-buffer surface probe.
 ///
-/// A coplanar corner can rasterize to different faces in the two paths because
-/// their depths differ by a few ulps, so a pixel whose normals disagree is not
-/// a valid parity sample. The GPU readback is bottom-up, hence the row flip.
-fn gbuffer_surface_agrees(
-    gpu: &GpuDeferred,
+/// A pixel below this floor stays in the interior/edge sums, so skipping its
+/// probe can only make an error metric larger, never smaller: the strict gates
+/// are never weakened. It simply cannot be excluded, which is the conservative
+/// outcome.
+const SURFACE_PROBE_DIFF_FLOOR: f64 = 0.01;
+
+/// Radius, in pixels, searched in the software normal buffer for the face the
+/// GPU may have picked instead of the software one.
+const SURFACE_NORMAL_NEIGHBOURHOOD: i32 = 6;
+
+/// World-position tolerance for treating two G-buffer samples as the same
+/// corner (the same 0.1 m scale the geometry cross-check uses).
+const SURFACE_POSITION_TOLERANCE: f32 = 0.1;
+
+/// Normal dot product at and above which the two paths are considered to have
+/// picked the same surface.
+const SURFACE_NORMAL_AGREEMENT: f32 = 0.9;
+
+/// One pixel's G-buffer sample, as returned by a surface probe.
+struct SurfaceSample {
     software_normal: Vec4,
+    gpu_normal: Vec4,
+    software_position: Vec4,
+    gpu_position: Vec4,
+}
+
+fn finite_vec4(value: Vec4) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+fn normal_dot(a: Vec4, b: Vec4) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Whether the software normal buffer holds `target` within
+/// [`SURFACE_NORMAL_NEIGHBOURHOOD`] pixels of `(x, y)`.
+///
+/// A coplanar corner is a boundary between faces, so the face the GPU picked is
+/// the software normal of an adjacent pixel. A mislit face has no such
+/// neighbour: its GPU normal exists nowhere on the surrounding software
+/// surface.
+fn software_normal_near(
+    normals: &[Vec4],
+    width: usize,
+    height: usize,
     x: usize,
     y: usize,
-    height: usize,
+    target: Vec4,
 ) -> bool {
-    let gpu_normal = gpu.read_gbuffer_pixel(x as i32, (height - 1 - y) as i32)[1];
-    software_normal.x * gpu_normal.x
-        + software_normal.y * gpu_normal.y
-        + software_normal.z * gpu_normal.z
-        >= 0.9
+    let radius = SURFACE_NORMAL_NEIGHBOURHOOD;
+    let x0 = (x as i32 - radius).max(0) as usize;
+    let x1 = ((x as i32 + radius).max(0) as usize).min(width - 1);
+    let y0 = (y as i32 - radius).max(0) as usize;
+    let y1 = ((y as i32 + radius).max(0) as usize).min(height - 1);
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            let normal = normals[ny * width + nx];
+            if finite_vec4(normal) && normal_dot(normal, target) >= SURFACE_NORMAL_AGREEMENT {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the surface-identity exclusion may drop this pixel from the strict
+/// interior/edge/max gates.
+///
+/// Only a coplanar corner qualifies: the two rasterizers picked different
+/// faces of the same corner, so the normals disagree while the world positions
+/// coincide, and the GPU's normal must belong to a face that is present next
+/// to the pixel in the software G-buffer. Everything else is kept: a mislit
+/// face (positions agree, but no neighbouring software normal matches the GPU
+/// one), a stale or wrong surface (positions disagree) and a non-finite normal
+/// or position (a real defect, never a corner).
+fn surface_exclusion_allowed(
+    sample: &SurfaceSample,
+    normal_near: impl FnOnce(Vec4) -> bool,
+) -> bool {
+    if !finite_vec4(sample.software_normal) || !finite_vec4(sample.gpu_normal) {
+        return false;
+    }
+    if normal_dot(sample.software_normal, sample.gpu_normal) >= SURFACE_NORMAL_AGREEMENT {
+        return false;
+    }
+    let (a, b) = (sample.software_position, sample.gpu_position);
+    if !finite_vec4(a) || !finite_vec4(b) {
+        return false;
+    }
+    let delta = Vec3::new(a.x - b.x, a.y - b.y, a.z - b.z).length();
+    let same_position = delta.is_finite() && delta <= SURFACE_POSITION_TOLERANCE;
+    if !same_position {
+        return false;
+    }
+    normal_near(sample.gpu_normal)
+}
+
+/// Interior/edge split of one parity comparison.
+struct ParityClassification {
+    /// Pixels covered by both paths inside the two-pixel border.
+    covered: usize,
+    interior_error: f64,
+    interior_count: usize,
+    edge_error: f64,
+    edge_count: usize,
+    max_interior_diff: f64,
+    max_interior_at: usize,
+    /// Pixels dropped by the surface-identity exclusion.
+    surface_excluded: usize,
+    /// Of those, pixels that would have been interior samples.
+    excluded_interior: usize,
+    buckets: [usize; 5],
+}
+
+/// Classifies every covered pixel into the interior/edge buckets.
+///
+/// `probe` is only called for pixels whose lighting difference reaches
+/// [`SURFACE_PROBE_DIFF_FLOOR`], so the per-pixel GPU G-buffer readback is paid
+/// on candidates instead of on every covered pixel.
+fn classify_parity(
+    width: usize,
+    height: usize,
+    software: &[Vec4],
+    gpu_lighting: &[Vec4],
+    software_depth: &[f32],
+    software_normals: &[Vec4],
+    mut probe: impl FnMut(usize) -> SurfaceSample,
+) -> ParityClassification {
+    let mut classification = ParityClassification {
+        covered: 0,
+        interior_error: 0.0,
+        interior_count: 0,
+        edge_error: 0.0,
+        edge_count: 0,
+        max_interior_diff: 0.0,
+        max_interior_at: 0,
+        surface_excluded: 0,
+        excluded_interior: 0,
+        buckets: [0; 5],
+    };
+    for y in 2..height - 2 {
+        for x in 2..width - 2 {
+            let index = y * width + x;
+            if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
+                continue;
+            }
+            classification.covered += 1;
+            let depth = software_depth[index];
+            let flat = [index - 2, index + 2, index - 2 * width, index + 2 * width]
+                .iter()
+                .all(|neighbor| (software_depth[*neighbor] - depth).abs() < 1.0e-4);
+            let diff = ((software[index].x - gpu_lighting[index].x).abs()
+                + (software[index].y - gpu_lighting[index].y).abs()
+                + (software[index].z - gpu_lighting[index].z).abs()) as f64
+                / 3.0;
+            if diff >= SURFACE_PROBE_DIFF_FLOOR {
+                let sample = probe(index);
+                if surface_exclusion_allowed(&sample, |target| {
+                    software_normal_near(software_normals, width, height, x, y, target)
+                }) {
+                    classification.surface_excluded += 1;
+                    if flat {
+                        classification.excluded_interior += 1;
+                    }
+                    continue;
+                }
+            }
+            if flat {
+                classification.interior_error += diff;
+                classification.interior_count += 1;
+                if diff > classification.max_interior_diff {
+                    classification.max_interior_diff = diff;
+                    classification.max_interior_at = index;
+                }
+            } else {
+                classification.edge_error += diff;
+                classification.edge_count += 1;
+            }
+            let bucket = if diff < 0.02 {
+                0
+            } else if diff < 0.05 {
+                1
+            } else if diff < 0.1 {
+                2
+            } else if diff < 0.2 {
+                3
+            } else {
+                4
+            };
+            classification.buckets[bucket] += 1;
+        }
+    }
+    classification
+}
+
+/// Structural bounds that keep the surface-identity exclusion from vacating
+/// the strict gates (wave10 B1).
+///
+/// The exclusion may drop at most 1% of the covered pixels (with a 64-pixel
+/// allowance for a handful of corner texels), at least 90% of the interior
+/// sample that would exist without it must survive, and at least 90% of the
+/// covered pixels must stay classified at all. Edge pixels are ~30% of the
+/// base scene, so the last floor is on interior+edge while the interior
+/// survival is checked separately.
+fn surface_exclusion_failures(
+    scene: &str,
+    covered: usize,
+    excluded: usize,
+    interior: usize,
+    excluded_interior: usize,
+    edge: usize,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let allowed = (covered / 100).max(64);
+    if excluded > allowed {
+        failures.push(format!(
+            "[{scene}] surface-identity exclusion dropped {excluded} of {covered} covered px (bound {allowed} = 1%)"
+        ));
+    }
+    let would_be_interior = interior + excluded_interior;
+    if interior * 10 < would_be_interior * 9 {
+        failures.push(format!(
+            "[{scene}] surface-identity exclusion left {interior} of {would_be_interior} interior px (< 90%)"
+        ));
+    }
+    if (interior + edge) * 10 < covered * 9 {
+        failures.push(format!(
+            "[{scene}] only {} of {covered} covered px remain classified (< 90%)",
+            interior + edge
+        ));
+    }
+    failures
 }
 
 /// Every metric one GPU/software comparison produces.
@@ -1691,6 +1897,12 @@ struct ParityMetrics {
     interior_count: usize,
     interior_max_diff: f64,
     interior_max_at: usize,
+    /// Pixels covered by both paths inside the border.
+    covered: usize,
+    /// Pixels dropped by the surface-identity exclusion.
+    surface_excluded: usize,
+    /// Of those, pixels that would have been interior samples.
+    excluded_interior: usize,
 }
 
 impl ParityMetrics {
@@ -1763,6 +1975,14 @@ impl ParityMetrics {
                 self.interior_max_at / PARITY_WIDTH as usize
             ));
         }
+        failures.extend(surface_exclusion_failures(
+            scene,
+            self.covered,
+            self.surface_excluded,
+            self.interior_count,
+            self.excluded_interior,
+            self.edge_count,
+        ));
         failures
     }
 }
@@ -1881,77 +2101,54 @@ fn parity_metrics(
     // Difference histogram split by surface interior vs depth edges.
     let frame = reference.deferred_frame();
     let gbuffer = frame.gbuffer.read();
-    let (mut interior_error, mut interior_count) = (0.0f64, 0usize);
-    let (mut edge_error, mut edge_count) = (0.0f64, 0usize);
-    let (mut max_interior_diff, mut max_interior_at) = (0.0f64, 0usize);
-    let mut surface_excluded = 0usize;
-    let mut buckets = [0usize; 5];
-    for y in 2..height - 2 {
-        for x in 2..width - 2 {
-            let index = y * width + x;
-            if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
-                continue;
+    let mut probed: HashMap<usize, [Vec4; 3]> = HashMap::new();
+    let classification = classify_parity(
+        width,
+        height,
+        software,
+        gpu_lighting,
+        software_depth,
+        &gbuffer.normal.pixels,
+        |index| {
+            let x = index % width;
+            let y = index / width;
+            let gpu_pixel = *probed
+                .entry(index)
+                .or_insert_with(|| gpu.read_gbuffer_pixel(x as i32, height as i32 - 1 - y as i32));
+            SurfaceSample {
+                software_normal: gbuffer.normal.pixels[index],
+                gpu_normal: gpu_pixel[1],
+                software_position: gbuffer.position.pixels[index],
+                gpu_position: gpu_pixel[2],
             }
-            if !gbuffer_surface_agrees(
-                gpu,
-                gbuffer.normal.get(x as u32, y as u32),
-                x,
-                y,
-                height,
-            ) {
-                surface_excluded += 1;
-                continue;
-            }
-            let depth = software_depth[index];
-            let flat = [index - 2, index + 2, index - 2 * width, index + 2 * width]
-                .iter()
-                .all(|neighbor| (software_depth[*neighbor] - depth).abs() < 1.0e-4);
-            let diff = ((software[index].x - gpu_lighting[index].x).abs()
-                + (software[index].y - gpu_lighting[index].y).abs()
-                + (software[index].z - gpu_lighting[index].z).abs()) as f64
-                / 3.0;
-            if flat {
-                interior_error += diff;
-                interior_count += 1;
-                if diff > max_interior_diff {
-                    max_interior_diff = diff;
-                    max_interior_at = index;
-                }
-            } else {
-                edge_error += diff;
-                edge_count += 1;
-            }
-            let bucket = if diff < 0.02 {
-                0
-            } else if diff < 0.05 {
-                1
-            } else if diff < 0.1 {
-                2
-            } else if diff < 0.2 {
-                3
-            } else {
-                4
-            };
-            buckets[bucket] += 1;
-        }
-    }
-    let interior_mae = interior_error / interior_count.max(1) as f64;
-    let edge_mae = edge_error / edge_count.max(1) as f64;
+        },
+    );
+    let interior_mae = classification.interior_error / classification.interior_count.max(1) as f64;
+    let edge_mae = classification.edge_error / classification.edge_count.max(1) as f64;
     println!(
-        "  [{scene}] interior MAE {interior_mae:.4} ({interior_count} px) | edge MAE {edge_mae:.4} ({edge_count} px) | interior max diff {max_interior_diff:.4} at ({}, {})",
-        max_interior_at % width,
-        max_interior_at / width
+        "  [{scene}] interior MAE {interior_mae:.4} ({} px) | edge MAE {edge_mae:.4} ({} px) | interior max diff {:.4} at ({}, {})",
+        classification.interior_count,
+        classification.edge_count,
+        classification.max_interior_diff,
+        classification.max_interior_at % width,
+        classification.max_interior_at / width
     );
     println!(
         "  [{scene}] diff histogram: <0.02 {} | <0.05 {} | <0.1 {} | <0.2 {} | >=0.2 {}",
-        buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]
+        classification.buckets[0],
+        classification.buckets[1],
+        classification.buckets[2],
+        classification.buckets[3],
+        classification.buckets[4]
     );
     println!(
-        "  [{scene}] surface-identity excluded: {surface_excluded} px (G-buffer normal dot < 0.9)"
+        "  [{scene}] surface-identity excluded: {} px (corner: G-buffer normal dot < 0.9, positions agree)",
+        classification.surface_excluded
     );
-    if max_interior_diff >= 0.1 {
+    if classification.max_interior_diff >= 0.1 {
         // Never relax the bound: report the offending pixel with both
         // surfaces so a real divergence stays diagnosable.
+        let max_interior_at = classification.max_interior_at;
         let x = max_interior_at % width;
         let y = max_interior_at / width;
         let software_normal = gbuffer.normal.get(x as u32, y as u32);
@@ -1981,7 +2178,10 @@ fn parity_metrics(
                 if gbuffer.depth.depth[index] >= 1.0 {
                     continue;
                 }
-                let gpu_pixel = gpu.read_gbuffer_pixel(x as i32, height as i32 - 1 - y as i32);
+                let gpu_pixel = match probed.get(&index) {
+                    Some(pixel) => *pixel,
+                    None => gpu.read_gbuffer_pixel(x as i32, height as i32 - 1 - y as i32),
+                };
                 if gpu_pixel[2].w < 0.5 {
                     continue;
                 }
@@ -2014,11 +2214,14 @@ fn parity_metrics(
         extra_on_gpu,
         software_alpha_mismatch,
         edge_mae,
-        edge_count,
+        edge_count: classification.edge_count,
         interior_mae,
-        interior_count,
-        interior_max_diff: max_interior_diff,
-        interior_max_at: max_interior_at,
+        interior_count: classification.interior_count,
+        interior_max_diff: classification.max_interior_diff,
+        interior_max_at: classification.max_interior_at,
+        covered: classification.covered,
+        surface_excluded: classification.surface_excluded,
+        excluded_interior: classification.excluded_interior,
     }
 }
 
@@ -3127,4 +3330,197 @@ fn bench_rasterizer() {
         stats.fragments_processed,
         stats.fragments_passed
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_WIDTH: usize = 32;
+    const TEST_HEIGHT: usize = 32;
+
+    /// Synthetic parity frame: every pixel covered, flat depth, a per-pixel
+    /// software normal/position, and overridable GPU G-buffer/lighting values.
+    struct SyntheticParity {
+        software: Vec<Vec4>,
+        gpu_lighting: Vec<Vec4>,
+        depth: Vec<f32>,
+        software_normals: Vec<Vec4>,
+        software_positions: Vec<Vec4>,
+        gpu_normals: Vec<Vec4>,
+        gpu_positions: Vec<Vec4>,
+    }
+
+    impl SyntheticParity {
+        fn new() -> Self {
+            let count = TEST_WIDTH * TEST_HEIGHT;
+            let positions: Vec<Vec4> = (0..count)
+                .map(|index| {
+                    Vec4::new(
+                        (index % TEST_WIDTH) as f32,
+                        (index / TEST_WIDTH) as f32,
+                        1.0,
+                        1.0,
+                    )
+                })
+                .collect();
+            Self {
+                software: vec![Vec4::new(0.5, 0.5, 0.5, 1.0); count],
+                gpu_lighting: vec![Vec4::new(0.5, 0.5, 0.5, 1.0); count],
+                depth: vec![0.5; count],
+                software_normals: vec![Vec4::new(0.0, 0.0, 1.0, 0.0); count],
+                software_positions: positions.clone(),
+                gpu_normals: vec![Vec4::new(0.0, 0.0, 1.0, 0.0); count],
+                gpu_positions: positions,
+            }
+        }
+
+        fn classify_with_probe_count(&self) -> (ParityClassification, usize) {
+            let mut probes = 0usize;
+            let classification = classify_parity(
+                TEST_WIDTH,
+                TEST_HEIGHT,
+                &self.software,
+                &self.gpu_lighting,
+                &self.depth,
+                &self.software_normals,
+                |index| {
+                    probes += 1;
+                    SurfaceSample {
+                        software_normal: self.software_normals[index],
+                        gpu_normal: self.gpu_normals[index],
+                        software_position: self.software_positions[index],
+                        gpu_position: self.gpu_positions[index],
+                    }
+                },
+            );
+            (classification, probes)
+        }
+
+        fn classify(&self) -> ParityClassification {
+            self.classify_with_probe_count().0
+        }
+
+        fn guard(&self, classification: &ParityClassification) -> Vec<String> {
+            surface_exclusion_failures(
+                "synthetic",
+                classification.covered,
+                classification.surface_excluded,
+                classification.interior_count,
+                classification.excluded_interior,
+                classification.edge_count,
+            )
+        }
+    }
+
+    #[test]
+    fn mislit_face_is_not_hidden_by_the_surface_exclusion() {
+        let mut scene = SyntheticParity::new();
+        for y in 10..14 {
+            for x in 10..14 {
+                let index = y * TEST_WIDTH + x;
+                scene.gpu_normals[index] = Vec4::new(1.0, 0.0, 0.0, 0.0);
+                scene.gpu_lighting[index] = Vec4::new(1.0, 1.0, 1.0, 1.0);
+            }
+        }
+        let classification = scene.classify();
+        assert_eq!(
+            classification.surface_excluded, 0,
+            "a mislit face must not be excluded"
+        );
+        assert!(
+            classification.max_interior_diff >= 0.1,
+            "interior max {:.4} did not report the mislit face",
+            classification.max_interior_diff
+        );
+        assert!(scene.guard(&classification).is_empty());
+    }
+
+    #[test]
+    fn nan_normal_region_is_not_hidden_by_the_surface_exclusion() {
+        let mut scene = SyntheticParity::new();
+        for y in 10..14 {
+            for x in 10..14 {
+                let index = y * TEST_WIDTH + x;
+                scene.gpu_normals[index] = Vec4::new(f32::NAN, f32::NAN, f32::NAN, 0.0);
+                scene.gpu_lighting[index] = Vec4::new(1.0, 1.0, 1.0, 1.0);
+            }
+        }
+        let classification = scene.classify();
+        assert_eq!(
+            classification.surface_excluded, 0,
+            "a NaN normal must never be excluded"
+        );
+        assert!(classification.max_interior_diff >= 0.1);
+    }
+
+    #[test]
+    fn coplanar_corner_is_excluded() {
+        let mut scene = SyntheticParity::new();
+        for y in 0..TEST_HEIGHT {
+            for x in 0..TEST_WIDTH {
+                let index = y * TEST_WIDTH + x;
+                scene.software_normals[index] = if x < 16 {
+                    Vec4::new(1.0, 0.0, 0.0, 0.0)
+                } else {
+                    Vec4::new(0.0, 1.0, 0.0, 0.0)
+                };
+            }
+        }
+        // One boundary pixel where the GPU picked the other face of the same
+        // corner; its lighting difference is large.
+        let corner = 16 * TEST_WIDTH + 15;
+        scene.gpu_normals[corner] = Vec4::new(0.0, 1.0, 0.0, 0.0);
+        scene.gpu_lighting[corner] = Vec4::new(1.0, 1.0, 1.0, 1.0);
+        let classification = scene.classify();
+        assert_eq!(
+            classification.surface_excluded, 1,
+            "the coplanar corner is excludable"
+        );
+        assert!(classification.max_interior_diff < 0.1);
+        assert!(scene.guard(&classification).is_empty());
+    }
+
+    #[test]
+    fn stale_position_is_not_excluded() {
+        let mut scene = SyntheticParity::new();
+        let index = 16 * TEST_WIDTH + 16;
+        // The neighbouring software face matches the GPU normal, so only the
+        // position mismatch keeps this pixel out of the exclusion.
+        scene.software_normals[index - 1] = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        scene.gpu_normals[index] = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        scene.gpu_positions[index] = Vec4::new(100.0, 0.0, 0.0, 1.0);
+        scene.gpu_lighting[index] = Vec4::new(1.0, 1.0, 1.0, 1.0);
+        let classification = scene.classify();
+        assert_eq!(
+            classification.surface_excluded, 0,
+            "a position mismatch must not be excluded"
+        );
+    }
+
+    #[test]
+    fn only_candidate_pixels_are_probed() {
+        let mut scene = SyntheticParity::new();
+        // Below the probe floor: stays in the sums, never probed.
+        scene.gpu_lighting[10 * TEST_WIDTH + 10] = Vec4::new(0.505, 0.5, 0.5, 1.0);
+        // Above the probe floor: is probed.
+        scene.gpu_lighting[12 * TEST_WIDTH + 12] = Vec4::new(0.6, 0.6, 0.6, 1.0);
+        let (classification, probes) = scene.classify_with_probe_count();
+        assert_eq!(probes, 1, "only the pixel above the diff floor may be probed");
+        assert_eq!(classification.covered, (TEST_WIDTH - 4) * (TEST_HEIGHT - 4));
+    }
+
+    #[test]
+    fn guard_rejects_an_uncapped_exclusion() {
+        // 200 of 10,000 covered pixels excluded is above the 1% bound.
+        let failures = surface_exclusion_failures("synthetic", 10_000, 200, 9_000, 200, 800);
+        assert!(!failures.is_empty(), "the 1% exclusion bound must trip");
+        assert!(failures.iter().any(|failure| failure.contains("1%")));
+        // A handful of corner texels stays inside the bound.
+        assert!(surface_exclusion_failures("synthetic", 10_000, 50, 9_000, 50, 950).is_empty());
+        // Losing more than 10% of the interior sample must also trip.
+        assert!(
+            !surface_exclusion_failures("synthetic", 10_000, 50, 8_000, 1_000, 950).is_empty()
+        );
+    }
 }
