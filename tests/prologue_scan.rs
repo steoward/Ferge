@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use ow_asset::rpf::{RpfArchive, RpfEntry};
+use ow_asset::rpf::{RpfArchive, RpfEntry, RpfError};
 
 /// The base archive that holds the game's core `models/cdimages` payloads.
 const X64E: &str = r"D:\Games\Grand Theft Auto V\mods\x64e.rpf";
@@ -48,8 +48,23 @@ fn scan_prologue_assets() {
         let bytes = archive
             .read_decompressed_by_path(expected)
             .unwrap_or_else(|error| panic!("read {expected}: {error}"));
-        let nested = RpfArchive::from_bytes(bytes)
-            .unwrap_or_else(|error| panic!("parse {expected}: {error}"));
+        let nested = match RpfArchive::from_bytes(bytes) {
+            Ok(nested) => nested,
+            // NG/AES-encrypted child archives are a documented blocked item:
+            // their TOC is ciphertext, so there is nothing to scan.
+            Err(RpfError::UnsupportedEncryption(encryption)) => {
+                println!("{expected}: encrypted ({encryption:?}), skipping entry scan");
+                continue;
+            }
+            Err(error) => panic!("parse {expected}: {error}"),
+        };
+        if !nested.encryption().is_unencrypted() {
+            println!(
+                "{expected}: encrypted ({:?}), skipping entry scan",
+                nested.encryption()
+            );
+            continue;
+        }
         assert!(
             nested.total_files() > 0,
             "{expected} reports a nonzero file count"

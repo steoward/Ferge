@@ -476,10 +476,14 @@ impl<R: Read + Seek> RpfArchive<R> {
         if !raw_entries.is_empty() {
             // The root of the virtual tree is entry 0 and must be a directory;
             // otherwise every entry below it would be silently unreachable.
+            // When the archive itself is encrypted the TOC is ciphertext, so
+            // the honest diagnosis is the encryption, not a corrupt root.
             if !matches!(raw_entries[0], RpfEntry::Directory(_)) {
-                return Err(RpfError::InvalidTOC(
-                    "root TOC entry is not a directory".into(),
-                ));
+                return Err(if encryption.is_unencrypted() {
+                    RpfError::InvalidTOC("root TOC entry is not a directory".into())
+                } else {
+                    RpfError::UnsupportedEncryption(encryption)
+                });
             }
 
             // A crafted TOC can make a directory's range include itself. The
@@ -2058,6 +2062,25 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, RpfError::InvalidTOC(_)), "{error:?}");
+    }
+
+    #[test]
+    fn test_ciphertext_root_of_an_encrypted_archive_reports_encryption() {
+        let mut bytes = create_synthetic_rpf(&[("a.bin", b"payload", false)]);
+        // An NG archive stores ciphertext TOC entries, so entry 0 carries no
+        // directory marker. The reader must name the real blocker (the
+        // encryption) instead of a misleading "root is not a directory".
+        bytes[20..24].copy_from_slice(&0u32.to_le_bytes()); // root w1
+        bytes[12..16].copy_from_slice(&0x0FEFFFFFu32.to_le_bytes());
+
+        let error = match RpfArchive::from_bytes(bytes) {
+            Ok(_) => panic!("an encrypted archive with a ciphertext root must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, RpfError::UnsupportedEncryption(RpfEncryption::Aes)),
+            "{error:?}"
+        );
     }
 
     #[test]
