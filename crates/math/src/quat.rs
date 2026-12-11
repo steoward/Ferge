@@ -16,9 +16,16 @@ impl Quat {
     pub const IDENTITY: Self = Self::new(0.0, 0.0, 0.0, 1.0);
 
     pub fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
+        let axis = axis.normalize();
+        // A zero axis has no direction to rotate about, so the rotation is the
+        // identity. Returning just the half-angle cosine would produce a
+        // non-unit quaternion and break the rotation invariants of every
+        // consumer (`dot`, `slerp`, multiplication).
+        if axis == Vec3::ZERO {
+            return Self::IDENTITY;
+        }
         let half_angle = angle * 0.5;
         let s = half_angle.sin();
-        let axis = axis.normalize();
         Self::new(axis.x * s, axis.y * s, axis.z * s, half_angle.cos())
     }
 
@@ -119,13 +126,22 @@ impl Quat {
         Self::new(-self.x, -self.y, -self.z, self.w)
     }
 
+    /// Dot product. Accumulated in `f32`, so it overflows to `inf` (or `NaN`)
+    /// for very large quaternions; [`Self::normalize`] them first when scale is
+    /// not under control.
     pub fn dot(&self, other: &Self) -> f32 {
         self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w
     }
 
     pub fn slerp(&self, other: &Self, t: f32) -> Self {
         let mut other = *other;
-        let mut dot = self.dot(&other);
+        // Accumulate the dot product in f64: the f32 sum overflows to inf (or
+        // inf - inf = NaN) for large quaternions, and a NaN would poison
+        // `acos` below and turn the whole interpolation into NaN.
+        let mut dot = (self.x as f64 * other.x as f64
+            + self.y as f64 * other.y as f64
+            + self.z as f64 * other.z as f64
+            + self.w as f64 * other.w as f64) as f32;
 
         // Take the short arc: if the quaternions point in opposite hemispheres
         // the direct path is the long way round.
@@ -160,6 +176,10 @@ impl Quat {
         (*self * s0 + other * s1).normalize()
     }
 
+    /// Rotation matrix for this quaternion.
+    ///
+    /// Expects a unit quaternion; a scaled quaternion produces a scaled
+    /// (non-rotation) matrix.
     pub fn to_mat3(&self) -> [f32; 9] {
         let x2 = self.x * self.x;
         let y2 = self.y * self.y;
@@ -268,6 +288,21 @@ mod tests {
     }
 
     #[test]
+    fn from_axis_angle_with_zero_axis_is_identity() {
+        // Regression: a zero axis used to return `(0, 0, 0, cos(angle/2))`, a
+        // non-unit quaternion that broke `dot`/`slerp`/multiplication.
+        let q = Quat::from_axis_angle(Vec3::ZERO, 1.0);
+        assert_eq!(q, Quat::IDENTITY);
+        assert!((q.length() - 1.0).abs() < 1e-6);
+        assert_close(q.rotate_vector(Vec3::new(1.0, 2.0, 3.0)), Vec3::new(1.0, 2.0, 3.0));
+
+        // A non-unit but nonzero axis is still a valid direction.
+        let q = Quat::from_axis_angle(Vec3::UP * 1e30, std::f32::consts::FRAC_PI_2);
+        assert!((q.length() - 1.0).abs() < 1e-6);
+        assert_close(q.rotate_vector(Vec3::FORWARD), Vec3::RIGHT);
+    }
+
+    #[test]
     fn rotate_vector_matches_rotation_matrix() {
         let q = Quat::from_euler(0.3, -0.6, 1.2);
         let v = Vec3::new(0.4, -1.3, 2.1);
@@ -327,6 +362,30 @@ mod tests {
         let mid = start.slerp(&end, 0.5);
         let expected = Quat::from_axis_angle(Vec3::UP, 0.4);
         assert!((mid.dot(&expected).abs() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn slerp_survives_an_overflowing_dot_product() {
+        // Regression: the f32 dot product of these quaternions is
+        // `inf - inf = NaN`, which used to make `acos` and the whole result
+        // NaN. The two rotations are orthogonal quarter turns about
+        // (x, y) and (x, -y); their midpoint is a half turn about x.
+        let a = Quat::new(1e20, 1e20, 0.0, 0.0);
+        let b = Quat::new(1e20, -1e20, 0.0, 0.0);
+        assert!(a.dot(&b).is_nan(), "precondition: the f32 dot overflows");
+        let mid = a.slerp(&b, 0.5);
+        assert!(
+            mid.x.is_finite() && mid.y.is_finite() && mid.z.is_finite() && mid.w.is_finite(),
+            "slerp returned a non-finite quaternion: {mid:?}"
+        );
+        assert!((mid.length() - 1.0).abs() < 1e-5);
+        assert!((mid.x.abs() - 1.0).abs() < 1e-5, "expected a half turn about x, got {mid:?}");
+        assert!(mid.y.abs() < 1e-5 && mid.z.abs() < 1e-5 && mid.w.abs() < 1e-5);
+
+        // Exactly opposite huge quaternions still interpolate to a unit quat.
+        let opposite = a * -1.0;
+        let mid = a.slerp(&opposite, 0.5);
+        assert!((mid.length() - 1.0).abs() < 1e-5, "got {mid:?}");
     }
 
     #[test]

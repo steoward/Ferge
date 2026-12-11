@@ -74,9 +74,26 @@ impl Mat4 {
         Self { m }
     }
 
+    /// Builds a view matrix looking from `eye` at `target`.
+    ///
+    /// Degenerate inputs stay usable: a zero view direction falls back to
+    /// [`Vec3::FORWARD`], an `up` parallel to it picks another axis, and a
+    /// translation entry that overflows `f32` saturates instead of becoming
+    /// infinite (an infinite entry would leave the matrix uninvertible).
     pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Self {
-        let f = (target - eye).normalize();
-        let s = up.cross(f).normalize();
+        let mut f = (target - eye).normalize();
+        // Looking from a point at itself has no direction; any forward will do.
+        if f == Vec3::ZERO {
+            f = Vec3::FORWARD;
+        }
+        let mut s = up.cross(f).normalize();
+        // An `up` parallel to the view direction (looking straight up or down)
+        // leaves no side vector. Choose a different up instead of silently
+        // returning a zero rotation block.
+        if s == Vec3::ZERO {
+            let alternative = if f.x.abs() < 0.9 { Vec3::RIGHT } else { Vec3::UP };
+            s = alternative.cross(f).normalize();
+        }
         let u = f.cross(s);
 
         let mut m = [0.0f32; 16];
@@ -89,9 +106,25 @@ impl Mat4 {
         m[2] = -f.x;
         m[6] = -f.y;
         m[10] = -f.z;
-        m[12] = -s.dot(&eye);
-        m[13] = -u.dot(&eye);
-        m[14] = f.dot(&eye);
+        // The translation is `-eye` expressed in the view basis. Its f32 dot
+        // products can overflow for extreme (but finite) eye positions;
+        // recompute those in f64 and saturate so a finite input never yields a
+        // non-finite matrix.
+        let translation = |direction: Vec3, negate: bool| {
+            let mut value = direction.dot(&eye);
+            if !value.is_finite() {
+                let exact = direction.x as f64 * eye.x as f64
+                    + direction.y as f64 * eye.y as f64
+                    + direction.z as f64 * eye.z as f64;
+                if exact.is_finite() {
+                    value = exact.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
+                }
+            }
+            if negate { -value } else { value }
+        };
+        m[12] = translation(s, true);
+        m[13] = translation(u, true);
+        m[14] = translation(f, false);
         m[15] = 1.0;
         Self { m }
     }
@@ -219,7 +252,13 @@ impl Mat4 {
                 return Some(certified);
             }
         }
-        None
+
+        // Last resort: elimination can lose a pivot entirely on matrices that
+        // are ill-conditioned in f64 yet still have a certified f32 inverse
+        // (dense matrices whose entries span dozens of decades). The adjugate
+        // never eliminates, so it survives where pivoting cancels; the result
+        // is still certified (and Newton-refined) before being returned.
+        cofactor_inverse(&original).and_then(|candidate| refine_and_certify(&original, candidate))
     }
 
     pub fn transpose(&self) -> Self {
@@ -367,6 +406,50 @@ fn gauss_jordan(matrix: &[[f64; 4]; 4], pivot_epsilon: f64) -> Option<[[f64; 4];
     Some(inverse)
 }
 
+/// Cofactor (adjugate) inverse in f64, `adj(A) / det(A)`.
+///
+/// Unlike elimination this never divides by a pivot, so it still produces a
+/// candidate for matrices whose equilibrated form cancels to a zero pivot.
+/// It is inaccurate for very ill-conditioned input, which is fine: callers
+/// certify the result before returning it. Returns `None` when the
+/// determinant is zero or non-finite.
+fn cofactor_inverse(matrix: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    fn det3(m: [[f64; 3]; 3]) -> f64 {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+
+    let mut cofactors = [[0.0f64; 4]; 4];
+    for (row, values) in cofactors.iter_mut().enumerate() {
+        for (col, value) in values.iter_mut().enumerate() {
+            let mut minor = [[0.0f64; 3]; 3];
+            for (i, r) in (0..4).filter(|&r| r != row).enumerate() {
+                for (j, c) in (0..4).filter(|&c| c != col).enumerate() {
+                    minor[i][j] = matrix[r][c];
+                }
+            }
+            let sign = if (row + col) % 2 == 0 { 1.0 } else { -1.0 };
+            *value = sign * det3(minor);
+        }
+    }
+
+    // Laplace expansion along the first row.
+    let determinant: f64 = (0..4).map(|col| matrix[0][col] * cofactors[0][col]).sum();
+    if determinant == 0.0 || !determinant.is_finite() {
+        return None;
+    }
+
+    let mut inverse = [[0.0f64; 4]; 4];
+    for (row, values) in inverse.iter_mut().enumerate() {
+        for (col, value) in values.iter_mut().enumerate() {
+            // adj(A) = cof(A)ᵀ
+            *value = cofactors[col][row] / determinant;
+        }
+    }
+    Some(inverse)
+}
+
 /// Undoes the equilibration: `A⁻¹ = C⁻¹ · Aeq⁻¹ · R⁻¹`.
 fn unscale(
     inverse: &[[f64; 4]; 4],
@@ -505,6 +588,54 @@ mod tests {
             .wrapping_add(1442695040888963407);
         let unit = ((*state >> 40) as f32) / ((1u64 << 24) as f32);
         unit * 3.0 - 1.5
+    }
+
+    #[test]
+    fn look_at_degenerate_inputs_still_produce_an_orthonormal_basis() {
+        // Regression: an `up` parallel to the view direction (looking straight
+        // down) used to zero the whole rotation block, as did eye == target.
+        for (eye, target) in [
+            (Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO),
+            (Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 3.0)),
+        ] {
+            let view = Mat4::look_at(eye, target, Vec3::UP);
+            let origin = view.transform_point(eye);
+            assert!(
+                origin.length() < 1e-5,
+                "eye {eye:?} target {target:?} does not map to the origin: {origin:?}"
+            );
+
+            let rows = [
+                Vec3::new(view.m[0], view.m[4], view.m[8]),
+                Vec3::new(view.m[1], view.m[5], view.m[9]),
+                Vec3::new(view.m[2], view.m[6], view.m[10]),
+            ];
+            for row in rows {
+                assert!((row.length() - 1.0).abs() < 1e-5, "row {row:?} is not unit");
+            }
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    assert!(rows[i].dot(&rows[j]).abs() < 1e-5, "rows {i}/{j} not orthogonal");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn look_at_extreme_translation_stays_finite_and_invertible() {
+        // Regression: an eye at f32::MAX overflowed the translation dot
+        // product to -inf, leaving the view matrix with no inverse at all.
+        let view = Mat4::look_at(Vec3::splat(f32::MAX), Vec3::ZERO, Vec3::UP);
+        assert!(
+            view.m.iter().all(|value| value.is_finite()),
+            "extreme eye produced a non-finite view matrix: {:?}",
+            view.m
+        );
+        assert!(view.inverse().is_some(), "the view matrix must stay invertible");
+
+        // Non-finite input still propagates (garbage in, garbage out).
+        let infinite = Mat4::look_at(Vec3::splat(f32::INFINITY), Vec3::ZERO, Vec3::UP);
+        assert!(infinite.m.iter().any(|value| !value.is_finite()));
     }
 
     #[test]
@@ -767,6 +898,41 @@ mod tests {
         assert!(certify(&original, &perturbed).is_none());
         let certified = refine_and_certify(&original, perturbed).expect("refinement should fix it");
         assert!((certified.m[10] - 1.0 / 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn inverse_rescues_matrices_whose_elimination_pivot_cancels() {
+        // Regression: entries spanning dozens of decades make the f64
+        // elimination lose a pivot entirely, yet a certified f32 inverse
+        // exists (independent f64 cofactor reference, backward error ~2.6e-8).
+        // The adjugate fallback must recover it.
+        let matrix = Mat4 {
+            m: [
+                -3.6544656e-10, 4.1712327e31, 1.7270637e-22, -1.0551231e-30,
+                -3.6117246e19, -2.7609828e-24, 8.5877394e30, -4.4216034e27,
+                -1.2585904e28, 3.857142e-30, 2.9863578e-9, 3.5970212e-31,
+                -2.7995518e-17, -2.7720247e27, -1.0777084e-33, -3.7114434e-33,
+            ],
+        };
+        let inverse = matrix
+            .inverse()
+            .expect("a certified f32 inverse exists for this matrix");
+        let error = componentwise_backward_error(matrix, inverse);
+        assert!(error < 1e-4, "backward error {error:e}");
+    }
+
+    #[test]
+    fn inverse_rejects_scaled_duplicate_rows() {
+        // Guards the adjugate fallback: a zero determinant must stay a
+        // rejection at every scale, including where the cofactor expansion
+        // could round to a tiny nonzero determinant.
+        for scale in [1e-20f32, 1.0, 1e20] {
+            let mut matrix = diagonal([scale; 4]);
+            for col in 0..4 {
+                matrix.m[col * 4 + 1] = matrix.m[col * 4];
+            }
+            assert_eq!(matrix.inverse(), None, "scale {scale}");
+        }
     }
 
     #[test]
