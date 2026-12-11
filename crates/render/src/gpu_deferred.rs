@@ -14,9 +14,9 @@
 //! expose are declared locally so the pipeline stays self-contained.
 //!
 //! The pipeline draws from client-side vertex arrays through attribute 0-8,
-//! so it needs a compatibility profile (or a pre-3.2 context). It owns one
-//! vertex array object for that layout and puts the caller's back after every
-//! frame.
+//! so it needs a compatibility profile (or a pre-3.2 context) and the default
+//! vertex array object: binding a named VAO makes attribute setup fail with
+//! `GL_INVALID_OPERATION` on drivers that enforce the core-profile rule.
 //!
 //! Particle instancing stays in the software path ([`crate::particles`]): it
 //! emits CPU-side instance quads, and this module has no particle vertex
@@ -118,7 +118,6 @@ const GL_READ_BUFFER: u32 = 0x0C02;
 const GL_DEPTH_BITS: u32 = 0x0D56;
 const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
 const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
-const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 
 const GEOMETRY_VERTEX: &str = r#"#version 130
 in vec3 in_position;
@@ -1497,8 +1496,6 @@ pub struct GpuDeferred {
     ldr: u32,
     /// RGBA32F bone palette: 4 texels per bone (mat4 columns), one row per bone.
     bone_texture: u32,
-    /// Vertex array object holding the client-array attribute layout.
-    vertex_array: u32,
     geometry: GlProgram,
     shadow_program: GlProgram,
     lighting_program: GlProgram,
@@ -1621,11 +1618,6 @@ impl GpuDeferred {
 
         unsafe {
             let mut resources = GlResources::new();
-            // The attribute layout is client-array based, but drivers may
-            // insist on a non-zero VAO even in compatibility profiles.
-            let mut vertex_array = 0u32;
-            gl::glGenVertexArrays(1, &mut vertex_array);
-            resources.vertex_array(vertex_array);
             let bone_texture = create_bone_texture();
             resources.texture(bone_texture);
             let mut framebuffer = 0u32;
@@ -1845,7 +1837,6 @@ impl GpuDeferred {
                 ldr_framebuffer,
                 ldr,
                 bone_texture,
-                vertex_array,
                 geometry,
                 shadow_program,
                 lighting_program,
@@ -2074,23 +2065,18 @@ impl GpuDeferred {
         }
         stage("light-volume");
         unsafe {
-            // Culling is disabled for the shadow and geometry passes and the
-            // VAO is swapped for this pipeline's own; capture the caller's
-            // state and put it back on every exit path, including a panic
-            // (qa-render-final F12).
+            // Culling is disabled for the shadow and geometry passes; capture
+            // the caller's state and put it back on every exit path, including
+            // a panic (qa-render-final F12).
             let mut cull_enabled = 0;
-            let mut previous_array = 0;
             // Boolean GL state variables are returned as 1/0 by glGetIntegerv.
             gl::glGetIntegerv(gl::GL_CULL_FACE, &mut cull_enabled);
-            gl::glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &mut previous_array);
-            gl::glBindVertexArray(self.vertex_array);
             let _draw_state = RestoreGuard::new(move || {
                 if cull_enabled != 0 {
                     gl::glEnable(gl::GL_CULL_FACE);
                 } else {
                     gl::glDisable(gl::GL_CULL_FACE);
                 }
-                gl::glBindVertexArray(previous_array as u32);
             });
 
             // -- Directional shadow map(s) --
@@ -3365,7 +3351,6 @@ pub fn ao_tap_contribution(
 struct GlResources {
     textures: Vec<u32>,
     framebuffers: Vec<u32>,
-    vertex_arrays: Vec<u32>,
 }
 
 impl GlResources {
@@ -3373,20 +3358,12 @@ impl GlResources {
         Self {
             textures: Vec::new(),
             framebuffers: Vec::new(),
-            vertex_arrays: Vec::new(),
         }
     }
 
     fn texture(&mut self, texture: u32) -> u32 {
         self.textures.push(texture);
         texture
-    }
-
-    fn vertex_array(&mut self, array: u32) -> u32 {
-        if array != 0 {
-            self.vertex_arrays.push(array);
-        }
-        array
     }
 
     fn framebuffer(&mut self, framebuffer: u32) -> u32 {
@@ -3397,14 +3374,12 @@ impl GlResources {
     fn disarm(&mut self) {
         self.textures.clear();
         self.framebuffers.clear();
-        self.vertex_arrays.clear();
     }
 }
 
 impl Drop for GlResources {
     fn drop(&mut self) {
-        if self.textures.is_empty() && self.framebuffers.is_empty() && self.vertex_arrays.is_empty()
-        {
+        if self.textures.is_empty() && self.framebuffers.is_empty() {
             return;
         }
         unsafe {
@@ -3415,9 +3390,6 @@ impl Drop for GlResources {
             }
             for texture in &self.textures {
                 gl::glDeleteTextures(1, texture);
-            }
-            for array in &self.vertex_arrays {
-                gl::glDeleteVertexArrays(1, array);
             }
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
@@ -4861,20 +4833,6 @@ mod tests {
         assert!(can_blit_depth(24));
     }
 
-    #[test]
-    fn only_a_real_vertex_array_is_owned() {
-        // A driver without glGenVertexArrays leaves the id at 0; that must not
-        // be registered for deletion (and deleting 0 is meaningless).
-        let mut resources = GlResources::new();
-        assert_eq!(resources.vertex_array(0), 0);
-        assert!(resources.vertex_arrays.is_empty());
-        assert_eq!(resources.vertex_array(9), 9);
-        assert_eq!(resources.vertex_arrays, vec![9]);
-        // Disarm before drop: the test has no GL context to delete in.
-        resources.disarm();
-        assert!(resources.vertex_arrays.is_empty());
-    }
-
     /// The GPU cascade upload and the software cascade fit consume the same
     /// configuration, so for identical settings every cascade matrix and split
     /// must agree. The benchmark parity harness only covers the single-map
@@ -5007,9 +4965,6 @@ impl Drop for GpuDeferred {
                 self.ldr_framebuffer,
             ] {
                 gl::glDeleteFramebuffers(1, &framebuffer);
-            }
-            if self.vertex_array != 0 {
-                gl::glDeleteVertexArrays(1, &self.vertex_array);
             }
             // The cascade array is allocated lazily, so it may be absent.
             let cascades = self.cascade_targets.replace(CascadeTargets::default());
