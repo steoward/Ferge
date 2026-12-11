@@ -32,7 +32,7 @@ All Subject B figures were measured from the Rust source code.
 | Memory blocks / segments | **13** (including dual `.text` regions) | heap + stack (Rust memory safety) |
 | External library deps | **33 DLLs, 445 symbols** | RustCrypto + utility crates: `parking_lot`, `miniz_oxide`, `crossbeam`, `winapi` (Windows), `chacha20poly1305`, `getrandom`, `hkdf`, `sha2`, `x25519-dalek` (+ std; internal `ow-*` crates are path deps, not external) |
 | Test coverage | proprietary internal QA | Run `cargo test --workspace` for the current suite (canonical count in README) |
-| Memory safety | raw C++ pointers, manual heaps | safe Rust (generational handles, zero unsafe API) |
+| Memory safety | raw C++ pointers, manual heaps | Rust (generational handles); unsafe FFI/GL bindings are marked `unsafe` (e.g. `crates/platform/src/library.rs:69`) |
 
 ---
 
@@ -95,7 +95,7 @@ Both engines decompose into equivalent logical layers, but diverge fundamentally
 
 ### 3.7 Audio Mixing & Spatialisation
 - **Subject A**: RAGE ships a full audio engine with 3D emitters, distance attenuation, occlusion, reverb zones, streaming radio and per-category buses.
-- **Subject B (`ow-audio` + `prologue::audio`)**: A software mixer pulls registered sounds into interleaved stereo buffers. Voices resample with linear interpolation, loop or stop at their end, and support per-voice volume, pitch, pause/resume and position. Positional voices use inverse-distance rolloff faded to silence at a configurable maximum and constant-power panning from the listener's right vector. `wav` decodes PCM 8/16/24/32 and IEEE float32/64, and the Prologue streams mixed buffers to `winmm` `waveOut`, replacing the previous single-channel `PlaySoundW`. Occlusion (per-voice effect), reverb zones and voice stealing are implemented (`crates/audio/src/lib.rs:15-19` exports the master bus, occlusion and reverb-zone types), as is a master bus with 3-band EQ, compressor and limiter; the Prologue synthesizes a looping radio bed and plays it through the mixer (`prologue/src/audio.rs:249,940-949`) rather than streaming external radio assets.
+- **Subject B (`ow-audio` + `prologue::audio`)**: A software mixer pulls registered sounds into interleaved stereo buffers. Voices resample with linear interpolation, loop or stop at their end, and support per-voice volume, pitch, pause/resume and position. Positional voices use inverse-distance rolloff faded to silence at a configurable maximum and constant-power panning from the listener's right vector. `wav` decodes PCM 8/16/24/32 and IEEE float32/64, and the Prologue streams mixed buffers to `winmm` `waveOut`, replacing the previous single-channel `PlaySoundW`. Occlusion (per-voice effect), reverb zones and voice stealing are implemented (`crates/audio/src/lib.rs:15-19` exports the master bus, occlusion and reverb-zone types), as is a master bus with 3-band EQ, compressor and limiter; the Prologue synthesizes a looping radio bed and plays it through the mixer (`prologue/src/audio.rs:281-307,988-1009`) rather than streaming external radio assets.
 
 ### 3.8 Navigation & Pathfinding
 - **Subject A**: Navigation meshes baked per region drive pedestrians, police and traffic, with area costs and corridor queries.
@@ -132,6 +132,6 @@ Run `cargo test --workspace` for the current suite. The canonical count (with it
 ## 5. Clean-Room Legal Compliance
 
 1. **Independent Implementation**: All code was written from scratch in Rust.
-2. **No Proprietary Assets**: No proprietary code or asset data (textures, models, sound files, or decompiled C++ tokens) exist in the codebase; publicly derivable format facts and identifiers are documented in `docs/RAGE_FORMAT_NOTES.md`.
-3. **Architectural Observation Only**: Binary inspection via REA and Ghidra was strictly confined to non-copyrightable physical and architectural facts (section sizes, DLL dependencies, entry point structure, and observable real-time simulation paradigms).
+2. **No Proprietary Assets**: No proprietary code or asset data (textures, models, sound files, or decompiled code) exist in the codebase; publicly derivable format facts and identifiers are documented in `docs/RAGE_FORMAT_NOTES.md`.
+3. **Architectural Observation Only**: Binary inspection via REA and Ghidra was strictly confined to non-copyrightable physical and architectural facts (section sizes, DLL dependencies, entry point structure, and observable real-time simulation paradigms) and publicly derivable format facts and identifiers documented in `docs/RAGE_FORMAT_NOTES.md` (for example resource layouts and bone-name families); no proprietary code or asset data were copied.
 4. **Clean Boundaries**: The engine compiles to a standalone, modern multi-crate Rust workspace with no link dependencies on proprietary game libraries.
