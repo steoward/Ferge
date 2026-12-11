@@ -151,7 +151,9 @@ impl Default for TrustPolicy {
 /// `[net] known_host.<server>`. [`Self::from_persisted`] is strict: a corrupt
 /// pin is an error, never a silent fall back to first-use trust.
 ///
-/// A mismatch is always an error and never overwrites the stored key.
+/// A mismatch is always an error and never overwrites the stored key. First
+/// use is decided atomically ([`Self::check_and_store`]), so concurrent
+/// sessions cannot both pin different keys.
 #[derive(Clone, Default)]
 pub struct TofuStore {
     trusted: Arc<Mutex<Option<[u8; 32]>>>,
@@ -212,10 +214,37 @@ impl TofuStore {
     }
 
     /// Stores `key` if the store is empty. Never overwrites.
+    ///
+    /// This is not an atomic first-use decision: two concurrent sessions can
+    /// both observe an empty store and only one of them stores. Prefer
+    /// [`Self::check_and_store`], which reports the loser instead of silently
+    /// no-op'ing.
     pub fn store(&mut self, key: [u8; 32]) {
         let mut pin = self.pin();
         if pin.is_none() {
             *pin = Some(key);
+        }
+    }
+
+    /// Atomically checks `key` and pins it on first use.
+    ///
+    /// The check and the store happen under one lock, so at most one key can
+    /// ever be pinned:
+    ///
+    /// - `Ok(true)`: the store was empty and this call pinned `key`.
+    /// - `Ok(false)`: `key` is already the pinned key.
+    /// - `Err(HandshakeError::PinnedKeyMismatch)`: another key is pinned, or a
+    ///   concurrent first-use session pinned one first. The caller must abort
+    ///   the handshake instead of continuing with its own key.
+    pub fn check_and_store(&self, key: [u8; 32]) -> Result<bool, HandshakeError> {
+        let mut pin = self.pin();
+        match *pin {
+            Some(existing) if existing != key => Err(HandshakeError::PinnedKeyMismatch),
+            Some(_) => Ok(false),
+            None => {
+                *pin = Some(key);
+                Ok(true)
+            }
         }
     }
 
@@ -584,5 +613,72 @@ mod tests {
             "a clone must not diverge from the caller's store"
         );
         assert_eq!(caller, in_session);
+    }
+
+    #[test]
+    fn losing_a_first_use_race_is_an_error_not_a_silent_no_op() {
+        let store = TofuStore::new();
+        let mut first = IDENTITY;
+        first[0] = 1;
+        let mut second = IDENTITY;
+        second[0] = 2;
+
+        // Both sessions observe the empty store before either stores: the
+        // exact interleaving that made the old check()+store() pair unsafe.
+        assert_eq!(store.check(&first), Ok(true));
+        assert_eq!(store.check(&second), Ok(true));
+
+        // The second wins...
+        assert_eq!(store.check_and_store(second), Ok(true));
+        // ...and the first is told it lost instead of silently no-op'ing.
+        assert_eq!(
+            store.check_and_store(first),
+            Err(HandshakeError::PinnedKeyMismatch)
+        );
+        assert_eq!(store.trusted(), Some(second));
+
+        // The winner keeps working; nothing was overwritten.
+        assert_eq!(store.check_and_store(second), Ok(false));
+        assert_eq!(store.trusted(), Some(second));
+    }
+
+    #[test]
+    fn concurrent_first_use_pins_exactly_one_key() {
+        use std::sync::Barrier;
+
+        for round in 0..64 {
+            let store = TofuStore::new();
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2u8)
+                .map(|i| {
+                    let store = store.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let mut key = [0u8; 32];
+                        key[0] = i + 1;
+                        barrier.wait();
+                        (key, store.check_and_store(key))
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+
+            let mut winners = 0;
+            let mut losers = 0;
+            for (_, result) in &results {
+                match result {
+                    Ok(true) => winners += 1,
+                    Ok(false) => panic!("round {round}: a first-use race reported an existing pin"),
+                    Err(HandshakeError::PinnedKeyMismatch) => losers += 1,
+                    Err(other) => panic!("round {round}: unexpected {other:?}"),
+                }
+            }
+            assert_eq!((winners, losers), (1, 1), "round {round}: {results:?}");
+            let winner = results
+                .iter()
+                .find_map(|(key, result)| matches!(result, Ok(true)).then_some(*key))
+                .unwrap();
+            assert_eq!(store.trusted(), Some(winner));
+        }
     }
 }

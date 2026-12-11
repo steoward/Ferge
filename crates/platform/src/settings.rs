@@ -278,9 +278,17 @@ impl EngineSettings {
         }
 
         out.push_str("\n[net]\n");
-        // Pins stay opaque here; the networking layer validates the text.
+        // Pin text is opaque and may contain characters the INI cannot carry
+        // verbatim (comment markers, control characters, very long values):
+        // encode it losslessly instead of dropping it, so the networking layer
+        // always gets a chance to reject a corrupt pin (fail closed).
         for (host, pin) in clean_known_hosts(self.net.known_hosts.clone()) {
-            let _ = writeln!(out, "known_host.{host}={pin}");
+            let _ = writeln!(
+                out,
+                "known_host.{}={}",
+                encode_ini_text(&host),
+                encode_ini_text(&pin)
+            );
         }
         out
     }
@@ -297,14 +305,30 @@ impl EngineSettings {
         let mut section = String::new();
 
         for raw_line in text.lines() {
-            let line = raw_line.split([';', '#']).next().unwrap_or("").trim();
-            let line = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
+            let raw = raw_line.trim();
+            let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
+            let line = raw.split([';', '#']).next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 section = name.trim().to_ascii_lowercase();
                 continue;
+            }
+            // Known-host pins are opaque: take the value verbatim so a pin
+            // that starts with (or contains) ';'/'#' is not eaten as a
+            // comment and turned into "no pin" (first-use trust).
+            if section == "net" {
+                if let Some(rest) = raw.strip_prefix("known_host.") {
+                    if let Some((host, value)) = rest.split_once('=') {
+                        let host = decode_ini_text(host.trim()).trim().to_ascii_lowercase();
+                        let pin = decode_ini_text(value.trim()).trim().to_string();
+                        if !host.is_empty() && !pin.is_empty() {
+                            settings.net.known_hosts.insert(host, pin);
+                        }
+                    }
+                    continue;
+                }
             }
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -410,18 +434,6 @@ impl EngineSettings {
                             .insert(action.to_string(), value.to_string());
                     }
                 }
-                ("net", key) if key.starts_with("known_host.") => {
-                    let host = key["known_host.".len()..].trim();
-                    if !host.is_empty() && !value.is_empty() {
-                        // Opaque pin text: malformed values are kept so the
-                        // networking layer can fail closed on them instead of
-                        // silently trusting the host on first use.
-                        settings
-                            .net
-                            .known_hosts
-                            .insert(host.to_string(), value.to_string());
-                    }
-                }
                 _ => {}
             }
         }
@@ -440,7 +452,7 @@ const MAX_BINDING_NAME_LEN: usize = 64;
 /// Longest accepted server name or pin text in `[net]`.
 const MAX_KNOWN_HOST_LEN: usize = 255;
 
-/// Whether `text` can be written as an INI key/value without corrupting the
+/// Whether `text` can be written as an INI key token without corrupting the
 /// file or the parser.
 fn valid_ini_token(text: &str, max_len: usize) -> bool {
     !text.is_empty()
@@ -450,13 +462,56 @@ fn valid_ini_token(text: &str, max_len: usize) -> bool {
             .any(|c| c.is_control() || matches!(c, '=' | ';' | '#' | '[' | ']'))
 }
 
-/// Whether `text` can be written as an INI *value*. Values may contain `=`
-/// and brackets (only `;`/`#` start a comment and control characters break
-/// lines), so opaque pin text is preserved as far as the format allows.
-fn valid_ini_value(text: &str, max_len: usize) -> bool {
-    !text.is_empty()
-        && text.len() <= max_len
-        && !text.chars().any(|c| c.is_control() || matches!(c, ';' | '#'))
+/// Prefix marking escaped `[net]` text.
+const HEX_TEXT_PREFIX: &str = "hex:";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push((high * 16 + low) as u8);
+    }
+    Some(out)
+}
+
+/// Encodes one opaque `[net]` token so any text round-trips through the INI.
+///
+/// Readable tokens stay verbatim; anything the INI cannot carry safely
+/// (comment markers, control characters, oversized or already-prefixed text)
+/// becomes `hex:<utf8 bytes>`. Decoding never invents trust: malformed text is
+/// handed to the networking layer, which rejects it.
+fn encode_ini_text(text: &str) -> String {
+    if valid_ini_token(text, MAX_KNOWN_HOST_LEN) && !text.starts_with(HEX_TEXT_PREFIX) {
+        text.to_string()
+    } else {
+        format!("{HEX_TEXT_PREFIX}{}", hex_encode(text.as_bytes()))
+    }
+}
+
+/// Reverses [`encode_ini_text`]; unparseable text is kept verbatim.
+fn decode_ini_text(text: &str) -> String {
+    if let Some(encoded) = text.strip_prefix(HEX_TEXT_PREFIX) {
+        if let Some(bytes) = hex_decode(encoded) {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                return decoded;
+            }
+        }
+    }
+    text.to_string()
 }
 
 /// Normalizes binding override names and drops entries that would corrupt
@@ -475,19 +530,19 @@ fn clean_bindings(bindings: BTreeMap<String, String>) -> BTreeMap<String, String
         .collect()
 }
 
-/// Normalizes known-host entries and drops only those that cannot be written
-/// safely. Pin text itself is not validated here: a malformed pin must reach
-/// the networking layer, which rejects it, rather than disappearing and
-/// silently re-enabling first-use trust.
+/// Normalizes known-host entries without ever discarding pin text.
+///
+/// A pin the networking layer would reject must still reach it: dropping it
+/// here would silently turn the next connection into first-use trust. The INI
+/// boundary escapes anything unrepresentable (see [`encode_ini_text`]); only
+/// an absent pin (empty text) or an empty host is dropped.
 fn clean_known_hosts(known_hosts: BTreeMap<String, String>) -> BTreeMap<String, String> {
     known_hosts
         .into_iter()
         .filter_map(|(host, pin)| {
             let host = host.trim().to_ascii_lowercase();
             let pin = pin.trim().to_string();
-            (valid_ini_token(&host, MAX_KNOWN_HOST_LEN)
-                && valid_ini_value(&pin, MAX_KNOWN_HOST_LEN))
-            .then_some((host, pin))
+            (!host.is_empty() && !pin.is_empty()).then_some((host, pin))
         })
         .collect()
 }
@@ -936,7 +991,7 @@ known_host.=emptyhost
     }
 
     #[test]
-    fn known_host_entries_that_would_corrupt_the_ini_are_dropped_directly() {
+    fn known_host_entries_are_never_dropped_by_sanitization() {
         let mut settings = EngineSettings::default();
         settings
             .net
@@ -952,7 +1007,56 @@ known_host.=emptyhost
             .insert(" ok ".to_string(), " cc ".to_string());
 
         let clean = settings.sanitized();
-        assert_eq!(clean.net.known_hosts.len(), 1, "{:?}", clean.net.known_hosts);
-        assert_eq!(clean.net.known_hosts.get("ok"), Some(&"cc".to_string()));
+        assert_eq!(clean.net.known_hosts.len(), 3, "{:?}", clean.net.known_hosts);
+        assert_eq!(clean.net.known_host(" ok "), Some("cc"));
+        assert_eq!(clean.net.known_host("host[evil]"), Some("aa"));
+        assert_eq!(clean.net.known_host("host"), Some("bb\n[evil]"));
+
+        // Even the unrepresentable host/control-character pin survives the
+        // INI boundary, so the net layer can still reject it.
+        assert_eq!(EngineSettings::from_ini(&clean.to_ini()), clean);
+    }
+
+    #[test]
+    fn corrupt_pin_classes_are_preserved_for_the_net_layer() {
+        // Every class the QA review named: oversized, leading comment marker,
+        // control characters. Plus a pin that looks like our escape prefix and
+        // an embedded newline.
+        let cases = [
+            ("long", "a".repeat(300)),
+            ("semicolon", ";not-a-pin".to_string()),
+            ("hash", "#not-a-pin".to_string()),
+            ("control", "aa\u{1}bb\tcc".to_string()),
+            ("newline", "aa\nbb".to_string()),
+            ("marker", "hex:00".to_string()),
+        ];
+        let mut settings = EngineSettings::default();
+        for (host, pin) in &cases {
+            settings.net.set_known_host(host, pin);
+        }
+
+        let parsed = EngineSettings::from_ini(&settings.to_ini());
+        for (host, pin) in &cases {
+            assert_eq!(
+                parsed.net.known_host(host),
+                Some(pin.as_str()),
+                "{host} must not silently become first-use trust"
+            );
+        }
+        assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn hand_written_pin_lines_keep_comment_markers() {
+        let text = "\
+[net]
+known_host.semi=;abc
+known_host.hash=#def
+known_host.spaced = value ; still pin text
+";
+        let settings = EngineSettings::from_ini(text);
+        assert_eq!(settings.net.known_host("semi"), Some(";abc"));
+        assert_eq!(settings.net.known_host("hash"), Some("#def"));
+        assert_eq!(settings.net.known_host("spaced"), Some("value ; still pin text"));
     }
 }

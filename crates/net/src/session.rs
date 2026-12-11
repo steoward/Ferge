@@ -681,6 +681,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     return self.fail(HandshakeError::IdentityRequired, true);
                 };
                 // The pin/store decides first; a mismatch never falls back.
+                // The first-use decision is re-checked atomically after the
+                // signature verifies (see below).
                 let trust_decision = match trust {
                     TrustPolicy::Pinned(pin) => {
                         if *pin != identity_pk {
@@ -692,10 +694,9 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     TrustPolicy::Tofu(store) => store.check(&identity_pk),
                     TrustPolicy::Ephemeral => Ok(false),
                 };
-                let store_after_verify = match trust_decision {
-                    Ok(store) => store,
-                    Err(error) => return self.fail(error, true),
-                };
+                if let Err(error) = trust_decision {
+                    return self.fail(error, true);
+                }
                 let Some(verifier) = self.identity.clone() else {
                     return self.fail(HandshakeError::IdentityRequired, true);
                 };
@@ -723,10 +724,15 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     return self.fail(HandshakeError::InvalidPeerPublicKey, true);
                 }
                 self.session_id = derived_session_id;
-                if store_after_verify {
-                    if let Some(TrustPolicy::Tofu(store)) = self.trust.as_mut() {
-                        store.store(identity_pk);
-                    }
+                // Atomic compare-and-set after verification: a concurrent
+                // first-use session may have pinned another (also verified)
+                // key since our early check. The loser must fail loudly.
+                let pin_result = match self.trust.as_ref() {
+                    Some(TrustPolicy::Tofu(store)) => Some(store.check_and_store(identity_pk)),
+                    _ => None,
+                };
+                if let Some(Err(error)) = pin_result {
+                    return self.fail(error, true);
                 }
                 self.last_received = now;
                 self.state = State::Handshaking;
@@ -3255,5 +3261,69 @@ mod tests {
             "diagnostics must never be sent on the wire"
         );
         assert!(table.is_empty(), "a rejected HELLO must not reserve a slot");
+    }
+
+    /// Verifier that lets a rival first-use session pin a different key during
+    /// the signature check: exactly the window between the early TOFU check and
+    /// the atomic compare-and-set.
+    struct RacingVerifier {
+        signer: TestIdentity,
+        rival: crate::auth::TofuStore,
+        rival_pin: [u8; 32],
+    }
+
+    impl Identity for RacingVerifier {
+        fn public_key(&self) -> [u8; 32] {
+            self.signer.public_key()
+        }
+
+        fn sign(&self, message: &[u8]) -> Option<[u8; 64]> {
+            self.signer.sign(message)
+        }
+
+        fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+            let valid = self.signer.verify(public_key, message, signature);
+            // The rival wins the first-use race right after our early check.
+            let _ = self.rival.check_and_store(self.rival_pin);
+            valid
+        }
+    }
+
+    #[test]
+    fn tofu_losing_a_first_use_race_fails_the_handshake() {
+        let store = crate::auth::TofuStore::new();
+        let rival_pin = identity_pk(9);
+        let mut client = Session::client_with_trust(
+            config(),
+            TestAead,
+            TestKeyExchange::new(1),
+            TrustPolicy::Tofu(store.clone()),
+            Arc::new(RacingVerifier {
+                signer: TestIdentity::new(100),
+                rival: store.clone(),
+                rival_pin,
+            }),
+        );
+        let mut server = server_session(2);
+        let hello = client.start(0.0).pop().unwrap();
+        let welcome = sent(server.receive(&hello, 0.0)).unwrap();
+
+        let outputs = client.receive(&welcome, 0.1);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)),
+            "{outputs:?}"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, SessionOutput::Send(_))),
+            "a session that lost the pin race must not send a CONFIRM"
+        );
+        assert!(!client.is_established());
+        assert_eq!(
+            store.trusted(),
+            Some(rival_pin),
+            "the winner's pin must survive the loser"
+        );
     }
 }
