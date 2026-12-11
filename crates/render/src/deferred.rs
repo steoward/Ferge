@@ -2333,20 +2333,56 @@ fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }
 
+/// Edge function at a pixel centre together with its per-edge tolerance.
+///
+/// The two products that cancel in the subtraction are kept so the tolerance
+/// can grow with their magnitudes (see [`edge_epsilon`]).
+#[inline]
+fn edge_with_epsilon(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    px: f32,
+    py: f32,
+) -> (f32, f32) {
+    let term_a = (bx - ax) * (py - ay);
+    let term_b = (by - ay) * (px - ax);
+    (term_a - term_b, edge_epsilon(term_a, term_b))
+}
+
+/// Absolute floor of the edge-function tolerance, in pixels.
+const EDGE_EPSILON: f32 = 1e-5;
+
+/// Multiple of [`f32::EPSILON`] applied to the edge-function product
+/// magnitudes. Each product rounds once (half an ulp) and the two cancel in the
+/// subtraction, so a few ulps of their sum bound the error.
+const EDGE_ROUNDING_SLACK: f32 = 4.0;
+
+/// Tolerance for one edge-function value, derived from the two products that
+/// cancel in it (`|term_a| + |term_b|`).
+///
+/// The absolute floor keeps small-coordinate geometry crack-free; the relative
+/// term grows with the products, so the tolerance stays a valid bound at large
+/// shadow-map coordinates where f32 cancellation dwarfs an absolute epsilon.
+#[inline]
+fn edge_epsilon(term_a: f32, term_b: f32) -> f32 {
+    EDGE_EPSILON + EDGE_ROUNDING_SLACK * (term_a.abs() + term_b.abs()) * f32::EPSILON
+}
+
 /// Pixel coverage of one edge under the OpenGL top-left fill rule.
 ///
 /// `w` is the edge function at the pixel centre: positive inside the
-/// triangle, zero exactly on the edge. The small tolerance keeps adjacent
-/// triangles crack-free; the top-left rule decides which of the two triangles
+/// triangle, zero exactly on the edge. `eps` is the per-edge tolerance from
+/// [`edge_epsilon`]; the top-left rule decides which of the two triangles
 /// sharing an edge owns the tolerance band, so a shared-edge pixel is never
 /// written twice (and never dropped).
 #[inline]
-fn edge_covers(w: f32, top_left: bool) -> bool {
-    const EDGE_EPSILON: f32 = 1e-5;
+fn edge_covers(w: f32, eps: f32, top_left: bool) -> bool {
     if top_left {
-        w >= -EDGE_EPSILON
+        w >= -eps
     } else {
-        w > EDGE_EPSILON
+        w > eps
     }
 }
 
@@ -2426,12 +2462,15 @@ fn raster_triangle(
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            let w0 = edge(b.screen.x, b.screen.y, c.screen.x, c.screen.y, px, py);
-            let w1 = edge(c.screen.x, c.screen.y, a.screen.x, a.screen.y, px, py);
-            let w2 = edge(a.screen.x, a.screen.y, b.screen.x, b.screen.y, px, py);
-            if !edge_covers(w0, top_left0)
-                || !edge_covers(w1, top_left1)
-                || !edge_covers(w2, top_left2)
+            let (w0, e0) =
+                edge_with_epsilon(b.screen.x, b.screen.y, c.screen.x, c.screen.y, px, py);
+            let (w1, e1) =
+                edge_with_epsilon(c.screen.x, c.screen.y, a.screen.x, a.screen.y, px, py);
+            let (w2, e2) =
+                edge_with_epsilon(a.screen.x, a.screen.y, b.screen.x, b.screen.y, px, py);
+            if !edge_covers(w0, e0, top_left0)
+                || !edge_covers(w1, e1, top_left1)
+                || !edge_covers(w2, e2, top_left2)
             {
                 continue;
             }
@@ -2537,12 +2576,12 @@ fn raster_depth_triangle(
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            let w0 = edge(b.x, b.y, c.x, c.y, px, py);
-            let w1 = edge(c.x, c.y, a.x, a.y, px, py);
-            let w2 = edge(a.x, a.y, b.x, b.y, px, py);
-            if !edge_covers(w0, top_left0)
-                || !edge_covers(w1, top_left1)
-                || !edge_covers(w2, top_left2)
+            let (w0, e0) = edge_with_epsilon(b.x, b.y, c.x, c.y, px, py);
+            let (w1, e1) = edge_with_epsilon(c.x, c.y, a.x, a.y, px, py);
+            let (w2, e2) = edge_with_epsilon(a.x, a.y, b.x, b.y, px, py);
+            if !edge_covers(w0, e0, top_left0)
+                || !edge_covers(w1, e1, top_left1)
+                || !edge_covers(w2, e2, top_left2)
             {
                 continue;
             }
@@ -5171,6 +5210,79 @@ mod tests {
         }
     }
 
+    /// Rasterises two triangles sharing the edge A-B (one per side) separately
+    /// and reports whether each covers the pixel centre at `p`. The shared edge
+    /// is directed A->B in the first triangle and B->A in the second, so the
+    /// OpenGL top-left owner is the B->A one when A->B runs down (`dy > 0`)
+    /// and the A->B one otherwise.
+    fn shared_edge_normals(
+        a: (f32, f32),
+        b: (f32, f32),
+        p: (f32, f32),
+        size: usize,
+    ) -> (bool, bool) {
+        let m = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        let (nx, ny) = (a.1 - b.1, b.0 - a.0);
+        let len = (nx * nx + ny * ny).sqrt();
+        let (nx, ny) = (nx / len * 20.0, ny / len * 20.0);
+        let c = (m.0 + nx, m.1 + ny);
+        let d = (m.0 - nx, m.1 - ny);
+
+        // A->B keeps a positive area in the first triangle, B->A in the second.
+        let first = [
+            projected(a.0, a.1, Vec3::UP),
+            projected(b.0, b.1, Vec3::UP),
+            projected(c.0, c.1, Vec3::UP),
+        ];
+        let second = [
+            projected(b.0, b.1, Vec3::RIGHT),
+            projected(a.0, a.1, Vec3::RIGHT),
+            projected(d.0, d.1, Vec3::RIGHT),
+        ];
+        let (px, py) = (p.0 as usize, p.1 as usize);
+        let covered = |normals: &[Vec3]| normals[py * size + px] != Vec3::ZERO;
+        (
+            covered(&rasterize_normals(&[first], size, size)),
+            covered(&rasterize_normals(&[second], size, size)),
+        )
+    }
+
+    #[test]
+    fn shared_edge_at_large_coordinates_is_owned_by_exactly_one_triangle() {
+        // Wave-10 counterexample coordinates: A=(582.544,443.643),
+        // B=(856.656,782.699), P=(780.5,688.5) at ~1024 scale. The f32
+        // cancellation in the edge function is far larger than an absolute
+        // 1e-5 epsilon, so the tolerance band must scale with the products.
+        let (first, second) = shared_edge_normals(
+            (582.544, 443.643),
+            (856.656, 782.699),
+            (780.5, 688.5),
+            1024,
+        );
+        assert!(
+            first ^ second,
+            "shared-edge pixel must be covered by exactly one triangle \
+             (A->B: {first}, B->A: {second})"
+        );
+    }
+
+    #[test]
+    fn tiny_edge_values_at_large_coordinates_cover_the_shared_pixel() {
+        // Wave-6 F2 counterexample: A=(422.00635,1191.2214),
+        // B=(1135.2972,27.283276), P=(778.5,609.5). The owner edge evaluates to
+        // -0.03125 and the non-owner to 0.0, so an absolute 1e-5 band rejects
+        // from BOTH sides (a crack); the scaled tolerance must let the owner in.
+        let (first, second) = shared_edge_normals(
+            (422.00635, 1191.2214),
+            (1135.2972, 27.283276),
+            (778.5, 609.5),
+            1200,
+        );
+        // A->B runs up (dy < 0): the top-left owner.
+        assert!(first, "the top-left owner must cover the shared-edge pixel");
+        assert!(!second, "the non-owner must not cover the shared-edge pixel");
+    }
+
     /// Replays the shadow-depth pass for a list of `(positions, vertex depths)`
     /// triangles and returns the resulting depth buffer (min-wins, exactly
     /// like [`raster_depth_triangle`]).
@@ -5248,6 +5360,71 @@ mod tests {
             for x in 0..size {
                 assert_owner_depth(&depth, 4 * size + x, &format!("horizontal-edge texel ({x},4)"));
             }
+        }
+    }
+
+    #[test]
+    fn shared_shadow_edge_at_large_coordinates_is_written_by_exactly_one_triangle() {
+        // Wave-10 counterexample coordinates: A=(582.544,443.643),
+        // B=(856.656,782.699), P=(780.5,688.5). At shadow-map coordinates the
+        // f32 cancellation dwarfs an absolute epsilon, so the tolerance band
+        // must scale with the edge-function products or a texel can be left
+        // unwritten from both sides (a one-texel light-leak pinhole).
+        let size = 1024usize;
+        let a = Vec3::new(582.544, 443.643, 0.0);
+        let b = Vec3::new(856.656, 782.699, 0.0);
+        let m = (a + b) * 0.5;
+        let n = Vec3::new(a.y - b.y, b.x - a.x, 0.0).normalize() * 20.0;
+        let c = m + n;
+        let d = m - n;
+
+        let depth_value = [0.5f32; 3];
+        let first = ([a, b, c], depth_value);
+        let second = ([b, a, d], depth_value);
+
+        let (px, py) = (780usize, 688usize);
+        let index = py * size + px;
+        let wrote = |tri| rasterize_depth(&[tri], size)[index] < 1.0;
+        assert!(
+            wrote(first) ^ wrote(second),
+            "shared-edge texel ({px},{py}) must be written by exactly one triangle \
+             (A->B: {}, B->A: {})",
+            wrote(first),
+            wrote(second)
+        );
+    }
+
+    #[test]
+    fn tiny_shadow_edge_values_at_large_coordinates_write_the_owner_texel() {
+        // Wave-6 F2 counterexample: A=(422.00635,1191.2214),
+        // B=(1135.2972,27.283276), P=(778.5,609.5). The owner edge evaluates to
+        // -0.03125 and the non-owner to 0.0, so an absolute 1e-5 band rejects
+        // from BOTH sides and leaves the cleared far depth (light leak); the
+        // scaled tolerance must let the owner write.
+        let size = 1200usize;
+        let a = Vec3::new(422.00635, 1191.2214, 0.0);
+        let b = Vec3::new(1135.2972, 27.283276, 0.0);
+        let m = (a + b) * 0.5;
+        let n = Vec3::new(a.y - b.y, b.x - a.x, 0.0).normalize() * 20.0;
+        let c = m + n;
+        let d = m - n;
+
+        // The owner writes the larger depth, so min-wins exposes any
+        // non-owner write at the shared texel.
+        let owner_depth = [0.8f32; 3];
+        let nonowner_depth = [0.2f32; 3];
+        let first = ([a, b, c], owner_depth); // A->B runs up (dy < 0): owner
+        let second = ([b, a, d], nonowner_depth);
+
+        let (px, py) = (778usize, 609usize);
+        let index = py * size + px;
+        for order in [[first, second], [second, first]] {
+            let depth = rasterize_depth(&order, size);
+            assert!(
+                (depth[index] - 0.8).abs() < 1.0e-4,
+                "shared-edge texel ({px},{py}) must hold exactly the owner's depth, got {}",
+                depth[index]
+            );
         }
     }
 }

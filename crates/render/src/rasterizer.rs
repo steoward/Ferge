@@ -1122,7 +1122,7 @@ impl Rasterizer {
 
             // Each edge function is monotonic along x (the f64 accumulator is
             // exact for integer steps and f32 rounding is monotonic), so the
-            // set of pixels passing `w >= -1e-5` is an interval. Solve each
+            // set of pixels passing `w >= -eps_edge` is an interval. Solve each
             // edge conservatively in f64 with an explicit f32 rounding-error
             // margin and only walk the intersection of the three intervals
             // instead of testing every pixel of the bounding box. The exact
@@ -1132,13 +1132,23 @@ impl Rasterizer {
             let mut x_hi = max_x_i;
             // Narrow rows barely benefit from span narrowing: the per-row
             // solve costs about as much as the few pixels it can skip.
-            let eps = -1e-5f64;
             if max_x_i - min_x_i >= 16 {
                 for &(a, dy, base_d) in &[
                     (a0, dy12, base_d0),
                     (a1, dy20, base_d1),
                     (a2, dy01, base_d2),
                 ] {
+                    let q_lo = (base_d + (x_lo - min_x_i) as f64).abs();
+                    let q_hi = (base_d + (x_hi - min_x_i) as f64).abs();
+                    let q_max = q_lo.max(q_hi);
+                    // `w = a - dy * d` cancels two products, so the per-pixel
+                    // tolerance grows with their magnitudes (see
+                    // `edge_epsilon`). The interval solve must use at least
+                    // that tolerance or it could skip a now-passing pixel.
+                    let eps = -(EDGE_EPSILON as f64
+                        + EDGE_ROUNDING_SLACK as f64
+                            * f32::EPSILON as f64
+                            * (a.abs() as f64 + (dy.abs() as f64) * (q_max + 1.0)));
                     if dy == 0.0 {
                         if (a as f64) < eps {
                             x_lo = 1;
@@ -1147,9 +1157,6 @@ impl Rasterizer {
                         }
                         continue;
                     }
-                    let q_lo = (base_d + (x_lo - min_x_i) as f64).abs();
-                    let q_hi = (base_d + (x_hi - min_x_i) as f64).abs();
-                    let q_max = q_lo.max(q_hi);
                     // |w - (a - dy*q)| bounded by a few f32 roundings; using
                     // f32::EPSILON (twice a half-ulp) keeps this margin generous.
                     let margin = f32::EPSILON as f64
@@ -1191,10 +1198,15 @@ impl Rasterizer {
             let mut d2 = base_d2 + (x_lo - min_x_i) as f64;
 
             for x in x_lo..=x_hi {
-                // Barycentric edge functions, incremental along x.
-                let w0 = a0 - dy12 * (d0 as f32);
-                let w1 = a1 - dy20 * (d1 as f32);
-                let w2 = a2 - dy01 * (d2 as f32);
+                // Barycentric edge functions, incremental along x. `p*` is the
+                // x-dependent product cancelling against `a*` in `w*`; both
+                // feed the per-edge tolerance.
+                let p0 = dy12 * (d0 as f32);
+                let p1 = dy20 * (d1 as f32);
+                let p2 = dy01 * (d2 as f32);
+                let w0 = a0 - p0;
+                let w1 = a1 - p1;
+                let w2 = a2 - p2;
                 d0 += 1.0;
                 d1 += 1.0;
                 d2 += 1.0;
@@ -1202,9 +1214,9 @@ impl Rasterizer {
                 // Sub-pixel barycentric check: the epsilon keeps neighbouring
                 // triangles crack-free, the top-left rule decides which one
                 // owns a shared edge.
-                if !edge_covers(w0, top_left0)
-                    || !edge_covers(w1, top_left1)
-                    || !edge_covers(w2, top_left2)
+                if !edge_covers(w0, edge_epsilon(a0, p0), top_left0)
+                    || !edge_covers(w1, edge_epsilon(a1, p1), top_left1)
+                    || !edge_covers(w2, edge_epsilon(a2, p2), top_left2)
                 {
                     continue;
                 }
@@ -1445,20 +1457,39 @@ fn finite_vec3(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
+/// Absolute floor of the edge-function tolerance, in pixels.
+const EDGE_EPSILON: f32 = 1e-5;
+
+/// Multiple of [`f32::EPSILON`] applied to the edge-function product
+/// magnitudes. Each product rounds once (half an ulp) and the two cancel in the
+/// subtraction, so a few ulps of their sum bound the error.
+const EDGE_ROUNDING_SLACK: f32 = 4.0;
+
+/// Tolerance for one edge-function value, derived from the two products that
+/// cancel in it (`|term_a| + |term_b|`).
+///
+/// The absolute floor keeps small-coordinate geometry crack-free; the relative
+/// term grows with the products, so the tolerance stays a valid bound at large
+/// screen coordinates where f32 cancellation (ulp ~0.06 at 10^6) dwarfs an
+/// absolute epsilon.
+#[inline(always)]
+fn edge_epsilon(term_a: f32, term_b: f32) -> f32 {
+    EDGE_EPSILON + EDGE_ROUNDING_SLACK * (term_a.abs() + term_b.abs()) * f32::EPSILON
+}
+
 /// Pixel coverage of one edge under the OpenGL top-left fill rule.
 ///
 /// `w` is the edge function at the pixel centre: positive inside the
-/// triangle, zero exactly on the edge. The small tolerance keeps adjacent
-/// triangles crack-free; the top-left rule decides which of the two triangles
+/// triangle, zero exactly on the edge. `eps` is the per-edge tolerance from
+/// [`edge_epsilon`]; the top-left rule decides which of the two triangles
 /// sharing an edge owns the tolerance band, so a shared-edge pixel is never
 /// written twice (and never dropped).
 #[inline(always)]
-fn edge_covers(w: f32, top_left: bool) -> bool {
-    const EDGE_EPSILON: f32 = 1e-5;
+fn edge_covers(w: f32, eps: f32, top_left: bool) -> bool {
     if top_left {
-        w >= -EDGE_EPSILON
+        w >= -eps
     } else {
-        w > EDGE_EPSILON
+        w > eps
     }
 }
 
@@ -2698,17 +2729,24 @@ mod tests {
             for x in min_x..=max_x {
                 let px = x as f32 + 0.5;
 
-                // Barycentric edge functions
-                let w0 = dx12 * (py - sv1.screen.y) - dy12 * (px - sv1.screen.x);
-                let w1 = dx20 * (py - sv2.screen.y) - dy20 * (px - sv2.screen.x);
-                let w2 = dx01 * (py - sv0.screen.y) - dy01 * (px - sv0.screen.x);
+                // Barycentric edge functions. Each is the difference of two
+                // products; keep them separate for the per-edge tolerance.
+                let t0 = dx12 * (py - sv1.screen.y);
+                let t1 = dx20 * (py - sv2.screen.y);
+                let t2 = dx01 * (py - sv0.screen.y);
+                let u0 = dy12 * (px - sv1.screen.x);
+                let u1 = dy20 * (px - sv2.screen.x);
+                let u2 = dy01 * (px - sv0.screen.x);
+                let w0 = t0 - u0;
+                let w1 = t1 - u1;
+                let w2 = t2 - u2;
 
                 // Sub-pixel barycentric check: the epsilon keeps neighbouring
                 // triangles crack-free, the top-left rule decides which one
                 // owns a shared edge.
-                if !edge_covers(w0, top_left0)
-                    || !edge_covers(w1, top_left1)
-                    || !edge_covers(w2, top_left2)
+                if !edge_covers(w0, edge_epsilon(t0, u0), top_left0)
+                    || !edge_covers(w1, edge_epsilon(t1, u1), top_left1)
+                    || !edge_covers(w2, edge_epsilon(t2, u2), top_left2)
                 {
                     continue;
                 }
@@ -3774,6 +3812,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Draws two triangles sharing the edge A-B (one on each side) into
+    /// separate framebuffers and reports whether each covers the pixel centre
+    /// at `p`. The shared edge is directed A->B in the first triangle and
+    /// B->A in the second, so the OpenGL top-left owner is the B->A one when
+    /// A->B runs down (`dy > 0`) and the A->B one otherwise.
+    fn shared_edge_coverage(
+        a: (f32, f32),
+        b: (f32, f32),
+        p: (f32, f32),
+        size: u32,
+    ) -> (bool, bool) {
+        let (w, h) = (size as f32, size as f32);
+        let vertex = |sx: f32, sy: f32, color: Vec4| TransformedVertex {
+            clip_pos: Vec4::new(2.0 * sx / w - 1.0, 1.0 - 2.0 * sy / h, 0.0, 1.0),
+            world_pos: Vec3::ZERO,
+            world_normal: Vec3::UP,
+            uv: Vec2::ZERO,
+            color,
+        };
+        let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+        let green = Vec4::new(0.0, 1.0, 0.0, 1.0);
+        let background = rgba_to_u32(0, 0, 255, 255);
+
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.parallel = false;
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+        let light = LightSetup::new(Vec3::UP, Vec3::ONE, 0.2);
+        let draw = |rasterizer: &mut Rasterizer, fb: &mut FrameBuffer, tri: &[TransformedVertex; 3]| {
+            let mut stats = RasterizerStats::default();
+            rasterizer.rasterize_triangle(
+                fb,
+                &tri[0],
+                &tri[1],
+                &tri[2],
+                &light,
+                Vec3::ZERO,
+                None,
+                None,
+                &mut stats,
+                TileBounds::full(size, size),
+            );
+        };
+
+        // Midpoint and a perpendicular offset put each triangle on one side
+        // of AB.
+        let m = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        let (nx, ny) = (a.1 - b.1, b.0 - a.0);
+        let len = (nx * nx + ny * ny).sqrt();
+        let (nx, ny) = (nx / len * 20.0, ny / len * 20.0);
+        let c = (m.0 + nx, m.1 + ny);
+        let d = (m.0 - nx, m.1 - ny);
+
+        // A->B keeps a positive area in the first triangle, B->A in the second.
+        let first = [vertex(a.0, a.1, red), vertex(b.0, b.1, red), vertex(c.0, c.1, red)];
+        let second = [vertex(b.0, b.1, green), vertex(a.0, a.1, green), vertex(d.0, d.1, green)];
+
+        let mut fb_first = FrameBuffer::new(size, size);
+        fb_first.clear(background, 1.0);
+        let mut fb_second = fb_first.clone();
+        draw(&mut rasterizer, &mut fb_first, &first);
+        draw(&mut rasterizer, &mut fb_second, &second);
+
+        let (x, y) = (p.0 as u32, p.1 as u32);
+        (
+            fb_first.get_pixel(x, y) != background,
+            fb_second.get_pixel(x, y) != background,
+        )
+    }
+
+    #[test]
+    fn shared_edge_at_large_coordinates_is_owned_by_exactly_one_triangle() {
+        // Wave-10 counterexample coordinates: A=(582.544,443.643),
+        // B=(856.656,782.699), P=(780.5,688.5) at ~1024 scale. The f32
+        // cancellation in the edge function is far larger than an absolute
+        // 1e-5 epsilon, so the tolerance band must scale with the products.
+        let (first, second) = shared_edge_coverage(
+            (582.544, 443.643),
+            (856.656, 782.699),
+            (780.5, 688.5),
+            1024,
+        );
+        assert!(
+            first ^ second,
+            "shared-edge pixel must be covered by exactly one triangle \
+             (A->B: {first}, B->A: {second})"
+        );
+    }
+
+    #[test]
+    fn tiny_edge_values_at_large_coordinates_cover_the_shared_pixel() {
+        // Wave-6 F2 counterexample: A=(422.00635,1191.2214),
+        // B=(1135.2972,27.283276), P=(778.5,609.5). The owner edge evaluates to
+        // -0.03125 and the non-owner to 0.0, so an absolute 1e-5 band rejects
+        // from BOTH sides (a crack); the scaled tolerance must let the owner in.
+        let (first, second) = shared_edge_coverage(
+            (422.00635, 1191.2214),
+            (1135.2972, 27.283276),
+            (778.5, 609.5),
+            1200,
+        );
+        // A->B runs up (dy < 0): the top-left owner.
+        assert!(first, "the top-left owner must cover the shared-edge pixel");
+        assert!(!second, "the non-owner must not cover the shared-edge pixel");
     }
 
     // ---- Overflow past the non-finite guard --------------------------------
