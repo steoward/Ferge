@@ -26,6 +26,10 @@ impl EntityId {
 /// `World::destroy_entity` clears that store, so retained clones become
 /// inert; a clone can still write to the shared store afterwards, so do not
 /// treat clones as owning a destroyed entity.
+///
+/// Component access takes the store's `RwLock`. A closure or guard obtained
+/// from one `Entity` must not call back into the same entity, and must not be
+/// held while `World::destroy_entity` runs on the same thread: both deadlock.
 #[derive(Clone)]
 pub struct Entity {
     pub id: EntityId,
@@ -44,6 +48,11 @@ impl Entity {
         Self { id, components }
     }
 
+    /// Returns the shared component store.
+    ///
+    /// Guards taken from it follow the same rule as the accessors: do not call
+    /// back into this entity, and do not hold one across
+    /// [`crate::World::destroy_entity`] on the same thread.
     pub fn component_store(&self) -> ComponentStore {
         Arc::clone(&self.components)
     }
@@ -60,6 +69,11 @@ impl Entity {
         boxed.downcast_ref::<T>().cloned()
     }
 
+    /// Runs `f` on a shared borrow of the component.
+    ///
+    /// The closure runs while the store's read lock is held: calling back into
+    /// this entity (for example `add_component`, or another read while a
+    /// writer waits) deadlocks.
     pub fn with_component<T: Any + Send + Sync, R>(
         &self,
         f: impl FnOnce(&T) -> R,
@@ -130,6 +144,13 @@ impl EntityBuilder {
         self
     }
 
+    /// Builds the entity, returning its id and the collected components.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no id was supplied with [`EntityBuilder::with_id`] and the
+    /// process-wide fallback id space (`u64`) is exhausted. Ids are never
+    /// wrapped: a wrapped id would alias a live builder entity.
     pub fn build(self) -> (EntityId, Vec<Box<dyn Any + Send + Sync>>) {
         let id = self
             .entity_id
@@ -148,6 +169,7 @@ impl Default for EntityBuilder {
 mod tests {
     use super::*;
     use crate::component::{Health, Name};
+    use std::collections::HashSet;
 
     #[test]
     fn components_roundtrip_overwrite_and_remove() {
@@ -246,5 +268,25 @@ mod tests {
         let result = std::panic::catch_unwind(|| allocate_builder_id(&counter));
         assert!(result.is_err());
         assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn default_builder_ids_are_unique_across_threads() {
+        // The global counter is shared with other tests running in parallel;
+        // uniqueness holds regardless of which thread gets which id.
+        let seen = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let seen = Arc::clone(&seen);
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        let (id, components) = EntityBuilder::new().build();
+                        assert!(components.is_empty());
+                        assert!(seen.lock().unwrap().insert(id), "duplicate builder id {id:?}");
+                    }
+                });
+            }
+        });
+        assert_eq!(seen.lock().unwrap().len(), 800);
     }
 }

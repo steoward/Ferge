@@ -29,6 +29,14 @@ impl World {
         }
     }
 
+    /// Creates an entity, reusing a destroyed slot (with a new generation)
+    /// when one is free.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the `u64` id space is exhausted and no free slot exists.
+    /// Ids never wrap, so existing entities stay valid but no new ones can be
+    /// created.
     pub fn create_entity(&self) -> EntityId {
         let reused = self.free_entity_slots.write().pop();
         let id = match reused {
@@ -50,6 +58,17 @@ impl World {
         id
     }
 
+    /// Destroys an entity.
+    ///
+    /// A stale handle for the same slot (an older generation) is a no-op and
+    /// can never remove the newer occupant. The component store is cleared so
+    /// retained [`Entity`] clones become inert, and the slot is recycled with
+    /// `generation + 1` (retired at `u32::MAX` instead of wrapping).
+    ///
+    /// Clearing waits for outstanding component borrows to end. Do not call
+    /// this while holding a component guard on the same thread (that
+    /// deadlocks); from another thread it simply blocks until the borrow is
+    /// released.
     pub fn destroy_entity(&self, id: EntityId) {
         let removed = self.entities.write().remove(&id);
         if let Some(entity) = removed {
@@ -68,6 +87,12 @@ impl World {
         self.entities.read().get(&id).cloned()
     }
 
+    /// Returns the entity's shared component store, or `None` when `id` is
+    /// not a live entity.
+    ///
+    /// Do not hold a guard on the returned store while calling
+    /// [`World::destroy_entity`] on the same thread: destroy needs the store's
+    /// write lock and would deadlock.
     pub fn get_component_store(&self, id: EntityId) -> Option<crate::entity::ComponentStore> {
         self.entities.read().get(&id).map(|e| e.component_store())
     }
@@ -80,11 +105,17 @@ impl World {
         ));
     }
 
+    /// Runs the systems registered for `stage`, in priority order (ties keep
+    /// insertion order), with `dt` seconds.
+    ///
+    /// The system list is snapshotted for the run: systems added mid-run (even
+    /// from a running system) start on the next run. A panicking system does
+    /// not lose the list; the panic resumes after the systems are restored.
     pub fn run_systems(&mut self, stage: SystemStage, dt: f32) {
         let mut systems = {
             let mut guard = self.systems.write();
             let taken = std::mem::take(&mut *guard);
-            *self.in_flight_systems.write() = taken.len();
+            *self.in_flight_systems.write() += taken.len();
             taken
         };
         systems.sort_by_key(|(_, priority, _)| *priority);
@@ -103,7 +134,10 @@ impl World {
         // keep their insertion order on later runs.
         {
             let mut current = self.systems.write();
-            *self.in_flight_systems.write() = 0;
+            // Subtract exactly what this invocation added: a system may run a
+            // nested `run_systems`, which must not reset the outer count.
+            let in_flight = systems.len();
+            *self.in_flight_systems.write() -= in_flight;
             systems.append(&mut *current);
             *current = systems;
         }
@@ -231,6 +265,52 @@ mod tests {
     }
 
     #[test]
+    fn generation_exhaustion_retires_the_slot_instead_of_wrapping() {
+        let world = World::new();
+        // Force slot 7 to its last generation and keep the "new id" space
+        // ahead of it so a fresh allocation is unambiguous.
+        *world.next_entity_id.write() = 8;
+        world.free_entity_slots.write().push((7, u32::MAX));
+
+        let retired = world.create_entity();
+        assert_eq!(
+            retired,
+            EntityId {
+                id: 7,
+                generation: u32::MAX
+            }
+        );
+
+        world.destroy_entity(retired);
+        // No wrapped generation-0 handle is ever handed out for the slot.
+        let fresh = world.create_entity();
+        assert_eq!(
+            fresh,
+            EntityId {
+                id: 8,
+                generation: 0
+            }
+        );
+        assert!(world.get_entity(retired).is_none());
+        assert!(world.get_entity(fresh).is_some());
+    }
+
+    #[test]
+    fn forged_generation_cannot_read_or_destroy_a_live_entity() {
+        let world = World::new();
+        let live = world.create_entity();
+        let future = EntityId {
+            id: live.id,
+            generation: live.generation + 1,
+        };
+
+        assert!(world.get_entity(future).is_none());
+        world.destroy_entity(future);
+        assert!(world.get_entity(live).is_some());
+        assert_eq!(world.entity_count(), 1);
+    }
+
+    #[test]
     fn destroying_twice_is_a_no_op() {
         let world = World::new();
         let id = world.create_entity();
@@ -253,6 +333,50 @@ mod tests {
         world.destroy_entity(a);
         assert!(world.get_component_store(a).is_none());
         assert!(world.get_component_store(b).is_some());
+    }
+
+    #[test]
+    fn destroy_waits_for_component_borrows_to_end() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let world = Arc::new(World::new());
+        let id = world.create_entity();
+        let store = world.get_component_store(id).unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let guard = store.read();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(guard);
+            })
+        };
+        locked_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let destroyer = {
+            let world = Arc::clone(&world);
+            std::thread::spawn(move || {
+                world.destroy_entity(id);
+                done_tx.send(()).unwrap();
+            })
+        };
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "destroy completed while the component store was still borrowed"
+        );
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("destroy did not finish after the borrow ended");
+        reader.join().unwrap();
+        destroyer.join().unwrap();
+        assert!(world.get_entity(id).is_none());
     }
 
     #[test]
@@ -420,6 +544,110 @@ mod tests {
     }
 
     #[test]
+    fn systems_added_before_a_panic_are_restored() {
+        struct AddOnceThenPanicSystem {
+            panicked: Arc<Mutex<bool>>,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl System for AddOnceThenPanicSystem {
+            fn run(&self, world: &mut World, _dt: f32) {
+                let mut panicked = self.panicked.lock().unwrap();
+                if *panicked {
+                    return;
+                }
+                *panicked = true;
+                drop(panicked);
+                world.add_system(recorder("late", SystemPriority::NORMAL, &self.log));
+                panic!("boom after adding a system");
+            }
+        }
+
+        let mut world = World::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        world.add_system(AddOnceThenPanicSystem {
+            panicked: Arc::new(Mutex::new(false)),
+            log: Arc::clone(&log),
+        });
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            world.run_systems(SystemStage::Update, 0.016);
+        }));
+        assert!(result.is_err());
+        assert_eq!(world.system_count(), 2);
+
+        // The system added just before the panic survived and runs next time.
+        world.run_systems(SystemStage::Update, 0.016);
+        assert_eq!(*log.lock().unwrap(), vec!["late"]);
+    }
+
+    #[test]
+    fn nested_run_systems_keeps_system_count_accurate() {
+        struct NestedRunSystem {
+            nested: Arc<Mutex<bool>>,
+            counts: Arc<Mutex<Vec<usize>>>,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl System for NestedRunSystem {
+            fn run(&self, world: &mut World, dt: f32) {
+                self.log.lock().unwrap().push("outer");
+                {
+                    let mut nested = self.nested.lock().unwrap();
+                    if *nested {
+                        return;
+                    }
+                    *nested = true;
+                }
+                world.add_system(recorder("inner", SystemPriority::NORMAL, &self.log));
+                self.counts.lock().unwrap().push(world.system_count());
+                world.run_systems(SystemStage::Update, dt);
+                self.counts.lock().unwrap().push(world.system_count());
+            }
+        }
+
+        let mut world = World::new();
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        world.add_system(NestedRunSystem {
+            nested: Arc::new(Mutex::new(false)),
+            counts: Arc::clone(&counts),
+            log: Arc::clone(&log),
+        });
+
+        world.run_systems(SystemStage::Update, 0.016);
+        // Both the outer and the nested frame are in flight before and after
+        // the nested run, so the count must stay at 2 (it used to drop to 1).
+        assert_eq!(*counts.lock().unwrap(), vec![2, 2]);
+        assert_eq!(world.system_count(), 2);
+        assert_eq!(*log.lock().unwrap(), vec!["outer", "inner"]);
+    }
+
+    #[test]
+    fn stale_clone_cannot_touch_the_reused_slot() {
+        use crate::component::Health;
+
+        let world = World::new();
+        let old = world.create_entity();
+        let stale = world.get_entity(old).unwrap();
+        stale.add_component(Health::new(10.0));
+        world.destroy_entity(old);
+
+        // The slot is recycled with a fresh store, not the stale clone's.
+        let new = world.create_entity();
+        assert_eq!(new.id, old.id);
+        assert_ne!(new.generation, old.generation);
+        let fresh = world.get_entity(new).unwrap();
+        assert!(!fresh.has_component::<Health>());
+
+        // Writes through the stale clone only repopulate its dead store.
+        stale.add_component(Health::new(99.0));
+        assert_eq!(stale.get_component::<Health>().unwrap().max, 99.0);
+        assert!(!fresh.has_component::<Health>());
+        assert!(!world.get_entity(new).unwrap().has_component::<Health>());
+    }
+
+    #[test]
     fn randomized_create_destroy_matches_a_model() {
         let world = World::new();
         let mut rng = Lcg::new(0xE7);
@@ -445,6 +673,42 @@ mod tests {
                 assert!(world.get_entity(id).is_none(), "dead handle became live");
             }
         }
+    }
+
+    #[test]
+    fn concurrent_interleaved_create_destroy_never_aliases_ids() {
+        let world = World::new();
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        std::thread::scope(|scope| {
+            for thread in 0..8u64 {
+                let world = &world;
+                let seen = Arc::clone(&seen);
+                scope.spawn(move || {
+                    let mut rng = Lcg::new(0x51ED + thread);
+                    let mut live: Vec<EntityId> = Vec::new();
+                    for _ in 0..500 {
+                        if live.is_empty() || rng.below(100) < 50 {
+                            let id = world.create_entity();
+                            assert!(
+                                seen.lock().unwrap().insert(id),
+                                "id handed out twice: {id:?}"
+                            );
+                            assert!(world.get_entity(id).is_some());
+                            live.push(id);
+                        } else {
+                            let index = rng.below(live.len() as u32) as usize;
+                            let id = live.swap_remove(index);
+                            world.destroy_entity(id);
+                            assert!(world.get_entity(id).is_none());
+                        }
+                    }
+                    for id in live {
+                        world.destroy_entity(id);
+                    }
+                });
+            }
+        });
+        assert_eq!(world.entity_count(), 0);
     }
 
     #[test]
