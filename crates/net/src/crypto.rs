@@ -94,9 +94,20 @@ pub trait KeyExchange {
     fn shared_secret(&self, peer_public: &[u8]) -> Option<Vec<u8>>;
 
     /// Expected length of a peer public key, when the scheme has a fixed one.
-    fn public_key_len(&self) -> Option<usize> {
-        None
-    }
+    ///
+    /// This is a transcript-safety requirement, not a hint. The staged
+    /// handshake transcript concatenates each ephemeral public key with
+    /// fixed-width handshake nonces (and, for T2, a fixed-width identity key)
+    /// without length prefixes, so a scheme that leaves the peer key length
+    /// open can make distinct field splits hash identically. Production
+    /// schemes must return `Some(exact_len)`; the handshake then rejects a
+    /// peer key of any other length before it is hashed into the transcript.
+    ///
+    /// There is deliberately no default implementation: an implementor must
+    /// state its length policy instead of silently inheriting "any length".
+    /// Returning `None` is reserved for genuinely variable-length schemes,
+    /// which cannot be safely bound into the concatenated transcript.
+    fn public_key_len(&self) -> Option<usize>;
 
     /// Draws this side's independent handshake nonce.
     ///

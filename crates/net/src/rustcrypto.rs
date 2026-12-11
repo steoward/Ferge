@@ -97,6 +97,12 @@ impl Aead for ChaCha20Poly1305Aead {
 /// [`KeyExchange::shared_secret`]. Invalid peer keys (wrong length or
 /// low-order points yielding an all-zero secret) return `None`, which callers
 /// must treat as a failed handshake.
+///
+/// X25519 keys are always exactly [`PUBLIC_KEY_LEN`] bytes, which
+/// [`KeyExchange::public_key_len`] declares. The handshake transcript
+/// concatenates keys with fixed-width nonces and identity keys without length
+/// prefixes, so this fixed declaration is what keeps the concatenation
+/// unambiguous; a peer key of any other length is rejected before hashing.
 #[derive(Default)]
 pub struct X25519KeyExchange {
     secret: Option<StaticSecret>,
@@ -160,7 +166,10 @@ impl KeyExchange for X25519KeyExchange {
             self.public = None;
             return Vec::new();
         }
-        let secret = StaticSecret::from(bytes);
+        // Move the raw bytes into the secret (`take` leaves the local array
+        // zeroed) so no un-erased stack copy of the private key is left behind;
+        // the `StaticSecret` itself zeroizes when it is dropped.
+        let secret = StaticSecret::from(std::mem::take(&mut bytes));
         let public = PublicKey::from(&secret);
         self.secret = Some(secret);
         self.public = Some(public);
@@ -352,6 +361,23 @@ mod tests {
         assert_ne!(first, [0u8; HANDSHAKE_NONCE_LEN]);
         assert_ne!(second, [0u8; HANDSHAKE_NONCE_LEN]);
         assert_ne!(first, second);
+    }
+
+    /// F5: the transcript concatenates public keys with fixed-width fields and
+    /// no length prefixes, so the production exchange must declare its exact
+    /// key length instead of leaving it open.
+    #[test]
+    fn x25519_declares_a_fixed_public_key_length() {
+        let exchange = X25519KeyExchange::new();
+        assert_eq!(
+            exchange.public_key_len(),
+            Some(PUBLIC_KEY_LEN),
+            "X25519 must declare 32 so transcript fields stay unambiguous"
+        );
+        // And the declared length is exactly what the exchange accepts.
+        let mut exchange = exchange;
+        let public = exchange.generate();
+        assert_eq!(public.len(), PUBLIC_KEY_LEN);
     }
 
     /// Forward secrecy requires the ephemeral secret to be gone once the

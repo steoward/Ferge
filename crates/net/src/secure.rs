@@ -12,20 +12,81 @@
 //! assembling the primitives by hand. The insecure primitives used by the
 //! session tests are test-only and must never be used outside `#[cfg(test)]`.
 //!
-//! A client must be given a [`TrustPolicy`] and an [`Identity`] verifier; a
-//! server must be given a signing [`Identity`]. Constructing a session without
-//! them fails closed at handshake time instead of falling back to
-//! unauthenticated encryption.
+//! A client must be given an [`AuthenticatedTrust`] policy and an [`Identity`]
+//! verifier; a server must be given a signing [`Identity`]. Constructing a
+//! session without them fails closed at handshake time instead of falling back
+//! to unauthenticated encryption.
+//!
+//! [`AuthenticatedTrust`] is deliberately a strict subset of [`TrustPolicy`]:
+//! it cannot express [`TrustPolicy::Ephemeral`], so the secure constructor has
+//! no way to silently run an unauthenticated handshake. A caller that really
+//! wants opportunistic encryption has to name it: see
+//! [`SecureSession::client_unauthenticated`].
 //!
 //! [`Aead`]: crate::crypto::Aead
 //! [`KeyExchange`]: crate::crypto::KeyExchange
 
 use std::sync::Arc;
 
-use crate::auth::TrustPolicy;
+use crate::auth::{TofuStore, TrustPolicy};
 use crate::crypto::Identity;
 use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
 use crate::session::{Session, SessionConfig, SessionTable};
+
+/// Trust configuration accepted by [`SecureSession::client_secure`].
+///
+/// This is the authenticated subset of [`TrustPolicy`]: it cannot represent
+/// [`TrustPolicy::Ephemeral`], so passing it to the secure constructor cannot
+/// silently select an unauthenticated handshake. There is intentionally no
+/// `Default` implementation - the caller has to choose a policy explicitly -
+/// and a [`TrustPolicy`] must be converted with [`TryFrom`], which refuses the
+/// ephemeral variant.
+///
+/// For the explicitly unauthenticated case use
+/// [`SecureSession::client_unauthenticated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticatedTrust {
+    /// Only this exact server identity key is accepted.
+    Pinned([u8; 32]),
+    /// Trust on first use, with a store that can be shared and persisted.
+    Tofu(TofuStore),
+}
+
+/// A [`TrustPolicy`] was refused because it cannot authenticate the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnauthenticatedTrust;
+
+impl std::fmt::Display for UnauthenticatedTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "ephemeral trust accepts any signed identity; \
+             use SecureSession::client_unauthenticated to opt in explicitly",
+        )
+    }
+}
+
+impl std::error::Error for UnauthenticatedTrust {}
+
+impl From<AuthenticatedTrust> for TrustPolicy {
+    fn from(trust: AuthenticatedTrust) -> Self {
+        match trust {
+            AuthenticatedTrust::Pinned(pin) => Self::Pinned(pin),
+            AuthenticatedTrust::Tofu(store) => Self::Tofu(store),
+        }
+    }
+}
+
+impl TryFrom<TrustPolicy> for AuthenticatedTrust {
+    type Error = UnauthenticatedTrust;
+
+    fn try_from(trust: TrustPolicy) -> Result<Self, Self::Error> {
+        match trust {
+            TrustPolicy::Pinned(pin) => Ok(Self::Pinned(pin)),
+            TrustPolicy::Tofu(store) => Ok(Self::Tofu(store)),
+            TrustPolicy::Ephemeral => Err(UnauthenticatedTrust),
+        }
+    }
+}
 
 /// A [`Session`] using the production AEAD and key exchange.
 pub type SecureSession = Session<ChaCha20Poly1305Aead, X25519KeyExchange>;
@@ -34,18 +95,38 @@ pub type SecureSession = Session<ChaCha20Poly1305Aead, X25519KeyExchange>;
 pub type SecureSessionTable = SessionTable<ChaCha20Poly1305Aead, X25519KeyExchange>;
 
 impl SecureSession {
-    /// Client endpoint sealed with ChaCha20-Poly1305 and X25519, trusting the
-    /// server identity according to `trust`.
+    /// Client endpoint sealed with ChaCha20-Poly1305 and X25519, authenticating
+    /// the server identity according to `trust`.
+    ///
+    /// `trust` cannot be [`TrustPolicy::Ephemeral`]; use
+    /// [`Self::client_unauthenticated`] for that explicit opt-in.
     pub fn client_secure(
         config: SessionConfig,
-        trust: TrustPolicy,
+        trust: AuthenticatedTrust,
         verifier: Arc<dyn Identity>,
     ) -> Self {
         Self::client_with_trust(
             config,
             ChaCha20Poly1305Aead::new(),
             X25519KeyExchange::new(),
-            trust,
+            trust.into(),
+            verifier,
+        )
+    }
+
+    /// Client endpoint that deliberately runs **unauthenticated** encryption.
+    ///
+    /// This is the explicit opt-in for [`TrustPolicy::Ephemeral`]: any
+    /// correctly signed identity is accepted, so an on-path attacker who
+    /// completes its own self-consistent handshake is indistinguishable from
+    /// the real server. The name is meant to be visible at the call site; use
+    /// [`Self::client_secure`] with a pinned or TOFU policy otherwise.
+    pub fn client_unauthenticated(config: SessionConfig, verifier: Arc<dyn Identity>) -> Self {
+        Self::client_with_trust(
+            config,
+            ChaCha20Poly1305Aead::new(),
+            X25519KeyExchange::new(),
+            TrustPolicy::Ephemeral,
             verifier,
         )
     }
@@ -117,11 +198,8 @@ mod tests {
             },
             0xBEEF,
         );
-        let client = SecureSession::client_secure(
-            config(),
-            TrustPolicy::Ephemeral,
-            Arc::new(TestIdentity::new(11)),
-        );
+        let client =
+            SecureSession::client_unauthenticated(config(), Arc::new(TestIdentity::new(11)));
         let server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
         (loopback, client, server)
     }
@@ -285,11 +363,8 @@ mod tests {
         let now = 0.0;
         let server_identity = Arc::new(TestIdentity::new(12));
         let mut table = SecureSessionTable::secure(config(), server_identity);
-        let mut client = SecureSession::client_secure(
-            config(),
-            TrustPolicy::Ephemeral,
-            Arc::new(TestIdentity::new(11)),
-        );
+        let mut client =
+            SecureSession::client_unauthenticated(config(), Arc::new(TestIdentity::new(11)));
 
         let hello = client.start(now).pop().unwrap();
         let (id, welcome) = table
@@ -337,7 +412,7 @@ mod tests {
         let pin = TestIdentity::new(12).public_key_bytes();
         let mut client = SecureSession::client_secure(
             config(),
-            TrustPolicy::Pinned(pin),
+            AuthenticatedTrust::Pinned(pin),
             Arc::new(TestIdentity::new(11)),
         );
         let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
@@ -379,5 +454,68 @@ mod tests {
             .contains(&SessionOutput::Payload(
                 b"pinned over real crypto".to_vec()
             )));
+    }
+
+    /// F3: the "secure" constructor must have no path to an unauthenticated
+    /// handshake. `Ephemeral` is refused rather than silently accepted, and the
+    /// only way to get it is the explicitly named insecure constructor.
+    #[test]
+    fn secure_constructor_refuses_ephemeral_trust() {
+        assert_eq!(
+            AuthenticatedTrust::try_from(TrustPolicy::Ephemeral),
+            Err(UnauthenticatedTrust),
+            "Ephemeral must not convert into a secure trust configuration"
+        );
+        // The refusal is explicit and carries a message naming the opt-in.
+        assert!(UnauthenticatedTrust.to_string().contains("client_unauthenticated"));
+    }
+
+    /// F3: the authenticated policies still convert losslessly (and a TOFU
+    /// store stays shared, so a pin accepted by the session is observable).
+    #[test]
+    fn secure_constructor_accepts_authenticated_policies() {
+        let pin = [9u8; 32];
+        assert_eq!(
+            AuthenticatedTrust::try_from(TrustPolicy::Pinned(pin)),
+            Ok(AuthenticatedTrust::Pinned(pin))
+        );
+        let store = TofuStore::with_pin(pin);
+        let converted = AuthenticatedTrust::try_from(TrustPolicy::Tofu(store.clone()))
+            .expect("TOFU is an authenticated policy");
+        assert_eq!(converted, AuthenticatedTrust::Tofu(store.clone()));
+        assert_eq!(
+            TrustPolicy::from(converted),
+            TrustPolicy::Tofu(store),
+            "conversion must not lose the shared pin"
+        );
+    }
+
+    /// F3: the explicit insecure constructor is the ephemeral path, and it is
+    /// labelled as such by its name rather than hidden behind a default.
+    #[test]
+    fn unauthenticated_constructor_is_explicit_and_establishable() {
+        let now = 0.0;
+        let mut client =
+            SecureSession::client_unauthenticated(config(), Arc::new(TestIdentity::new(11)));
+        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+
+        let hello = client.start(now).pop().expect("hello");
+        let welcome = server
+            .receive(&hello, now)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("welcome");
+        let confirm = client
+            .receive(&welcome, now)
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::Send(message) => Some(message),
+                _ => None,
+            })
+            .expect("confirm");
+        assert!(server.receive(&confirm, now).contains(&SessionOutput::Established));
     }
 }
