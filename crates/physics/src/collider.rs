@@ -151,8 +151,25 @@ impl Capsule {
 
     pub fn closest_point_on_segment(&self, point: Vec3) -> Vec3 {
         let ab = self.point_b - self.point_a;
-        let t = ((point - self.point_a).dot(&ab) / ab.dot(&ab)).clamp(0.0, 1.0);
-        self.point_a + ab * t
+        // A zero-length capsule segment is a sphere: its closest point is the
+        // centre. Dividing by `|ab|^2` would otherwise produce NaN.
+        // Compute the parameter in f64 so huge (but finite) segments and
+        // coordinates do not overflow the squared length.
+        let ax = ab.x as f64;
+        let ay = ab.y as f64;
+        let az = ab.z as f64;
+        let denom = ax * ax + ay * ay + az * az;
+        if denom == 0.0 || !denom.is_finite() {
+            return self.point_a;
+        }
+        let px = (point.x - self.point_a.x) as f64;
+        let py = (point.y - self.point_a.y) as f64;
+        let pz = (point.z - self.point_a.z) as f64;
+        let t = ((px * ax + py * ay + pz * az) / denom).clamp(0.0, 1.0);
+        if !t.is_finite() {
+            return self.point_a;
+        }
+        self.point_a + ab * t as f32
     }
 }
 
@@ -172,5 +189,72 @@ impl Box {
         local.x.abs() <= self.half_extents.x &&
         local.y.abs() <= self.half_extents.y &&
         local.z.abs() <= self.half_extents.z
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aabb_helpers_agree() {
+        let mut b = AABB::from_center_size(Vec3::new(1.0, 2.0, 3.0), Vec3::new(2.0, 4.0, 6.0));
+        assert_eq!(b.min, Vec3::ZERO);
+        assert_eq!(b.max, Vec3::new(2.0, 4.0, 6.0));
+        assert!(b.contains_point(Vec3::new(1.0, 1.0, 1.0)));
+        assert!(!b.contains_point(Vec3::new(-1.0, 0.0, 0.0)));
+        assert_eq!(b.center(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(b.size(), Vec3::new(2.0, 4.0, 6.0));
+
+        let other = AABB::new(Vec3::new(1.5, 0.0, 0.0), Vec3::new(3.0, 3.0, 3.0));
+        assert!(b.intersects(&other));
+        b.expand(Vec3::new(5.0, 5.0, 5.0));
+        assert_eq!(b.max, Vec3::new(5.0, 5.0, 6.0));
+        assert!(!b.intersects(&AABB::new(
+            Vec3::new(10.0, 10.0, 10.0),
+            Vec3::new(11.0, 11.0, 11.0)
+        )));
+    }
+
+    #[test]
+    fn sphere_and_box_containment() {
+        let s = Sphere::new(Vec3::ZERO, 2.0);
+        assert!(s.contains_point(Vec3::new(1.0, 1.0, 0.0)));
+        assert!(!s.contains_point(Vec3::new(2.0, 2.0, 0.0)));
+        assert!(s.intersects_sphere(&Sphere::new(Vec3::new(3.0, 0.0, 0.0), 2.0)));
+        assert!(!s.intersects_sphere(&Sphere::new(Vec3::new(5.0, 0.0, 0.0), 2.0)));
+
+        let b = Box::new(Vec3::ONE, Vec3::ONE);
+        assert!(b.contains_point(Vec3::new(1.5, 1.5, 1.5)));
+        assert!(!b.contains_point(Vec3::new(3.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn capsule_closest_point_on_degenerate_segment_is_the_centre() {
+        // Regression: |ab|^2 == 0 used to divide by zero and return NaN.
+        let c = Capsule::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 3.0), 0.5);
+        let q = c.closest_point_on_segment(Vec3::new(5.0, 5.0, 5.0));
+        assert_eq!(q, Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn capsule_closest_point_handles_huge_segments() {
+        // |ab|^2 overflows f32 here; the parameter must still be 0.5.
+        let c = Capsule::new(
+            Vec3::new(-1.0e20, 0.0, 0.0),
+            Vec3::new(1.0e20, 0.0, 0.0),
+            1.0,
+        );
+        let q = c.closest_point_on_segment(Vec3::ZERO);
+        assert!(q.x.abs() < 1.0e6, "expected midpoint near x=0, got {q:?}");
+        assert_eq!(q.y, 0.0);
+        assert_eq!(q.z, 0.0);
+    }
+
+    #[test]
+    fn capsule_closest_point_with_nan_stays_finite() {
+        let c = Capsule::new(Vec3::ZERO, Vec3::UP, 1.0);
+        let q = c.closest_point_on_segment(Vec3::new(f32::NAN, 0.0, 0.0));
+        assert!(q.x.is_finite() && q.y.is_finite() && q.z.is_finite());
     }
 }

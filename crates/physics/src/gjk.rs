@@ -21,8 +21,11 @@ pub const GJK_MAX_ITERATIONS: usize = 64;
 
 /// Maximum polytope expansion iterations before giving up. EPA normally
 /// converges in a handful of steps; the budget is generous to absorb shapes
-/// with many faces.
-pub const EPA_MAX_ITERATIONS: usize = 64;
+/// with many faces. Deep, nearly symmetric overlaps (concentric capsules or
+/// spheres) tessellate slowly and need a few hundred expansions before the
+/// closest face is accurate; a 64-step cap returned a normal pointing nearly
+/// the wrong way for those.
+pub const EPA_MAX_ITERATIONS: usize = 256;
 
 /// Convergence threshold for EPA.
 pub const EPA_TOLERANCE: f32 = 1e-3;
@@ -297,49 +300,8 @@ pub fn minkowski_support(
     SupportPoint::new(Vec3::new(sa.x - sb.x, sa.y - sb.y, sa.z - sb.z), sa, sb)
 }
 
-/// `a × b × c` — the vector perpendicular to `c` inside the plane of `a, b`,
-/// pointing in the direction needed for GJK's perpendicular-ray query.
-fn triple_product(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    a.cross(b).cross(c)
-}
-
-/// Any non-zero vector perpendicular to `v`. Used to keep GJK growing when the
-/// exact perpendicular is degenerate (the origin lies exactly on the current
-/// feature), which would otherwise stall the simplex as a point, line or
-/// triangle and leave EPA without the tetrahedron it needs.
-fn any_perpendicular(v: Vec3) -> Vec3 {
-    let axis = if v.x.abs() < v.z.abs() {
-        Vec3::RIGHT
-    } else {
-        Vec3::FORWARD
-    };
-    let n = v.cross(axis);
-    if n.length_squared() > 1e-12 {
-        return n;
-    }
-    let n = v.cross(Vec3::UP);
-    if n.length_squared() > 1e-12 {
-        return n;
-    }
-    v.cross(Vec3::RIGHT)
-}
-
-/// The exact perpendicular to `v` toward the origin, falling back to an
-/// arbitrary perpendicular when the triple product degenerates.
-fn perpendicular_toward(v: Vec3, ao: Vec3) -> Option<Vec3> {
-    let exact = triple_product(v, ao, v);
-    if exact.length_squared() > 1e-12 {
-        return Some(exact);
-    }
-    let any = any_perpendicular(v);
-    if any.length_squared() > 1e-12 {
-        return Some(any);
-    }
-    None
-}
-
 /// A growing simplex of up to four points. Index 0 always holds the most
-/// recently added point, which is the convention the case analysis expects.
+/// recently added point.
 #[derive(Debug, Clone, Copy)]
 pub struct Simplex {
     points: [SupportPoint; 4],
@@ -380,144 +342,6 @@ impl Default for Simplex {
     }
 }
 
-/// Outcome of a simplex evolution step.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum GjkStep {
-    /// Search in this direction next.
-    Search(Vec3),
-    /// The simplex encloses the origin: the shapes intersect.
-    Enclosed,
-    /// Could not make progress.
-    Stalled,
-}
-
-/// Expands the simplex toward the origin, shrinking it back to the closest
-/// feature when the origin lies outside. Returns true when enclosed.
-fn evolve_simplex(simplex: &mut Simplex) -> GjkStep {
-    match simplex.count {
-        2 => line_case(simplex),
-        3 => triangle_case(simplex),
-        4 => tetrahedron_case(simplex),
-        _ => GjkStep::Stalled,
-    }
-}
-
-/// Two-point case: the origin is either past A (toward B) or closer to B.
-fn line_case(simplex: &mut Simplex) -> GjkStep {
-    let a = simplex.points[0].vertex;
-    let b = simplex.points[1].vertex;
-    let ab = b - a;
-    let ao = -a;
-
-    if ab.dot(&ao) > 0.0 {
-        // Closest feature is the segment AB; search perpendicular to it, in
-        // the plane spanned by the origin.
-        match perpendicular_toward(ab, ao) {
-            Some(dir) => GjkStep::Search(dir),
-            None => GjkStep::Enclosed,
-        }
-    } else {
-        // Closest feature is B; drop A.
-        simplex.points[0] = simplex.points[1];
-        simplex.count = 1;
-        GjkStep::Search(ao)
-    }
-}
-
-/// Three-point case: the origin projects onto the triangle, one of its edges,
-/// or A itself.
-fn triangle_case(simplex: &mut Simplex) -> GjkStep {
-    let a = simplex.points[0].vertex;
-    let b = simplex.points[1].vertex;
-    let c = simplex.points[2].vertex;
-
-    let ab = b - a;
-    let ac = c - a;
-    let ao = -a;
-    let abc = ab.cross(ac);
-
-    // Outside edge AC (checked first by convention)?
-    if abc.cross(ac).dot(&ao) > 0.0 {
-        if ac.dot(&ao) > 0.0 {
-            // Closest feature is edge AC: keep A and C.
-            simplex.points[1] = simplex.points[2];
-            simplex.count = 2;
-            return match perpendicular_toward(ac, ao) {
-                Some(dir) => GjkStep::Search(dir),
-                None => GjkStep::Enclosed,
-            };
-        }
-        // Closest feature is A.
-        simplex.count = 1;
-        return GjkStep::Search(ao);
-    }
-
-    // Outside edge AB?
-    if ab.cross(abc).dot(&ao) > 0.0 {
-        if ab.dot(&ao) > 0.0 {
-            // Closest feature is edge AB: keep A and B.
-            simplex.points[2] = simplex.points[1];
-            simplex.count = 2;
-            return match perpendicular_toward(ab, ao) {
-                Some(dir) => GjkStep::Search(dir),
-                None => GjkStep::Enclosed,
-            };
-        }
-        simplex.count = 1;
-        return GjkStep::Search(ao);
-    }
-
-    // The origin projects onto the triangle's interior, above or below.
-    if abc.dot(&ao) > 0.0 {
-        // Above the triangle: the closest feature is the triangle itself.
-        GjkStep::Search(abc)
-    } else {
-        // Below: flip the winding so the normal faces the origin.
-        simplex.points.swap(1, 2);
-        GjkStep::Search(-abc)
-    }
-}
-
-/// Four-point case: the origin is outside one of the three faces, or inside.
-fn tetrahedron_case(simplex: &mut Simplex) -> GjkStep {
-    let a = simplex.points[0].vertex;
-    let b = simplex.points[1].vertex;
-    let c = simplex.points[2].vertex;
-    let d = simplex.points[3].vertex;
-
-    let ao = -a;
-    let ab = b - a;
-    let ac = c - a;
-    let ad = d - a;
-
-    let abc = ab.cross(ac);
-    let acd = ac.cross(ad);
-    let adb = ad.cross(ab);
-
-    if abc.dot(&ao) > 0.0 {
-        // Outside face ABC: keep A, B, C.
-        simplex.count = 3;
-        return triangle_case(simplex);
-    }
-    if acd.dot(&ao) > 0.0 {
-        // Outside face ACD: keep A, C, D.
-        simplex.points[1] = simplex.points[2];
-        simplex.points[2] = simplex.points[3];
-        simplex.count = 3;
-        return triangle_case(simplex);
-    }
-    if adb.dot(&ao) > 0.0 {
-        // Outside face ADB: keep A, D, B.
-        simplex.points[2] = simplex.points[1];
-        simplex.points[1] = simplex.points[3];
-        simplex.count = 3;
-        return triangle_case(simplex);
-    }
-
-    // The tetrahedron encloses the origin.
-    GjkStep::Enclosed
-}
-
 /// Result of a GJK query.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GjkResult {
@@ -541,6 +365,195 @@ fn interior_point(g: &impl SupportGeometry) -> Vec3 {
     Vec3::new(sum.x / 3.0, sum.y / 3.0, sum.z / 3.0)
 }
 
+/// Closest point to `p` on the boundary edges of the triangle `(a, b, c)`.
+/// Used when the triangle is degenerate and the area-based barycentric solve
+/// below would divide by zero.
+fn closest_point_on_triangle_edges(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let mut best = closest_point_on_segment(p, a, b);
+    let mut best_d = (best - p).length_squared();
+    for q in [
+        closest_point_on_segment(p, a, c),
+        closest_point_on_segment(p, b, c),
+    ] {
+        let d = (q - p).length_squared();
+        if d < best_d {
+            best_d = d;
+            best = q;
+        }
+    }
+    best
+}
+
+/// Closest point to `p` on the triangle `(a, b, c)` (Ericson, *Real-Time
+/// Collision Detection*, section 5.1.5).
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    if ab.cross(ac).length() == 0.0 {
+        return closest_point_on_triangle_edges(p, a, b, c);
+    }
+    let ap = p - a;
+    let d1 = ab.dot(&ap);
+    let d2 = ac.dot(&ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(&bp);
+    let d4 = ac.dot(&bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(&cp);
+    let d6 = ac.dot(&cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+
+    let denom = va + vb + vc;
+    if denom <= 0.0 || !denom.is_finite() {
+        return closest_point_on_triangle_edges(p, a, b, c);
+    }
+    let inv = 1.0 / denom;
+    let v = vb * inv;
+    let w = vc * inv;
+    a + ab * v + ac * w
+}
+
+/// Closest point to `p` on the segment `(a, b)`.
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b - a;
+    let denom = ab.length_squared();
+    if denom <= 0.0 || !denom.is_finite() {
+        return a;
+    }
+    let t = ((p - a).dot(&ab) / denom).clamp(0.0, 1.0);
+    a + ab * t
+}
+
+/// Closest point to `p` on the tetrahedron `(a, b, c, d)`.
+fn closest_point_on_tetrahedron(p: Vec3, v: [Vec3; 4]) -> Vec3 {
+    let faces = [
+        (0usize, 1usize, 2usize, 3usize),
+        (0, 2, 3, 1),
+        (0, 3, 1, 2),
+        (1, 3, 2, 0),
+    ];
+    // A degenerate (flat) tetrahedron has no interior. Requiring a meaningful
+    // volume keeps duplicated GJK vertices from claiming the origin lies
+    // inside a zero-volume simplex.
+    let volume = (v[1] - v[0]).dot(&(v[2] - v[0]).cross(v[3] - v[0])) as f64;
+    let scale = [v[1] - v[0], v[2] - v[0], v[3] - v[0]]
+        .iter()
+        .map(|e| e.length() as f64)
+        .fold(0.0f64, f64::max);
+    let mut inside = scale > 0.0 && volume.abs() > 1e-6 * scale * scale * scale;
+    if inside {
+        // `p` is inside when it lies on the same side of every face as the
+        // opposite vertex.
+        for (a, b, c, opposite) in faces {
+            let n = (v[b] - v[a]).cross(v[c] - v[a]);
+            let side_p = n.dot(&(p - v[a]));
+            let side_opposite = n.dot(&(v[opposite] - v[a]));
+            if side_p != 0.0
+                && side_opposite != 0.0
+                && (side_p > 0.0) != (side_opposite > 0.0)
+            {
+                inside = false;
+            }
+        }
+    }
+    if inside {
+        return p;
+    }
+    let mut best = v[0];
+    let mut best_d = f32::INFINITY;
+    for (a, b, c, _) in faces {
+        let q = closest_point_on_triangle(p, v[a], v[b], v[c]);
+        let d = (q - p).length_squared();
+        if d < best_d {
+            best_d = d;
+            best = q;
+        }
+    }
+    best
+}
+
+/// Reduces the simplex to the smallest sub-simplex that contains the point
+/// closest to the origin, and returns that point. Checking every subset is
+/// cheap (at most 15 of them) and avoids the mis-reductions a hand-written
+/// Voronoi case analysis can make on near-degenerate simplices.
+fn reduce_simplex(simplex: &mut Simplex) -> Vec3 {
+    let n = simplex.count();
+    if n <= 1 {
+        return if n == 1 { simplex.points[0].vertex } else { Vec3::ZERO };
+    }
+
+    let mut best_mask = 1u32;
+    let mut best = simplex.points[0].vertex;
+    let mut best_d = best.length_squared();
+    for mask in 1u32..(1u32 << n) {
+        let mut pts = [Vec3::ZERO; 4];
+        let mut len = 0usize;
+        for i in 0..n {
+            if mask & (1 << i) != 0 {
+                pts[len] = simplex.points[i].vertex;
+                len += 1;
+            }
+        }
+        let q = match len {
+            1 => pts[0],
+            2 => closest_point_on_segment(Vec3::ZERO, pts[0], pts[1]),
+            3 => closest_point_on_triangle(Vec3::ZERO, pts[0], pts[1], pts[2]),
+            _ => closest_point_on_tetrahedron(Vec3::ZERO, pts),
+        };
+        let d = q.length_squared();
+        let better = d < best_d - 1e-12 * (1.0 + best_d);
+        let tie_and_smaller = (d - best_d).abs() <= 1e-12 * (1.0 + best_d)
+            && mask.count_ones() < best_mask.count_ones();
+        if better || tie_and_smaller {
+            best_d = d;
+            best = q;
+            best_mask = mask;
+        }
+    }
+
+    let mut kept = [simplex.points[0]; 4];
+    let mut len = 0usize;
+    for i in 0..n {
+        if best_mask & (1 << i) != 0 {
+            kept[len] = simplex.points[i];
+            len += 1;
+        }
+    }
+    for (i, p) in kept.iter().take(len).enumerate() {
+        simplex.points[i] = *p;
+    }
+    simplex.count = len;
+    best
+}
+
 /// Runs GJK, returning whether the shapes are separated, intersecting, or
 /// inconclusive. The witness points of the final simplex are kept so callers
 /// can derive a contact.
@@ -553,51 +566,35 @@ pub fn gjk<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> (GjkResult, 
 
     let mut simplex = Simplex::new();
     simplex.push_front(minkowski_support(a, b, direction));
-    direction = -simplex.points[0].vertex;
 
-    // In a symmetric touching configuration the first support point can land
-    // exactly on the origin, which zeroes the search direction. That is not
-    // evidence of intersection — re-seed along a perpendicular instead.
-    if direction.length_squared() < 1e-12 {
-        direction = any_perpendicular(Vec3::RIGHT);
-        if direction.length_squared() < 1e-12 {
-            direction = Vec3::UP;
-        }
-    }
-
+    // Classic GJK distance loop: keep the closest point `v` of the simplex to
+    // the origin, probe the support in `-v`, and stop once that support cannot
+    // cross the plane through `v` normal to it. The search direction is not a
+    // unit vector, so its length is not the separation distance.
     for _ in 0..GJK_MAX_ITERATIONS {
-        if direction.length_squared() < 1e-12 {
-            // Only conclude enclosure once the simplex has enough points to
-            // actually contain the origin; otherwise re-seed and keep going.
-            if simplex.count() >= 4 {
-                return (GjkResult::Intersecting, simplex);
-            }
-            direction = any_perpendicular(simplex.points[0].vertex);
-            if direction.length_squared() < 1e-12 {
-                direction = Vec3::UP;
-            }
+        let v = reduce_simplex(&mut simplex);
+        let vv = v.length_squared();
+        if !vv.is_finite() {
+            return (GjkResult::Exhausted, simplex);
+        }
+        if vv < 1e-12 {
+            // The origin lies on the simplex, which is part of the Minkowski
+            // difference: the shapes touch or overlap. (Absolute threshold:
+            // for shapes below ~1e-6 this is deliberately conservative and
+            // classifies near-coincident tiny shapes as touching.)
+            return (GjkResult::Intersecting, simplex);
         }
 
+        let direction = -v;
         let p = minkowski_support(a, b, direction);
-
-        // If the new support point does not pass the origin along the search
-        // direction, the origin cannot be inside the Minkowski difference.
-        if p.vertex.dot(&direction) <= 0.0 {
-            return (GjkResult::Separated { distance: direction.length() }, simplex);
+        // `v` is the closest point of the whole Minkowski difference when the
+        // support in direction `-v` does not pass the plane through `v`
+        // normal to it, i.e. p·(-v) <= -|v|^2 (with a small relative slack).
+        if p.vertex.dot(&direction) <= -vv * (1.0 - 1e-3) {
+            return (GjkResult::Separated { distance: v.length() }, simplex);
         }
 
         simplex.push_front(p);
-
-        match evolve_simplex(&mut simplex) {
-            GjkStep::Enclosed => return (GjkResult::Intersecting, simplex),
-            GjkStep::Search(d) => {
-                if d.length_squared() < 1e-12 {
-                    return (GjkResult::Intersecting, simplex);
-                }
-                direction = d;
-            }
-            GjkStep::Stalled => return (GjkResult::Exhausted, simplex),
-        }
     }
 
     (GjkResult::Exhausted, simplex)
@@ -647,11 +644,14 @@ const SEED_SPREAD: [Vec3; 14] = [
     Vec3::new(0.0, 0.0, -1.0),
     Vec3::new(std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0),
     Vec3::new(-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0),
-    Vec3::new(0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),Vec3::new(FRAC_1_SQRT_3, FRAC_1_SQRT_3, -FRAC_1_SQRT_3),
+    Vec3::new(0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+    Vec3::new(FRAC_1_SQRT_3, FRAC_1_SQRT_3, -FRAC_1_SQRT_3),
 ];
 
-/// A convex polytope: vertices plus consistently-wound triangular faces, all
-/// oriented so their normals point away from the origin.
+/// A convex polytope: vertices plus a consistently-wound closed surface of
+/// triangular faces. Winding and normal agree, so the boundary-edge stitching
+/// in `expand` stays valid; once the polytope encloses the origin, the normals
+/// point away from it.
 struct Polytope {
     verts: Vec<SupportPoint>,
     faces: Vec<EpaFace>,
@@ -659,15 +659,32 @@ struct Polytope {
 
 impl Polytope {
     /// Builds a tetrahedron from exactly four vertices. Returns `None` if the
-    /// points are degenerate (fewer than four, or a zero-area face).
-    fn from_vertices(verts: Vec<SupportPoint>) -> Option<Self> {
+    /// points are degenerate (fewer than four, coplanar, or a zero-area face).
+    fn from_vertices(mut verts: Vec<SupportPoint>) -> Option<Self> {
         if verts.len() < 4 {
             return None;
         }
 
+        // Normalise the tetrahedron's orientation so the fixed face table can
+        // be wound outward consistently. Flipping each face's normal against
+        // the origin instead (as this used to do) leaves the winding
+        // inconsistent whenever the origin is outside the seed, which breaks
+        // the boundary-edge stitching in `expand`.
+        let volume = (verts[1].vertex - verts[0].vertex).dot(
+            &(verts[2].vertex - verts[0].vertex).cross(verts[3].vertex - verts[0].vertex),
+        );
+        if !volume.is_finite() || volume == 0.0 {
+            return None;
+        }
+        if volume < 0.0 {
+            verts.swap(1, 2);
+        }
+
         let mut faces: Vec<EpaFace> = Vec::with_capacity(4);
         for (a, b, c) in TETRA_FACES {
-            let normal = face_normal_outward(&verts, a, b, c)?;
+            // The table is inward-wound for a positively oriented tetrahedron.
+            let (b, c) = (c, b);
+            let normal = face_normal(&verts, a, b, c)?;
             let distance = normal.dot(&verts[a].vertex);
             faces.push(EpaFace {
                 a,
@@ -685,14 +702,37 @@ impl Polytope {
     /// zero-area, and every face is a real distance from the origin.
     fn is_valid(&self) -> bool {
         !self.faces.is_empty()
-            && self.faces.iter().all(|f| f.normal.length() > 1e-4)
+            && self
+                .faces
+                .iter()
+                .all(|f| f.normal.length() > 1e-4 && f.distance.is_finite())
     }
 
     /// Whether the origin is strictly inside: every face a positive distance
     /// away. This is the property EPA's main loop needs, and it is repaired by
     /// the growth phase when the seed is degenerate.
     fn encloses_origin(&self) -> bool {
-        !self.faces.is_empty() && self.faces.iter().all(|f| f.distance > EPA_TOLERANCE)
+        !self.faces.is_empty() && self.faces.iter().all(|f| f.distance > 0.0)
+    }
+
+    /// Characteristic size of the polytope (largest distance from its
+    /// centroid). Tolerances scale with it so micrometre-sized shapes are not
+    /// swallowed by an absolute millimetre threshold.
+    fn extent(&self) -> f32 {
+        let mut centroid = Vec3::ZERO;
+        for v in &self.verts {
+            centroid += v.vertex;
+        }
+        centroid = centroid / self.verts.len() as f32;
+        self.verts
+            .iter()
+            .map(|v| (v.vertex - centroid).length())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Scale-relative version of [`EPA_TOLERANCE`] for a face at `distance`.
+    fn tolerance(distance: f32) -> f32 {
+        EPA_TOLERANCE * distance.abs().max(f32::MIN_POSITIVE)
     }
 
     /// Finds the face closest to the origin, returning its index and distance.
@@ -720,7 +760,8 @@ impl Polytope {
         let normal = self.faces[i].normal;
         let new_point = minkowski_support(a, b, normal);
 
-        let must_grow = new_point.vertex.dot(&normal) - self.faces[i].distance > EPA_TOLERANCE;
+        let must_grow = new_point.vertex.dot(&normal) - self.faces[i].distance
+            > Self::tolerance(self.faces[i].distance);
         if !must_grow {
             return false;
         }
@@ -769,7 +810,7 @@ impl Polytope {
             if from == new_index || to == new_index {
                 continue;
             }
-            match face_normal_outward(&self.verts, to, new_index, from) {
+            match face_normal(&self.verts, to, new_index, from) {
                 Some(n) => kept.push(EpaFace {
                     a: to,
                     b: new_index,
@@ -806,20 +847,16 @@ impl EpaFace {
     }
 }
 
-/// Outward unit normal of the triangle `(a, b, c)`, oriented so it points away
-/// from the origin. Returns `None` for a zero-area triangle.
-fn face_normal_outward(verts: &[SupportPoint], a: usize, b: usize, c: usize) -> Option<Vec3> {
+/// Unit normal of the triangle `(a, b, c)` following its winding. Returns
+/// `None` for a zero-area or non-finite triangle.
+fn face_normal(verts: &[SupportPoint], a: usize, b: usize, c: usize) -> Option<Vec3> {
     let va = verts[a].vertex;
     let n = (verts[b].vertex - va).cross(verts[c].vertex - va);
-    if n.length_squared() < 1e-12 {
+    let len = n.length();
+    if len == 0.0 || !len.is_finite() {
         return None;
     }
-    let n = n.normalize();
-    if n.dot(&va) < 0.0 {
-        Some(-n)
-    } else {
-        Some(n)
-    }
+    Some(n / len)
 }
 
 /// Builds a valid seed polytope for EPA. Prefers the GJK simplex when it is
@@ -844,17 +881,31 @@ fn build_seed_polytope<A: SupportGeometry, B: SupportGeometry>(
         }
     }
 
-    // Rebuild from spread directions, deduplicating as we go.
+    // Rebuild from spread directions, deduplicating as we go. The dedup
+    // tolerance is relative to the sampled extent so a tiny (but non-point)
+    // shape keeps four distinct support points instead of collapsing to one.
+    let samples: Vec<SupportPoint> = SEED_SPREAD
+        .iter()
+        .take(SEED_SPREAD_LEN)
+        .map(|d| minkowski_support(a, b, *d))
+        .collect();
+    let mut centroid = Vec3::ZERO;
+    for p in &samples {
+        centroid += p.vertex;
+    }
+    centroid = centroid / samples.len() as f32;
+    let scale = samples
+        .iter()
+        .map(|p| (p.vertex - centroid).length())
+        .fold(0.0f32, f32::max);
+    let eps = (scale * 1e-5).max(f32::MIN_POSITIVE);
+
     let mut distinct: Vec<SupportPoint> = Vec::new();
-    for d in SEED_SPREAD.iter().take(SEED_SPREAD_LEN) {
+    for p in samples {
         if distinct.len() >= 4 {
             break;
         }
-        let p = minkowski_support(a, b, *d);
-        if distinct
-            .iter()
-            .all(|q| (q.vertex - p.vertex).length() > 1e-5)
-        {
+        if distinct.iter().all(|q| (q.vertex - p.vertex).length() > eps) {
             distinct.push(p);
         }
     }
@@ -895,45 +946,54 @@ pub fn epa_penetration<A: SupportGeometry, B: SupportGeometry>(
         }
     }
 
-    // Main expansion phase.
+    // Main expansion phase. A face can be exact for its own direction while
+    // another direction is still closer (a deeply overlapping box, for
+    // example, can have an exact face on its long axis while the true minimum
+    // lies on a shorter one). Such a face is marked done and the remaining
+    // faces keep being refined instead of returning early.
+    let mut done: Vec<(usize, usize, usize)> = Vec::new();
     for _ in 0..EPA_MAX_ITERATIONS {
         if polytope.faces.is_empty() {
             return None;
         }
-        let (closest_i, closest_d) = polytope.closest_face();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, f) in polytope.faces.iter().enumerate() {
+            if done.contains(&(f.a, f.b, f.c)) {
+                continue;
+            }
+            if best.is_none_or(|(_, d)| f.distance < d) {
+                best = Some((i, f.distance));
+            }
+        }
+        let Some((closest_i, closest_d)) = best else {
+            break;
+        };
         let normal = polytope.faces[closest_i].normal;
 
         let new_point = minkowski_support(a, b, normal);
         let projection = new_point.vertex.dot(&normal);
 
         // If the support function returns a vertex we already have, the
-        // polytope cannot grow further in this direction, which means the
-        // closest face is a genuine face of the Minkowski difference: that is
-        // the exact answer, so stop.
+        // polytope cannot grow further in this direction: the face is exact
+        // for its own normal, but not necessarily the global minimum.
+        let duplicate_eps = 1e-6 * polytope.extent().max(f32::MIN_POSITIVE);
         let duplicate = polytope
             .verts
             .iter()
-            .any(|v| (v.vertex - new_point.vertex).length_squared() < 1e-12);
+            .any(|v| (v.vertex - new_point.vertex).length() <= duplicate_eps);
 
-        if duplicate || projection - closest_d < EPA_TOLERANCE {
+        if duplicate || projection - closest_d < Polytope::tolerance(closest_d) {
             let f = polytope.faces[closest_i];
-            return Some(Contact {
-                point_a: f.centroid_a(&polytope.verts),
-                point_b: f.centroid_b(&polytope.verts),
-                normal,
-                depth: closest_d.max(0.0),
-            });
+            done.push((f.a, f.b, f.c));
+            continue;
         }
 
         if !polytope.expand(a, b, closest_i) {
             let f = polytope.faces[closest_i];
-            return Some(Contact {
-                point_a: f.centroid_a(&polytope.verts),
-                point_b: f.centroid_b(&polytope.verts),
-                normal: f.normal,
-                depth: f.distance.max(0.0),
-            });
+            done.push((f.a, f.b, f.c));
+            continue;
         }
+        done.clear();
     }
 
     let (closest_i, closest_d) = polytope.closest_face();
@@ -1091,21 +1151,26 @@ fn box_box_contact(ca: Vec3, ha: Vec3, cb: Vec3, hb: Vec3) -> AnalyticContact {
     let max_a = ca + ha;
     let min_b = cb - hb;
     let max_b = cb + hb;
-    let overlap = Vec3::new(
-        max_a.x.min(max_b.x) - min_a.x.max(min_b.x),
-        max_a.y.min(max_b.y) - min_a.y.max(min_b.y),
-        max_a.z.min(max_b.z) - min_a.z.max(min_b.z),
+    // Minimum translation along each axis: move A until its interval clears
+    // B's on either side and take the smaller. The plain interval overlap
+    // under-reports when one interval contains the other (e.g. a small box
+    // fully inside a large one), while this is exactly the distance from the
+    // origin to the Minkowski difference's boundary on that axis.
+    let push = Vec3::new(
+        (max_a.x - min_b.x).min(max_b.x - min_a.x),
+        (max_a.y - min_b.y).min(max_b.y - min_a.y),
+        (max_a.z - min_b.z).min(max_b.z - min_a.z),
     );
-    if overlap.x <= 0.0 || overlap.y <= 0.0 || overlap.z <= 0.0 {
+    if push.x <= 0.0 || push.y <= 0.0 || push.z <= 0.0 {
         return AnalyticContact::Separated;
     }
 
-    let (depth, axis) = if overlap.x <= overlap.y && overlap.x <= overlap.z {
-        (overlap.x, 0)
-    } else if overlap.y <= overlap.z {
-        (overlap.y, 1)
+    let (depth, axis) = if push.x <= push.y && push.x <= push.z {
+        (push.x, 0)
+    } else if push.y <= push.z {
+        (push.y, 1)
     } else {
-        (overlap.z, 2)
+        (push.z, 2)
     };
     let sign = match axis {
         0 => if cb.x >= ca.x { 1.0 } else { -1.0 },
@@ -1152,10 +1217,32 @@ fn box_box_contact(ca: Vec3, ha: Vec3, cb: Vec3, hb: Vec3) -> AnalyticContact {
     })
 }
 
+/// Whether every number in a primitive is finite.
+fn primitive_is_finite(p: &Primitive) -> bool {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    match *p {
+        Primitive::Sphere { center, radius } => finite(center) && radius.is_finite(),
+        Primitive::Box {
+            center,
+            half_extents,
+        } => finite(center) && finite(half_extents),
+        Primitive::Capsule {
+            point_a,
+            point_b,
+            radius,
+        } => finite(point_a) && finite(point_b) && radius.is_finite(),
+    }
+}
+
 /// Full narrowphase query: returns `None` when separated, otherwise the
 /// contact information from EPA.
 pub fn collide<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Option<Contact> {
     if let (Some(pa), Some(pb)) = (a.primitive(), b.primitive()) {
+        // Non-finite geometry has no meaningful contact; the analytic
+        // formulas would otherwise return a NaN-filled `Contact`.
+        if !primitive_is_finite(&pa) || !primitive_is_finite(&pb) {
+            return None;
+        }
         match analytic_contact(pa, pb) {
             AnalyticContact::Contact(c) => return Some(c),
             AnalyticContact::Separated => return None,
@@ -1166,5 +1253,402 @@ pub fn collide<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Option<C
     match result {
         GjkResult::Intersecting => epa_penetration(a, b, &simplex),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic LCG so the randomized oracles are reproducible.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * (self.next() as f32 / u32::MAX as f32)
+        }
+
+        fn vec(&mut self, half_range: f32) -> Vec3 {
+            Vec3::new(
+                self.range(-half_range, half_range),
+                self.range(-half_range, half_range),
+                self.range(-half_range, half_range),
+            )
+        }
+    }
+
+    /// Independent f64 segment-segment distance (Ericson), used as the capsule
+    /// oracle.
+    fn segment_segment_distance(p1: Vec3, p2: Vec3, q1: Vec3, q2: Vec3) -> f64 {
+        let d1 = [
+            (p2.x - p1.x) as f64,
+            (p2.y - p1.y) as f64,
+            (p2.z - p1.z) as f64,
+        ];
+        let d2 = [
+            (q2.x - q1.x) as f64,
+            (q2.y - q1.y) as f64,
+            (q2.z - q1.z) as f64,
+        ];
+        let r = [
+            (p1.x - q1.x) as f64,
+            (p1.y - q1.y) as f64,
+            (p1.z - q1.z) as f64,
+        ];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let a = dot(d1, d1);
+        let e = dot(d2, d2);
+        let f = dot(d2, r);
+        if a <= 1e-30 && e <= 1e-30 {
+            return dot(r, r).sqrt();
+        }
+        let (s, t);
+        if a <= 1e-30 {
+            s = 0.0;
+            t = (f / e).clamp(0.0, 1.0);
+        } else {
+            let c = dot(d1, r);
+            if e <= 1e-30 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else {
+                let b = dot(d1, d2);
+                let denom = a * e - b * b;
+                let mut s0 = if denom > 1e-30 {
+                    ((b * f - c * e) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut t0 = (b * s0 + f) / e;
+                if t0 < 0.0 {
+                    t0 = 0.0;
+                    s0 = (-c / a).clamp(0.0, 1.0);
+                } else if t0 > 1.0 {
+                    t0 = 1.0;
+                    s0 = ((b - c) / a).clamp(0.0, 1.0);
+                }
+                s = s0;
+                t = t0;
+            }
+        }
+        let c1 = [
+            p1.x as f64 + d1[0] * s,
+            p1.y as f64 + d1[1] * s,
+            p1.z as f64 + d1[2] * s,
+        ];
+        let c2 = [
+            q1.x as f64 + d2[0] * t,
+            q1.y as f64 + d2[1] * t,
+            q1.z as f64 + d2[2] * t,
+        ];
+        let dx = c1[0] - c2[0];
+        let dy = c1[1] - c2[1];
+        let dz = c1[2] - c2[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    #[test]
+    fn gjk_distance_matches_analytic_sphere_gap() {
+        let mut rng = Lcg(2);
+        for _ in 0..2000 {
+            let c1 = rng.vec(3.0);
+            let r1 = rng.range(0.0, 2.0);
+            let c2 = rng.vec(3.0);
+            let r2 = rng.range(0.0, 2.0);
+            let expected = (c1 - c2).length() - r1 - r2;
+            if expected <= 1e-3 {
+                continue;
+            }
+            let d = gjk_distance(&SphereSupport::new(c1, r1), &SphereSupport::new(c2, r2))
+                .unwrap_or_else(|| panic!("expected a distance near {expected}"));
+            assert!(
+                (d - expected).abs() <= 1e-2 * (1.0 + expected),
+                "expected {expected}, got {d} (c1={c1:?} c2={c2:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn gjk_intersection_matches_analytic_sphere_overlap() {
+        let mut rng = Lcg(1);
+        for _ in 0..2000 {
+            let c1 = rng.vec(3.0);
+            let r1 = rng.range(0.0, 2.0);
+            let c2 = rng.vec(3.0);
+            let r2 = rng.range(0.0, 2.0);
+            let gap = (c1 - c2).length() - r1 - r2;
+            if gap.abs() < 1e-4 {
+                continue;
+            }
+            assert_eq!(
+                gjk_intersects(&SphereSupport::new(c1, r1), &SphereSupport::new(c2, r2)),
+                gap < 0.0,
+                "c1={c1:?} r1={r1} c2={c2:?} r2={r2}"
+            );
+        }
+    }
+
+    #[test]
+    fn coincident_points_intersect() {
+        // Regression: the first support point landing on the origin used to
+        // be re-seeded away and then reported as Separated { distance: 1.0 }.
+        let p = PointSupport {
+            point: Vec3::new(1.0, 2.0, 3.0),
+        };
+        let q = PointSupport {
+            point: Vec3::new(1.0, 2.0, 3.0),
+        };
+        assert_eq!(gjk(&p, &q).0, GjkResult::Intersecting);
+        assert!(gjk_intersects(&p, &q));
+    }
+
+    #[test]
+    fn zero_size_shapes_intersect() {
+        let p = PointSupport {
+            point: Vec3::new(2.0, -1.0, 0.5),
+        };
+        let box0 = BoxSupport::new(Vec3::new(2.0, -1.0, 0.5), Vec3::ZERO);
+        let capsule0 =
+            CapsuleSupport::new(Vec3::new(2.0, -1.0, 0.5), Vec3::new(2.0, -1.0, 0.5), 0.0);
+        let hull0 = ConvexHull::new(vec![Vec3::new(2.0, -1.0, 0.5)]);
+        assert!(gjk_intersects(&p, &box0), "point vs zero box");
+        assert!(gjk_intersects(&p, &capsule0), "point vs zero capsule");
+        assert!(gjk_intersects(&p, &hull0), "point vs one-point hull");
+        assert!(gjk_intersects(&box0, &capsule0), "zero box vs zero capsule");
+
+        let far = PointSupport {
+            point: Vec3::new(10.0, 0.0, 0.0),
+        };
+        assert!(!gjk_intersects(&p, &far), "far points must stay separated");
+    }
+
+    #[test]
+    fn capsule_intersection_matches_segment_distance() {
+        let mut rng = Lcg(3);
+        for _ in 0..500 {
+            let a = CapsuleSupport::new(rng.vec(2.0), rng.vec(2.0), rng.range(0.0, 1.0));
+            let b = CapsuleSupport::new(rng.vec(2.0), rng.vec(2.0), rng.range(0.0, 1.0));
+            let d = segment_segment_distance(a.point_a, a.point_b, b.point_a, b.point_b) as f32;
+            let sum = a.radius + b.radius;
+            // Skip the ambiguous band where the oracle and f32 disagree.
+            if (d - sum).abs() < 1e-2 {
+                continue;
+            }
+            assert_eq!(
+                gjk_intersects(&a, &b),
+                d < sum,
+                "capsules at segment distance {d} with radii sum {sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn epa_sphere_contact_matches_analytic() {
+        let mut rng = Lcg(5);
+        for _ in 0..500 {
+            let c1 = rng.vec(3.0);
+            let r1 = rng.range(0.2, 2.0);
+            let c2 = rng.vec(3.0);
+            let r2 = rng.range(0.2, 2.0);
+            let expected = match analytic_contact(
+                Primitive::Sphere {
+                    center: c1,
+                    radius: r1,
+                },
+                Primitive::Sphere {
+                    center: c2,
+                    radius: r2,
+                },
+            ) {
+                AnalyticContact::Contact(c) => c,
+                _ => continue,
+            };
+            let a = SphereSupport::new(c1, r1);
+            let b = SphereSupport::new(c2, r2);
+            let (result, simplex) = gjk(&a, &b);
+            assert_eq!(result, GjkResult::Intersecting, "analytic overlap must be found");
+            let c = epa_penetration(&a, &b, &simplex).expect("EPA contact");
+            assert!(
+                (c.depth - expected.depth).abs() <= 0.05 * (1.0 + expected.depth),
+                "depth {} vs analytic {}",
+                c.depth,
+                expected.depth
+            );
+            assert!(
+                c.normal.dot(&expected.normal) > 0.9,
+                "normal {:?} vs analytic {:?}",
+                c.normal,
+                expected.normal
+            );
+        }
+    }
+
+    #[test]
+    fn epa_capsule_contact_matches_analytic_depth() {
+        let mut rng = Lcg(6);
+        for _ in 0..300 {
+            let a = CapsuleSupport::new(rng.vec(2.0), rng.vec(2.0), rng.range(0.1, 1.0));
+            let b = CapsuleSupport::new(rng.vec(2.0), rng.vec(2.0), rng.range(0.1, 1.0));
+            let d = segment_segment_distance(a.point_a, a.point_b, b.point_a, b.point_b) as f32;
+            let sum = a.radius + b.radius;
+            if d >= sum - 1e-2 {
+                continue;
+            }
+            let (result, simplex) = gjk(&a, &b);
+            if result != GjkResult::Intersecting {
+                continue;
+            }
+            let Some(c) = epa_penetration(&a, &b, &simplex) else {
+                panic!("EPA failed for an overlapping capsule pair");
+            };
+            let expected = sum - d;
+            assert!(
+                (c.depth - expected).abs() <= 0.05 * (1.0 + expected),
+                "depth {} vs analytic {}",
+                c.depth,
+                expected
+            );
+            // Witness consistency: point_a - point_b = depth * normal.
+            let witness = (c.point_a - c.point_b).dot(&c.normal);
+            assert!(
+                (witness - c.depth).abs() <= 0.05 * (1.0 + c.depth),
+                "witness offset {witness} disagrees with depth {} and normal {:?}",
+                c.depth,
+                c.normal
+            );
+        }
+    }
+
+    #[test]
+    fn epa_resolves_near_concentric_deep_overlap() {
+        // Two nearly concentric spheres: the depth is almost isotropic, so EPA
+        // needs many expansions. With the old 64-iteration cap it returned a
+        // normal pointing nearly the wrong way.
+        let c1 = Vec3::new(-2.577604, -0.06758475, -2.0121393);
+        let r1 = 1.0478382;
+        let c2 = Vec3::new(-2.588303, -0.1308558, -2.0640204);
+        let r2 = 1.0625309;
+        let a = SphereSupport::new(c1, r1);
+        let b = SphereSupport::new(c2, r2);
+        let expected = analytic_contact(
+            Primitive::Sphere {
+                center: c1,
+                radius: r1,
+            },
+            Primitive::Sphere {
+                center: c2,
+                radius: r2,
+            },
+        );
+        let AnalyticContact::Contact(expected) = expected else {
+            panic!("expected an analytic overlap");
+        };
+        let (result, simplex) = gjk(&a, &b);
+        assert_eq!(result, GjkResult::Intersecting);
+        let c = epa_penetration(&a, &b, &simplex).expect("EPA contact");
+        assert!(
+            (c.depth - expected.depth).abs() <= 0.02 * (1.0 + expected.depth),
+            "depth {} vs analytic {}",
+            c.depth,
+            expected.depth
+        );
+        assert!(
+            c.normal.dot(&expected.normal) > 0.9,
+            "normal {:?} vs analytic {:?}",
+            c.normal,
+            expected.normal
+        );
+    }
+
+    #[test]
+    fn box_box_containment_reports_true_exit_distance() {
+        // A small box centred inside a large one must travel
+        // small_half + large_half to leave, not the intersection length.
+        let small = BoxSupport::new(Vec3::ZERO, Vec3::splat(0.5));
+        let large = BoxSupport::new(Vec3::ZERO, Vec3::splat(2.0));
+        let c = collide(&small, &large).expect("contained box overlaps");
+        assert!(
+            (c.depth - 2.5).abs() < 1e-3,
+            "expected exit distance 2.5, got {}",
+            c.depth
+        );
+
+        // Same defect through the asymmetric case that the old interval
+        // overlap formula under-reported (0.5704 instead of 0.9150).
+        let a = BoxSupport::new(
+            Vec3::new(-0.74238396, -0.5986086, -0.6968794),
+            Vec3::new(0.2851827, 0.9140577, 0.94652194),
+        );
+        let b = BoxSupport::new(
+            Vec3::new(-0.3481229, -0.86397123, -0.18708146),
+            Vec3::new(1.024067, 0.76869303, 0.87157893),
+        );
+        let c = collide(&a, &b).expect("boxes overlap");
+        assert!(
+            (c.depth - 0.914989).abs() < 1e-3,
+            "expected x exit distance 0.914989, got {}",
+            c.depth
+        );
+        assert!(c.normal.x > 0.9, "expected +X normal, got {:?}", c.normal);
+    }
+
+    #[test]
+    fn non_finite_geometry_is_rejected() {
+        let nan = f32::NAN;
+        let bad = SphereSupport::new(Vec3::new(nan, 0.0, 0.0), 1.0);
+        let good = SphereSupport::new(Vec3::ZERO, 1.0);
+        assert!(!gjk_intersects(&bad, &good));
+        assert_eq!(gjk(&bad, &good).0, GjkResult::Exhausted);
+        assert!(collide(&bad, &good).is_none());
+        assert!(collide(&good, &bad).is_none());
+
+        let p = PointSupport {
+            point: Vec3::new(nan, nan, nan),
+        };
+        let q = PointSupport { point: Vec3::ZERO };
+        assert!(!gjk_intersects(&p, &q));
+        assert!(collide(&p, &q).is_none());
+    }
+
+    #[test]
+    fn epa_resolves_shallow_contacts() {
+        let a = SphereSupport::new(Vec3::ZERO, 1.0);
+        let b = SphereSupport::new(Vec3::new(1.9999, 0.0, 0.0), 1.0);
+        let (result, simplex) = gjk(&a, &b);
+        assert_eq!(result, GjkResult::Intersecting);
+        let c = epa_penetration(&a, &b, &simplex).expect("EPA contact");
+        assert!(
+            (c.depth - 1e-4).abs() <= 2e-5,
+            "expected depth 1e-4, got {}",
+            c.depth
+        );
+        assert!(c.normal.x > 0.9, "normal {:?}", c.normal);
+    }
+
+    #[test]
+    fn epa_keeps_precision_for_tiny_shapes() {
+        // Micrometre-scale spheres: an absolute 1e-3 tolerance used to make
+        // EPA return depth 0 with an arbitrary normal.
+        let r = 1e-5;
+        let a = SphereSupport::new(Vec3::ZERO, r);
+        let b = SphereSupport::new(Vec3::new(1.5 * r, 0.0, 0.0), r);
+        let (result, simplex) = gjk(&a, &b);
+        assert_eq!(result, GjkResult::Intersecting);
+        let c = epa_penetration(&a, &b, &simplex).expect("EPA contact");
+        let expected = 0.5 * r;
+        assert!(
+            (c.depth - expected).abs() <= 0.1 * expected,
+            "expected depth {expected}, got {}",
+            c.depth
+        );
+        assert!(c.normal.x > 0.9, "normal {:?}", c.normal);
     }
 }
