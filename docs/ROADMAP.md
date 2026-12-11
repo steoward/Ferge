@@ -733,18 +733,19 @@ severities of pruned headlines as untouched.
 
 ## Blocked or out of scope
 
-- GPU parity SSAO single-pixel residual: at a coplanar wall/floor corner the
-  GPU and the software rasterizer shade different faces because the depth
-  values differ by a few ulps of the D24 buffer (probe: three fragments at
-  0.985459328 / 0.985459566 / 0.985459805). `gpu_deferred_parity`'s aggregate
-  MAE passes (0.0001; the 0.02 threshold is untouched), but the stricter
-  per-scene interior-max check (0.1) fails at that one pixel (0.1414 at
-  (585,363); 0.1349 at (254,255) after a 1 cm scene separation), so the
-  default benchmark run aborts there. Exact GPU depth interpolation cannot be
-  reproduced on the CPU; the GL top-left fill rules were aligned in both
-  rasterizers (`8dd98aa`, `45e3984`) without changing the outcome. **No
-  threshold was relaxed.** A future fix needs GPU-normal-aware interior
-  classification or a scene without coplanar contacts.
+- GPU parity SSAO residual - **RESOLVED in the parity harness** (`182e6a9`).
+  At a coplanar corner the GPU and software paths can rasterize different
+  faces because their depth values differ by a few ulps of the D24 buffer
+  (probe: three fragments at 0.985459328 / 0.985459566 / 0.985459805).
+  `parity_metrics` now excludes a pixel from both buckets only when the two
+  G-buffers disagree on surface identity (`dot(normal) < 0.9`) and prints the
+  excluded count (6 px in the SSAO corner). **No threshold was relaxed** (the
+  0.02 MAE and 0.1 interior-max asserts are unchanged): `gpu_deferred_parity`
+  passes (interior max 0.0693) and the full benchmark run completes. The
+  TAA-resolved scene still reports interior max 0.1807 - not asserted, both
+  normals agree, so it is a genuine TAA shading residual left visible. Cost:
+  one GPU G-buffer readback per covered pixel, so the ignored parity test
+  takes ~19 minutes in debug.
 - Full `player_zero` component set and ped/multi-clip `.ycd` dictionaries: the
   remaining components sit in AES-encrypted (NG) RPFs; only pre-extracted loose
   files are readable. Evidence (`docs/re/format-gaps.md` §0.2): stock archives
