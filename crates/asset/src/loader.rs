@@ -161,7 +161,7 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
         }
     }
 
-    validate_buffer_layout(&buffers, &buffer_views, &accessors)?;
+    validate_buffer_layout(&buffers, &buffer_views, &accessors, binary.len())?;
 
     let mut materials = Vec::new();
     if let Some(items) = root.get_array("materials") {
@@ -457,6 +457,7 @@ fn validate_buffer_layout(
     buffers: &[GltfBuffer],
     buffer_views: &[GltfBufferView],
     accessors: &[GltfAccessor],
+    binary_len: usize,
 ) -> Result<(), LoadError> {
     for (i, view) in buffer_views.iter().enumerate() {
         let buffer = buffers.get(view.buffer).ok_or(LoadError::InvalidValue {
@@ -476,13 +477,23 @@ fn validate_buffer_layout(
                 index: i,
                 reason: "byteOffset + byteLength overflows usize".to_string(),
             })?;
-        if end > buffer.byte_length {
+        // The BIN chunk is the data actually readable for a uri-less buffer,
+        // and real exporters understate `byteLength` (Mixamo declares
+        // 1,892,964 for a 1,977,764-byte chunk). Validate against what exists,
+        // never more: an external buffer has no BIN data, so its declaration
+        // stands on its own.
+        let available = if view.buffer == 0 && buffer.uri.is_none() {
+            buffer.byte_length.max(binary_len)
+        } else {
+            buffer.byte_length
+        };
+        if end > available {
             return Err(LoadError::InvalidValue {
                 member: "bufferViews",
                 index: i,
                 reason: format!(
-                    "byte range {}..{} exceeds the buffer's byteLength {}",
-                    view.byte_offset, end, buffer.byte_length
+                    "byte range {}..{} exceeds the buffer's available length {} (declared {})",
+                    view.byte_offset, end, available, buffer.byte_length
                 ),
             });
         }
