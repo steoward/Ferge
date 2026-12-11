@@ -772,8 +772,10 @@ impl App {
             }
 
             {
+                let anchor = minimap_anchor(&self.mission);
+                let blips = mission_blips(&self.mission, &self.level, anchor);
                 let mut extras = self.hud_extras;
-                let state = self.hud_state(w as f32, h as f32);
+                let state = self.hud_state(w as f32, h as f32, &blips);
                 hud::draw_with_extras(&state, &mut extras);
                 self.hud_extras = extras;
                 // The step fed by the simulation was consumed by this draw:
@@ -817,7 +819,7 @@ impl App {
         }
     }
 
-    fn hud_state(&self, w: f32, h: f32) -> HudState<'_> {
+    fn hud_state<'a>(&'a self, w: f32, h: f32, blips: &'a [(f32, f32, u8)]) -> HudState<'a> {
         let in_vehicle = self.mission.in_vehicle;
         let yaw = if in_vehicle {
             self.mission.car.yaw
@@ -863,7 +865,7 @@ impl App {
             interact_prompt: self.mission.interact_prompt(),
             heading_deg: (-yaw).to_degrees().rem_euclid(360.0),
             player_yaw: yaw,
-            blips: &[],
+            blips,
         }
     }
 
@@ -1137,6 +1139,88 @@ impl App {
     pub fn level(&self) -> &Level {
         &self.level
     }
+}
+
+/// World position the minimap centres on: the truck while driving, the
+/// player's feet otherwise. Matches the yaw source in [`App::hud_state`].
+fn minimap_anchor(mission: &Mission) -> Vec3 {
+    if mission.in_vehicle {
+        mission.car.pos()
+    } else {
+        mission.player.position()
+    }
+}
+
+/// World position of the current stage objective, when it has one.
+///
+/// The positions come from the same level markers the mission logic reads
+/// (`teller`, `vault`, `train_trigger`), so the minimap cannot drift from the
+/// actual target; the shootout target is the getaway truck itself.
+fn objective_position(mission: &Mission, level: &Level) -> Option<Vec3> {
+    let marker = |name: &str| level.marker(name).map(|marker| marker.pos);
+    match mission.stage {
+        Stage::FollowTrevor | Stage::HostageControl => marker("teller"),
+        Stage::PlantC4 | Stage::BlowVault | Stage::CollectCash => marker("vault"),
+        Stage::StreetShootout => Some(mission.car.pos()),
+        Stage::Getaway => marker("train_trigger"),
+        _ => None,
+    }
+}
+
+/// Appends a player-relative `(x, z, kind)` minimap blip when `position` is
+/// finite; a non-finite source would only reach the HUD as a fabricated rim
+/// point.
+fn push_blip(blips: &mut Vec<(f32, f32, u8)>, player: Vec3, position: Vec3, kind: u8) {
+    if position.x.is_finite() && position.z.is_finite() {
+        blips.push((position.x - player.x, position.z - player.z, kind));
+    }
+}
+
+/// Player-relative minimap blips for the current mission frame.
+///
+/// Live cops are enemies, cruisers are police and the stage objective is the
+/// gold mission marker. Every blip is kept however far away: the minimap pins
+/// out-of-range ones to its rim, which is exactly how a distant target stays
+/// visible.
+fn mission_blips(mission: &Mission, level: &Level, player: Vec3) -> Vec<(f32, f32, u8)> {
+    let mut blips = Vec::with_capacity(
+        mission.cops.len() + mission.police_cars.len() + mission.pursuits.len() + 1,
+    );
+    for cop in &mission.cops {
+        if cop.actor.is_alive() {
+            push_blip(
+                &mut blips,
+                player,
+                cop.actor.feet,
+                hud::MinimapLayout::BLIP_ENEMY,
+            );
+        }
+    }
+    for car in &mission.police_cars {
+        push_blip(
+            &mut blips,
+            player,
+            car.pos(),
+            hud::MinimapLayout::BLIP_POLICE,
+        );
+    }
+    for pursuit in &mission.pursuits {
+        push_blip(
+            &mut blips,
+            player,
+            pursuit.car.pos(),
+            hud::MinimapLayout::BLIP_POLICE,
+        );
+    }
+    if let Some(target) = objective_position(mission, level) {
+        push_blip(
+            &mut blips,
+            player,
+            target,
+            hud::MinimapLayout::BLIP_OBJECTIVE,
+        );
+    }
+    blips
 }
 
 /// Ammo/reload readout for `weapon`: magazine, capacity and reload progress.
@@ -1567,7 +1651,9 @@ pub fn run(opts: Options) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actors::Cop;
     use crate::level::Level;
+    use crate::vehicles::{Car, PursuitCar};
 
     #[test]
     fn stage_indices_round_trip() {
@@ -1935,6 +2021,107 @@ mod tests {
         // The accumulated step is clamped so a hitch cannot skip animations.
         feed_hud_extras(&mut extras, &mission, 100.0);
         assert_eq!(extras.dt, 0.25);
+    }
+
+    #[test]
+    fn minimap_blips_follow_cops_cruisers_and_the_objective() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.cops.clear();
+        mission.police_cars.clear();
+        mission.pursuits.clear();
+        let player = Vec3::new(1.0, 0.0, 2.0);
+
+        mission
+            .cops
+            .push(Cop::new(Vec3::new(6.0, 0.0, -2.0), 0.0, Vec3::ZERO));
+        mission
+            .police_cars
+            .push(Car::suv(Vec3::new(-4.0, 0.0, 5.0), 0.0));
+        mission.pursuits.push(PursuitCar::new(
+            Vec3::new(0.0, 0.0, 9.0),
+            0.0,
+            Vec::new(),
+            0.0,
+        ));
+
+        let blips = mission_blips(&mission, &level, player);
+        assert_eq!(
+            blips,
+            vec![
+                (5.0, -4.0, hud::MinimapLayout::BLIP_ENEMY),
+                (-5.0, 3.0, hud::MinimapLayout::BLIP_POLICE),
+                (-1.0, 7.0, hud::MinimapLayout::BLIP_POLICE),
+            ],
+            "the cold open has no objective blip"
+        );
+
+        // A dead cop drops off the map.
+        mission.cops[0].actor.health = 0.0;
+        let blips = mission_blips(&mission, &level, player);
+        assert!(
+            blips
+                .iter()
+                .all(|(_, _, kind)| *kind != hud::MinimapLayout::BLIP_ENEMY),
+            "{blips:?}"
+        );
+    }
+
+    #[test]
+    fn minimap_objective_follows_the_stage_target() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let teller = level.marker("teller").expect("procedural teller").pos;
+        let vault = level.marker("vault").expect("procedural vault").pos;
+        let crossing = level
+            .marker("train_trigger")
+            .expect("procedural train trigger")
+            .pos;
+
+        mission.stage = Stage::FollowTrevor;
+        assert_eq!(objective_position(&mission, &level), Some(teller));
+        mission.stage = Stage::PlantC4;
+        assert_eq!(objective_position(&mission, &level), Some(vault));
+        mission.stage = Stage::StreetShootout;
+        assert_eq!(
+            objective_position(&mission, &level),
+            Some(mission.car.pos())
+        );
+        mission.stage = Stage::Getaway;
+        assert_eq!(objective_position(&mission, &level), Some(crossing));
+
+        for stage in [
+            Stage::ColdOpen,
+            Stage::PoliceArrival,
+            Stage::TrainCrossing,
+            Stage::Passed,
+            Stage::Failed,
+        ] {
+            mission.stage = stage;
+            assert_eq!(objective_position(&mission, &level), None, "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn minimap_anchor_follows_the_truck_while_driving() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.in_vehicle = false;
+        assert_eq!(minimap_anchor(&mission), mission.player.position());
+        mission.in_vehicle = true;
+        assert_eq!(minimap_anchor(&mission), mission.car.pos());
+    }
+
+    #[test]
+    fn minimap_blips_skip_non_finite_sources() {
+        let player = Vec3::ZERO;
+        let mut blips = Vec::new();
+        push_blip(&mut blips, player, Vec3::new(f32::NAN, 0.0, 1.0), 1);
+        push_blip(&mut blips, player, Vec3::new(1.0, 0.0, f32::INFINITY), 1);
+        assert!(blips.is_empty(), "{blips:?}");
+
+        push_blip(&mut blips, player, Vec3::new(2.0, 3.0, -4.0), 1);
+        assert_eq!(blips, vec![(2.0, -4.0, 1)]);
     }
 
     #[test]
