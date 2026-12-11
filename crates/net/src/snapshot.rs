@@ -185,8 +185,22 @@ impl Delta {
         self.added.len() + self.updated.len() + self.removed.len()
     }
 
+    /// Refuses sections larger than [`MAX_DELTA_ENTRIES`].
+    fn check_section_caps(&self) -> Result<(), NetError> {
+        if self.added.len() > MAX_DELTA_ENTRIES
+            || self.updated.len() > MAX_DELTA_ENTRIES
+            || self.removed.len() > MAX_DELTA_ENTRIES
+        {
+            return Err(NetError::InvalidField("delta entry count"));
+        }
+        Ok(())
+    }
+
     /// Encodes the delta, refusing sections larger than [`MAX_DELTA_ENTRIES`].
     pub fn to_bytes(&self) -> Result<Vec<u8>, NetError> {
+        // Refuse before reserving: an oversized local delta must not force a
+        // large allocation ahead of the cap check.
+        self.check_section_caps()?;
         let mut w = Writer::with_capacity(
             16 + self.added.len() * 32 + self.updated.len() * 12 + self.removed.len() * 3,
         );
@@ -197,12 +211,7 @@ impl Delta {
     /// Writes the delta, refusing sections larger than [`MAX_DELTA_ENTRIES`]
     /// before writing anything.
     pub fn encode_into(&self, w: &mut Writer) -> Result<(), NetError> {
-        if self.added.len() > MAX_DELTA_ENTRIES
-            || self.updated.len() > MAX_DELTA_ENTRIES
-            || self.removed.len() > MAX_DELTA_ENTRIES
-        {
-            return Err(NetError::InvalidField("delta entry count"));
-        }
+        self.check_section_caps()?;
         w.write_raw(DELTA_MAGIC);
         w.write_u8(DELTA_VERSION);
         w.write_varint(self.tick);
@@ -290,6 +299,14 @@ pub struct BaselineHistory {
     snapshots: VecDeque<Snapshot>,
 }
 
+/// Whether `tick` is newer than `previous` in the wrapping `u32` tick space
+/// (serial-number arithmetic): the half-range comparison keeps the history
+/// usable across the `u32::MAX -> 0` wrap instead of freezing on the last
+/// pre-wrap snapshot.
+fn tick_is_newer(tick: u32, previous: u32) -> bool {
+    tick != previous && tick.wrapping_sub(previous) < (1 << 31)
+}
+
 impl BaselineHistory {
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -300,11 +317,10 @@ impl BaselineHistory {
 
     pub fn record(&mut self, snapshot: Snapshot) {
         if let Some(last) = self.snapshots.back() {
-            if snapshot.tick < last.tick {
-                return;
-            }
             if snapshot.tick == last.tick {
                 self.snapshots.pop_back();
+            } else if !tick_is_newer(snapshot.tick, last.tick) {
+                return;
             }
         }
         self.snapshots.push_back(snapshot);
@@ -638,6 +654,43 @@ mod tests {
     }
 
     #[test]
+    fn every_truncation_of_a_canonical_delta_is_rejected() {
+        let delta = Delta {
+            tick: 7,
+            baseline_tick: 6,
+            added: vec![(3, EntityState { health: 9, ..EntityState::default() })],
+            updated: vec![EntityDelta {
+                id: 1,
+                mask: FIELD_HEALTH,
+                state: EntityState { health: 4, ..EntityState::default() },
+            }],
+            removed: vec![2],
+        };
+        let bytes = delta.to_bytes().unwrap();
+        for len in 0..bytes.len() {
+            assert!(
+                Delta::from_bytes(&bytes[..len]).is_err(),
+                "a {len}-byte prefix must not parse"
+            );
+        }
+        assert_eq!(Delta::from_bytes(&bytes).unwrap(), delta);
+    }
+
+    #[test]
+    fn oversized_delta_writes_nothing() {
+        let oversized = Delta {
+            removed: vec![0; MAX_DELTA_ENTRIES + 1],
+            ..Delta::default()
+        };
+        let mut w = Writer::new();
+        assert!(matches!(
+            oversized.encode_into(&mut w),
+            Err(NetError::InvalidField(_))
+        ));
+        assert!(w.is_empty(), "a refused delta must not write a partial header");
+    }
+
+    #[test]
     fn unknown_update_is_rejected() {
         let delta = Delta {
             tick: 1,
@@ -698,5 +751,23 @@ mod tests {
         assert_eq!(history.latest().unwrap().tick, 5);
         history.record(Snapshot::new(5));
         assert_eq!(history.len(), 3);
+    }
+
+    #[test]
+    fn baseline_history_survives_tick_wrap() {
+        let mut history = BaselineHistory::new(4);
+        history.record(Snapshot::new(u32::MAX - 1));
+        history.record(Snapshot::new(u32::MAX));
+        // After the wrap these ticks are newer, not ancient.
+        history.record(Snapshot::new(0));
+        history.record(Snapshot::new(1));
+        assert_eq!(history.latest().unwrap().tick, 1);
+        assert_eq!(history.len(), 4);
+        assert!(history.get(0).is_some());
+
+        // A genuinely old tick is still ignored.
+        history.record(Snapshot::new(u32::MAX - 2));
+        assert_eq!(history.latest().unwrap().tick, 1);
+        assert_eq!(history.len(), 4);
     }
 }

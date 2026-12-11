@@ -59,7 +59,8 @@ pub fn plan_packets(
         return PacketPlan::default();
     }
 
-    let mut changes: Vec<(f32, u32, Change)> = Vec::with_capacity(full.added.len() + full.updated.len());
+    let mut changes: Vec<(f64, u32, Change)> =
+        Vec::with_capacity(full.added.len() + full.updated.len());
     for (id, state) in &full.added {
         changes.push((distance_key(&target, *id, center), *id, Change::Add(*id, *state)));
     }
@@ -71,11 +72,7 @@ pub fn plan_packets(
         ));
     }
     // Nearest first, then stable by entity id.
-    changes.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    changes.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     // Clamp both ends: at least one change per packet, and never more than the
     // decoder's per-section cap.
@@ -134,11 +131,18 @@ pub fn plan_packets(
     }
 }
 
-fn distance_key(target: &Snapshot, id: u32, center: Vec3) -> f32 {
+/// Squared distance in `f64`: `f32` squaring overflows to infinity at large
+/// world coordinates and would collapse the nearest-first order.
+fn distance_key(target: &Snapshot, id: u32, center: Vec3) -> f64 {
     target
         .get(id)
-        .map(|state| (state.position - center).length_squared())
-        .unwrap_or(f32::INFINITY)
+        .map(|state| {
+            let dx = f64::from(state.position.x) - f64::from(center.x);
+            let dy = f64::from(state.position.y) - f64::from(center.y);
+            let dz = f64::from(state.position.z) - f64::from(center.z);
+            dx * dx + dy * dy + dz * dz
+        })
+        .unwrap_or(f64::INFINITY)
 }
 
 #[cfg(test)]
@@ -229,6 +233,26 @@ mod tests {
         assert_eq!(plan.packets[0].added[0].0, 2);
         assert_eq!(plan.packets[1].added[0].0, 3);
         assert_eq!(plan.packets[2].added[0].0, 1);
+    }
+
+    #[test]
+    fn nearest_order_survives_large_coordinates() {
+        // f32 squaring overflows here, tying both entities at infinity and
+        // falling back to id order instead of distance order.
+        let known = Snapshot::new(1);
+        let current =
+            Snapshot::from_entities(2, [(1, entity(2.0e20, 100)), (2, entity(1.0e20, 100))]);
+        let config = ReplicationConfig {
+            interest: InterestConfig {
+                radius: 1.0e21,
+                max_entities: 64,
+            },
+            max_entities_per_packet: 1,
+        };
+        let plan = plan_packets(&known, &current, Vec3::ZERO, &config);
+        assert_eq!(plan.packets.len(), 2);
+        assert_eq!(plan.packets[0].added[0].0, 2, "nearest entity goes first");
+        assert_eq!(plan.packets[1].added[0].0, 1);
     }
 
     #[test]

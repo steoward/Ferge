@@ -23,24 +23,34 @@ impl Default for InterestConfig {
 
 /// Returns a snapshot containing only entities inside the interest area,
 /// nearest first when the cap is reached.
+///
+/// A negative or NaN radius is clamped to zero (it can only keep an entity
+/// exactly at `center`); an infinite radius keeps everything. Distances are
+/// compared in `f64` so that squaring cannot overflow to infinity at large
+/// world coordinates and admit entities outside the radius.
 pub fn filter_snapshot(snapshot: &Snapshot, center: Vec3, config: &InterestConfig) -> Snapshot {
-    let radius = config.radius.max(0.0);
+    let radius = f64::from(config.radius.max(0.0));
     let radius_sq = radius * radius;
-    let mut candidates: Vec<(f32, u32)> = snapshot
+    let (cx, cy, cz) = (
+        f64::from(center.x),
+        f64::from(center.y),
+        f64::from(center.z),
+    );
+    let mut candidates: Vec<(f64, u32)> = snapshot
         .entities
         .iter()
         .filter_map(|(&id, state)| {
-            let distance = (state.position - center).length_squared();
+            let dx = f64::from(state.position.x) - cx;
+            let dy = f64::from(state.position.y) - cy;
+            let dz = f64::from(state.position.z) - cz;
+            let distance = dx * dx + dy * dy + dz * dz;
             (distance <= radius_sq).then_some((distance, id))
         })
         .collect();
 
-    candidates.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    candidates.truncate(config.max_entities.max(1));
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // `max_entities` is a hard cap: zero means replicate nothing.
+    candidates.truncate(config.max_entities);
 
     let mut out = Snapshot::new(snapshot.tick);
     for (_, id) in candidates {
@@ -104,5 +114,34 @@ mod tests {
         );
         assert!(filtered.is_empty());
         assert_eq!(filtered.tick, 3);
+    }
+
+    #[test]
+    fn zero_cap_keeps_no_entities() {
+        let snapshot = Snapshot::from_entities(1, [(1, at(0.0)), (2, at(1.0))]);
+        let filtered = filter_snapshot(
+            &snapshot,
+            Vec3::ZERO,
+            &InterestConfig { radius: 100.0, max_entities: 0 },
+        );
+        assert!(
+            filtered.is_empty(),
+            "max_entities is a hard cap, so zero must replicate nothing"
+        );
+        assert_eq!(filtered.tick, 1);
+    }
+
+    #[test]
+    fn large_coordinates_do_not_overflow_the_radius() {
+        // Squaring these positions in f32 overflows to infinity, which would
+        // admit the entity beyond the radius as well.
+        let snapshot = Snapshot::from_entities(1, [(1, at(1.0e20)), (2, at(2.0e20))]);
+        let filtered = filter_snapshot(
+            &snapshot,
+            Vec3::ZERO,
+            &InterestConfig { radius: 1.0e20, max_entities: 64 },
+        );
+        assert!(filtered.get(1).is_some(), "exactly at the radius is inside");
+        assert!(filtered.get(2).is_none(), "beyond the radius must stay out");
     }
 }
