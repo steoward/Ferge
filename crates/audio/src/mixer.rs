@@ -30,7 +30,8 @@ impl Default for OcclusionParams {
 impl OcclusionParams {
     /// The same parameters with every value forced into the range
     /// [`occlusion_effect`] uses: attenuation in `0..=1` and cutoff in
-    /// `20..=20_000` Hz. Non-finite values become the clear-voice defaults.
+    /// `20..=20_000` Hz. A non-finite attenuation becomes `0` (fully blocked)
+    /// and a non-finite cutoff becomes `20_000` Hz (unfiltered).
     pub fn sanitized(self) -> Self {
         Self {
             max_attenuation: if self.max_attenuation.is_finite() {
@@ -108,17 +109,26 @@ impl Voice {
     }
 
     /// Low-pass cutoff after combining the explicit cutoff with occlusion.
+    ///
+    /// The explicit cutoff is a public field, so it is sanitised here too: a
+    /// non-finite value falls back to the occlusion cutoff and a negative one
+    /// to zero, instead of leaking a non-finite/negative "frequency".
     pub fn effective_low_pass_hz(&self) -> f32 {
-        self.low_pass_hz.min(self.occlusion_gain_and_cutoff().1)
+        let occlusion_cutoff = self.occlusion_gain_and_cutoff().1;
+        if self.low_pass_hz.is_finite() {
+            self.low_pass_hz.clamp(0.0, occlusion_cutoff)
+        } else {
+            occlusion_cutoff
+        }
     }
 }
 
 /// Distance rolloff: full volume inside `min_distance`, then an
 /// inverse-distance curve faded smoothly to silence at `max_distance`.
 ///
-/// Non-finite distances are silent. A non-positive `min_distance` uses a one
-/// metre reference distance for the inverse term, so it does not silence every
-/// point away from the listener.
+/// Non-finite distances are silent. Any `min_distance` below one metre uses a
+/// one metre reference distance for the inverse term, so a zero (or sub-metre)
+/// minimum does not silence every point away from the listener.
 pub fn distance_attenuation(distance: f32, min_distance: f32, max_distance: f32) -> f32 {
     if !distance.is_finite() {
         return 0.0;
@@ -160,6 +170,10 @@ pub(crate) fn sanitize_vec3(value: Vec3, fallback: Vec3) -> Vec3 {
 /// zero vector) still normalize to a unit direction, and vanishingly small
 /// vectors keep falling back.
 pub(crate) fn sanitize_direction(value: Vec3, fallback: Vec3) -> Vec3 {
+    // The fallback is usually a previously stored orientation, but it can be a
+    // raw public field: never let a non-finite fallback leak through the
+    // "usable direction" contract.
+    let fallback = sanitize_vec3(fallback, Vec3::ZERO);
     let value = sanitize_vec3(value, fallback);
     let largest = value.x.abs().max(value.y.abs()).max(value.z.abs());
     if largest > 1.0e-6 {
@@ -183,10 +197,14 @@ pub fn spatial_pan(relative: Vec3, listener_right: Vec3) -> f32 {
 }
 
 /// Constant-power left/right gains for a pan value.
+///
+/// Both gains are in `0..=1`: at the hard-right end `cos(π/2)` rounds to a tiny
+/// negative f32, which would invert the left channel's phase instead of
+/// silencing it.
 pub fn pan_gains(pan: f32) -> (f32, f32) {
     let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
     let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
-    (angle.cos(), angle.sin())
+    (angle.cos().clamp(0.0, 1.0), angle.sin().clamp(0.0, 1.0))
 }
 
 /// Pitch multiplier from the relative radial velocity between a source and
@@ -295,6 +313,49 @@ impl LowPass {
 mod tests {
     use super::*;
 
+    fn test_voice() -> Voice {
+        Voice {
+            id: 1,
+            sound_id: 1,
+            state: SoundState::Playing,
+            cursor: 0.0,
+            volume: 1.0,
+            pitch: 1.0,
+            looping: false,
+            position: None,
+            velocity: Vec3::ZERO,
+            group: ChannelGroup::Master,
+            low_pass_hz: 20_000.0,
+            occlusion: 0.0,
+            occlusion_params: OcclusionParams::default(),
+            priority: 0.0,
+            filter: LowPass::default(),
+        }
+    }
+
+    #[test]
+    fn effective_low_pass_sanitises_the_raw_cutoff() {
+        let mut voice = test_voice();
+        assert_eq!(voice.effective_low_pass_hz(), 20_000.0);
+
+        voice.low_pass_hz = 300.0;
+        assert_eq!(voice.effective_low_pass_hz(), 300.0);
+
+        // Occlusion lowers the ceiling the explicit cutoff can reach.
+        voice.occlusion = 1.0;
+        let ceiling = voice.occlusion_gain_and_cutoff().1;
+        assert!(ceiling < 20_000.0);
+        assert_eq!(voice.effective_low_pass_hz(), 300.0f32.min(ceiling));
+
+        // Raw public-field writes must not leak a non-finite/negative cutoff.
+        voice.low_pass_hz = f32::NEG_INFINITY;
+        assert_eq!(voice.effective_low_pass_hz(), ceiling);
+        voice.low_pass_hz = f32::NAN;
+        assert_eq!(voice.effective_low_pass_hz(), ceiling);
+        voice.low_pass_hz = -5.0;
+        assert_eq!(voice.effective_low_pass_hz(), 0.0);
+    }
+
     #[test]
     fn attenuation_is_full_inside_min_and_silent_past_max() {
         assert_eq!(distance_attenuation(0.5, 2.0, 50.0), 1.0);
@@ -317,6 +378,19 @@ mod tests {
     }
 
     #[test]
+    fn huge_vectors_keep_their_pan_direction() {
+        // `length_squared` overflows above ~1.8e19; the normalization must
+        // not collapse to the zero vector and lose the pan.
+        assert!((spatial_pan(Vec3::new(1.0e30, 0.0, 0.0), Vec3::RIGHT) - 1.0).abs() < 1.0e-6);
+        assert!((spatial_pan(Vec3::new(-1.0e30, 0.0, 0.0), Vec3::RIGHT) + 1.0).abs() < 1.0e-6);
+        // The listener's right vector is normalized the same way.
+        assert!(
+            (spatial_pan(Vec3::new(1.0e30, 0.0, 0.0), Vec3::new(1.0e30, 0.0, 0.0)) - 1.0).abs()
+                < 1.0e-6
+        );
+    }
+
+    #[test]
     fn pan_gains_are_constant_power() {
         for pan in [-1.0, -0.5, 0.0, 0.5, 1.0] {
             let (l, r) = pan_gains(pan);
@@ -324,6 +398,27 @@ mod tests {
         }
         let (l, r) = pan_gains(-1.0);
         assert!(l > 0.99 && r < 0.01);
+    }
+
+    #[test]
+    fn pan_gains_never_invert_at_the_extremes() {
+        // `cos(pi/2)` in f32 is slightly negative; a gain must not be.
+        let (left, right) = pan_gains(1.0);
+        assert_eq!(left, 0.0, "hard right must silence, not invert, the left channel");
+        assert!((right - 1.0).abs() < 1.0e-6);
+        let (left, right) = pan_gains(-1.0);
+        assert!((left - 1.0).abs() < 1.0e-6);
+        assert_eq!(right, 0.0);
+
+        for i in 0..=1_000 {
+            let pan = -1.0 + i as f32 / 500.0;
+            let (left, right) = pan_gains(pan);
+            assert!(
+                (0.0..=1.0).contains(&left) && (0.0..=1.0).contains(&right),
+                "pan {pan}: ({left}, {right})"
+            );
+            assert!((left * left + right * right - 1.0).abs() < 1.0e-5);
+        }
     }
 
     #[test]
@@ -411,6 +506,25 @@ mod tests {
     }
 
     #[test]
+    fn bypass_keeps_the_low_pass_state_tracking_the_signal() {
+        // A cutoff at/above the Nyquist margin bypasses the filter but keeps
+        // its memory on the current signal, so re-enabling cannot click back
+        // toward the old state.
+        let mut filter = LowPass::default();
+        for _ in 0..100 {
+            filter.process(300.0, 48_000.0, 1.0, 1.0);
+        }
+        let (l, r) = filter.process(22_000.0, 48_000.0, 0.25, -0.25);
+        assert_eq!((l, r), (0.25, -0.25), "bypass must return the input");
+
+        let (l, _) = filter.process(300.0, 48_000.0, 0.25, -0.25);
+        assert!(
+            (l - 0.25).abs() < 0.01,
+            "re-enabled filter must start from the tracked state, got {l}"
+        );
+    }
+
+    #[test]
     fn a_non_finite_sample_does_not_poison_the_low_pass() {
         let mut filter = LowPass::default();
         let _ = filter.process(300.0, 48_000.0, f32::NAN, f32::INFINITY);
@@ -430,6 +544,30 @@ mod tests {
         let far = distance_attenuation(50.0, 0.0, 100.0);
         assert!(near > 0.0 && far > 0.0, "near {near} far {far}");
         assert!(far < near);
+    }
+
+    #[test]
+    fn attenuation_stays_bounded_and_monotone_for_hostile_ranges() {
+        // The attenuation feeds the voice-stealing score: it must never go
+        // non-finite, leave 0..=1, or rise with distance for any range input.
+        for min in [0.0f32, 0.5, 1.0, 10.0, f32::MAX, f32::NAN, f32::INFINITY] {
+            for max in [0.0f32, 2.0, 100.0, f32::MAX, f32::NAN, f32::INFINITY] {
+                let mut previous = 1.0f32;
+                for i in 0..=200 {
+                    let distance = i as f32 * 0.5;
+                    let value = distance_attenuation(distance, min, max);
+                    assert!(
+                        value.is_finite() && (0.0..=1.0).contains(&value),
+                        "min {min} max {max} distance {distance}: {value}"
+                    );
+                    assert!(
+                        value <= previous + 1.0e-6,
+                        "not monotone: min {min} max {max} distance {distance}: {value} > {previous}"
+                    );
+                    previous = value;
+                }
+            }
+        }
     }
 
     #[test]
@@ -506,6 +644,20 @@ mod tests {
             Vec3::FORWARD,
             "vanishingly small vectors are degenerate"
         );
+    }
+
+    #[test]
+    fn a_non_finite_fallback_cannot_leak_a_direction() {
+        // The fallback can be a raw public field (a stored orientation): a
+        // garbage fallback must not defeat the sanitised-direction contract.
+        let direction = sanitize_direction(Vec3::splat(f32::NAN), Vec3::splat(f32::INFINITY));
+        assert_eq!(direction, Vec3::ZERO);
+        assert!(
+            direction.x.is_finite() && direction.y.is_finite() && direction.z.is_finite(),
+            "non-finite direction: {direction:?}"
+        );
+        // A finite fallback is still returned verbatim.
+        assert_eq!(sanitize_direction(Vec3::ZERO, Vec3::RIGHT), Vec3::RIGHT);
     }
 
     #[test]

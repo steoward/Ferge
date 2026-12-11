@@ -89,8 +89,13 @@ impl AudioChannel {
         self.is_solo = false;
     }
 
+    /// Whether the channel currently produces any sound.
+    ///
+    /// Derived from [`Self::get_effective_volume`] so the two public queries
+    /// can never disagree: a raw non-finite `volume` (for example `+inf`) is
+    /// silent here exactly as it is there.
     pub fn is_audible(&self) -> bool {
-        !self.is_muted && self.volume > 0.0
+        self.get_effective_volume() > 0.0
     }
 
     /// Effective volume in `0..=1`: zero when muted, otherwise the channel
@@ -123,8 +128,12 @@ impl ChannelManager {
         self.channels.write().push(channel);
     }
 
+    /// Removes the channel at `index`; an out-of-range index is ignored.
     pub fn remove_channel(&self, index: usize) {
-        self.channels.write().remove(index);
+        let mut channels = self.channels.write();
+        if index < channels.len() {
+            channels.remove(index);
+        }
     }
 
     pub fn get_channel(&self, index: usize) -> Option<AudioChannel> {
@@ -191,5 +200,54 @@ mod tests {
         assert_eq!(channel.get_effective_volume(), 0.5);
         channel.mute();
         assert_eq!(channel.get_effective_volume(), 0.0);
+    }
+
+    #[test]
+    fn audible_agrees_with_the_effective_volume_for_raw_fields() {
+        let mut channel = AudioChannel::new("ui", ChannelGroup::UI);
+        // A raw `+inf` used to be "audible" while its effective volume was 0.
+        channel.volume = f32::INFINITY;
+        assert_eq!(channel.get_effective_volume(), 0.0);
+        assert!(!channel.is_audible(), "non-finite volume is silent everywhere");
+
+        channel.volume = 0.25;
+        assert!(channel.is_audible());
+        channel.mute();
+        assert!(!channel.is_audible(), "mute wins over a positive volume");
+        channel.unmute();
+        channel.volume = 0.0;
+        assert!(!channel.is_audible());
+    }
+
+    #[test]
+    fn group_operations_clamp_and_scope_to_their_group() {
+        let manager = ChannelManager::new();
+        manager.add_channel(AudioChannel::new("music", ChannelGroup::Music));
+        manager.add_channel(AudioChannel::new("sfx", ChannelGroup::SFX));
+
+        manager.set_group_volume(ChannelGroup::SFX, 4.0);
+        assert_eq!(manager.get_channel(1).unwrap().volume, 1.0);
+        assert_eq!(manager.get_channel(0).unwrap().volume, 1.0, "other group untouched");
+
+        manager.set_group_volume(ChannelGroup::SFX, f32::NAN);
+        assert_eq!(manager.get_channel(1).unwrap().volume, 0.0);
+        assert!(!manager.get_channel(1).unwrap().is_audible());
+
+        manager.set_group_volume(ChannelGroup::SFX, 0.5);
+        manager.mute_group(ChannelGroup::SFX);
+        assert!(!manager.get_channel(1).unwrap().is_audible());
+        manager.unmute_group(ChannelGroup::SFX);
+        assert!(manager.get_channel(1).unwrap().is_audible());
+        assert_eq!(manager.get_channels_by_group(ChannelGroup::SFX).len(), 1);
+    }
+
+    #[test]
+    fn removing_an_out_of_range_channel_is_ignored() {
+        let manager = ChannelManager::new();
+        manager.add_channel(AudioChannel::new("ui", ChannelGroup::UI));
+        manager.remove_channel(7);
+        assert_eq!(manager.channel_count(), 1);
+        manager.remove_channel(0);
+        assert_eq!(manager.channel_count(), 0);
     }
 }
