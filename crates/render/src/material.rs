@@ -274,13 +274,25 @@ impl Texture {
     }
 }
 
+/// Row-major texel index, computed in `u64` and narrowed to `usize`.
+///
+/// `width`, `x` and `y` are all `u32`, so `y * width + x` can exceed a 32-bit
+/// `usize` even though each input is a valid field value. `None` means the
+/// index cannot address memory on this target.
+#[inline]
+fn texel_index(width: u32, x: u32, y: u32) -> Option<usize> {
+    usize::try_from((y as u64) * (width as u64) + (x as u64)).ok()
+}
+
 /// Reads one RGBA8 texel, falling back to opaque white when it lies outside
 /// `data` (the same contract as [`Texture::get_pixel_vec4`]).
 #[inline]
 fn rgba8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
-    // usize math: `y * width + x` computed in u32 could overflow even though
-    // the resulting index fits in memory.
-    let index = y as usize * width as usize + x as usize;
+    // `texel_index` does the row-major math in u64 and rejects indices that
+    // do not fit `usize`; the byte offset is checked as well.
+    let Some(index) = texel_index(width, x, y) else {
+        return Vec4::ONE;
+    };
     let Some(texel) = index
         .checked_mul(4)
         .and_then(|offset| data.get(offset..))
@@ -300,7 +312,9 @@ fn rgba8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
 /// `data` (the same contract as [`Texture::get_pixel_vec4`]).
 #[inline]
 fn rgb8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
-    let index = y as usize * width as usize + x as usize;
+    let Some(index) = texel_index(width, x, y) else {
+        return Vec4::ONE;
+    };
     let Some(texel) = index
         .checked_mul(3)
         .and_then(|offset| data.get(offset..))
@@ -320,7 +334,9 @@ fn rgb8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
 /// `data` (the same contract as [`Texture::get_pixel_vec4`]).
 #[inline]
 fn r8_texel(data: &[u8], width: u32, x: u32, y: u32) -> Vec4 {
-    let index = y as usize * width as usize + x as usize;
+    let Some(index) = texel_index(width, x, y) else {
+        return Vec4::ONE;
+    };
     let Some(&value) = data.get(index) else {
         return Vec4::ONE;
     };
@@ -562,5 +578,49 @@ mod tests {
         // rather than wrapping or overflowing.
         let huge = Texture::new("huge", u32::MAX, u32::MAX, TextureFormat::RGBA8);
         assert_eq!(huge.size_in_bytes(), usize::MAX);
+    }
+
+    #[test]
+    fn test_samplers_at_huge_public_dimensions_do_not_overflow() {
+        // `sample_nearest`/`sample_bilinear` multiply the public width by a
+        // texel coordinate. At u32::MAX dimensions that product does not fit a
+        // 32-bit usize, so the readers must reject it instead of panicking.
+        for format in [TextureFormat::R8, TextureFormat::RGB8, TextureFormat::RGBA8] {
+            for (width, height) in [
+                (u32::MAX, u32::MAX),
+                (u32::MAX, 1),
+                (1, u32::MAX),
+            ] {
+                let texture =
+                    Texture::new("huge", width, height, format).with_data(test_data(64));
+                for (u, v) in [
+                    (0.0, 0.0),
+                    (0.25, 0.75),
+                    (0.5, 0.5),
+                    (0.999, 0.001),
+                    (f32::NAN, f32::INFINITY),
+                ] {
+                    for sampled in [
+                        texture.sample_nearest(u, v),
+                        texture.sample_bilinear(u, v),
+                    ] {
+                        for channel in [sampled.x, sampled.y, sampled.z, sampled.w] {
+                            assert!(
+                                channel.is_finite(),
+                                "{format:?} {width}x{height} at ({u}, {v})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // The index helper is the checked arithmetic the readers rely on: the
+        // largest u32 texel index fits a 64-bit usize but not a 32-bit one.
+        let largest = texel_index(u32::MAX, u32::MAX, u32::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(largest, Some((u32::MAX as usize) * (u32::MAX as usize) + u32::MAX as usize));
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(largest, None);
     }
 }
