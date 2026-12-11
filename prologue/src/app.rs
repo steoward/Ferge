@@ -561,9 +561,11 @@ impl App {
 
         // --- Frame assembly ---
         self.renderer.begin_frame();
-        self.build_dynamic_geometry();
-
+        // Resolve the view once and reuse it: the rail/look-at/shake layers
+        // only exist in `view()`, so the dynamic-geometry LOD anchor must not
+        // read the pre-blend rig pose.
         let view = self.camera.view();
+        self.build_dynamic_geometry(view.pos);
         let (right, up) = camera_basis(&view);
         {
             let snow = self.fx.snow.packed();
@@ -759,12 +761,12 @@ impl App {
         self.menu_click_held = held;
     }
 
-    fn build_dynamic_geometry(&mut self) {
+    fn build_dynamic_geometry(&mut self, viewer: Vec3) {
         self.mission.build_actors(
             &mut self.renderer.dyn_actors,
             &mut self.renderer.dyn_textured,
             Some(&mut self.assets),
-            self.camera.pos,
+            viewer,
             4,
         );
         let assets = &self.assets;
@@ -991,12 +993,15 @@ impl App {
     /// Keeps the mixer's listener on the camera, moves the looping emitters to
     /// where they are this frame and only then refreshes occlusion.
     fn update_audio(&mut self) {
-        let forward = (self.camera.look - self.camera.pos).normalize();
-        let siren = nearest_pursuit(&self.mission, self.camera.pos);
+        // The listener follows the resolved view, not the pre-blend rig pose:
+        // during a cinematic rail the rendered eye is `view()`, so the mixer
+        // must hear from there too.
+        let (listener, forward) = listener_pose(&self.camera.view());
+        let siren = nearest_pursuit(&self.mission, listener);
         let alarm = self.mission.c4_planted.then_some(self.mission.c4_pos);
         maintain_positional_audio(
             &mut self.audio,
-            self.camera.pos,
+            listener,
             forward,
             siren,
             alarm,
@@ -1011,7 +1016,7 @@ impl App {
         match s {
             // Ambient wind is a non-positional bed.
             Sound::Wind => None,
-            Sound::Siren => nearest_pursuit(&self.mission, self.camera.pos)
+            Sound::Siren => nearest_pursuit(&self.mission, self.camera.view().pos)
                 .or_else(|| Some(self.mission.car.pos())),
             Sound::Alarm => Some(self.mission.c4_pos),
             Sound::Explosion => Some(if self.mission.c4_planted {
@@ -1379,6 +1384,15 @@ impl PositionalAudio for Audio {
     fn refresh_occlusion(&mut self, level: &Level) {
         Audio::update_occlusion(self, level);
     }
+}
+
+/// Mixer listener eye and unit forward direction from a resolved camera view.
+///
+/// The rail, look-at and shake layers live only in [`CameraRig::view`], so the
+/// listener must be derived from that pose: reading `camera.pos` directly
+/// would keep the audio at the gameplay eye during a cutscene.
+fn listener_pose(view: &CameraView) -> (Vec3, Vec3) {
+    (view.pos, (view.look - view.pos).normalize())
 }
 
 /// One frame of positional-audio maintenance, in the only correct order:
@@ -1885,7 +1899,8 @@ pub fn run(opts: Options) -> i32 {
 mod tests {
     use super::*;
     use crate::actors::Cop;
-    use crate::level::Level;
+    use crate::camera::Ease;
+    use crate::level::{CameraKey, CameraPath, Level};
     use crate::vehicles::{Car, PursuitCar};
 
     #[test]
@@ -2066,6 +2081,46 @@ mod tests {
 
         assert_eq!(audio.calls, ["listener", "loop", "loop", "occlusion"]);
         assert_eq!(audio.loops, [(Sound::Siren, siren), (Sound::Alarm, alarm)]);
+    }
+
+    #[test]
+    fn cinematic_rail_moves_the_audio_listener_off_the_gameplay_pose() {
+        let mut camera = CameraRig::default();
+        let gameplay = camera.pos;
+        let path = CameraPath {
+            name: "listener-rail".to_string(),
+            keys: vec![
+                CameraKey {
+                    t: 0.0,
+                    pos: gameplay + Vec3::new(12.0, 6.0, -4.0),
+                    look: gameplay + Vec3::new(12.0, 6.0, 8.0),
+                    fov: 40.0,
+                },
+                CameraKey {
+                    t: 1.0,
+                    pos: gameplay + Vec3::new(24.0, 8.0, -8.0),
+                    look: gameplay + Vec3::new(24.0, 8.0, 4.0),
+                    fov: 40.0,
+                },
+            ],
+        };
+
+        camera.play_rail(&path.name, 0.0, false, Ease::Linear);
+        assert!(camera.update_rail(0.5, &path), "the rail is still blending");
+
+        let view = camera.view();
+        let (listener, forward) = listener_pose(&view);
+        assert_eq!(listener, view.pos, "the listener is the resolved eye");
+        assert_ne!(
+            listener, gameplay,
+            "a rail must move the listener off the gameplay pose"
+        );
+        assert_ne!(listener, camera.pos, "the rig pose stays pre-blend");
+        let expected = (view.look - view.pos).normalize();
+        assert!(
+            (forward - expected).length() < 1e-6,
+            "forward follows the resolved look direction"
+        );
     }
 
     #[test]
