@@ -52,10 +52,14 @@ impl AudioListener {
     }
 
     pub fn get_right(&self) -> Vec3 {
+        // Normalise each axis first: the raw cross product of two huge finite
+        // vectors overflows to infinity and would collapse to the fallback.
+        let forward = sanitize_direction(self.forward, Vec3::ZERO);
+        let up = sanitize_direction(self.up, Vec3::ZERO);
         // Degenerate orientations fall back to zero (centre pan) instead of an
         // arbitrary world axis, which would pan hard right regardless of the
         // listener's actual facing.
-        sanitize_direction(self.forward.cross(self.up), Vec3::ZERO)
+        sanitize_direction(forward.cross(up), Vec3::ZERO)
     }
 }
 
@@ -77,6 +81,24 @@ mod tests {
         assert!(
             (right.length() - 1.0).abs() < 1.0e-5,
             "not unit length: {right:?}"
+        );
+    }
+
+    #[test]
+    fn get_right_is_unit_for_two_huge_axes() {
+        // The cross product of two huge finite axes overflows to infinity
+        // before normalisation, so both axes must be normalised first.
+        let listener = AudioListener::new()
+            .with_orientation(Vec3::new(1.0e30, 0.0, 0.0), Vec3::new(0.0, 1.0e30, 0.0));
+        let right = listener.get_right();
+        assert!(
+            (right.length() - 1.0).abs() < 1.0e-5,
+            "not unit length: {right:?}"
+        );
+        assert!(
+            (right.dot(&listener.forward)).abs() < 1.0e-5
+                && (right.dot(&listener.up)).abs() < 1.0e-5,
+            "right is not perpendicular to the axes: {right:?}"
         );
     }
 

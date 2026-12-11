@@ -122,9 +122,14 @@ impl Sound {
 
     /// Sets the distance range; non-finite values fall back to the defaults
     /// (`1` m and `100` m), so a raw store cannot bypass the attenuation curve.
+    ///
+    /// An inverted range is clamped so `max_distance >= min_distance`: the
+    /// attenuation curve already raises `max` to `min + epsilon`, which would
+    /// otherwise make the caller's `max` silently ineffective.
     pub fn with_distance_range(mut self, min: f32, max: f32) -> Self {
         self.min_distance = if min.is_finite() { min.max(0.0) } else { 1.0 };
         self.max_distance = if max.is_finite() { max.max(0.0) } else { 100.0 };
+        self.max_distance = self.max_distance.max(self.min_distance);
         self
     }
 
@@ -207,7 +212,9 @@ impl Sound {
     /// One interleaved sample, or silence when out of range.
     pub fn sample_at(&self, frame: usize, channel: usize) -> f32 {
         let channels = self.channels as usize;
-        if channels == 0 {
+        if channels == 0 || frame >= self.frame_count() {
+            // Also rejects a frame that only exists as a trailing partial
+            // frame (`samples.len()` not a multiple of `channels`).
             return 0.0;
         }
         // `frame * channels` overflows for absurd frames before the bounds
@@ -215,7 +222,11 @@ impl Sound {
         let Some(base) = frame.checked_mul(channels) else {
             return 0.0;
         };
-        let index = base + channel.min(channels - 1);
+        // The channel offset can overflow too when `base` is near `usize::MAX`
+        // (e.g. a 3-channel sound at `usize::MAX / 3`).
+        let Some(index) = base.checked_add(channel.min(channels - 1)) else {
+            return 0.0;
+        };
         self.samples.get(index).copied().unwrap_or(0.0)
     }
 
@@ -245,6 +256,33 @@ mod tests {
     }
 
     #[test]
+    fn sample_at_rejects_the_partial_trailing_frame() {
+        // `frame_count` drops a trailing partial frame, so it must not be
+        // addressable through `sample_at` either.
+        let sound = Sound::new("x", SoundFormat::PCM16, 48_000, 2)
+            .with_samples(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(sound.frame_count(), 2);
+        assert_eq!(sound.sample_at(1, 1), 4.0);
+        assert_eq!(sound.sample_at(2, 0), 0.0);
+        assert_eq!(sound.sample_at(2, 1), 0.0);
+    }
+
+    #[test]
+    fn sample_at_channel_offset_does_not_overflow() {
+        // AV2-14 residual: `frame * channels` was guarded, but `base + channel`
+        // still panicked in debug builds for multi-channel sounds.
+        let sound = Sound::new("x", SoundFormat::PCM16, 48_000, 3)
+            .with_samples(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        assert_eq!(sound.sample_at(1, 2), 0.6);
+
+        // usize::MAX / 3 * 3 == usize::MAX, so the channel offset overflows.
+        let frame = usize::MAX / 3;
+        assert_eq!(sound.sample_at(frame, 0), 0.0);
+        assert_eq!(sound.sample_at(frame, 2), 0.0);
+        assert_eq!(sound.sample_at(frame, usize::MAX), 0.0);
+    }
+
+    #[test]
     fn distance_range_builder_rejects_non_finite_bounds() {
         // AV2-11: the builders used to store raw values.
         let sound = Sound::new("x", SoundFormat::PCM16, 48_000, 1)
@@ -255,6 +293,11 @@ mod tests {
         let negative = sound.with_distance_range(-5.0, -1.0);
         assert_eq!(negative.min_distance, 0.0);
         assert_eq!(negative.max_distance, 0.0);
+
+        // An inverted range keeps `max >= min` so the max bound stays meaningful.
+        let inverted = negative.with_distance_range(10.0, 5.0);
+        assert_eq!(inverted.min_distance, 10.0);
+        assert_eq!(inverted.max_distance, 10.0);
     }
 
     #[test]
