@@ -87,8 +87,19 @@ impl JsonValue {
         }
     }
 
+    /// Value narrowed to `f32`, rejecting anything that cannot be represented
+    /// finitely.
+    ///
+    /// A finite `f64` can still exceed the `f32` range; the raw cast would
+    /// silently turn it into an infinity that poisons every downstream
+    /// transform or material factor.
     pub fn as_f32(&self) -> Option<f32> {
-        self.as_f64().map(|n| n as f32)
+        let n = self.as_f64()?;
+        let narrowed = n as f32;
+        if !n.is_finite() || !narrowed.is_finite() {
+            return None;
+        }
+        Some(narrowed)
     }
 
     /// Non-negative integral value as `usize`.
@@ -96,6 +107,9 @@ impl JsonValue {
     /// Rejects NaN, infinities, negatives, fractions and values that would
     /// saturate the cast: a hostile document must not turn `1e300` into
     /// `usize::MAX` and drive an unchecked multiply downstream.
+    ///
+    /// Exactness is limited to 2^53: larger integers were already rounded
+    /// when the document was parsed into `f64`.
     pub fn as_usize(&self) -> Option<usize> {
         let n = self.as_f64()?;
         if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n >= usize::MAX as f64 {
@@ -279,8 +293,8 @@ impl<'a> Parser<'a> {
                             .get(self.pos..self.pos + 4)
                             .and_then(|s| std::str::from_utf8(s).ok())
                             .ok_or_else(|| JsonError::new("truncated \\u escape", self.pos))?;
-                        let code = u32::from_str_radix(hex, 16)
-                            .map_err(|_| JsonError::new("invalid \\u escape", self.pos))?;
+                        let code = hex4(hex)
+                            .ok_or_else(|| JsonError::new("invalid \\u escape", self.pos))?;
                         self.pos += 4;
                         // Handle surrogate pairs.
                         if (0xD800..0xDC00).contains(&code) {
@@ -295,7 +309,7 @@ impl<'a> Parser<'a> {
                                 .filter(|b| b.starts_with(b"\\u"))
                                 .and_then(|_| self.bytes.get(self.pos + 2..self.pos + 6))
                                 .and_then(|s| std::str::from_utf8(s).ok())
-                                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                                .and_then(hex4)
                                 .filter(|low| (0xDC00..0xE000).contains(low));
                             if let Some(low) = low {
                                 self.pos += 6;
@@ -393,6 +407,17 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+/// Parses exactly four ASCII hex digits.
+///
+/// `u32::from_str_radix` alone also accepts a leading `+`, which JSON escapes
+/// do not allow.
+fn hex4(text: &str) -> Option<u32> {
+    if text.len() != 4 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(text, 16).ok()
+}
+
 /// Shortens attacker-controlled text before it is embedded in an error.
 fn preview(text: &str) -> String {
     const MAX: usize = 32;
@@ -487,6 +512,36 @@ mod tests {
             err.message.len() < 100,
             "error message leaked {} bytes",
             err.message.len()
+        );
+    }
+
+    #[test]
+    fn f32_cast_rejects_values_outside_the_f32_range() {
+        assert_eq!(JsonValue::Number(0.5).as_f32(), Some(0.5));
+        assert_eq!(JsonValue::Number(f32::MAX as f64).as_f32(), Some(f32::MAX));
+        // Finite as f64, but the cast would saturate to an infinity.
+        assert_eq!(JsonValue::Number(1e300).as_f32(), None);
+        assert_eq!(JsonValue::Number(-1e300).as_f32(), None);
+        assert_eq!(JsonValue::Number(f64::NAN).as_f32(), None);
+        assert_eq!(JsonValue::Number(f64::INFINITY).as_f32(), None);
+        // Underflow to zero is ordinary rounding, not a poisoned value.
+        assert_eq!(JsonValue::Number(1e-300).as_f32(), Some(0.0));
+    }
+
+    #[test]
+    fn unicode_escapes_require_exactly_four_hex_digits() {
+        assert_eq!(
+            parse_json(r#""\u0041""#).unwrap(),
+            JsonValue::String("A".to_string())
+        );
+        // `from_str_radix` accepts a leading '+', which JSON does not.
+        assert!(parse_json(r#""\u+041""#).is_err());
+        assert!(parse_json(r#""\u-041""#).is_err());
+        // The low half of a surrogate pair is validated the same way.
+        assert!(parse_json(r#""\uD800\u+DE00""#).is_err());
+        assert_eq!(
+            parse_json(r#""\uD800\uDE00""#).unwrap(),
+            JsonValue::String('\u{10200}'.to_string())
         );
     }
 }

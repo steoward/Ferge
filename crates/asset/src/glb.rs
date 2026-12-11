@@ -331,4 +331,68 @@ mod tests {
         assert_eq!(pad4(usize::MAX), usize::MAX & !3);
         assert_eq!(pad4_checked(usize::MAX), None);
     }
+
+    #[test]
+    fn a_chunk_ending_exactly_at_the_declared_length_is_accepted() {
+        let bytes = build(&[(CHUNK_TYPE_JSON, b"{}")]);
+        let (header, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(header.length as usize, bytes.len());
+        assert_eq!(
+            chunks,
+            vec![GlbChunk {
+                chunk_type: CHUNK_TYPE_JSON,
+                offset: 20,
+                length: 2,
+            }]
+        );
+        assert_eq!(json_payload(&bytes, &chunks).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_huge_chunk_length_is_a_typed_truncation() {
+        let mut bytes = build(&[(CHUNK_TYPE_JSON, b"{}")]);
+        bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            read_glb_chunks(&bytes),
+            Err(GlbError::TruncatedChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn a_partial_chunk_header_is_a_typed_truncation() {
+        // Header plus half a chunk header, with an exact declared length.
+        let mut bytes = vec![0u8; 16];
+        bytes[0..4].copy_from_slice(&GLB_MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            read_glb_chunks(&bytes),
+            Err(GlbError::TruncatedChunk {
+                at: 16,
+                need: 4,
+                have: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn accessors_bound_chunks_that_did_not_come_from_the_reader() {
+        // `GlbChunk` fields are public, so the accessors must not trust them.
+        let bytes = [0u8; 8];
+        let json = GlbChunk {
+            chunk_type: CHUNK_TYPE_JSON,
+            offset: usize::MAX,
+            length: 4,
+        };
+        let bin = GlbChunk {
+            chunk_type: CHUNK_TYPE_BIN,
+            offset: usize::MAX,
+            length: 4,
+        };
+        assert!(matches!(
+            json_payload(&bytes, &[json]),
+            Err(GlbError::TruncatedChunk { .. })
+        ));
+        assert_eq!(bin_payload(&bytes, &[bin]), &[]);
+    }
 }
