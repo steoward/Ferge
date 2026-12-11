@@ -18,6 +18,14 @@
 //! vertex array object: binding a named VAO makes attribute setup fail with
 //! `GL_INVALID_OPERATION` on drivers that enforce the core-profile rule.
 //!
+//! Client arrays are stored in whichever VAO is bound, so a frame snapshots
+//! that VAO's attribute enables, layouts and pointers (plus the VAO and array
+//! buffer bindings) and restores them on every exit path. A caller such as
+//! [`crate::gpu_mesh::GpuMesh`] can therefore keep its own VAO bound across a
+//! deferred frame and find it untouched afterwards. Restoring pointers through
+//! `glVertexAttribPointer` requires the compatibility profile: the same call
+//! is `GL_INVALID_OPERATION` for a client array under a core profile.
+//!
 //! Particle instancing stays in the software path ([`crate::particles`]): it
 //! emits CPU-side instance quads, and this module has no particle vertex
 //! stream or shader to consume them (qa-soft-deferred F11).
@@ -118,6 +126,20 @@ const GL_READ_BUFFER: u32 = 0x0C02;
 const GL_DEPTH_BITS: u32 = 0x0D56;
 const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
 const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+
+// Vertex-array state saved and restored around the frame's client-array
+// draws. Generic attribute state lives inside the bound VAO, so the frame
+// snapshots that VAO instead of binding one of its own.
+const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
+const GL_ARRAY_BUFFER_BINDING: u32 = 0x8894;
+const GL_VERTEX_ATTRIB_ARRAY_ENABLED: u32 = 0x8622;
+const GL_VERTEX_ATTRIB_ARRAY_SIZE: u32 = 0x8623;
+const GL_VERTEX_ATTRIB_ARRAY_STRIDE: u32 = 0x8624;
+const GL_VERTEX_ATTRIB_ARRAY_TYPE: u32 = 0x8625;
+const GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: u32 = 0x886A;
+const GL_VERTEX_ATTRIB_ARRAY_POINTER: u32 = 0x8645;
+const GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: u32 = 0x889F;
+const GL_VERTEX_ATTRIB_ARRAY_INTEGER: u32 = 0x88FD;
 
 const GEOMETRY_VERTEX: &str = r#"#version 130
 in vec3 in_position;
@@ -2071,7 +2093,14 @@ impl GpuDeferred {
             let mut cull_enabled = 0;
             // Boolean GL state variables are returned as 1/0 by glGetIntegerv.
             gl::glGetIntegerv(gl::GL_CULL_FACE, &mut cull_enabled);
-            let _draw_state = RestoreGuard::new(move || {
+            // The frame draws from client arrays through the caller's VAO, so
+            // its attribute state is overwritten too: snapshot it and hand it
+            // back with the cull state (qa-wave6 F3).
+            let vertex_state = VertexArrayState::capture(&GlVertexArrayApi);
+            let draw_state = RestoreGuard::new(move || {
+                if let Some(vertex_state) = &vertex_state {
+                    vertex_state.restore(&GlVertexArrayApi);
+                }
                 if cull_enabled != 0 {
                     gl::glEnable(gl::GL_CULL_FACE);
                 } else {
@@ -2458,6 +2487,10 @@ impl GpuDeferred {
             gl::glEnable(gl::GL_DEPTH_TEST);
             gl::glDepthFunc(gl::GL_LEQUAL);
             stage("fxaa");
+            // Put the caller's state back before the error check so a failure
+            // inside the restore is reported against this frame too (on a
+            // panic the guard still runs while unwinding).
+            drop(draw_state);
             self.report_gl_error(WARNING_FRAME_ERROR, "deferred frame");
         }
         if taa_active {
@@ -4756,6 +4789,205 @@ mod tests {
         assert!(!state.get(), "unwind must restore the captured state");
     }
 
+    /// Stand-in for the context's vertex-array state: attribute state is kept
+    /// per bound array object, exactly like GL stores it in a VAO, so the
+    /// restore can be checked for writing into the right one.
+    #[derive(Default)]
+    struct MockVertexArray {
+        bound: Cell<u32>,
+        array_buffer: Cell<u32>,
+        arrays: RefCell<std::collections::HashMap<u32, [AttribArrayState; 9]>>,
+    }
+
+    impl VertexArrayApi for MockVertexArray {
+        fn get_integer(&self, pname: u32) -> i32 {
+            match pname {
+                GL_VERTEX_ARRAY_BINDING => self.bound.get() as i32,
+                GL_ARRAY_BUFFER_BINDING => self.array_buffer.get() as i32,
+                other => panic!("unexpected GL query {other:#x}"),
+            }
+        }
+
+        fn get_attrib_integer(&self, index: u32, pname: u32) -> Option<i32> {
+            let state = self.arrays.borrow()[&self.bound.get()][index as usize];
+            Some(match pname {
+                GL_VERTEX_ATTRIB_ARRAY_ENABLED => state.enabled as i32,
+                GL_VERTEX_ATTRIB_ARRAY_SIZE => state.size,
+                GL_VERTEX_ATTRIB_ARRAY_TYPE => state.kind as i32,
+                GL_VERTEX_ATTRIB_ARRAY_NORMALIZED => state.normalized as i32,
+                GL_VERTEX_ATTRIB_ARRAY_STRIDE => state.stride,
+                GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING => state.buffer as i32,
+                GL_VERTEX_ATTRIB_ARRAY_INTEGER => state.integer as i32,
+                other => panic!("unexpected attribute query {other:#x}"),
+            })
+        }
+
+        fn get_attrib_pointer(&self, index: u32) -> Option<*const std::ffi::c_void> {
+            Some(self.arrays.borrow()[&self.bound.get()][index as usize].pointer)
+        }
+
+        fn bind_array_buffer(&self, buffer: u32) {
+            self.array_buffer.set(buffer);
+        }
+
+        fn bind_vertex_array(&self, array: u32) {
+            self.arrays.borrow_mut().entry(array).or_default();
+            self.bound.set(array);
+        }
+
+        fn attrib_pointer(&self, index: u32, state: &AttribArrayState) {
+            let mut arrays = self.arrays.borrow_mut();
+            let slot = &mut arrays.get_mut(&self.bound.get()).unwrap()[index as usize];
+            // Like glVertexAttribPointer: the layout and the current array
+            // buffer are recorded, the enabled bit is left alone.
+            slot.size = state.size;
+            slot.kind = state.kind;
+            slot.normalized = state.normalized;
+            slot.stride = state.stride;
+            slot.buffer = self.array_buffer.get();
+            slot.pointer = state.pointer;
+            slot.integer = state.integer;
+        }
+
+        fn set_attrib_enabled(&self, index: u32, enabled: bool) {
+            let mut arrays = self.arrays.borrow_mut();
+            arrays.get_mut(&self.bound.get()).unwrap()[index as usize].enabled = enabled;
+        }
+    }
+
+    #[test]
+    fn vertex_array_state_restores_the_bound_vao() {
+        let mock = MockVertexArray::default();
+        // Caller state: VAO 7 with attribute 0 reading a VBO, attribute 2 a
+        // disabled client array, and attribute 6 enabled (the frame clears its
+        // enable bit without ever setting a pointer for it).
+        mock.bind_vertex_array(7);
+        mock.bind_array_buffer(9);
+        mock.set_attrib_enabled(0, true);
+        mock.attrib_pointer(
+            0,
+            &AttribArrayState {
+                size: 3,
+                kind: GL_FLOAT,
+                stride: 32,
+                pointer: 0x40 as *const _,
+                ..Default::default()
+            },
+        );
+        mock.bind_array_buffer(0);
+        mock.attrib_pointer(
+            2,
+            &AttribArrayState {
+                size: 4,
+                kind: GL_FLOAT,
+                normalized: true,
+                stride: 16,
+                pointer: 0x1234 as *const _,
+                ..Default::default()
+            },
+        );
+        mock.set_attrib_enabled(6, true);
+        mock.attrib_pointer(
+            6,
+            &AttribArrayState {
+                size: 2,
+                kind: GL_FLOAT,
+                stride: 8,
+                pointer: 0x80 as *const _,
+                ..Default::default()
+            },
+        );
+        mock.bind_array_buffer(5);
+        let before = *mock.arrays.borrow().get(&7).unwrap();
+
+        let saved = VertexArrayState::capture(&mock).expect("the mock answers every query");
+
+        // What the frame does: client arrays written into the same VAO for
+        // attributes 0-5, 7 and 8, then every array disabled.
+        for index in DRAW_ATTRIBS {
+            mock.bind_array_buffer(0);
+            mock.attrib_pointer(
+                index,
+                &AttribArrayState {
+                    size: 3,
+                    kind: GL_FLOAT,
+                    stride: 40,
+                    pointer: 0x2000 as *const _,
+                    ..Default::default()
+                },
+            );
+            mock.set_attrib_enabled(index, true);
+        }
+        for index in (0..=8u32).rev() {
+            mock.set_attrib_enabled(index, false);
+        }
+        mock.bind_array_buffer(0);
+        // A later stage leaves another VAO bound; the restore must still
+        // target the saved one.
+        mock.bind_vertex_array(3);
+
+        saved.restore(&mock);
+
+        assert_eq!(mock.bound.get(), 7, "the caller's VAO is bound again");
+        assert_eq!(
+            mock.array_buffer.get(),
+            5,
+            "the caller's array buffer is bound again"
+        );
+        assert_eq!(
+            *mock.arrays.borrow().get(&7).unwrap(),
+            before,
+            "every attribute array of the caller's VAO is back"
+        );
+        assert_eq!(
+            *mock.arrays.borrow().get(&3).unwrap(),
+            [AttribArrayState::default(); 9],
+            "the restore does not write into another VAO"
+        );
+    }
+
+    #[test]
+    fn vertex_array_state_restores_when_the_frame_unwinds() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mock = MockVertexArray::default();
+        mock.bind_vertex_array(4);
+        mock.bind_array_buffer(2);
+        mock.set_attrib_enabled(1, true);
+        mock.attrib_pointer(
+            1,
+            &AttribArrayState {
+                size: 3,
+                kind: GL_FLOAT,
+                stride: 12,
+                pointer: 0x60 as *const _,
+                ..Default::default()
+            },
+        );
+        let before = *mock.arrays.borrow().get(&4).unwrap();
+
+        let saved = VertexArrayState::capture(&mock).expect("the mock answers every query");
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = RestoreGuard::new(|| saved.restore(&mock));
+            mock.bind_array_buffer(0);
+            mock.attrib_pointer(
+                0,
+                &AttribArrayState {
+                    size: 3,
+                    stride: 12,
+                    ..Default::default()
+                },
+            );
+            mock.set_attrib_enabled(0, true);
+            panic!("simulated deferred stage failure");
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(mock.bound.get(), 4);
+        assert_eq!(mock.array_buffer.get(), 2);
+        assert_eq!(*mock.arrays.borrow().get(&4).unwrap(), before);
+    }
+
     #[test]
     fn cull_state_is_restored_after_nested_passes() {
         use std::cell::Cell;
@@ -5286,9 +5518,203 @@ unsafe fn bind_cube_unit(unit: u32, texture: u32) {
     gl::glBindTexture(GL_TEXTURE_CUBE_MAP, texture);
 }
 
+/// Generic vertex attributes the deferred frame writes into the bound VAO:
+/// [`bind_vertex_layout`] sets 0-5, 7 and 8, [`draw_quad`] sets 0, and
+/// [`disable_vertex_layout`] clears the enable bit of all of 0-8.
+const DRAW_ATTRIBS: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+/// One generic vertex attribute array exactly as GL stores it in a VAO.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct AttribArrayState {
+    enabled: bool,
+    size: i32,
+    kind: u32,
+    normalized: bool,
+    stride: i32,
+    /// Buffer the attribute reads from; 0 means a client-side pointer.
+    buffer: u32,
+    /// Offset into `buffer`, or the address of a client array.
+    pointer: *const std::ffi::c_void,
+    /// Set when the array was defined with `glVertexAttribIPointer`.
+    integer: bool,
+}
+
+/// The caller's vertex-array state, captured before the frame overwrites it.
+///
+/// Attribute state is stored per VAO, so this is a snapshot of the VAO bound
+/// at entry. The frame deliberately never binds a VAO of its own - the
+/// pipeline must draw through the default/compatibility VAO - but
+/// [`Self::restore`] rebinds the saved one anyway so the contract survives a
+/// future change that does.
+struct VertexArrayState {
+    vertex_array: u32,
+    array_buffer: u32,
+    attribs: [(u32, AttribArrayState); DRAW_ATTRIBS.len()],
+}
+
+impl VertexArrayState {
+    /// Captures the bound VAO, the array buffer and every attribute in
+    /// [`DRAW_ATTRIBS`].
+    ///
+    /// Returns `None` when the driver does not expose the attribute queries,
+    /// in which case the caller keeps the old behaviour (arrays disabled after
+    /// the frame) instead of restoring garbage.
+    fn capture(api: &impl VertexArrayApi) -> Option<Self> {
+        let mut attribs = [(0, AttribArrayState::default()); DRAW_ATTRIBS.len()];
+        for (slot, index) in attribs.iter_mut().zip(DRAW_ATTRIBS) {
+            *slot = (
+                index,
+                AttribArrayState {
+                    enabled: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_ENABLED)? != 0,
+                    size: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_SIZE)?,
+                    kind: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_TYPE)? as u32,
+                    normalized: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED)?
+                        != 0,
+                    stride: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_STRIDE)?,
+                    buffer: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING)?
+                        as u32,
+                    pointer: api.get_attrib_pointer(index)?,
+                    integer: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_INTEGER)? != 0,
+                },
+            );
+        }
+        Some(Self {
+            vertex_array: api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32,
+            array_buffer: api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32,
+            attribs,
+        })
+    }
+
+    /// Puts every saved field back.
+    ///
+    /// The VAO is rebound first because attribute state lives inside it. Each
+    /// attribute's buffer is rebound before the pointer is reissued:
+    /// `glVertexAttribPointer` records the current array-buffer binding
+    /// alongside the pointer, so this restores a VBO offset and a client
+    /// address alike. The caller's array-buffer binding comes back last.
+    fn restore(&self, api: &impl VertexArrayApi) {
+        api.bind_vertex_array(self.vertex_array);
+        for (index, state) in &self.attribs {
+            api.bind_array_buffer(state.buffer);
+            api.attrib_pointer(*index, state);
+            api.set_attrib_enabled(*index, state.enabled);
+        }
+        api.bind_array_buffer(self.array_buffer);
+    }
+}
+
+/// The vertex-array queries and setters [`VertexArrayState`] needs.
+///
+/// Behind a trait so the save/restore bookkeeping is unit-tested against a
+/// mock instead of a live GL context.
+trait VertexArrayApi {
+    fn get_integer(&self, pname: u32) -> i32;
+    fn get_attrib_integer(&self, index: u32, pname: u32) -> Option<i32>;
+    fn get_attrib_pointer(&self, index: u32) -> Option<*const std::ffi::c_void>;
+    fn bind_array_buffer(&self, buffer: u32);
+    fn bind_vertex_array(&self, array: u32);
+    fn attrib_pointer(&self, index: u32, state: &AttribArrayState);
+    fn set_attrib_enabled(&self, index: u32, enabled: bool);
+}
+
+/// Live OpenGL implementation of [`VertexArrayApi`].
+struct GlVertexArrayApi;
+
+type GlGetVertexAttribiv = unsafe extern "system" fn(index: u32, pname: u32, params: *mut i32);
+type GlGetVertexAttribPointerv =
+    unsafe extern "system" fn(index: u32, pname: u32, pointer: *mut *mut std::ffi::c_void);
+type GlVertexAttribIPointer = unsafe extern "system" fn(
+    index: u32,
+    size: i32,
+    type_: u32,
+    stride: i32,
+    pointer: *const std::ffi::c_void,
+);
+
+fn get_vertex_attrib_iv() -> Option<GlGetVertexAttribiv> {
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glGetVertexAttribiv", &PROC)
+}
+
+fn get_vertex_attrib_pointerv() -> Option<GlGetVertexAttribPointerv> {
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glGetVertexAttribPointerv", &PROC)
+}
+
+fn vertex_attrib_i_pointer() -> Option<GlVertexAttribIPointer> {
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glVertexAttribIPointer", &PROC)
+}
+
+impl VertexArrayApi for GlVertexArrayApi {
+    fn get_integer(&self, pname: u32) -> i32 {
+        let mut value = 0;
+        unsafe { gl::glGetIntegerv(pname, &mut value) };
+        value
+    }
+
+    fn get_attrib_integer(&self, index: u32, pname: u32) -> Option<i32> {
+        let query = get_vertex_attrib_iv()?;
+        let mut value = 0;
+        unsafe { query(index, pname, &mut value) };
+        Some(value)
+    }
+
+    fn get_attrib_pointer(&self, index: u32) -> Option<*const std::ffi::c_void> {
+        let query = get_vertex_attrib_pointerv()?;
+        let mut pointer = std::ptr::null_mut();
+        unsafe { query(index, GL_VERTEX_ATTRIB_ARRAY_POINTER, &mut pointer) };
+        Some(pointer)
+    }
+
+    fn bind_array_buffer(&self, buffer: u32) {
+        unsafe { gl::glBindBuffer(gl::GL_ARRAY_BUFFER, buffer) };
+    }
+
+    fn bind_vertex_array(&self, array: u32) {
+        unsafe { gl::glBindVertexArray(array) };
+    }
+
+    fn attrib_pointer(&self, index: u32, state: &AttribArrayState) {
+        unsafe {
+            if state.integer {
+                if let Some(set) = vertex_attrib_i_pointer() {
+                    set(index, state.size, state.kind, state.stride, state.pointer);
+                    return;
+                }
+            }
+            gl::glVertexAttribPointer(
+                index,
+                state.size,
+                state.kind,
+                state.normalized,
+                state.stride,
+                state.pointer,
+            );
+        }
+    }
+
+    fn set_attrib_enabled(&self, index: u32, enabled: bool) {
+        unsafe {
+            if enabled {
+                gl::glEnableVertexAttribArray(index);
+            } else {
+                gl::glDisableVertexAttribArray(index);
+            }
+        }
+    }
+}
+
 /// Matches the engine's interleaved `Vertex`: position 0, normal 12,
 /// tangent 24, bitangent 36, colour 48, uv 64, bone weights 80,
 /// bone indices 96.
+///
+/// Writes into the currently bound VAO. The frame's [`RestoreGuard`] in
+/// `render_with_bounds` snapshots that VAO beforehand, so a caller's own
+/// vertex setup survives the frame.
 unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
     let stride = std::mem::size_of::<Vertex>() as i32;
     let base = vertices.as_ptr() as *const u8;
