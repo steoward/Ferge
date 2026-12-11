@@ -39,6 +39,8 @@
 //! bones it actually authored, so an all-ones mask cannot erase bones from
 //! lower layers that the layer's clip does not touch.
 
+use std::sync::Arc;
+
 use crate::blend::{cross_fade, BlendMask, Pose};
 use crate::clip::{map_playback_time_f64, AnimationClip, WrapMode};
 
@@ -339,13 +341,35 @@ impl Fade {
     }
 }
 
-/// A state machine over a borrowed clip bank.
+/// Where a machine's clip bank lives.
+///
+/// A borrowed bank ties the machine to its host's lifetime, which is fine for
+/// a machine rebuilt per frame. A shared bank keeps the data alive itself, so
+/// a host can store the machine *next to* the bank it animates instead of
+/// rebuilding it every frame.
+#[derive(Debug, Clone)]
+enum ClipSource<'a> {
+    Borrowed(&'a [AnimationClip]),
+    Shared(Arc<[AnimationClip]>),
+}
+
+impl ClipSource<'_> {
+    fn as_slice(&self) -> &[AnimationClip] {
+        match self {
+            ClipSource::Borrowed(clips) => clips,
+            ClipSource::Shared(clips) => clips,
+        }
+    }
+}
+
+/// A state machine over a clip bank.
 ///
 /// Clips are referenced by index so the machine itself stays cheap to copy
-/// around; the host owns the actual clip data.
+/// around; the host owns the actual clip data (see [`ClipSource`] for how a
+/// machine can also keep a shared bank alive).
 #[derive(Debug, Clone)]
 pub struct StateMachine<'a> {
-    clips: &'a [AnimationClip],
+    clips: ClipSource<'a>,
     bone_count: usize,
     states: Vec<AnimState>,
     transitions: Vec<Transition>,
@@ -366,7 +390,28 @@ pub struct StateMachine<'a> {
 impl<'a> StateMachine<'a> {
     pub fn new(clips: &'a [AnimationClip], bone_count: usize) -> Self {
         Self {
-            clips,
+            clips: ClipSource::Borrowed(clips),
+            bone_count,
+            states: Vec::new(),
+            transitions: Vec::new(),
+            initial: 0,
+            current: None,
+            state_time: 0.0,
+            previous_progress: 0.0,
+            fired: Vec::new(),
+            fade: None,
+        }
+    }
+
+    /// Builds a machine over a shared clip bank that it keeps alive itself.
+    ///
+    /// Unlike [`new`](Self::new), the machine owns a handle to the clips, so a
+    /// host can store it alongside its own handle to the same data without a
+    /// self-referential borrow. The bank is shared, not copied: every machine
+    /// holding the handle samples the same clip data.
+    pub fn from_shared(clips: Arc<[AnimationClip]>, bone_count: usize) -> Self {
+        Self {
+            clips: ClipSource::Shared(clips),
             bone_count,
             states: Vec::new(),
             transitions: Vec::new(),
@@ -458,6 +503,23 @@ impl<'a> StateMachine<'a> {
         self.fade = None;
     }
 
+    /// Re-enters `state` and advances it by `elapsed` seconds in one call.
+    ///
+    /// Equivalent to [`enter`](Self::enter) followed by
+    /// [`update`](Self::update), but named for hosts that persist a machine and
+    /// replay a layer from a saved playback position instead of rebuilding the
+    /// machine every frame. All other machine state (states, transitions, clip
+    /// bank) is kept.
+    pub fn replay(
+        &mut self,
+        state: usize,
+        elapsed: f32,
+        params: &ParameterSet,
+    ) -> StateMachineUpdate {
+        self.enter(state);
+        self.update(elapsed, params)
+    }
+
     /// Advances the machine by `dt` seconds and returns the blended pose plus
     /// any events that fired.
     ///
@@ -545,6 +607,7 @@ impl<'a> StateMachine<'a> {
         let state_speed = sanitize_speed(self.states[state_index].speed) as f64;
         let clip_speed = self
             .clips
+            .as_slice()
             .get(self.states[state_index].clip)
             .map_or(1.0, |clip| sanitize_speed(clip.speed) as f64);
         let delta = dt as f64 * state_speed * clip_speed;
@@ -560,7 +623,7 @@ impl<'a> StateMachine<'a> {
     }
 
     fn collect_events(&mut self, state_index: usize) -> Vec<StateEvent> {
-        let clip = self.clips.get(self.states[state_index].clip);
+        let clip = self.clips.as_slice().get(self.states[state_index].clip);
         let duration = clip.map_or(0.0, |clip| clip.duration as f64);
         let wrap_mode = clip.map_or(WrapMode::Once, |clip| {
             self.states[state_index].wrap_mode.unwrap_or(clip.wrap_mode)
@@ -626,7 +689,7 @@ impl<'a> StateMachine<'a> {
         let Some(state) = self.states.get(state_index) else {
             return (Pose::identity(self.bone_count), authored);
         };
-        let Some(clip) = self.clips.get(state.clip) else {
+        let Some(clip) = self.clips.as_slice().get(state.clip) else {
             return (Pose::identity(self.bone_count), authored);
         };
         let wrap_mode = state.wrap_mode.unwrap_or(clip.wrap_mode);
@@ -1928,6 +1991,70 @@ mod tests {
             Transform::identity(),
             "the base layer's mask blends against identity"
         );
+    }
+
+    #[test]
+    fn shared_clip_bank_matches_a_borrowed_one() {
+        let clips: Arc<[AnimationClip]> = vec![
+            ramp_clip("a", 0, Vec3::new(1.0, 0.0, 0.0), 1.0),
+            ramp_clip("b", 0, Vec3::new(2.0, 0.0, 0.0), 1.0),
+        ]
+        .into();
+        fn configure(machine: &mut StateMachine<'_>) {
+            machine.add_state(AnimState::new("a", 0).with_event("half", 0.5));
+            machine.add_state(AnimState::new("b", 1));
+            machine.add_transition(
+                Transition::new(0, 1).with_condition(Condition::flag("go")),
+            );
+        }
+        let mut shared = StateMachine::from_shared(Arc::clone(&clips), 1);
+        let mut borrowed = StateMachine::new(&clips, 1);
+        configure(&mut shared);
+        configure(&mut borrowed);
+
+        let mut params = ParameterSet::new();
+        for frame in 0..10 {
+            if frame == 4 {
+                params.set_flag("go", true);
+            }
+            let a = shared.update(0.1, &params);
+            let b = borrowed.update(0.1, &params);
+            assert_eq!(a.pose.locals, b.pose.locals, "frame {frame}");
+            assert_eq!(a.authored_bones, b.authored_bones, "frame {frame}");
+            assert_eq!(a.events, b.events, "frame {frame}");
+            assert_eq!(shared.current_state(), borrowed.current_state());
+        }
+    }
+
+    #[test]
+    fn replay_matches_enter_then_update_in_place() {
+        let clips = vec![ramp_clip("ramp", 0, Vec3::new(1.0, 0.0, 0.0), 1.0)];
+        let mut persistent = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("s", 0).with_event("half", 0.5)],
+            vec![],
+        );
+        let params = ParameterSet::new();
+        let mut elapsed = 0.0;
+        for _ in 0..6 {
+            elapsed += 0.2;
+            let replayed = persistent.replay(0, elapsed, &params);
+
+            let mut rebuilt = machine_with(
+                &clips,
+                1,
+                vec![AnimState::new("s", 0).with_event("half", 0.5)],
+                vec![],
+            );
+            rebuilt.enter(0);
+            let expected = rebuilt.update(elapsed, &params);
+
+            assert_eq!(replayed.pose.locals, expected.pose.locals);
+            assert_eq!(replayed.authored_bones, expected.authored_bones);
+            assert_eq!(replayed.events, expected.events);
+            assert_eq!(persistent.state_time(), rebuilt.state_time());
+        }
     }
 }
 

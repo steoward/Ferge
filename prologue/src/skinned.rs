@@ -13,13 +13,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use ow_animation::{
     apply_skinning_normals, apply_skinning_positions, blend::BlendMask, clip::WrapMode, cross_fade,
     decompose_matrix, local_to_model, retarget_pose,
     state_machine::{
-        AnimState as MachineState, Condition, LayeredStateMachine, ParameterSet, StateLayer,
-        StateMachine, Transition,
+        AnimState as MachineState, Condition, ParameterSet, StateMachine, Transition,
     },
     AnimationClip, Bone, BoneMapping, Interpolation as AnimInterpolation, Keyframe, Pose,
     QuaternionTrack, Skeleton, Skin, TransformTrack, VectorTrack, VertexInfluences, NO_PARENT,
@@ -1309,8 +1309,9 @@ struct LayerPlayback {
     state: usize,
     /// Seconds fed to the layer since it entered `state`, wrapped to one loop.
     time: f32,
-    /// Event flags already reported for this state entry. The machine is
-    /// rebuilt every frame, so its own flags cannot persist; these do.
+    /// Event flags already reported for this state entry. Each layer is
+    /// replayed in place every frame, so its own flags cannot persist; these
+    /// do.
     fired: Vec<bool>,
     /// Pose the layer showed when it last switched states.
     fade_from: Option<Pose>,
@@ -1352,17 +1353,21 @@ struct LayerStep {
 /// and an upper-body aim layer (aim/fire, driven by `aiming`/`shooting`)
 /// composited through a [`BlendMask`] over the bones above the spine.
 ///
-/// The `StateMachine` API borrows its clip bank, so the machines are rebuilt
-/// from [`Self::clips`] every update. Everything the rebuild would lose lives
-/// here: per-layer clocks (wrapped to one loop), per-layer cross-fades, event
-/// "already fired" flags, and the aim weight. Cost is O(bones) per update,
-/// fine for one player ped.
+/// The clip bank is shared (`Arc`), so each layer's [`StateMachine`] owns a
+/// handle to it and can live next to [`Self::clips`] without borrowing this
+/// struct's field. The machines are built once and kept across updates; each
+/// update replays a layer in place from its persisted playback position.
+/// Everything the replay resets lives in [`LayerPlayback`]: per-layer clocks
+/// (wrapped to one loop), per-layer cross-fades, event "already fired" flags,
+/// and the aim weight. Cost is O(bones) per update, fine for one player ped.
 #[derive(Debug, Clone)]
 pub struct PedAnimator {
-    clips: Vec<AnimationClip>,
+    clips: Arc<[AnimationClip]>,
     clip_set: PedClipSet,
     bone_count: usize,
     upper_mask: BlendMask,
+    locomotion_machine: StateMachine<'static>,
+    upper_machine: StateMachine<'static>,
     /// Per-component authorship of each upper-body state's clip, indexed like
     /// [`AIM_STATES`]. A layer only overrides components its clip really keys,
     /// because production clips carry bind-pose tracks for every bone.
@@ -1390,11 +1395,22 @@ impl PedAnimator {
             authored_bones(&clips, clip_set.aim, skeleton),
             authored_bones(&clips, clip_set.fire, skeleton),
         ];
+        let clips: Arc<[AnimationClip]> = clips.into();
+        // The shared bank lets these machines outlive the borrow of `clips`
+        // and be stored in the same struct as the bank itself.
+        let locomotion_machine = configure_locomotion(
+            StateMachine::from_shared(Arc::clone(&clips), bone_count),
+            &clip_set,
+        );
+        let upper_machine =
+            configure_upper(StateMachine::from_shared(Arc::clone(&clips), bone_count), &clip_set);
         Self {
             clips,
             clip_set,
             bone_count,
             upper_mask: blend_mask_of(&BoneMask::upper_body(skeleton)),
+            locomotion_machine,
+            upper_machine,
             authored,
             locomotion: LayerPlayback::default(),
             upper: LayerPlayback::default(),
@@ -1446,89 +1462,22 @@ impl PedAnimator {
         };
         let params = sanitize_params(params);
 
-        // Two layers: locomotion is the base, aim overrides the upper body.
-        let mut layered = LayeredStateMachine::new(vec![
-            StateLayer::new(
-                "locomotion",
-                locomotion_machine(&self.clips, &self.clip_set, self.bone_count),
-            ),
-            StateLayer::new(
-                "aim",
-                upper_machine(&self.clips, &self.clip_set, self.bone_count),
-            )
-            .with_mask(self.upper_mask.clone()),
-        ]);
-
-        // Each layer keeps its own clock, so drive the machines individually
-        // instead of `LayeredStateMachine::update` (which shares one dt).
-        let locomotion = {
-            let layer = layered.layer_mut(0).expect("locomotion layer exists");
-            advance_layer(
-                "locomotion",
-                &mut layer.machine,
-                &self.clips,
-                &mut self.locomotion,
-                self.fade_duration,
-                dt,
-                &params,
-                &mut self.pending_events,
-            )
-        };
-        let upper = {
-            let layer = layered.layer_mut(1).expect("aim layer exists");
-            advance_layer(
-                "aim",
-                &mut layer.machine,
-                &self.clips,
-                &mut self.upper,
-                self.fade_duration,
-                dt,
-                &params,
-                &mut self.pending_events,
-            )
-        };
-
-        // Aim eases in for both ADS and hip fire, matching the legacy
-        // Aim|Shoot union; `1 - exp` keeps the ease frame-rate independent.
-        let aim_target = if params.flag("aiming") || params.flag("shooting") {
-            1.0
-        } else {
-            0.0
-        };
-        let ease = 1.0 - (-AIM_BLEND_RATE * dt).exp();
-        self.aim_weight += (aim_target - self.aim_weight) * ease;
-
-        // Composite the aim layer over locomotion, one component at a time:
-        // the mask confines the bone, authorship confines the component.
-        let mut pose = locomotion.pose;
-        if self.aim_weight > 0.0 {
-            let authored = &self.authored[upper.source_state.min(self.authored.len() - 1)];
-            let mask = layered.layer(1).map(|layer| &layer.mask);
-            for (bone, (base, aim)) in pose
-                .locals
-                .iter_mut()
-                .zip(upper.pose.locals.iter())
-                .enumerate()
-            {
-                let Some(authored) = authored.get(bone) else {
-                    continue;
-                };
-                let mask_weight = mask.map_or(1.0, |mask| mask.weight(bone));
-                let weight = (mask_weight * self.aim_weight).clamp(0.0, 1.0);
-                if weight <= 0.0 {
-                    continue;
-                }
-                if authored.translation {
-                    base.position = base.position.lerp(&aim.position, weight);
-                }
-                if authored.rotation {
-                    base.rotation = base.rotation.slerp(&aim.rotation, weight);
-                }
-                if authored.scale {
-                    base.scale = base.scale.lerp(&aim.scale, weight);
-                }
-            }
-        }
+        // The layer machines are owned and kept across frames, so replaying
+        // them in place only touches disjoint fields here.
+        let pose = step_layers(
+            &self.clips,
+            &self.upper_mask,
+            &self.authored,
+            &mut self.locomotion_machine,
+            &mut self.upper_machine,
+            &mut self.locomotion,
+            &mut self.upper,
+            &mut self.aim_weight,
+            self.fade_duration,
+            dt,
+            &params,
+            &mut self.pending_events,
+        );
 
         self.last_pose = Some(pose.clone());
         pose
@@ -1671,7 +1620,7 @@ fn authored_bones(clips: &[AnimationClip], clip: usize, skeleton: &Skeleton) -> 
 /// Replays one layer from its persisted state to `time + dt`, records the new
 /// playback position and applies that layer's own cross-fade.
 ///
-/// The machine is reconstructed every frame, so it is entered at the state
+/// The machine is replayed in place every frame, so it is reset to the state
 /// reached last frame and fast-forwarded by the elapsed time. When a
 /// transition fires the returned pose is still the source pose at the switch
 /// (the machine starts its fade at progress zero), and the target state
@@ -1689,9 +1638,8 @@ fn advance_layer(
     events: &mut Vec<PedEvent>,
 ) -> LayerStep {
     let previous = playback.state;
-    machine.enter(previous);
     let replay = playback.time + dt;
-    let update = machine.update(replay, params);
+    let update = machine.replay(previous, replay, params);
 
     let mut state = machine.current_state().unwrap_or(previous);
     let mut switched = state != previous;
@@ -1771,6 +1719,93 @@ fn advance_layer(
     }
 }
 
+/// Steps both ped layers and composites the aim layer over locomotion.
+///
+/// The machines are passed in rather than built here, so a caller can persist
+/// them across frames (`PedAnimator`) while a regression harness feeds freshly
+/// rebuilt ones: with identical clips, playbacks and parameters both paths run
+/// exactly this code and must produce identical poses and events.
+#[allow(clippy::too_many_arguments)]
+fn step_layers(
+    clips: &[AnimationClip],
+    upper_mask: &BlendMask,
+    authored: &[Vec<Authored>; 2],
+    locomotion_machine: &mut StateMachine<'_>,
+    upper_machine: &mut StateMachine<'_>,
+    locomotion: &mut LayerPlayback,
+    upper: &mut LayerPlayback,
+    aim_weight: &mut f32,
+    fade_duration: f32,
+    dt: f32,
+    params: &ParameterSet,
+    pending_events: &mut Vec<PedEvent>,
+) -> Pose {
+    // Each layer keeps its own clock, so drive the machines individually
+    // instead of `LayeredStateMachine::update` (which shares one dt).
+    let locomotion = advance_layer(
+        "locomotion",
+        locomotion_machine,
+        clips,
+        locomotion,
+        fade_duration,
+        dt,
+        params,
+        pending_events,
+    );
+    let upper = advance_layer(
+        "aim",
+        upper_machine,
+        clips,
+        upper,
+        fade_duration,
+        dt,
+        params,
+        pending_events,
+    );
+
+    // Aim eases in for both ADS and hip fire, matching the legacy Aim|Shoot
+    // union; `1 - exp` keeps the ease frame-rate independent.
+    let aim_target = if params.flag("aiming") || params.flag("shooting") {
+        1.0
+    } else {
+        0.0
+    };
+    let ease = 1.0 - (-AIM_BLEND_RATE * dt).exp();
+    *aim_weight += (aim_target - *aim_weight) * ease;
+
+    // Composite the aim layer over locomotion, one component at a time: the
+    // mask confines the bone, authorship confines the component.
+    let mut pose = locomotion.pose;
+    if *aim_weight > 0.0 {
+        let authored = &authored[upper.source_state.min(authored.len() - 1)];
+        for (bone, (base, aim)) in pose
+            .locals
+            .iter_mut()
+            .zip(upper.pose.locals.iter())
+            .enumerate()
+        {
+            let Some(authored) = authored.get(bone) else {
+                continue;
+            };
+            let mask_weight = upper_mask.weight(bone);
+            let weight = (mask_weight * *aim_weight).clamp(0.0, 1.0);
+            if weight <= 0.0 {
+                continue;
+            }
+            if authored.translation {
+                base.position = base.position.lerp(&aim.position, weight);
+            }
+            if authored.rotation {
+                base.rotation = base.rotation.slerp(&aim.rotation, weight);
+            }
+            if authored.scale {
+                base.scale = base.scale.lerp(&aim.scale, weight);
+            }
+        }
+    }
+    pose
+}
+
 /// Loop period of a state's clip in layer-input seconds, or `None` for
 /// non-looping or zero-duration clips. Used to keep playback clocks bounded.
 fn loop_period(machine: &StateMachine<'_>, clips: &[AnimationClip], state: usize) -> Option<f32> {
@@ -1792,12 +1827,20 @@ fn loop_period(machine: &StateMachine<'_>, clips: &[AnimationClip], state: usize
 ///
 /// When the bank has no idle clip the idle state replays the walk clip with
 /// speed zero: a stationary ped holds one frame instead of marching in place.
+#[cfg(test)]
 fn locomotion_machine<'a>(
     clips: &'a [AnimationClip],
     set: &PedClipSet,
     bone_count: usize,
 ) -> StateMachine<'a> {
-    let mut machine = StateMachine::new(clips, bone_count);
+    configure_locomotion(StateMachine::new(clips, bone_count), set)
+}
+
+/// Adds the locomotion states and transitions to `machine`.
+fn configure_locomotion<'a>(
+    mut machine: StateMachine<'a>,
+    set: &PedClipSet,
+) -> StateMachine<'a> {
     let idle_state = if set.idle_falls_back_to_walk {
         MachineState::new("idle", set.idle).with_speed(0.0)
     } else {
@@ -1845,12 +1888,17 @@ fn locomotion_machine<'a>(
 }
 
 /// Upper-body layer: `aim`, or `fire` while the trigger is held.
+#[cfg(test)]
 fn upper_machine<'a>(
     clips: &'a [AnimationClip],
     set: &PedClipSet,
     bone_count: usize,
 ) -> StateMachine<'a> {
-    let mut machine = StateMachine::new(clips, bone_count);
+    configure_upper(StateMachine::new(clips, bone_count), set)
+}
+
+/// Adds the upper-body states and transitions to `machine`.
+fn configure_upper<'a>(mut machine: StateMachine<'a>, set: &PedClipSet) -> StateMachine<'a> {
     let aim = machine.add_state(MachineState::new("aim", set.aim));
     let fire = machine.add_state(MachineState::new("fire", set.fire).with_speed(1.35));
     machine = machine.with_initial_state(aim);
@@ -3263,6 +3311,172 @@ mod tests {
             &mut events,
         );
         assert_eq!(events.len(), 1, "the rebuilt machine must not double-fire");
+    }
+
+    /// Reference path for the persistence regression: every frame builds
+    /// fresh machines and steps them through the same `step_layers`.
+    struct RebuiltPed {
+        locomotion: LayerPlayback,
+        upper: LayerPlayback,
+        aim_weight: f32,
+        events: Vec<PedEvent>,
+    }
+
+    impl RebuiltPed {
+        fn new() -> Self {
+            Self {
+                locomotion: LayerPlayback::default(),
+                upper: LayerPlayback::default(),
+                aim_weight: 0.0,
+                events: Vec::new(),
+            }
+        }
+
+        fn step(
+            &mut self,
+            animator: &PedAnimator,
+            clips: &[AnimationClip],
+            dt: f32,
+            params: &ParameterSet,
+        ) -> Pose {
+            let mut locomotion_machine =
+                locomotion_machine(clips, &animator.clip_set, animator.bone_count);
+            let mut upper_machine =
+                upper_machine(clips, &animator.clip_set, animator.bone_count);
+            step_layers(
+                clips,
+                &animator.upper_mask,
+                &animator.authored,
+                &mut locomotion_machine,
+                &mut upper_machine,
+                &mut self.locomotion,
+                &mut self.upper,
+                &mut self.aim_weight,
+                animator.fade_duration,
+                dt,
+                params,
+                &mut self.events,
+            )
+        }
+    }
+
+    #[test]
+    fn persisted_layer_machines_match_rebuilt_ones_over_a_parameter_sequence() {
+        let mut clips = vec![
+            ramp_clip("michael_walk", 0, Vec3::new(1.0, 0.0, 0.0)),
+            ramp_clip("michael_sprint", 0, Vec3::new(2.0, 0.0, 0.0)),
+            ramp_clip("trooper_stance", 1, Vec3::new(0.0, 1.0, 0.0)),
+            ramp_clip("trevor_combat", 1, Vec3::new(0.0, 2.0, 0.0)),
+        ];
+        for clip in &mut clips {
+            clip.wrap_mode = WrapMode::Loop;
+        }
+        let skeleton = humanoid_skeleton();
+        let mut persisted = PedAnimator::from_clips(clips.clone(), &skeleton);
+        let mut rebuilt = RebuiltPed::new();
+        let dt = 1.0 / 60.0;
+
+        for frame in 0..240 {
+            // Sweep every locomotion band (including hysteresis exits) while
+            // toggling aim and fire at unrelated periods.
+            let speed = match (frame / 10) % 6 {
+                0 => 0.0,
+                1 => 0.3,
+                2 => 8.0,
+                3 => 0.05,
+                4 => 4.2,
+                _ => 1.5,
+            };
+            let aiming = (frame / 17) % 2 == 0;
+            let shooting = (frame / 7) % 3 == 0;
+            let params = ped_parameters(speed, aiming, shooting);
+
+            let got = persisted.update(dt, &params);
+            let got_events = persisted.take_events();
+            let expected = rebuilt.step(&persisted, &clips, dt, &params);
+            let expected_events = std::mem::take(&mut rebuilt.events);
+
+            assert_eq!(got.locals, expected.locals, "pose diverged at frame {frame}");
+            assert_eq!(
+                got.morphs, expected.morphs,
+                "morphs diverged at frame {frame}"
+            );
+            assert_eq!(got_events, expected_events, "events diverged at frame {frame}");
+            assert_eq!(
+                persisted.aim_weight(),
+                rebuilt.aim_weight,
+                "aim weight diverged at frame {frame}"
+            );
+            assert_eq!(
+                persisted.locomotion_state(),
+                LOCOMOTION_STATES
+                    .get(rebuilt.locomotion.state)
+                    .copied()
+                    .unwrap_or("idle"),
+                "locomotion state diverged at frame {frame}"
+            );
+            assert_eq!(
+                persisted.upper_state(),
+                AIM_STATES.get(rebuilt.upper.state).copied().unwrap_or("aim"),
+                "aim state diverged at frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_machine_replay_matches_a_rebuilt_machine_for_events() {
+        let clips = vec![ramp_clip("walk", 0, Vec3::new(1.0, 0.0, 0.0))];
+        let build = || {
+            let mut machine = StateMachine::new(&clips, 1);
+            let walk = machine.add_state(MachineState::new("walk", 0).with_event("footstep", 0.5));
+            machine = machine.with_initial_state(walk);
+            machine.add_transition(
+                Transition::new(walk, walk).with_condition(Condition::flag("restart")),
+            );
+            machine
+        };
+        let mut persisted = build();
+        let mut persisted_playback = LayerPlayback::default();
+        let mut persisted_events = Vec::new();
+        let mut rebuilt_playback = LayerPlayback::default();
+        let mut rebuilt_events = Vec::new();
+        let dt = 1.0 / 60.0;
+
+        for frame in 0..180 {
+            let params = if frame % 40 == 0 {
+                ParameterSet::from_pairs([("restart", 1.0)])
+            } else {
+                ParameterSet::new()
+            };
+            let a = advance_layer(
+                "locomotion",
+                &mut persisted,
+                &clips,
+                &mut persisted_playback,
+                LAYER_FADE,
+                dt,
+                &params,
+                &mut persisted_events,
+            );
+            let mut rebuilt = build();
+            let b = advance_layer(
+                "locomotion",
+                &mut rebuilt,
+                &clips,
+                &mut rebuilt_playback,
+                LAYER_FADE,
+                dt,
+                &params,
+                &mut rebuilt_events,
+            );
+            assert_eq!(a.pose.locals, b.pose.locals, "pose diverged at frame {frame}");
+            assert_eq!(
+                persisted_events, rebuilt_events,
+                "events diverged at frame {frame}"
+            );
+            persisted_events.clear();
+            rebuilt_events.clear();
+        }
     }
 
     #[test]
