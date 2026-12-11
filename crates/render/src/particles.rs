@@ -340,14 +340,25 @@ impl ParticleSystem {
 
     /// Continuous emission at `emitter_position`, then integrates every
     /// particle by `dt`.
+    ///
+    /// Only a finite, positive `dt` advances the system: a `NaN` or infinite
+    /// step would poison the spawn accumulator and the particle state instead
+    /// of producing a meaningful frame.
     pub fn update(&mut self, dt: f32, emitter_position: Vec3) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         if self.config.spawn_rate > 0.0 {
-            self.spawn_accumulator += self.config.spawn_rate * dt;
+            // An extreme rate can overflow the accumulator even for a finite
+            // dt, and an infinite accumulator would saturate emission forever.
+            // Emission is capped by the pool anyway, so keep at most one pool
+            // worth of backlog.
+            let cap = self.config.max_particles as f32;
+            self.spawn_accumulator =
+                (self.spawn_accumulator + self.config.spawn_rate * dt).min(cap);
             let count = self.spawn_accumulator.floor() as u32;
-            self.spawn_accumulator -= count as f32;
+            // The cast to f32 rounds up near `u32::MAX`; never go negative.
+            self.spawn_accumulator = (self.spawn_accumulator - count as f32).max(0.0);
             if count > 0 {
                 self.emit(emitter_position, count);
             }
@@ -356,8 +367,11 @@ impl ParticleSystem {
     }
 
     /// Integrates existing particles without emitting new ones.
+    ///
+    /// Only a finite, positive `dt` advances the system (see
+    /// [`Self::update`]).
     pub fn advance(&mut self, dt: f32) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         let gravity = self.config.gravity;
@@ -534,6 +548,51 @@ mod tests {
         assert_eq!(system.alive_count(), 20);
         system.advance(0.6);
         assert_eq!(system.alive_count(), 0);
+    }
+
+    #[test]
+    fn non_finite_dt_is_rejected_without_poisoning_state() {
+        let mut system = ParticleSystem::new(config());
+        system.emit(Vec3::ZERO, 4);
+        let snapshot = |system: &ParticleSystem| {
+            system
+                .particles()
+                .iter()
+                .map(|p| (p.position, p.velocity, p.age, p.size, p.color))
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(&system);
+
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            system.advance(dt);
+            assert_eq!(snapshot(&system), before, "advance({dt}) must be a no-op");
+            system.update(dt, Vec3::ZERO);
+            assert_eq!(snapshot(&system), before, "update({dt}) must be a no-op");
+        }
+        assert_eq!(system.emitted_total(), 4, "a rejected dt must not emit");
+
+        // The spawn accumulator survived the rejected steps: at 10/s, 0.1 s
+        // still emits exactly one more particle.
+        system.update(0.1, Vec3::ZERO);
+        assert_eq!(system.emitted_total(), 5);
+    }
+
+    #[test]
+    fn extreme_spawn_rate_keeps_the_accumulator_bounded() {
+        let mut system = ParticleSystem::new(ParticleEmitterConfig {
+            max_particles: 8,
+            spawn_rate: f32::MAX,
+            lifetime: (100.0, 100.0),
+            ..config()
+        });
+        // Finite dt, but `rate * dt` overflows f32.
+        system.update(1.0e30, Vec3::ZERO);
+        assert!(system.spawn_accumulator.is_finite());
+        assert_eq!(system.emitted_total(), 8, "emission stays pool-capped");
+
+        system.update(1.0 / 60.0, Vec3::ZERO);
+        assert!(system.spawn_accumulator.is_finite());
+        assert!(system.spawn_accumulator >= 0.0);
     }
 
     #[test]

@@ -146,28 +146,46 @@ impl Mesh {
         self
     }
 
+    /// Recomputes the bounding box and sphere from the vertex positions.
+    ///
+    /// Non-finite positions are skipped; an empty (or entirely non-finite)
+    /// mesh resets the bounds to zero instead of keeping stale values from a
+    /// previous call.
     pub fn calculate_bounds(&mut self) {
-        if self.vertex_buffer.vertices.is_empty() {
+        let mut min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut any = false;
+
+        for vertex in &self.vertex_buffer.vertices {
+            let p = vertex.position;
+            if !finite_vec3(p) {
+                continue;
+            }
+            any = true;
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            min.z = min.z.min(p.z);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+            max.z = max.z.max(p.z);
+        }
+
+        if !any {
+            self.bounding_box = (Vec3::ZERO, Vec3::ZERO);
+            self.bounding_sphere = (Vec3::ZERO, 0.0);
             return;
         }
 
-        let mut min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
-        let mut max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-
-        for vertex in &self.vertex_buffer.vertices {
-            min.x = min.x.min(vertex.position.x);
-            min.y = min.y.min(vertex.position.y);
-            min.z = min.z.min(vertex.position.z);
-            max.x = max.x.max(vertex.position.x);
-            max.y = max.y.max(vertex.position.y);
-            max.z = max.z.max(vertex.position.z);
-        }
-
         self.bounding_box = (min, max);
-        let center = (min + max) * 0.5;
+        // Half-and-half avoids overflowing on extreme same-sign coordinates.
+        let center = min * 0.5 + max * 0.5;
         let mut max_dist: f32 = 0.0;
         for vertex in &self.vertex_buffer.vertices {
-            let dist = (vertex.position - center).length();
+            let p = vertex.position;
+            if !finite_vec3(p) {
+                continue;
+            }
+            let dist = (p - center).length();
             max_dist = max_dist.max(dist);
         }
         self.bounding_sphere = (center, max_dist);
@@ -193,11 +211,35 @@ pub fn compute_tangents(verts: &mut [Vertex], indices: &[u32]) {
     compute_tangents_into(verts, indices, &mut tangents, &mut bitangents);
 }
 
+/// Unit axis perpendicular to `n`.
+///
+/// `n` is expected to be unit length and finite. Three orthogonal candidate
+/// axes are tried so the result is never parallel to the normal, unlike a
+/// fixed `Vec3::RIGHT` fallback (which is degenerate for `n = ±X`).
+fn perpendicular_axis(n: Vec3) -> Vec3 {
+    for axis in [Vec3::UP, Vec3::RIGHT, Vec3::FORWARD] {
+        let candidate = n.cross(axis);
+        if candidate.length_squared() > 1.0e-6 {
+            return candidate.normalize();
+        }
+    }
+    // Unreachable for a unit `n`; keep a finite answer for degenerate input.
+    Vec3::RIGHT
+}
+
+fn finite_vec3(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
 /// Computes tangents/bitangents into caller-provided scratch buffers.
 ///
 /// `tangents` and `bitangents` are resized to `verts.len()` and fully
 /// overwritten, so stale entries from an earlier (possibly larger) call never
 /// leak into the result; their capacity is reused across calls.
+///
+/// Triangles that reference a missing vertex are ignored. Every vertex gets a
+/// finite, unit-length, mutually orthogonal tangent and bitangent even when its
+/// normal is zero/non-finite or the accumulated tangent is parallel to it.
 pub fn compute_tangents_into(
     verts: &mut [Vertex],
     indices: &[u32],
@@ -256,20 +298,45 @@ pub fn compute_tangents_into(
     }
 
     for (i, v) in verts.iter_mut().enumerate() {
-        let n = v.normal;
-        let mut t = tangents[i];
-        if t.length_squared() > 1e-6 {
-            // Gram-Schmidt orthogonalize
-            let proj = n * n.dot(&t);
-            let ortho = t - proj;
-            t = if ortho.length_squared() > 1e-6 { ortho.normalize() } else { Vec3::RIGHT };
+        // Sanitize the authored normal: `normalize` returns zero/non-finite
+        // input unchanged, which would propagate NaN into the whole basis.
+        let normal = if finite_vec3(v.normal) {
+            v.normal.normalize()
         } else {
-            // Fallback tangent perpendicular to normal
-            let c1 = n.cross(Vec3::UP);
-            let c2 = n.cross(Vec3::RIGHT);
-            t = if c1.length_squared() > c2.length_squared() { c1.normalize() } else { c2.normalize() };
-        }
-        let b = n.cross(t).normalize();
+            Vec3::ZERO
+        };
+        let n = if normal.length_squared() > 1.0e-12 {
+            normal
+        } else {
+            Vec3::UP
+        };
+
+        // Normalize scale-safely first: a tiny UV determinant can make the
+        // accumulated tangent overflow, and projecting an infinite vector
+        // would produce NaN.
+        let accumulated = if finite_vec3(tangents[i]) {
+            tangents[i].normalize()
+        } else {
+            Vec3::ZERO
+        };
+        // Gram-Schmidt orthogonalize against the normal.
+        let ortho = accumulated - n * n.dot(&accumulated);
+        let t = if ortho.length_squared() > 1.0e-6 {
+            ortho.normalize()
+        } else {
+            // Missing or parallel accumulated tangent: derive a direction from
+            // the normal instead of a fixed RIGHT that may be parallel to it.
+            perpendicular_axis(n)
+        };
+
+        let b = {
+            let cross = n.cross(t);
+            if cross.length_squared() > 1.0e-6 {
+                cross.normalize()
+            } else {
+                perpendicular_axis(n)
+            }
+        };
         v.tangent = t;
         v.bitangent = b;
     }
@@ -452,6 +519,122 @@ mod tests {
             assert_eq!(a.tangent, b.tangent);
             assert_eq!(a.bitangent, b.bitangent);
         }
+    }
+
+    /// A triangle in the XY plane whose UVs produce `tangent = +X`.
+    fn single_triangle() -> Vec<Vertex> {
+        vec![
+            Vertex {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                normal: Vec3::UP,
+                uv0: Vec2::new(0.0, 0.0),
+                ..Vertex::new(Vec3::ZERO)
+            },
+            Vertex {
+                position: Vec3::new(1.0, 0.0, 0.0),
+                normal: Vec3::UP,
+                uv0: Vec2::new(1.0, 0.0),
+                ..Vertex::new(Vec3::ZERO)
+            },
+            Vertex {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                normal: Vec3::UP,
+                uv0: Vec2::new(0.0, 1.0),
+                ..Vertex::new(Vec3::ZERO)
+            },
+        ]
+    }
+
+    #[test]
+    fn test_tangent_basis_is_orthonormal_for_degenerate_normals() {
+        // The accumulated tangent is +X, so a +X normal is parallel to it and
+        // the old fixed-RIGHT fallback produced a zero bitangent.
+        for normal in [
+            Vec3::RIGHT,
+            Vec3::ZERO,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+        ] {
+            let mut verts = single_triangle();
+            for v in &mut verts {
+                v.normal = normal;
+            }
+            compute_tangents(&mut verts, &[0, 1, 2]);
+
+            for v in &verts {
+                for (label, axis) in [("tangent", v.tangent), ("bitangent", v.bitangent)] {
+                    assert!(
+                        axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite(),
+                        "{label} must be finite for normal {normal:?}, got {axis:?}"
+                    );
+                    assert!(
+                        (axis.length() - 1.0).abs() < 1.0e-5,
+                        "{label} must be unit length for normal {normal:?}, got {axis:?}"
+                    );
+                }
+                assert!(
+                    v.tangent.dot(&v.bitangent).abs() < 1.0e-5,
+                    "TBN must be orthogonal for normal {normal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_compute_tangents_ignores_out_of_range_indices() {
+        let mut with_bad = single_triangle();
+        compute_tangents(&mut with_bad, &[0, 1, 9, 0, 1, 2, 2, 4, 5]);
+        let mut only_valid = single_triangle();
+        compute_tangents(&mut only_valid, &[0, 1, 2]);
+        for (a, b) in with_bad.iter().zip(&only_valid) {
+            assert_eq!(a.tangent, b.tangent, "partial out-of-range triangles contribute nothing");
+            assert_eq!(a.bitangent, b.bitangent);
+        }
+
+        // A list that references no vertex still yields a usable fallback.
+        let mut all_bad = single_triangle();
+        compute_tangents(&mut all_bad, &[7, 8, 9]);
+        for v in &all_bad {
+            assert!(v.tangent.length() > 0.5);
+            assert!(v.bitangent.length() > 0.5);
+        }
+    }
+
+    #[test]
+    fn test_bounds_reset_and_skip_non_finite_positions() {
+        let mut mesh = Mesh::new("bounds").with_vertices(vec![
+            Vertex::new(Vec3::new(1.0, 2.0, 3.0)),
+            Vertex::new(Vec3::new(-1.0, 0.0, 1.0)),
+        ]);
+        assert_eq!(
+            mesh.bounding_box,
+            (Vec3::new(-1.0, 0.0, 1.0), Vec3::new(1.0, 2.0, 3.0))
+        );
+        let (center, radius) = mesh.bounding_sphere;
+        assert!(center.x.is_finite() && center.y.is_finite() && center.z.is_finite());
+        assert!(radius.is_finite() && radius > 0.0);
+
+        // A non-finite position must not poison the bounds.
+        mesh.vertex_buffer
+            .add_vertex(Vertex::new(Vec3::new(f32::NAN, 0.0, 0.0)));
+        mesh.calculate_bounds();
+        assert_eq!(
+            mesh.bounding_box,
+            (Vec3::new(-1.0, 0.0, 1.0), Vec3::new(1.0, 2.0, 3.0))
+        );
+
+        // An empty mesh resets instead of keeping stale bounds.
+        mesh.vertex_buffer.clear();
+        mesh.calculate_bounds();
+        assert_eq!(mesh.bounding_box, (Vec3::ZERO, Vec3::ZERO));
+        assert_eq!(mesh.bounding_sphere, (Vec3::ZERO, 0.0));
+
+        // So does a mesh whose positions are all non-finite.
+        mesh.vertex_buffer
+            .add_vertex(Vertex::new(Vec3::new(f32::INFINITY, 0.0, 0.0)));
+        mesh.calculate_bounds();
+        assert_eq!(mesh.bounding_box, (Vec3::ZERO, Vec3::ZERO));
+        assert_eq!(mesh.bounding_sphere, (Vec3::ZERO, 0.0));
     }
 }
 
