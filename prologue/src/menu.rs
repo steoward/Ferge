@@ -1348,7 +1348,10 @@ impl PauseMenu {
         } else {
             Some(BindingMessage::LoadWarning)
         };
-        self.binding_edges = BindingEdges::default();
+        // Re-arming from the held snapshot (not an all-false reset) keeps a
+        // key that is already down from manufacturing a fresh Jump/Interact/
+        // Reload edge on the next resolve after a reload.
+        self.arm_edges_from_held();
         self.capturing = false;
     }
 
@@ -2716,6 +2719,24 @@ limiter=yes
         held.clear();
         menu.resolve_input(|key| held.contains(&key));
         held.insert(Key::J);
+        assert!(menu.resolve_input(|key| held.contains(&key)).jump);
+    }
+
+    #[test]
+    fn loading_bindings_does_not_leak_an_edge_for_a_held_key() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        // One frame with Jump's default Space held: `prev.held` now knows it.
+        menu.handle(key_press(Key::Space));
+
+        menu.load_bindings(&BTreeMap::new());
+        let held = std::collections::HashSet::from([Key::Space]);
+        assert!(
+            !menu.resolve_input(|key| held.contains(&key)).jump,
+            "loading bindings must arm edges from the held snapshot"
+        );
+
+        // Releasing and pressing again still reports the real edge.
+        menu.resolve_input(|_| false);
         assert!(menu.resolve_input(|key| held.contains(&key)).jump);
     }
 

@@ -77,6 +77,16 @@ pub fn merge_gamepad(
         return;
     }
 
+    // The snapshot is a plain struct with public fields, so a caller (or a
+    // backend on another target) can hand us NaN/infinite values. Sanitise
+    // them here: a NaN axis would otherwise poison every merged field.
+    let axis = |value: f32| if value.is_nan() { 0.0 } else { value.clamp(-1.0, 1.0) };
+    let trigger = |value: f32| if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
+    let (left_x, left_y) = (axis(current.left_stick.x), axis(current.left_stick.y));
+    let (right_x, right_y) = (axis(current.right_stick.x), axis(current.right_stick.y));
+    let left_trigger = trigger(current.left_trigger);
+    let right_trigger = trigger(current.right_trigger);
+
     let digital = |negative: bool, positive: bool| (positive as i8 - negative as i8) as f32;
     let dpad_right = digital(
         current.button(GamepadButton::DPadLeft),
@@ -87,16 +97,16 @@ pub fn merge_gamepad(
         current.button(GamepadButton::DPadUp),
     );
 
-    out.right = (out.right + current.left_stick.x + dpad_right).clamp(-1.0, 1.0);
-    out.forward = (out.forward + current.left_stick.y + dpad_forward).clamp(-1.0, 1.0);
+    out.right = axis(out.right + left_x + dpad_right);
+    out.forward = axis(out.forward + left_y + dpad_forward);
 
-    out.look_yaw += -current.right_stick.x * GAMEPAD_LOOK_SPEED * look_dt;
-    let pitch = current.right_stick.y * GAMEPAD_LOOK_SPEED * look_dt;
+    out.look_yaw += -right_x * GAMEPAD_LOOK_SPEED * look_dt;
+    let pitch = right_y * GAMEPAD_LOOK_SPEED * look_dt;
     out.look_pitch += if invert_y { -pitch } else { pitch };
 
-    out.aim |= current.left_trigger >= GAMEPAD_TRIGGER_ENGAGE
+    out.aim |= left_trigger >= GAMEPAD_TRIGGER_ENGAGE
         || current.button(GamepadButton::RightShoulder);
-    out.shoot |= current.right_trigger >= GAMEPAD_TRIGGER_ENGAGE;
+    out.shoot |= right_trigger >= GAMEPAD_TRIGGER_ENGAGE;
 
     out.sprint |= current.button(GamepadButton::LeftShoulder);
     out.jump |= current.just_pressed(previous, GamepadButton::A);
@@ -121,9 +131,15 @@ impl Rumble {
     /// Requests a pulse. Zero or negative requests are ignored; a stronger or
     /// longer pulse extends the current one instead of replacing it.
     pub fn kick(&mut self, left: f32, right: f32, seconds: f32) {
-        let left = left.clamp(0.0, 1.0);
-        let right = right.clamp(0.0, 1.0);
-        if seconds <= 0.0 || (left <= 0.0 && right <= 0.0) {
+        // A non-finite duration can never expire (tick computes inf/inf = NaN),
+        // and a non-finite intensity would survive into the next pulse; ignore
+        // both instead of poisoning the envelope.
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let left = if left.is_finite() { left.clamp(0.0, 1.0) } else { 0.0 };
+        let right = if right.is_finite() { right.clamp(0.0, 1.0) } else { 0.0 };
+        if left <= 0.0 && right <= 0.0 {
             return;
         }
         self.left = self.left.max(left);
@@ -184,7 +200,10 @@ impl InputState {
     }
 
     pub fn set_sensitivity(&mut self, s: f32) {
-        self.mouse_sensitivity = s.max(0.0002);
+        // A non-finite sensitivity turns every look delta into NaN (0 * inf).
+        if s.is_finite() {
+            self.mouse_sensitivity = s.max(0.0002);
+        }
     }
 
     pub fn set_invert_y(&mut self, invert: bool) {
@@ -375,6 +394,26 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_pad_values_do_not_poison_the_merge() {
+        let current = pad(
+            0,
+            Vec2::new(f32::NAN, f32::INFINITY),
+            Vec2::new(f32::NEG_INFINITY, f32::NAN),
+            f32::NAN,
+            f32::INFINITY,
+        );
+        let out = merged(&GamepadState::default(), &current, false);
+
+        assert_eq!(out.forward, 1.0, "an infinite stick clamps to the axis limit");
+        assert_eq!(out.right, 0.0, "a NaN stick reads as centred");
+        assert!(out.look_yaw.is_finite() && out.look_pitch.is_finite());
+        assert!((out.look_yaw - GAMEPAD_LOOK_SPEED / 60.0).abs() < 1e-6);
+        assert_eq!(out.look_pitch, 0.0);
+        assert!(!out.aim, "a NaN trigger is not pressed");
+        assert!(out.shoot, "an infinite trigger is fully pressed");
+    }
+
+    #[test]
     fn clear_edges_keeps_held_actions() {
         let mut out = PlayerInput {
             forward: 0.5,
@@ -400,6 +439,17 @@ mod tests {
     }
 
     #[test]
+    fn sensitivity_ignores_non_finite_values() {
+        let mut input = InputState::new();
+        input.set_sensitivity(0.5);
+        input.set_sensitivity(f32::NAN);
+        input.set_sensitivity(f32::INFINITY);
+        assert_eq!(input.mouse_sensitivity, 0.5, "non-finite values are ignored");
+        input.set_sensitivity(0.0);
+        assert_eq!(input.mouse_sensitivity, 0.0002, "zero still clamps up");
+    }
+
+    #[test]
     fn rumble_decays_to_zero_and_forgets_its_motors() {
         let mut rumble = Rumble::default();
         assert!(!rumble.is_active());
@@ -419,6 +469,21 @@ mod tests {
         rumble.kick(0.2, 0.1, 0.5);
         let (left, _) = rumble.tick(0.0);
         assert!((left - 0.2).abs() < 1e-6, "{left}");
+    }
+
+    #[test]
+    fn non_finite_rumble_requests_are_ignored() {
+        let mut rumble = Rumble::default();
+        rumble.kick(f32::NAN, 1.0, f32::NAN);
+        rumble.kick(0.5, 0.5, f32::INFINITY);
+        assert!(!rumble.is_active(), "no envelope for a non-finite duration");
+        assert_eq!(rumble.tick(0.0), (0.0, 0.0));
+
+        // The rejected pulses leave no motor intensity behind.
+        rumble.kick(0.2, 0.1, 0.5);
+        let (left, right) = rumble.tick(0.0);
+        assert!((left - 0.2).abs() < 1e-6, "{left}");
+        assert!((right - 0.1).abs() < 1e-6, "{right}");
     }
 
     #[test]
