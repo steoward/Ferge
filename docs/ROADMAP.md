@@ -180,140 +180,324 @@ implemented, tested and merged.
   partial: see Next); camera library-only rails documented (`d4b69e6`); fade
   and layer-interruption tests (`9702a27`, `ca85487`); measured 1856-test
   baseline recorded at `556d0ed` (`19d622c`).
+- Post-`8cfc977` wave to HEAD (`a344530`..`8285ef5`, 39 commits minus the
+  prior docs resync `3957221`, grouped): asset — GTA assembly
+  recovery/fuzz-robustness test pin (`a344530`), PTFX clean-phase
+  preference (`6ab91df`) and anchored-scalar demotion only (`12a17d9`),
+  condvar async streamer with concurrent shutdown and panic-safe workers
+  (`640c795`, the ASYNC-F1/F2 headline), RPF reader resync after I/O
+  errors with backslash-edge normalization (`eff3218`), YCD count-mismatch
+  reporting when clips were recovered (`70e8920`), hostile-input JSON/GLB/
+  VFS/model/loader/texture hardening (`eb95f91` — see the Mixamo GLB
+  rejection in Next item 1), GTA XML converter bounding/validation with
+  transactional publish (`98b959d`), NG-encryption reporting with scan
+  skip (`00d419b`, the `prologue_scan` fix); render — orthographic
+  cascade fitting with finite slice math (`a797657`), overflowing-
+  projection rejection and wireframe clipping (`55f559e`), exact non-pow2
+  texel mapping / GPU-mirrored bloom / alpha-preserving post (`96558ca`,
+  the POST-PARITY-F1 headline), GL state restore with depth-blit guard
+  and multi-cascade mirror (`72f1b65` — partial, Next item 4), screen
+  unprojection inversion with `w=0` guard and tangent scratch reuse
+  (`b675a5c`); core/world/physics/input/audio/net — checked foundation id
+  allocation (`5e70b6f`), world camera-first eviction, deterministic load
+  order and scale-safe water edges (`41aefc3`), non-finite audio play
+  position rejection (`0102509`), physics edge-tolerance cap with substep
+  pre-scan AABB caching (`64e6dd0`), modifier-chord tap latching
+  (`a2d57a3`) and one-shot tap release (`36f5576`), gameplay save-slot /
+  orientation / native-slot / raycast hardening (`9f3579b`), net sequence
+  latch only when a payload needs a sequence (`3d6a0a0`), radio flag
+  reconciled with the live voice table (`82ff5f6`), world time/weather/
+  orbit-camera sanitisation (`52ac738`), non-minimal varint rejection at
+  the reader (`8285ef5`); VM/prologue — implicit wheel spin, capped
+  suspension and gear-aware vehicle drive (`211a54a`), checkpoint-stat
+  reset on load and recoil re-base after a vehicle interval (`33fba0f`),
+  retained VM waits across handoff with exact int/float comparisons and
+  snapshot validation (`9f982ad`, the VM2-01 headline), wreck state /
+  siren colour / closed wheel mesh / bounded handling reads (`85babc0`),
+  split shore fields, transactional water resize, triangle foam and
+  stable TBN (`605ad3f`, the WATER2-R1/R2 headline), radio bed / pause
+  cache trust / siren ordering (`2bb52bc`), fresh audio occlusion rays
+  with finite listener and radio voice priority (`5043b29`), bounded
+  prologue BMP dims with diffuse fallback, duplicate-id routing and GLB
+  validation (`7cc4797`), stopped camera rail dropped immediately
+  (`668bcf9`), exact HUD star clipping with one finite policy and
+  allocation reuse (`8cc115c`); net-auth/infra/docs — persistable shared
+  TOFU pins with reportable HELLO failures (`8fd3f5b`, the NET-AUTH-F2
+  headline), `ferge-routing` OpenCode plugin committed with dispatch
+  docs (`4e12fd2`), RAGE format notes reconciled with code (`9f6af84`).
 
 ## In flight
 
 Uncommitted work in the tree at this sync (verified with `git status --short`
-and `git diff --stat` at HEAD `8cfc977`, 2026-12-10, before this docs sync):
+and `git diff --stat` at HEAD `8285ef5`, 2026-12-11; the tree churned
+during the sync — at sync start only `app.rs`/`mission.rs` were modified):
 
-- **Modified, not merged** — `crates/asset/src/gta.rs`,
-  `crates/asset/src/ptfx.rs`, `crates/gameplay/src/handling.rs`,
-  `crates/gameplay/src/script.rs`, `docs/agent-dispatch.md` and
-  `prologue/src/render.rs`. Their diffs belong to their owners; nothing here
-  is claimed as merged. (The parallel rasterizer and Prologue app-loop items
-  previously listed here are merged — see Done, `48ccce2`, `01d6d32`.)
-- **Untracked (reports and tooling only)** — `.opencode/`, `docs/design/`,
-  `docs/reviews/backlog-consolidated.md`, `docs/reviews/doc-drift.md` and 27
-  untracked `docs/reviews/qa-*.md` reports (asset-pipeline, async-streamer,
-  camera, csm, gta-assembly, hud, inventory, master-bus, math-platform2,
-  mission-weapons, navigation, net-auth, net3, ped-animator, population,
-  post-parity, prologue-water, prologue-water2, rage-reader2, rebinding,
-  rpf-io, soft-deferred, state-machine, taa, terrain-integration, thread-pool,
-  wave1-merges). A clean clone therefore does not load the routing plugin or
-  carry the design/QA files until they are committed by their owners.
+- **Modified, not merged** — other owners': `crates/net/src/auth.rs`,
+  `crates/net/src/session.rs`, `crates/render/src/gpu_deferred.rs`,
+  `crates/world/src/camera.rs`, `prologue/src/app.rs`,
+  `prologue/src/geom.rs`, `prologue/src/level.rs` and
+  `prologue/src/mission.rs`, plus this sync's own `docs/ROADMAP.md`.
+  Their diffs belong to their owners; nothing here is claimed as merged,
+  and HEAD-based line evidence in Next is unaffected by the churn. The files
+  listed at the previous sync (`gta.rs`, `ptfx.rs`, `handling.rs`,
+  `script.rs`, `docs/agent-dispatch.md`, `prologue/src/render.rs`) are no
+  longer modified-uncommitted: their work landed in the wave above
+  (e.g. `a344530`, `6ab91df`/`12a17d9`, `211a54a`, `9f982ad`, `4e12fd2`,
+  `605ad3f`).
+- **Untracked (reports and design only)** — `docs/design/`,
+  `docs/reviews/backlog-consolidated.md`, `docs/reviews/doc-drift.md` and
+  33 untracked `docs/reviews/qa-*.md` reports (the previous 27 plus
+  `qa-wave1-merges`, `qa-wave2-merges`, `qa-wave3-core`,
+  `qa-wave3-render-asset`, `qa-wave4-merges`, `qa-wave5-core` and
+  `qa-wave5-prologue`, the last appearing during this sync). The
+  routing plugin is no longer untracked — `.opencode/` landed in
+  `4e12fd2` — but a clean clone still does not carry the design/QA files
+  until their owners commit them.
 
-## Session baseline (2026-12-10)
+## Session baseline (2026-12-11)
 
-- HEAD `8cfc977` (`fix(asset): bound binary inflate, reject encrypted entries
-  and validate TOC extents`); `git log --oneline 90fcf58..HEAD` is the
-  52-commit range reconciled above. Previous roadmap sync `47a5dc5`; the
-  1856-test baseline was recorded by `19d622c`. The tree can be dirty during
-  the wave (see In flight above).
+- HEAD `8285ef5` (`fix(net): reject non-minimal varint encodings at the
+  reader`); `git log --oneline 8cfc977..HEAD` is the 39-commit range
+  reconciled above. Previous roadmap sync `3957221` (at `8cfc977`); the
+  1856-test baseline was recorded by `19d622c`. The tree can be dirty
+  during the wave (see In flight above).
 - Last measured full suite: **1856 passing, 0 failed, 8 ignored** at
   `556d0ed` (`cargo test --workspace --no-fail-fast`, 52 test binaries;
-  includes the local gitignored `gta_extract` test). No newer passing count
-  is claimed at `8cfc977` — this sync ran no full suite, and `#[test]`
-  attribute counts are not passing counts. The 1295 count at `69ac385` is
-  superseded.
+  includes the local gitignored `gta_extract` test) — this remains the
+  last *measured full-suite* count, and no newer full-suite passing count
+  is claimed at `8285ef5`. This sync ran no full suite, and `#[test]`
+  attribute counts are not passing counts. The 1295 count at `69ac385`
+  is superseded.
+- Latest full run not green: the latest full run reported to this sync
+  had 2 failing targets — (1) a skinned GLB asset rejection under repair
+  (Next item 1: `eb95f91`'s buffer-layout validator refuses the Mixamo
+  animation GLBs in the local tree), and (2) `prologue_scan`, now fixed
+  by `00d419b` (NG archives report encryption and are skipped in the
+  scan). No run hash or newer passing count for that full run is claimed
+  here, and no newer full-suite count is claimed.
 - Model variants (2026-12-09 session note, environment state only): the
   session then used `opencode/muse-ember-1.1-free` /
-  `opencode/subq-savant-1.4-free`. No tracked OpenCode config in this repo
-  verifies current availability; do not treat this as a repo fact.
+  `opencode/subq-savant-1.4-free`. The routing plugin is now tracked
+  (`.opencode/plugins/ferge-routing/`, `4e12fd2`), but no tracked
+  OpenCode config in this repo verifies current model availability; do
+  not treat this as a repo fact.
 
 ## Next (ranked)
 
-Re-audited 2026-12-10 against HEAD `8cfc977`. Items marked RESYNCED/PARTLY
-RESYNCED had their headline fixes merged after `90fcf58` (see Done); only the
-named remainders are still queued — do not treat the original QA severities
-below as untouched. Items 1–4 and 20 are the unmapped clusters from
-`docs/reviews/backlog-consolidated.md` (snapshot at `556d0ed`), rechecked
-against HEAD.
+Re-audited 2026-12-11 against HEAD `8285ef5`
+(`git log --oneline 8cfc977..HEAD`, 39 commits), `backlog-consolidated.md`
+(snapshot at `556d0ed`) and the newest QA wave reports
+(`qa-wave1-merges.md`, `qa-wave2-merges.md`, `qa-wave3-core.md`,
+`qa-wave3-render-asset.md`, `qa-wave4-merges.md`, `qa-wave5-core.md`,
+`qa-wave5-prologue.md`).
+Headlines merged since the last sync are out of Next and in Done:
+async-streamer liveness (`640c795`), software post-stack parity headline
+(`96558ca`), VM wait retention / exact compares / snapshot validation
+headline (`9f982ad`), vehicle-v2 drive headline (`211a54a`), prologue
+water R1/R2 headline (`605ad3f`), persistable TOFU headline (`8fd3f5b`),
+input chord false-positive (`36f5576`, after `a2d57a3`), checkpoint-stat
+leak and camera-recoil re-base (`33fba0f`), rasterizer overflow
+(`55f559e`), RPF resync/backslash edges (`eff3218`), stopped-rail drop
+(`668bcf9`) and HUD star clipping in `hud.rs` (`8cc115c`). Only the named
+remainders below are still queued — do not treat the original QA
+severities as untouched. Newly found unmapped High/Medium items from the
+wave QA reports lead the list (items 1–8); older High residuals
+(inventory, HUD wiring at HEAD) follow at items 9–10.
 
-1. **Async streamer liveness (High, ASYNC-F1/F2)** (`qa-async-streamer.md`):
-   `wait`/`wait_timeout` hold the completions mutex for the whole block so
-   `poll`/timeouts behind a parked `wait` break their contracts —
-   `crates/asset/src/async_streamer.rs:276-288`; `shutdown(&mut self)` can
-   never run concurrently with a parked `wait(&self)` —
-   `async_streamer.rs:304-313`. Plus F3 wakeup accounting, F4 in-flight
-   accounting, F5 worker-panic loss, F6 unbounded buffers (same file).
-2. **Software post-stack parity (High POST-PARITY-F1; Medium F2/F3/F6)**
-   (`qa-post-parity.md`): bright pass samples the wrong texel at many even
-   resolutions via float `nearest_texel` — `crates/render/src/deferred.rs:2489-2492`,
-   used at `:2520-2524` and in the composite at `:1672-1678`; alpha destroyed
-   at tone mapping (`deferred.rs:1728`); quarter-downsample divergence at odd
-   sizes and a power-of-two-only parity oracle (`deferred.rs` post tests).
-3. **Weapon inventory residual (High INVENTORY-F1 residual; Medium F2/F9)**
+1. **Skinned GLB regression (High, wave3-render-asset H1)** — `eb95f91`'s
+   buffer-layout validation rejects every Mixamo animation GLB in the
+   local tree: declared `buffers[0].byteLength` (1,892,964) is shorter
+   than the BIN chunk (1,977,764) that bufferViews 50–103 actually span,
+   so `load_glb` fails at parse time — `crates/asset/src/loader.rs:164`
+   (call), `:456-488` (`validate_buffer_layout`, `end > buffer.byte_length`
+   at `:479`; still present at HEAD). This is the skinned-GLB failing
+   target in the latest full run (see Session baseline). Fix in the
+   loader: validate buffer 0 against `max(declared, binary.len())`, not
+   the declared length alone, with a short-declared-length regression
+   fixture. (Related Medium: item 5, byteStride.)
+2. **Net TOFU race + pin-drop + identity residual (High wave5 F1; Medium
+   F3; carried NET-AUTH-F1)** (`qa-wave5-core.md`): the persistable
+   shared TOFU headline landed in `8fd3f5b`, but pin check and store are
+   not atomic — two concurrent first-use sessions sharing the `Arc`
+   store can both pass `check` with different server keys, the second
+   `store()` silently no-ops, and that session still proceeds established
+   with the unpinned key (`crates/net/src/auth.rs:206-220`,
+   `crates/net/src/session.rs:692-698,726-729`; fix: atomic
+   `pin_if_absent` failing with `PinnedKeyMismatch`). The platform INI
+   layer also drops some corrupt pins instead of preserving them for the
+   net layer — over-255-char, `;`/`#`-truncated and control-char pins
+   downgrade to first-use trust (`crates/platform/src/settings.rs:300,413-429,456-493,96-101`):
+   preserve presence with a rejected sentinel. Still carried from the
+   backlog Top 20 with no wave fix claimed here: NET-AUTH-F1, no
+   production Ed25519 identity (`crates/net/src/auth.rs:19-22` at HEAD
+   states this known gap; the backlog snapshot cited `auth.rs:247,285`,
+   `crypto.rs:27-31` in
+   `backlog-consolidated.md`); plus wave5 L6 (Low, reportable-HELLO blind
+   spot at session id 0 / table admission, `session.rs:1175-1208`).
+3. **PTFX anchored-curve mirror defect (Medium, wave3-render-asset M1)**:
+   `12a17d9` fixed the wave2 demotion (`6ab91df`) false positive, but the
+   start-order rule (`crates/asset/src/ptfx.rs:846-859` `scalar_run_demotes`,
+   used `:942`, phase break `:951-953`) now lets a false Vec3 curve that
+   starts one float before a genuine scalar run swallow that run
+   (scalar filtering `:423-428`). Score by scalar coverage / keep
+   searching the phase instead of a start-order veto; add the
+   shifted-layout fixture from the wave3 report.
+4. **GL state restore incomplete (Medium, wave3-render-asset M2; Low L8)**:
+   `72f1b65`'s guard saves only `GL_CULL_FACE` + VAO
+   (`crates/render/src/gpu_deferred.rs:2081-2094`) while the frame clobbers
+   FBO/viewport/program/blend/depth/clear state (`:2100-2473`), and
+   `ensure_cascade_targets` binds/leaves state *before* the guard
+   (`:2057-2059`, called `:2713`, binds `:2736,2761,2776`). The old
+   RENDER-FINAL F12 cull leak is therefore only partly closed — move
+   cascade setup inside the guard, capture/restore draw+read FBO,
+   viewport, program and active unit (or document the leaked final
+   state as contract). L8: `with_depth_readback` restores only on the
+   happy path and `read_point_shadow_face(face)` is unchecked
+   (`:5288-5319`, `:2960`).
+5. **glTF byteStride blindness + texture rect overflow (Medium,
+   wave3-render-asset M4/M3)**: the loader validator and
+   `accessor_bytes` ignore `bufferView.byteStride`, so interleaved
+   accessors are under-checked and misread as contiguous
+   (`crates/asset/src/loader.rs:491-526,581-594`); and `eb95f91`'s checked
+   arithmetic missed `fill_rect`/`blend_rect` ends and the BMP-export
+   index, which still overflow `u32` on hostile dims
+   (`crates/asset/src/texture.rs:127-146,263`, reached via `draw_text`
+   `:184-190`). Fix with strided-footprint validation / deinterleave-or-
+   reject, and `saturating_add`/`usize` rect and index math.
+6. **Script-VM wait residuals (Medium wave4 VM-W1/VM-W2; Low VM-W3)**:
+   the `9f982ad` manager/fiber wait retention is verified sound, but
+   (W1) `restore_snapshot` into a VM already inside a live `ScriptFiber`
+   silently loses the restored wait — the fiber's private
+   `wait_condition` is never resynced and overwrites it next tick
+   (`crates/gameplay/src/script.rs:138-205`, `:1903-1916`), and
+   (W2) nonzero `run()`/`run_with_budget()` clears `active_wait`/
+   `pending_wait` unconditionally (`:1510-1518`) and resumes past a
+   retained wait, unlike `tick` (`:1448-1476`). W3 (Low): snapshot
+   validation accepts impossible waits (`Seconds(NaN/inf)`, `Frames(0)`)
+   and rejects the saturated counter its own live VM can produce
+   (`:1920-2073`, `:1530`, `:1948-1952`). Add a fiber/manager-level
+   restore that resyncs `wait_condition`; make `run` honour waits.
+7. **Prologue vehicle residuals (Medium wave4 VEH-1/VEH-2; Lows
+   VEH-3–VEH-6)**: (VEH-1) the destroyed branch of `Car::drive` returns
+   before the yaw sync and kerb bounds the normal path performs, freezing
+   a sliding wreck's heading and letting it leave the road
+   (`prologue/src/vehicles.rs:441-454` vs `:466-471,490-504`); (VEH-2,
+   latent — production callers pass `ground_y=0`) `ground_y` moves only
+   the light pool/siren, not the car body/wheels (`:625` anchor `y=0`,
+   pool `:980`, siren `:1078`). Lows: `wrecked` sync timing (`:1024`),
+   unbounded re-read in the "bounded" handling read
+   (`prologue/src/handling.rs:109-118` vs `load:78-86`), NaN
+   throttle/steer + odometer precision (`vehicles.rs:438-459,817-819`),
+   and the per-frame unused wheel mesh build (`:876,888-890`).
+8. **NG archive plaintext edge (Medium, wave5 F2)**: real NG archives
+   now correctly report encryption (`00d419b`, `prologue_scan` passes on
+   the local install), but a crafted NG archive whose ciphertext root
+   word equals the directory ident `0x7FFFFF00`, or with
+   `entry_count=0`, still parses `Ok` and exposes fabricated entries via
+   the listing APIs — the encryption branch sits inside the
+   not-a-directory / non-empty checks (`crates/asset/src/rpf.rs:367,421,476-487,563-592,600-624`).
+   Fix: return `UnsupportedEncryption` immediately after the header read
+   when `!encryption.is_unencrypted()`, before TOC parse.
+9. **Weapon inventory residual (High INVENTORY-F1 residual; Medium F2/F9)**
    (`qa-inventory.md`): partly mitigated by `f1f3552` (release clears a
    buffered press; `sync_trigger` added at `prologue/src/weapons.rs:602`), but
-   `switch_to_inner` still does not resync outgoing/incoming trigger state —
-   `weapons.rs:850-872` (cf. `cancel_reload` at `:476-482`); holstered fire
-   debt (F2), zero-grant pickups (F3) remain; `Inventory` is still not wired
-   into the mission — single `Weapon` at `prologue/src/mission.rs:157`, no
-   `Inventory` reference in `mission.rs`/`app.rs` (INVENTORY-F9).
-4. **HUD extras residual (High HUD-F01/F-06 residual)** (`qa-hud.md`): core
-   wiring landed in `aee0af8` (ammo gauge, hit markers, wanted value via
-   `feed_hud_extras` — `prologue/src/app.rs:1171-1175`, draw at `:771-774`),
-   but minimap blips are still hard-wired empty — `app.rs:862` `blips: &[]`;
-   `wanted_exact` is an integer cast (`app.rs:1174`) so fractional stars stay
-   unreachable, and hit markers carry no headshot flag (`app.rs:1177-1184`).
-   Re-audit `qa-hud.md` F-06/F-09–F-19 against `aee0af8`/`76df370`.
-5. **CSM residuals — RESYNCED** (headline CSM-1–CSM-4 addressed by `4ae81cc`,
-    `888aab1`, `556d0ed`; no CSM item remains in the `backlog-consolidated.md`
-    Top 20 at `556d0ed` — re-audit `qa-csm.md` lows CSM-5–CSM-17 against those
-    commits before treating any as still open) (`docs/reviews/qa-csm.md`, on
-   `7fd052a`/`585eaae`/`a386bf4`; original CSM-1–CSM-4 now addressed above).
+   rechecked at HEAD `8285ef5`: `switch_to_inner` (`weapons.rs:850` onward)
+   still contains no outgoing/incoming trigger resync, no commit in
+   `8cfc977..HEAD` touches `weapons.rs`, and `git grep Inventory HEAD --
+   prologue/src/mission.rs prologue/src/app.rs` is empty — holstered fire
+   debt (F2), zero-grant pickups (F3) remain, and `Inventory` is still not
+   wired into the mission — single `Weapon` at `mission.rs:157`
+   (INVENTORY-F9). (cf. `cancel_reload` at `weapons.rs:476-482`.)
+10. **HUD extras residual (High HUD-F01/F-06 residual)** (`qa-hud.md`):
+    core wiring landed in `aee0af8` and exact star clipping / one finite
+    policy landed in `hud.rs` in `8cc115c`, but at HEAD `8285ef5` the
+    production feed is still the old shape: minimap blips hard-wired
+    empty (`prologue/src/app.rs:866` `blips: &[]`), `wanted_exact` cast
+    from the integer mission wanted (`app.rs:1165`
+    `mission.wanted as f32`) so fractional stars stay unreachable from
+    the mission, and hit markers carry no headshot flag (feed site in
+    `app.rs`, formerly `:1177-1184`). The modified-uncommitted `app.rs`
+    diff (In flight) is not claimed here. Re-audit `qa-hud.md`
+    F-06/F-09–F-19 against `aee0af8`/`76df370`/`8cc115c`, plus wave2 F8
+    (Low: HUD animations ageing during pause / dt consumed on undrawn
+    frames, `app.rs:479,505,770-778`, `hud.rs:1276-1278,1312-1315` at
+    that review); plus wave5-prologue M-01 (Medium: the `8cc115c` claim
+    "a steady HUD allocates nothing per frame" (`prologue/src/hud.rs:3-7`)
+    is false at the command layer — retained text still clones per
+    layout (`prologue/src/ui.rs:605-610,891-896,903-911,2583-2590`;
+    panel paths `hud.rs:1302-1316,1355-1365`) — and its L-01–L-03
+    finite-policy/allocation Lows (`hud.rs:570-572,983-984,1073-1074,1294-1300,1724-1742,1868-1877`).
+11. **CSM residuals — RESYNCED** (headline CSM-1–CSM-4 addressed by
+    `4ae81cc`, `888aab1`, `556d0ed`, further advanced by orthographic
+    cascade fitting / finite slice math (`a797657`) and the multi-cascade
+    mirror (`72f1b65`); no CSM item remains in the
+    `backlog-consolidated.md` Top 20 at `556d0ed`) (`docs/reviews/qa-csm.md`,
+   on `7fd052a`/`585eaae`/`a386bf4`).
    Remaining: re-audit CSM-5 bias margin, CSM-6 uniform-audit gap, CSM-7
    uncapped cascade counts and lows CSM-8–17 against `4ae81cc`/`888aab1`/
-   `556d0ed`; only items still reproduced in merged HEAD stay queued.
-6. **Network authentication + net round-3 residuals — PARTLY RESYNCED**
-    (zombie-session HELLO fix `52873b8`, authenticated handshake v2 `5aad55e`,
-    fail-closed sequence/crypto hardening `b886f03`; still open per
-    `backlog-consolidated.md` Top 20: NET-AUTH-F1 no production Ed25519
-    identity — `crates/net/src/auth.rs:247,285`, `crates/net/src/crypto.rs:27-31`;
-    NET-AUTH-F2 TOFU pins unpersistable/split-brain — `auth.rs:106-143`).
-   Done above: transcript binding / identity signatures (auth v2) and the
-   `qa-net3.md` F1 zombie HELLOs. Remaining: production Ed25519 identity and
-   persisted TOFU (above), stateless HELLO cookie/rate-limit
+   `556d0ed`/`a797657`/`72f1b65`; only items still reproduced in merged
+   HEAD stay queued. The GL caller-state half is item 4 above.
+12. **Network round-3 / security-net residuals beyond item 2 — PARTLY
+    RESYNCED** (zombie-session HELLO fix `52873b8`, authenticated
+    handshake v2 `5aad55e`, fail-closed sequence/crypto hardening
+    `b886f03`, sequence latch only when a payload needs a sequence
+    `3d6a0a0`, non-minimal varint rejection `8285ef5`; the TOFU-persistence
+    and Ed25519-identity headlines are item 2 above).
+   Done above: transcript binding / identity signatures (auth v2), the
+   `qa-net3.md` F1 zombie HELLOs, persistable shared TOFU (`8fd3f5b`).
+   Remaining: stateless HELLO cookie/rate-limit
    (`docs/reviews/security-net.md` #2–#5; the design note is untracked in
    `docs/design/` and superseded in part by `5aad55e`), `qa-net3.md` F2–F4
-   mediums as rechecked against `52873b8`/`b886f03`, F5–F9 lows, and
-   security-net lows #12 sequence wrap, #13 zeroization, #14 fallible crypto
-   wrappers, fuzz targets.
-7. **Script-VM v2 residuals — STILL OPEN at HEAD** (no merged VM fix since
-    `90fcf58`; `script.rs` modified-uncommitted — evidence at HEAD:
-    `crates/gameplay/src/script.rs:1381-1385,1744` VM2-01) (`docs/reviews/qa-vm-v2.md`): VM2-01 (High) —
-   snapshot after a wait loses the pending wait; `restore_snapshot`
-   boundary/frame/counter validation (VM2-02/07/08); exact int/float
-   comparison beyond 2^53 (VM2-03); `run_with_budget(0)` wait destruction
-   (VM2-04); `argc` frame expansion (VM2-05). Lows VM2-06/09–14 are
-   explicit spec decisions.
-8. **RAGE reader + GTA assembly residuals — RESYNCED** (F1–F3 addressed by
-    `c559880`; re-audit `qa-rage-reader2.md` F4–F14 and `qa-gta-assembly.md`
-    remainder against merged HEAD, incl. the modified-uncommitted `gta.rs`).
-   Done above: `qa-rage-reader2.md` F1 bounded inflate, F2 per-format vertex
-   channels, F3 capped reservations (`c559880`), and GTA QA-08 LOD slots kept
-   on bad pointers (`8d49bb7`). Remaining: re-audit `qa-rage-reader2.md`
-   F4–F14 and `qa-gta-assembly.md` QA-GTA-03/04/07/10/11/13 (01/05/06/09/12
-   landed in `cef8ab0`) against merged HEAD.
-9. **Asset pipeline QA remainder — PARTLY RESYNCED** (PTFX/ped fixes in
-    `2177434`; `gta.rs`/`ptfx.rs` modified-uncommitted — re-audit the
-    `qa-asset-pipeline.md` remainder against merged HEAD) (`docs/reviews/qa-asset-pipeline.md`,
-   supersedes the qa-asset remainder): ptfx #1–2 mediums (misaligned-phase
-   denormal curves beat the true curve; stale `pending` rule), #3–4 lows;
-   ped #5–6, #8 mediums (index-only validity, orphan vertices, discarded
-   material-only `decl` parts), #7, #9–10 lows.
-10. **Prologue water/vehicle-visual residuals — PARTLY RESYNCED** (headline
-    water fixes in `0ddbd84`; WATER2-R1/R2 still listed open in
-    `backlog-consolidated.md` Top 20 at `556d0ed` —
-    `prologue/src/render.rs:165-172,390-398` foam, `:665-690` resize
-    transaction; `render.rs` is also modified-uncommitted, so re-audit
-    against the merged tree before fixing) (`qa-prologue-water.md`, on
-   `2fa496a`). Done above: `0ddbd84` surface-above-ground, distance foam with
-   edge fade, continuous shore tint and full material-state restore (original
-   `qa-prologue-water.md` F1/F2/F6 headlines). Remaining: WATER2-R1/R2 above
-   plus re-audit of `qa-prologue-water.md` F3–F5, F7–F14 and
-   `qa-prologue-water2.md` R3–R7 against `0ddbd84` and merged HEAD.
-11. **Animation state machine + ped animator — RESYNCED** (headline fixes in
+   mediums as rechecked against `52873b8`/`b886f03`/`3d6a0a0`, F5–F9
+   lows, wave2 F14 / wave3-core F2 lows around the sequence latch
+   (payload re-queued on latch has no extraction path; post-latch
+   `queue()` error variant), and security-net lows #12 sequence wrap,
+   #13 zeroization, #14 fallible crypto wrappers, fuzz targets.
+13. **Script-VM v2 lows / spec decisions — HEADLINE DONE** (`9f982ad`
+    retains waits across handoff (VM2-01), exact int/float comparison
+    beyond 2^53 (VM2-03), `run_with_budget(0)` no-op (VM2-04), `argc`
+    fault instead of frame expansion (VM2-05) and snapshot validation
+    (VM2-02/07/08); wave4 verified the manager/fiber path sound, with
+    the W1/W2/W3 remainders in item 6 above) (`docs/reviews/qa-vm-v2.md`).
+   Remaining: re-audit lows VM2-06/09–14 (explicit spec decisions) and
+   wave4 VM-W3 (item 6) against `9f982ad`; do not treat VM2-01–VM2-05
+   as still open. `script.rs` hardening also landed in `9f3579b`
+   (save slots / native slots / raycasts).
+14. **RAGE reader + GTA assembly residuals — RESYNCED** (F1–F3 addressed
+    by `c559880`; GTA assembly recovery/fuzz robustness pinned in
+    `a344530`; hostile-input asset hardening in `eb95f91` and prologue
+    BMP/GLB validation in `7cc4797` — their new defects are items 1
+    and 5 above).
+   Done above: `qa-rage-reader2.md` F1 bounded inflate, F2 per-format
+   vertex channels, F3 capped reservations (`c559880`), and GTA QA-08
+   LOD slots kept on bad pointers (`8d49bb7`). Remaining: re-audit
+   `qa-rage-reader2.md` F4–F14 and `qa-gta-assembly.md`
+   QA-GTA-03/04/07/10/11/13 (01/05/06/09/12 landed in `cef8ab0`) against
+   merged HEAD, plus wave3-render-asset L1/L2/L5/L6 asset lows (JSON
+   `get_usize` defaults, BMP final-row padding, VFS ADS components,
+   RPF slow-path duplicate choice).
+15. **Asset pipeline QA remainder — PARTLY RESYNCED** (PTFX/ped fixes in
+    `2177434`; wave2 PTFX F1 addressed by `6ab91df`, its mirror defect is
+    item 3 above; `gta.rs`/`ptfx.rs` are committed at HEAD — re-audit the
+    `qa-asset-pipeline.md` remainder against merged HEAD)
+    (`docs/reviews/qa-asset-pipeline.md`, supersedes the qa-asset
+   remainder): ptfx #3–4 lows; ped #5–6, #8 mediums (index-only
+   validity, orphan vertices, discarded material-only `decl` parts),
+   #7, #9–10 lows. The old ptfx #1–2 mediums are superseded by wave2 F1
+   (`6ab91df`/`12a17d9`) and wave3 M1 (item 3); do not treat them as
+   untouched.
+16. **Prologue water residuals — RESYNCED** (headline water fixes in
+    `0ddbd84`; split shore fields, transactional resize, triangle foam
+    and stable TBN in `605ad3f` — the WATER2-R1 foam and WATER2-R2
+    resize-transaction headlines; `render.rs` is committed at HEAD)
+    (`qa-prologue-water.md`, on `2fa496a`; `qa-prologue-water2.md`).
+   Done above: `0ddbd84` surface-above-ground, distance foam with edge
+   fade, continuous shore tint and full material-state restore, and the
+   `605ad3f` wave above. Remaining: re-audit `qa-prologue-water.md`
+   F3–F5, F7–F14 and `qa-prologue-water2.md` R3–R7 against
+   `0ddbd84`/`605ad3f` and merged HEAD; prologue-vehicle residuals are
+   item 7 above, not here.
+17. **Animation state machine + ped animator — RESYNCED** (no commit in `8cfc977..HEAD` touches animation; headline fixes in
     `8381677`/`e61d360`, asserted in `dc1005c`, edge fixes in `ca0e581`;
     re-audit `qa-state-machine.md`/`qa-ped-animator.md`/`qa-animation.md` lows).
    Sources `qa-state-machine.md`/`qa-ped-animator.md` (on
@@ -322,44 +506,58 @@ against HEAD.
    Remaining: re-audit the mediums/lows in those three reports (incl.
    ped-animator F14 production wiring) against merged HEAD; no headline
    High from those reports is carried as untouched here.
-12. **Vehicle v2 residuals — STILL OPEN at HEAD** (`crates/gameplay/src/handling.rs`
-    is modified-uncommitted in the tree; no merged fix since `b681aec`) (`qa-vehicle-v2.md`, on `b681aec`): QA2-V01/V02
-   High — wheel Euler instability below `v_crit`, brake-to-stop creep limit
-   cycle at ±0.35 m/s; V03–V06 mediums (static load on sanitiser-legal
-   configs, no reverse drive, construction-only sanitisation, ABS
-   modulating the handbrake); V07–V10 lows (zero-drag top speed, TC flag
-   latch, cosmetic gear ratios, low-speed slip reporting).
-13. **Prologue camera residuals — RESYNCED** (rail/NaN/look-at hardening landed
+18. **Vehicle v2 re-audit — HEADLINE SUBJECT DONE in `211a54a`**
+    (`crates/gameplay/src/handling.rs` is committed at HEAD; merged
+    subject: implicit wheel spin, capped suspension and gear-aware
+    drive) (`qa-vehicle-v2.md`, on `b681aec`).
+   Remaining: recheck QA2-V01/V02 (High: wheel Euler instability below
+   `v_crit`, brake-to-stop creep cycle) and V03–V10 (mediums V03–V06,
+   lows V07–V10) against `211a54a` before treating any as still open;
+   this sync does not assert each V-item individually fixed. Prologue
+   vehicle residuals found in wave4 are item 7 above.
+19. **Prologue camera residuals — RESYNCED** (`668bcf9` drops a stopped rail immediately, wave2 F13; rail/NaN/look-at hardening landed
     in `c57e311`; library-only rails documented in `d4b69e6` — re-audit the
     remaining `qa-camera.md` lows, incl. C08 production callers). Source
    `qa-camera.md` (on `813cad5`). Done above: QA-C01/C03 rail termination and
    NaN boundary, C02/C04–C07 look-at/validation (`c57e311`), C08 documented
-   library-only (`d4b69e6`). Remaining: C09–C18 lows rechecked against merged
-   HEAD, plus any production rail callers if wanted.
-14. **Master-bus + audio residuals — RESYNCED** (master-bus F1–F4 addressed by
+   library-only (`d4b69e6`). Remaining: C09–C18 lows plus wave5 render-camera L1/L2 (zero-width viewport poisoning the projection; unprojection non-finite input / behind-camera `w<0` edges — `crates/render/src/camera.rs:27-33,116-121,146-173`) rechecked against merged
+   HEAD, plus any production rail callers if wanted; and the distinct
+   `ow-world` orbit rig (not the prologue camera): wave5-prologue M-02
+   (Medium — pivot starting inside a collider pulls the camera inside
+   the geometry instead of to the far/exit face,
+   `crates/world/src/camera.rs:376-378`, consumed `:211-218`) with
+   L-04–L-07 Lows (yaw-sum overflow, vehicle-mode base capture/restore
+   overwriting manual tuning, pivot-sum overflow, up-vector pop at the
+   pole — `:113-124,161-181,246-265,331-338`), plus the environment
+   `TimeOfDay::total_seconds` overflow Low (wave5-core L5 /
+   wave5-prologue L-08, `crates/world/src/environment.rs:68-70`).
+20. **Master-bus + audio residuals — RESYNCED** (`0102509` non-finite play positions, `5043b29` fresh occlusion rays / finite listener, `82ff5f6` radio-flag reconciliation landed; master-bus F1–F4 addressed by
     `bbbe58e`/`a1ff76f` and raw-field sanitisation by `cf07146`; re-audit
     `qa-master-bus.md`/`qa-audio-v2.md` lows against those). Done above:
    `qa-master-bus.md` F1–F4 (`bbbe58e`, `a1ff76f`). Remaining: re-audit
-   `qa-master-bus.md` F5–F10 and `qa-audio-v2.md` lows AV2-1, AV2-3, AV2-8,
+   `qa-master-bus.md` F5–F10, wave3-core F8/F9 Lows (non-finite rejection documented on only one play entry point; `u32` sound/voice/zone id counters still wrap — `crates/audio/src/audio_system.rs:183-189,371-376,807-813`) and `qa-audio-v2.md` lows AV2-1, AV2-3, AV2-8,
    AV2-10, AV2-11/13/14 against `bbbe58e`/`cf07146`; AV2-4/5 are documented
-   intentional pitch/reference changes.
-15. **Mission/weapons residuals — PARTLY RESYNCED** (checkpoint weapon stats,
-    trigger rebase and event drain landed in `f1f3552`; re-audit the lows
+   intentional pitch/reference changes; plus wave5-prologue L-09 (Low,
+   latent: a paused radio bed spawns a second voice on `start_radio`,
+   `prologue/src/audio.rs:988-1009`, liveness in
+   `crates/audio/src/audio_system.rs:656-660`).
+21. **Mission/weapons residuals — PARTLY RESYNCED** (checkpoint weapon stats,
+    trigger rebase and event drain landed in `f1f3552`, checkpoint-stat reset on load and recoil re-base after a vehicle interval landed in `33fba0f` (wave2 F3/F7); re-audit the lows
     below against it). Remaining: re-audit `qa-mission-weapons.md` F1/F3–F13
-   (checkpoint/recoil/trigger/event items as affected by `f1f3552`),
+   (checkpoint/recoil/trigger/event items as affected by `f1f3552`/`33fba0f`),
    `qa-weapons.md` lows W06–W11 beyond `43179bc`, and `qa-prologue-v2.md`
    lows F1–F6 against merged HEAD.
-16. **Foundations/math-platform/world-physics residuals — PARTLY RESYNCED**
-    (thread-pool/Mat4 F1 fixed by `12e291d`/`e710259`; far-edge heightfield
+22. **Foundations/math-platform/world-physics residuals — PARTLY RESYNCED**
+    (thread-pool/Mat4 F1 fixed by `12e291d`/`e710259`; checked foundation ids `5e70b6f`, world camera-first eviction / deterministic load order `41aefc3`, physics edge-tolerance cap with substep AABB cache `64e6dd0`, save-slot/orientation hardening `9f3579b`; far-edge heightfield
     V2-01 fixed by `f3795cb` — re-audit the V2-03+ remainder against it).
    Done above: `qa-math-platform2.md` F1 pool self-join (`12e291d`), F2
    panic-safe `parallel_for`, and world-physics V2-01 (`f3795cb`). Remaining:
    re-audit `qa-math-platform2.md` F3–F15, `qa-world-physics-v2.md`
-   V2-03–V2-24 (incl. V2-08/V2-11 plane broadphase/substep events from the
-   backlog Top 20), `qa-foundations.md` L1–L9, and the `performance.md`
+   V2-03–V2-24 (incl. V2-08/V2-11 plane broadphase/substep events, wave2 F10/F11 lows as affected by `64e6dd0`, and wave3-core F4–F7 world Lows — streaming NaN camera unloads all chunks, saturating memory accounting, terrain HashMap-order overlap picks, water `surface_height` overflow — from the
+   backlog Top 20), `qa-foundations.md` L1–L9, wave3-core F3 Low (undocumented `u64` id-exhaustion panics on four public entry points), and the `performance.md`
    also-rans (streaming rebuild/sort, `*_into` sampling APIs, cloth
    collision, BMP flush) against merged HEAD.
-17. **Render residuals beyond the CSM/TAA waves** (re-audit rasterizer items
+23. **Render residuals beyond the CSM/TAA/post waves** (rasterizer overflow rejected in `55f559e` (wave2 F2); exact non-pow2 post texels in `96558ca` with wave3 L3/L4 lows — `nearest_texel` u64-overflow comment `crates/render/src/deferred.rs:2560-2570`, quarter-mip f32 taps `:2653-2664`; re-audit rasterizer items
     against `48ccce2` and panic-safe restore `a7109ce`): `qa-soft-deferred.md`
     beyond `9213033` — F2 per-fragment HashMap lookups, F7 per-vertex
     normalization drift, F8 non-finite pixels, F9 fog guard disagreement,
@@ -369,34 +567,51 @@ against HEAD.
     Halton/EMA bias, TAA-08 RGBA16F stall/ceiling, TAA-10 toggle dead on
     the forward path. `qa-render-final.md` leftovers F5 (fixed normal
     offset), F9/F10 (rasterizer equivalence claims), F11 (panic-safe
-    restore), F12 (GL_CULL_FACE leak), F15 (dead API surface).
-18. **Terrain-integration residuals** (`qa-terrain-integration.md` beyond
+    restore), F12 (GL_CULL_FACE leak, partly restored by `72f1b65` — remainder item 4), F15 (dead API surface).
+24. **Terrain-integration residuals** (world terrain border-normal residency landed in `41aefc3`; wave3-core F6 HashMap-order overlap Low is item 22) (`qa-terrain-integration.md` beyond
     `fd90c71`): F6 `raycast_level` distance units, F7 LOS fingerprint
     staleness (3-of-N heights), F8 half-cell marching misses thin features,
     F9–F14 lows (footprint clipping, spawn path, `GroundProbe` semantics,
     `rebuild_terrain` bounds/cost, NaN heights via pub fields).
-19. **Input/rebinding residuals — RESYNCED** (sub-frame tap latching landed
-    in `596775a`; verify the `qa-input.md` remainder against it). Done above:
-   rebinding conflict/INI merge (`a33282f`, `01d6d32`) and sub-frame tap
-   latching (`596775a`, `qa-input.md` F5). Remaining: re-audit
-   `qa-rebinding.md` F-01–F-15 and `qa-input.md` F7–F9 against merged HEAD.
-20. **World re-audit remainders (population / navigation / RPF IO)**: the
-    headline unmapped items are DONE — NAV-F1 scratch generations, NaN
-    endpoints and checked grid sizing (`90bc65a`, `crates/world/src/navigation.rs`)
-    and RPF-IO-F1/F3/F8 bounded binary inflate, encrypted-entry rejection and
-    TOC extent validation (`8cfc977`, `crates/asset/src/rpf.rs`). Still queued
-    as re-audit items: population F11/F12/F16/F18 (`qa-population.md`, via
-    `backlog-consolidated.md` unmapped clusters) and the navigation/RPF-IO
-    lows in `qa-navigation.md`/`qa-rpf-io.md` (e.g. RPF-IO-F2 seek behaviour)
-    checked against `90bc65a`/`8cfc977` before any are treated as open.
-21. **Lower queue**: `.ycd` remainder `qa-ycd.md` YCD-8–13 beyond `2f924d1`,
-    rechecked against `daf1667`/`b87e440` (RPF open allocation, pointer
-    high-bits, public-API traps, name/duration edges); minimal 2-peer
-    multiplayer in the Prologue (after net auth, item 6); docs residuals
-    (`docs/render_frame.bmp` provenance, extraction-tool headers per
-    `clean-room.md` RISK-3). Done since the old queue was written: GPU
-    wrinkle/detail maps end-to-end (`26d1d6d`, `ca9445e`) — the former
-    "only `u_surface_map`" claim is superseded.
+25. **Input/rebinding residuals — RESYNCED** (sub-frame tap latching
+    `596775a`, modifier-chord taps `a2d57a3` (wave2 F9) and one-shot tap
+    release `36f5576` landed; wave4 verified the tap-release core sound
+    and the wave3-core F1 chord false-positive is addressed by `36f5576`).
+   Done above: rebinding conflict/INI merge (`a33282f`, `01d6d32`).
+   Remaining: wave4 IN-1 Low (modifiers ignore binding device scope,
+   `crates/input/src/input_system.rs:523-542,666,678` at that review),
+   and re-audit `qa-rebinding.md` F-01–F-15 and `qa-input.md` F7–F9
+   against merged HEAD.
+26. **World re-audit remainders (population / navigation / RPF IO / YCD
+    errors)**: the headline unmapped items are DONE — NAV-F1 scratch
+    generations, NaN endpoints and checked grid sizing (`90bc65a`,
+    `crates/world/src/navigation.rs`) and RPF-IO-F1/F3/F8 bounded binary
+    inflate, encrypted-entry rejection and TOC extent validation
+    (`8cfc977`, `crates/asset/src/rpf.rs`), plus RPF resync/backslash
+    edges (`eff3218`, wave2 F4/F12) and YCD count-mismatch reporting
+    (`70e8920`); the NG plaintext edge is item 8 above. Still queued as
+    re-audit items: population F11/F12/F16/F18 (`qa-population.md`, via
+    `backlog-consolidated.md` unmapped clusters), navigation/RPF-IO lows
+    in `qa-navigation.md`/`qa-rpf-io.md` (e.g. RPF-IO-F2 seek behaviour,
+    wave3 L6 slow-path duplicate choice), and YCD error-precedence lows
+    (wave2 F5, wave3 L7) checked against `90bc65a`/`8cfc977`/`eff3218`/
+    `70e8920` before any are treated as open.
+27. **Lower queue**: `.ycd` remainder `qa-ycd.md` YCD-8–13 beyond
+    `2f924d1`, rechecked against `daf1667`/`b87e440`/`70e8920` (RPF open
+    allocation, pointer high-bits, public-API traps, name/duration
+    edges; wave1 F1 public-API reachability is addressed by the
+    `b87e440` error surface, with wave2 F5/wave3 L7 precedence lows in
+    item 26); minimal 2-peer multiplayer in the Prologue (after net
+    auth, items 2/12); docs/tooling residuals (`docs/render_frame.bmp`
+    provenance, extraction-tool headers per `clean-room.md` RISK-3,
+    wave5 L3/L4 asset-converter lows — malformed-geometry acceptance
+    and predictable staging paths in
+    `crates/asset/src/bin/convert_gta_xml.rs`, wave4 JS-1/JS-2 plugin
+    Lows in `.opencode/plugins/ferge-routing/index.js:16-17,63-68,105-107,133`).
+    Done since the old queue was written: GPU wrinkle/detail maps
+    end-to-end (`26d1d6d`, `ca9445e`) — the former
+    "only `u_surface_map`" claim is superseded — and RAGE format notes
+    reconciled with code (`9f6af84`).
 
 ## Blocked or out of scope
 
