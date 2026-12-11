@@ -449,6 +449,10 @@ impl Car {
             let before = self.vehicle.position;
             self.vehicle.update(dt, ground_y);
             self.odometer += (self.vehicle.position - before).length();
+            // The solver still rotates a wreck as it slides, and the kerb
+            // bounds are just as load-bearing for it: run the same post-step
+            // block as a live car instead of returning at the crash heading.
+            self.settle_step();
             self.emit_skids();
             self.update_wear(dt);
             return;
@@ -462,13 +466,6 @@ impl Car {
         self.vehicle.update(dt, ground_y);
         let moved = (self.vehicle.position - before).length();
         self.odometer += moved;
-
-        // Keep the yaw in sync with the physics rotation (yaw-only projection).
-        // A poisoned solver result must not overwrite a good yaw with NaN.
-        let fwd = self.vehicle.forward_vector();
-        if fwd.x.is_finite() && fwd.z.is_finite() {
-            self.yaw = fwd.x.atan2(fwd.z);
-        }
 
         // Damage comes from impacts, not from travelling fast. Only a violent
         // stop counts (a head-on hit), measured before the kerb helpers below
@@ -487,6 +484,21 @@ impl Car {
             self.apply_damage(damage);
         }
 
+        self.settle_step();
+        self.emit_skids();
+        self.update_wear(dt);
+    }
+
+    /// Post-step sync shared by live cars and wrecks: project the solver's
+    /// heading onto [`Car::yaw`] and keep the body inside the level bounds.
+    fn settle_step(&mut self) {
+        // Keep the yaw in sync with the physics rotation (yaw-only projection).
+        // A poisoned solver result must not overwrite a good yaw with NaN.
+        let fwd = self.vehicle.forward_vector();
+        if fwd.x.is_finite() && fwd.z.is_finite() {
+            self.yaw = fwd.x.atan2(fwd.z);
+        }
+
         // Stay on the road: soft walls at the kerbs so the mission cannot be
         // failed by driving into a building during the scripted sequence.
         let p = &mut self.vehicle.position;
@@ -502,9 +514,6 @@ impl Car {
             p.z = -372.0;
             self.vehicle.linear_velocity.z *= -0.1;
         }
-
-        self.emit_skids();
-        self.update_wear(dt);
     }
 
     pub fn damage(&mut self, amount: f32) {
@@ -1484,6 +1493,50 @@ mod tests {
             car.odometer > odometer,
             "a sliding wreck still rolls its wheels"
         );
+    }
+
+    #[test]
+    fn destroyed_car_syncs_yaw_and_stays_in_bounds_while_sliding() {
+        let limit = ROAD_HALF_WIDTH - SUV_HALF_WIDTH * 0.5;
+        // A wreck already pushed past both bounds, with the solver heading
+        // rotated away from the yaw it was built with.
+        let mut car = Car::suv(Vec3::new(limit + 4.0, 0.0, -380.0), 0.0);
+        car.destroyed = true;
+        car.health = 0.0;
+        car.vehicle.rotation = Quat::from_axis_angle(Vec3::UP, 1.2);
+        car.vehicle.linear_velocity = Vec3::new(14.0, 0.0, -11.0);
+        let odometer = car.odometer;
+
+        let mut rotated = false;
+        for frame in 0..240 {
+            car.drive(1.0 / 60.0, 1.0, 0.0, false, 1.0, 0.0);
+
+            let fwd = car.vehicle.forward_vector();
+            if fwd.x.is_finite() && fwd.z.is_finite() {
+                let expected = fwd.x.atan2(fwd.z);
+                assert!(
+                    (car.yaw - expected).abs() < 1e-4,
+                    "frame {frame}: wreck yaw {} must follow the solver heading {expected}",
+                    car.yaw
+                );
+            }
+            let p = car.pos();
+            assert!(
+                (-limit - 1e-3..=limit + 1e-3).contains(&p.x),
+                "frame {frame}: wreck left the road at x={}",
+                p.x
+            );
+            assert!(
+                p.z >= -372.0 - 1e-3,
+                "frame {frame}: wreck left the level at z={}",
+                p.z
+            );
+            if (car.yaw - 1.2).abs() < 0.3 {
+                rotated = true;
+            }
+        }
+        assert!(rotated, "the solver heading must have reached the wreck's yaw");
+        assert!(car.odometer > odometer, "the wreck still advances its odometer");
     }
 
     #[test]
