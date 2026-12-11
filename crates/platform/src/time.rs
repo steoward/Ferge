@@ -114,11 +114,11 @@ impl Stopwatch {
 
     /// Total measured time, including the current run if still running.
     pub fn elapsed(&self) -> Duration {
-        self.accumulated
-            + self
-                .started_at
+        self.accumulated.saturating_add(
+            self.started_at
                 .map(|started_at| started_at.elapsed())
-                .unwrap_or_default()
+                .unwrap_or_default(),
+        )
     }
 
     pub fn elapsed_secs_f32(&self) -> f32 {
@@ -140,7 +140,7 @@ impl Stopwatch {
         match self.started_at {
             Some(started_at) => {
                 let now = Instant::now();
-                let lap = self.accumulated + now.duration_since(started_at);
+                let lap = self.accumulated.saturating_add(now.duration_since(started_at));
                 self.accumulated = Duration::ZERO;
                 self.started_at = Some(now);
                 lap
@@ -244,6 +244,37 @@ mod tests {
         assert_eq!(stopwatch.lap(), banked);
         assert_eq!(stopwatch.elapsed(), banked);
         assert_eq!(stopwatch.lap(), banked);
+    }
+
+    #[test]
+    fn zero_length_intervals_are_non_negative() {
+        let mut timer = Timer::new();
+        timer.tick();
+        timer.tick();
+        assert!(timer.delta_time() >= 0.0);
+        assert!(timer.fps().is_finite());
+
+        // A never-started stopwatch has nothing banked: a stopped lap is
+        // zero and remains a pure read.
+        let mut stopwatch = Stopwatch::new();
+        assert_eq!(stopwatch.lap(), Duration::ZERO);
+        assert_eq!(stopwatch.lap(), Duration::ZERO);
+        assert_eq!(stopwatch.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn elapsed_and_lap_saturate_instead_of_panicking_on_overflow() {
+        // No public path reaches this state quickly (it needs ~5.8e11 years
+        // of measured time), but reading the clock must never turn into an
+        // overflow panic if it ever does.
+        let mut stopwatch = Stopwatch {
+            started_at: Some(Instant::now()),
+            accumulated: Duration::MAX,
+        };
+        sleep(Duration::from_millis(1));
+        assert_eq!(stopwatch.elapsed(), Duration::MAX);
+        assert_eq!(stopwatch.lap(), Duration::MAX);
+        assert!(stopwatch.is_running());
     }
 
     #[test]

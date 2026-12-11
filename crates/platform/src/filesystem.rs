@@ -66,7 +66,17 @@ impl FileHandle {
 
     pub fn seek(&mut self, pos: SeekOrigin, offset: i64) -> io::Result<u64> {
         let seek_from = match pos {
-            SeekOrigin::Start => SeekFrom::Start(offset as u64),
+            SeekOrigin::Start => {
+                // `offset as u64` would wrap a negative offset into a huge
+                // forward seek (and a following write into a sparse file).
+                if offset < 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot seek before the start of the file",
+                    ));
+                }
+                SeekFrom::Start(offset as u64)
+            }
             SeekOrigin::Current => SeekFrom::Current(offset),
             SeekOrigin::End => SeekFrom::End(offset),
         };
@@ -172,14 +182,19 @@ impl FileSystem {
     /// `path` (readers see either the old or the new contents, never a mix).
     ///
     /// This is process-interruption safety rather than a power-loss guarantee:
-    /// the contents are flushed before the rename, and on Unix the parent
-    /// directory is synced afterwards, but on Windows the rename's durability
-    /// depends on the filesystem journal. The rename *replaces* `path`:
-    /// hard links to the old file are broken, open handles keep reading the
-    /// old file, and the old file's permissions/ACLs are not carried over. On
-    /// Windows a read-only target makes the rename fail; on Unix it would be
-    /// replaced. A process crash between temp creation and rename can orphan a
-    /// hidden `.ferge-tmp-*` file; nothing sweeps those automatically.
+    /// the contents are flushed before the rename, and the parent directory is
+    /// synced afterwards on a best-effort basis (fsync on Unix, FlushFileBuffers
+    /// on a directory handle on Windows; failures are ignored). The rename
+    /// *replaces* `path`: hard links to the old file are broken, a symbolic
+    /// link at `path` is replaced rather than followed, open handles keep
+    /// reading the old file (a Windows target held open without delete sharing
+    /// makes the rename fail instead), and the old file's permissions/ACLs are
+    /// not carried over. On Windows a read-only target makes the rename fail;
+    /// on Unix it would be replaced. Concurrent readers see the old or the new
+    /// contents, never a mix, but on Windows they can transiently fail to open
+    /// the path while it is being replaced, so retry those errors. A process
+    /// crash between temp creation and rename can orphan a dot-prefixed
+    /// `.ferge-tmp-*` file; nothing sweeps those automatically.
     ///
     /// The temporary file lives in the same directory as `path` (one volume),
     /// with a fixed-length unpredictable name created exclusively: it cannot
@@ -218,7 +233,7 @@ impl FileSystem {
         drop(file);
         let result = written.and_then(|()| {
             std::fs::rename(&tmp, path)?;
-            sync_directory(parent);
+            let _ = sync_directory(parent);
             Ok(())
         });
         if result.is_err() {
@@ -261,17 +276,32 @@ fn atomic_temp_path(dir: &Path) -> PathBuf {
 }
 
 /// Makes the rename durable on filesystems that need the directory entry
-/// flushed. Best effort: Windows directory handles need `FILE_FLAG_BACKUP_SEMANTICS`,
-/// which std does not expose, so the journal is left to do its job there.
+/// flushed. The caller treats this as best effort and ignores errors.
 #[cfg(unix)]
-fn sync_directory(path: &Path) {
-    if let Ok(dir) = File::open(path) {
-        let _ = dir.sync_all();
-    }
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) {}
+/// On Windows a directory cannot be opened by `File::open`: the handle needs
+/// `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` (what `sync_all`
+/// calls) needs write access. `OpenOptionsExt::custom_flags` exposes the flag,
+/// so the directory entry can be flushed instead of trusting the journal.
+#[cfg(windows)]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?
+        .sync_all()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sync_directory(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -404,6 +434,122 @@ mod tests {
         let path = dir.join("missing").join("file.txt");
         assert!(FileSystem::write_bytes_atomic(&path, b"data").is_err());
         assert!(!FileSystem::exists(&path));
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_flushes_an_owned_directory() {
+        let dir = temp_dir("dir_sync");
+        // Best effort in production, but an owned writable directory must be
+        // flushable on every supported platform.
+        sync_directory(&dir).unwrap();
+        FileSystem::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_atomic_writers_never_tear_and_leave_no_temps() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dir = temp_dir("atomic_concurrent");
+        let path = dir.join("shared.bin");
+        let payloads: Vec<Vec<u8>> = (0..4u8)
+            .map(|index| vec![b'a' + index; 2048 + index as usize * 512])
+            .collect();
+        // Seed the file so the reader never races the first creation.
+        FileSystem::write_bytes(&path, &payloads[0]).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = payloads
+            .clone()
+            .into_iter()
+            .map(|payload| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        FileSystem::write_bytes_atomic(&path, &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        let reader = {
+            let path = path.clone();
+            let stop = Arc::clone(&stop);
+            let payloads = payloads.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match FileSystem::read_to_bytes(&path) {
+                        Ok(bytes) => assert!(
+                            payloads
+                                .iter()
+                                .any(|payload| payload.as_slice() == bytes.as_slice()),
+                            "torn read of {} bytes",
+                            bytes.len()
+                        ),
+                        // Windows can transiently refuse to open the target
+                        // while it is being replaced. That is an availability
+                        // race, not a torn read: retry instead of failing.
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            std::thread::yield_now();
+                        }
+                        Err(err) => panic!("unexpected read error: {err}"),
+                    }
+                }
+            })
+        };
+
+        // Collect writer panics instead of unwinding immediately, so the
+        // reader is always stopped and joined.
+        let mut writer_panic = None;
+        for writer in writers {
+            if let Err(payload) = writer.join() {
+                writer_panic.get_or_insert(payload);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        let leftovers: Vec<PathBuf> = FileSystem::list_dir(&dir)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".ferge-tmp-"))
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+        assert!(payloads.contains(&FileSystem::read_to_bytes(&path).unwrap()));
+
+        FileSystem::remove_dir_all(&dir).unwrap();
+        if let Some(payload) = writer_panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn seeking_before_the_start_is_rejected() {
+        let dir = temp_dir("negative_seek");
+        let path = dir.join("data.bin");
+        FileSystem::write_string(&path, "abc").unwrap();
+
+        let mut file = FileHandle::open(&path, FileMode::Read).unwrap();
+        let error = file.seek(SeekOrigin::Start, -1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(file.position().unwrap(), 0);
+
+        // A non-negative start offset still works.
+        assert_eq!(file.seek(SeekOrigin::Start, 1).unwrap(), 1);
+        let mut buf = [0u8; 1];
+        file.read(&mut buf).unwrap();
+        assert_eq!(&buf, b"b");
+
         FileSystem::remove_dir_all(&dir).unwrap();
     }
 
