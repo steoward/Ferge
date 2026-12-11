@@ -14,6 +14,28 @@ use crate::collider::AABB;
 /// Maximum simulation substep, in seconds.
 const MAX_SUBSTEP: f32 = 1.0 / 120.0;
 
+/// Upper bound on substeps per update. The frame delta is clamped to
+/// `MAX_SUBSTEP * MAX_SUBSTEPS` as well, so the cap never turns a huge delta
+/// into a few oversized (unstable) substeps.
+const MAX_SUBSTEPS: usize = 8;
+
+/// Largest frame delta simulated by one update call, in seconds.
+const MAX_FRAME_DT: f32 = MAX_SUBSTEP * MAX_SUBSTEPS as f32;
+
+fn vec3_is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Non-finite force components carry no physical meaning; drop them instead of
+/// letting one NaN poison every particle permanently.
+fn finite_component(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ClothParticle {
     pub position: Vec3,
@@ -84,6 +106,14 @@ impl Cloth {
     pub fn new(origin: Vec3, config: ClothConfig) -> Self {
         let width = config.width.max(2);
         let height = config.height.max(2);
+        // Store the dimensions actually simulated so `width()`/`height()` and
+        // `config()` never disagree (and `config_mut()` edits start from the
+        // effective values).
+        let config = ClothConfig {
+            width,
+            height,
+            ..config
+        };
         let mut particles = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
@@ -203,8 +233,12 @@ impl Cloth {
     pub fn pin(&mut self, x: usize, y: usize) {
         if x < self.width && y < self.height {
             let i = y * self.width + x;
-            self.particles[i].pinned = true;
-            self.particles[i].inv_mass = 0.0;
+            let particle = &mut self.particles[i];
+            // A pinned particle never moves again, so its stored velocity must
+            // not keep reporting the motion it had before being pinned.
+            particle.previous = particle.position;
+            particle.pinned = true;
+            particle.inv_mass = 0.0;
         }
     }
 
@@ -233,7 +267,12 @@ impl Cloth {
         if dt <= 0.0 || !dt.is_finite() {
             return;
         }
-        let steps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, 8);
+        // Clamp the delta itself, not just the substep count: with only the
+        // count capped, a huge finite dt becomes 8 oversized substeps and the
+        // simulation explodes. Time beyond the cap is dropped (spiral-of-death
+        // guard) instead of being simulated unstably.
+        let dt = dt.min(MAX_FRAME_DT);
+        let steps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, MAX_SUBSTEPS);
         let h = dt / steps as f32;
         for _ in 0..steps {
             self.step(h);
@@ -241,8 +280,19 @@ impl Cloth {
     }
 
     fn step(&mut self, dt: f32) {
-        let accel = self.config.gravity + self.config.wind;
-        let damping = self.config.damping.clamp(0.0, 1.0);
+        let gravity = self.config.gravity;
+        let wind = self.config.wind;
+        let accel = Vec3::new(
+            finite_component(gravity.x) + finite_component(wind.x),
+            finite_component(gravity.y) + finite_component(wind.y),
+            finite_component(gravity.z) + finite_component(wind.z),
+        );
+        // `f32::clamp` passes NaN through; treat it as no damping.
+        let damping = if self.config.damping.is_finite() {
+            self.config.damping.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let dt2 = dt * dt;
 
         for p in &mut self.particles {
@@ -263,12 +313,22 @@ impl Cloth {
     }
 
     fn collide(&mut self) {
-        let radius = self.config.collision_radius.max(0.0);
+        // An infinite radius would push every particle to infinity.
+        let radius = if self.config.collision_radius.is_finite() {
+            self.config.collision_radius.max(0.0)
+        } else {
+            0.0
+        };
         for p in &mut self.particles {
             if p.pinned {
                 continue;
             }
             for collider in &self.colliders {
+                // Non-finite bounds cannot be resolved: skip the collider
+                // rather than ejecting particles to infinity.
+                if !vec3_is_finite(collider.min) || !vec3_is_finite(collider.max) {
+                    continue;
+                }
                 let min = collider.min - Vec3::splat(radius);
                 let max = collider.max + Vec3::splat(radius);
                 let inside = p.position.x >= min.x
@@ -293,9 +353,22 @@ impl Cloth {
                     .into_iter()
                     .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
                     .unwrap();
+                if !vec3_is_finite(correction) {
+                    continue;
+                }
                 p.position += correction;
-                // Cancel the velocity into the surface.
-                p.previous += correction;
+                // Cancel the velocity into the surface. Shifting `previous` by
+                // the correction alone leaves the velocity unchanged, so a
+                // particle resting on a collider would keep accumulating speed
+                // and pop off the moment it leaves the surface.
+                let normal = correction.normalize();
+                if normal.length_squared() > 0.0 {
+                    let velocity = p.position - p.previous;
+                    let into_surface = velocity.dot(&normal);
+                    if into_surface < 0.0 {
+                        p.previous += normal * into_surface;
+                    }
+                }
             }
         }
     }
@@ -308,14 +381,25 @@ impl Cloth {
                 let d = (self.particles[c.a].position - self.particles[c.b].position).length();
                 (d - c.rest).abs()
             })
-            .fold(0.0, f32::max)
+            // `f32::max` discards a NaN operand, which would hide a poisoned
+            // particle and report zero error; propagate it instead.
+            .fold(0.0, |acc, error| {
+                if acc.is_nan() || error.is_nan() {
+                    f32::NAN
+                } else {
+                    acc.max(error)
+                }
+            })
     }
 }
 
 fn solve_distance(particles: &mut [ClothParticle], c: &DistanceConstraint) {
     let delta = particles[c.b].position - particles[c.a].position;
     let distance = delta.length();
-    if distance < 1.0e-6 {
+    // Only a degenerate (zero or NaN) distance has no direction to solve
+    // along. An absolute epsilon here silently disabled the solver for cloth
+    // whose spacing is below that epsilon.
+    if distance.is_nan() || distance <= 0.0 {
         return;
     }
     let error = (distance - c.rest) / distance * c.stiffness.clamp(0.0, 1.0);
@@ -399,15 +483,30 @@ impl Rope {
     }
 
     /// Moves the pinned anchor (for example the hand holding the rope).
+    ///
+    /// Non-finite positions are ignored: accepting one would poison the whole
+    /// rope permanently.
     pub fn set_anchor(&mut self, anchor: Vec3) {
+        if !vec3_is_finite(anchor) {
+            return;
+        }
         self.particles[0].position = anchor;
         self.particles[0].previous = anchor;
     }
 
     /// Pulls the free end toward `target` by `strength` before the solver runs.
+    ///
+    /// Non-finite targets are ignored and a NaN strength is treated as zero,
+    /// so the rope is never poisoned by them.
     pub fn pull_end(&mut self, target: Vec3, strength: f32) {
+        if !vec3_is_finite(target) {
+            return;
+        }
         if let Some(end) = self.particles.last_mut() {
             let k = strength.clamp(0.0, 1.0);
+            if !k.is_finite() {
+                return;
+            }
             end.position = end.position.lerp(&target, k);
         }
     }
@@ -416,7 +515,11 @@ impl Rope {
         if dt <= 0.0 || !dt.is_finite() {
             return;
         }
-        let steps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, 8);
+        // Same spiral-of-death guard as `Cloth::update`: keep every substep at
+        // or below MAX_SUBSTEP instead of splitting a huge delta into 8
+        // oversized ones.
+        let dt = dt.min(MAX_FRAME_DT);
+        let steps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, MAX_SUBSTEPS);
         let h = dt / steps as f32;
         for _ in 0..steps {
             let dt2 = h * h;
@@ -564,5 +667,236 @@ mod tests {
             rope.update(1.0 / 60.0);
         }
         assert!(rope.end().x > before + 1.0);
+    }
+
+    fn finite(p: Vec3) -> bool {
+        p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+    }
+
+    #[test]
+    fn non_finite_dt_is_ignored() {
+        let mut c = cloth();
+        let before: Vec<Vec3> = c.positions().collect();
+        for dt in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            c.update(dt);
+        }
+        let after: Vec<Vec3> = c.positions().collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn distance_solver_solves_tiny_constraints() {
+        // Regression: an absolute 1e-6 epsilon used to skip every constraint
+        // whose particles were closer than that, freezing tiny cloth/rope.
+        let mut particles = [
+            ClothParticle {
+                position: Vec3::new(-5.0e-9, 0.0, 0.0),
+                previous: Vec3::new(-5.0e-9, 0.0, 0.0),
+                inv_mass: 1.0,
+                pinned: false,
+            },
+            ClothParticle {
+                position: Vec3::new(5.0e-9, 0.0, 0.0),
+                previous: Vec3::new(5.0e-9, 0.0, 0.0),
+                inv_mass: 1.0,
+                pinned: false,
+            },
+        ];
+        let constraint = DistanceConstraint {
+            a: 0,
+            b: 1,
+            rest: 2.0e-8,
+            stiffness: 1.0,
+        };
+        solve_distance(&mut particles, &constraint);
+        let distance = (particles[1].position - particles[0].position).length();
+        assert!((distance - 2.0e-8).abs() < 1.0e-10, "distance {distance}");
+    }
+
+    #[test]
+    fn huge_frame_delta_is_clamped_for_cloth() {
+        // Regression: a huge finite dt was split into 8 oversized substeps.
+        // It must behave exactly like the largest supported frame delta.
+        let mut huge = cloth();
+        let mut capped = cloth();
+        for _ in 0..40 {
+            huge.update(3_600.0);
+            capped.update(MAX_FRAME_DT);
+        }
+        for (a, b) in huge.positions().zip(capped.positions()) {
+            assert!((a - b).length() < 1.0e-5, "{a:?} vs {b:?}");
+        }
+        for p in huge.positions() {
+            assert!(finite(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn huge_frame_delta_is_clamped_for_rope() {
+        let anchor = Vec3::new(0.0, 8.0, 0.0);
+        let mut huge = Rope::new(anchor, 6.0, 16);
+        let mut capped = Rope::new(anchor, 6.0, 16);
+        for _ in 0..40 {
+            huge.update(3_600.0);
+            capped.update(MAX_FRAME_DT);
+        }
+        for (a, b) in huge.positions().zip(capped.positions()) {
+            assert!((a - b).length() < 1.0e-5, "{a:?} vs {b:?}");
+        }
+        for p in huge.positions() {
+            assert!(finite(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn collider_removes_velocity_into_the_surface() {
+        // Regression: the collision used to shift `previous` by the correction,
+        // which leaves the velocity untouched, so a resting particle kept
+        // accumulating speed into the collider.
+        let mut c = Cloth::new(
+            Vec3::ZERO,
+            ClothConfig {
+                width: 3,
+                height: 3,
+                spacing: 1.0,
+                ..ClothConfig::default()
+            },
+        );
+        c.add_collider(AABB::new(Vec3::splat(-1.0), Vec3::splat(1.0)));
+        let particle = &mut c.particles[4];
+        particle.position = Vec3::new(0.0, 0.9, 0.0);
+        particle.previous = Vec3::new(0.3, 1.1, 0.0);
+
+        c.collide();
+
+        let particle = &c.particles[4];
+        let radius = c.config().collision_radius;
+        assert!(
+            (particle.position.y - (1.0 + radius)).abs() < 1.0e-5,
+            "not pushed out: {:?}",
+            particle.position
+        );
+        assert!(
+            particle.velocity().y.abs() < 1.0e-6,
+            "normal velocity kept: {:?}",
+            particle.velocity()
+        );
+        assert!(
+            (particle.velocity().x + 0.3).abs() < 1.0e-6,
+            "tangential velocity lost: {:?}",
+            particle.velocity()
+        );
+    }
+
+    #[test]
+    fn non_finite_collider_bounds_are_skipped() {
+        let mut c = cloth();
+        c.add_collider(AABB::new(
+            Vec3::splat(f32::NEG_INFINITY),
+            Vec3::splat(f32::INFINITY),
+        ));
+        for _ in 0..30 {
+            c.update(1.0 / 60.0);
+        }
+        for p in c.positions() {
+            assert!(finite(p), "poisoned by an infinite collider: {p:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_collision_radius_is_treated_as_zero() {
+        let mut c = cloth();
+        c.config_mut().collision_radius = f32::INFINITY;
+        c.add_collider(AABB::new(Vec3::splat(-1.0), Vec3::splat(1.0)));
+        for _ in 0..30 {
+            c.update(1.0 / 60.0);
+        }
+        for p in c.positions() {
+            assert!(finite(p), "poisoned by an infinite radius: {p:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_forces_and_damping_do_not_poison() {
+        let mut c = cloth();
+        c.set_wind(Vec3::new(f32::NAN, f32::INFINITY, 0.0));
+        c.config_mut().gravity = Vec3::new(0.0, f32::NAN, 0.0);
+        c.config_mut().damping = f32::NAN;
+        for _ in 0..30 {
+            c.update(1.0 / 60.0);
+        }
+        for p in c.positions() {
+            assert!(finite(p), "poisoned by non-finite forces: {p:?}");
+        }
+    }
+
+    #[test]
+    fn pinning_clears_stored_velocity() {
+        let mut c = Cloth::new(
+            Vec3::new(-1.0, 2.0, 0.0),
+            ClothConfig {
+                width: 5,
+                height: 5,
+                spacing: 0.25,
+                ..ClothConfig::default()
+            },
+        );
+        for _ in 0..30 {
+            c.update(1.0 / 60.0);
+        }
+        let (x, y) = (2, 4);
+        let i = y * c.width() + x;
+        assert!(
+            c.particles[i].velocity().length() > 1.0e-4,
+            "particle should be moving before it is pinned"
+        );
+        let position = c.particles[i].position;
+        c.pin(x, y);
+        assert_eq!(c.particles[i].position, position);
+        assert_eq!(c.particles[i].velocity(), Vec3::ZERO);
+    }
+
+    #[test]
+    fn rope_pull_end_ignores_non_finite_input() {
+        let mut rope = Rope::new(Vec3::ZERO, 4.0, 10);
+        rope.update(1.0 / 60.0);
+        let before = rope.end();
+        rope.pull_end(Vec3::new(1.0, 0.0, 0.0), f32::NAN);
+        assert_eq!(rope.end(), before);
+        rope.pull_end(Vec3::new(f32::NAN, 0.0, 0.0), 0.5);
+        assert_eq!(rope.end(), before);
+        rope.update(1.0 / 60.0);
+        assert!(finite(rope.end()), "{:?}", rope.end());
+    }
+
+    #[test]
+    fn rope_anchor_rejects_non_finite_positions() {
+        let mut rope = Rope::new(Vec3::new(1.0, 2.0, 3.0), 4.0, 8);
+        rope.set_anchor(Vec3::new(f32::NAN, 0.0, 0.0));
+        assert_eq!(rope.anchor(), Vec3::new(1.0, 2.0, 3.0));
+        rope.update(1.0 / 60.0);
+        assert!(finite(rope.end()), "{:?}", rope.end());
+    }
+
+    #[test]
+    fn construction_reports_the_simulated_dimensions() {
+        let c = Cloth::new(
+            Vec3::ZERO,
+            ClothConfig {
+                width: 0,
+                height: 1,
+                ..ClothConfig::default()
+            },
+        );
+        assert_eq!((c.width(), c.height()), (2, 2));
+        assert_eq!((c.config().width, c.config().height), (2, 2));
+        assert_eq!(c.particle_count(), 4);
+    }
+
+    #[test]
+    fn max_constraint_error_propagates_nan() {
+        let mut c = cloth();
+        c.particles[20].position = Vec3::new(f32::NAN, 0.0, 0.0);
+        assert!(c.max_constraint_error().is_nan());
     }
 }
