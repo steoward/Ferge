@@ -182,11 +182,20 @@ impl OrbitCameraRig {
 
     /// Performs raycast obstacle inspection against world bounding boxes to prevent clipping inside walls.
     pub fn resolve_collision_distance(&self, pivot: Vec3, colliders: &[AABB]) -> f32 {
+        self.resolve_collision(pivot, colliders).0
+    }
+
+    /// Ray-march the spring arm and report `(distance, started_inside)`.
+    ///
+    /// When the pivot starts inside a collider the returned distance is the
+    /// one that leaves every containing box (it may exceed the requested arm
+    /// length), so the resolved point is never parked inside geometry.
+    fn resolve_collision(&self, pivot: Vec3, colliders: &[AABB]) -> (f32, bool) {
         let min_distance = self.effective_min_distance();
         let target_distance = self.effective_target_distance();
 
         if !finite_vec(pivot) {
-            return target_distance;
+            return (target_distance, false);
         }
 
         let ideal_pos = self.compute_ideal_position(pivot, target_distance);
@@ -194,12 +203,13 @@ impl OrbitCameraRig {
         let total_dist = ray_dir.length();
 
         if !total_dist.is_finite() || total_dist < 1e-4 {
-            return target_distance;
+            return (target_distance, false);
         }
 
         let dir_norm = ray_dir.normalize();
-        let mut nearest_hit = target_distance;
         let padding = Vec3::splat(self.effective_collision_radius());
+        let mut nearest_hit = target_distance;
+        let mut containing_exit = f32::NEG_INFINITY;
 
         for aabb in colliders {
             if !finite_vec(aabb.min) || !finite_vec(aabb.max) {
@@ -208,14 +218,52 @@ impl OrbitCameraRig {
             let expanded_min = aabb.min - padding;
             let expanded_max = aabb.max + padding;
 
-            if let Some(t) = intersect_ray_box(pivot, dir_norm, expanded_min, expanded_max) {
-                if t >= 0.0 && t < nearest_hit {
-                    nearest_hit = t;
+            if let Some((t_enter, t_exit)) =
+                intersect_ray_box_range(pivot, dir_norm, expanded_min, expanded_max)
+            {
+                if t_enter <= 0.0 {
+                    // The pivot is inside this box: remember how far the ray
+                    // must travel to leave it.
+                    containing_exit = containing_exit.max(t_exit);
+                } else if t_enter < nearest_hit {
+                    nearest_hit = t_enter;
                 }
             }
         }
 
-        nearest_hit.clamp(min_distance, target_distance)
+        if containing_exit.is_finite() {
+            // A later box may still contain the first escape point; walk the
+            // exit forward until the point is clear of every collider.
+            for _ in 0..colliders.len() {
+                let probe = pivot + dir_norm * containing_exit;
+                let mut grew = false;
+                for aabb in colliders {
+                    if !finite_vec(aabb.min) || !finite_vec(aabb.max) {
+                        continue;
+                    }
+                    let expanded_min = aabb.min - padding;
+                    let expanded_max = aabb.max + padding;
+                    if point_inside_aabb(probe, expanded_min, expanded_max) {
+                        if let Some((_, t_exit)) =
+                            intersect_ray_box_range(pivot, dir_norm, expanded_min, expanded_max)
+                        {
+                            if t_exit > containing_exit {
+                                containing_exit = t_exit;
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            // The exit face of the padded box already clears the real geometry
+            // by `collision_radius`; the epsilon keeps it strictly outside.
+            return ((containing_exit + 1e-4).max(min_distance), true);
+        }
+
+        (nearest_hit.clamp(min_distance, target_distance), false)
     }
 
     /// Updates camera positioning, damping, and collision resolution each frame.
@@ -267,36 +315,43 @@ impl OrbitCameraRig {
         let pivot = self.compute_pivot();
 
         // Check for physical obstacles between pivot and camera
-        let clamped_dist = self.resolve_collision_distance(pivot, world_colliders);
+        let (clamped_dist, started_inside) = self.resolve_collision(pivot, world_colliders);
 
         if !self.current_distance.is_finite() {
             self.current_distance = clamped_dist;
         }
 
-        // Exponential smoothing toward the clamped distance
-        let dist_speed = if clamped_dist < self.current_distance {
-            // Instant snap forward on collision to avoid popping inside geometry
-            25.0
+        if started_inside {
+            // Never spend a smoothing frame inside geometry: place the arm at
+            // the distance that clears every containing collider.
+            self.current_distance = clamped_dist;
         } else {
-            // Smooth release back to full distance
-            4.0
-        };
-        let dist_blend = (dist_speed * dt).clamp(0.0, 1.0);
-        self.current_distance += (clamped_dist - self.current_distance) * dist_blend;
-        self.current_distance = self.current_distance.clamp(
-            self.effective_min_distance(),
-            self.effective_target_distance(),
-        );
+            // Exponential smoothing toward the clamped distance
+            let dist_speed = if clamped_dist < self.current_distance {
+                // Instant snap forward on collision to avoid popping inside geometry
+                25.0
+            } else {
+                // Smooth release back to full distance
+                4.0
+            };
+            let dist_blend = (dist_speed * dt).clamp(0.0, 1.0);
+            self.current_distance += (clamped_dist - self.current_distance) * dist_blend;
+            self.current_distance = self.current_distance.clamp(
+                self.effective_min_distance(),
+                self.effective_target_distance(),
+            );
+        }
 
         let ideal_pos = self.compute_ideal_position(pivot, self.current_distance);
 
         // Smooth camera translation
         let position_damping = finite_or(self.position_damping, 0.0).max(0.0);
         let pos_blend = (position_damping * dt).clamp(0.0, 1.0);
-        self.current_position = if finite_vec(self.current_position) {
-            self.current_position + (ideal_pos - self.current_position) * pos_blend
-        } else {
+        self.current_position = if started_inside || !finite_vec(self.current_position) {
+            // Escaping a collider must not be smoothed through the geometry.
             ideal_pos
+        } else {
+            self.current_position + (ideal_pos - self.current_position) * pos_blend
         };
 
         // Compute rotation matching yaw and pitch
@@ -339,8 +394,11 @@ impl OrbitCameraRig {
     }
 }
 
-/// Helper function implementing ray-AABB slab intersection.
-fn intersect_ray_box(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+/// Ray-AABB slab intersection returning `(t_enter, t_exit)` along `dir`.
+///
+/// `t_enter` is negative when the origin is already inside the box. Parallel
+/// rays are handled by slab containment instead of `0 * inf`.
+fn intersect_ray_box_range(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<(f32, f32)> {
     let mut tmin = f32::NEG_INFINITY;
     let mut tmax = f32::INFINITY;
 
@@ -373,9 +431,11 @@ fn intersect_ray_box(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f3
     if tmax < 0.0 {
         return None;
     }
-    // An origin inside the box is already occluded: report the entry as 0
-    // instead of the exit distance, so the caller clamps to its minimum.
-    Some(tmin.max(0.0))
+    Some((tmin, tmax))
+}
+
+fn point_inside_aabb(p: Vec3, min: Vec3, max: Vec3) -> bool {
+    p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y && p.z >= min.z && p.z <= max.z
 }
 
 #[cfg(test)]
@@ -421,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn origin_inside_collider_clamps_to_min_distance() {
+    fn pivot_inside_collider_resolves_outside_the_box() {
         let mut cam = OrbitCameraRig::new();
         cam.height_offset = 0.0;
         cam.shoulder_offset = 0.0;
@@ -431,8 +491,40 @@ mod tests {
         let pivot = cam.compute_pivot();
         let collider = AABB::new(Vec3::splat(-2.0), Vec3::splat(2.0));
         let d = cam.resolve_collision_distance(pivot, &[collider]);
-        // The old code reported the box exit distance here and missed the hit.
-        assert!((d - cam.min_distance).abs() < 1e-6, "distance = {d}");
+        let resolved = cam.compute_ideal_position(pivot, d);
+
+        assert!(d > 0.0, "distance = {d}");
+        assert!(
+            !point_inside_aabb(resolved, collider.min, collider.max),
+            "resolved {resolved:?} must be outside {collider:?}"
+        );
+
+        // The rig must also place the camera outside after update, without
+        // smoothing through the geometry.
+        cam.update(1.0 / 60.0, Vec3::ZERO, Vec3::ZERO, &[collider]);
+        assert!(
+            !point_inside_aabb(cam.current_position, collider.min, collider.max),
+            "camera {:?} must be outside {collider:?}",
+            cam.current_position
+        );
+    }
+
+    #[test]
+    fn pivot_outside_collider_keeps_nearest_hit_behaviour() {
+        let mut cam = OrbitCameraRig::new();
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.target_distance = 10.0;
+        cam.min_distance = 0.8;
+
+        // Ray from the origin along +z (yaw = pitch = 0).
+        let wall = AABB::new(Vec3::new(-5.0, -5.0, 3.0), Vec3::new(5.0, 5.0, 4.0));
+        let d = cam.resolve_collision_distance(Vec3::ZERO, &[wall]);
+        // Padded entry face: 3.0 - collision_radius (0.25).
+        assert!((d - 2.75).abs() < 1e-5, "distance = {d}");
+        assert!(d < cam.target_distance);
     }
 
     #[test]
@@ -446,6 +538,12 @@ mod tests {
         cam.target_distance = f32::NAN;
         let d = cam.resolve_collision_distance(Vec3::ZERO, &[]);
         assert!(d.is_finite(), "distance = {d}");
+
+        // Same inverted limits with a containing collider: the escape distance
+        // is combined with min_distance without ever forming an invalid clamp.
+        let collider = AABB::new(Vec3::splat(-1.0), Vec3::splat(1.0));
+        let d = cam.resolve_collision_distance(Vec3::ZERO, &[collider]);
+        assert!(d.is_finite() && d >= 10.0 - 1e-6, "distance = {d}");
     }
 
     #[test]
@@ -462,14 +560,18 @@ mod tests {
     fn ray_box_parallel_to_slab_plane_has_no_nan() {
         // Origin exactly on the min-x plane, ray parallel to x: the reciprocal
         // form produced 0 * inf = NaN and missed the box.
-        let hit = intersect_ray_box(
+        let hit = intersect_ray_box_range(
             Vec3::new(0.0, 0.5, 0.5),
             Vec3::new(0.0, 0.0, 1.0),
             Vec3::ZERO,
             Vec3::new(1.0, 1.0, 1.0),
         );
         assert!(hit.is_some());
-        assert!(hit.unwrap().is_finite(), "hit = {:?}", hit);
+        let (enter, exit) = hit.unwrap();
+        assert!(
+            enter.is_finite() && exit.is_finite(),
+            "enter = {enter}, exit = {exit}"
+        );
     }
 
     #[test]
