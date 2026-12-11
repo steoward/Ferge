@@ -11,8 +11,13 @@ pub struct NodeId(pub u64);
 
 #[derive(Debug, Clone)]
 pub struct SceneNode {
+    /// Canonical handle. The scene indexes the node by this id, so changing it
+    /// (possible through [`Scene::get_node_mut`]) desynchronises the field from
+    /// the map key; treat it as immutable.
     pub id: NodeId,
     pub name: String,
+    /// Local transform, stored verbatim. The scene does not sanitise it, so
+    /// consumers must reject non-finite values before using it.
     pub transform: Transform,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
@@ -96,11 +101,14 @@ struct SceneInner {
 
 impl SceneInner {
     fn root_nodes(&self) -> Vec<NodeId> {
+        // Canonical ids are the map keys: use them even if a node's public
+        // `id` field was changed through a live guard, so root queries never
+        // return an id that no longer resolves.
         let mut roots: Vec<NodeId> = self
             .nodes
-            .values()
-            .filter(|node| node.parent.is_none())
-            .map(|node| node.id)
+            .iter()
+            .filter(|(_, node)| node.parent.is_none())
+            .map(|(id, _)| *id)
             .collect();
         roots.sort_unstable();
         roots
@@ -123,6 +131,12 @@ impl Scene {
         }
     }
 
+    /// Creates a node with the next id and returns it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `u64` node id space is exhausted: wrapping would reuse a
+    /// live id and make a stale handle alias a new node.
     pub fn create_node(&self, name: impl Into<String>) -> NodeId {
         let mut inner = self.inner.write();
         let id = NodeId(inner.next_node_id);
@@ -135,7 +149,10 @@ impl Scene {
     }
 
     /// Destroys `id` and its whole subtree, detaching it from its parent.
-    /// Runs in time linear in the size of the destroyed subtree.
+    ///
+    /// Runs in time linear in the size of the destroyed subtree, plus the
+    /// parent's child list when the destroyed node has a parent (detaching is
+    /// a linear scan of that list).
     pub fn destroy_node(&self, id: NodeId) {
         let mut inner = self.inner.write();
         if !inner.nodes.contains_key(&id) {
@@ -174,8 +191,14 @@ impl Scene {
     /// exist. Mutations through the guard are visible to the scene.
     ///
     /// The guard holds the scene lock: do not call other `Scene` methods (or
-    /// take another guard) while holding it, and do not modify `parent` /
-    /// `children` through it (use [`Self::set_parent`] / [`Self::destroy_node`]).
+    /// take another guard) while holding it, and do not modify `id`, `parent`
+    /// or `children` through it (use [`Self::set_parent`] /
+    /// [`Self::destroy_node`] for the graph). It also pins the node, so a
+    /// concurrent [`Self::destroy_node`] waits until the guard is dropped.
+    ///
+    /// Because the guard holds an internal lock, keep the external lock that
+    /// may wrap this scene (`Engine::get_scene`) out of the picture while it
+    /// is alive to avoid lock-order inversion.
     pub fn get_node_mut(&self, id: NodeId) -> Option<MappedRwLockWriteGuard<'_, SceneNode>> {
         let guard = self.inner.write();
         if !guard.nodes.contains_key(&id) {
@@ -336,6 +359,104 @@ mod tests {
         assert_eq!(node.name, "mutated");
         assert_eq!(node.layer, 3);
         assert!(scene.get_node_mut(NodeId(999)).is_none());
+    }
+
+    #[test]
+    fn root_queries_use_canonical_map_keys_even_if_a_node_id_is_mutated() {
+        let scene = Scene::new("s");
+        let a = scene.create_node("a");
+        let b = scene.create_node("b");
+        {
+            // `id` is public, so safe code can change it through the live
+            // guard. The map key is the canonical handle and root queries must
+            // keep returning it, never the mutated field.
+            let mut node = scene.get_node_mut(a).unwrap();
+            node.id = NodeId(999);
+        }
+
+        assert_eq!(scene.get_root_nodes(), vec![a, b]);
+        assert_eq!(scene.root_count(), 2);
+        assert_eq!(scene.find_by_name("a"), Some(a));
+        assert!(scene.get_node(NodeId(999)).is_none());
+    }
+
+    #[test]
+    fn node_guard_holds_the_scene_lock_until_dropped() {
+        let scene = Scene::new("s");
+        let id = scene.create_node("n");
+
+        let guard = scene.get_node_mut(id).unwrap();
+        // The guard is live: no other writer can enter, so the node cannot be
+        // destroyed or replaced while it is held.
+        assert!(scene.inner.try_write().is_none());
+        drop(guard);
+        assert!(scene.inner.try_write().is_some());
+    }
+
+    #[test]
+    fn destroyed_node_ids_stay_dead_after_new_nodes_are_created() {
+        let scene = Scene::new("s");
+        let stale = scene.create_node("stale");
+        scene.destroy_node(stale);
+        for index in 0..100 {
+            scene.create_node(format!("fresh{index}"));
+        }
+
+        assert!(scene.get_node(stale).is_none());
+        assert!(scene.get_node_mut(stale).is_none());
+        assert!(!scene.get_root_nodes().contains(&stale));
+        assert_eq!(scene.node_count(), 100);
+    }
+
+    #[test]
+    fn destroying_a_cyclic_subtree_terminates_and_removes_every_member() {
+        let scene = Scene::new("cyclic");
+        let a = scene.create_node("a");
+        let b = scene.create_node("b");
+        let c = scene.create_node("c");
+        {
+            // Pre-existing corruption (only reachable by bypassing the graph
+            // API): b -> c -> b is a cycle below a. The destroy walk must
+            // terminate instead of looping forever.
+            let mut inner = scene.inner.write();
+            inner.nodes.get_mut(&a).unwrap().children = vec![b];
+            inner.nodes.get_mut(&b).unwrap().children = vec![c];
+            inner.nodes.get_mut(&c).unwrap().children = vec![b];
+            inner.nodes.get_mut(&b).unwrap().parent = Some(a);
+            inner.nodes.get_mut(&c).unwrap().parent = Some(b);
+        }
+
+        scene.destroy_node(a);
+        assert_eq!(scene.node_count(), 0);
+        assert_eq!(scene.root_count(), 0);
+    }
+
+    #[test]
+    fn non_finite_transforms_are_stored_verbatim_without_poisoning_the_graph() {
+        use ow_math::{Quat, Vec3};
+
+        let scene = Scene::new("s");
+        let parent = scene.create_node("parent");
+        {
+            let mut node = scene.get_node_mut(parent).unwrap();
+            node.transform = Transform::new(
+                Vec3::new(f32::NAN, f32::INFINITY, 0.0),
+                Quat::IDENTITY,
+                Vec3::new(1.0, f32::NEG_INFINITY, 1.0),
+            );
+        }
+
+        // The scene is a container: it neither sanitises nor interprets the
+        // transform, and graph operations stay independent of its values.
+        let stored = scene.get_node(parent).unwrap().transform;
+        assert!(stored.position.x.is_nan());
+        assert!(stored.scale.y.is_infinite());
+
+        let child = scene.create_node("child");
+        scene.set_parent(child, Some(parent));
+        assert_eq!(scene.get_children(parent), vec![child]);
+        scene.destroy_node(parent);
+        assert_eq!(scene.node_count(), 0);
     }
 
     #[test]

@@ -154,7 +154,7 @@ macro_rules! define_event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     #[derive(Debug)]
@@ -316,6 +316,113 @@ mod tests {
             vec![(1, 1), (3, 1), (1, 2), (3, 2)]
         );
         assert_eq!(bus.listener_panic_count(), 2);
+        assert_eq!(bus.pending_events(), 0);
+    }
+
+    #[test]
+    fn a_panicking_listener_keeps_events_it_emitted_before_panicking() {
+        let bus = Arc::new(EventBus::new());
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+
+        let bus_for_listener = Arc::clone(&bus);
+        bus.subscribe(move |event| {
+            if event_value(event) == 1 {
+                bus_for_listener.emit(TestEvent { value: 2 });
+                panic!("boom after emit");
+            }
+        });
+        let log_for_listener = Arc::clone(&log);
+        bus.subscribe(move |event| record(&log_for_listener, 2, event_value(event)));
+
+        bus.emit(TestEvent { value: 1 });
+        bus.process_events();
+        // The panic is isolated and the event it emitted is still queued.
+        assert_eq!(bus.listener_panic_count(), 1);
+        assert_eq!(bus.pending_events(), 1);
+        assert_eq!(log_entries(&log), vec![(2, 1)]);
+
+        bus.process_events();
+        assert_eq!(log_entries(&log), vec![(2, 1), (2, 2)]);
+        assert_eq!(bus.pending_events(), 0);
+    }
+
+    #[test]
+    fn nested_dispatch_isolates_a_panicking_listener_without_losing_events() {
+        let bus = Arc::new(EventBus::new());
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+
+        let bus_for_listener = Arc::clone(&bus);
+        let log_for_listener = Arc::clone(&log);
+        bus.subscribe(move |event| {
+            let value = event_value(event);
+            record(&log_for_listener, 1, value);
+            if value == 1 {
+                bus_for_listener.emit(TestEvent { value: 3 });
+                // Nested batch: the panic below happens inside it, not in the
+                // outer dispatch.
+                bus_for_listener.process_events();
+            }
+        });
+        bus.subscribe(|event| {
+            if event_value(event) == 3 {
+                panic!("nested listener boom");
+            }
+        });
+        let log_for_listener = Arc::clone(&log);
+        bus.subscribe(move |event| record(&log_for_listener, 3, event_value(event)));
+
+        bus.emit(TestEvent { value: 1 });
+        bus.emit(TestEvent { value: 2 });
+        bus.process_events();
+
+        // Every non-panicking listener saw every event exactly once, in both
+        // the nested and the outer batch.
+        assert_eq!(
+            log_entries(&log),
+            vec![(1, 1), (1, 3), (3, 3), (3, 1), (1, 2), (3, 2)]
+        );
+        assert_eq!(bus.listener_panic_count(), 1);
+        assert_eq!(bus.pending_events(), 0);
+    }
+
+    #[test]
+    fn concurrent_subscribe_unsubscribe_and_dispatch_are_safe() {
+        let bus = Arc::new(EventBus::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut ids = Vec::new();
+        for _ in 0..8 {
+            let hits = Arc::clone(&hits);
+            ids.push(bus.subscribe(move |_| {
+                hits.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+
+        std::thread::scope(|scope| {
+            let bus_for_dispatch = Arc::clone(&bus);
+            scope.spawn(move || {
+                for _ in 0..300 {
+                    bus_for_dispatch.emit(TestEvent { value: 0 });
+                    bus_for_dispatch.process_events();
+                }
+            });
+            let bus_for_subscribe = Arc::clone(&bus);
+            scope.spawn(move || {
+                for _ in 0..300 {
+                    let id = bus_for_subscribe.subscribe(|_| {});
+                    assert!(bus_for_subscribe.unsubscribe(id));
+                }
+            });
+            for id in ids {
+                let bus_for_unsubscribe = Arc::clone(&bus);
+                scope.spawn(move || {
+                    assert!(bus_for_unsubscribe.unsubscribe(id));
+                });
+            }
+        });
+
+        // Snapshot dispatch keeps unsubscribed listeners alive until their
+        // batch finishes, but nothing is left registered afterwards.
+        assert_eq!(bus.listener_count(), 0);
         assert_eq!(bus.pending_events(), 0);
     }
 
