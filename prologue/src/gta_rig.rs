@@ -4,7 +4,9 @@
 //! `.yft` fragment. [`gta_humanoid_skeleton`] is an approximate T-pose fallback
 //! built from the documented hierarchy when no asset is available.
 
-use ow_animation::Skeleton;
+use std::collections::HashSet;
+
+use ow_animation::{canonical_bone, HumanoidBone, Skeleton};
 use ow_math::{Quat, Transform, Vec3};
 
 /// Character fragment candidates, relative to an asset root.
@@ -14,10 +16,32 @@ const FRAGMENT_CANDIDATES: [&str; 3] = [
     "extracted/cutspeds_loose/levels/gta5/generic/cutspeds.rpf/cs_brad.yft",
 ];
 
+/// Minimum bone count for a recovered character skeleton.
+const MIN_HUMANOID_BONES: usize = 20;
+
+/// Humanoid joints a recovered skeleton must provide to be usable as a
+/// retargeting target. Toes, fingers and helper bones are optional.
+const REQUIRED_HUMANOID_JOINTS: [HumanoidBone; 14] = [
+    HumanoidBone::Pelvis,
+    HumanoidBone::Head,
+    HumanoidBone::LeftUpperArm,
+    HumanoidBone::LeftForearm,
+    HumanoidBone::LeftHand,
+    HumanoidBone::RightUpperArm,
+    HumanoidBone::RightForearm,
+    HumanoidBone::RightHand,
+    HumanoidBone::LeftThigh,
+    HumanoidBone::LeftCalf,
+    HumanoidBone::LeftFoot,
+    HumanoidBone::RightThigh,
+    HumanoidBone::RightCalf,
+    HumanoidBone::RightFoot,
+];
+
 /// Reads a real GTA character skeleton from the first available `.yft`.
 ///
 /// Returns `None` when no fragment exists or its bone array cannot be
-/// recovered, in which case callers fall back to
+/// recovered as a complete humanoid, in which case callers fall back to
 /// [`gta_humanoid_skeleton`].
 pub fn load_gta_skeleton(assets_root: &std::path::Path) -> Option<Skeleton> {
     FRAGMENT_CANDIDATES
@@ -26,6 +50,9 @@ pub fn load_gta_skeleton(assets_root: &std::path::Path) -> Option<Skeleton> {
 }
 
 /// Reads one character fragment and converts its recovered skeleton.
+///
+/// Returns `None` when the fragment is missing or undecodable, or when the
+/// recovered bone array is not a complete, finite humanoid.
 pub fn load_gta_skeleton_from(fragment: &std::path::Path) -> Option<Skeleton> {
     if !fragment.is_file() {
         return None;
@@ -33,11 +60,57 @@ pub fn load_gta_skeleton_from(fragment: &std::path::Path) -> Option<Skeleton> {
     let bytes = std::fs::read(fragment).ok()?;
     let image = ow_asset::rage::RageImage::decode(&bytes).ok()?;
     let rage = ow_asset::rage::RageSkeleton::parse_fragment(&image).ok()?;
-    if rage.bones.len() < 20 {
+    skeleton_from_rage(&rage)
+}
+
+/// Converts a recovered RAGE skeleton, keeping it only when it is a valid,
+/// finite, complete humanoid.
+fn skeleton_from_rage(rage: &ow_asset::rage::RageSkeleton) -> Option<Skeleton> {
+    if rage.bones.len() < MIN_HUMANOID_BONES {
         return None;
     }
-    let skeleton = ow_asset::rage_bridge::rage_skeleton(&rage);
-    skeleton.is_valid().then_some(skeleton)
+    let skeleton = ow_asset::rage_bridge::rage_skeleton(rage);
+    if !skeleton.is_valid()
+        || !skeleton.bones.iter().all(|bone| {
+            transform_is_finite(&bone.bind_local)
+                && transform_is_finite(&bone.bind_model)
+                && transform_is_finite(&bone.inverse_bind)
+        })
+    {
+        return None;
+    }
+    let joints = humanoid_joints(&skeleton);
+    REQUIRED_HUMANOID_JOINTS
+        .iter()
+        .all(|joint| joints.contains(joint))
+        .then_some(skeleton)
+}
+
+/// Whether every component of `transform` is finite.
+fn transform_is_finite(transform: &Transform) -> bool {
+    [
+        transform.position.x,
+        transform.position.y,
+        transform.position.z,
+        transform.rotation.x,
+        transform.rotation.y,
+        transform.rotation.z,
+        transform.rotation.w,
+        transform.scale.x,
+        transform.scale.y,
+        transform.scale.z,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+}
+
+/// The distinct humanoid joints named anywhere in `skeleton`.
+fn humanoid_joints(skeleton: &Skeleton) -> HashSet<HumanoidBone> {
+    skeleton
+        .bones
+        .iter()
+        .filter_map(|bone| canonical_bone(&bone.name))
+        .collect()
 }
 
 fn add(skeleton: &mut Skeleton, name: &str, parent: usize, position: Vec3) -> usize {
@@ -91,7 +164,46 @@ pub fn gta_humanoid_skeleton() -> Skeleton {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use ow_animation::{skeleton::NO_PARENT, BoneMapping};
+    use ow_asset::rage::{BoneChannelMask, RageBone, RageSkeleton};
+    use ow_math::Vec4;
+
+    /// A RAGE bone carrying an engine bind transform.
+    fn rage_bone(index: usize, parent: Option<usize>, name: &str, bind_local: Transform) -> RageBone {
+        RageBone {
+            name: Some(name.to_string()),
+            tag: 0,
+            index: index as u32,
+            parent_index: parent.map_or(-1, |parent| parent as i32),
+            sibling_index: -1,
+            channel_mask: BoneChannelMask(0),
+            translation: bind_local.position,
+            rotation: Vec4::new(
+                bind_local.rotation.x,
+                bind_local.rotation.y,
+                bind_local.rotation.z,
+                bind_local.rotation.w,
+            ),
+            scale: bind_local.scale,
+        }
+    }
+
+    /// A RAGE bone array mirroring an engine skeleton's hierarchy and bind pose.
+    fn rage_from_skeleton(skeleton: &Skeleton) -> RageSkeleton {
+        let bones = skeleton
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(index, bone)| {
+                let parent = (bone.parent != NO_PARENT).then_some(bone.parent as usize);
+                rage_bone(index, parent, &bone.name, bone.bind_local)
+            })
+            .collect();
+        RageSkeleton { bones }
+    }
 
     #[test]
     fn the_gta_rig_is_a_valid_humanoid() {
@@ -103,16 +215,141 @@ mod tests {
         }
         let head = skeleton.bone_index("SKEL_Head").unwrap();
         assert!(skeleton.bones[head].bind_model.position.y > 1.4);
+
+        let mut names = HashSet::new();
+        for bone in &skeleton.bones {
+            assert!(names.insert(bone.name.as_str()), "duplicate bone name {}", bone.name);
+        }
+        assert_eq!(skeleton.bones.iter().filter(|bone| bone.is_root()).count(), 1);
+        assert!(skeleton.bones.iter().all(|bone| {
+            transform_is_finite(&bone.bind_local)
+                && transform_is_finite(&bone.bind_model)
+                && transform_is_finite(&bone.inverse_bind)
+        }));
+    }
+
+    #[test]
+    fn fallback_skeleton_provides_every_humanoid_joint_exactly_once() {
+        let skeleton = gta_humanoid_skeleton();
+        let mut targets: HashMap<HumanoidBone, usize> = HashMap::new();
+        for (index, bone) in skeleton.bones.iter().enumerate() {
+            if let Some(joint) = canonical_bone(&bone.name) {
+                if let Some(previous) = targets.insert(joint, index) {
+                    panic!("duplicate target for {joint:?}: {previous} and {index}");
+                }
+            }
+        }
+        for joint in REQUIRED_HUMANOID_JOINTS {
+            assert!(targets.contains_key(&joint), "missing {joint:?}");
+        }
+    }
+
+    #[test]
+    fn fallback_maps_to_itself_without_duplicate_targets() {
+        let skeleton = gta_humanoid_skeleton();
+        let mapping = BoneMapping::humanoid(&skeleton, &skeleton);
+        assert!(!mapping.is_empty());
+
+        let mut targets: Vec<usize> = mapping.pairs.iter().map(|&(_, target)| target).collect();
+        let count = targets.len();
+        targets.sort_unstable();
+        targets.dedup();
+        assert_eq!(targets.len(), count, "two sources mapped to one target");
+        for (source, target) in mapping.pairs {
+            assert_eq!(source, target, "a humanoid bone should map to itself");
+        }
+    }
+
+    #[test]
+    fn humanoid_lookup_is_case_and_alias_insensitive() {
+        let skeleton = gta_humanoid_skeleton();
+        for bone in &skeleton.bones {
+            let identity = canonical_bone(&bone.name);
+            assert_eq!(identity, canonical_bone(&bone.name.to_ascii_lowercase()), "{}", bone.name);
+            assert_eq!(identity, canonical_bone(&bone.name.to_ascii_uppercase()), "{}", bone.name);
+        }
+        assert_eq!(canonical_bone("SKEL_Neck"), canonical_bone("SKEL_Neck_1"));
+        assert_eq!(canonical_bone("SKEL_Neck"), Some(HumanoidBone::Neck));
+    }
+
+    #[test]
+    fn recovered_skeleton_must_be_a_complete_finite_humanoid() {
+        let rage = rage_from_skeleton(&gta_humanoid_skeleton());
+        assert!(skeleton_from_rage(&rage).is_some(), "the fallback humanoid should be accepted");
+
+        let mut too_short = rage.clone();
+        too_short.bones.truncate(MIN_HUMANOID_BONES - 1);
+        assert!(skeleton_from_rage(&too_short).is_none(), "a truncated bone array is not usable");
+
+        let mut non_humanoid = rage.clone();
+        for bone in &mut non_humanoid.bones {
+            bone.name = Some(format!("PROP_{}", bone.index));
+        }
+        assert!(
+            skeleton_from_rage(&non_humanoid).is_none(),
+            "a non-humanoid fragment is not a retarget target"
+        );
+
+        let mut missing_limb = rage.clone();
+        let hand = missing_limb
+            .bones
+            .iter_mut()
+            .find(|bone| bone.name.as_deref() == Some("SKEL_R_Hand"))
+            .expect("right hand");
+        hand.name = Some("PROP_R_Hand".to_string());
+        assert!(skeleton_from_rage(&missing_limb).is_none(), "an incomplete humanoid is rejected");
+
+        let mut non_finite = rage;
+        non_finite.bones[1].translation = Vec3::new(f32::NAN, 0.0, 0.0);
+        assert!(skeleton_from_rage(&non_finite).is_none(), "non-finite bind transforms are rejected");
+    }
+
+    #[test]
+    fn every_available_fragment_candidate_is_accepted() {
+        let roots = crate::assets::AssetRoots::resolve(None);
+        for relative in FRAGMENT_CANDIDATES {
+            let path = roots.legacy.join(relative);
+            if !path.is_file() {
+                continue;
+            }
+            assert!(load_gta_skeleton_from(&path).is_some(), "rejected {relative}");
+        }
     }
 
     #[test]
     fn real_fragment_skeleton_loads_when_available() {
         let roots = crate::assets::AssetRoots::resolve(None);
-        if let Some(skeleton) = load_gta_skeleton(&roots.legacy) {
-            assert!(skeleton.len() > 300, "bones {}", skeleton.len());
-            assert!(skeleton.is_valid());
-            assert!(skeleton.bone_index("SKEL_L_UpperArm").is_some());
-            assert!(skeleton.bone_index("SKEL_Pelvis").is_some());
+        let Some(skeleton) = load_gta_skeleton(&roots.legacy) else {
+            return;
+        };
+        assert!(skeleton.len() > 300, "bones {}", skeleton.len());
+        assert!(skeleton.is_valid());
+        assert!(skeleton.bone_index("SKEL_L_UpperArm").is_some());
+        assert!(skeleton.bone_index("SKEL_Pelvis").is_some());
+        assert!(skeleton.bones.iter().all(|bone| {
+            transform_is_finite(&bone.bind_local)
+                && transform_is_finite(&bone.bind_model)
+                && transform_is_finite(&bone.inverse_bind)
+        }));
+
+        let joints = humanoid_joints(&skeleton);
+        for joint in REQUIRED_HUMANOID_JOINTS {
+            assert!(joints.contains(&joint), "missing {joint:?}");
+        }
+
+        // Helper bones (IK_Head, FACIAL_*, RB_Neck) share humanoid identities, so
+        // the mapping must resolve each identity to its first (SKEL_) bone.
+        let mapping = BoneMapping::humanoid(&skeleton, &skeleton);
+        let mut targets = HashSet::new();
+        for (source, target) in mapping.pairs {
+            let joint = canonical_bone(&skeleton.bones[source].name).expect("mapped source is humanoid");
+            let first = skeleton
+                .bones
+                .iter()
+                .position(|bone| canonical_bone(&bone.name) == Some(joint))
+                .expect("joint exists");
+            assert_eq!(target, first, "{joint:?} mapped to a helper bone");
+            assert!(targets.insert(target), "duplicate target {target}");
         }
     }
 }
