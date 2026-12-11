@@ -229,6 +229,13 @@ uniform sampler2D u_normal_map;
 uniform sampler2D u_specular_map;
 uniform int u_has_normal_map;
 uniform int u_has_specular_map;
+// Detail/wrinkle maps (same units and math as the deferred G-buffer path).
+uniform sampler2D u_detail_map;
+uniform sampler2D u_wrinkle_map;
+uniform int u_has_detail;
+uniform int u_has_wrinkle;
+uniform vec2 u_detail_scale;
+uniform float u_wrinkle_strength;
 
 // Directional Golden Hour Sun Lighting
 uniform vec3 u_sun_dir;
@@ -253,6 +260,13 @@ uniform vec3 u_fog_color;
 uniform vec3 u_cam_pos;
 
 const float PI = 3.141592653589793;
+
+// Zero-length vectors (degenerate triangles, opposite tangent frames) would
+// make GLSL normalize undefined; keep the wrinkle frame finite instead.
+vec3 safe_normalize(vec3 v) {
+    float len = length(v);
+    return len > 1.0e-5 ? v / len : vec3(0.0);
+}
 
 // Normal Distribution Function: Trowbridge-Reitz GGX
 float DistributionGGX(vec3 N, vec3 H, float roughness) {
@@ -366,6 +380,13 @@ void main() {
     if (alpha <= 0.01) {
         discard;
     }
+
+    // Detail albedo: a clamped multiplier sampled at the scaled UV, matching
+    // the deferred software/G-buffer paths.
+    if (u_has_detail == 1) {
+        vec4 detail = texture(u_detail_map, v_uv * u_detail_scale);
+        albedo *= clamp(detail.rgb, 0.0, 1.0);
+    }
     
     // 2. Normal, View Direction, and Vectors
     vec3 N = normalize(v_world_normal);
@@ -374,6 +395,24 @@ void main() {
         vec3 T = normalize(v_tangent);
         vec3 B = normalize(v_bitangent);
         N = normalize(mat3(T, B, N) * sampled);
+    }
+    // Wrinkle normal: decoded like a normal map and applied through the raw
+    // TBN (tangent/bitangent normalized but never orthogonalized), then blended
+    // by strength. Mirrors the deferred software and G-buffer paths.
+    if (u_has_wrinkle == 1) {
+        vec3 wrinkle = clamp(texture(u_wrinkle_map, v_uv).rgb * 2.0 - 1.0, -1.0, 1.0);
+        vec3 T = safe_normalize(v_tangent);
+        vec3 B = safe_normalize(v_bitangent);
+        vec3 perturbed = safe_normalize(T * wrinkle.x + B * wrinkle.y + N * wrinkle.z);
+        float strength = clamp(u_wrinkle_strength, 0.0, 1.0);
+        if (strength > 0.0 && dot(perturbed, perturbed) > 1.0e-8) {
+            vec3 blended = N * (1.0 - strength) + perturbed * strength;
+            N = safe_normalize(blended);
+            // A fully cancelling blend keeps the unperturbed normal.
+            if (dot(N, N) < 1.0e-8) {
+                N = normalize(v_world_normal);
+            }
+        }
     }
     vec3 V = normalize(v_view_dir);
     vec3 L = normalize(u_sun_dir);
@@ -1486,6 +1525,12 @@ pub const PBR_SET_UNIFORMS: &[&str] = &[
     "u_specular_map",
     "u_has_normal_map",
     "u_has_specular_map",
+    "u_detail_map",
+    "u_wrinkle_map",
+    "u_has_detail",
+    "u_has_wrinkle",
+    "u_detail_scale",
+    "u_wrinkle_strength",
 ];
 
 /// Uniforms uploaded for [`SKY_DOME_VERTEX_SHADER`] + [`SKY_DOME_FRAGMENT_SHADER`].
@@ -1644,6 +1689,47 @@ mod tests {
         assert!(GROUND_SHADOW_FRAGMENT_SHADER.contains("chassis_ao"));
         assert!(GROUND_SHADOW_FRAGMENT_SHADER.contains("tire_ao"));
         assert!(GROUND_SHADOW_FRAGMENT_SHADER.contains("u_shadow_type"));
+    }
+
+    /// The forward PBR shader carries the same detail/wrinkle interface and math
+    /// as the deferred G-buffer path, so the forward fallback cannot silently
+    /// drop a populated material slot.
+    #[test]
+    fn pbr_shader_matches_the_deferred_detail_and_wrinkle_math() {
+        for declaration in [
+            "uniform sampler2D u_detail_map;",
+            "uniform sampler2D u_wrinkle_map;",
+            "uniform int u_has_detail;",
+            "uniform int u_has_wrinkle;",
+            "uniform vec2 u_detail_scale;",
+            "uniform float u_wrinkle_strength;",
+        ] {
+            assert!(
+                PBR_FRAGMENT_SHADER.contains(declaration),
+                "PBR fragment shader is missing {declaration}"
+            );
+        }
+        // Detail is a clamped albedo multiplier sampled at the scaled UV.
+        assert!(PBR_FRAGMENT_SHADER.contains("texture(u_detail_map, v_uv * u_detail_scale)"));
+        assert!(PBR_FRAGMENT_SHADER.contains("albedo *= clamp(detail.rgb, 0.0, 1.0);"));
+        // Wrinkle is applied through the raw TBN and blended by strength.
+        assert!(PBR_FRAGMENT_SHADER.contains("T * wrinkle.x + B * wrinkle.y + N * wrinkle.z"));
+        assert!(PBR_FRAGMENT_SHADER.contains("clamp(u_wrinkle_strength, 0.0, 1.0)"));
+        assert!(PBR_FRAGMENT_SHADER.contains("N * (1.0 - strength) + perturbed * strength"));
+        // The prologue host setters cover every new uniform.
+        for uniform in [
+            "u_detail_map",
+            "u_wrinkle_map",
+            "u_has_detail",
+            "u_has_wrinkle",
+            "u_detail_scale",
+            "u_wrinkle_strength",
+        ] {
+            assert!(
+                PBR_SET_UNIFORMS.contains(&uniform),
+                "PBR_SET_UNIFORMS is missing {uniform}"
+            );
+        }
     }
 }
 

@@ -746,8 +746,12 @@ struct NeutralMaterial {
     albedo_map: i32,
     normal_map: i32,
     specular_map: i32,
+    detail_map: i32,
+    wrinkle_map: i32,
     has_normal_map: i32,
     has_specular_map: i32,
+    has_detail: i32,
+    has_wrinkle: i32,
     num_point_lights: i32,
 }
 
@@ -756,8 +760,12 @@ const NEUTRAL_MATERIAL: NeutralMaterial = NeutralMaterial {
     albedo_map: 0,
     normal_map: 1,
     specular_map: 2,
+    detail_map: DETAIL_TEXTURE_UNIT as i32,
+    wrinkle_map: WRINKLE_TEXTURE_UNIT as i32,
     has_normal_map: 0,
     has_specular_map: 0,
+    has_detail: 0,
+    has_wrinkle: 0,
     num_point_lights: 0,
 };
 
@@ -772,14 +780,22 @@ unsafe fn reset_program_material(program: &GlProgram) {
     program.set_uniform_1i("u_albedo_map", state.albedo_map);
     program.set_uniform_1i("u_normal_map", state.normal_map);
     program.set_uniform_1i("u_specular_map", state.specular_map);
+    program.set_uniform_1i("u_detail_map", state.detail_map);
+    program.set_uniform_1i("u_wrinkle_map", state.wrinkle_map);
     program.set_uniform_1i("u_has_normal_map", state.has_normal_map);
     program.set_uniform_1i("u_has_specular_map", state.has_specular_map);
+    program.set_uniform_1i("u_has_detail", state.has_detail);
+    program.set_uniform_1i("u_has_wrinkle", state.has_wrinkle);
     program.set_uniform_1i("u_num_point_lights", state.num_point_lights);
     program.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
     program.set_uniform_1f("u_alpha", 1.0);
     program.set_uniform_1f("u_metallic", 0.0);
     program.set_uniform_1f("u_roughness", 0.5);
     program.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+    program.set_uniform_2f("u_detail_scale", 1.0, 1.0);
+    program.set_uniform_1f("u_wrinkle_strength", 1.0);
+    bind_texture_unit(state.wrinkle_map as u32, 0);
+    bind_texture_unit(state.detail_map as u32, 0);
     bind_texture_unit(state.specular_map as u32, 0);
     bind_texture_unit(state.normal_map as u32, 0);
     gl::glActiveTexture(gl::GL_TEXTURE0);
@@ -1604,9 +1620,10 @@ fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
 
 /// Texture set of one ped material.
 ///
-/// `detail`, `wrinkle`, `detail_scale` and `wrinkle_strength` are consumed only
-/// by the GPU-deferred G-buffer path ([`gpu_material_for_textured_range`]); the
-/// forward fallback ([`draw_textured`]) binds diffuse/normal/specular only.
+/// Every slot is consumed by both shaded paths: the GPU-deferred G-buffer
+/// ([`gpu_material_for_textured_range`]) and the forward fallback
+/// ([`draw_textured`]) bind the same maps on the same units and apply the same
+/// detail/wrinkle math.
 #[derive(Clone, Copy, PartialEq)]
 pub struct MaterialTextures {
     pub diffuse: u32,
@@ -1645,8 +1662,8 @@ impl Default for MaterialTextures {
 /// roughness (r) / metallic (g). GTA-derived specular maps are largely
 /// greyscale, so passing one here would turn gloss into full metal: the surface
 /// slot stays unset and the shared actor constants are used instead. The detail
-/// and wrinkle maps and their scale/strength do reach the deferred shader (and
-/// only there: the forward fallback drops them, see [`draw_textured`]).
+/// and wrinkle maps and their scale/strength reach both this path and the
+/// forward fallback ([`draw_textured`]).
 fn gpu_material_for_textured_range(material: &MaterialTextures) -> GpuMaterial {
     GpuMaterial {
         albedo: material.diffuse,
@@ -1717,18 +1734,47 @@ impl TexturedBatch {
     }
 }
 
+/// Texture units of the forward path's detail/wrinkle maps.
+///
+/// They match the deferred G-buffer units and stay clear of albedo/normal/
+/// specular (0/1/2) and the skinning bone texture (6).
+const DETAIL_TEXTURE_UNIT: u32 = 7;
+const WRINKLE_TEXTURE_UNIT: u32 = 8;
+
+/// Forward-shader detail/wrinkle inputs derived from one material range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ForwardDetailInputs {
+    has_detail: i32,
+    has_wrinkle: i32,
+    detail_scale: Vec2,
+    wrinkle_strength: f32,
+    detail_unit: u32,
+    wrinkle_unit: u32,
+}
+
+/// Maps a material's detail/wrinkle slots onto the forward PBR interface.
+///
+/// The maps are bound on units 7/8 and only sampled when the matching
+/// `u_has_*` flag is set, so an absent map costs nothing beyond the binding.
+fn forward_detail_inputs(material: &MaterialTextures) -> ForwardDetailInputs {
+    ForwardDetailInputs {
+        has_detail: i32::from(material.detail != 0),
+        has_wrinkle: i32::from(material.wrinkle != 0),
+        detail_scale: material.detail_scale,
+        wrinkle_strength: material.wrinkle_strength,
+        detail_unit: DETAIL_TEXTURE_UNIT,
+        wrinkle_unit: WRINKLE_TEXTURE_UNIT,
+    }
+}
+
 /// Draws a [`TexturedBatch`]: attributes are bound once, then one indexed draw
 /// per material range with that material's texture.
 ///
-/// This is the forward fallback path. It binds only the diffuse, normal and
-/// specular maps (texture units 0/1/2, driven by `u_has_texture`,
-/// `u_has_normal_map` and `u_has_specular_map`). The shared forward PBR
-/// fragment shader declares no detail/wrinkle samplers or uniforms, so
-/// [`MaterialTextures::detail`], [`MaterialTextures::wrinkle`],
-/// [`MaterialTextures::detail_scale`] and [`MaterialTextures::wrinkle_strength`]
-/// are silently dropped here. They are shaded only by the GPU-deferred
-/// G-buffer path, which receives them through
-/// [`gpu_material_for_textured_range`].
+/// This is the forward fallback path. It binds the diffuse, normal, specular,
+/// detail and wrinkle maps (texture units 0/1/2/7/8) and drives them with the
+/// matching `u_has_*` flags, `u_detail_scale` and `u_wrinkle_strength`; the
+/// forward PBR fragment shader applies the same detail albedo multiplier and
+/// raw-TBN wrinkle blend as the deferred path.
 pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
     if batch.is_empty() {
         return;
@@ -1753,14 +1799,27 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
         let Some(range) = batch.indices.get(*start as usize..) else {
             continue;
         };
+        let detail = forward_detail_inputs(material);
         program.set_uniform_1i("u_has_texture", i32::from(material.diffuse != 0));
         program.set_uniform_1i("u_has_normal_map", i32::from(material.normal != 0));
         program.set_uniform_1i("u_has_specular_map", i32::from(material.specular != 0));
+        program.set_uniform_1i("u_has_detail", detail.has_detail);
+        program.set_uniform_1i("u_has_wrinkle", detail.has_wrinkle);
+        program.set_uniform_2f(
+            "u_detail_scale",
+            detail.detail_scale.x,
+            detail.detail_scale.y,
+        );
+        program.set_uniform_1f("u_wrinkle_strength", detail.wrinkle_strength);
         program.set_uniform_1i("u_normal_map", 1);
         program.set_uniform_1i("u_specular_map", 2);
+        program.set_uniform_1i("u_detail_map", detail.detail_unit as i32);
+        program.set_uniform_1i("u_wrinkle_map", detail.wrinkle_unit as i32);
         bind_texture_unit(0, material.diffuse);
         bind_texture_unit(1, material.normal);
         bind_texture_unit(2, material.specular);
+        bind_texture_unit(detail.detail_unit, material.detail);
+        bind_texture_unit(detail.wrinkle_unit, material.wrinkle);
         gl::glDrawElements(
             gl::GL_TRIANGLES,
             *count as i32,
@@ -2546,33 +2605,65 @@ mod tests {
         assert_eq!(default.wrinkle_strength, 1.0);
     }
 
-    /// Pins the documented forward-fallback limitation: `draw_textured` binds
-    /// only diffuse/normal/specular because the shared forward PBR shader has
-    /// no detail/wrinkle inputs. If this ever fails because the shader grew
-    /// them, wire them through `draw_textured` and update its doc comment.
+    /// Pins the forward-fallback interface: `draw_textured` binds the detail and
+    /// wrinkle maps on units 7/8 and the shared forward PBR shader declares the
+    /// matching samplers, flags and scalars. Keeping this in lockstep with the
+    /// shader is what stops the forward path silently dropping a populated slot.
     #[test]
-    fn forward_fallback_shader_has_no_detail_or_wrinkle_inputs() {
-        for uniform in [
-            "u_detail_map",
-            "u_wrinkle_map",
-            "u_has_detail",
-            "u_has_wrinkle",
-            "u_detail_scale",
-            "u_wrinkle_strength",
+    fn forward_fallback_shader_declares_detail_and_wrinkle_inputs() {
+        for declaration in [
+            "uniform sampler2D u_detail_map;",
+            "uniform sampler2D u_wrinkle_map;",
+            "uniform int u_has_detail;",
+            "uniform int u_has_wrinkle;",
+            "uniform vec2 u_detail_scale;",
+            "uniform float u_wrinkle_strength;",
         ] {
             assert!(
-                !PBR_FRAGMENT_SHADER.contains(uniform),
-                "forward PBR shader declares {uniform}; wire it through draw_textured"
+                PBR_FRAGMENT_SHADER.contains(declaration),
+                "forward PBR shader is missing {declaration}"
             );
         }
-        // The material carries real values for those slots, so the drop above
-        // is a real limitation and not a vacuous test.
+        // Same math as the deferred path: clamped albedo multiplier at the
+        // scaled UV, wrinkle through the raw TBN blended by strength.
+        assert!(PBR_FRAGMENT_SHADER.contains("texture(u_detail_map, v_uv * u_detail_scale)"));
+        assert!(PBR_FRAGMENT_SHADER.contains("albedo *= clamp(detail.rgb, 0.0, 1.0);"));
+        assert!(PBR_FRAGMENT_SHADER.contains("T * wrinkle.x + B * wrinkle.y + N * wrinkle.z"));
+        assert!(PBR_FRAGMENT_SHADER.contains("clamp(u_wrinkle_strength, 0.0, 1.0)"));
+        assert!(PBR_FRAGMENT_SHADER.contains("N * (1.0 - strength) + perturbed * strength"));
+    }
+
+    #[test]
+    fn forward_textured_material_carries_detail_inputs() {
         let material = MaterialTextures {
             detail: 14,
             wrinkle: 15,
+            detail_scale: Vec2::new(2.5, 3.5),
+            wrinkle_strength: 0.25,
             ..MaterialTextures::default()
         };
-        assert_ne!(material.detail, 0);
-        assert_ne!(material.wrinkle, 0);
+        let forward = forward_detail_inputs(&material);
+        assert_eq!(forward.has_detail, 1, "detail map must be sampled");
+        assert_eq!(forward.has_wrinkle, 1, "wrinkle map must be sampled");
+        assert_eq!(forward.detail_scale, Vec2::new(2.5, 3.5));
+        assert_eq!(forward.wrinkle_strength, 0.25);
+        // Units match the deferred G-buffer and do not collide with 0/1/2.
+        assert_eq!(forward.detail_unit, 7);
+        assert_eq!(forward.wrinkle_unit, 8);
+
+        // Absent maps disable sampling while keeping the neutral scalars.
+        let absent = forward_detail_inputs(&MaterialTextures::default());
+        assert_eq!(absent.has_detail, 0);
+        assert_eq!(absent.has_wrinkle, 0);
+        assert_eq!(absent.detail_scale, Vec2::ONE);
+        assert_eq!(absent.wrinkle_strength, 1.0);
+    }
+
+    #[test]
+    fn neutral_forward_material_disables_detail_and_wrinkle() {
+        assert_eq!(NEUTRAL_MATERIAL.has_detail, 0);
+        assert_eq!(NEUTRAL_MATERIAL.has_wrinkle, 0);
+        assert_eq!(NEUTRAL_MATERIAL.detail_map, DETAIL_TEXTURE_UNIT as i32);
+        assert_eq!(NEUTRAL_MATERIAL.wrinkle_map, WRINKLE_TEXTURE_UNIT as i32);
     }
 }
