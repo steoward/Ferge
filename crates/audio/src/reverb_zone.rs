@@ -77,16 +77,22 @@ impl ReverbZone {
     }
 
     /// Positive inside the shape, negative outside, in world units.
+    ///
+    /// A non-finite position is treated as infinitely far outside
+    /// (`f32::NEG_INFINITY`), so it never falls inside a zone.
     pub fn signed_distance(&self, position: Vec3) -> f32 {
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
+            return f32::NEG_INFINITY;
+        }
         match self.shape {
             ZoneShape::Aabb { min, max } => {
-                let center = (min + max) * 0.5;
-                let half = (max - min) * 0.5;
-                let offset = position - center;
+                // Per-axis entry/exit distances straight from the bounds. A
+                // midpoint/half-extent formulation overflows to infinity for
+                // huge coordinates and then loses the containment test.
                 let q = Vec3::new(
-                    offset.x.abs() - half.x,
-                    offset.y.abs() - half.y,
-                    offset.z.abs() - half.z,
+                    (min.x - position.x).max(position.x - max.x),
+                    (min.y - position.y).max(position.y - max.y),
+                    (min.z - position.z).max(position.z - max.z),
                 );
                 let outside = Vec3::new(q.x.max(0.0), q.y.max(0.0), q.z.max(0.0)).length();
                 if outside > 0.0 {
@@ -246,6 +252,67 @@ mod tests {
         let mut raw = ReverbZone::sphere(Vec3::ZERO, 5.0, 1.0);
         raw.fade_distance = f32::MAX;
         assert!(raw.weight_at(Vec3::ZERO) > 0.4);
+    }
+
+    #[test]
+    fn aabb_containment_survives_huge_coordinates() {
+        // A midpoint/half-extent computation overflows to infinity here and
+        // reports every finite point as outside.
+        let min = Vec3::splat(1.0e38);
+        let max = Vec3::splat(1.2e38);
+        let zone = ReverbZone::aabb(min, max, 1.0).with_fade(1.0);
+        assert_eq!(zone.weight_at(Vec3::splat(1.1e38)), 1.0);
+        assert_eq!(zone.weight_at(min), 0.5, "face is the 0.5 boundary");
+        assert_eq!(zone.weight_at(Vec3::splat(1.3e38)), 0.0);
+
+        // A degenerate box at a huge coordinate is still contained.
+        let point = ReverbZone::aabb(min, min, 1.0).with_fade(0.0);
+        assert_eq!(point.weight_at(min), 1.0);
+    }
+
+    #[test]
+    fn aabb_huge_span_does_not_contain_everything() {
+        // `max - min` overflows to infinity for this span; the old half-extent
+        // then made every finite point look infinitely deep inside.
+        let zone = ReverbZone::aabb(Vec3::splat(-3.0e38), Vec3::splat(3.0e38), 1.0).with_fade(1.0);
+        assert_eq!(zone.weight_at(Vec3::ZERO), 1.0);
+        assert_eq!(zone.weight_at(Vec3::splat(f32::MAX)), 0.0);
+        assert!(zone.signed_distance(Vec3::splat(f32::MAX)) < 0.0);
+    }
+
+    #[test]
+    fn infinite_aabb_bounds_contain_every_finite_point() {
+        let zone = ReverbZone::aabb(
+            Vec3::splat(f32::NEG_INFINITY),
+            Vec3::splat(f32::INFINITY),
+            0.7,
+        )
+        .with_fade(0.0);
+        assert_eq!(zone.weight_at(Vec3::ZERO), 1.0);
+        assert_eq!(zone.weight_at(Vec3::splat(f32::MAX)), 1.0);
+        assert!(close(
+            blend_reverb_send([&zone], Vec3::splat(-3.0e38)),
+            0.7
+        ));
+    }
+
+    #[test]
+    fn non_finite_positions_never_reach_a_zone() {
+        let aabb = ReverbZone::aabb(Vec3::splat(-5.0), Vec3::splat(5.0), 1.0).with_fade(1.0);
+        let sphere = ReverbZone::sphere(Vec3::ZERO, 10.0, 1.0).with_fade(1.0);
+        for bad in [
+            Vec3::splat(f32::NAN),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::new(f32::NEG_INFINITY, f32::NAN, 1.0),
+        ] {
+            assert_eq!(aabb.weight_at(bad), 0.0);
+            assert_eq!(sphere.weight_at(bad), 0.0);
+            assert_eq!(blend_reverb_send([&aabb, &sphere], bad), 0.0);
+            assert_eq!(aabb.signed_distance(bad), f32::NEG_INFINITY);
+            assert_eq!(sphere.signed_distance(bad), f32::NEG_INFINITY);
+        }
+        // The same zones still respond to a finite position.
+        assert_eq!(blend_reverb_send([&aabb, &sphere], Vec3::ZERO), 1.0);
     }
 
     #[test]
