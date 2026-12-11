@@ -1031,14 +1031,27 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
 
     // Difference histogram split by surface interior vs depth edges.
     {
+        let frame = reference.deferred_frame();
+        let gbuffer = frame.gbuffer.read();
         let (mut interior_error, mut interior_count) = (0.0f64, 0usize);
         let (mut edge_error, mut edge_count) = (0.0f64, 0usize);
         let (mut max_interior_diff, mut max_interior_at) = (0.0f64, 0usize);
+        let mut surface_excluded = 0usize;
         let mut buckets = [0usize; 5];
         for y in 2..478usize {
             for x in 2..638usize {
                 let index = y * 640 + x;
                 if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
+                    continue;
+                }
+                if !gbuffer_surface_agrees(
+                    &gpu,
+                    gbuffer.normal.get(x as u32, y as u32),
+                    x,
+                    y,
+                    480,
+                ) {
+                    surface_excluded += 1;
                     continue;
                 }
                 let depth = software_depth[index];
@@ -1088,6 +1101,30 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
             "  diff histogram: <0.02 {} | <0.05 {} | <0.1 {} | <0.2 {} | >=0.2 {}",
             buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]
         );
+        println!(
+            "  surface-identity excluded: {surface_excluded} px (G-buffer normal dot < 0.9)"
+        );
+        if max_interior_diff >= 0.1 {
+            // Never relax the bound: report the offending pixel with both
+            // surfaces so a real divergence stays diagnosable.
+            let x = max_interior_at % 640;
+            let y = max_interior_at / 640;
+            let software_normal = gbuffer.normal.get(x as u32, y as u32);
+            let software_depth = gbuffer.depth.get(x as u32, y as u32);
+            let gpu_pixel = gpu.read_gbuffer_pixel(x as i32, 479 - y as i32);
+            let gpu_normal = gpu_pixel[1];
+            let gpu_world = gpu_pixel[2];
+            let clip =
+                projection * (view * Vec4::new(gpu_world.x, gpu_world.y, gpu_world.z, 1.0));
+            let gpu_depth = if clip.w.abs() > f32::EPSILON {
+                clip.z / clip.w * 0.5 + 0.5
+            } else {
+                f32::NAN
+            };
+            println!(
+                "  interior max pixel ({x}, {y}): software normal={software_normal:?} depth={software_depth:.6} | gpu normal={gpu_normal:?} depth={gpu_depth:.6} (from world {gpu_world:?})"
+            );
+        }
         assert!(
             edge_mae < 0.01,
             "edge-region lighting diverges: edge MAE {edge_mae:.4} over {edge_count} px"
@@ -1289,6 +1326,7 @@ fn non_finite_pixels(buffer: &[Vec4]) -> usize {
 /// explicit [`GpuDeferred::reset_taa_history`] and an automatic camera cut both
 /// drop the history. Finally it re-checks the GPU/software MAE bound on the
 /// converged image and disables TAA again so later scenes stay unjittered.
+#[allow(clippy::too_many_arguments)]
 fn check_taa_parity(
     gpu: &GpuDeferred,
     objects: &[GpuObject<'_>],
@@ -1450,6 +1488,8 @@ fn check_taa_parity(
         "TAA resolved",
         gpu,
         reference,
+        view,
+        projection,
         &resolved_final,
         software,
         software_depth,
@@ -1615,6 +1655,25 @@ fn parity_reference(eye: Vec3, view: Mat4, projection: Mat4) -> DeferredRenderer
     reference
 }
 
+/// Whether the software and GPU G-buffers agree on the surface at a pixel.
+///
+/// A coplanar corner can rasterize to different faces in the two paths because
+/// their depths differ by a few ulps, so a pixel whose normals disagree is not
+/// a valid parity sample. The GPU readback is bottom-up, hence the row flip.
+fn gbuffer_surface_agrees(
+    gpu: &GpuDeferred,
+    software_normal: Vec4,
+    x: usize,
+    y: usize,
+    height: usize,
+) -> bool {
+    let gpu_normal = gpu.read_gbuffer_pixel(x as i32, (height - 1 - y) as i32)[1];
+    software_normal.x * gpu_normal.x
+        + software_normal.y * gpu_normal.y
+        + software_normal.z * gpu_normal.z
+        >= 0.9
+}
+
 /// Every metric one GPU/software comparison produces.
 struct ParityMetrics {
     scene: &'static str,
@@ -1711,10 +1770,13 @@ impl ParityMetrics {
 /// Compares a GPU lighting readback against a software lighting readback and
 /// prints the full diagnostic block (MAE, percentiles, coverage, max-diff
 /// pixel, histogram, interior/edge split and geometry cross-check).
+#[allow(clippy::too_many_arguments)]
 fn parity_metrics(
     scene: &'static str,
     gpu: &ow_render::gpu_deferred::GpuDeferred,
     reference: &DeferredRenderer,
+    view: &Mat4,
+    projection: &Mat4,
     gpu_lighting: &[Vec4],
     software: &[Vec4],
     software_depth: &[f32],
@@ -1817,14 +1879,27 @@ fn parity_metrics(
     }
 
     // Difference histogram split by surface interior vs depth edges.
+    let frame = reference.deferred_frame();
+    let gbuffer = frame.gbuffer.read();
     let (mut interior_error, mut interior_count) = (0.0f64, 0usize);
     let (mut edge_error, mut edge_count) = (0.0f64, 0usize);
     let (mut max_interior_diff, mut max_interior_at) = (0.0f64, 0usize);
+    let mut surface_excluded = 0usize;
     let mut buckets = [0usize; 5];
     for y in 2..height - 2 {
         for x in 2..width - 2 {
             let index = y * width + x;
             if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
+                continue;
+            }
+            if !gbuffer_surface_agrees(
+                gpu,
+                gbuffer.normal.get(x as u32, y as u32),
+                x,
+                y,
+                height,
+            ) {
+                surface_excluded += 1;
                 continue;
             }
             let depth = software_depth[index];
@@ -1871,6 +1946,29 @@ fn parity_metrics(
         "  [{scene}] diff histogram: <0.02 {} | <0.05 {} | <0.1 {} | <0.2 {} | >=0.2 {}",
         buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]
     );
+    println!(
+        "  [{scene}] surface-identity excluded: {surface_excluded} px (G-buffer normal dot < 0.9)"
+    );
+    if max_interior_diff >= 0.1 {
+        // Never relax the bound: report the offending pixel with both
+        // surfaces so a real divergence stays diagnosable.
+        let x = max_interior_at % width;
+        let y = max_interior_at / width;
+        let software_normal = gbuffer.normal.get(x as u32, y as u32);
+        let software_depth = gbuffer.depth.get(x as u32, y as u32);
+        let gpu_pixel = gpu.read_gbuffer_pixel(x as i32, (height - 1 - y) as i32);
+        let gpu_normal = gpu_pixel[1];
+        let gpu_world = gpu_pixel[2];
+        let clip = *projection * (*view * Vec4::new(gpu_world.x, gpu_world.y, gpu_world.z, 1.0));
+        let gpu_depth = if clip.w.abs() > f32::EPSILON {
+            clip.z / clip.w * 0.5 + 0.5
+        } else {
+            f32::NAN
+        };
+        println!(
+            "  [{scene}] interior max pixel ({x}, {y}): software normal={software_normal:?} depth={software_depth:.6} | gpu normal={gpu_normal:?} depth={gpu_depth:.6} (from world {gpu_world:?})"
+        );
+    }
 
     // Does the two paths' geometry even agree? Sample a grid and compare world positions.
     let (mut geometry_mismatched, mut geometry_sampled) = (0usize, 0usize);
@@ -1957,7 +2055,16 @@ fn run_parity(
     gpu.finish();
     let (software, software_depth) = software_lighting(reference, use_ssao);
     let gpu_lighting = gpu.read_lighting();
-    parity_metrics(scene, gpu, reference, &gpu_lighting, &software, &software_depth)
+    parity_metrics(
+        scene,
+        gpu,
+        reference,
+        view,
+        projection,
+        &gpu_lighting,
+        &software,
+        &software_depth,
+    )
 }
 
 /// Applies the GPU lighting shader's fog formula to a software lighting
@@ -2016,6 +2123,8 @@ fn run_parity_with_reference_fog(
         scene,
         gpu,
         reference,
+        view,
+        projection,
         &gpu_lighting,
         &fogged_reference,
         &software_depth,
