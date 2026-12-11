@@ -243,9 +243,13 @@ impl Rsc7VirtualAllocation {
     }
 
     /// Encodes a base shift and page count into an RSC7 compliant flag word.
+    ///
+    /// The page field is 11 bits wide, so `page_count` is clamped to
+    /// `1..=0x7FF` instead of wrapping (a wrapped count of 2048 used to encode
+    /// as zero pages and decode back as a single page).
     pub fn encode(base_shift: u32, page_count: usize) -> u32 {
         let shift = base_shift & 0x0F;
-        let pages = ((page_count.max(1)) & 0x7FF) as u32;
+        let pages = page_count.clamp(1, 0x7FF) as u32;
         shift | (pages << 17)
     }
 }
@@ -468,18 +472,21 @@ impl Rsc7Geometry {
             return Vec::new();
         }
 
-        let mut vertices = Vec::with_capacity(self.vertex_count as usize);
+        // `vertex_count` and `vertex_stride` are public fields: reserve and
+        // read only what the buffer can actually hold instead of trusting a
+        // claimed count (u32::MAX vertices would reserve ~160 GiB).
+        let addressable = self.vertex_buffer_raw.len() / stride;
+        let requested = (self.vertex_count as usize).min(addressable);
+
+        let mut vertices = Vec::with_capacity(requested);
 
         let pos_ch = self.vertex_declaration.find_channel(Rsc7VertexChannelSemantic::Position);
         let norm_ch = self.vertex_declaration.find_channel(Rsc7VertexChannelSemantic::Normal);
         let uv_ch = self.vertex_declaration.find_channel(Rsc7VertexChannelSemantic::TexCoord0);
         let col_ch = self.vertex_declaration.find_channel(Rsc7VertexChannelSemantic::Color0);
 
-        for i in 0..self.vertex_count as usize {
+        for i in 0..requested {
             let offset = i * stride;
-            if offset + stride > self.vertex_buffer_raw.len() {
-                break;
-            }
             let vdata = &self.vertex_buffer_raw[offset..offset + stride];
 
             // 1. Position
@@ -521,28 +528,44 @@ impl Rsc7Geometry {
         vertices
     }
 
-    /// Extracts 32-bit triangle indices from index buffer.
+    /// Extracts triangle indices from the index buffer, widened to `u32`.
+    ///
+    /// The buffer carries no element-width tag. A buffer that is exactly
+    /// `index_count * 2` bytes is read as `u16` (the layout the legacy RSC7
+    /// parser produces), exactly `index_count * 4` bytes as `u32`, and any
+    /// other padded buffer is read with the widest element that fits. The
+    /// previous "u16 if it fits, otherwise u32" order made the `u32` branch
+    /// unreachable, silently reinterpreting 32-bit indices as 16-bit pairs.
     pub fn to_indices(&self) -> Vec<u32> {
         let count = self.index_count as usize;
-        let mut indices = Vec::with_capacity(count);
+        let len = self.index_buffer_raw.len();
 
-        if self.index_buffer_raw.len() >= count * 2 {
-            for i in 0..count {
-                let off = i * 2;
-                let idx = u16::from_le_bytes([self.index_buffer_raw[off], self.index_buffer_raw[off + 1]]) as u32;
-                indices.push(idx);
-            }
-        } else if self.index_buffer_raw.len() >= count * 4 {
-            for i in 0..count {
-                let off = i * 4;
-                let idx = u32::from_le_bytes([
+        let width = if count.checked_mul(4) == Some(len) {
+            4
+        } else if count.checked_mul(2) == Some(len) {
+            2
+        } else if count.checked_mul(4).is_some_and(|need| len >= need) {
+            4
+        } else if count.checked_mul(2).is_some_and(|need| len >= need) {
+            2
+        } else {
+            return Vec::new();
+        };
+
+        let mut indices = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * width;
+            let idx = if width == 4 {
+                u32::from_le_bytes([
                     self.index_buffer_raw[off],
                     self.index_buffer_raw[off + 1],
                     self.index_buffer_raw[off + 2],
                     self.index_buffer_raw[off + 3],
-                ]);
-                indices.push(idx);
-            }
+                ])
+            } else {
+                u16::from_le_bytes([self.index_buffer_raw[off], self.index_buffer_raw[off + 1]]) as u32
+            };
+            indices.push(idx);
         }
 
         indices
@@ -793,16 +816,25 @@ impl<'a> Rsc7VirtualReader<'a> {
 
     fn resolve_graphics_slice(&self, virtual_ptr: u64, length: usize) -> Result<&'a [u8], Rsc7Error> {
         let addr = (virtual_ptr & 0xFFFF_FFFF) as u32;
+        // A null pointer names no graphics allocation. Treating it as offset 0
+        // silently handed out the start of the graphics segment as vertex or
+        // index data.
+        if addr == 0 {
+            return Err(Rsc7Error::InvalidPointer { address: 0, segment: "graphics" });
+        }
         let offset = if (addr & 0xF000_0000) == RSC7_GRAPHICS_BASE {
             (addr & 0x0FFF_FFFF) as usize
         } else {
             addr as usize
         };
 
-        if offset + length > self.graphics.len() {
+        let end = offset
+            .checked_add(length)
+            .ok_or(Rsc7Error::InvalidPointer { address: addr, segment: "graphics" })?;
+        if end > self.graphics.len() {
             return Err(Rsc7Error::InvalidPointer { address: addr, segment: "graphics" });
         }
-        Ok(&self.graphics[offset..offset + length])
+        Ok(&self.graphics[offset..end])
     }
 
     fn read_cstring(&self, virtual_ptr: u64) -> Result<String, Rsc7Error> {
@@ -811,6 +843,16 @@ impl<'a> Rsc7VirtualReader<'a> {
         let len = sub.iter().position(|&b| b == 0).unwrap_or(sub.len());
         Ok(String::from_utf8_lossy(&sub[..len]).to_string())
     }
+}
+
+/// Number of pointer-sized entries a declared count may actually address.
+///
+/// `geom_count` is read from the resource (untrusted u32). Walking it
+/// unbounded meant a crafted count of `u32::MAX` spun ~4 billion times on a
+/// segment that could hold only a handful of pointers.
+fn bounded_entry_count(available: usize, offset: usize, declared: u32) -> usize {
+    let addressable = available.saturating_sub(offset) / 8;
+    (declared as usize).min(addressable)
 }
 
 /// Parses an LOD tier from a pointer offset on the Drawable struct.
@@ -839,7 +881,8 @@ fn parse_lod_tier(
 
     if geom_ptr != 0 {
         if let Ok(geom_list_off) = reader.resolve_system_offset(geom_ptr) {
-            for i in 0..geom_count as usize {
+            let entries = bounded_entry_count(reader.system.len(), geom_list_off, geom_count);
+            for i in 0..entries {
                 let entry_off = geom_list_off + (i * 8);
                 let single_geom_ptr = reader.read_u64_system(entry_off).unwrap_or(0);
                 if single_geom_ptr != 0 {
@@ -885,16 +928,20 @@ fn parse_geometry(reader: &Rsc7VirtualReader, geom_ptr: u64) -> Result<Rsc7Geome
     let vb_data_ptr = reader.read_u64_system(vb_off + 0x10).unwrap_or(0);
     let vb_decl_ptr = reader.read_u64_system(vb_off + 0x30).unwrap_or(0);
 
+    // Counts and strides come from the resource: compute the byte lengths in
+    // usize with saturation so a hostile count cannot overflow.
+    let vertex_bytes = (vertices_count as usize).saturating_mul(stride as usize);
     let vertex_raw_bytes = reader
-        .resolve_graphics_slice(vb_data_ptr, (vertices_count * stride) as usize)
+        .resolve_graphics_slice(vb_data_ptr, vertex_bytes)
         .map(|s| s.to_vec())
         .unwrap_or_default();
 
     // Parse IndexBuffer
     let ib_off = reader.resolve_system_offset(ib_ptr)?;
     let ib_data_ptr = reader.read_u64_system(ib_off + 0x10).unwrap_or(0);
+    let index_bytes = (indices_count as usize).saturating_mul(2);
     let index_raw_bytes = reader
-        .resolve_graphics_slice(ib_data_ptr, (indices_count * 2) as usize)
+        .resolve_graphics_slice(ib_data_ptr, index_bytes)
         .map(|s| s.to_vec())
         .unwrap_or_default();
 
@@ -1004,8 +1051,26 @@ fn parse_shader_group(reader: &Rsc7VirtualReader, sg_ptr: u64) -> Result<Rsc7Sha
     })
 }
 
+/// Largest decompressed payload accepted by [`decompress_rsc7`].
+///
+/// The compressed body is untrusted input, and a few kilobytes of DEFLATE can
+/// expand to gigabytes. Real GTA 5 resources are a few megabytes, so 256 MiB
+/// leaves ample headroom while bounding the allocation (the same cap the
+/// corrected reader uses in [`crate::rage`]).
+pub const RSC7_MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
+
 /// Decompresses an RSC7 binary payload and returns parsed header and uncompressed payload bytes.
+///
+/// Output is capped at [`RSC7_MAX_DECOMPRESSED_SIZE`]; a larger (or
+/// bomb-shaped) body is reported as [`Rsc7Error::DecompressionFailed`].
 pub fn decompress_rsc7(bytes: &[u8]) -> Result<(Rsc7Header, Vec<u8>), Rsc7Error> {
+    decompress_rsc7_with_limit(bytes, RSC7_MAX_DECOMPRESSED_SIZE)
+}
+
+fn decompress_rsc7_with_limit(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(Rsc7Header, Vec<u8>), Rsc7Error> {
     let header = Rsc7Header::from_bytes(bytes)?;
     let compressed_payload = &bytes[RSC7_HEADER_SIZE..];
 
@@ -1013,12 +1078,44 @@ pub fn decompress_rsc7(bytes: &[u8]) -> Result<(Rsc7Header, Vec<u8>), Rsc7Error>
         return Ok((header, Vec::new()));
     }
 
-    // Try raw deflate first (Rockstar GTA 5 standard), fallback to zlib
-    let decompressed = match miniz_oxide::inflate::decompress_to_vec(compressed_payload) {
-        Ok(data) => data,
-        Err(_) => miniz_oxide::inflate::decompress_to_vec_zlib(compressed_payload)
-            .map_err(|e| Rsc7Error::DecompressionFailed(format!("{:?}", e)))?,
+    let inflate = |zlib: bool| -> Result<Vec<u8>, miniz_oxide::inflate::TINFLStatus> {
+        let result = if zlib {
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed_payload, limit)
+        } else {
+            miniz_oxide::inflate::decompress_to_vec_with_limit(compressed_payload, limit)
+        };
+        result.map_err(|error| {
+            // The error owns the partial output; keep only the status.
+            let status = error.status;
+            drop(error);
+            status
+        })
     };
+
+    let too_large = || {
+        Rsc7Error::DecompressionFailed(format!(
+            "decompressed payload exceeds the {limit}-byte limit"
+        ))
+    };
+
+    // Try raw deflate first (Rockstar GTA 5 standard), fallback to zlib. A
+    // raw attempt that hits the cap is a bomb under the canonical encoding,
+    // so the fallback is not attempted.
+    let decompressed = match inflate(false) {
+        Ok(data) => data,
+        Err(miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => return Err(too_large()),
+        Err(_) => match inflate(true) {
+            Ok(data) => data,
+            Err(miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => return Err(too_large()),
+            Err(status) => {
+                return Err(Rsc7Error::DecompressionFailed(format!("{status:?}")));
+            }
+        },
+    };
+
+    if decompressed.len() > limit {
+        return Err(too_large());
+    }
 
     Ok((header, decompressed))
 }
@@ -1863,5 +1960,130 @@ mod tests {
         assert_eq!(legacy_header.system_flags, corrected.header.system_flags);
         assert_eq!(legacy_header.graphics_flags, corrected.header.graphics_flags);
         assert_eq!(legacy_image, corrected.image);
+    }
+
+    fn empty_geometry() -> Rsc7Geometry {
+        Rsc7Geometry {
+            vertex_count: 0,
+            index_count: 0,
+            vertex_stride: 36,
+            vertex_buffer_raw: Vec::new(),
+            index_buffer_raw: Vec::new(),
+            primitive_type: Rsc7PrimitiveType::Triangles,
+            vertex_declaration: Rsc7VertexDeclaration::standard_p_n_c_uv(),
+        }
+    }
+
+    #[test]
+    fn indices_prefer_the_width_that_matches_the_buffer() {
+        let mut geometry = empty_geometry();
+        geometry.index_count = 2;
+
+        geometry.index_buffer_raw = [7u32, 9].iter().flat_map(|value| value.to_le_bytes()).collect();
+        assert_eq!(geometry.to_indices(), vec![7, 9], "exact 32-bit length reads u32");
+
+        geometry.index_buffer_raw = [7u16, 9].iter().flat_map(|value| value.to_le_bytes()).collect();
+        assert_eq!(geometry.to_indices(), vec![7, 9], "exact 16-bit length reads u16");
+
+        // A hostile count is not turned into an enormous reservation.
+        geometry.index_count = u32::MAX;
+        geometry.index_buffer_raw.clear();
+        assert!(geometry.to_indices().is_empty());
+    }
+
+    #[test]
+    fn vertex_buffer_reservation_is_bounded_by_the_raw_data() {
+        let mut geometry = empty_geometry();
+        geometry.vertex_count = u32::MAX;
+        geometry.vertex_stride = 36;
+        geometry.vertex_buffer_raw = vec![0u8; 72];
+
+        let vertices = geometry.to_vertex_buffer();
+        assert_eq!(vertices.len(), 2, "only the two addressable vertices are produced");
+    }
+
+    #[test]
+    fn null_graphics_pointer_is_rejected_instead_of_aliasing_offset_zero() {
+        let reader = Rsc7VirtualReader::new(&[], &[1, 2, 3, 4]);
+
+        let null = reader.resolve_graphics_slice(0, 2);
+        assert!(matches!(null, Err(Rsc7Error::InvalidPointer { address: 0, segment: "graphics" })));
+
+        let valid = reader
+            .resolve_graphics_slice(u64::from(RSC7_GRAPHICS_BASE), 2)
+            .expect("base pointer resolves");
+        assert_eq!(valid, &[1, 2]);
+    }
+
+    #[test]
+    fn graphics_slice_length_overflow_is_a_typed_error() {
+        let reader = Rsc7VirtualReader::new(&[], &[0u8; 8]);
+        let result = reader.resolve_graphics_slice(u64::from(RSC7_GRAPHICS_BASE), usize::MAX);
+        assert!(matches!(result, Err(Rsc7Error::InvalidPointer { .. })));
+    }
+
+    #[test]
+    fn hostile_geometry_counts_do_not_panic() {
+        let base = u64::from(RSC7_SYSTEM_BASE);
+        let mut image = vec![0u8; 0x400];
+        let geometry = 0x100usize;
+        let vertex_buffer = 0x200usize;
+        let index_buffer = 0x300usize;
+
+        put_u64(&mut image, geometry + 0x18, base | vertex_buffer as u64);
+        put_u64(&mut image, geometry + 0x38, base | index_buffer as u64);
+        put_u32(&mut image, geometry + 0x58, u32::MAX); // index count
+        put_u16(&mut image, geometry + 0x60, u16::MAX); // vertex count
+
+        put_u16(&mut image, vertex_buffer + 0x08, u16::MAX); // stride
+        put_u64(&mut image, vertex_buffer + 0x10, u64::from(RSC7_GRAPHICS_BASE));
+
+        put_u64(&mut image, index_buffer + 0x10, u64::from(RSC7_GRAPHICS_BASE));
+
+        let reader = Rsc7VirtualReader::new(&image, &[0u8; 16]);
+        let parsed = parse_geometry(&reader, base | geometry as u64).expect("geometry parses");
+        assert!(parsed.vertex_buffer_raw.is_empty());
+        assert!(parsed.index_buffer_raw.is_empty());
+        assert_eq!(parsed.index_count, u32::MAX);
+    }
+
+    #[test]
+    fn lod_geometry_count_is_bounded_by_the_segment() {
+        assert_eq!(bounded_entry_count(0x100, 0x100, u32::MAX), 0);
+        assert_eq!(bounded_entry_count(0x100, 0xF0, u32::MAX), 2);
+        assert_eq!(bounded_entry_count(0x100, 0x110, u32::MAX), 0, "offset past the end");
+        assert_eq!(bounded_entry_count(0x100, 0, 3), 3, "a plausible count is kept");
+        assert_eq!(bounded_entry_count(0x100, 0, u32::MAX), 32);
+    }
+
+    #[test]
+    fn decompression_is_bounded_by_the_limit() {
+        let header = Rsc7Header {
+            magic: RSC7_MAGIC,
+            version: RSC7_VERSION_DRAWABLE,
+            system_flags: 0,
+            graphics_flags: 0,
+        };
+        let payload = vec![0u8; 64 * 1024];
+
+        let mut resource = header.to_bytes().to_vec();
+        resource.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&payload, 6));
+        let error = decompress_rsc7_with_limit(&resource, 1024).expect_err("bomb is rejected");
+        assert!(matches!(error, Rsc7Error::DecompressionFailed(_)));
+        let (_, decoded) = decompress_rsc7_with_limit(&resource, 128 * 1024).expect("fits");
+        assert_eq!(decoded, payload);
+
+        let mut zlib_resource = header.to_bytes().to_vec();
+        zlib_resource.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(&payload, 6));
+        assert!(decompress_rsc7_with_limit(&zlib_resource, 1024).is_err());
+    }
+
+    #[test]
+    fn page_count_encoding_saturates_instead_of_wrapping() {
+        let decoded = Rsc7VirtualAllocation::decode(Rsc7VirtualAllocation::encode(0, 2048));
+        assert_eq!(decoded.page_count, 0x7FF);
+
+        let single = Rsc7VirtualAllocation::decode(Rsc7VirtualAllocation::encode(0, 0));
+        assert_eq!(single.page_count, 1);
     }
 }
