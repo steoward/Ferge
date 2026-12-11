@@ -135,7 +135,11 @@ impl Vec3 {
     }
 
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
-        *self + (*other - *self) * t
+        // Convex form: `self + (other - self) * t` overflows to infinity for
+        // opposite huge endpoints, so the midpoint (and even t = 1) can be
+        // wrong. Weighting each endpoint first keeps every intermediate value
+        // bounded by the larger endpoint for t in [0, 1].
+        *self * (1.0 - t) + *other * t
     }
 
     /// Mirrors this vector about the plane whose normal is `normal`.
@@ -235,7 +239,11 @@ impl Vec3 {
         let scaled = *self / largest;
         let scaled_length = scaled.length();
         if largest * scaled_length > max {
-            *self * ((max / largest) / scaled_length)
+            // Scale the already-normalised vector by `max` instead of
+            // multiplying `self` by `(max / largest) / scaled_length`: with a
+            // huge vector and a tiny `max` that ratio underflows to zero and
+            // the representable result would collapse to ZERO.
+            scaled * (max / scaled_length)
         } else {
             *self
         }
@@ -447,6 +455,18 @@ mod tests {
     }
 
     #[test]
+    fn lerp_is_stable_at_extreme_magnitudes() {
+        // Regression: `a + (b - a) * t` overflowed the difference to infinity
+        // for opposite huge endpoints, so the midpoint became +/-inf and
+        // t = 1 did not even return `b`.
+        let a = Vec3::new(3e38, 0.0, 0.0);
+        let b = Vec3::new(-3e38, 0.0, 0.0);
+        assert_eq!(a.lerp(&b, 0.5), Vec3::ZERO);
+        assert_eq!(a.lerp(&b, 0.0), a);
+        assert_eq!(a.lerp(&b, 1.0), b);
+    }
+
+    #[test]
     fn reflect_bounces_off_each_axis() {
         let incident = Vec3::new(1.0, -1.0, 0.0).normalize();
         assert_close(incident.reflect(&Vec3::UP), Vec3::new(1.0, 1.0, 0.0).normalize());
@@ -595,6 +615,19 @@ mod tests {
         assert_eq!(Vec2::new(1e30, 0.0).normalize(), Vec2::new(1.0, 0.0));
         assert_eq!(Vec2::new(1e-30, 0.0).normalize(), Vec2::new(1.0, 0.0));
         assert_eq!(Vec2::new(3.0, 4.0).length(), 5.0);
+    }
+
+    #[test]
+    fn clamp_length_handles_tiny_max_without_underflow() {
+        // Regression: `(max / largest)` underflowed to zero for a huge vector
+        // with a tiny (but representable) target length, returning ZERO
+        // instead of the requested length.
+        assert_eq!(
+            Vec3::new(1e38, 0.0, 0.0).clamp_length(1e-38),
+            Vec3::new(1e-38, 0.0, 0.0)
+        );
+        let diagonal = Vec3::new(1e30, 1e30, 0.0).clamp_length(1e-30);
+        assert!((diagonal.length() / 1e-30 - 1.0).abs() < 1e-5);
     }
 
     #[test]

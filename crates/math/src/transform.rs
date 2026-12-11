@@ -34,11 +34,15 @@ impl Transform {
         mat
     }
 
-    /// Composes two transforms: `self` applied first, then `other`.
+    /// Composes two transforms: `child` is applied first, then `self`.
     ///
+    /// `self` is the parent and `child` is nested inside it, matching
+    /// `self.to_mat4() * child.to_mat4()` when the parent scale is uniform (a
+    /// non-uniform parent scale combined with a rotated child produces a shear
+    /// that `T*R*S` cannot represent, so the result is then an approximation).
     /// The resulting scale accumulates multiplicatively; the rotation is the
-    /// concatenation of the two rotations; the translation is carried through
-    /// the second transform's rotation and scale.
+    /// concatenation `self * child` (child first when acting on a vector); the
+    /// translation is carried through the parent's rotation and scale.
     pub fn compose(&self, child: &Transform) -> Transform {
         let rotated_position = self.rotation.rotate_vector(Vec3::new(
             child.position.x * self.scale.x,
@@ -51,7 +55,9 @@ impl Transform {
                 self.position.y + rotated_position.y,
                 self.position.z + rotated_position.z,
             ),
-            rotation: (child.rotation * self.rotation).normalize(),
+            // `q_parent * q_child` applies the child first, which is the
+            // nesting order; `child * parent` would apply the parent first.
+            rotation: (self.rotation * child.rotation).normalize(),
             scale: Vec3::new(
                 self.scale.x * child.scale.x,
                 self.scale.y * child.scale.y,
@@ -61,13 +67,23 @@ impl Transform {
     }
 
     /// The inverse transform, such that `t.compose(&t.inverse())` is the
-    /// identity for any transform with non-zero scale.
+    /// identity for any transform whose scale components have representable
+    /// reciprocals (a zero, subnormal-at-the-edge or non-finite component is
+    /// mapped to zero instead of infinity).
     pub fn inverse(&self) -> Transform {
         let inv_rot = self.rotation.conjugate();
+        // Keep every reciprocal that f32 can represent; only fall back to zero
+        // when it would overflow (zero, tiny subnormal) or the input is not
+        // finite. A fixed cutoff would wrongly discard small-but-usable
+        // scales such as 1e-13.
+        let invert = |scale: f32| {
+            let inverse = 1.0 / scale;
+            if inverse.is_finite() { inverse } else { 0.0 }
+        };
         let inv_scale = Vec3::new(
-            if self.scale.x.abs() > 1e-12 { 1.0 / self.scale.x } else { 0.0 },
-            if self.scale.y.abs() > 1e-12 { 1.0 / self.scale.y } else { 0.0 },
-            if self.scale.z.abs() > 1e-12 { 1.0 / self.scale.z } else { 0.0 },
+            invert(self.scale.x),
+            invert(self.scale.y),
+            invert(self.scale.z),
         );
         let back = inv_rot.rotate_vector(Vec3::new(
             -self.position.x,
@@ -117,11 +133,7 @@ impl Transform {
         Self {
             position: self.position.lerp(&other.position, t),
             rotation: self.rotation.slerp(&other.rotation, t),
-            scale: Vec3::new(
-                self.scale.x + (other.scale.x - self.scale.x) * t,
-                self.scale.y + (other.scale.y - self.scale.y) * t,
-                self.scale.z + (other.scale.z - self.scale.z) * t,
-            ),
+            scale: self.scale.lerp(&other.scale, t),
         }
     }
 }
@@ -249,6 +261,83 @@ mod tests {
         assert_close(end.position, b.position, 1e-5);
         assert_close(end.scale, b.scale, 1e-5);
         assert!((end.rotation.dot(&b.rotation).abs() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn compose_applies_child_rotation_before_parent() {
+        // Regression: the rotations were concatenated as `child * parent`,
+        // which applies the parent first - the opposite of the documented
+        // parent/child nesting and of the matrix product.
+        let parent = Transform::new(
+            Vec3::ZERO,
+            Quat::from_axis_angle(Vec3::UP, 0.7),
+            Vec3::ONE,
+        );
+        let child = Transform::new(
+            Vec3::ZERO,
+            Quat::from_axis_angle(Vec3::RIGHT, 0.4),
+            Vec3::ONE,
+        );
+        let v = Vec3::new(1.0, 2.0, 3.0);
+        assert_close(
+            parent.compose(&child).rotation.rotate_vector(v),
+            parent.rotation.rotate_vector(child.rotation.rotate_vector(v)),
+            1e-5,
+        );
+    }
+
+    #[test]
+    fn compose_matches_the_matrix_product() {
+        // With a uniform parent scale the T*R*S decomposition is exact, so
+        // compose must agree with the matrix product element by element.
+        let parent = Transform::new(
+            Vec3::new(1.0, 2.0, 3.0),
+            Quat::from_euler(0.3, -0.8, 1.1),
+            Vec3::splat(2.0),
+        );
+        let child = Transform::new(
+            Vec3::new(-1.0, 0.4, 2.0),
+            Quat::from_euler(-0.6, 0.9, -0.2),
+            Vec3::new(0.5, 2.0, 1.0),
+        );
+        let actual = parent.compose(&child).to_mat4();
+        let expected = parent.to_mat4() * child.to_mat4();
+        for (index, (lhs, rhs)) in actual.m.iter().zip(expected.m.iter()).enumerate() {
+            assert!(
+                (lhs - rhs).abs() < 1e-4,
+                "element {index}: {lhs} vs {rhs}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_handles_tiny_but_representable_scale() {
+        // Regression: scales below the old 1e-12 cutoff were inverted to zero,
+        // so `compose(&inverse())` produced a zero scale instead of identity.
+        let t = Transform::new(
+            Vec3::new(1.0, -2.0, 0.5),
+            Quat::from_euler(0.2, 0.3, -0.4),
+            Vec3::new(1e-13, 2e-13, -5e-13),
+        );
+        assert_identity(t.compose(&t.inverse()));
+    }
+
+    #[test]
+    fn lerp_is_stable_for_extreme_values() {
+        let a = Transform::new(
+            Vec3::new(3e38, 0.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(3e38, 1.0, 0.0),
+        );
+        let b = Transform::new(
+            Vec3::new(-3e38, 0.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(-3e38, 2.0, 0.0),
+        );
+        let mid = a.lerp(&b, 0.5);
+        assert_eq!(mid.position, Vec3::ZERO);
+        assert_eq!(mid.scale, Vec3::new(0.0, 1.5, 0.0));
+        assert_eq!(a.lerp(&b, 1.0).position, b.position);
     }
 
     #[test]
