@@ -349,16 +349,18 @@ impl Ease {
 /// Playback state of a cinematic camera rail.
 ///
 /// Created by [`CameraRig::play_rail`], advanced by [`CameraRig::update_rail`].
-/// The rail layer currently has no production caller: the mission cutscenes
-/// still drive [`CameraRig::update_cutscene`] directly, so this API is
-/// library-only until they are migrated.
+/// The mission drives one for each scripted camera beat (cold open, police
+/// arrival, train finale), so this is a production layer, not a library-only
+/// API.
 /// The rail samples a [`CameraPath`] and stores the result; [`CameraRig::view`]
 /// blends it over the gameplay pose: it fades in over
 /// [`blend_in`](Self::blend_in) seconds and, when not looping, fades back to the
 /// live gameplay camera over [`blend_out`](Self::blend_out) seconds at the end.
 #[derive(Clone, Debug)]
 pub struct CameraRail {
-    /// Name of the level camera path being played (informational).
+    /// Name of the level camera path being played. `update_rail` refuses a
+    /// path with a different non-empty name, so a swapped path cannot silently
+    /// reinterpret the timeline.
     pub path_name: String,
     /// Playback length in seconds; `0` means "use the path's key span".
     pub duration: f32,

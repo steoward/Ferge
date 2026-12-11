@@ -21,7 +21,7 @@ use ow_math::Vec3;
 use crate::actors::{self, ActorState, Companion, Cop, Hostage, Player, PLAYER_HEIGHT, PLAYER_RADIUS};
 use crate::assets::AssetLibrary;
 use crate::audio::Sound;
-use crate::camera::{CameraMode, CameraRig};
+use crate::camera::{CameraMode, CameraRig, Ease};
 use crate::collision::{self, dist_xz, ray_capsule};
 use crate::geom::MeshBuf;
 use crate::input::PlayerInput;
@@ -321,6 +321,10 @@ pub struct Mission {
     /// Camera yaw queued by a checkpoint restart, applied by the next update
     /// (a restart has no camera parameter).
     camera_aim_reset: Option<f32>,
+    /// Set by a checkpoint restart: the next update clears the transient
+    /// camera effects (rail, look-at, shake) so nothing leaks into the new
+    /// spawn. A restart has no camera parameter, so it cannot do it itself.
+    camera_reset: bool,
     /// Weapon statistics aggregated over the whole inventory when the current
     /// checkpoint was captured, restored on restart so a completed shootout
     /// keeps its accuracy on the Passed screen even after switching weapons.
@@ -428,6 +432,7 @@ impl Mission {
             camera_recoil: (0.0, 0.0),
             recoil_gated: false,
             camera_aim_reset: None,
+            camera_reset: false,
             checkpoint_shots: (0, 0),
             checkpoint_reload: 0.0,
             checkpoint_shots_source: None,
@@ -724,6 +729,9 @@ impl Mission {
         // the restored player faces `cp.yaw`. A restart has no camera, so the
         // correction is queued for the next update instead of being lost.
         self.camera_aim_reset = Some(cp.yaw);
+        // A cinematic, look-at or shake from the failed attempt must not leak
+        // into the restored spawn; the next update clears them on the camera.
+        self.camera_reset = true;
         self.applied_recoil = (0.0, 0.0);
         self.vel = Vec3::ZERO;
         self.grounded = true;
@@ -821,9 +829,16 @@ impl Mission {
             // The latch depends on the stage, so the fail screen must settle
             // it too: skipping it would freeze the night chase's lights on.
             self.latch_headlights();
+            self.release_scripted_camera(camera);
             return;
         }
 
+        // A restart queued the effect reset (it has no camera): a cinematic,
+        // look-at or shake from the failed attempt must not survive into the
+        // restored spawn.
+        if std::mem::take(&mut self.camera_reset) {
+            camera.reset_effects();
+        }
         // A restart queued the aim correction (it has no camera): return the
         // recoil the camera absorbed and face the restored player.
         self.apply_queued_aim_reset(camera);
@@ -844,7 +859,7 @@ impl Mission {
         }
 
         match self.stage {
-            Stage::ColdOpen => self.update_cold_open(dt, input, camera, events),
+            Stage::ColdOpen => self.update_cold_open(dt, input, level, camera, events),
             Stage::FollowTrevor => self.update_follow_trevor(dt, input, level, camera),
             Stage::HostageControl => self.update_hostage_control(dt, input, level, camera),
             Stage::PlantC4 => self.update_plant_c4(dt, input, level, camera, events),
@@ -856,6 +871,9 @@ impl Mission {
             Stage::TrainCrossing => self.update_train_crossing(dt, input, level, camera, events),
             Stage::Passed | Stage::Failed => {}
         }
+        // A stage transition may have ended the cinematic that owned the
+        // camera: release it before the rest of the frame reads the view.
+        self.release_scripted_camera(camera);
 
         self.update_pickups(dt, camera);
 
@@ -980,14 +998,16 @@ impl Mission {
         &mut self,
         dt: f32,
         input: &PlayerInput,
+        level: &Level,
         camera: &mut CameraRig,
         events: &mut Vec<MissionEvent>,
     ) {
         camera.set_mode(CameraMode::Cutscene);
-        if let Some(path) = self.camera_path("cold_open") {
-            if let Some((pos, look, fov)) = path.sample(self.stage_time) {
-                camera.update_cutscene(dt, pos, look, fov);
-            }
+        if self.camera_path("cold_open").is_some() {
+            // Keep the gameplay pose live under the rail: the cinematic blends
+            // in from it, back out to it, and a malformed path resumes on it.
+            camera.update_follow(dt, level, self.player.position(), self.player.actor.yaw, 0.0);
+            self.drive_camera_rail(dt, camera, "cold_open");
         }
         if self.stage_time < dt * 1.5 {
             events.push(MissionEvent::Loop(Sound::Wind));
@@ -1143,9 +1163,13 @@ impl Mission {
         events: &mut Vec<MissionEvent>,
     ) {
         camera.set_mode(CameraMode::Cutscene);
-        if let Some(path) = self.camera_path("police_arrival") {
-            if let Some((pos, look, fov)) = path.sample(self.stage_time) {
-                camera.update_cutscene(dt, pos, look, fov);
+        if self.camera_path("police_arrival").is_some() {
+            camera.update_follow(dt, level, self.player.position(), self.player.actor.yaw, 0.0);
+            self.drive_camera_rail(dt, camera, "police_arrival");
+            // Keep the arriving cruisers centred: the rail frames the street,
+            // and the look-at layer tracks the middle cruiser onto its spot.
+            if let Some(m) = level.marker("police_car_1") {
+                camera.set_look_at(m.pos + Vec3::new(0.0, 1.2, 0.0), 1.0);
             }
         }
         if self.stage_time < dt * 1.5 {
@@ -1266,11 +1290,21 @@ impl Mission {
             self.fade = (self.fade + dt * 1.4).min(1.0);
             self.train.update(dt * 0.4);
             camera.set_mode(CameraMode::Cutscene);
-            if let Some(path) = self.camera_path("train_finale") {
-                let ct = (t - 3.4).min(3.6);
-                if let Some((pos, look, fov)) = path.sample(ct) {
-                    camera.update_cutscene(dt, pos, look, fov);
+            if self.camera_path("train_finale").is_some() {
+                // Keep the gameplay pose live under the rail so the finale
+                // blends back into gameplay instead of a stale frame.
+                if self.in_vehicle {
+                    camera.update_vehicle(dt, level, self.car.pos(), self.car.yaw, self.car.speed());
+                } else {
+                    camera.update_follow(
+                        dt,
+                        level,
+                        self.player.position(),
+                        self.player.actor.yaw,
+                        0.0,
+                    );
                 }
+                self.drive_camera_rail(dt, camera, "train_finale");
             }
             if t > 6.4 {
                 self.time_scale = 1.0;
@@ -1857,6 +1891,55 @@ impl Mission {
 
     fn camera_path(&self, name: &str) -> Option<&CameraPath> {
         self.camera_paths.iter().find(|p| p.name == name)
+    }
+
+    /// Whether the current stage's camera is a scripted cinematic.
+    ///
+    /// The rail owns the camera during the cold-open and police-arrival
+    /// cutscenes and the train finale (after the crash). Every other stage,
+    /// including the end screens, keeps the gameplay camera.
+    fn scripted_camera(&self) -> bool {
+        matches!(self.stage, Stage::ColdOpen | Stage::PoliceArrival)
+            || (self.stage == Stage::TrainCrossing && self.crash_done)
+    }
+
+    /// Releases the cinematic rail and look-at once their beat is over.
+    ///
+    /// The rail is dropped rather than faded because the stage that owned it
+    /// is gone: the next frame must show the gameplay camera, not a stale
+    /// pose from a cutscene the mission already left.
+    fn release_scripted_camera(&self, camera: &mut CameraRig) {
+        if self.scripted_camera() {
+            return;
+        }
+        if camera.rail.is_some() {
+            camera.stop_rail();
+        }
+        if camera.look_at.enabled {
+            camera.clear_look_at();
+        }
+    }
+
+    /// Plays (once) and advances the level camera rail named `path_name`.
+    ///
+    /// The rail is started the first time the beat asks for it and advanced on
+    /// every later frame. A level without that path leaves the camera
+    /// untouched, and `update_rail` itself ends playback on a malformed path,
+    /// so a bad key can never freeze the camera.
+    fn drive_camera_rail(&self, dt: f32, camera: &mut CameraRig, path_name: &str) {
+        let Some(path) = self.camera_path(path_name) else {
+            // The path vanished (level reload): do not leave its rail behind.
+            camera.stop_rail();
+            return;
+        };
+        if camera
+            .rail
+            .as_ref()
+            .is_none_or(|rail| rail.path_name != path.name)
+        {
+            camera.play_rail(&path.name, 0.0, false, Ease::Linear);
+        }
+        camera.update_rail(dt, path);
     }
 
     pub fn interact_prompt(&self) -> Option<&str> {
@@ -3326,5 +3409,137 @@ mod tests {
 
         assert_eq!(mission.inventory_shots(), (12, 7));
         assert!((mission.accuracy() - 7.0 / 12.0).abs() < 1e-6);
+    }
+
+    // -- Cinematic camera rail ---------------------------------------------
+
+    fn cold_open_path() -> CameraPath {
+        use crate::level::CameraKey;
+        let keys = vec![
+            (0.0, Vec3::new(-8.5, 3.6, -12.0), Vec3::new(0.0, 2.5, 4.0), 42.0),
+            (8.0, Vec3::new(3.0, 1.9, 7.5), Vec3::new(0.0, 1.6, 16.0), 36.0),
+        ];
+        CameraPath {
+            name: "cold_open".into(),
+            keys: keys
+                .into_iter()
+                .map(|(t, pos, look, fov)| CameraKey { t, pos, look, fov })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cold_open_enters_and_exits_the_camera_rail_and_restores_gameplay() {
+        let mut level = test_level(Vec::new());
+        level.camera_paths = vec![cold_open_path()];
+        let mut mission = Mission::new(&level);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        // Two seconds of cold open: the rail starts and takes over the view.
+        for _ in 0..120 {
+            mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        }
+        let rail = camera.rail.as_ref().expect("the cold open must play a rail");
+        assert_eq!(rail.path_name, "cold_open");
+        assert!(rail.active, "the 8 s cold-open rail is still playing at 2 s");
+        assert!(rail.weight > 0.99, "weight {}", rail.weight);
+        assert!(
+            (camera.view().pos - camera.pos).length() > 0.5,
+            "the rail must own the view while it plays"
+        );
+
+        // Leaving the stage releases it and hands the view back to gameplay.
+        mission.stage_time = 8.05;
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        assert_eq!(mission.stage, Stage::FollowTrevor);
+        assert!(camera.rail.is_none(), "the rail must not leak past its stage");
+        let view = camera.view();
+        assert!((view.pos - camera.pos).length() < 1e-5);
+        assert!((view.look - camera.look).length() < 1e-5);
+    }
+
+    #[test]
+    fn train_finale_plays_its_rail_and_releases_it() {
+        use crate::level::CameraKey;
+
+        let mut level = test_level(Vec::new());
+        level.camera_paths = vec![CameraPath {
+            name: "train_finale".into(),
+            keys: vec![
+                CameraKey {
+                    t: 0.0,
+                    pos: Vec3::new(-9.0, 3.2, -336.0),
+                    look: Vec3::new(0.0, 1.2, -352.0),
+                    fov: 46.0,
+                },
+                CameraKey {
+                    t: 3.6,
+                    pos: Vec3::new(6.0, 6.5, -356.0),
+                    look: Vec3::new(0.0, 0.8, -360.0),
+                    fov: 36.0,
+                },
+            ],
+        }];
+        let mut mission = Mission::new(&level);
+        mission.stage = Stage::TrainCrossing;
+        mission.stage_time = 3.5;
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        let rail = camera.rail.as_ref().expect("the finale must play its rail");
+        assert_eq!(rail.path_name, "train_finale");
+
+        // The end screen releases it, so nothing survives the finale.
+        mission.stage = Stage::Passed;
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        assert!(camera.rail.is_none());
+    }
+
+    #[test]
+    fn police_arrival_plays_the_rail_with_look_at_and_releases_both() {
+        use crate::level::{CameraKey, Marker, MarkerKind};
+
+        let mut level = test_level(Vec::new());
+        level.camera_paths = vec![CameraPath {
+            name: "police_arrival".into(),
+            keys: vec![
+                CameraKey {
+                    t: 0.0,
+                    pos: Vec3::new(4.0, 2.2, -4.0),
+                    look: Vec3::new(-2.0, 1.4, -18.0),
+                    fov: 44.0,
+                },
+                CameraKey {
+                    t: 5.0,
+                    pos: Vec3::new(-3.0, 2.4, -12.0),
+                    look: Vec3::new(2.0, 1.4, -24.0),
+                    fov: 40.0,
+                },
+            ],
+        }];
+        level.markers = vec![Marker::new(
+            "police_car_1",
+            MarkerKind::CopSpawn,
+            Vec3::new(0.0, 0.0, -18.0),
+            2.0,
+        )];
+        let mut mission = Mission::new(&level);
+        mission.enter_stage(Stage::PoliceArrival);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        let rail = camera.rail.as_ref().expect("police arrival must play its rail");
+        assert_eq!(rail.path_name, "police_arrival");
+        assert!(camera.look_at.enabled, "the cruisers must be tracked");
+
+        // The shootout takes over: both cinematic layers are released.
+        mission.stage_time = 5.05;
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        assert_eq!(mission.stage, Stage::StreetShootout);
+        assert!(camera.rail.is_none());
+        assert!(!camera.look_at.enabled);
     }
 }
