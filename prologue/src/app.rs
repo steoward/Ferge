@@ -27,11 +27,11 @@ use crate::{
     input::{InputState, PlayerInput, Rumble},
     level::{Level, CASH_REQUIRED},
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
-    mission::{Checkpoint, Mission, MissionEvent, Stage},
+    mission::{Checkpoint, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot},
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
-    weapons::Weapon,
+    weapons::{Weapon, WeaponKind, WeaponSlot},
     FIXED_DT,
 };
 
@@ -137,6 +137,8 @@ pub struct App {
     prev_quick_load: bool,
     prev_frame_cap: bool,
     prev_dead_zone: bool,
+    /// Previous state of the weapon switch keys (1/2/3 slots, Q cycle).
+    prev_weapon_keys: [bool; 4],
     /// Directory holding the per-mode quick-save slots.
     save_dir: PathBuf,
 }
@@ -161,6 +163,22 @@ impl Toast {
     fn alpha(&self) -> f32 {
         (self.remaining / 0.5).clamp(0.0, 1.0)
     }
+}
+
+/// Edge-triggered weapon switch requests from the hotkey state.
+///
+/// `keys` is `[slot 1, slot 2, slot 3, cycle]` for this frame and `previous`
+/// the same array from the last one. Only a fresh press counts, so holding a
+/// key cannot re-trigger a switch. Extracted from the window polling so the
+/// edge logic is testable headless.
+fn weapon_switch_edges(keys: [bool; 4], previous: [bool; 4]) -> (Option<WeaponSlot>, bool) {
+    let pressed = |index: usize| keys[index] && !previous[index];
+    let slot = WeaponSlot::ALL
+        .into_iter()
+        .enumerate()
+        .find(|(index, _)| pressed(*index))
+        .map(|(_, slot)| slot);
+    (slot, pressed(WeaponSlot::COUNT))
 }
 
 impl App {
@@ -309,6 +327,7 @@ impl App {
             prev_quick_load: false,
             prev_frame_cap: false,
             prev_dead_zone: false,
+            prev_weapon_keys: [false; 4],
             save_dir,
         })
     }
@@ -853,8 +872,8 @@ impl App {
             money_required: CASH_REQUIRED,
             health: self.mission.player.health,
             max_health: self.mission.player.max_health,
-            ammo: self.mission.weapon.reserve,
-            magazine: self.mission.weapon.in_magazine,
+            ammo: self.mission.weapon().reserve,
+            magazine: self.mission.weapon().in_magazine,
             weapon: self.mission.hud_weapon(),
             cops_remaining: self.mission.cops_remaining(),
             // The scripted beat owns the wanted level; end screens show none.
@@ -1008,7 +1027,8 @@ impl App {
     ///
     /// F5/F9 quick save and load into the active per-mode slot, F3 cycles the
     /// frame cap and F4 the gamepad dead zone; both are written back to
-    /// `settings.ini` exactly like a menu edit.
+    /// `settings.ini` exactly like a menu edit. 1/2/3 select an inventory slot
+    /// and Q cycles weapons.
     fn handle_hotkeys(&mut self) {
         if self.smoke.is_some() {
             return;
@@ -1017,6 +1037,12 @@ impl App {
         let f4 = self.window.is_key_down(0x73);
         let f5 = self.window.is_key_down(0x74);
         let f9 = self.window.is_key_down(0x78);
+        let weapon_keys = [
+            self.window.is_key_down(0x31),
+            self.window.is_key_down(0x32),
+            self.window.is_key_down(0x33),
+            self.window.is_key_down(0x51),
+        ];
 
         if f5 && !self.prev_quick_save && !self.menu.open {
             self.quick_save();
@@ -1038,11 +1064,21 @@ impl App {
             self.persist_settings();
             self.flash(format!("GAMEPAD DEAD ZONE: {dead_zone:.2}"));
         }
+        if !self.menu.open {
+            let (slot, cycle) = weapon_switch_edges(weapon_keys, self.prev_weapon_keys);
+            if let Some(slot) = slot {
+                self.mission.switch_weapon(slot, &mut self.camera);
+            }
+            if cycle {
+                self.mission.cycle_weapon(true, &mut self.camera);
+            }
+        }
 
         self.prev_frame_cap = f3;
         self.prev_dead_zone = f4;
         self.prev_quick_save = f5;
         self.prev_quick_load = f9;
+        self.prev_weapon_keys = weapon_keys;
     }
 
     /// Writes the current mission to the active slot of the active mode.
@@ -1252,7 +1288,7 @@ fn ammo_gauge(weapon: &Weapon) -> AmmoGauge {
 /// clocks so one hitch cannot skip whole fades.
 fn feed_hud_extras(extras: &mut HudExtras, mission: &Mission, dt: f32) {
     extras.dt = (extras.dt + dt).clamp(0.0, 0.25);
-    extras.ammo = Some(ammo_gauge(&mission.weapon));
+    extras.ammo = Some(ammo_gauge(mission.weapon()));
     extras.wanted_exact = Some(mission.wanted as f32);
 }
 
@@ -1519,6 +1555,28 @@ const WANTED_SHIFT: u32 = 48;
 const IN_VEHICLE_BIT: u32 = 52;
 const VAULT_OPEN_BIT: u32 = 53;
 
+// The inventory snapshot rides across the free bits of `flags` (a version tag
+// and a checksum) and `drift_score` (the payload). The prologue always wrote
+// a zero drift score, so an old save has no version tag and decodes as "no
+// inventory": the mission then restores the legacy single Rifle from
+// `SaveProgress::magazine/reserve`, exactly like older builds did. A payload
+// that fails the checksum or names an unknown weapon is also treated as
+// absent instead of equipping a silently wrong weapon.
+const INVENTORY_VERSION_SHIFT: u32 = 35;
+const INVENTORY_VERSION_MASK: u64 = 0x7;
+const INVENTORY_VERSION: u64 = 1;
+const INVENTORY_CHECK_SHIFT: u32 = 54;
+const INVENTORY_CHECK_MASK: u64 = 0x3FF;
+const INVENTORY_TAG_SHIFT: u32 = 62;
+const INVENTORY_TAG: u64 = 0b10;
+const INVENTORY_CURRENT_BITS: u32 = 2;
+const INVENTORY_SLOT_SHIFT: u32 = 5;
+const INVENTORY_SLOT_BITS: u32 = 19;
+const INVENTORY_MAGAZINE_SHIFT: u32 = 2;
+const INVENTORY_MAGAZINE_MAX: u32 = 0x1F;
+const INVENTORY_RESERVE_SHIFT: u32 = 7;
+const INVENTORY_RESERVE_MAX: u32 = 0xFFF;
+
 /// Mission state that `SaveGame` has no dedicated field for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct SaveProgress {
@@ -1569,6 +1627,113 @@ impl SaveProgress {
     }
 }
 
+fn weapon_kind_code(kind: WeaponKind) -> u64 {
+    match kind {
+        WeaponKind::Pistol => 0,
+        WeaponKind::Rifle => 1,
+        WeaponKind::Shotgun => 2,
+    }
+}
+
+fn weapon_kind_from_code(code: u64) -> Option<WeaponKind> {
+    match code {
+        0 => Some(WeaponKind::Pistol),
+        1 => Some(WeaponKind::Rifle),
+        2 => Some(WeaponKind::Shotgun),
+        _ => None,
+    }
+}
+
+/// Packs one inventory snapshot into the 64-bit `drift_score` payload.
+///
+/// Layout: equipped index (2 bits), present mask (3 bits), then one 19-bit
+/// record per slot (weapon kind 2, magazine 5, reserve 12), with a 2-bit tag
+/// on top. Magazine and reserve saturate at their field width; the restore
+/// path clamps the magazine to the weapon's real capacity.
+fn pack_inventory(snapshot: &InventorySnapshot) -> u64 {
+    let mut bits = INVENTORY_TAG << INVENTORY_TAG_SHIFT;
+    bits |= snapshot.current.index() as u64;
+    let mut mask = 0u64;
+    for slot in WeaponSlot::ALL {
+        let Some(weapon) = snapshot.slots[slot.index()] else {
+            continue;
+        };
+        mask |= 1 << slot.index();
+        let shift = INVENTORY_SLOT_SHIFT + slot.index() as u32 * INVENTORY_SLOT_BITS;
+        bits |= weapon_kind_code(weapon.kind) << shift;
+        bits |= u64::from(weapon.magazine.min(INVENTORY_MAGAZINE_MAX))
+            << (shift + INVENTORY_MAGAZINE_SHIFT);
+        bits |= u64::from(weapon.reserve.min(INVENTORY_RESERVE_MAX))
+            << (shift + INVENTORY_RESERVE_SHIFT);
+    }
+    bits |= mask << INVENTORY_CURRENT_BITS;
+    bits
+}
+
+/// Inverse of [`pack_inventory`]. Rejects a missing tag, an empty inventory
+/// and any record naming a weapon that does not exist.
+fn unpack_inventory(bits: u64) -> Option<InventorySnapshot> {
+    if bits >> INVENTORY_TAG_SHIFT != INVENTORY_TAG {
+        return None;
+    }
+    let current = WeaponSlot::from_index((bits & 0x3) as usize)?;
+    let mask = (bits >> INVENTORY_CURRENT_BITS) & 0x7;
+    if mask == 0 {
+        return None;
+    }
+    let mut slots = [None; WeaponSlot::COUNT];
+    for slot in WeaponSlot::ALL {
+        if mask & (1 << slot.index()) == 0 {
+            continue;
+        }
+        let shift = INVENTORY_SLOT_SHIFT + slot.index() as u32 * INVENTORY_SLOT_BITS;
+        let kind = weapon_kind_from_code((bits >> shift) & 0x3)?;
+        let magazine = ((bits >> (shift + INVENTORY_MAGAZINE_SHIFT)) & 0x1F) as u32;
+        let reserve = ((bits >> (shift + INVENTORY_RESERVE_SHIFT)) & 0xFFF) as u32;
+        slots[slot.index()] = Some(WeaponSnapshot {
+            kind,
+            magazine,
+            reserve,
+        });
+    }
+    Some(InventorySnapshot { slots, current })
+}
+
+/// 10-bit checksum over the packed payload, so random bits in an unrelated
+/// old save are far more likely to be rejected than mistaken for an inventory.
+fn inventory_checksum(payload: u64) -> u64 {
+    let mut hash = payload ^ 0x9E37_79B9_7F4A_7C15;
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    hash ^= hash >> 33;
+    (hash >> 54) & INVENTORY_CHECK_MASK
+}
+
+/// Packs an inventory snapshot into `(drift_score payload, extra flag bits)`.
+fn encode_inventory(snapshot: &InventorySnapshot) -> (u64, u64) {
+    let payload = pack_inventory(snapshot);
+    let mut flags = INVENTORY_VERSION << INVENTORY_VERSION_SHIFT;
+    flags |= inventory_checksum(payload) << INVENTORY_CHECK_SHIFT;
+    (payload, flags)
+}
+
+/// Decodes the inventory snapshot written by [`encode_inventory`].
+///
+/// Returns `None` for a legacy save (no version tag), and for any payload
+/// that fails its checksum or cannot be decoded: callers fall back to the
+/// legacy single-Rifle restore instead of panicking or equipping a wrong
+/// weapon.
+fn decode_inventory(drift_score: u64, flags: u64) -> Option<InventorySnapshot> {
+    if (flags >> INVENTORY_VERSION_SHIFT) & INVENTORY_VERSION_MASK != INVENTORY_VERSION {
+        return None;
+    }
+    let checksum = (flags >> INVENTORY_CHECK_SHIFT) & INVENTORY_CHECK_MASK;
+    if checksum != inventory_checksum(drift_score) {
+        return None;
+    }
+    unpack_inventory(drift_score)
+}
+
 /// Snapshots the mission into the engine's versioned save format.
 fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
     let mut save = SaveGame::new(mode, slot);
@@ -1581,17 +1746,21 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
     save.cash = mission.cash;
     save.weather = 0;
     save.time_hours = 12.0;
-    save.drift_score = 0;
-    save.flags = SaveProgress {
-        magazine: mission.weapon.in_magazine,
-        reserve: mission.weapon.reserve,
+    // The equipped weapon's ammo stays in the legacy flags layout so an older
+    // build can still read a new save; the whole inventory rides alongside it.
+    let progress = SaveProgress {
+        magazine: mission.weapon().in_magazine,
+        reserve: mission.weapon().reserve,
         collected: mission.cash_collected,
         cops_killed: mission.cops_killed,
         wanted: mission.wanted,
         in_vehicle: mission.in_vehicle,
         vault_open: mission.vault_open,
-    }
-    .encode();
+    };
+    let (inventory_payload, inventory_flags) =
+        encode_inventory(&InventorySnapshot::capture(&mission.inventory));
+    save.flags = progress.encode() | inventory_flags;
+    save.drift_score = inventory_payload;
 
     // The SUV is stored even on foot: the checkpoint needs its parking spot
     // when the mission resumes.
@@ -1611,9 +1780,12 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
 }
 
 /// Rebuilds a mission checkpoint from a save, restoring the stage, player,
-/// weapon, cash, vault and vehicle state the mission needs to resume.
+/// weapon inventory, cash, vault and vehicle state the mission needs to
+/// resume. A save written before the inventory existed decodes to `None` and
+/// falls back to the legacy single-Rifle restore.
 fn checkpoint_from_save(save: &SaveGame) -> Checkpoint {
     let progress = SaveProgress::decode(save.flags);
+    let inventory = decode_inventory(save.drift_score, save.flags);
     let (car_pos, car_yaw) = match save.vehicle {
         Some(vehicle) => (
             Vec3::new(
@@ -1642,6 +1814,7 @@ fn checkpoint_from_save(save: &SaveGame) -> Checkpoint {
         cash: save.cash,
         magazine: progress.magazine,
         reserve: progress.reserve,
+        inventory,
         vault_open: progress.vault_open,
         collected: progress.collected,
         cops_killed: progress.cops_killed,
@@ -1922,6 +2095,107 @@ mod tests {
     }
 
     #[test]
+    fn inventory_payload_round_trips_through_the_save_flags() {
+        let snapshot = InventorySnapshot {
+            slots: [
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Pistol,
+                    magazine: 5,
+                    reserve: 77,
+                }),
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Rifle,
+                    magazine: 30,
+                    reserve: 240,
+                }),
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Shotgun,
+                    magazine: 6,
+                    reserve: 36,
+                }),
+            ],
+            current: WeaponSlot::Pickup,
+        };
+        let (payload, flags) = encode_inventory(&snapshot);
+        assert_eq!(decode_inventory(payload, flags), Some(snapshot));
+    }
+
+    #[test]
+    fn inventory_payload_saturates_its_narrow_fields() {
+        let snapshot = InventorySnapshot {
+            slots: [
+                None,
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Rifle,
+                    magazine: 99,
+                    reserve: 99_999,
+                }),
+                None,
+            ],
+            current: WeaponSlot::Carbine,
+        };
+        let (payload, flags) = encode_inventory(&snapshot);
+        let decoded = decode_inventory(payload, flags).expect("the payload decodes");
+        let rifle = decoded.slots[WeaponSlot::Carbine.index()].expect("rifle");
+        assert_eq!(rifle.magazine, INVENTORY_MAGAZINE_MAX);
+        assert_eq!(rifle.reserve, INVENTORY_RESERVE_MAX);
+    }
+
+    #[test]
+    fn legacy_and_corrupt_inventory_payloads_decode_to_none() {
+        // A save from before the inventory: no version bits, drift untouched.
+        assert_eq!(decode_inventory(0, 0), None);
+
+        let snapshot = InventorySnapshot {
+            slots: [
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Rifle,
+                    magazine: 12,
+                    reserve: 60,
+                }),
+                None,
+                None,
+            ],
+            current: WeaponSlot::Carbine,
+        };
+        let (payload, flags) = encode_inventory(&snapshot);
+        assert_eq!(decode_inventory(payload ^ 1, flags), None, "checksum");
+        let no_version = flags & !(INVENTORY_VERSION_MASK << INVENTORY_VERSION_SHIFT);
+        assert_eq!(decode_inventory(payload, no_version), None, "version");
+
+        // An unknown weapon code is rejected instead of mapping to a wrong gun.
+        let bad = payload | (3 << INVENTORY_SLOT_SHIFT);
+        let bad_flags = (INVENTORY_VERSION << INVENTORY_VERSION_SHIFT)
+            | (inventory_checksum(bad) << INVENTORY_CHECK_SHIFT);
+        assert_eq!(decode_inventory(bad, bad_flags), None);
+    }
+
+    #[test]
+    fn weapon_switch_keys_are_edge_triggered() {
+        assert_eq!(
+            weapon_switch_edges([false; 4], [false; 4]),
+            (None, false)
+        );
+        assert_eq!(
+            weapon_switch_edges([true, false, false, false], [false; 4]),
+            (Some(WeaponSlot::Pistol), false)
+        );
+        assert_eq!(
+            weapon_switch_edges([true, false, false, false], [true, false, false, false]),
+            (None, false),
+            "a held key must not re-trigger"
+        );
+        assert_eq!(
+            weapon_switch_edges([false, true, false, true], [false; 4]),
+            (Some(WeaponSlot::Carbine), true)
+        );
+        assert_eq!(
+            weapon_switch_edges([false, false, true, false], [false; 4]),
+            (Some(WeaponSlot::Pickup), false)
+        );
+    }
+
+    #[test]
     fn vehicle_yaw_round_trips_through_the_saved_quaternion() {
         for yaw in [-3.0f32, -1.2, 0.0, 0.5, 2.9] {
             let restored = quat_yaw(yaw_to_quat(yaw));
@@ -1938,8 +2212,8 @@ mod tests {
         let mut mission = Mission::new(&level);
         mission.cash = 4321;
         mission.player.health = 66.0;
-        mission.weapon.in_magazine = 12;
-        mission.weapon.reserve = 34;
+        mission.weapon_mut().in_magazine = 12;
+        mission.weapon_mut().reserve = 34;
         mission.cops_killed = 3;
         mission.wanted = 2;
         mission.vault_open = true;
@@ -1964,6 +2238,15 @@ mod tests {
         assert!(progress.in_vehicle);
         assert!(progress.vault_open);
         assert!(save.vehicle.is_some(), "the SUV position is always saved");
+
+        // The full inventory rides beside the legacy magazine/reserve pair.
+        let inventory =
+            decode_inventory(save.drift_score, save.flags).expect("the inventory is saved");
+        assert_eq!(inventory.current, WeaponSlot::Carbine);
+        let carbine = inventory.slots[WeaponSlot::Carbine.index()].expect("carbine");
+        assert_eq!(carbine.magazine, 12);
+        assert_eq!(carbine.reserve, 34);
+        assert!(inventory.slots[WeaponSlot::Pistol.index()].is_some());
     }
 
     #[test]
@@ -1975,10 +2258,16 @@ mod tests {
 
         assert_eq!(checkpoint.stage, Stage::ColdOpen);
         assert_eq!(checkpoint.cash, mission.cash);
-        assert_eq!(checkpoint.magazine, mission.weapon.in_magazine);
-        assert_eq!(checkpoint.reserve, mission.weapon.reserve);
+        assert_eq!(checkpoint.magazine, mission.weapon().in_magazine);
+        assert_eq!(checkpoint.reserve, mission.weapon().reserve);
         assert_eq!(checkpoint.collected, mission.cash_collected);
         assert!(!checkpoint.in_vehicle);
+        assert_eq!(
+            checkpoint.inventory,
+            decode_inventory(save.drift_score, save.flags),
+            "the decoded checkpoint carries the packed inventory"
+        );
+        assert!(checkpoint.inventory.is_some());
     }
 
     #[test]
@@ -1989,8 +2278,8 @@ mod tests {
         mission.cash = 777;
         mission.player.health = 55.0;
         mission.player.actor.health = 55.0;
-        mission.weapon.in_magazine = 7;
-        mission.weapon.reserve = 70;
+        mission.weapon_mut().in_magazine = 7;
+        mission.weapon_mut().reserve = 70;
         mission.in_vehicle = true;
 
         let save = save_from_mission(&mission, GameMode::Story, 2);
@@ -2003,11 +2292,61 @@ mod tests {
         assert!(fresh.in_vehicle);
         assert_eq!(fresh.cash, 777);
         assert!((fresh.player.health - 55.0).abs() < 1e-3);
-        assert_eq!(fresh.weapon.in_magazine, 7);
-        assert_eq!(fresh.weapon.reserve, 70);
+        assert_eq!(fresh.weapon_mut().in_magazine, 7);
+        assert_eq!(fresh.weapon_mut().reserve, 70);
         assert!(events
             .iter()
             .any(|event| matches!(event, MissionEvent::LevelDirty)));
+    }
+
+    #[test]
+    fn a_legacy_save_without_inventory_restores_the_rifle() {
+        // Exactly the shape an older build wrote: ammo in `flags`, no
+        // inventory version bits and an untouched drift score.
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        save.flags = SaveProgress {
+            magazine: 17,
+            reserve: 90,
+            ..SaveProgress::default()
+        }
+        .encode();
+        save.drift_score = 0;
+
+        let checkpoint = checkpoint_from_save(&save);
+        assert_eq!(checkpoint.inventory, None);
+
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.checkpoint = Some(checkpoint);
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(mission.weapon().kind, WeaponKind::Rifle);
+        assert_eq!(mission.weapon().in_magazine, 17);
+        assert_eq!(mission.weapon().reserve, 90);
+    }
+
+    #[test]
+    fn a_save_keeps_the_switched_inventory() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.inventory.give_weapon(WeaponKind::Shotgun);
+        {
+            let pistol = mission.inventory.slot_mut(WeaponSlot::Pistol).expect("pistol");
+            pistol.in_magazine = 4;
+            pistol.reserve = 55;
+        }
+        let mut camera = CameraRig::new();
+        assert!(mission.switch_weapon(WeaponSlot::Pickup, &mut camera).switched());
+
+        let save = save_from_mission(&mission, GameMode::Story, 1);
+        let mut fresh = Mission::new(&level);
+        fresh.checkpoint = Some(checkpoint_from_save(&save));
+        let _ = fresh.restart_from_checkpoint(&mut level);
+
+        assert_eq!(fresh.inventory.current_slot(), WeaponSlot::Pickup);
+        assert_eq!(fresh.weapon().kind, WeaponKind::Shotgun);
+        let pistol = fresh.inventory.slot(WeaponSlot::Pistol).expect("pistol");
+        assert_eq!(pistol.in_magazine, 4);
+        assert_eq!(pistol.reserve, 55);
     }
 
     #[test]
@@ -2071,8 +2410,8 @@ mod tests {
     fn hud_extras_are_fed_from_the_mission_weapon_and_hit_events() {
         let level = Level::procedural();
         let mut mission = Mission::new(&level);
-        mission.weapon.in_magazine = 12;
-        mission.weapon.reserve = 34;
+        mission.weapon_mut().in_magazine = 12;
+        mission.weapon_mut().reserve = 34;
         mission.wanted = 2;
 
         let mut extras = HudExtras {
@@ -2083,7 +2422,7 @@ mod tests {
 
         let gauge = extras.ammo.expect("the ammo gauge is fed");
         assert_eq!(gauge.magazine, 12);
-        assert_eq!(gauge.capacity, mission.weapon.spec().magazine);
+        assert_eq!(gauge.capacity, mission.weapon_mut().spec().magazine);
         assert_eq!(gauge.reserve, 34);
         assert!(!gauge.is_reloading());
         assert_eq!(extras.wanted_exact, Some(2.0));
@@ -2099,9 +2438,9 @@ mod tests {
         assert!(extras.ammo.is_some());
 
         // Reload progress reaches the gauge.
-        mission.weapon.in_magazine = 1;
-        mission.weapon.begin_reload();
-        assert!(mission.weapon.is_reloading());
+        mission.weapon_mut().in_magazine = 1;
+        mission.weapon_mut().begin_reload();
+        assert!(mission.weapon_mut().is_reloading());
         feed_hud_extras(&mut extras, &mission, FIXED_DT);
         let gauge = extras.ammo.unwrap();
         assert!(gauge.is_reloading());

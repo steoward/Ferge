@@ -8,9 +8,11 @@ use ferge_prologue::actors::{Cop, Player};
 use ferge_prologue::camera::CameraRig;
 use ferge_prologue::input::PlayerInput;
 use ferge_prologue::level::{ColliderTag, Level, VAULT_DOOR_Z};
-use ferge_prologue::mission::{Checkpoint, Mission, MissionEvent, Stage};
+use ferge_prologue::mission::{
+    Checkpoint, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
+};
 use ferge_prologue::smoke::{SmokeReport, SmokeRun};
-use ferge_prologue::weapons::{Weapon, WeaponKind};
+use ferge_prologue::weapons::{Inventory, WeaponKind, WeaponSlot};
 use ferge_prologue::FIXED_DT;
 use ow_math::Vec3;
 
@@ -456,6 +458,7 @@ fn checkpoint_round_trips_wanted_vault_and_weapon_state() {
         cash: 123_456,
         magazine: 17,
         reserve: 211,
+        inventory: None,
         vault_open: true,
         collected: [true, false, true],
         cops_killed: 4,
@@ -478,8 +481,8 @@ fn checkpoint_round_trips_wanted_vault_and_weapon_state() {
     assert_eq!(mission.vault_open, checkpoint.vault_open);
     assert_eq!(mission.cash, checkpoint.cash);
     assert_eq!(mission.cash_collected, checkpoint.collected);
-    assert_eq!(mission.weapon.in_magazine, checkpoint.magazine);
-    assert_eq!(mission.weapon.reserve, checkpoint.reserve);
+    assert_eq!(mission.weapon_mut().in_magazine, checkpoint.magazine);
+    assert_eq!(mission.weapon_mut().reserve, checkpoint.reserve);
     assert_eq!(mission.cops_killed, checkpoint.cops_killed);
     assert_eq!(mission.player.health, checkpoint.health);
     assert!((mission.car.pos() - checkpoint.car_pos).length() < 1e-4);
@@ -494,6 +497,61 @@ fn checkpoint_round_trips_wanted_vault_and_weapon_state() {
 }
 
 #[test]
+fn checkpoint_restores_a_switched_inventory() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    mission.checkpoint = Some(Checkpoint {
+        stage: Stage::StreetShootout,
+        pos: Vec3::new(0.0, 0.0, -10.0),
+        yaw: 1.25,
+        health: 63.0,
+        cash: 123_456,
+        magazine: 6,
+        reserve: 36,
+        inventory: Some(InventorySnapshot {
+            slots: [
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Pistol,
+                    magazine: 4,
+                    reserve: 55,
+                }),
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Rifle,
+                    magazine: 29,
+                    reserve: 180,
+                }),
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Shotgun,
+                    magazine: 6,
+                    reserve: 36,
+                }),
+            ],
+            current: WeaponSlot::Pickup,
+        }),
+        vault_open: true,
+        collected: [true, false, true],
+        cops_killed: 4,
+        in_vehicle: false,
+        car_pos: Vec3::new(1.0, 0.4, -40.0),
+        car_yaw: 0.5,
+        wanted: 4,
+    });
+
+    // Wreck the live inventory: the restart must rebuild every slot.
+    mission.inventory = Inventory::with_only(WeaponKind::Pistol);
+    let _ = mission.restart_from_checkpoint(&mut level);
+
+    assert_eq!(mission.inventory.current_slot(), WeaponSlot::Pickup);
+    assert_eq!(mission.weapon().kind, WeaponKind::Shotgun);
+    let pistol = mission.inventory.slot(WeaponSlot::Pistol).expect("pistol");
+    assert_eq!(pistol.in_magazine, 4);
+    assert_eq!(pistol.reserve, 55);
+    let rifle = mission.inventory.slot(WeaponSlot::Carbine).expect("rifle");
+    assert_eq!(rifle.in_magazine, 29);
+    assert_eq!(rifle.reserve, 180);
+}
+
+#[test]
 fn destroyed_getaway_truck_fails_with_an_explosion_and_restart_rebuilds_it() {
     let mut level = level();
     let mut mission = Mission::new(&level);
@@ -505,6 +563,7 @@ fn destroyed_getaway_truck_fails_with_an_explosion_and_restart_rebuilds_it() {
         cash: 179_000,
         magazine: 12,
         reserve: 180,
+        inventory: None,
         vault_open: true,
         collected: [true; 3],
         cops_killed: 6,
@@ -557,8 +616,8 @@ fn a_player_shot_hits_the_nearest_cop_once() {
 
     mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
 
-    assert_eq!(mission.weapon.shots_fired, 1, "one trigger frame must fire once");
-    assert_eq!(mission.weapon.shots_hit, 1, "the shot must land");
+    assert_eq!(mission.weapon_mut().shots_fired, 1, "one trigger frame must fire once");
+    assert_eq!(mission.weapon_mut().shots_hit, 1, "the shot must land");
     assert_eq!(mission.cops[1].actor.hits, 1, "the nearest cop takes exactly one hit");
     assert_eq!(mission.cops[0].actor.hits, 0, "the cop behind must stay untouched");
     let blood = events
@@ -629,8 +688,8 @@ fn checkpoint_restart_keeps_the_shootout_statistics() {
     );
     let checkpoint = h.mission.checkpoint.clone().expect("getaway checkpoint");
     assert_eq!(checkpoint.stage, Stage::Getaway);
-    let fired = h.mission.weapon.shots_fired;
-    let hit = h.mission.weapon.shots_hit;
+    let fired = h.mission.weapon_mut().shots_fired;
+    let hit = h.mission.weapon_mut().shots_hit;
     let accuracy = h.mission.accuracy();
     assert!(fired > 0, "the shootout before the getaway never fired");
     assert!(hit > 0, "the smoke navigator never landed a shot");
@@ -644,8 +703,8 @@ fn checkpoint_restart_keeps_the_shootout_statistics() {
 
     let _ = h.mission.restart_from_checkpoint(&mut h.level);
     assert_eq!(h.mission.stage, Stage::Getaway);
-    assert_eq!(h.mission.weapon.shots_fired, fired, "restart lost shots fired");
-    assert_eq!(h.mission.weapon.shots_hit, hit, "restart lost shots hit");
+    assert_eq!(h.mission.weapon_mut().shots_fired, fired, "restart lost shots fired");
+    assert_eq!(h.mission.weapon_mut().shots_hit, hit, "restart lost shots hit");
     assert!(
         (h.mission.accuracy() - accuracy).abs() < 1e-6,
         "accuracy {} instead of {accuracy}",
@@ -673,10 +732,10 @@ fn checkpoint_restart_returns_recoil_and_restores_the_aim() {
         shoot: true,
         ..PlayerInput::default()
     };
-    let fired = h.mission.weapon.shots_fired;
+    let fired = h.mission.weapon_mut().shots_fired;
     h.mission
         .update(FIXED_DT, &fire, &mut h.level, &mut h.camera, &mut events);
-    assert_eq!(h.mission.weapon.shots_fired, fired + 1, "the trigger frame must fire");
+    assert_eq!(h.mission.weapon_mut().shots_fired, fired + 1, "the trigger frame must fire");
     // The kick is angular velocity; the next tick turns it into an offset the
     // mission applies to the camera.
     h.mission
@@ -715,7 +774,7 @@ fn a_trigger_held_across_a_stage_transition_does_not_buffer_a_shot() {
     let mut level = Level::procedural();
     let mut mission = Mission::new(&level);
     mission.stage = Stage::CollectCash;
-    mission.weapon = Weapon::new(WeaponKind::Pistol); // semi-auto: the latch decides
+    mission.inventory = Inventory::with_only(WeaponKind::Pistol); // semi-auto: the latch decides
     let mut camera = CameraRig::new();
     let mut events = Vec::new();
     let held = PlayerInput {
@@ -725,25 +784,25 @@ fn a_trigger_held_across_a_stage_transition_does_not_buffer_a_shot() {
 
     // Held outside the shootout: the latch is re-based, nothing is buffered.
     mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
-    assert_eq!(mission.weapon.shots_fired, 0);
+    assert_eq!(mission.weapon_mut().shots_fired, 0);
 
     // Enter the shootout still holding: no shot without a fresh press.
     mission.stage = Stage::StreetShootout;
     mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
     assert_eq!(
-        mission.weapon.shots_fired, 0,
+        mission.weapon_mut().shots_fired, 0,
         "a trigger held through the transition must not fire on entry"
     );
 
     // Releasing drops the press made outside the shootout.
     mission.update(FIXED_DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
-    assert_eq!(mission.weapon.shots_fired, 0);
+    assert_eq!(mission.weapon_mut().shots_fired, 0);
 
     // A fresh press fires exactly once; holding does not refire a semi.
     mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
-    assert_eq!(mission.weapon.shots_fired, 1);
+    assert_eq!(mission.weapon_mut().shots_fired, 1);
     mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
-    assert_eq!(mission.weapon.shots_fired, 1, "holding refired a semi-auto");
+    assert_eq!(mission.weapon_mut().shots_fired, 1, "holding refired a semi-auto");
 }
 
 #[test]
@@ -814,17 +873,17 @@ fn weapon_events_are_drained_outside_the_shootout() {
     // Start a reload in the getaway: weapon.tick queues its events in every
     // stage, so they must be drained every frame instead of sitting in the
     // bounded queue until a restart replaces the weapon.
-    h.mission.weapon.in_magazine = 1;
-    h.mission.weapon.reserve = 90;
-    h.mission.weapon.begin_reload();
-    assert!(h.mission.weapon.is_reloading());
+    h.mission.weapon_mut().in_magazine = 1;
+    h.mission.weapon_mut().reserve = 90;
+    h.mission.weapon_mut().begin_reload();
+    assert!(h.mission.weapon_mut().is_reloading());
 
     for frame in 0..140 {
         h.step_immortal();
         assert!(
-            h.mission.weapon.events().is_empty(),
+            h.mission.weapon_mut().events().is_empty(),
             "queued weapon events survived frame {frame}"
         );
     }
-    assert!(!h.mission.weapon.is_reloading(), "the reload never finished");
+    assert!(!h.mission.weapon_mut().is_reloading(), "the reload never finished");
 }

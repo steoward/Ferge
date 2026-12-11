@@ -31,7 +31,10 @@ use crate::level::{
     VAULT_DOOR_Z,
 };
 use crate::vehicles::{Car, PursuitCar, Train};
-use crate::weapons::{hitscan, spread_dir, Rng, Weapon, WeaponEvent, WeaponKind};
+use crate::weapons::{
+    hitscan, spread_dir, Inventory, Rng, SwitchResult, Weapon, WeaponEvent, WeaponKind,
+    WeaponPickup, WeaponSlot,
+};
 
 // ---------------------------------------------------------------------------
 // Stages
@@ -119,6 +122,110 @@ pub enum MissionEvent {
 // Checkpoint
 // ---------------------------------------------------------------------------
 
+/// Restore state of one carried weapon.
+///
+/// This is a plain value snapshot (not a live [`Weapon`]) so a [`Checkpoint`]
+/// stays `Clone + PartialEq` and can be rebuilt from a save file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponSnapshot {
+    pub kind: WeaponKind,
+    pub magazine: u32,
+    pub reserve: u32,
+}
+
+/// Restore state of the whole [`Inventory`]: which slots carried a weapon,
+/// what each held and which slot was equipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InventorySnapshot {
+    pub slots: [Option<WeaponSnapshot>; WeaponSlot::COUNT],
+    pub current: WeaponSlot,
+}
+
+impl Default for InventorySnapshot {
+    fn default() -> Self {
+        Self {
+            slots: [None; WeaponSlot::COUNT],
+            current: WeaponSlot::Pistol,
+        }
+    }
+}
+
+impl InventorySnapshot {
+    /// Captures the live inventory.
+    pub fn capture(inventory: &Inventory) -> Self {
+        let mut slots = [None; WeaponSlot::COUNT];
+        for slot in WeaponSlot::ALL {
+            slots[slot.index()] = inventory.slot(slot).map(|weapon| WeaponSnapshot {
+                kind: weapon.kind,
+                magazine: weapon.in_magazine,
+                reserve: weapon.reserve,
+            });
+        }
+        Self {
+            slots,
+            current: inventory.current_slot(),
+        }
+    }
+
+    /// Rebuilds an inventory from the snapshot.
+    ///
+    /// The inventory library has no constructor from raw slots, so the
+    /// weapons are re-added through its public API in slot order (each kind
+    /// once, in its home slot) and the saved slot is equipped afterwards.
+    /// Hostile snapshots cannot panic: unknown duplicates are dropped, an
+    /// empty snapshot falls back to a Rifle, magazines are clamped to the
+    /// weapon's capacity and an empty equipped slot falls back to the first
+    /// carried weapon.
+    pub fn restore(self) -> Inventory {
+        let mut kinds: Vec<WeaponKind> = Vec::new();
+        for slot in WeaponSlot::ALL {
+            let Some(snapshot) = self.slots[slot.index()] else {
+                continue;
+            };
+            if !kinds.contains(&snapshot.kind) {
+                kinds.push(snapshot.kind);
+            }
+        }
+
+        let mut inventory = match kinds.first() {
+            Some(first) => Inventory::with_only(*first),
+            None => Inventory::with_only(WeaponKind::Rifle),
+        };
+        for kind in kinds.iter().skip(1) {
+            inventory.give_weapon(*kind);
+        }
+
+        for slot in WeaponSlot::ALL {
+            let Some(snapshot) = self.slots[slot.index()] else {
+                continue;
+            };
+            let Some(target) = inventory.slot_of_kind(snapshot.kind) else {
+                continue;
+            };
+            let Some(weapon) = inventory.slot_mut(target) else {
+                continue;
+            };
+            weapon.in_magazine = snapshot.magazine.min(weapon.spec().magazine);
+            weapon.reserve = snapshot.reserve;
+        }
+
+        let wanted = self
+            .slots
+            .get(self.current.index())
+            .and_then(|slot| slot.map(|snapshot| snapshot.kind))
+            .filter(|kind| inventory.has_kind(*kind))
+            .or_else(|| kinds.first().copied())
+            .unwrap_or(WeaponKind::Rifle);
+        if let Some(target) = inventory.slot_of_kind(wanted) {
+            if target != inventory.current_slot() && inventory.switch_to(target).switched() {
+                // Clear the switch lockout the restore itself caused.
+                inventory.tick(Inventory::SWITCH_COOLDOWN);
+            }
+        }
+        inventory
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
     pub stage: Stage,
@@ -126,8 +233,16 @@ pub struct Checkpoint {
     pub yaw: f32,
     pub health: f32,
     pub cash: u32,
+    /// Ammo of the equipped weapon at save time. Kept (and written by the save
+    /// layer) for checkpoints and saves made before the inventory existed.
     pub magazine: u32,
     pub reserve: u32,
+    /// Full inventory at save time.
+    ///
+    /// `None` in a checkpoint built by an older build or decoded from an old
+    /// save file: the mission then restores one Rifle with
+    /// [`Self::magazine`]/[`Self::reserve`], exactly what older builds did.
+    pub inventory: Option<InventorySnapshot>,
     pub vault_open: bool,
     pub collected: [bool; 3],
     pub cops_killed: u32,
@@ -154,17 +269,11 @@ pub struct Mission {
     pub brad: Companion,
     pub hostages: Vec<Hostage>,
     pub cops: Vec<Cop>,
-    /// The player's single weapon.
-    ///
-    /// The weapon-inventory library ([`crate::weapons::Inventory`]) is not
-    /// wired in here: [`Checkpoint`] is a public struct whose literals are
-    /// built by the save layer (`app::checkpoint_from_save`) and by external
-    /// integration tests, so carrying per-slot kind/magazine/reserve and the
-    /// current slot would change the public checkpoint/save format. Until its
-    /// owners extend that format, the mission keeps one weapon and restarts it
-    /// from [`Checkpoint::magazine`]/[`Checkpoint::reserve`] (plus the private
-    /// shot-statistics companion fields).
-    pub weapon: Weapon,
+    /// The player's carried weapons. The equipped slot owns firing, trigger
+    /// input and the HUD; [`Inventory::tick`] advances the holstered ones.
+    pub inventory: Inventory,
+    /// Weapon pickups lying in the world, ticked and collected every frame.
+    pub pickups: Vec<WeaponPickup>,
 
     pub cash: u32,
     pub cash_collected: [bool; 3],
@@ -287,7 +396,8 @@ impl Mission {
             brad,
             hostages: actors::spawn_hostages(),
             cops: Vec::new(),
-            weapon: Weapon::new(WeaponKind::Rifle),
+            inventory: Self::starting_inventory(),
+            pickups: Vec::new(),
             cash: 0,
             cash_collected: [false; 3],
             cops_killed: 0,
@@ -341,6 +451,24 @@ impl Mission {
         }
     }
 
+    /// Inventory the mission starts with: the Rifle equipped (the mission's
+    /// long-standing primary) and the sidearm carried in its own slot.
+    fn starting_inventory() -> Inventory {
+        let mut inventory = Inventory::with_only(WeaponKind::Rifle);
+        inventory.give_weapon(WeaponKind::Pistol);
+        inventory
+    }
+
+    /// The equipped weapon.
+    pub fn weapon(&self) -> &Weapon {
+        self.inventory.current()
+    }
+
+    /// The equipped weapon, mutably.
+    pub fn weapon_mut(&mut self) -> &mut Weapon {
+        self.inventory.current_mut()
+    }
+
     pub fn is_finished(&self) -> bool {
         matches!(self.stage, Stage::Passed)
     }
@@ -350,7 +478,7 @@ impl Mission {
     }
 
     pub fn accuracy(&self) -> f32 {
-        self.weapon.accuracy()
+        self.weapon().accuracy()
     }
 
     // -- Stage plumbing ----------------------------------------------------
@@ -417,6 +545,15 @@ impl Mission {
                 }
                 self.trevor.fighting = true;
                 self.brad.fighting = true;
+                // A shotgun waits by the getaway truck: reaching it after the
+                // fight is the natural moment to pick it up, and it cannot
+                // change the balance of the shootout itself.
+                if !self.pickups.iter().any(|p| p.kind == WeaponKind::Shotgun) {
+                    self.pickups.push(WeaponPickup::new(
+                        WeaponKind::Shotgun,
+                        SUV_SPAWN + Vec3::new(2.0, 0.0, 0.0),
+                    ));
+                }
             }
             Stage::Getaway => {
                 self.save_checkpoint(Stage::Getaway);
@@ -466,8 +603,9 @@ impl Mission {
             yaw: self.player.actor.yaw,
             health: self.player.health.max(45.0),
             cash: self.cash,
-            magazine: self.weapon.in_magazine,
-            reserve: self.weapon.reserve,
+            magazine: self.weapon().in_magazine,
+            reserve: self.weapon().reserve,
+            inventory: Some(InventorySnapshot::capture(&self.inventory)),
             vault_open: self.vault_open,
             collected: self.cash_collected,
             cops_killed: self.cops_killed,
@@ -476,9 +614,9 @@ impl Mission {
             car_yaw: self.car.yaw,
             wanted: self.wanted,
         };
-        self.checkpoint_shots = (self.weapon.shots_fired, self.weapon.shots_hit);
-        self.checkpoint_reload = if self.weapon.is_reloading() {
-            self.weapon.reload_progress()
+        self.checkpoint_shots = (self.weapon().shots_fired, self.weapon().shots_hit);
+        self.checkpoint_reload = if self.weapon().is_reloading() {
+            self.weapon().reload_progress()
         } else {
             0.0
         };
@@ -497,6 +635,7 @@ impl Mission {
             cash: 0,
             magazine: 30,
             reserve: 240,
+            inventory: None,
             vault_open: false,
             collected: [false; 3],
             cops_killed: 0,
@@ -512,9 +651,20 @@ impl Mission {
         self.cash = cp.cash;
         self.cash_collected = cp.collected;
         self.cops_killed = cp.cops_killed;
-        self.weapon = Weapon::new(WeaponKind::Rifle);
-        self.weapon.in_magazine = cp.magazine;
-        self.weapon.reserve = cp.reserve;
+        // A checkpoint that carries an inventory restores every slot, its
+        // ammo and the equipped one. One without (an old save, or a literal
+        // built by an external caller) restores the single Rifle older builds
+        // always used, with the legacy ammo pair.
+        self.inventory = match cp.inventory {
+            Some(snapshot) => snapshot.restore(),
+            None => {
+                let mut inventory = Inventory::with_only(WeaponKind::Rifle);
+                let weapon = inventory.current_mut();
+                weapon.in_magazine = cp.magazine;
+                weapon.reserve = cp.reserve;
+                inventory
+            }
+        };
         // The shootout statistics belong to the checkpoint too: dying in the
         // getaway must not wipe the accuracy of the shootout that preceded it.
         // A checkpoint the mission did not save itself (loaded from a save
@@ -524,15 +674,19 @@ impl Mission {
             self.checkpoint_shots = (0, 0);
             self.checkpoint_reload = 0.0;
         }
-        (self.weapon.shots_fired, self.weapon.shots_hit) = self.checkpoint_shots;
+        let (shots_fired, shots_hit) = self.checkpoint_shots;
+        let weapon = self.weapon_mut();
+        weapon.shots_fired = shots_fired;
+        weapon.shots_hit = shots_hit;
         // A reload that was running when the checkpoint was saved resumes where
         // it left off: the progress is private to the weapon, so replay it
         // through the public reload API instead of restoring the timer.
         let reload = self.checkpoint_reload;
         if reload > 0.0 {
-            self.weapon.begin_reload();
-            if self.weapon.is_reloading() {
-                self.weapon.tick(self.weapon.spec().reload_time * reload);
+            self.weapon_mut().begin_reload();
+            if self.weapon().is_reloading() {
+                let elapsed = self.weapon().spec().reload_time * reload;
+                self.weapon_mut().tick(elapsed);
             }
         }
         // The camera still carries the recoil applied before the restart and
@@ -547,6 +701,7 @@ impl Mission {
         self.pursuits.clear();
         self.police_cars.clear();
         self.cops.clear();
+        self.pickups.clear();
         self.hostages = actors::spawn_hostages();
         self.trevor.fighting = false;
         self.brad.fighting = false;
@@ -645,12 +800,12 @@ impl Mission {
         // Camera look is always live (cutscenes ignore it internally).
         camera.apply_look(input.look_yaw, input.look_pitch);
 
-        self.weapon.tick(dt);
+        self.inventory.tick(dt);
         // Outside the shootout nothing feeds the trigger latch, so re-base it
         // on the held state: a press made elsewhere (or a trigger held through
         // a stage transition) must not fire when the shootout starts.
         if self.stage != Stage::StreetShootout {
-            self.weapon.sync_trigger(input.shoot);
+            self.inventory.current_mut().sync_trigger(input.shoot);
         }
         self.player.tick(dt);
         for h in &mut self.hostages {
@@ -670,6 +825,8 @@ impl Mission {
             Stage::TrainCrossing => self.update_train_crossing(dt, input, level, camera, events),
             Stage::Passed | Stage::Failed => {}
         }
+
+        self.update_pickups(dt, camera);
 
         // Weapon events are queued by `tick` in every stage (reload start and
         // finish, dry fire), so drain them once per frame: the bounded queue
@@ -908,7 +1065,7 @@ impl Mission {
             "GET BACK FROM THE DOOR".into()
         });
 
-        let fired = input.shoot && self.weapon.can_fire();
+        let fired = input.shoot && self.inventory.current().can_fire();
         if clear && (input.enter_exit || fired) {
             open_vault(level);
             events.push(MissionEvent::LevelDirty);
@@ -983,7 +1140,7 @@ impl Mission {
         // semi-auto and enforces the fire rate and reload gates itself.
         self.try_player_shot(input.aim, input.shoot, level, camera, events);
         if input.reload {
-            self.weapon.begin_reload();
+            self.inventory.current_mut().begin_reload();
         }
 
         let suv_near = level
@@ -1119,8 +1276,8 @@ impl Mission {
         // mime a shot with no ammo, sound or FX.
         if self.stage == Stage::StreetShootout
             && input.shoot
-            && self.weapon.can_fire()
-            && !self.weapon.is_reloading()
+            && self.inventory.current().can_fire()
+            && !self.inventory.current().is_reloading()
         {
             self.player.actor.state = ActorState::Shoot;
         }
@@ -1378,12 +1535,12 @@ impl Mission {
         // Defense in depth, independent of the caller's stage: a dead player,
         // or one the vehicle camera owns, cannot fire.
         if !self.player.alive || self.in_vehicle {
-            self.weapon.sync_trigger(trigger);
+            self.inventory.current_mut().sync_trigger(trigger);
             return;
         }
         let origin = self.player.eye();
         let forward = camera.aim_dir();
-        let spread = self.weapon.try_fire(aiming, trigger);
+        let spread = self.inventory.current_mut().try_fire(aiming, trigger);
         let dir = match spread {
             Some(spread) => spread_dir(forward, spread, &mut self.rng),
             None => forward,
@@ -1395,7 +1552,7 @@ impl Mission {
             return;
         }
 
-        let spec = self.weapon.spec();
+        let spec = self.inventory.current().spec();
         let targets: Vec<(Vec3, f32, f32, bool)> = self
             .cops
             .iter()
@@ -1405,7 +1562,7 @@ impl Mission {
         if let Some(hit) = hitscan(level, origin, dir, &spec, &targets) {
             if let Some(idx) = hit.actor {
                 let killed = self.cops[idx].damage(hit.damage);
-                self.weapon.shots_hit += 1;
+                self.inventory.current_mut().shots_hit += 1;
                 if killed {
                     self.cops_killed += 1;
                     events.push(MissionEvent::Sound(Sound::Impact));
@@ -1419,7 +1576,7 @@ impl Mission {
 
     /// Moves every queued [`WeaponEvent`] into the mission's FX event stream.
     fn drain_weapon_events(&mut self, origin: Vec3, dir: Vec3, events: &mut Vec<MissionEvent>) {
-        for event in self.weapon.take_events() {
+        for event in self.inventory.take_events() {
             self.push_weapon_event(event, origin, dir, events);
         }
     }
@@ -1451,13 +1608,23 @@ impl Mission {
                     events.push(MissionEvent::Shake(0.08));
                 }
             }
+            // A collected pickup is felt: a click, a short confirmation line
+            // and the auto-equip the pickup path already performed.
+            WeaponEvent::Pickup { kind, ammo, .. } => {
+                events.push(MissionEvent::Sound(Sound::Impact));
+                let name = kind.spec().name;
+                if ammo == 0 {
+                    self.say(&format!("PICKED UP {name}"), 2.0);
+                } else {
+                    self.say(&format!("{name} +{ammo} AMMO"), 2.0);
+                }
+            }
             // No dedicated FX/audio for these yet; draining them keeps the
             // weapon's bounded event queue from going stale.
             WeaponEvent::DryFire
             | WeaponEvent::ReloadStarted
             | WeaponEvent::ReloadFinished
-            | WeaponEvent::ReloadCancelled
-            | WeaponEvent::Pickup { .. } => {}
+            | WeaponEvent::ReloadCancelled => {}
         }
     }
 
@@ -1469,7 +1636,7 @@ impl Mission {
     /// pitch the camera actually accepted is booked, so the clamp cannot turn
     /// the discarded excess into permanent drift.
     fn apply_recoil(&mut self, camera: &mut CameraRig) {
-        let (pitch, yaw) = self.weapon.recoil_offset();
+        let (pitch, yaw) = self.inventory.current().recoil_offset();
         // Vehicles and cutscenes own the camera: never move it, but keep
         // tracking the spring so returning to the aim camera cannot replay a
         // stale delta. The punch already booked in `camera_recoil` stays in
@@ -1519,6 +1686,84 @@ impl Mission {
         camera.pitch = (camera.pitch - self.camera_recoil.0).clamp(-1.15, 0.85);
         camera.yaw = yaw;
         self.camera_recoil = (0.0, 0.0);
+    }
+
+    /// Equips `slot`, cancelling a reload on the outgoing weapon.
+    ///
+    /// Returns the inventory result; on success the recoil punch already in
+    /// the camera is given back and the tracking re-based on the new weapon.
+    pub fn switch_weapon(&mut self, slot: WeaponSlot, camera: &mut CameraRig) -> SwitchResult {
+        let result = self.inventory.switch_to_cancelling_reload(slot);
+        if result.switched() {
+            self.rebase_recoil_after_switch(camera);
+        }
+        result
+    }
+
+    /// Cycles to the next (`forward`) or previous carried weapon.
+    pub fn cycle_weapon(&mut self, forward: bool, camera: &mut CameraRig) -> SwitchResult {
+        let result = if forward {
+            self.inventory.next_weapon()
+        } else {
+            self.inventory.previous_weapon()
+        };
+        if result.switched() {
+            self.rebase_recoil_after_switch(camera);
+        }
+        result
+    }
+
+    /// Re-bases recoil tracking after the equipped weapon changed.
+    ///
+    /// The punch the camera absorbed belongs to the outgoing weapon's spring:
+    /// it is given back before the incoming weapon's residual offset becomes
+    /// the tracked baseline, so switching neither strands the old punch on the
+    /// aim nor replays the new spring's history.
+    fn rebase_recoil_after_switch(&mut self, camera: &mut CameraRig) {
+        camera.pitch = (camera.pitch - self.camera_recoil.0).clamp(-1.15, 0.85);
+        camera.yaw -= self.camera_recoil.1;
+        self.camera_recoil = (0.0, 0.0);
+        let (pitch, yaw) = self.inventory.current().recoil_offset();
+        self.applied_recoil = (pitch, yaw);
+        self.recoil_gated = false;
+    }
+
+    /// Ticks the world pickups and collects the ones the player stands on.
+    ///
+    /// Only an alive player on foot can collect. A newly granted weapon is
+    /// equipped immediately (cancelling a reload), so a pickup is felt
+    /// without a separate menu; the granted event itself is drained into FX
+    /// by the normal weapon-event pass later in the frame.
+    fn update_pickups(&mut self, dt: f32, camera: &mut CameraRig) {
+        if self.pickups.is_empty() {
+            return;
+        }
+        let player = self.player.position();
+        let can_collect = self.player.alive && !self.in_vehicle;
+        let mut granted: Vec<WeaponEvent> = Vec::new();
+        for pickup in &mut self.pickups {
+            pickup.tick(dt);
+            if can_collect {
+                if let Some(event) = pickup.try_collect(&mut self.inventory, player) {
+                    granted.push(event);
+                }
+            }
+        }
+        for event in granted {
+            let WeaponEvent::Pickup { slot, .. } = event else {
+                continue;
+            };
+            let mut result = self.inventory.switch_to_cancelling_reload(slot);
+            if matches!(result, SwitchResult::CoolingDown { .. }) {
+                // A pickup must not silently stay holstered because a switch
+                // happened a moment before: clear the short lockout.
+                self.inventory.tick(Inventory::SWITCH_COOLDOWN);
+                result = self.inventory.switch_to_cancelling_reload(slot);
+            }
+            if result.switched() {
+                self.rebase_recoil_after_switch(camera);
+            }
+        }
     }
 
     // -- Spawning ----------------------------------------------------------
@@ -1578,7 +1823,7 @@ impl Mission {
     }
 
     pub fn hud_weapon(&self) -> &'static str {
-        self.weapon.spec().name
+        self.inventory.current().spec().name
     }
 
     pub fn cops_remaining(&self) -> u32 {
@@ -2109,8 +2354,8 @@ mod tests {
 
         mission.try_player_shot(false, true, &level, &camera, &mut events);
 
-        assert_eq!(mission.weapon.shots_fired, 1);
-        assert_eq!(mission.weapon.shots_hit, 1);
+        assert_eq!(mission.weapon_mut().shots_fired, 1);
+        assert_eq!(mission.weapon_mut().shots_hit, 1);
         assert!(
             mission.cops[1].actor.health < 100.0,
             "the nearest cop must take the hit"
@@ -2143,7 +2388,7 @@ mod tests {
             mission.cops[0].actor.health, 100.0,
             "the wall must stop the bullet"
         );
-        assert_eq!(mission.weapon.shots_hit, 0);
+        assert_eq!(mission.weapon_mut().shots_hit, 0);
         assert!(events
             .iter()
             .any(|e| matches!(e, MissionEvent::Impact(..))));
@@ -2159,25 +2404,27 @@ mod tests {
         let mut events = Vec::new();
 
         // Spend one round so the reload actually starts.
-        mission.weapon.in_magazine = mission.weapon.spec().magazine - 1;
-        mission.weapon.begin_reload();
-        assert!(mission.weapon.is_reloading());
+        let magazine = mission.weapon().spec().magazine;
+        mission.weapon_mut().in_magazine = magazine - 1;
+        mission.weapon_mut().begin_reload();
+        assert!(mission.weapon_mut().is_reloading());
 
         mission.try_player_shot(false, true, &level, &camera, &mut events);
-        assert_eq!(mission.weapon.shots_fired, 0, "no shot while reloading");
+        assert_eq!(mission.weapon_mut().shots_fired, 0, "no shot while reloading");
         assert_eq!(mission.cops[0].actor.health, 100.0);
         assert!(!events
             .iter()
             .any(|e| matches!(e, MissionEvent::MuzzleFlash(..))));
 
         // Once the reload completes the weapon fires again.
-        let reload = mission.weapon.spec().reload_time;
-        mission.weapon.tick(reload + 0.01);
-        assert!(!mission.weapon.is_reloading());
+        let reload = mission.weapon_mut().spec().reload_time;
+        mission.weapon_mut().tick(reload + 0.01);
+        assert!(!mission.weapon_mut().is_reloading());
         mission.try_player_shot(false, false, &level, &camera, &mut events);
-        mission.weapon.tick(mission.weapon.fire_interval() + 0.01);
+        let interval = mission.weapon().fire_interval();
+        mission.weapon_mut().tick(interval + 0.01);
         mission.try_player_shot(false, true, &level, &camera, &mut events);
-        assert_eq!(mission.weapon.shots_fired, 1);
+        assert_eq!(mission.weapon_mut().shots_fired, 1);
     }
 
     #[test]
@@ -2232,7 +2479,7 @@ mod tests {
         mission.try_player_shot(false, true, &level, &camera, &mut events);
         for _ in 0..4 {
             mission.apply_recoil(&mut camera);
-            mission.weapon.tick(DT);
+            mission.weapon_mut().tick(DT);
         }
         assert!(
             camera.pitch > start_pitch + 1e-4,
@@ -2273,7 +2520,7 @@ mod tests {
 
         mission.try_player_shot(false, true, &level, &camera, &mut events);
         for _ in 0..240 {
-            mission.weapon.tick(DT);
+            mission.weapon_mut().tick(DT);
             mission.apply_recoil(&mut camera);
         }
         assert!(
@@ -2288,8 +2535,8 @@ mod tests {
         let mut level = test_level(Vec::new());
         let mut mission = shooting_mission(&level);
         mission.stage = Stage::Getaway;
-        mission.weapon.shots_fired = 12;
-        mission.weapon.shots_hit = 9;
+        mission.weapon_mut().shots_fired = 12;
+        mission.weapon_mut().shots_hit = 9;
         mission.save_checkpoint(Stage::Getaway);
         assert!((mission.accuracy() - 0.75).abs() < 1e-6);
 
@@ -2299,8 +2546,8 @@ mod tests {
         let _ = mission.restart_from_checkpoint(&mut level);
 
         assert_eq!(mission.stage, Stage::Getaway);
-        assert_eq!(mission.weapon.shots_fired, 12, "accuracy must survive a restart");
-        assert_eq!(mission.weapon.shots_hit, 9);
+        assert_eq!(mission.weapon_mut().shots_fired, 12, "accuracy must survive a restart");
+        assert_eq!(mission.weapon_mut().shots_hit, 9);
         assert!((mission.accuracy() - 0.75).abs() < 1e-6);
     }
 
@@ -2309,11 +2556,12 @@ mod tests {
         let mut level = test_level(Vec::new());
         let mut mission = shooting_mission(&level);
         mission.stage = Stage::Getaway;
-        mission.weapon.in_magazine = 0;
-        mission.weapon.begin_reload();
-        mission.weapon.tick(mission.weapon.spec().reload_time * 0.5);
-        assert!(mission.weapon.is_reloading());
-        let progress = mission.weapon.reload_progress();
+        mission.weapon_mut().in_magazine = 0;
+        mission.weapon_mut().begin_reload();
+        let reload = mission.weapon().spec().reload_time;
+        mission.weapon_mut().tick(reload * 0.5);
+        assert!(mission.weapon_mut().is_reloading());
+        let progress = mission.weapon_mut().reload_progress();
         assert!(progress > 0.4 && progress < 0.6, "progress {progress}");
         mission.save_checkpoint(Stage::Getaway);
 
@@ -2323,20 +2571,22 @@ mod tests {
         let _ = mission.restart_from_checkpoint(&mut level);
 
         assert!(
-            mission.weapon.is_reloading(),
+            mission.weapon_mut().is_reloading(),
             "the checkpoint's reload must resume, not vanish"
         );
         assert!(
-            (mission.weapon.reload_progress() - progress).abs() < 1e-3,
+            (mission.weapon_mut().reload_progress() - progress).abs() < 1e-3,
             "progress {} vs {}",
-            mission.weapon.reload_progress(),
+            mission.weapon_mut().reload_progress(),
             progress
         );
 
         // Finishing it refills the magazine from the reserve.
-        mission.weapon.tick(mission.weapon.spec().reload_time);
-        assert!(!mission.weapon.is_reloading());
-        assert_eq!(mission.weapon.in_magazine, mission.weapon.spec().magazine);
+        let reload = mission.weapon().spec().reload_time;
+        mission.weapon_mut().tick(reload);
+        assert!(!mission.weapon_mut().is_reloading());
+        let capacity = mission.weapon().spec().magazine;
+        assert_eq!(mission.weapon_mut().in_magazine, capacity);
     }
 
     #[test]
@@ -2344,8 +2594,8 @@ mod tests {
         let mut level = test_level(Vec::new());
         let mut mission = shooting_mission(&level);
         mission.stage = Stage::Getaway;
-        mission.weapon.shots_fired = 12;
-        mission.weapon.shots_hit = 9;
+        mission.weapon_mut().shots_fired = 12;
+        mission.weapon_mut().shots_hit = 9;
         mission.save_checkpoint(Stage::Getaway);
 
         // Quick-loading replaces the checkpoint from outside
@@ -2359,6 +2609,7 @@ mod tests {
             cash: 1_000,
             magazine: 7,
             reserve: 30,
+            inventory: None,
             vault_open: true,
             collected: [true; 3],
             cops_killed: 2,
@@ -2370,22 +2621,22 @@ mod tests {
         let _ = mission.restart_from_checkpoint(&mut level);
 
         assert_eq!(
-            mission.weapon.shots_fired, 0,
+            mission.weapon_mut().shots_fired, 0,
             "a loaded mission must not inherit the previous mission's shots"
         );
-        assert_eq!(mission.weapon.shots_hit, 0);
+        assert_eq!(mission.weapon_mut().shots_hit, 0);
         assert_eq!(mission.accuracy(), 0.0);
 
         // The stale stats must not return through the checkpoint the restart
         // re-captured.
-        mission.weapon.shots_fired = 5;
-        mission.weapon.shots_hit = 5;
+        mission.weapon_mut().shots_fired = 5;
+        mission.weapon_mut().shots_hit = 5;
         let mut events = Vec::new();
         mission.player.alive = false;
         mission.check_death(&mut events);
         let _ = mission.restart_from_checkpoint(&mut level);
         assert_eq!(
-            mission.weapon.shots_fired, 0,
+            mission.weapon_mut().shots_fired, 0,
             "the inherited stats were re-captured permanently"
         );
     }
@@ -2402,7 +2653,7 @@ mod tests {
         mission.try_player_shot(false, true, &level, &camera, &mut events);
         for _ in 0..4 {
             mission.apply_recoil(&mut camera);
-            mission.weapon.tick(DT);
+            mission.weapon_mut().tick(DT);
         }
         let punched = camera.pitch;
         assert!(punched > baseline + 1e-4, "the shot must punch the aim");
@@ -2410,11 +2661,11 @@ mod tests {
         // Driving owns the camera while the spring fully recovers.
         mission.in_vehicle = true;
         for _ in 0..240 {
-            mission.weapon.tick(DT);
+            mission.weapon_mut().tick(DT);
             mission.apply_recoil(&mut camera);
         }
         assert_eq!(camera.pitch, punched, "a vehicle must not move the aim");
-        assert!(mission.weapon.recoil_settled(), "the spring should have recovered");
+        assert!(mission.weapon_mut().recoil_settled(), "the spring should have recovered");
 
         // Back on foot, the punch that recovered meanwhile is given back.
         mission.in_vehicle = false;
@@ -2437,7 +2688,7 @@ mod tests {
     fn held_trigger_outside_the_shootout_does_not_fire_on_entry() {
         let mut level = test_level(Vec::new());
         let mut mission = shooting_mission(&level);
-        mission.weapon = Weapon::new(WeaponKind::Pistol); // semi: latch matters
+        mission.inventory = Inventory::with_only(WeaponKind::Pistol); // semi: latch matters
         mission.stage = Stage::CollectCash;
         let mut camera = test_camera();
         let mut events = Vec::new();
@@ -2452,7 +2703,7 @@ mod tests {
         mission.stage = Stage::StreetShootout;
         mission.update(DT, &held, &mut level, &mut camera, &mut events);
         assert_eq!(
-            mission.weapon.shots_fired, 0,
+            mission.weapon_mut().shots_fired, 0,
             "a held trigger must not fire without a fresh press"
         );
     }
@@ -2499,13 +2750,13 @@ mod tests {
 
         mission.player.alive = false;
         mission.try_player_shot(false, true, &level, &camera, &mut events);
-        assert_eq!(mission.weapon.shots_fired, 0, "a dead player cannot shoot");
+        assert_eq!(mission.weapon_mut().shots_fired, 0, "a dead player cannot shoot");
 
         mission.player.alive = true;
         mission.in_vehicle = true;
         mission.try_player_shot(false, true, &level, &camera, &mut events);
         assert_eq!(
-            mission.weapon.shots_fired, 0,
+            mission.weapon_mut().shots_fired, 0,
             "the vehicle camera owns the aim: no shot"
         );
     }
@@ -2516,9 +2767,9 @@ mod tests {
         let mut mission = shooting_mission(&level);
         mission.stage = Stage::Getaway;
         mission.in_vehicle = true;
-        mission.weapon.in_magazine = 1;
-        mission.weapon.begin_reload();
-        let _ = mission.weapon.take_events();
+        mission.weapon_mut().in_magazine = 1;
+        mission.weapon_mut().begin_reload();
+        let _ = mission.weapon_mut().take_events();
 
         let mut camera = test_camera();
         let mut events = Vec::new();
@@ -2526,11 +2777,11 @@ mod tests {
         for frame in 0..140 {
             mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
             assert!(
-                mission.weapon.events().is_empty(),
+                mission.weapon_mut().events().is_empty(),
                 "queued weapon events must be drained every frame (frame {frame})"
             );
         }
-        assert!(!mission.weapon.is_reloading());
+        assert!(!mission.weapon_mut().is_reloading());
     }
 
     #[test]
@@ -2546,8 +2797,9 @@ mod tests {
         // deviation from the camera axis if the flash uses it instead.
         for _ in 0..10 {
             mission.cops = vec![test_cop(3.0)];
-            mission.weapon.bloom = 1.0;
-            mission.weapon.tick(mission.weapon.fire_interval());
+            mission.weapon_mut().bloom = 1.0;
+            let interval = mission.weapon().fire_interval();
+            mission.weapon_mut().tick(interval);
             events.clear();
             mission.try_player_shot(false, true, &level, &camera, &mut events);
 
@@ -2731,6 +2983,200 @@ mod tests {
         assert!(
             !mission.car.headlights_on,
             "the fail screen kept the night chase's headlights"
+        );
+    }
+
+    // -- Inventory wiring (qa-inventory F9) --------------------------------
+
+    #[test]
+    fn switching_weapons_gives_back_the_outgoing_recoil() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        let baseline = camera.pitch;
+        let mut events = Vec::new();
+
+        // Fire the carbine and let its spring punch reach the camera.
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        for _ in 0..4 {
+            mission.apply_recoil(&mut camera);
+            mission.weapon_mut().tick(DT);
+        }
+        assert!(camera.pitch > baseline + 1e-4, "the shot must punch the aim");
+
+        // Switching gives the punch back and tracks the pistol's spring.
+        let result = mission.switch_weapon(WeaponSlot::Pistol, &mut camera);
+        assert!(result.switched());
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Pistol);
+        assert_eq!(mission.weapon().kind, WeaponKind::Pistol);
+        assert!(
+            (camera.pitch - baseline).abs() < 1e-4,
+            "the outgoing recoil was left on the aim: {} vs {baseline}",
+            camera.pitch
+        );
+
+        // The next frame must not replay the carbine's recovery.
+        mission.apply_recoil(&mut camera);
+        assert!((camera.pitch - baseline).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cycling_walks_the_carried_slots_and_skips_empty_ones() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Carbine);
+        mission.inventory.tick(Inventory::SWITCH_COOLDOWN);
+        assert!(mission.cycle_weapon(true, &mut camera).switched());
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Pistol);
+
+        // The pickup slot is empty: the cycle wraps back to the carbine.
+        mission.inventory.tick(Inventory::SWITCH_COOLDOWN);
+        assert!(mission.cycle_weapon(true, &mut camera).switched());
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Carbine);
+    }
+
+    #[test]
+    fn checkpoint_restores_every_inventory_slot_and_the_equipped_one() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::Getaway;
+        mission.inventory.give_weapon(WeaponKind::Shotgun);
+        {
+            let pistol = mission.inventory.slot_mut(WeaponSlot::Pistol).expect("pistol");
+            pistol.in_magazine = 3;
+            pistol.reserve = 44;
+        }
+        let mut camera = test_camera();
+        assert!(mission.switch_weapon(WeaponSlot::Pickup, &mut camera).switched());
+        mission.save_checkpoint(Stage::Getaway);
+
+        // Wreck the live inventory: the restart must rebuild it.
+        mission.inventory = Inventory::with_only(WeaponKind::Pistol);
+        mission.player.alive = false;
+        let mut events = Vec::new();
+        mission.check_death(&mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Pickup);
+        assert_eq!(mission.weapon().kind, WeaponKind::Shotgun);
+        let pistol = mission
+            .inventory
+            .slot(WeaponSlot::Pistol)
+            .expect("the pistol slot was restored");
+        assert_eq!(pistol.in_magazine, 3);
+        assert_eq!(pistol.reserve, 44);
+        assert!(mission.inventory.slot(WeaponSlot::Carbine).is_some());
+    }
+
+    #[test]
+    fn a_checkpoint_without_inventory_restores_the_legacy_rifle() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.checkpoint = Some(Checkpoint {
+            stage: Stage::Getaway,
+            pos: Vec3::new(1.0, 0.0, -10.0),
+            yaw: 0.5,
+            health: 80.0,
+            cash: 500,
+            magazine: 17,
+            reserve: 90,
+            inventory: None,
+            vault_open: false,
+            collected: [false; 3],
+            cops_killed: 1,
+            in_vehicle: true,
+            car_pos: Vec3::new(1.0, 0.4, -14.0),
+            car_yaw: 0.5,
+            wanted: 2,
+        });
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        // Exactly what pre-inventory builds restored: one Rifle with the
+        // legacy ammo pair.
+        assert_eq!(mission.weapon().kind, WeaponKind::Rifle);
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Carbine);
+        assert_eq!(mission.weapon().in_magazine, 17);
+        assert_eq!(mission.weapon().reserve, 90);
+    }
+
+    #[test]
+    fn pickups_grant_and_auto_equip_on_foot_only() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+
+        // A new weapon is granted and equipped.
+        mission
+            .pickups
+            .push(WeaponPickup::new(WeaponKind::Shotgun, Vec3::new(0.5, 0.0, 0.0)));
+        mission.update_pickups(DT, &mut camera);
+        assert!(mission.inventory.has_kind(WeaponKind::Shotgun));
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Pickup);
+        assert!(!mission.pickups[0].is_available(), "the pickup must respawn later");
+
+        // The pickup event is drained with feedback by the mission.
+        let mut events = Vec::new();
+        mission.drain_weapon_events(
+            mission.player.eye(),
+            Vec3::new(0.0, 0.0, 1.0),
+            &mut events,
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::Sound(Sound::Impact))));
+        assert!(mission.subtitle.contains("SHOTGUN"), "subtitle = {:?}", mission.subtitle);
+
+        // In a vehicle nothing is collected, even inside the radius.
+        mission.in_vehicle = true;
+        mission
+            .pickups
+            .push(WeaponPickup::new(WeaponKind::Shotgun, Vec3::new(0.5, 0.0, 0.0)));
+        let reserve = mission
+            .inventory
+            .slot(WeaponSlot::Pickup)
+            .expect("shotgun")
+            .reserve;
+        mission.update_pickups(DT, &mut camera);
+        assert_eq!(
+            mission.inventory.slot(WeaponSlot::Pickup).unwrap().reserve,
+            reserve,
+            "a driving player must not collect pickups"
+        );
+        assert!(mission.pickups[1].is_available());
+    }
+
+    #[test]
+    fn the_mission_ticks_every_inventory_weapon() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::CollectCash;
+        let reload = {
+            let pistol = mission.inventory.slot_mut(WeaponSlot::Pistol).expect("pistol");
+            pistol.in_magazine = 1;
+            pistol.begin_reload();
+            assert!(pistol.is_reloading());
+            pistol.spec().reload_time
+        };
+
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        // One frame longer than the reload: the holstered pistol must finish it.
+        mission.update(
+            reload + 0.1,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert!(
+            !mission
+                .inventory
+                .slot(WeaponSlot::Pistol)
+                .expect("pistol")
+                .is_reloading(),
+            "holstered weapons must keep ticking"
         );
     }
 }
