@@ -257,55 +257,68 @@ implemented, tested and merged.
   and QA/benchmark reports archived (`8cb390a`), single-pixel SSAO
   parity residual recorded without relaxing thresholds (`0b00db8`),
   wave-8 QA review archived (`be75f9f`).
+- Post-`3da867a` wave to HEAD (`c1edd1b`..`dd03c84`, 10 commits including
+  the prior roadmap sync `5f8a629`, grouped): render/benchmark —
+  top-left rule applied to the software shadow-depth rasterizer
+  (`c1edd1b`, wave10-verified except the S1 epsilon residual in Next
+  item 23); surface-identity mismatches excluded from the SSAO parity
+  buckets without relaxing thresholds (`182e6a9`, wave10 B1/B2 residuals
+  in item 23; the Blocked SSAO bullet is now marked RESOLVED via
+  `670aaff`); prologue — forward fallback's missing detail inputs
+  documented and pinned (`b799475`, wave10 D1 Low), then detail and
+  wrinkle maps carried through the forward PBR path (`a25cffd`,
+  subject/stat + HEAD grep only, post-wave10, no QA review yet);
+  inventory trigger re-base on switch, holstered fire cap and reload
+  cancel events (`f18934d`, wave10-verified except I1/I2 in item 9);
+  inventory wired into the mission with a versioned save payload
+  (`bf89fea`, subject/stat + HEAD grep only, post-wave10, no QA review
+  yet); docs — prior roadmap resync to `3da867a` (`5f8a629`),
+  SSAO-resolved marker (`670aaff`), wave-9 QA review archived
+  (`90d67a8`), wave-10 QA review archived (`dd03c84`).
 
 ## In flight
 
 Tree state at this sync (verified with `git status --short` at HEAD
-`3da867a`, 2026-12-11, before this sync's own edits): **clean** — no
+`dd03c84`, 2026-12-11, before this sync's own edits): **clean** — no
 modified and no untracked files.
 
 - **This sync's own edits** — `docs/ROADMAP.md` (modified) and
-  `docs/reviews/roadmap-sync-3.md` (new) appear in `git status` after
+  `docs/reviews/roadmap-sync-4.md` (new) appear in `git status` after
   this sync runs; they are uncommitted until their owner commits them
-  and are not claimed as merged. During this sync concurrent owners
-  also advanced HEAD past this sync's tasked `3da867a` snapshot
-  (`c1edd1b`) and left `src/bin/benchmark.rs` modified (concurrent
-  work, not reviewed or claimed here; this sync reconciles the
-  `8285ef5..3da867a` range only, and HEAD-based line evidence in Next
-  is at that snapshot).
-- Everything the previous sync listed as modified-uncommitted has since
-  landed: `crates/net/src/auth.rs`/`session.rs` (`245d128`),
-  `crates/render/src/gpu_deferred.rs` (`dd211c2`),
-  `crates/world/src/camera.rs` (`71c2e26`), `prologue/src/app.rs`
-  (`4f9eaed`, `7e61973`), `prologue/src/geom.rs`/`level.rs` (`ba56aa6`)
-  and `prologue/src/mission.rs` (`a387b4d`).
-- Everything the previous sync listed as untracked is now tracked: the
-  design note and the QA/backlog/doc-drift reports landed in `3d704ea`,
-  the wave-7/GLB-fix/benchmark/readme-sync reports in `8cb390a`, and
-  the wave-8 review in `be75f9f`. A clean clone now carries them.
+  and are not claimed as merged.
+- Everything the previous sync listed as in flight has since landed:
+  its own roadmap edits and report in `5f8a629`, the concurrent
+  `src/bin/benchmark.rs` modification as `182e6a9` (with the Blocked
+  SSAO bullet marked RESOLVED in `670aaff`), and the post-snapshot
+  HEAD advance (`c1edd1b` onward) is reconciled in this sync's Done
+  range.
+- Everything the previous syncs listed as untracked is now tracked,
+  including the wave-9 review (`90d67a8`) and the wave-10 review
+  (`dd03c84`). A clean clone now carries them.
 
 ## Session baseline (2026-12-11)
 
-- HEAD `3da867a` (`fix(platform): own GL context state, balance Win32
-  cursor/capture and validate symbol sizes`); `git log --oneline
-  8285ef5..HEAD` is the 25-commit range reconciled above (including the
-  prior roadmap sync `d0dc81e`). Previous roadmap sync `d0dc81e` (at
-  `8285ef5`, report `docs/reviews/roadmap-sync-2.md`); the 1856-test
-  baseline was recorded by `19d622c`. The tree was clean at this sync
-  (see In flight above).
+- HEAD `dd03c84` (`docs: archive the wave-10 QA review`);
+  `git log --oneline 3da867a..HEAD` is the 10-commit range reconciled
+  above (including the prior roadmap sync `5f8a629`). Previous roadmap
+  sync `5f8a629` (at `3da867a`, report
+  `docs/reviews/roadmap-sync-3.md`); the 1856-test baseline was
+  recorded by `19d622c`. The tree was clean at this sync (see In
+  flight above).
 - Last measured full suite: **1856 passing, 0 failed, 8 ignored** at
   `556d0ed` (`cargo test --workspace --no-fail-fast`, 52 test binaries;
   includes the local gitignored `gta_extract` test) — this remains the
   last *measured full-suite* count, and no newer full-suite passing count
-  is claimed at `3da867a`. This sync ran no full suite, and `#[test]`
+  is claimed at `dd03c84`. This sync ran no full suite, and `#[test]`
   attribute counts are not passing counts. The 1295 count at `69ac385`
   is superseded.
 - Full suite currently passes; no newer passing count is claimed here.
-  The two failing targets behind the previous sync's not-green note are
-  both fixed: the skinned GLB rejection by `2209574`/`20fa163` (Next
-  item 1) and `prologue_scan` by `00d419b`. The green claim is the
+  The two failing targets behind the earlier not-green note are both
+  fixed: the skinned GLB rejection by `2209574`/`20fa163` (Next item 1)
+  and `prologue_scan` by `00d419b`. The green claim is the
   leader-reported result at this sync, not a count measured by this
-  sync, and it does not touch the benchmark-run SSAO abort in Blocked.
+  sync. The Blocked SSAO bullet is now marked RESOLVED
+  (`182e6a9`/`670aaff`) and is unchanged by this sync.
 - Model variants (2026-12-09 session note, environment state only): the
   session then used `opencode/muse-ember-1.1-free` /
   `opencode/subq-savant-1.4-free`. The routing plugin is now tracked
@@ -315,31 +328,36 @@ modified and no untracked files.
 
 ## Next (ranked)
 
-Re-audited 2026-12-11 against HEAD `3da867a`
-(`git log --oneline 8285ef5..HEAD`, 25 commits including the prior sync
-`d0dc81e`), `backlog-consolidated.md` (snapshot at `556d0ed`) and the
-wave-6/7/8 QA reports (`qa-wave6-merges.md`, `qa-wave7-merges.md`,
-`qa-wave8-merges.md`, plus `qa-glb-fix.md`). Item numbering is retained
-from the previous sync for cross-reference stability; severity labels
-below are the current ones, so read the labels, not the position.
-Headlines merged since the last sync are pruned from Next and in Done:
-Mixamo GLB loading (`2209574`, `20fa163` — only the wave-8 loader Lows
-remain, item 1), atomic TOFU pin + lossless pin persistence headline
-(`245d128` — the wave-6 uppercase-prefix High remains, item 2), GL
-upload-state restore and deferred detail/wrinkle carrying (`bacf659` —
-forward-fallback and scalar Lows remain, items 16/23), minimap blips
-from the live mission (`4f9eaed` — wanted/hitmarker residuals remain,
-item 10), pivot-inside-collider exit (`71c2e26` — escape-distance Low
-remains, item 19), checkpoint reload/beat/headlight fixes (`a387b4d`,
-wave-6 verified), top-left fill-rule headlines (`8dd98aa`, `45e3984` —
-f32/shadow residuals remain, item 23) and the cascade/copy audit test
-(`88d23a7` — hybrid-program Medium remains, item 11). Four merged
-commits have no wave QA review yet (`659f09e`, `68e5baf`, `f40377f`,
-`3da867a`, all after the wave-8 review point `8cb390a`): their Done
-entries are subject/stat only and their remainders below are re-audit
-items, not verified fixes or verified-open defects. Only the named
-remainders below are still queued — do not treat the original QA
-severities of pruned headlines as untouched.
+Re-audited 2026-12-11 against HEAD `dd03c84`
+(`git log --oneline 3da867a..HEAD`, 10 commits including the prior sync
+`5f8a629`), `backlog-consolidated.md` (snapshot at `556d0ed`), the
+wave-6/7/8 QA reports and the wave-9/wave-10 reports
+(`qa-wave9-merges.md`, on `be75f9f..3da867a`; `qa-wave10-merges.md`, on
+`3da867a..f18934d`). Item numbering is retained from the previous sync
+for cross-reference stability; severity labels below are the current
+ones, so read the labels, not the position. Headlines merged since the
+last sync are pruned from Next and in Done: inventory wired into the
+mission with a versioned save payload (`bf89fea` — wave10 I1/I2
+residuals remain, item 9), inventory trigger re-base on switch /
+holstered fire cap / reload-cancel events (`f18934d`, wave10-verified
+except I1/I2, item 9), detail/wrinkle maps carried through the forward
+PBR path (`a25cffd` — the wave-8 forward-fallback headline is pruned;
+scalar authoring/sanitisation Lows remain as re-audits, items 16/23),
+top-left rule in the software shadow-depth rasterizer (`c1edd1b`,
+wave10-verified except S1, item 23) and the SSAO parity
+surface-identity exclusion (`182e6a9`, thresholds unchanged — the
+Blocked bullet is now marked RESOLVED via `670aaff` and is unchanged
+here; wave10 B1/B2 residuals remain, item 23). The four commits the
+previous sync flagged as having no wave QA (`659f09e`, `68e5baf`,
+`f40377f`, `3da867a`) are now wave-9-reviewed: their verified
+headlines stay in Done and their wave-9 residuals are named in items
+12, 14, 22, 23 and 26 below. Two merged commits have no wave QA
+review yet (`a25cffd`, `bf89fea`, both after the wave-10 point
+`f18934d`): their Done entries are subject/stat plus HEAD grep only
+and their remainders below are re-audit items, not verified fixes or
+verified-open defects. Only the named remainders below are still
+queued — do not treat the original QA severities of pruned headlines
+as untouched.
 
 1. **GLB loader residuals (Low, wave8 L1–L5) — Mixamo headline DONE**:
    `2209574` validated buffer 0 against the BIN chunk actually present
@@ -460,30 +478,44 @@ severities of pruned headlines as untouched.
    Fix: return `UnsupportedEncryption` immediately after the header read
    when `!encryption.is_unencrypted()`, before TOC parse. No commit in
    `8285ef5..HEAD` touches `rpf.rs` (per-file log).
-9. **Weapon inventory residual (High INVENTORY-F1 residual; Medium F2/F9)**
-   (`qa-inventory.md`): partly mitigated by `f1f3552` (release clears a
-   buffered press; `sync_trigger` added at `prologue/src/weapons.rs:602`), but
-   rechecked at HEAD `3da867a` (this sync): `switch_to_inner`
-   (`weapons.rs:850` onward) still contains no outgoing/incoming
-   trigger resync, no commit in `8285ef5..HEAD` touches `weapons.rs`
-   (per-file log), and `git grep Inventory HEAD --
-   prologue/src/mission.rs prologue/src/app.rs` is still empty despite
-   `a387b4d`'s `mission.rs` checkpoint work — holstered fire debt (F2),
-   zero-grant pickups (F3) remain, and `Inventory` is still not wired
-   into the mission (INVENTORY-F9). (cf. `cancel_reload` at
-   `weapons.rs:476-482`.)
+9. **Weapon inventory residuals — headlines DONE, wave10 I1/I2 remain**
+   (`qa-inventory.md`; `qa-wave10-merges.md` I1/I2): `f18934d` landed
+   the trigger re-base on switch (`reset_trigger_for_switch`,
+   `prologue/src/weapons.rs:626`, called from `switch_to_inner`
+   `:874,897,900` at HEAD, rechecked this sync), the holstered
+   fire-debt cap and reload-cancel events (`ReloadCancelled`
+   `:340,490`), all wave10-verified except the two residuals below;
+   and `bf89fea` wired the inventory into the mission with a
+   versioned save payload (INVENTORY-F9 pruned: `mission.inventory`
+   at `prologue/src/mission.rs:274`, capture/restore `:155,179`,
+   app-side pack/unpack at `prologue/src/app.rs:1653,1675` at HEAD
+   by grep; subject/stat only, post-wave10, no QA review yet).
+   Remaining: wave10 I1 (Medium) — the re-base is mode-asymmetric:
+   an Auto weapon held through a switch still fires with no fresh
+   press, and a Semi's first press after a switch made with the
+   trigger up is eaten until a released poll (`weapons.rs:626-630`
+   sets the latch unconditionally; `:578-581` dispatch at wave10);
+   thread the held state through the switch (`sync_trigger`) and
+   gate Auto after a switch, with both regression tests. Wave10 I2
+   (Medium, pre-existing/retained) — a zero-grant pickup is still
+   consumed and emits `Pickup { ammo: 0 }`
+   (`WeaponPickup::try_collect` `weapons.rs:1112` at HEAD), so the
+   documented contract at `:341-347` stays false at saturation;
+   return `None` before consuming when `granted == 0 && ammo > 0`.
+   `bf89fea`'s wiring changes the callers of this API, so re-audit
+   I1 against that wiring without asserting it fixed.
 10. **HUD extras residual (High HUD-F01/F-06 residual; blips headline
     DONE)** (`qa-hud.md`): core wiring landed in `aee0af8`, exact star
     clipping / one finite policy in `hud.rs` in `8cc115c`, and minimap
     blips are now fed from the live mission (`4f9eaed`:
-    `mission_blips` at `prologue/src/app.rs:783,1192` at HEAD,
+    `mission_blips` at `prologue/src/app.rs:802,1228` at HEAD,
     rechecked this sync — the old hard-wired `blips: &[]` is pruned).
     Remaining at HEAD: `wanted_exact` is still cast from the integer
-    mission wanted (`app.rs:1256` `mission.wanted as f32`) so fractional
+    mission wanted (`app.rs:1292` `mission.wanted as f32`) so fractional
     stars stay unreachable from the mission, and hit markers still
-    carry no headshot flag (`app.rs:1264` `extras.hits.hit(false)`,
-    with the no-headshot-flag comment at `:1260-1261`). Wave6 F7 (Low):
-    `push_blip` (`app.rs:1180-1182` at HEAD) validates the source but
+    carry no headshot flag (`app.rs:1300` `extras.hits.hit(false)`,
+    with the no-headshot-flag comment at `:1295-1297`). Wave6 F7 (Low):
+    `push_blip` (`app.rs:1216-1220` at HEAD) validates the source but
     not the anchor or the difference, so a non-finite anchor collapses
     every blip onto the minimap centre. Re-audit `qa-hud.md`
     F-06/F-09–F-19 against `aee0af8`/`76df370`/`8cc115c`/`4f9eaed`,
@@ -529,10 +561,14 @@ severities of pruned headlines as untouched.
    wave3-core F2 lows around the sequence latch (payload re-queued on
    latch has no extraction path; post-latch `queue()` error variant),
    and security-net lows #13 zeroization, #14 fallible crypto wrappers,
-   fuzz targets. Re-audit the interest/baseline items (incl. #12
-   sequence wrap) against `f40377f` (f64 interest distances, hard
-   entity cap, wrap-safe baseline history — subject/stat only, no wave
-   QA review yet); this sync does not assert which named lows it fixes.
+   fuzz targets. `f40377f` is now wave-9-reviewed: f64 interest
+   distances, the hard entity cap and step-by-step tick wrap are
+   verified sound, with wave9 L5 (Low) remaining — serial arithmetic
+   cannot represent jumps of ≥ 2^31 ticks, and `oldest_tick`/`latest`
+   still expose raw ticks inviting plain `<` comparisons
+   (`crates/net/src/snapshot.rs:306-342` at wave9). Re-audit the
+   #12 sequence-wrap item against `f40377f` plus L5; no production
+   `BaselineHistory` caller exists in-tree at the wave9 review.
 13. **Script-VM v2 lows / spec decisions — HEADLINE DONE** (`9f982ad`
     retains waits across handoff (VM2-01), exact int/float comparison
     beyond 2^53 (VM2-03), `run_with_budget(0)` no-op (VM2-04), `argc`
@@ -557,9 +593,14 @@ severities of pruned headlines as untouched.
    merged HEAD, plus wave3-render-asset L1/L2/L5/L6 asset lows (JSON
    `get_usize` defaults, BMP final-row padding, VFS ADS components,
    RPF slow-path duplicate choice). The legacy RSC7 reader was further
-   hardened in `659f09e` (subject/stat only, no wave QA review yet) —
-   re-audit the RSC7/reader remainder against it without asserting
-   per-item fixes.
+   hardened in `659f09e`, now wave-9-reviewed: the entry-count bound,
+   null/length/decompression-cap fixes are verified, with wave9 M7
+   (Medium) remaining — `bounded_entry_count` bounds iterations, not
+   output memory, so duplicate geometry pointers can amplify a small
+   input into multi-GiB of retained copies (`crates/asset/src/rsc7.rs:853-856,882-894,934-946`
+   at wave9) — plus wave9 L4 (Low, `to_indices` padding heuristic
+   misreads padded u16 buffers as u32, `:539-553` at wave9).
+   Re-audit the RSC7/reader remainder against `659f09e`/`eb95f91`.
 15. **Asset pipeline QA remainder — PARTLY RESYNCED** (PTFX/ped fixes in
     `2177434`; wave2 PTFX F1 addressed by `6ab91df`, its mirror defect is
     item 3 above; `gta.rs`/`ptfx.rs` are committed at HEAD — re-audit the
@@ -586,7 +627,9 @@ severities of pruned headlines as untouched.
    texture-upload/water-normal block, not the water surface logic:
    wave8 L10 (Low) flags its stale comment and redundant PACK reset/
    duplicate mipmap generation (`prologue/src/render.rs:816-835` at
-   wave8).
+   wave8). The forward-PBR detail/wrinkle carrying (`a25cffd`) is a
+   render.rs touch in the forward path, not this water logic; its
+   residuals are item 23.
 17. **Animation state machine + ped animator — RESYNCED** (no commit in `8285ef5..HEAD` touches animation (the Mixamo clip *loading* fix is the asset loader, item 1, not this state machine); headline fixes in
     `8381677`/`e61d360`, asserted in `dc1005c`, edge fixes in `ca0e581`;
     re-audit `qa-state-machine.md`/`qa-ped-animator.md`/`qa-animation.md` lows).
@@ -642,10 +685,10 @@ severities of pruned headlines as untouched.
     below against it). Remaining: re-audit `qa-mission-weapons.md` F1/F3–F13
    (checkpoint/recoil/trigger/event items as affected by `f1f3552`/`33fba0f`),
    `qa-weapons.md` lows W06–W11 beyond `43179bc`, and `qa-prologue-v2.md`
-   lows F1–F6 against merged HEAD (checkpoint items as affected by `a387b4d` too; `weapons.rs` untouched in `8285ef5..HEAD`). The inventory wiring gap is item 9, not here.
+   lows F1–F6 against merged HEAD (checkpoint items as affected by `a387b4d` too; `weapons.rs` was touched by `f18934d` in this range, and `bf89fea` wired the inventory into the mission with a versioned save payload — subject/stat only, post-wave10, re-audit its snapshot/restore/versioning seams). The inventory API residuals are item 9, not here.
 22. **Foundations/math-platform/world-physics residuals — PARTLY RESYNCED**
     (thread-pool/Mat4 F1 fixed by `12e291d`/`e710259`; checked foundation ids `5e70b6f`, world camera-first eviction / deterministic load order `41aefc3`, physics edge-tolerance cap with substep AABB cache `64e6dd0`, save-slot/orientation hardening `9f3579b`; far-edge heightfield
-    V2-01 fixed by `f3795cb` — re-audit the V2-03+ remainder against it; platform GL-context/Win32/symbol-size ownership landed in `3da867a` (subject/stat only, post-wave8, no QA review yet — re-audit it with the math-platform remainder below without asserting per-item fixes; its `settings.rs` pin half is item 2).
+    V2-01 fixed by `f3795cb` — re-audit the V2-03+ remainder against it; platform GL-context/Win32/symbol-size ownership landed in `3da867a`, now wave-9-reviewed: same-thread context preservation, cursor balance, never-captured release guard and the symbol-size check are verified sound, with wave9 H1 (High) remaining — `Library::get_symbol` is still a safe fn that `transmute_copy`s a code address into any same-size type, so safe code can build a `Box<T>`/`&T` from a function address (`crates/platform/src/library.rs:54-82` at wave9; make it `unsafe` or sealed-trait bound) — plus wave9 M1/M2 (Medium: GL context ownership is thread-local while `NativeWindow` is `Send + Sync`, `window.rs:363-364,908-965,1310-1339`; mouse-capture release is a per-window bool, not system capture ownership, and Drop leaves the cursor clipped, `:1094-1117,1310-1355`) and wave9 L6 (Low: process-wide cursor-hide bool vs thread-local `ShowCursor` counter, `:358,1051-1071`) at wave9; its `settings.rs` pin half is item 2.
    Done above: `qa-math-platform2.md` F1 pool self-join (`12e291d`), F2
    panic-safe `parallel_for`, and world-physics V2-01 (`f3795cb`). Remaining:
    re-audit `qa-math-platform2.md` F3–F15, `qa-world-physics-v2.md`
@@ -658,16 +701,43 @@ severities of pruned headlines as untouched.
    rule itself landed in `8dd98aa`/`45e3984` but wave6 F2 (Medium) found
    the f32 epsilon band both-rejects shared-edge pixels at realistic
    coordinates (`crates/render/src/deferred.rs:2344-2351`,
-   `crates/render/src/rasterizer.rs:1456-1463` at wave6; both files
-   untouched since) and F4 (Low) found the software shadow-depth
-   rasterizer was not migrated to the rule (`deferred.rs:2534` at
-   wave6); light-parameter sanitisation/PBR shader guards landed in
-   `68e5baf` (subject/stat only, no wave QA yet — re-audit, do not
-   assert per-item fixes); and `bacf659`'s deferred detail/wrinkle
-   carrying leaves wave8 L6 (forward fallback drops both maps), L7
+   `crates/render/src/rasterizer.rs:1456-1463` at wave6; `rasterizer.rs`
+   untouched since, `deferred.rs` touched again by `c1edd1b` below) and
+   F4 (Low) found the software shadow-depth rasterizer was not migrated
+   to the rule (`deferred.rs:2534` at wave6) — that migration headline
+   is DONE in `c1edd1b` (wave10-verified core logic), with wave10 S1
+   (Medium) remaining: the shadow-depth rasterizer inherits the same
+   f32 epsilon both-reject hole at shadow-map coordinates, leaving
+   one-texel light-leak pinholes along caster edges
+   (`deferred.rs:2344-2351,2531-2548` at wave10; evaluate `edge()` in
+   f64 or scale the epsilon, with a ≥1024-coordinate regression test);
+   light-parameter sanitisation/PBR shader guards landed in
+   `68e5baf`, now wave-9-reviewed (builder sanitizers verified;
+   wave9 M3 Medium — sanitizers bypassable via pub light fields,
+   consumers do not re-sanitize, `light.rs:49-63` /
+   `deferred.rs:1926-1950` at wave9; M4 Medium — GLSL bone-index
+   clamp converts NaN/huge floats to int before clamping,
+   `pbr_pipeline.rs:71-74`; M5 Medium — GLSL `non_negative` passes
+   `+inf` through, `:180-182`; L1/L2 Lows — component-wise direction
+   fallback and `safe_normalize` length thresholds, `:32-38,58-61`);
+   and `bacf659`'s deferred detail/wrinkle carrying left wave8 L7
    (detail_scale/wrinkle_strength never authored) and L8 (scalars
-   unsanitised on the GPU path) — remainders in item 16 for the
-   water-normal block): `qa-soft-deferred.md`
+   unsanitised on the GPU path) as re-audits — wave8 L6 (forward
+   fallback drops both maps) is now DONE in `a25cffd`, which carries
+   detail/wrinkle maps, flags, scale and strength through the
+   forward PBR path (`crates/render/src/shader.rs:232-238,387,402-407`
+   and `prologue/src/render.rs:1807-1822` at HEAD by grep;
+   subject/stat only, post-wave10, no QA review yet — the `b799475`
+   missing-inputs pin and its wave10 D1 Low are superseded by that
+   carrying and are not asserted closed beyond it); the SSAO parity
+   residuals are wave10 B1 (Medium — the `182e6a9` surface-identity
+   exclusion is unbounded and can vacate the strict interior/edge/max
+   gates; assert an excluded-count bound and an interior-count floor,
+   `src/bin/benchmark.rs:1047-1056,1663-1675,1895-1904` at wave10) and
+   B2 (Medium — per-pixel triple-attachment readback in every parity
+   loop, `:1670` at wave10; bulk normal readback or sampled check);
+   thresholds themselves were not relaxed by `182e6a9` and the Blocked
+   bullet stands RESOLVED unchanged): `qa-soft-deferred.md`
     beyond `9213033` — F2 per-fragment HashMap lookups, F7 per-vertex
     normalization drift, F8 non-finite pixels, F9 fog guard disagreement,
     F10 stale shadow maps, F11 deferred particle instancing unwired,
@@ -704,7 +774,7 @@ severities of pruned headlines as untouched.
     in `qa-navigation.md`/`qa-rpf-io.md` (e.g. RPF-IO-F2 seek behaviour,
     wave3 L6 slow-path duplicate choice), and YCD error-precedence lows
     (wave2 F5, wave3 L7) checked against `90bc65a`/`8cfc977`/`eff3218`/
-    `70e8920` before any are treated as open. No population/navigation/RPF/YCD file is touched in `8285ef5..HEAD` (world touches are `camera.rs` only, item 19); re-audit the async/smart-streamer lows against the budget enforcement in `659f09e` (subject/stat only, no wave QA review yet).
+    `70e8920` before any are treated as open. No population/navigation/RPF/YCD file is touched in `8285ef5..HEAD` (world touches are `camera.rs` only, item 19); `659f09e`'s smart-streamer budget enforcement is now wave-9-verified (budget, teleport unload, prune and deterministic tie-break sound), with wave9 M6 (Medium) remaining — eviction ranking/LOD use 3D centre distance with centre Y = 115 m, inverting near/far priority at ground level (`crates/asset/src/smart_streamer.rs:186-199` at wave9; use XZ-plane distance) — plus wave9 L3 (Low, no incumbency/hysteresis so cutoff sectors thrash, `:204-224` at wave9). Re-audit the async/streamer lows against `659f09e` plus M6/L3.
 27. **Lower queue**: `.ycd` remainder `qa-ycd.md` YCD-8–13 beyond
     `2f924d1`, rechecked against `daf1667`/`b87e440`/`70e8920` (RPF open
     allocation, pointer high-bits, public-API traps, name/duration
@@ -720,8 +790,9 @@ severities of pruned headlines as untouched.
     Done since the old queue was written: GPU wrinkle/detail maps
     end-to-end (`26d1d6d`, `ca9445e`) — the former
     "only `u_surface_map`" claim is superseded — RAGE format notes
-    reconciled with code (`9f6af84`), and the design/QA reports are now
-    tracked (`3d704ea`, `8cb390a`, `be75f9f` — see In flight).
+    reconciled with code (`9f6af84`), the design/QA reports are now
+    tracked (`3d704ea`, `8cb390a`, `be75f9f` — see In flight), and the
+    wave-9/wave-10 reviews are archived (`90d67a8`, `dd03c84`).
     Wave7/wave8 Lows in this queue: CLI `=` empty-path acceptance
     (wave7 F6, `prologue/src/main.rs:98-105` at wave7) and smoke
     range validation (wave7 F7, `prologue/src/smoke.rs:53-70` at
