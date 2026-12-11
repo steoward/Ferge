@@ -839,10 +839,27 @@ fn overlaps_any(start: usize, len: usize, ranges: &[(usize, usize)]) -> bool {
 /// vector candidate at `[start, start + len)`.
 ///
 /// The scalar scan steps by four bytes, so it also fires *inside* a genuine
-/// vector record; such a hit begins after the candidate and is weaker evidence
-/// than the anchored run itself. Only a scalar interpretation that starts at
-/// or before the candidate and shares more than one vector record with it
-/// counts as a collision.
+/// vector record. Start order alone cannot tell the two layouts apart: a
+/// genuine curve can be preceded by a scalar run that starts four bytes inside
+/// it, and a false candidate can be followed by one that starts four bytes
+/// inside it too. What separates them is where the scalar run ends relative to
+/// the candidate:
+///
+/// - A run that starts at or before the candidate and shares more than one
+///   vector record with it is a collision (the original rule): the candidate
+///   reinterprets scalar data that began earlier.
+/// - A run that starts inside the candidate but is fully swallowed by it means
+///   the candidate stitches a genuine scalar block to bytes the scalar scanner
+///   rejected: the candidate's tail is at a different alignment than its head,
+///   so it is the splice, and it is demoted.
+/// - A run that starts inside and extends past the candidate's end is the
+///   normal artifact of scanning across a genuine curve (the scanner starts
+///   mid-record and keeps reading vector data past the curve), so it is not
+///   evidence against the candidate. In the anchored-curve fixture the run is
+///   even longer than the candidate; in the mirrored layout it is shorter and
+///   contained.
+///
+/// A short hit (at most one record) is never a collision.
 fn scalar_run_demotes(
     start: usize,
     len: usize,
@@ -855,7 +872,10 @@ fn scalar_run_demotes(
         let overlap = end
             .min(scalar_end)
             .saturating_sub(start.max(*scalar_start));
-        *scalar_start <= start && overlap > record_size
+        if overlap <= record_size {
+            return false;
+        }
+        *scalar_start <= start || scalar_end <= end
     })
 }
 
@@ -887,8 +907,8 @@ fn dedup_curves(curves: Vec<(usize, PtfxCurve)>) -> Vec<(usize, PtfxCurve)> {
 ///
 /// A phase is an alignment hypothesis, not a priority. `scalar_ranges` are the
 /// byte ranges of the independently detected scalar runs: a candidate that
-/// overlaps one of them is reinterpreting known scalar data, so it ranks below
-/// every candidate that does not. Ties keep the earliest offset.
+/// reinterprets one of them (see [`scalar_run_demotes`]) ranks below every
+/// candidate that does not. Ties keep the earliest offset.
 fn decode_channel_curves(
     bytes: &[u8],
     names: &[(usize, String)],
@@ -2084,6 +2104,82 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0.0, 0.5, 1.0, 1.5]
         );
+    }
+
+    #[test]
+    fn curve_anchoring_prefers_a_clean_run_over_a_scalar_run_behind_one_float() {
+        // Mirror of the clean-run test: one zero float of padding sits between
+        // the name and a genuine scalar run, so a false Vec3 candidate starts
+        // on the padding float and reads three strictly increasing records out
+        // of the scalar pairs. Its scalar range starts four bytes inside it,
+        // and the genuine curve starts 28 bytes after it.
+        let mut image = Vec::new();
+        push_name(&mut image, "velocity");
+        image.resize(align4(image.len()), 0);
+        image.resize(image.len() + 4, 0); // one zero float of padding
+        push_pairs(&mut image, &[(0.0, 1.0), (0.1, 1.0), (0.2, 1.0)]);
+        push_vector_records(
+            &mut image,
+            &[
+                (0.0, &[2.0, 1.0, 0.0]),
+                (0.5, &[2.0, 2.0, 0.0]),
+                (1.0, &[2.0, 3.0, 0.0]),
+            ],
+        );
+
+        let names = scan_names_with_offsets(&image);
+        let scalar_ranges: Vec<(usize, usize)> = scan_keyframe_runs_with_offsets(&image)
+            .iter()
+            .map(|(offset, run)| (*offset, run.len().saturating_mul(8)))
+            .collect();
+        // The false candidate sits at 12; the genuine scalar run starts at 16.
+        assert_eq!(scalar_ranges.first(), Some(&(16, 24)), "{scalar_ranges:?}");
+
+        let curves = decode_channel_curves(&image, &names, &scalar_ranges);
+        assert_eq!(curves.len(), 1);
+        assert_eq!(
+            curves[0].0, 40,
+            "the genuine curve 28 bytes later was never tried"
+        );
+        assert_eq!(
+            curves[0]
+                .1
+                .keyframes
+                .iter()
+                .map(|frame| frame.time)
+                .collect::<Vec<_>>(),
+            vec![0.0, 0.5, 1.0]
+        );
+
+        // Through the dictionary the genuine scalar run must survive instead
+        // of being dropped as overlapping the false curve.
+        let dictionary = PtfxDictionary::from_image(&synthetic_image(image));
+        assert_eq!(dictionary.curves().len(), 1);
+        let scalar_samples: usize = dictionary
+            .rules()
+            .iter()
+            .map(|rule| rule.keyframes.len())
+            .sum();
+        assert_eq!(scalar_samples, 3, "the genuine scalar run was filtered out");
+    }
+
+    #[test]
+    fn scalar_run_demotion_separates_splices_from_artifacts() {
+        const RECORD: usize = 16; // Vec3 record
+
+        // Mirror layout: the scalar run starts one float inside the candidate
+        // and is swallowed by it, so the candidate's tail is a splice.
+        assert!(scalar_run_demotes(12, 48, RECORD, &[(16, 24)]));
+
+        // A short scalar hit inside a genuine curve covers at most one record.
+        assert!(!scalar_run_demotes(12, 64, RECORD, &[(20, 8)]));
+
+        // A scalar run anchored before the candidate still collides.
+        assert!(scalar_run_demotes(16, 48, RECORD, &[(12, 24)]));
+
+        // A run that starts inside but extends past the candidate end is the
+        // anchored-curve artifact and must not demote it.
+        assert!(!scalar_run_demotes(12, 64, RECORD, &[(16, 64)]));
     }
 
     #[test]
