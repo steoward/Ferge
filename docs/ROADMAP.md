@@ -615,6 +615,18 @@ wave QA reports lead the list (items 1–8); older High residuals
 
 ## Blocked or out of scope
 
+- GPU parity SSAO single-pixel residual: at a coplanar wall/floor corner the
+  GPU and the software rasterizer shade different faces because the depth
+  values differ by a few ulps of the D24 buffer (probe: three fragments at
+  0.985459328 / 0.985459566 / 0.985459805). `gpu_deferred_parity`'s aggregate
+  MAE passes (0.0001; the 0.02 threshold is untouched), but the stricter
+  per-scene interior-max check (0.1) fails at that one pixel (0.1414 at
+  (585,363); 0.1349 at (254,255) after a 1 cm scene separation), so the
+  default benchmark run aborts there. Exact GPU depth interpolation cannot be
+  reproduced on the CPU; the GL top-left fill rules were aligned in both
+  rasterizers (`8dd98aa`, `45e3984`) without changing the outcome. **No
+  threshold was relaxed.** A future fix needs GPU-normal-aware interior
+  classification or a scene without coplanar contacts.
 - Full `player_zero` component set and ped/multi-clip `.ycd` dictionaries: the
   remaining components sit in AES-encrypted (NG) RPFs; only pre-extracted loose
   files are readable. Evidence (`docs/re/format-gaps.md` §0.2): stock archives
