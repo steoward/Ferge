@@ -53,6 +53,13 @@ out vec4 v_color;
 out vec3 v_view_dir;
 out vec4 v_light_space_pos;
 
+// Unit vector, or `fallback` for a zero/non-finite input (normalize(0) is
+// undefined in GLSL).
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+    float len = length(v);
+    return (len > 1.0e-6 && len < 1.0e30) ? v / len : fallback;
+}
+
 void main() {
     vec4 local_pos = vec4(in_position, 1.0);
     vec3 local_normal = in_normal;
@@ -60,10 +67,11 @@ void main() {
     vec3 local_bitangent = in_bitangent;
 
     if (u_is_skinned == 1) {
-        int i0 = int(in_bone_indices.x);
-        int i1 = int(in_bone_indices.y);
-        int i2 = int(in_bone_indices.z);
-        int i3 = int(in_bone_indices.w);
+        // u_bones has 128 entries: an unclamped index is undefined behaviour.
+        int i0 = clamp(int(in_bone_indices.x), 0, 127);
+        int i1 = clamp(int(in_bone_indices.y), 0, 127);
+        int i2 = clamp(int(in_bone_indices.z), 0, 127);
+        int i3 = clamp(int(in_bone_indices.w), 0, 127);
 
         mat4 skin_mat = in_bone_weights.x * u_bones[i0]
                       + in_bone_weights.y * u_bones[i1]
@@ -81,13 +89,13 @@ void main() {
     v_world_pos = world_pos.xyz;
 
     mat3 norm_mat = mat3(u_model);
-    v_world_normal = normalize(norm_mat * local_normal);
-    v_world_tangent = normalize(norm_mat * local_tangent);
-    v_world_bitangent = normalize(norm_mat * local_bitangent);
+    v_world_normal = safe_normalize(norm_mat * local_normal, vec3(0.0, 1.0, 0.0));
+    v_world_tangent = safe_normalize(norm_mat * local_tangent, vec3(1.0, 0.0, 0.0));
+    v_world_bitangent = safe_normalize(norm_mat * local_bitangent, vec3(0.0, 0.0, 1.0));
 
     v_uv = in_uv0;
     v_color = in_color;
-    v_view_dir = normalize(u_cam_pos - world_pos.xyz);
+    v_view_dir = safe_normalize(u_cam_pos - world_pos.xyz, vec3(0.0, 0.0, 1.0));
     v_light_space_pos = u_light_space_matrix * world_pos;
 
     gl_Position = u_proj * u_view * world_pos;
@@ -154,6 +162,38 @@ uniform vec3 u_cam_pos;
 
 const float PI = 3.141592653589793;
 
+// Unit vector, or `fallback` for a zero/non-finite input. GLSL's normalize(0)
+// is undefined (NaN in practice), and a NaN poisons every BRDF term.
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+    float len = length(v);
+    return (len > 1.0e-6 && len < 1.0e30) ? v / len : fallback;
+}
+
+// Clamps to [0, hi]; NaN becomes 0 and +inf becomes hi. Plain clamp() is
+// undefined for NaN, so the comparison form is deliberate.
+float bounded(float x, float hi) {
+    return (x > 0.0) ? min(x, hi) : 0.0;
+}
+
+// Drops negative and NaN radiance channels: a light must not remove energy
+// from the scene. HDR magnitudes above 1 are kept.
+float non_negative(float x) {
+    return (x > 0.0) ? x : 0.0;
+}
+
+vec3 non_negative(vec3 v) {
+    return vec3(non_negative(v.x), non_negative(v.y), non_negative(v.z));
+}
+
+// Keeps tone mapping finite: NaN -> 0, negative -> 0, huge -> 1e15 (its square
+// still fits in an f32, so ACES never evaluates inf/inf).
+vec3 finite_hdr(vec3 v) {
+    return vec3(
+        (v.x == v.x) ? clamp(v.x, 0.0, 1.0e15) : 0.0,
+        (v.y == v.y) ? clamp(v.y, 0.0, 1.0e15) : 0.0,
+        (v.z == v.z) ? clamp(v.z, 0.0, 1.0e15) : 0.0);
+}
+
 // Normal Distribution Function: Trowbridge-Reitz GGX
 float DistributionGGX(vec3 N, vec3 H, float roughness) {
     float a = roughness * roughness;
@@ -186,11 +226,17 @@ vec3 FresnelSchlick(float cosTheta, vec3 F0) {
 // Percentage-Closer Filtering (PCF) Soft Shadow Calculation
 float CalculateShadow(vec4 light_space_pos, vec3 normal, vec3 sun_dir) {
     if (u_has_shadow_map == 0) return 0.0;
+    // A point on the light plane has w = 0: the perspective divide is undefined.
+    if (abs(light_space_pos.w) < 1.0e-6) return 0.0;
 
     vec3 proj_coords = light_space_pos.xyz / light_space_pos.w;
     proj_coords = proj_coords * 0.5 + 0.5;
 
-    if (proj_coords.z > 1.0 || proj_coords.x < 0.0 || proj_coords.x > 1.0 || proj_coords.y < 0.0 || proj_coords.y > 1.0) {
+    // Positive range test: a NaN coordinate fails every comparison, so the
+    // inverted form rejects it instead of letting it through.
+    if (!(proj_coords.x >= 0.0 && proj_coords.x <= 1.0
+          && proj_coords.y >= 0.0 && proj_coords.y <= 1.0
+          && proj_coords.z >= 0.0 && proj_coords.z <= 1.0)) {
         return 0.0;
     }
 
@@ -198,7 +244,8 @@ float CalculateShadow(vec4 light_space_pos, vec3 normal, vec3 sun_dir) {
     float bias = max(0.0035 * (1.0 - dot(normal, sun_dir)), 0.0008);
 
     float shadow = 0.0;
-    vec2 texel_size = vec2(1.0 / 2048.0);
+    // Follow the shadow map actually bound instead of assuming one resolution.
+    vec2 texel_size = 1.0 / vec2(textureSize(u_shadow_map, 0));
 
     // 16-tap Poisson-disc / 4x4 PCF kernel for cinematic soft shadow penumbra
     for (int x = -1; x <= 2; ++x) {
@@ -225,37 +272,50 @@ void main() {
     vec4 albedo_tex = (u_has_albedo_map == 1) ? texture(u_albedo_map, v_uv) : vec4(1.0);
     vec3 linear_rgb = (u_has_albedo_map == 1) ? pow(albedo_tex.rgb, vec3(2.2)) : albedo_tex.rgb;
     vec4 albedo = vec4(linear_rgb * u_base_color.rgb * v_color.rgb, albedo_tex.a * u_base_color.a * v_color.a);
+    // Diffuse reflectance is an energy fraction: keep it inside [0, 1] and
+    // reject NaN, which clamp() would propagate.
+    albedo.rgb = vec3(bounded(albedo.r, 1.0), bounded(albedo.g, 1.0), bounded(albedo.b, 1.0));
+    albedo.a = bounded(albedo.a, 1.0);
     if (albedo.a < 0.05) discard;
 
     // 2. Normal Mapping (TBN frame)
-    vec3 N = normalize(v_world_normal);
+    vec3 N = safe_normalize(v_world_normal, vec3(0.0, 1.0, 0.0));
     if (u_has_normal_map == 1) {
         vec3 normal_sample = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
-        vec3 T = normalize(v_world_tangent - dot(v_world_tangent, N) * N);
-        vec3 B = normalize(cross(N, T));
+        vec3 T = v_world_tangent - dot(v_world_tangent, N) * N;
+        // A tangent parallel to the normal collapses to zero: pick any
+        // perpendicular axis instead of building a NaN frame.
+        vec3 axis = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        T = safe_normalize(T, safe_normalize(cross(N, axis), vec3(1.0, 0.0, 0.0)));
+        vec3 B = safe_normalize(cross(N, T), vec3(0.0, 0.0, 1.0));
         mat3 TBN = mat3(T, B, N);
-        N = normalize(TBN * normal_sample);
+        N = safe_normalize(TBN * normal_sample, N);
     }
 
     // 3. Metallic / Roughness
-    float metallic = u_metallic;
-    float roughness = clamp(u_roughness, 0.04, 1.0);
+    float metallic = bounded(u_metallic, 1.0);
+    float roughness = (u_roughness > 0.04) ? min(u_roughness, 1.0) : 0.04;
     if (u_has_specular_map == 1) {
         vec4 spec_tex = texture(u_specular_map, v_uv);
         // GTA 5 convention: R=specular intensity, G=roughness/gloss, B=metallic
-        roughness = clamp(1.0 - spec_tex.g, 0.04, 1.0);
-        metallic = spec_tex.b * u_metallic;
+        float gloss = 1.0 - spec_tex.g;
+        roughness = (gloss > 0.04) ? min(gloss, 1.0) : 0.04;
+        metallic = bounded(spec_tex.b, 1.0) * metallic;
     }
 
-    vec3 V = normalize(v_view_dir);
+    vec3 V = safe_normalize(v_view_dir, N);
     float NdotV = max(dot(N, V), 0.0);
 
     // Dielectric F0 = 0.04, Metals use albedo
     vec3 F0 = mix(vec3(0.04), albedo.rgb, metallic);
 
     // 4. Directional Sun Light
-    vec3 L = normalize(u_sun_dir);
-    vec3 H = normalize(V + L);
+    vec3 L = safe_normalize(u_sun_dir, vec3(0.0, 1.0, 0.0));
+    vec3 H_sum = V + L;
+    float H_len = length(H_sum);
+    // V = -L is a degenerate half-vector (normalize(0) is undefined): fall
+    // back to N and drop the specular lobe below.
+    vec3 H = (H_len > 1.0e-6) ? H_sum / H_len : N;
     float NdotL = max(dot(N, L), 0.0);
 
     // Cook-Torrance Specular
@@ -266,56 +326,73 @@ void main() {
     vec3 numerator = NDF * G * F;
     float denominator = 4.0 * NdotV * NdotL + 0.0001;
     vec3 specular = clamp(numerator / denominator, vec3(0.0), vec3(8.0));
+    if (H_len <= 1.0e-6) specular = vec3(0.0);
 
     // Automotive Clearcoat specular lobe (extra gloss for vehicles)
-    if (u_clearcoat > 0.01) {
-        float Dr = DistributionGGX(N, H, max(u_clearcoat_roughness, 0.08));
+    float clearcoat = bounded(u_clearcoat, 1.0);
+    if (clearcoat > 0.01) {
+        float clearcoat_roughness =
+            (u_clearcoat_roughness > 0.08) ? min(u_clearcoat_roughness, 1.0) : 0.08;
+        float Dr = DistributionGGX(N, H, clearcoat_roughness);
         float Fr = 0.04 + 0.96 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
         float Gr = GeometrySmith(N, V, L, 0.35);
         vec3 clearcoat_spec = clamp(vec3((Dr * Fr * Gr) / (4.0 * NdotV * NdotL + 0.0001)), vec3(0.0), vec3(6.0));
-        specular += clearcoat_spec * u_clearcoat;
+        specular += clearcoat_spec * clearcoat;
     }
 
     vec3 kS = F;
     vec3 kD = (vec3(1.0) - kS) * (1.0 - metallic);
-    vec3 direct_sun = (kD * albedo.rgb / PI + specular) * u_sun_color * u_sun_intensity * NdotL;
+    vec3 direct_sun =
+        (kD * albedo.rgb / PI + specular) * non_negative(u_sun_color) * non_negative(u_sun_intensity) * NdotL;
 
     // 5. Shadow factor
     float shadow = CalculateShadow(v_light_space_pos, N, L);
     direct_sun *= (1.0 - shadow * 0.88);
 
     // 6. Hemispherical Ambient Sky / Ground Illumination
-    float up_factor = N.y * 0.5 + 0.5;
-    vec3 ambient = mix(u_ambient_ground, u_ambient_sky, up_factor) * albedo.rgb;
+    vec3 ambient_sky = non_negative(u_ambient_sky);
+    vec3 ambient_ground = non_negative(u_ambient_ground);
+    float up_factor = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 ambient = mix(ambient_ground, ambient_sky, up_factor) * albedo.rgb;
 
     // Subtle pseudo-IBL sky reflection for glossy surfaces
     if (roughness < 0.4) {
         vec3 R = reflect(-V, N);
         float env_factor = pow(1.0 - roughness, 2.0);
-        vec3 sky_refl = mix(u_ambient_ground, u_ambient_sky * 1.5, R.y * 0.5 + 0.5);
+        vec3 sky_refl = mix(ambient_ground, ambient_sky * 1.5, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
         ambient += sky_refl * F * env_factor;
     }
 
     // 7. Dynamic Point Lights
     vec3 point_lights_contrib = vec3(0.0);
-    for (int i = 0; i < u_num_point_lights; ++i) {
+    // The uniform arrays hold 8 entries; a larger count would index past them.
+    int point_count = min(u_num_point_lights, 8);
+    for (int i = 0; i < point_count; ++i) {
         vec3 light_vec = u_point_pos[i] - v_world_pos;
         float dist = length(light_vec);
-        if (dist < u_point_radius[i]) {
-            vec3 PL = normalize(light_vec);
-            vec3 PH = normalize(V + PL);
+        float radius = u_point_radius[i];
+        if (radius > 0.0 && dist < radius) {
+            vec3 PL = safe_normalize(light_vec, N);
+            vec3 PH_sum = V + PL;
+            float PH_len = length(PH_sum);
+            vec3 PH = (PH_len > 1.0e-6) ? PH_sum / PH_len : N;
             float PNdotL = max(dot(N, PL), 0.0);
 
-            float atten = clamp(1.0 - (dist / u_point_radius[i]), 0.0, 1.0);
+            float atten = clamp(1.0 - (dist / radius), 0.0, 1.0);
             atten = atten * atten;
 
             float P_NDF = DistributionGGX(N, PH, roughness);
             float P_G = GeometrySmith(N, V, PL, roughness);
             vec3 P_F = FresnelSchlick(max(dot(PH, V), 0.0), F0);
-            vec3 P_spec = (P_NDF * P_G * P_F) / (4.0 * NdotV * PNdotL + 0.0001);
+            vec3 P_spec = clamp(
+                (P_NDF * P_G * P_F) / (4.0 * NdotV * PNdotL + 0.0001),
+                vec3(0.0),
+                vec3(8.0));
+            if (PH_len <= 1.0e-6) P_spec = vec3(0.0);
 
             vec3 P_kD = (vec3(1.0) - P_F) * (1.0 - metallic);
-            point_lights_contrib += (P_kD * albedo.rgb / PI + P_spec) * u_point_color[i] * PNdotL * atten;
+            point_lights_contrib +=
+                (P_kD * albedo.rgb / PI + P_spec) * non_negative(u_point_color[i]) * PNdotL * atten;
         }
     }
 
@@ -326,30 +403,108 @@ void main() {
             vec3 h_vec = v_world_pos - u_headlight_pos[h];
             float h_dist = length(h_vec);
             if (h_dist < 45.0 && h_dist > 0.1) {
-                vec3 HL = -normalize(h_vec);
-                float spot_dot = dot(-HL, normalize(u_headlight_dir[h]));
+                vec3 HL = -h_vec / h_dist;
+                vec3 headlight_dir = safe_normalize(u_headlight_dir[h], vec3(0.0, 0.0, -1.0));
+                float spot_dot = dot(-HL, headlight_dir);
                 if (spot_dot > 0.85) { // ~30 degree cone
                     float spot_intensity = smoothstep(0.85, 0.95, spot_dot);
                     float h_atten = (1.0 - (h_dist / 45.0)) * spot_intensity;
                     float HNdotL = max(dot(N, HL), 0.0);
-                    headlight_contrib += albedo.rgb * u_headlight_color[h] * HNdotL * h_atten * 2.5;
+                    headlight_contrib +=
+                        albedo.rgb * non_negative(u_headlight_color[h]) * HNdotL * h_atten * 2.5;
                 }
             }
         }
     }
 
     // 9. Emissive (Headlight lenses, taillights, police strobe beacons)
-    vec3 total_color = ambient + direct_sun + point_lights_contrib + headlight_contrib + u_emissive;
+    vec3 total_color =
+        ambient + direct_sun + point_lights_contrib + headlight_contrib + non_negative(u_emissive);
 
     // 10. Atmospheric Distance Fog
     float cam_dist = length(u_cam_pos - v_world_pos);
-    float fog_factor = 1.0 - exp(-cam_dist * u_fog_density);
-    total_color = mix(total_color, u_fog_color, clamp(fog_factor, 0.0, 0.95));
+    cam_dist = (cam_dist >= 0.0) ? cam_dist : 0.0;
+    float fog_factor = 1.0 - exp(-cam_dist * non_negative(u_fog_density));
+    total_color = mix(total_color, non_negative(u_fog_color), clamp(fog_factor, 0.0, 0.95));
 
     // 11. ACES Filmic Tone Mapping + Gamma 2.2
-    vec3 mapped = ACESFilm(total_color * 1.15);
+    vec3 mapped = ACESFilm(finite_hdr(total_color) * 1.15);
     mapped = pow(mapped, vec3(1.0 / 2.2));
 
     FragColor = vec4(mapped, albedo.a);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::{validate_program, ProgramReport, ShaderStage};
+
+    fn program_report() -> ProgramReport {
+        validate_program(
+            &[
+                (MODERN_PBR_VERTEX_SHADER, ShaderStage::Vertex),
+                (MODERN_PBR_FRAGMENT_SHADER, ShaderStage::Fragment),
+            ],
+            &[],
+        )
+        .expect("the modern PBR program must validate")
+    }
+
+    #[test]
+    fn pbr_program_validates_with_matching_stage_interfaces() {
+        let report = program_report();
+        assert_eq!(report.interfaces[0].version, 130);
+        assert_eq!(report.interfaces[1].version, 130);
+        assert_eq!(
+            report.interfaces[1].varyings_in, report.interfaces[0].varyings_out,
+            "every fragment input must be produced by the vertex stage"
+        );
+        assert!(report.audit.set_not_declared.is_empty());
+        assert_eq!(report.interfaces[1].fragment_outputs, vec!["FragColor"]);
+    }
+
+    #[test]
+    fn degenerate_vectors_are_guarded() {
+        let fragment = MODERN_PBR_FRAGMENT_SHADER;
+        assert!(fragment.contains("safe_normalize"));
+        // A zero half-vector must never reach GLSL normalize().
+        assert!(!fragment.contains("normalize(V + L)"));
+        assert!(!fragment.contains("normalize(V + PL)"));
+        assert!(!fragment.contains("normalize(u_sun_dir)"));
+        assert!(!fragment.contains("normalize(cross(N, T))"));
+        // The half-vector guard falls back to N and drops the specular lobe.
+        assert!(fragment.contains("if (H_len <= 1.0e-6) specular = vec3(0.0);"));
+        assert!(fragment.contains("if (PH_len <= 1.0e-6) P_spec = vec3(0.0);"));
+    }
+
+    #[test]
+    fn point_light_loop_is_capped_to_the_uniform_array() {
+        assert!(
+            MODERN_PBR_FRAGMENT_SHADER.contains("min(u_num_point_lights, 8)"),
+            "the loop must not index past the 8-entry point-light uniforms"
+        );
+    }
+
+    #[test]
+    fn shadow_sampling_rejects_degenerate_projection() {
+        let fragment = MODERN_PBR_FRAGMENT_SHADER;
+        assert!(fragment.contains("abs(light_space_pos.w) < 1.0e-6"));
+        // The inverted range test rejects NaN coordinates.
+        assert!(fragment.contains("!(proj_coords.x >= 0.0 && proj_coords.x <= 1.0"));
+        // PCF texel size follows the bound map, not a hard-coded resolution.
+        assert!(fragment.contains("textureSize(u_shadow_map, 0)"));
+        assert!(!fragment.contains("1.0 / 2048.0"));
+    }
+
+    #[test]
+    fn bone_indices_are_clamped_to_the_bone_array() {
+        let vertex = MODERN_PBR_VERTEX_SHADER;
+        for axis in ["x", "y", "z", "w"] {
+            assert!(
+                vertex.contains(&format!("clamp(int(in_bone_indices.{axis}), 0, 127)")),
+                "bone index {axis} is not clamped to u_bones[128]"
+            );
+        }
+    }
+}
