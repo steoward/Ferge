@@ -207,6 +207,10 @@ pub struct Mission {
     /// screen. They live beside [`Checkpoint`] because the save layer builds
     /// checkpoints from its own literals.
     checkpoint_shots: (u32, u32),
+    /// Reload progress (0..1) captured with the current checkpoint, so a
+    /// checkpoint saved mid-reload does not restore an empty magazine with no
+    /// reload running. Validated by [`Self::checkpoint_shots_source`].
+    checkpoint_reload: f32,
     /// The checkpoint [`Self::checkpoint_shots`] were captured with. A
     /// checkpoint replaced from outside (a save load) no longer matches, so
     /// the loaded mission starts from zero instead of inheriting the previous
@@ -302,6 +306,7 @@ impl Mission {
             recoil_gated: false,
             camera_aim_reset: None,
             checkpoint_shots: (0, 0),
+            checkpoint_reload: 0.0,
             checkpoint_shots_source: None,
             time_scale: 1.0,
             fade: 1.0,
@@ -462,6 +467,11 @@ impl Mission {
             wanted: self.wanted,
         };
         self.checkpoint_shots = (self.weapon.shots_fired, self.weapon.shots_hit);
+        self.checkpoint_reload = if self.weapon.is_reloading() {
+            self.weapon.reload_progress()
+        } else {
+            0.0
+        };
         self.checkpoint_shots_source = Some(checkpoint.clone());
         self.checkpoint = Some(checkpoint);
     }
@@ -502,8 +512,19 @@ impl Mission {
         // previous mission's accuracy instead.
         if self.checkpoint_shots_source.as_ref() != Some(&cp) {
             self.checkpoint_shots = (0, 0);
+            self.checkpoint_reload = 0.0;
         }
         (self.weapon.shots_fired, self.weapon.shots_hit) = self.checkpoint_shots;
+        // A reload that was running when the checkpoint was saved resumes where
+        // it left off: the progress is private to the weapon, so replay it
+        // through the public reload API instead of restoring the timer.
+        let reload = self.checkpoint_reload;
+        if reload > 0.0 {
+            self.weapon.begin_reload();
+            if self.weapon.is_reloading() {
+                self.weapon.tick(self.weapon.spec().reload_time * reload);
+            }
+        }
         // The camera still carries the recoil applied before the restart and
         // the restored player faces `cp.yaw`. A restart has no camera, so the
         // correction is queued for the next update instead of being lost.
@@ -601,6 +622,9 @@ impl Mission {
 
         if self.stage == Stage::Failed {
             self.player.tick(dt);
+            // The latch depends on the stage, so the fail screen must settle
+            // it too: skipping it would freeze the night chase's lights on.
+            self.latch_headlights();
             return;
         }
 
@@ -658,6 +682,12 @@ impl Mission {
 
         // Headlights follow the time of day: on at dusk and for the night
         // chase/finale, off in the flat daylight street scenes.
+        self.latch_headlights();
+    }
+
+    /// Latches the headlight state onto every vehicle. Also runs on the fail
+    /// screen, where the stage no longer selects the night lights.
+    fn latch_headlights(&mut self) {
         let headlights = self.headlights_on();
         self.car.headlights_on = headlights;
         for car in &mut self.police_cars {
@@ -688,8 +718,10 @@ impl Mission {
             return;
         }
 
-        // Let the stage's opening line play before the beat escalates.
-        if beat.manager.context.total_time >= 1.0 {
+        // Let the stage's opening line play before the beat escalates: the
+        // beat's first armed action replaces the subtitle, so the delay is the
+        // line's remaining time captured when the beat started.
+        if beat.manager.context.total_time >= beat.arm_after {
             beat.manager.context.set_global(BEAT_ARMED_GLOBAL, 1);
         }
         beat.manager.update(dt);
@@ -710,8 +742,18 @@ impl Mission {
             self.script_beat = Some(beat);
         } else {
             // The manager drops finished fibers (and any VM error with them),
-            // so this is the only place the end of the beat is observable.
-            println!("[MISSION] script beat ended (wanted {})", self.wanted);
+            // so the end of the beat is the only observable trace of a fault.
+            match beat_end(self.wanted) {
+                BeatEnd::Completed => {
+                    println!("[MISSION] script beat ended (wanted {})", self.wanted);
+                }
+                BeatEnd::Truncated => eprintln!(
+                    "[MISSION] script beat ended before its final escalation \
+                     (wanted {}, expected {}): the VM was truncated or faulted \
+                     (ScriptManager does not expose a dropped fiber's last error)",
+                    self.wanted, POLICE_BEAT_FINAL_WANTED
+                ),
+            }
         }
     }
 
@@ -724,7 +766,14 @@ impl Mission {
             "ProloguePoliceArrival",
             ScriptVm::new(police_arrival_program(), registry),
         );
-        self.script_beat = Some(ScriptBeat { manager, bridge });
+        // The beat overwrites the subtitle as soon as it arms, so hold it back
+        // for exactly the time the stage's opening line still needs.
+        let arm_after = self.subtitle_time.max(0.0);
+        self.script_beat = Some(ScriptBeat {
+            manager,
+            bridge,
+            arm_after,
+        });
     }
 
     // -- Stage implementations --------------------------------------------
@@ -1577,6 +1626,28 @@ impl Mission {
 /// Engine global the police-arrival beat waits on before it fires.
 const BEAT_ARMED_GLOBAL: &str = "PROLOGUE_POLICE_BEAT_ARMED";
 
+/// Wanted level the beat leaves behind when every phase ran: the program
+/// starts at 3 and loops while its phase counter is below 2.
+const POLICE_BEAT_FINAL_WANTED: u32 = 4;
+
+/// How a beat ended, judged from the last wanted level it queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeatEnd {
+    /// Every escalation phase ran.
+    Completed,
+    /// The fiber ended before the last phase. A VM fault maps to `Done`, so
+    /// an early end is the only trace of one the manager leaves behind.
+    Truncated,
+}
+
+fn beat_end(wanted: u32) -> BeatEnd {
+    if wanted < POLICE_BEAT_FINAL_WANTED {
+        BeatEnd::Truncated
+    } else {
+        BeatEnd::Completed
+    }
+}
+
 /// Mission state queued by the beat's natives and drained by
 /// [`Mission::tick_script`].
 #[derive(Default)]
@@ -1589,6 +1660,10 @@ struct BeatBridge {
 struct ScriptBeat {
     manager: ScriptManager,
     bridge: Arc<Mutex<BeatBridge>>,
+    /// Manager seconds before the beat may arm. The beat's first armed action
+    /// replaces the subtitle, so this is the time left on the stage's opening
+    /// line when the beat started - derived from the line, not a fixed delay.
+    arm_after: f32,
 }
 
 /// Assembles the police-arrival beat: a loop over two escalation phases.
@@ -1818,7 +1893,9 @@ mod tests {
         mission.enter_stage(Stage::PoliceArrival);
         assert!(mission.script_beat.is_some());
 
-        for _ in 0..180 {
+        // The beat waits out the 3 s opening line before it arms, then runs
+        // both escalation phases.
+        for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
         assert_eq!(mission.wanted, 4);
@@ -1878,7 +1955,8 @@ mod tests {
         let mut events = Vec::new();
 
         mission.enter_stage(Stage::PoliceArrival);
-        for _ in 0..180 {
+        // Long enough for the 3 s opening line plus both escalation phases.
+        for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
         assert_eq!(mission.wanted, 4);
@@ -1914,7 +1992,7 @@ mod tests {
         assert_eq!(cp.stage, Stage::PoliceArrival);
         assert_eq!(cp.wanted, 0);
 
-        for _ in 0..180 {
+        for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
         assert_eq!(mission.wanted, 4);
@@ -1923,10 +2001,49 @@ mod tests {
         assert_eq!(mission.stage, Stage::PoliceArrival);
         assert!(mission.script_beat.is_some());
 
-        for _ in 0..180 {
+        for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
         assert_eq!(mission.wanted, 4);
+    }
+
+    #[test]
+    fn the_beat_does_not_cut_off_the_stage_opening_line() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut events = Vec::new();
+
+        mission.enter_stage(Stage::PoliceArrival);
+        assert!(
+            mission.subtitle.starts_with("BRAD"),
+            "opening line: {:?}",
+            mission.subtitle
+        );
+
+        // 2.5 s: the 3 s opening line is still playing, so the beat must stay
+        // parked instead of overwriting it with its POLICE RADIO line.
+        for _ in 0..150 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 0, "the beat armed before the line ended");
+        assert!(
+            mission.subtitle.starts_with("BRAD"),
+            "opening line was cut: {:?}",
+            mission.subtitle
+        );
+
+        // Past 3 s the beat arms and runs both escalation phases.
+        for _ in 0..150 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 4);
+    }
+
+    #[test]
+    fn a_beat_that_stops_before_its_last_phase_is_classified_as_truncated() {
+        assert_eq!(beat_end(POLICE_BEAT_FINAL_WANTED), BeatEnd::Completed);
+        assert_eq!(beat_end(POLICE_BEAT_FINAL_WANTED - 1), BeatEnd::Truncated);
+        assert_eq!(beat_end(0), BeatEnd::Truncated);
     }
 
     // -- Weapon integration ------------------------------------------------
@@ -2174,6 +2291,41 @@ mod tests {
         assert_eq!(mission.weapon.shots_fired, 12, "accuracy must survive a restart");
         assert_eq!(mission.weapon.shots_hit, 9);
         assert!((mission.accuracy() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn checkpoint_restart_resumes_an_in_progress_reload() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::Getaway;
+        mission.weapon.in_magazine = 0;
+        mission.weapon.begin_reload();
+        mission.weapon.tick(mission.weapon.spec().reload_time * 0.5);
+        assert!(mission.weapon.is_reloading());
+        let progress = mission.weapon.reload_progress();
+        assert!(progress > 0.4 && progress < 0.6, "progress {progress}");
+        mission.save_checkpoint(Stage::Getaway);
+
+        let mut events = Vec::new();
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert!(
+            mission.weapon.is_reloading(),
+            "the checkpoint's reload must resume, not vanish"
+        );
+        assert!(
+            (mission.weapon.reload_progress() - progress).abs() < 1e-3,
+            "progress {} vs {}",
+            mission.weapon.reload_progress(),
+            progress
+        );
+
+        // Finishing it refills the magazine from the reserve.
+        mission.weapon.tick(mission.weapon.spec().reload_time);
+        assert!(!mission.weapon.is_reloading());
+        assert_eq!(mission.weapon.in_magazine, mission.weapon.spec().magazine);
     }
 
     #[test]
@@ -2533,5 +2685,41 @@ mod tests {
         assert!(mission.subtitle.is_empty(), "subtitle = {:?}", mission.subtitle);
         assert_eq!(mission.subtitle_time, 0.0);
         assert!(mission.interact_prompt.is_none());
+    }
+
+    #[test]
+    fn the_fail_screen_still_latches_the_headlights() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        // Night chase: the latch turns the lights on.
+        mission.enter_stage(Stage::Getaway);
+        mission.update(
+            DT,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert!(mission.car.headlights_on, "the night chase runs its lights");
+
+        // Fail (as the death and destroyed-truck paths do) and run one more
+        // failed frame: the early return must still settle the latch.
+        mission.fail("test failure", &mut events);
+        mission.car.headlights_on = true; // stale chase state
+        mission.update(
+            DT,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert_eq!(mission.stage, Stage::Failed);
+        assert!(
+            !mission.car.headlights_on,
+            "the fail screen kept the night chase's headlights"
+        );
     }
 }
