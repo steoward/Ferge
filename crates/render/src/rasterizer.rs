@@ -1038,6 +1038,11 @@ impl Rasterizer {
         {
             return false;
         }
+        // Shared-edge ownership: see `is_top_left_edge`. The edge functions
+        // below are `w0` for v1->v2, `w1` for v2->v0 and `w2` for v0->v1.
+        let top_left0 = is_top_left_edge(dx12, dy12);
+        let top_left1 = is_top_left_edge(dx20, dy20);
+        let top_left2 = is_top_left_edge(dx01, dy01);
 
         // Precompute Gouraud vertex colors if requested
         let (color0, color1, color2) = if self.shading_model == ShadingModel::Gouraud {
@@ -1194,8 +1199,13 @@ impl Rasterizer {
                 d1 += 1.0;
                 d2 += 1.0;
 
-                // Sub-pixel barycentric check (small negative epsilon prevents cracks)
-                if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                // Sub-pixel barycentric check: the epsilon keeps neighbouring
+                // triangles crack-free, the top-left rule decides which one
+                // owns a shared edge.
+                if !edge_covers(w0, top_left0)
+                    || !edge_covers(w1, top_left1)
+                    || !edge_covers(w2, top_left2)
+                {
                     continue;
                 }
 
@@ -1433,6 +1443,38 @@ pub struct ScreenVertex {
 #[inline]
 fn finite_vec3(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Pixel coverage of one edge under the OpenGL top-left fill rule.
+///
+/// `w` is the edge function at the pixel centre: positive inside the
+/// triangle, zero exactly on the edge. The small tolerance keeps adjacent
+/// triangles crack-free; the top-left rule decides which of the two triangles
+/// sharing an edge owns the tolerance band, so a shared-edge pixel is never
+/// written twice (and never dropped).
+#[inline(always)]
+fn edge_covers(w: f32, top_left: bool) -> bool {
+    const EDGE_EPSILON: f32 = 1e-5;
+    if top_left {
+        w >= -EDGE_EPSILON
+    } else {
+        w > EDGE_EPSILON
+    }
+}
+
+/// Whether a screen-space edge `(dx, dy) = b - a` is a top or left edge.
+///
+/// Screen space has y pointing down and the triangle winding is normalised so
+/// the signed area is positive before this is evaluated. Under that
+/// convention a pixel centre on the edge belongs to this triangle when the
+/// edge is horizontal and runs right (`dx > 0`, the triangle lies below it,
+/// i.e. a top edge) or when it runs up (`dy < 0`, the triangle lies to its
+/// right, i.e. a left edge). OpenGL's window space is y-up, where the same
+/// geometric rule reads `dy > 0 || (dy == 0 && dx < 0)` for a clockwise
+/// (positive-in-our-space) triangle; flipping y gives the expression here.
+#[inline(always)]
+fn is_top_left_edge(dx: f32, dy: f32) -> bool {
+    dy < 0.0 || (dy == 0.0 && dx > 0.0)
 }
 
 /// Normalizes `v` unless it is already exactly unit length; degenerate vectors
@@ -2585,6 +2627,9 @@ mod tests {
         {
             return;
         }
+        let top_left0 = is_top_left_edge(dx12, dy12);
+        let top_left1 = is_top_left_edge(dx20, dy20);
+        let top_left2 = is_top_left_edge(dx01, dy01);
 
         // Precompute Gouraud vertex colors if requested
         let (color0, color1, color2) = if rasterizer.shading_model == ShadingModel::Gouraud {
@@ -2658,8 +2703,13 @@ mod tests {
                 let w1 = dx20 * (py - sv2.screen.y) - dy20 * (px - sv2.screen.x);
                 let w2 = dx01 * (py - sv0.screen.y) - dy01 * (px - sv0.screen.x);
 
-                // Sub-pixel barycentric check (small negative epsilon prevents cracks)
-                if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                // Sub-pixel barycentric check: the epsilon keeps neighbouring
+                // triangles crack-free, the top-left rule decides which one
+                // owns a shared edge.
+                if !edge_covers(w0, top_left0)
+                    || !edge_covers(w1, top_left1)
+                    || !edge_covers(w2, top_left2)
+                {
                     continue;
                 }
 
@@ -3613,6 +3663,116 @@ mod tests {
             assert_eq!(fb.depth_buffer, depth_before, "depth written: {depth_test:?}");
             assert_eq!(stats.fragments_processed, 0, "fragment accepted: {depth_test:?}");
             assert_eq!(stats.triangles_rendered, 0, "triangle counted: {depth_test:?}");
+        }
+    }
+
+    // ---- Shared-edge ownership (OpenGL top-left rule) ----------------------
+
+    #[test]
+    fn shared_edge_pixels_are_owned_by_exactly_one_triangle() {
+        // Screen (sx, sy) for an 8x8 target, y pointing down, maps to clip
+        // space with w = 1: the rasterizer's own y-flip is exercised too.
+        let vertex = |sx: f32, sy: f32, color: Vec4| TransformedVertex {
+            clip_pos: Vec4::new(2.0 * sx / 8.0 - 1.0, 1.0 - 2.0 * sy / 8.0, 0.0, 1.0),
+            world_pos: Vec3::ZERO,
+            world_normal: Vec3::UP,
+            uv: Vec2::ZERO,
+            color,
+        };
+        let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+        let green = Vec4::new(0.0, 1.0, 0.0, 1.0);
+        let background = rgba_to_u32(0, 0, 255, 255);
+
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.parallel = false;
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+        let light = LightSetup::new(Vec3::UP, Vec3::ONE, 0.2);
+        let draw = |rasterizer: &mut Rasterizer, fb: &mut FrameBuffer, tri: &[TransformedVertex; 3]| {
+            let mut stats = RasterizerStats::default();
+            rasterizer.rasterize_triangle(
+                fb,
+                &tri[0],
+                &tri[1],
+                &tri[2],
+                &light,
+                Vec3::ZERO,
+                None,
+                None,
+                &mut stats,
+                TileBounds::full(8, 8),
+            );
+        };
+
+        // Square (0,0)-(8,8) split along the main diagonal. In screen space
+        // (y down, positive area after normalisation) the top-right triangle's
+        // diagonal edge runs (8,8)->(0,0): dy < 0, a left edge, which OpenGL
+        // owns. The bottom-left triangle's diagonal edge runs (0,0)->(8,8):
+        // neither top nor left, so it must reject the shared pixels.
+        let top_right = [vertex(0.0, 0.0, red), vertex(8.0, 0.0, red), vertex(8.0, 8.0, red)];
+        let bottom_left =
+            [vertex(0.0, 0.0, green), vertex(8.0, 8.0, green), vertex(0.0, 8.0, green)];
+
+        for order in [[&top_right, &bottom_left], [&bottom_left, &top_right]] {
+            let mut fb = FrameBuffer::new(8, 8);
+            fb.clear(background, 1.0);
+            for triangle in order {
+                draw(&mut rasterizer, &mut fb, triangle);
+            }
+            for i in 0..8 {
+                let (r, g, _b, _a) = u32_to_rgba(fb.get_pixel(i, i));
+                assert!(
+                    r > g,
+                    "pixel ({i},{i}) on the shared diagonal must belong to the top-right \
+                     triangle, got r={r} g={g}"
+                );
+            }
+        }
+
+        // Per-triangle coverage is a partition of the square: no pixel is
+        // covered twice and none is missed.
+        let mut fb_top = FrameBuffer::new(8, 8);
+        fb_top.clear(background, 1.0);
+        let mut fb_bottom = fb_top.clone();
+        draw(&mut rasterizer, &mut fb_top, &top_right);
+        draw(&mut rasterizer, &mut fb_bottom, &bottom_left);
+        let covered = |fb: &FrameBuffer, x: u32, y: u32| fb.get_pixel(x, y) != background;
+        for y in 0..8 {
+            for x in 0..8 {
+                assert!(
+                    covered(&fb_top, x, y) ^ covered(&fb_bottom, x, y),
+                    "pixel ({x},{y}) must be covered by exactly one triangle"
+                );
+            }
+        }
+
+        // Horizontal shared edge at y = 4.5: the below triangle's edge runs
+        // (0,4.5)->(8,4.5), dx > 0 with dy == 0, i.e. a top edge, so it owns
+        // the row; the above triangle's edge runs the other way (not owned).
+        let above = [
+            vertex(0.0, 0.0, red),
+            vertex(8.0, 4.5, red),
+            vertex(0.0, 4.5, red),
+        ];
+        let below = [
+            vertex(0.0, 4.5, green),
+            vertex(8.0, 4.5, green),
+            vertex(0.0, 8.0, green),
+        ];
+        for order in [[&above, &below], [&below, &above]] {
+            let mut fb = FrameBuffer::new(8, 8);
+            fb.clear(background, 1.0);
+            for triangle in order {
+                draw(&mut rasterizer, &mut fb, triangle);
+            }
+            for x in 0..8 {
+                let (r, g, _b, _a) = u32_to_rgba(fb.get_pixel(x, 4));
+                assert!(
+                    g > r,
+                    "pixel ({x},4) on the shared horizontal edge must belong to the below \
+                     triangle, got r={r} g={g}"
+                );
+            }
         }
     }
 
