@@ -74,6 +74,22 @@ enum FiberWaitCondition {
     Predicate(Box<dyn Fn(&ScriptContext) -> bool + Send + Sync>),
 }
 
+impl FiberWaitCondition {
+    /// Builds the fiber-side condition matching a VM wait snapshot.
+    fn from_wait(wait: &ScriptWaitSnapshot) -> Self {
+        match wait {
+            ScriptWaitSnapshot::Frames(frames) => Self::Frames(*frames),
+            ScriptWaitSnapshot::Seconds(seconds) => Self::Seconds(sanitize_seconds(*seconds)),
+            ScriptWaitSnapshot::Until(key) => {
+                let predicate_key = key.clone();
+                Self::Predicate(Box::new(move |ctx: &ScriptContext| {
+                    ctx.get_global(&predicate_key) != 0
+                }))
+            }
+        }
+    }
+}
+
 /// Body of a script fiber: either a Rust closure or a bytecode VM thread.
 enum FiberBody {
     Closure(Box<dyn FnMut(&mut ScriptContext) -> ScriptYield + Send + Sync>),
@@ -130,6 +146,34 @@ impl ScriptFiber {
         }
     }
 
+    /// Restores a VM snapshot and resynchronizes this fiber's wait state with it.
+    ///
+    /// Use this instead of [`ScriptFiber::vm_mut`] followed by
+    /// [`ScriptVm::restore_snapshot`]: the bare VM restore cannot update the
+    /// fiber's private wait condition, so the next fiber tick could overwrite
+    /// the restored wait or resume past it (VM-W1).
+    ///
+    /// Fails with [`ScriptError::InvalidSnapshot`] when this fiber is not
+    /// backed by a bytecode VM or the snapshot is invalid. A failed restore
+    /// leaves the fiber unchanged.
+    pub fn restore_vm_snapshot(
+        &mut self,
+        snapshot: &ScriptVmSnapshot,
+    ) -> Result<(), ScriptError> {
+        let FiberBody::Vm(vm) = &mut self.body else {
+            return Err(ScriptError::InvalidSnapshot(
+                "fiber is not backed by a bytecode VM".to_string(),
+            ));
+        };
+        vm.restore_snapshot(snapshot)?;
+        self.wait_condition = match (&snapshot.status, &snapshot.wait) {
+            (VmStatus::Waiting, Some(wait)) => FiberWaitCondition::from_wait(wait),
+            _ => FiberWaitCondition::None,
+        };
+        self.is_finished = snapshot.status == VmStatus::Finished;
+        Ok(())
+    }
+
     /// Evaluates waiting conditions and executes one step if ready.
     ///
     /// While a VM fiber waits, the VM's retained wait record is kept in sync
@@ -138,6 +182,22 @@ impl ScriptFiber {
     pub fn tick(&mut self, ctx: &mut ScriptContext) {
         if self.is_finished {
             return;
+        }
+
+        // Adopt the VM's retained wait as this fiber's condition. A snapshot
+        // restored behind the fiber's back (for example through `vm_mut`)
+        // otherwise leaves a stale timer that overwrites the restored wait on
+        // the next tick - or resumes past a restored `Until` whose global was
+        // never set (VM-W1).
+        if let FiberBody::Vm(vm) = &self.body {
+            self.wait_condition = match &vm.active_wait {
+                Some(wait) => FiberWaitCondition::from_wait(wait),
+                None => FiberWaitCondition::None,
+            };
+            if vm.status == VmStatus::Finished {
+                self.is_finished = true;
+                return;
+            }
         }
 
         let mut ready = false;
@@ -290,6 +350,22 @@ impl ScriptManager {
             .iter_mut()
             .find(|f| f.id == id)
             .and_then(ScriptFiber::vm_mut)
+    }
+
+    /// Restores a VM snapshot into a live fiber, resynchronizing its wait state.
+    ///
+    /// Returns `None` when no fiber has `id`, otherwise the restore result
+    /// (see [`ScriptFiber::restore_vm_snapshot`]). Prefer this over
+    /// `vm_mut(id).restore_snapshot(...)` so a restored wait is not lost.
+    pub fn restore_vm_snapshot(
+        &mut self,
+        id: u32,
+        snapshot: &ScriptVmSnapshot,
+    ) -> Option<Result<(), ScriptError>> {
+        self.fibers
+            .iter_mut()
+            .find(|fiber| fiber.id == id)
+            .map(|fiber| fiber.restore_vm_snapshot(snapshot))
     }
 }
 
@@ -1499,6 +1575,53 @@ impl ScriptVm {
         self.active_wait = None;
     }
 
+    /// Re-checks a retained wait before execution resumes.
+    ///
+    /// Returns `Some(VmStatus::Waiting)` while the wait is still pending, so
+    /// the caller must not execute. Returns `None` when no wait is retained or
+    /// it has just elapsed. A wait handed over by the previous `execute` is
+    /// taken into `active_wait` and checked in the same call, so entering
+    /// through `run` does not change the wait length by a frame.
+    fn poll_retained_wait(&mut self, context: &ScriptContext) -> Option<VmStatus> {
+        if let Some(wait) = self.pending_wait.take() {
+            self.active_wait = Some(wait.to_snapshot());
+        }
+        let wait = self.active_wait.clone()?;
+        let still_waiting = match wait {
+            ScriptWaitSnapshot::Frames(frames) => {
+                if frames > 1 {
+                    self.active_wait = Some(ScriptWaitSnapshot::Frames(frames - 1));
+                    true
+                } else {
+                    false
+                }
+            }
+            ScriptWaitSnapshot::Seconds(seconds) => {
+                let remaining = seconds - sanitize_seconds(context.delta_time);
+                if remaining > 0.0 {
+                    self.active_wait = Some(ScriptWaitSnapshot::Seconds(remaining));
+                    true
+                } else {
+                    false
+                }
+            }
+            ScriptWaitSnapshot::Until(key) => {
+                if context.get_global(&key) == 0 {
+                    self.active_wait = Some(ScriptWaitSnapshot::Until(key));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if still_waiting {
+            Some(VmStatus::Waiting)
+        } else {
+            self.active_wait = None;
+            None
+        }
+    }
+
     fn execute(
         &mut self,
         context: &mut ScriptContext,
@@ -1512,10 +1635,14 @@ impl ScriptVm {
             // flip a waiting VM back to running (VM2-04).
             return Err(ScriptError::BudgetExhausted { limit: budget });
         }
+        // Honour a retained wait exactly like `tick`: re-check it, decrement it
+        // once, or return it. Clearing it unconditionally here would let a
+        // nonzero `run` resume past a wait that never elapsed (VM-W2).
+        if let Some(status) = self.poll_retained_wait(context) {
+            self.status = VmStatus::Waiting;
+            return Ok(status);
+        }
         self.status = VmStatus::Running;
-        self.pending_wait = None;
-        // Reaching here means execution resumes: the wait is over.
-        self.active_wait = None;
         let mut executed: u32 = 0;
 
         loop {
@@ -1900,6 +2027,12 @@ impl ScriptVm {
     /// fit this VM's program or configured stack limit, points into the middle
     /// of an instruction, carries impossible frame data or an inconsistent
     /// status/wait/error combination. A failed restore leaves the VM unchanged.
+    ///
+    /// When this VM is owned by a [`ScriptFiber`], prefer
+    /// [`ScriptFiber::restore_vm_snapshot`] (or
+    /// [`ScriptManager::restore_vm_snapshot`]) so the fiber's wait state is
+    /// resynchronized. A bare restore is still wait-safe: the fiber adopts the
+    /// VM's retained wait at the start of its next tick (VM-W1).
     pub fn restore_snapshot(&mut self, snapshot: &ScriptVmSnapshot) -> Result<(), ScriptError> {
         self.validate_snapshot(snapshot)?;
 
@@ -2713,6 +2846,10 @@ mod tests {
             ScriptYield::WaitSeconds(seconds) => assert!((seconds - 2.5).abs() < f32::EPSILON),
             _ => panic!("expected a WaitSeconds yield"),
         }
+        // `run` honours the retained wait: a zero delta keeps waiting instead
+        // of resuming past it (VM-W2).
+        assert_eq!(vm.run(&mut context).expect("re-check"), VmStatus::Waiting);
+        context.delta_time = 2.5;
         assert_eq!(vm.run(&mut context).expect("resume"), VmStatus::Finished);
         assert_eq!(vm.stack(), &[ScriptValue::Int(1)]);
     }
@@ -2844,6 +2981,8 @@ mod tests {
         let mut restored =
             ScriptVm::from_snapshot(program, NativeRegistry::new(), &snapshot).expect("restore");
         assert_eq!(restored.snapshot(), snapshot);
+        // The retained wait is honoured by `run`, so the delta must cover it.
+        context.delta_time = 2.5;
         assert_eq!(
             restored.run(&mut context).expect("resume"),
             VmStatus::Finished
@@ -3207,6 +3346,219 @@ mod tests {
         context.set_global("FLAG", 1);
         assert!(matches!(vm.tick(&mut context), ScriptYield::Done));
         assert_eq!(vm.stack(), &[ScriptValue::Int(7)]);
+    }
+
+    #[test]
+    fn restore_into_live_fiber_resyncs_a_wait_until() {
+        // VM-W1: restoring a `WaitUntilCondition` snapshot over a live fiber
+        // that is timing `WaitSeconds` must not resume past the restored wait
+        // when its global was never set.
+        let mut builder = ScriptProgramBuilder::new();
+        let flag = builder.string("FLAG");
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushFloat(30.0),
+                Instruction::WaitSeconds,
+                Instruction::PushString(flag),
+                Instruction::WaitUntilCondition,
+                Instruction::PushInt(7),
+                Instruction::Return,
+            ],
+        );
+        let program = builder.build();
+
+        // Produce an `Until` snapshot on a standalone VM of the same program.
+        let mut until_vm = ScriptVm::new(program.clone(), NativeRegistry::new());
+        let mut until_context = ScriptContext::new();
+        assert_eq!(
+            until_vm.run(&mut until_context).expect("wait seconds"),
+            VmStatus::Waiting
+        );
+        until_context.delta_time = 60.0;
+        assert_eq!(
+            until_vm.run(&mut until_context).expect("wait until"),
+            VmStatus::Waiting
+        );
+        let until_snapshot = until_vm.snapshot();
+        assert_eq!(
+            until_snapshot.wait,
+            Some(ScriptWaitSnapshot::Until("FLAG".to_string()))
+        );
+
+        // A live fiber is waiting on the seconds timer.
+        let mut manager = ScriptManager::new();
+        let id = manager.spawn_vm("Live", ScriptVm::new(program, NativeRegistry::new()));
+        manager.update(0.016);
+        assert_eq!(
+            manager.vm(id).expect("vm fiber").status(),
+            VmStatus::Waiting
+        );
+
+        manager
+            .restore_vm_snapshot(id, &until_snapshot)
+            .expect("fiber exists")
+            .expect("restore");
+
+        // Large deltas would have elapsed the old seconds timer; the restored
+        // `Until` must keep waiting because FLAG is still 0.
+        for _ in 0..5 {
+            manager.update(100.0);
+        }
+        let vm = manager.vm(id).expect("must still be waiting");
+        assert_eq!(vm.status(), VmStatus::Waiting);
+        assert!(
+            vm.stack().is_empty(),
+            "must not execute past the restored wait: {:?}",
+            vm.stack()
+        );
+
+        manager.context.set_global("FLAG", 1);
+        manager.update(0.016);
+        assert!(manager.vm(id).is_none(), "must finish once FLAG is set");
+    }
+
+    #[test]
+    fn bare_vm_restore_into_live_fiber_is_adopted_on_the_next_tick() {
+        // VM-W1: even the raw `vm_mut().restore_snapshot` path must not lose a
+        // restored wait, because the fiber adopts the VM's wait each tick.
+        let mut builder = ScriptProgramBuilder::new();
+        let flag = builder.string("FLAG");
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushFloat(30.0),
+                Instruction::WaitSeconds,
+                Instruction::PushString(flag),
+                Instruction::WaitUntilCondition,
+                Instruction::PushInt(7),
+                Instruction::Return,
+            ],
+        );
+        let program = builder.build();
+
+        let mut until_vm = ScriptVm::new(program.clone(), NativeRegistry::new());
+        let mut until_context = ScriptContext::new();
+        assert_eq!(
+            until_vm.run(&mut until_context).expect("wait seconds"),
+            VmStatus::Waiting
+        );
+        until_context.delta_time = 60.0;
+        assert_eq!(
+            until_vm.run(&mut until_context).expect("wait until"),
+            VmStatus::Waiting
+        );
+        let until_snapshot = until_vm.snapshot();
+
+        let mut manager = ScriptManager::new();
+        let id = manager.spawn_vm("Live", ScriptVm::new(program, NativeRegistry::new()));
+        manager.update(0.016);
+        manager
+            .vm_mut(id)
+            .expect("vm fiber")
+            .restore_snapshot(&until_snapshot)
+            .expect("restore");
+
+        for _ in 0..5 {
+            manager.update(100.0);
+        }
+        let vm = manager.vm(id).expect("must still be waiting");
+        assert_eq!(vm.status(), VmStatus::Waiting);
+        assert!(vm.stack().is_empty(), "must not execute past the wait");
+
+        manager.context.set_global("FLAG", 1);
+        manager.update(0.016);
+        assert!(manager.vm(id).is_none(), "must finish once FLAG is set");
+    }
+
+    #[test]
+    fn run_after_wait_handoff_does_not_resume_past_it() {
+        // VM-W2: `run` must honour a retained wait exactly like `tick`.
+        let mut builder = ScriptProgramBuilder::new();
+        let flag = builder.string("FLAG");
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushString(flag),
+                Instruction::WaitUntilCondition,
+                Instruction::PushInt(7),
+                Instruction::Return,
+            ],
+        );
+        let mut vm = ScriptVm::new(builder.build(), NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        assert!(matches!(vm.tick(&mut context), ScriptYield::WaitUntil(_)));
+
+        // The global is still 0: run must return the wait, not execute past it.
+        assert_eq!(
+            vm.run(&mut context).expect("re-check wait"),
+            VmStatus::Waiting
+        );
+        assert_eq!(vm.status(), VmStatus::Waiting);
+        assert!(vm.stack().is_empty(), "must not execute past the wait");
+
+        context.set_global("FLAG", 1);
+        assert_eq!(vm.run(&mut context).expect("resume"), VmStatus::Finished);
+        assert_eq!(vm.stack(), &[ScriptValue::Int(7)]);
+    }
+
+    #[test]
+    fn run_after_seconds_handoff_decrements_once_per_call() {
+        // VM-W2: a retained `Seconds` wait is decremented once per nonzero run,
+        // never cleared.
+        let program = wait_seconds_program(2.5);
+        let mut vm = ScriptVm::new(program, NativeRegistry::new());
+        let mut context = ScriptContext::new();
+        assert_eq!(
+            vm.run(&mut context).expect("run to wait"),
+            VmStatus::Waiting
+        );
+
+        context.delta_time = 1.0;
+        assert_eq!(
+            vm.run(&mut context).expect("still waiting"),
+            VmStatus::Waiting
+        );
+        assert!(vm.stack().is_empty());
+
+        context.delta_time = 2.0;
+        assert_eq!(vm.run(&mut context).expect("elapsed"), VmStatus::Finished);
+        assert_eq!(vm.stack(), &[ScriptValue::Int(1)]);
+    }
+
+    #[test]
+    fn restore_into_live_fiber_preserves_the_restored_seconds() {
+        // VM-W1: the fiber's private timer must not overwrite the restored wait
+        // one tick later (the rollback would otherwise be gone).
+        let program = wait_seconds_program(30.0);
+        let mut manager = ScriptManager::new();
+        let id = manager.spawn_vm("Live", ScriptVm::new(program, NativeRegistry::new()));
+        manager.update(0.016);
+        let snapshot = manager.vm(id).expect("vm fiber").snapshot();
+        assert_eq!(snapshot.wait, Some(ScriptWaitSnapshot::Seconds(30.0)));
+
+        manager.update(1.0);
+        match manager.vm(id).expect("vm fiber").snapshot().wait {
+            Some(ScriptWaitSnapshot::Seconds(remaining)) => {
+                assert!(remaining < 29.5, "fiber consumed a second: {remaining}");
+            }
+            other => panic!("expected a Seconds wait, got {other:?}"),
+        }
+
+        manager
+            .restore_vm_snapshot(id, &snapshot)
+            .expect("fiber exists")
+            .expect("restore");
+        manager.update(1.0);
+        match manager.vm(id).expect("vm fiber").snapshot().wait {
+            Some(ScriptWaitSnapshot::Seconds(remaining)) => {
+                assert!(
+                    remaining > 28.5,
+                    "restored 30s wait was overwritten by the old 29s timer: {remaining}"
+                );
+            }
+            other => panic!("expected a Seconds wait, got {other:?}"),
+        }
     }
 
     #[test]
