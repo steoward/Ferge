@@ -274,13 +274,32 @@ unsafe extern "system" fn window_proc(
     winapi::um::winuser::DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// Win32 error returned by `RegisterClassExW` when the class already exists.
+#[cfg(windows)]
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+
+/// Decides whether a `RegisterClassExW` result means the window class is
+/// usable. The call returns 0 both on a real failure and when the class is
+/// already registered (for example by another module), so the Win32 error has
+/// to be inspected before reporting failure.
+#[cfg(windows)]
+fn class_registration_outcome(atom: u16, last_error: u32) -> Result<(), String> {
+    if atom != 0 || last_error == ERROR_CLASS_ALREADY_EXISTS {
+        Ok(())
+    } else {
+        Err(format!(
+            "RegisterClassExW failed (Win32 error: {})",
+            last_error
+        ))
+    }
+}
+
 #[cfg(windows)]
 fn ensure_window_class_registered() -> Result<(), String> {
-    static REGISTER: std::sync::Once = std::sync::Once::new();
-    static mut REGISTER_OK: bool = false;
+    static REGISTER: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
 
-    unsafe {
-        REGISTER.call_once(|| {
+    REGISTER
+        .get_or_init(|| unsafe {
             let hinstance = winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null());
             let class_name = get_class_name();
 
@@ -298,11 +317,23 @@ fn ensure_window_class_registered() -> Result<(), String> {
             wc.lpszClassName = class_name.as_ptr();
 
             let atom = winapi::um::winuser::RegisterClassExW(&wc);
-            REGISTER_OK = atom != 0;
-        });
+            let last_error = winapi::um::errhandlingapi::GetLastError();
+            class_registration_outcome(atom, last_error)
+        })
+        .clone()
+}
 
-        Ok(())
+/// Converts a DIB extent to the signed 32-bit form Win32 GDI expects.
+///
+/// Zero dimensions are a no-op and values above `i32::MAX` would wrap into
+/// negative widths/heights (negating `i32::MIN` would even overflow), so both
+/// are rejected up front.
+#[cfg(windows)]
+fn dib_extent(width: u32, height: u32) -> Option<(i32, i32)> {
+    if width == 0 || height == 0 {
+        return None;
     }
+    Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
 }
 
 pub struct NativeWindow {
@@ -321,6 +352,10 @@ pub struct NativeWindow {
     height: u32,
     /// Mouse capture for first/third-person camera control.
     cursor_captured: AtomicBool,
+    /// Whether this window has hidden the cursor. `ShowCursor` maintains a
+    /// counter, so every hide has to be matched by exactly one show.
+    #[cfg(windows)]
+    cursor_hidden: AtomicBool,
     mouse_anchor: parking_lot::Mutex<Option<(i32, i32)>>,
 }
 
@@ -430,7 +465,17 @@ impl NativeWindow {
 
             let hdc = unsafe { winapi::um::winuser::GetDC(hwnd) };
             if hdc.is_null() {
-                unsafe { winapi::um::winuser::DestroyWindow(hwnd); }
+                unsafe {
+                    // Detach the state before destroying the window: otherwise
+                    // WM_DESTROY posts WM_QUIT and poisons the next window's
+                    // message pump.
+                    winapi::um::winuser::SetWindowLongPtrW(
+                        hwnd,
+                        winapi::um::winuser::GWLP_USERDATA,
+                        0,
+                    );
+                    winapi::um::winuser::DestroyWindow(hwnd);
+                }
                 return Err("Failed to get window DC".to_string());
             }
 
@@ -457,6 +502,7 @@ impl NativeWindow {
                 width: config.width,
                 height: config.height,
                 cursor_captured: AtomicBool::new(false),
+                cursor_hidden: AtomicBool::new(false),
                 mouse_anchor: parking_lot::Mutex::new(None),
             })
         }
@@ -626,9 +672,14 @@ impl NativeWindow {
     pub fn present_framebuffer(&self, width: u32, height: u32, pixels: &[u32]) {
         #[cfg(windows)]
         {
-            if self.hwnd.is_null() || self.hdc.is_null() || width == 0 || height == 0 || pixels.is_empty() {
+            if self.hwnd.is_null() || self.hdc.is_null() || pixels.is_empty() {
                 return;
             }
+
+            let (dib_width, dib_height) = match dib_extent(width, height) {
+                Some(extent) => extent,
+                None => return,
+            };
 
             let expected_len = (width as usize).saturating_mul(height as usize);
             if pixels.len() < expected_len {
@@ -647,13 +698,13 @@ impl NativeWindow {
 
                 let mut bmi: winapi::um::wingdi::BITMAPINFO = std::mem::zeroed();
                 bmi.bmiHeader.biSize = std::mem::size_of::<winapi::um::wingdi::BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = width as i32;
-                bmi.bmiHeader.biHeight = -(height as i32); // Negative biHeight specifies top-down DIB
+                bmi.bmiHeader.biWidth = dib_width;
+                bmi.bmiHeader.biHeight = -dib_height; // Negative biHeight specifies top-down DIB
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = winapi::um::wingdi::BI_RGB;
 
-                if client_w == width as i32 && client_h == height as i32 {
+                if client_w == dib_width && client_h == dib_height {
                     // Exact 1:1 match: SetDIBitsToDevice bypasses all stretching calculation
                     winapi::um::wingdi::SetDIBitsToDevice(
                         self.hdc,
@@ -684,8 +735,8 @@ impl NativeWindow {
                         client_h,
                         0,
                         0,
-                        width as i32,
-                        height as i32,
+                        dib_width,
+                        dib_height,
                         pixels.as_ptr() as *const winapi::ctypes::c_void,
                         &bmi,
                         winapi::um::wingdi::DIB_RGB_COLORS,
@@ -712,9 +763,18 @@ impl NativeWindow {
     ) {
         #[cfg(windows)]
         {
-            if self.hwnd.is_null() || self.hdc.is_null() || src_width == 0 || src_height == 0 || pixels.is_empty() {
+            if self.hwnd.is_null() || self.hdc.is_null() || pixels.is_empty() {
                 return;
             }
+
+            let (src_w, src_h) = match dib_extent(src_width, src_height) {
+                Some(extent) => extent,
+                None => return,
+            };
+            let (dst_w, dst_h) = match dib_extent(dst_width, dst_height) {
+                Some(extent) => extent,
+                None => return,
+            };
 
             let expected_len = (src_width as usize).saturating_mul(src_height as usize);
             if pixels.len() < expected_len {
@@ -724,8 +784,8 @@ impl NativeWindow {
             unsafe {
                 let mut bmi: winapi::um::wingdi::BITMAPINFO = std::mem::zeroed();
                 bmi.bmiHeader.biSize = std::mem::size_of::<winapi::um::wingdi::BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = src_width as i32;
-                bmi.bmiHeader.biHeight = -(src_height as i32);
+                bmi.bmiHeader.biWidth = src_w;
+                bmi.bmiHeader.biHeight = -src_h;
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = winapi::um::wingdi::BI_RGB;
@@ -735,12 +795,12 @@ impl NativeWindow {
                     self.hdc,
                     0,
                     0,
-                    dst_width as i32,
-                    dst_height as i32,
+                    dst_w,
+                    dst_h,
                     0,
                     0,
-                    src_width as i32,
-                    src_height as i32,
+                    src_w,
+                    src_h,
                     pixels.as_ptr() as *const winapi::ctypes::c_void,
                     &bmi,
                     winapi::um::wingdi::DIB_RGB_COLORS,
@@ -842,15 +902,22 @@ impl NativeWindow {
                 return Err("NativeWindow handle or HDC is null".to_string());
             }
 
-            // If context already exists, ensure it is active and return Ok
+            // Reuse an existing context when it can be made current here. If
+            // it cannot, fail instead of creating a second context and
+            // overwriting the handle, which leaked the first one.
             {
-                let guard = self.hglrc.lock();
-                if let Some(ctx) = *guard {
+                let existing = *self.hglrc.lock();
+                if let Some(ctx) = existing {
                     if !ctx.is_null() {
                         unsafe {
                             if gl::wglMakeCurrent(self.hdc, ctx) != 0 {
                                 return Ok(());
                             }
+                            let err = winapi::um::errhandlingapi::GetLastError();
+                            return Err(format!(
+                                "wglMakeCurrent failed for the existing context (Win32 error: {})",
+                                err
+                            ));
                         }
                     }
                 }
@@ -916,17 +983,31 @@ impl NativeWindow {
     /// interval by the AMD Radeon driver (or active GPU driver), delivering rock-solid, jitter-free
     /// 60.00 / 144.00 FPS and eliminating screen tearing.
     /// Returns true if the driver extension was located and executed successfully.
+    ///
+    /// Only this window's context is reconfigured; the context that was
+    /// current on the calling thread is restored before returning.
     pub fn set_vsync(&self, enabled: bool) -> bool {
         self.vsync_enabled.store(enabled, Ordering::SeqCst);
         #[cfg(windows)]
         {
             let interval = if enabled { 1 } else { 0 };
             unsafe {
-                if let Some(ctx) = *self.hglrc.lock() {
-                    if !ctx.is_null() {
-                        let _ = gl::wglMakeCurrent(self.hdc, ctx);
-                    }
+                let ctx = match *self.hglrc.lock() {
+                    Some(ctx) if !ctx.is_null() => ctx,
+                    // No context of our own: whatever is current belongs to
+                    // another window and must not be touched.
+                    _ => return false,
+                };
+
+                // Switch to this window's context only when needed, and put
+                // the caller's context back afterwards.
+                let previous_dc = gl::wglGetCurrentDC();
+                let previous_ctx = gl::wglGetCurrentContext();
+                let switched = previous_ctx != ctx;
+                if switched && gl::wglMakeCurrent(self.hdc, ctx) == 0 {
+                    return false;
                 }
+
                 let proc_name = b"wglSwapIntervalEXT\0";
                 let proc_ptr = gl::wglGetProcAddress(proc_name.as_ptr() as *const _);
                 let ptr = if !proc_ptr.is_null() && (proc_ptr as usize) > 3 && (proc_ptr as isize) != -1 {
@@ -934,12 +1015,22 @@ impl NativeWindow {
                 } else {
                     gl::get_proc_address("wglSwapIntervalEXT")
                 };
-                if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+                let applied = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
                     let swap_interval: gl::PfnWglSwapIntervalExt = std::mem::transmute(ptr);
-                    return swap_interval(interval) != 0;
+                    swap_interval(interval) != 0
+                } else {
+                    false
+                };
+
+                if switched {
+                    if previous_ctx.is_null() {
+                        let _ = gl::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                    } else {
+                        let _ = gl::wglMakeCurrent(previous_dc, previous_ctx);
+                    }
                 }
+                applied
             }
-            false
         }
         #[cfg(not(windows))]
         {
@@ -954,21 +1045,28 @@ impl NativeWindow {
     }
 
     /// Hides the system cursor while the window has focus (first/third-person camera).
+    ///
+    /// The Win32 cursor visibility is a counter, so repeated requests are
+    /// coalesced: each hide is matched by exactly one show.
     pub fn set_cursor_visible(&self, visible: bool) {
         #[cfg(windows)]
         unsafe {
             if self.hwnd.is_null() {
                 return;
             }
-            if visible {
+            let hidden = !visible;
+            if self.cursor_hidden.swap(hidden, Ordering::SeqCst) == hidden {
+                return;
+            }
+            if hidden {
+                winapi::um::winuser::ShowCursor(0);
+                winapi::um::winuser::SetCursor(std::ptr::null_mut());
+            } else {
                 winapi::um::winuser::ShowCursor(1);
                 winapi::um::winuser::SetCursor(winapi::um::winuser::LoadCursorW(
                     std::ptr::null_mut(),
                     winapi::um::winuser::IDC_ARROW,
                 ));
-            } else {
-                winapi::um::winuser::ShowCursor(0);
-                winapi::um::winuser::SetCursor(std::ptr::null_mut());
             }
         }
         #[cfg(not(windows))]
@@ -1004,12 +1102,18 @@ impl NativeWindow {
 
     /// Captures the mouse: cursor hidden, clipped to the window, and re-centred
     /// every frame so `mouse_delta()` reports unbounded motion.
+    ///
+    /// Only state this window actually owns is undone on release, so an
+    /// uncaptured window never steals another window's capture.
     pub fn set_mouse_capture(&self, capture: bool) {
-        self.cursor_captured.store(capture, Ordering::SeqCst);
-        self.set_cursor_visible(!capture);
-        self.set_cursor_clipped(capture);
+        let was_captured = self.cursor_captured.swap(capture, Ordering::SeqCst);
         if capture {
+            self.set_cursor_visible(false);
+            self.set_cursor_clipped(true);
             self.recenter_cursor();
+        } else if was_captured {
+            self.set_cursor_visible(true);
+            self.set_cursor_clipped(false);
         }
     }
 
@@ -1103,14 +1207,24 @@ impl NativeWindow {
     }
 
     /// Queries the actual hardware swap interval reported by the driver (if supported).
+    ///
+    /// Only this window's context is queried; the context that was current on
+    /// the calling thread is restored before returning.
     pub fn get_swap_interval(&self) -> Option<i32> {
         #[cfg(windows)]
         unsafe {
-            if let Some(ctx) = *self.hglrc.lock() {
-                if !ctx.is_null() {
-                    let _ = gl::wglMakeCurrent(self.hdc, ctx);
-                }
+            let ctx = match *self.hglrc.lock() {
+                Some(ctx) if !ctx.is_null() => ctx,
+                _ => return None,
+            };
+
+            let previous_dc = gl::wglGetCurrentDC();
+            let previous_ctx = gl::wglGetCurrentContext();
+            let switched = previous_ctx != ctx;
+            if switched && gl::wglMakeCurrent(self.hdc, ctx) == 0 {
+                return None;
             }
+
             let proc_name = b"wglGetSwapIntervalEXT\0";
             let proc_ptr = gl::wglGetProcAddress(proc_name.as_ptr() as *const _);
             let ptr = if !proc_ptr.is_null() && (proc_ptr as usize) > 3 && (proc_ptr as isize) != -1 {
@@ -1118,11 +1232,21 @@ impl NativeWindow {
             } else {
                 gl::get_proc_address("wglGetSwapIntervalEXT")
             };
-            if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let interval = if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
                 let func: gl::PfnWglGetSwapIntervalExt = std::mem::transmute(ptr);
-                return Some(func());
+                Some(func())
+            } else {
+                None
+            };
+
+            if switched {
+                if previous_ctx.is_null() {
+                    let _ = gl::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                } else {
+                    let _ = gl::wglMakeCurrent(previous_dc, previous_ctx);
+                }
             }
-            None
+            interval
         }
         #[cfg(not(windows))]
         {
@@ -1144,14 +1268,16 @@ impl NativeWindow {
     pub fn make_current(&self) -> Result<(), String> {
         #[cfg(windows)]
         unsafe {
-            if let Some(ctx) = *self.hglrc.lock() {
-                if gl::wglMakeCurrent(self.hdc, ctx) != 0 {
-                    return Ok(());
+            match *self.hglrc.lock() {
+                Some(ctx) if !ctx.is_null() => {
+                    if gl::wglMakeCurrent(self.hdc, ctx) != 0 {
+                        return Ok(());
+                    }
+                    let err = winapi::um::errhandlingapi::GetLastError();
+                    Err(format!("wglMakeCurrent failed (Win32 error: {})", err))
                 }
-                let err = winapi::um::errhandlingapi::GetLastError();
-                return Err(format!("wglMakeCurrent failed (Win32 error: {})", err));
+                _ => Err("OpenGL context not initialized".to_string()),
             }
-            Err("OpenGL context not initialized".to_string())
         }
 
         #[cfg(not(windows))]
@@ -1185,6 +1311,15 @@ impl Drop for NativeWindow {
     fn drop(&mut self) {
         #[cfg(windows)]
         unsafe {
+            // Balance a pending cursor hide before the window goes away.
+            if self.cursor_hidden.swap(false, Ordering::SeqCst) {
+                winapi::um::winuser::ShowCursor(1);
+                winapi::um::winuser::SetCursor(winapi::um::winuser::LoadCursorW(
+                    std::ptr::null_mut(),
+                    winapi::um::winuser::IDC_ARROW,
+                ));
+            }
+
             // Restore default Windows scheduler timer slice
             winapi::um::timeapi::timeEndPeriod(1);
 
@@ -1194,7 +1329,12 @@ impl Drop for NativeWindow {
             };
             if let Some(hglrc) = gl_ctx {
                 if !hglrc.is_null() {
-                    gl::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                    // wglMakeCurrent(NULL, NULL) is per-thread: only unbind
+                    // when this context is the current one, otherwise another
+                    // window's context would be cleared.
+                    if gl::wglGetCurrentContext() == hglrc {
+                        gl::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+                    }
                     gl::wglDeleteContext(hglrc);
                 }
             }
@@ -2582,10 +2722,20 @@ pub mod gl {
 ///
 /// Encapsulates GPU shader compilation, attribute binding, program linking, uniform location caching,
 /// uniform setting, and RAII deallocation via `glDeleteProgram`.
+///
+/// Uniform setters operate on the currently bound program: call
+/// [`GlProgram::bind`] first (no implicit bind is performed, to keep uniform
+/// uploads free of per-call GL state queries).
 #[derive(Debug)]
 pub struct GlProgram {
     id: u32,
     uniform_cache: parking_lot::Mutex<std::collections::HashMap<String, i32>>,
+}
+
+/// Number of mat4 elements that may safely be read from a `mats` slice.
+fn matrix_array_count(mats_len: usize, requested: i32) -> i32 {
+    let available = (mats_len / 16).min(i32::MAX as usize) as i32;
+    requested.clamp(0, available)
 }
 
 impl GlProgram {
@@ -2771,6 +2921,12 @@ impl GlProgram {
     }
 
     pub fn set_uniform_matrix4fv_array(&self, name: &str, mats: &[f32], count: i32) {
+        // `glUniformMatrix4fv` reads `count * 16` floats from `mats`; never
+        // let a caller's count read past the slice.
+        let count = matrix_array_count(mats.len(), count);
+        if count == 0 {
+            return;
+        }
         let loc = self.get_uniform_location(name);
         if loc >= 0 {
             #[cfg(windows)]
@@ -2812,6 +2968,29 @@ pub struct GlDisplayList {
 
 pub type DisplayList = GlDisplayList;
 
+/// Id of a sub-list inside a display-list allocation, or `None` when the
+/// offset is outside the allocation or the id arithmetic would wrap.
+fn sub_list_id(list_id: u32, range: i32, offset: u32) -> Option<u32> {
+    if list_id == 0 || range <= 0 || offset >= range as u32 {
+        return None;
+    }
+    list_id.checked_add(offset)
+}
+
+/// Closes a display list on scope exit, including during unwinding, so a
+/// panic while recording cannot leave GL in list-compilation mode.
+#[cfg(windows)]
+struct ListEndGuard;
+
+#[cfg(windows)]
+impl Drop for ListEndGuard {
+    fn drop(&mut self) {
+        unsafe {
+            gl::glEndList();
+        }
+    }
+}
+
 impl GlDisplayList {
     /// Allocates `range` contiguous display list identifiers.
     /// Returns `None` if allocation failed or list id is 0.
@@ -2850,8 +3029,10 @@ impl GlDisplayList {
         #[cfg(windows)]
         unsafe {
             gl::glNewList(self.id, mode);
-            record_fn();
-            gl::glEndList();
+            {
+                let _end = ListEndGuard;
+                record_fn();
+            }
         }
         #[cfg(not(windows))]
         {
@@ -2876,15 +3057,16 @@ impl GlDisplayList {
 
     /// Calls a sub-list within an allocated range (offset from 0 to range - 1).
     pub fn call_offset(&self, offset: u32) {
+        let Some(list) = sub_list_id(self.id, self.range, offset) else {
+            return;
+        };
         #[cfg(windows)]
         unsafe {
-            if (offset as i32) < self.range {
-                gl::glCallList(self.id + offset);
-            }
+            gl::glCallList(list);
         }
         #[cfg(not(windows))]
         {
-            let _ = offset;
+            let _ = list;
         }
     }
 
@@ -3113,6 +3295,58 @@ pub fn compile_static_road_segment(
 #[allow(clippy::field_reassign_with_default)] // tests build configs by tweaking defaults
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn test_window_class_registration_outcome() {
+        // A real atom is success, and so is "already registered" (the call
+        // returns 0 in that case); any other error must be reported.
+        assert!(class_registration_outcome(1, 0).is_ok());
+        assert!(class_registration_outcome(0, ERROR_CLASS_ALREADY_EXISTS).is_ok());
+        assert!(class_registration_outcome(0, 0).is_err());
+        assert!(class_registration_outcome(0, 5).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_window_class_registration_is_idempotent() {
+        assert!(ensure_window_class_registered().is_ok());
+        assert!(ensure_window_class_registered().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_dib_extent_rejects_zero_and_oversized_dimensions() {
+        assert_eq!(dib_extent(320, 240), Some((320, 240)));
+        assert_eq!(dib_extent(0, 240), None);
+        assert_eq!(dib_extent(320, 0), None);
+        assert_eq!(dib_extent(u32::MAX, 1), None);
+        assert_eq!(dib_extent(1, 0x8000_0000), None);
+    }
+
+    #[test]
+    fn test_sub_list_ids_stay_in_range() {
+        assert_eq!(sub_list_id(10, 3, 0), Some(10));
+        assert_eq!(sub_list_id(10, 3, 2), Some(12));
+        assert_eq!(sub_list_id(10, 3, 3), None);
+        assert_eq!(sub_list_id(10, 3, u32::MAX), None);
+        assert_eq!(sub_list_id(0, 3, 0), None);
+        assert_eq!(sub_list_id(10, 0, 0), None);
+        // Range checks must happen before the id arithmetic can wrap.
+        assert_eq!(sub_list_id(u32::MAX, 2, 0), Some(u32::MAX));
+        assert_eq!(sub_list_id(u32::MAX, 2, 1), None);
+    }
+
+    #[test]
+    fn test_matrix_array_count_never_reads_past_the_slice() {
+        assert_eq!(matrix_array_count(0, 5), 0);
+        assert_eq!(matrix_array_count(16, 1), 1);
+        assert_eq!(matrix_array_count(32, 1), 1);
+        assert_eq!(matrix_array_count(32, 2), 2);
+        assert_eq!(matrix_array_count(32, 9), 2);
+        assert_eq!(matrix_array_count(32, -3), 0);
+        assert_eq!(matrix_array_count(48, i32::MAX), 3);
+    }
 
     #[test]
     fn test_window_config_default() {
@@ -3678,6 +3912,159 @@ void main() {
             }
         }
         window.close();
+    }
+
+    #[cfg(windows)]
+    fn hidden_window(title: &str) -> NativeWindow {
+        let mut config = WindowConfig::default();
+        config.title = title.to_string();
+        config.width = 64;
+        config.height = 64;
+        config.visible = false;
+        NativeWindow::from_config(&config).expect("hidden window")
+    }
+
+    /// Reads the thread's cursor display counter without changing it.
+    #[cfg(windows)]
+    unsafe fn cursor_display_count() -> i32 {
+        let _ = winapi::um::winuser::ShowCursor(0);
+        winapi::um::winuser::ShowCursor(1)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cursor_visibility_is_balanced() {
+        let initial = unsafe { cursor_display_count() };
+        {
+            let window = hidden_window("Cursor balance");
+            window.set_cursor_visible(false);
+            window.set_cursor_visible(false);
+            assert_eq!(
+                unsafe { cursor_display_count() },
+                initial - 1,
+                "repeated hides must only hide the cursor once"
+            );
+            window.set_cursor_visible(true);
+            assert_eq!(unsafe { cursor_display_count() }, initial);
+        }
+        {
+            // Dropping a window while the cursor is hidden must restore it.
+            let window = hidden_window("Cursor drop");
+            window.set_cursor_visible(false);
+            assert_eq!(unsafe { cursor_display_count() }, initial - 1);
+        }
+        assert_eq!(unsafe { cursor_display_count() }, initial);
+    }
+
+    /// Releasing capture on a window that never captured must not release
+    /// another window's capture.
+    #[cfg(windows)]
+    #[test]
+    fn test_uncaptured_window_does_not_release_another_windows_capture() {
+        let owner = hidden_window("Capture owner");
+        let other = hidden_window("Capture other");
+
+        unsafe { winapi::um::winuser::SetCapture(owner.hwnd()); }
+        assert_eq!(unsafe { winapi::um::winuser::GetCapture() }, owner.hwnd());
+
+        other.set_mouse_capture(false);
+        assert_eq!(
+            unsafe { winapi::um::winuser::GetCapture() },
+            owner.hwnd(),
+            "an uncaptured window must not release another window's mouse capture"
+        );
+
+        unsafe { winapi::um::winuser::ReleaseCapture(); }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_reinitializing_gl_context_reuses_the_existing_context() {
+        let window = hidden_window("GL reinit");
+        if window.init_gl_context().is_err() {
+            return; // no GPU/desktop session
+        }
+        let first = window.hglrc().expect("context");
+        assert!(window.init_gl_context().is_ok());
+        assert_eq!(window.hglrc(), Some(first), "re-init must not replace the context");
+        assert_eq!(unsafe { gl::wglGetCurrentContext() }, first);
+    }
+
+    /// A window must never reconfigure or unbind a context that belongs to
+    /// another window, and dropping it must leave the caller's current
+    /// context alone.
+    #[cfg(windows)]
+    #[test]
+    fn test_context_ownership_is_preserved_across_vsync_and_drop() {
+        let owner = hidden_window("GL owner");
+        let other = hidden_window("GL other");
+        let contextless = hidden_window("GL contextless");
+
+        if owner.init_gl_context().is_err() || other.init_gl_context().is_err() {
+            return; // no GPU/desktop session
+        }
+        assert!(owner.make_current().is_ok());
+        let owner_ctx = owner.hglrc().expect("owner context");
+        let owner_interval = owner.get_swap_interval();
+
+        // A window without a context must not touch the current context's
+        // swap interval.
+        let _ = contextless.set_vsync(false);
+        assert_eq!(unsafe { gl::wglGetCurrentContext() }, owner_ctx);
+        if let Some(before) = owner_interval {
+            assert_eq!(
+                owner.get_swap_interval(),
+                Some(before),
+                "a window without a context changed another window's swap interval"
+            );
+        }
+
+        // Toggling vsync on another window must restore the caller's context.
+        let _ = other.set_vsync(false);
+        assert_eq!(unsafe { gl::wglGetCurrentContext() }, owner_ctx);
+        let _ = other.get_swap_interval();
+        assert_eq!(unsafe { gl::wglGetCurrentContext() }, owner_ctx);
+
+        // Dropping a window whose context is not current must not unbind the
+        // current one.
+        drop(other);
+        assert_eq!(unsafe { gl::wglGetCurrentContext() }, owner_ctx);
+    }
+
+    /// A panic while recording a display list must still close the list,
+    /// otherwise GL stays in list-compilation mode for every later call.
+    #[cfg(windows)]
+    #[test]
+    fn test_display_list_compilation_closes_on_panic() {
+        let window = hidden_window("Display list panic");
+        if window.init_gl_context().is_err() {
+            return; // no GPU/desktop session
+        }
+
+        let list = GlDisplayList::allocate().expect("display list allocation");
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            list.compile(|| panic!("recording panicked"));
+        }));
+        assert!(caught.is_err());
+
+        let mut compiling = -1i32;
+        unsafe { gl::glGetIntegerv(gl::GL_LIST_INDEX, &mut compiling); }
+        assert_eq!(
+            compiling, 0,
+            "a panicking recorder must not leave GL in display-list mode"
+        );
+
+        // The allocation is still usable after the aborted compilation.
+        list.compile(|| unsafe {
+            gl::glBegin(gl::GL_TRIANGLES);
+            gl::glVertex3f(0.0, 0.0, 0.0);
+            gl::glVertex3f(1.0, 0.0, 0.0);
+            gl::glVertex3f(0.0, 1.0, 0.0);
+            gl::glEnd();
+        });
+        assert!(list.is_valid());
+        list.call();
+        window.swap_buffers();
     }
 }
 
