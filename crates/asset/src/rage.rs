@@ -1908,7 +1908,7 @@ fn parse_shader_group(image: &RageImage, group_offset: usize) -> Vec<RageShader>
     let Some(arrays_ptr) = image.u64_at(group_offset + 0x10) else {
         return shaders;
     };
-    let Some(arrays_offset) = image.system_ptr(arrays_ptr) else {
+    let Some(arrays_offset) = image.resolve_any(arrays_ptr) else {
         return shaders;
     };
     // `shaderCount` is a u16 at +0x18. Fall back to the original eight LOD
@@ -1929,7 +1929,7 @@ fn parse_shader_group(image: &RageImage, group_offset: usize) -> Vec<RageShader>
         }
         // Each slot is independent: one bad pointer must not discard the
         // valid entries that follow it.
-        let Some(entry_offset) = image.system_ptr(entry_ptr) else {
+        let Some(entry_offset) = image.resolve_any(entry_ptr) else {
             continue;
         };
         if entry_offset
@@ -1977,7 +1977,7 @@ fn parse_lods(image: &RageImage, lod_array_offset: usize) -> Vec<Vec<RageGeometr
     let Some(list_ptr) = image.u64_at(lod_array_offset + 0x10) else {
         return lods;
     };
-    let Some(list_offset) = image.system_ptr(list_ptr) else {
+    let Some(list_offset) = image.resolve_any(list_ptr) else {
         return lods;
     };
     for lod in 0..8usize {
@@ -1987,7 +1987,7 @@ fn parse_lods(image: &RageImage, lod_array_offset: usize) -> Vec<Vec<RageGeometr
         if lod_ptr == 0 {
             break;
         }
-        match image.system_ptr(lod_ptr) {
+        match image.resolve_any(lod_ptr) {
             Some(lod_offset) => lods.push(parse_lod_geometry(image, lod_offset, lod)),
             // The LOD index is this slot, so a bad pointer keeps an empty
             // slot instead of shifting every later LOD down.
@@ -2004,7 +2004,7 @@ fn parse_lod_geometry(image: &RageImage, lod_offset: usize, lod_index: usize) ->
     let Some(list_ptr) = image.u64_at(lod_offset + 0x10) else {
         return out;
     };
-    let Some(list_offset) = image.system_ptr(list_ptr) else {
+    let Some(list_offset) = image.resolve_any(list_ptr) else {
         return out;
     };
     for geo in 0..64usize {
@@ -2014,7 +2014,7 @@ fn parse_lod_geometry(image: &RageImage, lod_offset: usize, lod_index: usize) ->
         if geo_ptr == 0 {
             break;
         }
-        let Some(geo_offset) = image.system_ptr(geo_ptr) else {
+        let Some(geo_offset) = image.resolve_any(geo_ptr) else {
             // Each slot is independent: skipping a bad pointer keeps the
             // later geometries, whose slot index is passed through.
             continue;
@@ -3849,6 +3849,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shader_group_pointers_may_live_in_the_graphics_arena() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        // Group -> pointer array -> entry -> parameter pool, all encoded as
+        // graphics-arena pointers.
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x200));
+        put_u16(&mut image, 0x100 + 0x18, 1);
+        put_u64(&mut image, 0x200, graphics_pointer(0x300));
+        put_u64(&mut image, 0x300, graphics_pointer(0x900));
+        put_u32(&mut image, 0x300 + 0x08, 0xABCD);
+
+        let shaders = parse_shader_group(&image, 0x100);
+        assert_eq!(shaders.len(), 1);
+        assert_eq!(shaders[0].name_hash, 0xABCD);
+    }
+
     /// Lays out a minimal one-vertex geometry record.
     fn put_geometry(
         image: &mut RageImage,
@@ -3895,6 +3911,25 @@ mod tests {
         assert_eq!(lods[1][0].lod_index, 1);
         assert_eq!(lods[1][0].geometry_index, 1);
         assert_eq!(lods[1][0].vertices.len(), 1);
+    }
+
+    #[test]
+    fn lod_arrays_may_live_in_the_graphics_arena() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        // LOD array -> LOD list -> LOD -> geometry list -> geometry, all
+        // encoded as graphics-arena pointers.
+        put_u64(&mut image, 0x100 + 0x10, graphics_pointer(0x200));
+        put_u64(&mut image, 0x200, graphics_pointer(0x300));
+        put_u64(&mut image, 0x208, 0);
+        put_u64(&mut image, 0x300 + 0x10, graphics_pointer(0x400));
+        put_u64(&mut image, 0x400, graphics_pointer(0x500));
+        put_u64(&mut image, 0x408, 0);
+        put_geometry(&mut image, 0x500, 0x600, 0x700, 0x800, 0x900);
+
+        let lods = parse_lods(&image, 0x100);
+        assert_eq!(lods.len(), 1);
+        assert_eq!(lods[0].len(), 1);
+        assert_eq!(lods[0][0].vertices.len(), 1);
     }
 
     #[test]
