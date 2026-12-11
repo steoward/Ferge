@@ -8,13 +8,14 @@ use ferge_prologue::collision::{
     resolve_spawn,
 };
 use ferge_prologue::level::{
-    BoxCollider, ColliderTag, Level, LevelSource, MarkerKind, CASH_PILES, CASH_TOTAL, CEILING_Y,
-    INTERIOR_MAX_X, INTERIOR_MAX_Z, INTERIOR_MIN_X, INTERIOR_MIN_Z, PLAYER_SPAWN, ROAD_END_Z,
-    ROAD_HALF_WIDTH, ROAD_START_Z, SUV_SPAWN, TELLER_POS, TRAIN_CROSSING_Z, TRAIN_TRIGGER,
-    TRAIN_TRIGGER_RADIUS, VAULT_DOOR_Z,
+    BoxCollider, ColliderTag, GroundField, Level, LevelSource, MarkerKind, CASH_PILES, CASH_TOTAL,
+    CEILING_Y, INTERIOR_MAX_X, INTERIOR_MAX_Z, INTERIOR_MIN_X, INTERIOR_MIN_Z, PLAYER_SPAWN,
+    ROAD_END_Z, ROAD_HALF_WIDTH, ROAD_START_Z, SUV_SPAWN, TELLER_POS, TRAIN_CROSSING_Z,
+    TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS, VAULT_DOOR_Z,
 };
 use ferge_prologue::FIXED_DT;
 use ow_math::Vec3;
+use ow_physics::Heightfield;
 use ow_world::water::{ShoreZone, WaterBody};
 
 // Layout invariant checked at compile time: the road ends before the crossing.
@@ -299,8 +300,8 @@ fn terrain_heightfield_matches_floor_colliders_on_flat_regions() {
             "terrain {terrain} != lowest floor {lowest_floor} at {spot:?}"
         );
 
-        // The (x, z) spelling of ground_height reads the same surface...
-        assert_eq!(level.ground_height(spot.x, spot.z), Some(terrain));
+        // The direct terrain lookup reads the same surface...
+        assert_eq!(level.terrain_height(spot.x, spot.z), Some(terrain));
         // ...and a downward ray lands on it.
         let hit = raycast_level(&level, Vec3::new(spot.x, 4.0, spot.z), Vec3::DOWN, 8.0)
             .unwrap_or_else(|| panic!("ray fell through the floor at {spot:?}"));
@@ -313,6 +314,60 @@ fn terrain_heightfield_matches_floor_colliders_on_flat_regions() {
         let normal = level.ground_normal(spot.x, spot.z).expect("no terrain normal");
         assert!(normal.y > 0.99, "flat floor normal is not up at {spot:?}: {normal:?}");
     }
+}
+
+/// The `(point, max_step)` form of `ground_height` is the probe that remains
+/// after the terrain-only `(x, z)` spelling is retired: it is Y-filtered by the
+/// step window, counts every collider tag and folds in the terrain surface.
+#[test]
+fn ground_probe_reads_the_highest_surface_within_the_step_window() {
+    let mut level = bare_level(vec![
+        // Floor top 1.0.
+        BoxCollider::floor(Vec3::new(0.0, 0.5, 0.0), Vec3::new(5.0, 0.5, 5.0)),
+        // Door top 3.0: the probe has no tag filter, so it must still count.
+        BoxCollider {
+            center: Vec3::new(0.0, 2.5, 0.0),
+            half: Vec3::new(5.0, 0.5, 5.0),
+            tag: ColliderTag::Door,
+            id: 1,
+        },
+    ]);
+    level.set_terrain(Some(GroundField::new(Heightfield::flat(
+        Vec3::ZERO,
+        8,
+        1.0,
+        0.5,
+    ))));
+
+    let at = Vec3::new(0.0, 0.0, 0.0);
+    // Terrain 0.5 is inside a 0.5 window; the floor top (1.0) is not.
+    assert_eq!(level.ground_height(at, 0.5), Some(0.5));
+    // A 1.0 window admits the floor, which wins over the terrain.
+    assert_eq!(level.ground_height(at, 1.0), Some(1.0));
+    // A 3.0 window also admits the door, and the highest surface wins.
+    assert_eq!(level.ground_height(at, 3.0), Some(3.0));
+    // No lower bound: a probe from far above still reports the highest top.
+    assert_eq!(level.ground_height(Vec3::new(0.0, 10.0, 0.0), 0.0), Some(3.0));
+
+    // Without terrain the same probe is the collider set alone.
+    let bare = bare_level(vec![BoxCollider::floor(
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::new(5.0, 0.5, 5.0),
+    )]);
+    assert_eq!(bare.ground_height(at, 1.0), Some(1.0));
+    // The step window is a hard filter: the same probe half a metre short sees
+    // nothing at all.
+    assert_eq!(bare.ground_height(at, 0.5), None);
+
+    // A point outside the heightfield footprint (but inside the level bounds)
+    // must not be answered with a phantom terrain plane.
+    let outside = Vec3::new(50.0, 0.0, 50.0);
+    assert_eq!(level.terrain_height(outside.x, outside.z), None);
+    assert_eq!(
+        level.ground_height(Vec3::new(50.0, 5.0, 50.0), 0.0),
+        None,
+        "uncovered terrain must not invent ground where no collider exists"
+    );
 }
 
 #[test]

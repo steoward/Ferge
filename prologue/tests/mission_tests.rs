@@ -4,12 +4,13 @@
 //! `smoke` is reused as a test driver so the tests exercise exactly the same
 //! path a real playthrough takes.
 
-use ferge_prologue::actors::Cop;
+use ferge_prologue::actors::{Cop, Player};
 use ferge_prologue::camera::CameraRig;
 use ferge_prologue::input::PlayerInput;
 use ferge_prologue::level::{ColliderTag, Level, VAULT_DOOR_Z};
 use ferge_prologue::mission::{Checkpoint, Mission, MissionEvent, Stage};
 use ferge_prologue::smoke::{SmokeReport, SmokeRun};
+use ferge_prologue::weapons::{Weapon, WeaponKind};
 use ferge_prologue::FIXED_DT;
 use ow_math::Vec3;
 
@@ -24,7 +25,8 @@ fn level() -> Level {
     }
 }
 
-/// Runs the mission to completion (or until `limit` frames) headlessly.
+/// Runs the mission to completion (or until `limit` frames) headlessly,
+/// mirroring the app loop: one fixed mission step followed by the script beat.
 fn play(limit: u64) -> (Mission, Level, u64) {
     let mut level = level();
     let mut mission = Mission::new(&level);
@@ -36,6 +38,7 @@ fn play(limit: u64) -> (Mission, Level, u64) {
     while !run.finished(&mission) && frames < limit {
         let input = run.input(&mission, &level, &camera);
         mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
+        mission.tick_script(FIXED_DT, &mut events);
         events.clear();
         run.tick();
         run.observe(&mission);
@@ -144,6 +147,7 @@ fn dying_fails_the_mission_and_the_checkpoint_restores() {
     for _ in 0..300 {
         let input = run.input(&mission, &level, &camera);
         mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
+        mission.tick_script(FIXED_DT, &mut events);
         events.clear();
         run.tick();
         if mission.stage != Stage::ColdOpen {
@@ -161,6 +165,7 @@ fn dying_fails_the_mission_and_the_checkpoint_restores() {
     let idle = ferge_prologue::input::PlayerInput::default();
     for _ in 0..5 {
         mission.update(FIXED_DT, &idle, &mut level, &mut camera, &mut events);
+        mission.tick_script(FIXED_DT, &mut events);
         events.clear();
     }
     assert_eq!(mission.stage, Stage::Failed, "death did not fail the mission");
@@ -206,6 +211,7 @@ fn events_are_emitted_for_audio_and_fx() {
     while !run.finished(&mission) {
         let input = run.input(&mission, &level, &camera);
         mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
+        mission.tick_script(FIXED_DT, &mut events);
         for e in &events {
             match e {
                 MissionEvent::Sound(_) | MissionEvent::Loop(_) => sounds += 1,
@@ -258,10 +264,22 @@ impl Harness {
     }
 
     fn step(&mut self) {
+        self.advance(true);
+    }
+
+    /// One frame without the script beat: the pre-fix driver order, kept so a
+    /// test can pin that the beat is driven by `tick_script`, not by `update`.
+    fn step_without_script(&mut self) {
+        self.advance(false);
+    }
+
+    fn advance(&mut self, tick_script: bool) {
         let input = self.run.input(&self.mission, &self.level, &self.camera);
         self.mission
             .update(FIXED_DT, &input, &mut self.level, &mut self.camera, &mut self.events);
-        self.mission.tick_script(FIXED_DT, &mut self.events);
+        if tick_script {
+            self.mission.tick_script(FIXED_DT, &mut self.events);
+        }
         if self.wanted_log.last().copied() != Some(self.mission.wanted) {
             self.wanted_log.push(self.mission.wanted);
         }
@@ -354,7 +372,9 @@ fn wanted_resets_on_failure_and_the_checkpoint_restores_the_run() {
     assert_eq!(arrival.stage, Stage::PoliceArrival);
     assert_eq!(arrival.wanted, 0, "the arrival checkpoint predates the beat");
 
-    for _ in 0..180 {
+    // 4 s: the beat arms after the 3 s opening line and needs both phases,
+    // and the stage ends at 5 s, so this stays inside the arrival.
+    for _ in 0..240 {
         h.step();
     }
     assert_eq!(h.mission.stage, Stage::PoliceArrival);
@@ -370,7 +390,7 @@ fn wanted_resets_on_failure_and_the_checkpoint_restores_the_run() {
     let _ = h.mission.restart_from_checkpoint(&mut h.level);
     assert_eq!(h.mission.stage, Stage::PoliceArrival);
     assert_eq!(h.mission.wanted, 0, "the checkpoint must reset the wanted level");
-    for _ in 0..150 {
+    for _ in 0..240 {
         h.step();
     }
     assert_eq!(h.mission.wanted, 4, "the beat did not re-run after the restart");
@@ -546,4 +566,265 @@ fn a_player_shot_hits_the_nearest_cop_once() {
         .filter(|e| matches!(e, MissionEvent::Blood(..)))
         .count();
     assert_eq!(blood, 1, "damage FX must fire exactly once");
+}
+
+// ---------------------------------------------------------------------------
+// Script-beat driving (qa-prologue-v2 F5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_driver_ticks_the_police_beat_after_update() {
+    // Two identical runs parked at the police arrival: only the script tick
+    // can distinguish them, since the stage lasts five seconds and this test
+    // simulates four.
+    let mut ticking = Harness::new(4_000);
+    assert!(
+        ticking.run_until(4_000, |m| m.stage == Stage::PoliceArrival),
+        "never reached the police arrival: {:?} after {} frames",
+        ticking.mission.stage,
+        ticking.frames
+    );
+    let mut silent = Harness::new(4_000);
+    assert!(
+        silent.run_until(4_000, |m| m.stage == Stage::PoliceArrival),
+        "never reached the police arrival: {:?} after {} frames",
+        silent.mission.stage,
+        silent.frames
+    );
+    assert_eq!(ticking.wanted_log, vec![0]);
+    assert_eq!(silent.wanted_log, vec![0]);
+
+    for _ in 0..240 {
+        ticking.step();
+        silent.step_without_script();
+    }
+    assert_eq!(ticking.mission.stage, Stage::PoliceArrival);
+    assert_eq!(silent.mission.stage, Stage::PoliceArrival);
+    assert_eq!(
+        ticking.wanted_log,
+        vec![0, 3, 4],
+        "the app-ordered driver must run both beat phases"
+    );
+    assert_eq!(
+        silent.wanted_log,
+        vec![0],
+        "update() alone must not drive the script beat"
+    );
+    assert_eq!(ticking.mission.wanted, 4);
+    assert_eq!(silent.mission.wanted, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Mission <-> weapon seams (qa-mission-weapons F1/F2/F4/F5/F9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn checkpoint_restart_keeps_the_shootout_statistics() {
+    let mut h = Harness::new(4_000);
+    assert!(
+        h.run_until_immortal(4_000, |m| m.stage == Stage::Getaway),
+        "never reached the getaway: {:?} after {} frames",
+        h.mission.stage,
+        h.frames
+    );
+    let checkpoint = h.mission.checkpoint.clone().expect("getaway checkpoint");
+    assert_eq!(checkpoint.stage, Stage::Getaway);
+    let fired = h.mission.weapon.shots_fired;
+    let hit = h.mission.weapon.shots_hit;
+    let accuracy = h.mission.accuracy();
+    assert!(fired > 0, "the shootout before the getaway never fired");
+    assert!(hit > 0, "the smoke navigator never landed a shot");
+
+    // Die in the getaway: the restart must keep the shootout's accuracy.
+    h.mission.player.alive = false;
+    h.mission.player.health = 0.0;
+    h.step();
+    assert_eq!(h.mission.stage, Stage::Failed);
+    assert_eq!(h.mission.wanted, 0);
+
+    let _ = h.mission.restart_from_checkpoint(&mut h.level);
+    assert_eq!(h.mission.stage, Stage::Getaway);
+    assert_eq!(h.mission.weapon.shots_fired, fired, "restart lost shots fired");
+    assert_eq!(h.mission.weapon.shots_hit, hit, "restart lost shots hit");
+    assert!(
+        (h.mission.accuracy() - accuracy).abs() < 1e-6,
+        "accuracy {} instead of {accuracy}",
+        h.mission.accuracy()
+    );
+}
+
+#[test]
+fn checkpoint_restart_returns_recoil_and_restores_the_aim() {
+    let mut h = Harness::new(4_000);
+    assert!(
+        h.run_until_immortal(4_000, |m| m.stage == Stage::StreetShootout),
+        "never reached the shootout: {:?} after {} frames",
+        h.mission.stage,
+        h.frames
+    );
+    let checkpoint = h.mission.checkpoint.clone().expect("street checkpoint");
+    assert_eq!(checkpoint.stage, Stage::StreetShootout);
+    // No shot has fired yet, so the camera carries no recoil at this point.
+    let baseline_pitch = h.camera.pitch;
+    let mut events = Vec::new();
+
+    // One trigger frame with no look input: only recoil may move the aim.
+    let fire = PlayerInput {
+        shoot: true,
+        ..PlayerInput::default()
+    };
+    let fired = h.mission.weapon.shots_fired;
+    h.mission
+        .update(FIXED_DT, &fire, &mut h.level, &mut h.camera, &mut events);
+    assert_eq!(h.mission.weapon.shots_fired, fired + 1, "the trigger frame must fire");
+    // The kick is angular velocity; the next tick turns it into an offset the
+    // mission applies to the camera.
+    h.mission
+        .update(FIXED_DT, &PlayerInput::default(), &mut h.level, &mut h.camera, &mut events);
+    let punched = h.camera.pitch;
+    assert!(
+        punched > baseline_pitch + 1e-6,
+        "the shot must punch the aim: {punched} vs {baseline_pitch}"
+    );
+
+    // Death, then the app's restart frame followed by one idle update.
+    h.mission.player.alive = false;
+    h.mission.player.health = 0.0;
+    h.mission
+        .update(FIXED_DT, &PlayerInput::default(), &mut h.level, &mut h.camera, &mut events);
+    assert_eq!(h.mission.stage, Stage::Failed);
+    let _ = h.mission.restart_from_checkpoint(&mut h.level);
+    h.mission
+        .update(FIXED_DT, &PlayerInput::default(), &mut h.level, &mut h.camera, &mut events);
+
+    assert!(
+        (h.camera.pitch - baseline_pitch).abs() < 1e-4,
+        "the applied recoil was not given back: {} vs {baseline_pitch}",
+        h.camera.pitch
+    );
+    assert!(
+        (h.camera.yaw - checkpoint.yaw).abs() < 1e-4,
+        "the aim was not reset to the checkpoint yaw: {} vs {}",
+        h.camera.yaw,
+        checkpoint.yaw
+    );
+}
+
+#[test]
+fn a_trigger_held_across_a_stage_transition_does_not_buffer_a_shot() {
+    let mut level = Level::procedural();
+    let mut mission = Mission::new(&level);
+    mission.stage = Stage::CollectCash;
+    mission.weapon = Weapon::new(WeaponKind::Pistol); // semi-auto: the latch decides
+    let mut camera = CameraRig::new();
+    let mut events = Vec::new();
+    let held = PlayerInput {
+        shoot: true,
+        ..PlayerInput::default()
+    };
+
+    // Held outside the shootout: the latch is re-based, nothing is buffered.
+    mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
+    assert_eq!(mission.weapon.shots_fired, 0);
+
+    // Enter the shootout still holding: no shot without a fresh press.
+    mission.stage = Stage::StreetShootout;
+    mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
+    assert_eq!(
+        mission.weapon.shots_fired, 0,
+        "a trigger held through the transition must not fire on entry"
+    );
+
+    // Releasing drops the press made outside the shootout.
+    mission.update(FIXED_DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+    assert_eq!(mission.weapon.shots_fired, 0);
+
+    // A fresh press fires exactly once; holding does not refire a semi.
+    mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
+    assert_eq!(mission.weapon.shots_fired, 1);
+    mission.update(FIXED_DT, &held, &mut level, &mut camera, &mut events);
+    assert_eq!(mission.weapon.shots_fired, 1, "holding refired a semi-auto");
+}
+
+#[test]
+fn companion_fire_stops_when_the_shootout_ends() {
+    let mut level = Level::procedural();
+    let mut mission = Mission::new(&level);
+    mission.player = Player::new(Vec3::new(0.0, 0.0, -100.0), 0.0);
+    let place = |m: &mut Mission| {
+        m.trevor.actor.feet = Vec3::new(-1.0, 0.0, -101.0);
+        m.brad.actor.feet = Vec3::new(1.0, 0.0, -101.0);
+        m.cops = vec![Cop::new(
+            Vec3::new(0.0, 0.0, -98.0),
+            0.0,
+            Vec3::new(0.0, 0.0, -98.0),
+        )];
+    };
+    let mut camera = CameraRig::new();
+    let mut events = Vec::new();
+
+    // Control: in the shootout the companions do engage the cop.
+    mission.stage = Stage::StreetShootout;
+    place(&mut mission);
+    mission.trevor.fighting = true;
+    mission.brad.fighting = true;
+    for _ in 0..240 {
+        mission.player.health = 100.0;
+        mission.player.actor.health = 100.0;
+        mission
+            .update(FIXED_DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        events.clear();
+    }
+    assert!(
+        mission.cops[0].actor.health < 100.0,
+        "control: companions never engaged in the shootout"
+    );
+
+    // The same setup after the shootout must not keep killing cops.
+    let kills = mission.cops_killed;
+    mission.stage = Stage::Getaway;
+    place(&mut mission);
+    mission.trevor.fighting = true;
+    mission.brad.fighting = true;
+    for _ in 0..240 {
+        mission.player.health = 100.0;
+        mission.player.actor.health = 100.0;
+        mission
+            .update(FIXED_DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        events.clear();
+    }
+    assert!(!mission.trevor.fighting && !mission.brad.fighting);
+    assert_eq!(
+        mission.cops[0].actor.health, 100.0,
+        "companions kept fighting after the shootout"
+    );
+    assert_eq!(mission.cops_killed, kills, "a post-shootout kill inflated the count");
+}
+
+#[test]
+fn weapon_events_are_drained_outside_the_shootout() {
+    let mut h = Harness::new(4_000);
+    assert!(
+        h.run_until_immortal(4_000, |m| m.stage == Stage::Getaway),
+        "never reached the getaway: {:?} after {} frames",
+        h.mission.stage,
+        h.frames
+    );
+
+    // Start a reload in the getaway: weapon.tick queues its events in every
+    // stage, so they must be drained every frame instead of sitting in the
+    // bounded queue until a restart replaces the weapon.
+    h.mission.weapon.in_magazine = 1;
+    h.mission.weapon.reserve = 90;
+    h.mission.weapon.begin_reload();
+    assert!(h.mission.weapon.is_reloading());
+
+    for frame in 0..140 {
+        h.step_immortal();
+        assert!(
+            h.mission.weapon.events().is_empty(),
+            "queued weapon events survived frame {frame}"
+        );
+    }
+    assert!(!h.mission.weapon.is_reloading(), "the reload never finished");
 }
