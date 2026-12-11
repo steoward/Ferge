@@ -201,6 +201,7 @@ impl VirtualFileSystem {
 fn normalize_prefix(prefix: &str) -> String {
     prefix
         .trim()
+        .replace('\\', "/")
         .trim_matches(|c| c == ':' || c == '/')
         .to_ascii_lowercase()
 }
@@ -211,14 +212,47 @@ fn normalize_prefix(prefix: &str) -> String {
 /// prefix and `\`/`/`-rooted names as absolute; `PathBuf::push` would then
 /// replace the mount-relative path and escape the mount root. The letter+colon
 /// test is explicit so it also runs on non-Windows hosts.
+///
+/// Any other colon is an NTFS alternate-data-stream separator (`x.txt:hidden`),
+/// which addresses data attached to a file rather than the file itself.
+/// Trailing dots and spaces are rejected because Windows strips them, so
+/// `foo.` silently aliases `foo` (and `.. ` aliases `.`/`..`). Reserved DOS
+/// device names are rejected because Windows resolves them regardless of the
+/// directory prefix (`C:\any\nul` is the null device).
 fn is_plain_component(component: &str) -> bool {
     let bytes = component.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return false;
     }
+    if component.contains(':') {
+        return false;
+    }
+    if component.ends_with('.') || component.ends_with(' ') {
+        return false;
+    }
+    if is_windows_device_name(component) {
+        return false;
+    }
     Path::new(component)
         .components()
         .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// True for names Windows maps to a DOS device no matter which directory
+/// prefixes them. The stem before the first dot decides (`CON.txt` is `CON`).
+fn is_windows_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
 }
 
 /// Case-insensitive name comparison matching a Windows install.
@@ -411,6 +445,58 @@ mod tests {
         assert!(names_eq("Handling.dat", "HANDLING.DAT"));
         assert!(names_eq("CAFÉ.dds", "café.dds"));
         assert!(!names_eq("a.txt", "b.txt"));
+    }
+
+    #[test]
+    fn mount_prefix_normalizes_backslashes() {
+        let dir = TempDir::new();
+        write(&dir.path().join("f.txt"), "x");
+        let mut vfs = VirtualFileSystem::new();
+        vfs.mount(r" Common:\ ", dir.path());
+        assert_eq!(vfs.mounts().next().unwrap().0, "common");
+        assert!(vfs.exists("common:/f.txt"));
+    }
+
+    #[test]
+    fn rejects_alternate_data_streams_and_windows_aliases() {
+        let dir = TempDir::new();
+        write(&dir.path().join("data/ok.txt"), "ok");
+        let mut vfs = VirtualFileSystem::new();
+        vfs.mount("common", dir.path());
+
+        for hostile in [
+            // NTFS alternate data streams.
+            "common:/data/x.txt:hidden",
+            "common:/data/ab:stream",
+            // Windows strips trailing dots/spaces, so these alias other names
+            // (`.. ` collapses towards `.`/`..`).
+            "common:/data/foo.",
+            "common:/data/foo ",
+            "common:/data/.. ",
+            "common:/data/...",
+            // Reserved DOS device names resolve under any directory.
+            "common:/nul",
+            "common:/CON.txt",
+            "common:/com1",
+            "common:/data/lpt9.log",
+        ] {
+            assert!(
+                matches!(vfs.split(hostile), Err(VfsError::InvalidPath(_))),
+                "{hostile} must be rejected"
+            );
+            assert!(vfs.resolve(hostile).is_none(), "{hostile} must not resolve");
+        }
+
+        // Ordinary names are unaffected, including interior dots and words
+        // that merely start with a device name.
+        for ok in [
+            "common:/data/ok.txt",
+            "common:/data/file.name",
+            "common:/console.txt",
+            "common:/auxiliary",
+        ] {
+            assert!(vfs.split(ok).is_ok(), "{ok} must be accepted");
+        }
     }
 
     #[test]

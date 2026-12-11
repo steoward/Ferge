@@ -39,6 +39,15 @@ fn rgba_len(width: u32, height: u32) -> Option<usize> {
         .checked_mul(4)
 }
 
+/// Byte offset of pixel `(x, y)` in a `width`-wide RGBA buffer.
+///
+/// The arithmetic is done in `usize`: a texture with more than `u32::MAX / 4`
+/// pixels is representable, and the equivalent `u32` expression wraps.
+#[inline]
+fn rgba_offset(width: u32, x: u32, y: u32) -> usize {
+    (y as usize * width as usize + x as usize) * 4
+}
+
 impl TextureRgba {
     /// Creates a black transparent texture of width x height.
     ///
@@ -124,9 +133,12 @@ impl TextureRgba {
     }
 
     /// Fills a solid rectangle with color.
+    ///
+    /// The rectangle is clipped to the texture; coordinates are added with
+    /// saturation so `u32::MAX`-sized arguments cannot overflow.
     pub fn fill_rect(&mut self, x0: u32, y0: u32, w: u32, h: u32, color: [u8; 4]) {
-        let x_end = (x0 + w).min(self.width);
-        let y_end = (y0 + h).min(self.height);
+        let x_end = x0.saturating_add(w).min(self.width);
+        let y_end = y0.saturating_add(h).min(self.height);
         for y in y0..y_end {
             for x in x0..x_end {
                 self.set_pixel(x, y, color);
@@ -136,8 +148,8 @@ impl TextureRgba {
 
     /// Blends a rectangle with alpha transparency.
     pub fn blend_rect(&mut self, x0: u32, y0: u32, w: u32, h: u32, color: [u8; 4], alpha: f32) {
-        let x_end = (x0 + w).min(self.width);
-        let y_end = (y0 + h).min(self.height);
+        let x_end = x0.saturating_add(w).min(self.width);
+        let y_end = y0.saturating_add(h).min(self.height);
         for y in y0..y_end {
             for x in x0..x_end {
                 self.blend_pixel(x, y, color, alpha);
@@ -146,31 +158,48 @@ impl TextureRgba {
     }
 
     /// Draws a filled or outlined circle.
+    ///
+    /// Geometry is evaluated in `i64`/`i128`: a hostile radius or centre (this
+    /// is a public API taking `i32`) must not overflow, and the loop is
+    /// bounded by the texture rectangle even for an empty texture.
     pub fn draw_circle(&mut self, cx: i32, cy: i32, radius: i32, color: [u8; 4], filled: bool) {
+        if radius < 0 {
+            return;
+        }
+        let radius = radius as i64;
+        let cx = cx as i64;
+        let cy = cy as i64;
         let r2 = radius * radius;
-        let r_inner2 = (radius - 2).max(0) * (radius - 2).max(0);
-        let y0 = (cy - radius).max(0) as u32;
-        let y1 = (cy + radius).min(self.height as i32 - 1) as u32;
-        let x0 = (cx - radius).max(0) as u32;
-        let x1 = (cx + radius).min(self.width as i32 - 1) as u32;
+        let r_inner = (radius - 2).max(0);
+        let r_inner2 = r_inner * r_inner;
+        let y0 = (cy - radius).max(0);
+        let y1 = (cy + radius).min(self.height as i64 - 1);
+        let x0 = (cx - radius).max(0);
+        let x1 = (cx + radius).min(self.width as i64 - 1);
+        if y0 > y1 || x0 > x1 {
+            return;
+        }
 
         for y in y0..=y1 {
-            let dy = y as i32 - cy;
+            let dy = y - cy;
             for x in x0..=x1 {
-                let dx = x as i32 - cx;
-                let d2 = dx * dx + dy * dy;
+                let dx = x - cx;
+                let d2 = (dx as i128) * (dx as i128) + (dy as i128) * (dy as i128);
                 if filled {
-                    if d2 <= r2 {
-                        self.set_pixel(x, y, color);
+                    if d2 <= r2 as i128 {
+                        self.set_pixel(x as u32, y as u32, color);
                     }
-                } else if d2 <= r2 && d2 >= r_inner2 {
-                    self.set_pixel(x, y, color);
+                } else if d2 <= r2 as i128 && d2 >= r_inner2 as i128 {
+                    self.set_pixel(x as u32, y as u32, color);
                 }
             }
         }
     }
 
     /// Renders text using an internal high-legibility 5x7 ASCII bitmap font at integer scale.
+    ///
+    /// Coordinates advance with saturation so extreme `start_*`/`scale` values
+    /// cannot overflow `u32`.
     pub fn draw_text(&mut self, start_x: u32, start_y: u32, scale: u32, text: &str, color: [u8; 4]) {
         let mut cur_x = start_x;
         let scale = scale.max(1);
@@ -181,13 +210,13 @@ impl TextureRgba {
                 let bits = *bits;
                 for row in 0..7 {
                     if (bits & (1 << row)) != 0 {
-                        let px = cur_x + (col as u32) * scale;
-                        let py = start_y + (row as u32) * scale;
+                        let px = cur_x.saturating_add((col as u32).saturating_mul(scale));
+                        let py = start_y.saturating_add((row as u32).saturating_mul(scale));
                         self.fill_rect(px, py, scale, scale, color);
                     }
                 }
             }
-            cur_x += 6 * scale; // 5 columns + 1 col spacing
+            cur_x = cur_x.saturating_add(scale.saturating_mul(6)); // 5 columns + 1 col spacing
         }
     }
 
@@ -197,6 +226,9 @@ impl TextureRgba {
 
         // Validate everything before touching the filesystem: public fields can
         // be set to values the constructors never produce.
+        if self.width == 0 || self.height == 0 {
+            return Err(invalid("BMP dimensions must be non-zero".to_string()));
+        }
         let expected = rgba_len(self.width, self.height).ok_or_else(|| {
             invalid("texture dimensions overflow the RGBA buffer length".to_string())
         })?;
@@ -260,7 +292,7 @@ impl TextureRgba {
         let padding = [0u8; 3];
         for y in (0..self.height).rev() {
             for x in 0..self.width {
-                let idx = ((y * self.width + x) * 4) as usize;
+                let idx = rgba_offset(self.width, x, y);
                 let r = self.data[idx];
                 let g = self.data[idx + 1];
                 let b = self.data[idx + 2];
@@ -280,7 +312,8 @@ impl TextureRgba {
     ///
     /// The header is validated before anything is allocated: dimensions must
     /// be non-zero, the format uncompressed, and the file must actually hold
-    /// `row_stride * height` pixel bytes.
+    /// every pixel byte. Only the padding of the final scanline may be
+    /// missing, as minimal encoders omit it.
     pub fn load_from_bmp(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();
         let file = File::open(p).map_err(|e| format!("Failed to open BMP {}: {}", p.display(), e))?;
@@ -326,8 +359,14 @@ impl TextureRgba {
             .and_then(|n| n.checked_add(3))
             .map(|n| n & !3)
             .ok_or("Invalid BMP: row stride overflows")?;
+        let row_bytes = (width as usize)
+            .checked_mul(bytes_per_pixel)
+            .ok_or("Invalid BMP: row size overflows")?;
+        // The final scanline may omit its padding: require the padded stride
+        // for every row but the last, and only the pixel bytes for the last.
         let required = row_stride
-            .checked_mul(height as usize)
+            .checked_mul(height as usize - 1)
+            .and_then(|n| n.checked_add(row_bytes))
             .ok_or("Invalid BMP: image size overflows")?;
 
         let mut file_rest = Vec::new();
@@ -353,7 +392,13 @@ impl TextureRgba {
         for row in 0..height as usize {
             let y = if top_down { row as u32 } else { height - 1 - row as u32 };
             let row_start = row * row_stride;
-            let row_slice = &bytes_from_data_start[row_start..row_start + row_stride];
+            // The last scanline is only guaranteed to hold its pixel bytes.
+            let row_end = if row + 1 == height as usize {
+                row_start + row_bytes
+            } else {
+                row_start + row_stride
+            };
+            let row_slice = &bytes_from_data_start[row_start..row_end];
 
             for col in 0..width as usize {
                 let px_offset = col * bytes_per_pixel;
@@ -1987,5 +2032,108 @@ mod tests {
         tex.set_pixel(3, 3, [1, 2, 3, 4]);
         assert_eq!(tex.get_pixel(3, 3), [0, 0, 0, 0]);
         tex.blend_pixel(3, 3, [1, 2, 3, 4], 1.0);
+    }
+
+    #[test]
+    fn rect_operations_saturate_on_hostile_coordinates() {
+        let mut tex = TextureRgba::new(4, 4);
+        // `x0 + w` / `y0 + h` used to overflow `u32` (debug panic).
+        tex.fill_rect(u32::MAX - 1, 0, 10, 1, [1, 2, 3, 4]);
+        tex.blend_rect(0, u32::MAX - 1, 1, 10, [1, 2, 3, 4], 1.0);
+        assert!(tex.data.iter().all(|b| *b == 0));
+
+        // A rectangle larger than the texture is clipped, not wrapped.
+        tex.fill_rect(0, 0, u32::MAX, u32::MAX, [9, 8, 7, 255]);
+        assert!(tex.data.chunks_exact(4).all(|p| p == [9, 8, 7, 255]));
+    }
+
+    #[test]
+    fn text_drawing_saturates_on_hostile_scale_and_origin() {
+        let mut tex = TextureRgba::new(4, 4);
+        // `col * scale`, `start + row * scale` and `6 * scale` used to
+        // overflow `u32` (debug panic).
+        tex.draw_text(u32::MAX - 8, u32::MAX - 8, u32::MAX, "AB", [1, 2, 3, 4]);
+        assert!(tex.data.iter().all(|b| *b == 0));
+
+        // Normal drawing still works.
+        tex.draw_text(0, 0, 1, "A", [5, 6, 7, 255]);
+        assert_eq!(tex.get_pixel(0, 1), [5, 6, 7, 255]);
+    }
+
+    #[test]
+    fn circle_drawing_clamps_hostile_geometry() {
+        // An empty texture used to cast `height as i32 - 1 == -1` to
+        // `u32::MAX` and spin over the full 2^64 pixel grid.
+        let mut empty = TextureRgba::new(0, 0);
+        empty.draw_circle(0, 0, 10, [1, 2, 3, 4], true);
+
+        let mut tex = TextureRgba::new(8, 8);
+        // `radius * radius` and `cx + radius` used to overflow `i32`.
+        tex.draw_circle(i32::MAX, i32::MAX, i32::MAX, [1, 2, 3, 4], true);
+        tex.draw_circle(i32::MIN, 0, 1, [1, 2, 3, 4], false);
+        assert!(tex.data.iter().all(|b| *b == 0));
+
+        // A huge radius centred inside covers the whole texture.
+        tex.draw_circle(4, 4, i32::MAX, [5, 6, 7, 255], true);
+        assert!(tex.data.chunks_exact(4).all(|p| p == [5, 6, 7, 255]));
+    }
+
+    #[test]
+    fn bmp_row_offsets_are_computed_in_usize() {
+        // 2^30 pixels: `(y * width + x) * 4` wraps to 0 in `u32`.
+        let width = 65_536u32;
+        let y = 16_384u32;
+        assert_eq!(rgba_offset(width, 0, y), (1usize << 30) * 4);
+        assert!(rgba_offset(width, 0, y) > u32::MAX as usize);
+        assert_eq!(rgba_offset(4, 3, 2), 11 * 4);
+    }
+
+    #[test]
+    fn bmp_export_rejects_zero_dimensions() {
+        let path = temp_bmp("zero-export");
+        for tex in [TextureRgba::new(0, 0), TextureRgba::new(4, 0), TextureRgba::new(0, 4)] {
+            assert_eq!(
+                tex.save_to_bmp(&path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert!(!path.exists(), "validation must happen before the file is created");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bmp_loader_accepts_a_final_row_without_padding() {
+        let path = temp_bmp("no-final-padding");
+        // 1x1 24bpp: the row stride is 4 but a minimal encoder writes 3 bytes.
+        std::fs::write(&path, bmp_bytes(1, 1, 24, 0, &[10, 20, 30])).unwrap();
+        let tex = TextureRgba::load_from_bmp(&path).unwrap();
+        assert_eq!((tex.width, tex.height), (1, 1));
+        assert_eq!(tex.get_pixel(0, 0), [30, 20, 10, 255]);
+
+        // 2x2 24bpp: one padded row (8 bytes) plus an unpadded final row (6).
+        let mut pixels = vec![0u8; 8 + 6];
+        pixels[8..14].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        std::fs::write(&path, bmp_bytes(2, 2, 24, 0, &pixels)).unwrap();
+        let tex = TextureRgba::load_from_bmp(&path).unwrap();
+        assert_eq!((tex.width, tex.height), (2, 2));
+        assert_eq!(tex.get_pixel(0, 0), [3, 2, 1, 255]);
+
+        // Missing actual pixel bytes is still a truncation error.
+        std::fs::write(&path, bmp_bytes(2, 2, 24, 0, &[0; 13])).unwrap();
+        let err = TextureRgba::load_from_bmp(&path).unwrap_err();
+        assert!(err.contains("Truncated"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bmp_roundtrip_preserves_padded_rows() {
+        let path = temp_bmp("odd-width");
+        // Width 3 at 24bpp has one padding byte per row.
+        let mut tex = TextureRgba::from_color(3, 2, [0, 0, 0, 255]);
+        tex.set_pixel(0, 0, [1, 2, 3, 255]);
+        tex.set_pixel(2, 1, [4, 5, 6, 255]);
+        tex.save_to_bmp(&path).unwrap();
+        assert_eq!(TextureRgba::load_from_bmp(&path).unwrap(), tex);
+        let _ = std::fs::remove_file(&path);
     }
 }
