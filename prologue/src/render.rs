@@ -899,6 +899,19 @@ impl Renderer {
         Ok(r)
     }
 
+    /// Releases the GL objects owned directly by the renderer.
+    ///
+    /// Must run while the window's GL context is current. `App` declares its
+    /// GL-owning fields before `window`, so Rust (which drops struct fields in
+    /// declaration order) drops this renderer first, and the app also calls
+    /// this explicitly at shutdown. Idempotent: handles are zeroed as they are
+    /// deleted, so an explicit call followed by `Drop` deletes nothing twice.
+    pub fn release_gl_resources(&mut self) {
+        release_texture(&mut self.water_normal_tex, &mut |id| unsafe {
+            gl::glDeleteTextures(1, &id);
+        });
+    }
+
     pub fn upload_level(&mut self, level: &Level) {
         self.scene_bounds = (
             level.bounds_min - Vec3::splat(10.0),
@@ -1544,6 +1557,28 @@ impl Renderer {
             gl::glDisable(gl::GL_BLEND);
             gl::glEnable(gl::GL_DEPTH_TEST);
         }
+    }
+}
+
+/// Deletes one GL texture handle through `delete`, then clears it.
+///
+/// Split out from [`Renderer::release_gl_resources`] so the teardown contract
+/// can be driven by a recorder in unit tests without a GL context. A zero
+/// handle is a no-op, which makes the teardown idempotent.
+fn release_texture(id: &mut u32, delete: &mut impl FnMut(u32)) {
+    if *id != 0 {
+        delete(*id);
+        *id = 0;
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // Fallback for owners that never call `release_gl_resources`
+        // explicitly. This is only safe because `App` keeps the window (the
+        // GL context owner) alive until after its GL owners are dropped; see
+        // the field-order invariant documented on `App`.
+        self.release_gl_resources();
     }
 }
 
@@ -2570,6 +2605,21 @@ mod tests {
             (tiles - tiles.round()).abs() < 1e-3,
             "uv scroll does not wrap: {tiles}"
         );
+    }
+
+    #[test]
+    fn water_normal_texture_teardown_is_idempotent() {
+        // Fake GL resource recorder: the teardown contract needs no context.
+        let mut deleted = Vec::new();
+        let mut handle = 17u32;
+
+        release_texture(&mut handle, &mut |id| deleted.push(id));
+        assert_eq!(deleted, [17], "the live texture must be deleted");
+        assert_eq!(handle, 0, "the handle must be cleared after deletion");
+
+        // Explicit shutdown followed by `Drop` must not double-delete.
+        release_texture(&mut handle, &mut |id| deleted.push(id));
+        assert_eq!(deleted, [17], "a cleared handle must never be deleted again");
     }
 
     #[test]

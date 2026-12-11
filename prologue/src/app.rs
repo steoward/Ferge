@@ -92,7 +92,13 @@ impl Default for Options {
 // ---------------------------------------------------------------------------
 
 pub struct App {
-    window: NativeWindow,
+    // Field order is a lifetime invariant, not style: Rust drops fields in
+    // declaration order, and `window` owns the GL context. Every field that
+    // owns GL objects (`renderer`, `assets`, ...) must be declared before
+    // `window`, or its `Drop` runs after the context is gone and the delete
+    // calls are lost (the leaked water-normal texture came from exactly
+    // that). Keep `window` last; `gl_owners_are_declared_before_the_window`
+    // pins it.
     renderer: Renderer,
     assets: AssetLibrary,
     level: Level,
@@ -141,6 +147,8 @@ pub struct App {
     prev_weapon_keys: [bool; 4],
     /// Directory holding the per-mode quick-save slots.
     save_dir: PathBuf,
+    /// Owns the GL context: declared last so it is dropped last.
+    window: NativeWindow,
 }
 
 /// Short-lived confirmation line for a quick key.
@@ -290,7 +298,6 @@ impl App {
         };
 
         Ok(Self {
-            window,
             renderer,
             assets,
             level,
@@ -329,6 +336,7 @@ impl App {
             prev_dead_zone: false,
             prev_weapon_keys: [false; 4],
             save_dir,
+            window,
         })
     }
 
@@ -440,6 +448,17 @@ impl App {
             );
         }
         0
+    }
+
+    /// Releases GL-owned resources explicitly while the window's GL context
+    /// is still current.
+    ///
+    /// This runs after the main loop and before the window is dropped. It is
+    /// idempotent (the renderer zeroes each handle it deletes), so the
+    /// renderer's `Drop` fallback stays a no-op. The field-order invariant on
+    /// [`App`] covers everything this does not release explicitly.
+    fn shutdown(&mut self) {
+        self.renderer.release_gl_resources();
     }
 
     /// One simulation + render step, kept for smoke runs and the final
@@ -1855,7 +1874,11 @@ pub fn run(opts: Options) -> i32 {
             return 2;
         }
     };
-    app.run(&opts)
+    let code = app.run(&opts);
+    // The window's GL context is still current here; release the renderer's
+    // GL objects before returning (drop order is the fallback, not the plan).
+    app.shutdown();
+    code
 }
 
 #[cfg(test)]
@@ -1903,6 +1926,30 @@ mod tests {
         // A minimised window reports 0x0; `Renderer::resize` clamps it to
         // 1x1, so it still counts as a change.
         assert!(client_size_changed((1280, 720), (0, 0)));
+    }
+
+    /// `App` owns the GL context through `window`, and Rust drops struct
+    /// fields in declaration order. Every GL-owning field must therefore be
+    /// declared before `window`, or its `Drop` runs after the context is
+    /// destroyed (the leak behind the water-normal texture). Field order is
+    /// not observable at runtime without constructing the real `App` (which
+    /// needs a GL context), so pin the declaration order in the source.
+    #[test]
+    fn gl_owners_are_declared_before_the_window() {
+        let source = include_str!("app.rs");
+        let start = source.find("pub struct App {").expect("App struct");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").expect("App struct body")];
+
+        let window = body.find("window: NativeWindow").expect("window field");
+        for owner in ["renderer: Renderer", "assets: AssetLibrary"] {
+            let field = body.find(owner).expect("GL-owning field");
+            assert!(
+                field < window,
+                "`{owner}` must be declared before `window` so it drops while \
+                 the GL context is still alive"
+            );
+        }
     }
 
     #[test]

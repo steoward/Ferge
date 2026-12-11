@@ -691,11 +691,6 @@ impl AssetLibrary {
         time: f32,
         weights: &[(&str, f32)],
     ) -> bool {
-        let textures: Vec<crate::render::MaterialTextures> = self
-            .gta_materials
-            .iter()
-            .map(GtaMaterial::gl_textures)
-            .collect();
         let (Some(target), Some(source), Some(mapping)) = (
             self.gta_character.as_mut(),
             self.skinned_character.as_ref(),
@@ -703,6 +698,13 @@ impl AssetLibrary {
         ) else {
             return false;
         };
+        // Only built after the miss-path early-out: no retarget target means
+        // no per-material allocation at all.
+        let textures: Vec<crate::render::MaterialTextures> = self
+            .gta_materials
+            .iter()
+            .map(GtaMaterial::gl_textures)
+            .collect();
         target.append_retargeted_textured(
             out, feet, yaw, tint, time, source, weights, mapping, &textures,
         )
@@ -1598,6 +1600,26 @@ mod tests {
         assert!(!library.gta_character_loaded());
         assert_eq!(library.gta_components, 0);
         assert!(library.gta_materials.is_empty());
+    }
+
+    #[test]
+    fn retarget_actor_miss_path_leaves_the_batch_untouched() {
+        // Nothing to retarget onto: the call reports the miss and the
+        // per-material texture list is never built (it is allocated only
+        // after the early-out).
+        let mut library = empty_library(AssetRoots::resolve(None));
+        let mut out = crate::render::TexturedBatch::default();
+        assert!(!library.retarget_actor(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::new(1.0, 1.0, 1.0, 1.0),
+            0.0,
+            &[],
+        ));
+        assert!(out.verts.is_empty());
+        assert!(out.indices.is_empty());
+        assert!(out.ranges.is_empty());
     }
 
     #[test]
