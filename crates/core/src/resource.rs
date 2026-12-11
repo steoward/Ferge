@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use parking_lot::RwLock;
 
@@ -30,7 +31,9 @@ struct ResourceEntry {
 pub struct ResourceManager {
     resources: RwLock<HashMap<u64, ResourceEntry>>,
     next_id: RwLock<u64>,
-    total_memory: RwLock<usize>,
+    /// Exact running sum, kept in `u128` so removing one resource after the
+    /// public `usize` view saturated still leaves the correct remainder.
+    total_memory: RwLock<u128>,
 }
 
 impl ResourceManager {
@@ -66,7 +69,7 @@ impl ResourceManager {
         let mut resources = self.resources.write();
         let mut total_memory = self.total_memory.write();
         resources.insert(id, entry);
-        *total_memory = total_memory.saturating_add(size);
+        *total_memory = total_memory.saturating_add(size as u128);
 
         ResourceHandle { id, resource_type }
     }
@@ -87,7 +90,7 @@ impl ResourceManager {
             // Update the accounting while still holding the map lock so
             // `unload_all` cannot interleave and zero the counter first.
             let mut total_memory = self.total_memory.write();
-            let remaining = total_memory.saturating_sub(entry.registered_size);
+            let remaining = total_memory.saturating_sub(entry.registered_size as u128);
             *total_memory = remaining;
             entry
         };
@@ -131,7 +134,7 @@ impl ResourceManager {
     /// `size_in_bytes` when the resource was registered). It is a snapshot,
     /// not current usage, and saturates at `usize::MAX` if the sum overflows.
     pub fn total_memory(&self) -> usize {
-        *self.total_memory.read()
+        usize::try_from(*self.total_memory.read()).unwrap_or(usize::MAX)
     }
 
     pub fn get_resources_by_type(&self, resource_type: &'static str) -> Vec<ResourceHandle> {
@@ -152,6 +155,9 @@ impl ResourceManager {
     /// Resources registered by an `unload` handler during the call (or
     /// concurrently afterwards) remain registered: "all" is a snapshot, not a
     /// barrier against new registrations.
+    ///
+    /// Every drained resource is unloaded even when one `unload` panics; the
+    /// first panic is re-raised after the remaining resources were unloaded.
     pub fn unload_all(&self) {
         // Drain first, then unload outside the lock so a slow `unload` cannot
         // block (or deadlock with) other registry users.
@@ -160,8 +166,17 @@ impl ResourceManager {
             *self.total_memory.write() = 0;
             resources.drain().map(|(_, entry)| entry).collect()
         };
+        let mut first_panic = None;
         for entry in entries {
-            entry.resource.write().unload();
+            // A panicking resource must not leak the rest of the drained
+            // registry: isolate each unload and re-raise afterwards.
+            let result = catch_unwind(AssertUnwindSafe(|| entry.resource.write().unload()));
+            if let Err(payload) = result {
+                first_panic.get_or_insert(payload);
+            }
+        }
+        if let Some(payload) = first_panic {
+            resume_unwind(payload);
         }
     }
 }
@@ -489,5 +504,108 @@ mod tests {
         manager.unload_all();
         assert_eq!(manager.resource_count(), 0);
         assert_eq!(manager.total_memory(), 0);
+    }
+
+    #[test]
+    fn concurrent_double_unregister_unloads_exactly_once() {
+        let manager = Arc::new(ResourceManager::new());
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let handle = manager.register(TestResource::with_unload_counter(
+            "race",
+            8,
+            Arc::clone(&unloads),
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let results: Vec<bool> = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let manager = Arc::clone(&manager);
+                let barrier = Arc::clone(&barrier);
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    manager.unregister(handle)
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("unregister worker"))
+                .collect()
+        });
+
+        assert_eq!(results.iter().filter(|removed| **removed).count(), 1);
+        assert_eq!(unloads.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.resource_count(), 0);
+        assert_eq!(manager.total_memory(), 0);
+        assert!(!manager.unregister(handle));
+    }
+
+    #[test]
+    fn accounting_remains_exact_after_the_usize_view_saturated() {
+        let manager = ResourceManager::new();
+        let huge = usize::MAX / 2 + 1;
+        let a = manager.register(TestResource::new("huge", huge));
+        let b = manager.register(TestResource::new("huge", huge));
+        assert_eq!(manager.total_memory(), usize::MAX);
+
+        assert!(manager.unregister(a));
+        // Exact remainder, not `usize::MAX - huge` (which is one less).
+        assert_eq!(manager.total_memory(), huge);
+        assert!(manager.unregister(b));
+        assert_eq!(manager.total_memory(), 0);
+    }
+
+    struct PanickingResource {
+        unloads: Arc<AtomicUsize>,
+    }
+
+    impl Resource for PanickingResource {
+        fn resource_type(&self) -> &'static str {
+            "panicking"
+        }
+
+        fn size_in_bytes(&self) -> usize {
+            5
+        }
+
+        fn is_loaded(&self) -> bool {
+            true
+        }
+
+        fn unload(&mut self) {
+            self.unloads.fetch_add(1, Ordering::SeqCst);
+            panic!("unload boom");
+        }
+    }
+
+    #[test]
+    fn unload_all_keeps_unloading_after_a_panicking_unload() {
+        let manager = ResourceManager::new();
+        let panics = Arc::new(AtomicUsize::new(0));
+        let survivors = Arc::new(AtomicUsize::new(0));
+        manager.register(PanickingResource {
+            unloads: Arc::clone(&panics),
+        });
+        let first = manager.register(TestResource::with_unload_counter(
+            "a",
+            4,
+            Arc::clone(&survivors),
+        ));
+        let second = manager.register(TestResource::with_unload_counter(
+            "b",
+            6,
+            Arc::clone(&survivors),
+        ));
+
+        // Drain order is a HashMap order, so the panicking resource may come
+        // first or last; either way every other resource must be unloaded.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| manager.unload_all()));
+        assert!(result.is_err());
+        assert_eq!(panics.load(Ordering::SeqCst), 1);
+        assert_eq!(survivors.load(Ordering::SeqCst), 2);
+        assert_eq!(manager.resource_count(), 0);
+        assert_eq!(manager.total_memory(), 0);
+        assert!(manager.get(first).is_none());
+        assert!(manager.get(second).is_none());
     }
 }

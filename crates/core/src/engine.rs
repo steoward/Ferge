@@ -86,18 +86,33 @@ impl Engine {
         }
 
         while self.is_running() {
+            // `update` keeps `delta_time` finite and non-negative, so the
+            // clamp can never be handed a NaN (which it would pass through).
             let dt = self.delta_time.read().clamp(0.001, 0.1);
             self.update(dt);
             self.render();
-            *self.elapsed_time.write() += dt;
         }
 
         self.shutdown();
     }
 
+    /// Advances one frame.
+    ///
+    /// Non-finite (`NaN`, `±inf`) and negative frame times are rejected and
+    /// recorded as `0.0`: they cannot be integrated into elapsed time and a
+    /// stored `NaN` would poison every later delta/fps/elapsed value. The
+    /// frame is still counted, and elapsed time saturates at `f32::MAX`
+    /// instead of becoming infinite.
     pub fn update(&self, dt: f32) {
+        let dt = if dt.is_finite() && dt >= 0.0 { dt } else { 0.0 };
         *self.delta_time.write() = dt;
         *self.frame_count.write() += 1;
+        {
+            // Drop the guard before dispatching: a listener may read the
+            // engine's timing state and parking_lot locks are not reentrant.
+            let mut elapsed = self.elapsed_time.write();
+            *elapsed = (*elapsed + dt).min(f32::MAX);
+        }
         self.event_bus.process_events();
     }
 
@@ -135,8 +150,9 @@ impl Engine {
 
     pub fn get_fps(&self) -> f32 {
         let dt = *self.delta_time.read();
-        if dt > 0.0 {
-            1.0 / dt
+        if dt.is_finite() && dt > 0.0 {
+            // A subnormal delta would make the reciprocal infinite.
+            (1.0 / dt).min(f32::MAX)
         } else {
             0.0
         }
@@ -205,5 +221,82 @@ mod tests {
         assert_eq!(config.window_width, 1920);
         assert_eq!(config.window_height, 1080);
         assert_eq!(config.log_level, LogLevel::Info);
+    }
+
+    #[test]
+    fn startup_and_shutdown_are_idempotent() {
+        let engine = Engine::new(EngineConfig::default());
+        assert!(engine.initialize());
+        assert!(engine.initialize());
+        assert!(engine.is_running());
+
+        engine.shutdown();
+        engine.shutdown();
+        assert!(!engine.is_running());
+    }
+
+    #[test]
+    fn non_finite_and_negative_frame_times_do_not_poison_timing() {
+        let engine = Engine::new(EngineConfig::default());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            engine.update(bad);
+            assert_eq!(engine.get_delta_time(), 0.0);
+            assert_eq!(engine.get_elapsed_time(), 0.0);
+            assert_eq!(engine.get_fps(), 0.0);
+        }
+        assert_eq!(engine.get_frame_count(), 4);
+
+        // The engine recovers fully on the next valid frame.
+        engine.update(0.05);
+        assert_eq!(engine.get_delta_time(), 0.05);
+        assert!((engine.get_elapsed_time() - 0.05).abs() < 1e-6);
+        assert!((engine.get_fps() - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn update_accumulates_elapsed_time() {
+        let engine = Engine::new(EngineConfig::default());
+        engine.update(0.25);
+        engine.update(0.25);
+        assert!((engine.get_elapsed_time() - 0.5).abs() < 1e-6);
+
+        // Repeated huge (but finite) steps saturate instead of reaching inf.
+        engine.update(f32::MAX);
+        engine.update(f32::MAX);
+        assert!(engine.get_elapsed_time().is_finite());
+    }
+
+    #[test]
+    fn fps_saturates_for_a_subnormal_frame_time() {
+        let engine = Engine::new(EngineConfig::default());
+        // Smallest positive subnormal: its reciprocal overflows to infinity.
+        let smallest = f32::from_bits(1);
+        assert!(!(1.0 / smallest).is_finite());
+        engine.update(smallest);
+        assert_eq!(engine.get_fps(), f32::MAX);
+    }
+
+    #[test]
+    fn a_panicking_listener_does_not_break_the_frame() {
+        let engine = Engine::new(EngineConfig::default());
+        let bus = engine.get_event_bus();
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        bus.subscribe(|_| panic!("listener boom"));
+        let hits_for_listener = Arc::clone(&hits);
+        bus.subscribe(move |_| {
+            hits_for_listener.fetch_add(1, Ordering::SeqCst);
+        });
+
+        bus.emit(Ping);
+        // Must not unwind out of the frame.
+        engine.update(0.016);
+        assert_eq!(bus.listener_panic_count(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.get_frame_count(), 1);
+
+        // The engine stays usable for the next frame.
+        engine.update(0.016);
+        assert_eq!(engine.get_frame_count(), 2);
     }
 }
