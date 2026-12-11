@@ -1,6 +1,19 @@
 //! Parses glTF 2.0 documents (both the `.gltf` JSON form and the binary `.glb`
 //! container) into [`GltfDocument`], and reads typed data out of the binary
 //! bufferViews.
+//!
+//! Supported layouts: tightly packed accessors, interleaved accessors that
+//! declare `bufferView.byteStride` (element `i` is read at
+//! `byteOffset + i * byteStride`, with matrix columns padded to 4 bytes), and
+//! accessors into buffer 0, which is backed by the supplied binary payload.
+//!
+//! Not supported, by design:
+//! - External buffers (`uri` on a buffer): the URI is never fetched. Only the
+//!   supplied binary payload is decoded, as buffer 0; an accessor into any
+//!   other buffer returns `None`.
+//! - Sparse accessors (`sparse`): the sparse substitution is not applied. The
+//!   accessor's base data (from its `bufferView`, or nothing when the
+//!   `bufferView` is absent) is decoded as if it were dense.
 
 use crate::glb::{
     bin_payload, json_payload, read_glb_chunks, GlbError,
@@ -82,6 +95,10 @@ pub fn load_glb(bytes: &[u8]) -> Result<LoadedModel, LoadError> {
 
 /// Loads the JSON side of a `.gltf` file. The binary payload must be supplied
 /// separately; external buffer URIs are not fetched.
+///
+/// `binary` is the backing store for buffer 0 (whether or not that buffer
+/// declares a `uri`): callers that resolved an external buffer themselves pass
+/// its bytes here. Views into any other buffer are never decoded.
 pub fn load_gltf_from_bytes(
     json: &str,
     binary: Vec<u8>,
@@ -477,18 +494,16 @@ fn validate_buffer_layout(
                 index: i,
                 reason: "byteOffset + byteLength overflows usize".to_string(),
             })?;
-        // The BIN chunk is the data actually readable for a uri-less buffer,
-        // and real exporters understate `byteLength` (Mixamo declares
-        // 1,892,964 for a 1,977,764-byte chunk). Validate against what exists,
-        // never more: an external buffer has no BIN data, so its declaration
+        // Buffer 0 is backed by the supplied binary payload: the BIN chunk for
+        // a GLB, or whatever the caller resolved for a `.gltf`. That payload
+        // is the only readable data, and real exporters understate
+        // `byteLength` (Mixamo declares 1,892,964 for a 1,977,764-byte chunk),
+        // so the declaration bounds nothing in either direction. Overstated
+        // lengths are rejected too: a layout the decoder can only return
+        // `None` for is a silent degradation, not a valid load. External
+        // buffers (index != 0) have no payload here, so their declaration
         // stands on its own.
-        let available = if view.buffer == 0 && buffer.uri.is_none() {
-            // The BIN chunk is the data actually readable for a uri-less
-            // buffer, and real exporters understate `byteLength` (Mixamo
-            // declares 1,892,964 for a 1,977,764-byte chunk), so the
-            // declaration bounds nothing in either direction. Overstated
-            // lengths are rejected too: a layout the decoder can only return
-            // `None` for is a silent degradation, not a valid load.
+        let available = if view.buffer == 0 {
             binary_len
         } else {
             buffer.byte_length
@@ -523,9 +538,51 @@ fn validate_buffer_layout(
                         buffer_views.len()
                     ),
                 })?;
+            // An interleaved view spaces elements `byteStride` apart, so only
+            // the last element's bytes have to fit after `(count - 1)` strides
+            // - not `count` contiguous elements. The spec's other stride rules
+            // (multiple of 4, at most 252) are authoring constraints, not
+            // decoding ones; only overlap and partial components are rejected.
+            let span = match view.byte_stride {
+                None => length,
+                Some(stride) => {
+                    let element_size =
+                        accessor.checked_element_size().ok_or(LoadError::InvalidValue {
+                            member: "accessors.count",
+                            index: i,
+                            reason: "element size overflows usize".to_string(),
+                        })?;
+                    let component_size = accessor.component_type.size_in_bytes();
+                    if stride < element_size {
+                        return Err(LoadError::InvalidValue {
+                            member: "bufferViews.byteStride",
+                            index: view_index,
+                            reason: format!(
+                                "byteStride {} is smaller than accessor {}'s element size {}",
+                                stride, i, element_size
+                            ),
+                        });
+                    }
+                    if stride % component_size != 0 {
+                        return Err(LoadError::InvalidValue {
+                            member: "bufferViews.byteStride",
+                            index: view_index,
+                            reason: format!(
+                                "byteStride {} is not a multiple of accessor {}'s component size {}",
+                                stride, i, component_size
+                            ),
+                        });
+                    }
+                    accessor.checked_span(Some(stride)).ok_or(LoadError::InvalidValue {
+                        member: "accessors.byteOffset",
+                        index: i,
+                        reason: "byteOffset + interleaved span overflows usize".to_string(),
+                    })?
+                }
+            };
             let end = accessor
                 .byte_offset
-                .checked_add(length)
+                .checked_add(span)
                 .ok_or(LoadError::InvalidValue {
                     member: "accessors.byteOffset",
                     index: i,
@@ -592,10 +649,55 @@ fn read_mat4(array: &[JsonValue]) -> [f32; 16] {
     out
 }
 
+/// One accessor's element layout inside the binary payload.
+///
+/// Resolves glTF's layout knobs into per-component byte offsets: the
+/// bufferView/accessor offsets, an optional interleaved `byteStride`, and the
+/// 4-byte column padding of matrix elements.
+struct AccessorLayout<'a> {
+    bytes: &'a [u8],
+    /// Byte offset of the first element from the start of `bytes`.
+    start: usize,
+    /// Number of elements.
+    count: usize,
+    /// Components in one element (VEC3 → 3, MAT4 → 16).
+    components_per_element: usize,
+    /// Components in one column (matrices are column-major).
+    rows: usize,
+    /// Byte size of one component.
+    component_size: usize,
+    /// Byte size of one whole element, column padding included.
+    element_size: usize,
+    /// Byte distance between consecutive elements (at least `element_size`).
+    stride: usize,
+    /// Byte distance between consecutive columns inside one element.
+    column_stride: usize,
+}
+
+impl AccessorLayout<'_> {
+    /// Byte offset of scalar component `component`, counted element-major
+    /// across the whole accessor.
+    fn component_offset(&self, component: usize) -> Option<usize> {
+        if self.components_per_element == 0 {
+            return None;
+        }
+        let element = component / self.components_per_element;
+        let within = component % self.components_per_element;
+        let column = within / self.rows;
+        let row = within % self.rows;
+        let offset = element
+            .checked_mul(self.stride)?
+            .checked_add(column.checked_mul(self.column_stride)?)?
+            .checked_add(row.checked_mul(self.component_size)?)?;
+        self.start.checked_add(offset)
+    }
+}
+
 impl LoadedModel {
-    /// Reads raw bytes for accessor `index`, honouring its bufferView offset
-    /// and its own byteOffset.
-    pub fn accessor_bytes(&self, index: usize) -> Option<&[u8]> {
+    /// Resolves accessor `index` into a decodable element layout, or `None`
+    /// when it cannot be read: no bufferView, a view into a buffer other than
+    /// 0 (never fetched), an invalid stride, or an overflowing offset.
+    fn accessor_layout(&self, index: usize) -> Option<AccessorLayout<'_>> {
         let accessor = self.document.accessors.get(index)?;
         let view = self.document.buffer_views.get(accessor.buffer_view?)?;
         // `binary` is the GLB BIN chunk, i.e. buffer 0. Views into any other
@@ -603,12 +705,42 @@ impl LoadedModel {
         if view.buffer != 0 {
             return None;
         }
-        let buffer = self.binary.as_slice();
-
+        let (rows, column_stride) = accessor.checked_column_layout()?;
+        let element_size = accessor.checked_element_size()?;
+        let stride = view.byte_stride.unwrap_or(element_size);
+        // Overlapping elements, or a stride that is not a whole number of
+        // components, is not a layout this decoder will guess at.
+        if stride < element_size || stride % accessor.component_type.size_in_bytes() != 0 {
+            return None;
+        }
         let start = view.byte_offset.checked_add(accessor.byte_offset)?;
-        let length = accessor.checked_byte_length()?;
-        let end = start.checked_add(length)?;
-        buffer.get(start..end)
+        Some(AccessorLayout {
+            bytes: self.binary.as_slice(),
+            start,
+            count: accessor.count,
+            components_per_element: accessor.accessor_type.component_count(),
+            rows,
+            component_size: accessor.component_type.size_in_bytes(),
+            element_size,
+            stride,
+            column_stride,
+        })
+    }
+    /// Reads raw bytes for accessor `index`, honouring its bufferView offset
+    /// and its own byteOffset.
+    ///
+    /// Returns `None` for an interleaved accessor: its elements are not
+    /// contiguous, so no single slice represents them - use the typed
+    /// readers, which deinterleave. Also `None` for an accessor into a buffer
+    /// other than 0 (external buffers are never fetched).
+    pub fn accessor_bytes(&self, index: usize) -> Option<&[u8]> {
+        let layout = self.accessor_layout(index)?;
+        if layout.stride != layout.element_size {
+            return None;
+        }
+        let length = layout.count.checked_mul(layout.element_size)?;
+        let end = layout.start.checked_add(length)?;
+        layout.bytes.get(layout.start..end)
     }
 
     /// Decodes accessor `index` into `f32` components.
@@ -618,50 +750,36 @@ impl LoadedModel {
     /// `POSITION`, `NORMAL` and `JOINTS_0` data.
     pub fn accessor_f32(&self, index: usize) -> Option<Vec<f32>> {
         let accessor = self.document.accessors.get(index)?;
-        let raw = self.accessor_bytes(index)?;
-
+        let layout = self.accessor_layout(index)?;
         let components = accessor.checked_total_components()?;
         // Reserve at most what the backing bytes can actually supply: a
         // hostile `count` must not pre-allocate gigabytes.
-        let mut out = Vec::with_capacity(components.min(raw.len()));
+        let mut out = Vec::with_capacity(components.min(layout.bytes.len()));
 
-        match accessor.component_type {
-            ComponentType::Float => {
-                for c in 0..components {
-                    out.push(read_f32(raw, c.checked_mul(4)?)?);
+        for c in 0..components {
+            let at = layout.component_offset(c)?;
+            let value = match accessor.component_type {
+                ComponentType::Float => read_f32(layout.bytes, at)?,
+                ComponentType::UnsignedByte => {
+                    let divisor = if accessor.normalized { 255.0 } else { 1.0 };
+                    *layout.bytes.get(at)? as f32 / divisor
                 }
-            }
-            ComponentType::UnsignedByte => {
-                let divisor = if accessor.normalized { 255.0 } else { 1.0 };
-                for c in 0..components {
-                    out.push(*raw.get(c)? as f32 / divisor);
+                ComponentType::Byte => {
+                    let divisor = if accessor.normalized { 127.0 } else { 1.0 };
+                    (*layout.bytes.get(at)? as i8) as f32 / divisor
                 }
-            }
-            ComponentType::Byte => {
-                let divisor = if accessor.normalized { 127.0 } else { 1.0 };
-                for c in 0..components {
-                    out.push((*raw.get(c)? as i8) as f32 / divisor);
+                ComponentType::UnsignedShort => {
+                    let divisor = if accessor.normalized { 65535.0 } else { 1.0 };
+                    read_u16(layout.bytes, at)? as f32 / divisor
                 }
-            }
-            ComponentType::UnsignedShort => {
-                let divisor = if accessor.normalized { 65535.0 } else { 1.0 };
-                for c in 0..components {
-                    out.push(read_u16(raw, c.checked_mul(2)?)? as f32 / divisor);
+                ComponentType::Short => {
+                    let divisor = if accessor.normalized { 32767.0 } else { 1.0 };
+                    (read_u16(layout.bytes, at)? as i16) as f32 / divisor
                 }
-            }
-            ComponentType::Short => {
-                let divisor = if accessor.normalized { 32767.0 } else { 1.0 };
-                for c in 0..components {
-                    out.push((read_u16(raw, c.checked_mul(2)?)? as i16) as f32 / divisor);
-                }
-            }
-            ComponentType::UnsignedInt => {
-                for c in 0..components {
-                    out.push(read_u32(raw, c.checked_mul(4)?)? as f32);
-                }
-            }
+                ComponentType::UnsignedInt => read_u32(layout.bytes, at)? as f32,
+            };
+            out.push(value);
         }
-
         Some(out)
     }
 
@@ -671,27 +789,23 @@ impl LoadedModel {
     /// the backing bytes are truncated (no partial index list).
     pub fn accessor_u32(&self, index: usize) -> Option<Vec<u32>> {
         let accessor = self.document.accessors.get(index)?;
-        let raw = self.accessor_bytes(index)?;
-        let count = accessor.count;
-        let mut out = Vec::with_capacity(count.min(raw.len()));
-
+        let layout = self.accessor_layout(index)?;
         match accessor.component_type {
-            ComponentType::UnsignedByte => {
-                for c in 0..count {
-                    out.push(*raw.get(c)? as u32);
-                }
-            }
-            ComponentType::UnsignedShort => {
-                for c in 0..count {
-                    out.push(read_u16(raw, c.checked_mul(2)?)? as u32);
-                }
-            }
-            ComponentType::UnsignedInt => {
-                for c in 0..count {
-                    out.push(read_u32(raw, c.checked_mul(4)?)?);
-                }
-            }
+            ComponentType::UnsignedByte
+            | ComponentType::UnsignedShort
+            | ComponentType::UnsignedInt => {}
             _ => return None,
+        }
+        let count = accessor.count;
+        let mut out = Vec::with_capacity(count.min(layout.bytes.len()));
+        for c in 0..count {
+            let at = layout.component_offset(c)?;
+            out.push(match accessor.component_type {
+                ComponentType::UnsignedByte => *layout.bytes.get(at)? as u32,
+                ComponentType::UnsignedShort => read_u16(layout.bytes, at)? as u32,
+                ComponentType::UnsignedInt => read_u32(layout.bytes, at)?,
+                _ => return None,
+            });
         }
         Some(out)
     }
@@ -702,19 +816,19 @@ impl LoadedModel {
     /// the backing bytes are truncated.
     pub fn accessor_joints(&self, index: usize) -> Option<Vec<u16>> {
         let accessor = self.document.accessors.get(index)?;
-        let raw = self.accessor_bytes(index)?;
+        let layout = self.accessor_layout(index)?;
         let total = accessor.checked_total_components()?;
-        let mut out = Vec::with_capacity(total.min(raw.len()));
+        let mut out = Vec::with_capacity(total.min(layout.bytes.len()));
 
         match accessor.component_type {
             ComponentType::UnsignedByte => {
                 for c in 0..total {
-                    out.push(*raw.get(c)? as u16);
+                    out.push(*layout.bytes.get(layout.component_offset(c)?)? as u16);
                 }
             }
             ComponentType::UnsignedShort => {
                 for c in 0..total {
-                    out.push(read_u16(raw, c.checked_mul(2)?)?);
+                    out.push(read_u16(layout.bytes, layout.component_offset(c)?)?);
                 }
             }
             _ => return None,
@@ -844,6 +958,32 @@ mod tests {
     }
 
     #[test]
+    fn buffer_zero_is_bounded_by_the_supplied_bytes_even_with_a_uri() {
+        // A `.gltf` external buffer 0: the caller resolved it and supplied the
+        // bytes, so the payload is the bound - the uri is never fetched.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":3,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":12}"#,
+            r#"{"byteLength":8,"uri":"data.bin"}"#,
+        );
+        let model = load_gltf_from_bytes(&json, vec![7; 16]).expect("supplied bytes bound buffer 0");
+        assert_eq!(model.accessor_bytes(0), Some(&[7u8, 7, 7][..]));
+
+        // A view past the supplied bytes is still a typed error when the
+        // declaration claims more.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":4,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":50,"byteLength":4}"#,
+            r#"{"byteLength":100,"uri":"data.bin"}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![1; 8]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "bufferViews", .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn rejects_a_buffer_view_with_an_out_of_range_buffer_index() {
         let json = document_with(
             r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
@@ -891,6 +1031,192 @@ mod tests {
         assert_eq!(model.accessor_bytes(0), Some(&[1u8][..]));
         model.document.buffer_views[0].buffer = 1;
         assert_eq!(model.accessor_bytes(0), None);
+    }
+
+    #[test]
+    fn interleaved_accessors_decode_with_their_byte_stride() {
+        // Two VEC3 f32 positions interleaved with a normal at a 32-byte stride.
+        let mut binary = vec![0u8; 64];
+        let elements: [[f32; 6]; 2] = [
+            [1.0, 2.0, 3.0, 9.0, 9.0, 9.0],
+            [4.0, 5.0, 6.0, 9.0, 9.0, 9.0],
+        ];
+        for (element, values) in elements.iter().enumerate() {
+            for (c, value) in values.iter().enumerate() {
+                let at = element * 32 + c * 4;
+                binary[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let mut model = single_accessor_model(
+            accessor(ComponentType::Float, AccessorType::Vec3, 2, 0),
+            binary,
+        );
+        model.document.buffer_views[0].byte_stride = Some(32);
+
+        assert_eq!(model.accessor_f32(0), Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        // Interleaved elements are not one contiguous slice.
+        assert_eq!(model.accessor_bytes(0), None);
+    }
+
+    #[test]
+    fn interleaved_accessors_honour_their_byte_offset() {
+        // POSITION at offset 8 inside each 32-byte element.
+        let mut binary = vec![0u8; 64];
+        let positions: [[f32; 3]; 2] = [[10.0, 11.0, 12.0], [13.0, 14.0, 15.0]];
+        for (element, position) in positions.iter().enumerate() {
+            for (c, value) in position.iter().enumerate() {
+                let at = element * 32 + 8 + c * 4;
+                binary[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let mut model = single_accessor_model(
+            accessor(ComponentType::Float, AccessorType::Vec3, 2, 8),
+            binary,
+        );
+        model.document.buffer_views[0].byte_stride = Some(32);
+        assert_eq!(
+            model.accessor_f32(0),
+            Some(vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0])
+        );
+    }
+
+    #[test]
+    fn two_accessors_can_share_one_interleaved_view() {
+        // One 32-byte element: position (12), normal (12), 8 bytes of padding.
+        let mut binary = vec![0u8; 64];
+        let positions: [[f32; 3]; 2] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let normals: [[f32; 3]; 2] = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for element in 0..2 {
+            for (c, value) in positions[element].iter().enumerate() {
+                let at = element * 32 + c * 4;
+                binary[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            for (c, value) in normals[element].iter().enumerate() {
+                let at = element * 32 + 12 + c * 4;
+                binary[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let mut model = single_accessor_model(
+            accessor(ComponentType::Float, AccessorType::Vec3, 2, 0),
+            binary,
+        );
+        model.document.buffer_views[0].byte_stride = Some(32);
+        model
+            .document
+            .accessors
+            .push(accessor(ComponentType::Float, AccessorType::Vec3, 2, 12));
+
+        assert_eq!(model.accessor_f32(0), Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        assert_eq!(model.accessor_f32(1), Some(vec![0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn interleaved_joint_accessors_decode_with_their_byte_stride() {
+        // JOINTS_0 VEC4 u16 interleaved with 8 bytes of weights (stride 16).
+        let mut binary = vec![0u8; 32];
+        let elements: [[u16; 4]; 2] = [[0, 1, 2, 3], [4, 5, 6, 7]];
+        for (element, joints) in elements.iter().enumerate() {
+            for (c, joint) in joints.iter().enumerate() {
+                let at = element * 16 + c * 2;
+                binary[at..at + 2].copy_from_slice(&joint.to_le_bytes());
+            }
+        }
+        let mut model = single_accessor_model(
+            accessor(ComponentType::UnsignedShort, AccessorType::Vec4, 2, 0),
+            binary,
+        );
+        model.document.buffer_views[0].byte_stride = Some(16);
+        assert_eq!(model.accessor_joints(0), Some(vec![0, 1, 2, 3, 4, 5, 6, 7]));
+    }
+
+    #[test]
+    fn a_stride_equal_to_the_element_size_stays_contiguous() {
+        let binary: Vec<u8> = (0..24).collect();
+        let mut model = single_accessor_model(
+            accessor(ComponentType::Float, AccessorType::Vec3, 2, 0),
+            binary.clone(),
+        );
+        model.document.buffer_views[0].byte_stride = Some(12);
+        assert_eq!(model.accessor_bytes(0), Some(binary.as_slice()));
+        assert_eq!(model.accessor_f32(0).map(|v| v.len()), Some(6));
+    }
+
+    #[test]
+    fn truncated_interleaved_accessors_return_none_instead_of_partial_data() {
+        // The second element starts at 32; its last component needs 40..44.
+        let mut model = single_accessor_model(
+            accessor(ComponentType::Float, AccessorType::Vec3, 2, 0),
+            vec![0u8; 40],
+        );
+        model.document.buffer_views[0].byte_stride = Some(32);
+        assert_eq!(model.accessor_f32(0), None);
+    }
+
+    #[test]
+    fn matrix_accessors_decode_with_padded_columns() {
+        // MAT3 u8: every column is 3 bytes padded to 4, so the padding bytes
+        // must be skipped, not read as components.
+        let binary = vec![1, 2, 3, 99, 5, 6, 7, 99, 9, 10, 11, 99];
+        let model = single_accessor_model(
+            accessor(ComponentType::UnsignedByte, AccessorType::Mat3, 1, 0),
+            binary,
+        );
+        assert_eq!(
+            model.accessor_f32(0),
+            Some(vec![1.0, 2.0, 3.0, 5.0, 6.0, 7.0, 9.0, 10.0, 11.0])
+        );
+    }
+
+    #[test]
+    fn interleaved_accessor_footprint_is_validated_against_the_view() {
+        // Two VEC3 f32 elements at stride 32 need 44 bytes, not the 24 a
+        // contiguous read would.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":44,"byteStride":32}"#,
+            r#"{"byteLength":44}"#,
+        );
+        assert!(load_gltf_from_bytes(&json, vec![0; 44]).is_ok());
+
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":43,"byteStride":32}"#,
+            r#"{"byteLength":43}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 43]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "accessors", .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn byte_stride_smaller_than_an_element_is_rejected() {
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}"#,
+            r#"{"buffer":0,"byteLength":32,"byteStride":8}"#,
+            r#"{"byteLength":32}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 32]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "bufferViews.byteStride", .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn byte_stride_that_cannot_hold_whole_components_is_rejected() {
+        // 14 >= the 12-byte VEC3 f32 element but not a multiple of 4.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}"#,
+            r#"{"buffer":0,"byteLength":32,"byteStride":14}"#,
+            r#"{"byteLength":32}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 32]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "bufferViews.byteStride", .. }),
+            "{err:?}"
+        );
     }
 
     #[test]

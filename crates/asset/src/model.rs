@@ -82,6 +82,19 @@ impl AccessorType {
             Self::Mat4 => 16,
         }
     }
+
+    /// Number of columns in the element layout.
+    ///
+    /// glTF stores matrix elements column-major; vectors and scalars are a
+    /// single column.
+    pub fn column_count(self) -> usize {
+        match self {
+            Self::Scalar | Self::Vec2 | Self::Vec3 | Self::Vec4 => 1,
+            Self::Mat2 => 2,
+            Self::Mat3 => 3,
+            Self::Mat4 => 4,
+        }
+    }
 }
 
 /// How animation sampling interpolates between keys.
@@ -170,9 +183,56 @@ impl GltfAccessor {
     }
 
     /// Checked variant of [`GltfAccessor::byte_length`].
+    ///
+    /// This is the tightly packed payload size (`count` whole elements). An
+    /// interleaved bufferView occupies a larger span; see
+    /// [`GltfAccessor::checked_span`].
     pub fn checked_byte_length(&self) -> Option<usize> {
-        self.checked_total_components()?
-            .checked_mul(self.component_type.size_in_bytes())
+        self.checked_element_size()?.checked_mul(self.count)
+    }
+
+    /// Components per column and the byte size of one column.
+    ///
+    /// glTF stores matrices column-major with every column padded to a
+    /// 4-byte boundary; vectors and scalars are one column with no padding.
+    pub fn checked_column_layout(&self) -> Option<(usize, usize)> {
+        let columns = self.accessor_type.column_count();
+        let rows = self.accessor_type.component_count() / columns;
+        let payload = rows.checked_mul(self.component_type.size_in_bytes())?;
+        let column_stride = if columns > 1 {
+            // Round the column payload up to the next 4-byte boundary.
+            (payload.checked_add(3)?) & !3
+        } else {
+            payload
+        };
+        Some((rows, column_stride))
+    }
+
+    /// Byte size of one element, including glTF's matrix column padding.
+    pub fn checked_element_size(&self) -> Option<usize> {
+        let (_, column_stride) = self.checked_column_layout()?;
+        self.accessor_type.column_count().checked_mul(column_stride)
+    }
+
+    /// Byte span the accessor occupies in its bufferView when consecutive
+    /// elements are `stride` bytes apart (`None` means tightly packed).
+    ///
+    /// Unlike [`GltfAccessor::checked_byte_length`] this accounts for the
+    /// gaps an interleaved layout inserts between elements: only the last
+    /// element's bytes must fit after `(count - 1) * stride`.
+    pub fn checked_span(&self, stride: Option<usize>) -> Option<usize> {
+        let element_size = self.checked_element_size()?;
+        match stride {
+            Some(stride) => {
+                if self.count == 0 {
+                    return Some(0);
+                }
+                stride
+                    .checked_mul(self.count - 1)?
+                    .checked_add(element_size)
+            }
+            None => self.checked_byte_length(),
+        }
     }
 }
 
@@ -182,6 +242,9 @@ pub struct GltfBufferView {
     pub buffer: usize,
     pub byte_offset: usize,
     pub byte_length: usize,
+    /// Byte distance between consecutive elements when this view interleaves
+    /// several attributes; `None` means tightly packed. Only meaningful for
+    /// vertex-attribute data.
     pub byte_stride: Option<usize>,
 }
 
@@ -189,6 +252,8 @@ pub struct GltfBufferView {
 #[derive(Debug, Clone)]
 pub struct GltfBuffer {
     pub byte_length: usize,
+    /// External file reference. This loader never fetches it; only the
+    /// supplied binary payload (buffer 0) is ever decoded.
     pub uri: Option<String>,
 }
 
@@ -457,5 +522,42 @@ mod tests {
         assert_eq!(a.byte_length(), usize::MAX);
         assert_eq!(a.checked_total_components(), None);
         assert_eq!(a.checked_byte_length(), None);
+    }
+
+    #[test]
+    fn matrix_element_sizes_include_column_padding() {
+        // MAT2 of u8: two columns of two bytes, each padded to 4 → 8 bytes.
+        let a = accessor(1, AccessorType::Mat2, ComponentType::UnsignedByte);
+        assert_eq!(a.checked_element_size(), Some(8));
+        assert_eq!(a.checked_byte_length(), Some(8));
+        // MAT3 of u8: three columns of three bytes, each padded to 4 → 12.
+        assert_eq!(
+            accessor(1, AccessorType::Mat3, ComponentType::UnsignedByte).checked_element_size(),
+            Some(12)
+        );
+        // MAT3 of u16: three columns of six bytes, each padded to 8 → 24.
+        assert_eq!(
+            accessor(1, AccessorType::Mat3, ComponentType::UnsignedShort).checked_element_size(),
+            Some(24)
+        );
+        // 4-byte components are already aligned: MAT4 f32 stays 64.
+        assert_eq!(
+            accessor(1, AccessorType::Mat4, ComponentType::Float).checked_element_size(),
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn accessor_span_accounts_for_interleaving() {
+        let a = accessor(3, AccessorType::Vec3, ComponentType::Float);
+        assert_eq!(a.checked_span(None), Some(36));
+        assert_eq!(a.checked_span(Some(32)), Some(2 * 32 + 12));
+        // No elements, no span.
+        assert_eq!(
+            accessor(0, AccessorType::Vec3, ComponentType::Float).checked_span(Some(32)),
+            Some(0)
+        );
+        // A hostile stride overflows instead of wrapping.
+        assert_eq!(a.checked_span(Some(usize::MAX)), None);
     }
 }
