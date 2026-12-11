@@ -2523,6 +2523,15 @@ fn raster_depth_triangle(
     if min_x > max_x || min_y > max_y {
         return;
     }
+
+    // Shared-edge ownership: same top-left rule as `raster_triangle`, so an
+    // exact-edge texel is written by exactly one of the two triangles (the
+    // GPU path and the colour rasterizers already behave this way). The edges
+    // tested below are b->c (`w0`), c->a (`w1`) and a->b (`w2`).
+    let top_left0 = is_top_left_edge(c.x - b.x, c.y - b.y);
+    let top_left1 = is_top_left_edge(a.x - c.x, a.y - c.y);
+    let top_left2 = is_top_left_edge(b.x - a.x, b.y - a.y);
+
     for y in min_y..=max_y {
         let base = (y as usize - first_row) * size;
         for x in min_x..=max_x {
@@ -2531,7 +2540,10 @@ fn raster_depth_triangle(
             let w0 = edge(b.x, b.y, c.x, c.y, px, py);
             let w1 = edge(c.x, c.y, a.x, a.y, px, py);
             let w2 = edge(a.x, a.y, b.x, b.y, px, py);
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+            if !edge_covers(w0, top_left0)
+                || !edge_covers(w1, top_left1)
+                || !edge_covers(w2, top_left2)
+            {
                 continue;
             }
             let depth = (w0 * da + w1 * db + w2 * dc) / area;
@@ -5155,6 +5167,86 @@ mod tests {
                     "pixel ({x},4) on the shared horizontal edge must belong to the below \
                      (top-edge owning) triangle, got {normal:?}"
                 );
+            }
+        }
+    }
+
+    /// Replays the shadow-depth pass for a list of `(positions, vertex depths)`
+    /// triangles and returns the resulting depth buffer (min-wins, exactly
+    /// like [`raster_depth_triangle`]).
+    fn rasterize_depth(triangles: &[([Vec3; 3], [f32; 3])], size: usize) -> Vec<f32> {
+        let mut depth = vec![1.0f32; size * size];
+        for (positions, depths) in triangles {
+            raster_depth_triangle(
+                &mut depth,
+                size,
+                0,
+                positions[0],
+                positions[1],
+                positions[2],
+                *depths,
+            );
+        }
+        depth
+    }
+
+    #[test]
+    fn shared_shadow_edge_is_written_by_exactly_one_triangle() {
+        let size = 8usize;
+        // Square (0,0)-(8,8) split along the main diagonal: the top-right
+        // triangle owns the diagonal (left edge), the bottom-left one does
+        // not (see `shared_edge_pixels_are_owned_by_exactly_one_triangle`).
+        let top_right = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(8.0, 0.0, 0.0),
+            Vec3::new(8.0, 8.0, 0.0),
+        ];
+        let bottom_left = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(8.0, 8.0, 0.0),
+            Vec3::new(0.0, 8.0, 0.0),
+        ];
+        // The owner writes the *larger* depth: if both triangles wrote the
+        // shared texel, min-wins would leave the non-owner's smaller value.
+        let owner_depth = [0.8f32; 3];
+        let nonowner_depth = [0.2f32; 3];
+        let assert_owner_depth = |depth: &[f32], index: usize, what: &str| {
+            assert!(
+                (depth[index] - 0.8).abs() < 1.0e-4,
+                "{what} must hold exactly the owner's depth, got {}",
+                depth[index]
+            );
+        };
+
+        for order in [
+            [(top_right, owner_depth), (bottom_left, nonowner_depth)],
+            [(bottom_left, nonowner_depth), (top_right, owner_depth)],
+        ] {
+            let depth = rasterize_depth(&order, size);
+            for i in 0..size {
+                assert_owner_depth(&depth, i * size + i, &format!("diagonal texel ({i},{i})"));
+            }
+        }
+
+        // Horizontal shared edge at y = 4.5: the below triangle owns it as a
+        // top edge, so only its depth survives, in either draw order.
+        let above = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(8.0, 4.5, 0.0),
+            Vec3::new(0.0, 4.5, 0.0),
+        ];
+        let below = [
+            Vec3::new(0.0, 4.5, 0.0),
+            Vec3::new(8.0, 4.5, 0.0),
+            Vec3::new(0.0, 8.0, 0.0),
+        ];
+        for order in [
+            [(above, nonowner_depth), (below, owner_depth)],
+            [(below, owner_depth), (above, nonowner_depth)],
+        ] {
+            let depth = rasterize_depth(&order, size);
+            for x in 0..size {
+                assert_owner_depth(&depth, 4 * size + x, &format!("horizontal-edge texel ({x},4)"));
             }
         }
     }
