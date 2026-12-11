@@ -380,13 +380,38 @@ impl GroundField {
 
     /// Coverage flag of one sample.
     pub fn sample_covered(&self, ix: usize, iz: usize) -> bool {
+        if self.field.resolution == 0 {
+            return false;
+        }
         let ix = ix.min(self.field.resolution - 1);
         let iz = iz.min(self.field.resolution - 1);
-        self.coverage[iz * self.field.resolution + ix]
+        // The coverage mask can be shorter than resolution^2 when a public-field
+        // `Heightfield` was built without `Heightfield::new`; index bounds are
+        // checked (and the row multiply cannot overflow).
+        iz.checked_mul(self.field.resolution)
+            .and_then(|row| row.checked_add(ix))
+            .and_then(|index| self.coverage.get(index))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether the wrapped grid has a shape that can be indexed safely.
+    ///
+    /// [`Heightfield`]'s fields are public, so a struct literal can bypass
+    /// [`Heightfield::new`]'s validation. Queries on such a grid must degrade to
+    /// holes instead of underflowing `resolution - 1`/`- 2`, dividing by a
+    /// non-finite cell size, or panicking inside `f32::clamp`.
+    fn grid_valid(&self) -> bool {
+        self.field.resolution >= 2
+            && self.field.cell_size.is_finite()
+            && self.field.cell_size > 0.0
     }
 
     /// Cell index plus in-cell coordinates, matching the heightfield layout.
     fn cell_coords(&self, x: f32, z: f32) -> Option<(usize, usize, f32, f32)> {
+        if !self.grid_valid() {
+            return None;
+        }
         let extent = self.field.extent();
         let lx = x - self.field.origin.x;
         let lz = z - self.field.origin.z;
@@ -1666,4 +1691,101 @@ pub type LevelMesh = MeshBuf;
 #[allow(dead_code)]
 fn _assert_geom_used() {
     let _ = geom::trs(Vec3::ZERO, 0.0, Vec3::ONE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A heightfield built through the public fields, bypassing
+    /// [`Heightfield::new`]'s validation.
+    fn raw_heightfield(resolution: usize, cell_size: f32, height_count: usize) -> Heightfield {
+        Heightfield {
+            origin: Vec3::ZERO,
+            resolution,
+            cell_size,
+            heights: vec![0.0; height_count],
+        }
+    }
+
+    #[test]
+    fn ground_field_queries_degrade_on_a_malformed_grid() {
+        // `Heightfield`'s fields are public, so `GroundField::new` can receive a
+        // grid that never passed `Heightfield::new`'s validation. Queries must
+        // report holes instead of underflowing `resolution - 1`/`- 2`, dividing
+        // by a non-finite cell size or panicking inside `f32::clamp`.
+        for (resolution, cell_size, height_count) in [
+            (0usize, 1.0f32, 0usize),
+            (1, 1.0, 1),
+            (2, f32::NAN, 4),
+            (2, f32::INFINITY, 4),
+            (2, 0.0, 4),
+            (2, -1.0, 4),
+        ] {
+            let field = GroundField::new(raw_heightfield(resolution, cell_size, height_count));
+            let label = format!("resolution {resolution}, cell size {cell_size}");
+            assert_eq!(field.height_at(0.5, 0.5), None, "{label}");
+            assert_eq!(field.normal_at(0.5, 0.5), None, "{label}");
+            // Extreme indices must not overflow or panic.
+            let _ = field.sample_covered(usize::MAX, usize::MAX);
+        }
+    }
+
+    #[test]
+    fn ground_field_coverage_lookup_is_bounds_checked() {
+        // Resolution 3 expects 9 samples but only 4 exist: corner (2, 2) maps to
+        // coverage index 8 and must read as "not covered", not panic.
+        let field = GroundField::new(raw_heightfield(3, 1.0, 4));
+        assert!(field.sample_covered(0, 0));
+        assert!(!field.sample_covered(2, 2));
+        // Cell (1, 1) needs corners 4, 5, 7, 8 - all past the buffer - so it is a
+        // hole rather than an interpolated guess.
+        assert_eq!(field.height_at(1.5, 1.5), None);
+    }
+
+    #[test]
+    fn well_formed_ground_field_still_answers_queries() {
+        let field = GroundField::new(Heightfield::flat(Vec3::ZERO, 4, 1.0, 2.0));
+        assert_eq!(field.height_at(0.5, 0.5), Some(2.0));
+        // The far edge clamps into the last cell instead of falling off.
+        assert_eq!(field.height_at(3.0, 3.0), Some(2.0));
+        let normal = field.normal_at(1.5, 1.5).expect("flat field has a normal");
+        assert!(normal.y > 0.99, "flat field normal is not up: {normal:?}");
+        assert!(field.sample_covered(3, 3));
+    }
+
+    #[test]
+    fn rebuild_terrain_rebakes_from_the_current_collider_set() {
+        let mut level = Level {
+            source: LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders: vec![BoxCollider::floor(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.5, 10.0),
+            )],
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::new(-20.0, -5.0, -20.0),
+            bounds_max: Vec3::new(20.0, 10.0, 20.0),
+            terrain: None,
+            terrain_revision: 0,
+        };
+        level.rebuild_terrain();
+        assert_eq!(level.terrain_height(0.0, 0.0), Some(0.5));
+        let baked_revision = level.terrain_revision;
+
+        // Removing the floor and re-baking must drop it: the field may never
+        // keep samples from a collider set that no longer exists.
+        level.colliders.clear();
+        level.rebuild_terrain();
+        assert!(level.terrain.is_none(), "re-bake kept a dead floor");
+        assert_eq!(level.terrain_height(0.0, 0.0), None);
+        assert!(
+            level.terrain_revision > baked_revision,
+            "re-bake did not bump the terrain revision"
+        );
+    }
 }

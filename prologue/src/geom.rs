@@ -419,28 +419,31 @@ pub fn build_fallback_suv(body: Vec4) -> MeshBuf {
     m.aabb(Vec3::new(0.0, 0.48, 2.28), Vec3::new(1.00, 0.13, 0.10), trim, 1.0);
     m.aabb(Vec3::new(0.0, 0.48, -2.28), Vec3::new(1.00, 0.13, 0.10), trim, 1.0);
     m.aabb(Vec3::new(0.0, 1.42, 0.10), Vec3::new(0.72, 0.05, 1.30), trim, 1.0);
-    // Wheels
+    // Wheels. The tread is an open cylinder, so close both sidewalls with discs:
+    // with backface culling on you would otherwise see through the tyre.
     for sx in [-1.0f32, 1.0] {
         for sz in [-1.45f32, 1.45] {
+            let (inner_x, outer_x) = (sx * 0.90, sx * 1.10);
+            let (outward, inward) = if sx > 0.0 {
+                (Vec3::RIGHT, Vec3::LEFT)
+            } else {
+                (Vec3::LEFT, Vec3::RIGHT)
+            };
             m.cylinder(
-                Vec3::new(sx * 0.90, 0.42, sz),
-                Vec3::new(sx * 1.10, 0.42, sz),
+                Vec3::new(inner_x, 0.42, sz),
+                Vec3::new(outer_x, 0.42, sz),
                 0.42,
                 0.42,
                 12,
                 tyre,
             );
+            m.disc(Vec3::new(outer_x, 0.42, sz), outward, 0.42, 12, tyre);
+            m.disc(Vec3::new(inner_x, 0.42, sz), inward, 0.42, 12, tyre);
         }
     }
-    // Headlights
-    for sx in [-0.62f32, 0.62] {
-        m.aabb(
-            Vec3::new(sx, 0.72, 2.32),
-            Vec3::new(0.18, 0.10, 0.04),
-            Vec4::new(1.0, 0.95, 0.78, 1.0),
-            1.0,
-        );
-    }
+    // No baked headlights: `Car::append_lights` draws lamps for every
+    // procedural car, gated on `headlights_on`, and baked ones would stay lit
+    // when the dynamic lamps are off (or wrecked).
     m
 }
 
@@ -541,5 +544,47 @@ mod tests {
         let singular = Mat4::IDENTITY.scale(Vec3::new(1.0, 1.0, 0.0));
         let normal = Vec3::new(0.2, 0.4, 0.9).normalize();
         assert_eq!(transform_normal(&singular, normal), normal);
+    }
+
+    #[test]
+    fn fallback_suv_has_no_baked_headlights() {
+        // `Car::append_lights` draws the front lamps for every procedural car,
+        // gated on `headlights_on`. A baked pair here would stay lit when the
+        // dynamic lamps are off and double up when they are on.
+        let suv = build_fallback_suv(Vec4::ONE);
+        // The bumper is the only front geometry past z = 2.3, and it tops out
+        // at y = 0.61; headlights sat above it at y 0.62..0.82.
+        let baked: Vec<Vec3> = suv
+            .verts
+            .iter()
+            .filter(|v| v.position.z > 2.30 && v.position.y > 0.62)
+            .map(|v| v.position)
+            .collect();
+        assert!(baked.is_empty(), "fallback SUV still bakes headlights: {baked:?}");
+    }
+
+    #[test]
+    fn fallback_suv_wheels_are_closed_on_both_sidewalls() {
+        let suv = build_fallback_suv(Vec4::ONE);
+        for sx in [-1.0f32, 1.0] {
+            for sz in [-1.45f32, 1.45] {
+                for end_x in [sx * 0.90, sx * 1.10] {
+                    let hub = Vec3::new(end_x, 0.42, sz);
+                    let cap = suv
+                        .verts
+                        .iter()
+                        .find(|v| (v.position - hub).length() < 1e-4)
+                        .unwrap_or_else(|| panic!("wheel sidewall at {hub:?} is open"));
+                    // The cap faces out of the wheel on the outer end and into
+                    // it on the inner end.
+                    let expected = (end_x - sx).signum();
+                    assert!(
+                        (cap.normal.x - expected).abs() < 1e-4,
+                        "cap at {hub:?} has normal {:?}, expected x = {expected}",
+                        cap.normal
+                    );
+                }
+            }
+        }
     }
 }
