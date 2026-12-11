@@ -317,9 +317,16 @@ impl EngineSettings {
             }
             // Known-host pins are opaque: take the value verbatim so a pin
             // that starts with (or contains) ';'/'#' is not eaten as a
-            // comment and turned into "no pin" (first-use trust).
+            // comment and turned into "no pin" (first-use trust). The prefix
+            // is matched case-insensitively like every other key in the file:
+            // a `KNOWN_HOST.` line must not fall through and be dropped, which
+            // would silently downgrade the host to first-use trust.
             if section == "net" {
-                if let Some(rest) = raw.strip_prefix("known_host.") {
+                const PIN_PREFIX: &str = "known_host.";
+                if raw.len() >= PIN_PREFIX.len()
+                    && raw[..PIN_PREFIX.len()].eq_ignore_ascii_case(PIN_PREFIX)
+                {
+                    let rest = &raw[PIN_PREFIX.len()..];
                     if let Some((host, value)) = rest.split_once('=') {
                         let host = decode_ini_text(host.trim()).trim().to_ascii_lowercase();
                         let pin = decode_ini_text(value.trim()).trim().to_string();
@@ -1058,5 +1065,20 @@ known_host.spaced = value ; still pin text
         assert_eq!(settings.net.known_host("semi"), Some(";abc"));
         assert_eq!(settings.net.known_host("hash"), Some("#def"));
         assert_eq!(settings.net.known_host("spaced"), Some("value ; still pin text"));
+    }
+
+    #[test]
+    fn uppercase_pin_prefix_is_not_dropped_to_first_use_trust() {
+        // Keys are case-insensitive everywhere else in the INI, so the opaque
+        // pin branch must match its prefix the same way: dropping the line
+        // would silently downgrade the host to first-use trust.
+        let text = "\
+[NET]
+KNOWN_HOST.upper=;corrupt-pin
+Known_Host.mixed=#also-corrupt
+";
+        let settings = EngineSettings::from_ini(text);
+        assert_eq!(settings.net.known_host("upper"), Some(";corrupt-pin"));
+        assert_eq!(settings.net.known_host("mixed"), Some("#also-corrupt"));
     }
 }
