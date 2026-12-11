@@ -9,9 +9,11 @@ const DELTA_MAGIC: &[u8; 4] = b"FGD1";
 const DELTA_VERSION: u8 = 1;
 
 /// Hard cap on entries per delta section: enforced by [`Delta::from_bytes`]
-/// on decode and by [`Delta::to_bytes`] on encode, so locally produced deltas
-/// always round-trip. [`crate::replication::plan_packets`] splits work under
-/// this cap.
+/// on decode and by [`Delta::to_bytes`] on encode, so every delta the encoder
+/// accepts round-trips. [`Snapshot::delta_from`] does not split, so a snapshot
+/// with more than this many changes in one section produces a delta that
+/// [`Delta::to_bytes`] refuses; [`crate::replication::plan_packets`] is the
+/// splitting producer for such worlds.
 pub const MAX_DELTA_ENTRIES: usize = 65_536;
 
 /// Smallest encoded size of one added entry: id varint plus a full
@@ -86,6 +88,11 @@ impl Snapshot {
     }
 
     /// Computes the exact delta that turns `baseline` into `self`.
+    ///
+    /// Sections are not split: on a snapshot with more than
+    /// [`MAX_DELTA_ENTRIES`] changes in one section the result is refused by
+    /// [`Delta::to_bytes`], so split it first (see
+    /// [`crate::replication::plan_packets`]).
     pub fn delta_from(&self, baseline: &Snapshot) -> Delta {
         let mut added = Vec::new();
         let mut updated = Vec::new();
@@ -293,6 +300,13 @@ impl Delta {
 
 /// Ring of recent snapshots, used to rebuild a delta against an older
 /// acknowledged tick or to resend a lost packet.
+///
+/// Ticks are ordered with wrapping serial-number arithmetic, which can only
+/// distinguish ticks less than `2^31` apart: record at least once per half
+/// range, and recreate the history when the tick source resets (server
+/// restart, reuse across sessions). A jump of `2^31` ticks or more is
+/// indistinguishable from an old tick and is ignored, leaving the history on
+/// its last pre-jump snapshot.
 #[derive(Debug, Clone)]
 pub struct BaselineHistory {
     capacity: usize,
@@ -333,10 +347,16 @@ impl BaselineHistory {
         self.snapshots.iter().find(|s| s.tick == tick)
     }
 
+    /// Newest retained snapshot.
+    ///
+    /// Its tick is a raw value: after the `u32` wrap it can be numerically
+    /// smaller than [`Self::oldest_tick`], so compare ticks with wrap-aware
+    /// arithmetic rather than plain `<`.
     pub fn latest(&self) -> Option<&Snapshot> {
         self.snapshots.back()
     }
 
+    /// Oldest retained tick (a raw value; see [`Self::latest`]).
     pub fn oldest_tick(&self) -> Option<u32> {
         self.snapshots.front().map(|s| s.tick)
     }
@@ -355,7 +375,7 @@ mod tests {
     use super::*;
     use crate::state::{
         EntityFlags, EntityKind, FIELD_FLAGS, FIELD_HEADING, FIELD_HEALTH, FIELD_KIND,
-        FIELD_MODEL, FIELD_POSITION, FIELD_VELOCITY,
+        FIELD_MODEL, FIELD_POSITION, FIELD_VELOCITY, POSITION_SCALE, VELOCITY_SCALE,
     };
     use ow_math::Vec3;
 
@@ -751,6 +771,104 @@ mod tests {
         assert_eq!(history.latest().unwrap().tick, 5);
         history.record(Snapshot::new(5));
         assert_eq!(history.len(), 3);
+    }
+
+    #[test]
+    fn extreme_field_values_roundtrip() {
+        let state = EntityState {
+            kind: EntityKind::Vehicle,
+            model: u32::MAX,
+            position: Vec3::new(
+                i32::MAX as f32 / POSITION_SCALE,
+                i32::MIN as f32 / POSITION_SCALE,
+                0.0,
+            ),
+            velocity: Vec3::new(
+                i16::MAX as f32 / VELOCITY_SCALE,
+                i16::MIN as f32 / VELOCITY_SCALE,
+                0.0,
+            ),
+            heading: 1.25,
+            health: u16::MAX,
+            flags: EntityFlags(u16::MAX),
+        };
+        let delta = Delta {
+            tick: u32::MAX,
+            baseline_tick: u32::MAX - 1,
+            added: vec![(u32::MAX, state)],
+            updated: vec![EntityDelta {
+                id: u32::MAX,
+                mask: FIELD_ALL,
+                state,
+            }],
+            removed: vec![u32::MAX],
+        };
+
+        let bytes = delta.to_bytes().unwrap();
+        let decoded = Delta::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.tick, u32::MAX);
+        assert_eq!(decoded.baseline_tick, u32::MAX - 1);
+        assert_eq!(decoded.removed, vec![u32::MAX]);
+
+        let (id, added) = decoded.added[0];
+        assert_eq!(id, u32::MAX);
+        assert_eq!(added.kind, state.kind);
+        assert_eq!(added.model, state.model);
+        assert_eq!(added.health, state.health);
+        assert_eq!(added.flags, state.flags);
+        assert!((added.position - state.position).length() <= 0.031);
+        assert!((added.velocity - state.velocity).length() <= 0.02);
+        assert!((added.heading - state.heading).abs() < 1.0e-3);
+
+        assert_eq!(decoded.updated[0].id, u32::MAX);
+        assert_eq!(decoded.updated[0].mask, FIELD_ALL);
+        assert_eq!(decoded.updated[0].state.health, u16::MAX);
+    }
+
+    #[test]
+    fn updated_section_at_the_cap_decodes() {
+        let mut w = Writer::new();
+        w.write_raw(DELTA_MAGIC);
+        w.write_u8(DELTA_VERSION);
+        w.write_varint(1);
+        w.write_varint(0);
+        w.write_varint(0); // added
+        w.write_varint(MAX_DELTA_ENTRIES as u32); // updated
+        for _ in 0..MAX_DELTA_ENTRIES {
+            w.write_varint(0); // id
+            w.write_u16(0); // mask 0: no field bytes
+        }
+        w.write_varint(0); // removed
+        let bytes = w.into_inner();
+
+        let delta = Delta::from_bytes(&bytes).unwrap();
+        assert_eq!(delta.updated.len(), MAX_DELTA_ENTRIES);
+        assert!(delta.updated.iter().all(|entry| entry.mask == 0));
+        assert_eq!(delta.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn arbitrary_bytes_never_panic_the_decoders() {
+        use crate::messages::NetMessage;
+
+        let mut seed = 0x9E37_79B9u32;
+        for len in 0..=96usize {
+            for _ in 0..32 {
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bytes.push((seed >> 24) as u8);
+                }
+                if let Ok(delta) = Delta::from_bytes(&bytes) {
+                    let encoded = delta.to_bytes().expect("an accepted delta must re-encode");
+                    assert!(Delta::from_bytes(&encoded).is_ok());
+                }
+                if let Ok(message) = NetMessage::decode(&bytes) {
+                    let encoded = message.encode().expect("an accepted message must re-encode");
+                    assert!(NetMessage::decode(&encoded).is_ok());
+                }
+            }
+        }
     }
 
     #[test]
