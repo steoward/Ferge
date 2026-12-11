@@ -173,7 +173,8 @@ pub struct PacerStats {
     pub simulation_steps: u64,
     pub average_fps: f32,
     pub average_frame_ms: f32,
-    /// Second-worst percentile frame rate: the harsh smoothness metric.
+    /// Average frame rate over the slowest 1% of the rolling window: the
+    /// harsh smoothness metric.
     pub one_percent_low_fps: f32,
     pub worst_frame_ms: f32,
     /// Frames that overran the configured cap by more than 50%.
@@ -210,6 +211,9 @@ impl FramePacer {
         let hz = config.simulation_hz.clamp(10, 480);
         let config = PacerConfig {
             simulation_hz: hz,
+            // A zero budget would freeze the simulation and silently drop
+            // every frame; treat it as the smallest useful budget.
+            max_steps_per_frame: config.max_steps_per_frame.max(1),
             ..config
         };
         Self {
@@ -264,13 +268,21 @@ impl FramePacer {
 
     /// Deterministic step split used by [`Self::begin_frame`] and by tests.
     pub fn advance(&mut self, elapsed: Duration) -> FrameTiming {
-        self.accumulator += elapsed;
+        // `Duration + Duration` panics on overflow, and a debugger break or a
+        // suspended process can hand the pacer an elapsed time close to
+        // `Duration::MAX`, so saturate instead.
+        self.accumulator = self.accumulator.saturating_add(elapsed);
 
-        let mut steps = 0u32;
-        while self.accumulator >= self.fixed_dt && steps < self.config.max_steps_per_frame {
-            self.accumulator -= self.fixed_dt;
-            steps += 1;
-        }
+        // Exact integer split in nanoseconds, in O(1). A subtraction loop
+        // would spin up to `max_steps_per_frame` times for an absurd budget.
+        let step_nanos = self.fixed_dt.as_nanos();
+        let whole_steps = if step_nanos == 0 {
+            0
+        } else {
+            (self.accumulator.as_nanos() / step_nanos).min(u32::MAX as u128) as u32
+        };
+        let steps = whole_steps.min(self.config.max_steps_per_frame);
+        self.accumulator -= self.fixed_dt * steps;
 
         let mut dropped_time = 0.0;
         if self.accumulator >= self.fixed_dt {
@@ -375,16 +387,23 @@ impl FramePacer {
         let total: f32 = samples.iter().sum();
         let average_ms = total / count as f32;
         let worst = samples[count - 1];
-        let p99_index = ((count as f32 * 0.99).ceil() as usize).saturating_sub(1).min(count - 1);
-        let p99_ms = samples[p99_index].max(0.001);
+
+        // 1% low: average the slowest 1% of frames (at least one). Sampling a
+        // single nearest-rank percentile can skip the worst frame (101 frames:
+        // rank 99 is the second-worst) and then report a 1% low above the
+        // average FPS.
+        let tail = (((count as f64) * 0.01).ceil() as usize).clamp(1, count);
+        let slowest_ms = samples[count - tail..].iter().sum::<f32>() / tail as f32;
 
         PacerStats {
             frames: self.frames,
             simulation_steps: self.simulation_steps,
             average_fps: if average_ms > 0.0 { 1000.0 / average_ms } else { 0.0 },
             average_frame_ms: average_ms,
-            one_percent_low_fps: 1000.0 / p99_ms,
-            worst_frame_ms: worst,
+            one_percent_low_fps: if slowest_ms > 0.0 { 1000.0 / slowest_ms } else { 0.0 },
+            // The rolling window forgets old frames; the all-time worst is
+            // tracked separately and must not be discarded by the window.
+            worst_frame_ms: worst.max(self.worst_frame_ms),
             late_frames: self.late_frames,
         }
     }
@@ -522,5 +541,95 @@ mod tests {
         let mut uncapped = FramePacer::new(FrameCap::Unlimited);
         uncapped.advance(Duration::from_millis(100));
         assert_eq!(uncapped.stats().late_frames, 0);
+    }
+
+    #[test]
+    fn advance_saturates_instead_of_panicking_on_absurd_elapsed() {
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            simulation_hz: 60,
+            cap: FrameCap::Unlimited,
+            ..Default::default()
+        });
+        // Leave a partial step in the accumulator, then hand the pacer more
+        // time than a `Duration` can hold: the addition must saturate.
+        pacer.advance(Duration::from_millis(5));
+        let timing = pacer.advance(Duration::MAX);
+        assert_eq!(timing.steps, 5);
+        assert!(timing.dropped_time > 0.0);
+    }
+
+    #[test]
+    fn zero_step_budget_is_clamped_to_one_step() {
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            simulation_hz: 60,
+            max_steps_per_frame: 0,
+            cap: FrameCap::Unlimited,
+            ..Default::default()
+        });
+        let dt = Duration::from_secs_f64(1.0 / 60.0);
+        let timing = pacer.advance(dt);
+        // A zero budget would freeze the simulation and drop every frame.
+        assert_eq!(timing.steps, 1);
+        assert_eq!(timing.dropped_time, 0.0);
+    }
+
+    #[test]
+    fn advance_splits_a_large_elapsed_exactly() {
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            simulation_hz: 60,
+            max_steps_per_frame: u32::MAX,
+            cap: FrameCap::Unlimited,
+            ..Default::default()
+        });
+        let step = pacer.fixed_dt;
+        let timing = pacer.advance(step * 60_000);
+        assert_eq!(timing.steps, 60_000);
+        assert_eq!(timing.dropped_time, 0.0);
+        assert!(timing.alpha.abs() < 1e-6);
+    }
+
+    #[test]
+    fn one_percent_low_includes_the_worst_frames_and_never_beats_average() {
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            simulation_hz: 60,
+            cap: FrameCap::Unlimited,
+            ..Default::default()
+        });
+        // 100 smooth frames plus one long hitch: the 1% low must be dominated
+        // by the hitch instead of sampling a smooth frame next to it.
+        for _ in 0..100 {
+            pacer.advance(Duration::from_millis(10));
+        }
+        pacer.advance(Duration::from_millis(1000));
+
+        let stats = pacer.stats();
+        assert!(
+            stats.one_percent_low_fps < stats.average_fps,
+            "1% low {} must not exceed average {}",
+            stats.one_percent_low_fps,
+            stats.average_fps
+        );
+        assert!(
+            stats.one_percent_low_fps < 5.0,
+            "1% low {} must reflect the 1s hitch",
+            stats.one_percent_low_fps
+        );
+    }
+
+    #[test]
+    fn worst_frame_ms_survives_the_rolling_window() {
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            cap: FrameCap::Unlimited,
+            stats_window: 8,
+            ..Default::default()
+        });
+        pacer.advance(Duration::from_millis(100));
+        for _ in 0..9 {
+            pacer.advance(Duration::from_millis(1));
+        }
+        let stats = pacer.stats();
+        // The 100 ms spike has rolled out of the 8-sample window but is still
+        // the worst frame the pacer has seen.
+        assert!(stats.worst_frame_ms >= 100.0, "worst {}", stats.worst_frame_ms);
     }
 }
