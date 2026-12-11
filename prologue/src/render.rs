@@ -1158,15 +1158,7 @@ impl Renderer {
                                 vertices: &self.dyn_textured.verts,
                                 indices: &self.dyn_textured.indices[start..end],
                                 model: skin.model,
-                                // The forward shader samples this texture as a scalar
-                                // specular intensity (`texture(...).r`), while the deferred
-                                // G-buffer reads a surface map as packed roughness (r) /
-                                // metallic (g). GTA-derived specular maps are largely
-                                // greyscale, so passing them here would turn gloss into
-                                // full metal. Leave the deferred surface map unset and
-                                // fall back to the shared actor constants; the forward
-                                // path keeps its specular map.
-                                material: GpuMaterial { albedo: material.diffuse, normal: material.normal, surface: 0, ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC) },
+                                material: gpu_material_for_textured_range(material),
                                 bone_count: bones.map_or(0, |bones| bones.len() as u32),
                                 bones,
                             });
@@ -1611,11 +1603,56 @@ fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
 }
 
 /// Texture set of one ped material.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct MaterialTextures {
     pub diffuse: u32,
     pub normal: u32,
     pub specular: u32,
+    /// Detail-albedo map, sampled at `uv * detail_scale` by the deferred shader.
+    pub detail: u32,
+    /// Tangent-space wrinkle normal map, blended in by `wrinkle_strength`.
+    pub wrinkle: u32,
+    /// UV multiplier for the detail map.
+    pub detail_scale: Vec2,
+    /// Wrinkle blend weight in `0..=1`.
+    pub wrinkle_strength: f32,
+}
+
+impl Default for MaterialTextures {
+    fn default() -> Self {
+        Self {
+            diffuse: 0,
+            normal: 0,
+            specular: 0,
+            detail: 0,
+            wrinkle: 0,
+            // Neutral defaults: an unscaled detail map and a fully applied
+            // wrinkle when one is bound.
+            detail_scale: Vec2::ONE,
+            wrinkle_strength: 1.0,
+        }
+    }
+}
+
+/// Deferred G-buffer material for one textured range.
+///
+/// The forward shader samples the specular texture as a scalar intensity
+/// (`texture(...).r`), while the deferred G-buffer reads a surface map as packed
+/// roughness (r) / metallic (g). GTA-derived specular maps are largely
+/// greyscale, so passing one here would turn gloss into full metal: the surface
+/// slot stays unset and the shared actor constants are used instead. The detail
+/// and wrinkle maps and their scale/strength do reach the deferred shader.
+fn gpu_material_for_textured_range(material: &MaterialTextures) -> GpuMaterial {
+    GpuMaterial {
+        albedo: material.diffuse,
+        normal: material.normal,
+        surface: 0,
+        detail: material.detail,
+        wrinkle: material.wrinkle,
+        detail_scale: material.detail_scale,
+        wrinkle_strength: material.wrinkle_strength,
+        ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC)
+    }
 }
 
 /// GPU skinning metadata for one textured range.
@@ -2459,5 +2496,38 @@ mod tests {
             (tiles - tiles.round()).abs() < 1e-3,
             "uv scroll does not wrap: {tiles}"
         );
+    }
+
+    #[test]
+    fn textured_range_material_reaches_the_deferred_gpu_material() {
+        let material = MaterialTextures {
+            diffuse: 11,
+            normal: 12,
+            specular: 13,
+            detail: 14,
+            wrinkle: 15,
+            detail_scale: Vec2::new(2.5, 3.5),
+            wrinkle_strength: 0.25,
+        };
+        let gpu = gpu_material_for_textured_range(&material);
+        assert_eq!(gpu.albedo, 11);
+        assert_eq!(gpu.normal, 12);
+        // The GTA specular map is not a packed surface map.
+        assert_eq!(gpu.surface, 0);
+        assert_eq!(gpu.detail, 14, "detail map must reach the deferred shader");
+        assert_eq!(
+            gpu.wrinkle, 15,
+            "wrinkle map must reach the deferred shader"
+        );
+        assert_eq!(gpu.detail_scale, Vec2::new(2.5, 3.5));
+        assert_eq!(gpu.wrinkle_strength, 0.25);
+        // Absent maps keep the shared actor surface constants.
+        assert_eq!(gpu.roughness, ACTOR_ROUGHNESS);
+        assert_eq!(gpu.metallic, ACTOR_METALLIC);
+
+        // The neutral default is an unscaled detail map and a full wrinkle.
+        let default = MaterialTextures::default();
+        assert_eq!(default.detail_scale, Vec2::ONE);
+        assert_eq!(default.wrinkle_strength, 1.0);
     }
 }

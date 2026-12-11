@@ -77,13 +77,31 @@ pub struct TextureAsset {
 
 /// Material maps of one ped component: diffuse, normal, specular, detail and
 /// wrinkle.
-#[derive(Default)]
 pub struct GtaMaterial {
     pub diffuse: Option<TextureAsset>,
     pub normal: Option<TextureAsset>,
     pub specular: Option<TextureAsset>,
     pub detail: Option<TextureAsset>,
     pub wrinkle: Option<TextureAsset>,
+    /// UV multiplier applied to the detail map by the deferred shader.
+    pub detail_scale: Vec2,
+    /// Wrinkle blend weight in `0..=1` for the deferred shader.
+    pub wrinkle_strength: f32,
+}
+
+impl Default for GtaMaterial {
+    fn default() -> Self {
+        Self {
+            diffuse: None,
+            normal: None,
+            specular: None,
+            detail: None,
+            wrinkle: None,
+            // Neutral values matching `GpuMaterial::default`.
+            detail_scale: Vec2::ONE,
+            wrinkle_strength: 1.0,
+        }
+    }
 }
 
 impl GtaMaterial {
@@ -175,6 +193,10 @@ impl GtaMaterial {
             diffuse: self.gl_texture(PedTextureMap::Diffuse),
             normal: self.gl_texture(PedTextureMap::Normal),
             specular: self.gl_texture(PedTextureMap::Specular),
+            detail: self.gl_texture(PedTextureMap::Detail),
+            wrinkle: self.gl_texture(PedTextureMap::Wrinkle),
+            detail_scale: self.detail_scale,
+            wrinkle_strength: self.wrinkle_strength,
         }
     }
 }
@@ -1325,30 +1347,114 @@ fn decode_bmp(bytes: &[u8]) -> Result<TextureRgba, String> {
     Ok(tex)
 }
 
-pub fn upload_texture_gl(tex: &TextureRgba, repeat: bool) -> u32 {
-    let mut id = 0u32;
-    unsafe {
-        gl::glGenTextures(1, &mut id);
-        gl::glBindTexture(gl::GL_TEXTURE_2D, id);
-        let wrap = if repeat { gl::GL_REPEAT } else { gl::GL_CLAMP_TO_EDGE };
-        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_LINEAR as i32);
-        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR as i32);
-        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_S, wrap as i32);
-        gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_T, wrap as i32);
-        gl::glPixelStorei(gl::GL_PACK_ALIGNMENT, 1);
-        gl::glPixelStorei(gl::GL_UNPACK_ALIGNMENT, 1);
-        gl::glTexImage2D(
-            gl::GL_TEXTURE_2D,
-            0,
-            gl::GL_RGBA as i32,
-            tex.width as i32,
-            tex.height as i32,
-            0,
-            gl::GL_RGBA,
-            gl::GL_UNSIGNED_BYTE,
-            tex.data.as_ptr() as *const std::ffi::c_void,
-        );
+/// The GL entry points a texture upload needs.
+///
+/// Real uploads go through [`RealGl`]; the unit tests substitute a recorder so
+/// the state save/restore contract is asserted without a GL context.
+trait TextureUploadGl {
+    fn gen_texture(&mut self) -> u32;
+    fn bind_texture(&mut self, id: u32);
+    fn bound_texture(&mut self) -> u32;
+    fn tex_parameter(&mut self, pname: u32, param: i32);
+    fn pixel_store(&mut self, pname: u32, param: i32);
+    fn pixel_store_value(&mut self, pname: u32) -> i32;
+    fn tex_image_2d(&mut self, tex: &TextureRgba);
+    fn generate_mipmap(&mut self);
+}
+
+/// `GL_TEXTURE_BINDING_2D`: the texture bound on the active unit.
+const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+
+/// Real GL implementation of [`TextureUploadGl`].
+struct RealGl;
+
+impl TextureUploadGl for RealGl {
+    fn gen_texture(&mut self) -> u32 {
+        let mut id = 0u32;
+        unsafe { gl::glGenTextures(1, &mut id) };
+        id
     }
+
+    fn bind_texture(&mut self, id: u32) {
+        unsafe { gl::glBindTexture(gl::GL_TEXTURE_2D, id) };
+    }
+
+    fn bound_texture(&mut self) -> u32 {
+        let mut id = 0i32;
+        unsafe { gl::glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut id) };
+        id.max(0) as u32
+    }
+
+    fn tex_parameter(&mut self, pname: u32, param: i32) {
+        unsafe { gl::glTexParameteri(gl::GL_TEXTURE_2D, pname, param) };
+    }
+
+    fn pixel_store(&mut self, pname: u32, param: i32) {
+        unsafe { gl::glPixelStorei(pname, param) };
+    }
+
+    fn pixel_store_value(&mut self, pname: u32) -> i32 {
+        let mut value = 0i32;
+        unsafe { gl::glGetIntegerv(pname, &mut value) };
+        value
+    }
+
+    fn tex_image_2d(&mut self, tex: &TextureRgba) {
+        unsafe {
+            gl::glTexImage2D(
+                gl::GL_TEXTURE_2D,
+                0,
+                gl::GL_RGBA as i32,
+                tex.width as i32,
+                tex.height as i32,
+                0,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+                tex.data.as_ptr() as *const std::ffi::c_void,
+            );
+        }
+    }
+
+    fn generate_mipmap(&mut self) {
+        unsafe { gl::glGenerateMipmap(gl::GL_TEXTURE_2D) };
+    }
+}
+
+pub fn upload_texture_gl(tex: &TextureRgba, repeat: bool) -> u32 {
+    upload_texture(&mut RealGl, tex, repeat)
+}
+
+/// Uploads `tex` and returns its GL handle.
+///
+/// The caller's state is restored: the texture previously bound on the active
+/// unit is rebound and the unpack alignment is put back. A mip chain is
+/// generated so minification samples it (otherwise the tiling water normal and
+/// distant atlas reads shimmer); `GL_LINEAR` remains the magnification filter.
+fn upload_texture(gl: &mut impl TextureUploadGl, tex: &TextureRgba, repeat: bool) -> u32 {
+    let previous_texture = gl.bound_texture();
+    let previous_unpack = gl.pixel_store_value(gl::GL_UNPACK_ALIGNMENT);
+
+    let id = gl.gen_texture();
+    gl.bind_texture(id);
+    let wrap = if repeat {
+        gl::GL_REPEAT
+    } else {
+        gl::GL_CLAMP_TO_EDGE
+    };
+    gl.tex_parameter(
+        gl::GL_TEXTURE_MIN_FILTER,
+        gl::GL_LINEAR_MIPMAP_LINEAR as i32,
+    );
+    gl.tex_parameter(gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR as i32);
+    gl.tex_parameter(gl::GL_TEXTURE_WRAP_S, wrap as i32);
+    gl.tex_parameter(gl::GL_TEXTURE_WRAP_T, wrap as i32);
+    // Upload rows are tightly packed; GL defaults to four-byte alignment.
+    gl.pixel_store(gl::GL_UNPACK_ALIGNMENT, 1);
+    gl.tex_image_2d(tex);
+    gl.generate_mipmap();
+
+    gl.bind_texture(previous_texture);
+    gl.pixel_store(gl::GL_UNPACK_ALIGNMENT, previous_unpack);
     id
 }
 
@@ -1557,10 +1663,131 @@ mod tests {
         assert_eq!(textures.diffuse, 1);
         assert_eq!(textures.normal, 2);
         assert_eq!(textures.specular, 3);
-        // Detail and wrinkle stay addressable for the deferred upload even
-        // though MaterialTextures only carries three slots today.
-        assert_eq!(material.gl_texture(PedTextureMap::Detail), 4);
-        assert_eq!(material.gl_texture(PedTextureMap::Wrinkle), 5);
+        // Every uploaded slot, including detail and wrinkle, reaches the
+        // deferred material binding.
+        assert_eq!(textures.detail, 4);
+        assert_eq!(textures.wrinkle, 5);
+        assert_eq!(textures.detail_scale, Vec2::ONE);
+        assert_eq!(textures.wrinkle_strength, 1.0);
+    }
+
+    #[test]
+    fn gta_material_carries_detail_scale_and_wrinkle_strength() {
+        let mut material = GtaMaterial::default();
+        // Neutral defaults match the GPU material so an unconfigured ped does
+        // not drop or over-apply its detail/wrinkle maps.
+        assert_eq!(material.detail_scale, Vec2::ONE);
+        assert_eq!(material.wrinkle_strength, 1.0);
+
+        material.detail_scale = Vec2::new(4.0, 2.0);
+        material.wrinkle_strength = 0.5;
+        let textures = material.gl_textures();
+        assert_eq!(textures.detail_scale, Vec2::new(4.0, 2.0));
+        assert_eq!(textures.wrinkle_strength, 0.5);
+    }
+
+    /// Records the GL calls [`upload_texture`] makes.
+    struct RecordingGl {
+        next_texture: u32,
+        bound: u32,
+        unpack_alignment: i32,
+        mipmaps: usize,
+        uploads: usize,
+        parameters: Vec<(u32, i32)>,
+    }
+
+    impl RecordingGl {
+        fn new(bound: u32, unpack_alignment: i32) -> Self {
+            Self {
+                next_texture: 0,
+                bound,
+                unpack_alignment,
+                mipmaps: 0,
+                uploads: 0,
+                parameters: Vec::new(),
+            }
+        }
+    }
+
+    impl TextureUploadGl for RecordingGl {
+        fn gen_texture(&mut self) -> u32 {
+            self.next_texture += 1;
+            self.next_texture
+        }
+
+        fn bind_texture(&mut self, id: u32) {
+            self.bound = id;
+        }
+
+        fn bound_texture(&mut self) -> u32 {
+            self.bound
+        }
+
+        fn tex_parameter(&mut self, pname: u32, param: i32) {
+            self.parameters.push((pname, param));
+        }
+
+        fn pixel_store(&mut self, pname: u32, param: i32) {
+            if pname == gl::GL_UNPACK_ALIGNMENT {
+                self.unpack_alignment = param;
+            }
+        }
+
+        fn pixel_store_value(&mut self, pname: u32) -> i32 {
+            if pname == gl::GL_UNPACK_ALIGNMENT {
+                self.unpack_alignment
+            } else {
+                0
+            }
+        }
+
+        fn tex_image_2d(&mut self, _tex: &TextureRgba) {
+            self.uploads += 1;
+        }
+
+        fn generate_mipmap(&mut self) {
+            self.mipmaps += 1;
+        }
+    }
+
+    #[test]
+    fn texture_upload_restores_gl_state_and_generates_mipmaps() {
+        let mut gl = RecordingGl::new(42, 8);
+        let tex = TextureRgba {
+            width: 2,
+            height: 2,
+            data: vec![255; 16],
+        };
+        let id = upload_texture(&mut gl, &tex, true);
+
+        assert_eq!(id, 1);
+        assert_eq!(
+            gl.bound, 42,
+            "the previously bound texture must be restored"
+        );
+        assert_eq!(
+            gl.unpack_alignment, 8,
+            "the unpack alignment must be restored"
+        );
+        assert_eq!(gl.uploads, 1);
+        assert_eq!(gl.mipmaps, 1, "minification needs a generated mip chain");
+        assert!(
+            gl.parameters.contains(&(
+                gl::GL_TEXTURE_MIN_FILTER,
+                gl::GL_LINEAR_MIPMAP_LINEAR as i32
+            )),
+            "min filter must sample the mip chain: {:?}",
+            gl.parameters
+        );
+        assert!(gl
+            .parameters
+            .contains(&(gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR as i32)));
+        assert!(gl
+            .parameters
+            .contains(&(gl::GL_TEXTURE_WRAP_S, gl::GL_REPEAT as i32)));
+        assert!(gl
+            .parameters
+            .contains(&(gl::GL_TEXTURE_WRAP_T, gl::GL_REPEAT as i32)));
     }
 
     #[test]
