@@ -154,6 +154,16 @@ pub struct Mission {
     pub brad: Companion,
     pub hostages: Vec<Hostage>,
     pub cops: Vec<Cop>,
+    /// The player's single weapon.
+    ///
+    /// The weapon-inventory library ([`crate::weapons::Inventory`]) is not
+    /// wired in here: [`Checkpoint`] is a public struct whose literals are
+    /// built by the save layer (`app::checkpoint_from_save`) and by external
+    /// integration tests, so carrying per-slot kind/magazine/reserve and the
+    /// current slot would change the public checkpoint/save format. Until its
+    /// owners extend that format, the mission keeps one weapon and restarts it
+    /// from [`Checkpoint::magazine`]/[`Checkpoint::reserve`] (plus the private
+    /// shot-statistics companion fields).
     pub weapon: Weapon,
 
     pub cash: u32,
@@ -1446,6 +1456,7 @@ impl Mission {
             WeaponEvent::DryFire
             | WeaponEvent::ReloadStarted
             | WeaponEvent::ReloadFinished
+            | WeaponEvent::ReloadCancelled
             | WeaponEvent::Pickup { .. } => {}
         }
     }

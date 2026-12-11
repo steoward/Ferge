@@ -335,6 +335,9 @@ pub enum WeaponEvent {
     DryFire,
     ReloadStarted,
     ReloadFinished,
+    /// A reload was cancelled before it finished. No rounds were loaded and
+    /// the progress is discarded: a later reload starts from zero.
+    ReloadCancelled,
     /// A ground pickup was collected. `slot` received the weapon itself when
     /// `ammo` is zero, otherwise `ammo` reserve rounds were added to it.
     Pickup {
@@ -472,12 +475,19 @@ impl Weapon {
     /// Cancels a reload in progress. Returns whether one was cancelled.
     ///
     /// A cancelled reload loads nothing: the magazine keeps the rounds it had
-    /// when the reload started.
+    /// when the reload started, and all progress is discarded, so the next
+    /// reload takes the full reload time again. A buffered trigger press is
+    /// dropped as well, so the cancelled reload cannot fire later, and
+    /// [`WeaponEvent::ReloadCancelled`] is queued for event-driven reload UI.
+    /// Callers that invoke this directly (rather than through the inventory's
+    /// switch) intentionally skip reload timing.
     pub fn cancel_reload(&mut self) -> bool {
         if self.reload_left <= 0.0 {
             return false;
         }
         self.reload_left = 0.0;
+        self.queued_press = false;
+        self.push_event(WeaponEvent::ReloadCancelled);
         true
     }
 
@@ -601,6 +611,20 @@ impl Weapon {
     /// a stage transition) cannot fire on re-entry.
     pub fn sync_trigger(&mut self, held: bool) {
         self.trigger_latch = held;
+        self.queued_press = false;
+        self.dry_reported = false;
+    }
+
+    /// Re-bases the trigger after a slot switch: the next shot needs a fresh
+    /// press on both the outgoing and the incoming weapon.
+    ///
+    /// The latch is left "held", so a trigger that is still down across the
+    /// switch is not mistaken for a new press; releasing it clears the latch
+    /// and the next press fires. Any buffered press or dry-fire report is
+    /// dropped, so a press made while holstered cannot leak into the other
+    /// weapon.
+    fn reset_trigger_for_switch(&mut self) {
+        self.trigger_latch = true;
         self.queued_press = false;
         self.dry_reported = false;
     }
@@ -866,6 +890,15 @@ impl Inventory {
         if cancel_reload {
             self.current_mut().cancel_reload();
         }
+        // A switch never carries trigger state across: buffered presses and
+        // stale latches are dropped on both weapons, so neither the one put
+        // away nor the one drawn can fire without a fresh press.
+        if let Some(weapon) = self.slots[from.index()].as_mut() {
+            weapon.reset_trigger_for_switch();
+        }
+        if let Some(weapon) = self.slots[slot.index()].as_mut() {
+            weapon.reset_trigger_for_switch();
+        }
         self.current = slot.index();
         self.switch_cooldown = Self::SWITCH_COOLDOWN;
         SwitchResult::Switched { from, to: slot }
@@ -901,13 +934,23 @@ impl Inventory {
     /// Advances the switch cooldown and every carried weapon.
     ///
     /// Holstered weapons keep recovering bloom and recoil (and finish any
-    /// reload) so switching never freezes their state. Hostile frame times are
-    /// sanitized exactly like [`Weapon::tick`].
+    /// reload) so switching never freezes their state, but they can never
+    /// fire: their fire debt is capped at one shot no matter what their
+    /// trigger latch says, so a stale latch cannot bank an unbounded burst
+    /// for the moment they are drawn again. Hostile frame times are sanitized
+    /// exactly like [`Weapon::tick`].
     pub fn tick(&mut self, dt: f32) {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.switch_cooldown = (self.switch_cooldown - dt).max(0.0);
-        for weapon in self.slots.iter_mut().flatten() {
+        let current = self.current;
+        for (index, weapon) in self.slots.iter_mut().enumerate() {
+            let Some(weapon) = weapon else {
+                continue;
+            };
             weapon.tick(dt);
+            if index != current {
+                weapon.fire_accum = weapon.fire_accum.min(weapon.fire_interval());
+            }
         }
     }
 
@@ -922,11 +965,12 @@ impl Inventory {
     }
 
     /// Adds `kind` to the inventory and returns its slot, or `None` when it is
-    /// already carried.
+    /// already carried or no slot is free.
     ///
-    /// The weapon's default slot is preferred; otherwise the first empty slot
-    /// is used and, when every slot is full, the pickup slot is replaced (the
-    /// old weapon is dropped).
+    /// The weapon's default slot is preferred, otherwise the first empty slot
+    /// is used. A full inventory refuses the weapon: nothing is replaced, so
+    /// the equipped weapon and every carried weapon's state survive a pickup
+    /// the inventory cannot take.
     pub fn give_weapon(&mut self, kind: WeaponKind) -> Option<WeaponSlot> {
         if self.has_kind(kind) {
             return None;
@@ -937,20 +981,41 @@ impl Inventory {
         } else {
             WeaponSlot::ALL
                 .into_iter()
-                .find(|slot| self.slots[slot.index()].is_none())
-                .unwrap_or(WeaponSlot::Pickup)
+                .find(|slot| self.slots[slot.index()].is_none())?
         };
         self.slots[slot.index()] = Some(Weapon::new(kind));
         Some(slot)
     }
 
     /// Drains the event queues of every carried weapon, in slot order.
+    ///
+    /// Each weapon's queue keeps its own order, but across weapons the events
+    /// are grouped by slot, not chronological: a consumer that needs strict
+    /// cross-weapon ordering must drain every frame or use per-slot queues.
+    /// Event loss from a bounded queue is reported by [`Self::events_dropped`].
     pub fn take_events(&mut self) -> Vec<WeaponEvent> {
         let mut events = Vec::new();
         for weapon in self.slots.iter_mut().flatten() {
             events.extend(weapon.take_events());
         }
         events
+    }
+
+    /// Events evicted by the per-weapon bounded queues since construction,
+    /// summed over every carried weapon. It survives [`Self::take_events`], so
+    /// a consumer can detect loss it never saw.
+    pub fn events_dropped(&self) -> u32 {
+        self.slots
+            .iter()
+            .flatten()
+            .fold(0u32, |sum, weapon| sum.saturating_add(weapon.events_dropped()))
+    }
+
+    /// Queues `event` on the weapon in `slot`, the slot the event reports.
+    fn queue_event(&mut self, slot: WeaponSlot, event: WeaponEvent) {
+        if let Some(weapon) = self.slots[slot.index()].as_mut() {
+            weapon.push_event(event);
+        }
     }
 }
 
@@ -1041,8 +1106,9 @@ impl WeaponPickup {
     /// Tries to collect the pickup for `inventory` from `player` position.
     ///
     /// Returns the granted [`WeaponEvent::Pickup`], already queued on the
-    /// inventory's event stream, or `None` when out of range, still
-    /// respawning, or when the inventory cannot take the weapon.
+    /// event stream of the weapon in `event.slot` (the weapon that received
+    /// it), or `None` when out of range, still respawning, or when the
+    /// inventory cannot take the weapon.
     pub fn try_collect(
         &mut self,
         inventory: &mut Inventory,
@@ -1051,27 +1117,33 @@ impl WeaponPickup {
         if !self.is_available() || !self.in_range(player) {
             return None;
         }
-        let event = if inventory.has_kind(self.kind) {
+        let (slot, event) = if inventory.has_kind(self.kind) {
             let (slot, granted) = inventory.give_ammo(self.kind, self.ammo)?;
-            WeaponEvent::Pickup {
-                kind: self.kind,
+            (
                 slot,
-                ammo: granted,
-            }
+                WeaponEvent::Pickup {
+                    kind: self.kind,
+                    slot,
+                    ammo: granted,
+                },
+            )
         } else {
             let slot = inventory.give_weapon(self.kind)?;
-            WeaponEvent::Pickup {
-                kind: self.kind,
+            (
                 slot,
-                ammo: 0,
-            }
+                WeaponEvent::Pickup {
+                    kind: self.kind,
+                    slot,
+                    ammo: 0,
+                },
+            )
         };
         self.respawn_left = if self.respawn_time.is_finite() {
             self.respawn_time.max(0.0)
         } else {
             0.0
         };
-        inventory.current_mut().push_event(event);
+        inventory.queue_event(slot, event);
         Some(event)
     }
 }
@@ -2364,5 +2436,195 @@ mod tests {
             Some((WeaponSlot::Pistol, 5))
         );
         assert_eq!(inv.slot(WeaponSlot::Pistol).unwrap().reserve, u32::MAX);
+    }
+
+    // -- Inventory residuals (qa-inventory F1/F2/F6/F7/F10) ----------------
+
+    #[test]
+    fn switching_drops_a_buffered_press() {
+        let mut inv = Inventory::new();
+        inv.current_mut().in_magazine = 5;
+        inv.current_mut().begin_reload();
+        assert!(
+            inv.current_mut().try_fire(false, true).is_none(),
+            "the press is buffered while the reload runs"
+        );
+        assert!(inv
+            .switch_to_cancelling_reload(WeaponSlot::Carbine)
+            .switched());
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert!(inv.switch_to(WeaponSlot::Pistol).switched());
+        assert!(
+            inv.current_mut().try_fire(false, true).is_none(),
+            "the buffered press survived the switch"
+        );
+        assert!(inv.current_mut().try_fire(false, false).is_none());
+        assert!(inv.current_mut().try_fire(false, true).is_some());
+    }
+
+    #[test]
+    fn held_trigger_through_a_switch_is_not_a_fresh_press() {
+        let mut inv = Inventory::new();
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert!(inv.current_mut().try_fire(false, true).is_some(), "auto fires");
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+
+        // The semi pistol has never seen the trigger, but the still-held
+        // trigger must not count as a fresh press for it.
+        assert!(inv.switch_to(WeaponSlot::Pistol).switched());
+        inv.tick(inv.current().fire_interval() + 0.01);
+        assert!(
+            inv.current_mut().try_fire(false, true).is_none(),
+            "a held trigger refired the semi after the switch"
+        );
+        assert!(inv.current_mut().try_fire(false, false).is_none());
+        assert!(inv.current_mut().try_fire(false, true).is_some());
+    }
+
+    #[test]
+    fn cancelling_a_reload_drops_the_buffered_press() {
+        let mut w = Weapon::new(WeaponKind::Pistol);
+        w.in_magazine = 5;
+        w.begin_reload();
+        assert!(w.try_fire(false, true).is_none(), "buffered during reload");
+        assert!(w.cancel_reload());
+        assert!(
+            w.try_fire(false, true).is_none(),
+            "the buffered press must not survive the cancel"
+        );
+        assert!(w.try_fire(false, true).is_none());
+        assert!(w.try_fire(false, false).is_none());
+        assert!(w.try_fire(false, true).is_some(), "a fresh press fires");
+    }
+
+    #[test]
+    fn holstered_weapons_bank_at_most_one_shot() {
+        let mut inv = Inventory::new();
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        // Fire once with the trigger held: the carbine's latch stays true.
+        assert!(inv.current_mut().try_fire(false, true).is_some());
+        assert!(inv.switch_to(WeaponSlot::Pistol).switched());
+        // Ten seconds holstered with the stale latch.
+        for _ in 0..600 {
+            inv.tick(1.0 / 60.0);
+        }
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+
+        let mut shots = 0u32;
+        for _ in 0..30 {
+            if inv.current_mut().try_fire(false, true).is_some() {
+                shots += 1;
+            }
+            inv.tick(1.0 / 60.0);
+        }
+        let bound = 0.5 / inv.current().fire_interval() + 2.0;
+        assert!(
+            shots as f32 <= bound,
+            "holstered fire debt burst: {shots} shots in 0.5 s (RPM bound {bound})"
+        );
+    }
+
+    #[test]
+    fn give_weapon_never_replaces_a_carried_weapon() {
+        let mut inv = Inventory::new();
+        assert_eq!(
+            inv.give_weapon(WeaponKind::Shotgun),
+            Some(WeaponSlot::Pickup)
+        );
+        // Break the unique-kind invariant through the public escape hatch so
+        // every slot is full and the requested kind is absent.
+        inv.slot_mut(WeaponSlot::Pickup).unwrap().kind = WeaponKind::Pistol;
+        inv.current_mut().in_magazine = 3;
+
+        assert_eq!(inv.give_weapon(WeaponKind::Shotgun), None);
+        assert_eq!(inv.current_slot(), WeaponSlot::Pistol);
+        assert_eq!(
+            inv.slot(WeaponSlot::Pistol).unwrap().in_magazine,
+            3,
+            "the equipped weapon keeps its state"
+        );
+        assert!(inv.slot(WeaponSlot::Pickup).is_some(), "nothing was dropped");
+
+        // A pickup the inventory cannot take is not consumed either.
+        let mut pickup = WeaponPickup::new(WeaponKind::Shotgun, Vec3::ZERO);
+        assert_eq!(pickup.try_collect(&mut inv, Vec3::ZERO), None);
+        assert!(pickup.is_available(), "a refused pickup stays on the ground");
+    }
+
+    #[test]
+    fn pickup_event_rides_the_receiving_weapon_and_drops_are_aggregated() {
+        let mut inv = Inventory::new();
+        let mut pickup = WeaponPickup::new(WeaponKind::Shotgun, Vec3::ZERO);
+        let event = pickup.try_collect(&mut inv, Vec3::ZERO).expect("granted");
+        assert!(matches!(
+            event,
+            WeaponEvent::Pickup {
+                slot: WeaponSlot::Pickup,
+                ammo: 0,
+                ..
+            }
+        ));
+        assert!(
+            inv.slot(WeaponSlot::Pickup).unwrap().events().contains(&event),
+            "the event belongs to the weapon that received it"
+        );
+        assert!(
+            !inv.slot(WeaponSlot::Pistol).unwrap().events().contains(&event),
+            "the equipped weapon's queue must not carry it"
+        );
+
+        // Overflow the holstered carbine's bounded queue.
+        let total = Weapon::MAX_QUEUED_EVENTS + 3;
+        for actor in 0..total {
+            inv.slot_mut(WeaponSlot::Carbine)
+                .unwrap()
+                .record_hit(Some(Hit {
+                    actor: Some(actor),
+                    point: Vec3::new(actor as f32, 1.0, 0.0),
+                    normal: Vec3::UP,
+                    distance: actor as f32,
+                    headshot: false,
+                    damage: 1.0,
+                }));
+        }
+        assert_eq!(inv.events_dropped(), 3);
+        let _ = inv.take_events();
+        assert_eq!(
+            inv.events_dropped(),
+            3,
+            "the drop count survives a drain"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_reload_reports_it_and_discards_progress() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        assert!(w.consume_shot(false).is_some());
+        w.begin_reload();
+        let _ = w.take_events();
+        w.tick(w.spec().reload_time * 0.5);
+        let progress = w.reload_progress();
+        assert!(progress > 0.4 && progress < 0.6, "progress {progress}");
+
+        assert!(w.cancel_reload());
+        assert!(w.take_events().contains(&WeaponEvent::ReloadCancelled));
+        assert!(!w.is_reloading());
+        assert_eq!(
+            w.in_magazine,
+            w.spec().magazine - 1,
+            "cancelling loads nothing"
+        );
+
+        w.begin_reload();
+        assert!(
+            w.reload_progress() < 1e-6,
+            "a cancelled reload must start over, got {}",
+            w.reload_progress()
+        );
+        assert!(w.cancel_reload());
+        assert!(!w.cancel_reload(), "nothing left to cancel");
     }
 }
