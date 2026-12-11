@@ -32,8 +32,11 @@ impl Health {
         Self { current: max, max }
     }
 
+    /// Whether there is positive health left, using the same sanitisation as
+    /// [`Health::ratio`]: a poisoned `current`/`max` (they are public fields)
+    /// can neither report alive with a zero ratio nor the reverse.
     pub fn is_alive(&self) -> bool {
-        self.current > 0.0
+        sanitize_current(self.current, self.max) > 0.0
     }
 
     /// Applies damage, clamping the result into `[0, max]`. Non-finite
@@ -176,5 +179,103 @@ mod tests {
         assert_eq!(health.ratio(), 1.0);
         health.current = -5.0;
         assert_eq!(health.ratio(), 0.0);
+    }
+
+    #[test]
+    fn is_alive_agrees_with_ratio_for_poisoned_state() {
+        let cases = [
+            (f32::NAN, 100.0),
+            (f32::INFINITY, 100.0),
+            (f32::NEG_INFINITY, 100.0),
+            (-1.0, 100.0),
+            (0.0, 100.0),
+            (1.0, 100.0),
+            (200.0, 100.0),
+            (f32::INFINITY, 0.0),
+            (1.0, 0.0),
+            (f32::NAN, f32::NAN),
+            (1.0, f32::INFINITY),
+            (1.0, -10.0),
+        ];
+        for (current, max) in cases {
+            let health = Health { current, max };
+            assert_eq!(
+                health.is_alive(),
+                health.ratio() > 0.0,
+                "current={current} max={max} ratio={}",
+                health.ratio()
+            );
+        }
+    }
+
+    #[test]
+    fn operations_never_produce_nan_or_escape_bounds() {
+        let values = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            -1.0,
+            -0.0,
+            0.0,
+            0.5,
+            100.0,
+        ];
+        for &max in &values {
+            for &current in &values {
+                for &amount in &values {
+                    let ratio = Health { current, max }.ratio();
+                    assert!(
+                        ratio.is_finite() && (0.0..=1.0).contains(&ratio),
+                        "ratio({current}, {max}) = {ratio}"
+                    );
+
+                    let mut damaged = Health { current, max };
+                    damaged.take_damage(amount);
+                    let mut healed = Health { current, max };
+                    healed.heal(amount);
+                    if amount.is_finite() {
+                        // A finite amount always leaves a usable value.
+                        assert!(
+                            !damaged.current.is_nan(),
+                            "take_damage({amount}) on ({current}, {max}) produced NaN"
+                        );
+                        assert!(
+                            !healed.current.is_nan(),
+                            "heal({amount}) on ({current}, {max}) produced NaN"
+                        );
+                    } else {
+                        // Non-finite amounts are documented no-ops.
+                        assert_eq!(damaged.current.to_bits(), current.to_bits());
+                        assert_eq!(healed.current.to_bits(), current.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_component_types_with_identical_layout_do_not_collide() {
+        use crate::entity::{Entity, EntityId};
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct Meters(f32);
+        #[derive(Debug, Clone, PartialEq)]
+        struct Seconds(f32);
+
+        let entity = Entity::new(EntityId::new(0));
+        entity.add_component(Meters(1.5));
+        entity.add_component(Seconds(2.5));
+
+        // Same size and alignment, different `TypeId`: both are retained.
+        assert_eq!(entity.component_count(), 2);
+        assert_eq!(entity.get_component::<Meters>(), Some(Meters(1.5)));
+        assert_eq!(entity.get_component::<Seconds>(), Some(Seconds(2.5)));
+
+        // Registering the same type again replaces, never duplicates.
+        entity.add_component(Meters(4.0));
+        assert_eq!(entity.component_count(), 2);
+        assert_eq!(entity.get_component::<Meters>(), Some(Meters(4.0)));
     }
 }
