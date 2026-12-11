@@ -400,6 +400,9 @@ pub struct Weapon {
     pub mode: FireMode,
     /// Trigger state last frame, used for semi-auto edge detection.
     trigger_latch: bool,
+    /// Set when a held trigger must not fire (after a switch or a re-base):
+    /// automatic fire waits for a release even though the trigger is down.
+    trigger_blocked: bool,
     /// One press made while the weapon could not fire yet, spent when ready.
     queued_press: bool,
     /// Whether a dry click was already reported for this trigger hold.
@@ -428,6 +431,7 @@ impl Weapon {
             recoil: Recoil::new(),
             mode: kind.default_fire_mode(),
             trigger_latch: false,
+            trigger_blocked: false,
             queued_press: false,
             dry_reported: false,
             events: Vec::new(),
@@ -563,6 +567,10 @@ impl Weapon {
     /// [`WeaponEvent::DryFire`] when the magazine is empty and there is no
     /// reserve, at most once per trigger hold; an empty weapon with reserve
     /// starts a reload instead.
+    ///
+    /// Automatic fire also honours the block left by [`Self::sync_trigger`] or
+    /// a slot switch: a trigger already held across either does not fire until
+    /// it is released and pressed again.
     pub fn try_fire(&mut self, aiming: bool, trigger: bool) -> Option<f32> {
         let pressed = trigger && !self.trigger_latch;
         self.trigger_latch = trigger;
@@ -571,13 +579,14 @@ impl Weapon {
         }
         if !trigger {
             self.dry_reported = false;
+            self.trigger_blocked = false;
             // A buffered press is only wanted while the trigger stays down:
             // a tap released during a reload or cooldown must not fire later.
             self.queued_press = false;
         }
         let wants = match self.mode {
             FireMode::Semi => self.queued_press,
-            FireMode::Auto => trigger,
+            FireMode::Auto => trigger && !self.trigger_blocked,
         };
         if !wants {
             return None;
@@ -608,23 +617,29 @@ impl Weapon {
     /// Call once per frame while the weapon is outside its firing stage: the
     /// latch is set to the held state and any buffered press or dry-fire
     /// report is dropped, so a press made elsewhere (or a trigger held through
-    /// a stage transition) cannot fire on re-entry.
+    /// a stage transition) cannot fire on re-entry. A held trigger also blocks
+    /// automatic fire until it is released, so re-entry needs a fresh press in
+    /// both modes.
     pub fn sync_trigger(&mut self, held: bool) {
         self.trigger_latch = held;
+        self.trigger_blocked = held;
         self.queued_press = false;
         self.dry_reported = false;
     }
 
-    /// Re-bases the trigger after a slot switch: the next shot needs a fresh
-    /// press on both the outgoing and the incoming weapon.
+    /// Re-bases the trigger after a slot switch, given the trigger state at
+    /// the moment of the switch: the next shot needs a fresh press on both the
+    /// outgoing and the incoming weapon.
     ///
-    /// The latch is left "held", so a trigger that is still down across the
-    /// switch is not mistaken for a new press; releasing it clears the latch
-    /// and the next press fires. Any buffered press or dry-fire report is
-    /// dropped, so a press made while holstered cannot leak into the other
-    /// weapon.
-    fn reset_trigger_for_switch(&mut self) {
-        self.trigger_latch = true;
+    /// A held trigger is not a new press: semi-auto keeps its latch set and
+    /// automatic fire is blocked until the trigger is released. A released
+    /// trigger leaves the latch clear, so the first press after the switch
+    /// fires immediately instead of being eaten. Any buffered press or
+    /// dry-fire report is dropped, so a press made while holstered cannot
+    /// leak into the other weapon.
+    fn reset_trigger_for_switch(&mut self, held: bool) {
+        self.trigger_latch = held;
+        self.trigger_blocked = held;
         self.queued_press = false;
         self.dry_reported = false;
     }
@@ -892,12 +907,17 @@ impl Inventory {
         }
         // A switch never carries trigger state across: buffered presses and
         // stale latches are dropped on both weapons, so neither the one put
-        // away nor the one drawn can fire without a fresh press.
+        // away nor the one drawn can fire without a fresh press. The held
+        // state comes from the weapon being put away, which is the one that
+        // has been polled with the player's input.
+        let held = self.slots[from.index()]
+            .as_ref()
+            .is_some_and(|weapon| weapon.trigger_latch);
         if let Some(weapon) = self.slots[from.index()].as_mut() {
-            weapon.reset_trigger_for_switch();
+            weapon.reset_trigger_for_switch(held);
         }
         if let Some(weapon) = self.slots[slot.index()].as_mut() {
-            weapon.reset_trigger_for_switch();
+            weapon.reset_trigger_for_switch(held);
         }
         self.current = slot.index();
         self.switch_cooldown = Self::SWITCH_COOLDOWN;
@@ -1937,6 +1957,17 @@ mod tests {
     }
 
     #[test]
+    fn synced_held_trigger_does_not_fire_auto() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        // Automatic fire must also honour the re-base: a trigger held through
+        // a stage transition is not a fresh press.
+        w.sync_trigger(true);
+        assert!(w.try_fire(false, true).is_none());
+        w.sync_trigger(false);
+        assert!(w.try_fire(false, true).is_some(), "a fresh press fires");
+    }
+
+    #[test]
     fn damage_at_rejects_negative_damage() {
         let mut spec = WeaponKind::Rifle.spec();
         spec.damage = -10.0;
@@ -2480,6 +2511,63 @@ mod tests {
         );
         assert!(inv.current_mut().try_fire(false, false).is_none());
         assert!(inv.current_mut().try_fire(false, true).is_some());
+    }
+
+    #[test]
+    fn held_trigger_through_a_switch_does_not_fire_auto() {
+        let mut inv = Inventory::new();
+        // Hold the trigger on the semi pistol so the switch carries "held".
+        assert!(inv.current_mut().try_fire(false, true).is_some());
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+
+        // The carbine is automatic, but the trigger was already down: it must
+        // wait for a release instead of firing on the stale hold.
+        assert!(
+            inv.current_mut().try_fire(false, true).is_none(),
+            "a held trigger fired the incoming auto weapon"
+        );
+        inv.tick(inv.current().fire_interval() + 0.01);
+        assert!(
+            inv.current_mut().try_fire(false, true).is_none(),
+            "the auto weapon must stay blocked while the trigger is held"
+        );
+        assert!(inv.current_mut().try_fire(false, false).is_none(), "release");
+        inv.tick(inv.current().fire_interval() + 0.01);
+        assert!(
+            inv.current_mut().try_fire(false, true).is_some(),
+            "release + press fires the auto weapon"
+        );
+    }
+
+    #[test]
+    fn first_press_after_a_switch_fires_semi() {
+        let mut inv = Inventory::new();
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        // Trigger up on the carbine when switching back.
+        assert!(inv.current_mut().try_fire(false, false).is_none());
+        inv.tick(Inventory::SWITCH_COOLDOWN + 0.01);
+        assert!(inv.switch_to(WeaponSlot::Pistol).switched());
+
+        // No released poll on the pistol after the switch: the first press is
+        // a real press and must fire, not be eaten by the re-base.
+        assert!(
+            inv.current_mut().try_fire(false, true).is_some(),
+            "the first press after a trigger-up switch was eaten"
+        );
+    }
+
+    #[test]
+    fn first_press_after_a_switch_fires_auto() {
+        let mut inv = Inventory::new();
+        assert!(
+            inv.current_mut().try_fire(false, false).is_none(),
+            "trigger up"
+        );
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        assert!(
+            inv.current_mut().try_fire(false, true).is_some(),
+            "the first press after a trigger-up switch must fire auto"
+        );
     }
 
     #[test]
