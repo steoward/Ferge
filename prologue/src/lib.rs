@@ -42,3 +42,29 @@ pub const FIXED_DT: f32 = 1.0 / 60.0;
 
 /// Version string shown in the title bar and the startup banner.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_dt_is_the_60hz_step() {
+        assert_eq!(FIXED_DT, 1.0 / 60.0);
+        assert!(FIXED_DT.is_finite() && FIXED_DT > 0.0);
+    }
+
+    #[test]
+    fn version_matches_the_package_manifest() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!VERSION.is_empty());
+    }
+
+    #[test]
+    fn the_smoke_stage_contract_is_the_canonical_order() {
+        let expected = smoke::SmokeReport::EXPECTED;
+        assert_eq!(expected.len(), 11);
+        assert_eq!(expected[0], mission::Stage::ColdOpen);
+        assert_eq!(expected[expected.len() - 1], mission::Stage::Passed);
+        assert!(!expected.contains(&mission::Stage::Failed));
+    }
+}

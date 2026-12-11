@@ -52,6 +52,22 @@ impl SmokeReport {
     /// Checks the invariants a passing smoke run must satisfy.
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
+        // A pass can only be earned by simulating the mission; a report with no
+        // frames is inconsistent even if its stage fields look complete.
+        if self.frames == 0 {
+            errs.push("smoke run recorded no simulated frames".to_string());
+        }
+        // Statistics feed `summary()` and CI logs; NaN/inf there would hide a
+        // broken run behind a PASS, so they are a validation failure.
+        for (name, value) in [
+            ("wall_seconds", self.wall_seconds),
+            ("elapsed", f64::from(self.elapsed)),
+            ("accuracy", f64::from(self.accuracy)),
+        ] {
+            if !value.is_finite() {
+                errs.push(format!("non-finite statistic {name}={value}"));
+            }
+        }
         if self.final_stage != Some(Stage::Passed) {
             errs.push(format!(
                 "mission did not pass (final stage: {:?}) after {} frames",
@@ -549,7 +565,8 @@ impl SmokeRun {
             return None;
         }
         let in_fight = mission.stage == Stage::StreetShootout && mission.stage_time > 1.0;
-        let fallback = self.frames + 1 >= self.limit;
+        // Saturating: `--frames` accepts u64::MAX, so `frames + 1` can overflow.
+        let fallback = self.frames.saturating_add(1) >= self.limit;
         if in_fight || fallback {
             self.shot_taken = true;
             return self.screenshot_path.clone();
@@ -611,5 +628,112 @@ impl SmokeRun {
         self.report.wall_seconds = self.started.elapsed().as_secs_f64();
         self.report.errors = self.report.validate();
         self.report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal report for a run that passed every invariant.
+    fn complete_report() -> SmokeReport {
+        SmokeReport {
+            frames: 120,
+            wall_seconds: 2.0,
+            final_stage: Some(Stage::Passed),
+            stages: SmokeReport::EXPECTED.to_vec(),
+            cash: CASH_REQUIRED,
+            cops_killed: 6,
+            accuracy: 0.5,
+            elapsed: 90.0,
+            screenshot: None,
+            errors: Vec::new(),
+        }
+    }
+
+    fn mission() -> Mission {
+        Mission::new(&Level::procedural())
+    }
+
+    #[test]
+    fn a_complete_run_validates_clean() {
+        assert_eq!(complete_report().validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pass_requires_at_least_one_frame() {
+        let mut report = complete_report();
+        report.frames = 0;
+        let errs = report.validate();
+        assert!(
+            errs.iter().any(|e| e.contains("no simulated frames")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn non_finite_statistics_fail_validation() {
+        fn assert_rejected(name: &str, corrupt: impl FnOnce(&mut SmokeReport)) {
+            let mut report = complete_report();
+            corrupt(&mut report);
+            let errs = report.validate();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("non-finite statistic") && e.contains(name)),
+                "{name}: {errs:?}"
+            );
+        }
+        assert_rejected("wall_seconds", |r| r.wall_seconds = f64::NAN);
+        assert_rejected("elapsed", |r| r.elapsed = f32::INFINITY);
+        assert_rejected("accuracy", |r| r.accuracy = f32::NAN);
+    }
+
+    #[test]
+    fn an_incomplete_stage_sequence_fails_validation() {
+        let mut report = complete_report();
+        report.final_stage = Some(Stage::StreetShootout);
+        report.stages = vec![Stage::ColdOpen, Stage::FollowTrevor, Stage::Failed];
+        let errs = report.validate();
+        assert!(
+            errs.iter().any(|e| e.contains("stage sequence incomplete")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("mission did not pass")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_pass_without_the_required_cash_fails_validation() {
+        let mut report = complete_report();
+        report.cash = CASH_REQUIRED - 1;
+        let errs = report.validate();
+        assert!(errs.iter().any(|e| e.contains("mission needs")), "{errs:?}");
+    }
+
+    #[test]
+    fn frame_accounting_follows_the_ticks() {
+        let mission = mission();
+        let mut run = SmokeRun::new(10, None);
+        for _ in 0..3 {
+            run.tick();
+        }
+        run.observe(&mission);
+        assert_eq!(run.report.frames, 3);
+        assert_eq!(run.finish().frames, 3);
+    }
+
+    #[test]
+    fn screenshot_fallback_saturates_at_the_frame_limit() {
+        let mission = mission();
+        let mut run = SmokeRun::new(u64::MAX, Some("shot.bmp".to_string()));
+        run.frames = u64::MAX;
+        // Without saturating arithmetic `frames + 1` panics here in debug.
+        assert_eq!(
+            run.wants_screenshot(&mission).as_deref(),
+            Some("shot.bmp")
+        );
+        assert!(run.shot_taken);
     }
 }

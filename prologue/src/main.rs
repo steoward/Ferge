@@ -15,6 +15,15 @@ use std::process::ExitCode;
 #[cfg(windows)]
 use ferge_prologue::app::{self, Options};
 
+/// Largest accepted window dimension.
+///
+/// Win32 builds the window rect from `i32` values (`crates/platform/src/window.rs`),
+/// so a larger `u32` wraps negative, and the renderer allocates targets of the
+/// same size. 16384 is the common GPU render-target limit, so anything above it
+/// could not be rendered anyway.
+#[cfg(windows)]
+const MAX_WINDOW_DIM: u32 = 16_384;
+
 #[cfg(windows)]
 fn main() -> ExitCode {
     let opts = match parse_args(std::env::args().skip(1)) {
@@ -35,7 +44,17 @@ fn main() -> ExitCode {
     println!("          F enter/exit vehicle | R reload (and retry on the fail screen) |");
     println!("          Shift sprint | Space jump / handbrake | Esc pause menu");
 
-    ExitCode::from(app::run(opts) as u8)
+    ExitCode::from(run_exit_code(app::run(opts)))
+}
+
+/// Maps the app's `i32` result onto a process exit code.
+///
+/// A plain `as u8` cast truncates: a future code such as `256` would become 0
+/// and report success for a failed run. Anything outside `0..=255` is treated
+/// as a generic failure instead.
+#[cfg(windows)]
+fn run_exit_code(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(1)
 }
 
 #[cfg(not(windows))]
@@ -52,21 +71,16 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
     while let Some(a) = it.next() {
         match a.as_str() {
             "--help" | "-h" => return Ok(None),
-            "--width" => opts.width = next_u32(&mut it, "--width")?,
-            "--height" => opts.height = next_u32(&mut it, "--height")?,
-            "--frames" => opts.frames = Some(next_u64(&mut it, "--frames")? as u64),
-            "--assets" => {
-                let v = it.next().ok_or("--assets needs a directory")?;
-                opts.assets = Some(PathBuf::from(v));
-            }
+            "--width" => opts.width = next_dimension(&mut it, "--width")?,
+            "--height" => opts.height = next_dimension(&mut it, "--height")?,
+            "--frames" => opts.frames = Some(next_u64(&mut it, "--frames")?),
+            "--assets" => opts.assets = Some(PathBuf::from(next_value(&mut it, "--assets")?)),
             "--screenshot" => {
-                let v = it.next().ok_or("--screenshot needs a path")?;
-                opts.screenshot = Some(PathBuf::from(v));
+                opts.screenshot = Some(PathBuf::from(next_value(&mut it, "--screenshot")?));
             }
             "--shot-every" => opts.shot_every = Some(next_u64(&mut it, "--shot-every")?),
             "--shot-prefix" => {
-                let v = it.next().ok_or("--shot-prefix needs a path")?;
-                opts.shot_prefix = Some(PathBuf::from(v));
+                opts.shot_prefix = Some(PathBuf::from(next_value(&mut it, "--shot-prefix")?));
             }
             "--smoke" => opts.smoke = true,
             "--gpu-deferred" => opts.gpu_deferred = true,
@@ -78,9 +92,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 if let Some(v) = other.strip_prefix("--frames=") {
                     opts.frames = Some(v.parse().map_err(|_| format!("bad --frames={v}"))?);
                 } else if let Some(v) = other.strip_prefix("--width=") {
-                    opts.width = v.parse().map_err(|_| format!("bad --width={v}"))?;
+                    opts.width = parse_dimension("--width", v)?;
                 } else if let Some(v) = other.strip_prefix("--height=") {
-                    opts.height = v.parse().map_err(|_| format!("bad --height={v}"))?;
+                    opts.height = parse_dimension("--height", v)?;
                 } else if let Some(v) = other.strip_prefix("--assets=") {
                     opts.assets = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--screenshot=") {
@@ -99,16 +113,44 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
     Ok(Some(opts))
 }
 
+/// Takes the value that follows `flag`.
+///
+/// A following flag is not a value: `--assets --smoke` used to set the asset
+/// root to `"--smoke"` and silently drop the smoke request.
 #[cfg(windows)]
-fn next_u32(it: &mut std::iter::Peekable<impl Iterator<Item = String>>, flag: &str) -> Result<u32, String> {
-    let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-    v.parse().map_err(|_| format!("bad value for {flag}: {v}"))
+fn next_value(
+    it: &mut std::iter::Peekable<impl Iterator<Item = String>>,
+    flag: &str,
+) -> Result<String, String> {
+    match it.next() {
+        Some(v) if !v.starts_with("--") => Ok(v),
+        Some(v) => Err(format!("{flag} needs a value (got the flag `{v}`)")),
+        None => Err(format!("{flag} needs a value")),
+    }
 }
 
 #[cfg(windows)]
 fn next_u64(it: &mut std::iter::Peekable<impl Iterator<Item = String>>, flag: &str) -> Result<u64, String> {
-    let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+    let v = next_value(it, flag)?;
     v.parse().map_err(|_| format!("bad value for {flag}: {v}"))
+}
+
+#[cfg(windows)]
+fn parse_dimension(flag: &str, v: &str) -> Result<u32, String> {
+    let n: u32 = v.parse().map_err(|_| format!("bad value for {flag}: {v}"))?;
+    if n > MAX_WINDOW_DIM {
+        return Err(format!("{flag} must be at most {MAX_WINDOW_DIM} (got {n})"));
+    }
+    Ok(n)
+}
+
+#[cfg(windows)]
+fn next_dimension(
+    it: &mut std::iter::Peekable<impl Iterator<Item = String>>,
+    flag: &str,
+) -> Result<u32, String> {
+    let v = next_value(it, flag)?;
+    parse_dimension(flag, &v)
 }
 
 #[cfg(windows)]
@@ -120,8 +162,8 @@ USAGE:
     ferge-prologue [OPTIONS]
 
 OPTIONS:
-    --width N            Window width  (default 1280)
-    --height N           Window height (default 720)
+    --width N            Window width  (default 1280, 0 = default, max 16384)
+    --height N           Window height (default 720, 0 = default, max 16384)
     --assets DIR         Asset root    (default prologue/assets)
     --frames N           Run exactly N fixed 60 Hz frames, then exit
     --smoke              Play the scripted mission and validate the result
@@ -140,4 +182,148 @@ EXAMPLES:
     ferge-prologue --smoke --frames 3600 --screenshot prologue\\smoke.bmp
     ferge-prologue --assets prologue\\assets --width 1600 --height 900"
     );
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<Options>, String> {
+        parse_args(args.iter().map(|arg| (*arg).to_string()))
+    }
+
+    fn parsed(args: &[&str]) -> Options {
+        parse(args)
+            .expect("arguments should parse")
+            .expect("not a help invocation")
+    }
+
+    #[test]
+    fn defaults_match_the_documented_launch() {
+        let opts = parsed(&[]);
+        assert_eq!(opts.width, 1280);
+        assert_eq!(opts.height, 720);
+        assert_eq!(opts.frames, None);
+        assert!(!opts.smoke);
+        assert!(opts.gpu_deferred);
+        assert!(!opts.gpu_skinning);
+        assert!(!opts.no_audio);
+        assert!(!opts.splash);
+    }
+
+    #[test]
+    fn help_short_circuits_parsing() {
+        assert!(parse(&["--help"]).unwrap().is_none());
+        assert!(parse(&["-h"]).unwrap().is_none());
+        assert!(parse(&["--frames", "10", "--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn unknown_flags_are_rejected() {
+        for args in [
+            &["--bogus"][..],
+            &["--widthx=10"],
+            &["-x"],
+            &["positional"],
+        ] {
+            let err = parse(args).unwrap_err();
+            assert!(err.contains("unknown argument"), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn frame_counts_reject_negative_invalid_and_overflowing_values() {
+        assert_eq!(parsed(&["--frames", "12"]).frames, Some(12));
+        assert_eq!(parsed(&["--frames=34"]).frames, Some(34));
+        for args in [
+            &["--frames"][..],
+            &["--frames", "-1"],
+            &["--frames=abc"],
+            // u64::MAX + 1
+            &["--frames", "18446744073709551616"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn dimensions_reject_negative_invalid_and_overflowing_values() {
+        // 0 means "use the app default", not an invalid size.
+        assert_eq!(parsed(&["--width", "0"]).width, 0);
+        assert_eq!(parsed(&["--width", "1920"]).width, 1920);
+        assert_eq!(parsed(&["--height=1080"]).height, 1080);
+        assert_eq!(parsed(&["--width", "16384"]).width, MAX_WINDOW_DIM);
+        for args in [
+            &["--width"][..],
+            &["--width", "-1"],
+            &["--width=abc"],
+            // u32 overflow
+            &["--width", "4294967296"],
+            &["--height", "4294967295"],
+            // i32 overflow once Win32 builds the window rect
+            &["--height=2147483648"],
+            &["--width", "16385"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn path_options_do_not_swallow_the_following_flag() {
+        assert_eq!(
+            parsed(&["--assets", "prologue/assets"]).assets,
+            Some(PathBuf::from("prologue/assets"))
+        );
+        assert_eq!(
+            parsed(&["--assets=prologue/assets"]).assets,
+            Some(PathBuf::from("prologue/assets"))
+        );
+        for args in [
+            &["--assets", "--smoke"][..],
+            &["--screenshot", "--frames", "1"],
+            &["--shot-prefix", "--smoke"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} should be rejected");
+        }
+        assert_eq!(
+            parsed(&["--screenshot", "out.bmp"]).screenshot,
+            Some(PathBuf::from("out.bmp"))
+        );
+        assert_eq!(
+            parsed(&["--shot-prefix=out/frame"]).shot_prefix,
+            Some(PathBuf::from("out/frame"))
+        );
+    }
+
+    #[test]
+    fn flags_and_aliases_set_their_options() {
+        let opts = parsed(&[
+            "--smoke",
+            "--splash",
+            "--mute",
+            "--forward",
+            "--gpu-skinning",
+            "--shot-every",
+            "5",
+            "--shot-prefix",
+            "out/frame",
+        ]);
+        assert!(opts.smoke);
+        assert!(opts.splash);
+        assert!(opts.no_audio);
+        assert!(!opts.gpu_deferred);
+        assert!(opts.gpu_skinning);
+        assert_eq!(opts.shot_every, Some(5));
+        assert_eq!(opts.shot_prefix, Some(PathBuf::from("out/frame")));
+    }
+
+    #[test]
+    fn exit_codes_are_not_truncated_to_success() {
+        assert_eq!(run_exit_code(0), 0);
+        assert_eq!(run_exit_code(1), 1);
+        assert_eq!(run_exit_code(2), 2);
+        assert_eq!(run_exit_code(255), 255);
+        assert_eq!(run_exit_code(256), 1);
+        assert_eq!(run_exit_code(-1), 1);
+    }
 }
