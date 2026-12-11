@@ -45,6 +45,10 @@ pub struct Options {
     pub height: u32,
     pub assets: Option<PathBuf>,
     /// Exit after this many frames.
+    ///
+    /// `Some(0)` runs no frames at all: the loop checks the budget before its
+    /// first iteration and the final screenshot frame is skipped too, because
+    /// there is no frame to capture.
     pub frames: Option<u64>,
     /// Drive the game with the scripted input sequence and validate the result.
     pub smoke: bool,
@@ -329,6 +333,11 @@ impl App {
         }
 
         while self.window.process_messages() && self.window.is_open() {
+            // Checked before the first iteration: `--frames 0` must run no
+            // simulation steps, not one.
+            if frame_budget_spent(self.frames, frame_limit) {
+                break;
+            }
             if self.exit_requested {
                 break;
             }
@@ -340,12 +349,10 @@ impl App {
                 // configured frame cap (or by vsync when it is enabled).
                 let timing = self.pacer.begin_frame();
                 if timing.steps > 0 {
-                    let input = self.sample_player_input();
+                    let input = self.sample_player_input(timing.steps);
                     for index in 0..timing.steps {
-                        let mut step_input = input;
-                        if index > 0 {
-                            step_input.clear_edges();
-                        }
+                        let step_input =
+                            fixed_step_input(&input, index as usize, timing.steps as usize);
                         self.simulate(&step_input);
                     }
                     self.present(&input);
@@ -358,7 +365,7 @@ impl App {
             } else {
                 let input = match self.smoke.as_mut() {
                     Some(s) => s.input(&self.mission, &self.level, &self.camera),
-                    None => self.sample_player_input(),
+                    None => self.sample_player_input(1),
                 };
                 self.step(&input);
             }
@@ -371,12 +378,6 @@ impl App {
                     break;
                 }
             }
-
-            if let Some(limit) = frame_limit {
-                if self.frames >= limit {
-                    break;
-                }
-            }
         }
 
         // Settings are persisted where they change (menu edits, quick keys),
@@ -386,8 +387,9 @@ impl App {
 
         // One final frame so a screenshot requested on the last simulated frame
         // is captured even when the frame budget ran out first. A smoke run
-        // already wrote its own screenshot, so do not overwrite it.
-        if self.smoke.is_none() {
+        // already wrote its own screenshot, so do not overwrite it. A zero
+        // frame budget runs nothing, so there is no frame to capture.
+        if self.smoke.is_none() && self.frames > 0 {
             if let Some(path) = opts.screenshot.clone() {
                 self.pending_shot = Some(path);
                 self.step(&PlayerInput::default());
@@ -608,8 +610,10 @@ impl App {
     /// [`InputState`]; [`crate::menu::RESERVED_KEYS`] keeps it (and the menu
     /// keys) out of capture so the two can never double-trigger. The XInput
     /// pad is then merged into the same [`PlayerInput`], so both sources feed
-    /// one action stream.
-    fn sample_player_input(&mut self) -> PlayerInput {
+    /// one action stream. `look_steps` is the number of fixed steps this frame
+    /// will run: stick look is a per-step velocity, so it is integrated over
+    /// that many steps before [`fixed_step_input`] splits it back.
+    fn sample_player_input(&mut self, look_steps: u32) -> PlayerInput {
         let mut input = self.input.sample(&self.window);
         let resolved = self.menu.resolve_input(|key| {
             key_vkey(key).is_some_and(|vkey| self.window.is_key_down(vkey))
@@ -625,10 +629,13 @@ impl App {
 
         let pad = self.gamepad.poll();
         let previous = self.gamepad.previous();
+        // Stick look is a velocity integrated per fixed step, so a multi-step
+        // frame needs that many steps' worth before `fixed_step_input` splits
+        // it back into one step each. The mouse delta is already per frame.
         crate::input::merge_gamepad(
             &previous,
             &pad,
-            FIXED_DT,
+            FIXED_DT * look_steps.max(1) as f32,
             self.menu.invert_y,
             &mut input,
         );
@@ -1395,6 +1402,36 @@ fn client_size_changed(renderer: (i32, i32), client: (u32, u32)) -> bool {
     (client.0 as i32, client.1 as i32) != renderer
 }
 
+/// Whether a frame limit has been reached.
+///
+/// The loop checks this before running a frame, so a zero budget runs zero
+/// simulation iterations instead of the one the old post-frame check allowed.
+fn frame_budget_spent(frames: u64, limit: Option<u64>) -> bool {
+    limit.is_some_and(|limit| frames >= limit)
+}
+
+/// One fixed step's share of a presented frame's input.
+///
+/// Look is a per-frame delta (the mouse delta accumulates once per presented
+/// frame), so replaying it for every fixed step of a multi-step frame would
+/// rotate the camera N times for one mouse movement. The delta is split
+/// evenly instead, so the steps sum back to exactly one frame's rotation.
+/// One-shot edges stay on the first step only, while held axes, buttons and
+/// triggers are unchanged for every step.
+fn fixed_step_input(input: &PlayerInput, index: usize, steps: usize) -> PlayerInput {
+    let steps = steps.max(1);
+    let mut step = *input;
+    if index > 0 {
+        step.clear_edges();
+    }
+    if steps > 1 {
+        let share = 1.0 / steps as f32;
+        step.look_yaw *= share;
+        step.look_pitch *= share;
+    }
+    step
+}
+
 /// Camera right/up vectors used to billboard particles and snow.
 fn camera_basis(view: &CameraView) -> (Vec3, Vec3) {
     let fwd = (view.look - view.pos).normalize();
@@ -1693,6 +1730,59 @@ mod tests {
         // A minimised window reports 0x0; `Renderer::resize` clamps it to
         // 1x1, so it still counts as a change.
         assert!(client_size_changed((1280, 720), (0, 0)));
+    }
+
+    #[test]
+    fn a_multi_step_frame_rotates_the_camera_once() {
+        let frame = PlayerInput {
+            look_yaw: 0.3,
+            look_pitch: -0.12,
+            forward: 1.0,
+            jump: true,
+            ..PlayerInput::default()
+        };
+        let steps = 4;
+        let mut yaw = 0.0;
+        let mut pitch = 0.0;
+        for index in 0..steps {
+            let step = fixed_step_input(&frame, index, steps);
+            yaw += step.look_yaw;
+            pitch += step.look_pitch;
+            assert_eq!(step.forward, 1.0, "held axes survive every step");
+            assert_eq!(
+                step.jump,
+                index == 0,
+                "one-shot edges fire on the first step only"
+            );
+            assert!(
+                step.look_yaw.abs() < frame.look_yaw.abs(),
+                "each step gets a share, not the whole delta"
+            );
+        }
+        // The regression: a 4-step frame used to apply the delta 4 times.
+        assert!((yaw - frame.look_yaw).abs() < 1e-6, "yaw applied once: {yaw}");
+        assert!(
+            (pitch - frame.look_pitch).abs() < 1e-6,
+            "pitch applied once: {pitch}"
+        );
+
+        // A single-step frame is passed through unchanged.
+        let single = fixed_step_input(&frame, 0, 1);
+        assert_eq!(single.look_yaw, frame.look_yaw);
+        assert_eq!(single.look_pitch, frame.look_pitch);
+        assert!(single.jump);
+    }
+
+    #[test]
+    fn a_zero_frame_budget_runs_no_frames() {
+        assert!(frame_budget_spent(0, Some(0)), "zero frames means zero frames");
+        assert!(!frame_budget_spent(0, Some(1)));
+        assert!(frame_budget_spent(1, Some(1)));
+        assert!(frame_budget_spent(5, Some(3)));
+        assert!(
+            !frame_budget_spent(5, None),
+            "no limit keeps the loop running"
+        );
     }
 
     #[test]
