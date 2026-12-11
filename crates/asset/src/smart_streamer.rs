@@ -95,6 +95,52 @@ impl WorldSector {
             ((self.bounds_min.z as f64 + self.bounds_max.z as f64) * 0.5) as f32,
         )
     }
+
+    /// Horizontal (XZ) distance and direction from `point` to this sector.
+    ///
+    /// The point is clamped to the sector's XZ rectangle and the distance is
+    /// measured from there, so a point inside the footprint is at distance 0
+    /// and the result does not depend on the fixed centre height (115 m).
+    /// The returned direction is a unit XZ vector pointing from `point`
+    /// towards the footprint (or towards the centre when `point` is inside
+    /// it); it is zero only when that direction is degenerate.
+    fn horizontal_offset(&self, point: Vec3) -> (f32, Vec3) {
+        // Work in f64: the difference between two finite f32 coordinates can
+        // reach ~2^129, whose square overflows f32 but not f64.
+        let px = point.x as f64;
+        let pz = point.z as f64;
+        let min_x = self.bounds_min.x as f64;
+        let max_x = self.bounds_max.x as f64;
+        let min_z = self.bounds_min.z as f64;
+        let max_z = self.bounds_max.z as f64;
+
+        let closest_x = px.clamp(min_x, max_x);
+        let closest_z = pz.clamp(min_z, max_z);
+        let dx = closest_x - px;
+        let dz = closest_z - pz;
+        let dist = (dx * dx + dz * dz).sqrt();
+
+        if dist > 0.0 {
+            let dir = if dist.is_finite() {
+                Vec3::new((dx / dist) as f32, 0.0, (dz / dist) as f32)
+            } else {
+                Vec3::ZERO
+            };
+            (dist as f32, dir)
+        } else {
+            // Inside the footprint: aim at the centre so the directional term
+            // still discriminates between candidates at distance 0.
+            let ox = (min_x + max_x) * 0.5 - px;
+            let oz = (min_z + max_z) * 0.5 - pz;
+            let len = (ox * ox + oz * oz).sqrt();
+            let dir = if len > 0.0 && len.is_finite() {
+                Vec3::new((ox / len) as f32, 0.0, (oz / len) as f32)
+            } else {
+                Vec3::ZERO
+            };
+            (0.0, dir)
+        }
+    }
 }
 
 pub struct SmartStreamer {
@@ -183,12 +229,15 @@ impl SmartStreamer {
         // (not only the scanned window) keeps the resident budget global.
         let mut ranked: Vec<((i32, i32), f32)> = Vec::with_capacity(self.sectors.len());
         for (&key, sector) in self.sectors.iter_mut() {
-            let to_sector = sector.center() - cam_pos;
-            let dist = to_sector.length();
-            let dir = to_sector.normalize();
+            // Rank by the horizontal distance to the sector footprint, not the
+            // 3D distance to its centre: the centre sits at y = 115, which at
+            // ground level would let a far sector outrank a near one.
+            let (dist, dir) = sector.horizontal_offset(cam_pos);
             let dot = dir.dot(&forward).max(0.0);
             sector.priority = (1.0 / (dist + 1.0)) * (1.0 + dot * 1.8);
-            if dist <= cull_distance {
+            // Strictly within the cull distance: a zero cull distance keeps
+            // nothing, even the sector the camera stands in.
+            if dist < cull_distance {
                 sector.lod_level = if dist < hd_distance {
                     0 // Ultra HD LOD
                 } else if dist < lod1_distance {
@@ -287,6 +336,52 @@ mod tests {
         // Equidistant from sectors (0, 0) and (1, 0), looking towards +X.
         let (load, _) = streamer.update(Vec3::new(80.0, 115.0, 40.0), Vec3::RIGHT);
         assert_eq!(load, vec![(1, 0)]);
+    }
+
+    #[test]
+    fn probe_ground_camera_ranks_by_horizontal_distance() {
+        let mut streamer = SmartStreamer::new();
+        streamer.max_resident_sectors = usize::MAX;
+        // Ground-level camera 10 m before the (1, 0) footprint, looking +X.
+        // Ranking by the 3D distance to the centre (y = 115) used to score the
+        // 170 m sector ahead above the 10 m one and the camera's own sector.
+        streamer.update(Vec3::new(70.0, 1.7, 40.0), Vec3::RIGHT);
+
+        let own = &streamer.sectors[&(0, 0)];
+        let near = &streamer.sectors[&(1, 0)]; // footprint starts 10 m ahead
+        let far = &streamer.sectors[&(3, 0)]; // footprint starts 170 m ahead
+
+        assert!(
+            near.priority > far.priority,
+            "near {} should outrank far {}",
+            near.priority,
+            far.priority
+        );
+        assert!(
+            own.priority >= near.priority,
+            "own {} should outrank near {}",
+            own.priority,
+            near.priority
+        );
+        assert_eq!(own.lod_level, 0, "the camera's sector is HD");
+        assert_eq!(near.lod_level, 0, "10 m ahead is HD");
+        assert_eq!(far.lod_level, 1, "170 m ahead is medium LOD");
+    }
+
+    #[test]
+    fn probe_ground_camera_sector_stays_hd_anywhere_inside_it() {
+        let mut streamer = SmartStreamer::new();
+        streamer.max_resident_sectors = usize::MAX;
+        // At the far corner the 3D centre distance is ~126 m (> hd_distance),
+        // which used to demote the camera's own sector to LOD1.
+        for (x, z) in [(1.0, 1.0), (40.0, 40.0), (79.0, 79.0)] {
+            streamer.update(Vec3::new(x, 1.7, z), Vec3::FORWARD);
+            assert_eq!(
+                streamer.sectors[&(0, 0)].lod_level,
+                0,
+                "camera at ({x}, {z})"
+            );
+        }
     }
 
     #[test]
