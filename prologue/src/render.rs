@@ -1603,6 +1603,10 @@ fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
 }
 
 /// Texture set of one ped material.
+///
+/// `detail`, `wrinkle`, `detail_scale` and `wrinkle_strength` are consumed only
+/// by the GPU-deferred G-buffer path ([`gpu_material_for_textured_range`]); the
+/// forward fallback ([`draw_textured`]) binds diffuse/normal/specular only.
 #[derive(Clone, Copy, PartialEq)]
 pub struct MaterialTextures {
     pub diffuse: u32,
@@ -1641,7 +1645,8 @@ impl Default for MaterialTextures {
 /// roughness (r) / metallic (g). GTA-derived specular maps are largely
 /// greyscale, so passing one here would turn gloss into full metal: the surface
 /// slot stays unset and the shared actor constants are used instead. The detail
-/// and wrinkle maps and their scale/strength do reach the deferred shader.
+/// and wrinkle maps and their scale/strength do reach the deferred shader (and
+/// only there: the forward fallback drops them, see [`draw_textured`]).
 fn gpu_material_for_textured_range(material: &MaterialTextures) -> GpuMaterial {
     GpuMaterial {
         albedo: material.diffuse,
@@ -1714,6 +1719,16 @@ impl TexturedBatch {
 
 /// Draws a [`TexturedBatch`]: attributes are bound once, then one indexed draw
 /// per material range with that material's texture.
+///
+/// This is the forward fallback path. It binds only the diffuse, normal and
+/// specular maps (texture units 0/1/2, driven by `u_has_texture`,
+/// `u_has_normal_map` and `u_has_specular_map`). The shared forward PBR
+/// fragment shader declares no detail/wrinkle samplers or uniforms, so
+/// [`MaterialTextures::detail`], [`MaterialTextures::wrinkle`],
+/// [`MaterialTextures::detail_scale`] and [`MaterialTextures::wrinkle_strength`]
+/// are silently dropped here. They are shaded only by the GPU-deferred
+/// G-buffer path, which receives them through
+/// [`gpu_material_for_textured_range`].
 pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
     if batch.is_empty() {
         return;
@@ -2529,5 +2544,35 @@ mod tests {
         let default = MaterialTextures::default();
         assert_eq!(default.detail_scale, Vec2::ONE);
         assert_eq!(default.wrinkle_strength, 1.0);
+    }
+
+    /// Pins the documented forward-fallback limitation: `draw_textured` binds
+    /// only diffuse/normal/specular because the shared forward PBR shader has
+    /// no detail/wrinkle inputs. If this ever fails because the shader grew
+    /// them, wire them through `draw_textured` and update its doc comment.
+    #[test]
+    fn forward_fallback_shader_has_no_detail_or_wrinkle_inputs() {
+        for uniform in [
+            "u_detail_map",
+            "u_wrinkle_map",
+            "u_has_detail",
+            "u_has_wrinkle",
+            "u_detail_scale",
+            "u_wrinkle_strength",
+        ] {
+            assert!(
+                !PBR_FRAGMENT_SHADER.contains(uniform),
+                "forward PBR shader declares {uniform}; wire it through draw_textured"
+            );
+        }
+        // The material carries real values for those slots, so the drop above
+        // is a real limitation and not a vacuous test.
+        let material = MaterialTextures {
+            detail: 14,
+            wrinkle: 15,
+            ..MaterialTextures::default()
+        };
+        assert_ne!(material.detail, 0);
+        assert_ne!(material.wrinkle, 0);
     }
 }
