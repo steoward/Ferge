@@ -246,6 +246,11 @@ pub struct CascadeParams {
 
 impl CascadeParams {
     /// Builds parameters from the camera's current matrices and viewport.
+    ///
+    /// The parameters alone cannot describe an orthographic camera: its
+    /// `fov_y` is zero, which [`fit_cascades`] reads as a needle cone. Use
+    /// [`fit_cascades_orthographic`] with the camera's `ortho_*` bounds for
+    /// those (as `ShadowPass::update_from_camera` does).
     pub fn from_camera(camera: &crate::camera::Camera, light_direction: Vec3) -> Self {
         Self {
             view: camera.view_matrix,
@@ -406,8 +411,14 @@ pub fn frustum_slice_corners_orthographic(
         .into_iter()
         .enumerate()
         {
-            corners[base + index] =
-                inverse_view.transform_point(Vec3::new(x, y, -distance));
+            let corner = inverse_view.transform_point(Vec3::new(x, y, -distance));
+            // A huge inverse-view translation can overflow even the bounded
+            // input coordinates; clamp so the documented finiteness holds.
+            corners[base + index] = Vec3::new(
+                bounded_extent(corner.x),
+                bounded_extent(corner.y),
+                bounded_extent(corner.z),
+            );
         }
     }
     corners
@@ -440,8 +451,16 @@ fn slice_corners(
             .into_iter()
             .enumerate()
         {
-            corners[base + index] =
-                inverse_view.transform_point(Vec3::new(sx * half_width, sy * half_height, -distance));
+            let corner = inverse_view.transform_point(Vec3::new(
+                sx * half_width,
+                sy * half_height,
+                -distance,
+            ));
+            corners[base + index] = Vec3::new(
+                bounded_extent(corner.x),
+                bounded_extent(corner.y),
+                bounded_extent(corner.z),
+            );
         }
     }
     corners
@@ -560,10 +579,10 @@ fn fit_cascades_with(
             for corner in caster_corners {
                 let p = base_view.transform_point(*corner);
                 extent = extent
-                    .max((p.x - light_center.x).abs())
-                    .max((p.y - light_center.y).abs());
-                caster_sun_distance =
-                    caster_sun_distance.max((*corner - sphere_center).dot(&(-direction)));
+                    .max(bounded_extent(p.x - light_center.x).abs())
+                    .max(bounded_extent(p.y - light_center.y).abs());
+                caster_sun_distance = caster_sun_distance
+                    .max(bounded_extent((*corner - sphere_center).dot(&(-direction))));
             }
         }
         // Enlarge by half a texel so snapping the center can never push a
@@ -580,13 +599,21 @@ fn fit_cascades_with(
         // snapping could push a covered corner a full radius outside the
         // ortho box (the half-texel enlargement is skipped there too).
         if config.stabilize && map_size > 1.0 && texel.is_finite() && texel > 0.0 {
-            light_center.x = (light_center.x / texel).round() * texel;
-            light_center.y = (light_center.y / texel).round() * texel;
+            let snapped_x = (light_center.x / texel).round() * texel;
+            let snapped_y = (light_center.y / texel).round() * texel;
+            // A huge center over a tiny texel can overflow the quotient;
+            // keeping the unsnapped center is better than an infinite one.
+            if snapped_x.is_finite() && snapped_y.is_finite() {
+                light_center.x = snapped_x;
+                light_center.y = snapped_y;
+            }
         }
         let center = base_view_inverse.transform_point(light_center);
 
-        let eye_distance =
-            split_far.max(0.0) + slice_radius * 2.0 + 1.0 + caster_sun_distance.max(0.0);
+        let eye_distance = bounded_extent(split_far).max(0.0)
+            + slice_radius * 2.0
+            + 1.0
+            + caster_sun_distance.max(0.0);
         let view = Mat4::look_at(center - direction * eye_distance, center, up);
 
         let mut z_min = f32::INFINITY;
@@ -606,14 +633,28 @@ fn fit_cascades_with(
             }
         }
 
-        let padding = config.depth_padding.max(0.0);
+        // Bound every intermediate to a finite magnitude: a camera or caster
+        // at the f32 limit otherwise overflows the sums below into `inf`,
+        // whose symmetric orthographic projection is `NaN`.
+        let z_min = bounded_extent(z_min);
+        let z_max = bounded_extent(z_max);
+
+        let padding = bounded_extent(config.depth_padding).max(0.0);
         let mut near = (-z_max - padding).max(1.0e-4);
         let mut far = -z_min + padding;
         if !near.is_finite() {
             near = 0.1;
         }
         if !far.is_finite() || far <= near {
-            far = near + (split_far - split_near).abs().max(1.0e-3);
+            far = near + bounded_extent(split_far - split_near).abs().max(1.0e-3);
+            if !far.is_finite() {
+                far = f32::MAX;
+            }
+            if far <= near {
+                // `near + span` rounded back onto `near`: take the next
+                // representable value so the projection cannot divide by 0.
+                far = f32::from_bits(near.to_bits().saturating_add(1));
+            }
         }
 
         let projection = Mat4::orthographic(-radius, radius, -radius, radius, near, far);
@@ -641,10 +682,10 @@ fn fit_cascades_with(
 ///
 /// The choice is the upper bound over `split_far` (the count of boundaries at
 /// or below `view_depth`, clamped to the last cascade), exactly like the GPU
-/// helper `select_cascade_layer` and the lighting shader. For the monotonic
-/// splits produced by [`compute_cascade_splits`] this is also the walk over
+/// helper `select_cascade_layer`; the lighting shader agrees for the monotonic
+/// splits the fit produces. For those splits this is also the walk over
 /// `split_near`; for hand-built non-monotonic input it stays consistent with
-/// the GPU instead of breaking at the first boundary.
+/// the GPU helper instead of breaking at the first boundary.
 pub fn select_cascade(cascades: &[Cascade], view_depth: f32) -> Option<&Cascade> {
     if cascades.is_empty() {
         return None;
@@ -690,16 +731,22 @@ fn bounding_sphere(points: &[Vec3]) -> (Vec3, f32) {
         center[2] += point.z as f64;
     }
     let count = points.len() as f64;
+    // A corner at the f32 limit can put the mean or a corner distance out of
+    // f32 range; clamp both so the fitted volume stays finite.
     let center = Vec3::new(
-        (center[0] / count) as f32,
-        (center[1] / count) as f32,
-        (center[2] / count) as f32,
+        bounded_extent((center[0] / count) as f32),
+        bounded_extent((center[1] / count) as f32),
+        bounded_extent((center[2] / count) as f32),
     );
-    let mut radius: f32 = 0.0;
+    let mut radius: f64 = 0.0;
     for point in points {
-        radius = radius.max((*point - center).length());
+        // Differences in f64: two opposite f32-range points overflow f32.
+        let dx = point.x as f64 - center.x as f64;
+        let dy = point.y as f64 - center.y as f64;
+        let dz = point.z as f64 - center.z as f64;
+        radius = radius.max(dx.hypot(dy).hypot(dz));
     }
-    (center, radius)
+    (center, radius.min(MAX_SLICE_EXTENT as f64) as f32)
 }
 
 fn valid_scene_bounds(bounds: Option<(Vec3, Vec3)>) -> Option<(Vec3, Vec3)> {
@@ -1270,6 +1317,104 @@ mod tests {
             assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
             assert!(cascade.radius.is_finite() && cascade.radius > 0.0);
             assert!(cascade.texel_world.is_finite());
+        }
+    }
+
+    #[test]
+    fn extreme_view_scale_still_yields_finite_corners_and_fits() {
+        // A tiny view scale has a large, exactly certifiable inverse; the
+        // transformed corners would overflow f32 without the bounds clamp.
+        let view = Mat4::identity().scale(Vec3::splat(1.0e-30));
+        assert!(
+            view.inverse().is_some(),
+            "the test needs the real inverse, not the identity fallback"
+        );
+        let inverse = view.inverse().unwrap();
+        assert!(
+            !inverse
+                .transform_point(Vec3::new(1.0e30, 1.0e30, -1.0e6))
+                .x
+                .is_finite(),
+            "the raw transform must overflow, otherwise the clamp is untested"
+        );
+        let perspective = frustum_slice_corners(&view, FOV, f32::MAX, 0.1, 1.0e6);
+        let orthographic = frustum_slice_corners_orthographic(
+            &view,
+            (-f32::MAX, f32::MAX, -f32::MAX, f32::MAX),
+            0.1,
+            1.0e6,
+        );
+        for corners in [perspective, orthographic] {
+            assert!(corners
+                .iter()
+                .all(|corner| corner.x.is_finite()
+                    && corner.y.is_finite()
+                    && corner.z.is_finite()));
+        }
+        let cascades = fit(view, 0.1, 1.0e6, Vec3::new(0.0, -1.0, 0.0), None, 3, 1024);
+        for cascade in &cascades {
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+            assert!(cascade.radius.is_finite() && cascade.radius > 0.0);
+            assert!(cascade.near.is_finite() && cascade.far.is_finite() && cascade.far > cascade.near);
+        }
+    }
+
+    #[test]
+    fn extreme_ranges_and_scene_bounds_stay_finite() {
+        let view = view_at(Vec3::new(0.0, 10.0, 10.0), Vec3::ZERO);
+        let light = Vec3::new(0.3, -1.0, 0.2);
+        let extreme_bounds = Some((Vec3::splat(-f32::MAX), Vec3::splat(f32::MAX)));
+        for (far, bounds) in [
+            (f32::MAX, None),
+            (f32::MAX, extreme_bounds),
+            (1.0e7, extreme_bounds),
+        ] {
+            let cascades = fit(view, 0.1, far, light, bounds, 4, 2);
+            assert_eq!(cascades.len(), 4);
+            for cascade in &cascades {
+                assert!(
+                    cascade.view_projection.m.iter().all(|value| value.is_finite()),
+                    "far {far} bounds {bounds:?}: non-finite view-projection {:?}",
+                    cascade.view_projection.m
+                );
+                assert!(cascade.radius.is_finite() && cascade.radius > 0.0);
+                assert!(cascade.texel_world.is_finite() && cascade.texel_world > 0.0);
+                assert!(cascade.center.x.is_finite() && cascade.center.y.is_finite() && cascade.center.z.is_finite());
+                assert!(
+                    cascade.near.is_finite()
+                        && cascade.far.is_finite()
+                        && cascade.far > cascade.near,
+                    "far {far}: bad depth range {}..{}",
+                    cascade.near,
+                    cascade.far
+                );
+            }
+        }
+
+        // The orthographic slice path accepts the same extreme bounds.
+        let params = CascadeParams {
+            view,
+            fov_y: 0.0,
+            aspect: 1.0,
+            near: 0.1,
+            far: f32::MAX,
+            light_direction: light,
+            scene_bounds: None,
+        };
+        let ortho = fit_cascades_orthographic(
+            &params,
+            &CascadeConfig {
+                cascade_count: 4,
+                shadow_map_size: 2,
+                ..Default::default()
+            },
+            (-f32::MAX, f32::MAX, -f32::MAX, f32::MAX),
+        );
+        assert_eq!(ortho.len(), 4);
+        for cascade in &ortho {
+            assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
+            assert!(cascade.radius.is_finite() && cascade.radius > 0.0);
+            assert!(cascade.near.is_finite() && cascade.far.is_finite() && cascade.far > cascade.near);
         }
     }
 

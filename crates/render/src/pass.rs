@@ -1,10 +1,10 @@
 use ow_math::{Mat4, Vec3};
 
-use crate::camera::Camera;
+use crate::camera::{Camera, CameraType};
 use crate::renderer::Renderer;
 use crate::shadow_map::{
-    capped_cascade_count, compute_cascade_splits, fit_cascades, Cascade, CascadeConfig,
-    CascadeParams, DEFAULT_SPLIT_LAMBDA,
+    capped_cascade_count, compute_cascade_splits, fit_cascades, fit_cascades_orthographic,
+    Cascade, CascadeConfig, CascadeParams, DEFAULT_SPLIT_LAMBDA,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,16 +30,19 @@ pub trait RenderPass: Send + Sync {
 /// `ShadowPass::new(size, 1)` keeps the original single-cascade behaviour.
 /// [`RenderPass::execute`] forwards the pass configuration (cascade count,
 /// split weight, scene bounds, depth padding, stabilization) to the deferred
-/// frame, which refits one cascade per split from camera 0 every frame. The
-/// GPU path consumes the same fit through [`ShadowPass::update_from_camera`]
-/// (or [`ShadowPass::update_cascades`]) and
-/// [`ShadowPass::cascade_view_projections`].
+/// frame, which refits one cascade per split from camera 0's own near/far every
+/// frame. The GPU path consumes the pass's fit through
+/// [`ShadowPass::update_from_camera`] (or [`ShadowPass::update_cascades`]) and
+/// [`ShadowPass::cascade_view_projections`]; that fit uses the range set by
+/// [`ShadowPass::set_camera_range`] or the update call, which the deferred
+/// frame does not receive.
 ///
 /// Cached cascades are cleared whenever a setting changes, so a matrix can
 /// never be paired with a stale split list.
 ///
-/// Counts above [`crate::shadow_map::MAX_CASCADES`] are clamped with a
-/// warning at construction.
+/// Counts are clamped into `1..=MAX_CASCADES` ([`crate::shadow_map::MAX_CASCADES`]):
+/// zero keeps the legacy single map, matching the deferred frame, and an
+/// oversized request is clamped with a warning at construction.
 pub struct ShadowPass {
     enabled: bool,
     shadow_map_size: u32,
@@ -64,7 +67,7 @@ impl ShadowPass {
         let mut pass = Self {
             enabled: true,
             shadow_map_size,
-            cascade_count: capped_cascade_count(cascade_count),
+            cascade_count: capped_cascade_count(cascade_count).max(1),
             cascade_splits: Vec::new(),
             split_lambda: DEFAULT_SPLIT_LAMBDA,
             scene_bounds: None,
@@ -163,7 +166,9 @@ impl ShadowPass {
     }
 
     pub fn set_cascade_count(&mut self, cascade_count: u32) {
-        self.cascade_count = capped_cascade_count(cascade_count);
+        // The deferred frame clamps to at least one map, so a zero request
+        // must report the single-map scheme it actually renders.
+        self.cascade_count = capped_cascade_count(cascade_count).max(1);
         self.refresh_splits();
     }
 
@@ -181,6 +186,9 @@ impl ShadowPass {
     }
 
     /// Fits every cascade for the given camera and light direction.
+    ///
+    /// This is the perspective path; orthographic cameras need their bounds,
+    /// so use [`ShadowPass::update_from_camera`] for those.
     ///
     /// Returns the fitted cascades, which are also cached for later
     /// [`ShadowPass::cascades`] access.
@@ -208,15 +216,40 @@ impl ShadowPass {
     }
 
     /// Fits every cascade from a camera's current matrices and viewport.
+    ///
+    /// Orthographic cameras are fitted as rectangular prisms from their
+    /// `ortho_*` bounds; the perspective cone would read their `fov_y = 0` as
+    /// a needle.
     pub fn update_from_camera(&mut self, camera: &Camera, light_direction: Vec3) -> &[Cascade] {
-        self.update_cascades(
-            &camera.view_matrix,
-            camera.fov_y,
-            camera.viewport.aspect_ratio(),
-            camera.near,
-            camera.far,
-            light_direction,
-        )
+        if camera.camera_type == CameraType::Orthographic {
+            self.set_camera_range(camera.near, camera.far);
+            let params = CascadeParams {
+                view: camera.view_matrix,
+                fov_y: camera.fov_y,
+                aspect: camera.viewport.aspect_ratio(),
+                near: self.near,
+                far: self.far,
+                light_direction,
+                scene_bounds: self.scene_bounds,
+            };
+            let bounds = (
+                camera.ortho_left,
+                camera.ortho_right,
+                camera.ortho_bottom,
+                camera.ortho_top,
+            );
+            self.cascades = fit_cascades_orthographic(&params, &self.config(), bounds);
+            &self.cascades
+        } else {
+            self.update_cascades(
+                &camera.view_matrix,
+                camera.fov_y,
+                camera.viewport.aspect_ratio(),
+                camera.near,
+                camera.far,
+                light_direction,
+            )
+        }
     }
 
     fn refresh_splits(&mut self) {
@@ -261,8 +294,8 @@ impl RenderPass for ShadowPass {
             return;
         }
         let frame = renderer.deferred_frame();
-        // The deferred frame owns the maps; give it the same configuration the
-        // pass reports so both fit identical volumes.
+        // The deferred frame owns the maps and fits them from camera 0's
+        // near/far, so forward every fitting knob it accepts.
         frame.set_cascade_config(self.config());
         frame.set_cascade_scene_bounds(self.scene_bounds);
         frame.render_shadows(renderer, self.shadow_map_size);
@@ -500,7 +533,8 @@ mod tests {
     use crate::camera::Viewport;
     use crate::light::{Light, LightType};
     use crate::renderer::{RenderConfig, Renderer};
-    use crate::shadow_map::select_cascade;
+    use crate::shadow_map::{frustum_slice_corners_orthographic, select_cascade};
+    use ow_math::Vec4;
 
     fn camera() -> Camera {
         let mut camera = Camera::new_perspective(
@@ -678,6 +712,84 @@ mod tests {
             assert!(cascade.view_projection.m.iter().all(|value| value.is_finite()));
             assert!(cascade.far > cascade.near);
         }
+    }
+
+    #[test]
+    fn zero_cascade_count_reports_the_single_map_the_frame_renders() {
+        let pass = ShadowPass::new(512, 0);
+        assert_eq!(pass.cascade_count(), 1);
+        assert_eq!(pass.cascade_splits().len(), 2);
+
+        let mut pass = ShadowPass::new(512, 3);
+        pass.set_cascade_count(0);
+        assert_eq!(pass.cascade_count(), 1);
+        assert_eq!(pass.cascade_splits().len(), 2);
+        assert!(pass.cascades().is_empty());
+    }
+
+    #[test]
+    fn orthographic_camera_uses_its_rectangular_slices() {
+        let mut camera = Camera::new_orthographic(
+            Vec3::new(0.0, 0.0, 20.0),
+            -40.0,
+            40.0,
+            -10.0,
+            10.0,
+            0.1,
+            100.0,
+        );
+        camera.update();
+        let light = Vec3::new(0.3, -1.0, 0.2);
+        let mut pass = ShadowPass::new(512, 3);
+        pass.update_from_camera(&camera, light);
+
+        assert_eq!(pass.cascades().len(), 3);
+        let bounds = (
+            camera.ortho_left,
+            camera.ortho_right,
+            camera.ortho_bottom,
+            camera.ortho_top,
+        );
+        for cascade in pass.cascades() {
+            assert!(
+                cascade.radius > 5.0,
+                "an ortho slice is tens of units wide, got radius {}",
+                cascade.radius
+            );
+            for corner in frustum_slice_corners_orthographic(
+                &camera.view_matrix,
+                bounds,
+                cascade.split_near,
+                cascade.split_far,
+            ) {
+                let clip =
+                    cascade.view_projection * Vec4::new(corner.x, corner.y, corner.z, 1.0);
+                assert!(clip.w > 0.0);
+                let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+                assert!(
+                    ndc.x.abs() <= 1.0 + 1.0e-2
+                        && ndc.y.abs() <= 1.0 + 1.0e-2
+                        && ndc.z.abs() <= 1.0 + 1.0e-2,
+                    "cascade {} clips {corner:?}: {ndc:?}",
+                    cascade.index
+                );
+            }
+        }
+
+        // The perspective cone would fit the same camera as a needle.
+        let mut perspective = ShadowPass::new(512, 3);
+        perspective.update_cascades(
+            &camera.view_matrix,
+            camera.fov_y,
+            camera.viewport.aspect_ratio(),
+            camera.near,
+            camera.far,
+            light,
+        );
+        assert!(
+            perspective.cascade(0).unwrap().radius < pass.cascade(0).unwrap().radius * 0.5,
+            "the needle cone must be far narrower than the rectangular slice"
+        );
     }
 
     #[test]
