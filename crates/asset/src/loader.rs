@@ -483,7 +483,13 @@ fn validate_buffer_layout(
         // never more: an external buffer has no BIN data, so its declaration
         // stands on its own.
         let available = if view.buffer == 0 && buffer.uri.is_none() {
-            buffer.byte_length.max(binary_len)
+            // The BIN chunk is the data actually readable for a uri-less
+            // buffer, and real exporters understate `byteLength` (Mixamo
+            // declares 1,892,964 for a 1,977,764-byte chunk), so the
+            // declaration bounds nothing in either direction. Overstated
+            // lengths are rejected too: a layout the decoder can only return
+            // `None` for is a silent degradation, not a valid load.
+            binary_len
         } else {
             buffer.byte_length
         };
@@ -809,6 +815,32 @@ mod tests {
             r#"{"byteLength":8}"#,
         );
         assert!(load_gltf_from_bytes(&json, vec![0; 8]).is_err());
+    }
+
+    #[test]
+    fn buffer_zero_is_bounded_by_the_binary_payload_not_the_declaration() {
+        // Understated declaration (real exporters do this): the supplied BIN
+        // bytes are the real bound, so a view reaching into them loads.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":3,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":12}"#,
+            r#"{"byteLength":8}"#,
+        );
+        let model = load_gltf_from_bytes(&json, vec![1; 16]).expect("BIN bytes bound buffer 0");
+        assert_eq!(model.binary.len(), 16);
+
+        // Overstated declaration: a view past the supplied bytes is a typed
+        // error, not a load whose accessor can only return None.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":4,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":50,"byteLength":4}"#,
+            r#"{"byteLength":100}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![1; 8]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "bufferViews", .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
