@@ -2333,6 +2333,38 @@ fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }
 
+/// Pixel coverage of one edge under the OpenGL top-left fill rule.
+///
+/// `w` is the edge function at the pixel centre: positive inside the
+/// triangle, zero exactly on the edge. The small tolerance keeps adjacent
+/// triangles crack-free; the top-left rule decides which of the two triangles
+/// sharing an edge owns the tolerance band, so a shared-edge pixel is never
+/// written twice (and never dropped).
+#[inline]
+fn edge_covers(w: f32, top_left: bool) -> bool {
+    const EDGE_EPSILON: f32 = 1e-5;
+    if top_left {
+        w >= -EDGE_EPSILON
+    } else {
+        w > EDGE_EPSILON
+    }
+}
+
+/// Whether a screen-space edge `(dx, dy) = b - a` is a top or left edge.
+///
+/// Screen space has y pointing down and the triangle winding is normalised so
+/// the signed area is positive before this is evaluated. Under that
+/// convention a pixel centre on the edge belongs to this triangle when the
+/// edge is horizontal and runs right (`dx > 0`, the triangle lies below it,
+/// i.e. a top edge) or when it runs up (`dy < 0`, the triangle lies to its
+/// right, i.e. a left edge). OpenGL's window space is y-up, where the same
+/// geometric rule reads `dy > 0 || (dy == 0 && dx < 0)` for a clockwise
+/// (positive-in-our-space) triangle; flipping y gives the expression here.
+#[inline]
+fn is_top_left_edge(dx: f32, dy: f32) -> bool {
+    dy < 0.0 || (dy == 0.0 && dx > 0.0)
+}
+
 fn raster_triangle(
     width: usize,
     height: usize,
@@ -2384,6 +2416,12 @@ fn raster_triangle(
         return;
     }
 
+    // Shared-edge ownership: see `is_top_left_edge`. The edges tested below
+    // are b->c (`w0`), c->a (`w1`) and a->b (`w2`).
+    let top_left0 = is_top_left_edge(c.screen.x - b.screen.x, c.screen.y - b.screen.y);
+    let top_left1 = is_top_left_edge(a.screen.x - c.screen.x, a.screen.y - c.screen.y);
+    let top_left2 = is_top_left_edge(b.screen.x - a.screen.x, b.screen.y - a.screen.y);
+
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
@@ -2391,7 +2429,10 @@ fn raster_triangle(
             let w0 = edge(b.screen.x, b.screen.y, c.screen.x, c.screen.y, px, py);
             let w1 = edge(c.screen.x, c.screen.y, a.screen.x, a.screen.y, px, py);
             let w2 = edge(a.screen.x, a.screen.y, b.screen.x, b.screen.y, px, py);
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+            if !edge_covers(w0, top_left0)
+                || !edge_covers(w1, top_left1)
+                || !edge_covers(w2, top_left2)
+            {
                 continue;
             }
             let b0 = w0 / area;
@@ -5014,5 +5055,107 @@ mod tests {
             uniform[0].split_far,
             default[0].split_far
         );
+    }
+
+    // ---- Shared-edge ownership (OpenGL top-left rule) ----------------------
+
+
+    fn projected(sx: f32, sy: f32, normal: Vec3) -> Projected {
+        Projected {
+            screen: Vec3::new(sx, sy, 0.5),
+            inv_w: 1.0,
+            world: Vec3::new(sx, sy, 0.0),
+            normal,
+            tangent: Vec3::RIGHT,
+            bitangent: Vec3::UP,
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+        }
+    }
+
+    /// Replays the geometry pass's depth-tested G-buffer write for a list of
+    /// triangles and returns the winning normal per pixel.
+    fn rasterize_normals(triangles: &[[Projected; 3]], width: usize, height: usize) -> Vec<Vec3> {
+        let mut normals = vec![Vec3::ZERO; width * height];
+        let mut depth = vec![1.0f32; width * height];
+        for triangle in triangles {
+            raster_triangle(
+                width,
+                height,
+                0..height,
+                &triangle[0],
+                &triangle[1],
+                &triangle[2],
+                |frag| {
+                    let index = frag.y as usize * width + frag.x as usize;
+                    // Same test as `render_geometry`: first fragment wins ties.
+                    if frag.depth >= depth[index] {
+                        return;
+                    }
+                    depth[index] = frag.depth;
+                    normals[index] = frag.normal;
+                },
+            );
+        }
+        normals
+    }
+
+    #[test]
+    fn shared_edge_pixels_are_owned_by_exactly_one_triangle() {
+        let (width, height) = (8usize, 8usize);
+        let up = Vec3::UP;
+        let right = Vec3::RIGHT;
+
+        // Square (0,0)-(8,8) split along the main diagonal. In screen space
+        // (y down, positive area after normalisation) the top-right triangle's
+        // diagonal edge runs (8,8)->(0,0): dy < 0, a left edge, which OpenGL
+        // owns. The bottom-left triangle's diagonal edge runs (0,0)->(8,8):
+        // neither top nor left, so it must reject the shared pixels.
+        let top_right = [projected(0.0, 0.0, up), projected(8.0, 0.0, up), projected(8.0, 8.0, up)];
+        let bottom_left =
+            [projected(0.0, 0.0, right), projected(8.0, 8.0, right), projected(0.0, 8.0, right)];
+
+        for triangles in [[top_right, bottom_left], [bottom_left, top_right]] {
+            let normals = rasterize_normals(&triangles, width, height);
+            for i in 0..8 {
+                let normal = normals[i * width + i];
+                assert!(
+                    (normal - up).length() < 1.0e-3,
+                    "diagonal pixel ({i},{i}) must belong to the top-right (left-edge \
+                     owning) triangle, got {normal:?}"
+                );
+            }
+        }
+
+        // Per-triangle coverage is a partition of the square: no pixel is
+        // covered twice and none is missed.
+        let covered = |normals: &[Vec3], x: usize, y: usize| normals[y * width + x] != Vec3::ZERO;
+        let top_only = rasterize_normals(&[top_right], width, height);
+        let bottom_only = rasterize_normals(&[bottom_left], width, height);
+        for y in 0..height {
+            for x in 0..width {
+                assert!(
+                    covered(&top_only, x, y) ^ covered(&bottom_only, x, y),
+                    "pixel ({x},{y}) must be covered by exactly one triangle"
+                );
+            }
+        }
+
+        // Horizontal shared edge at y = 4.5: the below triangle's edge runs
+        // (0,4.5)->(8,4.5), dx > 0 with dy == 0, i.e. a top edge, so it owns
+        // the row; the above triangle's edge runs the other way (not owned).
+        let above = [projected(0.0, 0.0, up), projected(8.0, 4.5, up), projected(0.0, 4.5, up)];
+        let below = [projected(0.0, 4.5, right), projected(8.0, 4.5, right), projected(0.0, 8.0, right)];
+        for triangles in [[above, below], [below, above]] {
+            let normals = rasterize_normals(&triangles, width, height);
+            for x in 0..8 {
+                let normal = normals[4 * width + x];
+                assert!(
+                    (normal - right).length() < 1.0e-3,
+                    "pixel ({x},4) on the shared horizontal edge must belong to the below \
+                     (top-edge owning) triangle, got {normal:?}"
+                );
+            }
+        }
     }
 }
