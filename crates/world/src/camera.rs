@@ -232,11 +232,16 @@ impl OrbitCameraRig {
         }
 
         if containing_exit.is_finite() {
-            // A later box may still contain the first escape point; walk the
-            // exit forward until the point is clear of every collider.
-            for _ in 0..colliders.len() {
-                let probe = pivot + dir_norm * containing_exit;
-                let mut grew = false;
+            // The exit face of the padded box already clears the real geometry
+            // by `collision_radius`; the epsilon keeps it strictly outside.
+            // Both the epsilon and `max(min_distance)` move the point further
+            // along the ray, possibly into a collider that starts after the
+            // first escape, so the *adjusted* point is what gets rechecked:
+            // walk it forward until it is clear of every box.
+            let mut resolved = (containing_exit + 1e-4).max(min_distance);
+            for _ in 0..=colliders.len() {
+                let probe = pivot + dir_norm * resolved;
+                let mut pushed = resolved;
                 for aabb in colliders {
                     if !finite_vec(aabb.min) || !finite_vec(aabb.max) {
                         continue;
@@ -247,20 +252,18 @@ impl OrbitCameraRig {
                         if let Some((_, t_exit)) =
                             intersect_ray_box_range(pivot, dir_norm, expanded_min, expanded_max)
                         {
-                            if t_exit > containing_exit {
-                                containing_exit = t_exit;
-                                grew = true;
+                            if t_exit.is_finite() {
+                                pushed = pushed.max(t_exit + 1e-4);
                             }
                         }
                     }
                 }
-                if !grew {
+                if pushed <= resolved {
                     break;
                 }
+                resolved = pushed;
             }
-            // The exit face of the padded box already clears the real geometry
-            // by `collision_radius`; the epsilon keeps it strictly outside.
-            return ((containing_exit + 1e-4).max(min_distance), true);
+            return (resolved, true);
         }
 
         (nearest_hit.clamp(min_distance, target_distance), false)
@@ -506,6 +509,59 @@ mod tests {
             !point_inside_aabb(cam.current_position, collider.min, collider.max),
             "camera {:?} must be outside {collider:?}",
             cam.current_position
+        );
+    }
+
+    #[test]
+    fn escape_distance_is_rechecked_after_min_distance_push() {
+        let mut cam = OrbitCameraRig::new();
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.target_distance = 20.0;
+        cam.min_distance = 10.5;
+
+        // The pivot starts inside `near` (padded exit z = 2.0). `min_distance`
+        // pushes the resolved point past it into `far` (padded z = 9.75..11.25),
+        // which the old code returned without rechecking.
+        let near = AABB::new(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.75));
+        let far = AABB::new(Vec3::new(-1.0, -1.0, 10.0), Vec3::new(1.0, 1.0, 11.0));
+
+        let pivot = Vec3::ZERO;
+        let d = cam.resolve_collision_distance(pivot, &[near, far]);
+        let resolved = cam.compute_ideal_position(pivot, d);
+        assert!(d > 11.25, "distance = {d}");
+        assert!(
+            !point_inside_aabb(resolved, far.min, far.max),
+            "resolved {resolved:?} must be outside {far:?}"
+        );
+        assert!(
+            !point_inside_aabb(resolved, near.min, near.max),
+            "resolved {resolved:?} must be outside {near:?}"
+        );
+    }
+
+    #[test]
+    fn escape_epsilon_cannot_park_inside_a_touching_collider() {
+        let mut cam = OrbitCameraRig::new();
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.target_distance = 10.0;
+        cam.min_distance = 0.0;
+
+        // `near`'s padded exit is exactly z = 2.0 and `far` starts at
+        // z = 2.00005, so the +1e-4 epsilon (2.0001) lands inside `far`.
+        let near = AABB::new(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.75));
+        let far = AABB::new(Vec3::new(-1.0, -1.0, 2.25005), Vec3::new(1.0, 1.0, 3.0));
+
+        let d = cam.resolve_collision_distance(Vec3::ZERO, &[near, far]);
+        let resolved = cam.compute_ideal_position(Vec3::ZERO, d);
+        assert!(
+            !point_inside_aabb(resolved, far.min, far.max),
+            "resolved {resolved:?} must be outside {far:?}"
         );
     }
 

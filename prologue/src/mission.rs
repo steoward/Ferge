@@ -856,7 +856,7 @@ impl Mission {
             // The latch depends on the stage, so the fail screen must settle
             // it too: skipping it would freeze the night chase's lights on.
             self.latch_headlights();
-            self.release_scripted_camera(camera);
+            self.release_scripted_camera(dt, camera);
             return;
         }
 
@@ -900,7 +900,7 @@ impl Mission {
         }
         // A stage transition may have ended the cinematic that owned the
         // camera: release it before the rest of the frame reads the view.
-        self.release_scripted_camera(camera);
+        self.release_scripted_camera(dt, camera);
 
         self.update_pickups(dt, camera);
 
@@ -1970,15 +1970,17 @@ impl Mission {
 
     /// Releases the cinematic rail and look-at once their beat is over.
     ///
-    /// The rail is dropped rather than faded because the stage that owned it
-    /// is gone: the next frame must show the gameplay camera, not a stale
-    /// pose from a cutscene the mission already left.
-    fn release_scripted_camera(&self, camera: &mut CameraRig) {
+    /// The rail fades back over its blend window instead of cutting: the
+    /// stage that owned the shot is gone, but the player must not see a
+    /// one-frame jump from the cinematic pose to the follow camera. The
+    /// gameplay camera keeps updating underneath, so the view cross-fades to
+    /// the live pose; the look-at weight eases out on its own once disabled.
+    fn release_scripted_camera(&self, dt: f32, camera: &mut CameraRig) {
         if self.scripted_camera() {
             return;
         }
         if camera.rail.is_some() {
-            camera.stop_rail();
+            camera.release_rail(dt);
         }
         if camera.look_at.enabled {
             camera.clear_look_at();
@@ -3679,10 +3681,25 @@ mod tests {
             "the rail must own the view while it plays"
         );
 
-        // Leaving the stage releases it and hands the view back to gameplay.
+        // Leaving the stage releases it: the rail fades out over its blend
+        // window instead of cutting, while gameplay keeps running underneath.
         mission.stage_time = 8.05;
         mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
         assert_eq!(mission.stage, Stage::FollowTrevor);
+        let rail = camera
+            .rail
+            .as_ref()
+            .expect("the rail must fade, not cut, on release");
+        assert!(
+            rail.weight > 0.0 && rail.weight < 1.0,
+            "fading weight {}",
+            rail.weight
+        );
+
+        // After the blend window the rail is gone and gameplay owns the view.
+        for _ in 0..60 {
+            mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        }
         assert!(camera.rail.is_none(), "the rail must not leak past its stage");
         let view = camera.view();
         assert!((view.pos - camera.pos).length() < 1e-5);
@@ -3721,9 +3738,17 @@ mod tests {
         let rail = camera.rail.as_ref().expect("the finale must play its rail");
         assert_eq!(rail.path_name, "train_finale");
 
-        // The end screen releases it, so nothing survives the finale.
+        // The end screen releases it with a fade, so nothing survives the
+        // finale once the blend window has elapsed.
         mission.stage = Stage::Passed;
         mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        assert!(
+            camera.rail.as_ref().is_some_and(|rail| rail.weight > 0.0),
+            "the release must start a fade, not a cut"
+        );
+        for _ in 0..60 {
+            mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        }
         assert!(camera.rail.is_none());
     }
 
@@ -3765,11 +3790,19 @@ mod tests {
         assert_eq!(rail.path_name, "police_arrival");
         assert!(camera.look_at.enabled, "the cruisers must be tracked");
 
-        // The shootout takes over: both cinematic layers are released.
+        // The shootout takes over: the rail fades out and the look-at is
+        // released immediately.
         mission.stage_time = 5.05;
         mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
         assert_eq!(mission.stage, Stage::StreetShootout);
-        assert!(camera.rail.is_none());
+        assert!(
+            camera.rail.as_ref().is_some_and(|rail| rail.weight > 0.0),
+            "the release must start a fade, not a cut"
+        );
         assert!(!camera.look_at.enabled);
+        for _ in 0..60 {
+            mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        }
+        assert!(camera.rail.is_none(), "the rail must finish fading");
     }
 }

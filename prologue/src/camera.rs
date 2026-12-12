@@ -397,6 +397,10 @@ pub struct CameraRail {
     pub sample_fov: f32,
     /// `false` once playback finished or was cancelled.
     pub active: bool,
+    /// Release fade state: `(weight when the release started, seconds
+    /// elapsed)`. `None` while the rail plays normally; `Some` once
+    /// [`CameraRig::release_rail`] started fading it back to gameplay.
+    pub release: Option<(f32, f32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +615,7 @@ impl CameraRig {
             sample_look: Vec3::ZERO,
             sample_fov: 62.0,
             active: true,
+            release: None,
         });
     }
 
@@ -623,6 +628,47 @@ impl CameraRig {
     /// [`CameraRig::reset_effects`] to also clear look-at and shake.
     pub fn stop_rail(&mut self) {
         self.rail = None;
+    }
+
+    /// Fades an active rail back to the gameplay camera instead of cutting it.
+    ///
+    /// The weight eases from its current value to zero over the rail's
+    /// [`CameraRail::blend_out`] window (falling back to
+    /// [`RAIL_BLEND_SECONDS`] when it is zero or non-finite), and the rail is
+    /// dropped once the window elapses. Call it every frame with the frame
+    /// delta while the gameplay camera keeps updating underneath:
+    /// [`CameraRig::view`] then cross-fades from the last rail pose to the live
+    /// pose. Returns `true` while a rail is still fading, `false` once it is
+    /// gone (or when there is no rail). A zero blend window is an intentional
+    /// cut, matching [`CameraRig::stop_rail`].
+    pub fn release_rail(&mut self, dt: f32) -> bool {
+        let dt = sanitize_dt(dt);
+        let Some(rail) = self.rail.as_mut() else {
+            return false;
+        };
+        let blend = if rail.blend_out.is_finite() {
+            rail.blend_out.max(0.0)
+        } else {
+            RAIL_BLEND_SECONDS
+        };
+        let (from, elapsed) = match rail.release {
+            Some(state) => state,
+            None => (rail.weight, 0.0),
+        };
+        // `release` and `weight` are public: a poked non-finite value must not
+        // keep the rail alive forever with a NaN weight.
+        let from = if from.is_finite() { from.clamp(0.0, 1.0) } else { 0.0 };
+        let elapsed = if elapsed.is_finite() { elapsed.max(0.0) } else { 0.0 };
+        let elapsed = elapsed + dt;
+        if blend <= 1e-4 || elapsed >= blend || from <= 0.0 {
+            rail.weight = 0.0;
+            rail.active = false;
+            self.rail = None;
+            return false;
+        }
+        rail.weight = from * (1.0 - smoothstep(elapsed / blend));
+        rail.release = Some((from, elapsed));
+        true
     }
 
     /// Advances rail playback by `dt` against `path`, sampling the pose that
@@ -644,6 +690,8 @@ impl CameraRig {
         if !rail.active {
             return false;
         }
+        // Advancing the timeline again cancels a release fade in progress.
+        rail.release = None;
         // A rail is bound to the path it was started for; a swapped path would
         // silently reinterpret the timeline.
         if !rail.path_name.is_empty() && !path.name.is_empty() && rail.path_name != path.name {
@@ -1600,6 +1648,57 @@ mod tests {
         let mut c = camera();
         rail_without_blend(&mut c, Ease::Linear, false);
         c.stop_rail();
+        assert!(c.rail.is_none());
+    }
+
+    #[test]
+    fn release_rail_fades_over_the_blend_window() {
+        let p = two_key_path();
+        let mut c = camera();
+        c.play_rail("test", 1.0, false, Ease::Linear);
+        // Mid-rail: blend-in and blend-out are both partial, weight > 0.9.
+        c.update_rail(0.5, &p);
+        let playing = c.rail.as_ref().unwrap().weight;
+        assert!(playing > 0.9, "playing weight {playing}");
+
+        let rig_pose = (c.pos, c.look);
+        assert!(c.release_rail(0.1), "the fade must keep the rail alive");
+        let fading = c.rail.as_ref().unwrap().weight;
+        assert!(
+            fading > 0.0 && fading < playing,
+            "fading weight {fading} from {playing}"
+        );
+        // The gameplay pose is untouched and still blends under the rail.
+        assert_eq!((c.pos, c.look), rig_pose);
+        assert!(
+            (c.view().pos - c.pos).length() > 1e-3,
+            "the fading rail still contributes to the view"
+        );
+
+        // Past the blend window the rail is dropped and gameplay owns the view.
+        for _ in 0..10 {
+            c.release_rail(0.1);
+        }
+        assert!(c.rail.is_none(), "the rail must be released");
+        assert!((c.view().pos - c.pos).length() < 1e-5);
+        assert!((c.view().look - c.look).length() < 1e-5);
+
+        // A zero blend window is an intentional cut (mirrors stop_rail).
+        c.play_rail("test", 1.0, false, Ease::Linear);
+        c.update_rail(0.5, &p);
+        c.rail.as_mut().unwrap().blend_out = 0.0;
+        assert!(!c.release_rail(1.0 / 60.0));
+        assert!(c.rail.is_none());
+
+        // Poked non-finite release state is sanitized instead of sticking.
+        c.play_rail("test", 1.0, false, Ease::Linear);
+        c.update_rail(0.5, &p);
+        {
+            let rail = c.rail.as_mut().unwrap();
+            rail.weight = f32::NAN;
+            rail.release = Some((f32::NAN, f32::INFINITY));
+        }
+        assert!(!c.release_rail(1.0 / 60.0));
         assert!(c.rail.is_none());
     }
 
