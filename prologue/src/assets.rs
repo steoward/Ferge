@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ow_asset::async_streamer::{AsyncStreamer, ReadPriority, ReadRequest};
 use ow_asset::gta::GtaVehicleModel;
@@ -1277,19 +1276,22 @@ fn read_many_with_workers(
 
     let mut received = 0usize;
     while received < outstanding {
-        for completed in streamer.poll() {
-            let Some(queue) = indices.get_mut(&(completed.id, completed.path)) else {
-                continue;
-            };
-            let Some(index) = queue.pop_front() else {
-                continue;
-            };
-            slots[index] = Some(completed.result);
-            received += 1;
-        }
-        if received < outstanding {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Park on the streamer's completion condvar instead of sleep-polling:
+        // `wait` blocks until the next read finishes (or the stream is shut
+        // down and drained), so there is no fixed sleep and no busy retry.
+        let Some(completed) = streamer.wait() else {
+            // Only reachable after shutdown; the unmet slots become errors in
+            // the mapping below instead of hanging forever.
+            break;
+        };
+        let Some(queue) = indices.get_mut(&(completed.id, completed.path)) else {
+            continue;
+        };
+        let Some(index) = queue.pop_front() else {
+            continue;
+        };
+        slots[index] = Some(completed.result);
+        received += 1;
     }
 
     streamer.shutdown();
@@ -2197,6 +2199,42 @@ mod tests {
         assert_eq!(results[0].2.as_deref().unwrap(), data.as_slice());
         assert_eq!(results[1].1, missing);
         assert!(results[1].2.is_err());
+    }
+
+    /// Regression for the blocking drain in [`read_many_with_workers`]: a
+    /// single worker delivers a long burst of completions while the consumer is
+    /// parked on the streamer's completion condvar, and every result still lands
+    /// in its submission slot with the exact bytes.
+    #[test]
+    fn read_many_blocks_on_completions_for_a_single_worker_burst() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+
+        let count = 48u64;
+        let mut reads = Vec::new();
+        let mut expected = Vec::new();
+        for id in 0..count {
+            let path = dir.path().join(format!("burst-{id}.bin"));
+            let data: Vec<u8> = (0..(id as usize * 13 + 1))
+                .map(|offset| (id as usize + offset) as u8)
+                .collect();
+            std::fs::write(&path, &data).unwrap();
+            // Highest priority first, so finish order is the reverse of
+            // submission order and slot matching cannot rely on it.
+            reads.push((id, path, id as f32));
+            expected.push(data);
+        }
+
+        let results = read_many_with_workers(&reads, 1);
+        assert_eq!(results.len(), expected.len());
+        for (id, ((result_id, result_path, result), data)) in
+            results.iter().zip(&expected).enumerate()
+        {
+            assert_eq!(*result_id, id as u64, "results must follow submission order");
+            assert_eq!(result_path, &reads[id].1);
+            assert_eq!(result.as_deref().unwrap(), data.as_slice(), "bytes for id {id}");
+        }
     }
 
     /// Minimal GLB container: a JSON chunk and a BIN chunk, both padded to a

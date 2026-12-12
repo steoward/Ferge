@@ -319,18 +319,58 @@ impl Cloth {
         } else {
             0.0
         };
+        // Expand every finite collider once instead of once per particle, and
+        // keep the union of the expanded bounds as a broadphase bound. A
+        // particle outside that union cannot be inside any collider, so its
+        // whole collider scan is skipped. Non-finite colliders are dropped
+        // here; they were skipped per particle before and never moved
+        // anything. Surviving colliders keep their original order, so the
+        // correction sequence is exactly the same as the unoptimized loop.
+        let mut expanded: Vec<(Vec3, Vec3)> = Vec::with_capacity(self.colliders.len());
+        let mut union_min = Vec3::splat(f32::INFINITY);
+        let mut union_max = Vec3::splat(f32::NEG_INFINITY);
+        for collider in &self.colliders {
+            // Non-finite bounds cannot be resolved: skip the collider rather
+            // than ejecting particles to infinity.
+            if !vec3_is_finite(collider.min) || !vec3_is_finite(collider.max) {
+                continue;
+            }
+            let min = collider.min - Vec3::splat(radius);
+            let max = collider.max + Vec3::splat(radius);
+            union_min = Vec3::new(
+                union_min.x.min(min.x),
+                union_min.y.min(min.y),
+                union_min.z.min(min.z),
+            );
+            union_max = Vec3::new(
+                union_max.x.max(max.x),
+                union_max.y.max(max.y),
+                union_max.z.max(max.z),
+            );
+            expanded.push((min, max));
+        }
+        if expanded.is_empty() {
+            return;
+        }
         for p in &mut self.particles {
             if p.pinned {
                 continue;
             }
-            for collider in &self.colliders {
-                // Non-finite bounds cannot be resolved: skip the collider
-                // rather than ejecting particles to infinity.
-                if !vec3_is_finite(collider.min) || !vec3_is_finite(collider.max) {
-                    continue;
-                }
-                let min = collider.min - Vec3::splat(radius);
-                let max = collider.max + Vec3::splat(radius);
+            // Broadphase: one union-AABB test rejects every collider at once.
+            // NaN positions fail every comparison, so they still fall through
+            // to the exact per-collider test (which never moves them), exactly
+            // like the unoptimized loop.
+            let position = p.position;
+            if position.x < union_min.x
+                || position.x > union_max.x
+                || position.y < union_min.y
+                || position.y > union_max.y
+                || position.z < union_min.z
+                || position.z > union_max.z
+            {
+                continue;
+            }
+            for &(min, max) in &expanded {
                 let inside = p.position.x >= min.x
                     && p.position.x <= max.x
                     && p.position.y >= min.y
@@ -813,6 +853,104 @@ mod tests {
         }
         for p in c.positions() {
             assert!(finite(p), "poisoned by an infinite radius: {p:?}");
+        }
+    }
+
+    /// The pre-broadphase collision loop, kept verbatim in the test so the
+    /// optimized path can be compared bit for bit against it.
+    fn brute_force_collide(c: &mut Cloth) {
+        let radius = if c.config.collision_radius.is_finite() {
+            c.config.collision_radius.max(0.0)
+        } else {
+            0.0
+        };
+        for p in &mut c.particles {
+            if p.pinned {
+                continue;
+            }
+            for collider in &c.colliders {
+                if !vec3_is_finite(collider.min) || !vec3_is_finite(collider.max) {
+                    continue;
+                }
+                let min = collider.min - Vec3::splat(radius);
+                let max = collider.max + Vec3::splat(radius);
+                let inside = p.position.x >= min.x
+                    && p.position.x <= max.x
+                    && p.position.y >= min.y
+                    && p.position.y <= max.y
+                    && p.position.z >= min.z
+                    && p.position.z <= max.z;
+                if !inside {
+                    continue;
+                }
+                let candidates = [
+                    (p.position.x - min.x, Vec3::new(-(p.position.x - min.x), 0.0, 0.0)),
+                    (max.x - p.position.x, Vec3::new(max.x - p.position.x, 0.0, 0.0)),
+                    (p.position.y - min.y, Vec3::new(0.0, -(p.position.y - min.y), 0.0)),
+                    (max.y - p.position.y, Vec3::new(0.0, max.y - p.position.y, 0.0)),
+                    (p.position.z - min.z, Vec3::new(0.0, 0.0, -(p.position.z - min.z))),
+                    (max.z - p.position.z, Vec3::new(0.0, 0.0, max.z - p.position.z)),
+                ];
+                let (_, correction) = candidates
+                    .into_iter()
+                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap();
+                if !vec3_is_finite(correction) {
+                    continue;
+                }
+                p.position += correction;
+                let normal = correction.normalize();
+                if normal.length_squared() > 0.0 {
+                    let velocity = p.position - p.previous;
+                    let into_surface = velocity.dot(&normal);
+                    if into_surface < 0.0 {
+                        p.previous += normal * into_surface;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broadphase_preserves_the_exact_collision_result() {
+        // Overlapping colliders around and through the sheet, a collider
+        // behind it, a far one and a non-finite one: every branch of the
+        // collider loop is exercised while the broadphase can prune some.
+        let mut c = cloth();
+        c.add_collider(AABB::new(Vec3::new(-2.0, -1.0, -0.2), Vec3::new(2.0, 0.5, 0.2)));
+        c.add_collider(AABB::new(Vec3::new(-0.5, 0.5, -0.5), Vec3::new(0.5, 1.5, 0.5)));
+        c.add_collider(AABB::new(Vec3::new(-3.0, -4.0, 0.1), Vec3::new(3.0, -2.0, 0.4)));
+        c.add_collider(AABB::new(Vec3::splat(500.0), Vec3::splat(501.0)));
+        c.add_collider(AABB::new(
+            Vec3::splat(f32::NEG_INFINITY),
+            Vec3::splat(f32::INFINITY),
+        ));
+
+        for _ in 0..30 {
+            c.update(1.0 / 60.0);
+            let mut reference = c.clone();
+            c.collide();
+            brute_force_collide(&mut reference);
+            for (optimized, expected) in c.particles.iter().zip(&reference.particles) {
+                assert_eq!(optimized.position, expected.position);
+                assert_eq!(optimized.previous, expected.previous);
+            }
+        }
+    }
+
+    #[test]
+    fn far_away_collider_is_rejected_by_the_broadphase() {
+        // A collider far outside the sheet must not change a single bit of the
+        // simulation: its particles never enter the expanded union AABB.
+        let mut reference = cloth();
+        let mut with_far = cloth();
+        with_far.add_collider(AABB::new(Vec3::splat(1000.0), Vec3::splat(1001.0)));
+        for _ in 0..120 {
+            reference.update(1.0 / 60.0);
+            with_far.update(1.0 / 60.0);
+            for (a, b) in reference.positions().zip(with_far.positions()) {
+                assert_eq!(a, b);
+            }
         }
     }
 

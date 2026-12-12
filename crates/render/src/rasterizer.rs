@@ -196,19 +196,24 @@ impl FrameBuffer {
         writer.write_all(&0u32.to_le_bytes())?; // biClrUsed
         writer.write_all(&0u32.to_le_bytes())?; // biClrImportant
 
-        // Pixel data: bottom-to-top rows, B, G, R order
-        let padding = [0u8; 3];
+        // Pixel data: bottom-to-top rows, B, G, R order. Rows are packed into
+        // one buffer and written once instead of issuing three-byte writes per
+        // pixel through the writer.
+        let mut pixels = Vec::with_capacity(image_size as usize);
         for y in (0..height).rev() {
             let row_start = y * width;
             for x in 0..width {
                 let pixel = self.color_buffer[row_start + x];
                 let (r, g, b, _a) = u32_to_rgba(pixel);
-                writer.write_all(&[b, g, r])?;
+                pixels.push(b);
+                pixels.push(g);
+                pixels.push(r);
             }
             if padding_bytes > 0 {
-                writer.write_all(&padding[..padding_bytes])?;
+                pixels.resize(pixels.len() + padding_bytes, 0);
             }
         }
+        writer.write_all(&pixels)?;
         writer.flush()?;
         Ok(())
     }
@@ -2175,6 +2180,67 @@ mod tests {
 
         // Clean up
         let _ = std::fs::remove_file(ppm_path);
+        let _ = std::fs::remove_file(bmp_path);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    /// The row-buffered BMP writer must produce exactly the bytes of the old
+    /// per-pixel encoding: same header, bottom-up B,G,R rows, same padding.
+    #[test]
+    fn bmp_export_is_byte_identical_to_the_per_pixel_encoding() {
+        let dir = std::env::temp_dir().join("ow_test_rasterizer_bmp_bytes");
+        let bmp_path = dir.join("reference.bmp");
+
+        // Width 5: 15 pixel bytes per row, padded to 16, so the row tail is
+        // exercised; height 3 keeps top and bottom rows distinct.
+        let mut fb = FrameBuffer::new(5, 3);
+        for (i, pixel) in fb.color_buffer.iter_mut().enumerate() {
+            let i = i as u32;
+            *pixel = rgba_to_u32(
+                (i * 7 % 256) as u8,
+                (i * 13 % 256) as u8,
+                (i * 29 % 256) as u8,
+                255,
+            );
+        }
+
+        fb.save_bmp(&bmp_path).expect("Failed to save BMP");
+        let produced = std::fs::read(&bmp_path).unwrap();
+
+        let width = fb.width as usize;
+        let height = fb.height as usize;
+        let row_stride = (width * 3 + 3) & !3;
+        let padding = row_stride - width * 3;
+        let image_size = (row_stride * height) as u32;
+
+        // Independent reference encoder: the exact old per-pixel layout.
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"BM");
+        expected.extend_from_slice(&(54 + image_size).to_le_bytes());
+        expected.extend_from_slice(&0u16.to_le_bytes());
+        expected.extend_from_slice(&0u16.to_le_bytes());
+        expected.extend_from_slice(&54u32.to_le_bytes());
+        expected.extend_from_slice(&40u32.to_le_bytes());
+        expected.extend_from_slice(&(fb.width as i32).to_le_bytes());
+        expected.extend_from_slice(&(fb.height as i32).to_le_bytes());
+        expected.extend_from_slice(&1u16.to_le_bytes());
+        expected.extend_from_slice(&24u16.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&image_size.to_le_bytes());
+        expected.extend_from_slice(&2835i32.to_le_bytes());
+        expected.extend_from_slice(&2835i32.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        for y in (0..height).rev() {
+            for x in 0..width {
+                let (r, g, b, _a) = u32_to_rgba(fb.color_buffer[y * width + x]);
+                expected.extend_from_slice(&[b, g, r]);
+            }
+            expected.extend(std::iter::repeat_n(0u8, padding));
+        }
+
+        assert_eq!(produced, expected);
+
         let _ = std::fs::remove_file(bmp_path);
         let _ = std::fs::remove_dir(dir);
     }
