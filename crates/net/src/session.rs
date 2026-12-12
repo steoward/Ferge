@@ -16,13 +16,15 @@
 //!   SEALED { DATA | PING | PONG | CLOSE } <-> SEALED { ... }
 //! ```
 //!
-//! Protocol version 2 binds the whole transcript (version, both suite ids,
-//! both roles, both ephemeral public keys, both independent nonces and the
-//! server identity key) into `T2`. The session id and the HKDF salt are derived
-//! from `T2`; the client re-derives and re-verifies both instead of trusting
-//! the WELCOME header. CONFIRM bodies are role-labelled transcript digests, so
-//! they also prove agreement on the transcript, not merely key possession.
-//! Version 1 is unauthenticated and is never accepted by a version-2 endpoint.
+//! Protocol version 3 (current) binds the whole transcript (version, both
+//! suite ids, both roles, both ephemeral public keys, both independent nonces
+//! and the server identity key) into `T2`; version 2 is the documented legacy
+//! wire protocol and binds its own version the same way. The session id and
+//! the HKDF salt are derived from `T2`; the client re-derives and re-verifies
+//! both instead of trusting the WELCOME header. CONFIRM bodies are
+//! role-labelled transcript digests, so they also prove agreement on the
+//! transcript, not merely key possession. Version 1 is unauthenticated and is
+//! never accepted.
 //!
 //! Every sealed frame carries the session id and a per-direction sequence
 //! number. The nonce is derived from (sender role, sequence) and the header is
@@ -45,9 +47,11 @@
 //! number. The server compares it in constant time against the current and
 //! previous bucket and only then generates its own key pair, so a forged or
 //! expired cookie never costs an X25519 operation. The cookie is an optional
-//! suffix of the version-2 HELLO: a peer that never receives a challenge keeps
-//! sending the original encoding, and the mode is off by default because
-//! [`PROTOCOL_VERSION`] is owned by the auth module.
+//! suffix of the HELLO encoding: a peer that never receives a challenge keeps
+//! sending the original encoding. Version 3 is the cookie protocol: while an
+//! endpoint enforces HELLO cookies, a version-3 HELLO must complete the
+//! challenge before any key pair exists. Version 2 is the documented legacy
+//! exception and is never challenged, so pre-cookie peers keep working.
 //!
 //! Production callers should build sessions through the secure constructors
 //! in [`crate::secure`], which plug in the vetted RustCrypto primitives from
@@ -61,6 +65,7 @@ use crate::auth::{
     confirm_body, derive_session_id, session_key_info, transcript_key, transcript_t0,
     transcript_t1, transcript_t2, welcome_signature_message, ConfirmRole, HandshakeError,
     TrustPolicy, AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305,
+    LEGACY_PROTOCOL_VERSION,
 };
 use crate::crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 use crate::serialize::{Reader, Writer};
@@ -234,6 +239,10 @@ impl ReplayWindow {
 /// One endpoint of an encrypted session.
 pub struct Session<A: Aead, K: KeyExchange> {
     role: SessionRole,
+    /// Wire protocol version this endpoint speaks: 3 by default, 2 only when a
+    /// test drives the documented legacy path. A server adopts the version of
+    /// the HELLO it accepts.
+    version: u16,
     config: SessionConfig,
     aead: A,
     key_exchange: K,
@@ -321,8 +330,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     }
 
     /// Turns on the stateless HELLO cookie challenge for this server: a
-    /// cookie-less HELLO is answered with a challenge instead of a WELCOME,
-    /// and no server key pair is generated until the echoed cookie verifies.
+    /// cookie-less version-3 HELLO is answered with a challenge instead of a
+    /// WELCOME, and no server key pair is generated until the echoed cookie
+    /// verifies. Version 2 is the documented legacy path and is never
+    /// challenged.
     ///
     /// The cookie secret is drawn from [`KeyExchange::handshake_nonce`] on the
     /// first challenge; a [`SessionTable`] shares one secret across the
@@ -335,6 +346,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     fn new(role: SessionRole, config: SessionConfig, aead: A, key_exchange: K) -> Self {
         Self {
             role,
+            version: PROTOCOL_VERSION,
             config,
             aead,
             key_exchange,
@@ -448,7 +460,11 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 return out;
             };
             self.t1 = transcript_t1(
-                &transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305),
+                &transcript_t0(
+                    self.version,
+                    AUTH_SUITE_ED25519_PINNED,
+                    CIPHER_SUITE_CHACHA20POLY1305,
+                ),
                 &local_key,
                 &self.local_nonce,
             );
@@ -464,7 +480,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     fn build_hello(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.write_u8(KIND_HELLO);
-        w.write_u16(PROTOCOL_VERSION);
+        w.write_u16(self.version);
         w.write_u8(AUTH_SUITE_ED25519_PINNED);
         w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
         w.write_raw(&self.local_nonce);
@@ -494,7 +510,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let cookie = hello_cookie(&secret, nonce, public, bucket)?;
         let mut w = Writer::new();
         w.write_u8(KIND_HELLO_CHALLENGE);
-        w.write_u16(PROTOCOL_VERSION);
+        w.write_u16(self.version);
         w.write_raw(&cookie);
         Some(w.into_inner())
     }
@@ -520,7 +536,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         let signature = identity.sign(&welcome_signature_message(&self.transcript))?;
         let mut w = Writer::new();
         w.write_u8(KIND_WELCOME);
-        w.write_u16(PROTOCOL_VERSION);
+        w.write_u16(self.version);
         w.write_u8(AUTH_SUITE_ED25519_PINNED);
         w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
         w.write_u32(self.session_id);
@@ -656,15 +672,16 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     return out;
                 }
                 // Version first: a foreign-version HELLO may not parse under
-                // the v2 layout, but it must still be reported as unsupported
-                // rather than silently dropped.
+                // the current layout, but it must still be reported as
+                // unsupported rather than silently dropped. Version 3 is
+                // current; version 2 is the documented legacy path.
                 let Some(version) = message
                     .get(1..3)
                     .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
                 else {
                     return out;
                 };
-                if version != PROTOCOL_VERSION {
+                if version != PROTOCOL_VERSION && version != LEGACY_PROTOCOL_VERSION {
                     return self.fail(HandshakeError::UnsupportedVersion, false);
                 }
                 let Some(hello) = parse_hello(message) else {
@@ -691,17 +708,23 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     // fixed-width transcript can only bind exactly 32 bytes.
                     return self.fail(HandshakeError::InvalidPeerPublicKey, false);
                 };
-                if self.hello_cookie {
+                self.version = version;
+                // Version 3 is the cookie protocol: while the endpoint
+                // enforces cookies, a v3 HELLO must complete the stateless
+                // challenge before any key pair exists. Version 2 predates the
+                // exchange and stays accepted without a cookie.
+                let cookie_required = self.hello_cookie && version != LEGACY_PROTOCOL_VERSION;
+                if cookie_required {
                     match hello.cookie {
                         None => {
                             // No cookie yet: answer with a stateless challenge
                             // and generate nothing. No handshake state is kept.
                             if !self.ensure_cookie_secret() {
-                                return self.fail(HandshakeError::CryptoFailure, false);
+                                return self.fail(HandshakeError::CookieInvalid, false);
                             }
                             let Some(challenge) = self.build_hello_challenge(&nonce, public, now)
                             else {
-                                return self.fail(HandshakeError::CryptoFailure, false);
+                                return self.fail(HandshakeError::CookieInvalid, false);
                             };
                             out.push(SessionOutput::Send(challenge));
                             return out;
@@ -717,7 +740,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                                 &cookie,
                                 now,
                             ) {
-                                return self.fail(HandshakeError::TranscriptMismatch, false);
+                                return self.fail(HandshakeError::CookieInvalid, false);
                             }
                         }
                     }
@@ -747,7 +770,11 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     return self.fail(HandshakeError::InvalidPeerPublicKey, false);
                 };
                 self.t1 = transcript_t1(
-                    &transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305),
+                    &transcript_t0(
+                        self.version,
+                        AUTH_SUITE_ED25519_PINNED,
+                        CIPHER_SUITE_CHACHA20POLY1305,
+                    ),
                     &peer_key,
                     &self.remote_nonce,
                 );
@@ -788,7 +815,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 let Ok(version) = reader.read_u16() else {
                     return out;
                 };
-                if version != PROTOCOL_VERSION {
+                if version != self.version {
                     return self.fail(HandshakeError::UnsupportedVersion, true);
                 }
                 let Ok(cookie) = reader.read_raw(HELLO_COOKIE_LEN) else {
@@ -812,7 +839,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 let Ok(version) = reader.read_u16() else {
                     return out;
                 };
-                if version != PROTOCOL_VERSION {
+                if version != self.version {
                     return self.fail(HandshakeError::UnsupportedVersion, true);
                 }
                 let (Ok(auth_suite), Ok(cipher_suite)) = (reader.read_u8(), reader.read_u8()) else {
@@ -1245,15 +1272,16 @@ impl<A: Aead, K: KeyExchange> Drop for Session<A, K> {
 /// structurally valid HELLO.
 ///
 /// [`Self::with_hello_cookie`] additionally turns on the stateless HELLO
-/// cookie: a cookie-less HELLO is answered with a challenge (a PRF over the
-/// client nonce and ephemeral key under a rotating server secret) and no key
-/// pair is generated; the client retries the same HELLO with the cookie, which
-/// is verified in constant time for the current or previous time bucket before
-/// any key exchange work. It is off by default because the cookie is an
-/// optional suffix of the version-2 HELLO: a peer that never receives a
-/// challenge keeps the original encoding, and the token bucket stays the
-/// compatible bound. A challenge is returned as `(0, Send(..))` because no
-/// session exists for it.
+/// cookie: a cookie-less version-3 HELLO is answered with a challenge (a PRF
+/// over the client nonce and ephemeral key under a rotating server secret) and
+/// no key pair is generated; the client retries the same HELLO with the
+/// cookie, which is verified in constant time for the current or previous time
+/// bucket before any key exchange work. Version 2 is the documented legacy
+/// path: its HELLOs predate the cookie and are accepted without one even when
+/// cookies are enforced. The mode is off by default because the token bucket
+/// remains the compatible bound for deployments that do not require a cookie.
+/// A challenge is returned as `(0, Send(..))` because no session exists for
+/// it.
 pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     config: SessionConfig,
     aead: A,
@@ -1390,13 +1418,14 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
         self
     }
 
-    /// Requires every new HELLO to echo a stateless cookie before any key
-    /// exchange work.
+    /// Requires every new version-3 HELLO to echo a stateless cookie before
+    /// any key exchange work.
     ///
     /// A cookie-less HELLO is answered with a challenge (tagged session id 0)
     /// instead of a WELCOME, and the client retries the same HELLO with the
-    /// cookie. Off by default: the version-2 HELLO encoding is unchanged, so
-    /// peers that never received a challenge keep working and the token bucket
+    /// cookie. Version-2 HELLOs are the documented legacy exception: they
+    /// predate the cookie and are never challenged. Off by default, so peers
+    /// that never received a challenge keep working and the token bucket
     /// remains the compatible bound.
     pub fn with_hello_cookie(mut self) -> Self {
         self.hello_cookie = true;
@@ -1556,12 +1585,17 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
                 }
                 return out;
             }
-            if self.hello_cookie && self.cookie_secret == [0; 32] {
+            // `hello_is_admissible` guarantees a version field is present.
+            // Version 3 is the cookie protocol; version 2 is legacy and is
+            // never challenged, even when cookies are enforced.
+            let version = u16::from_le_bytes([message[1], message[2]]);
+            let cookie_required = self.hello_cookie && version != LEGACY_PROTOCOL_VERSION;
+            if cookie_required && self.cookie_secret == [0; 32] {
                 match fresh_cookie_secret(&mut self.key_exchange) {
                     Some(secret) => self.cookie_secret = secret,
                     None => {
                         if report_hello_failures {
-                            out.push((0, SessionOutput::Failed(HandshakeError::CryptoFailure)));
+                            out.push((0, SessionOutput::Failed(HandshakeError::CookieInvalid)));
                         }
                         return out;
                     }
@@ -1774,12 +1808,12 @@ fn parse_hello(message: &[u8]) -> Option<Hello<'_>> {
 
 /// Whether a HELLO may spend a token from a [`SessionTable`]'s budget.
 ///
-/// A structurally valid HELLO qualifies. A HELLO naming another protocol
-/// version cannot be parsed with the v2 layout, but it is bounded work (the
-/// session rejects it right after the version field) and is reported as a
-/// version mismatch, so it is admitted too. Anything else - a bare kind byte,
-/// a truncated body, trailing garbage - is dropped without touching the
-/// budget.
+/// A structurally valid HELLO qualifies. A HELLO naming an unsupported
+/// protocol version cannot be parsed with the current layout, but it is
+/// bounded work (the session rejects it right after the version field) and is
+/// reported as a version mismatch, so it is admitted too. A truncated HELLO of
+/// a *supported* version (3 current, 2 legacy) is not: it would only be
+/// dropped, so it must not touch the budget.
 fn hello_is_admissible(message: &[u8]) -> bool {
     if parse_hello(message).is_some() {
         return true;
@@ -1787,6 +1821,7 @@ fn hello_is_admissible(message: &[u8]) -> bool {
     message.len() >= 3
         && message[0] == KIND_HELLO
         && u16::from_le_bytes([message[1], message[2]]) != PROTOCOL_VERSION
+        && u16::from_le_bytes([message[1], message[2]]) != LEGACY_PROTOCOL_VERSION
 }
 
 /// Compares two byte strings without an early exit, so the running time does
@@ -4335,7 +4370,7 @@ mod tests {
         retry[last] ^= 0x01;
         let outputs = server.receive(&retry, 0.0);
         assert!(
-            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            outputs.contains(&SessionOutput::Failed(HandshakeError::CookieInvalid)),
             "{outputs:?}"
         );
         assert!(!outputs
@@ -4365,7 +4400,7 @@ mod tests {
         other_nonce[0] ^= 0xFF;
         let outputs = server.receive(&hello_with_cookie(&other_nonce, &public, &cookie), now);
         assert!(
-            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            outputs.contains(&SessionOutput::Failed(HandshakeError::CookieInvalid)),
             "a cookie must not transfer to another nonce: {outputs:?}"
         );
         assert!(!outputs
@@ -4376,7 +4411,7 @@ mod tests {
         other_public[0] ^= 0xFF;
         let outputs = server.receive(&hello_with_cookie(&nonce, &other_public, &cookie), now);
         assert!(
-            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            outputs.contains(&SessionOutput::Failed(HandshakeError::CookieInvalid)),
             "a cookie must not transfer to another key: {outputs:?}"
         );
         assert!(!outputs
@@ -4413,7 +4448,7 @@ mod tests {
         stale.cookie_secret = secret;
         let outputs = stale.receive(&retry, HELLO_COOKIE_PERIOD * 2.5);
         assert!(
-            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            outputs.contains(&SessionOutput::Failed(HandshakeError::CookieInvalid)),
             "{outputs:?}"
         );
         assert!(!outputs
@@ -4492,6 +4527,12 @@ mod tests {
             table.handle(&forged, 0.0).is_empty(),
             "a forged cookie must be dropped"
         );
+        assert!(
+            table
+                .handle_with_failures(&forged, 0.0)
+                .contains(&(0, SessionOutput::Failed(HandshakeError::CookieInvalid))),
+            "report mode must surface the typed cookie failure"
+        );
         assert!(table.is_empty());
 
         // The table still holds the secret: a fresh attempt completes.
@@ -4566,6 +4607,155 @@ mod tests {
         assert!(!constant_time_eq(b"ferge-cookie-123", b"ferge-cookie-124"));
         assert!(!constant_time_eq(b"ferge-cookie-123", b"ferge-cookie-12"));
         assert!(constant_time_eq(&[], &[]));
+    }
+
+    /// Regression: a version-3 HELLO without a cookie only ever gets a
+    /// challenge - no key pair, no session id, no state - and the challenge
+    /// names the version the peer must keep speaking.
+    #[test]
+    fn v3_hello_without_a_cookie_is_challenged_and_generates_no_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let generated = Arc::new(AtomicUsize::new(0));
+        let mut server = Session::server_with_identity(
+            config(),
+            TestAead,
+            CountingKeyExchange {
+                generated: generated.clone(),
+            },
+            identity(2),
+        )
+        .with_hello_cookie();
+        let mut client = client_session(1);
+
+        let hello = client.start(0.0).pop().unwrap();
+        let outputs = server.receive(&hello, 0.0);
+        let challenge = sent(outputs).expect("challenge");
+        assert_eq!(challenge[0], KIND_HELLO_CHALLENGE);
+        assert_eq!(
+            u16::from_le_bytes([challenge[1], challenge[2]]),
+            PROTOCOL_VERSION,
+            "the challenge must name the current version"
+        );
+        assert_eq!(
+            generated.load(Ordering::Relaxed),
+            0,
+            "a cookie-less v3 HELLO must not reach key generation"
+        );
+        assert_eq!(server.state, State::Idle);
+        assert_eq!(server.session_id(), None);
+    }
+
+    /// Regression: when the challenge itself cannot be issued, a cookie-less
+    /// version-3 HELLO is the typed [`HandshakeError::CookieInvalid`] failure,
+    /// not a generic crypto error.
+    #[test]
+    fn v3_hello_without_a_cookie_fails_typed_when_no_challenge_can_be_issued() {
+        use std::sync::atomic::AtomicUsize;
+
+        let forgotten = Arc::new(AtomicUsize::new(0));
+        let mut server = Session::server_with_identity(
+            config(),
+            TestAead,
+            ZeroNonceExchange {
+                forgotten: forgotten.clone(),
+            },
+            identity(2),
+        )
+        .with_hello_cookie();
+
+        let outputs =
+            server.receive(&hello_message(&[7; HANDSHAKE_NONCE_LEN], &[0x11; 32]), 0.0);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::CookieInvalid)),
+            "{outputs:?}"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, SessionOutput::Send(_))),
+            "no challenge can be built, so nothing may be sent"
+        );
+        assert_eq!(server.state, State::Idle);
+        assert_eq!(server.session_id(), None);
+    }
+
+    /// Regression: a version-3 HELLO carrying a cookie that no challenge of
+    /// this server ever issued is rejected as typed CookieInvalid before any
+    /// key generation.
+    #[test]
+    fn v3_cookie_without_a_prior_challenge_fails_typed() {
+        let mut server = server_session(2).with_hello_cookie();
+        let outputs = server.receive(
+            &hello_with_cookie(
+                &[7; HANDSHAKE_NONCE_LEN],
+                &[9; 32],
+                &[0xAA; HELLO_COOKIE_LEN],
+            ),
+            0.0,
+        );
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::CookieInvalid)),
+            "{outputs:?}"
+        );
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+        assert_eq!(server.state, State::Idle);
+        assert!(server.local_public.is_empty(), "nothing was generated");
+    }
+
+    /// Regression: a complete version-3 challenge/retry handshake establishes
+    /// and the retried HELLO really carries the cookie.
+    #[test]
+    fn v3_hello_with_a_valid_cookie_establishes() {
+        let now = 0.0;
+        let mut client = client_session(1);
+        let mut server = server_session(2).with_hello_cookie();
+
+        let hello = client.start(now).pop().unwrap();
+        let challenge = sent(server.receive(&hello, now)).expect("challenge");
+        let retry = sent(client.receive(&challenge, now)).expect("retried HELLO");
+        assert!(
+            parse_hello(&retry).expect("retry parses").cookie.is_some(),
+            "the retry must carry the cookie"
+        );
+        let welcome = sent(server.receive(&retry, now)).expect("welcome");
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        let outputs = server.receive(&confirm, now);
+        assert!(outputs.contains(&SessionOutput::Established));
+        let ack = sent(outputs).expect("ack");
+        assert!(client
+            .receive(&ack, now)
+            .contains(&SessionOutput::Established));
+        assert_eq!(client.session_id(), server.session_id());
+    }
+
+    /// Regression: version 2 is the documented legacy path. It never needs a
+    /// cookie, even on a cookie-enforcing server, and the whole handshake
+    /// still establishes with the v2 transcript and a v2 WELCOME.
+    #[test]
+    fn v2_legacy_hello_establishes_without_a_cookie() {
+        let now = 0.0;
+        let mut client = client_session(1);
+        client.version = LEGACY_PROTOCOL_VERSION;
+        let mut server = server_session(2).with_hello_cookie();
+
+        let hello = client.start(now).pop().unwrap();
+        let welcome = sent(server.receive(&hello, now)).expect("legacy welcome");
+        assert_eq!(
+            u16::from_le_bytes([welcome[1], welcome[2]]),
+            LEGACY_PROTOCOL_VERSION,
+            "the WELCOME must answer in the peer's version"
+        );
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        let outputs = server.receive(&confirm, now);
+        assert!(outputs.contains(&SessionOutput::Established));
+        let ack = sent(outputs).expect("ack");
+        assert!(client
+            .receive(&ack, now)
+            .contains(&SessionOutput::Established));
+        assert_eq!(client.session_id(), server.session_id());
     }
 
     // -- Per-source HELLO budget -------------------------------------------

@@ -1,5 +1,5 @@
-//! Version-2 handshake authentication: staged transcript, trust policy and
-//! typed handshake errors.
+//! Versioned handshake authentication (v3 current, v2 legacy): staged
+//! transcript, trust policy and typed handshake errors.
 //!
 //! Everything hashed in this module is public. Neither side trusts a
 //! transmitted session id: both derive it from the transcript and the receiver
@@ -35,9 +35,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
 
-/// Handshake protocol version. Version 1 is unauthenticated and is never
-/// accepted by a version-2 endpoint.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Handshake protocol version: the current wire protocol.
+///
+/// A version-3 HELLO is the cookie-mandatory protocol: an endpoint that
+/// enforces HELLO cookies answers a cookie-less HELLO with a stateless
+/// challenge and never does key-exchange work before the echoed cookie
+/// verifies. [`LEGACY_PROTOCOL_VERSION`] is still accepted so pre-cookie peers
+/// keep working, and version 1 is unauthenticated and rejected.
+pub const PROTOCOL_VERSION: u16 = 3;
+
+/// Previous handshake protocol version, accepted as documented legacy.
+///
+/// A version-2 HELLO predates the cookie exchange and is never required to
+/// carry one. Its transcript binds this version (see [`transcript_t0`]), so a
+/// pre-cookie v2 peer interoperates unchanged with the legacy path.
+pub const LEGACY_PROTOCOL_VERSION: u16 = 2;
 
 /// Authentication suite: Ed25519 server identity, pinned or TOFU.
 pub const AUTH_SUITE_ED25519_PINNED: u8 = 1;
@@ -66,7 +78,8 @@ const CONFIRM_SERVER_DOMAIN: &[u8] = b"ferge-net-confirm-server-v2";
 /// the reason as an oracle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeError {
-    /// The peer announced a protocol version other than 2.
+    /// The peer announced a protocol version other than the supported ones
+    /// (3 current, 2 legacy).
     UnsupportedVersion,
     /// The peer's auth or cipher suite is missing or different.
     SuiteMismatch,
@@ -78,6 +91,9 @@ pub enum HandshakeError {
     IdentityRequired,
     /// The session id, a nonce, or a CONFIRM body did not match the transcript.
     TranscriptMismatch,
+    /// The HELLO cookie was required but could not be issued, or the echoed
+    /// cookie was forged or expired. Nothing was generated for this HELLO.
+    CookieInvalid,
     /// The peer ephemeral key was malformed or non-contributory.
     InvalidPeerPublicKey,
     /// A local cryptographic operation (key generation or sealing) failed.
@@ -96,6 +112,7 @@ impl fmt::Display for HandshakeError {
             Self::PinnedKeyMismatch => "server identity key does not match the pin",
             Self::IdentityRequired => "an identity or trust policy is required",
             Self::TranscriptMismatch => "handshake transcript mismatch",
+            Self::CookieInvalid => "invalid or expired HELLO cookie",
             Self::InvalidPeerPublicKey => "invalid peer public key",
             Self::CryptoFailure => "local cryptographic operation failed",
             Self::RateLimited => "too many handshake attempts",
@@ -365,10 +382,15 @@ fn digest(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// First transcript stage: protocol version, suites and roles.
-pub fn transcript_t0(auth_suite: u8, cipher_suite: u8) -> [u8; 32] {
+///
+/// `version` is the wire version the handshake actually speaks, not always
+/// [`PROTOCOL_VERSION`]: the legacy path binds
+/// [`LEGACY_PROTOCOL_VERSION`] so a pre-cookie peer derives the same
+/// transcript it always did.
+pub fn transcript_t0(version: u16, auth_suite: u8, cipher_suite: u8) -> [u8; 32] {
     digest(&[
         AUTH_DOMAIN,
-        &PROTOCOL_VERSION.to_le_bytes(),
+        &version.to_le_bytes(),
         &[auth_suite, cipher_suite, ROLE_INITIATOR, ROLE_RESPONDER],
     ])
 }
@@ -522,7 +544,11 @@ mod tests {
     const IDENTITY: [u8; 32] = [0x55; 32];
 
     fn staged() -> ([u8; 32], [u8; 32], [u8; 32]) {
-        let t0 = transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305);
+        let t0 = transcript_t0(
+            PROTOCOL_VERSION,
+            AUTH_SUITE_ED25519_PINNED,
+            CIPHER_SUITE_CHACHA20POLY1305,
+        );
         let t1 = transcript_t1(&t0, &E_CLIENT, &N_CLIENT);
         let t2 = transcript_t2(&t1, &E_SERVER, &N_SERVER, &IDENTITY);
         (t0, t1, t2)
@@ -535,28 +561,37 @@ mod tests {
         let (t0, t1, t2) = staged();
         assert_eq!(
             hex(&t0),
+            "a266dfd6a1049599319c8f0c5671941294511725af17a51b572db43fc8146f08"
+        );
+        // The legacy wire version keeps the pre-cookie v2 transcript exactly.
+        assert_eq!(
+            hex(&transcript_t0(
+                LEGACY_PROTOCOL_VERSION,
+                AUTH_SUITE_ED25519_PINNED,
+                CIPHER_SUITE_CHACHA20POLY1305
+            )),
             "c26dffcda277f634b1a779fff22585e2d7b777d0068ee4f7ff63b774a8357016"
         );
         assert_eq!(
             hex(&t1),
-            "d5657f3218e4a266474cb9d1f5110a911a4bf8a2e6236b566167067c5ba84447"
+            "b1e4aeda16a74f4c593a619f0b50349e882f239e8939eae3f18a1a72e2563448"
         );
         assert_eq!(
             hex(&t2),
-            "30c47e738c3bf9ceb7ef8520062d78d9d941d3634d3b93e3dcec20338c2950cd"
+            "696cf7f197f211c37fdc54fd3967a182e1515b419c8fa7240825e2c566cba5a3"
         );
-        assert_eq!(derive_session_id(&t2), 2_707_545_218);
+        assert_eq!(derive_session_id(&t2), 2_212_529_944);
         assert_eq!(
             hex(&welcome_signature_message(&t2)),
-            "bad71d39fa9899e06784f99c23c201ef8824936ccb8534cd2a876c02152f02c5"
+            "5c96beab03c74821008eff6cd70dffd720c028f44531d5495e734982c76cb816"
         );
         assert_eq!(
             hex(&confirm_body(&t2, 0x0102_0304, ConfirmRole::Client)),
-            "ae92de19d737c043b6277f9e2a603d3c1bd53ada22b6ac072b9045ff8e3b8cea"
+            "9a79d67157141aa1519ab4349c629ddaec88385abe8c169c4118440bc3f63f66"
         );
         assert_eq!(
             hex(&confirm_body(&t2, 0x0102_0304, ConfirmRole::Server)),
-            "c5388dd111b8660d7300e23229cabe9b0a1aa585595580516699f2c85376db42"
+            "95867bfa5c779555bba79851ef7ff2010538fd6999f01cc1582ba7ed019b9718"
         );
     }
 
@@ -566,11 +601,28 @@ mod tests {
 
         assert_ne!(
             t0,
-            transcript_t0(AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305 + 1)
+            transcript_t0(
+                PROTOCOL_VERSION,
+                AUTH_SUITE_ED25519_PINNED,
+                CIPHER_SUITE_CHACHA20POLY1305 + 1
+            )
         );
         assert_ne!(
             t0,
-            transcript_t0(AUTH_SUITE_ED25519_PINNED + 1, CIPHER_SUITE_CHACHA20POLY1305)
+            transcript_t0(
+                PROTOCOL_VERSION,
+                AUTH_SUITE_ED25519_PINNED + 1,
+                CIPHER_SUITE_CHACHA20POLY1305
+            )
+        );
+        // The wire version is bound too, so the legacy transcript is distinct.
+        assert_ne!(
+            t0,
+            transcript_t0(
+                LEGACY_PROTOCOL_VERSION,
+                AUTH_SUITE_ED25519_PINNED,
+                CIPHER_SUITE_CHACHA20POLY1305
+            )
         );
 
         let mut other = E_CLIENT;
