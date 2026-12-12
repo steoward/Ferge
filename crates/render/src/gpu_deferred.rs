@@ -190,6 +190,12 @@ mat4 bone_matrix(int index) {
     }
     return u_bones[clamp(index, 0, 63)];
 }
+// Bone index clamped in float space BEFORE the int conversion: GLSL int() of
+// NaN or an out-of-range float is undefined. NaN fails the comparison and
+// becomes 0, +inf saturates at the limit.
+int bone_index(float x, int limit) {
+    return int((x > 0.0) ? min(x, float(limit)) : 0.0);
+}
 void main() {
     vec4 local = vec4(in_position, 1.0);
     vec3 local_normal = in_normal;
@@ -198,10 +204,10 @@ void main() {
     if (u_is_skinned == 1) {
         // 63/255 are MAX_GPU_BONES/MAX_TEXTURE_BONES - 1; keep in sync.
         int limit = u_use_bone_texture == 1 ? 255 : 63;
-        int i0 = clamp(int(in_bone_indices.x), 0, limit);
-        int i1 = clamp(int(in_bone_indices.y), 0, limit);
-        int i2 = clamp(int(in_bone_indices.z), 0, limit);
-        int i3 = clamp(int(in_bone_indices.w), 0, limit);
+        int i0 = bone_index(in_bone_indices.x, limit);
+        int i1 = bone_index(in_bone_indices.y, limit);
+        int i2 = bone_index(in_bone_indices.z, limit);
+        int i3 = bone_index(in_bone_indices.w, limit);
         float w0 = max(in_bone_weights.x, 0.0);
         float w1 = max(in_bone_weights.y, 0.0);
         float w2 = max(in_bone_weights.z, 0.0);
@@ -915,6 +921,31 @@ impl GpuMaterial {
             roughness,
             metallic,
             ..Self::default()
+        }
+    }
+
+    /// Finite, in-range detail and wrinkle scalars for the GL uniforms.
+    ///
+    /// Mirrors the Prologue boundary: a non-finite `detail_scale` component
+    /// falls back to one, a non-finite `wrinkle_strength` to zero, and the
+    /// strength is clamped to `0..=1`. Both fields are public, so without this
+    /// a hostile value reaches the uniforms directly (GLSL `clamp(NaN, ..)` is
+    /// undefined and a NaN scale poisons every detail lookup of the object).
+    pub fn sanitized(self) -> Self {
+        let finite_or = |value: f32, fallback: f32| {
+            if value.is_finite() {
+                value
+            } else {
+                fallback
+            }
+        };
+        Self {
+            detail_scale: Vec2::new(
+                finite_or(self.detail_scale.x, 1.0),
+                finite_or(self.detail_scale.y, 1.0),
+            ),
+            wrinkle_strength: finite_or(self.wrinkle_strength, 0.0).clamp(0.0, 1.0),
+            ..self
         }
     }
 }
@@ -2514,7 +2545,7 @@ impl GpuDeferred {
                         geometry.bones.set_mat4_array(&bone_palette, bone_count as i32);
                     }
                 }
-                let material = object.material;
+                let material = object.material.sanitized();
                 geometry.has_albedo.set_1i(i32::from(material.albedo != 0));
                 geometry.has_normal.set_1i(i32::from(material.normal != 0));
                 geometry.has_surface.set_1i(i32::from(material.surface != 0));
@@ -5004,6 +5035,48 @@ mod tests {
         assert_eq!(flat.wrinkle, 0);
         assert_eq!(flat.detail_scale, Vec2::ONE);
         assert_eq!(flat.wrinkle_strength, 1.0);
+    }
+
+    /// A direct `GpuDeferred` user can write the public fields, so the uniform
+    /// upload sanitises them: a hostile scale/strength must never reach GLSL.
+    #[test]
+    fn gpu_material_detail_scalars_are_sanitized_before_the_uniforms() {
+        let hostile = GpuMaterial {
+            detail_scale: Vec2::new(f32::NAN, f32::INFINITY),
+            wrinkle_strength: f32::NAN,
+            ..GpuMaterial::default()
+        }
+        .sanitized();
+        assert_eq!(hostile.detail_scale, Vec2::ONE);
+        assert_eq!(hostile.wrinkle_strength, 0.0);
+
+        let over = GpuMaterial {
+            detail_scale: Vec2::new(2.0, -0.5),
+            wrinkle_strength: 3.0,
+            ..GpuMaterial::default()
+        }
+        .sanitized();
+        assert_eq!(over.detail_scale, Vec2::new(2.0, -0.5), "finite scales are kept");
+        assert_eq!(over.wrinkle_strength, 1.0, "strength is clamped to the shader range");
+    }
+
+    /// The G-buffer geometry vertex shader clamps bone indices in float space:
+    /// `int(NaN)` / `int(1e30)` is undefined in GLSL and must never be indexed.
+    #[test]
+    fn geometry_bone_indices_are_clamped_before_the_int_conversion() {
+        let vertex = GEOMETRY_VERTEX;
+        assert!(vertex.contains("int bone_index(float x, int limit)"));
+        assert!(vertex.contains("min(x, float(limit))"));
+        assert!(
+            !vertex.contains("int(in_bone_indices"),
+            "the int conversion must happen after the clamp"
+        );
+        for axis in ["x", "y", "z", "w"] {
+            assert!(
+                vertex.contains(&format!("bone_index(in_bone_indices.{axis}, limit)")),
+                "bone index {axis} is not clamped to the bone palette"
+            );
+        }
     }
 
     #[test]

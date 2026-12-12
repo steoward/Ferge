@@ -1,3 +1,5 @@
+use std::ops::Deref;
+
 use ow_math::Vec3;
 
 /// Largest cone half-angle, in degrees: 180° is the whole sphere.
@@ -45,8 +47,21 @@ pub enum LightType {
     Area,
 }
 
+/// The parameters of a [`Light`], readable through [`Deref`].
+///
+/// The fields stay public for reading (`light.intensity` keeps working), but
+/// [`Light`] implements only [`Deref`], never [`std::ops::DerefMut`], so a
+/// direct assignment such as `light.intensity = ...` does not compile. All
+/// mutation goes through the [`Light`] builders, which re-apply the
+/// sanitising invariants and cannot be bypassed:
+///
+/// ```compile_fail
+/// use ow_render::{Light, LightType};
+/// let mut light = Light::new("sun", LightType::Directional);
+/// light.intensity = f32::NAN;
+/// ```
 #[derive(Debug, Clone)]
-pub struct Light {
+pub struct LightParams {
     pub name: String,
     pub light_type: LightType,
     pub position: Vec3,
@@ -62,27 +77,46 @@ pub struct Light {
     pub enabled: bool,
 }
 
+/// A sanitised light source.
+///
+/// Parameters are exposed read-only through [`Deref`] to [`LightParams`];
+/// construct and change them with [`Light::new`] and the `with_*` builders.
+#[derive(Debug, Clone)]
+pub struct Light {
+    params: LightParams,
+}
+
+impl Deref for Light {
+    type Target = LightParams;
+
+    fn deref(&self) -> &LightParams {
+        &self.params
+    }
+}
+
 impl Light {
     pub fn new(name: impl Into<String>, light_type: LightType) -> Self {
         Self {
-            name: name.into(),
-            light_type,
-            position: Vec3::ZERO,
-            direction: Vec3::FORWARD,
-            color: Vec3::ONE,
-            intensity: 1.0,
-            range: 10.0,
-            inner_cone_angle: 30.0,
-            outer_cone_angle: 45.0,
-            cast_shadows: false,
-            shadow_map_size: 1024,
-            shadow_bias: 0.005,
-            enabled: true,
+            params: LightParams {
+                name: name.into(),
+                light_type,
+                position: Vec3::ZERO,
+                direction: Vec3::FORWARD,
+                color: Vec3::ONE,
+                intensity: 1.0,
+                range: 10.0,
+                inner_cone_angle: 30.0,
+                outer_cone_angle: 45.0,
+                cast_shadows: false,
+                shadow_map_size: 1024,
+                shadow_bias: 0.005,
+                enabled: true,
+            },
         }
     }
 
     pub fn with_position(mut self, position: Vec3) -> Self {
-        self.position = finite_vec3(position, Vec3::ZERO);
+        self.params.position = finite_vec3(position, Vec3::ZERO);
         self
     }
 
@@ -90,7 +124,7 @@ impl Light {
     /// [`Vec3::FORWARD`] so downstream normalisation never yields NaN.
     pub fn with_direction(mut self, direction: Vec3) -> Self {
         let normalized = finite_vec3(direction, Vec3::FORWARD).normalize();
-        self.direction = if normalized.length() > 0.0 {
+        self.params.direction = if normalized.length() > 0.0 {
             normalized
         } else {
             Vec3::FORWARD
@@ -101,7 +135,7 @@ impl Light {
     /// Sets the radiance colour. Negative and non-finite channels are dropped:
     /// a light must not remove energy from the scene.
     pub fn with_color(mut self, color: Vec3) -> Self {
-        self.color = Vec3::new(
+        self.params.color = Vec3::new(
             non_negative(color.x),
             non_negative(color.y),
             non_negative(color.z),
@@ -111,14 +145,14 @@ impl Light {
 
     /// Sets the intensity. Negative and non-finite values are clamped to 0.
     pub fn with_intensity(mut self, intensity: f32) -> Self {
-        self.intensity = non_negative(intensity);
+        self.params.intensity = non_negative(intensity);
         self
     }
 
     /// Sets the influence radius. Negative and non-finite values are clamped
     /// to 0, which disables the light's attenuation term.
     pub fn with_range(mut self, range: f32) -> Self {
-        self.range = non_negative(range);
+        self.params.range = non_negative(range);
         self
     }
 
@@ -129,32 +163,32 @@ impl Light {
     pub fn with_cone_angles(mut self, inner: f32, outer: f32) -> Self {
         let outer = bounded(finite_or(outer, 45.0), MAX_CONE_ANGLE);
         let inner = bounded(finite_or(inner, 30.0), MAX_CONE_ANGLE);
-        self.outer_cone_angle = outer;
-        self.inner_cone_angle = inner.min(outer);
+        self.params.outer_cone_angle = outer;
+        self.params.inner_cone_angle = inner.min(outer);
         self
     }
 
     pub fn with_shadows(mut self, cast_shadows: bool) -> Self {
-        self.cast_shadows = cast_shadows;
+        self.params.cast_shadows = cast_shadows;
         self
     }
 
     /// Sets the shadow map resolution. Zero is promoted to 1 so the shadow
     /// pass never allocates an empty target.
     pub fn with_shadow_map_size(mut self, size: u32) -> Self {
-        self.shadow_map_size = size.max(1);
+        self.params.shadow_map_size = size.max(1);
         self
     }
 
     /// Sets the depth bias in shadow-map depth units. Negative and non-finite
     /// values are clamped to 0.
     pub fn with_shadow_bias(mut self, bias: f32) -> Self {
-        self.shadow_bias = non_negative(bias);
+        self.params.shadow_bias = non_negative(bias);
         self
     }
 
     pub fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
+        self.params.enabled = enabled;
         self
     }
 }
@@ -224,5 +258,18 @@ mod tests {
         assert_eq!(light.outer_cone_angle, 35.0);
         assert_eq!(light.shadow_map_size, 512);
         assert_eq!(light.shadow_bias, 0.01);
+    }
+
+    #[test]
+    fn light_parameters_are_read_only_through_the_params_view() {
+        let light = Light::new("lamp", LightType::Point).with_intensity(2.0);
+        // The params view is readable (and the only public access path)...
+        let params: &LightParams = &light;
+        assert_eq!(params.intensity, 2.0);
+        assert_eq!(params.name, "lamp");
+        // ...so a hostile value can only enter through a builder, which
+        // re-applies the sanitising invariant.
+        let repaired = light.with_intensity(f32::INFINITY);
+        assert_eq!(repaired.intensity, 0.0);
     }
 }

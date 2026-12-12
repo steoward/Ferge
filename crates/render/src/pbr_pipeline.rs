@@ -60,6 +60,14 @@ vec3 safe_normalize(vec3 v, vec3 fallback) {
     return (len > 1.0e-6 && len < 1.0e30) ? v / len : fallback;
 }
 
+// Bone index clamped to u_bones[128] in float space BEFORE the int conversion:
+// GLSL int() of NaN or an out-of-range float is undefined, so clamping the
+// converted value would be too late. NaN fails the comparison and becomes 0,
+// +inf saturates at 127.
+int bone_index(float x) {
+    return int((x > 0.0) ? min(x, 127.0) : 0.0);
+}
+
 void main() {
     vec4 local_pos = vec4(in_position, 1.0);
     vec3 local_normal = in_normal;
@@ -68,10 +76,10 @@ void main() {
 
     if (u_is_skinned == 1) {
         // u_bones has 128 entries: an unclamped index is undefined behaviour.
-        int i0 = clamp(int(in_bone_indices.x), 0, 127);
-        int i1 = clamp(int(in_bone_indices.y), 0, 127);
-        int i2 = clamp(int(in_bone_indices.z), 0, 127);
-        int i3 = clamp(int(in_bone_indices.w), 0, 127);
+        int i0 = bone_index(in_bone_indices.x);
+        int i1 = bone_index(in_bone_indices.y);
+        int i2 = bone_index(in_bone_indices.z);
+        int i3 = bone_index(in_bone_indices.w);
 
         mat4 skin_mat = in_bone_weights.x * u_bones[i0]
                       + in_bone_weights.y * u_bones[i1]
@@ -176,9 +184,10 @@ float bounded(float x, float hi) {
 }
 
 // Drops negative and NaN radiance channels: a light must not remove energy
-// from the scene. HDR magnitudes above 1 are kept.
+// from the scene. HDR magnitudes above 1 are kept, but capped at finite_hdr's
+// 1e15 so +inf can never re-enter the shading as `finite * inf * 0 = NaN`.
 float non_negative(float x) {
-    return (x > 0.0) ? x : 0.0;
+    return bounded(x, 1.0e15);
 }
 
 vec3 non_negative(vec3 v) {
@@ -500,11 +509,36 @@ mod tests {
     #[test]
     fn bone_indices_are_clamped_to_the_bone_array() {
         let vertex = MODERN_PBR_VERTEX_SHADER;
+        // The clamp happens in float space, before the undefined int().
+        assert!(vertex.contains("int bone_index(float x)"));
+        assert!(vertex.contains("int((x > 0.0) ? min(x, 127.0) : 0.0)"));
         for axis in ["x", "y", "z", "w"] {
             assert!(
-                vertex.contains(&format!("clamp(int(in_bone_indices.{axis}), 0, 127)")),
+                vertex.contains(&format!("bone_index(in_bone_indices.{axis})")),
                 "bone index {axis} is not clamped to u_bones[128]"
             );
         }
+        assert!(
+            !vertex.contains("int(in_bone_indices"),
+            "the int conversion must happen after the clamp"
+        );
+    }
+
+    #[test]
+    fn non_negative_caps_infinities() {
+        let fragment = MODERN_PBR_FRAGMENT_SHADER;
+        let start = fragment
+            .find("float non_negative(float x) {")
+            .expect("non_negative is declared");
+        let end = start + fragment[start..].find('}').expect("closed body");
+        let body = &fragment[start..=end];
+        assert!(
+            body.contains("return bounded(x, 1.0e15);"),
+            "non_negative must cap +inf like finite_hdr: {body}"
+        );
+        assert!(
+            !body.contains("? x : 0.0"),
+            "an uncapped +inf re-enters the shading as NaN: {body}"
+        );
     }
 }
