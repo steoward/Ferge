@@ -158,6 +158,7 @@ impl Actor {
     }
 
     pub fn tick(&mut self, dt: f32) {
+        let dt = sanitize_dt(dt);
         self.phase += self.speed() * dt * 2.4;
         self.anim_clock += dt * (0.35 + self.speed() * 0.35);
         if let Some(clip) = clip_for_actor(self) {
@@ -183,7 +184,17 @@ impl Actor {
     }
 
     /// Simple steering toward `dest` using level collision.
+    ///
+    /// A non-finite destination stops the actor instead of poisoning its
+    /// position, and the timestep is sanitised like every other actor update.
     pub fn steer_to(&mut self, level: &Level, dest: Vec3, speed: f32, dt: f32) -> bool {
+        if !vec3_finite(dest) {
+            self.vel = Vec3::ZERO;
+            self.state = ActorState::Idle;
+            return false;
+        }
+        let dt = sanitize_dt(dt);
+        let speed = if speed.is_finite() { speed.max(0.0) } else { 0.0 };
         let to = Vec3::new(dest.x - self.feet.x, 0.0, dest.z - self.feet.z);
         let dist = to.length();
         if dist < 0.35 {
@@ -202,7 +213,15 @@ impl Actor {
     }
 
     /// Applies velocity through collision.
+    ///
+    /// The timestep is sanitised (non-finite or negative becomes zero) and a
+    /// poisoned velocity is cleared, so hostile input cannot write NaN into the
+    /// capsule.
     pub fn integrate(&mut self, level: &Level, dt: f32) {
+        let dt = sanitize_dt(dt);
+        if !vec3_finite(self.vel) {
+            self.vel = Vec3::ZERO;
+        }
         let delta = Vec3::new(self.vel.x * dt, self.vel.y * dt, self.vel.z * dt);
         let mut cap = self.capsule();
         let res = collision::move_capsule(level, &mut cap, delta);
@@ -415,10 +434,19 @@ fn gun_mesh() -> MeshBuf {
     m
 }
 
+/// Steps `current` toward `target` by at most `max_step`, wrapped to `-π..=π`.
+///
+/// Non-finite targets keep the current heading (a hostile aim point must not
+/// poison the yaw), and non-finite state or step sizes are repaired first.
 pub fn approach_angle(current: f32, target: f32, max_step: f32) -> f32 {
+    let current = if current.is_finite() { current } else { 0.0 };
+    if !target.is_finite() {
+        return current;
+    }
+    let max_step = if max_step.is_finite() { max_step.max(0.0) } else { 0.0 };
     let d = crate::camera::wrap_angle(target - current);
     if d.abs() <= max_step {
-        target
+        current + d
     } else {
         current + d.signum() * max_step
     }
@@ -481,6 +509,7 @@ impl Player {
     }
 
     pub fn tick(&mut self, dt: f32) {
+        let dt = sanitize_dt(dt);
         self.actor.tick(dt);
         self.last_hit_time += dt;
         // Slow regeneration after 6 s without damage.
@@ -759,6 +788,7 @@ impl Cop {
         player_feet: Vec3,
         rng: &mut Rng,
     ) -> Option<(Vec3, Vec3, f32)> {
+        let dt = sanitize_dt(dt);
         self.actor.tick(dt);
         if !self.actor.is_alive() {
             self.state = CopState::Dead;
@@ -771,6 +801,11 @@ impl Cop {
         self.retreat_cooldown = (self.retreat_cooldown - dt).max(0.0);
 
         let eye = self.actor.eye();
+        // A hostile player or a previously poisoned pose is ignored for this
+        // frame: aiming at NaN would poison yaw and fire NaN directions.
+        if !vec3_finite(player_feet) || !vec3_finite(eye) {
+            return None;
+        }
         let chest = player_feet + Vec3::new(0.0, 1.1, 0.0);
         let dist = collision::dist_xz(eye, player_feet);
         let pressure = self.pressure();
@@ -972,6 +1007,7 @@ impl Companion {
         cops: &[(Vec3, bool)],
         rng: &mut Rng,
     ) -> Option<(Vec3, Vec3, f32)> {
+        let dt = sanitize_dt(dt);
         self.actor.tick(dt);
         if !self.actor.is_alive() {
             return None;
@@ -1059,6 +1095,7 @@ impl Hostage {
     }
 
     pub fn update(&mut self, dt: f32, level: &Level, player: Vec3) {
+        let dt = sanitize_dt(dt);
         self.actor.tick(dt);
         if !self.actor.is_alive() {
             return;
@@ -1083,6 +1120,22 @@ impl Hostage {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Clamps a frame timestep for the actor simulation: non-finite or negative
+/// steps become zero and absurd steps are capped, mirroring the camera's
+/// [`crate::camera`] handling. One hostile frame must not poison the
+/// animation clocks or integrate the actor to infinity.
+fn sanitize_dt(dt: f32) -> f32 {
+    if dt.is_finite() {
+        dt.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
 pub fn forward(yaw: f32) -> Vec3 {
     Vec3::new(yaw.sin(), 0.0, yaw.cos())
 }
@@ -1096,6 +1149,9 @@ pub fn spawn_cops(level: &Level) -> Vec<Cop> {
     let covers: Vec<Vec3> = level
         .markers_of(MarkerKind::CopSpawn)
         .filter(|m| !m.name.starts_with("police_car"))
+        // A hostile marker position would spawn a permanently inert cop
+        // (NaN eye) instead of failing visibly.
+        .filter(|m| vec3_finite(m.pos))
         .map(|m| m.pos)
         .collect();
 
@@ -1146,7 +1202,7 @@ pub fn spawn_hostages() -> Vec<Hostage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level::{BoxCollider, ColliderTag, GroundField, LevelSource};
+    use crate::level::{BoxCollider, ColliderTag, GroundField, LevelSource, Marker, MarkerKind};
 
     fn test_level(colliders: Vec<BoxCollider>) -> Level {
         Level {
@@ -1571,5 +1627,125 @@ mod tests {
         dead.actor.health = 0.0;
         assert!(dead.update(1.0 / 60.0, &level, player, &mut rng).is_none());
         assert_eq!(dead.state, CopState::Dead);
+    }
+
+    // -- Hostile inputs ----------------------------------------------------
+
+    #[test]
+    fn actor_updates_ignore_hostile_timesteps() {
+        let level = test_level(Vec::new());
+        let mut actor = Actor::new("TEST", Faction::Player, Vec3::ZERO, 0.0, "michael");
+        actor.vel = Vec3::new(2.0, 0.0, 0.0);
+        actor.tick(f32::NAN);
+        actor.tick(f32::INFINITY);
+        actor.tick(-1.0);
+        assert!(
+            actor.phase.is_finite() && actor.anim_clock.is_finite(),
+            "a hostile dt poisoned the animation clocks"
+        );
+        assert_eq!(actor.phase, 0.0, "negative/non-finite steps must not advance");
+
+        actor.integrate(&level, f32::NAN);
+        assert_eq!(actor.feet, Vec3::ZERO, "a NaN step moved the capsule");
+
+        actor.vel = Vec3::new(f32::NAN, 0.0, 0.0);
+        actor.integrate(&level, 1.0 / 60.0);
+        assert_eq!(actor.vel, Vec3::ZERO);
+        assert_eq!(actor.feet, Vec3::ZERO);
+    }
+
+    #[test]
+    fn approach_angle_ignores_hostile_targets_and_steps() {
+        assert_eq!(approach_angle(0.5, f32::NAN, 0.1), 0.5);
+        assert_eq!(approach_angle(f32::NAN, 0.5, 1.0), 0.5);
+        assert_eq!(approach_angle(0.5, 1.0, f32::NAN), 0.5);
+        // Within the step the result is the wrapped offset, never an
+        // unwrapped target (which would grow the yaw without bound).
+        let turned = approach_angle(0.0, std::f32::consts::TAU + 0.25, 1.0);
+        assert!((turned - 0.25).abs() < 1e-5, "turned {turned}");
+    }
+
+    #[test]
+    fn steer_to_rejects_a_non_finite_destination() {
+        let level = test_level(Vec::new());
+        let mut actor = Actor::new("TEST", Faction::Police, Vec3::ZERO, 0.0, "police_trooper");
+        assert!(!actor.steer_to(&level, Vec3::new(f32::NAN, 0.0, 0.0), 3.0, 1.0 / 60.0));
+        assert_eq!(actor.vel, Vec3::ZERO);
+        assert_eq!(actor.feet, Vec3::ZERO);
+        assert_eq!(actor.state, ActorState::Idle);
+    }
+
+    #[test]
+    fn cop_update_ignores_hostile_dt_and_player_position() {
+        let level = test_level(Vec::new());
+        let mut rng = Rng::new(3);
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        cop.state = CopState::Engage;
+        cop.aim_timer = 1.0;
+        cop.fire_timer = 1.0;
+        let yaw = cop.actor.yaw;
+
+        assert!(cop
+            .update(f32::NAN, &level, Vec3::new(0.0, 0.0, 10.0), &mut rng)
+            .is_none());
+        assert!(cop.aim_timer.is_finite(), "NaN dt poisoned the aim timer");
+        assert!(cop.actor.anim_clock.is_finite());
+        assert_eq!(cop.actor.yaw, yaw);
+
+        assert!(cop
+            .update(
+                1.0 / 60.0,
+                &level,
+                Vec3::new(f32::NAN, f32::NAN, f32::NAN),
+                &mut rng
+            )
+            .is_none());
+        assert_eq!(cop.actor.yaw, yaw, "a NaN player poisoned the cop yaw");
+        assert_eq!(cop.actor.feet, Vec3::ZERO);
+    }
+
+    #[test]
+    fn cop_spawn_skips_non_finite_markers() {
+        let mut level = test_level(Vec::new());
+        level.markers.push(Marker::new(
+            "bad",
+            MarkerKind::CopSpawn,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            0.5,
+        ));
+        level.markers.push(Marker::new(
+            "good",
+            MarkerKind::CopSpawn,
+            Vec3::new(2.0, 0.0, 3.0),
+            0.5,
+        ));
+        let cops = spawn_cops(&level);
+        assert_eq!(cops.len(), 1, "the hostile marker must be skipped");
+        let feet = cops[0].actor.feet;
+        assert!(
+            feet.x.is_finite() && feet.y.is_finite() && feet.z.is_finite(),
+            "non-finite spawn {feet:?}"
+        );
+    }
+
+    #[test]
+    fn companion_and_player_ignore_hostile_dt() {
+        let level = test_level(Vec::new());
+        let mut rng = Rng::new(2);
+        let mut companion = Companion::new(
+            "COMPANION",
+            "trooper",
+            Vec4::ONE,
+            Vec3::ZERO,
+            0.0,
+        );
+        companion.fire_timer = 0.4;
+        companion.update(f32::NAN, &level, &[], &mut rng);
+        assert!(companion.fire_timer.is_finite(), "NaN dt poisoned the fire timer");
+
+        let mut player = Player::new(Vec3::ZERO, 0.0);
+        player.tick(f32::NAN);
+        assert!(player.last_hit_time.is_finite());
+        assert!(player.actor.anim_clock.is_finite());
     }
 }

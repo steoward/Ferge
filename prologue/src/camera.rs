@@ -1049,11 +1049,24 @@ impl CameraRig {
         let len = offset.length();
         let dir = safe_view_dir(offset, look - pos);
         let len = if len.is_finite() && len > 1e-4 { len } else { 12.0 };
-        CameraView {
+        let mut view = CameraView {
             pos: eye,
             look: eye + dir * len,
             fov_deg: self.fov_kick.clamp(fov),
+        };
+        // Finite-but-huge public fields can still overflow the composition
+        // (`MAX + MAX = inf`), which would then produce a NaN direction. Fall
+        // back to the default pose rather than hand the renderer a non-finite
+        // view.
+        if !vec_finite(view.pos) || !vec_finite(view.look) || !view.fov_deg.is_finite() {
+            let fallback = CameraRig::default();
+            view = CameraView {
+                pos: fallback.pos,
+                look: fallback.look,
+                fov_deg: self.fov_kick.clamp(fallback.fov),
+            };
         }
+        view
     }
 
     /// Rotates `look` around `eye` by the shake yaw/pitch, keeping its length.
@@ -1099,15 +1112,21 @@ impl CameraRig {
     }
 }
 
+/// Wraps an angle into `-π..=π`.
+///
+/// Uses `rem_euclid` instead of repeated subtraction, so huge finite angles
+/// (where the old loop would iterate ~1e29 times) stay cheap, and non-finite
+/// inputs return `0` instead of hanging on `±inf` or propagating `NaN`.
 pub fn wrap_angle(a: f32) -> f32 {
-    let mut x = a;
-    while x > std::f32::consts::PI {
-        x -= std::f32::consts::TAU;
+    if !a.is_finite() {
+        return 0.0;
     }
-    while x < -std::f32::consts::PI {
-        x += std::f32::consts::TAU;
+    let x = a.rem_euclid(std::f32::consts::TAU);
+    if x > std::f32::consts::PI {
+        x - std::f32::consts::TAU
+    } else {
+        x
     }
-    x
 }
 
 /// Rotates `v` around the unit `axis` by `angle` (Rodrigues' formula).
@@ -1965,6 +1984,34 @@ mod tests {
         );
         c.update_rail(f32::NAN, &p);
         c.apply_shake(f32::NAN);
+        assert_finite(&c.view());
+    }
+
+    #[test]
+    fn wrap_angle_handles_huge_and_non_finite_inputs() {
+        // These used to loop forever / propagate NaN.
+        assert_eq!(wrap_angle(f32::NAN), 0.0);
+        assert_eq!(wrap_angle(f32::INFINITY), 0.0);
+        assert_eq!(wrap_angle(f32::NEG_INFINITY), 0.0);
+        for a in [1e30_f32, -1e30, 123_456.75, -7.5, std::f32::consts::PI] {
+            let w = wrap_angle(a);
+            assert!(w.is_finite(), "{a} -> {w}");
+            assert!(
+                (-std::f32::consts::PI..=std::f32::consts::PI).contains(&w),
+                "{a} -> {w}"
+            );
+        }
+        assert!((wrap_angle(std::f32::consts::TAU + 0.3) - 0.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn view_stays_finite_when_finite_fields_overflow() {
+        // MAX + MAX overflows to infinity; the composition must fall back
+        // instead of handing the renderer an infinite/NaN view.
+        let mut c = camera();
+        c.pos = Vec3::splat(f32::MAX);
+        c.look = Vec3::splat(f32::MAX);
+        c.shake_offset.translation = Vec3::splat(f32::MAX);
         assert_finite(&c.view());
     }
 }
