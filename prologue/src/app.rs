@@ -33,7 +33,7 @@ use crate::{
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
-    weapons::{Weapon, WeaponKind, WeaponSlot},
+    weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
     FIXED_DT,
 };
 
@@ -189,6 +189,21 @@ fn weapon_switch_edges(keys: [bool; 4], previous: [bool; 4]) -> (Option<WeaponSl
         .find(|(index, _)| pressed(*index))
         .map(|(_, slot)| slot);
     (slot, pressed(WeaponSlot::COUNT))
+}
+
+/// Toast line for a weapon hotkey result, if it is worth showing.
+///
+/// A successful switch names the newly equipped weapon; an empty slot or an
+/// active cooldown is explained so a dropped press is never silent. Cycling
+/// onto the only carried weapon says nothing: nothing changed.
+fn weapon_switch_feedback(result: SwitchResult, equipped: &str) -> Option<String> {
+    match result {
+        SwitchResult::Switched { .. } => Some(format!("WEAPON: {equipped}")),
+        SwitchResult::AlreadyCurrent => None,
+        SwitchResult::Empty => Some("NO WEAPON IN THAT SLOT".to_string()),
+        SwitchResult::CoolingDown { .. } => Some("WEAPON SWITCH: COOLDOWN".to_string()),
+        SwitchResult::Reloading => Some("WEAPON SWITCH: RELOADING".to_string()),
+    }
 }
 
 impl App {
@@ -1096,11 +1111,23 @@ impl App {
         }
         if !self.menu.open {
             let (slot, cycle) = weapon_switch_edges(weapon_keys, self.prev_weapon_keys);
+            let mut feedback = None;
             if let Some(slot) = slot {
-                self.mission.switch_weapon(slot, &mut self.camera);
+                let result = self.mission.switch_weapon(slot, &mut self.camera);
+                feedback = weapon_switch_feedback(result, self.mission.weapon().spec().name);
             }
             if cycle {
-                self.mission.cycle_weapon(true, &mut self.camera);
+                let result = self.mission.cycle_weapon(true, &mut self.camera);
+                let line = weapon_switch_feedback(result, self.mission.weapon().spec().name);
+                // A slot press in the same frame just set the switch cooldown,
+                // so the cycle is refused right after it: keep the slot line
+                // instead of replacing it with a misleading cooldown warning.
+                if result.switched() || feedback.is_none() {
+                    feedback = line;
+                }
+            }
+            if let Some(line) = feedback {
+                self.flash(line);
             }
         }
 
@@ -2307,6 +2334,40 @@ mod tests {
         assert_eq!(
             weapon_switch_edges([false, false, true, false], [false; 4]),
             (Some(WeaponSlot::Pickup), false)
+        );
+    }
+
+    #[test]
+    fn weapon_switch_feedback_names_successes_and_explains_refusals() {
+        assert_eq!(
+            weapon_switch_feedback(
+                SwitchResult::Switched {
+                    from: WeaponSlot::Pistol,
+                    to: WeaponSlot::Carbine,
+                },
+                "CARBINE RIFLE",
+            ),
+            Some("WEAPON: CARBINE RIFLE".to_string())
+        );
+        assert_eq!(
+            weapon_switch_feedback(SwitchResult::AlreadyCurrent, "COMBAT PISTOL"),
+            None,
+            "nothing changed, so nothing is announced"
+        );
+        assert_eq!(
+            weapon_switch_feedback(SwitchResult::Empty, "COMBAT PISTOL"),
+            Some("NO WEAPON IN THAT SLOT".to_string())
+        );
+        assert_eq!(
+            weapon_switch_feedback(
+                SwitchResult::CoolingDown { remaining: 0.2 },
+                "COMBAT PISTOL"
+            ),
+            Some("WEAPON SWITCH: COOLDOWN".to_string())
+        );
+        assert_eq!(
+            weapon_switch_feedback(SwitchResult::Reloading, "COMBAT PISTOL"),
+            Some("WEAPON SWITCH: RELOADING".to_string())
         );
     }
 

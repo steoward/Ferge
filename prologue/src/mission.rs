@@ -1808,16 +1808,39 @@ impl Mission {
     }
 
     /// Cycles to the next (`forward`) or previous carried weapon.
+    ///
+    /// Like [`Self::switch_weapon`], a cycle cancels a reload on the outgoing
+    /// weapon instead of silently refusing the press: Q and 1/2/3 share one
+    /// switch semantic. The remaining gates (switch cooldown, a single carried
+    /// weapon) are reported through the returned [`SwitchResult`].
     pub fn cycle_weapon(&mut self, forward: bool, camera: &mut CameraRig) -> SwitchResult {
-        let result = if forward {
-            self.inventory.next_weapon()
-        } else {
-            self.inventory.previous_weapon()
+        let result = match self.cycle_target(forward) {
+            Some(slot) => self.inventory.switch_to_cancelling_reload(slot),
+            None => SwitchResult::AlreadyCurrent,
         };
         if result.switched() {
             self.rebase_recoil_after_switch(camera);
         }
         result
+    }
+
+    /// Next occupied slot in the cycle direction, skipping the equipped one.
+    fn cycle_target(&self, forward: bool) -> Option<WeaponSlot> {
+        let count = WeaponSlot::COUNT;
+        let start = self.inventory.current_slot().index();
+        (1..=count).find_map(|step| {
+            let index = if forward {
+                (start + step) % count
+            } else {
+                (start + count - step) % count
+            };
+            let slot = WeaponSlot::from_index(index).expect("cycle indices stay in range");
+            if index != start && self.inventory.slot(slot).is_some() {
+                Some(slot)
+            } else {
+                None
+            }
+        })
     }
 
     /// Re-bases recoil tracking after the equipped weapon changed.
@@ -3324,6 +3347,48 @@ mod tests {
         mission.inventory.tick(Inventory::SWITCH_COOLDOWN);
         assert!(mission.cycle_weapon(true, &mut camera).switched());
         assert_eq!(mission.inventory.current_slot(), WeaponSlot::Carbine);
+    }
+
+    #[test]
+    fn cycling_cancels_a_reload_like_the_slot_keys() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        mission.weapon_mut().in_magazine = 1;
+        mission.weapon_mut().begin_reload();
+        assert!(mission.weapon().is_reloading());
+
+        let result = mission.cycle_weapon(true, &mut camera);
+
+        assert!(result.switched(), "Q must switch while reloading: {result:?}");
+        assert_eq!(mission.inventory.current_slot(), WeaponSlot::Pistol);
+        let outgoing = mission
+            .inventory
+            .slot(WeaponSlot::Carbine)
+            .expect("the carbine stays carried");
+        assert!(
+            !outgoing.is_reloading(),
+            "the cycle must cancel the outgoing reload, not leave it running"
+        );
+    }
+
+    #[test]
+    fn a_cycle_refused_by_the_cooldown_keeps_the_reload_running() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut camera = test_camera();
+        // A successful switch starts the cooldown, then a reload on the new gun.
+        assert!(mission.switch_weapon(WeaponSlot::Pistol, &mut camera).switched());
+        mission.weapon_mut().in_magazine = 1;
+        mission.weapon_mut().begin_reload();
+
+        let result = mission.cycle_weapon(true, &mut camera);
+
+        assert!(
+            matches!(result, SwitchResult::CoolingDown { .. }),
+            "the cooldown must be reported, got {result:?}"
+        );
+        assert!(mission.weapon().is_reloading(), "a refused cycle cancels nothing");
     }
 
     #[test]
