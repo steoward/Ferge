@@ -22,6 +22,14 @@ pub const DEFAULT_SECTOR_SIZE: f32 = 80.0;
 /// affects deliberately extreme settings.
 const MAX_SCAN_RADIUS: i32 = 128;
 
+/// Multiplicative priority bonus for sectors that are already resident.
+///
+/// Without it the keep set is the strict top-budget slice, so a sector sitting
+/// at the cutoff flips between resident and unloaded on every small camera
+/// movement. An incumbent now has to be beaten by a clear margin before it is
+/// evicted; the resident set is still capped at `max_resident_sectors`.
+const RESIDENT_PRIORITY_BONUS: f32 = 1.25;
+
 fn sanitize_sector_size(size: f32) -> f32 {
     if size.is_finite() && size > 0.0 {
         size
@@ -177,7 +185,9 @@ impl SmartStreamer {
     /// priority, highest first). At most
     /// [`Self::max_resident_sectors`] sectors stay resident: the lowest
     /// priority sectors are evicted when the budget is exceeded, and sectors
-    /// left behind by a camera jump are unloaded instead of leaking.
+    /// left behind by a camera jump are unloaded instead of leaking. Resident
+    /// sectors keep an incumbency bonus, so a sector at the cutoff is not
+    /// evicted until a candidate clearly outranks it (hysteresis).
     ///
     /// A camera position with a non-finite component is rejected without
     /// touching the cache. Out-of-range tunables (zero/non-finite
@@ -245,7 +255,14 @@ impl SmartStreamer {
                 } else {
                     2 // Distant Impostor LOD
                 };
-                ranked.push((key, sector.priority));
+                // Incumbency bonus: a resident sector keeps a modest edge so
+                // a near-tie at the budget cutoff does not thrash it.
+                let score = if sector.state == StreamState::Resident {
+                    sector.priority * RESIDENT_PRIORITY_BONUS
+                } else {
+                    sector.priority
+                };
+                ranked.push((key, score));
             }
         }
 
@@ -433,6 +450,32 @@ mod tests {
 
         assert!(streamer.resident_count() <= 8);
         assert_eq!(streamer.sectors.len(), streamer.resident_count());
+    }
+
+    #[test]
+    fn probe_cutoff_oscillation_does_not_churn_resident_sectors() {
+        let mut streamer = streamer_with_budget(1);
+        // Camera on the (0, 0)/(1, 0) boundary at x = 80, z = 40, with no
+        // forward preference: priority is purely 1/(distance + 1), so the two
+        // sectors swap rank on either side of the boundary.
+        let (load, unload) = streamer.update(Vec3::new(79.9, 1.7, 40.0), Vec3::ZERO);
+        assert_eq!(load, vec![(0, 0)]);
+        assert!(unload.is_empty());
+
+        let mut churn = 0;
+        for x in [80.1_f32, 79.9, 80.1, 79.9, 80.1, 79.9] {
+            let (load, unload) = streamer.update(Vec3::new(x, 1.7, 40.0), Vec3::ZERO);
+            churn += load.len() + unload.len();
+        }
+
+        assert_eq!(churn, 0, "a sector at the cutoff must not flip on jitter");
+        assert_eq!(streamer.resident_count(), 1, "the budget is still enforced");
+
+        // Without the incumbency bonus the strict top-budget slice would have
+        // evicted (0, 0) at x = 80.1: a fresh streamer there keeps (1, 0).
+        let mut fresh = streamer_with_budget(1);
+        let (fresh_load, _) = fresh.update(Vec3::new(80.1, 1.7, 40.0), Vec3::ZERO);
+        assert_eq!(fresh_load, vec![(1, 0)]);
     }
 
     #[test]
