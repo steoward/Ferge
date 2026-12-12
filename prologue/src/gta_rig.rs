@@ -20,9 +20,16 @@ const FRAGMENT_CANDIDATES: [&str; 3] = [
 const MIN_HUMANOID_BONES: usize = 20;
 
 /// Humanoid joints a recovered skeleton must provide to be usable as a
-/// retargeting target. Toes, fingers and helper bones are optional.
-const REQUIRED_HUMANOID_JOINTS: [HumanoidBone; 14] = [
+/// retargeting target. Toes, fingers and helper bones are optional, but the
+/// torso chain (four spine joints and the neck) is not: without it the retarget
+/// has nothing to drive the chest, neck and head from.
+const REQUIRED_HUMANOID_JOINTS: [HumanoidBone; 19] = [
     HumanoidBone::Pelvis,
+    HumanoidBone::Spine0,
+    HumanoidBone::Spine1,
+    HumanoidBone::Spine2,
+    HumanoidBone::Spine3,
+    HumanoidBone::Neck,
     HumanoidBone::Head,
     HumanoidBone::LeftUpperArm,
     HumanoidBone::LeftForearm,
@@ -302,6 +309,51 @@ mod tests {
         let mut non_finite = rage;
         non_finite.bones[1].translation = Vec3::new(f32::NAN, 0.0, 0.0);
         assert!(skeleton_from_rage(&non_finite).is_none(), "non-finite bind transforms are rejected");
+    }
+
+    #[test]
+    fn recovered_skeleton_requires_the_spine_and_neck_chain() {
+        // The torso chain must be in the required set, not just the limbs.
+        for joint in [
+            HumanoidBone::Spine0,
+            HumanoidBone::Spine1,
+            HumanoidBone::Spine2,
+            HumanoidBone::Spine3,
+            HumanoidBone::Neck,
+        ] {
+            assert!(
+                REQUIRED_HUMANOID_JOINTS.contains(&joint),
+                "{joint:?} must be required"
+            );
+        }
+
+        let rage = rage_from_skeleton(&gta_humanoid_skeleton());
+        assert!(
+            skeleton_from_rage(&rage).is_some(),
+            "the fallback humanoid carries the whole torso chain"
+        );
+
+        // Each torso joint is load-bearing on its own: drop any one and the
+        // fragment is no longer a usable retarget target.
+        for name in [
+            "SKEL_Spine0",
+            "SKEL_Spine1",
+            "SKEL_Spine2",
+            "SKEL_Spine3",
+            "SKEL_Neck_1",
+        ] {
+            let mut without = rage.clone();
+            let bone = without
+                .bones
+                .iter_mut()
+                .find(|bone| bone.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing {name}"));
+            bone.name = Some(format!("BONE_{}", bone.index));
+            assert!(
+                skeleton_from_rage(&without).is_none(),
+                "{name} must be required"
+            );
+        }
     }
 
     #[test]

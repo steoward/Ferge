@@ -1558,6 +1558,26 @@ fn blend_mask_of(mask: &BoneMask) -> BlendMask {
     out
 }
 
+/// Bakes a machine [`Pose`] into a constant [`AnimationClip`] named `name`.
+///
+/// The layered ped machine produces a composited [`Pose`], while the shipped
+/// retarget path consumes weighted clip names; a constant clip carrying the
+/// pose lets the two meet without flattening the machine's mask, per-component
+/// authorship or fades. Sampling the clip at any time returns exactly
+/// `pose.locals`.
+pub fn pose_as_clip(name: &str, pose: &Pose) -> AnimationClip {
+    let mut clip = AnimationClip::new(name);
+    clip.wrap_mode = WrapMode::Once;
+    for (bone, local) in pose.locals.iter().enumerate() {
+        let mut track = TransformTrack::new(AnimInterpolation::Step);
+        track.translation = VectorTrack::constant(local.position);
+        track.rotation = QuaternionTrack::constant(local.rotation);
+        track.scale = VectorTrack::constant(local.scale);
+        clip.add_channel(bone, track);
+    }
+    clip
+}
+
 /// Tolerance used when deciding whether a keyframe differs from the bind pose.
 const AUTHORED_EPSILON: f32 = 1.0e-4;
 
@@ -3197,6 +3217,57 @@ mod tests {
         let a = with_idle.update(0.1, &ped_parameters(0.0, false, false));
         let b = with_idle.update(0.1, &ped_parameters(0.0, false, false));
         assert!((a.locals[0].position - b.locals[0].position).length() > 1.0e-4);
+    }
+
+    #[test]
+    fn a_machine_pose_bakes_into_a_constant_replayable_clip() {
+        let Some(mut model) = load_local() else { return };
+        let mut animator = PedAnimator::from_model(&model);
+        let pose = animator.update(1.0 / 60.0, &ped_parameters(0.0, true, false));
+        assert!(
+            pose.locals
+                .iter()
+                .any(|local| *local != Transform::identity()),
+            "the aim layer should pose at least one bone"
+        );
+
+        let clip = pose_as_clip("__machine", &pose);
+        assert_eq!(
+            clip.channel_count(),
+            pose.locals.len(),
+            "every bone must be baked"
+        );
+        model.clips.insert("__machine".to_string(), clip);
+
+        // The weight-based playback path (what the retarget bridge feeds)
+        // reproduces the machine pose exactly.
+        let mut out = MeshBuf::new();
+        assert!(model.append_blended(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            0.25,
+            &[("__machine", 1.0)]
+        ));
+        let played = model.scratch_locals.clone();
+        for (bone, (got, want)) in played.iter().zip(pose.locals.iter()).enumerate() {
+            assert!(transform_close(got, want, 1.0e-6), "bone {bone} did not replay");
+        }
+
+        // A constant clip: a different playback time is the same pose.
+        let mut later = MeshBuf::new();
+        assert!(model.append_blended(
+            &mut later,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            0.9,
+            &[("__machine", 1.0)]
+        ));
+        for (bone, (a, b)) in model.scratch_locals.iter().zip(played.iter()).enumerate() {
+            assert!(transform_close(a, b, 1.0e-6), "bone {bone} changed with time");
+        }
     }
 
     #[test]

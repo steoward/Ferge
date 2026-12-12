@@ -3,6 +3,8 @@
 //! Each actor owns a capsule, a pose (for procedural limb animation when no
 //! skinned model is available) and a small behaviour state machine.
 
+use std::cell::RefCell;
+
 use ow_math::{Quat, Vec3, Vec4};
 
 use crate::assets::AssetLibrary;
@@ -10,8 +12,14 @@ use crate::collision::{self, Capsule};
 use crate::geom::MeshBuf;
 use crate::render::TexturedBatch;
 use crate::level::{BoxCollider, ColliderTag, Level, MarkerKind};
-use crate::skinned::{clip_for_actor, AnimState, LayeredPose};
+use crate::skinned::{
+    clip_for_actor, ped_parameters, pose_as_clip, AnimState, LayeredPose, PedAnimator,
+};
 use crate::weapons::{has_los, Rng};
+
+/// Clip name used to hand the layered machine's composite pose to the
+/// weight-based retarget path for one draw. Never part of the real bank.
+const PED_MACHINE_CLIP: &str = "__ped_machine";
 
 pub const PLAYER_RADIUS: f32 = 0.35;
 pub const PLAYER_HEIGHT: f32 = 1.80;
@@ -83,6 +91,13 @@ pub struct Actor {
     pub fall: f32,
     /// Bullet hits taken (for HUD/feedback).
     pub hits: u32,
+    /// Layered ped machine for the shipped player ped.
+    ///
+    /// The clip bank lives in the asset library, so the machine is created on
+    /// the first draw ([`Self::try_build_animated`]) and advanced from
+    /// [`Self::tick`] afterwards. Interior mutability keeps the draw path
+    /// (`&self`, fixed by the mission renderer) able to own it.
+    ped_machine: RefCell<Option<PedAnimator>>,
 }
 
 impl Actor {
@@ -113,6 +128,7 @@ impl Actor {
             surrender: 0.0,
             fall: 0.0,
             hits: 0,
+            ped_machine: RefCell::new(None),
         }
     }
 
@@ -164,6 +180,19 @@ impl Actor {
         if let Some(clip) = clip_for_actor(self) {
             self.anim.set_target(clip);
             self.anim.update(dt);
+        }
+        // Advance the layered ped machine once the draw path has created it
+        // from the clip bank. It keeps its own state, clock and fades, so the
+        // shipped ped's animation is a function of this actor's history.
+        if self.ped_machine.get_mut().is_some() {
+            let params = ped_parameters(
+                self.speed(),
+                matches!(self.state, ActorState::Aim | ActorState::Shoot),
+                self.state == ActorState::Shoot,
+            );
+            if let Some(animator) = self.ped_machine.get_mut() {
+                animator.update(dt, &params);
+            }
         }
         let aim_target = if matches!(self.state, ActorState::Aim | ActorState::Shoot) {
             1.0
@@ -251,6 +280,12 @@ impl Actor {
             return false;
         }
         if let Some(library) = skinned.as_mut() {
+            // The player's shipped ped is driven by the layered machine.
+            if self.faction == Faction::Player
+                && self.append_ped_machine(out, textured, library) == Some(true)
+            {
+                return true;
+            }
             let base = self.anim.weights();
             // Prefer the real GTA ped mesh, driven by the retargeted clips.
             if library.retarget_actor(
@@ -294,6 +329,77 @@ impl Actor {
         }
         let _ = model_bounds_height;
         false
+    }
+
+    /// Appends the shipped player ped from the layered [`PedAnimator`].
+    ///
+    /// The machine is created on first use from the source clip bank (the only
+    /// place the clips are available), advanced by [`Self::tick`], and its
+    /// composite pose is handed to the weight-based retarget path as a
+    /// constant clip, so the GTA ped stays the mesh that is drawn. When no GTA
+    /// ped can be retargeted, the same pose is appended to the source model.
+    ///
+    /// Returns `None` when there is no machine or clip bank to run, and
+    /// `Some(false)` when one ran but the model rejected the pose.
+    fn append_ped_machine(
+        &self,
+        out: &mut MeshBuf,
+        textured: &mut TexturedBatch,
+        library: &mut AssetLibrary,
+    ) -> Option<bool> {
+        let params = ped_parameters(
+            self.speed(),
+            matches!(self.state, ActorState::Aim | ActorState::Shoot),
+            self.state == ActorState::Shoot,
+        );
+        let pose = {
+            let mut machine = self.ped_machine.borrow_mut();
+            if machine.is_none() {
+                let model = library.skinned_character_mut()?;
+                *machine = Some(PedAnimator::from_model(model));
+            }
+            let animator = machine.as_mut()?;
+            if animator.is_empty() {
+                return None;
+            }
+            // First draw happens before any tick could advance the machine.
+            if animator.last_pose().is_none() {
+                animator.update(0.0, &params);
+            }
+            animator.last_pose()?.clone()
+        };
+
+        if pose.locals.len() != library.skinned_character_mut()?.skeleton.len() {
+            return None;
+        }
+        // The retarget path plays weighted clip names, so expose the machine's
+        // exact composite as a one-frame constant clip and remove it again so
+        // the real bank is untouched.
+        let clip = pose_as_clip(PED_MACHINE_CLIP, &pose);
+        library
+            .skinned_character_mut()?
+            .clips
+            .insert(PED_MACHINE_CLIP.to_string(), clip);
+        let retargeted = library.retarget_actor(
+            textured,
+            self.feet,
+            self.yaw,
+            self.tint,
+            0.0,
+            &[(PED_MACHINE_CLIP, 1.0)],
+        );
+        if let Some(model) = library.skinned_character_mut() {
+            model.clips.remove(PED_MACHINE_CLIP);
+        }
+        if retargeted {
+            return Some(true);
+        }
+        // No GTA ped available: draw the source model with the same pose.
+        Some(
+            library
+                .skinned_character_mut()
+                .is_some_and(|model| model.append_pose(out, self.feet, self.yaw, self.tint, &pose)),
+        )
     }
 
     /// Procedural humanoid pose built from the capsule + phase.
@@ -1747,5 +1853,93 @@ mod tests {
         player.tick(f32::NAN);
         assert!(player.last_hit_time.is_finite());
         assert!(player.actor.anim_clock.is_finite());
+    }
+
+    // -- Layered ped machine ----------------------------------------------
+
+    use ow_animation::{AnimationClip, Skeleton};
+
+    /// An actor carrying a minimal layered machine (Mixamo-named rig, named
+    /// but empty clips) as the draw path would have created it.
+    fn machine_actor() -> Actor {
+        let mut skeleton = Skeleton::new();
+        let hips = skeleton.add_root("mixamorig:Hips");
+        let spine = skeleton.add_child("mixamorig:Spine", hips);
+        skeleton.add_child("mixamorig:LeftArm", spine);
+        let clips = [
+            "michael_walk",
+            "michael_sprint",
+            "trooper_stance",
+            "trevor_combat",
+        ]
+        .into_iter()
+        .map(AnimationClip::new)
+        .collect();
+        let mut actor = Actor::new("TEST", Faction::Player, Vec3::ZERO, 0.0, "michael");
+        *actor.ped_machine.get_mut() = Some(PedAnimator::from_clips(clips, &skeleton));
+        actor
+    }
+
+    #[test]
+    fn actor_tick_drives_the_layered_ped_machine() {
+        // Without a clip bank, tick cannot invent a machine.
+        let mut plain = Actor::new("TEST", Faction::Player, Vec3::ZERO, 0.0, "michael");
+        plain.tick(1.0 / 60.0);
+        assert!(plain.ped_machine.borrow().is_none());
+
+        let mut actor = machine_actor();
+        actor.vel = Vec3::new(6.0, 0.0, 0.0);
+        actor.state = ActorState::Shoot;
+        for _ in 0..20 {
+            actor.tick(1.0 / 60.0);
+        }
+        let machine = actor.ped_machine.borrow();
+        let animator = machine.as_ref().expect("machine kept across ticks");
+        assert_eq!(animator.locomotion_state(), "run");
+        assert_eq!(animator.upper_state(), "fire");
+        assert!(
+            animator.aim_weight() > 0.5,
+            "aim layer eased in: {}",
+            animator.aim_weight()
+        );
+    }
+
+    #[test]
+    fn player_draw_runs_the_ped_machine_on_the_shipped_ped() {
+        let roots = crate::assets::AssetRoots::resolve(None);
+        let mut library = AssetLibrary::load(roots);
+        if library.skinned_character_mut().is_none() {
+            return;
+        }
+        let mut actor = Actor::new("MICHAEL", Faction::Player, Vec3::ZERO, 0.0, "michael");
+        actor.state = ActorState::Aim;
+        actor.tick(1.0 / 60.0);
+
+        let mut out = MeshBuf::new();
+        let mut textured = TexturedBatch::default();
+        let drew = {
+            let mut skinned = Some(&mut library);
+            actor.try_build_animated(&mut out, &mut textured, &mut skinned, 1.8)
+        };
+        assert!(drew, "the shipped ped should draw through the machine");
+        assert!(
+            actor.ped_machine.borrow().is_some(),
+            "the layered machine must be the driver"
+        );
+        // Exactly one output path ran: the retargeted GTA ped (textured) or
+        // the source model (plain mesh).
+        assert!(
+            out.verts.is_empty() != textured.verts.is_empty(),
+            "expected exactly one of the two append paths"
+        );
+        // The bridge clip is transient: the real bank must not keep it.
+        assert!(
+            !library
+                .skinned_character_mut()
+                .expect("source model")
+                .clips
+                .contains_key(PED_MACHINE_CLIP),
+            "the synthetic machine clip leaked into the bank"
+        );
     }
 }
