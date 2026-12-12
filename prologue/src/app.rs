@@ -206,6 +206,21 @@ fn weapon_switch_feedback(result: SwitchResult, equipped: &str) -> Option<String
     }
 }
 
+/// Settles a TAA request against the active rendering path.
+///
+/// Returns the value the menu should display and, when the request cannot be
+/// honoured, the message to surface. TAA only exists on the GPU deferred path:
+/// on the forward/fallback path an enable request is refused instead of being
+/// stored as an ON toggle that does nothing, while turning it off always
+/// succeeds.
+fn settle_taa_request(requested: bool, supported: bool) -> (bool, Option<&'static str>) {
+    if requested && !supported {
+        (false, Some("TAA NEEDS THE GPU DEFERRED PATH"))
+    } else {
+        (requested, None)
+    }
+}
+
 impl App {
     pub fn new(opts: &Options) -> Result<Self, String> {
         let w = if opts.width == 0 { 1280 } else { opts.width };
@@ -280,7 +295,16 @@ impl App {
         if let Some(summary) = menu.binding_load_report().summary() {
             eprintln!("[BINDINGS] {summary}");
         }
-        renderer.set_taa_enabled(settings.video.taa);
+        let (taa, taa_refusal) = settle_taa_request(settings.video.taa, renderer.taa_supported());
+        menu.taa = taa;
+        renderer.set_taa_enabled(taa);
+        if let Some(message) = taa_refusal {
+            // The forward/fallback path has no TAA consumer: keep the menu
+            // honest for this run instead of showing an ON row that does
+            // nothing. The persisted setting is left untouched until the
+            // player edits it.
+            eprintln!("[RENDER] {message}; video.taa ignored on this path");
+        }
 
         // The audio module starts with the master chain bypassed; activate the
         // prologue profile once here, then the menu values take over (they may
@@ -509,8 +533,16 @@ impl App {
             // entries the prologue rejected on load) survive a volume change.
             self.menu
                 .merge_binding_overrides(&mut self.settings.input.bindings);
-            self.settings.video.taa = self.menu.taa;
-            self.renderer.set_taa_enabled(self.menu.taa);
+            let (taa, taa_refusal) =
+                settle_taa_request(self.menu.taa, self.renderer.taa_supported());
+            // Refused (forward path): flip the row back off so the menu shows
+            // what actually happens, and say why.
+            self.menu.taa = taa;
+            self.renderer.set_taa_enabled(taa);
+            if let Some(message) = taa_refusal {
+                self.flash(message.to_string());
+            }
+            self.settings.video.taa = taa;
             self.input.set_invert_y(self.menu.invert_y);
             self.persist_settings();
         }
@@ -2432,6 +2464,21 @@ mod tests {
             weapon_switch_feedback(SwitchResult::Reloading, "COMBAT PISTOL"),
             Some("WEAPON SWITCH: RELOADING".to_string())
         );
+    }
+
+    #[test]
+    fn a_taa_request_is_refused_with_a_message_on_the_forward_path() {
+        // Deferred path: the toggle is honoured silently, on and off.
+        assert_eq!(settle_taa_request(true, true), (true, None));
+        assert_eq!(settle_taa_request(false, true), (false, None));
+        // Forward/fallback: enabling is refused and explained, so the menu
+        // never keeps showing ON for a toggle with no effect.
+        assert_eq!(
+            settle_taa_request(true, false),
+            (false, Some("TAA NEEDS THE GPU DEFERRED PATH"))
+        );
+        // Turning it off is honest on every path.
+        assert_eq!(settle_taa_request(false, false), (false, None));
     }
 
     #[test]

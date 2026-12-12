@@ -725,6 +725,38 @@ fn commit_resize(
     Ok(size_changed.then_some(requested))
 }
 
+/// Whether TAA can take effect: it lives in the GPU deferred pipeline, so it
+/// needs that pipeline to exist *and* to be the active rendering path.
+fn taa_available(use_deferred: bool, has_pipeline: bool) -> bool {
+    use_deferred && has_pipeline
+}
+
+/// Projection forward overlays must use to stay aligned with the deferred
+/// image they are drawn on top of.
+///
+/// When TAA is active the deferred frame was rasterised with the jittered
+/// projection (and the depth buffer the overlays test against was blitted from
+/// that same jittered G-buffer), so drawing water, ground shadows, emissive
+/// geometry or particles with the plain projection makes them swim by up to
+/// half a pixel per frame. The jittered projection is recovered from the
+/// view-projection the GPU pipeline stored for this frame
+/// ([`GpuDeferred::last_view_projection`] is `jittered_projection * view`).
+/// With TAA off, or a view that cannot be inverted, the plain projection is
+/// returned unchanged.
+fn overlay_projection(
+    proj: Mat4,
+    view: &Mat4,
+    taa_active: bool,
+    last_view_projection: Mat4,
+) -> Mat4 {
+    if !taa_active {
+        return proj;
+    }
+    view.inverse()
+        .map(|inverse| last_view_projection * inverse)
+        .unwrap_or(proj)
+}
+
 /// Blended overlay passes, in submission order.
 ///
 /// Water writes no depth, so additive emissive drawn *before* it would be
@@ -980,11 +1012,23 @@ impl Renderer {
     /// The pipeline restarts its jitter sequence and drops the history when
     /// the value changes, so a toggle resolves to the current image instead of
     /// ghosting; calling it with the current value is a no-op.
-    pub fn set_taa_enabled(&mut self, enabled: bool) {
-        self.taa = enabled;
+    ///
+    /// Returns whether the request took effect. TAA only exists on the GPU
+    /// deferred path, so enabling it while the forward path is active (or when
+    /// the pipeline failed to create) is refused: the flag stays off instead
+    /// of being stored as a toggle that does nothing.
+    pub fn set_taa_enabled(&mut self, enabled: bool) -> bool {
+        let effective = enabled && taa_available(self.use_gpu_deferred, self.gpu_deferred.is_some());
+        self.taa = effective;
         if let Some(gpu) = self.gpu_deferred.as_ref() {
-            gpu.set_taa_enabled(enabled);
+            gpu.set_taa_enabled(effective);
         }
+        enabled == effective
+    }
+
+    /// Whether TAA can take effect on the current rendering path.
+    pub fn taa_supported(&self) -> bool {
+        taa_available(self.use_gpu_deferred, self.gpu_deferred.is_some())
     }
 
     pub fn aspect(&self) -> f32 {
@@ -1077,9 +1121,12 @@ impl Renderer {
 
         // Keep the deferred pipeline in sync with the TAA setting. The setter
         // is idempotent and only drops history when the value actually
-        // changes, so applying it every frame is cheap.
-        if let Some(gpu) = self.gpu_deferred.as_ref() {
-            gpu.set_taa_enabled(self.taa);
+        // changes, so applying it every frame is cheap. The forward path has
+        // no TAA consumer, so the flag is never forwarded there.
+        if self.use_gpu_deferred {
+            if let Some(gpu) = self.gpu_deferred.as_ref() {
+                gpu.set_taa_enabled(self.taa);
+            }
         }
 
         let p = env.params();
@@ -1207,13 +1254,23 @@ impl Renderer {
                         .map(|object| object.indices.len() as u32 / 3)
                         .sum::<u32>();
                 }
+                // Overlays are drawn after the deferred post stack, on top of
+                // the (possibly TAA-resolved) image, and depth-test against the
+                // depth buffer blitted from its jittered G-buffer: they must
+                // use the same jittered projection to stay pixel-aligned.
+                let overlay_proj = overlay_projection(
+                    proj,
+                    &view,
+                    gpu.taa_enabled(),
+                    gpu.last_view_projection(),
+                );
                 unsafe {
                     self.pbr.bind();
                     // Overlay draws need the camera/light block even when the
                     // water (which uploads it itself) is empty.
-                    self.upload_scene_uniforms(&proj, &view, env, camera.pos);
-                    self.draw_ground_shadows(&proj, &view);
-                    self.draw_overlays(&proj, &view, env, camera.pos);
+                    self.upload_scene_uniforms(&overlay_proj, &view, env, camera.pos);
+                    self.draw_ground_shadows(&overlay_proj, &view);
+                    self.draw_overlays(&overlay_proj, &view, env, camera.pos);
                     gl::glDepthMask(1);
                     GlProgram::unbind();
                 }
@@ -2029,7 +2086,7 @@ fn build_ground_shadow(hw: f32, hl: f32) -> (Vec<Vertex>, Vec<u32>) {
 mod tests {
     use super::*;
     use crate::level::BoxCollider;
-    use ow_render::gpu_deferred::select_cascade_layer;
+    use ow_render::gpu_deferred::{jittered_projection, select_cascade_layer, taa_jitter};
 
     fn vertex_index_at(surface: &WaterSurface, x: f32, z: f32) -> usize {
         let col = ((x - surface.min.x) / (surface.max.x - surface.min.x)
@@ -2883,5 +2940,68 @@ mod tests {
             ..normal
         };
         assert_eq!(sanitized_camera_view(&wide).fov_deg, 179.0);
+    }
+
+    #[test]
+    fn taa_toggle_is_only_available_on_the_deferred_path() {
+        // Both the active path and a live pipeline are required.
+        assert!(taa_available(true, true));
+        assert!(!taa_available(false, true), "forward path has no TAA");
+        assert!(!taa_available(true, false), "no pipeline, no TAA");
+        assert!(!taa_available(false, false));
+    }
+
+    #[test]
+    fn overlays_use_the_resolved_taa_projection() {
+        let proj = Mat4::perspective(
+            58f32.to_radians(),
+            16.0 / 9.0,
+            CAMERA_NEAR,
+            CAMERA_FAR,
+        );
+        let view = Mat4::look_at(
+            Vec3::new(4.0, 2.6, -2.0),
+            Vec3::new(0.0, 1.4, 8.0),
+            Vec3::UP,
+        );
+        // The deferred frame's jittered projection for one TAA frame, as the
+        // GPU pipeline would have used and stored it.
+        let jitter = taa_jitter(3);
+        assert_ne!(jitter, Vec2::ZERO, "frame 3 must jitter");
+        let jittered = jittered_projection(&proj, jitter, 1280, 720);
+        let last_view_projection = jittered * view;
+
+        let overlay = overlay_projection(proj, &view, true, last_view_projection);
+        for (got, want) in overlay.m.iter().zip(jittered.m.iter()) {
+            assert!((got - want).abs() < 1e-5, "overlay projection {got} != {want}");
+        }
+        assert_ne!(
+            overlay, proj,
+            "TAA overlays must not fall back to the unjittered projection"
+        );
+
+        // A world point lands on the same NDC pixel through the recovered
+        // projection as through the view-projection the frame was drawn with.
+        let world = Vec4::new(1.0, 0.5, 6.0, 1.0);
+        let through_overlay = overlay * view * world;
+        let through_last = last_view_projection * world;
+        assert!(
+            (through_overlay.x / through_overlay.w - through_last.x / through_last.w).abs()
+                < 1e-5
+        );
+        assert!(
+            (through_overlay.y / through_overlay.w - through_last.y / through_last.w).abs()
+                < 1e-5
+        );
+
+        // TAA off: the plain projection wins even with a stale stored VP.
+        assert_eq!(overlay_projection(proj, &view, false, last_view_projection), proj);
+        // An uninvertible view degrades to the plain projection instead of
+        // handing garbage to the overlay uniforms.
+        let singular = Mat4::IDENTITY.scale(Vec3::new(1.0, 0.0, 1.0));
+        assert_eq!(
+            overlay_projection(proj, &singular, true, last_view_projection),
+            proj
+        );
     }
 }
