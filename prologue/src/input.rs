@@ -40,6 +40,11 @@ pub struct PlayerInput {
 
 impl PlayerInput {
     pub fn move_length(&self) -> f32 {
+        // `f32::min` ignores NaN, so a poisoned axis would otherwise report a
+        // full-length move instead of none. Fail closed.
+        if !self.forward.is_finite() || !self.right.is_finite() {
+            return 0.0;
+        }
         (self.forward * self.forward + self.right * self.right)
             .sqrt()
             .min(1.0)
@@ -58,6 +63,20 @@ impl PlayerInput {
         self.reload = false;
         self.enter_exit = false;
     }
+}
+
+/// Finite mouse-look deltas.
+///
+/// `sensitivity` is a public knob with no upper bound, and `mdx`/`mdy` come
+/// from the window, so their product can overflow to infinity (or be NaN from
+/// a hostile value). The camera already ignores non-finite deltas; returning
+/// zero here keeps `PlayerInput` itself honest for every other consumer.
+fn mouse_look(mdx: f32, mdy: f32, sensitivity: f32, invert_y: bool) -> (f32, f32) {
+    let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+    let yaw = finite(-mdx * sensitivity);
+    let pitch = mdy * sensitivity;
+    let pitch = finite(if invert_y { pitch } else { -pitch });
+    (yaw, pitch)
 }
 
 /// Merges an XInput snapshot into `out` on top of keyboard/mouse input.
@@ -82,6 +101,9 @@ pub fn merge_gamepad(
     // them here: a NaN axis would otherwise poison every merged field.
     let axis = |value: f32| if value.is_nan() { 0.0 } else { value.clamp(-1.0, 1.0) };
     let trigger = |value: f32| if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
+    // A non-finite step would poison the look fields and a negative one would
+    // silently reverse the stick, so it is clamped like the axes above.
+    let look_dt = if look_dt.is_finite() { look_dt.max(0.0) } else { 0.0 };
     let (left_x, left_y) = (axis(current.left_stick.x), axis(current.left_stick.y));
     let (right_x, right_y) = (axis(current.right_stick.x), axis(current.right_stick.y));
     let left_trigger = trigger(current.left_trigger);
@@ -100,9 +122,15 @@ pub fn merge_gamepad(
     out.right = axis(out.right + left_x + dpad_right);
     out.forward = axis(out.forward + left_y + dpad_forward);
 
-    out.look_yaw += -right_x * GAMEPAD_LOOK_SPEED * look_dt;
+    // Merge look through a finite accumulator: a field poisoned by an earlier
+    // caller (or an overflowing sum) resets instead of staying NaN forever.
+    let merge_look = |value: f32, delta: f32| {
+        let merged = if value.is_finite() { value } else { 0.0 } + delta;
+        if merged.is_finite() { merged } else { 0.0 }
+    };
+    out.look_yaw = merge_look(out.look_yaw, -right_x * GAMEPAD_LOOK_SPEED * look_dt);
     let pitch = right_y * GAMEPAD_LOOK_SPEED * look_dt;
-    out.look_pitch += if invert_y { -pitch } else { pitch };
+    out.look_pitch = merge_look(out.look_pitch, if invert_y { -pitch } else { pitch });
 
     out.aim |= left_trigger >= GAMEPAD_TRIGGER_ENGAGE
         || current.button(GamepadButton::RightShoulder);
@@ -230,8 +258,7 @@ impl InputState {
 
         let (mdx, mdy) = window.mouse_delta();
         let sens = self.mouse_sensitivity;
-        let yaw = -mdx * sens;
-        let pitch = if self.invert_y { mdy * sens } else { -mdy * sens };
+        let (yaw, pitch) = mouse_look(mdx, mdy, sens, self.invert_y);
 
         let interact_raw = window.is_e_down();
         let enter_raw = window.is_f_down();
@@ -411,6 +438,82 @@ mod tests {
         assert_eq!(out.look_pitch, 0.0);
         assert!(!out.aim, "a NaN trigger is not pressed");
         assert!(out.shoot, "an infinite trigger is fully pressed");
+    }
+
+    #[test]
+    fn non_finite_look_step_and_poisoned_look_fields_are_sanitised() {
+        let previous = GamepadState::default();
+        let current = pad(0, Vec2::ZERO, Vec2::new(1.0, 0.5), 0.0, 0.0);
+
+        for look_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let mut out = PlayerInput::default();
+            merge_gamepad(&previous, &current, look_dt, false, &mut out);
+            assert_eq!(
+                (out.look_yaw, out.look_pitch),
+                (0.0, 0.0),
+                "look_dt={look_dt} must not move the look"
+            );
+        }
+
+        // A field a caller poisoned before the merge is repaired, not kept.
+        let centre = pad(0, Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+        let mut out = PlayerInput {
+            look_yaw: f32::NAN,
+            look_pitch: f32::INFINITY,
+            ..PlayerInput::default()
+        };
+        merge_gamepad(&previous, &centre, 1.0 / 60.0, false, &mut out);
+        assert_eq!((out.look_yaw, out.look_pitch), (0.0, 0.0));
+
+        // A finite step still integrates normally.
+        let mut out = PlayerInput::default();
+        merge_gamepad(&previous, &current, 1.0 / 60.0, false, &mut out);
+        assert!((out.look_yaw + GAMEPAD_LOOK_SPEED / 60.0).abs() < 1e-6);
+        assert!((out.look_pitch - 0.5 * GAMEPAD_LOOK_SPEED / 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mouse_look_stays_finite_for_hostile_scalars() {
+        let (yaw, pitch) = mouse_look(10.0, -4.0, 0.01, false);
+        assert!((yaw + 0.1).abs() < 1e-6, "{yaw}");
+        assert!((pitch - 0.04).abs() < 1e-6, "{pitch}");
+
+        let (yaw, pitch) = mouse_look(10.0, -4.0, 0.01, true);
+        assert!((yaw + 0.1).abs() < 1e-6, "{yaw}");
+        assert!((pitch + 0.04).abs() < 1e-6, "{pitch}");
+
+        for (mdx, mdy, sensitivity) in [
+            (f32::MAX, 1.0, f32::MAX),
+            (f32::NAN, 1.0, 0.01),
+            (1.0, f32::INFINITY, 0.01),
+            (1.0, 1.0, f32::NAN),
+        ] {
+            let (yaw, pitch) = mouse_look(mdx, mdy, sensitivity, false);
+            assert!(
+                yaw.is_finite() && pitch.is_finite(),
+                "{mdx} {mdy} {sensitivity}: {yaw} {pitch}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_length_fails_closed_on_non_finite_axes() {
+        for (forward, right) in [(f32::NAN, 0.0), (0.0, f32::INFINITY), (f32::NAN, f32::NAN)] {
+            let input = PlayerInput {
+                forward,
+                right,
+                ..PlayerInput::default()
+            };
+            assert_eq!(input.move_length(), 0.0, "{forward} {right}");
+            assert!(!input.is_moving(), "{forward} {right}");
+        }
+        let input = PlayerInput {
+            forward: 1.0,
+            right: 1.0,
+            ..PlayerInput::default()
+        };
+        assert!((input.move_length() - 1.0).abs() < 1e-6);
+        assert!(input.is_moving());
     }
 
     #[test]

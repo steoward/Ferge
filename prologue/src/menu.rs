@@ -131,13 +131,23 @@ pub fn key_vkey(key: Key) -> Option<i32> {
     }
 }
 
-/// Lowest pressed key in a held-key bitmask (deterministic when several keys
-/// arrive in one frame).
+/// Lowest pressed key in a held-key bitmask that the prologue window can
+/// actually poll (deterministic when several keys arrive in one frame).
+///
+/// Gamepad keys have no window virtual-key code: the pad backend resolves them
+/// outside the binding map, so a synthetic held bit for one must not create a
+/// dead binding. Such bits are skipped, and the next usable key wins.
 fn first_pressed_key(pressed: u128) -> Option<Key> {
-    if pressed == 0 {
-        return None;
+    let mut bits = pressed;
+    while bits != 0 {
+        if let Some(key) = Key::from_key_code(bits.trailing_zeros()) {
+            if key_vkey(key).is_some() {
+                return Some(key);
+            }
+        }
+        bits &= bits - 1;
     }
-    Key::from_key_code(pressed.trailing_zeros())
+    None
 }
 
 /// Feedback for the last rebind attempt, shown on the BINDINGS row.
@@ -544,6 +554,18 @@ fn parse_ini_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Clamps a public option into its valid range.
+///
+/// `f32::clamp` propagates NaN, so a hostile caller could poison the whole
+/// menu model; NaN falls back to a sane default while infinities clamp.
+fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_nan() {
+        fallback
+    } else {
+        value.clamp(min, max)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuKeys {
     pub esc: bool,
@@ -624,7 +646,8 @@ pub struct PauseMenu {
     binding_edges: BindingEdges,
     /// Actions changed through the UI since the last merge into settings.
     binding_touched: BTreeSet<String>,
-    /// RESET DEFAULTS was confirmed; persisted entries for known actions go.
+    /// RESET DEFAULTS was confirmed; persisted entries for the prologue's
+    /// rebindable actions go.
     bindings_reset: bool,
     /// Problems found by the last [`PauseMenu::load_bindings`].
     binding_load_report: BindingLoadReport,
@@ -664,10 +687,38 @@ pub struct MenuFingerprint {
     limiter: bool,
     limiter_threshold: u32,
     binding_action: usize,
+    /// Hash of the live binding map, because the BINDINGS row renders it.
+    bindings: u64,
     capturing: bool,
     binding_message: Option<BindingMessage>,
     reset_armed: bool,
     restart_enabled: bool,
+}
+
+/// Stable hash of a binding map: sorted action names and key codes, FNV-1a.
+///
+/// [`ActionMap::bindings_snapshot`] is already the deterministic shape used by
+/// persistence, so hashing it keeps the fingerprint aware of every binding
+/// without adding a field per action.
+fn bindings_fingerprint(bindings: &ActionMap) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let mut eat = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    for (action, keys) in bindings.bindings_snapshot() {
+        eat(action.name().as_bytes());
+        eat(&[0]);
+        for key in keys {
+            eat(&key.key_code().to_le_bytes());
+        }
+        eat(&[0xff]);
+    }
+    hash
 }
 
 /// Page indices inside [`PauseMenu::settings_pages`].
@@ -678,9 +729,9 @@ impl PauseMenu {
         Self {
             open: false,
             selected: 0,
-            master_volume: master_volume.clamp(0.0, 1.0),
+            master_volume: finite_clamp(master_volume, 0.0, 1.0, 1.0),
             muted,
-            sensitivity: sensitivity.clamp(0.25, 3.0),
+            sensitivity: finite_clamp(sensitivity, 0.25, 3.0, 1.0),
             taa: false,
             invert_y: false,
             master_bus: MasterBusOptions::default(),
@@ -708,12 +759,20 @@ impl PauseMenu {
 
     /// Selects `index`, clamped to the available menu items (or settings rows
     /// while the settings view is open).
+    ///
+    /// Moving the settings cursor by mouse also disarms a pending RESET
+    /// confirmation: the confirm gesture is tied to the row it was armed on.
     pub fn set_selected(&mut self, index: usize) {
         if self.settings_open {
             let mut router = self.settings();
+            let before = (router.page_index(), router.selected());
             router.set_selected(index);
-            self.settings_page = router.page_index();
-            self.settings_selected = router.selected();
+            let after = (router.page_index(), router.selected());
+            if after != before {
+                self.reset_armed = false;
+            }
+            self.settings_page = after.0;
+            self.settings_selected = after.1;
             return;
         }
         self.selected = index.min(MENU_ITEMS.len() - 1);
@@ -998,6 +1057,7 @@ impl PauseMenu {
             limiter: self.master_bus.limiter,
             limiter_threshold: self.master_bus.limiter_threshold.to_bits(),
             binding_action: self.binding_action,
+            bindings: bindings_fingerprint(&self.bindings),
             capturing: self.capturing,
             binding_message: self.binding_message,
             reset_armed: self.reset_armed,
@@ -1372,13 +1432,21 @@ impl PauseMenu {
     /// Folds the live binding state into persisted overrides without dropping
     /// entries the live map does not manage.
     ///
-    /// Only actions the player actually rebound (or every known action after a
-    /// confirmed RESET) are replaced; unknown action names, unknown key names,
-    /// gamepad entries and other forward-compatible lines survive an unrelated
-    /// save such as a volume change.
+    /// Only actions the player actually rebound (or every action the prologue
+    /// owns after a confirmed RESET) are replaced; unknown action names,
+    /// unknown key names, gamepad entries, other engine actions and other
+    /// forward-compatible lines survive an unrelated save such as a volume
+    /// change.
     pub fn merge_binding_overrides(&mut self, persisted: &mut BTreeMap<String, String>) {
         if self.bindings_reset {
-            persisted.retain(|action, _| Action::from_name(action).is_none());
+            // RESET DEFAULTS only owns the prologue's rebindable actions.
+            // Entries for other engine actions (vehicle, camera, custom)
+            // are not shown or edited here and must survive like unknown
+            // future ones.
+            persisted.retain(|action, _| match Action::from_name(action) {
+                Some(action) => !REBINDABLE_ACTIONS.contains(&action),
+                None => true,
+            });
         } else {
             for action in &self.binding_touched {
                 persisted.remove(action);
@@ -1743,6 +1811,21 @@ mod tests {
 
         menu.set_selected(0);
         assert_eq!(menu.selected_item(), MenuItem::Resume);
+    }
+
+    #[test]
+    fn new_sanitises_non_finite_options() {
+        let menu = PauseMenu::new(f32::NAN, false, f32::NAN);
+        assert_eq!(menu.master_volume, 1.0);
+        assert_eq!(menu.sensitivity, 1.0);
+
+        let menu = PauseMenu::new(f32::INFINITY, false, f32::NEG_INFINITY);
+        assert_eq!(menu.master_volume, 1.0);
+        assert_eq!(menu.sensitivity, 0.25);
+
+        let menu = PauseMenu::new(-0.5, false, 0.0);
+        assert_eq!(menu.master_volume, 0.0);
+        assert_eq!(menu.sensitivity, 0.25);
     }
 
     #[test]
@@ -2192,6 +2275,27 @@ limiter=yes
         );
     }
 
+    #[test]
+    fn fingerprint_tracks_the_binding_map() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let before = menu.fingerprint(true);
+        assert_eq!(menu.binding_message, None);
+
+        menu.load_bindings(&BTreeMap::from([(
+            "move_forward".to_string(),
+            "j".to_string(),
+        )]));
+        assert_eq!(
+            menu.binding_message, None,
+            "a clean load leaves no message to change the fingerprint"
+        );
+        assert_ne!(
+            before,
+            menu.fingerprint(true),
+            "the BINDINGS row now shows a different key set"
+        );
+    }
+
     // -- Key bindings ------------------------------------------------------
 
     #[test]
@@ -2291,6 +2395,37 @@ limiter=yes
             held: (1u128 << Key::J.key_code()) | (1u128 << Key::K.key_code()),
             ..MenuKeys::default()
         });
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::J]
+        );
+    }
+
+    #[test]
+    fn capture_skips_keys_the_window_cannot_poll() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+
+        // A gamepad bit has no window input path: it is ignored, not captured.
+        menu.handle(MenuKeys {
+            held: 1u128 << Key::GamepadA.key_code(),
+            ..MenuKeys::default()
+        });
+        assert!(menu.is_capturing(), "a gamepad key must not finish the capture");
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::MoveForward),
+            vec![Key::W, Key::ArrowUp]
+        );
+
+        // When both arrive together the usable key still wins.
+        menu.handle(MenuKeys {
+            held: (1u128 << Key::GamepadA.key_code()) | (1u128 << Key::J.key_code()),
+            ..MenuKeys::default()
+        });
+        assert!(!menu.is_capturing());
         assert_eq!(
             menu.bindings().keys_for_action(Action::MoveForward),
             vec![Key::J]
@@ -2424,6 +2559,20 @@ limiter=yes
             menu.bindings().keys_for_action(Action::MoveForward),
             vec![Key::J]
         );
+    }
+
+    #[test]
+    fn moving_the_selection_disarms_reset_confirmation() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, true, false, false, false)); // RESET DEFAULTS
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true)); // arm
+        assert!(menu.reset_armed);
+
+        menu.set_selected(0); // mouse hover moved to another row
+        assert!(!menu.reset_armed, "the confirm gesture belongs to its row");
     }
 
     #[test]
@@ -2678,6 +2827,35 @@ limiter=yes
         menu.merge_binding_overrides(&mut persisted);
         assert!(!persisted.contains_key("jump"), "{persisted:?}");
         assert_eq!(persisted.get("future_action"), Some(&"q".to_string()));
+    }
+
+    #[test]
+    fn confirmed_reset_keeps_known_actions_the_prologue_does_not_manage() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let mut persisted = BTreeMap::from([
+            ("jump".to_string(), "j".to_string()),
+            ("vehicle_accelerate".to_string(), "k".to_string()),
+            ("custom:7".to_string(), "q".to_string()),
+        ]);
+        menu.load_bindings(&persisted);
+
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, true, false, false, false)); // RESET DEFAULTS
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true)); // arm
+        menu.handle(MenuKeys::default());
+        menu.handle(keys(false, false, false, false, false, true)); // confirm
+        assert!(menu.take_dirty());
+
+        menu.merge_binding_overrides(&mut persisted);
+        assert!(!persisted.contains_key("jump"), "{persisted:?}");
+        assert_eq!(
+            persisted.get("vehicle_accelerate"),
+            Some(&"k".to_string()),
+            "an engine action the prologue never edits survives"
+        );
+        assert_eq!(persisted.get("custom:7"), Some(&"q".to_string()));
     }
 
     #[test]
