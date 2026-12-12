@@ -406,7 +406,13 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
         }
     }
 
-    let _ = binary;
+    // Buffer 0 is the supplied binary payload, so the returned document must
+    // describe that payload: exporters routinely understate `byteLength`
+    // (Mixamo declares 1,892,964 for a 1,977,764-byte chunk), and every view
+    // was validated against the payload, not the declaration.
+    if let Some(buffer) = buffers.first_mut() {
+        buffer.byte_length = binary.len();
+    }
 
     Ok(GltfDocument {
         asset,
@@ -476,6 +482,21 @@ fn validate_buffer_layout(
     accessors: &[GltfAccessor],
     binary_len: usize,
 ) -> Result<(), LoadError> {
+    for (i, buffer) in buffers.iter().enumerate() {
+        // glTF requires every buffer except the GLB BIN chunk (buffer 0) to be
+        // external, i.e. to carry a `uri`. This loader never fetches uris, so an
+        // uri-less buffer `n != 0` could load and then never decode - reject it
+        // now instead of returning a model whose accessors are permanently
+        // `None`.
+        if i != 0 && buffer.uri.is_none() {
+            return Err(LoadError::InvalidValue {
+                member: "buffers.uri",
+                index: i,
+                reason: "a buffer other than buffer 0 requires a uri".to_string(),
+            });
+        }
+    }
+
     for (i, view) in buffer_views.iter().enumerate() {
         let buffer = buffers.get(view.buffer).ok_or(LoadError::InvalidValue {
             member: "bufferViews.buffer",
@@ -981,6 +1002,87 @@ mod tests {
             matches!(err, LoadError::InvalidValue { member: "bufferViews", .. }),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_second_uri_less_buffer_is_rejected_at_load() {
+        // glTF requires every buffer beyond the GLB BIN chunk (buffer 0) to
+        // carry a uri. This loader never fetches uris, so such a buffer would
+        // load and then never decode; reject it instead of returning a model
+        // whose accessors are permanently `None`.
+        let json = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"byteLength":4},{"byteLength":4}],
+            "bufferViews":[{"buffer":1,"byteLength":4}],
+            "accessors":[{"bufferView":0,"componentType":5121,"count":4,"type":"SCALAR"}]}"#;
+        let err = load_gltf_from_bytes(json, vec![0; 4]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::InvalidValue { member: "buffers.uri", index: 1, .. }
+            ),
+            "{err:?}"
+        );
+
+        // The same document with a uri on the external buffer is accepted
+        // (the uri itself is still never fetched).
+        let json = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"byteLength":4},{"byteLength":4,"uri":"second.bin"}],
+            "bufferViews":[{"buffer":1,"byteLength":4}],
+            "accessors":[{"bufferView":0,"componentType":5121,"count":4,"type":"SCALAR"}]}"#;
+        assert!(load_gltf_from_bytes(json, vec![0; 4]).is_ok());
+    }
+
+    #[test]
+    fn the_loaded_document_reports_the_payload_length_for_buffer_zero() {
+        // The declaration (8) is understated; the returned document must
+        // describe the payload it actually indexes into.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":3,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":12}"#,
+            r#"{"byteLength":8}"#,
+        );
+        let model = load_gltf_from_bytes(&json, vec![1; 16]).expect("payload bounds buffer 0");
+        assert_eq!(model.document.buffers[0].byte_length, 16);
+        assert_eq!(model.document.buffers[0].byte_length, model.binary.len());
+    }
+
+    #[test]
+    fn buffer_zero_views_may_end_exactly_at_the_binary_payload() {
+        // The Mixamo shape: the last view ends exactly at the BIN length.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":12,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":4,"byteLength":12}"#,
+            r#"{"byteLength":8}"#,
+        );
+        let model = load_gltf_from_bytes(&json, vec![5; 16]).expect("end == binary_len loads");
+        assert_eq!(model.accessor_bytes(0), Some(&[5u8; 12][..]));
+
+        // One byte past the payload is rejected.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":12,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":5,"byteLength":12}"#,
+            r#"{"byteLength":8}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![5; 16]).unwrap_err();
+        assert!(
+            matches!(err, LoadError::InvalidValue { member: "bufferViews", .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn buffer_zero_tail_reads_through_an_accessor_reach_the_payload_end() {
+        // Declared 8, payload 16: the view starts at the declared end and runs
+        // into bytes only the payload supplies. The accessor must read them,
+        // not stop at the declaration.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":8,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":8,"byteLength":8}"#,
+            r#"{"byteLength":8}"#,
+        );
+        let model = load_gltf_from_bytes(&json, vec![9; 16]).expect("tail view loads");
+        assert_eq!(model.accessor_bytes(0), Some(&[9u8; 8][..]));
+        assert_eq!(model.accessor_f32(0), Some(vec![9.0; 8]));
     }
 
     #[test]
