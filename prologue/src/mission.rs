@@ -118,6 +118,28 @@ pub enum MissionEvent {
     LevelDirty,
 }
 
+/// HUD feedback for one landed player shot.
+///
+/// Kept separate from [`MissionEvent`] on purpose: the FX layer matches that
+/// enum exhaustively, and a headshot flag is a HUD-only detail, so folding it
+/// into [`MissionEvent::Blood`] would force every FX consumer to carry it.
+/// The mission queues one of these per actor hit and the app drains them into
+/// the HUD's hit markers ([`Self::headshot`] picks the distinct marker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitFeedback {
+    /// The shot landed on the body.
+    Body,
+    /// The shot landed on the head.
+    Headshot,
+}
+
+impl HitFeedback {
+    /// Whether this feedback draws the headshot marker.
+    pub fn headshot(self) -> bool {
+        matches!(self, Self::Headshot)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint
 // ---------------------------------------------------------------------------
@@ -355,6 +377,10 @@ pub struct Mission {
     pub wanted: u32,
     /// OWSC beat currently driving mission state, if any.
     script_beat: Option<ScriptBeat>,
+    /// Landed-shot feedback waiting for the HUD, in shot order. Drained every
+    /// frame by [`Self::drain_hit_feedback`]; the weapon event queue bounds how
+    /// fast it can grow.
+    hit_feedback: Vec<HitFeedback>,
 
     /// Cached level routes, so the mission does not need the level for AI.
     getaway_path: Vec<Vec3>,
@@ -442,6 +468,7 @@ impl Mission {
             stage_log: Vec::new(),
             wanted: 0,
             script_beat: None,
+            hit_feedback: Vec::new(),
             getaway_path: level.getaway_path.clone(),
             camera_paths: level.camera_paths.clone(),
             suv_handling,
@@ -947,12 +974,21 @@ impl Mission {
             (state.pending_wanted.take(), state.pending_subtitle.take())
         };
         if let Some(level) = wanted {
+            // The first escalation appears at once (there is no lower star to
+            // fill from); later ones ramp from the previous level so the HUD
+            // shows the fractional phase instead of a pop.
+            beat.wanted_ramp = if self.wanted == 0 { 1.0 } else { 0.0 };
             self.wanted = level;
             events.push(MissionEvent::Shake(0.04 * level as f32));
         }
         if let Some((text, seconds)) = subtitle {
             self.say(&text, seconds);
         }
+
+        // Advance the star fill; a non-finite or negative step freezes it like
+        // every other animation clock in the prologue.
+        let step = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        beat.wanted_ramp = (beat.wanted_ramp + step / WANTED_RAMP_SECONDS).min(1.0);
 
         if beat.manager.active_fiber_count() > 0 {
             self.script_beat = Some(beat);
@@ -989,6 +1025,7 @@ impl Mission {
             manager,
             bridge,
             arm_after,
+            wanted_ramp: 1.0,
         });
     }
 
@@ -1668,6 +1705,11 @@ impl Mission {
                 headshot,
                 ..
             } => {
+                self.hit_feedback.push(if headshot {
+                    HitFeedback::Headshot
+                } else {
+                    HitFeedback::Body
+                });
                 events.push(MissionEvent::Blood(point, normal));
                 if headshot {
                     events.push(MissionEvent::Shake(0.08));
@@ -1950,6 +1992,35 @@ impl Mission {
         self.inventory.current().spec().name
     }
 
+    /// Wanted level for the HUD, including the fractional phase of the running
+    /// scripted beat.
+    ///
+    /// [`Self::wanted`] stays the authoritative integer level; while a beat is
+    /// escalating, this returns the previous level plus the beat's star fill so
+    /// the HUD row fills instead of popping. With no beat (or once the ramp
+    /// settled) it is exactly `wanted as f32`.
+    pub fn wanted_display(&self) -> f32 {
+        let level = self.wanted as f32;
+        match &self.script_beat {
+            Some(beat) if level > 0.0 => {
+                let ramp = if beat.wanted_ramp.is_finite() {
+                    beat.wanted_ramp.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                (level - 1.0 + ramp).clamp(0.0, level)
+            }
+            _ => level,
+        }
+    }
+
+    /// Drains the landed-shot feedback queued since the last call, oldest
+    /// first. The HUD consumes this instead of [`MissionEvent::Blood`], which
+    /// carries no headshot flag (see [`HitFeedback`]).
+    pub fn drain_hit_feedback(&mut self) -> impl Iterator<Item = HitFeedback> + '_ {
+        self.hit_feedback.drain(..)
+    }
+
     pub fn cops_remaining(&self) -> u32 {
         self.cops.iter().filter(|c| c.actor.is_alive()).count() as u32
     }
@@ -2010,6 +2081,11 @@ const BEAT_ARMED_GLOBAL: &str = "PROLOGUE_POLICE_BEAT_ARMED";
 /// starts at 3 and loops while its phase counter is below 2.
 const POLICE_BEAT_FINAL_WANTED: u32 = 4;
 
+/// Seconds one escalation takes to fill its star on the HUD. Matches the
+/// beat's wait between escalations, so the star row settles exactly before the
+/// next level lands.
+const WANTED_RAMP_SECONDS: f32 = 0.5;
+
 /// How a beat ended, judged from the last wanted level it queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BeatEnd {
@@ -2044,6 +2120,11 @@ struct ScriptBeat {
     /// replaces the subtitle, so this is the time left on the stage's opening
     /// line when the beat started - derived from the line, not a fixed delay.
     arm_after: f32,
+    /// Fill (0..=1) of the star the last escalation added. The wanted level
+    /// itself stays an integer ([`Mission::wanted`]); this phase is folded into
+    /// [`Mission::wanted_display`] so the HUD shows a fractional star while
+    /// the beat moves toward the next level.
+    wanted_ramp: f32,
 }
 
 /// Assembles the police-arrival beat: a loop over two escalation phases.
@@ -2296,6 +2377,40 @@ mod tests {
         assert_eq!(mission.wanted, 4);
         assert_eq!(mission.subtitle_time, 0.25);
         assert_eq!(events.len(), events_before);
+    }
+
+    #[test]
+    fn wanted_display_fills_the_star_between_beat_escalations() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut events = Vec::new();
+        assert_eq!(mission.wanted_display(), 0.0);
+
+        mission.enter_stage(Stage::PoliceArrival);
+        let mut ticks = 0;
+        while mission.wanted < 4 && ticks < 600 {
+            mission.tick_script(DT, &mut events);
+            ticks += 1;
+        }
+        assert_eq!(mission.wanted, 4);
+        assert!(mission.script_beat.is_some());
+
+        // The fourth star starts filling from the third while the public level
+        // is already the integer one.
+        let start = mission.wanted_display();
+        assert!((3.0..3.1).contains(&start), "starts just above 3: {start}");
+        for _ in 0..14 {
+            mission.tick_script(DT, &mut events);
+        }
+        let mid = mission.wanted_display();
+        assert!((mid - 3.5).abs() < 0.05, "half filled: {mid}");
+        assert_eq!(mission.wanted, 4, "the public API stays integral");
+
+        // Once the phase is over the display is exactly the integer level.
+        for _ in 0..40 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted_display(), 4.0);
     }
 
     #[test]
@@ -2581,6 +2696,56 @@ mod tests {
             .iter()
             .any(|e| matches!(e, MissionEvent::Impact(..))));
         assert!(!events.iter().any(|e| matches!(e, MissionEvent::Blood(..))));
+    }
+
+    #[test]
+    fn landed_shots_report_their_headshot_flag() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut events = Vec::new();
+        let point = Vec3::new(0.0, 1.7, 3.0);
+        let normal = Vec3::new(0.0, 0.0, -1.0);
+
+        mission.push_weapon_event(
+            WeaponEvent::ActorHit {
+                actor: 0,
+                point,
+                normal,
+                headshot: true,
+            },
+            Vec3::ZERO,
+            Vec3::FORWARD,
+            &mut events,
+        );
+        mission.push_weapon_event(
+            WeaponEvent::ActorHit {
+                actor: 0,
+                point,
+                normal,
+                headshot: false,
+            },
+            Vec3::ZERO,
+            Vec3::FORWARD,
+            &mut events,
+        );
+
+        assert_eq!(
+            mission.drain_hit_feedback().collect::<Vec<_>>(),
+            vec![HitFeedback::Headshot, HitFeedback::Body],
+            "the headshot flag survives the mission event mapping"
+        );
+        assert!(
+            mission.drain_hit_feedback().next().is_none(),
+            "the queue is drained"
+        );
+        // The blood FX is unchanged: one per actor hit, headshot or not.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::Blood(..)))
+                .count(),
+            2
+        );
     }
 
     // -- Review regressions (qa-mission-weapons / qa-prologue-v2) ------------

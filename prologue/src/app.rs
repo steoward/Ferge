@@ -27,7 +27,9 @@ use crate::{
     input::{InputState, PlayerInput, Rumble},
     level::{Level, CASH_REQUIRED},
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
-    mission::{Checkpoint, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot},
+    mission::{
+        Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
+    },
     render::{CameraView, Renderer},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
@@ -917,8 +919,12 @@ impl App {
     }
 
     fn apply_events(&mut self, events: Vec<MissionEvent>) {
+        // Landed-shot feedback rides beside the FX stream (the `Blood` event
+        // carries no headshot flag), so drain it first.
+        for feedback in self.mission.drain_hit_feedback() {
+            note_hit_feedback(&mut self.hud_extras, feedback);
+        }
         for e in events {
-            note_hud_event(&mut self.hud_extras, &e);
             match e {
                 MissionEvent::Sound(s) => {
                     let position = self.sound_position(s);
@@ -1234,12 +1240,20 @@ fn objective_position(mission: &Mission, level: &Level) -> Option<Vec3> {
     }
 }
 
-/// Appends a player-relative `(x, z, kind)` minimap blip when `position` is
-/// finite; a non-finite source would only reach the HUD as a fabricated rim
-/// point.
+/// Appends a player-relative `(x, z, kind)` minimap blip when the anchor, the
+/// source and their difference are all finite; a non-finite source would only
+/// reach the HUD as a fabricated rim point, and a non-finite difference (two
+/// finite positions can still overflow) would lose its bearing the same way.
 fn push_blip(blips: &mut Vec<(f32, f32, u8)>, player: Vec3, position: Vec3, kind: u8) {
-    if position.x.is_finite() && position.z.is_finite() {
-        blips.push((position.x - player.x, position.z - player.z, kind));
+    if !(player.x.is_finite() && player.z.is_finite()) {
+        return;
+    }
+    if !(position.x.is_finite() && position.z.is_finite()) {
+        return;
+    }
+    let (dx, dz) = (position.x - player.x, position.z - player.z);
+    if dx.is_finite() && dz.is_finite() {
+        blips.push((dx, dz, kind));
     }
 }
 
@@ -1313,16 +1327,15 @@ fn ammo_gauge(weapon: &Weapon) -> AmmoGauge {
 fn feed_hud_extras(extras: &mut HudExtras, mission: &Mission, dt: f32) {
     extras.dt = (extras.dt + dt).clamp(0.0, 0.25);
     extras.ammo = Some(ammo_gauge(mission.weapon()));
-    extras.wanted_exact = Some(mission.wanted as f32);
+    // The display level folds the scripted beat's fractional phase; the
+    // public integer level alone would never show a half star.
+    extras.wanted_exact = Some(mission.wanted_display());
 }
 
-/// Routes mission events into the HUD extras. A `Blood` event is a landed
-/// player shot; the event stream carries no headshot flag, so it is a body
-/// hit marker.
-fn note_hud_event(extras: &mut HudExtras, event: &MissionEvent) {
-    if matches!(event, MissionEvent::Blood(..)) {
-        extras.hits.hit(false);
-    }
+/// Routes one landed-shot feedback into the HUD hit markers. Headshots draw
+/// their distinct (longer, red) marker.
+fn note_hit_feedback(extras: &mut HudExtras, feedback: HitFeedback) {
+    extras.hits.hit(feedback.headshot());
 }
 
 /// Mirrors the menu's master-bus options into the audio chain.
@@ -2530,11 +2543,15 @@ mod tests {
         assert_eq!(extras.wanted_exact, Some(2.0));
         assert!((extras.dt - FIXED_DT).abs() < 1e-6);
 
-        // A landed shot feeds a hit marker; other events leave the ring alone.
-        note_hud_event(&mut extras, &MissionEvent::Blood(Vec3::ZERO, Vec3::UP));
-        note_hud_event(&mut extras, &MissionEvent::Impact(Vec3::ZERO, Vec3::UP));
-        note_hud_event(&mut extras, &MissionEvent::Shake(0.5));
-        assert_eq!(extras.hits.len(), 1);
+        // A landed shot feeds a hit marker; the headshot variant is marked so
+        // the HUD can draw its distinct tick.
+        note_hit_feedback(&mut extras, HitFeedback::Body);
+        note_hit_feedback(&mut extras, HitFeedback::Headshot);
+        assert_eq!(extras.hits.len(), 2);
+        assert!(
+            extras.hits.iter().any(|marker| marker.headshot),
+            "the headshot marker keeps its flag"
+        );
         // The extras the HUD draws are non-empty.
         assert!(!extras.hits.is_empty());
         assert!(extras.ammo.is_some());
@@ -2595,6 +2612,69 @@ mod tests {
                 .iter()
                 .all(|(_, _, kind)| *kind != hud::MinimapLayout::BLIP_ENEMY),
             "{blips:?}"
+        );
+    }
+
+    #[test]
+    fn minimap_blips_require_a_finite_anchor_source_and_difference() {
+        let mut blips = Vec::new();
+        let player = Vec3::new(1.0, 0.0, 2.0);
+        push_blip(&mut blips, player, Vec3::new(4.0, 0.0, 6.0), 1);
+        assert_eq!(blips, vec![(3.0, 4.0, 1)], "a finite pair is kept");
+
+        // Non-finite anchor: the relative position is meaningless.
+        push_blip(
+            &mut blips,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 6.0),
+            1,
+        );
+        push_blip(
+            &mut blips,
+            Vec3::new(0.0, 0.0, f32::INFINITY),
+            Vec3::new(4.0, 0.0, 6.0),
+            1,
+        );
+        // Non-finite source.
+        push_blip(&mut blips, player, Vec3::new(f32::NAN, 0.0, 0.0), 1);
+        // Both endpoints finite, but their difference overflows f32.
+        push_blip(
+            &mut blips,
+            Vec3::new(-f32::MAX, 0.0, 0.0),
+            Vec3::new(f32::MAX, 0.0, 0.0),
+            1,
+        );
+        assert_eq!(blips, vec![(3.0, 4.0, 1)], "only the finite blip survives");
+    }
+
+    #[test]
+    fn hud_wanted_follows_the_beats_fractional_phase() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        // A PoliceArrival checkpoint restarts the beat through the public path.
+        let mut checkpoint = mission.checkpoint.clone().expect("cold-open checkpoint");
+        checkpoint.stage = Stage::PoliceArrival;
+        checkpoint.wanted = 0;
+        mission.checkpoint = Some(checkpoint);
+        mission.restart_from_checkpoint(&mut level);
+
+        let mut events = Vec::new();
+        let mut ticks = 0;
+        while mission.wanted < 4 && ticks < 600 {
+            mission.tick_script(FIXED_DT, &mut events);
+            ticks += 1;
+        }
+        assert_eq!(mission.wanted, 4, "the beat escalated to its final level");
+
+        let mut extras = HudExtras {
+            dt: 0.0,
+            ..HudExtras::default()
+        };
+        feed_hud_extras(&mut extras, &mission, FIXED_DT);
+        let exact = extras.wanted_exact.expect("the wanted level is fed");
+        assert!(
+            exact > 3.0 && exact < 4.0,
+            "the star fills fractionally while the beat runs: {exact}"
         );
     }
 
