@@ -239,7 +239,8 @@ fn finite_vec3(v: Vec3) -> bool {
 ///
 /// Triangles that reference a missing vertex are ignored. Every vertex gets a
 /// finite, unit-length, mutually orthogonal tangent and bitangent even when its
-/// normal is zero/non-finite or the accumulated tangent is parallel to it.
+/// normal is zero/non-finite or the accumulated tangent is parallel to it; the
+/// bitangent keeps the UV chart's handedness (it is flipped on mirrored charts).
 pub fn compute_tangents_into(
     verts: &mut [Vertex],
     indices: &[u32],
@@ -329,7 +330,7 @@ pub fn compute_tangents_into(
             perpendicular_axis(n)
         };
 
-        let b = {
+        let mut b = {
             let cross = n.cross(t);
             if cross.length_squared() > 1.0e-6 {
                 cross.normalize()
@@ -337,6 +338,15 @@ pub fn compute_tangents_into(
                 perpendicular_axis(n)
             }
         };
+        // Preserve the UV chart's handedness. On a mirrored chart the UV
+        // determinant is negative, so the accumulated bitangent points the
+        // opposite way from `n x t`; without this flip normal mapping runs
+        // backwards on mirrored panels. A zero/degenerate accumulation does
+        // not vote, and the basis stays orthonormal either way.
+        let accumulated_bitangent = bitangents[i];
+        if finite_vec3(accumulated_bitangent) && accumulated_bitangent.dot(&b) < 0.0 {
+            b *= -1.0;
+        }
         v.tangent = t;
         v.bitangent = b;
     }
@@ -597,6 +607,58 @@ mod tests {
         for v in &all_bad {
             assert!(v.tangent.length() > 0.5);
             assert!(v.bitangent.length() > 0.5);
+        }
+    }
+
+    #[test]
+    fn test_mirrored_uvs_preserve_bitangent_handedness() {
+        // Same triangle and normal, only the V coordinate of the last vertex is
+        // mirrored: det(UV) flips sign, so the accumulated bitangent flips too.
+        let triangle = |v: f32| {
+            vec![
+                Vertex {
+                    position: Vec3::new(0.0, 0.0, 0.0),
+                    normal: Vec3::FORWARD,
+                    uv0: Vec2::new(0.0, 0.0),
+                    ..Vertex::new(Vec3::ZERO)
+                },
+                Vertex {
+                    position: Vec3::new(1.0, 0.0, 0.0),
+                    normal: Vec3::FORWARD,
+                    uv0: Vec2::new(1.0, 0.0),
+                    ..Vertex::new(Vec3::ZERO)
+                },
+                Vertex {
+                    position: Vec3::new(0.0, 1.0, 0.0),
+                    normal: Vec3::FORWARD,
+                    uv0: Vec2::new(0.0, v),
+                    ..Vertex::new(Vec3::ZERO)
+                },
+            ]
+        };
+
+        for (v, expected_handedness) in [(1.0, 1.0), (-1.0, -1.0)] {
+            let mut verts = triangle(v);
+            let mut tangents = Vec::new();
+            let mut bitangents = Vec::new();
+            compute_tangents_into(&mut verts, &[0, 1, 2], &mut tangents, &mut bitangents);
+
+            for (i, vertex) in verts.iter().enumerate() {
+                assert!((vertex.tangent.length() - 1.0).abs() < 1.0e-5);
+                assert!((vertex.bitangent.length() - 1.0).abs() < 1.0e-5);
+                assert!(vertex.tangent.dot(&vertex.bitangent).abs() < 1.0e-5);
+                assert!(
+                    vertex.bitangent.dot(&bitangents[i]) > 0.0,
+                    "stored bitangent must agree in sign with the accumulated one (v = {v})"
+                );
+                // `n x t` is the non-mirrored handedness; a mirrored chart flips it.
+                let geometric = vertex.normal.cross(vertex.tangent);
+                assert!(
+                    (vertex.bitangent.dot(&geometric) - expected_handedness).abs() < 1.0e-5,
+                    "wrong handedness for v = {v}: {}",
+                    vertex.bitangent.dot(&geometric)
+                );
+            }
         }
     }
 
