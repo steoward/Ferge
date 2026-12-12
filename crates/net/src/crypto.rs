@@ -27,10 +27,11 @@ pub const HANDSHAKE_NONCE_LEN: usize = 32;
 
 /// A long-term signing identity.
 ///
-/// The production implementation is Ed25519 (see the design document); it is
-/// pending the dependency decision D4. The trait is deliberately fallible on
-/// signing so an identity that only holds a public key (a verifier) cannot
-/// pretend to sign, and construction can fail closed.
+/// The production implementation is
+/// [`Ed25519Identity`](crate::rustcrypto::Ed25519Identity) (Ed25519, RFC 8032).
+/// The trait is deliberately fallible on signing so an identity that only
+/// holds a public key (a verifier) cannot pretend to sign, and construction
+/// can fail closed.
 pub trait Identity: Send + Sync {
     /// The public half, 32 bytes.
     fn public_key(&self) -> [u8; 32];

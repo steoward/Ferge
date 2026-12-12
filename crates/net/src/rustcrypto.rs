@@ -1,8 +1,10 @@
-//! Production [`Aead`] and [`KeyExchange`] backed by vetted RustCrypto crates.
+//! Production [`Aead`], [`KeyExchange`] and [`Identity`] backed by vetted
+//! RustCrypto crates.
 //!
 //! - AEAD: ChaCha20-Poly1305 ([`chacha20poly1305`])
 //! - Key derivation: HKDF-SHA256 ([`hkdf`] + [`sha2`])
 //! - Key exchange: X25519 ([`x25519_dalek`])
+//! - Identity: Ed25519 ([`ed25519_dalek`])
 //!
 //! Nothing here is hand-rolled: the primitives come from the RustCrypto
 //! ecosystem and this module only wires them into the engine traits.
@@ -11,11 +13,12 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead as RustCryptoAead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::crypto::{Aead, KeyExchange, NONCE_LEN};
+use crate::crypto::{Aead, Identity, KeyExchange, NONCE_LEN};
 
 /// Length of an AEAD key produced by HKDF-SHA256.
 pub const KEY_LEN: usize = 32;
@@ -199,10 +202,141 @@ impl KeyExchange for X25519KeyExchange {
     }
 }
 
+/// Long-term Ed25519 signing identity (RFC 8032) backed by [`ed25519_dalek`].
+///
+/// This is the production implementation of [`Identity`]: the server signs the
+/// WELCOME transcript message with it, and a client uses a verifier-only value
+/// ([`Self::from_public_key`]) to check the signature after its
+/// [`crate::auth::TrustPolicy`] accepted the presented key.
+///
+/// Secret handling follows [`X25519KeyExchange`]:
+///
+/// - [`Clone`] produces a *template* that keeps the public key but never copies
+///   the secret. Sharing signing capability is `Arc`'s job, not `Clone`'s.
+/// - [`Identity::sign`] returns `None` once the secret is gone
+///   ([`Self::forget_secret`], or `Drop`), while verification keeps working.
+/// - `Drop` releases the [`SigningKey`], whose own `Drop` zeroizes the secret
+///   (the crate's `zeroize` feature is enabled).
+pub struct Ed25519Identity {
+    /// The secret half, absent in a verifier or after [`Self::forget_secret`].
+    signing: Option<SigningKey>,
+    /// The public half; safe to copy.
+    verifying: VerifyingKey,
+}
+
+impl Ed25519Identity {
+    /// Generates a fresh identity from OS randomness.
+    ///
+    /// Returns `None` when the OS randomness source fails: callers must abort
+    /// instead of continuing with a predictable key.
+    pub fn generate() -> Option<Self> {
+        let mut seed = [0u8; 32];
+        if getrandom::getrandom(&mut seed).is_err() {
+            return None;
+        }
+        Some(Self::from_seed(seed))
+    }
+
+    /// Builds a signing identity from a 32-byte secret seed.
+    ///
+    /// Every 32-byte string is a valid Ed25519 seed. Custody of the seed is the
+    /// caller's job (key file, HSM, ...): this constructor only wipes its own
+    /// local copy after the signing key has taken it.
+    pub fn from_seed(mut seed: [u8; 32]) -> Self {
+        let signing = SigningKey::from_bytes(&seed);
+        seed.fill(0);
+        Self {
+            verifying: signing.verifying_key(),
+            signing: Some(signing),
+        }
+    }
+
+    /// Builds a verifier-only identity for `public`.
+    ///
+    /// Returns `None` when the bytes are not a valid Ed25519 public key: a
+    /// client must reject an invalid identity key instead of trusting it.
+    pub fn from_public_key(public: [u8; 32]) -> Option<Self> {
+        VerifyingKey::from_bytes(&public)
+            .ok()
+            .map(|verifying| Self {
+                signing: None,
+                verifying,
+            })
+    }
+
+    /// The public half, as transmitted in WELCOME.
+    pub fn verifying_key(&self) -> [u8; 32] {
+        self.verifying.to_bytes()
+    }
+
+    /// Whether the secret half is still held.
+    pub fn retains_secret(&self) -> bool {
+        self.signing.is_some()
+    }
+
+    /// Drops the secret half, keeping the public key usable for verification.
+    pub fn forget_secret(&mut self) {
+        self.signing = None;
+    }
+}
+
+impl Clone for Ed25519Identity {
+    fn clone(&self) -> Self {
+        // A clone is a verifier template, never a second copy of the long-term
+        // secret: `SessionTable` shares the signing capability through `Arc`.
+        Self {
+            signing: None,
+            verifying: self.verifying,
+        }
+    }
+}
+
+impl Drop for Ed25519Identity {
+    fn drop(&mut self) {
+        // `SigningKey` zeroizes its secret on drop (the `zeroize` feature);
+        // releasing it here makes that happen promptly.
+        self.signing = None;
+    }
+}
+
+impl fmt::Debug for Ed25519Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print secret key material.
+        f.debug_struct("Ed25519Identity")
+            .field("public_key", &self.verifying)
+            .field("retains_secret", &self.signing.is_some())
+            .finish()
+    }
+}
+
+impl Identity for Ed25519Identity {
+    fn public_key(&self) -> [u8; 32] {
+        self.verifying.to_bytes()
+    }
+
+    fn sign(&self, message: &[u8]) -> Option<[u8; 64]> {
+        let signing = self.signing.as_ref()?;
+        Some(signing.sign(message).to_bytes())
+    }
+
+    fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+        // Verify under the *presented* key, never this value's own key: the
+        // trust policy decides whether the presented key is acceptable, and
+        // strict verification rejects weak keys and non-canonical signatures.
+        let Ok(verifying) = VerifyingKey::from_bytes(public_key) else {
+            return false;
+        };
+        verifying
+            .verify_strict(message, &Signature::from_bytes(signature))
+            .is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{Aead, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
+    use crate::crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
+    use ed25519_dalek::SigningKey;
 
     const KEY: [u8; KEY_LEN] = [0x42; KEY_LEN];
     const NONCE: [u8; NONCE_LEN] = [7; NONCE_LEN];
@@ -390,5 +524,120 @@ mod tests {
         exchange.forget_secret();
         assert!(!exchange.retains_secret());
         assert_eq!(exchange.shared_secret(&[7u8; PUBLIC_KEY_LEN]), None);
+    }
+
+    #[test]
+    fn ed25519_sign_verify_roundtrip() {
+        let identity = Ed25519Identity::from_seed([0x24; 32]);
+        let message = b"ferge net welcome transcript";
+        let signature = identity.sign(message).expect("signing identity");
+        assert!(identity.verify(&identity.verifying_key(), message, &signature));
+        // Real Ed25519, not a hash of the public key: another message fails.
+        assert!(!identity.verify(&identity.verifying_key(), b"other message", &signature));
+    }
+
+    #[test]
+    fn ed25519_rejects_a_tampered_signature() {
+        let identity = Ed25519Identity::from_seed([0x11; 32]);
+        let message = b"transcript";
+        let signature = identity.sign(message).expect("signing identity");
+        for index in [0usize, 31, 32, 63] {
+            let mut tampered = signature;
+            tampered[index] ^= 0x01;
+            assert!(
+                !identity.verify(&identity.verifying_key(), message, &tampered),
+                "tampering at byte {index} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn ed25519_rejects_a_signature_from_the_wrong_key() {
+        let signer = Ed25519Identity::from_seed([1; 32]);
+        let other = Ed25519Identity::from_seed([2; 32]);
+        let message = b"who signed this";
+        let signature = signer.sign(message).expect("signing identity");
+
+        assert!(signer.verify(&signer.verifying_key(), message, &signature));
+        assert!(
+            !other.verify(&other.verifying_key(), message, &signature),
+            "another identity must not verify the signature"
+        );
+        // A verifier-only value accepts the signature under the *presented*
+        // key: verification uses the argument, not the verifier's own key.
+        let verifier = Ed25519Identity::from_public_key(signer.verifying_key())
+            .expect("valid public key");
+        assert!(verifier.verify(&signer.verifying_key(), message, &signature));
+        assert!(!verifier.verify(&other.verifying_key(), message, &signature));
+    }
+
+    #[test]
+    fn ed25519_public_key_matches_the_derived_key() {
+        let seed = [0x5A; 32];
+        let identity = Ed25519Identity::from_seed(seed);
+        let expected = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        assert_eq!(identity.verifying_key(), expected);
+        assert_eq!(identity.public_key(), expected);
+        // Deterministic: the same seed yields the same public key.
+        assert_eq!(Ed25519Identity::from_seed(seed).verifying_key(), expected);
+        // And the verifier-only form agrees.
+        assert_eq!(
+            Ed25519Identity::from_public_key(expected)
+                .expect("valid public key")
+                .verifying_key(),
+            expected
+        );
+    }
+
+    #[test]
+    fn cloning_ed25519_identity_never_copies_the_secret() {
+        let identity = Ed25519Identity::from_seed([9; 32]);
+        assert!(identity.retains_secret());
+        let template = identity.clone();
+        assert!(
+            !template.retains_secret(),
+            "a clone must not duplicate the long-term secret"
+        );
+        assert_eq!(template.verifying_key(), identity.verifying_key());
+        assert_eq!(template.sign(b"x"), None, "a template cannot sign");
+        assert!(identity.retains_secret(), "the original keeps its own secret");
+        assert!(identity.sign(b"x").is_some());
+    }
+
+    #[test]
+    fn forgetting_the_ed25519_secret_keeps_only_verification() {
+        let mut identity = Ed25519Identity::from_seed([4; 32]);
+        let public = identity.verifying_key();
+        let message = b"payload";
+        let signature = identity.sign(message).expect("signing identity");
+
+        identity.forget_secret();
+        assert!(!identity.retains_secret());
+        assert_eq!(identity.sign(message), None);
+        assert!(identity.verify(&public, message, &signature));
+    }
+
+    #[test]
+    fn generated_ed25519_identities_are_random_and_usable() {
+        let first = Ed25519Identity::generate().expect("OS randomness");
+        let second = Ed25519Identity::generate().expect("OS randomness");
+        assert_ne!(first.verifying_key(), second.verifying_key());
+        assert!(first.retains_secret());
+
+        let message = b"generated identity";
+        let signature = first.sign(message).expect("signing identity");
+        assert!(second.verify(&first.verifying_key(), message, &signature));
+    }
+
+    #[test]
+    fn ed25519_debug_output_never_contains_the_secret() {
+        let seed = [0xAB; 32];
+        let identity = Ed25519Identity::from_seed(seed);
+        let debug = format!("{identity:?}");
+        assert!(debug.contains("retains_secret: true"), "{debug}");
+        assert!(
+            !debug.contains(&format!("{seed:?}")),
+            "debug must not print the secret seed: {debug}"
+        );
     }
 }

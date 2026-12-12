@@ -7,6 +7,11 @@ description = "Entity snapshot replication: quantized state, delta encoding, int
 
 [dependencies]
 chacha20poly1305 = "0.10"
+# 2.x shares curve25519-dalek 4 with x25519-dalek; 3.x would pull a second,
+# incompatible curve25519-dalek. Only `std` (this is a std crate) and
+# `zeroize` (the secret key must be erased on drop) are enabled: key
+# generation draws from getrandom, so `rand_core` is not needed.
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "zeroize"] }
 getrandom = "0.2"
 hkdf = "0.12"
 ow-math = { path = "../math" }

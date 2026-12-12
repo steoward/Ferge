@@ -21,13 +21,14 @@
 //! tuples can never produce the same preimage. Variable-length keys are rejected
 //! at the session boundary instead of being hashed ambiguously.
 //!
-//! # Known gap: no production Ed25519 identity
+//! # Production identity
 //!
-//! This crate defines the [`crate::crypto::Identity`] seam but ships no real
-//! Ed25519 implementation (that needs a new dependency, decision D4). The only
-//! in-tree signers are `#[cfg(test)]` doubles, so the authenticated handshake
-//! is not deployable until a vetted identity type lands. Do not hand-roll one
-//! here.
+//! [`crate::rustcrypto::Ed25519Identity`] is the production Ed25519
+//! implementation of the [`crate::crypto::Identity`] seam: a server signs the
+//! WELCOME transcript message with it, and a client verifies the signature
+//! against the presented key only after a [`TrustPolicy`] accepted that key.
+//! The `#[cfg(test)]` doubles in this module remain for state-machine tests and
+//! are never reachable from production code; do not hand-roll signature math.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -160,6 +161,18 @@ impl TrustPolicy {
     /// treating it like a pinned or TOFU policy.
     pub fn is_unauthenticated(&self) -> bool {
         matches!(self, Self::Ephemeral)
+    }
+
+    /// Pins the public key of a production
+    /// [`Ed25519Identity`](crate::rustcrypto::Ed25519Identity).
+    ///
+    /// This is exactly [`TrustPolicy::Pinned`] with the identity's public key,
+    /// so a caller cannot pin a key that differs from the signer it configured.
+    /// A client verifies WELCOME signatures with a verifier-only identity
+    /// ([`Ed25519Identity::from_public_key`](crate::rustcrypto::Ed25519Identity::from_public_key))
+    /// while the server signs with the matching secret half.
+    pub fn pinned_to(identity: &crate::rustcrypto::Ed25519Identity) -> Self {
+        Self::Pinned(identity.verifying_key())
     }
 }
 
@@ -757,5 +770,101 @@ mod tests {
                 .unwrap();
             assert_eq!(store.trusted(), Some(winner));
         }
+    }
+
+    /// First `Send` output, i.e. the message that goes on the wire.
+    fn sent(outputs: Vec<crate::session::SessionOutput>) -> Option<Vec<u8>> {
+        use crate::session::SessionOutput;
+        outputs.into_iter().find_map(|output| match output {
+            SessionOutput::Send(message) => Some(message),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn pinned_policy_matches_the_production_identity_key() {
+        use crate::rustcrypto::Ed25519Identity;
+
+        let identity = Ed25519Identity::from_seed([3; 32]);
+        assert_eq!(
+            TrustPolicy::pinned_to(&identity),
+            TrustPolicy::Pinned(identity.verifying_key())
+        );
+        assert!(!TrustPolicy::pinned_to(&identity).is_unauthenticated());
+    }
+
+    /// NET-AUTH-F1: the production Ed25519 identity drives a real authenticated
+    /// handshake under a pinned policy, and the established session carries
+    /// data.
+    #[test]
+    fn production_ed25519_identity_completes_a_pinned_handshake() {
+        use std::sync::Arc;
+
+        use crate::rustcrypto::Ed25519Identity;
+        use crate::secure::{AuthenticatedTrust, SecureSession};
+        use crate::session::{SessionConfig, SessionOutput};
+
+        let now = 0.0;
+        let config = SessionConfig::default();
+        let server_identity = Ed25519Identity::from_seed([0x42; 32]);
+        let server_public = server_identity.verifying_key();
+        let verifier = Ed25519Identity::from_public_key(server_public).expect("valid key");
+
+        let mut client = SecureSession::client_secure(
+            config,
+            AuthenticatedTrust::Pinned(server_public),
+            Arc::new(verifier),
+        );
+        let mut server = SecureSession::server_secure(config, Arc::new(server_identity));
+
+        let hello = client.start(now).pop().expect("hello");
+        let welcome = sent(server.receive(&hello, now)).expect("welcome");
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        let outputs = server.receive(&confirm, now);
+        assert!(outputs.contains(&SessionOutput::Established));
+        let ack = sent(outputs).expect("confirm ack");
+        assert!(client
+            .receive(&ack, now)
+            .contains(&SessionOutput::Established));
+        assert_eq!(client.session_id(), server.session_id());
+
+        let sealed = client.seal(b"ed25519 pinned", now).expect("sealed");
+        assert!(server
+            .receive(&sealed, now)
+            .contains(&SessionOutput::Payload(b"ed25519 pinned".to_vec())));
+    }
+
+    /// The production identity is subject to the same pin semantics as the
+    /// test double: a different pinned key fails closed before any key use.
+    #[test]
+    fn production_ed25519_identity_is_rejected_under_a_wrong_pin() {
+        use std::sync::Arc;
+
+        use crate::rustcrypto::Ed25519Identity;
+        use crate::secure::{AuthenticatedTrust, SecureSession};
+        use crate::session::{SessionConfig, SessionOutput};
+
+        let now = 0.0;
+        let config = SessionConfig::default();
+        let wrong_pin = Ed25519Identity::from_seed([0x99; 32]).verifying_key();
+        let verifier = Ed25519Identity::from_public_key(wrong_pin).expect("valid key");
+        let mut client = SecureSession::client_secure(
+            config,
+            AuthenticatedTrust::Pinned(wrong_pin),
+            Arc::new(verifier),
+        );
+        let mut server = SecureSession::server_secure(
+            config,
+            Arc::new(Ed25519Identity::from_seed([0x42; 32])),
+        );
+
+        let hello = client.start(now).pop().expect("hello");
+        let welcome = sent(server.receive(&hello, now)).expect("welcome");
+        let outputs = client.receive(&welcome, now);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::PinnedKeyMismatch)),
+            "a wrong pin must fail closed: {outputs:?}"
+        );
+        assert!(!client.is_established());
     }
 }
