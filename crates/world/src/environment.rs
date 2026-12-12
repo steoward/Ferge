@@ -60,13 +60,41 @@ impl TimeOfDay {
         let minutes = ((total - hours * 3600.0) / 60.0).floor();
         let seconds = total - hours * 3600.0 - minutes * 60.0;
 
-        self.hours = hours as f32;
-        self.minutes = minutes as f32;
-        self.seconds = seconds as f32;
+        let mut hours = hours as f32;
+        let mut minutes = minutes as f32;
+        let mut seconds = seconds as f32;
+        // The f32 cast can round a value just below 60 up to exactly 60;
+        // carry it so the clock fields always stay in range.
+        if seconds >= 60.0 {
+            seconds = 0.0;
+            minutes += 1.0;
+        }
+        if minutes >= 60.0 {
+            minutes = 0.0;
+            hours += 1.0;
+        }
+        if hours >= 24.0 {
+            hours = 0.0;
+        }
+
+        self.hours = hours;
+        self.minutes = minutes;
+        self.seconds = seconds;
     }
 
+    /// Total clock time in seconds.
+    ///
+    /// Accumulated in f64 and saturated to the f32 range so hostile field
+    /// values (near `f32::MAX`) cannot overflow to infinity; a NaN clock
+    /// reports zero.
     pub fn total_seconds(&self) -> f32 {
-        self.hours * 3600.0 + self.minutes * 60.0 + self.seconds
+        let total = f64::from(self.hours) * 3600.0
+            + f64::from(self.minutes) * 60.0
+            + f64::from(self.seconds);
+        if total.is_nan() {
+            return 0.0;
+        }
+        total.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
     }
 
     /// Normalized progress through the day in the range [0.0, 1.0).
@@ -517,6 +545,35 @@ mod tests {
         t.seconds = 61.0;
         t.advance(0.0);
         assert_finite_clock(&t);
+    }
+
+    #[test]
+    fn advance_carries_seconds_that_round_up_to_sixty() {
+        // 59.999999 s rounds to 60.0 when cast to f32; the clock must carry it
+        // instead of exposing an out-of-range seconds field.
+        let mut t = TimeOfDay::new(0.0, 59.0, 59.999_999);
+        t.advance(0.0);
+        assert_finite_clock(&t);
+
+        let mut t = TimeOfDay::new(23.0, 59.0, 59.999_999);
+        t.advance(0.0);
+        assert_finite_clock(&t);
+        assert_eq!(t.hours, 0.0);
+        assert_eq!(t.minutes, 0.0);
+        assert_eq!(t.seconds, 0.0);
+    }
+
+    #[test]
+    fn total_seconds_saturates_instead_of_overflowing() {
+        let t = TimeOfDay::new(1.0, 2.0, 3.0);
+        assert!((t.total_seconds() - 3723.0).abs() < 1e-3);
+
+        let mut t = TimeOfDay::new(f32::MAX, 0.0, 0.0);
+        assert_eq!(t.total_seconds(), f32::MAX);
+        t.hours = f32::MIN;
+        assert_eq!(t.total_seconds(), f32::MIN);
+        t.hours = f32::NAN;
+        assert_eq!(t.total_seconds(), 0.0);
     }
 
     #[test]

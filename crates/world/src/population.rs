@@ -77,6 +77,9 @@ const PED_WANDER_RADIUS: f32 = 10.0;
 const PED_ARRIVE_RADIUS: f32 = 1.5;
 /// Minimum centre distance a pedestrian is pushed out to from a vehicle (m).
 const PED_VEHICLE_MIN_DISTANCE: f32 = 1.2;
+/// Minimum centre distance between a freshly spawned entity and any other
+/// entity of the opposite kind (m).
+const SPAWN_CLEARANCE: f32 = 1.5;
 
 // ---------------------------------------------------------------------------
 // Geometry helpers
@@ -1266,16 +1269,20 @@ impl PopulationManager {
                     let clear = self
                         .vehicles
                         .iter()
-                        .all(|v| (v.position - position).length_squared() > 8.0 * 8.0);
-                    // Never materialise inside an intersection box.
+                        .all(|v| (v.position - position).length_squared() > 8.0 * 8.0)
+                        && self.pedestrians.iter().all(|p| {
+                            (p.position - position).length_squared()
+                                > SPAWN_CLEARANCE * SPAWN_CLEARANCE
+                        });
+                    // Never materialise inside an intersection box. The exit
+                    // clearance matches the space a reservation holder needs
+                    // to clear the box, so a spawn can never wedge a holder.
                     let near_intersection =
                         self.road_network.nodes.get(&end_node).is_some_and(|n| {
                             n.is_intersection && progress > length - INTERSECTION_APPROACH
-                        }) || self
-                            .road_network
-                            .nodes
-                            .get(&start_node)
-                            .is_some_and(|n| n.is_intersection && progress < INTERSECTION_EXIT);
+                        }) || self.road_network.nodes.get(&start_node).is_some_and(|n| {
+                            n.is_intersection && progress < INTERSECTION_CLEARANCE
+                        });
 
                     if in_annulus && clear && !near_intersection {
                         let vehicle_id = self.allocate_entity_id();
@@ -1317,11 +1324,15 @@ impl PopulationManager {
                 .pedestrians
                 .iter()
                 .all(|p| (p.position - spawn_pos).length_squared() > 1.0)
-                && self
-                    .vehicles
-                    .iter()
-                    .all(|v| (v.position - spawn_pos).length_squared() > 1.5 * 1.5);
-            if clear {
+                && self.vehicles.iter().all(|v| {
+                    (v.position - spawn_pos).length_squared() > SPAWN_CLEARANCE * SPAWN_CLEARANCE
+                });
+            // The sidewalk snap can move the point, so the annulus is checked
+            // on the final placed position just like vehicle spawning.
+            let spawn_distance = (spawn_pos - player_pos).length();
+            let in_annulus = spawn_distance >= self.config.spawn_inner_radius
+                && spawn_distance <= self.config.spawn_outer_radius;
+            if in_annulus && clear {
                 let ped_id = self.allocate_entity_id();
                 self.pedestrians.push(AmbientPedestrian {
                     id: ped_id,
@@ -1761,8 +1772,13 @@ mod tests {
         assert!(manager.pedestrian_count() <= 1);
     }
 
+    /// Bit-exact per-vehicle replay record: id, x, z, speed, lane.
+    type VehicleFingerprint = (u64, u32, u32, u32, u32);
+    /// Vehicle records plus the sorted intersection reservations.
+    type ReplayFingerprint = (Vec<VehicleFingerprint>, Vec<(u32, u64)>);
+
     /// Runs a seeded scenario and returns a compact, bit-exact fingerprint.
-    fn seeded_run(seed: u64) -> Vec<(u64, u32, u32, u32)> {
+    fn seeded_run(seed: u64) -> ReplayFingerprint {
         let network = intersection_network();
         let mut manager = PopulationManager::new(PopulationConfig::default(), network);
         let mut state = seed;
@@ -1776,7 +1792,7 @@ mod tests {
         for _ in 0..1200 {
             manager.update(DT, player, Vec3::FORWARD);
         }
-        manager
+        let vehicles = manager
             .vehicles
             .iter()
             .map(|v| {
@@ -1784,17 +1800,25 @@ mod tests {
                     v.id,
                     v.position.x.to_bits(),
                     v.position.z.to_bits(),
+                    v.speed.to_bits(),
                     v.current_lane_id,
                 )
             })
-            .collect()
+            .collect();
+        let mut reservations: Vec<(u32, u64)> = manager
+            .intersection_reservations
+            .iter()
+            .map(|(node, vehicle)| (*node, *vehicle))
+            .collect();
+        reservations.sort_unstable();
+        (vehicles, reservations)
     }
 
     #[test]
     fn seeded_simulation_replays_identically() {
         let first = seeded_run(0x5EED_2026);
         let second = seeded_run(0x5EED_2026);
-        assert!(!first.is_empty(), "scenario should produce vehicles");
+        assert!(!first.0.is_empty(), "scenario should produce vehicles");
         assert_eq!(first, second, "same seed must produce the same simulation");
     }
 
@@ -2221,6 +2245,83 @@ mod tests {
             manager.vehicle_count(),
             0,
             "spawned outside the annulus after clamping"
+        );
+    }
+
+    #[test]
+    fn pedestrian_spawn_respects_the_annulus() {
+        let network = straight_network();
+        let config = PopulationConfig {
+            spawn_inner_radius: 25.0,
+            spawn_outer_radius: 25.5,
+            despawn_radius: 100.0,
+            max_vehicles: 0,
+            max_pedestrians: 5,
+        };
+        let mut manager = PopulationManager::new(config, network);
+        let player = Vec3::ZERO;
+        manager.attempt_spawn(player, Vec3::FORWARD);
+        for ped in &manager.pedestrians {
+            let distance = (ped.position - player).length();
+            assert!(
+                (25.0..=25.5).contains(&distance),
+                "pedestrian spawned at {distance} outside the annulus"
+            );
+        }
+
+        // A comfortable annulus still spawns a pedestrian.
+        let config = PopulationConfig {
+            spawn_inner_radius: 25.0,
+            spawn_outer_radius: 60.0,
+            despawn_radius: 100.0,
+            max_vehicles: 0,
+            max_pedestrians: 5,
+        };
+        let mut manager = PopulationManager::new(config, straight_network());
+        manager.attempt_spawn(player, Vec3::FORWARD);
+        assert_eq!(manager.pedestrian_count(), 1);
+    }
+
+    #[test]
+    fn vehicle_spawn_avoids_pedestrians() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        let player = Vec3::new(0.0, 0.0, 50.0);
+        let candidate = player
+            + Vec3::FORWARD
+                * ((manager.config.spawn_inner_radius + manager.config.spawn_outer_radius) * 0.5);
+        manager
+            .pedestrians
+            .push(test_ped(1, candidate, candidate + Vec3::FORWARD * 10.0));
+
+        manager.attempt_spawn(player, Vec3::FORWARD);
+        assert!(
+            manager
+                .vehicles
+                .iter()
+                .all(|v| (v.position - candidate).length() > 1.0),
+            "vehicle spawned on top of a pedestrian"
+        );
+    }
+
+    #[test]
+    fn vehicle_spawn_keeps_intersection_exit_clear() {
+        let mut network = RoadNetwork::new();
+        network.add_node(0, Vec3::ZERO, true);
+        network.add_node(1, Vec3::new(0.0, 0.0, -20.0), false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_lane(10, 1, 0, 40.0);
+        network.add_lane(20, 0, 2, 40.0); // exit lane
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        // The forward annulus point lands 10 m into the exit lane, inside the
+        // clearance a reservation holder needs to release the intersection.
+        let player = Vec3::new(0.0, 0.0, -62.5);
+        manager.attempt_spawn(player, Vec3::FORWARD);
+        assert_eq!(
+            manager.vehicle_count(),
+            0,
+            "spawned inside the intersection exit clearance"
         );
     }
 
