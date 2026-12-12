@@ -1242,6 +1242,10 @@ pub struct ScriptFrame {
 }
 
 /// Serializable description of a pending wait instruction.
+///
+/// Only real waits are restorable: `Frames` must be at least 1 and `Seconds`
+/// must be finite and positive. `Until` may name any key; an unknown key waits
+/// indefinitely by design (VM2-10).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptWaitSnapshot {
     /// Wait for a number of frames.
@@ -2025,8 +2029,9 @@ impl ScriptVm {
     ///
     /// Fails with [`ScriptError::InvalidSnapshot`] when the snapshot does not
     /// fit this VM's program or configured stack limit, points into the middle
-    /// of an instruction, carries impossible frame data or an inconsistent
-    /// status/wait/error combination. A failed restore leaves the VM unchanged.
+    /// of an instruction, carries impossible frame data, wait values or an
+    /// inconsistent status/wait/error combination. A failed restore leaves the
+    /// VM unchanged.
     ///
     /// When this VM is owned by a [`ScriptFiber`], prefer
     /// [`ScriptFiber::restore_vm_snapshot`] (or
@@ -2078,11 +2083,9 @@ impl ScriptVm {
                 self.max_stack
             )));
         }
-        if snapshot.instructions_executed == u64::MAX {
-            return Err(ScriptError::InvalidSnapshot(
-                "instruction counter is saturated".to_string(),
-            ));
-        }
+        // A saturated counter is a live state: `execute` increments it with
+        // `saturating_add`, so a snapshot taken at `u64::MAX` must restore and
+        // keep saturating rather than being rejected (VM-W3).
         if snapshot.frames.len() > self.max_call_depth {
             return Err(ScriptError::InvalidSnapshot(format!(
                 "{} frame(s) exceed the call depth limit of {}",
@@ -2150,6 +2153,25 @@ impl ScriptVm {
                 "expected {expected_base} local slot(s), snapshot has {}",
                 snapshot.locals.len()
             )));
+        }
+
+        // A wait must be a real wait: `Frames(0)` is nonsense and a non-finite
+        // or non-positive duration is not a duration (`+inf` never elapses in
+        // `poll_retained_wait`; the others are already over). VM-W3.
+        match &snapshot.wait {
+            Some(ScriptWaitSnapshot::Frames(0)) => {
+                return Err(ScriptError::InvalidSnapshot(
+                    "wait of zero frames is not a wait".to_string(),
+                ));
+            }
+            Some(ScriptWaitSnapshot::Seconds(seconds))
+                if !seconds.is_finite() || *seconds <= 0.0 =>
+            {
+                return Err(ScriptError::InvalidSnapshot(format!(
+                    "wait of {seconds} second(s) is not a finite positive duration"
+                )));
+            }
+            _ => {}
         }
 
         // Status/wait/error consistency. `BudgetExhausted` is the only
@@ -3800,6 +3822,74 @@ mod tests {
             VmStatus::Finished
         );
         assert_eq!(vm.instructions_executed(), u64::MAX);
+    }
+
+    #[test]
+    fn restore_rejects_impossible_wait_values() {
+        // VM-W3: a restored wait must be a real wait - frames >= 1 and a
+        // finite positive duration - otherwise it never elapses or is nonsense.
+        let mut builder = ScriptProgramBuilder::new();
+        emit(&mut builder, &[Instruction::Return]);
+        let program = builder.build();
+        let mut vm = ScriptVm::new(program.clone(), NativeRegistry::new());
+        let base = vm.snapshot();
+
+        for wait in [
+            ScriptWaitSnapshot::Frames(0),
+            ScriptWaitSnapshot::Seconds(0.0),
+            ScriptWaitSnapshot::Seconds(-1.0),
+            ScriptWaitSnapshot::Seconds(f32::NAN),
+            ScriptWaitSnapshot::Seconds(f32::INFINITY),
+            ScriptWaitSnapshot::Seconds(f32::NEG_INFINITY),
+        ] {
+            let mut snapshot = base.clone();
+            snapshot.status = VmStatus::Waiting;
+            snapshot.wait = Some(wait.clone());
+            let error = vm.restore_snapshot(&snapshot).expect_err("impossible wait");
+            assert!(
+                matches!(error, ScriptError::InvalidSnapshot(_)),
+                "{wait:?} was rejected with {error:?}"
+            );
+            assert_eq!(vm.snapshot(), base, "a failed restore must be atomic");
+        }
+
+        for wait in [
+            ScriptWaitSnapshot::Frames(1),
+            ScriptWaitSnapshot::Seconds(0.5),
+            ScriptWaitSnapshot::Until("FLAG".to_string()),
+        ] {
+            let mut snapshot = base.clone();
+            snapshot.status = VmStatus::Waiting;
+            snapshot.wait = Some(wait.clone());
+            let restored = ScriptVm::from_snapshot(program.clone(), NativeRegistry::new(), &snapshot)
+                .unwrap_or_else(|error| panic!("{wait:?} should restore: {error:?}"));
+            assert_eq!(restored.snapshot(), snapshot);
+        }
+    }
+
+    #[test]
+    fn saturated_instruction_counter_snapshot_restores() {
+        // VM-W3: saturation is a live state, so its snapshot must restore and
+        // keep saturating instead of panicking (debug) or wrapping (release).
+        let mut builder = ScriptProgramBuilder::new();
+        emit(&mut builder, &[Instruction::PushInt(1), Instruction::Return]);
+        let program = builder.build();
+        let source = ScriptVm::new(program.clone(), NativeRegistry::new());
+        let mut snapshot = source.snapshot();
+        snapshot.status = VmStatus::Running;
+        snapshot.instructions_executed = u64::MAX;
+        let mut vm = ScriptVm::from_snapshot(program.clone(), NativeRegistry::new(), &snapshot)
+            .expect("a saturated counter is a live state");
+        assert_eq!(
+            vm.run(&mut ScriptContext::new()).expect("run"),
+            VmStatus::Finished
+        );
+        assert_eq!(vm.instructions_executed(), u64::MAX, "must not wrap");
+
+        let saturated = vm.snapshot();
+        let restored = ScriptVm::from_snapshot(program, NativeRegistry::new(), &saturated)
+            .expect("saturated snapshot round-trips");
+        assert_eq!(restored.instructions_executed(), u64::MAX);
     }
 
     #[test]
