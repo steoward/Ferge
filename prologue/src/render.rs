@@ -1897,6 +1897,10 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
         program.set_uniform_1i("u_has_texture", i32::from(material.diffuse != 0));
         program.set_uniform_1i("u_has_normal_map", i32::from(material.normal != 0));
         program.set_uniform_1i("u_has_specular_map", i32::from(material.specular != 0));
+        // Set every sampler this draw relies on, not just the flags: the tail
+        // reset happens after the last range, so a stale albedo unit from an
+        // earlier pass would otherwise apply to the first range.
+        program.set_uniform_1i("u_albedo_map", 0);
         program.set_uniform_1i("u_has_detail", detail.has_detail);
         program.set_uniform_1i("u_has_wrinkle", detail.has_wrinkle);
         program.set_uniform_2f(
