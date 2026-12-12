@@ -104,9 +104,10 @@ impl WaterBody {
     fn wave_params(&self) -> WaveParams {
         let level = if self.level.is_finite() { self.level } else { 0.0 };
         let direction = Vec3::new(self.wave_direction.x, 0.0, self.wave_direction.z);
-        let dir_len = direction.length();
-        // `length()` is NaN for NaN components and infinite for infinite ones;
-        // neither passes the magnitude test, so check finiteness explicitly.
+        // Measure in f64: the f32 `length()` overflows to infinity for huge but
+        // perfectly finite components, which used to demote a valid direction
+        // to calm water. NaN/infinite components stay non-finite here.
+        let dir_len = (direction.x as f64).hypot(direction.z as f64);
         let dir_ok = dir_len.is_finite() && dir_len >= 1.0e-6;
         let length_ok = self.wave_length.is_finite() && self.wave_length >= MIN_WAVE_LENGTH;
         let mut amplitude = if self.wave_amplitude.is_finite() {
@@ -130,7 +131,9 @@ impl WaterBody {
             } else {
                 0.0
             },
-            direction: if dir_ok { direction / dir_len } else { Vec3::ZERO },
+            // Scale-safe normalize: keeps the unit vector even when the f32
+            // components are huge (the f64 length above already gated them).
+            direction: if dir_ok { direction.normalize() } else { Vec3::ZERO },
         }
     }
 
@@ -150,7 +153,11 @@ impl WaterBody {
     /// Height of the water surface at `pos` for the given time.
     pub fn surface_height(&self, pos: Vec3, time: f32) -> f32 {
         let params = self.wave_params();
-        params.level + params.amplitude * self.wave_phase(&params, pos, time).sin()
+        // Evaluate in f64 and clamp to the f32 range: `level` and `amplitude`
+        // are each finite but their sum can overflow f32 to infinity.
+        let height = params.level as f64
+            + params.amplitude as f64 * self.wave_phase(&params, pos, time).sin() as f64;
+        height.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
     }
 
     /// Builds the unit normal from a wave slope, rescaling before
@@ -574,5 +581,54 @@ mod tests {
             water.classify_shore(pos, f32::INFINITY, 0.0),
             ShoreZone::Inland
         );
+    }
+
+    #[test]
+    fn huge_finite_wave_direction_still_produces_a_wave() {
+        // `length()` overflows to infinity for these finite components; the
+        // direction must still normalize instead of falling back to calm water.
+        let water = WaterBody {
+            wave_amplitude: 1.0,
+            wave_length: 4.0,
+            wave_speed: 0.0,
+            wave_direction: Vec3::new(3.0e38, 0.0, 3.0e38),
+            ..WaterBody::default()
+        };
+        let pos = Vec3::new(1.0, 0.0, 0.0);
+        let h = water.surface_height(pos, 0.0);
+        assert!(h.is_finite());
+        assert!(
+            (h - 0.0).abs() > 1.0e-3,
+            "direction demoted to calm water: {h}"
+        );
+        let n = water.surface_normal(pos, 0.0);
+        assert!(
+            n.x.is_finite() && n.y.is_finite() && n.z.is_finite(),
+            "{n:?}"
+        );
+        approx(n.length(), 1.0);
+    }
+
+    #[test]
+    fn extreme_level_and_amplitude_stay_finite() {
+        let water = WaterBody {
+            level: 3.0e38,
+            wave_amplitude: 3.0e38,
+            wave_length: 8.0,
+            wave_speed: 0.0,
+            wave_direction: Vec3::RIGHT,
+            ..WaterBody::default()
+        };
+        // Phase pi/2 at x = 2 (sin = 1): the f32 sum used to overflow.
+        let pos = Vec3::new(2.0, 0.0, 0.0);
+        let h = water.surface_height(pos, 0.0);
+        assert!(h.is_finite(), "height overflowed: {h}");
+        assert!(h >= water.level);
+        let n = water.surface_normal(pos, 0.0);
+        assert!(
+            n.x.is_finite() && n.y.is_finite() && n.z.is_finite(),
+            "{n:?}"
+        );
+        approx(n.length(), 1.0);
     }
 }

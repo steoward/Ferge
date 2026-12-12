@@ -167,14 +167,50 @@ pub struct StreamingManager {
     last_focus_point: Vec3,
 }
 
+/// Clamps `value` into the range spanned by `a` and `b`, in either order.
+///
+/// `f32::clamp` panics when `min > max` (inverted chunk bounds, negative sector
+/// size) and for NaN bounds; neither can happen here because the endpoints are
+/// ordered first and a NaN range is treated as degenerate.
+fn clamp_ordered(value: f32, a: f32, b: f32) -> f32 {
+    let lo = a.min(b);
+    let hi = a.max(b);
+    if lo.is_nan() || hi.is_nan() {
+        value
+    } else {
+        value.clamp(lo, hi)
+    }
+}
+
 /// Shortest distance from `point` to an AABB (zero when inside).
 fn distance_to_bounds(bounds: &AABB, point: Vec3) -> f32 {
     let closest = Vec3::new(
-        point.x.clamp(bounds.min.x, bounds.max.x),
-        point.y.clamp(bounds.min.y, bounds.max.y),
-        point.z.clamp(bounds.min.z, bounds.max.z),
+        clamp_ordered(point.x, bounds.min.x, bounds.max.x),
+        clamp_ordered(point.y, bounds.min.y, bounds.max.y),
+        clamp_ordered(point.z, bounds.min.z, bounds.max.z),
     );
     (point - closest).length()
+}
+
+/// Whether `point` lies inside the XZ footprint of `bounds`.
+///
+/// Sector ids are columns on the XZ plane, so vertical position must not decide
+/// which chunk "contains" the camera: a flying camera still stands over its
+/// sector and that chunk must stay protected from eviction.
+fn bounds_contain_xz(bounds: &AABB, point: Vec3) -> bool {
+    point.x >= bounds.min.x.min(bounds.max.x)
+        && point.x <= bounds.min.x.max(bounds.max.x)
+        && point.z >= bounds.min.z.min(bounds.max.z)
+        && point.z <= bounds.min.z.max(bounds.max.z)
+}
+
+/// `value` when finite, `fallback` otherwise.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
 }
 
 impl StreamingManager {
@@ -221,7 +257,15 @@ impl StreamingManager {
 
     /// Anticipates future player position based on current velocity (RAGE predictive streaming).
     pub fn predict_focus_point(&self, camera_pos: Vec3, velocity: Vec3) -> Vec3 {
-        camera_pos + velocity * self.config.velocity_anticipation_seconds
+        // Non-finite velocity or anticipation must not poison the focus point:
+        // an infinite focus would silently disable eviction protection.
+        let velocity = Vec3::new(
+            finite_or(velocity.x, 0.0),
+            finite_or(velocity.y, 0.0),
+            finite_or(velocity.z, 0.0),
+        );
+        let anticipation = finite_or(self.config.velocity_anticipation_seconds, 0.0);
+        camera_pos + velocity * anticipation
     }
 
     /// Determines the desired LOD tier for a given distance from the focus point.
@@ -242,6 +286,14 @@ impl StreamingManager {
     /// Updates the streaming state machine based on the camera position and velocity.
     pub fn update(&mut self, camera_pos: Vec3, velocity: Vec3, frame: u64) {
         self.current_frame = frame;
+        // A non-finite camera component would poison every distance, empty the
+        // desired set and unload the whole world for a frame (recovery is then
+        // throttled by the load budget). Keep the last finite value instead.
+        let camera_pos = Vec3::new(
+            finite_or(camera_pos.x, self.last_camera_point.x),
+            finite_or(camera_pos.y, self.last_camera_point.y),
+            finite_or(camera_pos.z, self.last_camera_point.z),
+        );
         self.last_camera_point = camera_pos;
         let focus_point = self.predict_focus_point(camera_pos, velocity);
         self.last_focus_point = focus_point;
@@ -360,17 +412,37 @@ impl StreamingManager {
     /// cancelling any queued load.
     pub fn unload_chunk(&mut self, id: SectorId) {
         self.load_queue.retain(|queued| *queued != id);
-        if let Some(chunk) = self.chunks.get_mut(&id) {
-            if chunk.is_resident() {
+        let Some(chunk) = self.chunks.get_mut(&id) else {
+            return;
+        };
+        let was_resident = chunk.is_resident();
+        let size = chunk.memory_size_bytes;
+        chunk.state = ChunkState::Unloaded;
+        chunk.current_lod = ChunkLod::Impostor;
+        self.active_sectors.remove(&id);
+        if was_resident {
+            if self.budget.current_memory_bytes == usize::MAX {
+                // The running total saturated on load, so subtracting here
+                // would silently under-count the other resident chunks (and
+                // stop future eviction). Recompute it instead.
+                self.budget.current_memory_bytes = self.resident_memory_bytes();
+            } else {
                 self.budget.current_memory_bytes = self
                     .budget
                     .current_memory_bytes
-                    .saturating_sub(chunk.memory_size_bytes);
+                    .saturating_sub(size);
             }
-            chunk.state = ChunkState::Unloaded;
-            chunk.current_lod = ChunkLod::Impostor;
-            self.active_sectors.remove(&id);
         }
+    }
+
+    /// Saturating sum of the memory claimed by the chunks still resident.
+    fn resident_memory_bytes(&self) -> usize {
+        self.chunks
+            .values()
+            .filter(|chunk| chunk.is_resident())
+            .fold(0usize, |total, chunk| {
+                total.saturating_add(chunk.memory_size_bytes)
+            })
     }
 
     /// Enforces the memory budget by evicting the least valuable chunks first:
@@ -388,9 +460,9 @@ impl StreamingManager {
             .iter()
             .filter_map(|&id| {
                 self.chunks.get(&id).map(|c| {
-                    let protection = if c.bounds.contains_point(self.last_camera_point) {
+                    let protection = if bounds_contain_xz(&c.bounds, self.last_camera_point) {
                         2
-                    } else if c.bounds.contains_point(self.last_focus_point) {
+                    } else if bounds_contain_xz(&c.bounds, self.last_focus_point) {
                         1
                     } else {
                         0
@@ -664,5 +736,101 @@ mod tests {
             usize::MAX,
             "accounting saturates instead of panicking or wrapping"
         );
+    }
+
+    #[test]
+    fn non_finite_camera_does_not_unload_resident_chunks() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.register_chunk(WorldChunk::new(SectorId::new(0, 0), 100.0, -10.0, 10.0, 100));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.active_chunk_count(), 1);
+
+        // One bad frame used to empty the desired set and unload everything.
+        m.update(
+            Vec3::new(f32::NAN, f32::INFINITY, 50.0),
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            2,
+        );
+        assert_eq!(
+            m.active_chunk_count(),
+            1,
+            "a non-finite camera must not unload the world"
+        );
+        assert_eq!(m.budget.current_memory_bytes, 100);
+        assert!(m.get_chunk(SectorId::new(0, 0)).unwrap().is_resident());
+    }
+
+    #[test]
+    fn eviction_protects_camera_chunk_above_its_vertical_bounds() {
+        for trial in 0..30 {
+            let mut m = manager(10_000.0, 150);
+            m.config.velocity_anticipation_seconds = 10.0;
+            for x in 0..3 {
+                m.register_chunk(WorldChunk::new(SectorId::new(x, 0), 100.0, -10.0, 10.0, 100));
+            }
+            // The camera floats 500 m above chunk 0 while the predicted focus
+            // sits on the ground over chunk 2. Sector ids are XZ columns, so
+            // the camera's chunk must still outrank the focus chunk.
+            m.update(
+                Vec3::new(50.0, 500.0, 50.0),
+                Vec3::new(20.0, -50.0, 0.0),
+                1,
+            );
+            assert_eq!(m.active_chunk_count(), 1);
+            assert!(
+                m.get_chunk(SectorId::new(0, 0)).unwrap().is_resident(),
+                "trial {trial}: camera chunk must survive eviction"
+            );
+        }
+    }
+
+    #[test]
+    fn inverted_or_non_finite_chunk_bounds_do_not_panic() {
+        let cases = [
+            (100.0, 10.0, -10.0),    // inverted y range
+            (100.0, f32::NAN, 10.0),  // NaN y bound
+            (f32::NAN, -10.0, 10.0),  // NaN sector size -> NaN x/z bounds
+        ];
+        for (sector_size, min_y, max_y) in cases {
+            let mut m = manager(10_000.0, usize::MAX);
+            m.register_chunk(WorldChunk::new(
+                SectorId::new(0, 0),
+                sector_size,
+                min_y,
+                max_y,
+                100,
+            ));
+            m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+            assert_eq!(
+                m.active_chunk_count(),
+                1,
+                "case ({sector_size}, {min_y}, {max_y})"
+            );
+        }
+    }
+
+    #[test]
+    fn unloading_after_saturated_accounting_keeps_the_remaining_charge() {
+        let mut m = manager(10_000.0, usize::MAX);
+        for x in 0..2 {
+            m.register_chunk(WorldChunk::new(
+                SectorId::new(x, 0),
+                100.0,
+                -10.0,
+                10.0,
+                usize::MAX,
+            ));
+        }
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, usize::MAX);
+
+        m.unload_chunk(SectorId::new(0, 0));
+        assert_eq!(
+            m.budget.current_memory_bytes,
+            usize::MAX,
+            "the surviving resident chunk is still charged"
+        );
+        m.unload_chunk(SectorId::new(1, 0));
+        assert_eq!(m.budget.current_memory_bytes, 0);
     }
 }
