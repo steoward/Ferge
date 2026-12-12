@@ -130,6 +130,9 @@ pub struct App {
     ui: ui::ScreenStack,
     settings: EngineSettings,
     settings_path: PathBuf,
+    /// TAA value last applied to the menu row and renderer, so a later save
+    /// can tell an explicit toggle from an unrelated settings change.
+    taa_row: bool,
 
     /// Fixed-timestep simulation clock and presentation limiter.
     pacer: FramePacer,
@@ -219,6 +222,36 @@ fn settle_taa_request(requested: bool, supported: bool) -> (bool, Option<&'stati
     } else {
         (requested, None)
     }
+}
+
+/// Settles the TAA row for a settings batch and decides what to persist.
+///
+/// Returns the value the menu should display, the refusal message when the
+/// request cannot be honoured, and the new `video.taa` preference (`None`
+/// keeps the stored one). `previous` is the row value last applied. Only a
+/// path that can honour TAA, or an explicit toggle that was not refused, may
+/// rewrite the preference: an unrelated settings save on the forward path
+/// must not clobber a stored `true` with the effective `false` the row shows
+/// there.
+fn settle_taa_update(
+    requested: bool,
+    previous: bool,
+    supported: bool,
+) -> (bool, Option<&'static str>, Option<bool>) {
+    let (resolved, refusal) = settle_taa_request(requested, supported);
+    let persist = if refusal.is_some() {
+        // The refusal is surfaced and the row flips back off; the stored
+        // preference stays exactly as the player left it.
+        None
+    } else if supported || requested != previous {
+        // Either the active path honours the row, or the player just toggled
+        // it, so the resolved value is the player's choice.
+        Some(resolved)
+    } else {
+        // Some other field was saved: leave the TAA preference untouched.
+        None
+    };
+    (resolved, refusal, persist)
 }
 
 impl App {
@@ -361,6 +394,7 @@ impl App {
             ui: ui::ScreenStack::new(),
             settings,
             settings_path,
+            taa_row: taa,
             pacer,
             gamepad,
             rumble: Rumble::default(),
@@ -533,16 +567,22 @@ impl App {
             // entries the prologue rejected on load) survive a volume change.
             self.menu
                 .merge_binding_overrides(&mut self.settings.input.bindings);
-            let (taa, taa_refusal) =
-                settle_taa_request(self.menu.taa, self.renderer.taa_supported());
+            let (taa, taa_refusal, taa_persist) =
+                settle_taa_update(self.menu.taa, self.taa_row, self.renderer.taa_supported());
             // Refused (forward path): flip the row back off so the menu shows
             // what actually happens, and say why.
             self.menu.taa = taa;
+            self.taa_row = taa;
             self.renderer.set_taa_enabled(taa);
             if let Some(message) = taa_refusal {
                 self.flash(message.to_string());
             }
-            self.settings.video.taa = taa;
+            // An unrelated save (volume, bindings, ...) keeps the stored
+            // preference; only an honoured row or an explicit toggle rewrites
+            // it.
+            if let Some(taa) = taa_persist {
+                self.settings.video.taa = taa;
+            }
             self.input.set_invert_y(self.menu.invert_y);
             self.persist_settings();
         }
@@ -2479,6 +2519,46 @@ mod tests {
         );
         // Turning it off is honest on every path.
         assert_eq!(settle_taa_request(false, false), (false, None));
+    }
+
+    #[test]
+    fn unrelated_settings_saves_keep_the_persisted_taa_preference() {
+        // The player's stored preference, as loaded from the INI.
+        let mut stored = true;
+
+        // Forward path: startup showed the effective OFF, then the player
+        // saved an unrelated field (volume, a binding, ...). The row did not
+        // change, so the stored preference must survive untouched.
+        let (shown, refusal, persist) = settle_taa_update(false, false, false);
+        assert_eq!((shown, refusal), (false, None));
+        if let Some(taa) = persist {
+            stored = taa;
+        }
+        assert!(stored, "an unrelated save must keep video.taa = true");
+
+        // Explicitly enabling TAA on the forward path is refused, surfaced,
+        // and still never rewrites the stored preference.
+        let (shown, refusal, persist) = settle_taa_update(true, false, false);
+        assert!(!shown);
+        assert_eq!(refusal, Some("TAA NEEDS THE GPU DEFERRED PATH"));
+        assert_eq!(persist, None);
+        assert!(stored);
+
+        // On the deferred path the same toggle is honoured and persisted.
+        let (shown, refusal, persist) = settle_taa_update(true, false, true);
+        assert_eq!((shown, refusal), (true, None));
+        stored = persist.expect("an honoured toggle is persisted");
+        assert!(stored);
+
+        // Toggling it back off is an explicit change too.
+        let (shown, _, persist) = settle_taa_update(false, true, true);
+        assert!(!shown);
+        stored = persist.expect("an explicit disable is persisted");
+        assert!(!stored);
+
+        // And a later unrelated save on the deferred path keeps that value.
+        let (_, _, persist) = settle_taa_update(false, false, true);
+        assert_eq!(persist, Some(false));
     }
 
     #[test]
