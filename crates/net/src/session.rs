@@ -1078,6 +1078,15 @@ impl<A: Aead, K: KeyExchange> Drop for Session<A, K> {
 ///
 /// HELLO messages create a session; sealed frames are routed by the session id
 /// in their header. Closed or timed-out sessions are dropped on `tick`.
+///
+/// HELLO admission is bounded by a token bucket ([`Self::with_hello_rate_limit`],
+/// [`DEFAULT_HELLO_BURST`], [`DEFAULT_HELLO_RATE`]) so an unauthenticated flood
+/// cannot spend unbounded key-exchange work. There is no stateless HELLO
+/// cookie: the current HELLO encoding has no cookie field and a valid HELLO is
+/// answered with WELCOME immediately, so a cookie would require a new wire
+/// challenge (a server MAC over the client nonce and ephemeral key, echoed by
+/// the client in a retried HELLO) and a client-side retry state. The token
+/// bucket is the compatible bound until that protocol change is made.
 pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     config: SessionConfig,
     aead: A,
@@ -1085,10 +1094,24 @@ pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     identity: Option<Arc<dyn Identity>>,
     sessions: std::collections::BTreeMap<u32, Session<A, K>>,
     max_sessions: usize,
+    /// Token-bucket capacity for HELLO admission.
+    hello_burst: f64,
+    /// Tokens refilled per second.
+    hello_rate: f64,
+    /// Tokens currently available.
+    hello_tokens: f64,
+    /// Time of the last refill.
+    hello_refilled_at: f64,
 }
 
 /// Default cap on concurrent sessions held by a [`SessionTable`].
 pub const DEFAULT_MAX_SESSIONS: usize = 64;
+
+/// Default HELLO burst accepted by a [`SessionTable`] before rate limiting.
+pub const DEFAULT_HELLO_BURST: u32 = 64;
+
+/// Default sustained HELLO rate (per second) of a [`SessionTable`].
+pub const DEFAULT_HELLO_RATE: f64 = 128.0;
 
 impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     /// Table without a server identity: it rejects every HELLO (fail closed).
@@ -1122,6 +1145,10 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             identity: None,
             sessions: std::collections::BTreeMap::new(),
             max_sessions,
+            hello_burst: DEFAULT_HELLO_BURST as f64,
+            hello_rate: DEFAULT_HELLO_RATE,
+            hello_tokens: DEFAULT_HELLO_BURST as f64,
+            hello_refilled_at: 0.0,
         }
     }
 
@@ -1140,6 +1167,46 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
 
     pub fn max_sessions(&self) -> usize {
         self.max_sessions
+    }
+
+    /// Sets the HELLO admission budget: at most `burst` HELLOs are processed
+    /// immediately, then `rate_per_second` refills the bucket over time.
+    ///
+    /// A zero burst is clamped to one and a non-positive or non-finite rate
+    /// falls back to [`DEFAULT_HELLO_RATE`]: neither may dead-end every
+    /// handshake or remove the bound entirely.
+    pub fn with_hello_rate_limit(mut self, burst: u32, rate_per_second: f64) -> Self {
+        self.hello_burst = burst.max(1) as f64;
+        self.hello_rate = if rate_per_second.is_finite() && rate_per_second > 0.0 {
+            rate_per_second
+        } else {
+            DEFAULT_HELLO_RATE
+        };
+        self.hello_tokens = self.hello_burst;
+        self
+    }
+
+    /// Current HELLO budget as `(burst, refill per second)`.
+    pub fn hello_rate_limit(&self) -> (u32, f64) {
+        (self.hello_burst as u32, self.hello_rate)
+    }
+
+    /// Takes one HELLO token, refilling the bucket up to `now` first.
+    ///
+    /// Time moving backwards never refills (and never rewinds the clock), so a
+    /// caller cannot manufacture tokens by feeding decreasing timestamps.
+    fn allow_hello(&mut self, now: f64) -> bool {
+        let elapsed = (now - self.hello_refilled_at).max(0.0);
+        if elapsed > 0.0 {
+            self.hello_tokens = (self.hello_tokens + elapsed * self.hello_rate).min(self.hello_burst);
+            self.hello_refilled_at = now;
+        }
+        if self.hello_tokens >= 1.0 {
+            self.hello_tokens -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1196,6 +1263,12 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             return out;
         };
         if kind == KIND_HELLO {
+            if !self.allow_hello(now) {
+                if report_hello_failures {
+                    out.push((0, SessionOutput::Failed(HandshakeError::RateLimited)));
+                }
+                return out;
+            }
             let mut session = match self.identity.clone() {
                 Some(identity) => Session::server_with_identity(
                     self.config,
@@ -1592,7 +1665,6 @@ mod tests {
     struct TrackingKeyExchange {
         forgotten: Arc<std::sync::atomic::AtomicUsize>,
     }
-
     impl KeyExchange for TrackingKeyExchange {
         fn generate(&mut self) -> Vec<u8> {
             vec![1; 32]
@@ -1613,6 +1685,33 @@ mod tests {
         fn forget_secret(&mut self) {
             self.forgotten
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Key exchange that counts how many sessions generated a key pair, so a
+    /// test can prove a rate-limited HELLO never reaches the crypto work.
+    #[derive(Clone)]
+    struct CountingKeyExchange {
+        generated: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl KeyExchange for CountingKeyExchange {
+        fn generate(&mut self) -> Vec<u8> {
+            self.generated
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            vec![9; 32]
+        }
+
+        fn shared_secret(&self, peer_public: &[u8]) -> Option<Vec<u8>> {
+            (!peer_public.is_empty()).then(|| vec![8; 32])
+        }
+
+        fn public_key_len(&self) -> Option<usize> {
+            Some(32)
+        }
+
+        fn handshake_nonce(&mut self) -> [u8; HANDSHAKE_NONCE_LEN] {
+            [7; HANDSHAKE_NONCE_LEN]
         }
     }
 
@@ -2451,7 +2550,10 @@ mod tests {
             X25519KeyExchange::new(),
             4,
             identity(2),
-        );
+        )
+        // This test is about table lock-out, not the HELLO budget: keep all
+        // 1000 attempts admitted so the forged-flood coverage is unchanged.
+        .with_hello_rate_limit(2000, 2000.0);
         for i in 0..1000u32 {
             let outputs = table.handle(&hello((i % 251) as u8, &LOW_ORDER_POINT), 0.0);
             assert!(outputs.is_empty(), "forged HELLO {i} produced a response");
@@ -2482,6 +2584,94 @@ mod tests {
         client.receive(&ack, 0.0);
         assert!(client.is_established());
         assert!(table.is_established(id));
+    }
+
+    #[test]
+    fn hello_rate_limit_bounds_crypto_work_and_refills_over_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let generated = Arc::new(AtomicUsize::new(0));
+        let mut table = SessionTable::with_capacity_and_identity(
+            config(),
+            TestAead,
+            CountingKeyExchange {
+                generated: generated.clone(),
+            },
+            8,
+            identity(2),
+        )
+        .with_hello_rate_limit(2, 1.0);
+
+        // Five well-formed HELLOs at one instant: only the two-token burst is
+        // admitted, so only two sessions ever generate a key pair.
+        for seed in 0..5u8 {
+            let mut client = client_session(seed);
+            let hello = client.start(0.0).pop().unwrap();
+            table.handle(&hello, 0.0);
+        }
+        assert_eq!(
+            generated.load(Ordering::Relaxed),
+            2,
+            "rate-limited HELLOs must not reach key generation"
+        );
+        assert_eq!(table.len(), 2, "only admitted HELLOs occupy slots");
+
+        // A rate-limited HELLO stays silent by default and is reported in
+        // report mode instead of being confused with a crypto failure.
+        let mut late = client_session(9);
+        let hello = late.start(0.0).pop().unwrap();
+        assert!(table.handle(&hello, 0.0).is_empty());
+        assert_eq!(
+            table.handle_with_failures(&hello, 0.0),
+            vec![(0, SessionOutput::Failed(HandshakeError::RateLimited))]
+        );
+        assert_eq!(generated.load(Ordering::Relaxed), 2);
+
+        // One second later the bucket has refilled one token.
+        assert!(first_send(table.handle(&hello, 1.0)).is_some());
+        assert_eq!(generated.load(Ordering::Relaxed), 3);
+        assert_eq!(table.len(), 3);
+    }
+
+    #[test]
+    fn hello_rate_limit_sanitizes_degenerate_configuration() {
+        let table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .with_hello_rate_limit(0, f64::NAN);
+        assert_eq!(table.hello_rate_limit(), (1, DEFAULT_HELLO_RATE));
+
+        // Time moving backwards never manufactures tokens.
+        let mut table = SessionTable::with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            identity(2),
+        )
+        .with_hello_rate_limit(1, 1.0);
+        assert!(table.allow_hello(10.0));
+        assert!(!table.allow_hello(9.0));
+        assert!(!table.allow_hello(9.5));
+        assert!(table.allow_hello(11.0), "one second after the last refill");
+    }
+
+    /// Fuzz-style pin for the message parser: deterministic pseudo-random
+    /// bytes of every short length must never panic a server or client.
+    #[test]
+    fn arbitrary_messages_never_panic_a_session() {
+        let mut seed = 0x0BAD_F00Du32;
+        let mut server = server_session(2);
+        let mut client = client_session(1);
+        for len in 0..=160usize {
+            for _ in 0..16 {
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bytes.push((seed >> 24) as u8);
+                }
+                let _ = server.receive(&bytes, 0.0);
+                let _ = client.receive(&bytes, 0.0);
+            }
+        }
     }
 
     #[test]

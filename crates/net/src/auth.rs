@@ -82,6 +82,9 @@ pub enum HandshakeError {
     InvalidPeerPublicKey,
     /// A local cryptographic operation (key generation or sealing) failed.
     CryptoFailure,
+    /// The table's bounded HELLO budget was exhausted; the HELLO was dropped
+    /// before any key exchange work was done.
+    RateLimited,
 }
 
 impl fmt::Display for HandshakeError {
@@ -95,6 +98,7 @@ impl fmt::Display for HandshakeError {
             Self::TranscriptMismatch => "handshake transcript mismatch",
             Self::InvalidPeerPublicKey => "invalid peer public key",
             Self::CryptoFailure => "local cryptographic operation failed",
+            Self::RateLimited => "too many handshake attempts",
         };
         f.write_str(text)
     }

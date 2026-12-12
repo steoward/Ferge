@@ -305,19 +305,35 @@ impl Delta {
 /// distinguish ticks less than `2^31` apart: record at least once per half
 /// range, and recreate the history when the tick source resets (server
 /// restart, reuse across sessions). A jump of `2^31` ticks or more is
-/// indistinguishable from an old tick and is ignored, leaving the history on
-/// its last pre-jump snapshot.
+/// indistinguishable from an old tick and is ignored
+/// ([`RecordOutcome::Ignored`]), leaving the history on its last pre-jump
+/// snapshot; call [`BaselineHistory::clear`] and record the new snapshot when
+/// the tick source is known to have jumped. [`tick_is_newer`] is the same
+/// wrap-aware comparison for callers reading [`BaselineHistory::latest`] and
+/// [`BaselineHistory::oldest_tick`], whose ticks are raw values.
 #[derive(Debug, Clone)]
 pub struct BaselineHistory {
     capacity: usize,
     snapshots: VecDeque<Snapshot>,
 }
 
+/// What [`BaselineHistory::record`] did with a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordOutcome {
+    /// The snapshot was appended as the newest entry.
+    Recorded,
+    /// A snapshot with the same tick was already newest and was replaced.
+    Replaced,
+    /// The tick was not newer (a stale tick, or a jump of `2^31` ticks or more
+    /// that serial arithmetic cannot tell apart) and the snapshot was dropped.
+    Ignored,
+}
+
 /// Whether `tick` is newer than `previous` in the wrapping `u32` tick space
 /// (serial-number arithmetic): the half-range comparison keeps the history
 /// usable across the `u32::MAX -> 0` wrap instead of freezing on the last
 /// pre-wrap snapshot.
-fn tick_is_newer(tick: u32, previous: u32) -> bool {
+pub fn tick_is_newer(tick: u32, previous: u32) -> bool {
     tick != previous && tick.wrapping_sub(previous) < (1 << 31)
 }
 
@@ -329,18 +345,28 @@ impl BaselineHistory {
         }
     }
 
-    pub fn record(&mut self, snapshot: Snapshot) {
+    pub fn record(&mut self, snapshot: Snapshot) -> RecordOutcome {
         if let Some(last) = self.snapshots.back() {
             if snapshot.tick == last.tick {
                 self.snapshots.pop_back();
-            } else if !tick_is_newer(snapshot.tick, last.tick) {
-                return;
+                self.snapshots.push_back(snapshot);
+                return RecordOutcome::Replaced;
+            }
+            if !tick_is_newer(snapshot.tick, last.tick) {
+                return RecordOutcome::Ignored;
             }
         }
         self.snapshots.push_back(snapshot);
         while self.snapshots.len() > self.capacity {
             self.snapshots.pop_front();
         }
+        RecordOutcome::Recorded
+    }
+
+    /// Drops every retained snapshot, e.g. after the tick source jumped or
+    /// restarted.
+    pub fn clear(&mut self) {
+        self.snapshots.clear();
     }
 
     pub fn get(&self, tick: u32) -> Option<&Snapshot> {
@@ -887,5 +913,33 @@ mod tests {
         history.record(Snapshot::new(u32::MAX - 2));
         assert_eq!(history.latest().unwrap().tick, 1);
         assert_eq!(history.len(), 4);
+    }
+
+    #[test]
+    fn baseline_history_reports_an_ambiguous_jump_and_can_resync() {
+        let mut history = BaselineHistory::new(4);
+        assert_eq!(history.record(Snapshot::new(10)), RecordOutcome::Recorded);
+        assert_eq!(history.record(Snapshot::new(10)), RecordOutcome::Replaced);
+        assert_eq!(history.len(), 1);
+
+        // Exactly half the range forward is indistinguishable from a stale
+        // tick: serial arithmetic rejects it instead of silently reordering.
+        let jump = 10u32.wrapping_add(1 << 31);
+        assert_eq!(history.record(Snapshot::new(jump)), RecordOutcome::Ignored);
+        assert_eq!(history.latest().unwrap().tick, 10);
+
+        // The caller that knows its tick source jumped resyncs explicitly.
+        history.clear();
+        assert!(history.is_empty());
+        assert_eq!(history.record(Snapshot::new(jump)), RecordOutcome::Recorded);
+        assert_eq!(history.latest().unwrap().tick, jump);
+
+        // Just below the half range is still accepted as newer, and the
+        // public comparison agrees with the ring's ordering.
+        let near = jump.wrapping_add((1 << 31) - 1);
+        assert!(tick_is_newer(near, jump));
+        assert!(!tick_is_newer(jump, near));
+        assert_eq!(history.record(Snapshot::new(near)), RecordOutcome::Recorded);
+        assert_eq!(history.latest().unwrap().tick, near);
     }
 }

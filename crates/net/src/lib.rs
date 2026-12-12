@@ -34,7 +34,10 @@ pub use session::{
     ReplayWindow, Session, SessionConfig, SessionOutput, SessionRole, SessionTable,
     PROTOCOL_VERSION, REKEY_HIGH_WATER,
 };
-pub use snapshot::{BaselineHistory, Delta, EntityDelta, Snapshot, MAX_DELTA_ENTRIES};
+pub use snapshot::{
+    tick_is_newer, BaselineHistory, Delta, EntityDelta, RecordOutcome, Snapshot,
+    MAX_DELTA_ENTRIES,
+};
 pub use transport::{
     Direction, LinkConfig, LinkStats, Loopback, PacketHeader, ReliableChannel,
     ReliableChannelConfig, SimulatedLink, TransportError, TransportStats, UdpEndpoint, UdpLink,

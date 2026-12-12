@@ -1475,6 +1475,24 @@ mod tests {
         );
     }
 
+    /// Fuzz-style pin for the datagram parser: deterministic pseudo-random
+    /// bytes of every short length must never panic, whatever they decode to.
+    #[test]
+    fn arbitrary_datagrams_never_panic_the_receiver() {
+        let mut seed = 0x1234_5678u32;
+        let mut receiver = ReliableChannel::new(channel());
+        for len in 0..=128usize {
+            for _ in 0..16 {
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bytes.push((seed >> 24) as u8);
+                }
+                let _ = receiver.receive(&bytes, 0.0);
+            }
+        }
+    }
+
     #[test]
     fn oversized_payloads_are_rejected() {
         let mut channel = ReliableChannel::new(ReliableChannelConfig {
