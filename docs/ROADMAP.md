@@ -351,11 +351,11 @@ sync `2d9faa4`), by reading each item's cited file:line at HEAD and
 `git log --oneline -- <file>` for its fixing commit (full per-item evidence
 in `docs/reviews/next-reaudit.md`). Item numbering is retained 1–27 for
 cross-reference stability; severity labels are current, so read the labels,
-not the position. Counts: **5 RESOLVED** (pruned below and in Done), **21
+not the position. Counts: **6 RESOLVED** (pruned below and in Done), **21
 PARTIAL** (headline fixed, named remainder verified still present at HEAD
-with refreshed refs), **1 STILL OPEN** (item 8), **0 EXTERNAL/BLOCKED** in
+with refreshed refs), **0 STILL OPEN**, **0 EXTERNAL/BLOCKED** in
 this list (the Blocked section below is unchanged and externally blocked).
-Pruned: item 3 PTFX mirror (`32b5da8`), item 5 byteStride + texture rect
+Pruned: item 8 NG plaintext edge (`e1e86b4`), item 3 PTFX mirror (`32b5da8`), item 5 byteStride + texture rect
 (`0a599f6`, `234318e`), item 9 inventory I1/I2 (`944c449`, `3ed0362`,
 `c06b705`), item 15 asset-pipeline ped/PTFX remainder (`73cec61`,
 `2177434`), item 18 vehicle-v2 QA2-V01–V10 (`211a54a`). Wave-11..15 QA
@@ -435,16 +435,12 @@ original severities of pruned headlines as untouched.
    "build once per car" comment has no cache behind it) and builds it even
    when every wheel is then skipped (`:980-982`, real model with all
    wheels attached); the odometer is still a public `f32` (`:371`).
-8. **NG archive plaintext edge (Medium, wave5 F2) — STILL OPEN**:
-   `crates/asset/src/rpf.rs` is untouched in `dd03c84..HEAD`. Encryption
-   is parsed at `:367` with no early rejection; the
-   `UnsupportedEncryption` branch sits inside the non-empty /
-   root-not-directory checks (`:476-487`), so a crafted NG archive whose
-   ciphertext root word equals the directory ident (`:421`,
-   `0x7FFFFF00`) or with `entry_count=0` still reaches `Ok(archive)`
-   (`:592`) and exposes fabricated entries via `entries()` (`:601-603`).
-   Fix: return `UnsupportedEncryption` immediately after the header read
-   when `!encryption.is_unencrypted()`, before TOC parse (`:371`).
+8. **PRUNED — RESOLVED** (NG archive plaintext edge, Medium wave5 F2):
+   `e1e86b4` classifies by TOC plausibility (`validate_plaintext_toc`) instead
+   of the header word alone: a plausible plaintext TOC still parses, while a
+   ciphertext or empty TOC returns `UnsupportedEncryption`; per-entry
+   rejection stays pinned. `crates/asset/src/rpf.rs` has 30 rpf tests green
+   plus the `prologue_scan` integration test. See Done.
 9. **PRUNED — RESOLVED** (weapon inventory I1/I2): held-trigger block in
    every fire mode (`944c449`, `prologue/src/weapons.rs:626-648,577-593`),
    saturated-pickup non-consumption (`c06b705`, `:1163-1169`); see Done.
