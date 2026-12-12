@@ -796,6 +796,20 @@ void main() {
 /// sanitised so one NaN can never enter the history. Runs only when TAA is
 /// enabled; the parity harness keeps it off.
 ///
+/// The clamp also bounds what the resolve can produce: `lo..hi` contains the
+/// current texel by construction, history is clamped into the same box and
+/// the mix of two in-box values stays inside it, so a resolved pixel can
+/// never differ from the current image by more than that pixel's local 3x3
+/// shading contrast - stale history cannot leak a distant colour through.
+/// Against a point-sampled reference the remaining residual is temporal
+/// supersampling itself: over the 16-frame Halton cycle the 0.9 EMA phase
+/// weights sum to one but span a 4.85x ratio (`0.9^15`), which moves a step
+/// edge by at most ~0.07 of its contrast away from the uniform cycle average,
+/// while a single point sample can differ from that average by more than half
+/// the contrast. A TAA-resolved parity outlier therefore tracks local
+/// contrast, not the history blend - `taa_ema_phase_weights_stay_near_the_uniform_cycle_average`
+/// pins those numbers.
+///
 /// Attachment 0 is the resolved HDR colour, attachment 1 the world position
 /// saved for next frame's rejection test.
 const TAA_FRAGMENT: &str = r#"#version 130
@@ -3514,11 +3528,17 @@ pub fn taa_jitter(frame: u32) -> Vec2 {
     Vec2::new(halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
 }
 
-/// History weight for `frame`: `n / (n + 1)` ramps in after a reset so the
-/// first jitter cycle averages uniformly, then caps at [`TAA_HISTORY_WEIGHT`].
+/// History weight for `frame`: `n / (n + 1)` over the first jitter cycle is
+/// the exact running mean of its samples, so the cycle averages uniformly
+/// after a reset; from the next cycle on the weight caps at
+/// [`TAA_HISTORY_WEIGHT`] so the image can still adapt.
 pub fn taa_history_weight(frame: u32) -> f32 {
-    let accumulated = frame.min(TAA_ACCUMULATION_FRAMES) as f32;
-    (accumulated / (accumulated + 1.0)).min(TAA_HISTORY_WEIGHT)
+    if frame < TAA_ACCUMULATION_FRAMES {
+        let accumulated = frame as f32;
+        accumulated / (accumulated + 1.0)
+    } else {
+        TAA_HISTORY_WEIGHT
+    }
 }
 
 /// Applies a pixel-space jitter to a projection matrix.
@@ -4046,9 +4066,23 @@ mod tests {
     fn taa_history_weight_ramps_to_the_cap() {
         assert_eq!(taa_history_weight(0), 0.0);
         assert_eq!(taa_history_weight(1), 0.5);
-        for frame in 1..TAA_ACCUMULATION_FRAMES * 2 {
-            assert!(taa_history_weight(frame) >= taa_history_weight(frame - 1));
-            assert!(taa_history_weight(frame) <= TAA_HISTORY_WEIGHT);
+        // The first cycle is the exact running mean n/(n+1): no cap may cut it
+        // short, or the cycle would favour its tail.
+        for frame in 0..TAA_ACCUMULATION_FRAMES {
+            assert_eq!(
+                taa_history_weight(frame),
+                frame as f32 / (frame as f32 + 1.0),
+                "frame {frame} is not the running-mean weight"
+            );
+        }
+        for frame in 1..TAA_ACCUMULATION_FRAMES {
+            assert!(
+                taa_history_weight(frame) > taa_history_weight(frame - 1),
+                "frame {frame} does not extend the running mean"
+            );
+        }
+        for frame in TAA_ACCUMULATION_FRAMES..TAA_ACCUMULATION_FRAMES * 2 {
+            assert_eq!(taa_history_weight(frame), TAA_HISTORY_WEIGHT);
         }
         assert_eq!(taa_history_weight(1000), TAA_HISTORY_WEIGHT);
         // The 16-sample Halton cycle is better centred than the old 8.
@@ -4057,6 +4091,140 @@ mod tests {
                 / frames as f32
         };
         assert!(mean(TAA_JITTER_FRAMES).length() < mean(8).length());
+    }
+
+    /// Component-wise minimum of two colours.
+    fn min3(a: Vec3, b: Vec3) -> Vec3 {
+        Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z))
+    }
+
+    /// Component-wise maximum of two colours.
+    fn max3(a: Vec3, b: Vec3) -> Vec3 {
+        Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
+    }
+
+    #[test]
+    fn taa_resolve_never_leaves_the_current_neighbourhood() {
+        // The resolve builds `lo`/`hi` from the 3x3 current neighbourhood (the
+        // centre is inside by construction), clamps history into it and mixes
+        // two in-box values. The output is therefore always inside the box,
+        // whatever the history holds: a TAA-vs-reference difference is bounded
+        // by the local shading contrast, never by stale history.
+        let mut state = 0x1234_5678u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / 16_777_216.0 * 8.0
+        };
+        for _ in 0..256 {
+            let current = Vec3::new(random(), random(), random());
+            let mut minimum = current;
+            let mut maximum = current;
+            for _ in 0..8 {
+                let neighbour = Vec3::new(random(), random(), random());
+                minimum = min3(minimum, neighbour);
+                maximum = max3(maximum, neighbour);
+            }
+            // Deliberately hostile history, including negative values.
+            let history = Vec3::new(random(), random(), random()) - Vec3::splat(2.0);
+            let weight = random() / 8.0;
+            let resolved = resolve_history(current, history, minimum, maximum, weight);
+            let epsilon = 1.0e-5;
+            assert!(
+                resolved.x >= minimum.x - epsilon
+                    && resolved.x <= maximum.x + epsilon
+                    && resolved.y >= minimum.y - epsilon
+                    && resolved.y <= maximum.y + epsilon
+                    && resolved.z >= minimum.z - epsilon
+                    && resolved.z <= maximum.z + epsilon,
+                "resolved {resolved:?} escaped {minimum:?}..{maximum:?} (history {history:?}, weight {weight})"
+            );
+        }
+        // One shadow edge (a 0.4-wide local box) already allows the 0.18
+        // residual the TAA-resolved parity scene reports at weight 0.9.
+        let resolved = resolve_history(
+            Vec3::splat(0.2),
+            Vec3::splat(0.4),
+            Vec3::ZERO,
+            Vec3::splat(0.4),
+            TAA_HISTORY_WEIGHT,
+        );
+        assert!(
+            (resolved.x - 0.2).abs() > 0.17,
+            "a 0.4-wide box must be able to move a pixel by 0.18: {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn taa_ema_phase_weights_stay_near_the_uniform_cycle_average() {
+        let phases = TAA_JITTER_FRAMES as usize;
+        // Steady-state weight of each jitter phase under the exponential
+        // history: the sum of (1 - w) * w^age over the ages sharing a phase.
+        let mut weights = vec![0.0f32; phases];
+        let mut total = 0.0f32;
+        for age in 0..2000usize {
+            let weight = (1.0 - TAA_HISTORY_WEIGHT) * TAA_HISTORY_WEIGHT.powi(age as i32);
+            weights[age % phases] += weight;
+            total += weight;
+        }
+        assert!(
+            (total - 1.0).abs() < 1.0e-4,
+            "phase weights must be a partition of unity: {total}"
+        );
+        assert!(weights.iter().all(|weight| *weight > 0.0));
+        let (low, high) = weights
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(low, high), weight| {
+                (low.min(*weight), high.max(*weight))
+            });
+        // The oldest phase weighs 0.9^(16 - 1) of the most recent one, so the
+        // newest outweighs it by 4.85x.
+        let expected_ratio = TAA_HISTORY_WEIGHT.powi(phases as i32 - 1);
+        assert!(
+            (low / high - expected_ratio).abs() < 1.0e-3,
+            "phase weight ratio {low}/{high}, expected {expected_ratio}"
+        );
+        // Jitter centring seen through the EMA weights, for every phase the
+        // readback can land on.
+        let mut worst_centring = 0.0f32;
+        for start in 0..phases {
+            let mut mean = Vec2::ZERO;
+            for phase in 0..phases {
+                let weight = weights[(start + phases - phase) % phases];
+                mean += taa_jitter(phase as u32) * weight;
+            }
+            worst_centring = worst_centring.max(mean.x.abs()).max(mean.y.abs());
+        }
+        assert!(
+            worst_centring < 0.06,
+            "EMA-weighted jitter mean {worst_centring} px is not centred"
+        );
+        // Step edge (full contrast) whose value follows the jitter sign:
+        // compare the EMA average with the uniform cycle average and with a
+        // single point sample.
+        let step = |frame: u32| if taa_jitter(frame).x > 0.0 { 1.0f32 } else { 0.0 };
+        let uniform =
+            (0..phases).map(|phase| step(phase as u32)).sum::<f32>() / phases as f32;
+        let mut worst_ema = 0.0f32;
+        for start in 0..phases {
+            let mut ema = 0.0f32;
+            for phase in 0..phases {
+                ema += step(phase as u32) * weights[(start + phases - phase) % phases];
+            }
+            worst_ema = worst_ema.max((ema - uniform).abs());
+        }
+        let worst_sample = (0..phases)
+            .map(|phase| (step(phase as u32) - uniform).abs())
+            .fold(0.0f32, f32::max);
+        // Computed 0.0743 for the EMA bias against 0.5625 for one sample: the
+        // blend contributes a small fraction of what point sampling does.
+        assert!(
+            worst_ema < 0.08,
+            "EMA phase bias on a step edge {worst_ema}"
+        );
+        assert!(
+            worst_ema < worst_sample * 0.2,
+            "EMA bias {worst_ema} vs single-sample deviation {worst_sample}"
+        );
     }
 
     #[test]
@@ -4423,6 +4591,54 @@ mod tests {
         assert!(
             max_diff(&resolved_cycle, last_frame) > 1.0e-3,
             "TAA output equals a single frame, so nothing accumulated"
+        );
+        // Containment: every resolved pixel must stay inside the 3x3-dilated
+        // min/max of the jitter phases. The clamp bounds each current-frame
+        // sample and the EMA is a convex combination of recent phases, so an
+        // escaped pixel would mean history bypassed the clamp (indexing,
+        // rejection or weight bug), not antialiasing.
+        let escape = |value: f32, low: f32, high: f32| {
+            (low - value).max(value - high).max(0.0)
+        };
+        let (mut escaped, mut worst_escape) = (0usize, 0.0f32);
+        for y in 1..63usize {
+            for x in 1..63usize {
+                let index = y * 64 + x;
+                let mut minimum = Vec4::splat(f32::MAX);
+                let mut maximum = Vec4::splat(f32::MIN);
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let at = ((y as i32 + dy) * 64 + (x as i32 + dx)) as usize;
+                        for frame in &frames {
+                            let pixel = frame[at];
+                            minimum = Vec4::new(
+                                minimum.x.min(pixel.x),
+                                minimum.y.min(pixel.y),
+                                minimum.z.min(pixel.z),
+                                minimum.w.min(pixel.w),
+                            );
+                            maximum = Vec4::new(
+                                maximum.x.max(pixel.x),
+                                maximum.y.max(pixel.y),
+                                maximum.z.max(pixel.z),
+                                maximum.w.max(pixel.w),
+                            );
+                        }
+                    }
+                }
+                let pixel = resolved_cycle[index];
+                let worst_channel = escape(pixel.x, minimum.x, maximum.x)
+                    .max(escape(pixel.y, minimum.y, maximum.y))
+                    .max(escape(pixel.z, minimum.z, maximum.z));
+                if worst_channel > 0.02 {
+                    escaped += 1;
+                    worst_escape = worst_escape.max(worst_channel);
+                }
+            }
+        }
+        assert_eq!(
+            escaped, 0,
+            "resolved escaped the local temporal range in {escaped} px (worst {worst_escape})"
         );
 
         // Disocclusion: the front wall leaves the scene, so the pixels it
