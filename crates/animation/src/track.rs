@@ -163,6 +163,9 @@ fn normalize_parameter<T>(time: f32, keys: &[Keyframe<T>], i: usize) -> Option<f
 /// Scalar keyframe track.
 #[derive(Debug, Clone)]
 pub struct ScalarTrack {
+    /// Keys sorted by time. [`with_keys`](Self::with_keys) and
+    /// [`add`](Self::add) maintain the order; push directly only if the new
+    /// keys stay sorted, or sampling cannot binary-search them.
     pub keys: Vec<Keyframe<f32>>,
     pub interpolation: Interpolation,
 }
@@ -252,6 +255,7 @@ fn sample_scalar(keys: &[Keyframe<f32>], interpolation: Interpolation, time: f32
 pub struct MorphTrack {
     /// Morph target name, e.g. `FACIAL_JAW_OPEN`.
     pub target: String,
+    /// Keys sorted by time; see [`ScalarTrack::keys`].
     pub keys: Vec<Keyframe<f32>>,
     pub interpolation: Interpolation,
 }
@@ -376,6 +380,7 @@ impl VisemeTrack {
 /// Vector keyframe track.
 #[derive(Debug, Clone)]
 pub struct VectorTrack {
+    /// Keys sorted by time; see [`ScalarTrack::keys`].
     pub keys: Vec<Keyframe<Vec3>>,
     pub interpolation: Interpolation,
 }
@@ -450,6 +455,7 @@ impl VectorTrack {
 /// followed by renormalisation shrinks the rotation on fast spins.
 #[derive(Debug, Clone)]
 pub struct QuaternionTrack {
+    /// Keys sorted by time; see [`ScalarTrack::keys`].
     pub keys: Vec<Keyframe<Quat>>,
     pub interpolation: Interpolation,
 }

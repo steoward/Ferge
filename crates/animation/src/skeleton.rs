@@ -224,14 +224,25 @@ pub fn local_to_model(skeleton: &Skeleton, locals: &[Transform]) -> Vec<Transfor
 
 /// Allocation-free variant of [`local_to_model`]: clears `out` and refills it
 /// with model-space transforms, reusing its capacity across frames.
+///
+/// The hierarchy is walked for `min(locals.len(), skeleton.len())` bones:
+/// locals with no matching bone are ignored, and a skeleton longer than
+/// `locals` is truncated exactly like [`local_to_model`]. The buffer always
+/// ends up a complete prefix, never partially filled. The skeleton must be a
+/// valid forest (parents before children, [`Skeleton::is_valid`]).
 pub fn local_to_model_into(
     skeleton: &Skeleton,
     locals: &[Transform],
     out: &mut Vec<Transform>,
 ) {
     out.clear();
-    out.reserve(locals.len());
-    for (i, local) in locals.iter().enumerate() {
+    debug_assert!(
+        skeleton.is_valid(),
+        "forward kinematics needs a forest whose parents precede their children"
+    );
+    let count = locals.len().min(skeleton.bones.len());
+    out.reserve(count);
+    for (i, local) in locals.iter().take(count).enumerate() {
         let parent = skeleton.bones[i].parent;
         let m = if parent == NO_PARENT {
             *local
@@ -297,5 +308,31 @@ mod tests {
 
         assert_eq!(buffer, expected);
         assert_eq!(buffer.capacity(), capacity, "caller capacity should be reused");
+    }
+
+    #[test]
+    fn local_to_model_into_is_total_for_length_mismatches() {
+        let mut skeleton = Skeleton::new();
+        let root = skeleton.add_root("root");
+        skeleton.add_child("child", root);
+
+        let locals = vec![
+            Transform::new(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            Transform::new(Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            Transform::new(Vec3::new(9.0, 9.0, 9.0), Quat::IDENTITY, Vec3::ONE),
+        ];
+
+        // More locals than bones: the extra locals have no bone to inherit
+        // from and are ignored instead of panicking midway.
+        let mut out = Vec::new();
+        local_to_model_into(&skeleton, &locals, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].position, Vec3::new(1.0, 2.0, 0.0));
+
+        // Fewer locals than bones: the result is the complete supplied prefix.
+        let mut out = Vec::new();
+        local_to_model_into(&skeleton, &locals[..1], &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].position, Vec3::new(1.0, 0.0, 0.0));
     }
 }

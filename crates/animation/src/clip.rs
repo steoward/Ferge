@@ -140,10 +140,11 @@ impl AnimationClip {
     /// `0..=duration` for a usable duration.
     ///
     /// Degenerate inputs are sanitised: a non-finite, zero or negative
-    /// duration has no time domain and maps to `0`; a NaN time or speed maps
-    /// to `0`; infinite times map to the end for [`WrapMode::Once`] and to
-    /// `0` for the wrapping modes. Ping-pong handles negative times by
-    /// bouncing (`rem_euclid`) rather than mirroring below zero.
+    /// duration has no time domain and maps to `0`; a NaN time or speed
+    /// (including the `0 * inf` product) maps to `0`; a non-NaN infinite
+    /// product maps to the end for [`WrapMode::Once`] and to `0` for the
+    /// wrapping modes. Ping-pong handles negative times by bouncing
+    /// (`rem_euclid`) rather than mirroring below zero.
     pub fn map_time(&self, time: f32) -> f32 {
         map_playback_time(self.duration, self.speed, self.wrap_mode, time)
     }
@@ -153,7 +154,9 @@ impl AnimationClip {
     ///
     /// The first `bone_count` entries of `out` are overwritten (fewer when
     /// `out` is shorter); entries past `bone_count` are left untouched. This
-    /// is the allocation-free sampling path for per-frame playback.
+    /// is the allocation-free sampling path for per-frame playback. The
+    /// normalized time is not returned; call [`map_time`](Self::map_time)
+    /// when it is needed.
     pub fn sample_into(
         &self,
         time: f32,
@@ -205,8 +208,9 @@ impl AnimationClip {
 /// settings; state machines use this directly to override looping per state.
 /// Degenerate inputs follow the same rules as the method: a non-finite, zero
 /// or negative duration has no time domain and maps to `0`; a NaN time or
-/// speed maps to `0`; infinite times map to the end for [`WrapMode::Once`] and
-/// to `0` for the wrapping modes.
+/// speed (including the `0 * inf` product) maps to `0`; a non-NaN infinite
+/// product maps to the end for [`WrapMode::Once`] and to `0` for the wrapping
+/// modes.
 pub fn map_playback_time(duration: f32, speed: f32, wrap_mode: WrapMode, time: f32) -> f32 {
     // Keep the f32 multiplication so existing callers see exactly the same
     // overflow/rounding behaviour, then map in f64.
