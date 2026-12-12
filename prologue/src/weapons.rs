@@ -512,8 +512,11 @@ impl Weapon {
         self.fire_accum += dt;
         // While the trigger is held, keep every bit of accumulated time so a
         // hitch is paid back over the following shots. Once released, bank at
-        // most one shot so idling cannot turn into a burst.
-        if !self.trigger_latch {
+        // most one shot so idling cannot turn into a burst. A reload cannot
+        // fire at all, so its time is capped too: otherwise holding the
+        // trigger through a reload banks a whole magazine of shots and dumps
+        // them at frame rate the moment it finishes.
+        if !self.trigger_latch || self.reload_left > 0.0 {
             self.fire_accum = self.fire_accum.min(interval);
         }
         let bloom = if self.bloom.is_finite() { self.bloom } else { 0.0 };
@@ -796,6 +799,10 @@ pub struct Inventory {
 impl Inventory {
     /// Seconds a switch locks out further switches.
     pub const SWITCH_COOLDOWN: f32 = 0.30;
+    /// Residual below which the switch cooldown counts as elapsed. Mirrors the
+    /// fire-rate epsilon so f32 subtraction residue cannot make
+    /// [`Self::can_switch`] disagree with [`Self::switch_to`].
+    const SWITCH_EPSILON: f32 = 1e-6;
 
     /// Sidearm and carbine equipped, pickup slot empty, sidearm selected.
     pub fn new() -> Self {
@@ -866,7 +873,7 @@ impl Inventory {
     /// Whether a switch is possible right now: cooldown elapsed and the
     /// equipped weapon is not reloading.
     pub fn can_switch(&self) -> bool {
-        self.switch_cooldown <= 0.0 && !self.current().is_reloading()
+        self.switch_cooldown <= Self::SWITCH_EPSILON && !self.current().is_reloading()
     }
 
     /// Whether `slot` can be switched to right now.
@@ -881,7 +888,10 @@ impl Inventory {
     }
 
     /// Switches to `slot`, cancelling a reload in progress on the equipped
-    /// weapon instead of refusing the switch.
+    /// weapon when the switch succeeds instead of refusing it.
+    ///
+    /// The other gates still apply: an empty slot, the current slot or an
+    /// active switch cooldown refuses the switch and leaves the reload running.
     pub fn switch_to_cancelling_reload(&mut self, slot: WeaponSlot) -> SwitchResult {
         self.switch_to_inner(slot, true)
     }
@@ -897,7 +907,7 @@ impl Inventory {
         if self.current().is_reloading() && !cancel_reload {
             return SwitchResult::Reloading;
         }
-        if self.switch_cooldown > 0.0 {
+        if self.switch_cooldown > Self::SWITCH_EPSILON {
             return SwitchResult::CoolingDown {
                 remaining: self.switch_cooldown,
             };
@@ -961,7 +971,14 @@ impl Inventory {
     /// exactly like [`Weapon::tick`].
     pub fn tick(&mut self, dt: f32) {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.switch_cooldown = (self.switch_cooldown - dt).max(0.0);
+        let remaining = (self.switch_cooldown - dt).max(0.0);
+        // Snap the f32 residue so the cooldown is partition-independent: three
+        // 0.1 s frames from 0.30 must free the switch exactly like one 0.3 s.
+        self.switch_cooldown = if remaining <= Self::SWITCH_EPSILON {
+            0.0
+        } else {
+            remaining
+        };
         let current = self.current;
         for (index, weapon) in self.slots.iter_mut().enumerate() {
             let Some(weapon) = weapon else {
@@ -1090,7 +1107,13 @@ impl WeaponPickup {
     }
 
     pub fn with_respawn(mut self, seconds: f32) -> Self {
-        self.respawn_time = seconds;
+        // A non-finite or negative delay would make the pickup available again
+        // immediately (or never), so it falls back to the default instead.
+        self.respawn_time = if seconds.is_finite() && seconds >= 0.0 {
+            seconds
+        } else {
+            Self::DEFAULT_RESPAWN
+        };
         self
     }
 
@@ -1139,6 +1162,11 @@ impl WeaponPickup {
         }
         let (slot, event) = if inventory.has_kind(self.kind) {
             let (slot, granted) = inventory.give_ammo(self.kind, self.ammo)?;
+            if granted == 0 && self.ammo > 0 {
+                // A saturated reserve would waste the pickup: leave it on the
+                // ground instead of consuming it for nothing.
+                return None;
+            }
             (
                 slot,
                 WeaponEvent::Pickup {
@@ -1158,10 +1186,13 @@ impl WeaponPickup {
                 },
             )
         };
+        // A non-finite respawn time would make the pickup available again on
+        // the next frame (an infinite ammo farm), so it falls back to the
+        // default. Zero is honoured as "respawn immediately".
         self.respawn_left = if self.respawn_time.is_finite() {
             self.respawn_time.max(0.0)
         } else {
-            0.0
+            Self::DEFAULT_RESPAWN
         };
         inventory.queue_event(slot, event);
         Some(event)
@@ -1470,7 +1501,13 @@ impl Default for Rng {
 }
 
 /// Line-of-sight check used by AI.
+///
+/// Non-finite endpoints report no line of sight: an invalid position must not
+/// be treated as unobstructed.
 pub fn has_los(level: &Level, from: Vec3, to: Vec3) -> bool {
+    if !is_finite_vec(from) || !is_finite_vec(to) {
+        return false;
+    }
     let d = to - from;
     let dist = d.length();
     if dist < 0.01 {
@@ -2714,5 +2751,111 @@ mod tests {
         );
         assert!(w.cancel_reload());
         assert!(!w.cancel_reload(), "nothing left to cancel");
+    }
+
+    // -- Reload/fire-debt, pickup and cooldown regressions ------------------
+
+    #[test]
+    fn holding_auto_through_a_reload_banks_at_most_one_shot() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.in_magazine = 1;
+        assert!(w.try_fire(false, true).is_some(), "last round");
+        assert!(w.is_reloading(), "the empty magazine starts a reload");
+
+        // The trigger stays held for the whole reload.
+        w.tick(w.spec().reload_time);
+        assert!(!w.is_reloading());
+        assert!(
+            w.try_fire(false, true).is_some(),
+            "the weapon is ready right after the reload"
+        );
+        assert!(
+            w.try_fire(false, true).is_none(),
+            "reload time must not bank extra shots for a post-reload burst"
+        );
+    }
+
+    #[test]
+    fn a_saturated_pickup_is_not_consumed() {
+        let mut inv = Inventory::with_only(WeaponKind::Pistol);
+        inv.slot_mut(WeaponSlot::Pistol).unwrap().reserve = u32::MAX;
+        let mut pickup =
+            WeaponPickup::new(WeaponKind::Pistol, Vec3::ZERO).with_ammo(WeaponPickup::DEFAULT_AMMO);
+
+        assert_eq!(pickup.try_collect(&mut inv, Vec3::ZERO), None);
+        assert!(
+            pickup.is_available(),
+            "a zero-grant pickup must stay on the ground"
+        );
+        assert!(
+            inv.take_events().is_empty(),
+            "no misleading Pickup {{ ammo: 0 }} event"
+        );
+
+        // With room in the reserve the same pickup is collected normally.
+        inv.slot_mut(WeaponSlot::Pistol).unwrap().reserve = 0;
+        let event = pickup.try_collect(&mut inv, Vec3::ZERO).expect("granted");
+        assert_eq!(
+            event,
+            WeaponEvent::Pickup {
+                kind: WeaponKind::Pistol,
+                slot: WeaponSlot::Pistol,
+                ammo: WeaponPickup::DEFAULT_AMMO,
+            }
+        );
+    }
+
+    #[test]
+    fn a_hostile_respawn_time_cannot_make_a_pickup_farmable() {
+        let mut inv = Inventory::with_only(WeaponKind::Pistol);
+        let mut pickup =
+            WeaponPickup::new(WeaponKind::Pistol, Vec3::ZERO).with_respawn(f32::NAN);
+        assert_eq!(
+            pickup.respawn_time,
+            WeaponPickup::DEFAULT_RESPAWN,
+            "the builder sanitizes a NaN respawn"
+        );
+        assert!(pickup.try_collect(&mut inv, Vec3::ZERO).is_some());
+        assert!(!pickup.is_available(), "a NaN respawn must not be instant");
+        pickup.tick(WeaponPickup::DEFAULT_RESPAWN - 0.1);
+        assert!(!pickup.is_available());
+        pickup.tick(0.2);
+        assert!(pickup.is_available());
+
+        // A direct field write is sanitized by the collector too.
+        let mut inv = Inventory::with_only(WeaponKind::Pistol);
+        let mut pickup = WeaponPickup::new(WeaponKind::Pistol, Vec3::ZERO);
+        pickup.respawn_time = f32::INFINITY;
+        assert!(pickup.try_collect(&mut inv, Vec3::ZERO).is_some());
+        assert!(
+            !pickup.is_available(),
+            "an infinite respawn must not be instant"
+        );
+    }
+
+    #[test]
+    fn switch_cooldown_is_partition_independent() {
+        let mut inv = Inventory::new();
+        assert!(inv.switch_to(WeaponSlot::Carbine).switched());
+        // 0.30 s as three 0.1 s frames leaves an f32 residue of ~1.5e-8; the
+        // switch must be free exactly as after one 0.3 s frame.
+        for _ in 0..3 {
+            inv.tick(0.1);
+        }
+        assert_eq!(inv.switch_cooldown(), 0.0);
+        assert!(inv.can_switch());
+        assert!(inv.switch_to(WeaponSlot::Pistol).switched());
+    }
+
+    #[test]
+    fn has_los_rejects_non_finite_endpoints() {
+        let level = test_level(Vec::new());
+        let origin = Vec3::new(0.0, 1.0, 0.0);
+        assert!(!has_los(&level, Vec3::new(f32::NAN, 1.0, 0.0), origin));
+        assert!(!has_los(&level, origin, Vec3::new(0.0, f32::INFINITY, 0.0)));
+        assert!(
+            has_los(&level, origin, Vec3::new(0.0, 1.0, 5.0)),
+            "finite endpoints on an empty level still see each other"
+        );
     }
 }

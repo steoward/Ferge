@@ -69,11 +69,14 @@ impl Snow {
     }
 
     pub fn set_wind(&mut self, w: Vec3) {
-        self.wind = w;
+        // A non-finite wind would turn every flake position into NaN within a
+        // frame; fall back to calm air instead.
+        self.wind = if finite_vec(w) { w } else { Vec3::ZERO };
     }
 
     /// Advances the field and keeps it centred on `focus`.
     pub fn update(&mut self, dt: f32, focus: Vec3, t: f32) {
+        let dt = sanitize_dt(dt);
         let half = SNOW_BOX * 0.5;
         for f in &mut self.flakes {
             f.phase += dt * 1.7;
@@ -149,6 +152,44 @@ struct Particle {
 
 /// Hard cap on live FX particles; `Fx::push` drops anything past it.
 const MAX_PARTICLES: usize = 900;
+
+/// Clamps a frame delta into a usable step.
+///
+/// A non-finite delta (a paused clock, a division by zero upstream) or a
+/// negative one becomes zero: feeding it to the pools would write NaN
+/// lifetimes that never satisfy the expiry test and NaN positions that stay
+/// poisoned forever. Large finite deltas are kept as-is so one long frame
+/// still ages everything out.
+fn sanitize_dt(dt: f32) -> f32 {
+    if dt.is_finite() {
+        dt.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// True when every component of `v` is finite.
+fn finite_vec(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// True when `p` can be simulated and drawn without carrying NaN/inf into the
+/// pool (a non-finite lifetime never expires, a non-finite position never
+/// recovers).
+fn particle_is_finite(p: &Particle) -> bool {
+    finite_vec(p.pos)
+        && finite_vec(p.vel)
+        && p.life.is_finite()
+        && p.max_life.is_finite()
+        && p.size.is_finite()
+        && p.gravity.is_finite()
+        && p.drag.is_finite()
+        && p.spin.is_finite()
+        && p.color.x.is_finite()
+        && p.color.y.is_finite()
+        && p.color.z.is_finite()
+        && p.color.w.is_finite()
+}
 
 // ---------------------------------------------------------------------------
 // Decals, muzzle flashes and typed events
@@ -243,7 +284,7 @@ pub struct Fx {
 impl Fx {
     pub fn new(seed: u64) -> Self {
         Self {
-            particles: Vec::with_capacity(512),
+            particles: Vec::with_capacity(MAX_PARTICLES),
             decals: Vec::with_capacity(MAX_DECALS),
             flashes: Vec::with_capacity(MAX_FLASHES),
             snow: Snow::new(seed ^ 0x51ED_2701),
@@ -256,6 +297,7 @@ impl Fx {
     }
 
     pub fn update(&mut self, dt: f32, camera_focus: Vec3) {
+        let dt = sanitize_dt(dt);
         self.time += dt;
         self.snow.update(dt, camera_focus, self.time);
 
@@ -336,6 +378,9 @@ impl Fx {
     }
 
     pub fn explosion(&mut self, center: Vec3) {
+        if !finite_vec(center) {
+            return;
+        }
         self.shake = (self.shake + 0.95).min(1.0);
         self.flash = (self.flash + 0.85).min(1.0);
         emit_explosion(&mut self.particles, &mut self.rng, center);
@@ -381,6 +426,19 @@ impl Fx {
     /// the same burst regardless of prior FX state or the `Fx` constructor
     /// seed.
     pub fn spawn(&mut self, event: FxEvent, seed: u64) {
+        // Reject non-finite event inputs up front: they would otherwise seed
+        // the pool with NaN particles/decals and (for an explosion) shake the
+        // camera for an effect that cannot be drawn.
+        let (point, normal) = match event {
+            FxEvent::MuzzleFlash { point }
+            | FxEvent::Blood { point }
+            | FxEvent::Explosion { point } => (point, None),
+            FxEvent::Impact { point, normal } => (point, Some(normal)),
+        };
+        if !finite_vec(point) || normal.is_some_and(|n| !finite_vec(n)) {
+            return;
+        }
+
         let mut rng = Rng::new(seed);
         match event {
             FxEvent::MuzzleFlash { point } => self.muzzle_flash(point),
@@ -404,6 +462,9 @@ impl Fx {
     /// Past [`MAX_DECALS`] the oldest decal is evicted first, so recent hits
     /// always stay visible.
     fn add_decal(&mut self, point: Vec3, normal: Vec3, seed: u64) {
+        if !finite_vec(point) || !finite_vec(normal) {
+            return;
+        }
         let (n, mut tangent, bitangent) = decal_basis(normal);
         let mut rng = Rng::new(seed);
         // Deterministic roll around the normal so repeated hits do not look
@@ -429,6 +490,9 @@ impl Fx {
 
     /// Spawns a bright camera-facing quad at the muzzle.
     fn muzzle_flash(&mut self, point: Vec3) {
+        if !finite_vec(point) {
+            return;
+        }
         if self.flashes.len() >= MAX_FLASHES {
             self.flashes.remove(0);
         }
@@ -493,9 +557,10 @@ impl Fx {
         for (i, p) in self.particles.iter().enumerate() {
             order[i] = (p.pos.dot(&forward), i as u32);
         }
-        // Farthest first. `sort_by` is stable, so equal depths keep pool order
-        // and the output is deterministic.
-        order[..n].sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Farthest first. The index tie-break reproduces the pool order a
+        // stable sort would keep for equal depths, but the unstable sort does
+        // not allocate its own scratch buffer on the per-frame path.
+        order[..n].sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         for &(_, i) in &order[..n] {
             push_quad(out, &self.particles[i as usize], cam_right, cam_up);
@@ -514,7 +579,7 @@ impl Fx {
 
 /// Pushes `p` unless the particle pool is at its hard cap.
 fn push_particle(particles: &mut Vec<Particle>, p: Particle) {
-    if particles.len() < MAX_PARTICLES {
+    if particles.len() < MAX_PARTICLES && particle_is_finite(&p) {
         particles.push(p);
     }
 }
@@ -1095,6 +1160,10 @@ mod tests {
         let (verts_ptr, indices_ptr) = (out.verts.as_ptr(), out.indices.as_ptr());
         let (verts_cap, indices_cap) = (out.verts.capacity(), out.indices.capacity());
         let decal_cap = fx.decals.capacity();
+        assert!(
+            fx.particles.capacity() >= MAX_PARTICLES,
+            "the particle pool is pre-sized to its hard cap"
+        );
 
         // Age everything except the decal out, then rebuild in the same buffer.
         fx.update(1.0, Vec3::ZERO);
@@ -1112,6 +1181,128 @@ mod tests {
         fx.update(DECAL_LIFE, Vec3::ZERO);
         assert_eq!(fx.decal_count(), 0);
         assert_eq!(fx.decals.capacity(), decal_cap);
+    }
+
+    #[test]
+    fn equal_depth_quads_keep_pool_order_at_scale() {
+        // The order pass sorts with an unstable sort plus an index tie-break;
+        // pin the documented "equal depths keep pool order" guarantee on a
+        // pool large enough for the partitioning to actually move items.
+        let mut fx = Fx::new(41);
+        let count = 32;
+        for i in 0..count {
+            let color = Vec4::new(i as f32, 0.0, 0.0, 1.0);
+            fx.push(particle(Vec3::ZERO, 1.0, color));
+        }
+
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+
+        let ids: Vec<f32> = out.verts.chunks_exact(4).map(|q| q[0].color.x).collect();
+        let expected: Vec<f32> = (0..count).map(|i| i as f32).collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn non_finite_dt_cannot_poison_the_pools() {
+        let mut fx = Fx::new(31);
+        fx.push(particle(Vec3::new(1.0, 2.0, 3.0), 1.0, Vec4::ONE));
+        fx.add_decal(Vec3::ZERO, Vec3::UP, 0xDEAD_BEEF_0000_B001);
+        fx.muzzle_flash(Vec3::ZERO);
+
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            fx.update(dt, Vec3::new(4.0, 5.0, 6.0));
+        }
+
+        assert_eq!(fx.particle_count(), 1, "a bad dt must not drop the particle");
+        let p = &fx.particles[0];
+        assert_eq!(p.life, 1.0, "a bad dt must not age the particle");
+        assert_eq!(p.pos, Vec3::new(1.0, 2.0, 3.0));
+        assert!(particle_is_finite(p));
+        assert_eq!(fx.decal_count(), 1);
+        assert_eq!(fx.decals[0].life, DECAL_LIFE);
+        assert_eq!(fx.flash_count(), 1);
+        assert_eq!(fx.flashes[0].life, MUZZLE_FLASH_LIFE);
+        assert!(fx
+            .snow
+            .flakes
+            .iter()
+            .all(|f| finite_vec(f.pos) && f.phase.is_finite()));
+
+        // A non-finite focus must not poison positions either.
+        fx.update(0.5, Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY));
+        assert!(fx
+            .snow
+            .flakes
+            .iter()
+            .all(|f| finite_vec(f.pos) && f.phase.is_finite()));
+        assert!(particle_is_finite(&fx.particles[0]));
+
+        // The pool still ages normally afterwards.
+        fx.update(1.0, Vec3::ZERO);
+        assert_eq!(fx.particle_count(), 0);
+    }
+
+    #[test]
+    fn non_finite_spawns_are_rejected() {
+        let seed = 0xDEAD_BEEF_0000_C001;
+        let mut fx = Fx::new(32);
+        let nan = Vec3::new(f32::NAN, 0.0, 0.0);
+        let inf = Vec3::new(0.0, f32::INFINITY, 0.0);
+
+        fx.spawn(FxEvent::MuzzleFlash { point: nan }, seed);
+        assert_eq!(fx.flash_count(), 0);
+
+        fx.spawn(
+            FxEvent::Impact {
+                point: nan,
+                normal: Vec3::UP,
+            },
+            seed,
+        );
+        assert_eq!(fx.decal_count(), 0);
+        assert_eq!(fx.particle_count(), 0);
+
+        fx.spawn(
+            FxEvent::Impact {
+                point: Vec3::ZERO,
+                normal: inf,
+            },
+            seed,
+        );
+        assert_eq!(fx.decal_count(), 0);
+        assert_eq!(fx.particle_count(), 0);
+
+        fx.spawn(FxEvent::Blood { point: inf }, seed);
+        assert_eq!(fx.particle_count(), 0);
+
+        fx.spawn(FxEvent::Explosion { point: nan }, seed);
+        assert_eq!(fx.particle_count(), 0);
+        assert_eq!(fx.shake, 0.0, "a rejected explosion must not shake");
+        assert_eq!(fx.flash, 0.0);
+
+        // Direct emitters share the same guards.
+        fx.explosion(nan);
+        assert_eq!(fx.shake, 0.0);
+        fx.impact_sparks(nan, Vec3::UP);
+        fx.blood(Vec3::ZERO, nan);
+        fx.cash_burst(inf);
+        fx.muzzle_smoke(nan, Vec3::FORWARD);
+        assert_eq!(fx.particle_count(), 0);
+
+        fx.snow.set_wind(inf);
+        assert!(finite_vec(fx.snow.wind));
+
+        // Finite events still work.
+        fx.spawn(
+            FxEvent::Impact {
+                point: Vec3::ZERO,
+                normal: Vec3::UP,
+            },
+            seed,
+        );
+        assert_eq!(fx.decal_count(), 1);
+        assert!(fx.particle_count() > 0);
     }
 
     #[test]
