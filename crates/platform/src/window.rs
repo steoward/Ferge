@@ -362,6 +362,46 @@ fn dib_extent(width: u32, height: u32) -> Option<(i32, i32)> {
     Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
 }
 
+/// Process/desktop-global cursor clip ownership.
+///
+/// `ClipCursor` changes the clip rectangle for the whole desktop, so the right
+/// to undo a clip cannot live on the window that requested it: a stale window
+/// would then unclip whichever window clipped last. The owner is recorded once
+/// here and only the current owner may release.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+struct ClipOwnership {
+    owner: Option<isize>,
+}
+
+#[cfg(windows)]
+impl ClipOwnership {
+    /// Takes the clip for `hwnd`, returning the previous owner (if any).
+    /// The newest window wins, matching `SetCapture`'s steal semantics.
+    fn claim(&mut self, hwnd: isize) -> Option<isize> {
+        self.owner.replace(hwnd)
+    }
+
+    /// Gives up the clip only when `hwnd` is the current owner, returning
+    /// whether the caller must now call `ClipCursor(null)`.
+    fn release(&mut self, hwnd: isize) -> bool {
+        if self.owner == Some(hwnd) {
+            self.owner = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn owner(&self) -> Option<isize> {
+        self.owner
+    }
+}
+
+#[cfg(windows)]
+static CURSOR_CLIP: Mutex<ClipOwnership> = Mutex::new(ClipOwnership { owner: None });
+
 pub struct NativeWindow {
     #[cfg(windows)]
     hwnd: winapi::shared::windef::HWND,
@@ -378,9 +418,6 @@ pub struct NativeWindow {
     height: u32,
     /// Mouse capture for first/third-person camera control.
     cursor_captured: AtomicBool,
-    /// Whether this window has clipped the cursor (and may therefore undo it).
-    #[cfg(windows)]
-    cursor_clipped: AtomicBool,
     /// Thread whose `ShowCursor` counter this window has decremented. The
     /// Win32 display counter is per-thread, so a hide may only be undone by
     /// the thread that performed it.
@@ -390,6 +427,13 @@ pub struct NativeWindow {
 }
 
 
+// SAFETY: every mutable field is synchronized (`AtomicBool`/`AtomicU32`,
+// `Mutex`, `RwLock`, `Arc<WindowState>`) and the Win32 handles are immutable
+// process-wide identifiers. The Win32 state that is per-thread is only changed
+// by the thread that owns it: capture release is guarded by `GetCapture`,
+// cursor show/hide by `cursor_hidden`, GL context switching by `hglrc`, and the
+// desktop-wide cursor clip by the global `CURSOR_CLIP` owner (a stale window's
+// release is a no-op).
 unsafe impl Send for NativeWindow {}
 unsafe impl Sync for NativeWindow {}
 
@@ -532,7 +576,6 @@ impl NativeWindow {
                 width: config.width,
                 height: config.height,
                 cursor_captured: AtomicBool::new(false),
-                cursor_clipped: AtomicBool::new(false),
                 cursor_hidden: Mutex::new(None),
                 mouse_anchor: parking_lot::Mutex::new(None),
             })
@@ -1121,8 +1164,11 @@ impl NativeWindow {
 
     /// Confines the cursor to the client area (`clip = true`) or releases it.
     ///
-    /// Releasing only undoes the clip/capture this window owns, so a stale
-    /// window cannot steal another window's capture.
+    /// `ClipCursor` is desktop-global, so ownership is tracked process-wide:
+    /// claiming the clip makes this window the owner, and releasing only
+    /// undoes the clip/capture while this window is still the owner. A stale
+    /// window's release is therefore a no-op and cannot steal another
+    /// window's capture or unclip it.
     pub fn set_cursor_clipped(&self, clip: bool) {
         #[cfg(windows)]
         if clip {
@@ -1130,6 +1176,11 @@ impl NativeWindow {
                 if self.hwnd.is_null() {
                     return;
                 }
+                // Hold the ownership lock across the Win32 calls so the
+                // recorded owner always matches the clip actually in force.
+                let mut ownership = CURSOR_CLIP.lock();
+                ownership.claim(self.hwnd as isize);
+
                 let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
                 winapi::um::winuser::GetClientRect(self.hwnd, &mut rect);
                 let mut origin = winapi::shared::windef::POINT { x: 0, y: 0 };
@@ -1140,7 +1191,6 @@ impl NativeWindow {
                 rect.bottom += origin.y;
                 winapi::um::winuser::ClipCursor(&rect);
                 winapi::um::winuser::SetCapture(self.hwnd);
-                self.cursor_clipped.store(true, Ordering::SeqCst);
             }
         } else {
             self.release_cursor_clip();
@@ -1149,11 +1199,13 @@ impl NativeWindow {
         let _ = clip;
     }
 
-    /// Releases the cursor clip (and this window's capture, if it still owns
-    /// it) exactly once. Safe to call from `Drop` or a stale window.
+    /// Releases the cursor clip exactly once, and only while this window still
+    /// owns it; the capture is released only if this thread's queue holds it.
+    /// Safe to call from `Drop` or a stale window.
     #[cfg(windows)]
     fn release_cursor_clip(&self) {
-        if !self.cursor_clipped.swap(false, Ordering::SeqCst) {
+        let mut ownership = CURSOR_CLIP.lock();
+        if !ownership.release(self.hwnd as isize) {
             return;
         }
         unsafe {
@@ -4176,6 +4228,72 @@ void main() {
             unsafe { winapi::um::winuser::IsWindow(hwnd) },
             0,
             "the window itself must still be destroyed"
+        );
+    }
+
+    /// Clip ownership is process-global: a window that no longer owns the
+    /// clip must not be able to release it.
+    #[cfg(windows)]
+    #[test]
+    fn test_clip_ownership_only_releases_for_the_current_owner() {
+        let mut ownership = ClipOwnership::default();
+        assert_eq!(ownership.claim(1), None);
+        assert_eq!(ownership.owner(), Some(1));
+
+        // A newer window steals the clip, as `SetCapture` does.
+        assert_eq!(ownership.claim(2), Some(1));
+
+        assert!(!ownership.release(1), "a stale owner must not release");
+        assert_eq!(ownership.owner(), Some(2));
+
+        assert!(ownership.release(2));
+        assert_eq!(ownership.owner(), None);
+        assert!(!ownership.release(2), "a double release must be a no-op");
+    }
+
+    /// A stale window's release - direct, through capture, or on drop - must
+    /// leave the newer owner's clip in force.
+    #[cfg(windows)]
+    #[test]
+    fn test_stale_window_release_does_not_unclip_the_newer_owner() {
+        let _guard = capture_test_guard();
+        let initial_clip = clip_rect();
+
+        let stale = hidden_window("Clip stale");
+        let owner = hidden_window("Clip owner");
+
+        stale.set_mouse_capture(true);
+        owner.set_mouse_capture(true);
+        let owner_clip = clip_rect();
+        assert_ne!(owner_clip, initial_clip, "the owner must have installed a clip");
+
+        stale.set_cursor_clipped(false);
+        assert_eq!(
+            clip_rect(),
+            owner_clip,
+            "a stale window's direct release must not unclip the owner"
+        );
+
+        stale.set_mouse_capture(false);
+        assert_eq!(
+            clip_rect(),
+            owner_clip,
+            "a stale window's capture release must not unclip the owner"
+        );
+
+        drop(stale);
+        assert_eq!(
+            clip_rect(),
+            owner_clip,
+            "dropping a stale window must not unclip the owner"
+        );
+
+        owner.set_mouse_capture(false);
+        assert_eq!(clip_rect(), initial_clip, "the real owner must release the clip");
+        assert_eq!(
+            unsafe { winapi::um::winuser::GetCapture() },
+            std::ptr::null_mut(),
+            "the real owner must release the capture"
         );
     }
 
