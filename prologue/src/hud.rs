@@ -858,12 +858,20 @@ impl MinimapLayout {
         {
             return Vec2::ZERO;
         }
-        let dx = world.x - player.x;
-        let dz = world.y - player.y;
+        // Widen the difference and the rotation to f64. Two finite f32
+        // positions can differ by more than f32::MAX, and in f32 the huge
+        // products then subtract to NaN (`inf - inf`), losing the bearing.
+        // Every f32 is exact in f64, so the direction survives and only the
+        // final cast can saturate to infinity, which `clamp_to_disc` pins by
+        // sign.
+        let dx = world.x as f64 - player.x as f64;
+        let dz = world.y as f64 - player.y as f64;
         let (sin, cos) = yaw.sin_cos();
+        let (sin, cos) = (sin as f64, cos as f64);
+        let scale = scale as f64;
         Vec2::new(
-            (dx * cos - dz * sin) * scale,
-            -(dx * sin + dz * cos) * scale,
+            ((dx * cos - dz * sin) * scale) as f32,
+            (-(dx * sin + dz * cos) * scale) as f32,
         )
     }
 
@@ -890,11 +898,20 @@ impl MinimapLayout {
             }
             return (self.center + dir.normalize() * limit, true);
         }
-        let length = overflow_safe_length(offset);
-        if length <= limit || length <= f32::EPSILON {
+        // Measure the offset after scaling by its largest component: the true
+        // length of a diagonal offset near f32::MAX overflows to infinity and
+        // would otherwise collapse the point onto the centre. The scaled
+        // length is in 1..=sqrt(2), so the comparison and the ratio are safe.
+        let largest = offset.x.abs().max(offset.y.abs());
+        if largest <= f32::MIN_POSITIVE {
+            return (self.center, false);
+        }
+        let scaled = offset / largest;
+        let length = scaled.length();
+        if largest <= limit / length {
             (self.center + offset, false)
         } else {
-            (self.center + offset * (limit / length), true)
+            (self.center + scaled * (limit / length), true)
         }
     }
 
@@ -927,8 +944,10 @@ impl MinimapLayout {
 
     /// North (world -Z) marker on the rim, rotated with the player.
     pub fn north(&self, yaw: f32) -> Vec2 {
-        let offset = self.project_offset(Vec2::new(0.0, -1.0), Vec2::ZERO, yaw, 1.0)
-            * (self.radius - Self::RIM_INSET);
+        // A viewport smaller than twice the rim inset has no rim: keep the
+        // marker on the (zero-radius) disc instead of pushing it outside.
+        let limit = (self.radius - Self::RIM_INSET).max(0.0);
+        let offset = self.project_offset(Vec2::new(0.0, -1.0), Vec2::ZERO, yaw, 1.0) * limit;
         self.center + offset
     }
 
@@ -947,16 +966,6 @@ impl MinimapLayout {
 /// the cone is fixed at the top: centre `start + sweep / 2 == -90` (up).
 pub const FACING_CONE_START_DEG: f32 = -118.0;
 pub const FACING_CONE_SWEEP_DEG: f32 = 56.0;
-
-/// `hypot` without overflow: scales by the largest component first.
-fn overflow_safe_length(v: Vec2) -> f32 {
-    let largest = v.x.abs().max(v.y.abs());
-    if largest <= f32::MIN_POSITIVE {
-        0.0
-    } else {
-        largest * ((v.x / largest).hypot(v.y / largest))
-    }
-}
 
 /// Arc geometry for a radial gauge.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1409,17 +1418,18 @@ pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
 /// Wanted level shown this frame: fractional when supplied and wanted is
 /// live, zero on end screens (mirrors [`wanted_stars`]).
 ///
-/// A NaN exact level falls back to the integer level; infinities clamp to the
-/// five star slots exactly like [`WantedStars::star_fill`].
+/// A NaN exact level falls back to the integer level; the result is clamped to
+/// the five star slots exactly like [`WantedStars::star_fill`], so an
+/// overflowing integer level and `+infinity` read the same.
 fn wanted_display_level(h: &HudState, extras: &HudExtras) -> f32 {
     if h.wanted == 0 {
         return 0.0;
     }
-    extras
+    let level = extras
         .wanted_exact
         .filter(|level| !level.is_nan())
-        .map(|level| level.clamp(0.0, WantedStars::COUNT as f32))
-        .unwrap_or(h.wanted as f32)
+        .unwrap_or(h.wanted as f32);
+    level.clamp(0.0, WantedStars::COUNT as f32)
 }
 
 /// Gap in pixels between the crosshair centre and its arms.
@@ -2609,6 +2619,70 @@ mod tests {
     }
 
     #[test]
+    fn minimap_clamp_keeps_the_bearing_of_diagonal_offsets_near_f32_max() {
+        let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        let limit = map.radius - MinimapLayout::RIM_INSET;
+
+        // A diagonal offset near f32::MAX has a true length above f32::MAX.
+        // Measuring it naively reads as infinity and used to multiply the
+        // offset by zero, teleporting the blip onto the centre.
+        for offset in [
+            Vec2::new(f32::MAX, f32::MAX),
+            Vec2::new(-f32::MAX, f32::MAX),
+            Vec2::new(2.5e38, -2.5e38),
+        ] {
+            let (point, clamped) = map.clamp_to_disc(offset, 8.0);
+            assert!(clamped, "offset {offset:?}");
+            let placed = point - map.center;
+            approx(placed.length(), limit);
+            let bearing = offset.normalize();
+            approx(placed.x, bearing.x * limit);
+            approx(placed.y, bearing.y * limit);
+        }
+    }
+
+    #[test]
+    fn minimap_projection_survives_positions_whose_difference_overflows_f32() {
+        let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        let limit = map.radius - MinimapLayout::RIM_INSET;
+
+        // world - player exceeds f32::MAX, but the difference is exact in f64.
+        let world = Vec2::new(3.0e38, 3.0e38);
+        let player = Vec2::new(-3.0e38, -3.0e38);
+        let projected = map.project_offset(world, player, 0.0, 1.0);
+        assert_eq!(projected.x, f32::INFINITY);
+        assert_eq!(projected.y, f32::NEG_INFINITY);
+
+        // At yaw 0 the target is north-east: right and up on the map, pinned
+        // to the rim with its diagonal bearing intact (not NaN, not centre).
+        let (point, clamped) = map.blip(world, player, 0.0, 1.0);
+        assert!(clamped);
+        let placed = point - map.center;
+        approx(placed.length(), limit);
+        assert!(placed.x > 0.0);
+        assert!(placed.y < 0.0);
+        approx(placed.x.abs(), placed.y.abs());
+    }
+
+    #[test]
+    fn minimap_north_marker_stays_inside_a_tiny_disc() {
+        for viewport in [
+            Vec2::new(50.0, 40.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::ZERO,
+        ] {
+            let map = MinimapLayout::for_viewport(viewport);
+            for yaw in [0.0, 1.3, std::f32::consts::PI] {
+                let north = map.north(yaw);
+                assert!(
+                    (north - map.center).length() <= map.radius + 1e-3,
+                    "north marker escaped the disc at {viewport:?}, yaw {yaw}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn minimap_shrinks_into_small_viewports() {
         let full = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
         assert_eq!(full.radius, MinimapLayout::RADIUS);
@@ -2687,6 +2761,24 @@ mod tests {
             Some(1.0)
         );
         assert!(gauge.reloading(0.25).is_reloading());
+    }
+
+    #[test]
+    fn ammo_bar_ring_and_fraction_agree_at_the_extremes() {
+        for gauge in [
+            AmmoGauge::new(0, 30, 0),
+            AmmoGauge::new(15, 30, 90),
+            AmmoGauge::new(30, 30, 0),
+            AmmoGauge::new(99, 30, 5),
+            AmmoGauge::new(3, 0, 1),
+        ] {
+            let fraction = gauge.magazine_fraction();
+            assert!((0.0..=1.0).contains(&fraction));
+            approx(gauge.bar(0.0, 0.0, 100.0, 4.0)[1].w, 100.0 * fraction);
+            approx(gauge.magazine_arc(0.0, 0.0, 8.0, 12.0).fraction(), fraction);
+            let reload = gauge.reloading(0.75).reload_arc(0.0, 0.0, 8.0, 12.0).unwrap();
+            approx(reload.fraction(), 0.75);
+        }
     }
 
     #[test]
@@ -2849,6 +2941,21 @@ mod tests {
     }
 
     #[test]
+    fn hit_marker_iteration_stays_oldest_first_after_the_ring_wraps() {
+        let mut markers = HitMarkers::new();
+        // Fill every slot with body hits, then overwrite the oldest one.
+        for _ in 0..HitMarkers::CAPACITY {
+            markers.hit(false);
+        }
+        markers.hit(true);
+        let order: Vec<bool> = markers.iter().map(|m| m.headshot).collect();
+        assert_eq!(order.len(), HitMarkers::CAPACITY);
+        // The newest marker is yielded last so it is drawn on top.
+        assert_eq!(order.last(), Some(&true));
+        assert_eq!(order.iter().filter(|&&headshot| headshot).count(), 1);
+    }
+
+    #[test]
     fn crosshair_gap_clamps_and_matches_the_arms() {
         assert_eq!(crosshair_gap(0.0), 5.0);
         assert_eq!(crosshair_gap(0.5), 13.0);
@@ -2942,6 +3049,27 @@ mod tests {
     }
 
     #[test]
+    fn damage_bands_stay_inside_the_viewport_at_every_scale() {
+        let mut vignette = DamageVignette::new();
+        vignette.kick(1.0);
+        for viewport in [Vec2::new(800.0, 600.0), Vec2::new(100.0, 40.0), Vec2::new(50.0, 400.0)] {
+            for scale in [0.0, 0.25, 0.5, 1.0, 3.0, 1e9] {
+                for band in vignette.bands_at(viewport, scale) {
+                    assert!(band.w >= 0.0 && band.h >= 0.0, "{band:?}");
+                    assert!(band.x >= 0.0 && band.y >= 0.0, "{band:?}");
+                    assert!(band.x + band.w <= viewport.x + 1e-3, "{band:?}");
+                    assert!(band.y + band.h <= viewport.y + 1e-3, "{band:?}");
+                }
+            }
+            // The natural band never overlaps at the corners: the side bands
+            // are inset by exactly the top band's height.
+            let bands = vignette.bands(viewport);
+            approx(bands[2].y, bands[0].h);
+            approx(bands[2].h + 2.0 * bands[0].h, viewport.y);
+        }
+    }
+
+    #[test]
     fn hit_marker_non_finite_age_is_expired() {
         for age in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let marker = HitMarker { age, headshot: false };
@@ -2964,6 +3092,21 @@ mod tests {
         stars.update(10.0);
         assert_eq!(stars.observe(f32::NEG_INFINITY, 0.0), 1.0);
         assert_eq!(stars.anchor(), Some(0.0));
+    }
+
+    #[test]
+    fn wanted_pulse_stays_calm_at_a_repeated_infinite_level() {
+        let mut stars = WantedStars::new();
+        assert_eq!(stars.observe(f32::INFINITY, 0.0), 1.0);
+        stars.update(WantedStars::PULSE_SECONDS);
+        assert_eq!(stars.pulse(), 0.0);
+
+        // The anchor is the clamped level, so repeating infinity (or anything
+        // within the retrigger band of the clamp) does not pulse again.
+        assert_eq!(stars.anchor(), Some(WantedStars::COUNT as f32));
+        assert_eq!(stars.observe(f32::INFINITY, 0.0), 0.0);
+        assert_eq!(stars.observe(5.0, 0.0), 0.0);
+        assert_eq!(stars.observe(4.7, 0.0), 1.0);
     }
 
     #[test]
@@ -3135,6 +3278,11 @@ mod tests {
             ..HudExtras::default()
         };
         assert_eq!(wanted_display_level(&state, &nan), 2.0);
+
+        // An overflowing integer level clamps like +infinity, matching
+        // `wanted_stars`, instead of leaking an out-of-range level.
+        state.wanted = 9;
+        assert_eq!(wanted_display_level(&state, &HudExtras::default()), 5.0);
     }
 
     // -- Star clipping -----------------------------------------------------
