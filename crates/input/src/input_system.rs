@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::RwLock;
-use crate::action::{Action, ActionBinding, ActionMap, ActionState, Key, Modifiers};
+use crate::action::{Action, ActionBinding, ActionMap, ActionState, Key};
 use crate::device::{sanitize_trigger, Gamepad, Keyboard, Mouse};
 use ow_math::Vec2;
 
@@ -510,8 +510,13 @@ fn device_matches(binding: &ActionBinding, device_id: u32) -> bool {
         .is_none_or(|wanted| wanted == device_id)
 }
 
-/// Whether any of `keys` is down on a keyboard, or - when tap latching is
-/// enabled - was tapped this frame or is on its synthesized release frame.
+/// Whether any of `keys` is down on an in-scope keyboard, or - when tap
+/// latching is enabled - was tapped this frame or is on its synthesized
+/// release frame.
+///
+/// Only keyboards matching the binding's device scope contribute, exactly like
+/// the main key: a modifier held on another keyboard must not complete this
+/// binding (and a gamepad-scoped binding cannot borrow a keyboard modifier).
 ///
 /// The tap fallbacks keep a modifier chord alive across a sub-frame
 /// press+release: at the update after the tap the modifier itself is already
@@ -520,24 +525,48 @@ fn device_matches(binding: &ActionBinding, device_id: u32) -> bool {
 /// released tap, never for a genuinely held key, so a real modifier release
 /// takes effect immediately. Without latching the check is exactly the current
 /// key state.
-fn modifier_held(keyboards: &[Keyboard], keys: &[Key], latch_taps: bool) -> bool {
-    keyboards.iter().any(|keyboard| {
-        keys.iter().any(|key| {
-            let code = key.key_code() as u8;
-            keyboard.is_pressed(code)
-                || (latch_taps
-                    && (keyboard.pending_tap(code) || keyboard.tap_release(code)))
+fn modifier_held(
+    keyboards: &[Keyboard],
+    binding: &ActionBinding,
+    keys: &[Key],
+    latch_taps: bool,
+) -> bool {
+    keyboards
+        .iter()
+        .filter(|keyboard| device_matches(binding, keyboard.device.id))
+        .any(|keyboard| {
+            keys.iter().any(|key| {
+                let code = key.key_code() as u8;
+                keyboard.is_pressed(code)
+                    || (latch_taps
+                        && (keyboard.pending_tap(code) || keyboard.tap_release(code)))
+            })
         })
-    })
 }
 
-fn modifiers_match(keyboards: &[Keyboard], modifiers: &Modifiers, latch_taps: bool) -> bool {
+fn modifiers_match(keyboards: &[Keyboard], binding: &ActionBinding, latch_taps: bool) -> bool {
+    let modifiers = &binding.modifiers;
     if !modifiers.shift && !modifiers.ctrl && !modifiers.alt {
         return true;
     }
-    let shift = modifier_held(keyboards, &[Key::ShiftLeft, Key::ShiftRight], latch_taps);
-    let ctrl = modifier_held(keyboards, &[Key::ControlLeft, Key::ControlRight], latch_taps);
-    let alt = modifier_held(keyboards, &[Key::AltLeft, Key::AltRight], latch_taps);
+    let shift = modifier_held(
+        keyboards,
+        binding,
+        &[Key::ShiftLeft, Key::ShiftRight],
+        latch_taps,
+    );
+    let ctrl = modifier_held(
+        keyboards,
+        binding,
+        &[Key::ControlLeft, Key::ControlRight],
+        latch_taps,
+    );
+    let alt = modifier_held(
+        keyboards,
+        binding,
+        &[Key::AltLeft, Key::AltRight],
+        latch_taps,
+    );
     (!modifiers.shift || shift) && (!modifiers.ctrl || ctrl) && (!modifiers.alt || alt)
 }
 
@@ -663,7 +692,7 @@ fn binding_state(
     binding: &ActionBinding,
     latch_taps: bool,
 ) -> Option<ActionState> {
-    if !modifiers_match(keyboards, &binding.modifiers, latch_taps) {
+    if !modifiers_match(keyboards, binding, latch_taps) {
         return None;
     }
 
@@ -710,6 +739,7 @@ fn binding_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::Modifiers;
     use crate::device::{Gamepad, Keyboard, Mouse};
 
     fn system_with_keyboard() -> InputSystem {
@@ -1315,6 +1345,79 @@ mod tests {
         release(&system, Key::ShiftLeft);
         system.update();
         assert!(system.is_action_just_released(Action::Jump));
+    }
+
+    #[test]
+    fn modifiers_are_scoped_to_the_binding_device() {
+        let system = InputSystem::new();
+        system.add_keyboard(Keyboard::new(0));
+        system.add_keyboard(Keyboard::new(1));
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space)
+                .with_modifiers(Modifiers {
+                    shift: true,
+                    ctrl: false,
+                    alt: false,
+                })
+                .with_device_id(0),
+        );
+
+        // Shift on keyboard 1 must not complete a chord scoped to keyboard 0,
+        // even though Space itself is on the in-scope keyboard.
+        system.set_key_for(1, Key::ShiftLeft.key_code() as u8, true);
+        system.set_key_for(0, Key::Space.key_code() as u8, true);
+        system.update();
+        assert!(
+            !system.is_action_pressed(Action::Jump),
+            "a modifier on another keyboard must not count"
+        );
+
+        system.set_key_for(0, Key::ShiftLeft.key_code() as u8, true);
+        system.update();
+        assert!(
+            system.is_action_pressed(Action::Jump),
+            "an in-scope modifier completes the chord"
+        );
+
+        // Unscoped bindings still accept a modifier from any keyboard.
+        let any = InputSystem::new();
+        any.add_keyboard(Keyboard::new(0));
+        any.add_keyboard(Keyboard::new(1));
+        any.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: false,
+            }),
+        );
+        any.set_key_for(1, Key::ShiftLeft.key_code() as u8, true);
+        any.set_key_for(0, Key::Space.key_code() as u8, true);
+        any.update();
+        assert!(any.is_action_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn keyboard_modifiers_do_not_complete_a_gamepad_scoped_binding() {
+        let system = InputSystem::new();
+        system.add_keyboard(Keyboard::new(1));
+        system.add_gamepad(Gamepad::new(0));
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::GamepadA)
+                .with_modifiers(Modifiers {
+                    shift: true,
+                    ctrl: false,
+                    alt: false,
+                })
+                .with_device_id(0),
+        );
+
+        system.set_key(Key::ShiftLeft.key_code() as u8, true);
+        system.set_gamepad_button(0, 0, true);
+        system.update();
+        assert!(
+            !system.is_action_pressed(Action::Jump),
+            "shift on keyboard 1 must not satisfy a binding scoped to device 0"
+        );
     }
 
     #[test]

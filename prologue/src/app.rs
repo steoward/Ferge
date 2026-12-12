@@ -361,7 +361,7 @@ impl App {
     pub fn run(&mut self, opts: &Options) -> i32 {
         self.window.set_mouse_capture(!opts.smoke);
 
-        if opts.splash && !opts.smoke {
+        if splash_allowed(opts.splash, opts.smoke, self.frames, opts.frames) {
             let (w, h) = self.window.client_size();
             unsafe { hud::draw_title_card(w as f32, h as f32) };
             self.window.swap_buffers();
@@ -1519,14 +1519,25 @@ fn frame_budget_spent(frames: u64, limit: Option<u64>) -> bool {
     limit.is_some_and(|limit| frames >= limit)
 }
 
+/// Whether the title card may be presented before the loop starts.
+///
+/// The splash is a presentation, so it obeys the same frame budget as the
+/// loop: a zero budget must present nothing, not even the card that runs
+/// before the loop's first budget check.
+fn splash_allowed(splash: bool, smoke: bool, frames: u64, limit: Option<u64>) -> bool {
+    splash && !smoke && !frame_budget_spent(frames, limit)
+}
+
 /// One fixed step's share of a presented frame's input.
 ///
 /// Look is a per-frame delta (the mouse delta accumulates once per presented
 /// frame), so replaying it for every fixed step of a multi-step frame would
 /// rotate the camera N times for one mouse movement. The delta is split
-/// evenly instead, so the steps sum back to exactly one frame's rotation.
-/// One-shot edges stay on the first step only, while held axes, buttons and
-/// triggers are unchanged for every step.
+/// instead: each step gets the difference between consecutive cumulative
+/// shares, so the step deltas sum back to exactly the frame delta for every
+/// step count (an even `delta / steps` is rounded per step and does not, e.g.
+/// for 3 or 5 steps). One-shot edges stay on the first step only, while held
+/// axes, buttons and triggers are unchanged for every step.
 fn fixed_step_input(input: &PlayerInput, index: usize, steps: usize) -> PlayerInput {
     let steps = steps.max(1);
     let mut step = *input;
@@ -1534,11 +1545,26 @@ fn fixed_step_input(input: &PlayerInput, index: usize, steps: usize) -> PlayerIn
         step.clear_edges();
     }
     if steps > 1 {
-        let share = 1.0 / steps as f32;
-        step.look_yaw *= share;
-        step.look_pitch *= share;
+        step.look_yaw = look_share(input.look_yaw, index, steps);
+        step.look_pitch = look_share(input.look_pitch, index, steps);
     }
     step
+}
+
+/// The `index`-th slice of `delta` across `steps`.
+///
+/// Slices are consecutive differences of the rounded cumulative share
+/// `delta * (i / steps)`. The last cumulative share is exactly `delta`
+/// (`steps / steps == 1.0`) and each difference is exact (adjacent shares
+/// differ by at most a factor of two, the Sterbenz condition), so the slices
+/// sum back to `delta` exactly. A non-finite delta keeps the plain division,
+/// which propagates it instead of turning it into NaN.
+fn look_share(delta: f32, index: usize, steps: usize) -> f32 {
+    if !delta.is_finite() {
+        return delta / steps as f32;
+    }
+    let cumulative = |i: usize| delta * (i as f32 / steps as f32);
+    cumulative(index + 1) - cumulative(index)
 }
 
 /// Camera right/up vectors used to billboard particles and snow.
@@ -2058,6 +2084,43 @@ mod tests {
             !frame_budget_spent(5, None),
             "no limit keeps the loop running"
         );
+    }
+
+    #[test]
+    fn a_zero_frame_budget_presents_no_splash() {
+        assert!(
+            !splash_allowed(true, false, 0, Some(0)),
+            "a zero budget must present nothing, splash included"
+        );
+        assert!(splash_allowed(true, false, 0, Some(1)));
+        assert!(splash_allowed(true, false, 0, None));
+        assert!(!splash_allowed(true, true, 0, None), "smoke runs skip it");
+        assert!(!splash_allowed(false, false, 0, None));
+    }
+
+    #[test]
+    fn every_step_count_sums_back_to_the_frame_delta() {
+        for delta in [0.3f32, 0.12, 0.1, -0.45, 1.0, 123.456] {
+            for steps in [2usize, 3, 4, 5, 6, 7, 11, 16] {
+                let frame = PlayerInput {
+                    look_yaw: delta,
+                    ..PlayerInput::default()
+                };
+                let mut sum = 0.0f64;
+                for index in 0..steps {
+                    let share = fixed_step_input(&frame, index, steps).look_yaw;
+                    assert!(
+                        (share - delta / steps as f32).abs() <= f32::EPSILON * delta.abs(),
+                        "{steps} steps of {delta}: {share} drifts from the even share"
+                    );
+                    sum += share as f64;
+                }
+                assert_eq!(
+                    sum, delta as f64,
+                    "{steps} steps of {delta} must sum back exactly"
+                );
+            }
+        }
     }
 
     #[test]
