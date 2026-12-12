@@ -1900,6 +1900,263 @@ mod validation_tests {
         ]
     }
 
+    /// The raw `r#"..."#` literal that follows `needle` in `text`.
+    fn raw_literal_after<'a>(text: &'a str, needle: &str) -> &'a str {
+        let start = text
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing `{needle}`"))
+            + needle.len();
+        let rest = &text[start..];
+        let open = rest
+            .find("r#\"")
+            .unwrap_or_else(|| panic!("missing raw literal after `{needle}`"))
+            + 3;
+        let body = &rest[open..];
+        let end = body.find("\"#").expect("unterminated raw literal");
+        &body[..end]
+    }
+
+    /// Expands the `format!` placeholders (and `{{`/`}}` escapes) of a cascade
+    /// generator literal with the given bindings.
+    fn expand_cascade_format(literal: &str, bindings: &[(&str, &str)]) -> String {
+        let mut expanded = String::with_capacity(literal.len());
+        let mut characters = literal.chars().peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '{' if characters.peek() == Some(&'{') => {
+                    characters.next();
+                    expanded.push('{');
+                }
+                '{' => {
+                    let mut name = String::new();
+                    for character in characters.by_ref() {
+                        if character == '}' {
+                            break;
+                        }
+                        name.push(character);
+                    }
+                    let value = bindings
+                        .iter()
+                        .find(|(binding, _)| *binding == name)
+                        .unwrap_or_else(|| panic!("unbound cascade placeholder {{{name}}}"))
+                        .1;
+                    expanded.push_str(value);
+                }
+                '}' if characters.peek() == Some(&'}') => {
+                    characters.next();
+                    expanded.push('}');
+                }
+                other => expanded.push(other),
+            }
+        }
+        expanded
+    }
+
+    /// Contents of a `name(...)` call: `call` starts right after the opening
+    /// parenthesis and the returned slice excludes the matching closing one.
+    fn call_arguments(call: &str) -> &str {
+        let mut depth = 1i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (index, character) in call.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match character {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &call[..index];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced call in gpu_deferred.rs");
+    }
+
+    /// Splits at the first top-level comma.
+    fn split_argument(arguments: &str) -> (&str, &str) {
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (index, character) in arguments.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match character {
+                '"' => in_string = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => return (&arguments[..index], &arguments[index + 1..]),
+                _ => {}
+            }
+        }
+        (arguments, "")
+    }
+
+    /// Decodes a normal Rust string literal body (the text after the opening
+    /// quote) up to its closing quote.
+    fn parse_string_literal(literal: &str) -> String {
+        let mut value = String::new();
+        let mut characters = literal.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '"' => return value,
+                '\\' => match characters.next().expect("trailing escape") {
+                    'n' => value.push('\n'),
+                    't' => value.push('\t'),
+                    'r' => value.push('\r'),
+                    '0' => value.push('\0'),
+                    '\\' => value.push('\\'),
+                    '"' => value.push('"'),
+                    other => panic!("unsupported escape \\{other}"),
+                },
+                other => value.push(other),
+            }
+        }
+        panic!("unterminated string literal");
+    }
+
+    /// Resolves one argument of the cascade `.replace` chain: a string
+    /// literal, a `format!` call over such a literal, or one of the named
+    /// fragments in `bindings`.
+    fn resolve_cascade_argument(expression: &str, bindings: &[(&str, &str)]) -> String {
+        let expression = expression.trim();
+        let expression = expression.strip_prefix('&').unwrap_or(expression).trim();
+        if let Some(literal) = expression.strip_prefix('"') {
+            return parse_string_literal(literal);
+        }
+        if let Some(format_call) = expression.strip_prefix("format!(") {
+            let arguments = call_arguments(format_call);
+            let (literal, _) = split_argument(arguments);
+            let literal = resolve_cascade_argument(literal, bindings);
+            return expand_cascade_format(&literal, bindings);
+        }
+        bindings
+            .iter()
+            .find(|(binding, _)| *binding == expression)
+            .unwrap_or_else(|| panic!("unexpected cascade generator argument `{expression}`"))
+            .1
+            .to_string()
+    }
+
+    /// The `.replace(from, to)` list of `cascade_lighting_fragment`, resolved
+    /// from the `gpu_deferred.rs` source so this audit applies exactly what the
+    /// generator applies and cannot drift from it.
+    fn cascade_generator_replacements(text: &str) -> Vec<(String, String)> {
+        let generator = braced_block(text, "fn cascade_lighting_fragment()");
+        let max = crate::gpu_deferred::MAX_GPU_CASCADES.to_string();
+        let normal_offset = text
+            .split("const MIN_SHADOW_NORMAL_OFFSET: f32 = ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .expect("MIN_SHADOW_NORMAL_OFFSET in gpu_deferred.rs")
+            .trim()
+            .to_string();
+        let declarations = expand_cascade_format(
+            raw_literal_after(generator, "let declarations = format!("),
+            &[("max", &max)],
+        );
+        let shadow_factor = expand_cascade_format(
+            raw_literal_after(generator, "let shadow_factor = format!("),
+            &[("max", &max), ("normal_offset", &normal_offset)],
+        );
+        let single_shadow = raw_literal_after(text, "const SINGLE_SHADOW_FACTOR: &str = ");
+        let bindings = [
+            ("max", max.as_str()),
+            ("normal_offset", normal_offset.as_str()),
+            ("declarations", declarations.as_str()),
+            ("shadow_factor", shadow_factor.as_str()),
+            ("SINGLE_SHADOW_FACTOR", single_shadow),
+        ];
+
+        let mut replacements = Vec::new();
+        let mut rest = generator;
+        while let Some(offset) = rest.find(".replace(") {
+            let call = &rest[offset + ".replace(".len()..];
+            let arguments = call_arguments(call);
+            let (from, to) = split_argument(arguments);
+            replacements.push((
+                resolve_cascade_argument(from, &bindings),
+                resolve_cascade_argument(to, &bindings),
+            ));
+            rest = &call[arguments.len() + 1..];
+        }
+        replacements
+    }
+
+    /// Every `u_...` identifier mentioned in `source` (array index dropped),
+    /// used to catch a typo inside a generated shader body.
+    fn referenced_uniforms(source: &str) -> std::collections::BTreeSet<String> {
+        let source = strip_comments(source);
+        let mut names = std::collections::BTreeSet::new();
+        let mut rest = source.as_str();
+        while let Some(offset) = rest.find("u_") {
+            let tail = &rest[offset..];
+            let end = tail
+                .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+                .unwrap_or(tail.len());
+            names.insert(tail[..end].to_string());
+            rest = &tail[end..];
+        }
+        names
+    }
+
+    /// Applies the generator's replacements in order and returns one message
+    /// per failure: a replacement that no longer matches exactly once, invalid
+    /// generated GLSL, or a uniform referenced by the generated body but not
+    /// declared (a typo such as `u_cascade_bais`).
+    fn audit_cascade_generation(lighting: &str, replacements: &[(String, String)]) -> Vec<String> {
+        let mut failures = Vec::new();
+        let mut source = lighting.to_string();
+        for (index, (from, to)) in replacements.iter().enumerate() {
+            let matches = source.matches(from.as_str()).count();
+            if matches != 1 {
+                // Later checks are meaningless once the generator no longer
+                // mirrors the shader, so stop at the drifted replacement.
+                failures.push(format!(
+                    "replacement {index} matched {matches} time(s) instead of once: {from:?}"
+                ));
+                return failures;
+            }
+            source = source.replace(from, to);
+        }
+        match validate_glsl(&source, ShaderStage::Fragment) {
+            Ok(interface) => {
+                let declared: std::collections::BTreeSet<&str> =
+                    interface.uniforms.iter().map(String::as_str).collect();
+                for referenced in referenced_uniforms(&source) {
+                    if !declared.contains(referenced.as_str()) {
+                        failures.push(format!(
+                            "generated cascade source references undeclared uniform `{referenced}`"
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                failures.push(format!("generated cascade source is invalid GLSL: {error}"))
+            }
+        }
+        failures
+    }
+
     #[test]
     fn extracts_uniforms_and_attributes() {
         let source = "\
@@ -2059,25 +2316,61 @@ void main() { FragColor = vec4(v_uv, 0.0, 1.0); }\n";
     /// `generated_cascade_lighting_program_uniforms_match_resolved_locations`.
     #[test]
     fn gpu_deferred_audit_lists_every_shipped_program() {
+        let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
+            .expect("read gpu_deferred.rs");
+
+        // Hard-coded, independent of `gpu_deferred_programs()`, so adding a
+        // program to the source forces both this list and the audit to grow.
+        let shipped_programs = [
+            "geometry",
+            "shadow",
+            "point shadow",
+            "lighting",
+            "taa",
+            "bright",
+            "downsample",
+            "post",
+            "fxaa",
+            "copy",
+        ];
         let audited: Vec<&str> = gpu_deferred_programs()
             .iter()
             .map(|program| program.0)
             .collect();
+        assert_eq!(audited, shipped_programs);
+
+        // The same for the GLSL stages: every embedded literal must be
+        // referenced by an audited program. A new shipped program literal
+        // fails here even if nobody adds it to `gpu_deferred_programs`.
+        let literals = extract_glsl_literals(&text);
+        let mut shipped_stages: Vec<&str> =
+            literals.iter().map(|(name, _)| name.as_str()).collect();
+        shipped_stages.sort_unstable();
         assert_eq!(
-            audited,
+            shipped_stages,
             [
-                "geometry",
-                "shadow",
-                "point shadow",
-                "lighting",
-                "taa",
-                "bright",
-                "downsample",
-                "post",
-                "fxaa",
-                "copy",
+                "BRIGHT_FRAGMENT",
+                "COPY_FRAGMENT",
+                "DOWNSAMPLE_FRAGMENT",
+                "FXAA_FRAGMENT",
+                "GEOMETRY_FRAGMENT",
+                "GEOMETRY_VERTEX",
+                "LIGHTING_FRAGMENT",
+                "POINT_SHADOW_FRAGMENT",
+                "POST_FRAGMENT",
+                "QUAD_VERTEX",
+                "SHADOW_FRAGMENT",
+                "SHADOW_VERTEX",
+                "TAA_FRAGMENT",
             ]
         );
+        let mut audited_stages: Vec<&str> = gpu_deferred_programs()
+            .iter()
+            .flat_map(|(_, stages, _)| stages.iter().copied())
+            .collect();
+        audited_stages.sort_unstable();
+        audited_stages.dedup();
+        assert_eq!(audited_stages, shipped_stages);
     }
 
     /// The cascade lighting program is generated from `LIGHTING_FRAGMENT` at
@@ -2089,39 +2382,35 @@ void main() { FragColor = vec4(v_uv, 0.0, 1.0); }\n";
     /// instead of only the ignored GPU test (CSM-6).
     #[test]
     fn generated_cascade_lighting_program_uniforms_match_resolved_locations() {
-        use crate::gpu_deferred::MAX_GPU_CASCADES;
-
         let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
             .expect("read gpu_deferred.rs");
         let sources: BTreeMap<String, String> = extract_glsl_literals(&text).into_iter().collect();
         let lighting = sources.get("LIGHTING_FRAGMENT").expect("LIGHTING_FRAGMENT");
         let quad = sources.get("QUAD_VERTEX").expect("QUAD_VERTEX");
 
-        // The declarations the variant injects next to `u_shadow_map`. The
-        // first one shares its line with the opening `r#"`, so locate the
-        // `uniform` keyword instead of requiring it at the start of the line.
-        let declarations: Vec<String> = text
-            .lines()
-            .filter_map(|line| {
-                let declaration = &line[line.find("uniform ")?..];
-                let declaration = &declaration[..=declaration.find(';')?];
-                declaration.contains("u_cascade_").then(|| {
-                    declaration.replace("{max}", &MAX_GPU_CASCADES.to_string())
-                })
-            })
-            .collect();
+        // Mirror every replacement the generator performs, read from its own
+        // source, so the audit cannot drift from `cascade_lighting_fragment`.
+        let replacements = cascade_generator_replacements(&text);
         assert_eq!(
-            declarations.len(),
-            GPU_CASCADE_LIGHTING_EXTRA_UNIFORMS.len(),
-            "cascade declarations: {declarations:?}"
+            replacements.len(),
+            3,
+            "cascade generator replacement count changed: {replacements:?}"
         );
-        let cascade_source = lighting.replacen(
-            "uniform sampler2D u_shadow_map;",
-            &format!(
-                "uniform sampler2D u_shadow_map;\n{}",
-                declarations.join("\n")
-            ),
-            1,
+        let mut cascade_source = lighting.to_string();
+        for (from, to) in &replacements {
+            assert_eq!(
+                cascade_source.matches(from.as_str()).count(),
+                1,
+                "cascade generator replacement no longer matches exactly once: {from:?}"
+            );
+            cascade_source = cascade_source.replace(from, to);
+        }
+        let added =
+            cascade_source.matches("uniform ").count() - lighting.matches("uniform ").count();
+        assert_eq!(
+            added,
+            GPU_CASCADE_LIGHTING_EXTRA_UNIFORMS.len(),
+            "cascade declarations: {cascade_source}"
         );
 
         // Names the host resolves for the variant: the shared lighting setters
@@ -2166,6 +2455,23 @@ void main() { FragColor = vec4(v_uv, 0.0, 1.0); }\n";
             GPU_CASCADE_LIGHTING_EXTRA_UNIFORMS.to_vec()
         );
 
+        // A typo inside a generated body (`u_cascade_bais`) changes no
+        // declaration, so also check that every uniform the generated source
+        // references is actually declared.
+        let declared: std::collections::BTreeSet<&str> = report.interfaces[1]
+            .uniforms
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let undeclared: Vec<String> = referenced_uniforms(&cascade_source)
+            .into_iter()
+            .filter(|name| !declared.contains(name.as_str()))
+            .collect();
+        assert!(
+            undeclared.is_empty(),
+            "generated cascade source references undeclared uniforms: {undeclared:?}"
+        );
+
         // Regression for the CSM-6 failure class: the audit must flag a typo on
         // either side rather than passing silently.
         let mut typo = expected_refs.clone();
@@ -2176,6 +2482,48 @@ void main() { FragColor = vec4(v_uv, 0.0, 1.0); }\n";
         let audit = audit_uniforms(report.interfaces[1].uniforms.clone(), &typo);
         assert_eq!(audit.set_not_declared, vec!["u_cascade_split"]);
         assert_eq!(audit.declared_not_set, vec!["u_cascade_splits"]);
+    }
+
+    /// Wave7 F3 regression: each of the generator's three replacements is
+    /// individually guarded. A typo in any target stops it matching the
+    /// lighting source and the audit reports it; a typo inside the generated
+    /// `shadow_factor` body is caught as an undeclared uniform reference.
+    #[test]
+    fn cascade_generator_audit_flags_a_typo_in_each_replacement() {
+        let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
+            .expect("read gpu_deferred.rs");
+        let sources: BTreeMap<String, String> = extract_glsl_literals(&text).into_iter().collect();
+        let lighting = sources.get("LIGHTING_FRAGMENT").expect("LIGHTING_FRAGMENT");
+        let replacements = cascade_generator_replacements(&text);
+        assert_eq!(replacements.len(), 3);
+        assert_eq!(
+            audit_cascade_generation(lighting, &replacements),
+            Vec::<String>::new()
+        );
+
+        for index in 0..replacements.len() {
+            let mut typo = replacements.clone();
+            typo[index].0.push_str("__typo");
+            let failures = audit_cascade_generation(lighting, &typo);
+            assert_eq!(
+                failures.len(),
+                1,
+                "typo in replacement {index} was not flagged: {failures:?}"
+            );
+        }
+
+        // Corrupt one uniform name inside the generated shadow body.
+        let mut body_typo = replacements.clone();
+        let body = &mut body_typo[1].1;
+        let offset = body.find("u_cascade_").expect("cascade uniform in the body");
+        body.insert(offset + "u_cascade_".len(), 'x');
+        let failures = audit_cascade_generation(lighting, &body_typo);
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("u_cascade_x")),
+            "body typo not flagged: {failures:?}"
+        );
     }
 
     #[test]
