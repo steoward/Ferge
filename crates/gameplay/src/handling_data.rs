@@ -29,6 +29,9 @@
 //!   first non-whitespace character is `;` are also skipped, because some
 //!   releases use `;` for header comments.
 //! - Blank lines are ignored.
+//! - A leading UTF-8 byte-order mark (`U+FEFF`) is ignored: files edited on
+//!   Windows often carry one, and it must not become part of the first model
+//!   name (or a phantom entry of its own).
 //! - The first token on a line is the model name. [`HandlingData::get`]
 //!   matches names case-insensitively (ASCII).
 //! - A malformed or non-finite number is a hard error carrying the 1-based
@@ -98,6 +101,10 @@ impl HandlingData {
     /// See the [module documentation](self) for the recognised syntax and
     /// the documented column subset.
     pub fn parse(text: &str) -> Result<HandlingData, HandlingDataError> {
+        // A UTF-8 BOM is not whitespace, so it would otherwise stick to the
+        // first token: the first model would be unfindable under its real name
+        // (or a BOM-named phantom entry would appear before a comment).
+        let text = text.trim_start_matches('\u{feff}');
         let mut entries = HashMap::new();
 
         for (index, raw_line) in text.lines().enumerate() {
@@ -445,5 +452,313 @@ suv    2100.0 1.2  80 0.0 0.0  0.1 1.0 6 0.6 1.2 160.0 0.8 0.50 1.2 30.0 1.4 1.2
         let data = HandlingData::parse("! only comments\n\n; header\n").unwrap();
         assert!(data.is_empty());
         assert_eq!(data.iter().count(), 0);
+    }
+
+    /// Every `HandlingConfig` the parser can produce must stay finite and
+    /// inside the clamps the vehicle simulation relies on.
+    fn assert_config_invariants(config: &HandlingConfig) {
+        let scalars = [
+            ("mass", config.mass),
+            ("drag_coefficient", config.drag_coefficient),
+            ("downforce_mult", config.downforce_mult),
+            ("drive_bias_front", config.drive_bias_front),
+            ("final_drive_ratio", config.final_drive_ratio),
+            ("drive_force", config.drive_force),
+            ("brake_force", config.brake_force),
+            ("handbrake_force", config.handbrake_force),
+            ("steering_lock", config.steering_lock),
+            ("suspension_stiffness", config.suspension_stiffness),
+            ("suspension_comp_damping", config.suspension_comp_damping),
+            ("suspension_rebound_damping", config.suspension_rebound_damping),
+            ("suspension_travel", config.suspension_travel),
+            ("suspension_rest_length", config.suspension_rest_length),
+            ("anti_roll_bar_stiffness", config.anti_roll_bar_stiffness),
+            ("tire_grip_lateral", config.tire_grip_lateral),
+            ("tire_grip_longitudinal", config.tire_grip_longitudinal),
+        ];
+        for (name, value) in scalars {
+            assert!(value.is_finite(), "{name} is not finite: {value}");
+        }
+        for (index, ratio) in config.gear_ratios.iter().enumerate() {
+            assert!(ratio.is_finite(), "gear_ratios[{index}] is not finite: {ratio}");
+        }
+
+        assert!(config.mass > 0.0, "mass must be positive: {}", config.mass);
+        assert!((100.0..=20_000.0).contains(&config.mass), "mass {}", config.mass);
+        assert!(
+            (0.0..=1.0).contains(&config.drive_bias_front),
+            "bias {}",
+            config.drive_bias_front
+        );
+        assert!((1..=6).contains(&config.gear_count), "gears {}", config.gear_count);
+        assert!(
+            (500.0..=30_000.0).contains(&config.brake_force),
+            "brake {}",
+            config.brake_force
+        );
+        assert!(
+            (0.05..=1.2).contains(&config.steering_lock),
+            "steering {}",
+            config.steering_lock
+        );
+        assert!(
+            (0.2..=2.5).contains(&config.tire_grip_lateral),
+            "lateral grip {}",
+            config.tire_grip_lateral
+        );
+        assert!(
+            (0.2..=2.5).contains(&config.tire_grip_longitudinal),
+            "longitudinal grip {}",
+            config.tire_grip_longitudinal
+        );
+
+        let drivetrain_matches = match config.drivetrain {
+            DrivetrainType::RearWheelDrive => config.drive_bias_front == 0.0,
+            DrivetrainType::FrontWheelDrive => config.drive_bias_front == 1.0,
+            DrivetrainType::AllWheelDrive => {
+                config.drive_bias_front > 0.0 && config.drive_bias_front < 1.0
+            }
+        };
+        assert!(
+            drivetrain_matches,
+            "drivetrain {:?} with bias {}",
+            config.drivetrain, config.drive_bias_front
+        );
+    }
+
+    /// Small deterministic LCG so hostile-input tests are reproducible
+    /// without a dev-dependency.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
+        }
+
+        fn next_f32(&mut self) -> f32 {
+            // Raw bit patterns reach NaN, infinities, subnormals and huge values.
+            f32::from_bits(self.next_u32())
+        }
+    }
+
+    #[test]
+    fn bom_prefixed_first_model_is_still_found() {
+        let data = HandlingData::parse("\u{feff}ADDER 1000.0 1.0\n").unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data.get("ADDER").unwrap().name, "ADDER");
+        assert_eq!(data.get("adder").unwrap().config.mass, 1000.0);
+    }
+
+    #[test]
+    fn bom_before_a_comment_does_not_create_a_phantom_entry() {
+        let data = HandlingData::parse("\u{feff}! header\nADDER 1000.0\n").unwrap();
+        assert_eq!(data.len(), 1);
+        assert!(data.get("ADDER").is_some());
+        assert!(data.iter().all(|entry| entry.name == "ADDER"));
+    }
+
+    #[test]
+    fn every_non_finite_spelling_is_rejected() {
+        for token in [
+            "NaN", "nan", "NAN", "-NaN", "inf", "INF", "+inf", "-inf", "Infinity",
+            "-Infinity", "1e39", "-1e39", "3.5e38",
+        ] {
+            let text = format!("ADDER 1000.0 {token}\n");
+            let err = HandlingData::parse(&text).unwrap_err();
+            assert!(
+                matches!(err, HandlingDataError::NonFiniteNumber { line: 1, column: 1, .. }),
+                "{token} produced {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_values_at_every_documented_column_keep_config_invariants() {
+        const NASTY: &[f32] = &[
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::EPSILON,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.0e30,
+            -1.0e30,
+        ];
+        let documented = [
+            COL_MASS,
+            COL_DRIVE_BIAS,
+            COL_GEAR_COUNT,
+            COL_BRAKE_FORCE,
+            COL_STEERING_LOCK,
+            COL_TRACTION_MAX,
+        ];
+        for column in documented {
+            for value in NASTY {
+                let mut columns = vec![1.0f32; 16];
+                columns[column] = *value;
+                assert_config_invariants(&to_config(&columns));
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_derived_values_clamp_instead_of_going_infinite() {
+        let mut columns = [1.0f32; 16];
+        columns[COL_BRAKE_FORCE] = f32::MAX; // MAX * 8500 overflows before the clamp.
+        columns[COL_STEERING_LOCK] = f32::MAX; // MAX.to_radians() overflows too.
+        columns[COL_GEAR_COUNT] = f32::MAX; // Saturating float-to-int cast.
+        let config = to_config(&columns);
+        assert_eq!(config.brake_force, BRAKE_FORCE_MAX);
+        assert_eq!(config.steering_lock, STEERING_LOCK_MAX);
+        assert_eq!(config.gear_count, MAX_GEARS);
+        assert_config_invariants(&config);
+
+        columns[COL_BRAKE_FORCE] = f32::MIN;
+        columns[COL_STEERING_LOCK] = f32::MIN;
+        columns[COL_GEAR_COUNT] = f32::MIN;
+        let config = to_config(&columns);
+        assert_eq!(config.brake_force, BRAKE_FORCE_MIN);
+        assert_eq!(config.steering_lock, STEERING_LOCK_MIN);
+        assert_eq!(config.gear_count, MIN_GEARS);
+        assert_config_invariants(&config);
+    }
+
+    #[test]
+    fn arbitrary_f32_columns_keep_config_invariants() {
+        let mut rng = Lcg(0x5eed_1234_9876_abcd);
+        for _ in 0..4_000 {
+            let len = (rng.next_u32() % 40) as usize;
+            let columns: Vec<f32> = (0..len).map(|_| rng.next_f32()).collect();
+            assert_config_invariants(&to_config(&columns));
+        }
+    }
+
+    #[test]
+    fn arbitrary_text_never_panics_and_parsed_entries_are_sane() {
+        const TOKENS: &[&str] = &[
+            "ADDER", "adder", "SUV", "1000.0", "-0.0", "NaN", "inf", "-inf", "1e39", "oops",
+            "!", ";", "\t", "\r", "1", "6", "35.0", "1.8", "1e-45",
+        ];
+        let mut rng = Lcg(0xdead_beef_cafe_f00d);
+        for _ in 0..1_000 {
+            let mut text = String::new();
+            if rng.next_u32().is_multiple_of(8) {
+                text.push('\u{feff}');
+            }
+            for _ in 0..(rng.next_u32() % 12) {
+                for _ in 0..(rng.next_u32() % 8) {
+                    text.push_str(TOKENS[(rng.next_u32() as usize) % TOKENS.len()]);
+                    text.push(if rng.next_u32().is_multiple_of(2) { ' ' } else { '\t' });
+                }
+                text.push_str(if rng.next_u32().is_multiple_of(2) { "\n" } else { "\r\n" });
+            }
+            match HandlingData::parse(&text) {
+                Ok(data) => {
+                    for entry in data.iter() {
+                        assert!(
+                            entry.columns.iter().all(|column| column.is_finite()),
+                            "non-finite column in {:?}",
+                            entry.name
+                        );
+                        assert_config_invariants(&entry.config);
+                    }
+                }
+                Err(error) => {
+                    // The error must stay printable, never panic.
+                    assert!(!error.to_string().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_lines_parse_without_panic_and_deduplicate() {
+        let mut text = String::new();
+        for index in 0..10_000 {
+            text.push_str(&format!("MODEL{index} 1000.0 1.0 85\n"));
+        }
+        for _ in 0..10_000 {
+            text.push_str("MODEL0 1200.0\n");
+        }
+        let data = HandlingData::parse(&text).unwrap();
+        assert_eq!(data.len(), 10_000);
+        assert_eq!(data.get("MODEL0").unwrap().config.mass, 1200.0);
+    }
+
+    #[test]
+    fn rows_with_zero_or_extra_columns_are_kept_with_sane_configs() {
+        let data = HandlingData::parse(
+            "EMPTY_ROW\nONE 1000.0\n\
+             MANY 1000.0 1.0 85 0.0 0.0 -0.1 0.0 5 0.5 1.0 150.0 1.0 0.35 1.0 35.0 1.8 2.0 3.0 4.0 5.0 6.0\n",
+        )
+        .unwrap();
+
+        let empty = data.get("EMPTY_ROW").unwrap();
+        assert!(empty.columns.is_empty());
+        assert_eq!(empty.config.mass, HandlingConfig::default().mass);
+        assert_config_invariants(&empty.config);
+
+        let one = data.get("ONE").unwrap();
+        assert_eq!(one.columns, vec![1000.0]);
+        assert_eq!(one.config.mass, 1000.0);
+        assert_eq!(one.config.brake_force, HandlingConfig::default().brake_force);
+
+        let many = data.get("MANY").unwrap();
+        assert_eq!(many.columns.len(), 21);
+        assert_eq!(many.columns[16], 2.0);
+        assert_eq!(many.columns[20], 6.0);
+        assert_config_invariants(&many.config);
+    }
+
+    #[test]
+    fn duplicate_rows_are_last_wins_even_when_the_later_row_is_short() {
+        let data = HandlingData::parse(
+            "ADDER 1000.0 1.0 85 0.0 0.0 -0.1 0.0 5 0.5 1.0 150.0 1.0 0.35 1.0 35.0 1.8\nadder 1200.0\n",
+        )
+        .unwrap();
+        assert_eq!(data.len(), 1);
+        let entry = data.get("Adder").unwrap();
+        assert_eq!(entry.name, "adder");
+        assert_eq!(entry.config.mass, 1200.0);
+        assert_eq!(entry.config.gear_count, HandlingConfig::default().gear_count);
+        assert_config_invariants(&entry.config);
+    }
+
+    #[test]
+    fn crlf_and_mixed_line_endings_parse() {
+        let data =
+            HandlingData::parse("ADDER 1000.0\r\nSUV 2100.0 1.0\r\nlast 900.0\n").unwrap();
+        assert_eq!(data.len(), 3);
+        assert_eq!(data.get("ADDER").unwrap().columns, vec![1000.0]);
+        assert_eq!(data.get("SUV").unwrap().columns, vec![2100.0, 1.0]);
+        assert_eq!(data.get("LAST").unwrap().columns, vec![900.0]);
+    }
+
+    #[test]
+    fn non_utf8_input_is_a_caller_boundary_not_silent_garbage() {
+        // `parse` takes `&str`, so non-UTF-8 bytes cannot reach it directly.
+        let mut bytes = b"ADDER 1000.0 ".to_vec();
+        bytes.push(0xff);
+        bytes.push(b'\n');
+        assert!(std::str::from_utf8(&bytes).is_err());
+
+        // A caller that decodes lossily gets a normal, reported error instead
+        // of a bogus numeric column.
+        let lossy = String::from_utf8_lossy(&bytes);
+        let err = HandlingData::parse(&lossy).unwrap_err();
+        assert!(
+            matches!(err, HandlingDataError::MalformedNumber { line: 1, column: 1, .. }),
+            "unexpected error: {err:?}"
+        );
     }
 }
