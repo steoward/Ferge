@@ -138,6 +138,25 @@ fn sanitize_pitch(pitch: f32) -> f32 {
     Sound::sanitize_pitch(pitch)
 }
 
+/// Takes the next id from a monotonic counter.
+///
+/// Ids are never reused, so a wrapped counter would hand out an id that is
+/// still live: a sound registration would silently overwrite the existing
+/// sound, a reverb-zone removal would delete both aliases, and a voice id
+/// would collide in the public `voice_ids`/`set_voice_*` surface. Once the
+/// counter reaches `u32::MAX` this panics instead of wrapping (the panic
+/// happens before the id is used, so no live entry is clobbered); `u32::MAX`
+/// itself is therefore never handed out.
+fn allocate_id(counter: &RwLock<u32>, what: &str) -> u32 {
+    let mut next = counter.write();
+    let id = *next;
+    match id.checked_add(1) {
+        Some(next_id) => *next = next_id,
+        None => panic!("AudioSystem: {what} id space exhausted"),
+    }
+    id
+}
+
 impl AudioSystem {
     pub fn new(config: AudioConfig) -> Self {
         let master = sanitize_unit(config.master_volume);
@@ -180,10 +199,13 @@ impl AudioSystem {
 
     // -- Assets ------------------------------------------------------------
 
+    /// Registers a sound and returns its id.
+    ///
+    /// Ids are never reused; at the `u32` ceiling this panics rather than
+    /// handing out an id that would overwrite a live sound (see
+    /// [`allocate_id`]).
     pub fn register_sound(&self, sound: Sound) -> u32 {
-        let mut next_id = self.next_sound_id.write();
-        let id = *next_id;
-        *next_id += 1;
+        let id = allocate_id(&self.next_sound_id, "sound");
         self.sounds.write().insert(id, sound);
         id
     }
@@ -368,12 +390,10 @@ impl AudioSystem {
             None => {}
         }
 
-        let voice_id = {
-            let mut next = self.next_voice_id.write();
-            let v = *next;
-            *next += 1;
-            v
-        };
+        // Never reuse a voice id: the public `voice_ids`/`set_voice_*` surface
+        // keys on it. At the `u32` ceiling this panics instead of aliasing a
+        // live voice (see `allocate_id`).
+        let voice_id = allocate_id(&self.next_voice_id, "voice");
         voices.push(Voice {
             id: voice_id,
             sound_id: id,
@@ -652,12 +672,26 @@ impl AudioSystem {
     ///
     /// Reads the live voice table under the lock, so it turns false
     /// immediately after [`Self::set_voice_cap`]`(0)` stops the voices, even
-    /// before the next mix reclaims them. A paused voice is not playing.
+    /// before the next mix reclaims them. A paused voice is not playing; use
+    /// [`Self::is_sound_active`] when paused voices also count as present.
     pub fn is_sound_playing(&self, id: u32) -> bool {
         self.voices
             .read()
             .iter()
             .any(|v| v.sound_id == id && v.is_playing())
+    }
+
+    /// Whether any voice of `id` is still live, i.e. playing or paused.
+    ///
+    /// Unlike [`Self::is_sound_playing`], a paused voice counts: it still
+    /// holds its slot and can be resumed, so a caller deciding whether to
+    /// start a voice must not treat it as absent. Stopped voices awaiting
+    /// reclamation by a mix (see [`Self::set_voice_cap`]) do not count.
+    pub fn is_sound_active(&self, id: u32) -> bool {
+        self.voices
+            .read()
+            .iter()
+            .any(|v| v.sound_id == id && v.state != SoundState::Stopped)
     }
 
     /// Current voice cap; `0` means no new voice can start and existing ones
@@ -831,13 +865,12 @@ impl AudioSystem {
     // -- Reverb zones ------------------------------------------------------
 
     /// Adds a reverb zone and returns its id.
+    ///
+    /// Ids are never reused; at the `u32` ceiling this panics rather than
+    /// handing out an id whose removal would delete a live zone too (see
+    /// [`allocate_id`]).
     pub fn add_reverb_zone(&self, zone: ReverbZone) -> u32 {
-        let id = {
-            let mut next = self.next_zone_id.write();
-            let id = *next;
-            *next += 1;
-            id
-        };
+        let id = allocate_id(&self.next_zone_id, "reverb zone");
         self.reverb_zones.write().push((id, zone));
         id
     }
@@ -1693,6 +1726,61 @@ mod tests {
         );
         assert!(system.play_sound(id, None));
         assert!(system.is_sound_playing(id));
+    }
+
+    #[test]
+    fn is_sound_active_counts_paused_and_excludes_stopped_voices() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(!system.is_sound_active(id));
+
+        assert!(system.play_sound(id, None));
+        assert!(system.is_sound_active(id));
+
+        system.pause_sound(id);
+        assert!(!system.is_sound_playing(id));
+        assert!(
+            system.is_sound_active(id),
+            "a paused voice still holds its slot and must count as active"
+        );
+
+        system.resume_sound(id);
+        assert!(system.is_sound_active(id));
+
+        system.set_voice_cap(0);
+        assert!(!system.is_sound_playing(id));
+        assert!(
+            !system.is_sound_active(id),
+            "a stopped voice awaiting reclamation is not active"
+        );
+        assert_eq!(system.voice_count(), 1, "the mix has not reclaimed it yet");
+    }
+
+    #[test]
+    #[should_panic(expected = "sound id space exhausted")]
+    fn sound_ids_panic_instead_of_wrapping() {
+        let system = AudioSystem::default();
+        *system.next_sound_id.write() = u32::MAX;
+        system.register_sound(tone(48000, 1.0, 440.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "voice id space exhausted")]
+    fn voice_ids_panic_instead_of_wrapping() {
+        let system = AudioSystem::default();
+        let id = system.register_sound(tone(48000, 1.0, 440.0));
+        *system.next_voice_id.write() = u32::MAX;
+        system.play_sound(id, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "reverb zone id space exhausted")]
+    fn reverb_zone_ids_panic_instead_of_wrapping() {
+        use crate::reverb_zone::ReverbZone;
+
+        let system = AudioSystem::default();
+        *system.next_zone_id.write() = u32::MAX;
+        system.add_reverb_zone(ReverbZone::sphere(Vec3::ZERO, 5.0, 1.0));
     }
 
     #[test]

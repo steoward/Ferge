@@ -984,12 +984,17 @@ impl Audio {
     /// The cached flag is only a hint: the mixer can stop the bed without
     /// telling this wrapper (for example [`AudioSystem::set_voice_cap`]`(0)`
     /// stops every voice), so the live voice table decides whether the bed is
-    /// actually running and needs a restart.
+    /// actually running and needs a restart. A paused bed is resumed rather
+    /// than started again, so there is never more than one radio voice.
     pub fn start_radio(&mut self) -> bool {
         if !self.enabled {
             return false;
         }
-        if self.system.is_sound_playing(self.radio_id) {
+        if self.system.is_sound_active(self.radio_id) {
+            // Playing or paused: a paused voice still owns its slot, so
+            // starting another would stack two looping beds that a later
+            // resume would both play. `resume_sound` is a no-op when playing.
+            self.system.resume_sound(self.radio_id);
             self.radio_active = true;
             return false;
         }
@@ -1362,6 +1367,28 @@ mod tests {
         assert!(audio.stop_radio());
         assert!(!audio.radio_playing());
         assert_eq!(audio.system.voice_count(), 0);
+    }
+
+    #[test]
+    fn a_paused_radio_bed_is_resumed_instead_of_stacked() {
+        // L-09: `is_sound_playing` excludes paused voices, so a paused bed
+        // used to look absent and `start_radio` spawned a second voice.
+        let mut audio = silent_audio(true);
+        assert!(audio.start_radio());
+        let voices = audio.system.voice_ids_for_sound(audio.radio_id);
+        assert_eq!(voices.len(), 1);
+
+        audio.system.pause_sound(audio.radio_id);
+        assert!(!audio.radio_playing(), "a paused bed is not sounding");
+
+        assert!(!audio.start_radio(), "resuming is not a new start");
+        assert_eq!(
+            audio.system.voice_ids_for_sound(audio.radio_id),
+            voices,
+            "the paused bed must be resumed, not duplicated"
+        );
+        assert_eq!(audio.system.playing_voice_count(), 1);
+        assert!(audio.radio_playing(), "the resumed bed sounds again");
     }
 
     #[test]
