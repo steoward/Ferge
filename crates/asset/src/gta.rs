@@ -1335,7 +1335,7 @@ fn recover_vehicle_bones(image: &RageImage) -> Vec<RageBone> {
             .u64_at(offset)
             .and_then(|pointer| image.resolve_any(pointer))
         {
-            if let Some(name) = image.cstr(name_offset) {
+            if let Some(name) = image.cstr_bounded(name_offset, MAX_VEHICLE_BONE_NAME) {
                 if name.eq_ignore_ascii_case("chassis") && offset >= 0x28 {
                     let bones = walk_vehicle_bone_array(image, offset - 0x28);
                     if bones.len() > best.len() {
@@ -1351,6 +1351,11 @@ fn recover_vehicle_bones(image: &RageImage) -> Vec<RageBone> {
 
 /// Upper bound for a vehicle bone array.
 const MAX_VEHICLE_BONES: usize = 1024;
+
+/// Upper bound for a vehicle bone name. Real names are short (`chassis`,
+/// `wheel_lf`, `door_dside_f`); the cap turns a NUL-free tail into a cheap
+/// rejection instead of a scan of the rest of the image per candidate.
+const MAX_VEHICLE_BONE_NAME: usize = 128;
 
 /// Reads consecutive 0x50-byte vehicle bone records while they remain valid.
 ///
@@ -1371,7 +1376,7 @@ fn walk_vehicle_bone_array(image: &RageImage, start: usize) -> Vec<RageBone> {
         let parent = (packed >> 16) as i16;
         let Some(name) = image
             .u64_at(base + 0x28)
-            .and_then(|pointer| image.cstr_at(pointer))
+            .and_then(|pointer| image.cstr_at_bounded(pointer, MAX_VEHICLE_BONE_NAME))
         else {
             break;
         };
@@ -4185,6 +4190,54 @@ mod tests {
         assert!(vehicle.part("wheel_fl").is_none());
         // The unclassified triangle is not smuggled into the chassis part.
         assert_eq!(vehicle.part("chassis").unwrap().triangle_count(), 2);
+    }
+
+    /// Image whose every qword in the first half is a system pointer into a
+    /// NUL-free tail: an unbounded name read rescans the tail per pointer
+    /// (quadratic), a bounded one stops after `MAX_VEHICLE_BONE_NAME` bytes.
+    fn bone_scan_image(size: usize) -> RageImage {
+        let mut bytes = vec![b'A'; size];
+        let tail = size / 2;
+        let mut offset = 0usize;
+        while offset + 8 <= tail {
+            put_ptr(&mut bytes, offset, tail);
+            offset += 8;
+        }
+        RageImage {
+            header: crate::rage::RageHeader {
+                magic: crate::rage::RSC7_MAGIC,
+                version: crate::rage::RSC7_VERSION_FRAGMENT,
+                system_flags: 0,
+                graphics_flags: 0,
+            },
+            image: bytes,
+        }
+    }
+
+    #[test]
+    fn vehicle_bone_scan_reads_names_with_a_bound() {
+        use std::time::{Duration, Instant};
+        fn best_of_three(size: usize) -> Duration {
+            let image = bone_scan_image(size);
+            (0..3)
+                .map(|_| {
+                    let start = Instant::now();
+                    assert!(recover_vehicle_bones(&image).is_empty());
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        }
+
+        let small = best_of_three(64 * 1024).max(Duration::from_millis(2));
+        let large = best_of_three(256 * 1024);
+        // Four times the image is linear (4x) with bounded name reads and
+        // quadratic (16x) when every pointer rescans the NUL-free tail; allow
+        // 12x.
+        assert!(
+            large < small * 12,
+            "vehicle bone scan is not linear: {small:?} for 64 KiB, {large:?} for 256 KiB"
+        );
     }
 
     #[test]
