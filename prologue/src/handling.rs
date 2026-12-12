@@ -5,6 +5,7 @@
 //! [`HandlingConfig`]. Nothing is shipped: when no file is found the vehicles
 //! keep their engine-authored defaults.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ow_gameplay::handling::HandlingConfig;
@@ -102,19 +103,37 @@ pub fn load(roots: &AssetRoots) -> Option<HandlingData> {
 
 /// Reads a text file, refusing anything larger than `limit` bytes.
 ///
-/// The size is checked before allocating the string so a huge or special file
-/// cannot exhaust memory; a file that grows between the check and the read is
-/// still bounded by `read_to_string`'s own growth, but the metadata check
-/// covers the ordinary case.
+/// The size is checked before allocating the string so an ordinary huge file
+/// is rejected without being read. The read itself is also capped: metadata
+/// cannot bound a special file (a pipe reports length 0) or one that grows
+/// between the check and the read, so a stream past the limit is detected
+/// after at most `limit + 1` bytes instead of being read whole.
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<String> {
-    let size = std::fs::metadata(path)?.len();
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
     if size > limit {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("file is {size} bytes (limit {limit})"),
-        ));
+        return Err(oversized(size, limit));
     }
-    std::fs::read_to_string(path)
+    read_capped(file, limit)
+}
+
+/// Reads UTF-8 text from `source`, rejecting anything past `limit` bytes.
+fn read_capped(source: impl Read, limit: u64) -> std::io::Result<String> {
+    let mut text = String::new();
+    source
+        .take(limit.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(oversized(text.len() as u64, limit));
+    }
+    Ok(text)
+}
+
+fn oversized(size: u64, limit: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("file is {size} bytes (limit {limit})"),
+    )
 }
 
 /// Looks up `model` in a parsed table, returning `None` when no table was
@@ -196,6 +215,26 @@ ADDER     1000.0 1.0 85 0.0 0.0 -0.1 0.0 5 0.5 1.0 150.0 1.0 0.35 1.0 35.0 1.8 1
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn capped_read_stops_a_stream_that_outgrows_the_metadata_bound() {
+        use std::io::Cursor;
+
+        // A special file reports length 0 and can still stream forever; the
+        // read must stop at the cap, not trust the metadata.
+        let stream = Cursor::new(b"0123456789".to_vec());
+        assert_eq!(read_capped(stream, 10).unwrap(), "0123456789");
+
+        let stream = Cursor::new(b"0123456789".to_vec());
+        let error = read_capped(stream, 9).expect_err("one byte past the cap must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        let stream = Cursor::new(b"0123456789".to_vec());
+        assert_eq!(
+            read_capped(stream, 0).expect_err("any byte past a zero cap must fail").kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

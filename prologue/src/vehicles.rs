@@ -76,6 +76,24 @@ fn ramp(value: f32, threshold: f32) -> f32 {
     ((value - threshold) / (1.0 - threshold).max(1e-3)).clamp(0.0, 1.0)
 }
 
+/// Non-finite pedals are released; finite ones are clamped like the sim does.
+fn sanitize_pedal(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Non-finite steering is centred; finite values are clamped to full lock.
+fn sanitize_steer(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Everything the damage / wear overlays need, derived from health and impact.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DamageState {
@@ -448,7 +466,7 @@ impl Car {
             self.vehicle.set_inputs(0.0, 1.0, true, 0.0);
             let before = self.vehicle.position;
             self.vehicle.update(dt, ground_y);
-            self.odometer += (self.vehicle.position - before).length();
+            self.advance_odometer((self.vehicle.position - before).length());
             // The solver still rotates a wreck as it slides, and the kerb
             // bounds are just as load-bearing for it: run the same post-step
             // block as a live car instead of returning at the crash heading.
@@ -457,15 +475,36 @@ impl Car {
             self.update_wear(dt);
             return;
         }
+        // Keep the public fields the overlays read in the same sanitised domain
+        // as the sim's own inputs: a hostile pedal must not turn the wheel
+        // transforms into NaN geometry.
+        let throttle = sanitize_pedal(throttle);
+        let brake = sanitize_pedal(brake);
+        let steer = sanitize_steer(steer);
         self.throttle = throttle;
         self.steer = steer;
         self.update_brake_light(dt, brake > 0.05 || handbrake);
-        self.vehicle.set_inputs(throttle, brake, handbrake, steer);
+        // The prologue feeds its single reverse axis into `brake`, so the sim's
+        // "brake + throttle at rest selects reverse" rule can never be reached
+        // from the player. Once the car has stopped, holding that axis is a
+        // reverse request: pass it as both pedals so the car backs up instead
+        // of only staying pinned. Releasing it clears the selection again.
+        let forward_speed = self
+            .vehicle
+            .linear_velocity
+            .dot(&self.vehicle.forward_vector());
+        let (drive_throttle, drive_brake) =
+            if brake > 0.05 && throttle <= 0.0 && forward_speed <= 0.5 {
+                (brake, brake)
+            } else {
+                (throttle, brake)
+            };
+        self.vehicle
+            .set_inputs(drive_throttle, drive_brake, handbrake, steer);
         let before = self.vehicle.position;
         let vel_before = self.vehicle.linear_velocity;
         self.vehicle.update(dt, ground_y);
-        let moved = (self.vehicle.position - before).length();
-        self.odometer += moved;
+        self.advance_odometer((self.vehicle.position - before).length());
 
         // Damage comes from impacts, not from travelling fast. Only a violent
         // stop counts (a head-on hit), measured before the kerb helpers below
@@ -487,6 +526,19 @@ impl Car {
         self.settle_step();
         self.emit_skids();
         self.update_wear(dt);
+    }
+
+    /// Adds travelled distance to the odometer, ignoring a poisoned step and
+    /// restarting from it if the public counter was poisoned directly.
+    fn advance_odometer(&mut self, moved: f32) {
+        if !moved.is_finite() {
+            return;
+        }
+        self.odometer = if self.odometer.is_finite() {
+            self.odometer + moved
+        } else {
+            moved
+        };
     }
 
     /// Post-step sync shared by live cars and wrecks: project the solver's
@@ -588,7 +640,15 @@ impl Car {
     fn emit_skids(&mut self) {
         for (i, wheel) in self.vehicle.wheels.iter().enumerate() {
             if wheel.is_grounded && wheel.skid_intensity > SKID_SLIP_THRESHOLD {
-                let point = Vec3::new(wheel.contact_point.x, 0.02, wheel.contact_point.z);
+                let point = Vec3::new(
+                    wheel.contact_point.x,
+                    self.ground_y + 0.02,
+                    wheel.contact_point.z,
+                );
+                if !point.x.is_finite() || !point.z.is_finite() {
+                    self.last_skid[i] = None;
+                    continue;
+                }
                 match self.last_skid[i] {
                     Some(prev) if dist_xz(prev, point) >= SKID_MIN_STEP => {
                         self.skids.push(SkidSegment::new(prev, point, wheel.skid_intensity));
@@ -613,6 +673,9 @@ impl Car {
         // A hostile frame must not snap the light: negative time would move it
         // away from the target and NaN would collapse to a full step.
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
+        if !self.brake_light.is_finite() {
+            self.brake_light = 0.0;
+        }
         let target = if braking { 1.0 } else { 0.0 };
         let rate = if braking { 18.0 } else { 6.0 };
         self.brake_light += (target - self.brake_light) * (dt * rate).min(1.0);
@@ -630,8 +693,10 @@ impl Car {
         let damage = self.damage_state();
         let tint = damage.body_tint();
         // The physics position is the chassis centre; the mesh origin is at the
-        // wheel contact plane, so lift it by the ride height.
-        let anchor = Vec3::new(p.x, 0.0, p.z);
+        // wheel contact plane, so anchor it on the ground the car last drove
+        // on. `ground_y` is 0 on the flat escape road, but a raised or lowered
+        // surface must carry the body, wheels and overlays with it.
+        let anchor = Vec3::new(p.x, self.ground_y, p.z);
         let first = out.verts.len();
         let procedural = self.is_procedural(assets);
         if let Some(lib) = assets {
@@ -751,9 +816,14 @@ impl Car {
             return;
         }
         let rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
+        let timer = if self.smoke_timer.is_finite() {
+            self.smoke_timer
+        } else {
+            0.0
+        };
         let puffs = 3 + (state.smoke * 5.0) as usize;
         for i in 0..puffs {
-            let phase = (self.smoke_timer * 0.55 + i as f32 * 0.23).fract();
+            let phase = (timer * 0.55 + i as f32 * 0.23).fract();
             let local = Vec3::new(
                 (i as f32 * 1.7).sin() * (0.12 + 0.10 * phase),
                 1.22 + phase * 1.9,
@@ -777,7 +847,11 @@ impl Car {
             return;
         }
         let rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
-        let t = self.smoke_timer * 9.0;
+        let t = if self.smoke_timer.is_finite() {
+            self.smoke_timer * 9.0
+        } else {
+            0.0
+        };
         for i in 0..3 {
             let flicker = (t + i as f32 * 2.1).sin() * 0.5 + 0.5;
             let height = (0.16 + 0.36 * flicker) * state.fire;
@@ -824,7 +898,16 @@ impl Car {
     /// Rolling angle of the wheels, wrapped to one turn so a long odometer
     /// does not eat the spoke precision.
     fn wheel_spin(&self, radius: f32) -> f32 {
-        (self.odometer / radius.max(0.05)).rem_euclid(std::f32::consts::TAU)
+        // A poisoned public field must not turn the spoke transform into NaN.
+        if !self.odometer.is_finite() {
+            return 0.0;
+        }
+        let radius = if radius.is_finite() && radius > 0.05 {
+            radius
+        } else {
+            0.05
+        };
+        (self.odometer / radius).rem_euclid(std::f32::consts::TAU)
     }
 
     /// One wheel: a treaded cylinder closed on both sidewalls, hub caps and
@@ -878,7 +961,7 @@ impl Car {
         // Rolling angle from distance travelled (the axle points along +X and
         // +Z is forward, so rolling forward is a positive rotation about X).
         let spin = self.wheel_spin(radius);
-        let steer = self.steer.clamp(-1.0, 1.0) * 0.5;
+        let steer = sanitize_steer(self.steer) * 0.5;
         let body_rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
         // The mesh depends only on the radius, so build it once per car
         // instead of allocating four buffers every frame.
@@ -927,7 +1010,11 @@ impl Car {
     fn append_lights(&self, out: &mut MeshBuf, anchor: Vec3) {
         let rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
         let place = |local: Vec3| anchor + rotation.rotate_vector(local);
-        let brake = self.brake_light.clamp(0.0, 1.0);
+        let brake = if self.brake_light.is_finite() {
+            self.brake_light.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         let lens = Vec4::new(
             0.35 + 2.2 * brake,
@@ -984,9 +1071,9 @@ impl Car {
         // uv 0..1 would streak building/asphalt texels across the light pool.
         let pool_uv = Vec2::new(0.5, 0.5);
         for (near, far, near_half, far_half, color) in bands {
-            // Ride the ground the car last drove on instead of a fixed plane
-            // that slices through snow banks.
-            let y = self.ground_y + 0.035;
+            // The anchor already rides the ground the car last drove on, so the
+            // pool only needs a hair of clearance over it.
+            let y = 0.035;
             let a = place(Vec3::new(-near_half, y, near));
             let b = place(Vec3::new(near_half, y, near));
             let c = place(Vec3::new(far_half, y, far));
@@ -1061,10 +1148,15 @@ impl PursuitCar {
         let brake = if speed > want + 3.0 { 0.55 } else { 0.0 };
 
         self.car.drive(dt, throttle, brake, false, steer, ground_y);
-        if dt.is_finite() {
+        if dt.is_finite() && dt > 0.0 {
             // Wrapped so the phase keeps its precision after a long pursuit.
-            self.siren_phase =
-                (self.siren_phase + dt * 6.0).rem_euclid(std::f32::consts::TAU);
+            // A poisoned phase is reset instead of staying NaN forever.
+            let phase = if self.siren_phase.is_finite() {
+                self.siren_phase
+            } else {
+                0.0
+            };
+            self.siren_phase = (phase + dt * 6.0).rem_euclid(std::f32::consts::TAU);
         }
     }
 
@@ -1100,7 +1192,12 @@ impl PursuitCar {
         if self.wrecked || self.car.destroyed {
             return Vec4::new(0.0, 0.0, 0.0, 0.0);
         }
-        let p = self.siren_phase.sin();
+        let phase = if self.siren_phase.is_finite() {
+            self.siren_phase
+        } else {
+            0.0
+        };
+        let p = phase.sin();
         if p >= 0.0 {
             Vec4::new(0.95, 0.10, 0.10, 1.0)
         } else {
@@ -1141,6 +1238,11 @@ impl Train {
     }
 
     pub fn update(&mut self, dt: f32) {
+        // A hostile frame must not teleport the train (or poison its position
+        // for every later frame).
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         let step = self.speed * dt;
         self.travelled += step;
         self.pos.x += step;
@@ -1474,6 +1576,95 @@ mod tests {
     }
 
     #[test]
+    fn holding_brake_at_rest_selects_reverse() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        let start = car.pos();
+        // The mission maps the single backward axis to `brake`; holding it at
+        // rest must back the car up instead of only pinning it.
+        for _ in 0..180 {
+            car.drive(1.0 / 60.0, 0.0, 1.0, false, 0.0, 0.0);
+        }
+        assert!(
+            car.vehicle.is_reversing,
+            "brake at rest should select reverse"
+        );
+        assert_eq!(car.vehicle.current_gear, -1);
+        let forward_speed = car
+            .vehicle
+            .linear_velocity
+            .dot(&car.vehicle.forward_vector());
+        assert!(
+            forward_speed < -0.5,
+            "the car should back up, forward speed {forward_speed}"
+        );
+        assert!(
+            car.pos().z < start.z - 0.5,
+            "the car should have moved backwards: {:?} -> {:?}",
+            start,
+            car.pos()
+        );
+
+        // Releasing the axis clears the selection; a forward throttle drives
+        // forward again instead of being latched backwards.
+        car.drive(1.0 / 60.0, 0.0, 0.0, false, 0.0, 0.0);
+        assert!(!car.vehicle.is_reversing);
+    }
+
+    #[test]
+    fn hostile_public_state_never_emits_non_finite_geometry() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        car.drive(
+            1.0 / 60.0,
+            f32::NAN,
+            f32::INFINITY,
+            false,
+            f32::NAN,
+            f32::NAN,
+        );
+        assert_eq!(car.throttle, 0.0, "a NaN throttle must be released");
+        assert_eq!(car.steer, 0.0, "a NaN steer must be centred");
+
+        // Fields the overlays read directly can be written by callers too.
+        car.health = car.max_health * 0.1;
+        car.brake_light = f32::NAN;
+        car.smoke_timer = f32::NAN;
+        car.odometer = f32::NAN;
+        car.drive(1.0 / 60.0, 1.0, 1.0, false, 1.0, 0.0);
+
+        assert!(car.brake_light.is_finite(), "the brake light must recover");
+        assert!(car.odometer.is_finite(), "the odometer must recover");
+
+        let mut mesh = MeshBuf::new();
+        car.build(&mut mesh, None);
+        assert!(!mesh.is_empty());
+        for v in &mesh.verts {
+            assert!(
+                v.position.x.is_finite()
+                    && v.position.y.is_finite()
+                    && v.position.z.is_finite(),
+                "non-finite vertex {:?}",
+                v.position
+            );
+        }
+    }
+
+    #[test]
+    fn train_ignores_hostile_dt() {
+        let mut train = Train::new();
+        train.start(10.0);
+        let start = train.pos;
+        train.update(f32::NAN);
+        train.update(f32::INFINITY);
+        train.update(-1.0);
+        assert_eq!(train.pos, start, "hostile frames must not move the train");
+        assert_eq!(train.travelled, 0.0);
+
+        train.update(0.5);
+        assert!((train.pos.x - (start.x + 5.0)).abs() < 1e-4);
+        assert!((train.travelled - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
     fn destroyed_car_drops_inputs_and_keeps_rolling() {
         let mut car = Car::suv(Vec3::ZERO, 0.0);
         car.destroyed = true;
@@ -1621,7 +1812,7 @@ mod tests {
         let mut car = Car::suv(Vec3::ZERO, 0.0);
         car.ground_y = 1.5;
         let mut mesh = MeshBuf::new();
-        car.append_lights(&mut mesh, Vec3::ZERO);
+        car.build(&mut mesh, None);
 
         let pool: Vec<_> = mesh
             .verts
@@ -1641,6 +1832,11 @@ mod tests {
                 v.position.y
             );
         }
+        assert!(
+            bounds(&mesh).0.y > 1.4,
+            "the body and wheels must ride the same ground as the light pool: {}",
+            bounds(&mesh).0.y
+        );
     }
 
     #[test]
