@@ -2396,7 +2396,7 @@ impl GpuDeferred {
             let spot_view_projection = spot_shadow_index.map(|index| {
                 let light = spot_lights[index];
                 let direction = light.direction.normalize();
-                let fov = (2.0 * light.outer_cone_cosine.acos()).clamp(0.1, 3.0);
+                let fov = spot_cone_fov(light.outer_cone_cosine);
                 let projection = Mat4::perspective(fov, 1.0, 0.1, light.radius.max(1.0));
                 let up = if direction.dot(&Vec3::UP).abs() > 0.99 {
                     Vec3::FORWARD
@@ -2822,8 +2822,8 @@ impl GpuDeferred {
                 .set_3f(light.color.x, light.color.y, light.color.z);
             spot.intensity.set_1f(light.intensity);
             spot.radius.set_1f(light.radius);
-            spot.inner.set_1f(light.inner_cone_cosine);
-            spot.outer.set_1f(light.outer_cone_cosine);
+            spot.inner.set_1f(cone_cosine(light.inner_cone_cosine));
+            spot.outer.set_1f(cone_cosine(light.outer_cone_cosine));
         }
         uniforms
             .spot_shadow_index
@@ -3451,13 +3451,44 @@ pub fn cube_face_view_projections(position: Vec3, near: f32, far: f32) -> [Mat4;
 }
 
 /// Index of the point light that owns the single cube shadow map, if any.
+///
+/// Only the first [`MAX_POINT_LIGHTS`] lights are shaded, so a caster beyond
+/// that cap would trigger a full six-face shadow render that no shader loop
+/// iteration ever samples. The search is truncated to the sampled range.
 pub fn point_shadow_light_index(lights: &[GpuPointLight]) -> Option<usize> {
-    lights.iter().position(|light| light.cast_shadows)
+    lights
+        .iter()
+        .take(MAX_POINT_LIGHTS)
+        .position(|light| light.cast_shadows)
 }
 
 /// Index of the spot light that owns the single spot shadow map, if any.
+///
+/// Like [`point_shadow_light_index`], the search stops at
+/// [`MAX_SPOT_LIGHTS`]: a caster past the shader array is never sampled.
 pub fn spot_shadow_light_index(lights: &[GpuSpotLight], casters: &[bool]) -> Option<usize> {
-    (0..lights.len()).find(|index| casters.get(*index).copied().unwrap_or(false))
+    (0..lights.len().min(MAX_SPOT_LIGHTS))
+        .find(|index| casters.get(*index).copied().unwrap_or(false))
+}
+
+/// Finite, in-range cone cosine.
+///
+/// `GpuSpotLight`'s cone cosines are public fields: a NaN or out-of-range value
+/// would make `acos` (spot shadow FOV) NaN and poison the shader's cone test
+/// (`cos_angle <= NaN` is false, then the cone ratio is NaN). Non-finite values
+/// fall back to `0.0` (a 90° half-angle), finite ones are clamped to the valid
+/// `-1..=1` domain.
+fn cone_cosine(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Perspective FOV of the spot shadow cone, safe for out-of-range cosines.
+fn spot_cone_fov(outer_cone_cosine: f32) -> f32 {
+    (2.0 * cone_cosine(outer_cone_cosine).acos()).clamp(0.1, 3.0)
 }
 
 /// Radical inverse of `index` in `base`: the Halton low-discrepancy sample.
@@ -4162,6 +4193,54 @@ mod tests {
         assert_eq!(spot_shadow_light_index(&lights, &[false]), None);
         assert_eq!(spot_shadow_light_index(&lights, &[]), None);
         assert_eq!(spot_shadow_light_index(&[], &[true]), None);
+    }
+
+    #[test]
+    fn shadow_owner_search_is_truncated_to_the_shader_light_caps() {
+        // A caster past the cap is never sampled by the lighting loop, so it
+        // must not own the map (the owner triggers a full shadow render).
+        let mut points: Vec<GpuPointLight> = (0..MAX_POINT_LIGHTS)
+            .map(|i| point_light(Vec3::new(i as f32, 2.0, 0.0), 10.0, false))
+            .collect();
+        assert_eq!(point_shadow_light_index(&points), None);
+        points.push(point_light(Vec3::new(9.0, 2.0, 0.0), 10.0, true));
+        assert_eq!(point_shadow_light_index(&points), None, "past the cap");
+        points[MAX_POINT_LIGHTS - 1].cast_shadows = true;
+        assert_eq!(
+            point_shadow_light_index(&points),
+            Some(MAX_POINT_LIGHTS - 1)
+        );
+
+        let spots: Vec<GpuSpotLight> = (0..MAX_SPOT_LIGHTS + 1)
+            .map(|i| spot_light(Vec3::new(i as f32, 5.0, 0.0)))
+            .collect();
+        let mut casters = vec![false; spots.len()];
+        casters[MAX_SPOT_LIGHTS] = true;
+        assert_eq!(spot_shadow_light_index(&spots, &casters), None, "past the cap");
+        casters[0] = true;
+        assert_eq!(spot_shadow_light_index(&spots, &casters), Some(0));
+    }
+
+    #[test]
+    fn spot_cone_fov_is_finite_for_out_of_range_cosines() {
+        for value in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.0,
+            -2.0,
+            0.5,
+        ] {
+            let fov = spot_cone_fov(value);
+            assert!(fov.is_finite(), "{value} -> {fov}");
+            assert!((0.1..=3.0).contains(&fov), "{value} -> {fov}");
+        }
+        // A normal 35° half-angle cone keeps its full 70° FOV.
+        let fov = spot_cone_fov(35f32.to_radians().cos());
+        assert!(
+            (fov - 70f32.to_radians()).abs() < 1.0e-4,
+            "fov {fov} should be 70 degrees"
+        );
     }
 
     /// End-to-end TAA check with resolved-texture readback: the weight-zero
