@@ -1,12 +1,24 @@
 //! Quantized entity state and field-level deltas.
+//!
+//! Quantization policy: every quantizer is total and deterministic. Finite
+//! values are scaled, rounded half away from zero and saturated at the wire
+//! range, so a finite input always maps to a bounded integer code. Non-finite
+//! components (NaN, `+inf`, `-inf`) have no representable position, velocity
+//! or heading and map to the zero code - never to a saturated extreme, which
+//! would look like a plausible value. Decoded state is therefore always
+//! finite; [`EntityState::is_finite`] lets a caller reject corrupt state
+//! before it is encoded.
 
 use ow_math::Vec3;
 
 use crate::serialize::{NetError, Reader, Writer};
 
-/// Position is stored in 1/32 m units: worst-case error 1/64 m (1.6 cm).
+/// Position is stored in 1/32 m units: worst-case error 1/64 m (1.6 cm) per
+/// component. The `Vec3` round trip is exact up to a code magnitude of
+/// `2^24`, i.e. `|position| <= 2^19 m`; beyond that the `f32` result itself
+/// loses precision even though the code stays exact.
 pub const POSITION_SCALE: f32 = 32.0;
-/// Velocity is stored in 1/64 m/s units.
+/// Velocity is stored in 1/64 m/s units (range `+-32768/64 m/s`).
 pub const VELOCITY_SCALE: f32 = 64.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,11 +117,25 @@ pub const FIELD_ALL: u16 = FIELD_KIND
     | FIELD_HEALTH
     | FIELD_FLAGS;
 
+/// Quantizes one scaled component to an integer code.
+///
+/// Non-finite input maps to `0` (see the module docs). Scaling happens in
+/// `f64`: the `f32` input is exact there, the scale is a power of two and the
+/// product cannot overflow, so only the final rounding and saturation decide
+/// the result. Finite values outside `min..=max` saturate instead of wrapping.
+fn quantize_component(value: f32, scale: f32, min: i32, max: i32) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let scaled = (value as f64) * (scale as f64);
+    scaled.round().clamp(min as f64, max as f64) as i32
+}
+
 pub fn quantize_position(p: Vec3) -> [i32; 3] {
     [
-        (p.x * POSITION_SCALE).round() as i32,
-        (p.y * POSITION_SCALE).round() as i32,
-        (p.z * POSITION_SCALE).round() as i32,
+        quantize_component(p.x, POSITION_SCALE, i32::MIN, i32::MAX),
+        quantize_component(p.y, POSITION_SCALE, i32::MIN, i32::MAX),
+        quantize_component(p.z, POSITION_SCALE, i32::MIN, i32::MAX),
     ]
 }
 
@@ -123,9 +149,9 @@ pub fn dequantize_position(q: [i32; 3]) -> Vec3 {
 
 pub fn quantize_velocity(v: Vec3) -> [i16; 3] {
     [
-        (v.x * VELOCITY_SCALE).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-        (v.y * VELOCITY_SCALE).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-        (v.z * VELOCITY_SCALE).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+        quantize_component(v.x, VELOCITY_SCALE, i16::MIN as i32, i16::MAX as i32) as i16,
+        quantize_component(v.y, VELOCITY_SCALE, i16::MIN as i32, i16::MAX as i32) as i16,
+        quantize_component(v.z, VELOCITY_SCALE, i16::MIN as i32, i16::MAX as i32) as i16,
     ]
 }
 
@@ -137,9 +163,20 @@ pub fn dequantize_velocity(q: [i16; 3]) -> Vec3 {
     )
 }
 
+/// Quantizes a facing angle (radians) into 1/65536 turn units.
+///
+/// Finite angles wrap into `0..TAU`, so `-x` and `TAU - x` give the same code
+/// and `TAU` is the same as `0`; non-finite angles map to `0`.
 pub fn quantize_heading(heading: f32) -> u16 {
-    let wrapped = heading.rem_euclid(std::f32::consts::TAU);
-    ((wrapped / std::f32::consts::TAU) * 65536.0).round() as u16
+    const TAU: f32 = std::f32::consts::TAU;
+    if !heading.is_finite() {
+        return 0;
+    }
+    let wrapped = heading.rem_euclid(TAU);
+    let scaled = (wrapped as f64 / TAU as f64) * 65536.0;
+    // Rounding can reach 65536 for angles just below TAU; the code is a turn,
+    // so 65536 is the same angle as 0.
+    (scaled.round() as i64).rem_euclid(65536) as u16
 }
 
 pub fn dequantize_heading(q: u16) -> f32 {
@@ -147,6 +184,17 @@ pub fn dequantize_heading(q: u16) -> f32 {
 }
 
 impl EntityState {
+    /// Whether every floating-point field is finite.
+    ///
+    /// Encoding is total: non-finite fields are written as their zero code
+    /// (see the module docs), so a decoded state is always finite. Callers
+    /// that must not silently lose a corrupt state should check this before
+    /// encoding.
+    pub fn is_finite(&self) -> bool {
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        finite(self.position) && finite(self.velocity) && self.heading.is_finite()
+    }
+
     /// Writes every field.
     pub fn encode(&self, w: &mut Writer) {
         w.write_u8(self.kind.as_u8());
@@ -360,5 +408,170 @@ mod tests {
         let a = quantize_heading(-0.1);
         let b = quantize_heading(std::f32::consts::TAU - 0.1);
         assert!((a as i32 - b as i32).abs() <= 1);
+    }
+
+    #[test]
+    fn non_finite_fields_encode_as_the_zero_code() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                quantize_position(Vec3::splat(bad)),
+                [0, 0, 0],
+                "position {bad}"
+            );
+            assert_eq!(
+                quantize_velocity(Vec3::splat(bad)),
+                [0, 0, 0],
+                "velocity {bad}"
+            );
+            assert_eq!(quantize_heading(bad), 0, "heading {bad}");
+        }
+    }
+
+    #[test]
+    fn non_finite_state_encodes_to_a_finite_state() {
+        let state = EntityState {
+            position: Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY),
+            velocity: Vec3::new(f32::NEG_INFINITY, f32::NAN, f32::INFINITY),
+            heading: f32::NAN,
+            ..sample()
+        };
+        assert!(!state.is_finite());
+
+        let mut w = Writer::new();
+        state.encode(&mut w);
+        let mut r = Reader::new(w.as_slice());
+        let decoded = EntityState::decode(&mut r).unwrap();
+        assert!(r.is_empty());
+        assert!(decoded.is_finite());
+        assert_eq!(decoded.position, Vec3::ZERO);
+        assert_eq!(decoded.velocity, Vec3::ZERO);
+        assert_eq!(decoded.heading, 0.0);
+
+        // Fields that cannot be non-finite are untouched.
+        assert_eq!(decoded.kind, state.kind);
+        assert_eq!(decoded.model, state.model);
+        assert_eq!(decoded.health, state.health);
+        assert_eq!(decoded.flags, state.flags);
+    }
+
+    #[test]
+    fn out_of_range_finite_values_saturate_deterministically() {
+        assert_eq!(
+            quantize_position(Vec3::new(f32::MAX, -f32::MAX, 1.0)),
+            [i32::MAX, i32::MIN, 32]
+        );
+        assert_eq!(
+            quantize_velocity(Vec3::new(f32::MAX, -f32::MAX, 0.0)),
+            [i16::MAX, i16::MIN, 0]
+        );
+        // The extremes decode back to the documented representable limits.
+        assert_eq!(
+            dequantize_position([i32::MAX; 3]).x,
+            i32::MAX as f32 / POSITION_SCALE
+        );
+        assert_eq!(
+            dequantize_position([i32::MIN; 3]).x,
+            i32::MIN as f32 / POSITION_SCALE
+        );
+        assert_eq!(
+            dequantize_velocity([i16::MAX; 3]).x,
+            i16::MAX as f32 / VELOCITY_SCALE
+        );
+        assert_eq!(
+            dequantize_velocity([i16::MIN; 3]).x,
+            i16::MIN as f32 / VELOCITY_SCALE
+        );
+    }
+
+    #[test]
+    fn position_roundtrip_error_is_bounded_across_the_exact_range() {
+        // Per component the error is at most half a step (1/64 m). `Vec3` is
+        // f32, so this is only exactly meaningful while the i32 code fits
+        // f32's 24-bit integer range: |position| <= 2^19 m.
+        let exact_limit = 524_288.0;
+        for p in [
+            Vec3::new(0.49, -12.99, 1234.567),
+            Vec3::new(exact_limit, -exact_limit, exact_limit),
+            Vec3::new(32_768.001, -65_536.0, 131_072.0),
+            Vec3::new(-0.031, 0.031, 0.0),
+        ] {
+            let q = dequantize_position(quantize_position(p));
+            let err = (q - p).length();
+            assert!(
+                err <= (3.0f32).sqrt() / 64.0 + 1.0e-6,
+                "{p:?} -> {q:?} (err {err})"
+            );
+        }
+    }
+
+    #[test]
+    fn velocity_roundtrip_error_is_bounded_across_the_representable_range() {
+        let limit = i16::MAX as f32 / VELOCITY_SCALE;
+        for v in [
+            Vec3::new(-4.5, 0.25, 33.0),
+            Vec3::new(limit, -limit, 0.0),
+            Vec3::new(0.0078, -0.0078, 511.0),
+        ] {
+            let q = dequantize_velocity(quantize_velocity(v));
+            let err = (q - v).length();
+            assert!(
+                err <= (3.0f32).sqrt() / 128.0 + 1.0e-6,
+                "{v:?} -> {q:?} (err {err})"
+            );
+        }
+    }
+
+    #[test]
+    fn heading_roundtrip_error_is_bounded_modulo_a_turn() {
+        let tau = std::f32::consts::TAU;
+        let half_step = tau / 131_072.0;
+        for heading in [0.0, -0.1, 1.234, tau - 0.000_01, tau * 0.5, -7.0, 123.456] {
+            let q = dequantize_heading(quantize_heading(heading));
+            let wrapped = heading.rem_euclid(tau);
+            let d = (q - wrapped).abs();
+            let err = d.min(tau - d);
+            assert!(err <= half_step + 1.0e-5, "{heading} -> {q} (err {err})");
+        }
+    }
+
+    #[test]
+    fn heading_is_periodic() {
+        let tau = std::f32::consts::TAU;
+        assert_eq!(quantize_heading(0.0), quantize_heading(tau));
+        assert_eq!(quantize_heading(-0.1), quantize_heading(tau - 0.1));
+    }
+
+    #[test]
+    fn negative_zero_quantizes_to_positive_zero() {
+        assert_eq!(quantize_position(Vec3::splat(-0.0)), [0, 0, 0]);
+        assert_eq!(quantize_velocity(Vec3::splat(-0.0)), [0, 0, 0]);
+        assert_eq!(quantize_heading(-0.0), 0);
+
+        let p = dequantize_position(quantize_position(Vec3::splat(-0.0)));
+        assert!(p.x.is_sign_positive() && p.y.is_sign_positive() && p.z.is_sign_positive());
+    }
+
+    #[test]
+    fn delta_mask_compares_the_encoded_representation() {
+        let baseline = EntityState::default();
+        assert!(baseline.is_finite());
+
+        // Non-finite fields encode as the zero code, so the wire state is
+        // unchanged; `is_finite` is what detects the corruption.
+        let corrupt = EntityState {
+            position: Vec3::splat(f32::NAN),
+            velocity: Vec3::splat(f32::INFINITY),
+            heading: f32::NEG_INFINITY,
+            ..baseline
+        };
+        assert!(!corrupt.is_finite());
+        assert_eq!(corrupt.diff_mask(&baseline), 0);
+
+        // Finite out-of-range values are still a real change.
+        let far = EntityState {
+            position: Vec3::splat(1.0e30),
+            ..baseline
+        };
+        assert_eq!(far.diff_mask(&baseline), FIELD_POSITION);
     }
 }
