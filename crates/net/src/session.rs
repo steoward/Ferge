@@ -29,6 +29,26 @@
 //! authenticated as associated data, so tampering, cross-session injection and
 //! replays are rejected by a 64-bit sliding [`ReplayWindow`].
 //!
+//! The HELLO can additionally be guarded by a stateless cookie challenge
+//! ([`Session::with_hello_cookie`], [`SessionTable::with_hello_cookie`]):
+//!
+//! ```text
+//! client                                      server
+//!   HELLO  { version, suites, nonce, public key } ->
+//!                                               <- HELLO_CHALLENGE { cookie }
+//!   HELLO  { version, suites, nonce, public key, cookie } ->
+//!                                               <- WELCOME { ... }
+//! ```
+//!
+//! The cookie is a truncated HKDF-SHA256 PRF, keyed by a server secret rotated
+//! per time bucket, over the client nonce, its ephemeral key and the bucket
+//! number. The server compares it in constant time against the current and
+//! previous bucket and only then generates its own key pair, so a forged or
+//! expired cookie never costs an X25519 operation. The cookie is an optional
+//! suffix of the version-2 HELLO: a peer that never receives a challenge keeps
+//! sending the original encoding, and the mode is off by default because
+//! [`PROTOCOL_VERSION`] is owned by the auth module.
+//!
 //! Production callers should build sessions through the secure constructors
 //! in [`crate::secure`], which plug in the vetted RustCrypto primitives from
 //! [`crate::rustcrypto`] and require a trust policy plus an identity. The
@@ -50,6 +70,21 @@ pub use crate::auth::PROTOCOL_VERSION;
 const KIND_HELLO: u8 = 1;
 const KIND_WELCOME: u8 = 2;
 const KIND_SEALED: u8 = 3;
+const KIND_HELLO_CHALLENGE: u8 = 4;
+
+/// Length of a HELLO cookie: 128 bits of the HKDF-SHA256 PRF output.
+pub const HELLO_COOKIE_LEN: usize = 16;
+
+/// Seconds per HELLO cookie time bucket.
+///
+/// A cookie verifies against its own bucket and the one before it, so it
+/// survives one rotation boundary; the server secret rotates every bucket.
+pub const HELLO_COOKIE_PERIOD: f64 = 30.0;
+
+/// HKDF info that derives a bucket secret from the long-lived server secret.
+const HELLO_COOKIE_SECRET_LABEL: &[u8] = b"ferge-net-hello-cookie-secret-v1";
+/// HKDF info prefix of the cookie PRF itself.
+const HELLO_COOKIE_LABEL: &[u8] = b"ferge-net-hello-cookie-v1";
 
 const TAG_CONFIRM: u8 = 1;
 const TAG_CONFIRM_ACK: u8 = 2;
@@ -232,6 +267,12 @@ pub struct Session<A: Aead, K: KeyExchange> {
     started: bool,
     last_received: f64,
     last_sent: f64,
+    /// Whether a cookie-less HELLO is answered with a stateless challenge.
+    hello_cookie: bool,
+    /// Server cookie secret; all zero until drawn from the key exchange.
+    cookie_secret: [u8; 32],
+    /// Client: the cookie echoed from the last challenge.
+    cookie: Option<[u8; HELLO_COOKIE_LEN]>,
 }
 
 impl<A: Aead, K: KeyExchange> Session<A, K> {
@@ -279,6 +320,18 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         session
     }
 
+    /// Turns on the stateless HELLO cookie challenge for this server: a
+    /// cookie-less HELLO is answered with a challenge instead of a WELCOME,
+    /// and no server key pair is generated until the echoed cookie verifies.
+    ///
+    /// The cookie secret is drawn from [`KeyExchange::handshake_nonce`] on the
+    /// first challenge; a [`SessionTable`] shares one secret across the
+    /// sessions it creates (see [`SessionTable::with_hello_cookie`]).
+    pub fn with_hello_cookie(mut self) -> Self {
+        self.hello_cookie = true;
+        self
+    }
+
     fn new(role: SessionRole, config: SessionConfig, aead: A, key_exchange: K) -> Self {
         Self {
             role,
@@ -307,6 +360,9 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             started: false,
             last_received: 0.0,
             last_sent: 0.0,
+            hello_cookie: false,
+            cookie_secret: [0; 32],
+            cookie: None,
         }
     }
 
@@ -414,7 +470,48 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         w.write_raw(&self.local_nonce);
         w.write_varint(self.local_public.len() as u32);
         w.write_raw(&self.local_public);
+        // The cookie is an optional suffix: absent on the first HELLO, echoed
+        // verbatim after a challenge.
+        if let Some(cookie) = self.cookie {
+            w.write_varint(cookie.len() as u32);
+            w.write_raw(&cookie);
+        }
         w.into_inner()
+    }
+
+    /// Stateless challenge answering a cookie-less HELLO.
+    ///
+    /// It carries only the cookie: nothing about this server is remembered
+    /// between the challenge and the retried HELLO.
+    fn build_hello_challenge(
+        &self,
+        nonce: &[u8; HANDSHAKE_NONCE_LEN],
+        public: &[u8],
+        now: f64,
+    ) -> Option<Vec<u8>> {
+        let bucket = cookie_bucket(now);
+        let secret = bucket_secret(&self.cookie_secret, bucket)?;
+        let cookie = hello_cookie(&secret, nonce, public, bucket)?;
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO_CHALLENGE);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_raw(&cookie);
+        Some(w.into_inner())
+    }
+
+    /// Makes sure a server cookie secret exists, drawing one from the key
+    /// exchange's randomness on first use. Fails closed on the zero sentinel.
+    fn ensure_cookie_secret(&mut self) -> bool {
+        if self.cookie_secret != [0; HANDSHAKE_NONCE_LEN] {
+            return true;
+        }
+        match fresh_cookie_secret(&mut self.key_exchange) {
+            Some(secret) => {
+                self.cookie_secret = secret;
+                true
+            }
+            None => false,
+        }
     }
 
     fn build_welcome(&self) -> Option<Vec<u8>> {
@@ -558,33 +655,28 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 if self.role != SessionRole::Server || self.state != State::Idle {
                     return out;
                 }
-                let Ok(version) = reader.read_u16() else {
+                // Version first: a foreign-version HELLO may not parse under
+                // the v2 layout, but it must still be reported as unsupported
+                // rather than silently dropped.
+                let Some(version) = message
+                    .get(1..3)
+                    .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                else {
                     return out;
                 };
                 if version != PROTOCOL_VERSION {
                     return self.fail(HandshakeError::UnsupportedVersion, false);
                 }
-                let (Ok(auth_suite), Ok(cipher_suite)) = (reader.read_u8(), reader.read_u8()) else {
+                let Some(hello) = parse_hello(message) else {
                     return out;
                 };
-                if auth_suite != AUTH_SUITE_ED25519_PINNED
-                    || cipher_suite != CIPHER_SUITE_CHACHA20POLY1305
+                if hello.auth_suite != AUTH_SUITE_ED25519_PINNED
+                    || hello.cipher_suite != CIPHER_SUITE_CHACHA20POLY1305
                 {
                     return self.fail(HandshakeError::SuiteMismatch, false);
                 }
-                let Ok(nonce) = reader.read_raw(HANDSHAKE_NONCE_LEN) else {
-                    return out;
-                };
-                let nonce: [u8; HANDSHAKE_NONCE_LEN] = nonce.try_into().expect("32 bytes");
-                let Ok(length) = reader.read_varint() else {
-                    return out;
-                };
-                let Ok(public) = reader.read_raw(length as usize) else {
-                    return out;
-                };
-                if !reader.is_empty() {
-                    return out;
-                }
+                let nonce = hello.nonce;
+                let public = hello.public;
                 if self.identity.is_none() {
                     return self.fail(HandshakeError::IdentityRequired, false);
                 }
@@ -599,6 +691,37 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     // fixed-width transcript can only bind exactly 32 bytes.
                     return self.fail(HandshakeError::InvalidPeerPublicKey, false);
                 };
+                if self.hello_cookie {
+                    match hello.cookie {
+                        None => {
+                            // No cookie yet: answer with a stateless challenge
+                            // and generate nothing. No handshake state is kept.
+                            if !self.ensure_cookie_secret() {
+                                return self.fail(HandshakeError::CryptoFailure, false);
+                            }
+                            let Some(challenge) = self.build_hello_challenge(&nonce, public, now)
+                            else {
+                                return self.fail(HandshakeError::CryptoFailure, false);
+                            };
+                            out.push(SessionOutput::Send(challenge));
+                            return out;
+                        }
+                        Some(cookie) => {
+                            // Constant-time PRF check over this nonce and key
+                            // and a live time bucket, before the expensive key
+                            // generation.
+                            if !verify_hello_cookie(
+                                &self.cookie_secret,
+                                &nonce,
+                                public,
+                                &cookie,
+                                now,
+                            ) {
+                                return self.fail(HandshakeError::TranscriptMismatch, false);
+                            }
+                        }
+                    }
+                }
                 self.remote_nonce = nonce;
                 self.peer_public = public.to_vec();
                 // From here on the message was plausible enough to start the
@@ -657,6 +780,30 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 };
                 self.state = State::WelcomeSent;
                 out.push(SessionOutput::Send(welcome));
+            }
+            KIND_HELLO_CHALLENGE => {
+                if self.role != SessionRole::Client || self.state != State::HelloSent {
+                    return out;
+                }
+                let Ok(version) = reader.read_u16() else {
+                    return out;
+                };
+                if version != PROTOCOL_VERSION {
+                    return self.fail(HandshakeError::UnsupportedVersion, true);
+                }
+                let Ok(cookie) = reader.read_raw(HELLO_COOKIE_LEN) else {
+                    return out;
+                };
+                if !reader.is_empty() {
+                    return out;
+                }
+                let mut cookie_bytes = [0u8; HELLO_COOKIE_LEN];
+                cookie_bytes.copy_from_slice(cookie);
+                self.cookie = Some(cookie_bytes);
+                // Retry with the same nonce and ephemeral key: only the cookie
+                // is added, so the server's PRF over them still matches.
+                self.last_sent = now;
+                out.push(SessionOutput::Send(self.build_hello()));
             }
             KIND_WELCOME => {
                 if self.role != SessionRole::Client || self.state != State::HelloSent {
@@ -1071,6 +1218,14 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
 impl<A: Aead, K: KeyExchange> Drop for Session<A, K> {
     fn drop(&mut self) {
         self.forget_secrets();
+        // The cookie secret is server configuration with the same sensitivity
+        // as a key: wipe it (and the client's echoed cookie) on drop.
+        self.cookie_secret.fill(0);
+        std::hint::black_box(self.cookie_secret);
+        if let Some(cookie) = self.cookie.as_mut() {
+            cookie.fill(0);
+            std::hint::black_box(cookie);
+        }
     }
 }
 
@@ -1079,14 +1234,26 @@ impl<A: Aead, K: KeyExchange> Drop for Session<A, K> {
 /// HELLO messages create a session; sealed frames are routed by the session id
 /// in their header. Closed or timed-out sessions are dropped on `tick`.
 ///
-/// HELLO admission is bounded by a token bucket ([`Self::with_hello_rate_limit`],
-/// [`DEFAULT_HELLO_BURST`], [`DEFAULT_HELLO_RATE`]) so an unauthenticated flood
-/// cannot spend unbounded key-exchange work. There is no stateless HELLO
-/// cookie: the current HELLO encoding has no cookie field and a valid HELLO is
-/// answered with WELCOME immediately, so a cookie would require a new wire
-/// challenge (a server MAC over the client nonce and ephemeral key, echoed by
-/// the client in a retried HELLO) and a client-side retry state. The token
-/// bucket is the compatible bound until that protocol change is made.
+/// HELLO admission is bounded by a per-source token bucket
+/// ([`Self::with_hello_rate_limit`], [`DEFAULT_HELLO_BURST`],
+/// [`DEFAULT_HELLO_RATE`]) so an unauthenticated flood cannot spend unbounded
+/// key-exchange work. The bucket is keyed by the source id the caller passes to
+/// [`Self::handle_from`] (the transport peer address, for a networked caller);
+/// [`Self::handle`] uses [`DEFAULT_HELLO_SOURCE`] for every peer. At most
+/// [`DEFAULT_HELLO_SOURCES`] sources are tracked, evicting the least recently
+/// refilled bucket, and a token is only spent on a message that is at least a
+/// structurally valid HELLO.
+///
+/// [`Self::with_hello_cookie`] additionally turns on the stateless HELLO
+/// cookie: a cookie-less HELLO is answered with a challenge (a PRF over the
+/// client nonce and ephemeral key under a rotating server secret) and no key
+/// pair is generated; the client retries the same HELLO with the cookie, which
+/// is verified in constant time for the current or previous time bucket before
+/// any key exchange work. It is off by default because the cookie is an
+/// optional suffix of the version-2 HELLO: a peer that never receives a
+/// challenge keeps the original encoding, and the token bucket stays the
+/// compatible bound. A challenge is returned as `(0, Send(..))` because no
+/// session exists for it.
 pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     config: SessionConfig,
     aead: A,
@@ -1098,10 +1265,24 @@ pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     hello_burst: f64,
     /// Tokens refilled per second.
     hello_rate: f64,
+    /// Per-source HELLO buckets, bounded by `max_hello_sources`.
+    hello_buckets: std::collections::BTreeMap<u64, HelloBucket>,
+    /// Cap on the number of tracked HELLO sources.
+    max_hello_sources: usize,
+    /// Whether a cookie-less HELLO is answered with a stateless challenge.
+    hello_cookie: bool,
+    /// Server cookie secret shared by every session this table creates (all
+    /// zero until drawn).
+    cookie_secret: [u8; 32],
+}
+
+/// One source's HELLO token bucket.
+#[derive(Debug, Clone, Copy)]
+struct HelloBucket {
     /// Tokens currently available.
-    hello_tokens: f64,
-    /// Time of the last refill.
-    hello_refilled_at: f64,
+    tokens: f64,
+    /// Time of the last refill; always finite and never decreasing.
+    refilled_at: f64,
 }
 
 /// Default cap on concurrent sessions held by a [`SessionTable`].
@@ -1112,6 +1293,13 @@ pub const DEFAULT_HELLO_BURST: u32 = 64;
 
 /// Default sustained HELLO rate (per second) of a [`SessionTable`].
 pub const DEFAULT_HELLO_RATE: f64 = 128.0;
+
+/// Default cap on the number of HELLO sources a [`SessionTable`] tracks.
+pub const DEFAULT_HELLO_SOURCES: usize = 64;
+
+/// Source id used by [`SessionTable::handle`] when the caller does not
+/// identify the peer: every peer then shares one bucket.
+pub const DEFAULT_HELLO_SOURCE: u64 = 0;
 
 impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     /// Table without a server identity: it rejects every HELLO (fail closed).
@@ -1147,8 +1335,10 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             max_sessions,
             hello_burst: DEFAULT_HELLO_BURST as f64,
             hello_rate: DEFAULT_HELLO_RATE,
-            hello_tokens: DEFAULT_HELLO_BURST as f64,
-            hello_refilled_at: 0.0,
+            hello_buckets: std::collections::BTreeMap::new(),
+            max_hello_sources: DEFAULT_HELLO_SOURCES,
+            hello_cookie: false,
+            cookie_secret: [0; 32],
         }
     }
 
@@ -1170,11 +1360,12 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     }
 
     /// Sets the HELLO admission budget: at most `burst` HELLOs are processed
-    /// immediately, then `rate_per_second` refills the bucket over time.
+    /// immediately per source, then `rate_per_second` refills each bucket.
     ///
     /// A zero burst is clamped to one and a non-positive or non-finite rate
     /// falls back to [`DEFAULT_HELLO_RATE`]: neither may dead-end every
-    /// handshake or remove the bound entirely.
+    /// handshake or remove the bound entirely. Every tracked source starts
+    /// over with a fresh bucket.
     pub fn with_hello_rate_limit(mut self, burst: u32, rate_per_second: f64) -> Self {
         self.hello_burst = burst.max(1) as f64;
         self.hello_rate = if rate_per_second.is_finite() && rate_per_second > 0.0 {
@@ -1182,7 +1373,33 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
         } else {
             DEFAULT_HELLO_RATE
         };
-        self.hello_tokens = self.hello_burst;
+        self.hello_buckets.clear();
+        self
+    }
+
+    /// Sets how many distinct HELLO sources are tracked before the least
+    /// recently refilled bucket is evicted.
+    ///
+    /// A zero cap is clamped to one. Eviction resets a source to a full burst
+    /// on its next HELLO, so the cap trades memory against how many peers can
+    /// hold a bucket at once; the total admitted work stays bounded by
+    /// `sources * burst` plus `rate * elapsed`.
+    pub fn with_hello_sources(mut self, max_sources: usize) -> Self {
+        self.max_hello_sources = max_sources.max(1);
+        self.hello_buckets.clear();
+        self
+    }
+
+    /// Requires every new HELLO to echo a stateless cookie before any key
+    /// exchange work.
+    ///
+    /// A cookie-less HELLO is answered with a challenge (tagged session id 0)
+    /// instead of a WELCOME, and the client retries the same HELLO with the
+    /// cookie. Off by default: the version-2 HELLO encoding is unchanged, so
+    /// peers that never received a challenge keep working and the token bucket
+    /// remains the compatible bound.
+    pub fn with_hello_cookie(mut self) -> Self {
+        self.hello_cookie = true;
         self
     }
 
@@ -1191,21 +1408,60 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
         (self.hello_burst as u32, self.hello_rate)
     }
 
-    /// Takes one HELLO token, refilling the bucket up to `now` first.
+    /// Takes one HELLO token for `source`, refilling its bucket up to `now`.
     ///
-    /// Time moving backwards never refills (and never rewinds the clock), so a
-    /// caller cannot manufacture tokens by feeding decreasing timestamps.
-    fn allow_hello(&mut self, now: f64) -> bool {
-        let elapsed = (now - self.hello_refilled_at).max(0.0);
-        if elapsed > 0.0 {
-            self.hello_tokens = (self.hello_tokens + elapsed * self.hello_rate).min(self.hello_burst);
-            self.hello_refilled_at = now;
+    /// A non-finite `now` is ignored entirely - no token and no state change -
+    /// because an infinite timestamp would fill the bucket and freeze its
+    /// refill clock forever. Time moving backwards never refills (and never
+    /// rewinds the clock), so a caller cannot manufacture tokens by feeding
+    /// decreasing timestamps.
+    fn allow_hello_from(&mut self, source: u64, now: f64) -> bool {
+        if !now.is_finite() {
+            return false;
         }
-        if self.hello_tokens >= 1.0 {
-            self.hello_tokens -= 1.0;
+        if !self.hello_buckets.contains_key(&source) {
+            self.make_room_for_hello_source();
+            self.hello_buckets.insert(
+                source,
+                HelloBucket {
+                    tokens: self.hello_burst,
+                    refilled_at: now,
+                },
+            );
+        }
+        let bucket = self
+            .hello_buckets
+            .get_mut(&source)
+            .expect("the bucket was just inserted");
+        let elapsed = (now - bucket.refilled_at).max(0.0);
+        if elapsed > 0.0 {
+            bucket.tokens = (bucket.tokens + elapsed * self.hello_rate).min(self.hello_burst);
+            bucket.refilled_at = now;
+        }
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
             true
         } else {
             false
+        }
+    }
+
+    /// Evicts the least recently refilled source when the bucket map is full.
+    fn make_room_for_hello_source(&mut self) {
+        if self.hello_buckets.len() < self.max_hello_sources {
+            return;
+        }
+        let oldest = self
+            .hello_buckets
+            .iter()
+            .min_by(|a, b| {
+                a.1.refilled_at
+                    .total_cmp(&b.1.refilled_at)
+                    .then(a.0.cmp(b.0))
+            })
+            .map(|(&source, _)| source);
+        if let Some(oldest) = oldest {
+            self.hello_buckets.remove(&oldest);
         }
     }
 
@@ -1231,11 +1487,26 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     /// Feeds one message from any client. Outputs are tagged with the session
     /// they belong to.
     ///
+    /// Every peer shares [`DEFAULT_HELLO_SOURCE`]'s HELLO bucket; a networked
+    /// caller that knows the peer address should use [`Self::handle_from`] so
+    /// one flooding peer cannot starve the others.
+    ///
     /// Local handshake failures of rejected HELLOs are dropped here so a
     /// forged-message flood produces no response; use
     /// [`Self::handle_with_failures`] to observe them.
     pub fn handle(&mut self, message: &[u8], now: f64) -> Vec<(u32, SessionOutput)> {
-        self.handle_message(message, now, false)
+        self.handle_from(DEFAULT_HELLO_SOURCE, message, now)
+    }
+
+    /// Like [`Self::handle`], but keyed by `source` (for example the transport
+    /// peer address) so each peer has its own HELLO budget.
+    pub fn handle_from(
+        &mut self,
+        source: u64,
+        message: &[u8],
+        now: f64,
+    ) -> Vec<(u32, SessionOutput)> {
+        self.handle_message(source, message, now, false)
     }
 
     /// Like [`Self::handle`], but also surfaces the local handshake failures
@@ -1249,11 +1520,22 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
         message: &[u8],
         now: f64,
     ) -> Vec<(u32, SessionOutput)> {
-        self.handle_message(message, now, true)
+        self.handle_from_with_failures(DEFAULT_HELLO_SOURCE, message, now)
+    }
+
+    /// Like [`Self::handle_with_failures`], keyed by `source`.
+    pub fn handle_from_with_failures(
+        &mut self,
+        source: u64,
+        message: &[u8],
+        now: f64,
+    ) -> Vec<(u32, SessionOutput)> {
+        self.handle_message(source, message, now, true)
     }
 
     fn handle_message(
         &mut self,
+        source: u64,
         message: &[u8],
         now: f64,
         report_hello_failures: bool,
@@ -1263,11 +1545,27 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             return out;
         };
         if kind == KIND_HELLO {
-            if !self.allow_hello(now) {
+            // Only a minimally valid HELLO may spend the source's budget: a
+            // bare kind byte or a truncated body is dropped for free.
+            if !hello_is_admissible(message) {
+                return out;
+            }
+            if !self.allow_hello_from(source, now) {
                 if report_hello_failures {
                     out.push((0, SessionOutput::Failed(HandshakeError::RateLimited)));
                 }
                 return out;
+            }
+            if self.hello_cookie && self.cookie_secret == [0; 32] {
+                match fresh_cookie_secret(&mut self.key_exchange) {
+                    Some(secret) => self.cookie_secret = secret,
+                    None => {
+                        if report_hello_failures {
+                            out.push((0, SessionOutput::Failed(HandshakeError::CryptoFailure)));
+                        }
+                        return out;
+                    }
+                }
             }
             let mut session = match self.identity.clone() {
                 Some(identity) => Session::server_with_identity(
@@ -1282,6 +1580,11 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
                     self.key_exchange.clone(),
                 ),
             };
+            // The table owns the cookie secret: the session that issues a
+            // challenge is dropped, so the retried HELLO must find the same
+            // secret in a fresh session.
+            session.hello_cookie = self.hello_cookie;
+            session.cookie_secret = self.cookie_secret;
             let outputs = session.receive(message, now);
             return self.admit_hello(session, outputs, report_hello_failures);
         }
@@ -1317,11 +1620,20 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     ) -> Vec<(u32, SessionOutput)> {
         let mut out = Vec::new();
         if session.state != State::WelcomeSent {
-            if report_hello_failures {
-                out.extend(outputs.into_iter().filter_map(|output| match output {
-                    SessionOutput::Failed(_) => Some((0, output)),
-                    _ => None,
-                }));
+            for output in outputs {
+                let forward = match &output {
+                    // A stateless challenge is not a session, but it is the
+                    // one output that must still reach the peer: the client
+                    // needs it to retry. It is tagged with the no-session id 0.
+                    SessionOutput::Send(message) => {
+                        message.first() == Some(&KIND_HELLO_CHALLENGE)
+                    }
+                    SessionOutput::Failed(_) => report_hello_failures,
+                    _ => false,
+                };
+                if forward {
+                    out.push((0, output));
+                }
             }
             return out;
         }
@@ -1401,6 +1713,181 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
         }
         message
     }
+}
+
+/// Surface fields of a HELLO, shared by the session parser and the table's
+/// pre-admission validity check.
+struct Hello<'a> {
+    auth_suite: u8,
+    cipher_suite: u8,
+    nonce: [u8; HANDSHAKE_NONCE_LEN],
+    public: &'a [u8],
+    /// Absent in the original version-2 encoding.
+    cookie: Option<[u8; HELLO_COOKIE_LEN]>,
+}
+
+/// Parses a complete HELLO, including the optional trailing cookie.
+///
+/// Structural only: version, suites and key material are the session's job.
+/// A cookie of any other length, or trailing bytes after it, is rejected, so
+/// the encoding stays canonical.
+fn parse_hello(message: &[u8]) -> Option<Hello<'_>> {
+    let mut reader = Reader::new(message);
+    if reader.read_u8().ok()? != KIND_HELLO {
+        return None;
+    }
+    // The version is validated by the caller before the full parse.
+    reader.read_u16().ok()?;
+    let auth_suite = reader.read_u8().ok()?;
+    let cipher_suite = reader.read_u8().ok()?;
+    let nonce = reader
+        .read_raw(HANDSHAKE_NONCE_LEN)
+        .ok()?
+        .try_into()
+        .ok()?;
+    let length = reader.read_varint().ok()?;
+    let public = reader.read_raw(length as usize).ok()?;
+    let cookie = if reader.is_empty() {
+        None
+    } else {
+        if reader.read_varint().ok()? as usize != HELLO_COOKIE_LEN {
+            return None;
+        }
+        let cookie = reader
+            .read_raw(HELLO_COOKIE_LEN)
+            .ok()?
+            .try_into()
+            .ok()?;
+        if !reader.is_empty() {
+            return None;
+        }
+        Some(cookie)
+    };
+    Some(Hello {
+        auth_suite,
+        cipher_suite,
+        nonce,
+        public,
+        cookie,
+    })
+}
+
+/// Whether a HELLO may spend a token from a [`SessionTable`]'s budget.
+///
+/// A structurally valid HELLO qualifies. A HELLO naming another protocol
+/// version cannot be parsed with the v2 layout, but it is bounded work (the
+/// session rejects it right after the version field) and is reported as a
+/// version mismatch, so it is admitted too. Anything else - a bare kind byte,
+/// a truncated body, trailing garbage - is dropped without touching the
+/// budget.
+fn hello_is_admissible(message: &[u8]) -> bool {
+    if parse_hello(message).is_some() {
+        return true;
+    }
+    message.len() >= 3
+        && message[0] == KIND_HELLO
+        && u16::from_le_bytes([message[1], message[2]]) != PROTOCOL_VERSION
+}
+
+/// Compares two byte strings without an early exit, so the running time does
+/// not depend on where they differ.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= *a ^ *b;
+    }
+    difference == 0
+}
+
+/// Time bucket of `now`; degenerate clocks map to bucket zero.
+fn cookie_bucket(now: f64) -> u64 {
+    if !now.is_finite() || now <= 0.0 {
+        return 0;
+    }
+    (now / HELLO_COOKIE_PERIOD) as u64
+}
+
+/// HKDF-SHA256 expansion; `false` only when the output length is invalid.
+fn hkdf_expand(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> bool {
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), ikm)
+        .expand(info, out)
+        .is_ok()
+}
+
+/// Per-bucket cookie secret: the long-lived server secret rotated by the
+/// bucket number, so a cookie from an old bucket cannot be recomputed from
+/// the current bucket's secret.
+fn bucket_secret(base: &[u8; 32], bucket: u64) -> Option<[u8; 32]> {
+    let mut secret = [0u8; 32];
+    hkdf_expand(
+        base,
+        &bucket.to_le_bytes(),
+        HELLO_COOKIE_SECRET_LABEL,
+        &mut secret,
+    )
+    .then_some(secret)
+}
+
+/// The truncated PRF a client echoes: HKDF-SHA256 keyed by the bucket secret
+/// over the client nonce, its ephemeral key and the bucket number.
+fn hello_cookie(
+    secret: &[u8; 32],
+    nonce: &[u8; HANDSHAKE_NONCE_LEN],
+    public: &[u8],
+    bucket: u64,
+) -> Option<[u8; HELLO_COOKIE_LEN]> {
+    let mut input = Vec::with_capacity(HELLO_COOKIE_LABEL.len() + 32 + 4 + public.len() + 8);
+    input.extend_from_slice(HELLO_COOKIE_LABEL);
+    input.extend_from_slice(nonce);
+    // Bind the key length too, so the concatenation stays unambiguous even
+    // for a variable-length key exchange.
+    input.extend_from_slice(&(public.len() as u32).to_le_bytes());
+    input.extend_from_slice(public);
+    input.extend_from_slice(&bucket.to_le_bytes());
+    let mut cookie = [0u8; HELLO_COOKIE_LEN];
+    hkdf_expand(secret, &[], &input, &mut cookie).then_some(cookie)
+}
+
+/// Verifies `cookie` against the current and previous time bucket.
+///
+/// The comparison is constant time and the secret is never all zero (that is
+/// the "not drawn yet" sentinel), so an uninitialised server cannot verify.
+fn verify_hello_cookie(
+    secret: &[u8; 32],
+    nonce: &[u8; HANDSHAKE_NONCE_LEN],
+    public: &[u8],
+    cookie: &[u8; HELLO_COOKIE_LEN],
+    now: f64,
+) -> bool {
+    if *secret == [0; 32] {
+        return false;
+    }
+    let current = cookie_bucket(now);
+    // The previous bucket is still accepted, so a cookie issued just before a
+    // rotation does not expire on the boundary; two buckets later it is gone.
+    for bucket in [current, current.saturating_sub(1)] {
+        let Some(expected) = bucket_secret(secret, bucket)
+            .and_then(|derived| hello_cookie(&derived, nonce, public, bucket))
+        else {
+            continue;
+        };
+        if constant_time_eq(&expected, cookie) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Draws a fresh cookie secret from the key exchange's randomness.
+///
+/// The all-zero nonce is that source's failure sentinel, so it is refused:
+/// an all-zero cookie secret would make every cookie forgeable.
+fn fresh_cookie_secret<K: KeyExchange>(exchange: &mut K) -> Option<[u8; 32]> {
+    let secret = exchange.handshake_nonce();
+    (secret != [0; HANDSHAKE_NONCE_LEN]).then_some(secret)
 }
 
 fn nonce_for(role: SessionRole, epoch: u16, sequence: u32) -> [u8; NONCE_LEN] {
@@ -2648,10 +3135,13 @@ mod tests {
             identity(2),
         )
         .with_hello_rate_limit(1, 1.0);
-        assert!(table.allow_hello(10.0));
-        assert!(!table.allow_hello(9.0));
-        assert!(!table.allow_hello(9.5));
-        assert!(table.allow_hello(11.0), "one second after the last refill");
+        assert!(table.allow_hello_from(DEFAULT_HELLO_SOURCE, 10.0));
+        assert!(!table.allow_hello_from(DEFAULT_HELLO_SOURCE, 9.0));
+        assert!(!table.allow_hello_from(DEFAULT_HELLO_SOURCE, 9.5));
+        assert!(
+            table.allow_hello_from(DEFAULT_HELLO_SOURCE, 11.0),
+            "one second after the last refill"
+        );
     }
 
     /// Fuzz-style pin for the message parser: deterministic pseudo-random
@@ -3756,5 +4246,427 @@ mod tests {
             vec![(0, SessionOutput::Failed(HandshakeError::TranscriptMismatch))]
         );
         assert!(table.is_empty(), "an unusable id must not occupy a slot");
+    }
+
+    // -- Stateless HELLO cookie --------------------------------------------
+
+    /// A HELLO carrying `cookie` as its optional trailing field.
+    fn hello_with_cookie(
+        nonce: &[u8; HANDSHAKE_NONCE_LEN],
+        public: &[u8],
+        cookie: &[u8],
+    ) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.write_u8(KIND_HELLO);
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_u8(AUTH_SUITE_ED25519_PINNED);
+        w.write_u8(CIPHER_SUITE_CHACHA20POLY1305);
+        w.write_raw(nonce);
+        w.write_varint(public.len() as u32);
+        w.write_raw(public);
+        w.write_varint(cookie.len() as u32);
+        w.write_raw(cookie);
+        w.into_inner()
+    }
+
+    /// The cookie bytes of a HELLO_CHALLENGE: kind(1) version(2) cookie(16).
+    fn challenge_cookie(challenge: &[u8]) -> Vec<u8> {
+        assert_eq!(challenge[0], KIND_HELLO_CHALLENGE);
+        assert_eq!(challenge.len(), 3 + HELLO_COOKIE_LEN);
+        challenge[3..].to_vec()
+    }
+
+    #[test]
+    fn hello_cookie_round_trip_reuses_the_nonce_and_key() {
+        let now = 10.0;
+        let mut client = client_session(1);
+        let mut server = server_session(2).with_hello_cookie();
+
+        let hello = client.start(now).pop().unwrap();
+        let challenge = sent(server.receive(&hello, now)).expect("challenge");
+        assert_eq!(challenge[0], KIND_HELLO_CHALLENGE);
+        // The challenge is stateless: no key pair, id or state was created.
+        assert_eq!(server.state, State::Idle);
+        assert_eq!(server.session_id(), None);
+        assert!(server.local_public.is_empty());
+        assert!(server.key.is_empty());
+
+        let nonce = client.local_nonce;
+        let public = client.local_public.clone();
+        let retry = sent(client.receive(&challenge, now)).expect("retried HELLO");
+        assert_eq!(client.state, State::HelloSent);
+        assert_eq!(client.local_nonce, nonce, "the nonce must be reused");
+        assert_eq!(client.local_public, public, "the key must be reused");
+        assert_ne!(retry, hello, "the retry must carry the cookie");
+
+        let welcome = sent(server.receive(&retry, now)).expect("welcome");
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        let outputs = server.receive(&confirm, now);
+        assert!(outputs.contains(&SessionOutput::Established));
+        let ack = sent(outputs).expect("ack");
+        assert!(client
+            .receive(&ack, now)
+            .contains(&SessionOutput::Established));
+        assert_eq!(client.session_id(), server.session_id());
+    }
+
+    #[test]
+    fn forged_hello_cookie_is_rejected_before_key_generation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let generated = Arc::new(AtomicUsize::new(0));
+        let mut server = Session::server_with_identity(
+            config(),
+            TestAead,
+            CountingKeyExchange {
+                generated: generated.clone(),
+            },
+            identity(2),
+        )
+        .with_hello_cookie();
+        let mut client = client_session(1);
+
+        let hello = client.start(0.0).pop().unwrap();
+        let challenge = sent(server.receive(&hello, 0.0)).expect("challenge");
+        assert_eq!(generated.load(Ordering::Relaxed), 0);
+
+        let mut retry = sent(client.receive(&challenge, 0.0)).expect("retry");
+        let last = retry.len() - 1;
+        retry[last] ^= 0x01;
+        let outputs = server.receive(&retry, 0.0);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            "{outputs:?}"
+        );
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+        assert_eq!(
+            generated.load(Ordering::Relaxed),
+            0,
+            "a forged cookie must not reach key generation"
+        );
+        assert_eq!(server.state, State::Idle);
+        assert_eq!(server.session_id(), None);
+    }
+
+    #[test]
+    fn hello_cookie_is_bound_to_the_nonce_and_ephemeral_key() {
+        let now = 0.0;
+        let mut client = client_session(1);
+        let mut server = server_session(2).with_hello_cookie();
+        let hello = client.start(now).pop().unwrap();
+        let challenge = sent(server.receive(&hello, now)).expect("challenge");
+        let cookie = challenge_cookie(&challenge);
+        let nonce = client.local_nonce;
+        let public = client.local_public.clone();
+
+        let mut other_nonce = nonce;
+        other_nonce[0] ^= 0xFF;
+        let outputs = server.receive(&hello_with_cookie(&other_nonce, &public, &cookie), now);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            "a cookie must not transfer to another nonce: {outputs:?}"
+        );
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        let mut other_public = public.clone();
+        other_public[0] ^= 0xFF;
+        let outputs = server.receive(&hello_with_cookie(&nonce, &other_public, &cookie), now);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            "a cookie must not transfer to another key: {outputs:?}"
+        );
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+
+        // Neither rejection invalidated the genuine pair.
+        assert!(sent(server.receive(&hello_with_cookie(&nonce, &public, &cookie), now)).is_some());
+    }
+
+    #[test]
+    fn expired_hello_cookie_bucket_is_rejected_and_rotates() {
+        let secret = [0x42; 32];
+        let nonce = [0x11; HANDSHAKE_NONCE_LEN];
+        let public = [0x22; 32];
+
+        let mut issuer = server_session(2).with_hello_cookie();
+        issuer.cookie_secret = secret;
+        let challenge =
+            sent(issuer.receive(&hello_message(&nonce, &public), 0.0)).expect("challenge");
+        let cookie = challenge_cookie(&challenge);
+        let retry = hello_with_cookie(&nonce, &public, &cookie);
+
+        // One bucket later the previous-bucket secret still verifies.
+        let mut next = server_session(2).with_hello_cookie();
+        next.cookie_secret = secret;
+        assert!(
+            sent(next.receive(&retry, HELLO_COOKIE_PERIOD * 1.5)).is_some(),
+            "a cookie must survive one rotation boundary"
+        );
+
+        // Two buckets later it is expired.
+        let mut stale = server_session(2).with_hello_cookie();
+        stale.cookie_secret = secret;
+        let outputs = stale.receive(&retry, HELLO_COOKIE_PERIOD * 2.5);
+        assert!(
+            outputs.contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)),
+            "{outputs:?}"
+        );
+        assert!(!outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Send(_))));
+    }
+
+    #[test]
+    fn no_server_key_generation_happens_before_the_cookie_verifies() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let generated = Arc::new(AtomicUsize::new(0));
+        let mut server = Session::server_with_identity(
+            config(),
+            TestAead,
+            CountingKeyExchange {
+                generated: generated.clone(),
+            },
+            identity(2),
+        )
+        .with_hello_cookie();
+        let mut client = client_session(1);
+
+        let hello = client.start(0.0).pop().unwrap();
+        let challenge = sent(server.receive(&hello, 0.0)).expect("challenge");
+        assert_eq!(
+            generated.load(Ordering::Relaxed),
+            0,
+            "a challenge must not generate a key pair"
+        );
+
+        let retry = sent(client.receive(&challenge, 0.0)).expect("retry");
+        let mut forged = retry.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 0x01;
+        assert!(server
+            .receive(&forged, 0.0)
+            .iter()
+            .any(|output| matches!(output, SessionOutput::Failed(_))));
+        assert_eq!(
+            generated.load(Ordering::Relaxed),
+            0,
+            "a rejected cookie must not generate a key pair"
+        );
+
+        assert!(sent(server.receive(&retry, 0.0)).is_some(), "welcome");
+        assert_eq!(
+            generated.load(Ordering::Relaxed),
+            1,
+            "a verified cookie generates exactly one key pair"
+        );
+    }
+
+    #[test]
+    fn session_table_can_require_a_hello_cookie() {
+        let mut table = SessionTable::with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            identity(2),
+        )
+        .with_hello_cookie();
+        let mut client = client_session(10);
+        let hello = client.start(0.0).pop().unwrap();
+
+        let challenge = first_send(table.handle(&hello, 0.0))
+            .expect("challenge")
+            .1;
+        assert_eq!(challenge[0], KIND_HELLO_CHALLENGE);
+        assert!(table.is_empty(), "a challenge must not occupy a slot");
+
+        let mut forged = sent(client.receive(&challenge, 0.0)).expect("retry");
+        let last = forged.len() - 1;
+        forged[last] ^= 0x01;
+        assert!(
+            table.handle(&forged, 0.0).is_empty(),
+            "a forged cookie must be dropped"
+        );
+        assert!(table.is_empty());
+
+        // The table still holds the secret: a fresh attempt completes.
+        let mut client = client_session(10);
+        let hello = client.start(0.0).pop().unwrap();
+        let challenge = first_send(table.handle(&hello, 0.0))
+            .expect("challenge")
+            .1;
+        let retry = sent(client.receive(&challenge, 0.0)).expect("retry");
+        let (id, welcome) = first_send(table.handle(&retry, 0.0)).expect("welcome");
+        let confirm = sent(client.receive(&welcome, 0.0)).expect("confirm");
+        let outputs = table.handle(&confirm, 0.0);
+        assert!(outputs
+            .iter()
+            .any(|(_, output)| *output == SessionOutput::Established));
+        let ack = outputs
+            .iter()
+            .find_map(|(_, output)| match output {
+                SessionOutput::Send(message) => Some(message.clone()),
+                _ => None,
+            })
+            .expect("ack");
+        client.receive(&ack, 0.0);
+        assert!(client.is_established());
+        assert!(table.is_established(id));
+    }
+
+    #[test]
+    fn malformed_hello_cookie_fields_are_dropped() {
+        let mut server = server_session(2).with_hello_cookie();
+        // A zero-length cookie field is not "no cookie": it is malformed.
+        assert!(server
+            .receive(
+                &hello_with_cookie(&[7; HANDSHAKE_NONCE_LEN], &[9; 32], &[]),
+                0.0
+            )
+            .is_empty());
+        // A short cookie.
+        assert!(server
+            .receive(
+                &hello_with_cookie(
+                    &[7; HANDSHAKE_NONCE_LEN],
+                    &[9; 32],
+                    &[1; HELLO_COOKIE_LEN - 1]
+                ),
+                0.0
+            )
+            .is_empty());
+        // Trailing bytes after a full-length cookie.
+        let mut trailing =
+            hello_with_cookie(&[7; HANDSHAKE_NONCE_LEN], &[9; 32], &[1; HELLO_COOKIE_LEN]);
+        trailing.push(0);
+        assert!(server.receive(&trailing, 0.0).is_empty());
+        assert_eq!(server.state, State::Idle);
+    }
+
+    #[test]
+    fn a_hello_cookie_is_ignored_when_the_challenge_is_off() {
+        let mut server = server_session(2);
+        let hello =
+            hello_with_cookie(&[7; HANDSHAKE_NONCE_LEN], &[9; 32], &[0xAA; HELLO_COOKIE_LEN]);
+        assert!(
+            sent(server.receive(&hello, 0.0)).is_some(),
+            "the original path still welcomes"
+        );
+        assert_eq!(server.state, State::WelcomeSent);
+    }
+
+    #[test]
+    fn constant_time_cookie_comparison_rejects_any_difference() {
+        assert!(constant_time_eq(b"ferge-cookie-123", b"ferge-cookie-123"));
+        assert!(!constant_time_eq(b"ferge-cookie-123", b"ferge-cookie-124"));
+        assert!(!constant_time_eq(b"ferge-cookie-123", b"ferge-cookie-12"));
+        assert!(constant_time_eq(&[], &[]));
+    }
+
+    // -- Per-source HELLO budget -------------------------------------------
+
+    #[test]
+    fn a_hello_flood_from_one_source_does_not_starve_another_source() {
+        let mut table = SessionTable::with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            identity(2),
+        )
+        .with_hello_rate_limit(2, 0.001);
+        let mut attacker = client_session(1);
+        let hello = attacker.start(0.0).pop().unwrap();
+        for _ in 0..16 {
+            let _ = table.handle_from(0xBAD, &hello, 0.0);
+        }
+        assert!(
+            !table.allow_hello_from(0xBAD, 0.0),
+            "the flooding source's bucket is drained"
+        );
+
+        let mut legit = client_session(2);
+        let hello = legit.start(0.0).pop().unwrap();
+        assert!(
+            first_send(table.handle_from(0x600D, &hello, 0.0)).is_some(),
+            "another source keeps its own budget"
+        );
+    }
+
+    #[test]
+    fn non_finite_time_neither_grants_a_burst_nor_freezes_refill() {
+        let mut table = SessionTable::with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            identity(2),
+        )
+        .with_hello_rate_limit(1, 1.0);
+        assert!(table.allow_hello_from(7, 0.0));
+        assert!(!table.allow_hello_from(7, 0.0));
+        for poisoned in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(
+                !table.allow_hello_from(7, poisoned),
+                "{poisoned} must not grant a token"
+            );
+        }
+        let bucket = table.hello_buckets.get(&7).unwrap();
+        assert_eq!(bucket.tokens, 0.0, "no burst was manufactured");
+        assert!(
+            bucket.refilled_at.is_finite(),
+            "the refill clock must stay finite"
+        );
+        // Refill still works after the poisoned timestamps.
+        assert!(table.allow_hello_from(7, 1.0));
+    }
+
+    #[test]
+    fn hello_source_map_is_bounded_and_evicts_the_oldest() {
+        let mut table = SessionTable::with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            identity(2),
+        )
+        .with_hello_sources(2);
+        assert!(table.allow_hello_from(1, 0.0));
+        assert!(table.allow_hello_from(2, 1.0));
+        assert!(table.allow_hello_from(3, 2.0));
+        assert_eq!(table.hello_buckets.len(), 2, "the source map stays bounded");
+        assert!(
+            !table.hello_buckets.contains_key(&1),
+            "the least recently refilled bucket is evicted"
+        );
+        assert!(table.hello_buckets.contains_key(&2));
+        assert!(table.hello_buckets.contains_key(&3));
+    }
+
+    #[test]
+    fn malformed_hellos_do_not_spend_the_hello_budget() {
+        let mut table = SessionTable::with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            identity(2),
+        )
+        .with_hello_rate_limit(1, 0.001);
+
+        // A bare kind byte and a truncated HELLO are not admissible.
+        assert!(table.handle(&[KIND_HELLO], 0.0).is_empty());
+        assert!(table.handle(&[KIND_HELLO, 0x02, 0x00], 0.0).is_empty());
+        assert_eq!(
+            table.hello_buckets.len(),
+            0,
+            "inadmissible messages must not create a bucket"
+        );
+
+        // The single token is still available for a real HELLO.
+        let mut client = client_session(1);
+        let hello = client.start(0.0).pop().unwrap();
+        assert!(first_send(table.handle(&hello, 0.0)).is_some());
     }
 }
