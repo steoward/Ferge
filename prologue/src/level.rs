@@ -438,10 +438,13 @@ impl GroundField {
     /// Whether all four corners of a cell have real samples; mixed cells are
     /// treated as holes so interpolation never bridges a gap.
     pub fn cell_covered(&self, ix: usize, iz: usize) -> bool {
+        // Saturating: extreme indices must clamp inside `sample_covered`, not
+        // overflow the corner offsets.
+        let (x1, z1) = (ix.saturating_add(1), iz.saturating_add(1));
         self.sample_covered(ix, iz)
-            && self.sample_covered(ix + 1, iz)
-            && self.sample_covered(ix, iz + 1)
-            && self.sample_covered(ix + 1, iz + 1)
+            && self.sample_covered(x1, iz)
+            && self.sample_covered(ix, z1)
+            && self.sample_covered(x1, z1)
     }
 
     /// Triangle-interpolated height at world XZ, or `None` over a hole.
@@ -1728,6 +1731,7 @@ mod tests {
             assert_eq!(field.normal_at(0.5, 0.5), None, "{label}");
             // Extreme indices must not overflow or panic.
             let _ = field.sample_covered(usize::MAX, usize::MAX);
+            let _ = field.cell_covered(usize::MAX, usize::MAX);
         }
     }
 

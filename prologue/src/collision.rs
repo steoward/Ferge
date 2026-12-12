@@ -367,6 +367,16 @@ fn collider_fingerprint(level: &Level) -> u64 {
         mix(c.tag as u64);
         mix(c.id as u64);
     }
+    // Terrain queries are clamped to the level bounds (`Level::terrain_height`),
+    // so bounds are collision state too even though they are not colliders.
+    for v in [
+        level.bounds_min.x,
+        level.bounds_min.z,
+        level.bounds_max.x,
+        level.bounds_max.z,
+    ] {
+        mix(v.to_bits() as u64);
+    }
     // The heightfield feeds ground probes and raycasts, so it is part of the
     // collision state. `GroundField::signature` hashes every sample and
     // coverage flag (computed once when the field is installed), so even a
@@ -733,6 +743,11 @@ fn ground_height_window(
     step: f32,
     drop: f32,
 ) -> Option<f32> {
+    // A NaN query coordinate makes every containment comparison false, so the
+    // loop below would treat any candidate as lying under the probe.
+    if from.x.is_nan() || from.z.is_nan() {
+        return None;
+    }
     let lowest = from.y - drop;
     let mut best: Option<f32> = None;
     for &index in candidates {
@@ -741,6 +756,12 @@ fn ground_height_window(
             continue;
         }
         let (cmin, cmax) = (c.min(), c.max());
+        // NaN geometry (hostile or unvalidated authoring data) also passes the
+        // containment comparisons vacuously; it is not a surface.
+        if cmin.x.is_nan() || cmax.x.is_nan() || cmin.z.is_nan() || cmax.z.is_nan() || cmax.y.is_nan()
+        {
+            continue;
+        }
         if from.x < cmin.x || from.x > cmax.x || from.z < cmin.z || from.z > cmax.z {
             continue;
         }
@@ -774,6 +795,18 @@ pub struct RayHit {
 /// `dir` need not be unit length: it is normalized once here so the returned
 /// `t` (and `max_dist`) are world-space distances for both halves of the query.
 pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit> {
+    // A negative or NaN range is not a query: without this the slab test can
+    // still report a t=0 hit for an origin inside a collider (the terrain half
+    // already rejects negative ranges). Non-finite origins are rejected for
+    // the same reason: NaN comparisons in the slab test silently drop an axis.
+    if max_dist.is_nan()
+        || max_dist < 0.0
+        || !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !origin.z.is_finite()
+    {
+        return None;
+    }
     let len = dir.length();
     if !len.is_finite() || len < 1.0e-9 {
         return None;
@@ -818,6 +851,18 @@ fn raycast_terrain(
         return None;
     }
     let field = terrain.heightfield();
+    // `Heightfield`'s fields are public, so `GroundField` can wrap a grid that
+    // never passed `Heightfield::new`'s validation. Reject shapes the DDA
+    // cannot index safely instead of underflowing `resolution - 2`, inverting
+    // the `i64` clamp range or walking an unbacked sample buffer.
+    let samples = field.resolution.checked_mul(field.resolution)?;
+    if field.resolution < 2
+        || !field.cell_size.is_finite()
+        || field.cell_size <= 0.0
+        || field.heights.len() < samples
+    {
+        return None;
+    }
     let (t_enter, t_exit) = ray_footprint(field, origin, dir)?;
     let max_t = max_dist.min(t_exit);
     if t_enter > max_t {
@@ -825,12 +870,13 @@ fn raycast_terrain(
     }
 
     let last_cell = field.resolution - 2;
+    let last_cell_i64 = i64::try_from(last_cell).ok()?;
     let inv_cell = 1.0 / field.cell_size;
     let start = origin + dir * t_enter.max(0.0);
     let mut ix = (((start.x - field.origin.x) * inv_cell).floor() as i64)
-        .clamp(0, last_cell as i64);
+        .clamp(0, last_cell_i64);
     let mut iz = (((start.z - field.origin.z) * inv_cell).floor() as i64)
-        .clamp(0, last_cell as i64);
+        .clamp(0, last_cell_i64);
 
     let step_x: i64 = if dir.x > 0.0 {
         1
@@ -892,19 +938,19 @@ fn raycast_terrain(
         }
         if t_max_x < t_max_z {
             ix += step_x;
-            if ix < 0 || ix > last_cell as i64 {
+            if ix < 0 || ix > last_cell_i64 {
                 break;
             }
             t_max_x += t_delta_x;
         } else {
             iz += step_z;
-            if iz < 0 || iz > last_cell as i64 {
+            if iz < 0 || iz > last_cell_i64 {
                 break;
             }
             t_max_z += t_delta_z;
         }
         guard += 1;
-        if guard > field.resolution * 2 + 4 {
+        if guard > field.resolution.saturating_mul(2).saturating_add(4) {
             break;
         }
     }
@@ -1077,6 +1123,17 @@ fn ray_aabb_inv(
     bmax: Vec3,
     max_dist: f32,
 ) -> Option<(f32, Vec3)> {
+    // The slab test drops a NaN axis from its min/max chain, which would turn a
+    // malformed box into a phantom hit; a NaN bound is never a real box.
+    if bmin.x.is_nan()
+        || bmin.y.is_nan()
+        || bmin.z.is_nan()
+        || bmax.x.is_nan()
+        || bmax.y.is_nan()
+        || bmax.z.is_nan()
+    {
+        return None;
+    }
     let t0 = Vec3::new(
         (bmin.x - origin.x) * inv.x,
         (bmin.y - origin.y) * inv.y,
@@ -1150,18 +1207,27 @@ pub fn ray_capsule(origin: Vec3, dir: Vec3, feet: Vec3, radius: f32, height: f32
         }
     }
 
-    // Spherical caps
-    for center in [a, b] {
-        let oc = origin - center;
-        let bq = oc.dot(&dir);
-        let cq = oc.dot(&oc) - radius * radius;
-        let disc = bq * bq - cq;
-        if disc < 0.0 {
-            continue;
-        }
-        let t = -bq - disc.sqrt();
-        if t >= 0.0 && t <= max_dist {
-            best = Some(best.map_or(t, |bt: f32| bt.min(t)));
+    // Spherical caps. The quadratic is solved in general form so scaled
+    // directions stay in parameter units, and both roots are considered: when
+    // the origin is already inside a cap the near root is negative and the
+    // exit is the far one.
+    let dir_dot = dir.dot(&dir);
+    if dir_dot > 1.0e-12 {
+        for center in [a, b] {
+            let oc = origin - center;
+            let bq = oc.dot(&dir);
+            let cq = oc.dot(&oc) - radius * radius;
+            let disc = bq * bq - dir_dot * cq;
+            if disc < 0.0 {
+                continue;
+            }
+            let sq = disc.sqrt();
+            for t in [(-bq - sq) / dir_dot, (-bq + sq) / dir_dot] {
+                if t >= 0.0 && t <= max_dist {
+                    best = Some(best.map_or(t, |bt: f32| bt.min(t)));
+                    break;
+                }
+            }
         }
     }
 
@@ -1576,6 +1642,24 @@ mod tests {
         }
     }
 
+    /// NaN collider geometry must not fake a floor under every XZ nor a ray hit.
+    #[test]
+    fn non_finite_collider_geometry_is_not_a_surface() {
+        let level = test_level(vec![BoxCollider::solid(
+            Vec3::new(f32::NAN, 1.0, 0.0),
+            Vec3::splat(1.0),
+        )]);
+        assert_eq!(ground_below(&level, Vec3::new(0.0, 5.0, 0.0), 10.0), None);
+        assert!(
+            raycast_level(&level, Vec3::new(-5.0, 0.0, 0.0), Vec3::RIGHT, 10.0).is_none(),
+            "NaN box produced a ray hit"
+        );
+
+        // A NaN probe coordinate is not ground either, even over a real box.
+        let level = test_level(vec![BoxCollider::solid(Vec3::ZERO, Vec3::splat(1.0))]);
+        assert_eq!(ground_below(&level, Vec3::new(f32::NAN, 5.0, 0.0), 10.0), None);
+    }
+
     // -- raycast ------------------------------------------------------------
 
     #[test]
@@ -1983,6 +2067,72 @@ mod tests {
         approx(scaled.point.x, 4.0);
     }
 
+    /// A range that is negative (or NaN) is not a query: no t=0 hit even when
+    /// the origin sits inside a collider.
+    #[test]
+    fn raycast_rejects_a_negative_or_non_finite_range() {
+        let level = test_level(vec![BoxCollider::solid(
+            Vec3::ZERO,
+            Vec3::new(2.0, 2.0, 2.0),
+        )]);
+        for range in [-1.0f32, f32::NAN] {
+            assert!(
+                raycast_level(&level, Vec3::ZERO, Vec3::UP, range).is_none(),
+                "range {range} produced a hit"
+            );
+        }
+        assert!(raycast_level(&level, Vec3::ZERO, Vec3::UP, 5.0).is_some());
+    }
+
+    /// Non-finite origins must be rejected: NaN comparisons in the slab test
+    /// silently drop an axis and can fabricate a t=0 hit.
+    #[test]
+    fn raycast_rejects_non_finite_origins() {
+        let level = test_level(vec![BoxCollider::solid(
+            Vec3::ZERO,
+            Vec3::splat(2.0),
+        )]);
+        for origin in [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+            Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+        ] {
+            assert!(
+                raycast_level(&level, origin, Vec3::UP, 10.0).is_none(),
+                "origin {origin:?} produced a hit"
+            );
+        }
+    }
+
+    /// A ray starting inside a cap sphere must report the exit, in parameter
+    /// units for any direction length (only the near root used to be tried,
+    /// so an inside origin missed).
+    #[test]
+    fn ray_capsule_reports_the_exit_when_starting_inside_a_cap() {
+        let feet = Vec3::ZERO;
+        let (radius, height) = (0.5f32, 2.0f32);
+
+        let t = ray_capsule(Vec3::new(0.0, 1.5, 0.0), Vec3::UP, feet, radius, height, 10.0)
+            .expect("ray from the top cap centre must exit the capsule");
+        approx(t, 0.5);
+
+        let t = ray_capsule(Vec3::new(0.0, 0.5, 0.0), Vec3::DOWN, feet, radius, height, 10.0)
+            .expect("ray from the bottom cap centre must exit the capsule");
+        approx(t, 0.5);
+
+        // Scaled direction: 2t = 0.5, so t stays in direction-parameter units.
+        let t = ray_capsule(
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            feet,
+            radius,
+            height,
+            10.0,
+        )
+        .expect("scaled direction must still exit the cap");
+        approx(t, 0.25);
+    }
+
     /// F7: replacing the public terrain field directly still invalidates caches.
     #[test]
     fn direct_terrain_field_replacement_is_still_detected() {
@@ -1997,6 +2147,29 @@ mod tests {
         // One changed sample is enough (full-field signature).
         level.terrain = Some(GroundField::new(Heightfield::flat(Vec3::ZERO, 4, 2.0, 2.0)));
         assert_ne!(first, level_collision_revision(&level));
+    }
+
+    /// Bounds clamp terrain queries, so changing them changes collision even
+    /// when no collider or sample changed: the cached index must invalidate.
+    #[test]
+    fn bounds_changes_invalidate_the_index_revision() {
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            11,
+            1.0,
+            0.5,
+        ))));
+        let before = level_collision_revision(&level);
+        assert_eq!(level.terrain_height(5.0, 5.0), Some(0.5));
+
+        level.bounds_max.x = 2.0;
+        assert_eq!(level.terrain_height(5.0, 5.0), None);
+        assert_ne!(
+            before,
+            level_collision_revision(&level),
+            "bounds change must invalidate cached collision state"
+        );
     }
 
     /// F9: huge ranges are clipped to the footprint and cannot stall the walk.
@@ -2072,6 +2245,40 @@ mod tests {
                     approx(hf.sample(ix, iz), w);
                 }
             }
+        }
+    }
+
+    /// A grid that bypassed `Heightfield::new`'s validation must not panic the
+    /// terrain DDA (`resolution - 2` underflow, `i64` clamp inversion, unchecked
+    /// sample indexing); it is a miss, like the matching hole queries.
+    #[test]
+    fn terrain_raycast_degrades_on_a_malformed_grid() {
+        for (resolution, cell_size, height_count) in [
+            (0usize, 1.0f32, 0usize),
+            (1, 1.0, 1),
+            (usize::MAX, 1.0, 0),
+            (2, f32::NAN, 4),
+            (2, f32::INFINITY, 4),
+            (2, 0.0, 4),
+            (2, -1.0, 4),
+            (3, 1.0, 4),
+        ] {
+            let mut level = test_level(Vec::new());
+            level.set_terrain(Some(GroundField::new(Heightfield {
+                origin: Vec3::ZERO,
+                resolution,
+                cell_size,
+                heights: vec![0.0; height_count],
+            })));
+            let label = format!("resolution {resolution}, cell size {cell_size}");
+            assert!(
+                raycast_level(&level, Vec3::new(0.5, 1.0, 0.5), Vec3::DOWN, 10.0).is_none(),
+                "downward ray on {label}"
+            );
+            assert!(
+                raycast_level(&level, Vec3::new(-5.0, 0.5, 0.0), Vec3::RIGHT, 10.0).is_none(),
+                "horizontal ray on {label}"
+            );
         }
     }
 
