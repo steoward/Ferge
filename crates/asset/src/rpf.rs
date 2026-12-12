@@ -471,19 +471,26 @@ impl<R: Read + Seek> RpfArchive<R> {
             }
         }
 
+        // A header encryption word does not prove the TOC is ciphertext: mods
+        // and synthetic archives carry the NG word over a plaintext TOC, which
+        // must keep parsing (payload reads still reject the archive). Decide
+        // from the TOC itself: only a structurally plausible plaintext TOC is
+        // accepted under an encryption word; anything else is reported as the
+        // encryption instead of being exposed as fabricated entries.
+        if !encryption.is_unencrypted() {
+            validate_plaintext_toc(&raw_entries, names_data.len())
+                .map_err(|_reason| RpfError::UnsupportedEncryption(encryption))?;
+        }
+
         // Reconstruct Virtual Path Hierarchy
         let mut path_map: HashMap<u64, Vec<usize>> = HashMap::with_capacity(entry_count);
         if !raw_entries.is_empty() {
             // The root of the virtual tree is entry 0 and must be a directory;
             // otherwise every entry below it would be silently unreachable.
-            // When the archive itself is encrypted the TOC is ciphertext, so
-            // the honest diagnosis is the encryption, not a corrupt root.
             if !matches!(raw_entries[0], RpfEntry::Directory(_)) {
-                return Err(if encryption.is_unencrypted() {
-                    RpfError::InvalidTOC("root TOC entry is not a directory".into())
-                } else {
-                    RpfError::UnsupportedEncryption(encryption)
-                });
+                return Err(RpfError::InvalidTOC(
+                    "root TOC entry is not a directory".into(),
+                ));
             }
 
             // A crafted TOC can make a directory's range include itself. The
@@ -989,6 +996,46 @@ impl<R: Read + Seek> RpfArchive<R> {
 
         Ok(total_written)
     }
+}
+
+/// Structural plausibility of a TOC read under an encryption word.
+///
+/// The header word cannot tell a plaintext TOC (mods, synthetic archives)
+/// from ciphertext (stock NG archives), so this validates the shape every
+/// plaintext TOC satisfies: a root directory, in-bounds directory child
+/// ranges, and name offsets pointing inside the name table. The `Err` reason
+/// is for debugging only; the caller reports it as `UnsupportedEncryption`.
+fn validate_plaintext_toc(entries: &[RpfEntry], names_len: usize) -> Result<(), &'static str> {
+    let Some(root) = entries.first() else {
+        return Err("no TOC entries to read as plaintext");
+    };
+    if !matches!(root, RpfEntry::Directory(_)) {
+        return Err("root TOC entry is not a directory");
+    }
+    if names_len == 0 && entries.len() > 1 {
+        return Err("named entries without a name table");
+    }
+    for entry in entries {
+        let name_offset = match entry {
+            RpfEntry::Directory(d) => d.name_offset,
+            RpfEntry::BinaryFile(b) => b.name_offset,
+            RpfEntry::ResourceFile(r) => r.name_offset,
+        } as usize;
+        // The root's name is the empty string, the only offset an empty name
+        // table can represent.
+        if name_offset >= names_len && !(name_offset == 0 && names_len == 0) {
+            return Err("name offset outside the name table");
+        }
+        if let RpfEntry::Directory(d) = entry {
+            let end = (d.start_index as usize)
+                .checked_add(d.entries_count as usize)
+                .ok_or("directory range overflows")?;
+            if end > entries.len() {
+                return Err("directory range outside the TOC");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Inflates a stored binary payload, rejecting output larger than `limit`.
@@ -2091,5 +2138,100 @@ mod tests {
         assert_eq!(archive.total_files(), 1, "the shadowed duplicate is not addressable");
         assert_eq!(archive.get_entry("a.bin").map(RpfEntry::name), Some("A.bin"));
         assert_eq!(archive.read_raw_by_path("a.bin").expect("reads first"), b"first");
+    }
+
+    #[test]
+    fn test_ng_header_word_over_a_plaintext_toc_still_parses() {
+        // A mod or synthetic archive can carry the NG encryption word while
+        // its TOC and entries are plaintext. The header word alone must not
+        // make the archive unreadable as a listing; reads still reject it.
+        let mut bytes = create_synthetic_rpf(&[
+            ("plain.bin", b"plain payload", false),
+            ("packed.bin", b"packed payload", true),
+        ]);
+        bytes[12..16].copy_from_slice(&0x0FEFFFFFu32.to_le_bytes());
+
+        let mut archive = RpfArchive::from_bytes(bytes)
+            .expect("a structurally plaintext TOC parses even under the NG word");
+        assert_eq!(archive.encryption(), RpfEncryption::Aes);
+        assert_eq!(archive.total_files(), 2);
+        assert!(archive.get_entry("plain.bin").is_some());
+        assert!(archive.get_entry("packed.bin").is_some());
+
+        let err = archive
+            .read_decompressed_by_path("plain.bin")
+            .expect_err("payload reads stay rejected under the NG word");
+        assert!(
+            matches!(err, RpfError::UnsupportedEncryption(RpfEncryption::Aes)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_ng_archive_with_a_directory_ident_ciphertext_root_is_rejected_as_encrypted() {
+        // Ciphertext TOC whose root word happens to equal the directory ident:
+        // the root-directory heuristic alone cannot classify it, so the TOC
+        // shape must. Its range words are garbage, so it is not a plaintext TOC.
+        let mut bytes = create_synthetic_rpf(&[("a.bin", b"payload", false)]);
+        bytes[12..16].copy_from_slice(&0x0FEFFFFFu32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&RPF7_DIRECTORY_IDENT.to_le_bytes());
+        bytes[24..28].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // start index
+        bytes[28..32].copy_from_slice(&0x400u32.to_le_bytes()); // child count
+
+        let error = match RpfArchive::from_bytes(bytes) {
+            Ok(archive) => panic!(
+                "ciphertext TOC must not parse, got {} fabricated entries",
+                archive.entries().len()
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, RpfError::UnsupportedEncryption(RpfEncryption::Aes)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_ng_archive_with_an_empty_toc_is_rejected_as_encrypted() {
+        // No TOC at all: nothing can be read as plaintext, so the honest
+        // diagnosis is the encryption instead of an empty Ok archive.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0x0FEFFFFFu32.to_le_bytes());
+
+        let error = match RpfArchive::from_bytes(bytes) {
+            Ok(archive) => panic!(
+                "an NG archive with no TOC must not parse, got {} entries",
+                archive.entries().len()
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, RpfError::UnsupportedEncryption(RpfEncryption::Aes)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_ng_archive_with_ciphertext_name_offsets_is_rejected_as_encrypted() {
+        // Root looks like a plausible empty directory, but the child's name
+        // offset points past the name table like ciphertext does.
+        let mut bytes = create_synthetic_rpf(&[("a.bin", b"payload", false)]);
+        bytes[12..16].copy_from_slice(&0x0FEFFFFFu32.to_le_bytes());
+        set_toc_word(&mut bytes, 1, 0, 0xFFFF); // child name offset
+
+        let error = match RpfArchive::from_bytes(bytes) {
+            Ok(archive) => panic!(
+                "ciphertext name offsets must not parse, got {} fabricated entries",
+                archive.entries().len()
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, RpfError::UnsupportedEncryption(RpfEncryption::Aes)),
+            "{error:?}"
+        );
     }
 }
