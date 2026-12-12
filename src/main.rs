@@ -41,11 +41,23 @@ use ow_render::light::{Light, LightType};
 use ow_render::rasterizer::{SoftwareRasterPass, ShadingModel};
 use ow_render::pass::RenderPass;
 
-fn main() {
+/// Library crates under `crates/` in the workspace members. The prologue is an
+/// application, not a library crate. Pinned to `Cargo.toml` by a test.
+const WORKSPACE_LIBRARY_CRATES: usize = 14;
+
+/// Frame size of the showcase raster. `docs/render_frame.bmp` is generated at
+/// exactly this size, so changing it changes the committed artifact.
+const FRAME_WIDTH: u32 = 640;
+const FRAME_HEIGHT: u32 = 480;
+
+/// Bytes in a 24-bit BMP file header (14) plus info header (40).
+const BMP_HEADER_BYTES: u64 = 54;
+
+fn main() -> std::process::ExitCode {
     println!("============================================================");
     println!("{:^60}", "Ferge");
     println!("============================================================");
-    println!("Architecture: Composable 13-Crate Data-Oriented Engine");
+    println!("Architecture: Composable {WORKSPACE_LIBRARY_CRATES}-Crate Data-Oriented Engine");
     println!("Features: Streaming, 4-Wheel Raycast Physics, Atmosphere,");
     println!("          Orbit Camera, Ambient Crowd/Traffic, Script Fibers");
     println!();
@@ -63,6 +75,7 @@ fn main() {
     };
 
     let engine = Engine::new(config);
+    assert!(engine.initialize(), "the engine should initialize");
 
     println!("Engine initialized successfully!");
     println!("Window: {}x{}", engine.get_config().window_width, engine.get_config().window_height);
@@ -95,7 +108,13 @@ fn main() {
     // Run deep subsystem verification
     verify_gameplay_systems();
     verify_open_world_systems();
-    demonstrate_3d_pipeline();
+    // The 3D pipeline is the only demo with a fallible artifact export; a
+    // missing/invalid frame must fail the process instead of exiting 0.
+    if let Err(error) = demonstrate_3d_pipeline() {
+        eprintln!("Ferge showcase failed: {error}");
+        engine.shutdown();
+        return std::process::ExitCode::FAILURE;
+    }
     verify_newest_subsystems();
     verify_latest_subsystems();
 
@@ -107,7 +126,98 @@ fn main() {
     println!("FPS: {:.1}", engine.get_fps());
     println!();
 
+    engine.shutdown();
+    assert!(!engine.is_running(), "the engine must be torn down after the loop");
+
     println!("Ferge execution completed successfully.");
+    std::process::ExitCode::SUCCESS
+}
+
+/// Why the showcase could not complete.
+#[derive(Debug)]
+enum ShowcaseError {
+    /// The requested frame size cannot be written as a 24-bit BMP.
+    InvalidFrameSize { width: u32, height: u32 },
+    /// The rendered frame could not be written.
+    Export {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for ShowcaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidFrameSize { width, height } => write!(
+                f,
+                "frame size {width}x{height} cannot be exported as a 24-bit BMP"
+            ),
+            Self::Export { path, source } => {
+                write!(f, "failed to export {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShowcaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Export { source, .. } => Some(source),
+            Self::InvalidFrameSize { .. } => None,
+        }
+    }
+}
+
+/// Pixel-payload size of a 24-bit BMP, or `None` when the dimensions cannot be
+/// represented by its header: zero, wider/taller than `i32::MAX`, or padded
+/// rows plus the 54-byte header that do not fit the `u32` size fields.
+fn bmp_pixel_bytes(width: u32, height: u32) -> Option<u32> {
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return None;
+    }
+    let row_stride = (u64::from(width) * 3 + 3) & !3;
+    let image_size = row_stride.checked_mul(u64::from(height))?;
+    let file_size = image_size.checked_add(BMP_HEADER_BYTES)?;
+    if file_size > u64::from(u32::MAX) {
+        return None;
+    }
+    Some(image_size as u32)
+}
+
+/// Rejects frame sizes the BMP exporter would truncate or overflow.
+fn validate_frame_size(width: u32, height: u32) -> Result<(), ShowcaseError> {
+    if bmp_pixel_bytes(width, height).is_some() {
+        Ok(())
+    } else {
+        Err(ShowcaseError::InvalidFrameSize { width, height })
+    }
+}
+
+/// True when every value is finite (not NaN or ±inf).
+fn all_finite(values: &[f32]) -> bool {
+    values.iter().all(|value| value.is_finite())
+}
+
+/// Advances the environment until its pending weather transition completes.
+/// Returns `false` if it did not settle within `max_steps`, so a demo never
+/// spins forever on a stuck (or non-finite) transition.
+fn settle_weather(env: &mut EnvironmentSystem, dt: f32, max_steps: usize) -> bool {
+    for _ in 0..max_steps {
+        if env.transition_progress >= 1.0 {
+            return true;
+        }
+        env.update(dt);
+    }
+    env.transition_progress >= 1.0
+}
+
+/// Writes the rendered frame, keeping the failing path and cause.
+fn export_frame_bmp(pass: &SoftwareRasterPass, path: &Path) -> Result<(), ShowcaseError> {
+    pass.export_frame_bmp(path)
+        .map_err(|source| ShowcaseError::Export {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn verify_gameplay_systems() {
@@ -199,36 +309,68 @@ fn verify_open_world_systems() {
     for _ in 0..120 {
         vehicle.update(1.0 / 60.0, 0.0);
     }
-    println!(
-        "4-Wheel Vehicle: speed={:.1} km/h gear={} rpm={:.0} FL_susp={:.2}m skid={:.2}",
+    let (speed, rpm, suspension, skid) = (
         vehicle.get_speed_kmh(),
-        vehicle.current_gear,
         vehicle.engine_rpm,
         vehicle.wheels[0].current_suspension_length,
-        vehicle.wheels[2].skid_intensity
+        vehicle.wheels[2].skid_intensity,
+    );
+    assert!(
+        all_finite(&[speed, rpm, suspension, skid]),
+        "vehicle state is not finite: speed={speed} rpm={rpm} suspension={suspension} skid={skid}"
+    );
+    println!(
+        "4-Wheel Vehicle: speed={:.1} km/h gear={} rpm={:.0} FL_susp={:.2}m skid={:.2}",
+        speed, vehicle.current_gear, rpm, suspension, skid
     );
 
     // 3. Orbit Camera with Obstacle Collision Clamping
     let mut camera_rig = OrbitCameraRig::new();
     let obstacle_wall = AABB::new(Vec3::new(-5.0, 0.0, 2.0), Vec3::new(5.0, 5.0, 3.0));
     camera_rig.update(0.1, Vec3::ZERO, player_car_velocity, &[obstacle_wall]);
-    println!(
-        "Orbit Camera: pos=({:.1}, {:.1}, {:.1}) clamped_dist={:.2}m fov={:.1}°",
+    let (camera_x, camera_y, camera_z) = (
         camera_rig.current_position.x,
         camera_rig.current_position.y,
         camera_rig.current_position.z,
+    );
+    assert!(
+        all_finite(&[
+            camera_x,
+            camera_y,
+            camera_z,
+            camera_rig.current_distance,
+            camera_rig.fov_degrees,
+        ]),
+        "orbit camera state is not finite: pos=({camera_x}, {camera_y}, {camera_z}) \
+         distance={} fov={}",
         camera_rig.current_distance,
         camera_rig.fov_degrees
+    );
+    println!(
+        "Orbit Camera: pos=({:.1}, {:.1}, {:.1}) clamped_dist={:.2}m fov={:.1}°",
+        camera_x, camera_y, camera_z, camera_rig.current_distance, camera_rig.fov_degrees
     );
 
     // 4. Atmosphere & Dynamic Weather System
     let mut env = EnvironmentSystem::new();
     env.time.hours = 18.5; // Sunset
     env.set_weather(WeatherPreset::Rain, 2.0);
-    for _ in 0..120 {
-        env.update(1.0 / 60.0);
-    }
+    // A fixed 120-frame loop left the transition just short of completion: it
+    // printed `weather=Clear` while rain was already at 0.8.
+    assert!(
+        settle_weather(&mut env, 1.0 / 60.0, 600),
+        "the rain transition must settle"
+    );
+    assert_eq!(
+        env.current_weather,
+        WeatherPreset::Rain,
+        "the demo asked for rain but the weather did not settle"
+    );
     let atmo = env.evaluate_atmosphere();
+    assert!(
+        all_finite(&[atmo.sun_direction.y, atmo.rain_intensity, atmo.surface_wetness]),
+        "atmosphere state is not finite"
+    );
     println!(
         "Atmosphere: time={:02.0}:{:02.0} weather={:?} sun_elev={:.2} rain={:.1} wetness={:.2}",
         env.time.hours,
@@ -271,8 +413,16 @@ fn verify_open_world_systems() {
     println!();
 }
 
-fn demonstrate_3d_pipeline() {
+fn demonstrate_3d_pipeline() -> Result<(), ShowcaseError> {
+    demonstrate_3d_pipeline_to(Path::new("docs/render_frame.bmp"))
+}
+
+/// Renders the showcase frame and exports it to `output_bmp`. Kept separate
+/// from [`demonstrate_3d_pipeline`] so tests can export to a scratch path
+/// without touching the committed artifact.
+fn demonstrate_3d_pipeline_to(output_bmp: &Path) -> Result<(), ShowcaseError> {
     println!("--- 3D RSC7 Model Decoding & Software Rasterizer Pipeline ---");
+    validate_frame_size(FRAME_WIDTH, FRAME_HEIGHT)?;
 
     // 1. Synthesize and decode a GTA 5 3D Drawable (.ydr)
     let car_bytes = create_synthetic_rsc7_drawable("adder_chassis.ydr", "car");
@@ -314,8 +464,7 @@ fn demonstrate_3d_pipeline() {
     );
 
     // 3. Setup Renderer and Camera
-    let width = 640;
-    let height = 480;
+    let (width, height) = (FRAME_WIDTH, FRAME_HEIGHT);
     let config = OwRenderConfig {
         width,
         height,
@@ -353,13 +502,15 @@ fn demonstrate_3d_pipeline() {
         stats.triangles_rendered, stats.fragments_processed, stats.fragments_passed
     );
 
-    // 5. Export rendered frame to BMP
-    let _ = std::fs::create_dir_all("docs");
-    let output_bmp = Path::new("docs/render_frame.bmp");
-    if let Ok(()) = pass.export_frame_bmp(output_bmp) {
-        println!("  Rendered Frame Exported: {} (640x480 24-bit BMP)", output_bmp.display());
-    }
+    // 5. Export rendered frame to BMP. `save_bmp` creates the parent directory;
+    // a failed write must surface instead of being mistaken for success.
+    export_frame_bmp(&pass, output_bmp)?;
+    println!(
+        "  Rendered Frame Exported: {} ({width}x{height} 24-bit BMP)",
+        output_bmp.display()
+    );
     println!();
+    Ok(())
 }
 
 fn verify_newest_subsystems() {
@@ -530,6 +681,7 @@ fn verify_newest_subsystems() {
         probe.set_sound_occlusion(sound_id, occlusion);
         let mut buffer = vec![0.0f32; 1024 * 2];
         probe.mix_interleaved(&mut buffer);
+        probe.shutdown();
         buffer
     };
     let clear = render_occlusion(0.0);
@@ -544,6 +696,9 @@ fn verify_newest_subsystems() {
         "  [PASS] Audio: reverb_send inside={:.2} far={:.2} | occlusion rms clear={:.3} blocked={:.3}",
         inside, far, clear_rms, blocked_rms
     );
+    audio.shutdown();
+    assert!(!audio.is_initialized(), "the audio system must be torn down");
+    assert_eq!(audio.voice_count(), 0, "shutdown must stop every voice");
     println!();
 }
 
@@ -903,7 +1058,8 @@ struct Open {
 
 impl PartialEq for Open {
     fn eq(&self, other: &Self) -> bool {
-        self.f == other.f && self.index == other.index
+        // `total_cmp` keeps Eq consistent with Ord when a cost is NaN.
+        self.f.total_cmp(&other.f) == Ordering::Equal && self.index == other.index
     }
 }
 
@@ -911,10 +1067,11 @@ impl Eq for Open {}
 
 impl Ord for Open {
     fn cmp(&self, other: &Self) -> Ordering {
+        // `partial_cmp().unwrap_or(Equal)` equated NaN with every cost, which
+        // breaks the total order a `BinaryHeap` relies on.
         other
             .f
-            .partial_cmp(&self.f)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&self.f)
             .then_with(|| other.index.cmp(&self.index))
     }
 }
@@ -1160,5 +1317,158 @@ impl Seek for BoundedFile {
         self.position = target as u64;
         self.file.seek(SeekFrom::Start(self.start + self.position))?;
         Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A per-process scratch path; tests never touch `docs/render_frame.bmp`.
+    fn temp_bmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ferge-showcase-{}-{name}.bmp", std::process::id()))
+    }
+
+    #[test]
+    fn banner_crate_count_matches_the_workspace() {
+        let manifest =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+                .expect("read the workspace manifest");
+        let members = manifest
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("members = ["))
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with(']'))
+            .filter(|line| line.trim_start().starts_with("\"crates/"))
+            .count();
+        assert_eq!(
+            members, WORKSPACE_LIBRARY_CRATES,
+            "the showcase banner's crate count is stale"
+        );
+    }
+
+    #[test]
+    fn frame_size_validation_rejects_unrepresentable_bmp_dimensions() {
+        assert!(validate_frame_size(FRAME_WIDTH, FRAME_HEIGHT).is_ok());
+        assert!(validate_frame_size(0, 480).is_err());
+        assert!(validate_frame_size(640, 0).is_err());
+        assert!(validate_frame_size(i32::MAX as u32 + 1, 1).is_err());
+        assert!(validate_frame_size(1, i32::MAX as u32 + 1).is_err());
+        // 3 bytes per pixel padded to 4: 65536 x 65536 rows overflow the u32 size field.
+        assert!(bmp_pixel_bytes(1 << 16, 1 << 16).is_none());
+        assert!(bmp_pixel_bytes(1, u32::MAX).is_none());
+        // The largest 4-byte-aligned payload that still fits with the 54-byte header.
+        let max_rows = ((u64::from(u32::MAX) - BMP_HEADER_BYTES) / 4) as u32;
+        assert!(bmp_pixel_bytes(1, max_rows).is_some());
+        assert!(bmp_pixel_bytes(1, max_rows + 1).is_none());
+    }
+
+    #[test]
+    fn finite_guard_rejects_nan_and_infinity() {
+        assert!(all_finite(&[0.0, -1.5, f32::MAX, f32::MIN_POSITIVE]));
+        assert!(all_finite(&[]));
+        assert!(!all_finite(&[1.0, f32::NAN]));
+        assert!(!all_finite(&[f32::INFINITY]));
+        assert!(!all_finite(&[f32::NEG_INFINITY]));
+    }
+
+    #[test]
+    fn weather_transition_settles_and_reports_rain() {
+        let mut env = EnvironmentSystem::new();
+        env.set_weather(WeatherPreset::Rain, 2.0);
+        assert!(
+            settle_weather(&mut env, 1.0 / 60.0, 600),
+            "the rain transition must settle"
+        );
+        assert_eq!(env.current_weather, WeatherPreset::Rain);
+        assert_eq!(env.transition_progress, 1.0);
+
+        // A non-finite step can never advance the transition; the helper stays bounded.
+        let mut stuck = EnvironmentSystem::new();
+        stuck.set_weather(WeatherPreset::Rain, 2.0);
+        assert!(!settle_weather(&mut stuck, f32::NAN, 10));
+        assert!(stuck.transition_progress.is_finite());
+    }
+
+    #[test]
+    fn export_failure_is_reported_not_swallowed() {
+        let pass = SoftwareRasterPass::new(4, 4);
+        // A NUL byte is invalid in a Windows path, so the write fails.
+        let outcome = export_frame_bmp(&pass, Path::new("render\0frame.bmp"));
+        match outcome {
+            Err(ShowcaseError::Export { .. }) => {}
+            other => panic!("expected an export error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn showcase_frame_export_is_deterministic_and_well_formed() {
+        let first_path = temp_bmp("determinism-a");
+        let second_path = temp_bmp("determinism-b");
+        demonstrate_3d_pipeline_to(&first_path).expect("first showcase export");
+        demonstrate_3d_pipeline_to(&second_path).expect("second showcase export");
+
+        let first = std::fs::read(&first_path).expect("read the first frame");
+        let second = std::fs::read(&second_path).expect("read the second frame");
+        assert_eq!(first, second, "the showcase frame must be deterministic");
+
+        let payload =
+            bmp_pixel_bytes(FRAME_WIDTH, FRAME_HEIGHT).expect("valid frame size") as usize;
+        assert_eq!(first.len(), BMP_HEADER_BYTES as usize + payload);
+        assert_eq!(&first[0..2], b"BM");
+        let file_size = u32::from_le_bytes(first[2..6].try_into().unwrap());
+        assert_eq!(
+            file_size as usize,
+            first.len(),
+            "the header size must match the file"
+        );
+        assert_eq!(
+            u32::from_le_bytes(first[18..22].try_into().unwrap()),
+            FRAME_WIDTH
+        );
+        assert_eq!(
+            u32::from_le_bytes(first[22..26].try_into().unwrap()),
+            FRAME_HEIGHT
+        );
+        assert_eq!(u16::from_le_bytes(first[28..30].try_into().unwrap()), 24);
+        assert_eq!(
+            u32::from_le_bytes(first[34..38].try_into().unwrap()) as usize,
+            payload
+        );
+        assert!(
+            first[BMP_HEADER_BYTES as usize..]
+                .chunks_exact(3)
+                .any(|pixel| pixel != [0, 0, 0]),
+            "the exported frame must not be blank"
+        );
+    }
+
+    #[test]
+    fn open_heap_orders_non_finite_costs_totally() {
+        let nan = Open { f: f32::NAN, index: 0 };
+        let finite = Open { f: 1.0, index: 1 };
+        // `partial_cmp().unwrap_or(Equal)` used to equate NaN with every cost.
+        assert_ne!(nan.cmp(&finite), Ordering::Equal);
+        assert_ne!(finite.cmp(&nan), Ordering::Equal);
+        // Eq must agree with Ord for the same values.
+        assert!(nan == Open { f: f32::NAN, index: 0 });
+        assert!(nan != finite);
+        // Finite costs keep the min-heap order.
+        assert_eq!(finite.cmp(&Open { f: 2.0, index: 2 }), Ordering::Greater);
+    }
+
+    #[test]
+    fn audio_shutdown_stops_voices() {
+        let audio = AudioSystem::new(AudioConfig::default());
+        assert!(audio.initialize());
+        let sound = audio.register_sound(
+            Sound::new("cleanup_probe", SoundFormat::PCM16, 48_000, 1)
+                .with_samples(vec![0.25; 480]),
+        );
+        assert!(audio.play_sound(sound, None));
+        assert!(audio.voice_count() > 0, "the probe must own a voice");
+        audio.shutdown();
+        assert_eq!(audio.voice_count(), 0, "shutdown must stop every voice");
+        assert!(!audio.is_initialized());
     }
 }
