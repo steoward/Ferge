@@ -37,6 +37,7 @@
 //! reverse-engineered Rockstar source code, and is testable with 100%
 //! synthetic assets and no game files.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek};
 use ow_math::{Vec2, Vec3, Vec4};
 use crate::rpf::{RpfArchive, RpfEntry};
@@ -82,6 +83,12 @@ pub enum Rsc7Error {
     UnsupportedVersion(u32),
     DecompressionFailed(String),
     BufferTooSmall { required: usize, actual: usize },
+    /// Retained geometry bytes for one drawable exceeded the output budget.
+    ///
+    /// Duplicate geometry pointers are deduplicated, but distinct pointers can
+    /// still legally alias the same graphics bytes; the budget bounds the total
+    /// copied output so a small input cannot amplify into multi-GiB of `Vec`s.
+    GeometryOutputBudgetExceeded { requested: usize, remaining: usize },
     InvalidPointer { address: u32, segment: &'static str },
     CorruptedData(String),
     NotFound(String),
@@ -108,6 +115,13 @@ impl std::fmt::Display for Rsc7Error {
             Rsc7Error::DecompressionFailed(msg) => write!(f, "RSC7 decompression failed: {}", msg),
             Rsc7Error::BufferTooSmall { required, actual } => {
                 write!(f, "Buffer too small: required {} bytes, got {}", required, actual)
+            }
+            Rsc7Error::GeometryOutputBudgetExceeded { requested, remaining } => {
+                write!(
+                    f,
+                    "RSC7 geometry output budget exceeded: requested {} bytes, {} remaining",
+                    requested, remaining
+                )
             }
             Rsc7Error::InvalidPointer { address, segment } => {
                 write!(f, "Invalid virtual pointer 0x{:08X} for segment '{}'", address, segment)
@@ -530,26 +544,25 @@ impl Rsc7Geometry {
 
     /// Extracts triangle indices from the index buffer, widened to `u32`.
     ///
-    /// The buffer carries no element-width tag. A buffer that is exactly
-    /// `index_count * 2` bytes is read as `u16` (the layout the legacy RSC7
-    /// parser produces), exactly `index_count * 4` bytes as `u32`, and any
-    /// other padded buffer is read with the widest element that fits. The
-    /// previous "u16 if it fits, otherwise u32" order made the `u32` branch
-    /// unreachable, silently reinterpreting 32-bit indices as 16-bit pairs.
+    /// The buffer carries no element-width tag. An exact `index_count * 4`
+    /// buffer is read as `u32` and an exact `index_count * 2` buffer as `u16`
+    /// (the layout the legacy RSC7 parser produces). A padded buffer is only
+    /// accepted in the width implied by the vertex count - the same accessor
+    /// information [`crate::rage::RageGeometry`] uses - so meshes above
+    /// 65 535 vertices read `u32` and smaller meshes read `u16`. Padding alone
+    /// never promotes a `u16` buffer to `u32`; a buffer too short for the
+    /// chosen width yields no indices.
     pub fn to_indices(&self) -> Vec<u32> {
         let count = self.index_count as usize;
         let len = self.index_buffer_raw.len();
 
-        let width = if count.checked_mul(4) == Some(len) {
-            4
-        } else if count.checked_mul(2) == Some(len) {
-            2
-        } else if count.checked_mul(4).is_some_and(|need| len >= need) {
-            4
-        } else if count.checked_mul(2).is_some_and(|need| len >= need) {
-            2
-        } else {
-            return Vec::new();
+        let width = match (count.checked_mul(4), count.checked_mul(2)) {
+            (Some(wide), _) if len == wide => 4,
+            (_, Some(narrow)) if len == narrow => 2,
+            // Padded buffer: the vertex count decides the element width.
+            (Some(wide), _) if self.vertex_count > 0xFFFF && len >= wide => 4,
+            (_, Some(narrow)) if len >= narrow => 2,
+            _ => return Vec::new(),
         };
 
         let mut indices = Vec::with_capacity(count);
@@ -690,11 +703,14 @@ impl Rsc7Drawable {
             None
         };
 
-        // Read 4-tier LOD Models: High (+0x50), Med (+0x58), Low (+0x60), VLow (+0x68)
-        let lod_high = parse_lod_tier(&reader, 0x50, bounding_box_min, bounding_box_max)?;
-        let lod_med = parse_lod_tier(&reader, 0x58, bounding_box_min, bounding_box_max)?;
-        let lod_low = parse_lod_tier(&reader, 0x60, bounding_box_min, bounding_box_max)?;
-        let lod_vlow = parse_lod_tier(&reader, 0x68, bounding_box_min, bounding_box_max)?;
+        // Read 4-tier LOD Models: High (+0x50), Med (+0x58), Low (+0x60), VLow (+0x68).
+        // One output budget spans every tier, so duplicate or aliasing geometry
+        // pointers cannot multiply retained copies across the drawable.
+        let mut geometry_budget = RSC7_MAX_GEOMETRY_OUTPUT_BYTES;
+        let lod_high = parse_lod_tier(&reader, 0x50, bounding_box_min, bounding_box_max, &mut geometry_budget)?;
+        let lod_med = parse_lod_tier(&reader, 0x58, bounding_box_min, bounding_box_max, &mut geometry_budget)?;
+        let lod_low = parse_lod_tier(&reader, 0x60, bounding_box_min, bounding_box_max, &mut geometry_budget)?;
+        let lod_vlow = parse_lod_tier(&reader, 0x68, bounding_box_min, bounding_box_max, &mut geometry_budget)?;
 
         Ok(Self {
             name,
@@ -855,12 +871,40 @@ fn bounded_entry_count(available: usize, offset: usize, declared: u32) -> usize 
     (declared as usize).min(addressable)
 }
 
+/// Total bytes of geometry buffers one drawable may retain.
+///
+/// `bounded_entry_count` limits how many pointers are walked, not how much
+/// memory the walk produces: every entry may legally point at the same (or an
+/// aliasing) geometry, and `parse_geometry` copies each buffer with `to_vec`.
+/// Deduplicating pointers is not enough because distinct pointers can still
+/// address the same graphics bytes, so the copies are charged against this
+/// budget (the same cap as decompression, which is ample for real assets).
+const RSC7_MAX_GEOMETRY_OUTPUT_BYTES: usize = RSC7_MAX_DECOMPRESSED_SIZE;
+
+/// Charges `bytes` of copied geometry against the remaining drawable budget.
+fn charge_geometry_budget(budget: &mut usize, bytes: usize) -> Result<(), Rsc7Error> {
+    if bytes > *budget {
+        return Err(Rsc7Error::GeometryOutputBudgetExceeded {
+            requested: bytes,
+            remaining: *budget,
+        });
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
 /// Parses an LOD tier from a pointer offset on the Drawable struct.
+///
+/// Geometry pointers are deduplicated by their resolved system offset, and
+/// every copied buffer byte is charged against `output_budget`, which is
+/// shared across all tiers of one drawable. Exhausting it is a typed error
+/// rather than a silently truncated mesh.
 fn parse_lod_tier(
     reader: &Rsc7VirtualReader,
     lod_ptr_offset: usize,
     default_min: Vec3,
     default_max: Vec3,
+    output_budget: &mut usize,
 ) -> Result<Option<Rsc7LodModel>, Rsc7Error> {
     let ptr = reader.read_u64_system(lod_ptr_offset).unwrap_or(0);
     if ptr == 0 {
@@ -878,6 +922,9 @@ fn parse_lod_tier(
     let render_dist = reader.read_f32_system(model_offset + 0x28).unwrap_or(100.0);
 
     let mut submeshes = Vec::new();
+    // Deduplicate by resolved offset: two raw pointers that differ only in
+    // their segment base still name the same geometry.
+    let mut seen_geometry = HashSet::new();
 
     if geom_ptr != 0 {
         if let Ok(geom_list_off) = reader.resolve_system_offset(geom_ptr) {
@@ -885,10 +932,18 @@ fn parse_lod_tier(
             for i in 0..entries {
                 let entry_off = geom_list_off + (i * 8);
                 let single_geom_ptr = reader.read_u64_system(entry_off).unwrap_or(0);
-                if single_geom_ptr != 0 {
-                    if let Ok(geom) = parse_geometry(reader, single_geom_ptr) {
-                        submeshes.push(geom);
-                    }
+                let Ok(geom_offset) = reader.resolve_system_offset(single_geom_ptr) else {
+                    continue;
+                };
+                if !seen_geometry.insert(geom_offset) {
+                    continue;
+                }
+                match parse_geometry_with_budget(reader, single_geom_ptr, output_budget) {
+                    Ok(geom) => submeshes.push(geom),
+                    // A budget breach is a resource-level failure, not a
+                    // malformed entry to skip.
+                    Err(err @ Rsc7Error::GeometryOutputBudgetExceeded { .. }) => return Err(err),
+                    Err(_) => {}
                 }
             }
         }
@@ -896,8 +951,10 @@ fn parse_lod_tier(
 
     // Direct fallback if geometries array was inlined directly
     if submeshes.is_empty() {
-        if let Ok(geom) = parse_geometry(reader, ptr) {
-            submeshes.push(geom);
+        match parse_geometry_with_budget(reader, ptr, output_budget) {
+            Ok(geom) => submeshes.push(geom),
+            Err(err @ Rsc7Error::GeometryOutputBudgetExceeded { .. }) => return Err(err),
+            Err(_) => {}
         }
     }
 
@@ -913,8 +970,22 @@ fn parse_lod_tier(
     }))
 }
 
-/// Parses an individual `Rsc7Geometry` structure.
+/// Parses an individual `Rsc7Geometry` structure with the default budget.
+///
+/// Test-only convenience wrapper; production paths thread a shared budget.
+#[cfg(test)]
 fn parse_geometry(reader: &Rsc7VirtualReader, geom_ptr: u64) -> Result<Rsc7Geometry, Rsc7Error> {
+    let mut budget = RSC7_MAX_GEOMETRY_OUTPUT_BYTES;
+    parse_geometry_with_budget(reader, geom_ptr, &mut budget)
+}
+
+/// Parses an individual `Rsc7Geometry` structure, charging copied buffer bytes
+/// against `output_budget` before allocating them.
+fn parse_geometry_with_budget(
+    reader: &Rsc7VirtualReader,
+    geom_ptr: u64,
+    output_budget: &mut usize,
+) -> Result<Rsc7Geometry, Rsc7Error> {
     let geom_offset = reader.resolve_system_offset(geom_ptr)?;
 
     let vb_ptr = reader.read_u64_system(geom_offset + 0x18).unwrap_or(0);
@@ -931,19 +1002,25 @@ fn parse_geometry(reader: &Rsc7VirtualReader, geom_ptr: u64) -> Result<Rsc7Geome
     // Counts and strides come from the resource: compute the byte lengths in
     // usize with saturation so a hostile count cannot overflow.
     let vertex_bytes = (vertices_count as usize).saturating_mul(stride as usize);
-    let vertex_raw_bytes = reader
-        .resolve_graphics_slice(vb_data_ptr, vertex_bytes)
-        .map(|s| s.to_vec())
-        .unwrap_or_default();
+    let vertex_raw_bytes = match reader.resolve_graphics_slice(vb_data_ptr, vertex_bytes) {
+        Ok(slice) => {
+            charge_geometry_budget(output_budget, slice.len())?;
+            slice.to_vec()
+        }
+        Err(_) => Vec::new(),
+    };
 
     // Parse IndexBuffer
     let ib_off = reader.resolve_system_offset(ib_ptr)?;
     let ib_data_ptr = reader.read_u64_system(ib_off + 0x10).unwrap_or(0);
     let index_bytes = (indices_count as usize).saturating_mul(2);
-    let index_raw_bytes = reader
-        .resolve_graphics_slice(ib_data_ptr, index_bytes)
-        .map(|s| s.to_vec())
-        .unwrap_or_default();
+    let index_raw_bytes = match reader.resolve_graphics_slice(ib_data_ptr, index_bytes) {
+        Ok(slice) => {
+            charge_geometry_budget(output_budget, slice.len())?;
+            slice.to_vec()
+        }
+        Err(_) => Vec::new(),
+    };
 
     // Parse VertexDeclaration
     let decl = if vb_decl_ptr != 0 {
@@ -2085,5 +2162,97 @@ mod tests {
 
         let single = Rsc7VirtualAllocation::decode(Rsc7VirtualAllocation::encode(0, 0));
         assert_eq!(single.page_count, 1);
+    }
+
+    #[test]
+    fn padded_index_buffers_use_the_vertex_count_not_padding() {
+        let mut geometry = empty_geometry();
+        geometry.index_count = 2;
+        geometry.vertex_count = 3;
+
+        // u16 indices followed by 8 padding bytes: 12 bytes reaches
+        // 4 * index_count, but a small mesh can only use 16-bit indices.
+        let mut padded_u16 = Vec::new();
+        padded_u16.extend_from_slice(&7u16.to_le_bytes());
+        padded_u16.extend_from_slice(&9u16.to_le_bytes());
+        padded_u16.extend_from_slice(&[0u8; 8]);
+        geometry.index_buffer_raw = padded_u16;
+        assert_eq!(
+            geometry.to_indices(),
+            vec![7, 9],
+            "padding must not promote a u16 buffer to u32"
+        );
+
+        // A wide mesh (above 65 535 vertices) keeps the u32 reading.
+        geometry.vertex_count = 0x1_0000;
+        let mut padded_u32 = Vec::new();
+        padded_u32.extend_from_slice(&7u32.to_le_bytes());
+        padded_u32.extend_from_slice(&9u32.to_le_bytes());
+        padded_u32.extend_from_slice(&[0u8; 4]);
+        geometry.index_buffer_raw = padded_u32;
+        assert_eq!(geometry.to_indices(), vec![7, 9], "a wide mesh reads u32");
+
+        // Too short for the chosen width: no indices instead of a panic.
+        geometry.vertex_count = 3;
+        geometry.index_buffer_raw = vec![0u8; 3];
+        assert!(geometry.to_indices().is_empty());
+    }
+
+    #[test]
+    fn lod_tier_deduplicates_geometry_and_enforces_the_output_budget() {
+        let base = u64::from(RSC7_SYSTEM_BASE);
+        let mut image = vec![0u8; 0x400];
+        let lod = 0x080usize;
+        let geom_list = 0x100usize;
+        let geometry = 0x180usize;
+        let vertex_buffer = 0x220usize;
+        let index_buffer = 0x280usize;
+
+        // Drawable root -> LOD model -> geometry pointer list.
+        put_u64(&mut image, 0x00, base | lod as u64);
+        put_u64(&mut image, lod + 0x08, base | geom_list as u64);
+        put_u32(&mut image, lod + 0x10, 4); // declared count
+        // Four entries naming the same geometry, half of them without the
+        // segment base: deduplication must use the resolved offset.
+        for (slot, pointer) in [
+            base | geometry as u64,
+            geometry as u64,
+            base | geometry as u64,
+            geometry as u64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put_u64(&mut image, geom_list + slot * 8, pointer);
+        }
+
+        put_u64(&mut image, geometry + 0x18, base | vertex_buffer as u64);
+        put_u64(&mut image, geometry + 0x38, base | index_buffer as u64);
+        put_u32(&mut image, geometry + 0x58, 2); // index count
+        put_u16(&mut image, geometry + 0x60, 1); // vertex count
+
+        put_u16(&mut image, vertex_buffer + 0x08, 4); // stride
+        put_u64(&mut image, vertex_buffer + 0x10, u64::from(RSC7_GRAPHICS_BASE));
+        put_u64(&mut image, index_buffer + 0x10, u64::from(RSC7_GRAPHICS_BASE) | 4);
+
+        let reader = Rsc7VirtualReader::new(&image, &[0u8; 16]);
+        let min = Vec3::new(0.0, 0.0, 0.0);
+        let max = Vec3::new(1.0, 1.0, 1.0);
+
+        let mut budget = 1024usize;
+        let model = parse_lod_tier(&reader, 0, min, max, &mut budget)
+            .expect("tier parses")
+            .expect("tier present");
+        assert_eq!(model.submeshes.len(), 1, "duplicate pointers parse once");
+        assert_eq!(model.submeshes[0].vertex_buffer_raw.len(), 4);
+        assert_eq!(model.submeshes[0].index_buffer_raw.len(), 4);
+        assert_eq!(budget, 1024 - 8, "only the unique geometry is charged");
+
+        // A budget smaller than one geometry's copied bytes fails with the
+        // typed error before anything beyond the budget is retained.
+        let mut tight = 4usize;
+        let err = parse_lod_tier(&reader, 0, min, max, &mut tight)
+            .expect_err("the output budget is enforced");
+        assert!(matches!(err, Rsc7Error::GeometryOutputBudgetExceeded { .. }));
     }
 }
