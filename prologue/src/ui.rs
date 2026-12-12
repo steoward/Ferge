@@ -88,34 +88,93 @@ pub fn anchored_rect(viewport: Vec2, anchor: Anchor, offset: Vec2, size: Vec2) -
 /// A word wider than `max_width` is kept whole on its own line; words are
 /// never dropped. Empty input yields a single empty line.
 pub fn wrap_text(text: &str, scale: f32, max_width: f32) -> Vec<String> {
-    let max_width = max_width.max(0.0);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        let candidate_width = if current.is_empty() {
-            hud::text_width(word, scale)
-        } else {
-            hud::text_width(&current, scale)
-                + hud::text_width(" ", scale)
-                + hud::text_width(word, scale)
-        };
-        if current.is_empty() || candidate_width <= max_width {
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(word);
-        } else {
-            lines.push(std::mem::take(&mut current));
-            current.push_str(word);
+    let mut lines: Vec<String> = Vec::new();
+    for (word, starts_line) in WrapWords::new(text, scale, max_width) {
+        if starts_line {
+            lines.push(String::new());
         }
-    }
-    if !current.is_empty() {
-        lines.push(current);
+        let line = lines.last_mut().expect("a word always has a line");
+        if !starts_line {
+            line.push(' ');
+        }
+        line.push_str(word);
     }
     if lines.is_empty() {
         lines.push(String::new());
     }
     lines
+}
+
+/// Words of a paragraph grouped into wrapped lines.
+///
+/// Yields `(word, starts_line)`; words on one line are separated by a single
+/// space. This is the one wrapping decision shared by [`wrap_text`], widget
+/// measurement and command flattening, so they can never disagree.
+struct WrapWords<'a> {
+    words: std::str::SplitWhitespace<'a>,
+    scale: f32,
+    max_width: f32,
+    /// Characters in the line being built, including its separating spaces.
+    line_chars: usize,
+}
+
+impl<'a> WrapWords<'a> {
+    fn new(text: &'a str, scale: f32, max_width: f32) -> Self {
+        Self {
+            words: text.split_whitespace(),
+            scale,
+            max_width: max_width.max(0.0),
+            line_chars: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for WrapWords<'a> {
+    type Item = (&'a str, bool);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let word = self.words.next()?;
+        let starts_line = if self.line_chars == 0 {
+            true
+        } else {
+            let candidate = self.line_chars as f32 * hud::CHAR_W * self.scale
+                + hud::text_width(" ", self.scale)
+                + hud::text_width(word, self.scale);
+            if candidate <= self.max_width {
+                false
+            } else {
+                self.line_chars = 0;
+                true
+            }
+        };
+        self.line_chars += word.chars().count() + if starts_line { 0 } else { 1 };
+        Some((word, starts_line))
+    }
+}
+
+/// Allocation-free line count and widest-line width of a wrapped paragraph.
+///
+/// Equals `wrap_text(text, scale, max_width)` followed by the per-line
+/// `hud::text_width` fold, without building the line strings.
+fn wrapped_extent(text: &str, scale: f32, max_width: f32) -> (usize, f32) {
+    let max_width = max_width.max(0.0);
+    let mut lines = 0usize;
+    let mut chars = 0usize;
+    let mut widest = 0usize;
+    for (word, starts_line) in WrapWords::new(text, scale, max_width) {
+        if starts_line {
+            widest = widest.max(chars);
+            lines += 1;
+            chars = word.chars().count();
+        } else {
+            chars += 1 + word.chars().count();
+        }
+    }
+    widest = widest.max(chars);
+    (
+        lines.max(1),
+        (widest as f32 * hud::CHAR_W * scale).min(max_width),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -545,13 +604,8 @@ impl Widget {
                 max_width,
                 ..
             } => {
-                let lines = wrap_text(text, *scale, *max_width);
-                let width = lines
-                    .iter()
-                    .map(|line| hud::text_width(line, *scale))
-                    .fold(0.0, f32::max)
-                    .min((*max_width).max(0.0));
-                Vec2::new(width, lines.len() as f32 * hud::CHAR_H * *scale)
+                let (lines, width) = wrapped_extent(text, *scale, *max_width);
+                Vec2::new(width, lines as f32 * hud::CHAR_H * *scale)
             }
             Widget::Row { .. } => Vec2::new(available.x, hud::CHAR_H * 1.6),
             Widget::Bar { size, .. } => *size,
@@ -770,10 +824,12 @@ impl UiTree {
         commands
     }
 
-    /// Replaces `out` with this tree's draw commands, reusing its capacity.
+    /// Replaces `out` with this tree's draw commands, reusing its capacity and
+    /// the text buffers of commands that already exist.
     pub fn layout_into(&self, viewport: Vec2, out: &mut Vec<UiCommand>) {
-        out.clear();
-        self.layout_into_with_interactive(viewport, out, &mut Vec::new());
+        let mut writer = CommandWriter::new(out);
+        self.layout_into_with_interactive(viewport, &mut writer, &mut Vec::new());
+        writer.finish();
     }
 
     /// Lays the tree out once, returning draw commands and interactive rects
@@ -781,14 +837,18 @@ impl UiTree {
     fn layout_with_interactive(&self, viewport: Vec2) -> (Vec<UiCommand>, Vec<Rect>) {
         let mut commands = Vec::new();
         let mut interactive = Vec::new();
-        self.layout_into_with_interactive(viewport, &mut commands, &mut interactive);
+        {
+            let mut writer = CommandWriter::new(&mut commands);
+            self.layout_into_with_interactive(viewport, &mut writer, &mut interactive);
+            writer.finish();
+        }
         (commands, interactive)
     }
 
     fn layout_into_with_interactive(
         &self,
         viewport: Vec2,
-        commands: &mut Vec<UiCommand>,
+        commands: &mut CommandWriter<'_>,
         interactive: &mut Vec<Rect>,
     ) {
         let size = self.root.measure(viewport);
@@ -823,10 +883,157 @@ impl UiTree {
     }
 }
 
+/// Cursor over a command buffer that overwrites existing commands instead of
+/// clearing the buffer.
+///
+/// A text command keeps its `String` allocation when overwritten, so laying
+/// unchanged content out again does not allocate. Commands past the last one
+/// written are dropped by [`Self::finish`].
+struct CommandWriter<'a> {
+    commands: &'a mut Vec<UiCommand>,
+    cursor: usize,
+}
+
+/// Overwrites `slot` with `value`, keeping its allocation.
+fn reuse_text(slot: &mut String, value: &str) {
+    if slot != value {
+        slot.clear();
+        slot.push_str(value);
+    }
+}
+
+impl<'a> CommandWriter<'a> {
+    fn new(commands: &'a mut Vec<UiCommand>) -> Self {
+        Self {
+            commands,
+            cursor: 0,
+        }
+    }
+
+    /// Drops commands the new layout did not produce.
+    fn finish(self) {
+        self.commands.truncate(self.cursor);
+    }
+
+    fn push_rect(&mut self, rect: Rect, color: [f32; 4]) {
+        let index = self.cursor;
+        self.cursor += 1;
+        match self.commands.get_mut(index) {
+            Some(UiCommand::Rect {
+                rect: slot_rect,
+                color: slot_color,
+            }) => {
+                *slot_rect = rect;
+                *slot_color = color;
+            }
+            Some(command) => *command = UiCommand::Rect { rect, color },
+            None => self.commands.push(UiCommand::Rect { rect, color }),
+        }
+    }
+
+    fn push_outline(&mut self, rect: Rect, width: f32, color: [f32; 4]) {
+        let index = self.cursor;
+        self.cursor += 1;
+        match self.commands.get_mut(index) {
+            Some(UiCommand::Outline {
+                rect: slot_rect,
+                width: slot_width,
+                color: slot_color,
+            }) => {
+                *slot_rect = rect;
+                *slot_width = width;
+                *slot_color = color;
+            }
+            Some(command) => *command = UiCommand::Outline { rect, width, color },
+            None => self.commands.push(UiCommand::Outline { rect, width, color }),
+        }
+    }
+
+    fn push_text(&mut self, text: &str, position: Vec2, scale: f32, color: [f32; 4]) {
+        let index = self.cursor;
+        self.cursor += 1;
+        match self.commands.get_mut(index) {
+            Some(UiCommand::Text {
+                text: slot_text,
+                position: slot_position,
+                scale: slot_scale,
+                color: slot_color,
+            }) => {
+                reuse_text(slot_text, text);
+                *slot_position = position;
+                *slot_scale = scale;
+                *slot_color = color;
+            }
+            Some(command) => {
+                *command = UiCommand::Text {
+                    text: text.to_string(),
+                    position,
+                    scale,
+                    color,
+                }
+            }
+            None => self.commands.push(UiCommand::Text {
+                text: text.to_string(),
+                position,
+                scale,
+                color,
+            }),
+        }
+    }
+
+    fn push_text_right(&mut self, text: &str, right: f32, y: f32, scale: f32, color: [f32; 4]) {
+        let index = self.cursor;
+        self.cursor += 1;
+        match self.commands.get_mut(index) {
+            Some(UiCommand::TextRight {
+                text: slot_text,
+                right: slot_right,
+                y: slot_y,
+                scale: slot_scale,
+                color: slot_color,
+            }) => {
+                reuse_text(slot_text, text);
+                *slot_right = right;
+                *slot_y = y;
+                *slot_scale = scale;
+                *slot_color = color;
+            }
+            Some(command) => {
+                *command = UiCommand::TextRight {
+                    text: text.to_string(),
+                    right,
+                    y,
+                    scale,
+                    color,
+                }
+            }
+            None => self.commands.push(UiCommand::TextRight {
+                text: text.to_string(),
+                right,
+                y,
+                scale,
+                color,
+            }),
+        }
+    }
+
+    /// Starts a text command with an empty buffer at the cursor.
+    fn begin_text(&mut self, position: Vec2, scale: f32, color: [f32; 4]) {
+        self.push_text("", position, scale, color);
+    }
+
+    /// Appends to the text command most recently started.
+    fn append_text(&mut self, value: &str) {
+        if let Some(UiCommand::Text { text, .. }) = self.commands.get_mut(self.cursor - 1) {
+            text.push_str(value);
+        }
+    }
+}
+
 fn place(
     widget: &Widget,
     rect: Rect,
-    commands: &mut Vec<UiCommand>,
+    commands: &mut CommandWriter<'_>,
     interactive: &mut Vec<Rect>,
 ) {
     match widget {
@@ -837,15 +1044,9 @@ fn place(
             children,
             ..
         } => {
-            commands.push(UiCommand::Rect {
-                rect,
-                color: *color,
-            });
+            commands.push_rect(rect, *color);
             if let Some(accent) = accent {
-                commands.push(UiCommand::Rect {
-                    rect: Rect::new(rect.x, rect.y, rect.w, 3.0),
-                    color: *accent,
-                });
+                commands.push_rect(Rect::new(rect.x, rect.y, rect.w, 3.0), *accent);
             }
             let content = rect.inset(layout.padding);
             let mut cursor = match layout.direction {
@@ -879,21 +1080,11 @@ fn place(
                 }
             }
         }
-        Widget::Outline { width, color, .. } => commands.push(UiCommand::Outline {
-            rect,
-            width: *width,
-            color: *color,
-        }),
-        Widget::Fill { color } => commands.push(UiCommand::Rect {
-            rect,
-            color: *color,
-        }),
-        Widget::Label { text, scale, color } => commands.push(UiCommand::Text {
-            text: text.clone(),
-            position: Vec2::new(rect.x, rect.y),
-            scale: *scale,
-            color: *color,
-        }),
+        Widget::Outline { width, color, .. } => commands.push_outline(rect, *width, *color),
+        Widget::Fill { color } => commands.push_rect(rect, *color),
+        Widget::Label { text, scale, color } => {
+            commands.push_text(text, Vec2::new(rect.x, rect.y), *scale, *color);
+        }
         Widget::Paragraph {
             text,
             scale,
@@ -901,14 +1092,24 @@ fn place(
             max_width,
         } => {
             // The enclosing panel aligns the paragraph's block rect; lines
-            // flow left-to-right inside it.
-            for (index, line) in wrap_text(text, *scale, *max_width).into_iter().enumerate() {
-                commands.push(UiCommand::Text {
-                    text: line,
-                    position: Vec2::new(rect.x, rect.y + index as f32 * hud::CHAR_H * *scale),
-                    scale: *scale,
-                    color: *color,
-                });
+            // flow left-to-right inside it. Wrapping writes straight into the
+            // command text buffers, so a re-layout reuses their allocations.
+            let mut y = rect.y;
+            let mut opened = false;
+            for (word, starts_line) in WrapWords::new(text, *scale, *max_width) {
+                if starts_line {
+                    if opened {
+                        y += hud::CHAR_H * *scale;
+                    }
+                    commands.begin_text(Vec2::new(rect.x, y), *scale, *color);
+                    opened = true;
+                } else {
+                    commands.append_text(" ");
+                }
+                commands.append_text(word);
+            }
+            if !opened {
+                commands.push_text("", Vec2::new(rect.x, rect.y), *scale, *color);
             }
         }
         Widget::Row {
@@ -923,21 +1124,21 @@ fn place(
             } else {
                 [0.0, 0.0, 0.0, 0.0]
             };
-            commands.push(UiCommand::Rect {
-                rect: Rect::new(rect.x - 8.0, rect.y - 4.0, rect.w + 16.0, rect.h + 6.0),
-                color: highlight,
-            });
+            commands.push_rect(
+                Rect::new(rect.x - 8.0, rect.y - 4.0, rect.w + 16.0, rect.h + 6.0),
+                highlight,
+            );
             if *selected {
-                commands.push(UiCommand::Rect {
-                    rect: Rect::new(rect.x - 8.0, rect.y - 4.0, 3.0, rect.h + 6.0),
-                    color: [0.94, 0.78, 0.32, 1.0],
-                });
-                commands.push(UiCommand::Text {
-                    text: ">".to_string(),
-                    position: Vec2::new(rect.x - 20.0, rect.y),
-                    scale: 1.5,
-                    color: [0.94, 0.78, 0.32, 1.0],
-                });
+                commands.push_rect(
+                    Rect::new(rect.x - 8.0, rect.y - 4.0, 3.0, rect.h + 6.0),
+                    [0.94, 0.78, 0.32, 1.0],
+                );
+                commands.push_text(
+                    ">",
+                    Vec2::new(rect.x - 20.0, rect.y),
+                    1.5,
+                    [0.94, 0.78, 0.32, 1.0],
+                );
             }
             let color = if !enabled {
                 [0.45, 0.46, 0.5, 1.0]
@@ -946,19 +1147,8 @@ fn place(
             } else {
                 [0.96, 0.96, 0.96, 1.0]
             };
-            commands.push(UiCommand::Text {
-                text: label.clone(),
-                position: Vec2::new(rect.x, rect.y),
-                scale: 1.5,
-                color,
-            });
-            commands.push(UiCommand::TextRight {
-                text: value.clone(),
-                right: rect.x + rect.w,
-                y: rect.y,
-                scale: 1.3,
-                color,
-            });
+            commands.push_text(label, Vec2::new(rect.x, rect.y), 1.5, color);
+            commands.push_text_right(value, rect.x + rect.w, rect.y, 1.3, color);
         }
         Widget::Spacer { .. } => {}
         Widget::Bar {
@@ -967,16 +1157,10 @@ fn place(
             background,
             ..
         } => {
-            commands.push(UiCommand::Rect {
-                rect,
-                color: *background,
-            });
+            commands.push_rect(rect, *background);
             let filled = rect.w * fraction.clamp(0.0, 1.0);
             if filled > 0.0 {
-                commands.push(UiCommand::Rect {
-                    rect: Rect::new(rect.x, rect.y, filled, rect.h),
-                    color: *fill,
-                });
+                commands.push_rect(Rect::new(rect.x, rect.y, filled, rect.h), *fill);
             }
         }
     }
@@ -1815,7 +1999,7 @@ impl Tooltip {
 
     /// Total height: title line, gap and the wrapped body lines.
     pub fn height(&self) -> f32 {
-        let lines = wrap_text(&self.body, 1.0, self.inner_width()).len();
+        let lines = wrapped_extent(&self.body, 1.0, self.inner_width()).0;
         self.padding * 2.0 + hud::CHAR_H + 4.0 + lines as f32 * hud::CHAR_H
     }
 
@@ -2579,16 +2763,20 @@ impl HudTreeCache {
     }
 }
 
-/// Lays out several trees into one reused command buffer (cleared first).
+/// Lays out several trees into one reused command buffer (replaced first).
+///
+/// Command text buffers are reused across calls, so laying unchanged trees out
+/// again does not allocate.
 pub fn layout_trees_into(trees: &[UiTree], viewport: Vec2, commands: &mut Vec<UiCommand>) {
-    commands.clear();
     // Reused across trees: the interactive rects are not consumed here, so a
     // fresh Vec per tree per frame would be pure garbage.
     let mut interactive = Vec::new();
+    let mut writer = CommandWriter::new(commands);
     for tree in trees {
         interactive.clear();
-        tree.layout_into_with_interactive(viewport, commands, &mut interactive);
+        tree.layout_into_with_interactive(viewport, &mut writer, &mut interactive);
     }
+    writer.finish();
 }
 
 /// Lays out several trees and draws them in one 2D pass.
@@ -4963,5 +5151,216 @@ mod tests {
         );
         // Reverting rebuilds again rather than serving the stale trees.
         assert_eq!(cache.trees(&panels, viewport), fresh.as_slice());
+    }
+
+    // -- Buffer reuse in the retained path --------------------------------
+
+    /// Text contents plus their buffer identity, for reuse assertions.
+    fn text_buffers(commands: &[UiCommand]) -> Vec<(String, *const u8, usize)> {
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. }
+                | UiCommand::TextRight { text, .. }
+                | UiCommand::TextCentered { text, .. } => {
+                    Some((text.clone(), text.as_ptr(), text.capacity()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Grows every text buffer: a later layout that reuses them keeps the
+    /// larger capacity, while a reallocation or replacement shrinks it back.
+    fn reserve_text_buffers(commands: &mut [UiCommand]) {
+        for command in commands {
+            match command {
+                UiCommand::Text { text, .. }
+                | UiCommand::TextRight { text, .. }
+                | UiCommand::TextCentered { text, .. } => text.reserve(64),
+                _ => {}
+            }
+        }
+    }
+
+    fn reuse_tree() -> UiTree {
+        UiTree::new(Widget::Panel {
+            color: [0.0; 4],
+            accent: Some([1.0; 4]),
+            size: Some(Vec2::new(480.0, 320.0)),
+            layout: StackLayout {
+                direction: Direction::Column,
+                gap: 4.0,
+                padding: 8.0,
+                align: Align::Start,
+            },
+            children: vec![
+                label("STEADY HUD", 1.5),
+                Widget::Paragraph {
+                    text: "A LONG OBJECTIVE THAT WRAPS ACROSS SEVERAL LINES".into(),
+                    scale: 1.2,
+                    color: [1.0; 4],
+                    max_width: 100.0,
+                },
+                Widget::Row {
+                    label: "ROW".into(),
+                    value: "VALUE".into(),
+                    selected: true,
+                    enabled: true,
+                },
+                Widget::Bar {
+                    fraction: 0.5,
+                    fill: [1.0; 4],
+                    background: [0.0; 4],
+                    size: Vec2::new(100.0, 6.0),
+                },
+            ],
+        })
+        .with_anchor(Anchor::TopLeft, Vec2::ZERO)
+    }
+
+    #[test]
+    fn repeated_layout_reuses_every_text_buffer() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let tree = reuse_tree();
+        let mut commands = Vec::new();
+        tree.layout_into(viewport, &mut commands);
+        let fresh = tree.layout(viewport);
+        assert_eq!(commands, fresh);
+        reserve_text_buffers(&mut commands);
+        let first = text_buffers(&commands);
+        assert!(
+            first.len() >= 4,
+            "expected label, paragraph and row text: {first:?}"
+        );
+
+        tree.layout_into(viewport, &mut commands);
+        assert_eq!(commands, fresh);
+        let second = text_buffers(&commands);
+        assert_eq!(first.len(), second.len());
+        for ((text, pointer, capacity), (again, pointer_again, capacity_again)) in
+            first.iter().zip(&second)
+        {
+            assert_eq!(text, again);
+            assert_eq!(pointer, pointer_again, "{text:?} reallocated on re-layout");
+            assert_eq!(capacity, capacity_again, "{text:?} changed capacity");
+        }
+    }
+
+    #[test]
+    fn steady_hud_layout_reuses_text_buffers_across_frames() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let panels = HudPanels {
+            objective: "STEAL THE CASH FROM THE VAULT AND ESCAPE BEFORE THE POLICE ARRIVE".into(),
+            objective_sub: Some("REACH THE VAULT".into()),
+            money: 179_000,
+            money_required: 170_000,
+            health: 75.0,
+            max_health: 100.0,
+            weapon: "CARBINE".into(),
+            ammo: 120,
+            magazine: 24,
+            wanted: 3,
+            cops_remaining: 6,
+        };
+        let trees = hud_trees_for_viewport(&panels, viewport);
+        let mut commands = Vec::new();
+        layout_trees_into(&trees, viewport, &mut commands);
+        reserve_text_buffers(&mut commands);
+        let first = text_buffers(&commands);
+        assert!(
+            first.len() >= 8,
+            "expected the HUD panels' text: {first:?}"
+        );
+
+        // Same trees and viewport: the next frame must reuse every buffer.
+        layout_trees_into(&trees, viewport, &mut commands);
+        let second = text_buffers(&commands);
+        assert_eq!(first.len(), second.len());
+        for ((text, pointer, capacity), (again, pointer_again, capacity_again)) in
+            first.iter().zip(&second)
+        {
+            assert_eq!(text, again);
+            assert_eq!(
+                pointer, pointer_again,
+                "{text:?} reallocated on the next frame"
+            );
+            assert_eq!(capacity, capacity_again, "{text:?} changed capacity");
+        }
+    }
+
+    #[test]
+    fn paragraph_commands_match_wrap_text_exactly() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let max_width = hud::CHAR_W * 2.0 * 12.0;
+        for text in [
+            "",
+            "   ",
+            "ONE LINE",
+            "THIS SENTENCE WRAPS OVER SEVERAL LINES",
+            "SUPERCALIFRAGILISTICEXPIALIDOCIOUS TAIL",
+        ] {
+            let tree = UiTree::new(Widget::Panel {
+                color: [0.0; 4],
+                accent: None,
+                size: Some(Vec2::new(320.0, 200.0)),
+                layout: StackLayout {
+                    direction: Direction::Column,
+                    gap: 0.0,
+                    padding: 0.0,
+                    align: Align::Start,
+                },
+                children: vec![Widget::Paragraph {
+                    text: text.into(),
+                    scale: 2.0,
+                    color: [1.0; 4],
+                    max_width,
+                }],
+            });
+            assert_eq!(
+                texts(&tree, viewport),
+                wrap_text(text, 2.0, max_width),
+                "for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_into_truncates_stale_commands_and_replaces_other_variants() {
+        let viewport = Vec2::new(640.0, 480.0);
+        let big = menu_model(4, 0).tree(viewport);
+        let small = menu_model(1, 0).tree(viewport);
+        let mut buffer = Vec::new();
+        layout_trees_into(&[big], viewport, &mut buffer);
+        let long = buffer.len();
+        layout_trees_into(std::slice::from_ref(&small), viewport, &mut buffer);
+        assert!(buffer.len() < long);
+        assert_eq!(buffer, small.layout(viewport));
+
+        // A text slot at an index that becomes a rect is replaced, not kept.
+        let mut buffer = vec![
+            UiCommand::Text {
+                text: "STALE TEXT WITH AN ALLOCATION".into(),
+                position: Vec2::ZERO,
+                scale: 1.0,
+                color: [0.0; 4],
+            },
+            UiCommand::TextRight {
+                text: "STALE".into(),
+                right: 0.0,
+                y: 0.0,
+                scale: 1.0,
+                color: [0.0; 4],
+            },
+        ];
+        let fill = UiTree::new(Widget::Fill { color: [1.0; 4] });
+        fill.layout_into(viewport, &mut buffer);
+        assert_eq!(
+            buffer,
+            vec![UiCommand::Rect {
+                rect: Rect::new(0.0, 0.0, 640.0, 480.0),
+                color: [1.0; 4],
+            }]
+        );
     }
 }
