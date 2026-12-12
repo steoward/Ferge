@@ -25,13 +25,15 @@ use parking_lot::RwLock;
 
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 
-use crate::camera::Camera;
+use crate::camera::{Camera, CameraType};
 use crate::light::{Light, LightType};
 use crate::material::{Material, MaterialProperty, Texture};
 use crate::mesh::Vertex;
 use crate::pass::PostProcessEffect;
 use crate::renderer::Renderer;
-use crate::shadow_map::{fit_cascades, select_cascade, Cascade, CascadeConfig, CascadeParams};
+use crate::shadow_map::{
+    fit_cascades, fit_cascades_orthographic, select_cascade, Cascade, CascadeConfig, CascadeParams,
+};
 
 /// Number of bloom mip levels kept by the post stack.
 ///
@@ -737,17 +739,30 @@ fn fit_cascades_for(
     if cascade_count <= 1 {
         return Vec::new();
     }
-    fit_cascades(
-        &CascadeParams {
-            scene_bounds,
-            ..CascadeParams::from_camera(camera, light_direction)
-        },
-        &CascadeConfig {
-            cascade_count,
-            shadow_map_size: map_size,
-            ..*config
-        },
-    )
+    let params = CascadeParams {
+        scene_bounds,
+        ..CascadeParams::from_camera(camera, light_direction)
+    };
+    let config = CascadeConfig {
+        cascade_count,
+        shadow_map_size: map_size,
+        ..*config
+    };
+    // Mirror `ShadowPass::update_from_camera`: an orthographic camera's
+    // fov_y is zero, which the perspective cone would read as a needle.
+    match camera.camera_type {
+        CameraType::Perspective => fit_cascades(&params, &config),
+        CameraType::Orthographic => fit_cascades_orthographic(
+            &params,
+            &config,
+            (
+                camera.ortho_left,
+                camera.ortho_right,
+                camera.ortho_bottom,
+                camera.ortho_top,
+            ),
+        ),
+    }
 }
 
 /// Maximum factor applied to the shadow bias and normal offset of far

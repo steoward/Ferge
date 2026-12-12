@@ -793,6 +793,61 @@ mod tests {
     }
 
     #[test]
+    fn execute_renders_the_same_orthographic_cascades_the_pass_fits() {
+        let mut camera = Camera::new_orthographic(
+            Vec3::new(0.0, 0.0, 20.0),
+            -40.0,
+            40.0,
+            -10.0,
+            10.0,
+            0.1,
+            100.0,
+        );
+        camera.set_viewport(Viewport::new(0, 0, 1920, 1080));
+        camera.update();
+
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera.clone());
+        let light_direction = Vec3::new(0.3, -1.0, 0.2);
+        renderer.add_light(
+            Light::new("sun", LightType::Directional)
+                .with_shadows(true)
+                .with_direction(light_direction),
+        );
+
+        let mut pass = ShadowPass::new(256, 3);
+        pass.update_from_camera(&camera, light_direction);
+        let fitted = pass.cascades().to_vec();
+        assert_eq!(fitted.len(), 3);
+        assert!(fitted[0].radius > 5.0);
+
+        pass.execute(&renderer);
+
+        let rendered = renderer.deferred_frame().cascades();
+        assert_eq!(rendered.len(), fitted.len());
+        assert!(
+            rendered[0].radius > 5.0,
+            "the software frame must fit prisms, not a needle: {}",
+            rendered[0].radius
+        );
+        for (rendered, fitted) in rendered.iter().zip(&fitted) {
+            assert_eq!(rendered.split_near, fitted.split_near);
+            assert_eq!(rendered.split_far, fitted.split_far);
+            assert_eq!(rendered.radius, fitted.radius);
+            assert_eq!(
+                rendered.view_projection, fitted.view_projection,
+                "cascade {} differs between the pass and the executed frame",
+                fitted.index
+            );
+        }
+    }
+
+    #[test]
     fn scene_bounds_are_forwarded_to_the_fit() {
         let bounds = (Vec3::splat(-5.0), Vec3::splat(5.0));
         let mut pass = ShadowPass::new(512, 2).with_scene_bounds(bounds.0, bounds.1);
