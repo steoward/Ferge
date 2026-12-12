@@ -522,17 +522,18 @@ impl Level {
         self.batches.iter().map(|b| b.mesh.tri_count()).sum()
     }
 
-    /// Highest walkable surface under a probe.
+    /// Highest walkable surface under a probe point.
     ///
-    /// Two call forms are accepted (see [`GroundProbe`]):
-    /// * `ground_height(point, max_step)` — the historical probe: the highest
-    ///   collider *or* terrain surface at or below `point.y + max_step`.
-    /// * `ground_height(x, z)` — the terrain surface height at world XZ.
+    /// `ground_height(point, max_step)` is the historical probe: the highest
+    /// collider *or* terrain surface at or below `point.y + max_step`. It is
+    /// Y-filtered and sees every collider tag.
     ///
-    /// The forms answer different questions: `(point, max_step)` is
-    /// Y-filtered and sees every collider tag, while `(x, z)` reads only the
-    /// terrain surface. Prefer [`Level::terrain_height`] when the latter is
-    /// what you mean.
+    /// This is deliberately distinct from [`Level::terrain_height`], which is
+    /// the terrain surface at world XZ and ignores colliders and Y. The two
+    /// used to share this name through a `(x, z)` overload; that overload was
+    /// removed because the forms answer different questions and mixing them
+    /// silently produced wrong ground. Call `terrain_height` directly when
+    /// that is what you mean.
     pub fn ground_height<A, B>(&self, a: A, b: B) -> Option<f32>
     where
         (A, B): GroundProbe,
@@ -804,11 +805,12 @@ impl Level {
     }
 }
 
-/// Argument forms accepted by [`Level::ground_height`].
+/// Argument form accepted by [`Level::ground_height`].
 ///
-/// Implemented for `(point, max_step)` (the historical collider probe) and
-/// `(x, z)` (a direct terrain surface lookup) so both spellings stay
-/// available without overloading.
+/// Only the `(point, max_step)` probe is implemented. The former `(x, z)`
+/// overload was removed: it read the terrain surface only, while the point
+/// form is Y-filtered and sees colliders, so one name for both invited wrong
+/// call sites. Use [`Level::terrain_height`] for the terrain-only lookup.
 pub trait GroundProbe {
     /// Resolves the probe against `level`.
     fn ground(self, level: &Level) -> Option<f32>;
@@ -817,12 +819,6 @@ pub trait GroundProbe {
 impl GroundProbe for (Vec3, f32) {
     fn ground(self, level: &Level) -> Option<f32> {
         level.ground_height_with_step(self.0, self.1)
-    }
-}
-
-impl GroundProbe for (f32, f32) {
-    fn ground(self, level: &Level) -> Option<f32> {
-        level.terrain_height(self.0, self.1)
     }
 }
 

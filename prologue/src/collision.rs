@@ -1660,6 +1660,34 @@ mod tests {
         assert_eq!(ground_below(&level, Vec3::new(f32::NAN, 5.0, 0.0), 10.0), None);
     }
 
+    /// F11: the point probe is Y-filtered and sees colliders, while
+    /// `terrain_height` is the terrain-only surface. They answer different
+    /// questions, so they no longer share one overloaded name; this pins both
+    /// semantics at the same XZ.
+    #[test]
+    fn ground_probe_and_terrain_height_answer_different_questions() {
+        let mut level = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::new(2.0, 0.5, 2.0),
+        )]);
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::new(-10.0, 0.0, -10.0),
+            21,
+            1.0,
+            0.5,
+        ))));
+
+        let at = Vec3::new(0.0, 0.0, 0.0);
+        // The point probe takes the highest collider-or-terrain surface in the
+        // step window: the slab top (3.5) beats the terrain (0.5).
+        assert_eq!(level.ground_height(at, 4.0), Some(3.5));
+        // The terrain lookup ignores the collider entirely.
+        assert_eq!(level.terrain_height(0.0, 0.0), Some(0.5));
+        // ...and the point probe is Y-filtered: with a small step window from
+        // below, neither surface is reachable.
+        assert_eq!(level.ground_height(Vec3::new(0.0, -1.0, 0.0), 0.5), None);
+    }
+
     // -- raycast ------------------------------------------------------------
 
     #[test]
@@ -1765,7 +1793,7 @@ mod tests {
     fn slope_is_walkable_and_has_a_tilted_normal() {
         let level = ramp_level();
         // h(0, 0) = 5.0: sample 10 of the ramp.
-        approx(level.ground_height(0.0f32, 0.0f32).unwrap(), 5.0);
+        approx(level.terrain_height(0.0, 0.0).unwrap(), 5.0);
         approx(level.terrain_height(2.0, 0.0).unwrap(), 6.0);
 
         let n = level.ground_normal(0.0, 0.0).unwrap();
@@ -1889,7 +1917,7 @@ mod tests {
         ))));
         let after = level_collision_revision(&level);
         assert_ne!(before, after, "terrain change must bump the revision");
-        approx(level.ground_height(1.0f32, 1.0f32).unwrap(), 1.0);
+        approx(level.terrain_height(1.0, 1.0).unwrap(), 1.0);
     }
 
     #[test]
