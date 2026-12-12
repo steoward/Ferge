@@ -708,15 +708,21 @@ fn commit_resize(
     if width == 0 || height == 0 {
         return Ok(None);
     }
-    if current == (width as i32, height as i32) {
+    let requested = (width as i32, height as i32);
+    let size_changed = current != requested;
+    // Only the deferred path owns size-dependent targets; with it disabled
+    // there is nothing to recreate. A stale pipeline is rebuilt even when the
+    // tracked size already matches (e.g. the deferred path was toggled on
+    // after a resize committed while it was disabled), but a matching size
+    // still commits nothing.
+    let targets_stale = use_deferred && gpu_size != Some((width, height));
+    if !size_changed && !targets_stale {
         return Ok(None);
     }
-    // Only the deferred path owns size-dependent targets; with it disabled
-    // there is nothing to recreate.
-    if use_deferred && gpu_size != Some((width, height)) {
+    if targets_stale {
         rebuild(width, height)?;
     }
-    Ok(Some((width as i32, height as i32)))
+    Ok(size_changed.then_some(requested))
 }
 
 /// Blended overlay passes, in submission order.
@@ -829,26 +835,10 @@ impl Renderer {
         let water = WaterSurface::new(water_min, water_max);
         let water_normal =
             crate::assets::AssetLibrary::water_normal_texture(128, 0.55);
+        // `upload_texture_gl` already sets trilinear minification, generates
+        // the mip chain, restores the previous binding and leaves the
+        // pixel-store alignments untouched, so no extra GL setup is needed.
         let water_normal_tex = crate::assets::upload_texture_gl(&water_normal, true);
-        unsafe {
-            // The tiling normal map is sampled at grazing angles: give it a
-            // mip chain and trilinear minification instead of aliasing with
-            // GL_LINEAR on a 128px texture.
-            gl::glActiveTexture(gl::GL_TEXTURE0);
-            gl::glBindTexture(gl::GL_TEXTURE_2D, water_normal_tex);
-            gl::glTexParameteri(
-                gl::GL_TEXTURE_2D,
-                gl::GL_TEXTURE_MIN_FILTER,
-                gl::GL_LINEAR_MIPMAP_LINEAR as i32,
-            );
-            gl::glGenerateMipmap(gl::GL_TEXTURE_2D);
-            // `upload_texture_gl` sets the pixel-store alignments globally;
-            // restore the GL defaults so later uploads are not packed
-            // differently.
-            gl::glPixelStorei(gl::GL_PACK_ALIGNMENT, 4);
-            gl::glPixelStorei(gl::GL_UNPACK_ALIGNMENT, 4);
-            gl::glBindTexture(gl::GL_TEXTURE_2D, 0);
-        }
 
         let mut r = Self {
             pbr,
@@ -1081,6 +1071,10 @@ impl Renderer {
         snow_tex: u32,
         realbank_tex: u32,
     ) {
+        // A public entry point must not hand non-finite values to GL: sanitise
+        // the camera once and use only the finite copy below.
+        let camera = sanitized_camera_view(camera);
+
         // Keep the deferred pipeline in sync with the TAA setting. The setter
         // is idempotent and only drops history when the value actually
         // changes, so applying it every frame is cheap.
@@ -1603,6 +1597,34 @@ impl Default for CameraView {
     }
 }
 
+/// Finite, in-range replacement for a hostile camera view.
+///
+/// The prologue camera sanitises its own output, but [`CameraView`] is public
+/// with public fields and [`Renderer::render`] is a public entry point: a NaN
+/// field would otherwise reach the projection/view matrices and every uniform
+/// derived from them.
+fn sanitized_camera_view(camera: &CameraView) -> CameraView {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let fallback = CameraView::default();
+    CameraView {
+        pos: if finite(camera.pos) {
+            camera.pos
+        } else {
+            fallback.pos
+        },
+        look: if finite(camera.look) {
+            camera.look
+        } else {
+            fallback.look
+        },
+        fov_deg: if camera.fov_deg.is_finite() {
+            camera.fov_deg.clamp(1.0, 179.0)
+        } else {
+            fallback.fov_deg
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2D helpers shared with the HUD
 // ---------------------------------------------------------------------------
@@ -1690,6 +1712,27 @@ impl Default for MaterialTextures {
     }
 }
 
+/// Finite, in-range detail/wrinkle scalars for the shaders.
+///
+/// Mirrors the software deferred path: a non-finite scale component falls back
+/// to one, a non-finite strength to zero, and the strength is clamped to
+/// `0..=1`. Both fields are public on [`MaterialTextures`], so without this a
+/// hostile value would reach the GL uniforms (GLSL `clamp(NaN, ..)` is
+/// undefined and a NaN scale poisons every detail lookup of the object).
+fn sanitized_detail(scale: Vec2, strength: f32) -> (Vec2, f32) {
+    let finite_or = |value: f32, fallback: f32| {
+        if value.is_finite() {
+            value
+        } else {
+            fallback
+        }
+    };
+    (
+        Vec2::new(finite_or(scale.x, 1.0), finite_or(scale.y, 1.0)),
+        finite_or(strength, 0.0).clamp(0.0, 1.0),
+    )
+}
+
 /// Deferred G-buffer material for one textured range.
 ///
 /// The forward shader samples the specular texture as a scalar intensity
@@ -1700,14 +1743,16 @@ impl Default for MaterialTextures {
 /// and wrinkle maps and their scale/strength reach both this path and the
 /// forward fallback ([`draw_textured`]).
 fn gpu_material_for_textured_range(material: &MaterialTextures) -> GpuMaterial {
+    let (detail_scale, wrinkle_strength) =
+        sanitized_detail(material.detail_scale, material.wrinkle_strength);
     GpuMaterial {
         albedo: material.diffuse,
         normal: material.normal,
         surface: 0,
         detail: material.detail,
         wrinkle: material.wrinkle,
-        detail_scale: material.detail_scale,
-        wrinkle_strength: material.wrinkle_strength,
+        detail_scale,
+        wrinkle_strength,
         ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC)
     }
 }
@@ -1792,14 +1837,28 @@ struct ForwardDetailInputs {
 /// The maps are bound on units 7/8 and only sampled when the matching
 /// `u_has_*` flag is set, so an absent map costs nothing beyond the binding.
 fn forward_detail_inputs(material: &MaterialTextures) -> ForwardDetailInputs {
+    let (detail_scale, wrinkle_strength) =
+        sanitized_detail(material.detail_scale, material.wrinkle_strength);
     ForwardDetailInputs {
         has_detail: i32::from(material.detail != 0),
         has_wrinkle: i32::from(material.wrinkle != 0),
-        detail_scale: material.detail_scale,
-        wrinkle_strength: material.wrinkle_strength,
+        detail_scale,
+        wrinkle_strength,
         detail_unit: DETAIL_TEXTURE_UNIT,
         wrinkle_unit: WRINKLE_TEXTURE_UNIT,
     }
+}
+
+/// Index slice and element count for one material range.
+///
+/// [`TexturedBatch`]'s fields are public, so a range can claim more indices
+/// than the buffer holds: `glDrawElements` would then read past the index
+/// buffer. The count is clamped to what actually remains and empty ranges are
+/// skipped.
+fn range_indices(indices: &[u32], start: u32, count: u32) -> Option<(&[u32], i32)> {
+    let range = indices.get(start as usize..)?;
+    let count = (count as usize).min(range.len());
+    (count > 0).then(|| (&range[..count], count as i32))
 }
 
 /// Draws a [`TexturedBatch`]: attributes are bound once, then one indexed draw
@@ -1831,7 +1890,7 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
     gl::glVertexAttribPointer(5, 3, gl::GL_FLOAT, false, stride, base.add(36) as *const _);
 
     for (material, start, count) in &batch.ranges {
-        let Some(range) = batch.indices.get(*start as usize..) else {
+        let Some((range, count)) = range_indices(&batch.indices, *start, *count) else {
             continue;
         };
         let detail = forward_detail_inputs(material);
@@ -1857,7 +1916,7 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
         bind_texture_unit(detail.wrinkle_unit, material.wrinkle);
         gl::glDrawElements(
             gl::GL_TRIANGLES,
-            *count as i32,
+            count,
             gl::GL_UNSIGNED_INT,
             range.as_ptr() as *const _,
         );
@@ -2456,6 +2515,17 @@ mod tests {
             panic!("the unused deferred path must not be rebuilt")
         });
         assert_eq!(result, Ok(Some((1600, 900))));
+
+        // A stale pipeline is rebuilt even when the tracked size already
+        // matches, but the size is not re-committed.
+        let mut stale_rebuilt = false;
+        let result = commit_resize((1280, 720), (1280, 720), true, Some((640, 360)), |w, h| {
+            stale_rebuilt = true;
+            assert_eq!((w, h), (1280, 720));
+            Ok(())
+        });
+        assert!(stale_rebuilt, "a mismatched pipeline must be rebuilt");
+        assert_eq!(result, Ok(None));
     }
 
     #[test]
@@ -2655,6 +2725,44 @@ mod tests {
         assert_eq!(default.wrinkle_strength, 1.0);
     }
 
+    #[test]
+    fn non_finite_detail_inputs_are_sanitised_for_both_paths() {
+        let hostile = MaterialTextures {
+            detail_scale: Vec2::new(f32::NAN, f32::INFINITY),
+            wrinkle_strength: f32::NAN,
+            ..MaterialTextures::default()
+        };
+        // Same policy as the software deferred path: fall back per component
+        // and clamp the strength instead of uploading NaN/inf to GL.
+        let gpu = gpu_material_for_textured_range(&hostile);
+        assert_eq!(gpu.detail_scale, Vec2::ONE);
+        assert_eq!(gpu.wrinkle_strength, 0.0);
+        let forward = forward_detail_inputs(&hostile);
+        assert_eq!(forward.detail_scale, Vec2::ONE);
+        assert_eq!(forward.wrinkle_strength, 0.0);
+
+        // Finite values keep their authored scale and are clamped.
+        let strong = MaterialTextures {
+            detail_scale: Vec2::new(2.0, 3.0),
+            wrinkle_strength: 7.0,
+            ..MaterialTextures::default()
+        };
+        assert_eq!(
+            gpu_material_for_textured_range(&strong).detail_scale,
+            Vec2::new(2.0, 3.0)
+        );
+        assert_eq!(gpu_material_for_textured_range(&strong).wrinkle_strength, 1.0);
+        assert_eq!(forward_detail_inputs(&strong).wrinkle_strength, 1.0);
+
+        // Negative strength clamps to zero, never negative.
+        let negative = MaterialTextures {
+            wrinkle_strength: -3.0,
+            ..MaterialTextures::default()
+        };
+        assert_eq!(gpu_material_for_textured_range(&negative).wrinkle_strength, 0.0);
+        assert_eq!(forward_detail_inputs(&negative).wrinkle_strength, 0.0);
+    }
+
     /// Pins the forward-fallback interface: `draw_textured` binds the detail and
     /// wrinkle maps on units 7/8 and the shared forward PBR shader declares the
     /// matching samplers, flags and scalars. Keeping this in lockstep with the
@@ -2715,5 +2823,61 @@ mod tests {
         assert_eq!(NEUTRAL_MATERIAL.has_wrinkle, 0);
         assert_eq!(NEUTRAL_MATERIAL.detail_map, DETAIL_TEXTURE_UNIT as i32);
         assert_eq!(NEUTRAL_MATERIAL.wrinkle_map, WRINKLE_TEXTURE_UNIT as i32);
+    }
+
+    #[test]
+    fn textured_range_counts_are_clamped_to_the_index_buffer() {
+        let indices = [10u32, 11, 12, 13];
+        // A public range can overstate its count: the draw must stay inside
+        // the index buffer.
+        let (range, count) = range_indices(&indices, 1, 99).unwrap();
+        assert_eq!(range, &indices[1..]);
+        assert_eq!(count, 3);
+        // Empty and out-of-bounds ranges are skipped, never drawn.
+        assert!(range_indices(&indices, 4, 1).is_none());
+        assert!(range_indices(&indices, 2, 0).is_none());
+        assert!(range_indices(&indices, 9, 1).is_none());
+        // A well-formed range is passed through unchanged.
+        let (range, count) = range_indices(&indices, 0, 2).unwrap();
+        assert_eq!(range, &indices[..2]);
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn hostile_camera_views_are_sanitised_before_uniforms() {
+        let nan = CameraView {
+            pos: Vec3::splat(f32::NAN),
+            look: Vec3::splat(f32::INFINITY),
+            fov_deg: f32::NAN,
+        };
+        let clean = sanitized_camera_view(&nan);
+        assert!([clean.pos.x, clean.pos.y, clean.pos.z]
+            .iter()
+            .all(|v| v.is_finite()));
+        assert!([clean.look.x, clean.look.y, clean.look.z]
+            .iter()
+            .all(|v| v.is_finite()));
+        assert!(clean.fov_deg.is_finite());
+
+        // The matrices derived from the sanitised view are finite too.
+        let proj = Mat4::perspective(
+            clean.fov_deg.to_radians(),
+            16.0 / 9.0,
+            CAMERA_NEAR,
+            CAMERA_FAR,
+        );
+        assert!(proj.m.iter().all(|v| v.is_finite()));
+        let view = Mat4::look_at(clean.pos, clean.look, Vec3::UP);
+        assert!(view.m.iter().all(|v| v.is_finite()));
+
+        // Legitimate values pass through untouched; an impossible fov is
+        // clamped to the invertible range.
+        let normal = CameraView::default();
+        assert_eq!(sanitized_camera_view(&normal).fov_deg, normal.fov_deg);
+        let wide = CameraView {
+            fov_deg: 400.0,
+            ..normal
+        };
+        assert_eq!(sanitized_camera_view(&wide).fov_deg, 179.0);
     }
 }

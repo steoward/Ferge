@@ -183,7 +183,10 @@ impl GtaMaterial {
     fn upload(&mut self) {
         for slot in PedTextureMap::ALL {
             if let Some(texture) = self.map_mut(slot) {
-                texture.gl_id = upload_texture_gl(&texture.texture, true);
+                let uploaded = upload_texture_gl(&texture.texture, true);
+                if let Some(stale) = store_uploaded_texture(&mut texture.gl_id, uploaded) {
+                    unsafe { gl::glDeleteTextures(1, &stale) };
+                }
             }
         }
     }
@@ -290,6 +293,8 @@ pub struct AssetLibrary {
     gta_materials: Vec<GtaMaterial>,
     /// Mixamo -> GTA bone mapping for retargeting.
     gta_mapping: Option<BoneMapping>,
+    /// Reused per-actor material list for retargeting (no per-frame alloc).
+    material_scratch: Vec<crate::render::MaterialTextures>,
     /// Number of ped component files that contributed to the GTA body.
     pub gta_components: usize,
     /// Parsed `handling.dat` table, when a local copy exists.
@@ -312,6 +317,7 @@ impl AssetLibrary {
             gta_character: None,
             gta_materials: Vec::new(),
             gta_mapping: None,
+            material_scratch: Vec::new(),
             gta_components: 0,
             handling: None,
             real_models: 0,
@@ -698,16 +704,17 @@ impl AssetLibrary {
         ) else {
             return false;
         };
-        // Only built after the miss-path early-out: no retarget target means
-        // no per-material allocation at all.
-        let textures: Vec<crate::render::MaterialTextures> = self
-            .gta_materials
-            .iter()
-            .map(GtaMaterial::gl_textures)
-            .collect();
-        target.append_retargeted_textured(
+        // Only built after the miss-path early-out. This runs per actor per
+        // frame, so the list is reused from the scratch buffer instead of
+        // allocated fresh each call.
+        let mut textures = std::mem::take(&mut self.material_scratch);
+        textures.clear();
+        textures.extend(self.gta_materials.iter().map(GtaMaterial::gl_textures));
+        let appended = target.append_retargeted_textured(
             out, feet, yaw, tint, time, source, weights, mapping, &textures,
-        )
+        );
+        self.material_scratch = textures;
+        appended
     }
 
     pub fn gta_character_loaded(&self) -> bool {
@@ -760,23 +767,34 @@ impl AssetLibrary {
                         // A malformed file can give an attribute accessor a
                         // different element count than POSITION; indexing it
                         // per position would panic, so short attributes fall
-                        // back to the defaults below.
+                        // back to the defaults below. Non-finite values are
+                        // rejected the same way: they would poison the shader.
+                        let all_finite = |values: &[f32]| values.iter().all(|v| v.is_finite());
                         let normals = prim
                             .normals()
                             .and_then(|i| loaded.accessor_f32(i))
-                            .filter(|normals| normals.len() >= vcount * 3);
+                            .filter(|normals| normals.len() >= vcount * 3 && all_finite(normals));
                         let uvs = prim
                             .uvs()
                             .and_then(|i| loaded.accessor_f32(i))
-                            .filter(|uvs| uvs.len() >= vcount * 2);
+                            .filter(|uvs| uvs.len() >= vcount * 2 && all_finite(uvs));
                         let colors = prim.attributes.iter()
                             .find(|(k, _)| k == "COLOR_0")
                             .and_then(|(_, i)| loaded.accessor_f32(*i))
-                            .filter(|colors| colors.len() >= vcount * 4);
+                            .filter(|colors| colors.len() >= vcount * 4 && all_finite(colors));
 
                         let base = mesh.verts.len() as u32;
                         for i in 0..vcount {
                             let p = Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+                            // A non-finite position would poison the bounds and
+                            // every transform derived from them, so the file is
+                            // rejected rather than silently mis-placed.
+                            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                                return Err(format!(
+                                    "GLB POSITION {i} is not finite ({}, {}, {})",
+                                    p.x, p.y, p.z
+                                ));
+                            }
                             bmin = Vec3::new(bmin.x.min(p.x), bmin.y.min(p.y), bmin.z.min(p.z));
                             bmax = Vec3::new(bmax.x.max(p.x), bmax.y.max(p.y), bmax.z.max(p.z));
                             let n = normals
@@ -796,16 +814,24 @@ impl AssetLibrary {
                             mesh.verts.push(Vertex::new(p).with_normal(n).with_uv(uv).with_color(col));
                         }
                         if let Some(ii) = prim.indices {
-                            if let Some(idx) = loaded.accessor_u32(ii) {
-                                // Indices past the primitive's vertices would
-                                // make the GPU read outside the vertex buffer.
-                                if let Some(bad) = idx.iter().find(|i| **i >= vcount as u32) {
-                                    return Err(format!(
-                                        "GLB primitive index {bad} exceeds its {vcount} vertices"
-                                    ));
-                                }
-                                mesh.indices.extend(idx.iter().map(|i| i + base));
+                            // A declared index accessor that cannot be decoded
+                            // (wrong component type, external buffer, truncated
+                            // data) is a malformed file, not an empty
+                            // primitive: rejecting matches the index bound
+                            // below instead of silently drawing nothing.
+                            let Some(idx) = loaded.accessor_u32(ii) else {
+                                return Err(format!(
+                                    "GLB primitive index accessor {ii} could not be decoded"
+                                ));
+                            };
+                            // Indices past the primitive's vertices would
+                            // make the GPU read outside the vertex buffer.
+                            if let Some(bad) = idx.iter().find(|i| **i >= vcount as u32) {
+                                return Err(format!(
+                                    "GLB primitive index {bad} exceeds its {vcount} vertices"
+                                ));
                             }
+                            mesh.indices.extend(idx.iter().map(|i| i + base));
                         } else {
                             mesh.indices.extend((0..vcount as u32).map(|i| i + base));
                         }
@@ -1170,9 +1196,15 @@ impl AssetLibrary {
     }
 
     /// Uploads every texture and records the GL handle.
+    ///
+    /// Re-uploading replaces the handle and deletes the old texture, so a
+    /// second call cannot leak the first set.
     pub fn upload_textures(&mut self) {
         for entry in self.textures.values_mut() {
-            entry.gl_id = upload_texture_gl(&entry.texture, true);
+            let uploaded = upload_texture_gl(&entry.texture, true);
+            if let Some(stale) = store_uploaded_texture(&mut entry.gl_id, uploaded) {
+                unsafe { gl::glDeleteTextures(1, &stale) };
+            }
         }
         for material in &mut self.gta_materials {
             material.upload();
@@ -1278,7 +1310,10 @@ fn read_many_with_workers(
 /// Decodes a 24/32-bit BMP from memory.
 ///
 /// Mirrors [`TextureRgba::load_from_bmp`] so prefetched bytes can feed the same
-/// texture slots without touching disk twice.
+/// texture slots without touching disk twice: the same header fields are
+/// validated, and the same pixel-data bound is enforced before anything is
+/// allocated. This is the decoder fed untrusted local files, so it must not be
+/// more permissive than the disk decoder.
 fn decode_bmp(bytes: &[u8]) -> Result<TextureRgba, String> {
     if bytes.len() < 54 {
         return Err("Failed to read BMP header: file too short".into());
@@ -1292,7 +1327,9 @@ fn decode_bmp(bytes: &[u8]) -> Result<TextureRgba, String> {
     let width = i32::from_le_bytes([header[18], header[19], header[20], header[21]]).unsigned_abs();
     let height_raw = i32::from_le_bytes([header[22], header[23], header[24], header[25]]);
     let height = height_raw.unsigned_abs();
+    let planes = u16::from_le_bytes([header[26], header[27]]);
     let bpp = u16::from_le_bytes([header[28], header[29]]);
+    let compression = u32::from_le_bytes([header[30], header[31], header[32], header[33]]);
     let top_down = height_raw < 0;
 
     if bpp != 24 && bpp != 32 {
@@ -1301,12 +1338,41 @@ fn decode_bmp(bytes: &[u8]) -> Result<TextureRgba, String> {
             bpp
         ));
     }
+    if planes != 1 {
+        return Err(format!("Unsupported BMP plane count: {planes}"));
+    }
+    if compression != 0 {
+        return Err(format!(
+            "Unsupported BMP compression: {compression} (only uncompressed BI_RGB is supported)"
+        ));
+    }
+    // A zero dimension decodes nothing but would still drive the row loop
+    // (a zero-width, huge-height header loops billions of times doing no
+    // work), and the disk decoder rejects it too.
+    if width == 0 || height == 0 {
+        return Err("Invalid BMP: zero width or height".into());
+    }
 
-    // `TextureRgba` sizes its buffer with 32-bit arithmetic, so a crafted or
-    // corrupt header must not overflow it: in debug that is an arithmetic
-    // panic, and in release it wraps to an undersized buffer that a huge GL
-    // upload would then read past. `load_from_bmp` shares the unchecked
-    // multiplication; this copy is the one fed untrusted local files.
+    let bytes_per_pixel = (bpp / 8) as usize;
+    // All sizing is checked and done in `usize`, exactly like the disk
+    // decoder: a hostile header must never overflow the stride.
+    let row_stride = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .and_then(|n| n.checked_add(3))
+        .map(|n| n & !3)
+        .ok_or("Invalid BMP: row stride overflows")?;
+    let row_bytes = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .ok_or("Invalid BMP: row size overflows")?;
+    // The final scanline may omit its padding, matching `load_from_bmp`.
+    let required = row_stride
+        .checked_mul(height as usize - 1)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or("Invalid BMP: image size overflows")?;
+
+    // `TextureRgba` sizes its buffer with checked arithmetic, but a crafted or
+    // corrupt header must still not request an absurd allocation: the pixel
+    // count has to fit the 32-bit texture budget this engine uploads.
     let pixel_bytes = (width as u64)
         .checked_mul(height as u64)
         .and_then(|pixels| pixels.checked_mul(4));
@@ -1323,27 +1389,42 @@ fn decode_bmp(bytes: &[u8]) -> Result<TextureRgba, String> {
     } else {
         file_rest
     };
+    // Bound the work and the allocation by the bytes actually present: the
+    // header alone must never make the decoder allocate its declared size.
+    if pixels.len() < required {
+        return Err(format!(
+            "Truncated BMP pixel data: header needs {} bytes, file has {}",
+            required,
+            pixels.len()
+        ));
+    }
 
     let mut tex = TextureRgba::new(width, height);
-    let bytes_per_pixel = (bpp / 8) as usize;
-    let row_stride = (width as usize * bytes_per_pixel + 3) & !3;
-    for row in 0..height {
-        let y = if top_down { row } else { height - 1 - row };
-        let src_row_start = row as usize * row_stride;
-        if src_row_start + width as usize * bytes_per_pixel > pixels.len() {
-            break;
-        }
-        for col in 0..width {
-            let px = src_row_start + col as usize * bytes_per_pixel;
-            let b = pixels[px];
-            let g = pixels[px + 1];
-            let r = pixels[px + 2];
+    for row in 0..height as usize {
+        let y = if top_down {
+            row as u32
+        } else {
+            height - 1 - row as u32
+        };
+        let row_start = row * row_stride;
+        // The last scanline is only guaranteed to hold its pixel bytes.
+        let row_end = if row + 1 == height as usize {
+            row_start + row_bytes
+        } else {
+            row_start + row_stride
+        };
+        let row_slice = &pixels[row_start..row_end];
+        for col in 0..width as usize {
+            let px = col * bytes_per_pixel;
+            let b = row_slice[px];
+            let g = row_slice[px + 1];
+            let r = row_slice[px + 2];
             let a = if bytes_per_pixel == 4 {
-                pixels[px + 3]
+                row_slice[px + 3]
             } else {
                 255
             };
-            tex.set_pixel(col, y, [r, g, b, a]);
+            tex.set_pixel(col as u32, y, [r, g, b, a]);
         }
     }
     Ok(tex)
@@ -1426,17 +1507,60 @@ pub fn upload_texture_gl(tex: &TextureRgba, repeat: bool) -> u32 {
     upload_texture(&mut RealGl, tex, repeat)
 }
 
-/// Uploads `tex` and returns its GL handle.
+/// Stores a freshly uploaded handle in `slot`.
+///
+/// A failed upload (`uploaded == 0`) keeps the previous handle: a GL failure
+/// must not turn a working texture into "absent". When a live handle was
+/// replaced it is returned so the caller can delete it instead of leaking it
+/// on a re-upload.
+fn store_uploaded_texture(slot: &mut u32, uploaded: u32) -> Option<u32> {
+    if uploaded == 0 {
+        return None;
+    }
+    let previous = std::mem::replace(slot, uploaded);
+    (previous != 0 && previous != uploaded).then_some(previous)
+}
+
+/// Uploads `tex` and returns its GL handle, or `0` when nothing was uploaded.
 ///
 /// The caller's state is restored: the texture previously bound on the active
 /// unit is rebound and the unpack alignment is put back. A mip chain is
 /// generated so minification samples it (otherwise the tiling water normal and
 /// distant atlas reads shimmer); `GL_LINEAR` remains the magnification filter.
+///
+/// `TextureRgba`'s fields are public, so a malformed texture is possible:
+/// zero dimensions or a buffer shorter than `width * height * 4` would make
+/// `glTexImage2D` read past `data` (or fail and leave an incomplete texture
+/// that callers treat as present). Such a texture is rejected up front, as is
+/// a failed `glGenTextures`, which would otherwise write the default texture
+/// object owned by the caller.
 fn upload_texture(gl: &mut impl TextureUploadGl, tex: &TextureRgba, repeat: bool) -> u32 {
+    // GL takes signed sizes and reads exactly `width * height * 4` bytes.
+    if tex.width == 0 || tex.height == 0 {
+        return 0;
+    }
+    if tex.width > i32::MAX as u32 || tex.height > i32::MAX as u32 {
+        return 0;
+    }
+    let Some(expected) = (tex.width as usize)
+        .checked_mul(tex.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return 0;
+    };
+    if tex.data.len() < expected {
+        return 0;
+    }
+
     let previous_texture = gl.bound_texture();
     let previous_unpack = gl.pixel_store_value(gl::GL_UNPACK_ALIGNMENT);
 
     let id = gl.gen_texture();
+    if id == 0 {
+        // Binding 0 and issuing parameter/image calls would mutate the
+        // default texture object, which belongs to the caller.
+        return 0;
+    }
     gl.bind_texture(id);
     let wrap = if repeat {
         gl::GL_REPEAT
@@ -1456,7 +1580,11 @@ fn upload_texture(gl: &mut impl TextureUploadGl, tex: &TextureRgba, repeat: bool
     gl.generate_mipmap();
 
     gl.bind_texture(previous_texture);
-    gl.pixel_store(gl::GL_UNPACK_ALIGNMENT, previous_unpack);
+    // A failed query reads back as 0, which is not a legal alignment: only
+    // restore a value GL actually reported.
+    if previous_unpack > 0 {
+        gl.pixel_store(gl::GL_UNPACK_ALIGNMENT, previous_unpack);
+    }
     id
 }
 
@@ -1501,6 +1629,7 @@ mod tests {
             gta_character: None,
             gta_materials: Vec::new(),
             gta_mapping: None,
+            material_scratch: Vec::new(),
             gta_components: 0,
             handling: None,
             real_models: 0,
@@ -1711,28 +1840,36 @@ mod tests {
     /// Records the GL calls [`upload_texture`] makes.
     struct RecordingGl {
         next_texture: u32,
+        /// Simulates a failed `glGenTextures` (returns 0).
+        gen_fails: bool,
         bound: u32,
         unpack_alignment: i32,
         mipmaps: usize,
         uploads: usize,
         parameters: Vec<(u32, i32)>,
+        stores: Vec<(u32, i32)>,
     }
 
     impl RecordingGl {
         fn new(bound: u32, unpack_alignment: i32) -> Self {
             Self {
                 next_texture: 0,
+                gen_fails: false,
                 bound,
                 unpack_alignment,
                 mipmaps: 0,
                 uploads: 0,
                 parameters: Vec::new(),
+                stores: Vec::new(),
             }
         }
     }
 
     impl TextureUploadGl for RecordingGl {
         fn gen_texture(&mut self) -> u32 {
+            if self.gen_fails {
+                return 0;
+            }
             self.next_texture += 1;
             self.next_texture
         }
@@ -1750,6 +1887,7 @@ mod tests {
         }
 
         fn pixel_store(&mut self, pname: u32, param: i32) {
+            self.stores.push((pname, param));
             if pname == gl::GL_UNPACK_ALIGNMENT {
                 self.unpack_alignment = param;
             }
@@ -1813,6 +1951,98 @@ mod tests {
     }
 
     #[test]
+    fn texture_upload_rejects_invalid_textures_before_touching_gl() {
+        let valid = TextureRgba {
+            width: 2,
+            height: 2,
+            data: vec![255; 16],
+        };
+
+        // Generation failure: never bind or write the default texture object.
+        let mut gl = RecordingGl::new(42, 8);
+        gl.gen_fails = true;
+        assert_eq!(upload_texture(&mut gl, &valid, true), 0);
+        assert_eq!(gl.bound, 42, "a failed generation must not rebind");
+        assert!(gl.parameters.is_empty());
+        assert_eq!((gl.uploads, gl.mipmaps), (0, 0));
+
+        // Zero-sized and short-buffered textures never reach GL either: the
+        // public fields allow them, and GL would read past `data`.
+        for (name, tex) in [
+            (
+                "zero width",
+                TextureRgba {
+                    width: 0,
+                    height: 2,
+                    data: vec![0; 8],
+                },
+            ),
+            (
+                "zero height",
+                TextureRgba {
+                    width: 2,
+                    height: 0,
+                    data: vec![0; 8],
+                },
+            ),
+            (
+                "short data",
+                TextureRgba {
+                    width: 2,
+                    height: 2,
+                    data: vec![0; 15],
+                },
+            ),
+        ] {
+            let mut gl = RecordingGl::new(42, 8);
+            assert_eq!(upload_texture(&mut gl, &tex, true), 0, "{name}");
+            assert_eq!(gl.bound, 42, "{name}");
+            assert!(gl.parameters.is_empty(), "{name}");
+            assert_eq!((gl.uploads, gl.mipmaps), (0, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn texture_upload_does_not_restore_an_unqueried_unpack_alignment() {
+        // A failed glGetIntegerv reads back as 0, which GL rejects as an
+        // alignment: restoring it would leave a fresh error flag behind.
+        let mut gl = RecordingGl::new(0, 0);
+        let tex = TextureRgba {
+            width: 1,
+            height: 1,
+            data: vec![255; 4],
+        };
+        assert_eq!(upload_texture(&mut gl, &tex, false), 1);
+        // The upload's own tightly-packed alignment stays in place: it is a
+        // legal value, unlike the 0 a failed query reports.
+        assert_eq!(gl.unpack_alignment, 1);
+        assert!(
+            !gl.stores
+                .iter()
+                .any(|(pname, value)| *pname == gl::GL_UNPACK_ALIGNMENT && *value == 0),
+            "must not write an invalid alignment: {:?}",
+            gl.stores
+        );
+    }
+
+    #[test]
+    fn replaced_texture_handles_are_reported_for_deletion() {
+        let mut slot = 0u32;
+        assert_eq!(store_uploaded_texture(&mut slot, 5), None);
+        assert_eq!(slot, 5);
+
+        // A failed re-upload keeps the working texture.
+        assert_eq!(store_uploaded_texture(&mut slot, 0), None);
+        assert_eq!(slot, 5);
+
+        // A real replacement hands the stale handle back exactly once.
+        assert_eq!(store_uploaded_texture(&mut slot, 9), Some(5));
+        assert_eq!(slot, 9);
+        assert_eq!(store_uploaded_texture(&mut slot, 9), None);
+        assert_eq!(slot, 9);
+    }
+
+    #[test]
     fn gta_material_keeps_the_primary_diffuse_and_converts_specular() {
         let mut material = GtaMaterial::default();
         material.set_map(PedTextureMap::Diffuse, texture_asset("sibling_diff", 1));
@@ -1858,16 +2088,57 @@ mod tests {
         header[10..14].copy_from_slice(&54u32.to_le_bytes());
         header[18..22].copy_from_slice(&65_536i32.to_le_bytes());
         header[22..26].copy_from_slice(&65_536i32.to_le_bytes());
+        header[26..28].copy_from_slice(&1u16.to_le_bytes());
         header[28..30].copy_from_slice(&24u16.to_le_bytes());
         let error = decode_bmp(&header).unwrap_err();
         assert!(error.contains("overflow"), "{error}");
 
-        // A small header with no pixel data still decodes (as an empty
-        // texture), exactly like the disk decoder.
+        // A small header with no pixel data is truncated: the disk decoder
+        // rejects it, and this copy (the one fed untrusted local files) now
+        // agrees instead of allocating and returning a partial texture.
         header[18..22].copy_from_slice(&1i32.to_le_bytes());
         header[22..26].copy_from_slice(&1i32.to_le_bytes());
-        let tex = decode_bmp(&header).unwrap();
-        assert_eq!((tex.width, tex.height), (1, 1));
+        let error = decode_bmp(&header).unwrap_err();
+        assert!(error.contains("Truncated"), "{error}");
+    }
+
+    #[test]
+    fn decode_bmp_matches_the_disk_decoder_on_malformed_headers() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let mut base = [0u8; 54];
+        base[0..2].copy_from_slice(b"BM");
+        base[10..14].copy_from_slice(&54u32.to_le_bytes());
+        base[18..22].copy_from_slice(&2i32.to_le_bytes());
+        base[22..26].copy_from_slice(&2i32.to_le_bytes());
+        base[26..28].copy_from_slice(&1u16.to_le_bytes());
+        base[28..30].copy_from_slice(&24u16.to_le_bytes());
+
+        let mut zero_width = base;
+        zero_width[18..22].copy_from_slice(&0i32.to_le_bytes());
+        let mut bad_planes = base;
+        bad_planes[26..28].copy_from_slice(&2u16.to_le_bytes());
+        let mut compressed = base;
+        compressed[30..34].copy_from_slice(&1u32.to_le_bytes());
+
+        for (name, header) in [
+            ("zero_width", zero_width),
+            ("bad_planes", bad_planes),
+            ("compressed", compressed),
+            ("truncated", base),
+        ] {
+            let path = dir.path().join(format!("{name}.bmp"));
+            std::fs::write(&path, header).unwrap();
+            assert!(
+                decode_bmp(&header).is_err(),
+                "{name}: the memory decoder accepted a header the disk decoder rejects"
+            );
+            assert!(
+                TextureRgba::load_from_bmp(&path).is_err(),
+                "{name}: the disk decoder accepted it"
+            );
+        }
     }
 
     #[test]
@@ -2000,6 +2271,74 @@ mod tests {
         match AssetLibrary::read_model("probe", &path, "glb") {
             Ok(_) => panic!("out-of-range indices must be rejected"),
             Err(error) => assert!(error.contains("exceeds"), "{error}"),
+        }
+    }
+
+    #[test]
+    fn glb_non_finite_positions_are_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        // A NaN position would poison the model bounds and every transform
+        // derived from them.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let mut binary = Vec::new();
+        for value in [f32::NAN, 0.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = dir.path().join("nan_position.glb");
+        std::fs::write(&path, glb(json, &binary)).unwrap();
+
+        match AssetLibrary::read_model("probe", &path, "glb") {
+            Ok(_) => panic!("non-finite positions must be rejected"),
+            Err(error) => assert!(error.contains("POSITION"), "{error}"),
+        }
+    }
+
+    #[test]
+    fn glb_non_finite_attributes_fall_back_to_defaults() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        // One finite position and one infinite normal: the normal accessor
+        // is dropped instead of uploading an infinity to the shader.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":24}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12},{"buffer":0,"byteOffset":12,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}]}"#;
+        let mut binary = Vec::new();
+        for value in [0.0f32, 0.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [f32::INFINITY, 0.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = dir.path().join("inf_normal.glb");
+        std::fs::write(&path, glb(json, &binary)).unwrap();
+
+        let model = AssetLibrary::read_model("probe", &path, "glb").unwrap();
+        assert_eq!(model.mesh.verts.len(), 1);
+        assert_eq!(model.mesh.verts[0].normal, Vec3::UP);
+    }
+
+    #[test]
+    fn glb_undecodable_indices_are_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        // Indices declared as floats: no unsigned index list can be decoded,
+        // so the primitive must be rejected rather than silently dropped.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":24}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12},{"buffer":0,"byteOffset":12,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#;
+        let mut binary = Vec::new();
+        for value in [0.0f32, 0.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [0.0f32, 0.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = dir.path().join("float_indices.glb");
+        std::fs::write(&path, glb(json, &binary)).unwrap();
+
+        match AssetLibrary::read_model("probe", &path, "glb") {
+            Ok(_) => panic!("undecodable indices must be rejected"),
+            Err(error) => assert!(error.contains("index accessor"), "{error}"),
         }
     }
 }
