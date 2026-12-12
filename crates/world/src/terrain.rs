@@ -77,14 +77,25 @@ impl TerrainChunk {
 
     /// Width of the chunk on both the X and Z axes.
     pub fn extent(&self) -> f32 {
+        // The fields are public, so a struct literal can bypass `new` and
+        // leave `resolution` at 0 or 1; never underflow here.
+        if self.resolution < 2 {
+            return 0.0;
+        }
         (self.resolution - 1) as f32 * self.cell_size
     }
 
     /// Raw sample lookup, clamped to the grid.
     pub fn sample(&self, ix: usize, iz: usize) -> f32 {
+        if self.resolution == 0 {
+            return 0.0;
+        }
         let ix = ix.min(self.resolution - 1);
         let iz = iz.min(self.resolution - 1);
-        self.heights[iz * self.resolution + ix]
+        self.heights
+            .get(iz * self.resolution + ix)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Whether a world-space position falls inside the chunk's XZ footprint.
@@ -115,6 +126,10 @@ impl TerrainChunk {
 
     /// Height at a local offset from `origin` on the triangle surface.
     pub fn height_at_local(&self, local_x: f32, local_z: f32) -> f32 {
+        if self.resolution < 2 {
+            // A struct literal can bypass `new`; there is no cell to index.
+            return self.sample(0, 0);
+        }
         let extent = self.extent();
         let x = local_x.clamp(0.0, extent);
         let z = local_z.clamp(0.0, extent);
@@ -127,16 +142,18 @@ impl TerrainChunk {
         self.interpolate(ix, iz, gx - ix as f32, gz - iz as f32)
     }
 
-    /// Bilinearly interpolated height at a world-space position, or `None`
-    /// when the position is outside the chunk.
+    /// Triangle-interpolated height at a world-space position, or `None`
+    /// when the position is outside the chunk (or the result is non-finite,
+    /// which only public-field mutation can produce).
     pub fn height_at(&self, world_pos: Vec3) -> Option<f32> {
-        if !self.contains_xz(world_pos) {
+        if self.resolution < 2 || !self.contains_xz(world_pos) {
             return None;
         }
-        Some(self.height_at_local(
+        let height = self.height_at_local(
             world_pos.x - self.origin.x,
             world_pos.z - self.origin.z,
-        ))
+        );
+        height.is_finite().then_some(height)
     }
 
     /// Surface normal at a world-space position from central differences
@@ -170,17 +187,30 @@ impl TerrainChunk {
         } else {
             0.0
         };
+        // Non-finite samples (only reachable through the public fields) must
+        // not leak a NaN normal to consumers.
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dz = if dz.is_finite() { dz } else { 0.0 };
 
         Some(Vec3::new(-dx, 1.0, -dz).normalize())
     }
 
     /// World-space bounds of the chunk, including its height range.
+    ///
+    /// Non-finite heights (only reachable through the public fields) are
+    /// ignored so the returned box stays finite and usable.
     pub fn bounds(&self) -> AABB {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for &h in &self.heights {
-            min_y = min_y.min(h);
-            max_y = max_y.max(h);
+            if h.is_finite() {
+                min_y = min_y.min(h);
+                max_y = max_y.max(h);
+            }
+        }
+        if !min_y.is_finite() || !max_y.is_finite() {
+            min_y = 0.0;
+            max_y = 0.0;
         }
         let extent = self.extent();
         AABB::new(
@@ -203,7 +233,8 @@ impl TerrainChunk {
             ChunkLod::Low => 4,
             ChunkLod::Impostor => 8,
         };
-        stride.clamp(1, self.resolution - 1)
+        // `resolution` is public: clamp against a value that cannot underflow.
+        stride.clamp(1, self.resolution.saturating_sub(1).max(1))
     }
 
     /// Maps a local coordinate onto the decimated sample grid. Returns the two
@@ -758,5 +789,32 @@ mod tests {
             1.0,
             vec![f32::NAN, 0.0, 0.0, 0.0],
         );
+    }
+
+    /// V2-23: struct-literal construction and post-construction mutation
+    /// (public fields) must not panic or produce non-finite results.
+    #[test]
+    fn public_fields_cannot_panic() {
+        let empty = TerrainChunk {
+            id: SectorId::new(0, 0),
+            origin: Vec3::ZERO,
+            resolution: 0,
+            cell_size: 1.0,
+            heights: Vec::new(),
+        };
+        assert_eq!(empty.extent(), 0.0);
+        assert_eq!(empty.lod_stride(ChunkLod::Impostor), 1);
+        assert_eq!(empty.height_at_local(1.0, 1.0), 0.0);
+        assert!(empty.height_at(Vec3::ZERO).is_none());
+        let bounds = empty.bounds();
+        assert!(bounds.min.y.is_finite() && bounds.max.y.is_finite());
+
+        let mut chunk = TerrainChunk::flat(SectorId::new(0, 0), 100.0, 4, 5.0);
+        chunk.heights[0] = f32::NAN;
+        let bounds = chunk.bounds();
+        assert!(bounds.min.y.is_finite() && bounds.max.y.is_finite());
+        assert!(chunk.height_at(Vec3::ZERO).is_none());
+        let normal = chunk.normal_at(Vec3::ZERO).unwrap();
+        assert!(normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite());
     }
 }

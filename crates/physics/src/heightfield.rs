@@ -97,6 +97,10 @@ impl Heightfield {
     }
 
     /// Cell index and in-cell coordinates for a world XZ position.
+    ///
+    /// The footprint is strict (`[0, extent]`), matching
+    /// `TerrainChunk::contains_xz`: a point even slightly outside belongs to
+    /// no cell. Raycasts keep their own tolerance band (see [`Self::raycast`]).
     fn cell_coords(&self, x: f32, z: f32) -> Option<(usize, usize, f32, f32)> {
         if self.resolution < 2 {
             return None;
@@ -104,13 +108,12 @@ impl Heightfield {
         let extent = self.extent();
         let lx = x - self.origin.x;
         let lz = z - self.origin.z;
-        let epsilon = self.cell_size * 1.0e-3;
         if !lx.is_finite()
             || !lz.is_finite()
-            || lx < -epsilon
-            || lx > extent + epsilon
-            || lz < -epsilon
-            || lz > extent + epsilon
+            || lx < 0.0
+            || lx > extent
+            || lz < 0.0
+            || lz > extent
         {
             return None;
         }
@@ -243,6 +246,12 @@ impl Heightfield {
     ///
     /// Rays exactly coplanar with a triangle (for example a horizontal ray at
     /// the height of flat ground) are treated as grazing and may miss.
+    ///
+    /// Hit acceptance is widened by a barycentric tolerance: `1e-5` plus the
+    /// coordinate rounding at the ray origin (a few `f32` ULPs), capped at a
+    /// quarter cell. A miss-ray grazing the footprint edge within that band
+    /// (at most ~1e-5 of a cell, larger at huge world offsets) can therefore
+    /// register a hit; positions are never clamped into the footprint.
     pub fn raycast(&self, ray: &Ray) -> Option<RaycastHit> {
         self.raycast_with_body(ray, 0)
     }
@@ -1413,6 +1422,17 @@ mod tests {
             assert!(finite(n), "normal not finite: {n:?}");
             approx(n.length(), 1.0, 1.0e-3);
         }
+    }
+
+    /// V2-02: the height query footprint is strict, matching
+    /// `TerrainChunk::contains_xz`, instead of extending 1e-3 cell past it.
+    #[test]
+    fn height_query_footprint_is_strict() {
+        let field = Heightfield::flat(Vec3::ZERO, 4, 1.0, 2.0);
+        assert_eq!(field.height_at(-0.0005, 1.5), None);
+        assert_eq!(field.height_at(0.0, 1.5), Some(2.0));
+        assert_eq!(field.height_at(3.0, 1.5), Some(2.0));
+        assert_eq!(field.height_at(3.0005, 1.5), None);
     }
 
     /// V2-23: struct-literal construction and post-construction mutation

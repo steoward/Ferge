@@ -150,7 +150,11 @@ impl PhysicsWorld {
             self.config.max_bodies
         );
         let id = self.next_body_id;
-        self.next_body_id += 1;
+        // Saturating the u32 id space would silently reuse ids in release and
+        // overwrite a live body's index entry; fail loudly instead.
+        self.next_body_id = id
+            .checked_add(1)
+            .expect("physics body id space exhausted");
         self.bodies.insert(RigidBody::new(id, body_type));
         id
     }
@@ -1185,6 +1189,17 @@ mod tests {
         let mut world = PhysicsWorld::new(PhysicsConfig::default());
         world.config.max_bodies = 1;
         world.create_body(BodyType::Dynamic);
+        world.create_body(BodyType::Dynamic);
+    }
+
+    /// qa-foundations L1, physics-adjacent: the u32 body-id counter must not
+    /// wrap in release and silently overwrite a live body's slot entry.
+    #[test]
+    #[should_panic(expected = "id space exhausted")]
+    fn body_id_exhaustion_panics_instead_of_wrapping() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        world.create_body(BodyType::Dynamic);
+        world.next_body_id = u32::MAX;
         world.create_body(BodyType::Dynamic);
     }
 
