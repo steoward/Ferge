@@ -126,6 +126,19 @@ const GL_READ_BUFFER: u32 = 0x0C02;
 const GL_DEPTH_BITS: u32 = 0x0D56;
 const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
 const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+const GL_VIEWPORT: u32 = 0x0BA2;
+const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
+const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+const GL_TEXTURE_BINDING_2D_ARRAY: u32 = 0x8C1D;
+const GL_TEXTURE_BINDING_CUBE_MAP: u32 = 0x8514;
+const GL_BLEND_SRC_RGB: u32 = 0x80C9;
+const GL_BLEND_DST_RGB: u32 = 0x80C8;
+const GL_BLEND_SRC_ALPHA: u32 = 0x80CB;
+const GL_BLEND_DST_ALPHA: u32 = 0x80CA;
+const GL_DEPTH_FUNC: u32 = 0x0B74;
+const GL_COLOR_CLEAR_VALUE: u32 = 0x0C22;
+const GL_DEPTH_CLEAR_VALUE: u32 = 0x0B73;
+const GL_COLOR_WRITEMASK: u32 = 0x0C23;
 
 // Vertex-array state saved and restored around the frame's client-array
 // draws. Generic attribute state lives inside the bound VAO, so the frame
@@ -140,6 +153,7 @@ const GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: u32 = 0x886A;
 const GL_VERTEX_ATTRIB_ARRAY_POINTER: u32 = 0x8645;
 const GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: u32 = 0x889F;
 const GL_VERTEX_ATTRIB_ARRAY_INTEGER: u32 = 0x88FD;
+const GL_ELEMENT_ARRAY_BUFFER_BINDING: u32 = 0x8895;
 
 const GEOMETRY_VERTEX: &str = r#"#version 130
 in vec3 in_position;
@@ -1483,6 +1497,207 @@ impl<F: FnMut()> Drop for RestoreGuard<F> {
     }
 }
 
+/// Number of texture units the deferred frame binds: units 0 through
+/// [`WRINKLE_TEXTURE_UNIT`].
+const FRAME_TEXTURE_UNITS: usize = WRINKLE_TEXTURE_UNIT as usize + 1;
+
+/// The sampler bindings of one texture unit for the targets the frame uses.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct TextureUnitBindings {
+    texture_2d: u32,
+    texture_2d_array: u32,
+    texture_cube: u32,
+}
+
+/// Draw state the deferred frame overwrites outside the vertex arrays.
+///
+/// The frame binds draw/read framebuffers, changes the viewport, program,
+/// blend/depth enables and functions, clear colour/depth, colour mask, active
+/// texture unit and the sampler bindings on units 0-8. [`Self::capture`] runs
+/// before the first mutation and a [`RestoreGuard`] calls [`Self::restore`] on
+/// every exit path, so the caller's setup survives the frame (qa-wave6 F3,
+/// wave-14 F1).
+struct FrameState {
+    draw_framebuffer: u32,
+    read_framebuffer: u32,
+    viewport: [i32; 4],
+    program: u32,
+    blend: bool,
+    depth_test: bool,
+    cull_face: bool,
+    blend_src_rgb: i32,
+    blend_dst_rgb: i32,
+    blend_src_alpha: i32,
+    blend_dst_alpha: i32,
+    depth_func: i32,
+    clear_color: [f32; 4],
+    clear_depth: f32,
+    color_mask: [bool; 4],
+    active_texture: u32,
+    textures: [TextureUnitBindings; FRAME_TEXTURE_UNITS],
+}
+
+impl FrameState {
+    /// Snapshots every piece of draw state the frame is about to overwrite.
+    unsafe fn capture() -> Self {
+        let mut viewport = [0i32; 4];
+        gl::glGetIntegerv(GL_VIEWPORT, viewport.as_mut_ptr());
+        let mut clear_color = [0f32; 4];
+        get_floats(GL_COLOR_CLEAR_VALUE, &mut clear_color);
+        let mut clear_depth = 0f32;
+        get_floats(GL_DEPTH_CLEAR_VALUE, std::slice::from_mut(&mut clear_depth));
+        let mut color_mask = [0u8; 4];
+        get_booleans(GL_COLOR_WRITEMASK, &mut color_mask);
+        let active_texture = get_integer(GL_ACTIVE_TEXTURE) as u32;
+        let mut textures = [TextureUnitBindings::default(); FRAME_TEXTURE_UNITS];
+        for (unit, bindings) in textures.iter_mut().enumerate() {
+            gl::glActiveTexture(GL_TEXTURE0 + unit as u32);
+            bindings.texture_2d = get_integer(GL_TEXTURE_BINDING_2D) as u32;
+            bindings.texture_2d_array = get_integer(GL_TEXTURE_BINDING_2D_ARRAY) as u32;
+            bindings.texture_cube = get_integer(GL_TEXTURE_BINDING_CUBE_MAP) as u32;
+        }
+        gl::glActiveTexture(active_texture);
+        Self {
+            draw_framebuffer: get_integer(GL_DRAW_FRAMEBUFFER_BINDING) as u32,
+            read_framebuffer: get_integer(GL_READ_FRAMEBUFFER_BINDING) as u32,
+            viewport,
+            program: get_integer(gl::GL_CURRENT_PROGRAM) as u32,
+            blend: get_boolean(gl::GL_BLEND),
+            depth_test: get_boolean(gl::GL_DEPTH_TEST),
+            cull_face: get_boolean(gl::GL_CULL_FACE),
+            blend_src_rgb: get_integer(GL_BLEND_SRC_RGB),
+            blend_dst_rgb: get_integer(GL_BLEND_DST_RGB),
+            blend_src_alpha: get_integer(GL_BLEND_SRC_ALPHA),
+            blend_dst_alpha: get_integer(GL_BLEND_DST_ALPHA),
+            depth_func: get_integer(GL_DEPTH_FUNC),
+            clear_color,
+            clear_depth,
+            color_mask: color_mask.map(|mask| mask != 0),
+            active_texture,
+            textures,
+        }
+    }
+
+    /// Writes every captured value back.
+    unsafe fn restore(&self) {
+        gl::glUseProgram(self.program);
+        gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self.draw_framebuffer);
+        gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, self.read_framebuffer);
+        gl::glViewport(
+            self.viewport[0],
+            self.viewport[1],
+            self.viewport[2],
+            self.viewport[3],
+        );
+        set_capability(gl::GL_BLEND, self.blend);
+        set_capability(gl::GL_DEPTH_TEST, self.depth_test);
+        set_capability(gl::GL_CULL_FACE, self.cull_face);
+        restore_blend_func(
+            self.blend_src_rgb,
+            self.blend_dst_rgb,
+            self.blend_src_alpha,
+            self.blend_dst_alpha,
+        );
+        gl::glDepthFunc(self.depth_func as u32);
+        gl::glClearColor(
+            self.clear_color[0],
+            self.clear_color[1],
+            self.clear_color[2],
+            self.clear_color[3],
+        );
+        gl::glClearDepth(f64::from(self.clear_depth));
+        gl::glColorMask(
+            u8::from(self.color_mask[0]),
+            u8::from(self.color_mask[1]),
+            u8::from(self.color_mask[2]),
+            u8::from(self.color_mask[3]),
+        );
+        for (unit, bindings) in self.textures.iter().enumerate() {
+            gl::glActiveTexture(GL_TEXTURE0 + unit as u32);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, bindings.texture_2d);
+            gl::glBindTexture(GL_TEXTURE_2D_ARRAY, bindings.texture_2d_array);
+            gl::glBindTexture(GL_TEXTURE_CUBE_MAP, bindings.texture_cube);
+        }
+        gl::glActiveTexture(self.active_texture);
+    }
+}
+
+type GlGetBooleanv = unsafe extern "system" fn(pname: u32, params: *mut u8);
+type GlGetFloatv = unsafe extern "system" fn(pname: u32, params: *mut f32);
+type GlBlendFuncSeparate =
+    unsafe extern "system" fn(src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32);
+
+fn get_booleanv() -> Option<GlGetBooleanv> {
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glGetBooleanv", &PROC)
+}
+
+fn get_floatv() -> Option<GlGetFloatv> {
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glGetFloatv", &PROC)
+}
+
+fn blend_func_separate() -> Option<GlBlendFuncSeparate> {
+    use std::sync::atomic::AtomicPtr;
+    static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    gl_proc("glBlendFuncSeparate", &PROC)
+}
+
+/// Reads a single integer GL state value.
+unsafe fn get_integer(pname: u32) -> i32 {
+    let mut value = 0;
+    gl::glGetIntegerv(pname, &mut value);
+    value
+}
+
+/// Reads one boolean GL state value; false when the entry point is missing.
+unsafe fn get_boolean(pname: u32) -> bool {
+    let Some(query) = get_booleanv() else {
+        return false;
+    };
+    let mut value = 0u8;
+    query(pname, &mut value);
+    value != 0
+}
+
+unsafe fn get_booleans(pname: u32, out: &mut [u8]) {
+    if let Some(query) = get_booleanv() {
+        query(pname, out.as_mut_ptr());
+    }
+}
+
+unsafe fn get_floats(pname: u32, out: &mut [f32]) {
+    if let Some(query) = get_floatv() {
+        query(pname, out.as_mut_ptr());
+    }
+}
+
+/// Enables or disables a GL capability.
+unsafe fn set_capability(capability: u32, enabled: bool) {
+    if enabled {
+        gl::glEnable(capability);
+    } else {
+        gl::glDisable(capability);
+    }
+}
+
+/// Restores the four blend factors, separating alpha when the entry point
+/// exists (the frame only ever calls `glBlendFunc`, which sets all four).
+unsafe fn restore_blend_func(src_rgb: i32, dst_rgb: i32, src_alpha: i32, dst_alpha: i32) {
+    if let Some(set) = blend_func_separate() {
+        set(
+            src_rgb as u32,
+            dst_rgb as u32,
+            src_alpha as u32,
+            dst_alpha as u32,
+        );
+    } else {
+        gl::glBlendFunc(src_rgb as u32, dst_rgb as u32);
+    }
+}
+
 /// Deferred GPU pipeline owning its framebuffers and programs.
 pub struct GpuDeferred {
     width: i32,
@@ -2067,46 +2282,50 @@ impl GpuDeferred {
                 )
             });
         }
-        let cascades_active = cascade_count >= 2
-            && self.ensure_cascade_program()
-            && self.ensure_cascade_targets(cascade_count as u32);
-        if cascades_active {
-            let gpu_size = self.shadow_size as u32;
-            if let Some(mismatched) = lighting.cascades[..cascade_count]
-                .iter()
-                .find(|cascade| cascade.shadow_map_size != gpu_size)
-            {
-                let fitted = mismatched.shadow_map_size;
-                self.warn_once(CASCADE_WARNING_MAP_SIZE, || {
-                    format!(
-                        "[GPU] cascades fitted for a {fitted}px shadow map but rendered at \
-                         {gpu_size}px: texel snapping no longer aligns with the GPU grid"
-                    )
-                });
-            }
-        }
         stage("light-volume");
         unsafe {
-            // Culling is disabled for the shadow and geometry passes; capture
-            // the caller's state and put it back on every exit path, including
-            // a panic (qa-render-final F12).
-            let mut cull_enabled = 0;
-            // Boolean GL state variables are returned as 1/0 by glGetIntegerv.
-            gl::glGetIntegerv(gl::GL_CULL_FACE, &mut cull_enabled);
-            // The frame draws from client arrays through the caller's VAO, so
-            // its attribute state is overwritten too: snapshot it and hand it
-            // back with the cull state (qa-wave6 F3).
+            // The frame overwrites the caller's draw state (framebuffers,
+            // viewport, program, enables, blend/depth functions, clear values,
+            // colour mask, active unit and sampler bindings) and the vertex
+            // arrays inside the caller's VAO. Snapshot both before the first
+            // GL mutation and hand them back on every exit path, including a
+            // panic (qa-wave6 F3, qa-render-final F12).
+            let frame_state = FrameState::capture();
             let vertex_state = VertexArrayState::capture(&GlVertexArrayApi);
             let draw_state = RestoreGuard::new(move || {
                 if let Some(vertex_state) = &vertex_state {
                     vertex_state.restore(&GlVertexArrayApi);
                 }
-                if cull_enabled != 0 {
-                    gl::glEnable(gl::GL_CULL_FACE);
-                } else {
-                    gl::glDisable(gl::GL_CULL_FACE);
-                }
+                frame_state.restore();
             });
+            // Client-index draws take the indices pointer as a byte offset
+            // when the caller's VAO has an element buffer bound; bind 0 for
+            // the frame and let the vertex-state restore put it back
+            // (wave-14 F1).
+            gl::glBindBuffer(gl::GL_ELEMENT_ARRAY_BUFFER, 0);
+
+            // Cascade setup binds framebuffers and the shadow texture array,
+            // so it runs after the guard captured the caller's state. Unit 0
+            // is active so its texture binding stays inside the captured set.
+            gl::glActiveTexture(GL_TEXTURE0);
+            let cascades_active = cascade_count >= 2
+                && self.ensure_cascade_program()
+                && self.ensure_cascade_targets(cascade_count as u32);
+            if cascades_active {
+                let gpu_size = self.shadow_size as u32;
+                if let Some(mismatched) = lighting.cascades[..cascade_count]
+                    .iter()
+                    .find(|cascade| cascade.shadow_map_size != gpu_size)
+                {
+                    let fitted = mismatched.shadow_map_size;
+                    self.warn_once(CASCADE_WARNING_MAP_SIZE, || {
+                        format!(
+                            "[GPU] cascades fitted for a {fitted}px shadow map but rendered at \
+                             {gpu_size}px: texel snapping no longer aligns with the GPU grid"
+                        )
+                    });
+                }
+            }
 
             // -- Directional shadow map(s) --
             if cascades_active {
@@ -2976,24 +3195,29 @@ impl GpuDeferred {
     /// disturbed. The shared 2D colour attachment only holds the most recently
     /// rasterised face, so it cannot answer per-face queries; the depth
     /// attachment is exactly the value the cube sampler reads anyway.
+    ///
+    /// Out-of-range faces and texel coordinates return `1.0` instead of
+    /// querying an attachment the cube does not have.
     pub fn read_point_shadow_face(&self, face: u32, x: i32, y: i32) -> f32 {
+        let Some(attachment) = cube_face_attachment(face) else {
+            return 1.0;
+        };
+        if !pixel_in_bounds(x, y, self.point_shadow_size) {
+            return 1.0;
+        }
         let mut depth = 0f32;
         let read = unsafe {
-            with_depth_readback(
-                self.point_shadow_cube,
-                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
-                || {
-                    gl::glReadPixels(
-                        x,
-                        y,
-                        1,
-                        1,
-                        gl::GL_DEPTH_COMPONENT,
-                        GL_FLOAT,
-                        &mut depth as *mut f32 as *mut _,
-                    );
-                },
-            )
+            with_depth_readback(self.point_shadow_cube, attachment, || {
+                gl::glReadPixels(
+                    x,
+                    y,
+                    1,
+                    1,
+                    gl::GL_DEPTH_COMPONENT,
+                    GL_FLOAT,
+                    &mut depth as *mut f32 as *mut _,
+                );
+            })
         };
         if read.is_none() {
             return 1.0;
@@ -3109,6 +3333,21 @@ pub const CUBE_FACE_DIRECTIONS: [Vec3; 6] = [
     Vec3::new(0.0, 0.0, 1.0),
     Vec3::new(0.0, 0.0, -1.0),
 ];
+
+/// GL texture target of cube face `face` (GL's +X, -X, +Y, -Y, +Z, -Z order),
+/// or `None` past the six faces.
+fn cube_face_attachment(face: u32) -> Option<u32> {
+    if face < 6 {
+        Some(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face)
+    } else {
+        None
+    }
+}
+
+/// Whether `(x, y)` is a texel of a `size` x `size` attachment.
+fn pixel_in_bounds(x: i32, y: i32, size: i32) -> bool {
+    x >= 0 && y >= 0 && x < size && y < size
+}
 
 /// Index of the cube face a world direction points at.
 pub fn cube_face_for_direction(direction: Vec3) -> usize {
@@ -4796,6 +5035,7 @@ mod tests {
     struct MockVertexArray {
         bound: Cell<u32>,
         array_buffer: Cell<u32>,
+        element_buffer: Cell<u32>,
         arrays: RefCell<std::collections::HashMap<u32, [AttribArrayState; 9]>>,
     }
 
@@ -4804,6 +5044,7 @@ mod tests {
             match pname {
                 GL_VERTEX_ARRAY_BINDING => self.bound.get() as i32,
                 GL_ARRAY_BUFFER_BINDING => self.array_buffer.get() as i32,
+                GL_ELEMENT_ARRAY_BUFFER_BINDING => self.element_buffer.get() as i32,
                 other => panic!("unexpected GL query {other:#x}"),
             }
         }
@@ -4828,6 +5069,10 @@ mod tests {
 
         fn bind_array_buffer(&self, buffer: u32) {
             self.array_buffer.set(buffer);
+        }
+
+        fn bind_element_buffer(&self, buffer: u32) {
+            self.element_buffer.set(buffer);
         }
 
         fn bind_vertex_array(&self, array: u32) {
@@ -4863,6 +5108,7 @@ mod tests {
         // enable bit without ever setting a pointer for it).
         mock.bind_vertex_array(7);
         mock.bind_array_buffer(9);
+        mock.bind_element_buffer(11);
         mock.set_attrib_enabled(0, true);
         mock.attrib_pointer(
             0,
@@ -4922,6 +5168,8 @@ mod tests {
             mock.set_attrib_enabled(index, false);
         }
         mock.bind_array_buffer(0);
+        // The frame binds no element buffer while it draws client indices.
+        mock.bind_element_buffer(0);
         // A later stage leaves another VAO bound; the restore must still
         // target the saved one.
         mock.bind_vertex_array(3);
@@ -4933,6 +5181,11 @@ mod tests {
             mock.array_buffer.get(),
             5,
             "the caller's array buffer is bound again"
+        );
+        assert_eq!(
+            mock.element_buffer.get(),
+            11,
+            "the caller's element buffer is bound again"
         );
         assert_eq!(
             *mock.arrays.borrow().get(&7).unwrap(),
@@ -5063,6 +5316,28 @@ mod tests {
         assert!(!can_blit_depth(-1));
         assert!(can_blit_depth(16));
         assert!(can_blit_depth(24));
+    }
+
+    /// The point-face readback maps exactly the six cube faces to consecutive
+    /// GL attachments and rejects everything past them, and never reads a
+    /// texel outside the attachment (L8).
+    #[test]
+    fn point_face_readback_rejects_invalid_face_and_texel() {
+        let faces: Vec<u32> = (0..6).filter_map(cube_face_attachment).collect();
+        assert_eq!(faces.len(), 6);
+        for (index, face) in faces.iter().enumerate() {
+            assert_eq!(*face, GL_TEXTURE_CUBE_MAP_POSITIVE_X + index as u32);
+        }
+        assert_eq!(cube_face_attachment(6), None);
+        assert_eq!(cube_face_attachment(u32::MAX), None);
+
+        assert!(pixel_in_bounds(0, 0, 512));
+        assert!(pixel_in_bounds(511, 511, 512));
+        assert!(!pixel_in_bounds(-1, 0, 512));
+        assert!(!pixel_in_bounds(0, -1, 512));
+        assert!(!pixel_in_bounds(512, 0, 512));
+        assert!(!pixel_in_bounds(0, 512, 512));
+        assert!(!pixel_in_bounds(0, 0, 0));
     }
 
     /// The GPU cascade upload and the software cascade fit consume the same
@@ -5470,8 +5745,10 @@ unsafe fn with_read_framebuffer<R>(framebuffer: u32, read: impl FnOnce() -> R) -
 }
 
 /// Runs `read` against a scratch depth-only framebuffer holding `attachment`
-/// of `texture`, then deletes it and restores the caller's bindings. Returns
-/// `None` when the scratch framebuffer cannot be made complete.
+/// of `texture`, then deletes it and restores the caller's bindings on every
+/// exit path - normal return, an incomplete framebuffer or a panic inside
+/// `read` (L8). Returns `None` when the scratch framebuffer cannot be made
+/// complete.
 unsafe fn with_depth_readback<R>(
     texture: u32,
     attachment: u32,
@@ -5482,27 +5759,27 @@ unsafe fn with_depth_readback<R>(
     if framebuffer == 0 {
         return None;
     }
-    let mut previous_read = 0;
-    let mut previous_draw = 0;
-    let mut previous_buffer = 0;
-    gl::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &mut previous_read);
-    gl::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &mut previous_draw);
-    gl::glGetIntegerv(GL_READ_BUFFER, &mut previous_buffer);
+    let previous_read = get_integer(GL_READ_FRAMEBUFFER_BINDING) as u32;
+    let previous_draw = get_integer(GL_DRAW_FRAMEBUFFER_BINDING) as u32;
+    let previous_buffer = get_integer(GL_READ_BUFFER) as u32;
+    // The read buffer belongs to the read framebuffer, so it is restored after
+    // that binding is back.
+    let _restore = RestoreGuard::new(move || {
+        gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read);
+        gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw);
+        gl::glReadBuffer(previous_buffer);
+        gl::glDeleteFramebuffers(1, &framebuffer);
+    });
     gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     // Depth-only: the default draw buffer names a colour attachment that does
     // not exist, which would leave the framebuffer incomplete.
     gl::glDrawBuffers(1, [GL_NONE].as_ptr());
     gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, attachment, texture, 0);
-    let result = if gl::glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE {
+    if gl::glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE {
         Some(read())
     } else {
         None
-    };
-    gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read as u32);
-    gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw as u32);
-    gl::glReadBuffer(previous_buffer as u32);
-    gl::glDeleteFramebuffers(1, &framebuffer);
-    result
+    }
 }
 
 /// Binds a 2D texture array to `unit`; `sampler2DArray` reads this target.
@@ -5549,6 +5826,9 @@ struct AttribArrayState {
 struct VertexArrayState {
     vertex_array: u32,
     array_buffer: u32,
+    /// The VAO's element array binding: a non-zero buffer makes client-index
+    /// draws reinterpret the indices pointer as an offset (wave-14 F1).
+    element_buffer: u32,
     attribs: [(u32, AttribArrayState); DRAW_ATTRIBS.len()],
 }
 
@@ -5581,17 +5861,19 @@ impl VertexArrayState {
         Some(Self {
             vertex_array: api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32,
             array_buffer: api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32,
+            element_buffer: api.get_integer(GL_ELEMENT_ARRAY_BUFFER_BINDING) as u32,
             attribs,
         })
     }
 
     /// Puts every saved field back.
     ///
-    /// The VAO is rebound first because attribute state lives inside it. Each
-    /// attribute's buffer is rebound before the pointer is reissued:
-    /// `glVertexAttribPointer` records the current array-buffer binding
-    /// alongside the pointer, so this restores a VBO offset and a client
-    /// address alike. The caller's array-buffer binding comes back last.
+    /// The VAO is rebound first because attribute state (including the element
+    /// array binding) lives inside it. Each attribute's buffer is rebound
+    /// before the pointer is reissued: `glVertexAttribPointer` records the
+    /// current array-buffer binding alongside the pointer, so this restores a
+    /// VBO offset and a client address alike. The caller's array-buffer binding
+    /// comes back last, and the element buffer once the caller's VAO is bound.
     fn restore(&self, api: &impl VertexArrayApi) {
         api.bind_vertex_array(self.vertex_array);
         for (index, state) in &self.attribs {
@@ -5600,6 +5882,7 @@ impl VertexArrayState {
             api.set_attrib_enabled(*index, state.enabled);
         }
         api.bind_array_buffer(self.array_buffer);
+        api.bind_element_buffer(self.element_buffer);
     }
 }
 
@@ -5612,6 +5895,7 @@ trait VertexArrayApi {
     fn get_attrib_integer(&self, index: u32, pname: u32) -> Option<i32>;
     fn get_attrib_pointer(&self, index: u32) -> Option<*const std::ffi::c_void>;
     fn bind_array_buffer(&self, buffer: u32);
+    fn bind_element_buffer(&self, buffer: u32);
     fn bind_vertex_array(&self, array: u32);
     fn attrib_pointer(&self, index: u32, state: &AttribArrayState);
     fn set_attrib_enabled(&self, index: u32, enabled: bool);
@@ -5672,6 +5956,10 @@ impl VertexArrayApi for GlVertexArrayApi {
 
     fn bind_array_buffer(&self, buffer: u32) {
         unsafe { gl::glBindBuffer(gl::GL_ARRAY_BUFFER, buffer) };
+    }
+
+    fn bind_element_buffer(&self, buffer: u32) {
+        unsafe { gl::glBindBuffer(gl::GL_ELEMENT_ARRAY_BUFFER, buffer) };
     }
 
     fn bind_vertex_array(&self, array: u32) {
