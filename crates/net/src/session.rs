@@ -1210,42 +1210,7 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
                 ),
             };
             let outputs = session.receive(message, now);
-            // Only a session that actually completed the HELLO (and holds a
-            // key) may occupy a table slot; forged HELLOs are never inserted.
-            if session.state != State::WelcomeSent {
-                if report_hello_failures {
-                    out.extend(outputs.into_iter().filter_map(|output| match output {
-                        SessionOutput::Failed(_) => Some((0, output)),
-                        _ => None,
-                    }));
-                }
-                return out;
-            }
-            let Some(session_id) = session.session_id() else {
-                return out;
-            };
-            // A colliding id must never replace the session already using it.
-            if self.sessions.contains_key(&session_id) {
-                return out;
-            }
-            // Bound the table; make room only by evicting a closed session.
-            if self.sessions.len() >= self.max_sessions {
-                let closed = self
-                    .sessions
-                    .iter()
-                    .find_map(|(&id, session)| session.is_closed().then_some(id));
-                match closed {
-                    Some(id) => {
-                        self.sessions.remove(&id);
-                    }
-                    None => return out,
-                }
-            }
-            for output in outputs {
-                out.push((session_id, output));
-            }
-            self.sessions.insert(session_id, session);
-            return out;
+            return self.admit_hello(session, outputs, report_hello_failures);
         }
         if kind != KIND_SEALED || message.len() < 5 {
             return out;
@@ -1261,6 +1226,70 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
         if closed {
             self.sessions.remove(&session_id);
         }
+        out
+    }
+
+    /// Admits a session whose HELLO just produced `outputs`, or drops it.
+    ///
+    /// Only a session that actually completed the HELLO (and holds a key) may
+    /// occupy a table slot; forged HELLOs are never inserted. In report mode
+    /// ([`Self::handle_with_failures`]) the three id-level drops are surfaced
+    /// as `(0, Failed(..))` diagnostics just like pre-admission failures; the
+    /// default [`Self::handle`] stays response-free.
+    fn admit_hello(
+        &mut self,
+        session: Session<A, K>,
+        outputs: Vec<SessionOutput>,
+        report_hello_failures: bool,
+    ) -> Vec<(u32, SessionOutput)> {
+        let mut out = Vec::new();
+        if session.state != State::WelcomeSent {
+            if report_hello_failures {
+                out.extend(outputs.into_iter().filter_map(|output| match output {
+                    SessionOutput::Failed(_) => Some((0, output)),
+                    _ => None,
+                }));
+            }
+            return out;
+        }
+        let Some(session_id) = session.session_id() else {
+            if report_hello_failures {
+                // 0 is the "no session" sentinel, so a transcript deriving it
+                // cannot be admitted. There is no dedicated `HandshakeError`
+                // variant for this id-level rejection.
+                out.push((0, SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+            }
+            return out;
+        };
+        // A colliding id must never replace the session already using it.
+        if self.sessions.contains_key(&session_id) {
+            if report_hello_failures {
+                out.push((0, SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+            }
+            return out;
+        }
+        // Bound the table; make room only by evicting a closed session.
+        if self.sessions.len() >= self.max_sessions {
+            let closed = self
+                .sessions
+                .iter()
+                .find_map(|(&id, session)| session.is_closed().then_some(id));
+            match closed {
+                Some(id) => {
+                    self.sessions.remove(&id);
+                }
+                None => {
+                    if report_hello_failures {
+                        // A full table is a local failure to finish the
+                        // handshake; `HandshakeError` has no capacity variant.
+                        out.push((0, SessionOutput::Failed(HandshakeError::CryptoFailure)));
+                    }
+                    return out;
+                }
+            }
+        }
+        out.extend(outputs.into_iter().map(|output| (session_id, output)));
+        self.sessions.insert(session_id, session);
         out
     }
 
@@ -3437,5 +3466,105 @@ mod tests {
             Some(rival_pin),
             "the winner's pin must survive the loser"
         );
+    }
+
+    #[test]
+    fn session_table_reports_a_colliding_hello() {
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        let now = 0.0;
+        let mut first = client_session(10);
+        let hello = first.start(now).pop().unwrap();
+        let (id, _welcome) = first_send(table.handle(&hello, now)).expect("welcome");
+
+        // Same key material and nonce derive the same session id.
+        let mut second = client_session(10);
+        let hello = second.start(now).pop().unwrap();
+        assert!(
+            table.handle(&hello, now).is_empty(),
+            "the default path stays response-free"
+        );
+        let reported = table.handle_with_failures(&hello, now);
+        assert_eq!(
+            reported,
+            vec![(0, SessionOutput::Failed(HandshakeError::TranscriptMismatch))],
+            "a colliding HELLO must be reported in report mode"
+        );
+        assert_eq!(table.len(), 1, "the colliding HELLO must not occupy a slot");
+        assert_eq!(table.session_ids(), vec![id]);
+    }
+
+    #[test]
+    fn session_table_reports_hellos_dropped_at_capacity() {
+        let max = 2;
+        let mut table = SessionTable::with_capacity_and_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            max,
+            identity(2),
+        );
+        let now = 0.0;
+        let mut ids = Vec::new();
+        for seed in 0..max as u8 {
+            let mut client = client_session(seed);
+            let hello = client.start(now).pop().unwrap();
+            let (id, _welcome) = first_send(table.handle(&hello, now)).expect("welcome");
+            ids.push(id);
+        }
+        assert_eq!(table.len(), max);
+
+        // Every further well-formed HELLO reaches `WelcomeSent` but has no
+        // slot: the flood is dropped, and report mode must say so.
+        for seed in 10..18u8 {
+            let mut client = client_session(seed);
+            let hello = client.start(now).pop().unwrap();
+            assert!(
+                table.handle(&hello, now).is_empty(),
+                "no response may be produced at the cap"
+            );
+            let reported = table.handle_with_failures(&hello, now);
+            assert_eq!(
+                reported,
+                vec![(0, SessionOutput::Failed(HandshakeError::CryptoFailure))],
+                "seed {seed}"
+            );
+            assert_eq!(table.len(), max, "a dropped HELLO must not occupy a slot");
+        }
+        ids.sort_unstable();
+        assert_eq!(table.session_ids(), ids);
+    }
+
+    #[test]
+    fn session_table_reports_a_welcomed_hello_with_an_unusable_session_id() {
+        // The derived id is a hash of the transcript, so an id-0 preimage is
+        // not constructible in a test; force the reserved value on an
+        // otherwise complete `WelcomeSent` session instead.
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+
+        let mut silent = server_session(2);
+        silent.state = State::WelcomeSent;
+        silent.session_id = 0;
+        assert!(
+            table
+                .admit_hello(silent, vec![SessionOutput::Send(b"welcome".to_vec())], false)
+                .is_empty(),
+            "the default path stays response-free"
+        );
+
+        let mut forced = server_session(2);
+        forced.state = State::WelcomeSent;
+        forced.session_id = 0;
+        let reported = table.admit_hello(
+            forced,
+            vec![SessionOutput::Send(b"welcome".to_vec())],
+            true,
+        );
+        assert_eq!(
+            reported,
+            vec![(0, SessionOutput::Failed(HandshakeError::TranscriptMismatch))]
+        );
+        assert!(table.is_empty(), "an unusable id must not occupy a slot");
     }
 }
