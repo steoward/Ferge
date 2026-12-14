@@ -696,8 +696,23 @@ impl Weapon {
     }
 
     /// Removes and returns the queued events.
+    ///
+    /// The queue hands its allocation to the caller, so the next queued event
+    /// reallocates: a per-frame consumer should use
+    /// [`Self::drain_events_into`] instead, which keeps this queue's capacity.
     pub fn take_events(&mut self) -> Vec<WeaponEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Moves the queued events into `out`, keeping this queue's allocation.
+    ///
+    /// The bounded queue is emptied, not handed over: a weapon that fires every
+    /// frame keeps the capacity it grew once instead of reallocating on the
+    /// next shot (the allocation-free steady state for the mission's per-frame
+    /// drain). `append` moves the elements and leaves the queue's buffer in
+    /// place, where [`Self::take_events`] would have given it away.
+    fn drain_events_into(&mut self, out: &mut Vec<WeaponEvent>) {
+        out.append(&mut self.events);
     }
 
     /// Queues the event for a resolved [`Hit`], so the same stream carries
@@ -1030,12 +1045,29 @@ impl Inventory {
     /// are grouped by slot, not chronological: a consumer that needs strict
     /// cross-weapon ordering must drain every frame or use per-slot queues.
     /// Event loss from a bounded queue is reported by [`Self::events_dropped`].
+    ///
+    /// This allocates exactly one buffer per call, because the list is handed
+    /// to the caller and dropped there. A per-frame consumer should call
+    /// [`Self::drain_events_into`] with a buffer it owns instead: that path
+    /// allocates nothing and also leaves every weapon queue's capacity intact
+    /// (a queue handed over by `take_events` reallocates on its next event).
     pub fn take_events(&mut self) -> Vec<WeaponEvent> {
         let mut events = Vec::new();
-        for weapon in self.slots.iter_mut().flatten() {
-            events.extend(weapon.take_events());
-        }
+        self.drain_events_into(&mut events);
         events
+    }
+
+    /// Appends the queued events of every carried weapon to `out`, in slot
+    /// order, without allocating.
+    ///
+    /// This is the steady-state form of [`Self::take_events`]: the caller's
+    /// buffer is reused across frames and the weapon queues are drained rather
+    /// than replaced, so neither side allocates once `out` has grown to its
+    /// working size.
+    pub fn drain_events_into(&mut self, out: &mut Vec<WeaponEvent>) {
+        for weapon in self.slots.iter_mut().flatten() {
+            weapon.drain_events_into(out);
+        }
     }
 
     /// Events evicted by the per-weapon bounded queues since construction,
@@ -2121,6 +2153,156 @@ mod tests {
         // A legitimate side hit on a hair-thin capsule still resolves radially.
         let n = capsule_normal(Vec3::new(0.001, 0.9, 0.0), feet, 1e-4, height, Vec3::UP);
         assert!(n.x > 0.9, "thin capsule should use the radial normal, got {n:?}");
+    }
+
+    /// A hit on `actor`, so a test can queue a known number of events.
+    fn hit_on(actor: usize) -> Option<Hit> {
+        Some(Hit {
+            actor: Some(actor),
+            point: Vec3::new(actor as f32, 1.0, 0.0),
+            normal: Vec3::UP,
+            distance: actor as f32,
+            headshot: false,
+            damage: 1.0,
+        })
+    }
+
+    /// The per-frame drain must not hand the queue's allocation away: a weapon
+    /// that fires on every frame would reallocate its queue on every shot.
+    ///
+    /// `Weapon::take_events` used to do exactly that through `mem::take`, so
+    /// the queue's capacity and address are pinned here across frames that
+    /// carry no events and frames that carry several.
+    #[test]
+    fn draining_events_keeps_the_weapon_queue_allocation() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        let mut out: Vec<WeaponEvent> = Vec::new();
+
+        // An empty frame must not touch either buffer.
+        w.drain_events_into(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(w.events().len(), 0);
+
+        // A frame carrying several events must deliver all of them.
+        for actor in 0..3 {
+            w.record_hit(hit_on(actor));
+        }
+        w.drain_events_into(&mut out);
+        assert_eq!(out.len(), 3, "every queued event is drained");
+
+        let queue_capacity = w.events.capacity();
+        let queue_start = w.events.as_ptr();
+        let out_capacity = out.capacity();
+        let out_start = out.as_ptr();
+        assert!(
+            queue_capacity > 0,
+            "the first burst must have grown the queue once"
+        );
+
+        for frame in 0..120 {
+            out.clear();
+            let queued = usize::from(frame % 3 != 0);
+            if queued == 1 {
+                w.record_hit(hit_on(frame));
+            }
+            w.drain_events_into(&mut out);
+            assert_eq!(out.len(), queued, "frame {frame} lost or gained events");
+            assert_eq!(
+                w.events.capacity(),
+                queue_capacity,
+                "frame {frame} reallocated the weapon queue"
+            );
+            assert_eq!(
+                w.events.as_ptr(),
+                queue_start,
+                "frame {frame} replaced the weapon queue's buffer"
+            );
+        }
+        assert_eq!(
+            out.capacity(),
+            out_capacity,
+            "the caller's buffer must not reallocate either"
+        );
+        assert_eq!(out.as_ptr(), out_start);
+    }
+
+    /// The inventory drain must stay equivalent to `take_events` while reusing
+    /// the caller's buffer and leaving both weapon queues' capacity intact.
+    #[test]
+    fn draining_the_inventory_matches_take_events_and_keeps_both_buffers() {
+        fn armed() -> Inventory {
+            let inv = Inventory::new();
+            let mut inv = inv;
+            for weapon in inv.slots.iter_mut().flatten() {
+                for actor in 0..3 {
+                    weapon.record_hit(hit_on(actor));
+                }
+            }
+            inv
+        }
+
+        let mut owned = armed();
+        let taken = owned.take_events();
+        assert_eq!(taken.len(), 6, "two carried weapons with three events each");
+        assert!(owned.take_events().is_empty());
+
+        let mut inv = armed();
+        let mut buffer: Vec<WeaponEvent> = Vec::new();
+        inv.drain_events_into(&mut buffer);
+        assert_eq!(buffer, taken, "drain must yield what take_events yielded");
+        assert!(!buffer.is_empty(), "the drain path must not drop events");
+
+        let slot_capacity = |inv: &Inventory| -> Vec<usize> {
+            inv.slots
+                .iter()
+                .flatten()
+                .map(|weapon| weapon.events.capacity())
+                .collect()
+        };
+        let slot_caps = slot_capacity(&inv);
+        assert!(
+            slot_caps.iter().all(|capacity| *capacity > 0),
+            "both queues grew once while the events were queued"
+        );
+        let capacity = buffer.capacity();
+        let start = buffer.as_ptr();
+
+        for frame in 0..60 {
+            buffer.clear();
+            let queued = usize::from(frame % 2 == 0);
+            if queued == 1 {
+                let weapon = inv.slots.iter_mut().flatten().next().expect("sidearm");
+                weapon.record_hit(hit_on(frame));
+            }
+            inv.drain_events_into(&mut buffer);
+            assert_eq!(buffer.len(), queued, "frame {frame} lost or gained events");
+            // A `mem::take` drain empties the queue's `Vec` along with its
+            // allocation, so the next queued event reallocates it; that is
+            // invisible in a capacity comparison taken on the *next* frame
+            // (the growth repeats exactly), so the post-drain state is pinned.
+            assert!(
+                inv.slots
+                    .iter()
+                    .flatten()
+                    .all(|weapon| weapon.events.capacity() > 0),
+                "frame {frame}: a drain must leave every queue's allocation in place"
+            );
+            assert_eq!(
+                buffer.capacity(),
+                capacity,
+                "frame {frame} reallocated the caller's event buffer"
+            );
+            assert_eq!(
+                buffer.as_ptr(),
+                start,
+                "frame {frame} replaced the caller's event buffer"
+            );
+            assert_eq!(
+                slot_capacity(&inv),
+                slot_caps,
+                "frame {frame} reallocated a weapon queue"
+            );
+        }
     }
 
     #[test]

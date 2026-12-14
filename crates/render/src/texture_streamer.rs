@@ -23,22 +23,24 @@ pub enum TextureFormat {
 
 impl TextureFormat {
     /// Bytes required for a mip level of width x height.
+    ///
+    /// Dimensions arrive from texture headers, so the arithmetic runs in `u64`
+    /// and saturates instead of overflowing: a legal 64k x 64k declaration is
+    /// one header field away, and `w * h * 4` (or `blocks * 16`) overflowed
+    /// `u32`/`usize`-narrow math there.
     pub fn compute_mip_bytes(&self, width: u32, height: u32) -> usize {
-        let w = width.max(1);
-        let h = height.max(1);
-        match self {
-            TextureFormat::Bc1Dxt1 => {
-                let blocks_x = w.div_ceil(4) as usize;
-                let blocks_y = h.div_ceil(4) as usize;
-                blocks_x * blocks_y * 8
-            }
+        let w = u64::from(width.max(1));
+        let h = u64::from(height.max(1));
+        let blocks_x = w.div_ceil(4);
+        let blocks_y = h.div_ceil(4);
+        let bytes = match self {
+            TextureFormat::Bc1Dxt1 => blocks_x.saturating_mul(blocks_y).saturating_mul(8),
             TextureFormat::Bc3Dxt5 | TextureFormat::Bc7 => {
-                let blocks_x = w.div_ceil(4) as usize;
-                let blocks_y = h.div_ceil(4) as usize;
-                blocks_x * blocks_y * 16
+                blocks_x.saturating_mul(blocks_y).saturating_mul(16)
             }
-            TextureFormat::Rgba8 => (w * h * 4) as usize,
-        }
+            TextureFormat::Rgba8 => w.saturating_mul(h).saturating_mul(4),
+        };
+        usize::try_from(bytes).unwrap_or(usize::MAX)
     }
 }
 
@@ -252,6 +254,13 @@ pub struct TextureStreamingStats {
     pub total_vram_budget_bytes: usize,
     pub current_vram_used_bytes: usize,
     pub pending_requests_count: usize,
+    /// Requests this frame whose promotion the VRAM budget could not satisfy
+    /// even after shedding other textures.
+    ///
+    /// A starved request is dropped from the queue and retried on the next
+    /// update, so without this counter the starvation frame is indistinguishable
+    /// from a frame where every texture already sits at its target LOD.
+    pub starved_requests_this_frame: usize,
     pub mips_loaded_this_frame: usize,
     pub mips_evicted_this_frame: usize,
     pub bytes_streamed_this_frame: usize,
@@ -278,6 +287,9 @@ pub struct TextureStreamer {
     pending_retry: bool,
     /// Reused scratch buffer for the per-update eviction ordering.
     scratch_candidates: Vec<(TextureId, f32, u64)>,
+    /// Reused scratch buffer of `(distance, id, desired mips)` for the mip-
+    /// shedding pass under budget pressure.
+    scratch_shed: Vec<(f32, TextureId, u8)>,
     eviction_ready: bool,
     eviction_cursor: usize,
 }
@@ -301,6 +313,7 @@ impl TextureStreamer {
             last_focus: None,
             pending_retry: false,
             scratch_candidates: Vec::new(),
+            scratch_shed: Vec::new(),
             eviction_ready: false,
             eviction_cursor: 0,
         }
@@ -349,6 +362,7 @@ impl TextureStreamer {
             self.stats.mips_evicted_this_frame = 0;
             self.stats.bytes_streamed_this_frame = 0;
             self.stats.pending_requests_count = 0;
+            self.stats.starved_requests_this_frame = 0;
             return;
         }
 
@@ -360,8 +374,16 @@ impl TextureStreamer {
         self.stats.mips_loaded_this_frame = 0;
         self.stats.mips_evicted_this_frame = 0;
         self.stats.bytes_streamed_this_frame = 0;
+        self.stats.starved_requests_this_frame = 0;
 
         // 1. Evaluate desired mips for all textures and enqueue requests.
+        //
+        // Textures that want *fewer* mips than they hold are collected here and
+        // shed after the pass, in a deterministic order. Shedding inside the
+        // pass made the shed set depend on `HashMap` iteration order: each
+        // demotion lowered the running total that the next texture's pressure
+        // test compared against.
+        self.scratch_shed.clear();
         for (id, tex) in self.textures.iter_mut() {
             // One distance/dot computation feeds both LOD selection and the
             // request priority instead of recomputing the square root twice.
@@ -380,24 +402,27 @@ impl TextureStreamer {
                         priority,
                     });
                 }
-            } else if desired_mips < tex.resident_mips
-                && self.vram_used_bytes > (self.vram_budget_bytes * 9 / 10)
-            {
-                // If nearing or exceeding budget and texture is far, step down high mips.
-                self.queued_targets.remove(id);
-                let before = self
-                    .resident_bytes
-                    .get(id)
-                    .copied()
-                    .unwrap_or_else(|| tex.resident_vram_bytes());
-                tex.resident_mips = desired_mips.max(1);
-                let after = tex.resident_vram_bytes();
-                self.resident_bytes.insert(*id, after);
-                if before > after {
-                    let freed = before - after;
-                    self.vram_used_bytes = self.vram_used_bytes.saturating_sub(freed);
-                    self.stats.mips_evicted_this_frame += 1;
+            } else if desired_mips < tex.resident_mips {
+                self.scratch_shed.push((dist, *id, desired_mips.max(1)));
+            }
+        }
+
+        // Step down high mips while the streamer is nearing or over its budget:
+        // farthest texture first, ties broken by id, stopping as soon as the
+        // footprint is back under the pressure threshold.
+        if !self.scratch_shed.is_empty() {
+            let threshold = self.pressure_threshold();
+            self.scratch_shed.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for index in 0..self.scratch_shed.len() {
+                if self.vram_used_bytes <= threshold {
+                    break;
                 }
+                let (_, id, desired_mips) = self.scratch_shed[index];
+                self.shed_mips_to(id, desired_mips);
             }
         }
 
@@ -405,6 +430,7 @@ impl TextureStreamer {
 
         // 2. Process streaming requests up to per-frame bandwidth limit.
         let mut frame_bytes_transferred = 0;
+        let mut starved_requests = 0;
 
         while let Some(req) = self.request_queue.pop() {
             if frame_bytes_transferred >= self.max_transfer_bytes_per_frame {
@@ -440,6 +466,10 @@ impl TextureStreamer {
                     // Retry next update; keep the desire visible even when the
                     // camera is static.
                     self.pending_retry = true;
+                    // The request leaves the queue here, so count it: without
+                    // this the frame reports an empty queue and no transfers,
+                    // which reads exactly like a converged frame.
+                    starved_requests += 1;
                     continue;
                 }
             }
@@ -455,11 +485,45 @@ impl TextureStreamer {
             }
         }
 
-        // Live requests, not stale heap entries awaiting compaction.
-        self.stats.pending_requests_count = self.queued_targets.len();
+        // Live requests, not stale heap entries awaiting compaction. A request
+        // the budget refused is gone from `queued_targets` but still pending, so
+        // it is counted back in here.
+        self.stats.pending_requests_count = self.queued_targets.len() + starved_requests;
+        self.stats.starved_requests_this_frame = starved_requests;
         self.stats.bytes_streamed_this_frame = frame_bytes_transferred;
         self.stats.cumulative_bytes_streamed += frame_bytes_transferred as u64;
         self.stats.current_vram_used_bytes = self.vram_used_bytes;
+    }
+
+    /// Resident bytes above which the streamer starts shedding mips.
+    fn pressure_threshold(&self) -> usize {
+        // `budget * 9 / 10` overflowed for a budget above `usize::MAX / 9` — a
+        // "no VRAM ceiling" configuration — panicking in debug and wrapping to a
+        // tiny ceiling in release, which shed every texture down to its baseline
+        // mip on every frame.
+        self.vram_budget_bytes - self.vram_budget_bytes / 10
+    }
+
+    /// Steps one texture down to `desired_mips`, keeping the byte accounting in
+    /// step with the mip count.
+    fn shed_mips_to(&mut self, id: TextureId, desired_mips: u8) {
+        self.queued_targets.remove(&id);
+        let Some(tex) = self.textures.get_mut(&id) else {
+            return;
+        };
+        let before = self
+            .resident_bytes
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| tex.resident_vram_bytes());
+        tex.resident_mips = desired_mips.max(1);
+        let after = tex.resident_vram_bytes();
+        self.resident_bytes.insert(id, after);
+        if before > after {
+            let freed = before - after;
+            self.vram_used_bytes = self.vram_used_bytes.saturating_sub(freed);
+            self.stats.mips_evicted_this_frame += 1;
+        }
     }
 
     /// Drops stale heap entries once the heap has grown well past the live set.
@@ -497,11 +561,15 @@ impl TextureStreamer {
             );
 
             // Sort descending: farthest and oldest first. Squared distance
-            // preserves the ordering without a square root per texture.
+            // preserves the ordering without a square root per texture. The id
+            // breaks exact distance/age ties: `HashMap` iteration order is
+            // seeded per instance, so without it the eviction victim depends on
+            // the hash seed rather than on the streamer's contents.
             self.scratch_candidates.sort_by(|a, b| {
                 b.1.partial_cmp(&a.1)
                     .unwrap_or(Ordering::Equal)
                     .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
             });
             self.eviction_cursor = 0;
             self.eviction_ready = true;
@@ -993,5 +1061,214 @@ mod tests {
         assert!(a != nan);
         assert!(nan != a);
         assert_eq!(nan.cmp(&nan), Ordering::Equal);
+    }
+
+    /// A "no VRAM ceiling" budget must behave like one.
+    ///
+    /// The pressure check computed `vram_budget_bytes * 9 / 10`, which overflows
+    /// `usize` for any budget above `usize::MAX / 9`: debug builds panicked, and
+    /// release builds wrapped to a tiny ceiling that made every texture look
+    /// over budget, permanently demoting the whole streamer to baseline mips.
+    #[test]
+    fn test_unbounded_vram_budget_keeps_mips_under_no_pressure() {
+        let mut streamer = TextureStreamer::new(usize::MAX);
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "near",
+            1024,
+            1024,
+            TextureFormat::Bc1Dxt1,
+            Vec3::new(0.0, 0.0, 5.0),
+        ));
+
+        streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
+        let promoted = streamer.get_texture(TextureId(1)).expect("texture").resident_mips;
+        assert!(
+            promoted > 1,
+            "a close texture promotes to more than the baseline mip"
+        );
+
+        // Now the texture is far past its desired LOD, but there is no budget
+        // pressure at all, so nothing may be shed.
+        streamer.update(
+            Vec3::new(0.0, 0.0, 10_000.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            0.016,
+        );
+        assert_eq!(
+            streamer.get_texture(TextureId(1)).expect("texture").resident_mips,
+            promoted,
+            "an unbounded budget must not shed mips"
+        );
+        assert_eq!(streamer.stats().mips_evicted_this_frame, 0);
+        assert_cache_consistent(&streamer);
+    }
+
+    /// `compute_mip_bytes` is public and is fed parser-declared dimensions, so
+    /// its block and pixel math must not overflow: `w * h * 4` overflowed `u32`
+    /// for a legal 64k x 64k RGBA8 declaration (and `blocks * 16` for BC3/BC7).
+    #[test]
+    fn test_mip_bytes_do_not_overflow_for_large_declared_dimensions() {
+        let dimension = 65_536u32;
+        let edge = dimension as usize / 4;
+        assert_eq!(
+            TextureFormat::Rgba8.compute_mip_bytes(dimension, dimension),
+            dimension as usize * dimension as usize * 4,
+            "RGBA8 full-surface byte count"
+        );
+        assert_eq!(
+            TextureFormat::Bc3Dxt5.compute_mip_bytes(dimension, dimension),
+            edge * edge * 16,
+            "BC3 block byte count"
+        );
+        assert_eq!(
+            TextureFormat::Bc7.compute_mip_bytes(dimension, dimension),
+            edge * edge * 16,
+            "BC7 block byte count"
+        );
+        assert_eq!(
+            TextureFormat::Bc1Dxt1.compute_mip_bytes(dimension, dimension),
+            edge * edge * 8,
+            "BC1 block byte count"
+        );
+    }
+
+    /// Eviction must be a function of the streamer's contents, not of the
+    /// `HashMap` seed: two candidates that are equally far and equally old are
+    /// ordered by texture id, so identically-built streamers evict the same one.
+    #[test]
+    fn test_eviction_victim_is_instance_independent() {
+        let mut outcomes = Vec::new();
+        for _ in 0..12 {
+            let mut streamer = TextureStreamer::new(1024 * 1024);
+            // Mirror-image placements: equal squared distance, equal LOD, equal
+            // importance and the same baseline access frame.
+            for (id, z) in [(TextureId(1), 100.0f32), (TextureId(2), -100.0f32)] {
+                streamer.register_texture(StreamableTexture::new(
+                    id,
+                    "mirror",
+                    256,
+                    256,
+                    TextureFormat::Bc1Dxt1,
+                    Vec3::new(0.0, 0.0, z),
+                ));
+                force_resident(&mut streamer, id, 4);
+            }
+            // Advance the frame so the baseline access stamp is not "this frame".
+            streamer.frame_counter = 7;
+            streamer.evict_lru(1, Vec3::ZERO, TextureId(99));
+            outcomes.push((
+                streamer.get_texture(TextureId(1)).expect("texture").resident_mips,
+                streamer.get_texture(TextureId(2)).expect("texture").resident_mips,
+            ));
+        }
+        assert!(
+            outcomes.windows(2).all(|pair| pair[0] == pair[1]),
+            "the eviction victim must not depend on hash iteration order: {outcomes:?}"
+        );
+        assert_eq!(
+            outcomes[0],
+            (1, 4),
+            "the lower texture id loses an exact distance/age tie"
+        );
+    }
+
+    /// The mip-shedding pass under budget pressure has the same contract: the
+    /// shed set must not depend on hash iteration order. Previously each
+    /// demotion lowered the running total that the very next texture's pressure
+    /// test compared against, so which textures shed depended on visit order.
+    #[test]
+    fn test_pressure_demotion_is_instance_independent() {
+        // Three textures claiming the same footprint: 4 mips of 256x256 BC1 is
+        // 56 B each, 168 B total. A 150 B budget is over the 90% mark until one
+        // of them sheds down to its baseline mip (8 B, freeing 48 B).
+        let mut outcomes = Vec::new();
+        for _ in 0..12 {
+            let mut streamer = TextureStreamer::new(150);
+            for id in 1..=3u64 {
+                streamer.register_texture(StreamableTexture::new(
+                    TextureId(id),
+                    "co-located",
+                    256,
+                    256,
+                    TextureFormat::Bc1Dxt1,
+                    Vec3::ZERO,
+                ));
+                force_resident(&mut streamer, TextureId(id), 4);
+            }
+            streamer.update(
+                Vec3::new(0.0, 0.0, -2_000.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                0.016,
+            );
+            outcomes.push(
+                (1..=3u64)
+                    .map(|id| {
+                        streamer
+                            .get_texture(TextureId(id))
+                            .expect("texture")
+                            .resident_mips
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            assert_cache_consistent(&streamer);
+        }
+        assert!(
+            outcomes.windows(2).all(|pair| pair[0] == pair[1]),
+            "the shed set must not depend on hash iteration order: {outcomes:?}"
+        );
+        assert_eq!(
+            outcomes[0],
+            vec![1, 4, 4],
+            "only as many textures shed as the budget needs, lowest id first"
+        );
+    }
+
+    /// A promotion the VRAM budget cannot satisfy must be reported, so a caller
+    /// can tell "every texture sits at its target LOD" from "this frame was
+    /// starved". The refused request leaves the queue for a retry next update,
+    /// so the starve counter is the only evidence left in the frame's stats.
+    #[test]
+    fn test_starved_request_is_reported_in_stats() {
+        // Room for the ambient baseline mip of both textures and nothing else.
+        let mut streamer = TextureStreamer::new(32);
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "horizon",
+            256,
+            256,
+            TextureFormat::Bc1Dxt1,
+            Vec3::new(0.0, 0.0, 900.0),
+        ));
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(2),
+            "near",
+            256,
+            256,
+            TextureFormat::Bc1Dxt1,
+            Vec3::new(0.0, 0.0, 5.0),
+        ));
+
+        streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
+
+        assert_eq!(
+            streamer
+                .get_texture(TextureId(2))
+                .expect("texture")
+                .resident_mips,
+            1,
+            "the promotion does not fit and there is nothing to shed"
+        );
+        assert_eq!(
+            streamer.stats().starved_requests_this_frame,
+            1,
+            "the refused promotion must be reported, not silently dropped"
+        );
+        assert_eq!(
+            streamer.stats().pending_requests_count,
+            1,
+            "a starved request is still pending work"
+        );
+        assert_eq!(streamer.stats().bytes_streamed_this_frame, 0);
     }
 }

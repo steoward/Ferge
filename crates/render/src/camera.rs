@@ -67,6 +67,82 @@ fn view_basis(forward: Vec3, up: Vec3) -> (Vec3, Vec3) {
     (forward, up)
 }
 
+/// Smallest usable vertical field of view, in radians.
+///
+/// `Mat4::perspective` divides by `tan(fov_y / 2)`, so a zero field of view
+/// divides by zero and a non-finite one propagates. The bound matches the one
+/// `crate::shadow_map::frustum_slice_corners` clamps to, so a camera and the
+/// cascades fitted from it agree on what "a usable lens" is.
+const MIN_FOV_Y: f32 = 1.0e-3;
+/// Largest usable vertical field of view, in radians (just under 180°).
+const MAX_FOV_Y: f32 = std::f32::consts::PI - 1.0e-3;
+/// Smallest usable near plane distance, in world units.
+const MIN_NEAR: f32 = 1.0e-4;
+/// Relative slack used to keep `near < far` when a caller collapses the range.
+const MIN_DEPTH_RANGE: f32 = 1.0e-3;
+/// Smallest orthographic extent kept by [`sanitized_ortho_box`].
+const MIN_ORTHO_EXTENT: f32 = 1.0e-3;
+
+/// Clamps lens distances into a finite, strictly increasing `near < far` range.
+///
+/// `near`/`far` are public fields, so a caller can leave them at zero, swap
+/// them, or store a non-finite value. `Mat4::perspective` and
+/// `Mat4::orthographic` divide by `far - near`: a collapsed range divides by
+/// zero (and `0.0 / 0.0` gives NaN when the range and near plane are both
+/// zero), which poisons every consumer of `view_projection_matrix`, including
+/// the inverse `screen_to_world` unprojects through.
+fn sanitized_depth_range(near: f32, far: f32) -> (f32, f32) {
+    let near = if near.is_finite() { near.max(MIN_NEAR) } else { MIN_NEAR };
+    let far = if far.is_finite() { far } else { near * 1.0e4 };
+    (near, far.max(near * (1.0 + MIN_DEPTH_RANGE)))
+}
+
+/// Clamps a vertical field of view into `MIN_FOV_Y..=MAX_FOV_Y`.
+fn sanitized_fov_y(fov_y: f32) -> f32 {
+    if fov_y.is_finite() {
+        fov_y.clamp(MIN_FOV_Y, MAX_FOV_Y)
+    } else {
+        std::f32::consts::FRAC_PI_3
+    }
+}
+
+/// Orders and widens an orthographic box so both axes have a non-zero extent.
+///
+/// `Mat4::orthographic` divides by `right - left` and `top - bottom`; a
+/// collapsed axis (the default box of a not-yet-configured camera) would give
+/// an infinite scale.
+fn sanitized_ortho_box(left: f32, right: f32, bottom: f32, top: f32) -> (f32, f32, f32, f32) {
+    fn axis(min: f32, max: f32) -> (f32, f32) {
+        let min = if min.is_finite() { min } else { -1.0 };
+        let max = if max.is_finite() { max } else { 1.0 };
+        let (low, high) = if max >= min { (min, max) } else { (max, min) };
+        if high - low > MIN_ORTHO_EXTENT {
+            (low, high)
+        } else {
+            (low, low + MIN_ORTHO_EXTENT)
+        }
+    }
+    let (left, right) = axis(left, right);
+    let (bottom, top) = axis(bottom, top);
+    (left, right, bottom, top)
+}
+
+/// A small, certainly-finite projection of the given kind.
+///
+/// Used when even sanitized lens parameters overflow an intermediate product
+/// (`near` around `1e38` scales `2 * far * near` to infinity): a finite
+/// degenerate-view projection is better than a NaN matrix that also breaks
+/// `screen_to_world`.
+fn conservative_projection(camera_type: CameraType) -> Mat4 {
+    let far = MIN_NEAR * 1.0e4;
+    match camera_type {
+        CameraType::Perspective => {
+            Mat4::perspective(std::f32::consts::FRAC_PI_3, 1.0, MIN_NEAR, far)
+        }
+        CameraType::Orthographic => Mat4::orthographic(-1.0, 1.0, -1.0, 1.0, MIN_NEAR, far),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Camera {
     pub camera_type: CameraType,
@@ -160,27 +236,40 @@ impl Camera {
         self.view_matrix = Mat4::look_at(eye, eye + forward, up);
     }
 
+    /// Rebuilds the projection from the lens fields.
+    ///
+    /// The lens fields (`fov_y`, `near`, `far`, `ortho_*`) are public and may
+    /// be degenerate: zero or reversed ranges, a zero field of view, empty
+    /// orthographic bounds, non-finite values. Every one of those divides by
+    /// zero inside `Mat4::perspective`/`Mat4::orthographic`, so the parameters
+    /// are sanitized here instead of in the math crate (which must keep
+    /// unguarded `perspective` semantics for callers that build matrices by
+    /// hand). The stored fields are left untouched: reporting and cascade
+    /// fitting read them, and `crate::shadow_map` clamps its own copies.
     fn update_projection_matrix(&mut self) {
-        match self.camera_type {
-            CameraType::Perspective => {
-                self.projection_matrix = Mat4::perspective(
-                    self.fov_y,
-                    self.viewport.aspect_ratio(),
-                    self.near,
-                    self.far,
-                );
-            }
+        let (near, far) = sanitized_depth_range(self.near, self.far);
+        let projection = match self.camera_type {
+            CameraType::Perspective => Mat4::perspective(
+                sanitized_fov_y(self.fov_y),
+                self.viewport.aspect_ratio(),
+                near,
+                far,
+            ),
             CameraType::Orthographic => {
-                self.projection_matrix = Mat4::orthographic(
+                let (left, right, bottom, top) = sanitized_ortho_box(
                     self.ortho_left,
                     self.ortho_right,
                     self.ortho_bottom,
                     self.ortho_top,
-                    self.near,
-                    self.far,
                 );
+                Mat4::orthographic(left, right, bottom, top, near, far)
             }
-        }
+        };
+        self.projection_matrix = if projection.m.iter().all(|value| value.is_finite()) {
+            projection
+        } else {
+            conservative_projection(self.camera_type)
+        };
     }
 
     pub fn set_viewport(&mut self, viewport: Viewport) {
@@ -401,6 +490,85 @@ mod tests {
             assert!(
                 camera.view_matrix.inverse().is_some(),
                 "degenerate view for {position:?} {rotation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_degenerate_lens_parameters_keep_projection_finite_and_invertible() {
+        // (fov_y, near, far): zero and non-finite fields of view, a collapsed
+        // range (`near == far`, and `0/0` with both at zero), a reversed range,
+        // and a pair big enough to overflow an intermediate product.
+        let lenses = [
+            (0.0f32, 0.1f32, 200.0f32),
+            (f32::NAN, 0.1, 200.0),
+            (std::f32::consts::PI, 0.1, 200.0),
+            (60f32.to_radians(), 1.0, 1.0),
+            (60f32.to_radians(), 0.0, 0.0),
+            (60f32.to_radians(), 50.0, 5.0),
+            (60f32.to_radians(), f32::NAN, f32::INFINITY),
+            (60f32.to_radians(), 1.0e38, 3.0e38),
+        ];
+        for (fov_y, near, far) in lenses {
+            let mut camera = test_camera();
+            camera.fov_y = fov_y;
+            camera.near = near;
+            camera.far = far;
+            camera.update();
+            for value in camera.projection_matrix.m {
+                assert!(
+                    value.is_finite(),
+                    "projection {value} for lens {fov_y} {near} {far}"
+                );
+            }
+            for value in camera.view_projection_matrix.m {
+                assert!(
+                    value.is_finite(),
+                    "view-projection {value} for lens {fov_y} {near} {far}"
+                );
+            }
+            assert!(
+                camera.projection_matrix.inverse().is_some(),
+                "projection must stay invertible for lens {fov_y} {near} {far}"
+            );
+            let world = camera.screen_to_world(Vec2::new(640.0, 360.0), 0.5);
+            assert!(
+                world.x.is_finite() && world.y.is_finite() && world.z.is_finite(),
+                "unprojection drifted non-finite for lens {fov_y} {near} {far}: {world:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_degenerate_orthographic_box_keeps_projection_finite() {
+        let boxes = [
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            (f32::NAN, 1.0, f32::INFINITY, -1.0),
+            (10.0, 0.0, 5.0, -5.0),
+            (-1.0e30, 1.0e30, -1.0e30, 1.0e30),
+        ];
+        for (left, right, bottom, top) in boxes {
+            let mut camera =
+                Camera::new_orthographic(Vec3::new(0.0, 5.0, 12.0), left, right, bottom, top, 0.1, 200.0);
+            // A collapsed depth range divides by zero in the same way.
+            camera.near = 2.0;
+            camera.far = 2.0;
+            camera.update();
+            for value in camera.projection_matrix.m {
+                assert!(
+                    value.is_finite(),
+                    "ortho projection {value} for box {left} {right} {bottom} {top}"
+                );
+            }
+            for value in camera.view_projection_matrix.m {
+                assert!(
+                    value.is_finite(),
+                    "ortho view-projection {value} for box {left} {right} {bottom} {top}"
+                );
+            }
+            assert!(
+                camera.projection_matrix.inverse().is_some(),
+                "ortho projection must stay invertible for box {left} {right} {bottom} {top}"
             );
         }
     }

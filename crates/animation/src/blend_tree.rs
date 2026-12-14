@@ -138,7 +138,9 @@ fn blend_1d(
     }
 
     let span = positions[i + 1] - positions[i];
-    let alpha = if span.abs() > 1e-6 {
+    // A non-finite `t` would otherwise reach `pose_blend` as a NaN weight and
+    // poison every bone of the result; sample the segment's first child.
+    let alpha = if span.abs() > 1e-6 && t.is_finite() {
         ((t - positions[i]) / span).clamp(0.0, 1.0)
     } else {
         0.0
@@ -183,9 +185,12 @@ fn blend_2d(
 }
 
 /// Normalises `value` into `[0, 1]` across `range`, clamped at both ends.
+///
+/// A non-finite parameter or range has no position on the axis and maps to
+/// `0`, the low end, rather than propagating a NaN weight into the blend.
 fn parameter(value: f32, range: (f32, f32)) -> f32 {
     let span = range.1 - range.0;
-    if span.abs() > 1e-6 {
+    if span.abs() > 1e-6 && value.is_finite() && span.is_finite() {
         ((value - range.0) / span).clamp(0.0, 1.0)
     } else {
         0.0
@@ -258,5 +263,141 @@ impl BlendTree {
         sample_fn: &mut impl FnMut(usize, f32) -> Pose,
     ) -> Pose {
         evaluate(&self.root, bone_count, time, sample_fn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_math::Vec3;
+
+    /// Clip `n` poses bone 0 at `10n` on the x axis, so a blend result names
+    /// its inputs directly.
+    fn pose_at(clip: usize) -> Pose {
+        let mut pose = Pose::identity(1);
+        pose.locals[0].position = Vec3::new(clip as f32 * 10.0, 0.0, 0.0);
+        pose
+    }
+
+    fn evaluate_x(node: BlendNode) -> f32 {
+        let mut sampler = |clip: usize, _time: f32| pose_at(clip);
+        BlendTree::new(node)
+            .evaluate(1, 0.0, &mut sampler)
+            .locals[0]
+            .position
+            .x
+    }
+
+    fn clips(indices: &[usize]) -> Vec<BlendNode> {
+        indices.iter().map(|&clip| BlendNode::Clip { clip }).collect()
+    }
+
+    #[test]
+    fn blend_1d_interpolates_the_segment_containing_the_parameter() {
+        let node = BlendNode::Blend1D {
+            children: clips(&[0, 1]),
+            positions: vec![0.0, 1.0],
+            t: 0.25,
+        };
+
+        assert!((evaluate_x(node) - 2.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blend_1d_clamps_past_the_last_position() {
+        let node = BlendNode::Blend1D {
+            children: clips(&[0, 1]),
+            positions: vec![0.0, 1.0],
+            t: 4.0,
+        };
+
+        assert!((evaluate_x(node) - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blend_1d_falls_back_to_the_first_child_when_positions_do_not_match() {
+        let node = BlendNode::Blend1D {
+            children: clips(&[0, 1]),
+            positions: vec![0.0],
+            t: 0.5,
+        };
+
+        assert_eq!(evaluate_x(node), 0.0, "no axis means no interpolation");
+    }
+
+    #[test]
+    fn an_empty_blend_is_the_identity_pose() {
+        let node = BlendNode::Blend1D {
+            children: Vec::new(),
+            positions: Vec::new(),
+            t: 0.5,
+        };
+
+        assert_eq!(evaluate_x(node), 0.0);
+    }
+
+    #[test]
+    fn blend_2d_is_bilinear_across_the_four_corners() {
+        let node = BlendNode::Blend2D {
+            children: clips(&[0, 1, 2, 3]),
+            x_range: (0.0, 1.0),
+            y_range: (0.0, 1.0),
+            x: 0.5,
+            y: 0.5,
+        };
+
+        // bottom = (0 + 10) / 2, top = (20 + 30) / 2, result = (5 + 25) / 2.
+        assert!((evaluate_x(node) - 15.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blend_2d_needs_exactly_four_children() {
+        let node = BlendNode::Blend2D {
+            children: clips(&[0, 1]),
+            x_range: (0.0, 1.0),
+            y_range: (0.0, 1.0),
+            x: 0.5,
+            y: 0.5,
+        };
+
+        assert_eq!(evaluate_x(node), 0.0, "an incomplete grid has no pose");
+    }
+
+    /// A NaN axis parameter is asset state that must not reach the blend
+    /// weights: every bone of the result would otherwise be NaN.
+    #[test]
+    fn non_finite_parameters_do_not_poison_the_blend() {
+        let linear = BlendNode::Blend1D {
+            children: clips(&[0, 1]),
+            positions: vec![0.0, 1.0],
+            t: f32::NAN,
+        };
+        let grid = BlendNode::Blend2D {
+            children: clips(&[0, 1, 2, 3]),
+            x_range: (0.0, 1.0),
+            y_range: (0.0, 1.0),
+            x: f32::NAN,
+            y: f32::INFINITY,
+        };
+
+        assert_eq!(evaluate_x(linear), 0.0);
+        assert_eq!(evaluate_x(grid), 0.0);
+    }
+
+    #[test]
+    fn cross_fade_and_additive_nodes_walk_their_children() {
+        let fade = BlendNode::CrossFade {
+            a: Box::new(BlendNode::Clip { clip: 0 }),
+            b: Box::new(BlendNode::Clip { clip: 1 }),
+            t: 0.5,
+        };
+        let additive = BlendNode::Additive {
+            base: Box::new(BlendNode::Clip { clip: 0 }),
+            layer: Box::new(BlendNode::Clip { clip: 1 }),
+            weight: 1.0,
+        };
+
+        assert!((evaluate_x(fade) - 5.0).abs() < 1e-5);
+        assert!((evaluate_x(additive) - 10.0).abs() < 1e-5);
     }
 }

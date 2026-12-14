@@ -952,9 +952,58 @@ mod tests {
         mesh.release(&fake);
     }
 
+    /// Adversarial synthetic index data (no asset files): a list where *every*
+    /// index is out of range, `u32::MAX` indices against a huge vertex count,
+    /// and a trailing incomplete triangle. The uploaded element buffer must
+    /// contain only complete, addressable triangles.
     #[test]
-    fn oversized_index_count_is_not_submitted_to_gl() {
+    fn hostile_index_lists_upload_only_addressable_triangles() {
+        let vertices = triangle_vertices();
+
+        // (1) Every index out of range: nothing is uploaded and the draw count
+        // collapses to zero, so `draw` becomes a no-op instead of asking GL to
+        // fetch vertices that do not exist.
         let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with(&fake, &vertices, &[3, 4, 5, 9, 9, 9], false);
+        assert_eq!(mesh.index_count, 0);
+        assert!(fake.uploaded_indices.borrow().is_empty());
+        mesh.draw_with(&fake);
+        assert!(!fake
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| matches!(call, Call::DrawElements { .. })));
+        mesh.release(&fake);
+
+        // (2) `u32::MAX` is out of range for any allocatable vertex buffer, so it
+        // is dropped even though it is a perfectly valid `u32`.
+        assert!(sanitized_indices(&[u32::MAX, 0, 1], vertices.len()).is_empty());
+        assert!(sanitized_indices(&[0, u32::MAX, 1], vertices.len()).is_empty());
+        assert!(sanitized_indices(&[0, 1, u32::MAX], vertices.len()).is_empty());
+
+        // (3) A trailing incomplete triangle is dropped whole; the complete
+        // triangles before it survive in order.
+        let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with(&fake, &vertices, &[0, 1, 2, 0, 1], false);
+        assert_eq!(mesh.index_count, 3);
+        assert_eq!(fake.uploaded_indices.borrow().as_slice(), &[0, 1, 2]);
+        mesh.release(&fake);
+
+        // (4) Duplicated/overlapping triangles are legitimate data: all of them
+        // survive, because the guard drops invalid triangles rather than
+        // de-duplicating.
+        let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with(&fake, &vertices, &[0, 1, 2, 0, 1, 2, 2, 2, 2], false);
+        assert_eq!(mesh.index_count, 9);
+        assert_eq!(
+            fake.uploaded_indices.borrow().as_slice(),
+            &[0, 1, 2, 0, 1, 2, 2, 2, 2]
+        );
+        mesh.release(&fake);
+    }
+
+    #[test]
+    fn oversized_index_count_is_not_submitted_to_gl() {        let fake = FakeGl::new();
         let mut mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], false);
         mesh.index_count = i32::MAX as usize + 1;
 

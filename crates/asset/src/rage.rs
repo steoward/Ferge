@@ -2498,11 +2498,29 @@ const MAX_BONE_NAME: usize = 128;
 const MIN_BONE_SCALE: f32 = 1.0e-6;
 const MAX_BONE_SCALE: f32 = 1.0e6;
 
+// Counts bone-array walks during tests, so the recovery scan's work bound is
+// observable without timing. Thread local: tests run in parallel and every
+// other test that touches a skeleton would otherwise pollute the count.
+#[cfg(test)]
+thread_local! {
+    static BONE_ARRAY_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Locates and parses the longest valid bone array in the image.
 fn recover_bone_array(image: &RageImage) -> Vec<RageBone> {
     let mut best: Vec<RageBone> = Vec::new();
     let mut offset = 0usize;
+    // A candidate only ever starts a *suffix* of the array it sits in, so once
+    // an array of `best.len()` bones has been found, no candidate inside it can
+    // be longer. Skipping those makes the scan linear in the image rather than
+    // linear in candidates times the array length: an image built from repeated
+    // bone records would otherwise be walked once per name pointer.
+    let mut skip_before = 0usize;
     while offset + 8 <= image.len() {
+        if offset < skip_before {
+            offset += 8;
+            continue;
+        }
         if let Some(pointer) = image.u64_at(offset) {
             if let Some(name_offset) = image.resolve_any(pointer) {
                 // Bounded read: an image full of NUL-free tails would
@@ -2516,9 +2534,21 @@ fn recover_bone_array(image: &RageImage) -> Vec<RageBone> {
                                 .u32_at(base + 0x20)
                                 .is_some_and(|packed| (packed >> 16) as i16 == -1)
                             {
+                                #[cfg(test)]
+                                BONE_ARRAY_WALKS.with(|walks| walks.set(walks.get() + 1));
                                 let bones = walk_bone_array(image, base);
-                                if bones.len() > best.len() {
+                                let found = bones.len();
+                                if found > best.len() {
                                     best = bones;
+                                }
+                                // Even an equal-length array bounds the scan:
+                                // a candidate inside it only sees a suffix,
+                                // which is strictly shorter.
+                                skip_before =
+                                    skip_before.max(base + found * BONE_RECORD_SIZE);
+                                // Nothing can beat an array already at the cap.
+                                if best.len() >= MAX_BONES {
+                                    break;
                                 }
                             }
                         }
@@ -4034,6 +4064,58 @@ mod tests {
         );
         image.image[0x800 + 20] = 0;
         assert_eq!(walk_bone_array(&image, start).len(), 1);
+    }
+
+    #[test]
+    fn bone_recovery_walks_one_candidate_per_array_not_one_per_record() {
+        // Worst case for the recovery scan: an image built from repeated valid
+        // bone records. Every name pointer is a candidate root and every
+        // candidate starts an array that runs to the end of its block, so a
+        // scan that walks each candidate once per record pointer is quadratic
+        // in the image size.
+        const BLOCK: usize = 200;
+        let mut image = synthetic_image(64 * 1024);
+        image.image[0x100..0x10A].copy_from_slice(b"SKEL_root\0");
+
+        let mut blocks = 0usize;
+        let mut in_block = 0usize;
+        let mut at = 0x200;
+        while at + BONE_RECORD_SIZE <= image.len() {
+            if in_block == BLOCK {
+                // A zeroed record ends the chain: its bind scale is 0, which
+                // fails the accepted magnitude band, so each block is its own
+                // array of `BLOCK` bones.
+                in_block = 0;
+                at += BONE_RECORD_SIZE;
+                continue;
+            }
+            put_f32(&mut image, at, 1.0);
+            put_f32(&mut image, at + 4, 2.0);
+            put_f32(&mut image, at + 8, 3.0);
+            put_f32(&mut image, at + 0x10, 1.0);
+            put_f32(&mut image, at + 0x14, 1.0);
+            put_f32(&mut image, at + 0x18, 1.0);
+            put_u32(&mut image, at + 0x20, 0xFFFF_0000);
+            put_u64(&mut image, at + 0x28, system_pointer(0x100));
+            put_f32(&mut image, at + 0x40 + 12, 1.0);
+            in_block += 1;
+            if in_block == 1 {
+                blocks += 1;
+            }
+            at += BONE_RECORD_SIZE;
+        }
+        assert!(blocks >= 4, "the fixture needs several blocks, built {blocks}");
+
+        BONE_ARRAY_WALKS.with(|walks| walks.set(0));
+        let bones = recover_bone_array(&image);
+        assert_eq!(bones.len(), BLOCK, "the longest block is still recovered");
+        let walks = BONE_ARRAY_WALKS.with(|walks| walks.get());
+        assert!(
+            walks <= blocks + 4,
+            "recovery must walk about one candidate per block ({}), not one per \
+             record pointer: {walks} walks",
+            blocks + 4
+        );
     }
 
     #[test]

@@ -103,6 +103,11 @@ struct WindowState {
     /// transition out of minimized/maximized.
     #[cfg(windows)]
     last_size_kind: AtomicU32,
+    /// Focus and minimization are retained, not only pushed as transient
+    /// events: a caller whose loop was paused (or that simply skipped a
+    /// `poll_events`) still has to be able to read the current window state.
+    focused: AtomicBool,
+    minimized: AtomicBool,
 }
 
 impl WindowState {
@@ -117,12 +122,23 @@ impl WindowState {
             client_height: AtomicU32::new(height),
             #[cfg(windows)]
             last_size_kind: AtomicU32::new(0),
+            focused: AtomicBool::new(false),
+            minimized: AtomicBool::new(false),
         }
     }
 
     fn push_event(&self, event: WindowEvent) {
         self.events.lock().push(event);
     }
+}
+
+/// Single decision point for [`NativeWindow::is_key_down`].
+///
+/// Kept separate so the focus rule is testable without real hardware: the
+/// async term is desktop-global and may only answer for a focused window.
+#[cfg(windows)]
+fn key_down_state(tracked_down: bool, focused: bool, async_down: bool) -> bool {
+    tracked_down || (focused && async_down)
 }
 
 #[cfg(windows)]
@@ -180,11 +196,16 @@ unsafe extern "system" fn window_proc(
                     winapi::um::winuser::SIZE_MINIMIZED => {
                         // A minimized window reports 0x0; keep the last usable
                         // client size and never emit a zero-size resize.
+                        state.minimized.store(true, Ordering::Relaxed);
                         state.push_event(WindowEvent::Minimized);
                         return 0;
                     }
-                    winapi::um::winuser::SIZE_MAXIMIZED => state.push_event(WindowEvent::Maximized),
+                    winapi::um::winuser::SIZE_MAXIMIZED => {
+                        state.minimized.store(false, Ordering::Relaxed);
+                        state.push_event(WindowEvent::Maximized);
+                    }
                     winapi::um::winuser::SIZE_RESTORED => {
+                        state.minimized.store(false, Ordering::Relaxed);
                         // `SIZE_RESTORED` is also sent for ordinary resizes;
                         // only a transition out of min/max is a restore.
                         let from_min = previous_kind == winapi::um::winuser::SIZE_MINIMIZED as u32;
@@ -209,10 +230,12 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             winapi::um::winuser::WM_SETFOCUS => {
+                state.focused.store(true, Ordering::Relaxed);
                 state.push_event(WindowEvent::Focused);
                 return 0;
             }
             winapi::um::winuser::WM_KILLFOCUS => {
+                state.focused.store(false, Ordering::Relaxed);
                 state.push_event(WindowEvent::Unfocused);
                 for key in &state.keys {
                     key.store(false, Ordering::Relaxed);
@@ -668,6 +691,30 @@ impl NativeWindow {
         }
     }
 
+    /// Whether this window currently holds keyboard focus.
+    ///
+    /// `Focused`/`Unfocused` are transient events, so a loop that was paused
+    /// when the change happened would miss them; the state is kept here so it
+    /// can be sampled at any time.
+    pub fn is_focused(&self) -> bool {
+        self.state.focused.load(Ordering::Relaxed)
+    }
+
+    /// Whether this window is currently minimized.
+    ///
+    /// Retained for the same reason as [`NativeWindow::is_focused`]: the
+    /// `Minimized`/`Restored` events are transient, the state is not.
+    pub fn is_minimized(&self) -> bool {
+        self.state.minimized.load(Ordering::Relaxed)
+    }
+
+    /// Whether `vkey` reads as down for this window.
+    ///
+    /// A key is down when this window's message queue saw it go down, or - only
+    /// while the window has keyboard focus - when the process-wide async state
+    /// reports it. `GetAsyncKeyState` is desktop-global, so without the focus
+    /// gate an unfocused or minimized window answered for keys held in other
+    /// applications, and a paused loop kept reporting them as down.
     pub fn is_key_down(&self, vkey: i32) -> bool {
         #[cfg(windows)]
         {
@@ -679,7 +726,7 @@ impl NativeWindow {
             } else {
                 false
             };
-            async_down || tracked_down
+            key_down_state(tracked_down, self.is_focused(), async_down)
         }
 
         #[cfg(not(windows))]
@@ -4407,6 +4454,141 @@ void main() {
             events.contains(&WindowEvent::Resized { width: 640, height: 480 }),
             "{:?}",
             events
+        );
+    }
+
+    /// Focus and minimization must be readable as state, not only as transient
+    /// events. A loop that was paused when the change arrived (or that simply
+    /// skipped a `poll_events`) still has to see it.
+    #[cfg(windows)]
+    #[test]
+    fn test_focus_and_minimize_state_is_retained_between_events() {
+        let window = hidden_window("Retained window state");
+        let _ = window.poll_events();
+        assert!(!window.is_focused(), "a hidden window starts unfocused");
+        assert!(!window.is_minimized());
+
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SETFOCUS,
+                0,
+                0,
+            );
+        }
+        let events = window.poll_events();
+        assert!(events.contains(&WindowEvent::Focused), "{:?}", events);
+        assert!(
+            window.is_focused(),
+            "focus must be readable after the event was already drained"
+        );
+
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_KILLFOCUS,
+                0,
+                0,
+            );
+        }
+        let events = window.poll_events();
+        assert!(events.contains(&WindowEvent::Unfocused), "{:?}", events);
+        assert!(!window.is_focused(), "focus loss must survive the event drain");
+        assert!(!window.is_minimized());
+
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SIZE,
+                winapi::um::winuser::SIZE_MINIMIZED,
+                0,
+            );
+        }
+        let events = window.poll_events();
+        assert!(events.contains(&WindowEvent::Minimized), "{:?}", events);
+        assert!(window.is_minimized(), "minimization must be readable as state");
+
+        let packed = ((240u32) << 16) | 320u32;
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SIZE,
+                winapi::um::winuser::SIZE_MAXIMIZED,
+                packed as isize,
+            );
+        }
+        let events = window.poll_events();
+        assert!(events.contains(&WindowEvent::Maximized), "{:?}", events);
+        assert!(!window.is_minimized(), "maximizing leaves the minimized state");
+
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SIZE,
+                winapi::um::winuser::SIZE_MINIMIZED,
+                0,
+            );
+        }
+        let _ = window.poll_events();
+        assert!(window.is_minimized());
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SIZE,
+                winapi::um::winuser::SIZE_RESTORED,
+                packed as isize,
+            );
+        }
+        let _ = window.poll_events();
+        assert!(!window.is_minimized(), "restoring clears the minimized state");
+    }
+
+    /// `GetAsyncKeyState` is desktop-global, so it may only answer for a
+    /// focused window: otherwise alt-tabbing into another application (or the
+    /// loop being paused while it happens) reads that application's keys as
+    /// this window's input.
+    #[cfg(windows)]
+    #[test]
+    fn test_unfocused_window_does_not_answer_for_desktop_wide_keys() {
+        assert!(
+            !key_down_state(false, false, true),
+            "an unfocused window must not read the desktop-wide key state"
+        );
+        assert!(key_down_state(false, true, true), "a focused window still does");
+        assert!(
+            key_down_state(true, false, false),
+            "a key this window saw go down counts regardless of focus"
+        );
+        assert!(!key_down_state(false, true, false));
+
+        // The tracked half is real window state: it is reported, and losing
+        // focus releases it. Both reads are hardware independent - the async
+        // term is gated off while unfocused, so no physical key can leak in.
+        let window = hidden_window("Key rule");
+        let _ = window.poll_events();
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_KEYDOWN,
+                vkeys::KEY_A as usize,
+                0,
+            );
+        }
+        assert!(
+            window.is_key_down(vkeys::KEY_A),
+            "a key press this window saw must read as down even unfocused"
+        );
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_KILLFOCUS,
+                0,
+                0,
+            );
+        }
+        assert!(
+            !window.is_key_down(vkeys::KEY_A),
+            "losing focus must release the keys this window tracked"
         );
     }
 

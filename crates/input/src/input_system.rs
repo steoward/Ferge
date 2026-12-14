@@ -42,6 +42,33 @@ impl InputSystem {
         self.gamepads.write().push(gamepad);
     }
 
+    /// Removes a registered keyboard, returning whether one was present.
+    ///
+    /// Call this when a device disconnects. Nothing else retires a device: a
+    /// removed device stops contributing to [`InputSystem::update`], so an
+    /// action it alone was holding reports `Released` on the next update
+    /// instead of staying `Held` forever, and its last sampled state stops
+    /// answering the per-device getters.
+    pub fn remove_keyboard(&self, id: u32) -> bool {
+        remove_matching(&mut self.keyboards.write(), |keyboard| {
+            keyboard.device.id == id
+        })
+    }
+
+    /// Removes a registered mouse, returning whether one was present. See
+    /// [`InputSystem::remove_keyboard`] for the release behaviour.
+    pub fn remove_mouse(&self, id: u32) -> bool {
+        remove_matching(&mut self.mice.write(), |mouse| mouse.device.id == id)
+    }
+
+    /// Removes a registered gamepad, returning whether one was present. See
+    /// [`InputSystem::remove_keyboard`] for the release behaviour.
+    pub fn remove_gamepad(&self, id: u32) -> bool {
+        remove_matching(&mut self.gamepads.write(), |gamepad| {
+            gamepad.device.id == id
+        })
+    }
+
     /// Whether sub-frame taps are reported instead of dropped (off by default).
     ///
     /// A tap shorter than a frame (press and release between two
@@ -451,6 +478,13 @@ impl Default for InputSystem {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Drops every device matching `matches`, reporting whether any was removed.
+fn remove_matching<T>(devices: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> bool {
+    let before = devices.len();
+    devices.retain(|device| !matches(device));
+    devices.len() != before
 }
 
 fn finite_vec2(value: Vec2) -> Vec2 {
@@ -1587,5 +1621,105 @@ mod tests {
         );
         assert_eq!(system.get_movement_axis(), Vec2::ZERO);
         assert_eq!(system.get_camera_axis(), Vec2::ZERO);
+    }
+
+    /// A disconnected device must not keep an action held.
+    ///
+    /// Before device removal existed there was no way to retire a device at
+    /// all: `update` keeps `buttons` and only clears `prev_buttons`, so an
+    /// unplugged gamepad's last sampled press was re-read every frame as
+    /// `pressed && previous` and the action stayed `Held` for the rest of the
+    /// session. Only `handle_focus_lost` broke it, and that also wipes the
+    /// keyboard.
+    #[test]
+    fn removing_a_held_gamepad_releases_its_actions_exactly_once() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+        system.bind_action(ActionBinding::new(Action::Jump, Key::GamepadA));
+        system.set_gamepad_button(0, 0, true);
+        system.update();
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(!system.is_action_just_pressed(Action::Jump));
+
+        assert!(system.remove_gamepad(0), "the gamepad must be registered");
+        system.update();
+        assert!(
+            system.is_action_just_released(Action::Jump),
+            "the unplugged gamepad must release the action it was holding"
+        );
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        // The release is a single edge: no ghost device may re-trigger it.
+        system.update();
+        assert!(!system.is_action_just_released(Action::Jump));
+        assert!(!system.is_action_pressed(Action::Jump));
+        assert!(!system.is_gamepad_button_pressed(0, 0));
+        assert!(
+            !system.remove_gamepad(0),
+            "removing an unknown device must report that nothing was removed"
+        );
+    }
+
+    /// Two devices hold the same action: retiring one leaves the action held by
+    /// the other instead of fabricating a release.
+    #[test]
+    fn removing_one_of_two_gamepads_keeps_a_shared_action_held() {
+        let system = InputSystem::new();
+        system.add_gamepad(Gamepad::new(0));
+        system.add_gamepad(Gamepad::new(1));
+        system.bind_action(ActionBinding::new(Action::Jump, Key::GamepadA));
+        system.set_gamepad_button(0, 0, true);
+        system.set_gamepad_button(1, 0, true);
+        system.update();
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+
+        assert!(system.remove_gamepad(1));
+        system.update();
+        assert!(
+            system.is_action_pressed(Action::Jump),
+            "the remaining gamepad still holds the action"
+        );
+        assert!(!system.is_action_just_released(Action::Jump));
+
+        assert!(system.remove_gamepad(0));
+        system.update();
+        assert!(system.is_action_just_released(Action::Jump));
+        assert!(!system.is_action_pressed(Action::Jump));
+    }
+
+    /// Keyboards and mice are retired the same way, and each removal only
+    /// touches its own device kind.
+    #[test]
+    fn removing_keyboards_and_mice_is_kind_scoped() {
+        let system = InputSystem::new();
+        system.add_keyboard(Keyboard::new(0));
+        system.add_mouse(Mouse::new(0));
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+        system.bind_action(ActionBinding::new(Action::Interact, Key::F));
+        press(&system, Key::Space);
+        press(&system, Key::F);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(system.is_action_pressed(Action::Interact));
+
+        assert!(
+            !system.remove_gamepad(0),
+            "removing a device kind that is absent must be a no-op"
+        );
+        assert!(system.remove_keyboard(0));
+        assert!(system.keyboard(0).is_none());
+        // The mouse is untouched, and a released keyboard no longer answers.
+        assert!(system.mouse(0).is_some());
+
+        system.update();
+        assert!(system.is_action_just_released(Action::Jump));
+        assert!(system.is_action_just_released(Action::Interact));
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        assert!(system.remove_mouse(0));
+        assert!(system.mouse(0).is_none());
+        assert!(!system.remove_mouse(0));
     }
 }

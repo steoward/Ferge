@@ -502,6 +502,41 @@ parameterisation; GTA 5 uses a specular map instead. Bridge the two in the
 material: treat `_s` as the specular/roughness source and derive the
 metallic-roughness pair from it.
 
+### 9.4 Authoring the deferred detail inputs
+
+The deferred geometry pass reads two optional per-material maps: a detail
+albedo map, sampled at `uv * detail_scale` and multiplied into the base albedo
+(`crates/render/src/gpu_deferred.rs:271`), and a tangent-space wrinkle normal
+map, blended into the shading normal by `wrinkle_strength` (clamped to
+`0..=1`, `crates/render/src/gpu_deferred.rs:280-290`). Both values are authored
+per material in glTF, in the material's `extras` object
+(`crates/asset/src/model.rs:263-330`, read by `crates/asset/src/loader.rs:189`):
+
+```json
+"extras": { "detail_scale": [4.0, 2.0], "wrinkle_strength": 0.25 }
+```
+
+* `detail_scale` accepts a two-component array (tiling per axis) or a single
+  number, which is used on both axes. It multiplies the authored UV, so
+  `[4, 2]` tiles the detail map four times horizontally and twice vertically;
+  larger values give finer high-frequency detail. A material with no detail
+  map bound is unaffected.
+* `wrinkle_strength` is the blend weight of the wrinkle normal map, not a
+  multiplier on detail albedo: `0` leaves the shading normal untouched, `1` is
+  full strength. It has no effect unless a wrinkle map is bound (`u_has_wrinkle`
+  is only set when one is).
+* Both keys are optional and independent. Absent or wrongly typed values (an
+  array of the wrong length, a string, `null`, a number outside `f32`) are
+  dropped at load, so the material keeps the engine defaults (`detail_scale`
+  `(1.0, 1.0)`, `wrinkle_strength` `1.0`) and an older GLB without extras keeps
+  its previous appearance. The renderer additionally sanitises at property
+  level: a non-finite `detail_scale` component becomes `1.0` and a non-finite
+  `wrinkle_strength` becomes `0.0` (`crates/render/src/gpu_deferred.rs:1014-1018`),
+  so a bad value disables the effect instead of corrupting the material.
+* The Prologue material carries both values into the GPU and forward paths
+  (`prologue/src/assets.rs:86-101`); nothing is authored inside the `.ytd`
+  texture dictionaries, which have no field for either value.
+
 ---
 
 ## 10. Export

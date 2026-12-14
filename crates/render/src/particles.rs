@@ -8,6 +8,37 @@
 
 use ow_math::{Vec2, Vec3, Vec4};
 
+/// A finite value, or `fallback` for NaN and the infinities.
+///
+/// The emitter config fields are public, so an authoring or asset path can put
+/// a non-finite value straight into them; without this the poison would reach
+/// [`ParticleVertex`] (and therefore a vertex buffer) unchanged.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// `value` when every component is finite, else `fallback`.
+fn finite_vec3_or(value: Vec3, fallback: Vec3) -> Vec3 {
+    if value.x.is_finite() && value.y.is_finite() && value.z.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// `value` when every component is finite, else `fallback`.
+fn finite_vec4_or(value: Vec4, fallback: Vec4) -> Vec4 {
+    if value.x.is_finite() && value.y.is_finite() && value.z.is_finite() && value.w.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 /// Deterministic xorshift32 generator (never returns zero).
 #[derive(Clone, Debug)]
 struct Rng(u32);
@@ -35,10 +66,27 @@ impl Rng {
         if max <= min {
             min
         } else {
-            min + (max - min) * self.unit()
+            let t = self.unit();
+            // `min + (max - min) * t` overflows for a symmetric range such as
+            // `(-f32::MAX, f32::MAX)`, where `max - min` is infinite even though
+            // both bounds are finite. The convex combination cannot overflow for
+            // finite `min <= max`, so hostile config bounds stay representable.
+            let value = min * (1.0 - t) + max * t;
+            if value.is_finite() {
+                value
+            } else {
+                min
+            }
         }
     }
 }
+
+/// Largest pool a single [`ParticleSystem`] will grow to.
+///
+/// [`ParticleEmitterConfig::max_particles`] is a public field with no upper
+/// bound, so without a ceiling one `update` with `max_particles: usize::MAX`
+/// and a large spawn rate would try to allocate until the process dies.
+pub const MAX_PARTICLES: usize = 65_536;
 
 /// Emission and appearance parameters for one effect.
 #[derive(Clone, Debug)]
@@ -102,6 +150,18 @@ impl Particle {
 
     pub fn is_alive(&self) -> bool {
         self.age < self.lifetime
+    }
+
+    /// Whether this particle's attributes can be written into a vertex buffer.
+    ///
+    /// Integration is plain `f32` arithmetic, so an extreme but *finite* config
+    /// (`gravity` near `f32::MAX`, a large `speed`, a huge `position_jitter`)
+    /// can overflow a position to infinity over a few frames. A particle that
+    /// has flown out of the representable range can never be drawn, so it is
+    /// dropped rather than emitted as an `inf` vertex.
+    pub fn is_drawable(&self) -> bool {
+        let finite3 = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        finite3(self.position) && self.size.is_finite() && finite3(self.velocity)
     }
 }
 
@@ -283,8 +343,13 @@ impl ParticleSystem {
         self.live_particles().count()
     }
 
+    /// Pool size this system will actually honour.
+    ///
+    /// `max_particles` is public and unbounded, so a single `update` could ask
+    /// for `usize::MAX` particles; the pool is capped at
+    /// [`MAX_PARTICLES`] instead (65,536 particles ≈ 3 MB of state).
     pub fn capacity(&self) -> usize {
-        self.config.max_particles
+        self.config.max_particles.min(MAX_PARTICLES)
     }
 
     pub fn emitted_total(&self) -> u64 {
@@ -292,10 +357,24 @@ impl ParticleSystem {
     }
 
     /// Emits up to `count` particles at `position`, respecting the pool cap.
+    ///
+    /// A non-finite emitter position spawns nothing: the particles would carry
+    /// NaN positions into the vertex buffer, and [`Self::update`] already
+    /// refuses a non-finite step for the same reason. Non-finite appearance
+    /// fields of [`ParticleEmitterConfig`] fall back to a sane value
+    /// (`size` 0, opaque white, no jitter) instead of poisoning the pool.
     pub fn emit(&mut self, position: Vec3, count: u32) {
-        let spread = self.config.spread_degrees.clamp(0.0, 180.0).to_radians();
+        if count == 0 || !(position.x.is_finite() && position.y.is_finite() && position.z.is_finite())
+        {
+            return;
+        }
+        let spread = finite_or(self.config.spread_degrees, 35.0)
+            .clamp(0.0, 180.0)
+            .to_radians();
         let cos_spread = spread.cos();
         let direction = self.direction;
+        let size = finite_or(self.config.size.0, 0.0);
+        let color = finite_vec4_or(self.config.color_start, Vec4::ONE);
 
         let right = if direction.cross(Vec3::UP).length_squared() < 1.0e-6 {
             Vec3::RIGHT
@@ -304,8 +383,15 @@ impl ParticleSystem {
         };
         let up = right.cross(direction).normalize();
 
+        // Expired entries that no `advance` has retained away yet must not block
+        // an emission: `emit` is public and can be reached before the next
+        // integration step (qa-render R11).
+        if self.particles.len() >= self.capacity() {
+            self.particles.retain(|particle| particle.is_alive());
+        }
+
         for _ in 0..count {
-            if self.particles.len() >= self.config.max_particles {
+            if self.particles.len() >= self.capacity() {
                 break;
             }
             // Uniform direction inside a cone around `direction`.
@@ -316,23 +402,35 @@ impl ParticleSystem {
                 + right * (sin_theta * phi.cos())
                 + up * (sin_theta * phi.sin());
 
-            let speed = self.rng.range(self.config.speed.0, self.config.speed.1);
-            let lifetime = self.rng.range(self.config.lifetime.0, self.config.lifetime.1);
-            let jitter = self.config.position_jitter;
+            let speed = self.rng.range(
+                finite_or(self.config.speed.0, 0.0),
+                finite_or(self.config.speed.1, 0.0),
+            );
+            let lifetime = self.rng.range(
+                finite_or(self.config.lifetime.0, 0.0),
+                finite_or(self.config.lifetime.1, 0.0),
+            );
+            let jitter = finite_vec3_or(self.config.position_jitter, Vec3::ZERO);
             let position = position
                 + Vec3::new(
                     self.rng.range(-jitter.x, jitter.x),
                     self.rng.range(-jitter.y, jitter.y),
                     self.rng.range(-jitter.z, jitter.z),
                 );
+            // A jitter comparable to `f32::MAX` can push the spawn position out of
+            // range even though both addends are finite; such a particle cannot be
+            // placed anywhere, so it is not emitted at all.
+            if !(position.x.is_finite() && position.y.is_finite() && position.z.is_finite()) {
+                continue;
+            }
 
             self.particles.push(Particle {
                 position,
                 velocity: dir * speed,
                 age: 0.0,
                 lifetime: lifetime.max(0.0),
-                size: self.config.size.0,
-                color: self.config.color_start,
+                size,
+                color,
             });
             self.emitted_total += 1;
         }
@@ -353,7 +451,7 @@ impl ParticleSystem {
             // dt, and an infinite accumulator would saturate emission forever.
             // Emission is capped by the pool anyway, so keep at most one pool
             // worth of backlog.
-            let cap = self.config.max_particles as f32;
+            let cap = self.capacity() as f32;
             self.spawn_accumulator =
                 (self.spawn_accumulator + self.config.spawn_rate * dt).min(cap);
             let count = self.spawn_accumulator.floor() as u32;
@@ -369,15 +467,24 @@ impl ParticleSystem {
     /// Integrates existing particles without emitting new ones.
     ///
     /// Only a finite, positive `dt` advances the system (see
-    /// [`Self::update`]).
+    /// [`Self::update`]). Non-finite config fields (`gravity`, `drag`, `size`,
+    /// `color_start`/`color_end`) are read through the same fallbacks as
+    /// [`Self::emit`], so a poisoned config cannot write NaN into the vertex
+    /// attributes.
     pub fn advance(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        let gravity = self.config.gravity;
-        let drag = (1.0 - self.config.drag * dt).clamp(0.0, 1.0);
-        let (size_start, size_end) = self.config.size;
-        let (color_start, color_end) = (self.config.color_start, self.config.color_end);
+        let gravity = finite_vec3_or(self.config.gravity, Vec3::ZERO);
+        let drag = (1.0 - finite_or(self.config.drag, 0.0) * dt).clamp(0.0, 1.0);
+        let (size_start, size_end) = (
+            finite_or(self.config.size.0, 0.0),
+            finite_or(self.config.size.1, 0.0),
+        );
+        let (color_start, color_end) = (
+            finite_vec4_or(self.config.color_start, Vec4::ONE),
+            finite_vec4_or(self.config.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0)),
+        );
 
         for p in &mut self.particles {
             p.age += dt;
@@ -393,7 +500,8 @@ impl ParticleSystem {
                 color_start.w + (color_end.w - color_start.w) * t,
             );
         }
-        self.particles.retain(|p| p.is_alive());
+        self.particles
+            .retain(|p| p.is_alive() && p.is_drawable());
     }
 
     /// Writes one vertex per live particle into `out`, reusing its allocation.
@@ -789,9 +897,226 @@ mod tests {
         }
     }
 
+    /// A poisoned emitter config or emitter position never reaches the vertex
+    /// buffer (qa-render sweep: public state → vertex buffer).
+    ///
+    /// Every `ParticleEmitterConfig` field is public, so an authoring or asset
+    /// path can put NaN/infinity straight into it. `size`, `color`, `gravity`,
+    /// `drag`, `spread_degrees`, `speed`, `lifetime` and `position_jitter` all
+    /// end up in [`ParticleVertex`]/[`ParticleInstance`] attributes, and
+    /// `emit`'s position offsets them, so the whole chain is checked here.
     #[test]
-    fn build_vertices_skips_expired_particles_and_reuses_buffers() {
-        let mut system = ParticleSystem::new(config());
+    fn non_finite_emitter_state_never_reaches_the_vertex_buffer() {
+        let finite3 = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        let finite4 = |v: Vec4| {
+            v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.w.is_finite()
+        };
+
+        let poisoned = ParticleEmitterConfig {
+            max_particles: 8,
+            spawn_rate: 120.0,
+            lifetime: (f32::NAN, 1.0),
+            speed: (f32::NAN, f32::INFINITY),
+            spread_degrees: f32::NAN,
+            gravity: Vec3::new(f32::NAN, f32::NEG_INFINITY, 0.0),
+            drag: f32::NAN,
+            size: (f32::NAN, f32::INFINITY),
+            color_start: Vec4::new(f32::NAN, 0.0, 0.0, f32::INFINITY),
+            color_end: Vec4::new(0.0, f32::NAN, 0.0, f32::NAN),
+            position_jitter: Vec3::new(f32::NAN, f32::INFINITY, 0.0),
+        };
+        let mut system = ParticleSystem::new(poisoned);
+        system.emit(Vec3::new(1.0, 2.0, 3.0), 4);
+        system.update(0.05, Vec3::new(0.0, 1.0, 0.0));
+        system.advance(0.05);
+
+        let vertices = system.build_vertices();
+        assert!(
+            !vertices.is_empty(),
+            "a poisoned config must still produce a drawable (sanitised) pool"
+        );
+        for vertex in &vertices {
+            assert!(finite3(vertex.position), "non-finite position {vertex:?}");
+            assert!(finite4(vertex.color), "non-finite colour {vertex:?}");
+            assert!(vertex.size.is_finite(), "non-finite size {vertex:?}");
+        }
+        for instance in system.build_instances(3, Vec3::new(0.0, 0.0, -5.0)) {
+            assert!(finite3(instance.position), "instance {instance:?}");
+            assert!(finite4(instance.color), "instance {instance:?}");
+            assert!(instance.size.is_finite(), "instance {instance:?}");
+        }
+        for quad in system.build_quad_vertices(Vec3::RIGHT, Vec3::UP) {
+            assert!(finite3(quad.position), "quad vertex {quad:?}");
+            assert!(finite4(quad.color), "quad vertex {quad:?}");
+        }
+
+        // A non-finite emitter position spawns nothing: there is no sane place
+        // to put that particle, and `update` refuses a non-finite step for the
+        // same reason.
+        let mut system = ParticleSystem::new(ParticleEmitterConfig::default());
+        system.emit(Vec3::new(f32::NAN, 0.0, 0.0), 4);
+        system.emit(Vec3::new(0.0, 0.0, f32::INFINITY), 4);
+        assert_eq!(system.particles().len(), 0, "a non-finite position must not spawn");
+        assert_eq!(system.emitted_total(), 0);
+        assert!(system.build_vertices().is_empty());
+
+        // A finite position still spawns, so the guard is not a blanket refusal.
+        system.emit(Vec3::new(0.0, 0.0, 0.0), 4);
+        assert_eq!(system.particles().len(), 4);
+        assert!(system.build_vertices().iter().all(|v| finite3(v.position)));
+    }
+
+    /// Adversarial configs (synthetic, no assets): every field at its documented
+    /// maximum at once, and a pool filled with zero-lifetime particles.
+    #[test]
+    fn a_maximal_config_and_a_dead_pool_stay_bounded_and_finite() {
+        // (0) The interpolator must stay finite *and* keep interpolating for a
+        // symmetric hostile range: `-MAX + (MAX - -MAX) * t` overflows because
+        // `max - min` is infinite even though both bounds are representable.
+        // The finiteness fallback alone is not enough: it returns `min`, so every
+        // draw collapses onto `-f32::MAX` — finite, silent, and systematically
+        // biased instead of distributed. Both halves are asserted.
+        {
+            let mut rng = Rng::new(1);
+            let draws: Vec<f32> = (0..64).map(|_| rng.range(-f32::MAX, f32::MAX)).collect();
+            assert!(
+                draws.iter().all(|value| value.is_finite()),
+                "range(-f32::MAX, f32::MAX) produced a non-finite value: {draws:?}"
+            );
+            assert!(
+                draws.iter().any(|value| *value > -f32::MAX),
+                "a symmetric range must not collapse every draw onto its minimum: {draws:?}"
+            );
+        }
+
+        // (1) Every field at its documented maximum at once. `max_particles` has
+        // no documented upper bound, so `usize::MAX` is the hostile value.
+        let maxed = ParticleEmitterConfig {
+            max_particles: usize::MAX,
+            spawn_rate: f32::MAX,
+            lifetime: (f32::MAX, f32::MAX),
+            speed: (0.0, f32::MAX),
+            spread_degrees: 180.0,
+            gravity: Vec3::splat(f32::MAX),
+            drag: 1.0,
+            size: (f32::MAX, f32::MAX),
+            color_start: Vec4::splat(f32::MAX),
+            color_end: Vec4::splat(f32::MAX),
+            position_jitter: Vec3::splat(f32::MAX),
+        };
+        let mut system = ParticleSystem::new(maxed);
+        assert_eq!(
+            system.capacity(),
+            MAX_PARTICLES,
+            "an unbounded max_particles must be clamped to the hard pool ceiling"
+        );
+        for _ in 0..3 {
+            system.update(1.0 / 60.0, Vec3::ZERO);
+            for vertex in system.build_vertices() {
+                assert!(
+                    vertex.position.x.is_finite()
+                        && vertex.position.y.is_finite()
+                        && vertex.position.z.is_finite(),
+                    "spawn overflow reached the vertex buffer: {vertex:?}"
+                );
+                assert!(vertex.size.is_finite(), "non-finite size {vertex:?}");
+                assert!(
+                    vertex.color.x.is_finite()
+                        && vertex.color.y.is_finite()
+                        && vertex.color.z.is_finite()
+                        && vertex.color.w.is_finite(),
+                    "non-finite colour {vertex:?}"
+                );
+            }
+        }
+        assert!(
+            system.particles().len() <= MAX_PARTICLES,
+            "pool grew past the ceiling: {}",
+            system.particles().len()
+        );
+        assert!(
+            system.emitted_total() > 0,
+            "the maximal config must still emit"
+        );
+
+        // (1b) Integration overflow: a finite `gravity` at the `f32` ceiling with
+        // no drag pushes positions out of range within two frames. Such a
+        // particle can never be drawn, so it must be dropped before the vertex
+        // buffer sees an infinity.
+        let mut runaway = ParticleSystem::new(ParticleEmitterConfig {
+            max_particles: 64,
+            spawn_rate: 1.0e6,
+            lifetime: (100.0, 100.0),
+            speed: (1.0, 2.0),
+            spread_degrees: 0.0,
+            gravity: Vec3::splat(f32::MAX),
+            drag: 0.0,
+            size: (1.0, 1.0),
+            color_start: Vec4::ONE,
+            color_end: Vec4::ONE,
+            position_jitter: Vec3::ZERO,
+        });
+        for _ in 0..4 {
+            runaway.update(1.0, Vec3::ZERO);
+            for vertex in runaway.build_vertices() {
+                assert!(
+                    vertex.position.x.is_finite()
+                        && vertex.position.y.is_finite()
+                        && vertex.position.z.is_finite(),
+                    "integration overflow reached the vertex buffer: {vertex:?}"
+                );
+            }
+        }
+        assert!(runaway.emitted_total() > 0);
+
+        // A plain-looking config must still produce drawable vertices, so the
+        // guards above cannot pass by dropping every particle.
+        let mut sane = ParticleSystem::new(ParticleEmitterConfig {
+            max_particles: 512,
+            spawn_rate: 200.0,
+            lifetime: (0.5, 1.0),
+            speed: (5.0, 20.0),
+            spread_degrees: 45.0,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            drag: 0.5,
+            size: (0.1, 0.4),
+            color_start: Vec4::ONE,
+            color_end: Vec4::new(1.0, 0.0, 0.0, 0.0),
+            position_jitter: Vec3::splat(0.5),
+        });
+        for _ in 0..60 {
+            sane.update(1.0 / 60.0, Vec3::ZERO);
+        }
+        let sane_vertices = sane.build_vertices();
+        assert!(!sane_vertices.is_empty(), "a normal effect must still draw");
+        assert!(sane_vertices
+            .iter()
+            .all(|v| v.position.x.is_finite() && v.size.is_finite()));
+
+        // (2) A pool full of zero-lifetime particles must not starve emission:
+        // `emit` is public and can be called before any `advance` retains the
+        // dead entries away.
+        let mut system = ParticleSystem::new(ParticleEmitterConfig {
+            max_particles: 4,
+            spawn_rate: 0.0,
+            lifetime: (0.0, 0.0),
+            ..ParticleEmitterConfig::default()
+        });
+        system.emit(Vec3::ZERO, 4);
+        assert_eq!(system.particles().len(), 4);
+        assert_eq!(system.alive_count(), 0, "a zero lifetime is dead on arrival");
+        system.emit(Vec3::ZERO, 4);
+        assert_eq!(
+            system.emitted_total(),
+            8,
+            "expired entries must not block a later emission"
+        );
+        assert_eq!(system.particles().len(), 4, "the pool ceiling still holds");
+        assert!(system.build_vertices().is_empty());
+    }
+
+    #[test]
+    fn build_vertices_skips_expired_particles_and_reuses_buffers() {        let mut system = ParticleSystem::new(config());
         push_particle(&mut system, Vec3::new(1.0, 0.0, 0.0), 1.0, 0.5);
         push_particle(&mut system, Vec3::new(2.0, 0.0, 0.0), 1.0, 2.0);
         push_particle(&mut system, Vec3::new(3.0, 0.0, 0.0), 1.0, 0.0);

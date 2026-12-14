@@ -1,5 +1,27 @@
 use ow_math::{Vec3, Vec4};
 
+/// Clamps to `[0, 1]`, mapping NaN to 0 and `+inf` to 1.
+///
+/// The comparison form is deliberate: `f32::clamp` propagates NaN, so
+/// `NaN.clamp(0.0, 1.0)` is still NaN and would reach the lighting uniforms as
+/// a NaN PBR factor (the same trap [`crate::light`] documents in `bounded`).
+fn bounded_unit(value: f32) -> f32 {
+    if value > 0.0 {
+        value.min(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// `value` when every component is finite, else `fallback`.
+fn finite_vec4_or(value: Vec4, fallback: Vec4) -> Vec4 {
+    if value.x.is_finite() && value.y.is_finite() && value.z.is_finite() && value.w.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MaterialProperty {
     Float(f32),
@@ -11,68 +33,47 @@ pub enum MaterialProperty {
     Texture(u32),
 }
 
+/// Surface appearance for one draw, as the lighting paths consume it.
+///
+/// The fields mirror exactly what the software (`DeferredFrame`) and GPU
+/// (`GpuDeferred`) shading paths read: base colour, metallic, roughness and the
+/// authored `properties` map. Presentation flags that no path reads (custom
+/// shader, emissive, alpha, double-sided, wireframe) have no place here: a
+/// silently ignored authoring knob is worse than a missing one.
 #[derive(Debug, Clone)]
 pub struct Material {
     pub name: String,
-    pub shader: Option<crate::shader::ShaderProgram>,
     pub properties: std::collections::HashMap<String, MaterialProperty>,
     pub base_color: Vec4,
     pub metallic: f32,
     pub roughness: f32,
-    pub emissive: Vec3,
-    pub alpha: f32,
-    pub double_sided: bool,
-    pub wireframe: bool,
 }
 
 impl Material {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            shader: None,
             properties: std::collections::HashMap::new(),
             base_color: Vec4::new(1.0, 1.0, 1.0, 1.0),
             metallic: 0.0,
             roughness: 0.5,
-            emissive: Vec3::ZERO,
-            alpha: 1.0,
-            double_sided: false,
-            wireframe: false,
         }
     }
 
+    /// Sets the albedo; a non-finite colour keeps the default opaque white
+    /// instead of poisoning the albedo uniform.
     pub fn with_base_color(mut self, color: Vec4) -> Self {
-        self.base_color = color;
+        self.base_color = finite_vec4_or(color, Vec4::ONE);
         self
     }
 
     pub fn with_metallic(mut self, metallic: f32) -> Self {
-        self.metallic = metallic.clamp(0.0, 1.0);
+        self.metallic = bounded_unit(metallic);
         self
     }
 
     pub fn with_roughness(mut self, roughness: f32) -> Self {
-        self.roughness = roughness.clamp(0.0, 1.0);
-        self
-    }
-
-    pub fn with_emissive(mut self, emissive: Vec3) -> Self {
-        self.emissive = emissive;
-        self
-    }
-
-    pub fn with_alpha(mut self, alpha: f32) -> Self {
-        self.alpha = alpha.clamp(0.0, 1.0);
-        self
-    }
-
-    pub fn with_double_sided(mut self, double_sided: bool) -> Self {
-        self.double_sided = double_sided;
-        self
-    }
-
-    pub fn with_wireframe(mut self, wireframe: bool) -> Self {
-        self.wireframe = wireframe;
+        self.roughness = bounded_unit(roughness);
         self
     }
 
@@ -622,5 +623,55 @@ mod tests {
         assert_eq!(largest, Some((u32::MAX as usize) * (u32::MAX as usize) + u32::MAX as usize));
         #[cfg(target_pointer_width = "32")]
         assert_eq!(largest, None);
+    }
+
+    /// The scalar material setters map every non-finite value onto a legal
+    /// member of `[0, 1]` (qa-render sweep: setter → shader uniform).
+    ///
+    /// `f32::clamp` is not enough on its own: it propagates NaN, so a NaN
+    /// metallic/roughness used to land in the PBR uniforms unchanged. Both
+    /// lighting paths sanitise again when they derive their shading inputs, so
+    /// this pins the *state* half of the guard, which nothing else covers.
+    #[test]
+    fn material_scalar_setters_map_non_finite_to_a_legal_factor() {
+        assert!(f32::NAN.clamp(0.0, 1.0).is_nan(), "clamp alone lets NaN through");
+        // NaN and -inf collapse to 0, +inf saturates to 1: every input yields a
+        // legal factor instead of a NaN uniform.
+        for (set, expected) in [
+            (f32::NAN, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (f32::INFINITY, 1.0),
+        ] {
+            let material = Material::new("poisoned").with_metallic(set).with_roughness(set);
+            assert_eq!(material.metallic, expected, "metallic from {set}");
+            assert_eq!(material.roughness, expected, "roughness from {set}");
+        }
+        // Finite inputs are still clamped into range, not merely passed on.
+        let material = Material::new("range").with_metallic(-3.0).with_roughness(9.0);
+        assert_eq!((material.metallic, material.roughness), (0.0, 1.0));
+        let material = Material::new("inside").with_metallic(0.25).with_roughness(0.75);
+        assert_eq!((material.metallic, material.roughness), (0.25, 0.75));
+    }
+
+    /// A non-finite albedo falls back to opaque white instead of reaching the
+    /// albedo uniform as NaN.
+    #[test]
+    fn material_base_color_setter_rejects_non_finite_components() {
+        let poisoned = [
+            Vec4::new(f32::NAN, 0.0, 0.0, 1.0),
+            Vec4::new(0.0, f32::INFINITY, 0.0, 1.0),
+            Vec4::new(0.0, 0.0, f32::NEG_INFINITY, 1.0),
+            Vec4::new(0.0, 0.0, 0.0, f32::NAN),
+        ];
+        for color in poisoned {
+            let material = Material::new("poisoned").with_base_color(color);
+            assert_eq!(material.base_color, Vec4::ONE, "albedo from {color:?}");
+        }
+        let kept = Vec4::new(0.25, 0.5, 0.75, 0.5);
+        assert_eq!(
+            Material::new("kept").with_base_color(kept).base_color,
+            kept,
+            "a finite albedo is kept exactly, alpha included"
+        );
     }
 }

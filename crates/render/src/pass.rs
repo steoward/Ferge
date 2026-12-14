@@ -698,6 +698,74 @@ mod tests {
         assert_eq!(frame.cascades().len(), 3);
     }
 
+    /// CSM-4: nothing pinned the perspective multi-cascade path the game ships
+    /// (4 cascades at 1024), so the parity harness could only ever compare a
+    /// single map. `execute` must render exactly the array
+    /// [`ShadowPass::update_from_camera`] fitted, because the GPU upload is
+    /// built from that array ([`crate::gpu_deferred::GpuCascade::from_shadow_pass`]):
+    /// if the frame refitted differently, the GPU would sample maps that do not
+    /// correspond to the ones the software image was lit with.
+    #[test]
+    fn execute_renders_the_same_perspective_cascades_the_pass_fits() {
+        let camera = camera();
+        let light_direction = Vec3::new(-0.4, -1.0, -0.2).normalize();
+
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 1024,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera.clone());
+        renderer.add_light(
+            Light::new("sun", LightType::Directional)
+                .with_shadows(true)
+                .with_direction(light_direction),
+        );
+
+        let mut pass = ShadowPass::new(1024, 4);
+        pass.update_from_camera(&camera, light_direction);
+        let fitted = pass.cascades().to_vec();
+        assert_eq!(fitted.len(), 4, "the shipped cascade count");
+        // A four-cascade scheme fits four different volumes. A regression that
+        // fitted the whole range once and copied it would still agree matrix
+        // for matrix, so assert the scheme itself is multi-cascade.
+        for pair in fitted.windows(2) {
+            assert!(
+                pair[0].split_far < pair[1].split_far,
+                "splits must advance: {:?}",
+                pass.cascade_splits()
+            );
+            assert!(
+                pair[0].radius <= pair[1].radius,
+                "cascade {} (r {}) must not be wider than cascade {} (r {})",
+                pair[0].index,
+                pair[0].radius,
+                pair[1].index,
+                pair[1].radius
+            );
+        }
+        assert_eq!(fitted.last().unwrap().split_far, camera.far);
+
+        pass.execute(&renderer);
+
+        let rendered = renderer.deferred_frame().cascades();
+        assert_eq!(rendered.len(), fitted.len());
+        for (rendered, fitted) in rendered.iter().zip(&fitted) {
+            assert_eq!(rendered.split_near, fitted.split_near);
+            assert_eq!(rendered.split_far, fitted.split_far);
+            assert_eq!(rendered.radius, fitted.radius);
+            assert_eq!(
+                rendered.view_projection, fitted.view_projection,
+                "cascade {} differs between the pass and the executed frame",
+                fitted.index
+            );
+        }
+        // The pass keeps the array it fitted, so a GPU upload built after
+        // `execute` describes the maps the software frame just rendered.
+        assert_eq!(pass.cascades(), fitted.as_slice());
+    }
+
     #[test]
     fn degenerate_camera_range_still_fits() {
         let mut pass = ShadowPass::new(512, 2);

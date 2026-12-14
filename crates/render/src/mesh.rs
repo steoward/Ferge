@@ -698,5 +698,75 @@ mod tests {
         assert_eq!(mesh.bounding_box, (Vec3::ZERO, Vec3::ZERO));
         assert_eq!(mesh.bounding_sphere, (Vec3::ZERO, 0.0));
     }
+
+    /// Adversarial synthetic geometry (no asset files) stays finite and
+    /// in-bounds: huge-but-finite coordinates, a triangle whose three indices
+    /// are identical, an overlapping/duplicated index list, and a zero-vertex
+    /// mesh with a non-empty index buffer.
+    #[test]
+    fn hostile_geometry_stays_finite_and_in_bounds() {
+        // (1) 1e30 is finite, but squaring it overflows f32: the bounds must be
+        // computed without that overflow (`Vec3::length` is a f64 hypot chain).
+        let mut mesh = Mesh::new("huge").with_vertices(vec![
+            Vertex::new(Vec3::new(1.0e30, 0.0, 0.0)),
+            Vertex::new(Vec3::new(-1.0e30, 0.0, 0.0)),
+            Vertex::new(Vec3::new(0.0, 1.0e30, 0.0)),
+        ]);
+        mesh.index_buffer = IndexBuffer::new(vec![0, 1, 2]);
+        mesh.calculate_bounds();
+        let (min, max) = mesh.bounding_box;
+        let (center, radius) = mesh.bounding_sphere;
+        for value in [min, max, center] {
+            assert!(
+                value.x.is_finite() && value.y.is_finite() && value.z.is_finite(),
+                "bounds {value:?} from finite coordinates"
+            );
+        }
+        assert!(radius.is_finite() && radius >= 1.0e30, "radius {radius}");
+        assert_eq!(mesh.triangle_count(), 1);
+
+        // (2) A degenerate triangle (three identical indices) and (3) an
+        // overlapping list that repeats the same triangle: both must produce a
+        // finite, unit-length tangent basis instead of a NaN from a zero-area
+        // uv determinant.
+        let quad = tangent_fixture();
+        let mut vertices = quad.0.clone();
+        let degenerate = [0u32, 0, 0, 0, 1, 2, 0, 1, 2, 2, 2, 2];
+        super::compute_tangents(&mut vertices, &degenerate);
+        for vertex in &vertices {
+            assert!(
+                vertex.tangent.x.is_finite()
+                    && vertex.tangent.y.is_finite()
+                    && vertex.tangent.z.is_finite(),
+                "tangent {:?} from a degenerate index list",
+                vertex.tangent
+            );
+            assert!(
+                (vertex.tangent.length() - 1.0).abs() < 1.0e-3,
+                "tangent {:?} must stay unit length",
+                vertex.tangent
+            );
+            assert!(
+                vertex.bitangent.x.is_finite()
+                    && vertex.bitangent.y.is_finite()
+                    && vertex.bitangent.z.is_finite(),
+                "bitangent {:?} from a degenerate index list",
+                vertex.bitangent
+            );
+        }
+
+        // (4) A zero-vertex mesh with a non-empty index buffer: drawing range is
+        // reported as-is, but nothing may panic and the bounds reset to zero.
+        let empty = Mesh::new("empty").with_indices(vec![0, 1, 2]);
+        let mut empty = empty;
+        empty.calculate_bounds();
+        assert_eq!(empty.vertex_count(), 0);
+        assert_eq!(empty.triangle_count(), 1, "the index count is reported verbatim");
+        assert_eq!(empty.bounding_box, (Vec3::ZERO, Vec3::ZERO));
+        assert_eq!(empty.bounding_sphere, (Vec3::ZERO, 0.0));
+        let mut no_vertices: Vec<Vertex> = Vec::new();
+        super::compute_tangents(&mut no_vertices, &[0, 1, 2]);
+        assert!(no_vertices.is_empty(), "no vertex may be invented");
+    }
 }
 

@@ -10,7 +10,12 @@
 
 The Ferge figures in sections 4 and 7 are historical runs on a development
 machine. Section 7 records the 2026-12-07 release run. Different revisions
-and workloads can produce different numbers.
+and workloads can produce different numbers. Where the two sections disagree
+for the same named measurement — the archive stream is 240.5 MB/s in section 4
+and 1556.8 MB/s in section 7 for the same 3.71 MB read — the section 7 run is
+the more recent and the section 4 figures are kept only as the earlier record;
+neither figure is a statement about GTA V (RAGE) throughput, which no in-repo
+method can measure.
 
 ## 2. What the live comparison measures
 
@@ -180,7 +185,7 @@ capture method. Background process counters cannot supply those frame times.
 ## 6. Strict Clean-Room Legal Boundary
 
 Ferge strictly follows the **OpenMW / ScummVM / OpenRCT2 clean-room paradigm**:
-1. **Zero Copyrighted Assets in Git**: The repository contains **only original source code**. No `.rpf` files, proprietary textures, audio, models, or decompiled Rockstar source code are stored or committed.
+1. **Zero Copyrighted Assets in Git**: The repository contains **only original source code and artifacts generated from it** — the committed `.wav` files come from `prologue/tools/gen_sfx.py` and `docs/render_frame.bmp` from the showcase run in `src/main.rs` (`demonstrate_3d_pipeline_to`, `:417`). No `.rpf` files, proprietary textures, audio, models, or decompiled Rockstar source code are stored or committed.
 2. **On-the-Fly Local Reading**: The engine reads user-owned local game files on the user's hard drive (`D:\Games\Grand Theft Auto V`) during runtime purely for educational and performance benchmarking.
 3. **Headless / CI Compatibility**: When run on machines without GTA 5 installed, the engine automatically uses an integrated synthetic RPF container generator so the suite can run headlessly without GTA 5. Results are not identical on every machine (see the machine-local test-count note in README **Tests**).
 
@@ -194,8 +199,7 @@ absolute numbers depend on the host and on disk-cache state. It is retained
 as a historical record only — it predates later rasterizer, post-stack and
 GPU cascade/detail-map changes, so do not quote it as a measurement of the
 current tree. For the current test suite run `cargo test --workspace` (the
-canonical count, 1856 measured at `556d0ed`, with its machine-local caveats,
-is in README **Tests**).
+labelled machine-local counts, with their caveats, are in README **Tests**).
 
 ```text
 Vec3 dot + cross + norm             :     7.43 ms |    269197120 ops/sec |    3.71 ns/op
@@ -269,15 +273,16 @@ matches the software GGX reference (with the same point and spot lights) with a
 run. The 0.02 tolerance is asserted by the benchmark binary
 (`cargo run --release --bin benchmark gpu`), not by `cargo test`; an explicit
 `benchmark gpu` run **panics** without a GL context
-(`src/bin/benchmark.rs:755-757`) — only the default suite skips the GPU
+(`src/bin/benchmark.rs:787`) — only the default suite skips the GPU
 suite. The earlier 0.1076
 residual was traced to 8-bit G-buffer attachments clamping world positions and
 quantising normals; position and normal now use RGBA16F, which brings the
 sampled geometry mismatch from 417/418 pixels to 0/418 and the flat-surface
 (interior) MAE to 0.0007. Spot-light shadow maps are implemented in both paths,
 as are point-light cube shadows for the first casting point light
-(`u_point_shadow_cube` in `crates/render/src/gpu_deferred.rs:315`, cube bound
-as `GL_TEXTURE_CUBE_MAP` at `:1731`, `cast_shadows` at `:876`). The
+(`u_point_shadow_cube` sampler in `crates/render/src/gpu_deferred.rs:383`, the
+cube texture bound at `:2160` with `GL_TEXTURE_CUBE_MAP` declared at `:119`,
+`cast_shadows` at `:1052`). The
 software rasterizer remains the reference implementation. (MAE and frame-time
 figures in this paragraph are from the historical runs noted above.)
 

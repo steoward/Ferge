@@ -13,6 +13,18 @@ use crate::collision::dist_xz;
 use crate::geom::MeshBuf;
 use crate::level::{build_train_mesh, ROAD_HALF_WIDTH};
 
+/// The procedural SUV silhouette shared by every fallback (asset-less) car.
+///
+/// [`crate::geom::build_fallback_suv`] builds a whole body from a paint colour,
+/// and that colour is the only input that varies, so rebuilding it per car per
+/// frame was pure steady-state allocation. Damage tints and dents are applied to
+/// the *copied* vertices in [`Car::build`], so the shared template is never
+/// mutated and no car can observe another's damage.
+fn fallback_suv_body() -> &'static MeshBuf {
+    static BODY: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
+    BODY.get_or_init(|| crate::geom::build_fallback_suv(Vec4::new(0.16, 0.20, 0.26, 1.0)))
+}
+
 // ---------------------------------------------------------------------------
 // SUV
 // ---------------------------------------------------------------------------
@@ -703,9 +715,9 @@ impl Car {
         if let Some(lib) = assets {
             lib.model(self.model).append(out, anchor, self.yaw, 1.0, tint);
         } else {
-            let mesh = crate::geom::build_fallback_suv(Vec4::new(0.16, 0.20, 0.26, 1.0));
+            let mesh = fallback_suv_body();
             out.append_transformed(
-                &mesh,
+                mesh,
                 &ow_math::Mat4::IDENTITY
                     .translate(anchor)
                     .rotate(Quat::from_axis_angle(Vec3::UP, self.yaw)),
@@ -1867,6 +1879,58 @@ mod tests {
         assert!(
             !real.is_empty(),
             "a torn-off wheel still needs its overlay on a real model"
+        );
+    }
+
+    #[test]
+    fn the_fallback_body_is_built_once_and_shared_by_every_car() {
+        // The asset-less silhouette is the only body a procedural build emits,
+        // so a per-call build was a whole mesh allocated per car per frame.
+        let a = Car::suv(Vec3::ZERO, 0.0);
+        let mut b = Car::suv(Vec3::new(4.0, 0.0, 0.0), 0.0);
+        b.yaw = 0.7;
+
+        let mut first = MeshBuf::new();
+        a.build(&mut first, None);
+        let template = fallback_suv_body();
+        let (start, capacity, length) = (
+            template.verts.as_ptr(),
+            template.verts.capacity(),
+            template.verts.len(),
+        );
+        assert!(length > 0, "the fallback body must emit geometry");
+        assert!(first.verts.len() >= length, "the body must be copied out");
+
+        // Every later car, at a different pose, reuses that one template.
+        for _ in 0..30 {
+            let mut out = MeshBuf::new();
+            b.build(&mut out, None);
+            assert_eq!(out.verts.len(), first.verts.len(), "same silhouette");
+        }
+        let again = fallback_suv_body();
+        assert!(
+            std::ptr::eq(template, again),
+            "the body template must be shared, not rebuilt per car"
+        );
+        assert_eq!(again.verts.as_ptr(), start, "the template must not be reallocated");
+        assert_eq!(again.verts.capacity(), capacity);
+        assert_eq!(again.verts.len(), length);
+    }
+
+    #[test]
+    fn a_dented_car_does_not_damage_the_shared_body() {
+        // The dents are applied to the copied vertices: a wrecked car must not
+        // deform the template every other car draws.
+        let pristine = fallback_suv_body().verts.iter().map(|v| v.position).collect::<Vec<_>>();
+        let mut wreck = Car::suv(Vec3::ZERO, 0.0);
+        wreck.health = 20.0;
+        let mut out = MeshBuf::new();
+        wreck.build(&mut out, None);
+        let after = fallback_suv_body().verts.iter().map(|v| v.position).collect::<Vec<_>>();
+        assert_eq!(pristine, after, "the shared body must stay untouched");
+        assert!(
+            out.verts.iter().any(|v| !pristine.contains(&v.position)),
+            "the damaged car must still be dented"
         );
     }
 

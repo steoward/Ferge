@@ -13,7 +13,7 @@ Base commit: `888917f`. Everything below is in the single wave-17 commit.
 
 | Gate | Result |
 | --- | --- |
-| `cargo test --workspace --no-fail-fast -j 2` | all suites green (≈2 800 tests, 0 failed; 9 ignored, all pre-existing) |
+| `cargo test --workspace --no-fail-fast -j 2` | all suites green (≈2 800 tests, 0 failed; ignored tests pre-existing — the tree holds 8 `#[ignore]` attributes at `547f6d4`, counted directly; an earlier version of this row said 9, corrected in wave 18) |
 | `cargo clippy --workspace --all-targets -j 2 -- -D warnings` | clean (re-run after `netplay.rs` landed and after the F4 cleanup) |
 | `cargo clippy -p <crate> --all-targets -j 2 -- -D warnings` per lane | clean for every touched crate |
 | `node --test .opencode/tests/ferge-routing.test.mjs` | 13/13 |

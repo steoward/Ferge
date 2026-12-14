@@ -318,13 +318,20 @@ fn terrain_heightfield_matches_floor_colliders_on_flat_regions() {
 
 /// The `(point, max_step)` form of `ground_height` is the probe that remains
 /// after the terrain-only `(x, z)` spelling is retired: it is Y-filtered by the
-/// step window, counts every collider tag and folds in the terrain surface.
+/// step window, counts only tags that support a stance and folds in the terrain
+/// surface.
+///
+/// "Stance" is [`ColliderTag::supports_stance`] — `Solid` and `Floor` — because
+/// that is the set the capsule code lands on. A `Door` is not one: standing on a
+/// closed door is not standing on ground, and the script retags an opened door
+/// as `Floor` when it becomes walkable. The door assertions below are the other
+/// half of the contract, so the probe cannot silently widen back to every tag.
 #[test]
 fn ground_probe_reads_the_highest_surface_within_the_step_window() {
     let mut level = bare_level(vec![
         // Floor top 1.0.
         BoxCollider::floor(Vec3::new(0.0, 0.5, 0.0), Vec3::new(5.0, 0.5, 5.0)),
-        // Door top 3.0: the probe has no tag filter, so it must still count.
+        // Door top 3.0: a surface this probe must not climb onto.
         BoxCollider {
             center: Vec3::new(0.0, 2.5, 0.0),
             half: Vec3::new(5.0, 0.5, 5.0),
@@ -344,10 +351,26 @@ fn ground_probe_reads_the_highest_surface_within_the_step_window() {
     assert_eq!(level.ground_height(at, 0.5), Some(0.5));
     // A 1.0 window admits the floor, which wins over the terrain.
     assert_eq!(level.ground_height(at, 1.0), Some(1.0));
-    // A 3.0 window also admits the door, and the highest surface wins.
-    assert_eq!(level.ground_height(at, 3.0), Some(3.0));
-    // No lower bound: a probe from far above still reports the highest top.
-    assert_eq!(level.ground_height(Vec3::new(0.0, 10.0, 0.0), 0.0), Some(3.0));
+    // A 3.0 window reaches the door top and still must not climb it: the floor
+    // stays the highest walkable surface.
+    assert_eq!(
+        level.ground_height(at, 3.0),
+        Some(1.0),
+        "a door top is not a stance surface"
+    );
+    // No lower bound: the probe from far above reports the highest walkable top,
+    // which is the floor and not the door two metres above it.
+    assert_eq!(level.ground_height(Vec3::new(0.0, 10.0, 0.0), 0.0), Some(1.0));
+
+    // The same box opened: `mission::open_vault` retags the door as a floor, and
+    // then its top is a surface the probe does climb.
+    let opened = bare_level(vec![BoxCollider {
+        center: Vec3::new(0.0, 2.5, 0.0),
+        half: Vec3::new(5.0, 0.5, 5.0),
+        tag: ColliderTag::Floor,
+        id: 1,
+    }]);
+    assert_eq!(opened.ground_height(Vec3::new(0.0, 10.0, 0.0), 0.0), Some(3.0));
 
     // Without terrain the same probe is the collider set alone.
     let bare = bare_level(vec![BoxCollider::floor(

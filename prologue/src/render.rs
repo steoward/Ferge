@@ -63,6 +63,37 @@ const SHADOW_MAP_SIZE: u32 = 1024;
 const _: () = assert!(SHADOW_CASCADE_COUNT >= 2);
 
 // ---------------------------------------------------------------------------
+// Ground-contact shadows
+// ---------------------------------------------------------------------------
+
+/// Height a contact blob floats above the surface it sits on.
+///
+/// The blob is a blended quad drawn at the actor's own foot height; lifting it
+/// by a couple of centimetres keeps it out of the road/terrain z-fighting band
+/// without visibly detaching it. `ow_math`'s terrain is flat enough here that a
+/// fixed lift beats a per-frame surface probe.
+const GROUND_SHADOW_LIFT: f32 = 0.02;
+
+/// Vertical speed above which an actor is treated as airborne.
+///
+/// The prologue's peds walk and fall but never jump, so this only has to
+/// separate "standing on the road" from "mid-fall": anything slower than a
+/// walking bob is grounded and casts a blob.
+const GROUNDED_MAX_VERTICAL_SPEED: f32 = 0.5;
+
+/// Half-extents of a character's contact blob (x across the feet, z along them).
+///
+/// The shader's character mode draws its two foot ellipses inside the unit
+/// square of the quad, so a ~0.5 m half-extent puts the feet and the torso core
+/// AO at human scale.
+pub const CHARACTER_SHADOW_SCALE: Vec3 = Vec3::new(0.52, 1.0, 0.62);
+
+/// True when every component of `v` is finite (`ow_math::Vec3` has no predicate).
+fn vec3_is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+// ---------------------------------------------------------------------------
 // Water surface
 // ---------------------------------------------------------------------------
 
@@ -629,8 +660,13 @@ pub struct Renderer {
 
     pub sky_verts: Vec<Vertex>,
     pub sky_indices: Vec<u32>,
-    pub shadow_verts: Vec<Vertex>,
-    pub shadow_indices: Vec<u32>,
+
+    /// One ground-contact blob per grounded actor, rebuilt every frame.
+    ///
+    /// The per-blob transforms are baked into the vertices rather than pushed
+    /// as instanced attributes, so a crowd of any size is one draw call on a
+    /// GL path that has no instanced attribute divisor.
+    dyn_shadows: MeshBuf,
 
     pub width: i32,
     pub height: i32,
@@ -834,7 +870,6 @@ impl Renderer {
             .map_err(|e| format!("shadow shader: {e}"))?;
 
         let (sky_verts, sky_indices) = build_sky_dome(16, 24, 600.0, -40.0);
-        let (shadow_verts, shadow_indices) = build_ground_shadow(1.35, 2.65);
 
         let (water_min, water_max) = water_bounds();
         // The shore field is filled by `upload_level`, just below.
@@ -852,8 +887,7 @@ impl Renderer {
             shadow,
             sky_verts,
             sky_indices,
-            shadow_verts,
-            shadow_indices,
+            dyn_shadows: MeshBuf::new(),
             width: width as i32,
             height: height as i32,
             bank_static: MeshBuf::new(),
@@ -1059,6 +1093,7 @@ impl Renderer {
         self.dyn_textured.gpu_skinning = self.use_gpu_skinning && self.use_gpu_deferred;
         self.dyn_emissive.clear();
         self.dyn_particles.clear();
+        self.dyn_shadows.clear();
         self.draw_calls = 0;
         self.triangles = 0;
 
@@ -1067,14 +1102,6 @@ impl Renderer {
         // clock is wrapped in f64 so hours of play cannot quantise it away.
         advance_water_clock(&mut self.elapsed, crate::FIXED_DT as f64);
         self.water.animate(self.elapsed as f32);
-    }
-
-    /// Builds the 3Ã—3 rotation+scale part used for shadows under a footprint.
-    pub fn ground_shadow_matrix(pos: Vec3, yaw: f32, scale: Vec3) -> Mat4 {
-        Mat4::IDENTITY
-            .translate(Vec3::new(pos.x, 0.03, pos.z))
-            .rotate(ow_math::Quat::from_axis_angle(Vec3::UP, yaw))
-            .scale(scale)
     }
 
     /// Full frame submission.
@@ -1112,16 +1139,22 @@ impl Renderer {
         );
         let view = Mat4::look_at(camera.pos, camera.look, Vec3::UP);
 
-        // Refit the cascades from this frame's camera once. The GPU deferred
-        // path below consumes them; the forward path ignores them.
-        let shadow_cascades = self.update_shadow_cascades(
-            &view,
-            camera.fov_deg,
-            self.aspect(),
-            CAMERA_NEAR,
-            CAMERA_FAR,
-            -p.sun_dir,
-        );
+        // Refit the cascades from this frame's camera once, and only when the
+        // GPU deferred path below is actually going to consume them: the
+        // forward path renders with the legacy single shadow map and would
+        // otherwise refit four cascades per frame that nothing reads.
+        let shadow_cascades = if self.use_gpu_deferred {
+            self.update_shadow_cascades(
+                &view,
+                camera.fov_deg,
+                self.aspect(),
+                CAMERA_NEAR,
+                CAMERA_FAR,
+                -p.sun_dir,
+            )
+        } else {
+            Vec::new()
+        };
 
         // Optional GPU deferred path: the same opaque scene through the
         // G-buffer/lighting/post pipeline in `ow-render::gpu_deferred`.
@@ -1485,7 +1518,17 @@ impl Renderer {
     }
 
     /// Soft ground-contact blobs under the actors.
+    ///
+    /// One blended quad per grounded actor, transformed into place by
+    /// [`ground_shadow_matrix`] in [`Renderer::build_ground_shadows`] and baked
+    /// into a single buffer, so the whole crowd costs one draw call.
+    ///
+    /// # Safety
+    /// Requires the GL context documented at the top of the module.
     unsafe fn draw_ground_shadows(&mut self, proj: &Mat4, view: &Mat4) {
+        if self.dyn_shadows.indices.is_empty() {
+            return;
+        }
         self.shadow.bind();
         self.shadow.set_uniform_mat4("u_proj", proj);
         self.shadow.set_uniform_mat4("u_view", view);
@@ -1493,10 +1536,14 @@ impl Renderer {
         gl::glEnable(gl::GL_BLEND);
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
         gl::glDepthMask(0);
-        self.shadow.set_uniform_1i("u_shadow_type", 0);
+        // The blobs are character footprints: the shader's `1` mode draws the
+        // dual foot ellipses plus the torso core AO, and its `0` mode the
+        // vehicle chassis/tire pattern. Vehicles are not submitted yet.
+        self.shadow.set_uniform_1i("u_shadow_type", 1);
         self.shadow.set_uniform_mat4("u_model", &Mat4::IDENTITY);
-        draw_mesh(&self.shadow_verts, &self.shadow_indices);
+        draw_mesh(&self.dyn_shadows.verts, &self.dyn_shadows.indices);
         self.draw_calls += 1;
+        self.triangles += self.dyn_shadows.indices.len() as u32 / 3;
         gl::glDepthMask(1);
         gl::glDisable(gl::GL_BLEND);
     }
@@ -1528,44 +1575,31 @@ impl Renderer {
 
     /// Draws camera-facing snow flakes as soft quads in the blended pass.
     pub fn build_snow(&mut self, flakes: &[[f32; 7]], cam_right: Vec3, cam_up: Vec3) {
-        for f in flakes {
-            let [x, y, z, size, r, g, b] = *f;
-            let c = Vec3::new(x, y, z);
-            let a = f[6];
-            let color = Vec4::new(r, g, b, a);
-            let h = cam_right * size;
-            let v = cam_up * size;
-            let base = self.dyn_particles.verts.len() as u32;
-            self.dyn_particles
-                .verts
-                .push(Vertex::new(c - h - v).with_normal(cam_up).with_color(color));
-            self.dyn_particles
-                .verts
-                .push(Vertex::new(c + h - v).with_normal(cam_up).with_color(color));
-            self.dyn_particles
-                .verts
-                .push(Vertex::new(c + h + v).with_normal(cam_up).with_color(color));
-            self.dyn_particles
-                .verts
-                .push(Vertex::new(c - h + v).with_normal(cam_up).with_color(color));
-            self.dyn_particles
-                .indices
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
+        push_snow_quads(&mut self.dyn_particles, flakes, cam_right, cam_up);
+    }
+
+    /// Fills this frame's ground-contact blobs; returns how many will be drawn.
+    ///
+    /// The frame driver gathers one [`ShadowCaster`] per actor it knows about
+    /// (see `App::collect_shadow_casters`) and this pass decides which of them
+    /// are drawn; an empty result skips the draw entirely, so a level with
+    /// nobody standing on the ground submits no shadow call at all.
+    pub fn build_ground_shadows(&mut self, casters: &[ShadowCaster]) -> usize {
+        push_ground_shadow_quads(&mut self.dyn_shadows, casters)
     }
 
 
     /// Screen-space flash / vignette drawn after the 3D pass.
     pub fn draw_screen_flash(&self, alpha: f32, color: [f32; 4]) {
-        if alpha <= 0.002 {
+        let Some(color) = screen_flash_color(alpha, color) else {
             return;
-        }
+        };
         unsafe {
             gl::glDisable(gl::GL_DEPTH_TEST);
             gl::glEnable(gl::GL_BLEND);
             gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
             begin_2d(self.width as f32, self.height as f32);
-            gl::glColor4f(color[0], color[1], color[2], color[3] * alpha.min(1.0));
+            gl::glColor4f(color[0], color[1], color[2], color[3]);
             gl::glBegin(gl::GL_QUADS);
             gl::glVertex2f(0.0, 0.0);
             gl::glVertex2f(self.width as f32, 0.0);
@@ -1686,6 +1720,63 @@ pub fn bind_texture_unit(unit: u32, id: u32) {
         gl::glActiveTexture(gl::GL_TEXTURE0 + unit);
         gl::glBindTexture(gl::GL_TEXTURE_2D, id);
     }
+}
+
+/// Appends one camera-facing quad per packed flake.
+///
+/// The flake array comes from `fx::Snow::packed` but the basis comes from the
+/// gameplay camera, so both arms are hostile-input boundaries: a poisoned or
+/// degenerate basis is replaced by the world XY plane (see
+/// [`crate::fx::quad_basis`]) and a flake carrying a non-finite position, size
+/// or colour is dropped instead of being written as NaN vertices, which would
+/// poison the whole blended batch rather than one flake.
+///
+/// Split out of [`Renderer::build_snow`] so the policy is testable without a GL
+/// context.
+fn push_snow_quads(buf: &mut MeshBuf, flakes: &[[f32; 7]], cam_right: Vec3, cam_up: Vec3) {
+    let (cam_right, cam_up) = crate::fx::quad_basis(cam_right, cam_up);
+    for f in flakes {
+        if !f.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let [x, y, z, size, r, g, b] = *f;
+        let c = Vec3::new(x, y, z);
+        let a = f[6];
+        let color = Vec4::new(r, g, b, a);
+        let h = cam_right * size;
+        let v = cam_up * size;
+        let base = buf.verts.len() as u32;
+        buf.verts
+            .push(Vertex::new(c - h - v).with_normal(cam_up).with_color(color));
+        buf.verts
+            .push(Vertex::new(c + h - v).with_normal(cam_up).with_color(color));
+        buf.verts
+            .push(Vertex::new(c + h + v).with_normal(cam_up).with_color(color));
+        buf.verts
+            .push(Vertex::new(c - h + v).with_normal(cam_up).with_color(color));
+        buf.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Resolves the screen-flash gain, or `None` when nothing should be drawn.
+///
+/// `alpha` is gameplay state (damage/explosion witnesses) and `color` is a
+/// caller-supplied tint, so both are sanitised here: `alpha <= 0.002` never
+/// draws, a non-finite alpha is dropped rather than uploaded into GL state,
+/// and a non-finite tint component becomes black instead of NaN. Note that
+/// `NaN <= 0.002` is false, so the early-out alone would let NaN through.
+fn screen_flash_color(alpha: f32, color: [f32; 4]) -> Option<[f32; 4]> {
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        return None;
+    };
+    if alpha <= 0.002 {
+        return None;
+    }
+    let clean = color.map(|v| if v.is_finite() { v } else { 0.0 });
+    Some([clean[0], clean[1], clean[2], clean[3] * alpha])
 }
 
 /// Draws a static batch and folds it into the frame statistics.
@@ -2039,15 +2130,85 @@ fn build_sky_dome(rings: usize, sectors: usize, radius: f32, y_offset: f32) -> (
     (verts, indices)
 }
 
-fn build_ground_shadow(hw: f32, hl: f32) -> (Vec<Vertex>, Vec<u32>) {
-    let y = 0.02f32;
-    let verts = vec![
-        Vertex::new(Vec3::new(-hw, y, -hl)).with_normal(Vec3::UP).with_uv(Vec2::new(0.0, 0.0)),
-        Vertex::new(Vec3::new(hw, y, -hl)).with_normal(Vec3::UP).with_uv(Vec2::new(1.0, 0.0)),
-        Vertex::new(Vec3::new(hw, y, hl)).with_normal(Vec3::UP).with_uv(Vec2::new(1.0, 1.0)),
-        Vertex::new(Vec3::new(-hw, y, hl)).with_normal(Vec3::UP).with_uv(Vec2::new(0.0, 1.0)),
+/// One actor's candidate ground-contact blob, gathered by the frame driver.
+///
+/// The frame driver owns the actor list, so it also owns the decision of who is
+/// on the ground; this record carries that decision into the pass instead of
+/// letting the pass reach back into the simulation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowCaster {
+    /// Foot position. `y` is the surface the actor stands on, not the ground
+    /// plane: a ped on the bank casts its blob on the bank.
+    pub pos: Vec3,
+    /// Facing, used to align the blob's long axis with the body.
+    pub yaw: f32,
+    /// Half-extents of the quad before yaw/translation.
+    pub scale: Vec3,
+    /// Set by [`actor_is_grounded`]. A jumping actor casts nothing.
+    pub grounded: bool,
+}
+
+/// Whether an actor standing at `feet` with velocity `vel` rests on the ground.
+///
+/// A non-finite position is treated as airborne so a poisoned actor cannot
+/// place a blob at infinity; the vertical-speed threshold is the pass's own
+/// policy (see [`GROUNDED_MAX_VERTICAL_SPEED`]).
+pub fn actor_is_grounded(feet: Vec3, vel: Vec3) -> bool {
+    vec3_is_finite(feet) && vel.y.abs() <= GROUNDED_MAX_VERTICAL_SPEED
+}
+
+/// Places a contact blob: translate to `pos`, yaw about +Y, then scale.
+///
+/// The `y` translation adds [`GROUND_SHADOW_LIFT`] so the quad does not
+/// z-fight the surface it lies on; `pos.y` is the actor's own foot height, so a
+/// blob on the bank sits on the bank rather than on the road's plane.
+pub fn ground_shadow_matrix(pos: Vec3, yaw: f32, scale: Vec3) -> Mat4 {
+    crate::geom::trs(
+        Vec3::new(pos.x, pos.y + GROUND_SHADOW_LIFT, pos.z),
+        yaw,
+        scale,
+    )
+}
+
+/// Appends one quad per grounded, finite caster; returns how many were written.
+///
+/// Split out of [`Renderer::build_ground_shadows`] so the submission policy is
+/// testable without a GL context: a caster that is airborne, carries a
+/// non-finite position/yaw/scale or a degenerate footprint is skipped instead
+/// of being baked into the buffer as NaN or a zero-area quad.
+fn push_ground_shadow_quads(buf: &mut MeshBuf, casters: &[ShadowCaster]) -> usize {
+    let local = [
+        Vec3::new(-1.0, 0.0, -1.0),
+        Vec3::new(1.0, 0.0, -1.0),
+        Vec3::new(1.0, 0.0, 1.0),
+        Vec3::new(-1.0, 0.0, 1.0),
     ];
-    (verts, vec![0, 1, 2, 0, 2, 3])
+    let mut written = 0;
+    for caster in casters {
+        if !caster.grounded || !vec3_is_finite(caster.pos) || !caster.yaw.is_finite() {
+            continue;
+        }
+        let scale = caster.scale;
+        // A non-positive extent would flip the winding (the pass leaves face
+        // culling on) or collapse the quad; both are worse than no blob.
+        if !vec3_is_finite(scale) || scale.x <= 0.0 || scale.z <= 0.0 {
+            continue;
+        }
+        let matrix = ground_shadow_matrix(caster.pos, caster.yaw, scale);
+        let corner = |v: Vec3| matrix.transform_point(v);
+        buf.quad_uv(
+            corner(local[0]),
+            corner(local[1]),
+            corner(local[2]),
+            corner(local[3]),
+            Vec3::UP,
+            Vec2::ZERO,
+            Vec2::ONE,
+            Vec4::ONE,
+        );
+        written += 1;
+    }
+    written
 }
 
 #[cfg(test)]
@@ -2494,6 +2655,239 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no obstacle shore inside the water bounds");
+    }
+
+    /// Snow geometry sits on two hostile-input boundaries at once: the packed
+    /// flake floats and the camera basis. Neither may reach the blended batch as
+    /// NaN, and a usable basis must keep producing exactly the old quad.
+    #[test]
+    fn snow_quads_drop_hostile_flakes_and_keep_a_finite_basis() {
+        let flakes = [
+            [1.0, 2.0, 3.0, 0.5, 1.0, 1.0, 1.0],
+            [f32::NAN, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, f32::INFINITY, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.5, 1.0, f32::NAN, 1.0],
+        ];
+
+        // Poisoned basis: the XY fallback is used and only the valid flake is
+        // emitted.
+        let mut buf = MeshBuf::new();
+        push_snow_quads(
+            &mut buf,
+            &flakes,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+        );
+        assert_eq!(buf.verts.len(), 4, "only the finite flake is emitted");
+        assert_eq!(buf.indices.len(), 6);
+        for v in &buf.verts {
+            assert!(
+                v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite(),
+                "non-finite snow corner: {:?}",
+                v.position
+            );
+            assert!((v.position.z - 3.0).abs() < 1.0e-6, "XY plane keeps depth");
+            assert!((v.position.x - 1.0).abs() <= 0.5 + 1.0e-6);
+            assert!((v.position.y - 2.0).abs() <= 0.5 + 1.0e-6);
+        }
+
+        // A degenerate (zero-length) basis takes the same fallback.
+        let mut degenerate = MeshBuf::new();
+        push_snow_quads(&mut degenerate, &flakes[..1], Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(degenerate.verts.len(), 4);
+        assert_eq!(
+            degenerate.verts[0].position, buf.verts[0].position,
+            "zero basis must match the XY fallback"
+        );
+
+        // A usable basis drives the quad axes exactly as given.
+        let mut sideways = MeshBuf::new();
+        push_snow_quads(&mut sideways, &flakes[..1], Vec3::new(0.0, 0.0, 1.0), Vec3::UP);
+        let spans = |axis: fn(&ow_render::mesh::Vertex) -> f32| {
+            let values: Vec<f32> = sideways.verts.iter().map(axis).collect();
+            values.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+                - values.iter().cloned().fold(f32::INFINITY, f32::min)
+        };
+        assert!((spans(|v| v.position.x) - 0.0).abs() < 1.0e-6);
+        assert!((spans(|v| v.position.z) - 1.0).abs() < 1.0e-6);
+        assert!((spans(|v| v.position.y) - 1.0).abs() < 1.0e-6);
+    }
+
+    /// The shadow pass draws one blob per grounded actor, under that actor's own
+    /// XZ and at that actor's own surface height, which is exactly what its doc
+    /// comment claims. An airborne actor casts nothing, and a frame with nobody
+    /// on the ground submits no shadow draw at all.
+    #[test]
+    fn ground_shadow_submission_is_one_blob_per_grounded_actor() {
+        let casters = [
+            ShadowCaster {
+                pos: Vec3::new(10.0, 0.0, -4.0),
+                yaw: 0.0,
+                scale: CHARACTER_SHADOW_SCALE,
+                grounded: true,
+            },
+            // On the bank: the blob must sit on the bank, not on the road plane.
+            ShadowCaster {
+                pos: Vec3::new(-3.0, 1.75, 8.0),
+                yaw: 1.2,
+                scale: CHARACTER_SHADOW_SCALE,
+                grounded: true,
+            },
+            // Airborne over the bank: jumped clear of the surface.
+            ShadowCaster {
+                pos: Vec3::new(20.0, 3.0, 2.0),
+                yaw: 0.0,
+                scale: CHARACTER_SHADOW_SCALE,
+                grounded: false,
+            },
+        ];
+
+        let mut buf = MeshBuf::new();
+        assert_eq!(push_ground_shadow_quads(&mut buf, &casters), 2);
+        assert_eq!(buf.verts.len(), 8, "two blobs, four corners each");
+        assert_eq!(buf.indices.len(), 12);
+        for v in &buf.verts {
+            assert!(
+                v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite(),
+                "non-finite shadow corner: {:?}",
+                v.position
+            );
+        }
+
+        // Blob N is quad N, centred on caster N.
+        let grounded = [&casters[0], &casters[1]];
+        for (blob, caster) in buf.verts.chunks(4).zip(grounded) {
+            let centre = blob
+                .iter()
+                .fold(Vec3::ZERO, |sum, v| sum + v.position)
+                * 0.25;
+            assert!((centre.x - caster.pos.x).abs() < 1.0e-5, "blob XZ follows the actor");
+            assert!((centre.z - caster.pos.z).abs() < 1.0e-5, "blob XZ follows the actor");
+            assert!(
+                (centre.y - (caster.pos.y + GROUND_SHADOW_LIFT)).abs() < 1.0e-5,
+                "blob height follows the surface the actor stands on"
+            );
+        }
+        // The airborne caster contributed nothing.
+        let airborne = &casters[2];
+        assert!(
+            buf.verts
+                .iter()
+                .all(|v| (v.position.x - airborne.pos.x).abs() > 1.0),
+            "an airborne actor must not cast a blob"
+        );
+
+        // Nobody grounded: nothing to draw, so the pass skips its call entirely.
+        let mut empty = MeshBuf::new();
+        assert_eq!(push_ground_shadow_quads(&mut empty, &casters[2..]), 0);
+        assert!(empty.indices.is_empty());
+
+        // Hostile or degenerate footprints are dropped rather than baked in.
+        let mut hostile = MeshBuf::new();
+        assert_eq!(
+            push_ground_shadow_quads(
+                &mut hostile,
+                &[
+                    ShadowCaster {
+                        pos: Vec3::new(f32::NAN, 0.0, 0.0),
+                        ..casters[0]
+                    },
+                    ShadowCaster {
+                        scale: Vec3::new(0.0, 1.0, 1.0),
+                        ..casters[0]
+                    },
+                    ShadowCaster {
+                        scale: Vec3::new(1.0, 1.0, -1.0),
+                        ..casters[0]
+                    },
+                    ShadowCaster {
+                        yaw: f32::INFINITY,
+                        ..casters[0]
+                    },
+                ],
+            ),
+            0
+        );
+        assert!(hostile.verts.is_empty());
+    }
+
+    /// The footprint reaches the vertices: a long, thin blob turns with its
+    /// actor instead of staying axis-aligned.
+    #[test]
+    fn ground_shadow_blob_follows_its_actor_yaw() {
+        let caster = ShadowCaster {
+            pos: Vec3::new(4.0, 0.0, -6.0),
+            yaw: 0.0,
+            scale: Vec3::new(0.5, 1.0, 1.5),
+            grounded: true,
+        };
+        let spans = |buf: &MeshBuf| {
+            let xs: Vec<f32> = buf.verts.iter().map(|v| v.position.x).collect();
+            let zs: Vec<f32> = buf.verts.iter().map(|v| v.position.z).collect();
+            let span = |values: &[f32]| {
+                values.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+                    - values.iter().cloned().fold(f32::INFINITY, f32::min)
+            };
+            (span(&xs), span(&zs))
+        };
+
+        let mut forward = MeshBuf::new();
+        push_ground_shadow_quads(&mut forward, &[caster]);
+        let (x_span, z_span) = spans(&forward);
+        assert!((x_span - 1.0).abs() < 1.0e-5, "x half-extent 0.5");
+        assert!((z_span - 3.0).abs() < 1.0e-5, "z half-extent 1.5");
+
+        let mut turned = MeshBuf::new();
+        push_ground_shadow_quads(
+            &mut turned,
+            &[ShadowCaster {
+                yaw: std::f32::consts::FRAC_PI_2,
+                ..caster
+            }],
+        );
+        let (x_span, z_span) = spans(&turned);
+        assert!(
+            (x_span - 3.0).abs() < 1.0e-5 && (z_span - 1.0).abs() < 1.0e-5,
+            "a quarter turn swaps the footprint axes: {x_span} x {z_span}"
+        );
+    }
+
+    /// The arbitration the frame driver applies to each actor: a walking bob is
+    /// on the ground, a fall is not, and a poisoned position never is.
+    #[test]
+    fn actor_grounding_policy_separates_walking_from_falling() {
+        assert!(actor_is_grounded(Vec3::new(1.0, 0.0, 2.0), Vec3::ZERO));
+        assert!(actor_is_grounded(
+            Vec3::new(1.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.3, 0.0)
+        ));
+        assert!(!actor_is_grounded(
+            Vec3::new(1.0, 3.0, 2.0),
+            Vec3::new(0.0, -5.0, 0.0)
+        ));
+        assert!(!actor_is_grounded(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::ZERO
+        ));
+        assert!(!actor_is_grounded(
+            Vec3::new(1.0, f32::INFINITY, 0.0),
+            Vec3::ZERO
+        ));
+    }
+
+    /// `NaN <= 0.002` is false, so the early-out alone would upload NaN into GL
+    /// state; the tint is sanitised with the same policy.
+    #[test]
+    fn screen_flash_drops_non_finite_gain_and_tint() {
+        assert_eq!(screen_flash_color(f32::NAN, [1.0; 4]), None);
+        assert_eq!(screen_flash_color(f32::INFINITY, [1.0; 4]), None);
+        assert_eq!(screen_flash_color(0.001, [1.0; 4]), None);
+        assert_eq!(screen_flash_color(-1.0, [1.0; 4]), None);
+        assert_eq!(screen_flash_color(3.0, [1.0; 4]), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(
+            screen_flash_color(0.5, [1.0, 0.5, f32::NAN, 0.8]),
+            Some([1.0, 0.5, 0.0, 0.4])
+        );
     }
 
     #[test]

@@ -905,14 +905,11 @@ impl CameraRig {
             None => desired,
         };
 
-        // Smooth toward the clipped position, but snap inward to avoid clipping.
+        // Pull in at once when the clamp moved the eye nearer the pivot, ease
+        // back out otherwise: a wall between pivot and eye must not be
+        // rendered through while the eye catches up.
         let toward = clipped - self.pos;
-        let follow = if toward.length() > 0.05 {
-            1.0 - (-18.0 * dt).exp()
-        } else {
-            0.0
-        };
-        self.pos += toward * follow.clamp(0.0, 1.0);
+        self.pos += toward * follow_step_blend(toward, self.pivot, self.pos, dt, 18.0);
         if vec_finite(feet) && self.pos.y < feet.y + 0.35 {
             self.pos.y = feet.y + 0.35;
         }
@@ -962,7 +959,10 @@ impl CameraRig {
             Some(RayHit { t, .. }) => self.pivot + dir * (t - 0.4).max(1.0),
             None => desired,
         };
-        self.pos = self.pos + (clipped - self.pos) * (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
+        // Same rule as the walking camera: a clamp that pulls the chase eye in
+        // applies at once, extending back out eases.
+        let toward = clipped - self.pos;
+        self.pos += toward * follow_step_blend(toward, self.pivot, self.pos, dt, 12.0);
 
         let look = self.pivot + Vec3::new(sy, -0.10, cy) * 14.0;
         self.look = look;
@@ -1202,6 +1202,28 @@ fn vec_finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
+/// Blend factor for stepping the eye toward its clamped target.
+///
+/// A target *nearer the pivot* than the current eye means the obstacle clamp
+/// just pulled the camera forward, and that step is applied in full on this
+/// frame: easing into it would keep the drawn eye behind the wall it was just
+/// pulled out of (a fast transition, such as a checkpoint respawn or a run
+/// around a corner, would show several frames from inside the geometry).
+/// Extending back out once the way is clear still eases over `rate`, so
+/// leaving cover does not snap.
+fn follow_step_blend(toward: Vec3, pivot: Vec3, pos: Vec3, dt: f32, rate: f32) -> f32 {
+    let len = toward.length();
+    if !len.is_finite() || len <= 0.05 {
+        return 0.0;
+    }
+    let inward = toward.dot(&(pivot - pos));
+    if inward.is_finite() && inward > 0.0 {
+        return 1.0;
+    }
+    let rate = if rate.is_finite() { rate.max(0.0) } else { 0.0 };
+    (1.0 - (-rate * sanitize_dt(dt)).exp()).clamp(0.0, 1.0)
+}
+
 /// Keeps a view direction usable by the renderer: finite, non-zero and at
 /// least ~5° away from straight up/down so `Mat4::look_at` cannot collapse.
 fn safe_view_dir(dir: Vec3, fallback: Vec3) -> Vec3 {
@@ -1285,7 +1307,7 @@ fn hash_unit(n: i32, seed: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level::CameraKey;
+    use crate::level::{BoxCollider, CameraKey};
 
     fn path(keys: Vec<(f32, Vec3, Vec3, f32)>) -> CameraPath {
         CameraPath {
@@ -2112,5 +2134,77 @@ mod tests {
         c.look = Vec3::splat(f32::MAX);
         c.shake_offset.translation = Vec3::splat(f32::MAX);
         assert_finite(&c.view());
+    }
+
+    // -- Obstacle clamp ----------------------------------------------------
+
+    /// A wall across the corridor at `z = -2`, as a chunk of level.
+    fn walled_level() -> Level {
+        let mut level = Level::procedural();
+        level.colliders.clear();
+        level.colliders.push(BoxCollider::solid(
+            Vec3::new(0.0, 2.0, -2.0),
+            Vec3::new(6.0, 2.0, 0.2),
+        ));
+        level
+    }
+
+    #[test]
+    fn a_wall_clamp_pulls_the_eye_in_before_that_frame_is_drawn() {
+        let mut level = walled_level();
+        let mut c = CameraRig::new();
+        c.yaw = 0.0;
+        c.pitch = -0.12;
+        // A checkpoint restart put the eye eight metres back, on the far side
+        // of the wall the subject just spawned behind.
+        c.pivot = Vec3::new(0.0, 1.42, 0.0);
+        c.pos = Vec3::new(0.0, 2.6, -8.0);
+        c.update_follow(1.0 / 60.0, &level, Vec3::ZERO, 0.0, 0.0);
+        // The clamp answers "in front of the wall"; easing into it would keep
+        // rendering from inside the building for several frames.
+        assert!(
+            c.pos.z > -1.8,
+            "the eye is still behind the wall after one frame: z = {}",
+            c.pos.z
+        );
+
+        // With the wall gone the eye extends back out over several frames
+        // instead of teleporting away from the subject.
+        level.colliders.clear();
+        let before = c.pos.z;
+        c.update_follow(1.0 / 60.0, &level, Vec3::ZERO, 0.0, 0.0);
+        assert!(
+            c.pos.z < before && c.pos.z > before - 2.0,
+            "extending back out must ease, not snap: {before} -> {}",
+            c.pos.z
+        );
+    }
+
+    #[test]
+    fn the_follow_blend_snaps_inward_and_eases_outward() {
+        let pivot = Vec3::new(0.0, 1.42, 0.0);
+        let eye = Vec3::new(0.0, 2.6, -8.0);
+        let clipped = Vec3::new(0.0, 1.85, -1.5);
+        // Inward: the wall clamp must apply in full this frame.
+        let inward = clipped - eye;
+        assert_eq!(follow_step_blend(inward, pivot, eye, 1.0 / 60.0, 18.0), 1.0);
+        // Outward: the same distance in the other direction eases.
+        let outward = -inward;
+        let eased = follow_step_blend(outward, pivot, clipped, 1.0 / 60.0, 18.0);
+        assert!(eased > 0.0 && eased < 0.5, "outward must ease: {eased}");
+        // A settled eye neither jitters nor drifts.
+        let settled = Vec3::new(0.0, 0.0, 0.02);
+        assert_eq!(follow_step_blend(settled, pivot, clipped, 1.0 / 60.0, 18.0), 0.0);
+        // Hostile numbers must not produce a NaN blend.
+        for bad in [f32::NAN, f32::INFINITY] {
+            let blend = follow_step_blend(
+                Vec3::new(bad, 0.0, -3.0),
+                Vec3::new(bad, 1.42, 0.0),
+                eye,
+                bad,
+                18.0,
+            );
+            assert!(blend.is_finite() && (0.0..=1.0).contains(&blend), "{bad} -> {blend}");
+        }
     }
 }

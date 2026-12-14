@@ -115,6 +115,18 @@ pub mod sys {
 // 2. rage::scr - GTA 5 Script VM & Canonical Native Hash Registry
 // ============================================================================
 
+/// True when every component of `value` is finite.
+///
+/// Script natives copy raw 64-bit slots, so a script can hand a native any
+/// float bit pattern, including `NaN` and `±inf`; a `RAGE` bound can likewise
+/// be built from non-finite extents. Everything that either writes such a value
+/// into world state or tests rays against it gates on this first, because a
+/// poisoned `Vec3` is inherited by every consumer downstream (physics,
+/// streaming, rendering) and cannot be repaired once stored.
+fn finite_vec3(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
 pub mod scr {
     use super::*;
     use std::collections::HashMap;
@@ -368,7 +380,17 @@ pub mod scr {
                 let x: f32 = ctx.get_arg(1);
                 let y: f32 = ctx.get_arg(2);
                 let z: f32 = ctx.get_arg(3);
-                world.entity_positions.insert(ent, Vec3::new(x, y, z));
+                let target = Vec3::new(x, y, z);
+                // A rejected write is a silent no-op: the entity keeps its
+                // previous position instead of being moved to a poisoned one.
+                // A world position has no meaningful bounded range, so there is
+                // nothing to clamp to; this matches the fail-closed rule the
+                // `ph` raycast uses for a non-finite origin rather than the
+                // 0..=5 clamp of `SET_PLAYER_WANTED_LEVEL`, which only applies
+                // because that value has a documented range.
+                if finite_vec3(target) {
+                    world.entity_positions.insert(ent, target);
+                }
             });
 
             // GET_ENTITY_HEADING
@@ -382,7 +404,11 @@ pub mod scr {
             self.register(hashes::SET_ENTITY_HEADING, |ctx, world| {
                 let ent: u32 = ctx.get_arg(0);
                 let h: f32 = ctx.get_arg(1);
-                world.entity_headings.insert(ent, h);
+                // Same rule as SET_ENTITY_COORDS: a non-finite heading is
+                // refused so the stored heading stays finite.
+                if h.is_finite() {
+                    world.entity_headings.insert(ent, h);
+                }
             });
 
             // GET_ENTITY_HEALTH
@@ -396,7 +422,14 @@ pub mod scr {
             self.register(hashes::SET_ENTITY_HEALTH, |ctx, world| {
                 let ent: u32 = ctx.get_arg(0);
                 let hp: i32 = ctx.get_arg(1);
-                world.entity_healths.insert(ent, hp as f32);
+                // `i32` cannot carry NaN, but a negative health has no meaning
+                // in this dispatcher, so it is refused rather than clamped:
+                // clamping to zero would silently kill the entity, and there is
+                // no defined maximum to clamp a large positive value against, so
+                // that value lands as given.
+                if hp >= 0 {
+                    world.entity_healths.insert(ent, hp as f32);
+                }
             });
 
             // DOES_ENTITY_EXIST
@@ -408,13 +441,22 @@ pub mod scr {
 
             // CREATE_VEHICLE
             self.register(hashes::CREATE_VEHICLE, |ctx, world| {
-                let id = world.next_entity_id;
-                world.next_entity_id += 1;
                 let x: f32 = ctx.get_arg(1);
                 let y: f32 = ctx.get_arg(2);
                 let z: f32 = ctx.get_arg(3);
                 let heading: f32 = ctx.get_arg(4);
-                world.entity_positions.insert(id, Vec3::new(x, y, z));
+                let origin = Vec3::new(x, y, z);
+                if !finite_vec3(origin) || !heading.is_finite() {
+                    // Refuse to create a poisoned entity: answer with the
+                    // invalid handle 0 (`DOES_ENTITY_EXIST(0)` is false) and do
+                    // not consume an entity id, exactly as a failed RAGE create
+                    // returns an invalid handle.
+                    ctx.set_return(0u32);
+                    return;
+                }
+                let id = world.next_entity_id;
+                world.next_entity_id += 1;
+                world.entity_positions.insert(id, origin);
                 world.entity_headings.insert(id, heading);
                 world.entity_velocities.insert(id, Vec3::ZERO);
                 world.entity_healths.insert(id, 1000.0);
@@ -565,13 +607,17 @@ pub mod ph {
         ///
         /// `dir` need not be unit length: it is normalized here (both the
         /// sphere and slab tests assume a unit direction). A zero, non-finite
-        /// or NaN direction, a non-finite origin, or a NaN `max_dist` is
-        /// reported as a miss.
+        /// or NaN direction, a non-finite origin, a non-finite bound (centre,
+        /// extents or radius) or a NaN `max_dist` is reported as a miss: the
+        /// slab test would otherwise drop a poisoned axis and report hits on
+        /// geometry the ray never comes near.
         pub fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
-            if !origin.x.is_finite()
-                || !origin.y.is_finite()
-                || !origin.z.is_finite()
+            let origin_finite = origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite();
+            if !origin_finite
                 || max_dist.is_nan()
+                || !finite_vec3(self.center)
+                || !finite_vec3(self.extents)
+                || !self.radius.is_finite()
             {
                 return None;
             }
@@ -912,7 +958,16 @@ pub mod ai {
             }
         }
 
+        /// Advances the agent by one step towards `target_pos`.
+        ///
+        /// A non-finite `target_pos` or `dt` makes the whole step a no-op: the
+        /// guards are on the inputs, so `pos`, `heading` and `velocity` keep
+        /// their previous values instead of being poisoned for the rest of the
+        /// agent's life (`NaN` propagates through every later step).
         pub fn update(&mut self, target_pos: Vec3, dt: f32) {
+            if !finite_vec3(target_pos) || !dt.is_finite() {
+                return;
+            }
             match self.active_task {
                 TaskType::CombatTarget => {
                     // Turn towards target and advance in tactical combat posture
@@ -1029,5 +1084,242 @@ mod tests {
     fn native_get_return_rejects_types_wider_than_a_slot() {
         let ctx = scr::NativeCallContext::new();
         let _ = ctx.get_return::<u128>();
+    }
+
+    /// Every stored world value must be finite: the dispatcher's writes are the
+    /// only way script operands become entity state.
+    fn assert_world_state_is_finite(world: &scr::RageWorldState) {
+        for (id, position) in &world.entity_positions {
+            assert!(
+                position.x.is_finite() && position.y.is_finite() && position.z.is_finite(),
+                "entity {id} has a poisoned position {position:?}"
+            );
+        }
+        for (id, heading) in &world.entity_headings {
+            assert!(heading.is_finite(), "entity {id} has a poisoned heading {heading}");
+        }
+        for (id, velocity) in &world.entity_velocities {
+            assert!(
+                velocity.x.is_finite() && velocity.y.is_finite() && velocity.z.is_finite(),
+                "entity {id} has a poisoned velocity {velocity:?}"
+            );
+        }
+        for (id, health) in &world.entity_healths {
+            assert!(health.is_finite(), "entity {id} has a poisoned health {health}");
+        }
+    }
+
+    /// A script pushes raw 64-bit slots, so any float bit pattern can arrive.
+    /// A rejected write is a silent no-op: the entity keeps its previous value,
+    /// and no non-finite value ever reaches world state.
+    #[test]
+    fn non_finite_script_operands_never_reach_world_state() {
+        let dispatcher = scr::NativeDispatcher::new();
+        let mut world = scr::RageWorldState::new();
+        let player = world.player_entity_id;
+        let poisoned = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+
+        for (slot, bad) in poisoned.into_iter().enumerate() {
+            // SET_ENTITY_COORDS: poison one axis at a time.
+            let mut args = [0.0f32; 3];
+            args[slot] = bad;
+            let mut ctx = scr::NativeCallContext::new();
+            ctx.push_arg(player);
+            ctx.push_arg(args[0]);
+            ctx.push_arg(args[1]);
+            ctx.push_arg(args[2]);
+            assert!(dispatcher.invoke(scr::hashes::SET_ENTITY_COORDS, &mut ctx, &mut world));
+            assert_eq!(
+                world.entity_positions.get(&player).copied(),
+                Some(Vec3::ZERO),
+                "a non-finite coordinate on axis {slot} reached entity_positions"
+            );
+
+            // SET_ENTITY_HEADING: same rule for the scalar heading.
+            let mut ctx = scr::NativeCallContext::new();
+            ctx.push_arg(player);
+            ctx.push_arg(bad);
+            assert!(dispatcher.invoke(scr::hashes::SET_ENTITY_HEADING, &mut ctx, &mut world));
+            assert_eq!(
+                world.entity_headings.get(&player).copied(),
+                Some(0.0),
+                "a non-finite heading reached entity_headings"
+            );
+
+            // CREATE_VEHICLE: refuse to create, answer the invalid handle 0 and
+            // do not consume an entity id.
+            let next_id = world.next_entity_id;
+            let mut ctx = scr::NativeCallContext::new();
+            ctx.push_arg(0x9D2C1F2Au32);
+            ctx.push_arg(args[0]);
+            ctx.push_arg(args[1]);
+            ctx.push_arg(args[2]);
+            ctx.push_arg(bad);
+            assert!(dispatcher.invoke(scr::hashes::CREATE_VEHICLE, &mut ctx, &mut world));
+            assert_eq!(
+                ctx.get_return::<u32>(),
+                0,
+                "CREATE_VEHICLE with a non-finite operand must return the invalid handle 0"
+            );
+            assert_eq!(
+                world.next_entity_id, next_id,
+                "a refused CREATE_VEHICLE consumed an entity id"
+            );
+            assert!(!world.entity_positions.contains_key(&next_id));
+            assert!(!world.entity_headings.contains_key(&next_id));
+            assert!(!world.entity_velocities.contains_key(&next_id));
+            assert!(!world.entity_healths.contains_key(&next_id));
+        }
+
+        assert_world_state_is_finite(&world);
+        // The guard must not behave like a blanket refusal.
+        assert_eq!(world.entity_positions.len(), 1);
+        assert_eq!(world.entity_headings.len(), 1);
+    }
+
+    /// The guard rejects only non-finite operands: finite writes still land.
+    #[test]
+    fn finite_script_operands_reach_world_state() {
+        let dispatcher = scr::NativeDispatcher::new();
+        let mut world = scr::RageWorldState::new();
+        let player = world.player_entity_id;
+
+        let mut ctx = scr::NativeCallContext::new();
+        ctx.push_arg(player);
+        ctx.push_arg(1.5f32);
+        ctx.push_arg(-2.25f32);
+        ctx.push_arg(3.75f32);
+        assert!(dispatcher.invoke(scr::hashes::SET_ENTITY_COORDS, &mut ctx, &mut world));
+        assert_eq!(
+            world.entity_positions.get(&player).copied(),
+            Some(Vec3::new(1.5, -2.25, 3.75))
+        );
+
+        let mut ctx = scr::NativeCallContext::new();
+        ctx.push_arg(player);
+        ctx.push_arg(1.25f32);
+        assert!(dispatcher.invoke(scr::hashes::SET_ENTITY_HEADING, &mut ctx, &mut world));
+        assert_eq!(world.entity_headings.get(&player).copied(), Some(1.25));
+
+        let mut ctx = scr::NativeCallContext::new();
+        ctx.push_arg(0x9D2C1F2Au32);
+        ctx.push_arg(10.0f32);
+        ctx.push_arg(20.0f32);
+        ctx.push_arg(30.0f32);
+        ctx.push_arg(0.5f32);
+        assert!(dispatcher.invoke(scr::hashes::CREATE_VEHICLE, &mut ctx, &mut world));
+        let vehicle = ctx.get_return::<u32>();
+        assert_eq!(vehicle, 100, "the first created entity keeps id 100");
+        assert_eq!(
+            world.entity_positions.get(&vehicle).copied(),
+            Some(Vec3::new(10.0, 20.0, 30.0))
+        );
+        assert_eq!(world.entity_headings.get(&vehicle).copied(), Some(0.5));
+        assert_eq!(world.entity_velocities.get(&vehicle).copied(), Some(Vec3::ZERO));
+        assert_eq!(world.entity_healths.get(&vehicle).copied(), Some(1000.0));
+        assert_world_state_is_finite(&world);
+    }
+
+    /// A negative health has no meaning in this dispatcher, so the write is
+    /// refused and the previous health survives; there is no defined maximum, so
+    /// a large positive value lands as given.
+    #[test]
+    fn negative_health_is_refused_and_large_positive_health_lands() {
+        let dispatcher = scr::NativeDispatcher::new();
+        let mut world = scr::RageWorldState::new();
+        let player = world.player_entity_id;
+        assert_eq!(world.entity_healths.get(&player).copied(), Some(200.0));
+
+        for bad in [-1i32, i32::MIN, -1000] {
+            let mut ctx = scr::NativeCallContext::new();
+            ctx.push_arg(player);
+            ctx.push_arg(bad);
+            assert!(dispatcher.invoke(scr::hashes::SET_ENTITY_HEALTH, &mut ctx, &mut world));
+            assert_eq!(
+                world.entity_healths.get(&player).copied(),
+                Some(200.0),
+                "health {bad} reached entity_healths"
+            );
+        }
+
+        for good in [0i32, 150, i32::MAX] {
+            let mut ctx = scr::NativeCallContext::new();
+            ctx.push_arg(player);
+            ctx.push_arg(good);
+            assert!(dispatcher.invoke(scr::hashes::SET_ENTITY_HEALTH, &mut ctx, &mut world));
+            assert_eq!(
+                world.entity_healths.get(&player).copied(),
+                Some(good as f32),
+                "health {good} must land unchanged"
+            );
+        }
+        assert_world_state_is_finite(&world);
+    }
+
+    /// A non-finite target or `dt` must cost the pedestrian one step and nothing
+    /// more: its state stays finite and unchanged, and the next clean step still
+    /// moves it. Sanitising after the fact would not be enough — a `NaN` written
+    /// into `pos` poisons every later step.
+    #[test]
+    fn pedestrian_ignores_non_finite_inputs_without_poisoning_its_state() {
+        let mut agent = ai::PedestrianAgent::new(7, Vec3::new(1.0, 2.0, 3.0), ai::TaskType::CombatTarget);
+        let clean_target = Vec3::new(9.0, 2.0, 3.0);
+        agent.update(clean_target, 0.1);
+        let pos = agent.pos;
+        let heading = agent.heading;
+        let velocity = agent.velocity;
+        assert!(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite());
+        assert!(heading.is_finite() && velocity.x.is_finite() && velocity.z.is_finite());
+
+        let poisoned_targets = [
+            (Vec3::new(f32::NAN, 0.0, 0.0), 0.1f32),
+            (Vec3::new(0.0, f32::INFINITY, 0.0), 0.1),
+            (Vec3::new(0.0, 0.0, f32::NEG_INFINITY), 0.1),
+            (Vec3::new(9.0, 2.0, 3.0), f32::NAN),
+            (Vec3::new(9.0, 2.0, 3.0), f32::INFINITY),
+        ];
+        for (target, dt) in poisoned_targets {
+            agent.update(target, dt);
+            assert_eq!(agent.pos, pos, "target {target:?} dt {dt} moved the agent");
+            assert_eq!(agent.heading, heading, "target {target:?} dt {dt} changed the heading");
+            assert_eq!(agent.velocity, velocity, "target {target:?} dt {dt} changed the velocity");
+        }
+
+        // The agent is still functional afterwards.
+        agent.update(clean_target, 0.5);
+        assert_ne!(agent.pos, pos, "a clean step after a poisoned one must still move");
+        assert!(agent.pos.x.is_finite() && agent.pos.y.is_finite() && agent.pos.z.is_finite());
+        assert!(agent.heading.is_finite());
+    }
+
+    /// A bound built from a non-finite centre, extent or radius must report a
+    /// miss for every ray, the same fail-closed rule `raycast` applies to a
+    /// non-finite origin.
+    #[test]
+    fn non_finite_bounds_report_no_hit() {
+        let nan = f32::NAN;
+        let bounds = [
+            ph::RageBound::new_box(Vec3::ZERO, Vec3::new(nan, 1.0, 1.0), material()),
+            ph::RageBound::new_box(Vec3::ZERO, Vec3::new(1.0, f32::INFINITY, 1.0), material()),
+            ph::RageBound::new_box(Vec3::ZERO, Vec3::new(1.0, 1.0, f32::NEG_INFINITY), material()),
+            ph::RageBound::new_box(Vec3::new(nan, 0.0, 0.0), Vec3::splat(1.0), material()),
+            ph::RageBound::new_sphere(Vec3::ZERO, nan, material()),
+        ];
+        let rays = [
+            (Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0)),
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(10.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)),
+            // Passes a unit box at the origin 100 units away on x: an unguarded
+            // slab test that drops the poisoned axis calls this a hit.
+            (Vec3::new(100.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0)),
+        ];
+        for (i, bound) in bounds.iter().enumerate() {
+            for (origin, dir) in rays {                assert_eq!(
+                    bound.raycast(origin, dir, 100.0),
+                    None,
+                    "bound {i} built from a non-finite input reported a hit"
+                );
+            }
+        }
     }
 }

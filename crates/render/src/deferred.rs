@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 
@@ -28,7 +28,7 @@ use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use crate::camera::{Camera, CameraType};
 use crate::light::{Light, LightType};
 use crate::material::{Material, MaterialProperty, Texture};
-use crate::mesh::Vertex;
+use crate::mesh::{Mesh, Vertex};
 use crate::pass::PostProcessEffect;
 use crate::renderer::Renderer;
 use crate::shadow_map::{
@@ -622,6 +622,30 @@ pub struct ShadowCascades {
     cascades: Vec<Cascade>,
 }
 
+/// Position in the slice of the cascade [`select_cascade`] picks for
+/// `view_depth`.
+///
+/// The map to sample is the one at this *position*: [`ShadowCascades`] writes
+/// map `i` from cascade `i` (a positional zip, see
+/// [`DeferredFrame::render_cascaded_directional_shadows`]) and the fits stamp
+/// `Cascade::index` from their loop counter, so for every fitted cascade the
+/// two agree. A caller can publish a cascade list through the public
+/// [`ShadowCascades::set_cascades`] whose `index` field disagrees with its
+/// position — the fields are public — and sampling `cascade.index` there would
+/// read another cascade's depth map (CSM-15). Deriving the position from the
+/// slice instead makes the field purely informational on the sampling path.
+pub fn select_cascade_position(cascades: &[Cascade], view_depth: f32) -> Option<usize> {
+    let selected = select_cascade(cascades, view_depth)?;
+    let position = cascades
+        .iter()
+        .position(|cascade| std::ptr::eq(cascade, selected))?;
+    // `select_cascade` returns an element of the slice, so the search above
+    // always succeeds; the position is clamped for the same reason
+    // `ShadowCascades::map` clamps, so a hostile list can never index past the
+    // maps.
+    Some(position.min(cascades.len().saturating_sub(1)))
+}
+
 impl ShadowCascades {
     pub fn new(size: u32, cascade_count: u32) -> Self {
         let count = sanitized_cascade_count(cascade_count) as usize;
@@ -705,9 +729,9 @@ impl ShadowCascades {
     /// [`ShadowMap::directional_factor`], so the pre-cascade output is kept.
     pub fn directional_factor_at_depth(&self, world: Vec3, bias: f32, view_depth: f32) -> f32 {
         let index = if self.cascades.len() > 1 {
-            select_cascade(&self.cascades, view_depth)
-                .map(|cascade| cascade.index as usize)
-                .unwrap_or(0)
+            // Position, not `Cascade::index`: map `i` is the one fitted for the
+            // cascade at position `i` (CSM-15).
+            select_cascade_position(&self.cascades, view_depth).unwrap_or(0)
         } else {
             0
         };
@@ -876,9 +900,9 @@ fn directional_shadow_factor(
     let view_depth = camera
         .map(|camera| -(camera.view_matrix * Vec4::new(world.x, world.y, world.z, 1.0)).z)
         .unwrap_or(0.0);
-    let index = select_cascade(shadow.cascades(), view_depth)
-        .map(|cascade| cascade.index as usize)
-        .unwrap_or(0);
+    // Position, not `Cascade::index`: the map at position `i` is the one
+    // rasterised from the cascade at position `i` (CSM-15).
+    let index = select_cascade_position(shadow.cascades(), view_depth).unwrap_or(0);
     let Some(cascade) = shadow
         .cascades()
         .get(index.min(shadow.cascades().len() - 1))
@@ -891,6 +915,63 @@ fn directional_shadow_factor(
         world + normal * offset,
         cascade_bias,
     )
+}
+
+/// World-space axis-aligned bounds of one submitted caster, or `None` when it
+/// has no vertices to bound.
+fn caster_world_bounds(mesh: &Mesh, transform: &Mat4) -> Option<(Vec3, Vec3)> {
+    let mut vertices = mesh.vertex_buffer.vertices.iter();
+    let first = transform.transform_point(vertices.next()?.position);
+    let mut min = first;
+    let mut max = first;
+    for vertex in vertices {
+        let world = transform.transform_point(vertex.position);
+        min = Vec3::new(min.x.min(world.x), min.y.min(world.y), min.z.min(world.z));
+        max = Vec3::new(max.x.max(world.x), max.y.max(world.y), max.z.max(world.z));
+    }
+    (min.x.is_finite()
+        && min.y.is_finite()
+        && min.z.is_finite()
+        && max.x.is_finite()
+        && max.y.is_finite()
+        && max.z.is_finite())
+    .then_some((min, max))
+}
+
+/// True when `bounds` cannot rasterise into the volume `view_projection`
+/// samples: all eight corners land beyond one of the six clip-space planes.
+///
+/// The test is the standard conservative AABB-vs-frustum rejection. It is
+/// exact for the orthographic cascade matrices, where the normalized x/y/z
+/// limits are affine in world position, so a box whose projected extent misses
+/// `[-1, 1]` on any axis cannot contribute a texel. A corner behind the eye
+/// (`w <= 0`, only reachable with a perspective matrix) disables culling for
+/// that caster instead of risking a false reject.
+fn bounds_miss_clip_volume(bounds: (Vec3, Vec3), view_projection: &Mat4) -> bool {
+    let (min, max) = bounds;
+    let mut low = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut high = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for corner in 0..8 {
+        let point = Vec3::new(
+            if corner & 1 == 0 { min.x } else { max.x },
+            if corner & 2 == 0 { min.y } else { max.y },
+            if corner & 4 == 0 { min.z } else { max.z },
+        );
+        let clip = *view_projection * Vec4::new(point.x, point.y, point.z, 1.0);
+        if clip.w <= 1.0e-6
+            || !clip.w.is_finite()
+            || !clip.x.is_finite()
+            || !clip.y.is_finite()
+            || !clip.z.is_finite()
+        {
+            return false;
+        }
+        let inverse = 1.0 / clip.w;
+        let ndc = Vec3::new(clip.x * inverse, clip.y * inverse, clip.z * inverse);
+        low = Vec3::new(low.x.min(ndc.x), low.y.min(ndc.y), low.z.min(ndc.z));
+        high = Vec3::new(high.x.max(ndc.x), high.y.max(ndc.y), high.z.max(ndc.z));
+    }
+    high.x < -1.0 || low.x > 1.0 || high.y < -1.0 || low.y > 1.0 || high.z < -1.0 || low.z > 1.0
 }
 
 /// All deferred targets for one renderer, shared by the four passes.
@@ -917,6 +998,11 @@ pub struct DeferredFrame {
     /// texture id (detail, wrinkle and surface maps).
     pub textures: RwLock<HashMap<u32, Texture>>,
     next_texture_id: AtomicU32,
+    /// Casters examined by per-cascade bounds culling on the last cascaded
+    /// shadow render (diagnostics, see [`DeferredFrame::cascade_cull_stats`]).
+    cascade_casters_tested: AtomicUsize,
+    /// Casters that per-cascade bounds culling rejected (CSM-16).
+    cascade_casters_culled: AtomicUsize,
 }
 
 impl std::fmt::Debug for DeferredFrame {
@@ -950,6 +1036,8 @@ impl DeferredFrame {
             cascade_scene_bounds: RwLock::new(None),
             textures: RwLock::new(HashMap::new()),
             next_texture_id: AtomicU32::new(0),
+            cascade_casters_tested: AtomicUsize::new(0),
+            cascade_casters_culled: AtomicUsize::new(0),
         }
     }
 
@@ -1321,21 +1409,65 @@ impl DeferredFrame {
     ///
     /// Each map gets its cascade's view-projection, so receivers selected by
     /// [`select_cascade`] sample a depth map fitted exactly to their slice.
+    /// A caster whose world bounds miss a cascade's light volume is skipped for
+    /// that cascade only (CSM-16): four cascades therefore cost four raster
+    /// passes over the casters that can actually reach them, not four full
+    /// scene replays.
     fn render_cascaded_directional_shadows(
         &self,
         renderer: &Renderer,
         requested_size: u32,
         cascades: &[Cascade],
     ) {
+        self.render_cascaded_directional_shadows_with(renderer, requested_size, cascades, true);
+    }
+
+    /// [`DeferredFrame::render_cascaded_directional_shadows`] with per-cascade
+    /// bounds culling optionally disabled.
+    ///
+    /// Culling only ever skips a caster whose world AABB misses the cascade's
+    /// light-space volume entirely, so the produced maps must be identical
+    /// either way; the test below renders both and compares every depth texel
+    /// (CSM-16).
+    fn render_cascaded_directional_shadows_with(
+        &self,
+        renderer: &Renderer,
+        requested_size: u32,
+        cascades: &[Cascade],
+        cull: bool,
+    ) {
         let mut shadow = self.shadow.write();
         shadow.resize(requested_size, cascades.len() as u32);
-        for (map, cascade) in shadow.maps_mut().iter_mut().zip(cascades) {
+        self.cascade_casters_tested.store(0, Ordering::Relaxed);
+        self.cascade_casters_culled.store(0, Ordering::Relaxed);
+        for (position, (map, cascade)) in shadow.maps_mut().iter_mut().zip(cascades).enumerate() {
+            // Map `position` is the one fitted for the cascade at `position`;
+            // the sampling path relies on that and the fits stamp the same
+            // value into `Cascade::index` (CSM-15).
+            debug_assert_eq!(
+                cascade.index as usize, position,
+                "cascade at position {position} carries index {}: the shadow maps are written \
+                 positionally",
+                cascade.index
+            );
             map.light_view_proj = cascade.view_projection;
             map.texel_world = cascade.texel_world;
             // Orthographic: keep straddling triangles and clip per pixel.
-            self.rasterize_shadow(renderer, map, false);
+            self.rasterize_shadow_inner(renderer, map, false, cull);
         }
         shadow.set_cascades(cascades.to_vec());
+    }
+
+    /// Casters examined and rejected by per-cascade bounds culling, over the
+    /// last cascaded shadow render (`(tested, rejected)`).
+    ///
+    /// Purely diagnostic: it exists so a test can prove the culling actually
+    /// rejects casters instead of silently never firing (CSM-16).
+    pub fn cascade_cull_stats(&self) -> (usize, usize) {
+        (
+            self.cascade_casters_tested.load(Ordering::Relaxed),
+            self.cascade_casters_culled.load(Ordering::Relaxed),
+        )
     }
 
     /// Rasterises every submitted triangle into one shadow map.
@@ -1348,9 +1480,38 @@ impl DeferredFrame {
     /// whole triangle. Dropping would leak light from any large caster whose
     /// vertices straddle a cascade's tight depth range.
     fn rasterize_shadow(&self, renderer: &Renderer, shadow: &mut ShadowMap, clip_depth: bool) {
+        self.rasterize_shadow_inner(renderer, shadow, clip_depth, false);
+    }
+
+    /// [`DeferredFrame::rasterize_shadow`] with optional per-cascade bounds
+    /// culling.
+    ///
+    /// With `cull` set, a caster whose world AABB misses the map's light-space
+    /// volume is skipped before any of its triangles are projected (CSM-16).
+    /// Only the orthographic cascade maps pass `cull`: their clip volume is the
+    /// exact box the map samples, so the test is conservative by construction.
+    fn rasterize_shadow_inner(
+        &self,
+        renderer: &Renderer,
+        shadow: &mut ShadowMap,
+        clip_depth: bool,
+        cull: bool,
+    ) {
         let light_view_proj = shadow.light_view_proj;
         let size = shadow.size as usize;
         renderer.for_each_object(|mesh, _, transform| {
+            if cull {
+                let bounds = caster_world_bounds(mesh, &transform);
+                if bounds.is_some() {
+                    self.cascade_casters_tested.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(bounds) = bounds {
+                    if bounds_miss_clip_volume(bounds, &light_view_proj) {
+                        self.cascade_casters_culled.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
             let vertices = &mesh.vertex_buffer.vertices;
             let indices = &mesh.index_buffer.indices;
             let triangles = if indices.is_empty() {
@@ -1436,7 +1597,11 @@ impl DeferredFrame {
                 let rows = depth_buf.len() / width;
                 scope.spawn(move || {
                     renderer.for_each_object(|mesh, material, transform| {
-                        let base_color = material.map_or(Vec4::ONE, |m| m.base_color);
+                        // `base_color` is a public field, so a direct write can
+                        // bypass `Material::with_base_color`'s guard; the G-buffer
+                        // albedo must stay finite either way (qa-render R11).
+                        let base_color =
+                            material.map_or(Vec4::ONE, |m| finite_vec4_or(m.base_color, Vec4::ONE));
                         // Resolve the detail/wrinkle/surface inputs once per
                         // object: the per-fragment path must not hash property
                         // names for every covered pixel.
@@ -2189,6 +2354,16 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Returns `value` when every component is finite, `fallback` otherwise.
+#[inline]
+fn finite_vec4_or(value: Vec4, fallback: Vec4) -> Vec4 {
+    if value.x.is_finite() && value.y.is_finite() && value.z.is_finite() && value.w.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 /// Normalizes `value` only when it is finite and non-degenerate.
 #[inline]
 fn usable_normalize(value: Vec3) -> Option<Vec3> {
@@ -2808,9 +2983,11 @@ fn tonemap_gpu(x: f32) -> f32 {
 /// texel. Power-of-two sizes are exact in binary floating point, which is why
 /// that bug was invisible to the original tests.
 ///
-/// `u64` cannot overflow for any `u32` render-target size that can actually be
-/// allocated: the product is at most `(2 * 2^32) * 2^32 = 2^65`, and reaching
-/// that would require both dimensions near `u32::MAX`.
+/// `u64` is wide enough for every render target that can exist: the numerator is
+/// `(2x + 1) * size < 2^33 * 2^32 = 2^65` in the abstract, but `size` texels of
+/// `Vec4` must fit in an address space, so `size` stays far below `2^16` and the
+/// product below `2^33`; the clamp below keeps a hand-built oversized target
+/// honest as well.
 #[inline]
 fn nearest_texel(x: usize, dst: usize, size: usize) -> usize {
     if dst == 0 || size == 0 {
@@ -3163,9 +3340,47 @@ mod tests {
         assert_eq!(gbuffer.depth.get(1, 1), 1.0);
     }
 
+    /// A non-finite albedo written straight into the public `base_color` field
+    /// cannot reach the G-buffer albedo (qa-render R11).
+    ///
+    /// `Material::with_base_color` rejects non-finite input, but the field is
+    /// `pub`, so a direct write bypasses it. The geometry pass therefore guards
+    /// the read the same way it guards the roughness/metallic inputs.
     #[test]
-    fn shadow_pass_writes_occluder_depth() {
-        let renderer = scene();
+    fn gbuffer_albedo_rejects_a_non_finite_base_color() {
+        let mut poisoned = Material::new("poisoned");
+        poisoned.base_color = Vec4::new(f32::NAN, f32::INFINITY, 0.25, f32::NEG_INFINITY);
+        let renderer = scene_with_material(poisoned);
+        let frame = renderer.deferred_frame();
+        GeometryPass::new().execute(&renderer);
+        let albedo = frame.gbuffer.read().albedo.get(32, 32);
+
+        assert!(
+            albedo.x.is_finite() && albedo.y.is_finite() && albedo.z.is_finite() && albedo.w.is_finite(),
+            "a non-finite albedo must not reach the G-buffer: {albedo:?}"
+        );
+        // The albedo alpha is the pass's own sentinel, not the material alpha, so
+        // the proof is state-equality against a known-good white material.
+        let control = scene_with_material(Material::new("white").with_base_color(Vec4::ONE));
+        let control_frame = control.deferred_frame();
+        GeometryPass::new().execute(&control);
+        let white = control_frame.gbuffer.read().albedo.get(32, 32);
+        assert_eq!(
+            albedo, white,
+            "a non-finite albedo must land on the opaque-white default"
+        );
+
+        // Discriminating control: a finite albedo still reaches the G-buffer, so
+        // this pin cannot pass by flattening every material to white.
+        let scene = scene();
+        let frame = scene.deferred_frame();
+        GeometryPass::new().execute(&scene);
+        let red = frame.gbuffer.read().albedo.get(32, 32);
+        assert!(red.x > 0.9 && red.y < 0.05, "finite albedo must survive: {red:?}");
+    }
+
+    #[test]
+    fn shadow_pass_writes_occluder_depth() {        let renderer = scene();
         let frame = renderer.deferred_frame();
         ShadowPass::new(256, 1).execute(&renderer);
 
@@ -4561,6 +4776,63 @@ mod tests {
         );
     }
 
+    /// The coverage half of the SSAO tap rejection.
+    ///
+    /// `GBuffer::new` leaves every uncovered texel at world position
+    /// `(0, 0, 0)` with depth `1.0` and alpha `1.0`, matching the GPU's
+    /// cleared buffer. A surface near the world origin therefore sees
+    /// uncovered taps that sit inside the 0.6 AO radius *and* inside the depth
+    /// tolerance, so only the `depth >= 1.0` coverage test rejects them. The
+    /// GPU's equivalent is `sampled.a < 0.5`; without it, empty space next to
+    /// near-origin geometry darkens that geometry on the CPU path only.
+    #[test]
+    fn ssao_rejects_uncovered_taps_near_the_world_origin() {
+        let size = 16u32;
+        let mut gbuffer = GBuffer::new(size, size);
+        // One covered texel, a hand's width above the world origin, facing up.
+        let centre_index = (8 * size + 8) as usize;
+        gbuffer.position.pixels[centre_index] = Vec4::new(0.0, -0.12, 0.0, 1.0);
+        gbuffer.depth.depth[centre_index] = 0.5;
+        // Every ring tap keeps the uncovered default: position (0, 0, 0) and
+        // depth 1.0, which is 0.12 world units from the shaded point.
+        let eye = Vec3::new(0.0, 5.0, 0.0);
+        let factor = ssao(&gbuffer, 8, 8, Vec3::UP, eye);
+        assert_eq!(factor, 1.0, "uncovered taps must not occlude");
+
+        // Discriminating control: without the coverage test every ring tap is
+        // inside the radius and contributes `dot(up, up) - 0.1`, which would
+        // saturate the clamp floor instead of leaving the surface lit.
+        let centre = gbuffer.position.pixels[centre_index].xyz();
+        let mut unguarded = 0.0;
+        for i in 0..8 {
+            let angle = i as f32 / 8.0 * std::f32::consts::TAU;
+            let x = (8.0 + angle.cos() * 3.0)
+                .round()
+                .clamp(0.0, size as f32 - 1.0) as u32;
+            let y = (8.0 + angle.sin() * 3.0)
+                .round()
+                .clamp(0.0, size as f32 - 1.0) as u32;
+            let diff = gbuffer.position.pixels[(y * size + x) as usize].xyz() - centre;
+            let distance = diff.length();
+            if distance > 0.001 && distance < 0.6 {
+                unguarded += ((diff / distance).dot(&Vec3::UP) - 0.1).max(0.0);
+            }
+        }
+        assert!(
+            unguarded > 0.5,
+            "the fixture must put uncovered taps inside the AO radius: {unguarded}"
+        );
+        // The depth tolerance alone cannot reject these taps: they sit on the
+        // same view ray as the centre.
+        let centre_depth = (eye - centre).length();
+        let view = (centre - eye) / centre_depth;
+        let tap_depth = (Vec3::ZERO - eye).dot(&view);
+        assert!(
+            (tap_depth - centre_depth).abs() <= (centre_depth * 0.05).max(0.1),
+            "coverage, not the depth tolerance, must reject the tap"
+        );
+    }
+
     // -- Fog ---------------------------------------------------------------
 
     #[test]
@@ -5195,8 +5467,197 @@ mod tests {
         }
     }
 
-    // -- Cascade rasterisation and bias ------------------------------------
+    /// CSM-15: the map a receiver samples is the map at the *position* of the
+    /// selected cascade, never the map named by `Cascade::index`.
+    ///
+    /// The fits stamp `index` from their loop counter, but `Cascade`'s fields
+    /// are public and [`ShadowCascades::set_cascades`] accepts any list, so a
+    /// published cascade can carry an index that disagrees with its position.
+    /// This test publishes exactly that and gives map `position` a fully
+    /// occluded depth buffer while the map named by the stale field stays lit:
+    /// a sampling path that trusts the field reports `1.0` and fails here.
+    #[test]
+    fn sampling_follows_cascade_position_not_the_index_field() {
+        let renderer = long_range_shadow_scene();
+        let camera = renderer.get_camera(0).expect("camera");
+        let frame = renderer.deferred_frame();
+        frame.set_cascade_count(2);
+        let mut cascades = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(cascades.len(), 2);
+        // Precondition: the fits themselves never publish a mismatched index.
+        for (position, cascade) in cascades.iter().enumerate() {
+            assert_eq!(
+                cascade.index as usize, position,
+                "the fit must stamp the cascade position into `index`"
+            );
+        }
 
+        // `world` is 5 units in front of this camera at the origin, so its view
+        // depth is exactly 5.0 and map contents decide the factor.
+        let world = Vec3::ZERO;
+        let view_depth = 5.0;
+        let position = select_cascade_position(&cascades, view_depth).expect("a cascade");
+        let stale = if position == 0 { 1 } else { 0 };
+        // Publish the lie: the selected cascade now claims the other position.
+        cascades[position].index = stale as u32;
+        cascades[stale].index = position as u32;
+
+        {
+            let mut shadow = frame.shadow.write();
+            shadow.set_cascades(cascades.clone());
+            for (slot, map) in shadow.maps_mut().iter_mut().enumerate() {
+                // Identity light matrix: world (0,0,0) sits at the map centre.
+                map.light_view_proj = Mat4::identity();
+                map.depth.fill(if slot == position { 0.0 } else { 1.0 });
+            }
+        }
+
+        let shadow = frame.shadow.read();
+        assert_eq!(
+            select_cascade(shadow.cascades(), view_depth)
+                .expect("a cascade")
+                .index as usize,
+            stale,
+            "the stored cascade really does carry a mismatched index"
+        );
+        assert_eq!(
+            select_cascade_position(shadow.cascades(), view_depth),
+            Some(position),
+            "position must come from the slice, not the field"
+        );
+        // Control: the map the stale field names is fully lit, so trusting the
+        // field would report exactly this.
+        assert_eq!(
+            shadow.map(stale).directional_factor(world, 0.0),
+            1.0,
+            "the wrong map must be visibly different, or this test proves nothing"
+        );
+        // The sampling sites under test: both must read the occluded map at
+        // `position`.
+        assert_eq!(
+            shadow.directional_factor_at_depth(world, 0.0, view_depth),
+            0.0,
+            "`directional_factor_at_depth` sampled the map named by the stale index"
+        );
+        assert_eq!(
+            directional_shadow_factor(&shadow, Some(&camera), world, Vec3::UP, 0.0),
+            0.0,
+            "the lighting path sampled the map named by the stale index"
+        );
+    }
+
+    /// CSM-16: per-cascade bounds culling must be invisible in the output and
+    /// must actually reject casters — both halves are asserted, so the test
+    /// cannot pass vacuously.
+    #[test]
+    fn per_cascade_culling_rejects_casters_and_changes_no_texel() {
+        let renderer = long_range_shadow_scene();
+        let camera = renderer.get_camera(0).expect("camera");
+        // `Renderer::deferred_frame` hands out one cached frame, so the
+        // reference is built directly to get two independent sets of maps.
+        let culled = renderer.deferred_frame();
+        let unculled = std::sync::Arc::new(DeferredFrame::new(64, 64, 256));
+        assert!(
+            !std::sync::Arc::ptr_eq(&culled, &unculled),
+            "the two frames must be independent or the comparison is vacuous"
+        );
+        culled.set_cascade_count(4);
+        unculled.set_cascade_count(4);
+        let direction = Vec3::new(0.0, 0.0, -1.0);
+        let cascades = culled.update_cascades(&camera, direction);
+        assert_eq!(unculled.update_cascades(&camera, direction), cascades);
+        assert_eq!(cascades.len(), 4);
+
+        culled.render_cascaded_directional_shadows_with(&renderer, 256, &cascades, true);
+        unculled.render_cascaded_directional_shadows_with(&renderer, 256, &cascades, false);
+
+        // Non-vacuity: `long_range_shadow_scene` submits five casters (one near
+        // occluder plus four distant fillers) four times over.
+        let (tested, rejected) = culled.cascade_cull_stats();
+        assert_eq!(tested, 5 * cascades.len(), "every caster must be examined");
+        assert!(
+            rejected >= 4,
+            "culling rejected only {rejected} of {tested} casters: at least the four distant \
+             fillers must miss the near cascades or the test proves nothing"
+        );
+        assert!(
+            rejected < tested,
+            "culling rejected every caster, so nothing was rasterised"
+        );
+        assert_eq!(
+            unculled.cascade_cull_stats(),
+            (0, 0),
+            "the unculled reference must not count anything"
+        );
+
+        // Depth texels, bit for bit.
+        {
+            let culled_maps = culled.shadow.read();
+            let unculled_maps = unculled.shadow.read();
+            assert_eq!(culled_maps.cascades(), unculled_maps.cascades());
+            let mut occluded_texels = 0usize;
+            for (position, (a, b)) in culled_maps
+                .maps()
+                .iter()
+                .zip(unculled_maps.maps())
+                .enumerate()
+            {
+                let differing = a
+                    .depth
+                    .iter()
+                    .zip(&b.depth)
+                    .filter(|(left, right)| left.to_bits() != right.to_bits())
+                    .count();
+                assert_eq!(
+                    differing, 0,
+                    "cascade {position} differs in {differing} depth texels with culling on"
+                );
+                assert_eq!(
+                    a.occluded_fraction(),
+                    b.occluded_fraction(),
+                    "cascade {position} occlusion changed"
+                );
+                occluded_texels += a
+                    .depth
+                    .iter()
+                    .filter(|depth| **depth < 1.0)
+                    .count();
+            }
+            // Not every slice of a long-range scene holds a caster, so guard the
+            // whole set rather than each map: some texel must be written or the
+            // comparison above is between two blank maps.
+            assert!(
+                occluded_texels > 0,
+                "no shadow texel was written, so the comparison is vacuous"
+            );
+        }
+
+        // And the rendered frame: identical geometry and lighting buffers.
+        for frame in [&culled, &unculled] {
+            frame.render_geometry(&renderer);
+            frame.render_lighting(&renderer, false);
+        }
+        let culled_frame = culled.lighting.read();
+        let unculled_frame = unculled.lighting.read();
+        assert_eq!(culled_frame.pixels.len(), unculled_frame.pixels.len());
+        let differing = culled_frame
+            .pixels
+            .iter()
+            .zip(&unculled_frame.pixels)
+            .filter(|(left, right)| {
+                left.x.to_bits() != right.x.to_bits()
+                    || left.y.to_bits() != right.y.to_bits()
+                    || left.z.to_bits() != right.z.to_bits()
+                    || left.w.to_bits() != right.w.to_bits()
+            })
+            .count();
+        assert_eq!(
+            differing, 0,
+            "culled and unculled frames differ in {differing} lighting pixels"
+        );
+    }
+
+    // -- Cascade rasterisation and bias ------------------------------------
     #[test]
     fn straddling_triangle_is_clipped_not_dropped() {
         let renderer = Renderer::new(RenderConfig {

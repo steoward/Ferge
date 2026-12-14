@@ -927,6 +927,11 @@ impl AudioSystem {
     /// Renders active voices into an interleaved `f32` buffer and returns the
     /// number of frames written. The mixer never allocates.
     ///
+    /// Voices are resampled by `sound.sample_rate / config.sample_rate` and a
+    /// source with more than two channels is down-mixed: channels past the
+    /// first two are folded into both front channels at -3 dB. A source is
+    /// never double-counted and never silenced by a layout mismatch.
+    ///
     /// The reverb tail decays per *rendered frame*: an empty or sub-frame
     /// buffer renders no frames, so it does not advance the tail (sample-clock
     /// time, not wall-clock).
@@ -1045,6 +1050,21 @@ impl AudioSystem {
                 } else {
                     left
                 };
+                // A quad/5.1 source is down-mixed: channels past the first two
+                // are folded into both front channels at -3 dB, the usual
+                // surround fold. Reading only the first pair would silently
+                // drop the rear and centre content of a multichannel asset.
+                let mut rear = 0.0;
+                if source_channels > 2 {
+                    let mut sum = 0.0;
+                    for channel in 2..source_channels {
+                        let first = sound.sample_at(index, channel);
+                        let second = sound.sample_at(next, channel);
+                        sum += first + (second - first) * frac;
+                    }
+                    rear = sum / (source_channels - 2) as f32 * std::f32::consts::FRAC_1_SQRT_2;
+                }
+                let (left, right_sample) = (left + rear, right_sample + rear);
                 let (left, right_sample) = voice.filter.process(
                     cutoff_hz,
                     self.config.sample_rate as f32,
@@ -1882,6 +1902,111 @@ mod tests {
                 channel_rms(channel)
             );
         }
+    }
+
+    /// A quad source whose front pair is silent and whose rear pair carries
+    /// the programme: the stereo down-mix must fold the rear channels in
+    /// instead of silently discarding every channel past the first two.
+    #[test]
+    fn a_surround_source_is_downmixed_instead_of_dropped() {
+        let system = AudioSystem::new(AudioConfig {
+            channels: 2,
+            ..Default::default()
+        });
+        let rate = 48_000u32;
+        let mut samples = Vec::new();
+        for index in 0..480 {
+            let value = (index as f32 / rate as f32 * 440.0 * TAU).sin() * 0.5;
+            // Quad layout: front-left, front-right, rear-left, rear-right.
+            samples.extend_from_slice(&[0.0, 0.0, value, value]);
+        }
+        let id = system
+            .register_sound(Sound::new("quad", SoundFormat::PCM16, rate, 4).with_samples(samples));
+        assert!(system.play_sound(id, None));
+
+        let mut out = vec![0.0; 480 * 2];
+        assert_eq!(system.mix_interleaved(&mut out), 480);
+        let peak = out
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            peak > 0.1,
+            "the rear channels were dropped: stereo peak {peak}"
+        );
+    }
+
+    /// The playback step is `sound_rate / config_rate`, so a 0.1 s sound
+    /// authored at 44.1 kHz must cover 4800 frames of a 48 kHz mix. A step
+    /// that ignored the ratio would truncate it at 4410 frames; one that
+    /// applied the ratio twice would stretch it to ~5228.
+    #[test]
+    fn a_sound_at_another_sample_rate_is_resampled_over_its_real_duration() {
+        let system = AudioSystem::new(AudioConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            ..Default::default()
+        });
+        // 4410 frames at 44.1 kHz is exactly 0.1 s. A constant level makes the
+        // audible frame count exact (no zero crossings to lose).
+        let id = system.register_sound(
+            Sound::new("dc", SoundFormat::PCM16, 44_100, 1).with_samples(vec![0.5; 4_410]),
+        );
+        assert!(system.play_sound(id, None));
+
+        let mut out = vec![0.0; 6_000 * 2];
+        assert_eq!(system.mix_interleaved(&mut out), 6_000);
+        let last_audible = out
+            .chunks(2)
+            .rposition(|frame| frame[0].abs() > 1.0e-4 || frame[1].abs() > 1.0e-4);
+        // 4800 cursor steps of `147/160` end a hair under 4410 in f64, so the
+        // 4801st frame is the last one with a sample left to read.
+        assert_eq!(
+            last_audible,
+            Some(4_800),
+            "0.1 s at 44.1 kHz must cover 4800 frames of a 48 kHz mix"
+        );
+        assert_eq!(out[5_999 * 2], 0.0, "the resampled tail must be silent");
+    }
+
+    /// `mix_interleaved` documents that the whole wet reverb return is part of
+    /// the master bus input (`qa-master-bus.md` F11). Engaging the compressor
+    /// must therefore duck the tail: if the wet return bypassed the bus, the
+    /// compressed and bypassed renders would be identical.
+    #[test]
+    fn the_reverb_return_is_processed_by_the_master_bus() {
+        let tail_peak = |compressed: bool| {
+            let system = AudioSystem::new(AudioConfig {
+                channels: 2,
+                ..Default::default()
+            });
+            system.set_reverb_wet(0.9);
+            if compressed {
+                system.set_compressor(CompressorSettings {
+                    enabled: true,
+                    threshold_db: -60.0,
+                    ratio: 20.0,
+                    attack_seconds: 1.0e-4,
+                    knee_db: 0.0,
+                    ..Default::default()
+                });
+            }
+            let id = system.register_sound(impulse(48_000));
+            assert!(system.play_sound(id, None));
+            let mut out = vec![0.0; 9_600 * 2];
+            system.mix_interleaved(&mut out);
+            // Skip the dry impulse and the first comb delay (~30 ms).
+            out.chunks(2).skip(2_000).fold(0.0f32, |peak, frame| {
+                peak.max(frame[0].abs()).max(frame[1].abs())
+            })
+        };
+
+        let bypassed = tail_peak(false);
+        let compressed = tail_peak(true);
+        assert!(bypassed > 0.05, "the tail must be audible: {bypassed}");
+        assert!(
+            compressed < bypassed * 0.25,
+            "the wet return bypassed the master bus: compressed {compressed} vs bypassed {bypassed}"
+        );
     }
 
     #[test]

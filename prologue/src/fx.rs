@@ -37,6 +37,9 @@ pub struct Snow {
     packed: Vec<[f32; 7]>,
     wind: Vec3,
     intensity: f32,
+    /// Last finite wrap centre, so a poisoned focus cannot stop the field from
+    /// being re-centred (a non-finite focus makes every wrap comparison false).
+    focus: Vec3,
 }
 
 impl Snow {
@@ -61,11 +64,25 @@ impl Snow {
             packed: Vec::with_capacity(SNOW_COUNT),
             wind: Vec3::new(-2.2, 0.0, 1.4),
             intensity: 1.0,
+            focus: Vec3::ZERO,
         }
     }
 
+    /// Sets the density multiplier that decides how many flakes are packed.
+    ///
+    /// `f32::clamp` propagates NaN, so a hostile intensity would otherwise be
+    /// stored poisoned and `packed`'s `SNOW_COUNT as f32 * intensity as usize`
+    /// would truncate it to zero visible flakes — a silent white-out of the
+    /// whole field. The infinities saturate (`+∞` is "as much snow as
+    /// possible"); NaN, the case `clamp` cannot handle, falls back to no snow.
     pub fn set_intensity(&mut self, i: f32) {
-        self.intensity = i.clamp(0.0, 1.0);
+        self.intensity = if i.is_finite() {
+            i.clamp(0.0, 1.0)
+        } else if i > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
     }
 
     pub fn set_wind(&mut self, w: Vec3) {
@@ -75,8 +92,16 @@ impl Snow {
     }
 
     /// Advances the field and keeps it centred on `focus`.
+    ///
+    /// A non-finite focus keeps the last finite one: every wrap comparison
+    /// against NaN is false, so the field would silently stop re-centring and
+    /// drift out of view for good instead of following the camera.
     pub fn update(&mut self, dt: f32, focus: Vec3, t: f32) {
         let dt = sanitize_dt(dt);
+        if finite_vec(focus) {
+            self.focus = focus;
+        }
+        let focus = self.focus;
         let half = SNOW_BOX * 0.5;
         for f in &mut self.flakes {
             f.phase += dt * 1.7;
@@ -171,6 +196,33 @@ fn sanitize_dt(dt: f32) -> f32 {
 /// True when every component of `v` is finite.
 fn finite_vec(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Returns a usable billboard basis, falling back to the world XY plane.
+///
+/// The basis comes from the gameplay camera, so it can arrive poisoned (a NaN
+/// pose) or degenerate (a camera looking straight along its own up axis). Both
+/// cases would put NaN into every quad corner, and NaN vertices poison the
+/// whole batch instead of dropping one billboard. The contract matches
+/// `ow_render::particles`' private `billboard_basis`, which backs
+/// `ParticleInstance::expand`: a zero-length, parallel or non-finite basis
+/// falls back to `right = +X`, `up = +Y`.
+///
+/// Unlike that helper this does *not* re-orthonormalise a usable basis: the
+/// camera basis is already orthonormal, and leaving it untouched keeps the
+/// prologue's quad output bit-identical for any sane camera.
+pub(crate) fn quad_basis(cam_right: Vec3, cam_up: Vec3) -> (Vec3, Vec3) {
+    const MIN_LENGTH_SQUARED: f32 = 1.0e-8;
+    let usable = finite_vec(cam_right)
+        && finite_vec(cam_up)
+        && cam_right.length_squared() > MIN_LENGTH_SQUARED
+        && cam_up.length_squared() > MIN_LENGTH_SQUARED
+        && cam_right.cross(cam_up).length_squared() > MIN_LENGTH_SQUARED;
+    if usable {
+        (cam_right, cam_up)
+    } else {
+        (Vec3::RIGHT, Vec3::UP)
+    }
 }
 
 /// True when `p` can be simulated and drawn without carrying NaN/inf into the
@@ -529,14 +581,22 @@ impl Fx {
     /// * Shared particles count `age` up to a fixed `lifetime`; FX counts
     ///   `life` down against a per-particle `max_life` that also drives the
     ///   fade and the smoke growth curve.
-    /// * `ParticleInstance::expand` expands a billboard in the XY plane, but FX
-    ///   quads must be oriented with the camera's `cam_right`/`cam_up` basis in
-    ///   world space.
+    /// * `ParticleInstance::expand` takes the camera basis and orthonormalises
+    ///   it (falling back to the world XY plane when the basis is degenerate),
+    ///   then expands one `ParticleInstance` attribute set — position, UV rect,
+    ///   colour, size — into `ParticleQuadVertex` corners. FX quads have no UV
+    ///   rect, need a per-kind growth curve and life-driven alpha, and are
+    ///   pushed as `ow_render::mesh::Vertex` with the camera `up` axis as the
+    ///   normal, so they cannot be expressed as shared instances.
     /// * `build_instances`/`batch_instances` only read `ParticleSystem`'s own
     ///   pool, so FX particles cannot be fed through them, and the FX pass is a
     ///   single draw call with one blend state, so material grouping has
     ///   nothing to group.
     pub fn build(&self, out: &mut MeshBuf, cam_right: Vec3, cam_up: Vec3) {
+        // The basis is gameplay camera state: sanitise it once here so a
+        // poisoned or degenerate camera cannot write NaN corners.
+        let (cam_right, cam_up) = quad_basis(cam_right, cam_up);
+
         // Surface decals first: they are the backdrop everything else blends
         // over, and they are already in oldest-to-newest order.
         for d in &self.decals {
@@ -1241,6 +1301,105 @@ mod tests {
         // The pool still ages normally afterwards.
         fx.update(1.0, Vec3::ZERO);
         assert_eq!(fx.particle_count(), 0);
+    }
+
+    /// A hostile intensity must not be stored: `f32::clamp` passes NaN through,
+    /// and NaN truncates to zero visible flakes on top of poisoning the field
+    /// for any later reader.
+    #[test]
+    fn snow_intensity_rejects_non_finite_values() {
+        let mut snow = Snow::new(11);
+        assert_eq!(snow.packed().len(), SNOW_COUNT);
+
+        snow.set_intensity(f32::NAN);
+        assert!(
+            snow.intensity.is_finite(),
+            "a NaN intensity must not be stored: {}",
+            snow.intensity
+        );
+        assert_eq!(snow.packed().len(), 0, "NaN degrades to no snow");
+
+        snow.set_intensity(f32::INFINITY);
+        assert_eq!(snow.intensity, 1.0, "infinity saturates full density");
+        assert_eq!(snow.packed().len(), SNOW_COUNT);
+
+        snow.set_intensity(-f32::INFINITY);
+        assert_eq!(snow.intensity, 0.0);
+        snow.set_intensity(0.5);
+        assert_eq!(snow.packed().len(), SNOW_COUNT / 2);
+        snow.set_intensity(4.0);
+        assert_eq!(snow.intensity, 1.0);
+    }
+
+    /// Every wrap comparison against a NaN focus is false, so a single poisoned
+    /// frame would stop the field re-centring and let it drift out of view for
+    /// good. The last finite focus must be kept instead.
+    #[test]
+    fn snow_keeps_recentring_after_a_poisoned_focus() {
+        let mut snow = Snow::new(7);
+        let focus = Vec3::new(100.0, 0.0, -40.0);
+        snow.update(0.016, focus, 0.0);
+
+        // A teleport (or a long frame) leaves a flake outside the box.
+        let flake = &mut snow.flakes[0];
+        flake.pos.x = focus.x + SNOW_BOX * 0.6;
+
+        snow.update(0.016, Vec3::new(f32::NAN, 0.0, 0.0), 0.0);
+        let dx = snow.flakes[0].pos.x - focus.x;
+        assert!(
+            dx.abs() <= SNOW_BOX * 0.5 + 1.0e-3,
+            "the field must re-centre on the last finite focus: dx = {dx}"
+        );
+        assert!(finite_vec(snow.flakes[0].pos));
+        assert_eq!(snow.focus, focus, "the poisoned focus must not be stored");
+    }
+
+    /// The billboard basis is gameplay camera state, so a poisoned or degenerate
+    /// basis must fall back to the world XY plane instead of writing NaN corners
+    /// into the FX batch.
+    #[test]
+    fn fx_quads_survive_a_poisoned_camera_basis() {
+        let point = Vec3::new(0.5, 1.5, 2.0);
+        let mut fx = Fx::new(24);
+        fx.spawn(FxEvent::MuzzleFlash { point }, 0xDEAD_BEEF_0000_5001);
+
+        let mut reference = MeshBuf::new();
+        fx.build(&mut reference, Vec3::RIGHT, Vec3::UP);
+
+        for (right, up) in [
+            (Vec3::new(f32::NAN, 0.0, 0.0), Vec3::UP),
+            (Vec3::RIGHT, Vec3::new(0.0, f32::INFINITY, 0.0)),
+            (Vec3::ZERO, Vec3::ZERO),
+            (Vec3::RIGHT, Vec3::RIGHT),
+        ] {
+            let mut out = MeshBuf::new();
+            fx.build(&mut out, right, up);
+            assert_eq!(out.verts.len(), reference.verts.len());
+            for (got, want) in out.verts.iter().zip(&reference.verts) {
+                assert!(
+                    got.position.x.is_finite()
+                        && got.position.y.is_finite()
+                        && got.position.z.is_finite(),
+                    "degenerate basis ({right:?}, {up:?}) wrote a non-finite corner: {:?}",
+                    got.position
+                );
+                assert_eq!(got.position, want.position, "world XY fallback expected");
+            }
+        }
+
+        // A usable basis is passed through untouched (no re-normalisation), so
+        // a scaled camera basis still scales the quad exactly as before.
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 3.0, 0.0));
+        let xs: Vec<f32> = out.verts.iter().map(|v| v.position.x).collect();
+        let ys: Vec<f32> = out.verts.iter().map(|v| v.position.y).collect();
+        let size = fx.flashes[0].size;
+        let span_x = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - xs.iter().cloned().fold(f32::INFINITY, f32::min);
+        let span_y = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+            - ys.iter().cloned().fold(f32::INFINITY, f32::min);
+        assert!((span_x - 4.0 * size).abs() < 1.0e-5, "span_x = {span_x}");
+        assert!((span_y - 6.0 * size).abs() < 1.0e-5, "span_y = {span_y}");
     }
 
     #[test]

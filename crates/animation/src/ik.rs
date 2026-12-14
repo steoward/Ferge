@@ -39,17 +39,43 @@ pub struct TwoBoneSolution {
 
 /// Normalizes a vector, falling back to a perpendicular basis vector when the
 /// input is degenerate so callers never have to handle a zero direction.
+///
+/// Degenerate means zero-length *and* non-finite: a NaN vector normalizes to
+/// NaN, whose `length_squared` compares false against every threshold, so a
+/// naive `length < eps` test would hand the NaN straight back to the caller.
 fn safe_normalize(v: Vec3, fallback: Vec3) -> Vec3 {
     let n = v.normalize();
-    if n.length_squared() < 1e-8 {
-        fallback
-    } else {
-        n
+    if is_finite(n) && n.length_squared() >= 1e-8 {
+        return n;
     }
+    if is_finite(fallback) && fallback.length_squared() >= 1e-8 {
+        return fallback;
+    }
+    Vec3::FORWARD
 }
 
 fn is_finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Bone lengths are rig data: a non-finite or negative length is nonsense and
+/// collapses to a zero-length bone rather than poisoning the trig.
+fn sanitize_length(length: f32) -> f32 {
+    if length.is_finite() {
+        length.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// A non-finite position has no direction to solve along, so it collapses to
+/// `fallback` (the root or the origin).
+fn sanitize_point(p: Vec3, fallback: Vec3) -> Vec3 {
+    if is_finite(p) {
+        p
+    } else {
+        fallback
+    }
 }
 
 /// Returns a finite, unit-length rotation, falling back to identity so a
@@ -120,12 +146,20 @@ fn sanitize_joints(positions: &mut [Vec3], lengths: &[f32]) {
 ///
 /// The interior angle at the middle joint comes from the law of cosines, so
 /// the result is exact rather than iterated to convergence.
+///
+/// The solution is always finite: a non-finite or negative bone length is
+/// treated as a zero-length bone, a non-finite root as the origin, and a
+/// non-finite target as the root (so the chain folds onto its own root). A
+/// zero-length upper bone puts the middle joint on the root, because the law
+/// of cosines has no direction to recover when its denominator vanishes.
 pub fn solve_two_bone_ik(chain: &TwoBoneChain, target: Vec3) -> TwoBoneSolution {
-    let a = chain.upper_length;
-    let b = chain.lower_length;
+    let a = sanitize_length(chain.upper_length);
+    let b = sanitize_length(chain.lower_length);
+    let root = sanitize_point(chain.root, Vec3::ZERO);
+    let target = sanitize_point(target, root);
 
     // Clamp the target to the reachable annulus [|a-b|, a+b].
-    let to_target = target - chain.root;
+    let to_target = target - root;
     let dist = to_target.length();
     let max_reach = a + b;
     let min_reach = (a - b).abs();
@@ -136,11 +170,13 @@ pub fn solve_two_bone_ik(chain: &TwoBoneChain, target: Vec3) -> TwoBoneSolution 
 
     // Distance along root->target where the middle joint sits.
     let clamped_dist = dist.clamp(min_reach.max(1e-6), max_reach.max(1e-6));
-    let clamped_target = chain.root + dir * clamped_dist;
+    let clamped_target = root + dir * clamped_dist;
 
     // Law of cosines for the angle at the root between the upper bone and the
-    // root->target direction.
-    let cos_root = if clamped_dist > 1e-6 {
+    // root->target direction. The denominator `2 a d` vanishes for a
+    // zero-length upper bone, so that case folds the chain onto the root
+    // (angle 0) instead of dividing zero by zero into a NaN angle.
+    let cos_root = if a > 1e-6 && clamped_dist > 1e-6 {
         ((a * a + clamped_dist * clamped_dist - b * b) / (2.0 * a * clamped_dist)).clamp(-1.0, 1.0)
     } else {
         1.0
@@ -149,7 +185,7 @@ pub fn solve_two_bone_ik(chain: &TwoBoneChain, target: Vec3) -> TwoBoneSolution 
 
     // Build an orthonormal basis for the bend plane: forward = root->target,
     // side = the pole direction made perpendicular to it.
-    let forward = safe_normalize(clamped_target - chain.root, chain.rest_axis);
+    let forward = safe_normalize(clamped_target - root, chain.rest_axis);
     let pole = safe_normalize(
         chain.pole - forward * chain.pole.dot(&forward),
         Vec3::RIGHT,
@@ -158,8 +194,8 @@ pub fn solve_two_bone_ik(chain: &TwoBoneChain, target: Vec3) -> TwoBoneSolution 
 
     // Middle joint: rotate `forward` by root_angle around `side`, then scale.
     let rotation = Quat::from_axis_angle(side, root_angle);
-    let upper_dir = rotation.rotate_vector(forward).normalize();
-    let middle = chain.root + upper_dir * a;
+    let upper_dir = safe_normalize(rotation.rotate_vector(forward), forward);
+    let middle = root + upper_dir * a;
 
     TwoBoneSolution {
         middle,
@@ -394,5 +430,75 @@ mod tests {
             q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite(),
             "opposite aim produced a non-finite rotation: {q:?}"
         );
+    }
+
+    fn chain(upper: f32, lower: f32) -> TwoBoneChain {
+        TwoBoneChain {
+            root: Vec3::ZERO,
+            upper_length: upper,
+            lower_length: lower,
+            rest_axis: Vec3::UP,
+            pole: Vec3::FORWARD,
+        }
+    }
+
+    #[test]
+    fn two_bone_ik_solves_a_reachable_target() {
+        let chain = chain(1.0, 1.0);
+        let target = Vec3::new(1.0, 1.0, 0.0);
+        let solution = solve_two_bone_ik(&chain, target);
+
+        assert!(solution.reachable, "a 1.41 m target is inside a 2 m reach");
+        assert!((solution.end - target).length() < 1e-5, "end {solution:?}");
+        // Both bone lengths must be preserved by the solution.
+        assert!(((solution.middle - chain.root).length() - 1.0).abs() < 1e-4);
+        assert!(((solution.end - solution.middle).length() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn two_bone_ik_clamps_an_unreachable_target_to_the_reach() {
+        let chain = chain(1.0, 1.0);
+        let solution = solve_two_bone_ik(&chain, Vec3::new(0.0, 50.0, 0.0));
+
+        assert!(!solution.reachable, "50 m is beyond a 2 m reach");
+        assert!(
+            (solution.end.length() - 2.0).abs() < 1e-4,
+            "end must sit on the reach sphere, got {solution:?}"
+        );
+        assert!((solution.middle.length() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn two_bone_ik_stays_finite_for_a_zero_length_upper_bone() {
+        // A degenerate rig: the upper bone collapses, and the target sits
+        // exactly one lower-bone length away, so the law of cosines divides a
+        // vanishing numerator by a vanishing denominator.
+        let chain = chain(0.0, 1.0);
+        let solution = solve_two_bone_ik(&chain, Vec3::new(0.0, 1.0, 0.0));
+
+        assert!(solution.middle.x.is_finite(), "middle {solution:?}");
+        assert!(solution.middle.y.is_finite(), "middle {solution:?}");
+        assert!(solution.middle.z.is_finite(), "middle {solution:?}");
+        assert!(solution.end.x.is_finite() && solution.end.y.is_finite());
+    }
+
+    #[test]
+    fn two_bone_ik_stays_finite_for_non_finite_input() {
+        for (chain, target) in [
+            (chain(f32::NAN, 1.0), Vec3::new(0.0, 1.0, 0.0)),
+            (chain(1.0, f32::INFINITY), Vec3::new(0.0, 1.0, 0.0)),
+            (chain(1.0, 1.0), Vec3::splat(f32::NAN)),
+            (chain(1.0, 1.0), Vec3::splat(f32::INFINITY)),
+        ] {
+            let solution = solve_two_bone_ik(&chain, target);
+            assert!(
+                is_finite(solution.middle) && is_finite(solution.end),
+                "a non-finite chain/target leaked into the pose: {solution:?}"
+            );
+        }
+
+        // Negative lengths are nonsense as well; they must not produce NaN.
+        let solution = solve_two_bone_ik(&chain(-1.0, -1.0), Vec3::new(1.0, 0.0, 0.0));
+        assert!(is_finite(solution.middle) && is_finite(solution.end));
     }
 }

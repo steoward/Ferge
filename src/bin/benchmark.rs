@@ -37,7 +37,7 @@ use ow_render::renderer::{
 };
 use ow_render::material::MaterialProperty;
 use ow_render::gpu_deferred::{
-    GpuDeferred, GpuLighting, GpuMaterial, GpuObject, GpuPointLight, GpuSpotLight,
+    GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject, GpuPointLight, GpuSpotLight,
 };
 use ow_platform::gl;
 
@@ -668,6 +668,11 @@ fn bench_deferred() -> f64 {
             .with_shadows(true),
     );
 
+    // By design, not an unvisited default (CSM-4): this is the per-pass timing
+    // sweep, so it measures one shadow map on purpose. The number here is the
+    // timing baseline the shadow/geometry/lighting/post split has always
+    // reported; the multi-cascade scheme is measured by the GPU suite and
+    // compared for parity by `parity_scene_cascaded_shadows`.
     let shadow = ShadowPass::new(1024, 1);
     let geometry = GeometryPass::new();
     let lighting = LightingPass::new();
@@ -743,6 +748,31 @@ fn bench_deferred() -> f64 {
             t.elapsed().as_secs_f64() / iterations as f64 * 1000.0
         );
     }
+    // Separate metric, never mixed into the numbers above: the shipped scheme
+    // is 4 cascades at 1024 (`prologue/src/render.rs`), so measuring only the
+    // single-map baseline hid the cost of the path the game actually runs
+    // (CSM-4/CSM-16: "nothing measures it"). Same scene, same pass type, own
+    // line, and the frame really fits 4 cascades before the number is printed.
+    let cascaded = parity_shadow_pass(PARITY_CASCADE_COUNT);
+    let cascade_frames = 4u32;
+    let cascade_t = Instant::now();
+    for _ in 0..cascade_frames {
+        cascaded.execute(&renderer);
+    }
+    let cascade_ms = cascade_t.elapsed().as_secs_f64() / cascade_frames as f64 * 1000.0;
+    assert_eq!(
+        renderer.deferred_frame().cascade_count(),
+        PARITY_CASCADE_COUNT,
+        "the cascade timing line must measure the shipped cascade count, not the single map"
+    );
+    println!(
+        "  Shadow 1024^2 x{} cascades : {:>7.2} ms/frame (separate metric, not part of the total above)",
+        PARITY_CASCADE_COUNT, cascade_ms
+    );
+    // Restore the single-map configuration the rest of this section asserts on.
+    shadow.execute(&renderer);
+    assert_eq!(renderer.deferred_frame().cascade_count(), 1);
+
     let frame = renderer.deferred_frame();
     assert!(frame.gbuffer.read().occupied() > 0);
     assert!(frame.post.read().final_target.pixels.iter().any(|p| p.x > 0.0));
@@ -921,6 +951,10 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
             .with_range(12.0)
             .with_cone_angles(20.0, 35.0).with_shadows(true),
     );
+    // Load-bearing single map (CSM-4): the `GpuLighting` this scene submits sets
+    // no `cascades`, so the GPU renders exactly one directional map. Fitting one
+    // cascade here is what makes the comparison a comparison; the multi-cascade
+    // scheme is compared by `parity_scene_cascaded_shadows`.
     ShadowPass::new(1024, 1).execute(&reference);
     GeometryPass::new().execute(&reference);
     LightingPass::new().execute(&reference);
@@ -1243,6 +1277,9 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
                 .with_range(shadowed_lights[0].radius)
                 .with_shadows(true),
         );
+        // By design (CSM-4): this probe reads the point-light cube map, so the
+        // directional cascade count cannot affect what it measures. One map
+        // keeps the probe's software re-render cheap.
         ShadowPass::new(1024, 1).execute(&reference);
         let software_depth = reference
             .deferred_frame()
@@ -2225,13 +2262,38 @@ fn parity_metrics(
     }
 }
 
+/// Shadow map resolution every parity comparison fits for.
+const PARITY_SHADOW_MAP_SIZE: u32 = 1024;
+
+/// Directional cascades the shipped game loop renders (`SHADOW_CASCADE_COUNT`
+/// in `prologue/src/render.rs`).
+const PARITY_CASCADE_COUNT: u32 = 4;
+
+/// Shadow pass for one parity comparison, at an explicit cascade count (CSM-4).
+///
+/// The count used to be the literal `1` in [`software_lighting`], so no scene
+/// could fit the multi-cascade scheme: every scene compared a single software
+/// map against the GPU's legacy single-map path, and the cascade pipeline the
+/// game actually ships (`PARITY_CASCADE_COUNT` cascades,
+/// [`GpuLighting::with_cascades`]) had no image-level parity check at all.
+///
+/// A parity scene is only meaningful when both sides fit the same scheme, so
+/// the count is now a parameter of the scene rather than a default nobody
+/// revisited. The legacy scenes pass `1` because `GpuLighting::new` renders one
+/// map — that is what their reference image is, not an oversight.
+fn parity_shadow_pass(cascade_count: u32) -> ShadowPass {
+    ShadowPass::new(PARITY_SHADOW_MAP_SIZE, cascade_count)
+}
+
 /// Runs the software deferred passes for one frame and returns the lighting
-/// buffer plus the depth buffer.
+/// buffer plus the depth buffer. `shadow` decides the cascade scheme the
+/// software fit uses, so it must describe the same cascades handed to the GPU.
 fn software_lighting(
     reference: &DeferredRenderer,
+    shadow: &ShadowPass,
     use_ssao: bool,
 ) -> (Vec<Vec4>, Vec<f32>) {
-    ShadowPass::new(1024, 1).execute(reference);
+    shadow.execute(reference);
     GeometryPass::new().execute(reference);
     let mut lighting_pass = LightingPass::new();
     lighting_pass.set_ssao(use_ssao);
@@ -2253,10 +2315,11 @@ fn run_parity(
     objects: &[ow_render::gpu_deferred::GpuObject],
     lighting: &ow_render::gpu_deferred::GpuLighting,
     use_ssao: bool,
+    shadow: &ShadowPass,
 ) -> ParityMetrics {
     gpu.render(objects, view, projection, lighting);
     gpu.finish();
-    let (software, software_depth) = software_lighting(reference, use_ssao);
+    let (software, software_depth) = software_lighting(reference, shadow, use_ssao);
     let gpu_lighting = gpu.read_lighting();
     parity_metrics(
         scene,
@@ -2301,6 +2364,7 @@ fn apply_reference_fog(
 }
 
 /// Like [`run_parity`], but fogs the software lighting buffer on the CPU first.
+#[allow(clippy::too_many_arguments)]
 fn run_parity_with_reference_fog(
     scene: &'static str,
     gpu: &ow_render::gpu_deferred::GpuDeferred,
@@ -2309,10 +2373,11 @@ fn run_parity_with_reference_fog(
     projection: &Mat4,
     objects: &[ow_render::gpu_deferred::GpuObject],
     lighting: &ow_render::gpu_deferred::GpuLighting,
+    shadow: &ShadowPass,
 ) -> ParityMetrics {
     gpu.render(objects, view, projection, lighting);
     gpu.finish();
-    let (software, software_depth) = software_lighting(reference, true);
+    let (software, software_depth) = software_lighting(reference, shadow, true);
     let positions = reference.deferred_frame().gbuffer.read().position.pixels.clone();
     let fogged_reference = apply_reference_fog(
         &software,
@@ -2519,6 +2584,8 @@ fn parity_scene_textured_normal_map(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &objects,
         &lighting,
         true,
+        // Single map on both sides: `GpuLighting::new` renders one map here.
+        &parity_shadow_pass(1),
     );
     unsafe {
         gl::glDeleteTextures(1, &albedo_texture);
@@ -2582,6 +2649,7 @@ fn parity_scene_non_uniform_scale(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &objects,
         &lighting,
         true,
+        &parity_shadow_pass(1),
     )]
 }
 
@@ -2668,8 +2736,8 @@ fn parity_scene_concave_ssao(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
 
     // The corner must actually exercise AO: if both paths returned 1.0 the
     // scene would trivially agree like the flat cube grid does.
-    let (with_ao, _) = software_lighting(&reference, true);
-    let (without_ao, _) = software_lighting(&reference, false);
+    let (with_ao, _) = software_lighting(&reference, &parity_shadow_pass(1), true);
+    let (without_ao, _) = software_lighting(&reference, &parity_shadow_pass(1), false);
     let (mut ao_mean, mut ao_max) = (0.0f32, 0.0f32);
     for (a, b) in with_ao.iter().zip(without_ao.iter()) {
         let delta = ((a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()) / 3.0;
@@ -2694,6 +2762,7 @@ fn parity_scene_concave_ssao(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &objects,
         &lighting,
         true,
+        &parity_shadow_pass(1),
     )]
 }
 
@@ -2854,6 +2923,7 @@ fn parity_scene_second_casting_light(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &objects,
         &lighting,
         true,
+        &parity_shadow_pass(1),
     )]
 }
 
@@ -2965,6 +3035,7 @@ fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &objects,
         &clear,
         true,
+        &parity_shadow_pass(1),
     );
     // Same fog on both sides: the software lighting pass reads FogSettings,
     // so the direct comparison now measures the two implementations instead
@@ -2979,6 +3050,7 @@ fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &objects,
         &fogged,
         true,
+        &parity_shadow_pass(1),
     );
     reference.deferred_frame().clear_fog();
     let scoped = run_parity_with_reference_fog(
@@ -2989,6 +3061,7 @@ fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         &projection,
         &objects,
         &fogged,
+        &parity_shadow_pass(1),
     );
     vec![control, direct, scoped]
 }
@@ -3006,6 +3079,219 @@ fn parity_scene_skinned() {
     );
 }
 
+/// Scene 7: the multi-cascade directional shadow scheme the game ships (CSM-4).
+///
+/// Every scene above fits one directional map on both paths, because
+/// `GpuLighting::new` leaves `cascades` empty and the GPU then renders a single
+/// map. That leaves the pipeline the game loop actually runs — four cascades at
+/// 1024, `SHADOW_CASCADE_COUNT` in `prologue/src/render.rs` — with no
+/// image-level parity coverage at all. This scene fits the shipped count on
+/// both sides: the software frame through `ShadowPass::execute`, the GPU through
+/// [`GpuCascade::from_shadow_pass`] plus [`GpuLighting::with_cascades`], from the
+/// same camera range and light, and asserts the same parity checks as the
+/// single-map scenes.
+///
+/// It also lights the same scene from a single 1024 map and requires that
+/// control to diverge from the cascade image. Without that assertion the scene
+/// could pass on a layout where every cascade looks alike and never exercise
+/// the cascade selection it exists to cover.
+fn parity_scene_cascaded_shadows(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let eye = Vec3::new(0.0, 5.0, 14.0);
+    let target = Vec3::new(0.0, 0.0, -20.0);
+    let view = Mat4::look_at(eye, target, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(-0.4, -1.0, -0.3).normalize();
+    let (cube_vertices, cube_indices) = bench_cube_buffers();
+
+    // Ground plus one occluder per cascade depth band. The shipped 0.1..200
+    // four-way practical split puts its boundaries near 13/28/60, so these
+    // casters sit at view depths around 10, 20, 34 and 66: each cascade owns
+    // casters the others do not, and which map a receiver samples is decided
+    // by its distance alone. The ground stops short of the camera plane
+    // (z = +10, the eye is at z = 14) so neither path has to clip a primitive
+    // through the near plane, which the software rasterizer does not do.
+    let transforms = [
+        Mat4::identity()
+            .translate(Vec3::new(0.0, -1.5, -25.0))
+            .scale(Vec3::new(30.0, 0.3, 35.0)),
+        Mat4::identity()
+            .translate(Vec3::new(0.0, 0.4, 4.0))
+            .scale(Vec3::new(0.7, 1.9, 0.7)),
+        Mat4::identity()
+            .translate(Vec3::new(-1.8, 0.4, -6.0))
+            .scale(Vec3::new(0.7, 1.9, 0.7)),
+        Mat4::identity()
+            .translate(Vec3::new(1.9, 0.4, -20.0))
+            .scale(Vec3::new(0.9, 1.9, 0.9)),
+        Mat4::identity()
+            .translate(Vec3::new(-2.1, 0.4, -52.0))
+            .scale(Vec3::new(1.2, 1.9, 1.2)),
+    ];
+
+    let objects: Vec<GpuObject> = transforms
+        .iter()
+        .map(|transform| GpuObject {
+            vertices: &cube_vertices,
+            indices: &cube_indices,
+            model: *transform,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        })
+        .collect();
+
+    let reference = parity_reference(eye, view, projection);
+    let mesh_id = reference.register_mesh(
+        DeferredMesh::new("cascade casters")
+            .with_vertices(cube_vertices.clone())
+            .with_indices(cube_indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("cascade casters")
+            .with_base_color(Vec4::ONE)
+            .with_roughness(0.5),
+    );
+    for transform in &transforms {
+        reference.add_object(RenderObject::new(mesh_id, *transform).with_material(material_id));
+    }
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+
+    // Fit the shipped scheme exactly as the software frame will fit it: same
+    // view, fov, aspect and range. The same pass object is then executed by
+    // `software_lighting` and uploaded to the GPU, so the two paths cannot end
+    // up comparing different fits (`execute_renders_the_same_perspective_
+    // cascades_the_pass_fits` pins that property in the crate's own suite).
+    let camera = reference
+        .get_camera(0)
+        .expect("the parity reference always registers one camera");
+    let mut cascaded = ShadowPass::new(PARITY_SHADOW_MAP_SIZE, PARITY_CASCADE_COUNT);
+    cascaded.update_cascades(
+        &camera.view_matrix,
+        camera.fov_y,
+        camera.viewport.aspect_ratio(),
+        camera.near,
+        camera.far,
+        light_dir,
+    );
+    let gpu_cascades = GpuCascade::from_shadow_pass(&cascaded);
+    assert_eq!(
+        gpu_cascades.len(),
+        PARITY_CASCADE_COUNT as usize,
+        "the GPU must receive every fitted cascade"
+    );
+    assert!(
+        gpu_cascades[0].split_far < gpu_cascades[gpu_cascades.len() - 1].split_far,
+        "a multi-cascade scheme must fit more than one depth range: {gpu_cascades:?}"
+    );
+    let lighting =
+        GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO).with_cascades(&gpu_cascades);
+
+    gpu.render(&objects, &view, &projection, &lighting);
+    gpu.finish();
+    let gpu_lighting = gpu.read_lighting();
+    let (software, software_depth) = software_lighting(&reference, &cascaded, true);
+    let cascaded_metrics = parity_metrics(
+        "cascaded shadows (4 cascades)",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &gpu_lighting,
+        &software,
+        &software_depth,
+    );
+
+    // The software image must have been lit from the scheme the GPU was handed,
+    // otherwise the comparison above measures two different shadow schemes.
+    let software_cascades = reference.deferred_frame().cascades();
+    assert_eq!(
+        software_cascades.len(),
+        gpu_cascades.len(),
+        "the software frame fitted {} cascades, the GPU got {}",
+        software_cascades.len(),
+        gpu_cascades.len()
+    );
+    for (software_cascade, gpu_cascade) in software_cascades.iter().zip(&gpu_cascades) {
+        assert!(
+            (software_cascade.split_far - gpu_cascade.split_far).abs() <= 1.0e-4,
+            "cascade {} split diverges: software {} vs GPU {}",
+            software_cascade.index,
+            software_cascade.split_far,
+            gpu_cascade.split_far
+        );
+        let delta = software_cascade
+            .view_projection
+            .m
+            .iter()
+            .zip(gpu_cascade.view_projection.m.iter())
+            .map(|(software, gpu)| (software - gpu).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            delta <= 1.0e-4,
+            "cascade {} view-projection diverges between the software frame and the GPU upload \
+             (max element delta {delta})",
+            software_cascade.index
+        );
+    }
+
+    // Control: the same scene lit from a single 1024 map over the same range.
+    // It must disagree with the cascade image, which is what proves this scene
+    // depends on cascade selection and is not a layout that any number of maps
+    // would light identically.
+    let single = ShadowPass::new(PARITY_SHADOW_MAP_SIZE, 1);
+    let (single_software, single_depth) = software_lighting(&reference, &single, true);
+    // The software half must actually change with the cascade count; otherwise
+    // the parity check above would be comparing the two paths on the single-map
+    // image no matter what `GpuLighting::with_cascades` submitted.
+    let changed = software
+        .iter()
+        .zip(&single_software)
+        .filter(|(cascaded, single)| {
+            (cascaded.x - single.x).abs().max((cascaded.y - single.y).abs())
+                .max((cascaded.z - single.z).abs())
+                > 0.02
+        })
+        .count();
+    assert!(
+        changed > 500,
+        "the 4-cascade software image is nearly identical to the single-map one \
+         ({changed} pixels differ by more than 0.02), so this scene does not \
+         exercise cascade selection"
+    );
+    println!(
+        "  [cascaded shadows] software cascade count: {} | pixels differing from the single-map \
+         render: {changed}",
+        software_cascades.len()
+    );
+    let control = parity_metrics(
+        "cascaded shadows (control: 1 map)",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &gpu_lighting,
+        &single_software,
+        &single_depth,
+    );
+    assert!(
+        !control.failures().is_empty(),
+        "the single-map control matches the 4-cascade image, so this scene never exercises \
+         cascade selection"
+    );
+    println!(
+        "  [cascaded shadows] single-map control diverged as required: the scene is \
+         cascade-sensitive"
+    );
+
+    vec![cascaded_metrics]
+}
+
 fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     let mut metrics = Vec::new();
     metrics.extend(parity_scene_textured_normal_map(gpu));
@@ -3013,6 +3299,7 @@ fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     metrics.extend(parity_scene_concave_ssao(gpu));
     metrics.extend(parity_scene_second_casting_light(gpu));
     metrics.extend(parity_scene_fog(gpu));
+    metrics.extend(parity_scene_cascaded_shadows(gpu));
     parity_scene_skinned();
     metrics
 }

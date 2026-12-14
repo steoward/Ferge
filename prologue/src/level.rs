@@ -151,12 +151,55 @@ impl Marker {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColliderTag {
-    /// Solid wall / floor — blocks movement and stops bullets.
+    /// Solid wall: blocks movement, stops bullets and supports a stance.
     Solid,
-    /// Interior floor, does not block movement but catches bullets.
+    /// Interior floor or an opened door: supports a stance, blocks neither
+    /// movement nor sight.
+    ///
+    /// A `Floor` is walkable and is **not** cover — furniture-height floor
+    /// colliders (the bank counters at `level.rs:1314`, for one) no longer stop
+    /// sight or fire, while a closed `Door` still does — and that is a known
+    /// trade-off: retagging an opened door to `Floor` is what makes it passable,
+    /// so the tag cannot also mean "still opaque". The ground plane is not
+    /// affected: floor slabs baked into the heightfield are tested by the
+    /// terrain raycast, which is a separate surface.
     Floor,
-    /// Door that can be opened by the script.
+    /// Door that can be opened by the script: blocks sight until the script
+    /// retags it as [`ColliderTag::Floor`] (see `mission::open_vault`).
     Door,
+}
+
+impl ColliderTag {
+    /// Whether a collider with this tag is a surface a capsule can stand on.
+    ///
+    /// This is the vertical-support set: [`crate::collision`] resolves landings
+    /// against it and [`Level::ground_height`] reports it. A `Door` is excluded
+    /// — standing on a closed door is not standing on ground — and the script
+    /// retags an opened door to `Floor`, so a door becomes stance only when it
+    /// is open and walkable.
+    pub fn supports_stance(self) -> bool {
+        matches!(self, ColliderTag::Solid | ColliderTag::Floor)
+    }
+
+    /// Whether a collider with this tag blocks a horizontal move.
+    ///
+    /// Walls only: floors and doors are walked through, so a doorway stays
+    /// passable whatever its scripted state is.
+    pub fn blocks_movement(self) -> bool {
+        matches!(self, ColliderTag::Solid)
+    }
+
+    /// Whether a collider with this tag stops a line-of-sight or bullet ray.
+    ///
+    /// Walls and closed doors do; a `Floor` does not. That is the same
+    /// distinction the movement code makes, and it is what keeps an opened
+    /// vault door (retagged `Floor`) from blocking shots through its own
+    /// doorway. Downward sight lines still stop at the ground: the floor slabs
+    /// that carry terrain are baked into the heightfield, which the raycast
+    /// tests separately from the collider set.
+    pub fn blocks_rays(self) -> bool {
+        matches!(self, ColliderTag::Solid | ColliderTag::Door)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -548,9 +591,16 @@ impl Level {
     }
 
     /// Collider + terrain probe behind `ground_height(point, max_step)`.
+    ///
+    /// Only tags that support a stance count ([`ColliderTag::supports_stance`]),
+    /// the same set [`crate::collision::ground_below`] uses: a door top is a
+    /// door, not ground, so a closed door is never a place to stand.
     fn ground_height_with_step(&self, p: Vec3, max_step: f32) -> Option<f32> {
         let mut best: Option<f32> = None;
         for c in &self.colliders {
+            if !c.tag.supports_stance() {
+                continue;
+            }
             if !c.contains(Vec3::new(p.x, c.center.y, p.z), 0.0) {
                 continue;
             }

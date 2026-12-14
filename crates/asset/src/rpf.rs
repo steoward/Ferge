@@ -421,7 +421,18 @@ impl<R: Read + Seek> RpfArchive<R> {
             String::from_utf8_lossy(&sub[..len]).to_string()
         };
 
-        let mut raw_entries: Vec<RpfEntry> = Vec::with_capacity(entry_count);
+        // Fallible reserve, like the two tables above. The count is bounded by
+        // the stream itself - every declared entry must be backed by 16 TOC
+        // bytes, so `entry_count <= stream_len / 16` - but at that bound one
+        // slot of `RpfEntry` still costs several times its 16 TOC bytes, so a
+        // crafted archive could ask for a multiple of its own size in one
+        // infallible allocation: an OOM abort instead of a typed error.
+        let mut raw_entries: Vec<RpfEntry> = Vec::new();
+        raw_entries.try_reserve_exact(entry_count).map_err(|error| {
+            RpfError::InvalidTOC(format!(
+                "cannot reserve {entry_count} TOC entry slots: {error}"
+            ))
+        })?;
 
         for i in 0..entry_count {
             let chunk = &entries_data[i * 16..(i + 1) * 16];
@@ -1785,7 +1796,17 @@ mod tests {
                 Ok(_) => panic!("a 16-byte file cannot back a huge TOC claim"),
                 Err(error) => error,
             };
-            assert!(matches!(error, RpfError::InvalidTOC(_)), "{error:?}");
+            let RpfError::InvalidTOC(reason) = &error else {
+                panic!("{error:?}");
+            };
+            // The claim check must fire, not a later read or reserve: a refused
+            // TOC is a typed error about the declared extents ("header claims
+            // N TOC bytes but only M follow"), and the entry-slot reserve is
+            // only reachable once the claim is coherent.
+            assert!(
+                reason.starts_with("header claims"),
+                "the claim check must reject the extents before any read or reserve: {reason}"
+            );
         }
     }
 

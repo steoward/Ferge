@@ -311,6 +311,13 @@ pub struct NetplaySession {
     remote: Snapshot,
     input: Vec<u8>,
     connected: bool,
+    /// Datagrams the transport discards without the session ending.
+    ///
+    /// A peer address is not authenticated, so anything that reaches the socket
+    /// must be able to be ignored: malformed, oversized and codec-rejected
+    /// datagrams are counted here instead of returning an error that would stop
+    /// the frame.
+    dropped_datagrams: u64,
 }
 
 impl NetplaySession {
@@ -386,7 +393,17 @@ impl NetplaySession {
             remote: Snapshot::new(0),
             input: Vec::new(),
             connected: false,
+            dropped_datagrams: 0,
         }
+    }
+
+    /// Datagrams the transport discarded without the session ending.
+    ///
+    /// Nothing surfaces as an error for these, so this counter is the only way
+    /// a caller can tell "the peer stopped sending" from "every packet is being
+    /// rejected".
+    pub fn dropped_datagrams(&self) -> u64 {
+        self.dropped_datagrams
     }
 
     pub fn mode(&self) -> NetplayMode {
@@ -446,7 +463,10 @@ impl NetplaySession {
 
     /// Pumps the transport and returns whatever the session observed.
     ///
-    /// Call this once per frame before [`Self::apply_remote`].
+    /// Call this once per frame before [`Self::apply_remote`]. A datagram that
+    /// arrives but cannot be used is counted in [`Self::dropped_datagrams`] and
+    /// skipped; only conditions that mean the link itself is dead come back as
+    /// an error.
     pub fn poll(&mut self, now: f64) -> Result<Vec<NetplayEvent>, NetplayError> {
         let mut events = Vec::new();
         if !self.mode.is_enabled() {
@@ -454,7 +474,17 @@ impl NetplaySession {
         }
         let datagrams = self.drain_transport(now)?;
         for bytes in datagrams {
-            match NetMessage::decode(&bytes)? {
+            let message = match NetMessage::decode(&bytes) {
+                Ok(message) => message,
+                Err(_) => {
+                    // Delivered, but not a netplay message: a codec mismatch
+                    // (or an injected payload) is one lost datagram, not a
+                    // reason to end the session. The counter keeps it visible.
+                    self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
+                    continue;
+                }
+            };
+            match message {
                 NetMessage::Delta(delta) => {
                     if let Err(error) = self.remote.apply_delta(&delta) {
                         // A malformed or inconsistent delta must not kill the
@@ -583,6 +613,10 @@ impl NetplaySession {
     }
 
     /// Steps the transport to `now` and returns freshly delivered datagrams.
+    ///
+    /// Socket failures (bind/send/receive) stay fatal: they say nothing about a
+    /// datagram and the link cannot make progress. Recorded channel conditions
+    /// are split by [`is_discarded_datagram`].
     fn drain_transport(&mut self, now: f64) -> Result<Vec<Vec<u8>>, NetplayError> {
         match &mut self.transport {
             Transport::Offline => Ok(Vec::new()),
@@ -606,10 +640,14 @@ impl NetplaySession {
                 link.receive(now)
                     .map_err(|error| NetplayError::Bind(error.to_string()))?;
                 if let Some(error) = link.take_error() {
-                    if matches!(error, TransportError::PeerUnresponsive) {
-                        self.connected = false;
+                    if !is_discarded_datagram(&error) {
+                        if matches!(error, TransportError::PeerUnresponsive) {
+                            self.connected = false;
+                        }
+                        return Err(NetplayError::Transport(error));
                     }
-                    return Err(NetplayError::Transport(error));
+                    // The transport already dropped this datagram; end nothing.
+                    self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
                 }
                 Ok(link.take_delivered())
             }
@@ -626,6 +664,29 @@ impl fmt::Debug for NetplaySession {
             .field("remote_len", &self.remote.len())
             .finish()
     }
+}
+
+/// Whether a recorded transport condition describes one discarded datagram
+/// rather than a channel that can no longer be used.
+///
+/// Only the conditions that mean the channel itself is dead stay fatal: an
+/// unresponsive peer and an exhausted 32-bit sequence space both leave the link
+/// unusable, so the session has to end and say so. Everything else on this list
+/// is a single datagram the transport already dropped — malformed, oversized,
+/// unqueueable — or local backpressure that clears when the application drains.
+/// Treating those as fatal would let one packet end the session, and the peer
+/// address is not authenticated, so the packet need not even come from the peer.
+/// The wildcard is deliberate: an unknown condition stays fatal.
+fn is_discarded_datagram(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Malformed
+            | TransportError::ProtocolMismatch
+            | TransportError::PayloadTooLarge { .. }
+            | TransportError::EmptyPayload
+            | TransportError::QueueFull { .. }
+            | TransportError::DeliveredFull { .. }
+    )
 }
 
 /// Zeroes a non-finite vector so a broken caller cannot put NaN on the wire.
@@ -848,6 +909,157 @@ mod tests {
         ];
         for error in cases {
             assert!(!error.to_string().is_empty());
+        }
+    }
+
+    // -- Datagram drops at the consumer boundary ---------------------------
+
+    /// A session on a real loopback UDP socket plus the far end, so a test can
+    /// write bytes *as the peer*. `lifetime` is the channel's pending lifetime:
+    /// small values let a test reach `PeerUnresponsive` without waiting.
+    fn udp_session(
+        mode: NetplayMode,
+        lifetime: f64,
+    ) -> (NetplaySession, ow_net::UdpEndpoint, SocketAddr) {
+        let local = ow_net::UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let peer = ow_net::UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let config = NetplayConfig {
+            mode,
+            peer: Some(peer_addr),
+            ..NetplayConfig::default()
+        };
+        let channel = ReliableChannelConfig {
+            max_pending_lifetime: lifetime,
+            rto_min: 0.01,
+            rto_max: 0.05,
+            ..ReliableChannelConfig::default()
+        };
+        let link = UdpLink::from_endpoint(local, peer_addr, channel);
+        (
+            NetplaySession::with_transport(&config, Transport::Udp(Box::new(link))),
+            peer,
+            local_addr,
+        )
+    }
+
+    /// A peer address is not authenticated, so a datagram that reaches the
+    /// socket must be droppable. Before this pin the transport error recording
+    /// the drop came back as `NetplayError::Transport` and ended the frame.
+    #[test]
+    fn a_rejected_datagram_does_not_end_the_session() {
+        let (mut session, peer, local_addr) = udp_session(NetplayMode::Join, 30.0);
+
+        peer.send_to(b"not a ferge transport packet", local_addr).unwrap();
+        let events = session
+            .poll(1.0)
+            .expect("a dropped datagram must not fail the frame");
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(
+            session.dropped_datagrams(),
+            1,
+            "the drop must be counted, not swallowed"
+        );
+
+        // The session keeps running: more garbage is more drops, not an error.
+        peer.send_to(b"still not a packet", local_addr).unwrap();
+        let mut now = 1.0;
+        for _ in 0..200 {
+            now += 0.01;
+            session.poll(now).expect("drops must never become fatal");
+            if session.dropped_datagrams() == 2 {
+                break;
+            }
+        }
+        assert_eq!(session.dropped_datagrams(), 2);
+    }
+
+    /// A delivered datagram whose payload is not a netplay message is one lost
+    /// datagram, not a fatal codec error: the transport delivered it, so only
+    /// the codec can reject it.
+    #[test]
+    fn a_delivered_payload_that_is_not_a_message_is_dropped() {
+        let (mut session, peer_endpoint, local_addr) = udp_session(NetplayMode::Join, 30.0);
+        let mut peer_link = UdpLink::from_endpoint(
+            peer_endpoint,
+            local_addr,
+            ReliableChannelConfig::default(),
+        );
+        peer_link
+            .queue(b"this is not a netplay message".to_vec())
+            .expect("the peer queues a payload");
+        peer_link.poll(1.0).expect("the peer sends it");
+
+        let events = session
+            .poll(1.0)
+            .expect("a useless payload must not fail the frame");
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(session.dropped_datagrams(), 1);
+        assert!(!session.is_connected());
+    }
+
+    /// The fatal half: a peer that never acknowledges is a dead channel, so the
+    /// session has to say so instead of counting drops forever.
+    #[test]
+    fn an_unresponsive_peer_still_ends_the_session() {
+        let (mut session, _peer, _local_addr) = udp_session(NetplayMode::Host, 0.2);
+        session
+            .snapshot(&[entity(1, 1.0)])
+            .expect("the host side queues a payload");
+
+        // Nothing ever acknowledges it, so the channel expires the sequence.
+        let mut now = 0.0;
+        let mut outcome = None;
+        for _ in 0..400 {
+            now += 0.01;
+            match session.poll(now) {
+                Ok(events) => assert!(events.is_empty(), "{events:?}"),
+                Err(error) => {
+                    outcome = Some(error);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            outcome,
+            Some(NetplayError::Transport(TransportError::PeerUnresponsive)),
+            "an unresponsive peer must stay a fatal transport error"
+        );
+        assert!(!session.is_connected());
+    }
+
+    /// The classification is the contract, so pin it directly: the end-to-end
+    /// test above can only reach one terminal condition.
+    #[test]
+    fn only_dead_channel_conditions_stay_fatal() {
+        for dropped in [
+            TransportError::Malformed,
+            TransportError::ProtocolMismatch,
+            TransportError::PayloadTooLarge {
+                size: 4096,
+                max: 1200,
+            },
+            TransportError::EmptyPayload,
+            TransportError::QueueFull { queued: 9, max: 8 },
+            TransportError::DeliveredFull {
+                delivered: 9,
+                max: 8,
+            },
+        ] {
+            assert!(
+                is_discarded_datagram(&dropped),
+                "{dropped:?} only discards a datagram"
+            );
+        }
+        for fatal in [
+            TransportError::PeerUnresponsive,
+            TransportError::SequenceExhausted,
+        ] {
+            assert!(
+                !is_discarded_datagram(&fatal),
+                "{fatal:?} means the channel is dead"
+            );
         }
     }
 }

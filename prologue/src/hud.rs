@@ -2,9 +2,20 @@
 //!
 //! All drawing happens inside an orthographic 2D projection set up by
 //! [`crate::render::begin_2d`]. The retained HUD panels reuse their widget
-//! trees and command buffer between frames, and both the ammo text and the
-//! panel data format into reused thread-local buffers, so a steady HUD
-//! allocates nothing per frame.
+//! trees and command buffer between frames, and every text overlay — ammo,
+//! money, hostiles, speed, status line, pause-menu row values — formats into a
+//! per-thread scratch [`String`] instead of a fresh one, so a steady frame in
+//! either the HUD or the pause menu does not allocate.
+//!
+//! Two invariants keep that true, and both have pins: the writers in this file
+//! take `&mut String` and reuse its capacity (`reuse_string`,
+//! `write_ammo_pair`, `write_money`, `write_hostiles`, `write_menu_value`,
+//! `reuse_optional_string`), and the layout path in [`crate::ui`] writes
+//! wrapped paragraphs straight into the reused command buffers
+//! (`Widget::Paragraph` / `CommandWriter::append_text`) rather than building
+//! `Vec<String>` lines. A `format!` or `to_string` in a draw function is
+//! therefore a regression against this promise, not a convenience. See
+//! `docs/reviews/qa-prologue-render.md` (M-01).
 
 // These are thin wrappers over OpenGL entry points: every one requires a
 // current GL context. That single contract is documented here instead of on
@@ -206,21 +217,122 @@ pub fn text_width(s: &str, scale: f32) -> f32 {
     s.chars().count() as f32 * CHAR_W * scale
 }
 
+/// Clear space kept between a viewport-fitted HUD element and the window
+/// edge. Every element laid out from measured text goes through
+/// [`centered_x`], [`right_aligned_x`] or [`centered_origin`] so a resize
+/// cannot push it past this margin.
+pub const SAFE_INSET: f32 = 4.0;
+
+/// Right-hand margin of the status line, outside [`SAFE_INSET`].
+pub const STATUS_MARGIN: f32 = 12.0;
+
+/// Horizontal padding inside a subtitle or prompt panel.
+pub const TEXT_PANEL_PAD: f32 = 14.0;
+
+/// Width used by the placement helpers: a negative measurement reads as 0 and
+/// a non-finite one as "as wide as the screen", so a broken measurement pins
+/// the element to the safe inset instead of walking it off an edge.
+fn placement_width(width: f32, win_w: f32) -> f32 {
+    if width.is_finite() {
+        width.max(0.0)
+    } else {
+        win_w
+    }
+}
+
+/// Left edge of a `width`-wide run centred on a `win_w`-wide viewport.
+///
+/// The run is pushed inside [`SAFE_INSET`] when it fits, and pinned to the
+/// inset when it is wider than the viewport: a long prompt loses its
+/// right-hand end instead of hanging off both sides.
+pub fn centered_x(win_w: f32, width: f32) -> f32 {
+    let win_w = sanitize_extent(win_w);
+    ((win_w - placement_width(width, win_w)) * 0.5).max(SAFE_INSET)
+}
+
+/// Left edge of a `width`-wide run right-aligned on a `win_w`-wide viewport,
+/// kept inside [`SAFE_INSET`] like [`centered_x`].
+///
+/// The offset comes from the measured run, not from a fixed pixel budget, so a
+/// four-digit frame rate or an eighty-minute clock cannot run off the edge.
+pub fn right_aligned_x(win_w: f32, width: f32) -> f32 {
+    let win_w = sanitize_extent(win_w);
+    (win_w - placement_width(width, win_w) - STATUS_MARGIN).max(SAFE_INSET)
+}
+
+/// Distance from the right edge at which the status line has always started.
+///
+/// The pre-wave-18 readout was drawn at a fixed `win_w - 168.0`, which is where
+/// it still belongs on a roomy window — moving it to the measured
+/// [`right_aligned_x`] would have shifted it 72 px right at 1280×720, and a
+/// repositioned readout is a visible change that no status-line defect requires.
+pub const STATUS_ANCHOR: f32 = 168.0;
+
+/// Left edge of the status line: the historical [`STATUS_ANCHOR`] whenever the
+/// text fits, otherwise the measured [`right_aligned_x`] so a four-digit frame
+/// rate and an eighty-minute clock cannot run off the right edge.
+pub fn status_x(win_w: f32, width: f32) -> f32 {
+    let win_w = sanitize_extent(win_w);
+    (win_w - STATUS_ANCHOR)
+        .min(right_aligned_x(win_w, width))
+        .max(SAFE_INSET)
+}
+
+/// Top-left origin that centres `panel` inside `viewport`.
+///
+/// A panel larger than the viewport pins to the origin instead of hanging off
+/// the top-left corner, so its title and first rows stay readable.
+pub fn centered_origin(viewport: Vec2, panel: Vec2) -> Vec2 {
+    let (vw, vh) = (sanitize_extent(viewport.x), sanitize_extent(viewport.y));
+    Vec2::new(
+        ((vw - placement_width(panel.x, vw)) * 0.5).max(0.0),
+        ((vh - placement_width(panel.y, vh)) * 0.5).max(0.0),
+    )
+}
+
 pub unsafe fn text_centered(s: &str, cx: f32, y: f32, scale: f32, color: [f32; 4]) {
     text_shadow(s, cx - text_width(s, scale) * 0.5, y, scale, color);
 }
 
+/// Formats `n` with thousands separators: `1,234,567`, digits only.
+///
+/// The currency sign is the caller's: the HUD templates in [`crate::ui`] write
+/// their own `$`, and [`write_haul`] does the same for the overlay readout.
 pub fn format_money(n: u32) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + 4);
-    let len = s.len();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (len - i).is_multiple_of(3) {
+    let mut out = String::with_capacity(12);
+    write_money(&mut out, n);
+    out
+}
+
+/// Appends `$1,234,567` to `out` (the caller owns clearing the buffer).
+fn write_haul(out: &mut String, n: u32) {
+    out.push('$');
+    write_money(out, n);
+}
+
+/// Appends `1,234,567` to `out`, digits and separators only.
+///
+/// The digits go through a stack buffer: `u32::to_string()` would allocate,
+/// which is exactly what this writer exists to avoid.
+fn write_money(out: &mut String, n: u32) {
+    let mut digits = [0u8; 10]; // u32::MAX has ten digits
+    let mut len = 0;
+    let mut value = n;
+    loop {
+        digits[len] = b'0' + (value % 10) as u8;
+        value /= 10;
+        len += 1;
+        if value == 0 {
+            break;
+        }
+    }
+    for i in (0..len).rev() {
+        out.push(digits[i] as char);
+        // `i` is also the number of digits still unwritten after this one.
+        if i > 0 && i.is_multiple_of(3) {
             out.push(',');
         }
-        out.push(c);
     }
-    out
 }
 
 /// Appends `secs` as `MM:SS` to `out` (the caller owns clearing the buffer).
@@ -234,6 +346,53 @@ pub fn format_time(secs: f32) -> String {
     let mut out = String::new();
     write_time(&mut out, secs);
     out
+}
+
+/// Appends `12 / 96` to `out` (the caller owns clearing the buffer).
+fn write_ammo_pair(out: &mut String, magazine: u32, reserve: u32) {
+    use std::fmt::Write;
+    let _ = write!(out, "{magazine} / {reserve}");
+}
+
+/// Appends `HOSTILES: 7` to `out` (the caller owns clearing the buffer).
+fn write_hostiles(out: &mut String, cops: u32) {
+    use std::fmt::Write;
+    let _ = write!(out, "HOSTILES: {cops}");
+}
+
+/// Writes the pause-menu row's value into `out` and reports whether it has one.
+///
+/// Clearing and writing in place is what lets the menu draw a steady frame
+/// without allocating a `String` per row.
+fn write_menu_value(
+    out: &mut String,
+    item: crate::menu::MenuItem,
+    view: &PauseMenuView<'_>,
+) -> bool {
+    use std::fmt::Write;
+    out.clear();
+    match item {
+        crate::menu::MenuItem::MasterVolume => {
+            if view.muted {
+                out.push_str("MUTED");
+            } else {
+                let _ = write!(out, "{:.0}%", view.volume * 100.0);
+            }
+        }
+        crate::menu::MenuItem::Mute => out.push_str(if view.muted { "OFF" } else { "ON" }),
+        crate::menu::MenuItem::Sensitivity => {
+            let _ = write!(out, "{:.2}X", view.sensitivity);
+        }
+        crate::menu::MenuItem::Restart => {
+            if view.restart_enabled {
+                out.clear();
+            } else {
+                out.push_str("UNAVAILABLE");
+            }
+        }
+        _ => out.clear(),
+    }
+    !out.is_empty()
 }
 
 /// Wanted stars the HUD should show: the live scripted level while the
@@ -567,9 +726,18 @@ pub struct Segment {
 }
 
 /// Four diagonal ticks around `(cx, cy)`, starting `gap` away from the centre.
+///
+/// `f32::max` only sanitises NaN: `gap.max(0.0)` still lets `+∞` through, and
+/// an infinite gap drives every tick endpoint to `±∞` (and `∞ - ∞` to NaN), so
+/// one hostile extent replaces the whole marker with unrenderable geometry.
+/// Extents go through [`sanitize_extent`], which treats every non-finite value
+/// as zero, and a non-finite centre collapses to the origin rather than
+/// producing NaN endpoints.
 pub fn hit_marker_segments(cx: f32, cy: f32, gap: f32, len: f32) -> [Segment; 4] {
-    let gap = gap.max(0.0);
-    let len = len.max(0.0);
+    let gap = sanitize_extent(gap);
+    let len = sanitize_extent(len);
+    let cx = if cx.is_finite() { cx } else { 0.0 };
+    let cy = if cy.is_finite() { cy } else { 0.0 };
     [
         Segment {
             x0: cx - gap - len,
@@ -1290,6 +1458,28 @@ thread_local! {
     /// Reused buffer for the status line and the speed readout.
     static SCRATCH_TEXT: std::cell::RefCell<String> =
         const { std::cell::RefCell::new(String::new()) };
+    /// Reused buffer for the one-shot readouts (weapon pair, haul, hostiles,
+    /// pause-menu row values). Shared on purpose: each site formats and draws
+    /// inside one borrow, so they never observe each other's text.
+    static READOUT_TEXT: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+    /// Parked buffer for an optional panel line that is currently absent, so
+    /// toggling it off and on again reuses the allocation.
+    static SPARE_OPTIONAL_TEXT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Takes the parked optional buffer, or a fresh empty one.
+fn take_spare_optional() -> String {
+    SPARE_OPTIONAL_TEXT
+        .with(|spare| spare.borrow_mut().take())
+        .unwrap_or_default()
+}
+
+/// Capacity of the parked optional buffer; `0` when nothing is parked.
+#[cfg(test)]
+fn spare_optional_capacity() -> usize {
+    SPARE_OPTIONAL_TEXT.with(|spare| spare.borrow().as_ref().map_or(0, String::capacity))
 }
 
 /// Overwrites `buffer` with `value`, keeping its allocation.
@@ -1301,10 +1491,25 @@ fn reuse_string(buffer: &mut String, value: &str) {
 }
 
 /// Overwrites `slot` with `value`, keeping the allocation when both are set.
+///
+/// Clearing the line parks the buffer in [`SPARE_OPTIONAL_TEXT`] rather than
+/// dropping it. Assigning `None` frees the `String`, so a line that toggles
+/// off and on — the objective sub-line does, once per mission stage — would
+/// allocate again on every toggle and the reuse this function exists for is
+/// lost. The slot still reads `None` while cleared, so callers that skip an
+/// absent line keep skipping it; an empty `Some("")` would draw a blank line
+/// instead, which is a visible change, not a fix.
 fn reuse_optional_string(slot: &mut Option<String>, value: Option<&str>) {
     match value {
-        Some(value) => reuse_string(slot.get_or_insert_with(String::new), value),
-        None => *slot = None,
+        Some(value) => {
+            let buffer = slot.get_or_insert_with(take_spare_optional);
+            reuse_string(buffer, value);
+        }
+        None => {
+            if let Some(buffer) = slot.take() {
+                SPARE_OPTIONAL_TEXT.with(|spare| *spare.borrow_mut() = Some(buffer));
+            }
+        }
     }
 }
 
@@ -1699,8 +1904,13 @@ unsafe fn draw_weapon(h: &HudState) {
     let y = h.win_h - 74.0;
     rect(x - 10.0, y - 6.0, 210.0, 52.0, PANEL);
     text_shadow(h.weapon, x, y, 1.4, WHITE);
-    let ammo = format!("{} / {}", h.magazine, h.ammo);
-    text_shadow(&ammo, x, y + 22.0, 1.6, if h.magazine == 0 { RED } else { GOLD });
+    let color = if h.magazine == 0 { RED } else { GOLD };
+    READOUT_TEXT.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        buffer.clear();
+        write_ammo_pair(&mut buffer, h.magazine, h.ammo);
+        text_shadow(buffer.as_str(), x, y + 22.0, 1.6, color);
+    });
 }
 
 unsafe fn draw_money(h: &HudState) {
@@ -1708,9 +1918,13 @@ unsafe fn draw_money(h: &HudState) {
     let y = 46.0;
     rect(x - 10.0, y - 10.0, 210.0, 44.0, PANEL);
     text_shadow("HAUL", x, y, 1.0, DIM);
-    let m = format!("${}", format_money(h.money));
     let col = if h.money >= h.money_required { GOLD } else { WHITE };
-    text_shadow(&m, x, y + 15.0, 1.7, col);
+    READOUT_TEXT.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        buffer.clear();
+        write_haul(&mut buffer, h.money);
+        text_shadow(buffer.as_str(), x, y + 15.0, 1.7, col);
+    });
 }
 
 unsafe fn draw_police(h: &HudState) {
@@ -1727,8 +1941,12 @@ unsafe fn draw_police(h: &HudState) {
         draw_star(cx, y + 12.0, 1.4, if lit { GOLD } else { [0.24, 0.24, 0.26, 1.0] });
     }
     if h.cops_remaining > 0 {
-        let s = format!("HOSTILES: {}", h.cops_remaining);
-        text_shadow(&s, x, y + 28.0, 1.1, RED);
+        READOUT_TEXT.with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            buffer.clear();
+            write_hostiles(&mut buffer, h.cops_remaining);
+            text_shadow(buffer.as_str(), x, y + 28.0, 1.1, RED);
+        });
     }
 }
 
@@ -1736,10 +1954,39 @@ unsafe fn draw_star(cx: f32, cy: f32, s: f32, color: [f32; 4]) {
     draw_star_shape(cx, cy, s, 1.0, color);
 }
 
+/// Panel rect of the speedometer, anchored bottom-right.
+///
+/// The panel keeps its natural size when the window has room for it and shrinks
+/// to the viewport otherwise, so the gauge never starts outside the screen on a
+/// short window.
+pub fn speedo_panel(viewport: Vec2) -> Rect {
+    let vw = sanitize_extent(viewport.x);
+    let vh = sanitize_extent(viewport.y);
+    let w = 192.0_f32.min(vw);
+    let h = 124.0_f32.min(vh);
+    // Bottom-right by 226/222 px, pulled back inside the safe area, and flush
+    // to the edge when the panel is as large as the viewport allows.
+    Rect::new(
+        anchored_origin(vw, w, 226.0),
+        anchored_origin(vh, h, 222.0),
+        w,
+        h,
+    )
+}
+
+/// `offset` from the far end of `extent`, kept inside [`SAFE_INSET`] and never
+/// negative for an element of `size`.
+fn anchored_origin(extent: f32, size: f32, offset: f32) -> f32 {
+    let lo = SAFE_INSET.min((extent - size).max(0.0));
+    let hi = (extent - size - SAFE_INSET).max(lo);
+    (extent - offset).clamp(lo, hi)
+}
+
 unsafe fn draw_speedo(h: &HudState) {
-    let cx = h.win_w - 130.0;
-    let cy = h.win_h - 160.0;
-    rect(cx - 96.0, cy - 62.0, 192.0, 124.0, PANEL);
+    let panel = speedo_panel(Vec2::new(h.win_w, h.win_h));
+    let cx = panel.x + 96.0;
+    let cy = panel.y + 62.0;
+    rect(panel.x, panel.y, panel.w, panel.h, PANEL);
     // Arc gauge, 0..240 km/h mapped to 140..400 degrees
     let lo = 140.0f32;
     let sweep = 260.0f32;
@@ -1871,21 +2118,23 @@ unsafe fn draw_subtitle(h: &HudState) {
     }
     let scale = 1.6;
     let w = text_width(sub, scale);
-    let x = h.win_w * 0.5 - w * 0.5;
+    let panel_w = w + 2.0 * TEXT_PANEL_PAD;
+    let panel_x = centered_x(h.win_w, panel_w);
     let y = h.win_h - 132.0;
-    rect(x - 14.0, y - 8.0, w + 28.0, 26.0, [0.0, 0.0, 0.0, 0.55]);
-    text_shadow(sub, x, y, scale, WHITE);
+    rect(panel_x, y - 8.0, panel_w, 26.0, [0.0, 0.0, 0.0, 0.55]);
+    text_shadow(sub, panel_x + TEXT_PANEL_PAD, y, scale, WHITE);
 }
 
 unsafe fn draw_prompt(h: &HudState) {
     let Some(p) = h.interact_prompt else { return };
     let scale = 1.5;
     let w = text_width(p, scale);
-    let x = h.win_w * 0.5 - w * 0.5;
+    let panel_w = w + 2.0 * TEXT_PANEL_PAD;
+    let panel_x = centered_x(h.win_w, panel_w);
     let y = h.win_h * 0.5 + 62.0;
-    rect(x - 14.0, y - 8.0, w + 28.0, 26.0, [0.0, 0.0, 0.0, 0.62]);
-    rect_outline(x - 14.0, y - 8.0, w + 28.0, 26.0, 1.2, GOLD);
-    text_shadow(p, x, y, scale, GOLD);
+    rect(panel_x, y - 8.0, panel_w, 26.0, [0.0, 0.0, 0.0, 0.62]);
+    rect_outline(panel_x, y - 8.0, panel_w, 26.0, 1.2, GOLD);
+    text_shadow(p, panel_x + TEXT_PANEL_PAD, y, scale, GOLD);
 }
 
 unsafe fn draw_status(h: &HudState) {
@@ -1895,7 +2144,9 @@ unsafe fn draw_status(h: &HudState) {
         buffer.clear();
         let _ = write!(buffer, "{:.0} FPS   ", h.fps);
         write_time(&mut buffer, h.elapsed);
-        text_shadow(buffer.as_str(), h.win_w - 168.0, 16.0, 1.0, [0.60, 0.62, 0.66, 0.9]);
+        let scale = 1.0;
+        let x = status_x(h.win_w, text_width(buffer.as_str(), scale));
+        text_shadow(buffer.as_str(), x, 16.0, scale, [0.60, 0.62, 0.66, 0.9]);
     });
 }
 
@@ -1954,7 +2205,7 @@ pub struct PauseMenuView<'a> {
 }
 
 pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
-    use crate::menu::{MenuItem, MENU_ITEMS};
+    use crate::menu::MENU_ITEMS;
 
     begin_2d(win_w, win_h);
     gl::glDisable(gl::GL_DEPTH_TEST);
@@ -1965,8 +2216,10 @@ pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
 
     let panel_w = 640.0;
     let panel_h = 460.0;
-    let x = (win_w - panel_w) * 0.5;
-    let y = (win_h - panel_h) * 0.5;
+    // Centred, but never hung off the top-left corner on a small window.
+    let origin = centered_origin(Vec2::new(win_w, win_h), Vec2::new(panel_w, panel_h));
+    let x = origin.x;
+    let y = origin.y;
     rect(x, y, panel_w, panel_h, [0.035, 0.04, 0.05, 0.94]);
     rect(x, y, panel_w, 4.0, GOLD);
     rect(x, y + 64.0, panel_w, 1.0, [0.22, 0.24, 0.28, 1.0]);
@@ -1991,41 +2244,19 @@ pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
         }
         text(item.label(), row_x, row_y, 1.5, if selected { GOLD } else { WHITE });
 
-        let value = match item {
-            MenuItem::MasterVolume => {
-                if view.muted {
-                    "MUTED".to_string()
-                } else {
-                    format!("{:.0}%", view.volume * 100.0)
-                }
+        READOUT_TEXT.with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            if write_menu_value(&mut buffer, *item, view) {
+                let vw = text_width(buffer.as_str(), 1.3);
+                text(
+                    buffer.as_str(),
+                    x + panel_w - 36.0 - vw,
+                    row_y + 2.0,
+                    1.3,
+                    if selected { GOLD } else { DIM },
+                );
             }
-            MenuItem::Mute => {
-                if view.muted {
-                    "OFF".to_string()
-                } else {
-                    "ON".to_string()
-                }
-            }
-            MenuItem::Sensitivity => format!("{:.2}X", view.sensitivity),
-            MenuItem::Restart => {
-                if view.restart_enabled {
-                    String::new()
-                } else {
-                    "UNAVAILABLE".to_string()
-                }
-            }
-            _ => String::new(),
-        };
-        if !value.is_empty() {
-            let vw = text_width(&value, 1.3);
-            text(
-                &value,
-                x + panel_w - 36.0 - vw,
-                row_y + 2.0,
-                1.3,
-                if selected { GOLD } else { DIM },
-            );
-        }
+        });
         row_y += 44.0;
     }
 
@@ -2376,6 +2607,141 @@ mod tests {
         let degenerate = hit_marker_segments(0.0, 0.0, -5.0, -3.0);
         assert_eq!(degenerate[0].x0, 0.0);
         assert_eq!(degenerate[0].y1, 0.0);
+    }
+
+    /// `f32::max` passes `+∞` through, and an infinite gap or length sends
+    /// every tick endpoint to `±∞` (and `∞ - ∞` to NaN), so the whole marker
+    /// became unrenderable geometry from one hostile extent.
+    #[test]
+    fn hit_marker_segments_reject_non_finite_extents() {
+        for ticks in [
+            hit_marker_segments(0.0, 0.0, f32::INFINITY, 4.0),
+            hit_marker_segments(0.0, 0.0, 6.0, f32::INFINITY),
+            hit_marker_segments(0.0, 0.0, f32::NAN, f32::NAN),
+            hit_marker_segments(f32::NAN, f32::INFINITY, 6.0, 4.0),
+        ] {
+            for tick in ticks {
+                for value in [tick.x0, tick.y0, tick.x1, tick.y1] {
+                    assert!(value.is_finite(), "tick endpoint = {value}");
+                }
+            }
+        }
+
+        // A poisoned extent degrades to the bare tick, with the gap collapsed.
+        let poisoned = hit_marker_segments(0.0, 0.0, f32::INFINITY, 4.0);
+        assert_eq!(poisoned[0].x0, -4.0);
+        assert_eq!(poisoned[0].y0, -4.0);
+        assert_eq!(poisoned[0].x1, 0.0);
+        assert_eq!(poisoned[0].y1, 0.0);
+        // Finite input is untouched.
+        assert_eq!(
+            hit_marker_segments(100.0, 50.0, 6.0, 4.0)[0],
+            Segment {
+                x0: 90.0,
+                y0: 40.0,
+                x1: 94.0,
+                y1: 44.0
+            }
+        );
+    }
+
+    // -- Allocation discipline --------------------------------------------
+
+    /// The readouts must format into a buffer they are handed, so a steady
+    /// frame does not allocate one `String` per label.
+    #[test]
+    fn readout_writers_reuse_their_buffers() {
+        let mut buffer = String::with_capacity(64);
+        buffer.push_str("stale text that must be gone");
+
+        buffer.clear();
+        write_ammo_pair(&mut buffer, 12, 96);
+        assert_eq!(buffer, "12 / 96");
+
+        let capacity = buffer.capacity();
+        buffer.clear();
+        write_hostiles(&mut buffer, 7);
+        assert_eq!(buffer, "HOSTILES: 7");
+
+        buffer.clear();
+        write_haul(&mut buffer, 1_234_567);
+        assert_eq!(buffer, "$1,234,567");
+        buffer.clear();
+        write_haul(&mut buffer, 0);
+        assert_eq!(buffer, "$0");
+        buffer.clear();
+        write_haul(&mut buffer, u32::MAX);
+        assert_eq!(buffer, "$4,294,967,295");
+        assert_eq!(buffer.capacity(), capacity, "the buffer keeps its capacity");
+
+        // The allocating wrapper keeps its digits-only contract, which the
+        // HUD templates in `ui.rs` rely on when they write their own `$`.
+        assert_eq!(format_money(1_234_567), "1,234,567");
+        assert_eq!(format_money(0), "0");
+        assert_eq!(format_money(999), "999");
+        assert_eq!(format_money(1_000), "1,000");
+        assert_eq!(format_money(u32::MAX), "4,294,967,295");
+    }
+
+    /// Pause-menu rows format in place; an empty result means "draw no value".
+    #[test]
+    fn menu_values_format_into_a_reused_buffer() {
+        use crate::menu::MenuItem;
+        let mut view = PauseMenuView {
+            selected: 0,
+            volume: 0.8,
+            muted: false,
+            sensitivity: 1.25,
+            restart_enabled: false,
+            footer: "",
+        };
+        let mut buffer = String::with_capacity(32);
+
+        assert!(write_menu_value(&mut buffer, MenuItem::MasterVolume, &view));
+        assert_eq!(buffer, "80%");
+        view.muted = true;
+        assert!(write_menu_value(&mut buffer, MenuItem::MasterVolume, &view));
+        assert_eq!(buffer, "MUTED");
+        assert!(write_menu_value(&mut buffer, MenuItem::Mute, &view));
+        assert_eq!(buffer, "OFF");
+        assert!(write_menu_value(&mut buffer, MenuItem::Sensitivity, &view));
+        assert_eq!(buffer, "1.25X");
+        assert!(write_menu_value(&mut buffer, MenuItem::Restart, &view));
+        assert_eq!(buffer, "UNAVAILABLE");
+        view.restart_enabled = true;
+        assert!(
+            !write_menu_value(&mut buffer, MenuItem::Restart, &view),
+            "an enabled restart row has no value to draw"
+        );
+        assert!(buffer.is_empty());
+        assert!(!write_menu_value(&mut buffer, MenuItem::Resume, &view));
+        assert!(buffer.is_empty(), "a stale value must not survive its row");
+    }
+
+    /// An optional panel line parks its buffer when it clears, so the next
+    /// frame that has text reuses the allocation instead of taking a new one.
+    #[test]
+    fn optional_line_reuses_its_buffer_across_a_toggle() {
+        SPARE_OPTIONAL_TEXT.with(|spare| *spare.borrow_mut() = None);
+        let mut slot: Option<String> = None;
+        let text = "Bring the shipment to the docks before dawn.";
+
+        reuse_optional_string(&mut slot, Some(text));
+        let capacity = slot.as_ref().expect("the line is set").capacity();
+        assert!(capacity >= text.len());
+
+        reuse_optional_string(&mut slot, None);
+        assert!(slot.is_none(), "a cleared line draws nothing");
+        assert_eq!(
+            spare_optional_capacity(),
+            capacity,
+            "the cleared buffer must be parked, not freed"
+        );
+
+        reuse_optional_string(&mut slot, Some(text));
+        assert_eq!(slot.as_deref(), Some(text));
+        assert_eq!(slot.as_ref().expect("set").capacity(), capacity);
+        assert_eq!(spare_optional_capacity(), 0, "the spare was taken back");
     }
 
     // -- Wanted stars ------------------------------------------------------
@@ -3404,5 +3770,145 @@ mod tests {
         assert!(polygon[..count].iter().all(|point| {
             point.x.is_finite() && point.y.is_finite() && point.x <= split + 1e-6
         }));
+    }
+
+    // -- Safe-area placement -----------------------------------------------
+
+    /// Status readout at a four-digit frame rate and an 87-minute clock,
+    /// i.e. the widest string `draw_status` can produce.
+    const WIDEST_STATUS: &str = "1000 FPS   87:59";
+
+    #[test]
+    fn status_line_stays_inside_the_safe_area_at_any_width() {
+        for text in ["60 FPS   01:35", WIDEST_STATUS] {
+            let width = text_width(text, 1.0);
+            for win_w in [1280.0, 640.0, 320.0, 200.0, 160.0, 96.0] {
+                let x = status_x(win_w, width);
+                assert!(
+                    x >= SAFE_INSET,
+                    "{text:?} starts off-screen on a {win_w}-wide window (x={x})"
+                );
+                if width + 2.0 * SAFE_INSET <= win_w {
+                    assert!(
+                        x + width <= win_w - SAFE_INSET,
+                        "{text:?} runs past the right edge on a {win_w}-wide window (right={})",
+                        x + width
+                    );
+                }
+            }
+        }
+        // On a roomy window the readout keeps its historical placement exactly:
+        // this is the assertion that stops a "safety" refactor from quietly
+        // moving the readout, which is what `right_aligned_x` alone did.
+        let width = text_width("60 FPS   01:35", 1.0);
+        approx(status_x(1280.0, width), 1112.0);
+        approx(status_x(1280.0, text_width(WIDEST_STATUS, 1.0)), 1112.0);
+        assert!(status_x(1280.0, width) <= right_aligned_x(1280.0, width));
+        // A long enough string still gives way to the measured margin.
+        approx(status_x(1280.0, 600.0), right_aligned_x(1280.0, 600.0));
+        // A broken measurement cannot walk the line off the left edge.
+        assert_eq!(right_aligned_x(160.0, f32::NAN), SAFE_INSET);
+        assert_eq!(status_x(160.0, f32::NAN), SAFE_INSET);
+        approx(right_aligned_x(1280.0, width), 1280.0 - width - STATUS_MARGIN);
+        assert_eq!(right_aligned_x(160.0, 10_000.0), SAFE_INSET);
+        assert_eq!(right_aligned_x(-8.0, 10.0), SAFE_INSET);
+    }
+
+    #[test]
+    fn long_prompts_and_subtitles_stay_inside_the_viewport() {
+        // 50 glyphs at the prompt scale: 450 px of text plus the panel padding.
+        let long_prompt = "PRESS AND HOLD [E] TO BOARD THE ARMOURED TRUCK NOW";
+        let panel_w = text_width(long_prompt, 1.5) + 2.0 * TEXT_PANEL_PAD;
+        for win_w in [1280.0, 640.0, 320.0, 200.0] {
+            let panel_x = centered_x(win_w, panel_w);
+            assert!(
+                panel_x >= SAFE_INSET,
+                "a {panel_w}-wide prompt panel starts off-screen on a {win_w}-wide window (x={panel_x})"
+            );
+            if panel_w + 2.0 * SAFE_INSET <= win_w {
+                assert!(
+                    panel_x + panel_w <= win_w - SAFE_INSET,
+                    "a {panel_w}-wide prompt panel runs past the right edge on a {win_w}-wide window"
+                );
+            }
+        }
+        // A fitting subtitle is still exactly centred.
+        let short_panel = text_width("FOLLOW THE ROAD", 1.6) + 2.0 * TEXT_PANEL_PAD;
+        approx(centered_x(1280.0, short_panel), (1280.0 - short_panel) * 0.5);
+        // Wider than the window, or an unusable measurement: pinned to the
+        // left inset, never negative.
+        assert_eq!(centered_x(320.0, panel_w), SAFE_INSET);
+        assert_eq!(centered_x(320.0, f32::NAN), SAFE_INSET);
+        assert_eq!(centered_x(320.0, f32::INFINITY), SAFE_INSET);
+    }
+
+    #[test]
+    fn speedo_panel_stays_inside_the_viewport() {
+        for (win_w, win_h) in [
+            (1280.0, 720.0),
+            (640.0, 480.0),
+            (320.0, 240.0),
+            (320.0, 200.0),
+            (200.0, 120.0),
+        ] {
+            let panel = speedo_panel(Vec2::new(win_w, win_h));
+            assert!(
+                panel.x >= 0.0 && panel.y >= 0.0,
+                "the speedometer panel hangs off the top-left corner on {win_w}x{win_h} ({panel:?})"
+            );
+            assert!(
+                panel.x + panel.w <= win_w + 0.001 && panel.y + panel.h <= win_h + 0.001,
+                "the speedometer panel runs off the bottom-right on {win_w}x{win_h} ({panel:?})"
+            );
+            if panel.w + 2.0 * SAFE_INSET <= win_w {
+                assert!(panel.x >= SAFE_INSET && panel.x + panel.w <= win_w - SAFE_INSET + 0.001);
+            }
+            if panel.h + 2.0 * SAFE_INSET <= win_h {
+                assert!(panel.y >= SAFE_INSET && panel.y + panel.h <= win_h - SAFE_INSET + 0.001);
+            }
+        }
+        // The reference window keeps the historical placement exactly.
+        assert_eq!(
+            speedo_panel(Vec2::new(1280.0, 720.0)),
+            Rect::new(1054.0, 498.0, 192.0, 124.0)
+        );
+        // Degenerate viewports collapse instead of going negative.
+        assert_eq!(speedo_panel(Vec2::ZERO), Rect::new(0.0, 0.0, 0.0, 0.0));
+        assert_eq!(
+            speedo_panel(Vec2::new(f32::NAN, f32::INFINITY)),
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn pause_panel_origin_never_leaves_the_screen() {
+        let panel = Vec2::new(640.0, 460.0);
+        for (win_w, win_h) in [
+            (1280.0, 720.0),
+            (900.0, 600.0),
+            (640.0, 460.0),
+            (500.0, 400.0),
+            (320.0, 200.0),
+        ] {
+            let origin = centered_origin(Vec2::new(win_w, win_h), panel);
+            assert!(
+                origin.x >= 0.0 && origin.y >= 0.0,
+                "the pause panel hangs off the top-left corner on {win_w}x{win_h} (origin {origin:?})"
+            );
+            assert!(origin.x <= (win_w - panel.x).max(0.0) + 0.001);
+            assert!(origin.y <= (win_h - panel.y).max(0.0) + 0.001);
+        }
+        // The reference window keeps the historical placement exactly.
+        assert_eq!(
+            centered_origin(Vec2::new(1280.0, 720.0), panel),
+            Vec2::new(320.0, 130.0)
+        );
+        // Degenerate and non-finite viewports pin to the origin.
+        assert_eq!(centered_origin(Vec2::ZERO, panel), Vec2::ZERO);
+        assert_eq!(
+            centered_origin(Vec2::new(f32::NAN, f32::INFINITY), panel),
+            Vec2::ZERO
+        );
+        assert_eq!(centered_origin(Vec2::new(-40.0, -40.0), panel), Vec2::ZERO);
     }
 }

@@ -555,7 +555,7 @@ fn resolve_axes(
     capsule.feet.y += delta.y;
     for &index in candidates {
         let c = &level.colliders[index as usize];
-        if !matches!(c.tag, ColliderTag::Solid | ColliderTag::Floor) {
+        if !c.tag.supports_stance() {
             continue;
         }
         if !overlaps_xz(capsule, c) {
@@ -604,7 +604,7 @@ fn resolve_axes(
     span.observe(capsule);
     for &index in candidates {
         let c = &level.colliders[index as usize];
-        if c.tag != ColliderTag::Solid {
+        if !c.tag.blocks_movement() {
             continue;
         }
         if !overlaps_yz(capsule, c) {
@@ -631,7 +631,7 @@ fn resolve_axes(
     span.observe(capsule);
     for &index in candidates {
         let c = &level.colliders[index as usize];
-        if c.tag != ColliderTag::Solid {
+        if !c.tag.blocks_movement() {
             continue;
         }
         if !overlaps_xy(capsule, c) {
@@ -752,7 +752,7 @@ fn ground_height_window(
     let mut best: Option<f32> = None;
     for &index in candidates {
         let c = &level.colliders[index as usize];
-        if !matches!(c.tag, ColliderTag::Solid | ColliderTag::Floor) {
+        if !c.tag.supports_stance() {
             continue;
         }
         let (cmin, cmax) = (c.min(), c.max());
@@ -1119,6 +1119,12 @@ fn raycast_candidates(
     let mut best: Option<RayHit> = None;
     for &index in candidates {
         let c = &level.colliders[index as usize];
+        // Sight and fire agree with walkability: walls and closed doors stop a
+        // ray, floors (including an opened vault door, which the script retags
+        // to `Floor`) do not.
+        if !c.tag.blocks_rays() {
+            continue;
+        }
         let (cmin, cmax) = (c.min(), c.max());
         if let Some((t, n)) = ray_aabb_inv(origin, dir, inv, cmin, cmax, max_dist) {
             if best.is_none_or(|b| t < b.t) {
@@ -1483,6 +1489,12 @@ mod tests {
     fn raycast_level_reference(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit> {
         let mut best: Option<RayHit> = None;
         for c in &level.colliders {
+            // The tag rule is restated here on purpose rather than calling
+            // `ColliderTag::blocks_rays`: if the predicate drifts, this
+            // reference has to disagree with it.
+            if !matches!(c.tag, ColliderTag::Solid | ColliderTag::Door) {
+                continue;
+            }
             let (cmin, cmax) = (c.min(), c.max());
             if let Some((t, n)) = ray_aabb(origin, dir, cmin, cmax, max_dist) {
                 if best.is_none_or(|b: RayHit| t < b.t) {
@@ -2429,5 +2441,178 @@ mod tests {
         level.set_terrain(Some(field));
         assert_eq!(level.terrain_height(2.0, 2.0), None);
         assert!(level.ground_normal(2.0, 2.0).is_none());
+    }
+
+    /// F8's documented repro: a **one-sample-wide ridge** (a single height
+    /// column of 3.0 in an otherwise flat field) swept by a dense fan of
+    /// diagonal rays.
+    ///
+    /// The pre-fix half-cell march (`step = cell * 0.5`) skipped crossings
+    /// narrower than its step and missed ~15 % of exactly this fan. The walk
+    /// here is a deterministic fan rather than random rays so the case the
+    /// review used to prove the defect stays in the suite, and every ray is
+    /// judged against the `ow_physics` triangle oracle instead of a second
+    /// implementation.
+    #[test]
+    fn single_cell_ridge_rays_agree_with_the_triangle_oracle() {
+        use ow_physics::Ray;
+        let res = 12usize;
+        let origin = Vec3::new(-6.0, 0.0, -6.0);
+        let ridge_ix = 6usize;
+        let mut heights = Vec::with_capacity(res * res);
+        for _iz in 0..res {
+            for ix in 0..res {
+                heights.push(if ix == ridge_ix { 3.0 } else { 0.0 });
+            }
+        }
+        let hf = Heightfield::new(origin, res, 1.0, heights);
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(hf.clone())));
+
+        let mut compared = 0;
+        let mut hits = 0;
+        for i in 0..60 {
+            // 0.05..3.00: every ray enters below the ridge crest.
+            let y = 0.05 + i as f32 * 0.05;
+            for dir in [
+                Vec3::new(1.0, 0.0, 0.35),
+                Vec3::new(1.0, 0.0, -0.6),
+                Vec3::new(1.0, 0.02, 0.1),
+            ] {
+                let o = Vec3::new(-5.5, y, -5.5);
+                let max_dist = 40.0;
+                let want = hf.raycast(&Ray::new(o, dir).with_max_distance(max_dist));
+                let got = raycast_level(&level, o, dir, max_dist);
+                match (got, want) {
+                    (None, None) => {}
+                    (Some(g), Some(w)) => {
+                        assert!(
+                            (g.t - w.distance).abs() < 2.0e-3,
+                            "ridge distance {} vs {} at y={y} dir={dir:?}",
+                            g.t,
+                            w.distance
+                        );
+                        hits += 1;
+                    }
+                    (g, w) => panic!("ridge hit/miss diverged: {g:?} vs {w:?} at y={y} dir={dir:?}"),
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 180, "the whole fan must be compared");
+        assert!(hits > 20, "the ridge should block much of the fan, hit {hits}");
+    }
+
+    /// F10: spawn resolution converges — the terrain lift runs **inside** the
+    /// push-out loop, so a lift that lands inside a solid is pushed out again
+    /// and the terrain under the *new* XZ is re-checked.
+    ///
+    /// The scene is built so the two halves of the fix are separately visible:
+    /// `A` ejects the spawn point horizontally onto rising ground, that ground
+    /// is higher than the bottom of `B`, and `B` straddles the landing spot.
+    /// With the lift applied once after the loop (the pre-fix shape) the point
+    /// ends up embedded in `B`.
+    #[test]
+    fn resolve_spawn_lands_clear_of_solids_and_terrain() {
+        // Ground rising towards +x: 0.0 at x=-4, half a metre per sample.
+        let res = 9usize;
+        let origin = Vec3::new(-4.0, 0.0, -4.0);
+        let mut heights = Vec::with_capacity(res * res);
+        for _iz in 0..res {
+            for ix in 0..res {
+                heights.push(ix as f32 * 0.5);
+            }
+        }
+        let mut level = test_level(vec![
+            // Contains the requested spawn point.
+            BoxCollider::solid(Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.5, 1.0, 1.5)),
+            // Sits over the ground on the side `A` pushes towards.
+            BoxCollider::solid(Vec3::new(-1.0, 2.5, 0.0), Vec3::new(1.5, 1.0, 1.5)),
+        ]);
+        level.set_terrain(Some(GroundField::new(Heightfield::new(
+            origin, res, 1.0, heights,
+        ))));
+
+        let p = resolve_spawn(&level, Vec3::new(1.0, 0.5, 0.0));
+        assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite(), "{p:?}");
+        assert!(
+            !point_in_solid(&level, p),
+            "spawn resolved inside geometry: {p:?}"
+        );
+        let ground = level
+            .terrain_height(p.x, p.z)
+            .expect("the spawned point must stand on terrain");
+        assert!(p.y >= ground, "spawn sank below ground: {p:?} < {ground}");
+
+        // A point already clear of every solid stays where it is.
+        let clear = Vec3::new(3.0, 4.0, 3.0);
+        assert_eq!(resolve_spawn(&level, clear), clear);
+
+        // A point under the terrain on open ground is lifted exactly onto it.
+        let buried = Vec3::new(2.0, -5.0, 2.0);
+        let lifted = resolve_spawn(&level, buried);
+        assert!((lifted.y - level.terrain_height(2.0, 2.0).unwrap()).abs() < 1.0e-5);
+        assert!((lifted.x - buried.x).abs() < 1.0e-6 && (lifted.z - buried.z).abs() < 1.0e-6);
+    }
+
+    /// A door top is not a stance surface: the point probe must report the floor
+    /// under an actor, not the closed door standing over it.
+    ///
+    /// The pair is deliberate — same box, same position; only the tag differs.
+    /// `Door` (closed) is not walkable-on, `Floor` (what `open_vault` retags it
+    /// to) is. The pre-fix probe counted every tag, so it answered `3.3` for
+    /// both and the player stood on a closed door.
+    #[test]
+    fn a_door_top_is_not_ground() {
+        let door = BoxCollider {
+            tag: ColliderTag::Door,
+            ..BoxCollider::solid(Vec3::new(0.0, 1.8, 0.0), Vec3::new(1.5, 1.5, 0.5))
+        };
+        let floor = BoxCollider::floor(Vec3::new(0.0, -0.1, 0.0), Vec3::new(4.0, 0.1, 4.0));
+        let closed = test_level(vec![door.clone(), floor.clone()]);
+        let at = Vec3::new(0.0, 3.0, 0.0);
+        assert_eq!(
+            closed.ground_height(at, 0.5),
+            Some(0.0),
+            "the closed door top must not be a stance surface"
+        );
+
+        // Once the script opens the door the collider is a `Floor`, and its top
+        // is a real surface again.
+        let opened = test_level(vec![
+            BoxCollider {
+                tag: ColliderTag::Floor,
+                ..door
+            },
+            floor,
+        ]);
+        assert_eq!(opened.ground_height(at, 0.5), Some(3.3));
+    }
+
+    /// Sight and fire agree with walkability: a closed door stops a ray, the
+    /// same collider opened by the script (retagged `Floor`) does not, and a
+    /// wall always does.
+    #[test]
+    fn an_opened_door_does_not_block_sight_or_fire() {
+        let mut level = test_level(vec![BoxCollider {
+            tag: ColliderTag::Door,
+            ..BoxCollider::solid(Vec3::new(0.0, 1.5, 5.0), Vec3::new(1.5, 1.5, 0.2))
+        }]);
+        let from = Vec3::new(0.0, 1.5, 0.0);
+        let dir = Vec3::new(0.0, 0.0, 10.0);
+        let hit = raycast_level(&level, from, dir, 20.0).expect("a closed door blocks the shot");
+        assert!((hit.t - 4.8).abs() < 1.0e-4, "closed door hit at {}", hit.t);
+
+        // `mission::open_vault` retags the door; the doorway is now walkable and
+        // must also stop blocking shots through it.
+        level.colliders[0].tag = ColliderTag::Floor;
+        assert!(
+            raycast_level(&level, from, dir, 20.0).is_none(),
+            "the opened door still blocks the shot"
+        );
+
+        // The wall case is unchanged.
+        level.colliders[0].tag = ColliderTag::Solid;
+        assert!(raycast_level(&level, from, dir, 20.0).is_some());
     }
 }

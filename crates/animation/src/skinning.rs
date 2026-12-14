@@ -71,14 +71,25 @@ impl VertexInfluences {
     /// Renormalises the weights so they sum to exactly 1. Meshes that come in
     /// with non-normalised weights (common after quantisation) would otherwise
     /// drift vertices away from the bind pose.
+    ///
+    /// Non-finite weights are dropped first: one NaN out of a quantised buffer
+    /// would otherwise spread to every influence on the vertex. The sum is
+    /// accumulated in `f64` because four weights near `f32::MAX` overflow an
+    /// `f32` sum to infinity, which would zero every weight out instead of
+    /// scaling them.
     pub fn normalize(&mut self) {
-        let sum: f32 = self.weights.iter().map(|w| w.weight).sum();
+        for w in &mut self.weights {
+            if !w.weight.is_finite() {
+                w.weight = 0.0;
+            }
+        }
+        let sum: f64 = self.weights.iter().map(|w| f64::from(w.weight)).sum();
         if sum <= 1e-8 {
             return;
         }
         let inv = 1.0 / sum;
         for w in &mut self.weights {
-            w.weight *= inv;
+            w.weight = (f64::from(w.weight) * inv) as f32;
         }
     }
 
@@ -142,29 +153,39 @@ pub fn pack_skinning_matrices_flat(matrices: &[Mat4], out: &mut [f32]) {
 }
 
 /// Applies skinning to positions, in place.
+///
+/// Every buffer length is respected: vertices past the end of `base_positions`
+/// or `out_positions` are skipped, and an influence that names a bone outside
+/// `matrices` or carries a non-finite weight is ignored. A vertex with no
+/// applicable influence keeps its `base_positions` value, so truncated or
+/// mismatched asset data degrades to the bind pose instead of panicking.
 pub fn apply_skinning_positions(
     skin: &Skin,
     base_positions: &[Vec3],
     matrices: &[Mat4],
     out_positions: &mut [Vec3],
 ) {
-    for (i, influence) in skin.influences.iter().enumerate() {
+    let count = skin
+        .influences
+        .len()
+        .min(base_positions.len())
+        .min(out_positions.len());
+    for (i, influence) in skin.influences.iter().take(count).enumerate() {
         let base = base_positions[i];
 
-        if influence.influence_count() == 0 {
-            out_positions[i] = base;
-            continue;
-        }
-
         let mut accumulated = Vec3::ZERO;
+        let mut applied = false;
         for w in &influence.weights {
-            if w.weight == 0.0 {
+            if !w.weight.is_finite() || w.weight <= 0.0 {
                 continue;
             }
-            let m = &matrices[w.bone_index as usize];
+            let Some(m) = matrices.get(w.bone_index as usize) else {
+                continue;
+            };
             accumulated += m.transform_point(base) * w.weight;
+            applied = true;
         }
-        out_positions[i] = accumulated;
+        out_positions[i] = if applied { accumulated } else { base };
     }
 }
 
@@ -174,29 +195,41 @@ pub fn apply_skinning_positions(
 /// survive non-uniform scale. Recomputing an inverse per vertex is far too
 /// costly, so this uses the same 3×3 rotation block — which is exact whenever
 /// the bone's scale is uniform (the overwhelmingly common case).
+///
+/// Buffer bounds and unusable influences follow
+/// [`apply_skinning_positions`]: a vertex with no applicable influence keeps
+/// its `base_normals` value.
 pub fn apply_skinning_normals(
     skin: &Skin,
     base_normals: &[Vec3],
     matrices: &[Mat4],
     out_normals: &mut [Vec3],
 ) {
-    for (i, influence) in skin.influences.iter().enumerate() {
+    let count = skin
+        .influences
+        .len()
+        .min(base_normals.len())
+        .min(out_normals.len());
+    for (i, influence) in skin.influences.iter().take(count).enumerate() {
         let base = base_normals[i];
 
-        if influence.influence_count() == 0 {
-            out_normals[i] = base;
-            continue;
-        }
-
         let mut accumulated = Vec3::ZERO;
+        let mut applied = false;
         for w in &influence.weights {
-            if w.weight == 0.0 {
+            if !w.weight.is_finite() || w.weight <= 0.0 {
                 continue;
             }
-            let m = &matrices[w.bone_index as usize];
+            let Some(m) = matrices.get(w.bone_index as usize) else {
+                continue;
+            };
             accumulated += m.transform_vector(base) * w.weight;
+            applied = true;
         }
-        out_normals[i] = accumulated.normalize();
+        out_normals[i] = if applied {
+            accumulated.normalize()
+        } else {
+            base
+        };
     }
 }
 
@@ -236,8 +269,12 @@ pub fn decompose_matrix(m: &Mat4) -> (Vec3, Quat, Vec3) {
     let sz = Vec3::new(m.m[8], m.m[9], m.m[10]).length();
     let scale = Vec3::new(sx, sy, sz);
 
-    // Normalised 3×3 block -> quaternion (Shepperd's method).
-    let (sx, sy, sz) = if sx > 0.0 { (sx, sy, sz) } else { (1.0, 1.0, 1.0) };
+    // Normalised 3×3 block -> quaternion (Shepperd's method). Each column is
+    // divided by its own length: a collapsed or non-finite axis only makes its
+    // own column unusable, and falling back to a shared denominator for all
+    // three would rescale the valid columns and lose the rotation with them.
+    let denominator = |length: f32| if length.is_finite() && length > 0.0 { length } else { 1.0 };
+    let (sx, sy, sz) = (denominator(sx), denominator(sy), denominator(sz));
     let r = [
         [m.m[0] / sx, m.m[4] / sx, m.m[8] / sx],
         [m.m[1] / sy, m.m[5] / sy, m.m[9] / sy],
@@ -290,4 +327,187 @@ pub fn decompose_matrix(m: &Mat4) -> (Vec3, Quat, Vec3) {
     };
 
     (translation, rotation, scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    fn influence(bone_index: u16, weight: f32) -> VertexInfluences {
+        let mut influences = VertexInfluences::default();
+        influences.weights[0] = BoneWeight { bone_index, weight };
+        influences
+    }
+
+    fn translation(x: f32, y: f32, z: f32) -> Mat4 {
+        Transform {
+            position: Vec3::new(x, y, z),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        }
+        .to_mat4()
+    }
+
+    fn near(a: Vec3, b: Vec3) -> bool {
+        (a - b).length() < 1e-4
+    }
+
+    /// A skin may describe more vertices than the mesh buffers hold (a
+    /// truncated or mismatched asset). The extra influences must be ignored
+    /// rather than indexed out of bounds.
+    #[test]
+    fn skinning_skips_vertices_the_mesh_does_not_own() {
+        let skin = Skin::new(vec![influence(0, 1.0), influence(0, 1.0)]);
+        let matrices = vec![translation(5.0, 0.0, 0.0)];
+        let base = [Vec3::ZERO];
+        let mut out = [Vec3::new(9.0, 9.0, 9.0)];
+
+        apply_skinning_positions(&skin, &base, &matrices, &mut out);
+
+        assert!(near(out[0], Vec3::new(5.0, 0.0, 0.0)), "{:?}", out[0]);
+    }
+
+    /// An influence naming a bone outside the matrix slice is asset data we
+    /// cannot honour; the vertex keeps its bind position instead of panicking.
+    #[test]
+    fn skinning_positions_fall_back_when_a_bone_is_missing() {
+        let skin = Skin::new(vec![influence(7, 1.0)]);
+        let matrices = vec![translation(5.0, 0.0, 0.0)];
+        let base = [Vec3::new(1.0, 2.0, 3.0)];
+        let mut out = [Vec3::ZERO];
+
+        apply_skinning_positions(&skin, &base, &matrices, &mut out);
+
+        assert_eq!(out[0], base[0]);
+    }
+
+    #[test]
+    fn skinning_normals_fall_back_when_a_bone_is_missing() {
+        let skin = Skin::new(vec![influence(9, 1.0)]);
+        let matrices = vec![Mat4::identity()];
+        let base = [Vec3::new(0.0, 1.0, 0.0)];
+        let mut out = [Vec3::ZERO];
+
+        apply_skinning_normals(&skin, &base, &matrices, &mut out);
+
+        assert_eq!(out[0], base[0]);
+    }
+
+    /// NaN/infinite weights come out of quantised asset data; they must not
+    /// poison the vertex when a finite influence is also present.
+    #[test]
+    fn skinning_ignores_non_finite_weights() {
+        let mut nan = VertexInfluences::default();
+        nan.weights[0] = BoneWeight { bone_index: 0, weight: f32::NAN };
+        nan.weights[1] = BoneWeight { bone_index: 0, weight: 1.0 };
+        let mut infinite = VertexInfluences::default();
+        infinite.weights[0] = BoneWeight { bone_index: 0, weight: f32::INFINITY };
+        infinite.weights[1] = BoneWeight { bone_index: 0, weight: 1.0 };
+
+        let skin = Skin::new(vec![nan, infinite]);
+        let matrices = vec![translation(5.0, 0.0, 0.0)];
+        let base = [Vec3::ZERO, Vec3::ZERO];
+        let mut out = [Vec3::ZERO; 2];
+
+        apply_skinning_positions(&skin, &base, &matrices, &mut out);
+
+        assert!(near(out[0], Vec3::new(5.0, 0.0, 0.0)), "{:?}", out[0]);
+        assert!(near(out[1], Vec3::new(5.0, 0.0, 0.0)), "{:?}", out[1]);
+    }
+
+    #[test]
+    fn vertex_influences_drop_non_finite_weights_when_normalising() {
+        let mut influences = VertexInfluences::default();
+        influences.weights[0] = BoneWeight { bone_index: 0, weight: f32::NAN };
+        influences.weights[1] = BoneWeight { bone_index: 1, weight: 3.0 };
+
+        influences.normalize();
+
+        assert_eq!(influences.weights[0].weight, 0.0);
+        assert!((influences.weights[1].weight - 1.0).abs() < 1e-6);
+    }
+
+    /// Two weights near `f32::MAX` overflow an f32 sum to infinity; the
+    /// normalisation must still divide them, not zero them out.
+    #[test]
+    fn vertex_influences_normalise_huge_weights() {
+        let mut influences = VertexInfluences::default();
+        influences.weights[0] = BoneWeight { bone_index: 0, weight: 3.0e38 };
+        influences.weights[1] = BoneWeight { bone_index: 1, weight: 3.0e38 };
+
+        influences.normalize();
+
+        assert!((influences.weights[0].weight - 0.5).abs() < 1e-5);
+        assert!((influences.weights[1].weight - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn compute_skinning_matrices_uses_the_shortest_input() {
+        let bind = [Transform::identity(), Transform::identity()];
+        let inverse_bind = [Transform::identity()];
+
+        assert_eq!(compute_skinning_matrices(&bind, &inverse_bind).len(), 1);
+    }
+
+    #[test]
+    fn pack_skinning_matrices_leaves_a_short_buffer_untouched() {
+        let matrices = vec![Mat4::identity(), Mat4::identity()];
+        let mut out = [7.0f32; 20];
+
+        pack_skinning_matrices_flat(&matrices, &mut out);
+
+        assert_eq!(out[0], 1.0);
+        assert_eq!(out[16], 7.0, "the second matrix does not fit");
+    }
+
+    #[test]
+    fn decompose_matrix_round_trips_a_rigid_transform() {
+        let source = Transform {
+            position: Vec3::new(0.5, -1.0, 2.0),
+            rotation: Quat::from_euler(0.1, -0.4, 0.9),
+            scale: Vec3::new(2.0, 2.0, 2.0),
+        };
+
+        let (translation, rotation, scale) = decompose_matrix(&source.to_mat4());
+
+        assert!(near(translation, source.position), "{translation:?}");
+        assert!(near(scale, source.scale), "{scale:?}");
+        for probe in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ] {
+            assert!(
+                near(rotation.rotate_vector(probe), source.rotation.rotate_vector(probe)),
+                "rotated {probe:?} to {:?}",
+                rotation.rotate_vector(probe)
+            );
+        }
+    }
+
+    /// A collapsed `x` axis zeroes the first matrix column. The remaining
+    /// columns must still be normalised by their own lengths: a single shared
+    /// fallback denominator scales the valid axes and loses the rotation.
+    #[test]
+    fn decompose_matrix_recovers_a_half_turn_when_one_axis_collapses() {
+        let source = Transform {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), PI),
+            scale: Vec3::new(0.0, 2.0, 3.0),
+        };
+
+        let (translation, rotation, scale) = decompose_matrix(&source.to_mat4());
+
+        assert!(near(translation, source.position), "{translation:?}");
+        assert!(near(scale, Vec3::new(0.0, 2.0, 3.0)), "{scale:?}");
+        assert!(
+            near(
+                rotation.rotate_vector(Vec3::new(1.0, 0.0, 0.0)),
+                Vec3::new(-1.0, 0.0, 0.0)
+            ),
+            "half turn lost: {:?}",
+            rotation.rotate_vector(Vec3::new(1.0, 0.0, 0.0))
+        );
+    }
 }

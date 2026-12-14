@@ -167,15 +167,23 @@ impl Skeleton {
     }
 
     /// Depth of each bone below its root. Roots have depth 0.
+    ///
+    /// The walk is bounded by the bone count, so a malformed hierarchy does not
+    /// hang: an out-of-range parent stops the walk for that bone, and a cycle
+    /// stops once the bound is reached. [`Skeleton::is_valid`] is the check
+    /// that reports such hierarchies; this method never panics on them.
     pub fn depths(&self) -> Vec<usize> {
         self.bones
             .iter()
             .map(|bone| {
                 let mut depth = 0;
                 let mut current = bone.parent;
-                while current != NO_PARENT {
+                while current != NO_PARENT && depth < self.bones.len() {
+                    match self.bones.get(current as usize) {
+                        Some(parent) => current = parent.parent,
+                        None => break,
+                    }
                     depth += 1;
-                    current = self.bones[current as usize].parent;
                 }
                 depth
             })
@@ -257,26 +265,37 @@ pub fn local_to_model_into(
 }
 
 /// Quaternion-only forward kinematics, for when scale is known to be uniform.
+///
+/// Walks `min(positions.len(), rotations.len(), skeleton.len())` joints: joints
+/// past the end of any of the three inputs are dropped rather than panicking,
+/// the same truncation contract as [`local_to_model_into`]. A retargeted clip
+/// whose bone count differs from the rig's therefore degrades to a prefix.
+///
+/// # Panics
+/// Debug builds reject invalid skeletons. In release builds a parent that does
+/// not precede its child can panic after partially filling the output.
 pub fn local_to_model_quat(
     skeleton: &Skeleton,
     positions: &[Vec3],
     rotations: &[Quat],
 ) -> (Vec<Vec3>, Vec<Quat>) {
-    let mut out_pos: Vec<Vec3> = Vec::with_capacity(positions.len());
-    let mut out_rot: Vec<Quat> = Vec::with_capacity(rotations.len());
+    debug_assert!(
+        skeleton.is_valid(),
+        "forward kinematics needs a forest whose parents precede their children"
+    );
+    let count = positions.len().min(rotations.len()).min(skeleton.bones.len());
+    let mut out_pos: Vec<Vec3> = Vec::with_capacity(count);
+    let mut out_rot: Vec<Quat> = Vec::with_capacity(count);
 
-    for (i, position) in positions.iter().enumerate() {
+    for i in 0..count {
         let parent = skeleton.bones[i].parent;
         let (p, r) = if parent == NO_PARENT {
-            (*position, rotations[i])
+            (positions[i], rotations[i])
         } else {
             let parent_index = parent as usize;
             let pp: Vec3 = out_pos[parent_index];
             let pr: Quat = out_rot[parent_index];
-            (
-                pp + pr.rotate_vector(*position),
-                pr * rotations[i],
-            )
+            (pp + pr.rotate_vector(positions[i]), pr * rotations[i])
         };
         out_pos.push(p);
         out_rot.push(r);
@@ -337,5 +356,53 @@ mod tests {
         local_to_model_into(&skeleton, &locals[..1], &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].position, Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn depths_survives_a_malformed_parent_index() {
+        // `bones` is public and `Bone::new` takes any parent index, so a
+        // skeleton can arrive here without being a forest: `is_valid` reports
+        // it, but the depth walk must not panic or hang on it.
+        let mut out_of_range = Skeleton::new();
+        out_of_range.bones.push(Bone::new("root", 3));
+        assert!(!out_of_range.is_valid(), "the fixture must be malformed");
+        assert_eq!(out_of_range.depths(), vec![0]);
+
+        // A two-bone cycle: each bone claims the other as its parent.
+        let mut cycle = Skeleton::new();
+        cycle.bones.push(Bone::new("a", 1));
+        cycle.bones.push(Bone::new("b", 0));
+        assert!(!cycle.is_valid());
+        let depths = cycle.depths();
+        assert_eq!(depths.len(), 2);
+        assert!(
+            depths.iter().all(|depth| *depth <= cycle.len()),
+            "a cycle must not walk forever: {depths:?}"
+        );
+    }
+
+    #[test]
+    fn local_to_model_quat_is_total_for_length_mismatches() {
+        let mut skeleton = Skeleton::new();
+        let root = skeleton.add_root("root");
+        skeleton.add_child("child", root);
+
+        let positions = vec![
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::splat(9.0),
+        ];
+        let rotations = vec![Quat::IDENTITY; 3];
+
+        // More joints than bones: the extra ones have no bone to inherit from
+        // and are ignored instead of panicking (same contract as `_into`).
+        let (out_pos, out_rot) = local_to_model_quat(&skeleton, &positions, &rotations);
+        assert_eq!(out_pos.len(), 2);
+        assert_eq!(out_rot.len(), 2);
+        assert_eq!(out_pos[1], Vec3::new(1.0, 2.0, 0.0));
+
+        // Fewer rotations than positions: the result is the supplied prefix.
+        let (out_pos, out_rot) = local_to_model_quat(&skeleton, &positions[..1], &[]);
+        assert!(out_pos.is_empty() && out_rot.is_empty());
     }
 }

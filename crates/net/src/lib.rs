@@ -23,10 +23,10 @@ pub mod state;
 pub mod transport;
 
 pub use interest::{filter_snapshot, InterestConfig};
-pub use auth::{HandshakeError, TofuStore, TrustPolicy};
+pub use auth::{HandshakeError, TofuStore, TofuStoreError, TrustPolicy};
 pub use crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 pub use messages::NetMessage;
-pub use rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
+pub use rustcrypto::{ChaCha20Poly1305Aead, Ed25519Identity, X25519KeyExchange};
 pub use secure::{SecureSession, SecureSessionTable};
 pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
 pub use serialize::{NetError, Reader, Writer};

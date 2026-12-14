@@ -347,6 +347,12 @@ pub struct Mission {
     /// camera effects (rail, look-at, shake) so nothing leaks into the new
     /// spawn. A restart has no camera parameter, so it cannot do it itself.
     camera_reset: bool,
+    /// Set by a checkpoint restart: the restored inventory is rebuilt from a
+    /// snapshot and carries no trigger state, so the first update re-bases the
+    /// latch on the buttons held at that moment. A restart has no input, and
+    /// the fail screen returns before the normal re-base, so this flag is the
+    /// only place that can tell a held trigger from a fresh press.
+    trigger_needs_sync: bool,
     /// Weapon statistics aggregated over the whole inventory when the current
     /// checkpoint was captured, restored on restart so a completed shootout
     /// keeps its accuracy on the Passed screen even after switching weapons.
@@ -388,6 +394,27 @@ pub struct Mission {
 
     /// `handling.dat`-derived tuning for the getaway SUV, when available.
     suv_handling: Option<HandlingConfig>,
+
+    /// Scratch buffers for the per-frame AI and combat passes.
+    ///
+    /// Each pass rebuilds its buffer from live state at the top of the pass and
+    /// never reads it across frames, so only the allocation is worth keeping: a
+    /// steady-state frame then performs none. The passes need `&mut self` for
+    /// the actors they feed, so the buffer is `take`n out of the mission for the
+    /// duration and put back before returning (a panic loses the capacity, not
+    /// the mission).
+    companion_cops: Vec<(Vec3, bool)>,
+    cop_shots: Vec<(Vec3, Vec3, f32)>,
+    shot_targets: Vec<(Vec3, f32, f32, bool)>,
+    /// Scratch buffer for [`Self::drain_weapon_events`].
+    ///
+    /// The queued [`WeaponEvent`]s are moved out of the inventory into this
+    /// buffer and then mapped one at a time, because [`Self::push_weapon_event`]
+    /// needs `&mut self` and the events cannot be iterated inside it. Same
+    /// take/put-back discipline as the buffers above, and
+    /// [`Inventory::drain_events_into`] leaves the per-weapon queues' capacity
+    /// intact, so a steady-state frame allocates on neither side.
+    weapon_events: Vec<WeaponEvent>,
 
     rng: Rng,
 }
@@ -459,6 +486,7 @@ impl Mission {
             recoil_gated: false,
             camera_aim_reset: None,
             camera_reset: false,
+            trigger_needs_sync: false,
             checkpoint_shots: (0, 0),
             checkpoint_reload: 0.0,
             checkpoint_shots_source: None,
@@ -472,6 +500,14 @@ impl Mission {
             getaway_path: level.getaway_path.clone(),
             camera_paths: level.camera_paths.clone(),
             suv_handling,
+            // Room for the full police line and its simultaneous shots, so the
+            // steady-state passes never grow (and therefore never allocate).
+            companion_cops: Vec::with_capacity(16),
+            cop_shots: Vec::with_capacity(16),
+            shot_targets: Vec::with_capacity(16),
+            // Grown by the first frame that carries events (a weapon cannot
+            // queue more than its bounded cap), and never again afterwards.
+            weapon_events: Vec::new(),
             rng: Rng::new(0x1BAD_B002_C0FF_EE01),
         };
         m.enter_stage(Stage::ColdOpen);
@@ -759,6 +795,11 @@ impl Mission {
         // A cinematic, look-at or shake from the failed attempt must not leak
         // into the restored spawn; the next update clears them on the camera.
         self.camera_reset = true;
+        // The restored inventory was rebuilt from a snapshot with no trigger
+        // state, so a fire button still held at the moment of death would read
+        // as a fresh press on the restored spawn. The next update re-bases it
+        // exactly like a stage transition does.
+        self.trigger_needs_sync = true;
         self.applied_recoil = (0.0, 0.0);
         self.vel = Vec3::ZERO;
         self.grounded = true;
@@ -877,7 +918,12 @@ impl Mission {
         // Outside the shootout nothing feeds the trigger latch, so re-base it
         // on the held state: a press made elsewhere (or a trigger held through
         // a stage transition) must not fire when the shootout starts.
-        if self.stage != Stage::StreetShootout {
+        //
+        // A checkpoint restart needs the same re-base even inside the shootout:
+        // the restored inventory comes from a snapshot with no trigger state, so
+        // a held button would otherwise be a fresh press on the restored spawn.
+        let restored = std::mem::take(&mut self.trigger_needs_sync);
+        if restored || self.stage != Stage::StreetShootout {
             self.inventory.current_mut().sync_trigger(input.shoot);
         }
         self.player.tick(dt);
@@ -1522,11 +1568,9 @@ impl Mission {
             self.trevor.fighting = false;
             self.brad.fighting = false;
         }
-        let cops: Vec<(Vec3, bool)> = self
-            .cops
-            .iter()
-            .map(|c| (c.actor.feet, c.actor.is_alive()))
-            .collect();
+        let mut cops = std::mem::take(&mut self.companion_cops);
+        cops.clear();
+        cops.extend(self.cops.iter().map(|c| (c.actor.feet, c.actor.is_alive())));
 
         if self.stage == Stage::StreetShootout {
             let p = self.player.position();
@@ -1551,6 +1595,7 @@ impl Mission {
             self.resolve_companion_shot(origin, dir, dmg, events);
             events.push(MissionEvent::Sound(Sound::Rifle));
         }
+        self.companion_cops = cops;
     }
 
     fn resolve_companion_shot(
@@ -1587,29 +1632,34 @@ impl Mission {
             return;
         }
         let feet = self.player.position();
-        let mut shots: Vec<(Vec3, Vec3, f32)> = Vec::new();
+        let mut shots = std::mem::take(&mut self.cop_shots);
+        shots.clear();
         for c in &mut self.cops {
             if let Some(s) = c.update(dt, level, feet, &mut self.rng) {
                 shots.push(s);
             }
         }
-        for (origin, dir, dmg) in shots {
+        for (origin, dir, dmg) in &shots {
             events.push(MissionEvent::Sound(Sound::Pistol));
-            if ray_capsule(origin, dir, feet, PLAYER_RADIUS, PLAYER_HEIGHT, 70.0).is_some() {
-                if self.player.damage(dmg) {
+            if ray_capsule(*origin, *dir, feet, PLAYER_RADIUS, PLAYER_HEIGHT, 70.0).is_some() {
+                if self.player.damage(*dmg) {
                     self.fail("Michael was killed", events);
                 } else {
                     events.push(MissionEvent::Shake(0.10));
                 }
             }
         }
+        self.cop_shots = shots;
     }
 
     fn update_pursuits(&mut self, dt: f32, events: &mut Vec<MissionEvent>) {
         let target = self.car.pos();
-        let path = self.getaway_path.clone();
+        // Each cruiser snapshots the escape route in [`Self::spawn_pursuit`] and
+        // only advances its own cursor afterwards, and the only code that
+        // replaces `getaway_path` (a checkpoint restart) clears the pursuits
+        // first, so re-cloning the route into every cruiser every frame was
+        // pure per-frame work with no observable effect.
         for p in &mut self.pursuits {
-            p.path = path.clone();
             p.update(dt, target, 24.0, 0.0);
         }
         if !self.pursuits.is_empty() {
@@ -1655,13 +1705,19 @@ impl Mission {
         }
 
         let spec = self.inventory.current().spec();
-        let targets: Vec<(Vec3, f32, f32, bool)> = self
-            .cops
-            .iter()
-            .map(|c| (c.actor.feet, PLAYER_RADIUS, PLAYER_HEIGHT, c.actor.is_alive()))
-            .collect();
+        let mut targets = std::mem::take(&mut self.shot_targets);
+        targets.clear();
+        targets.extend(
+            self.cops
+                .iter()
+                .map(|c| (c.actor.feet, PLAYER_RADIUS, PLAYER_HEIGHT, c.actor.is_alive())),
+        );
+        let hit = hitscan(level, origin, dir, &spec, &targets);
+        // The buffer belongs to the mission, not to this shot: put it back
+        // before resolving so the next shot reuses it.
+        self.shot_targets = targets;
 
-        if let Some(hit) = hitscan(level, origin, dir, &spec, &targets) {
+        if let Some(hit) = hit {
             if let Some(idx) = hit.actor {
                 let killed = self.cops[idx].damage(hit.damage);
                 self.inventory.current_mut().shots_hit += 1;
@@ -1677,10 +1733,21 @@ impl Mission {
     }
 
     /// Moves every queued [`WeaponEvent`] into the mission's FX event stream.
+    ///
+    /// The buffer is `take`n out for the drain and put back before returning:
+    /// [`Self::push_weapon_event`] needs `&mut self`, so the events cannot be
+    /// iterated while they are mapped. Nothing allocates once the buffer has
+    /// grown to its working size, and [`Inventory::drain_events_into`] keeps the
+    /// weapon queues' own capacity (`Inventory::take_events` would hand every
+    /// queue's allocation away, reallocating it on the next shot).
     fn drain_weapon_events(&mut self, origin: Vec3, dir: Vec3, events: &mut Vec<MissionEvent>) {
-        for event in self.inventory.take_events() {
+        let mut buf = std::mem::take(&mut self.weapon_events);
+        buf.clear();
+        self.inventory.drain_events_into(&mut buf);
+        for event in buf.drain(..) {
             self.push_weapon_event(event, origin, dir, events);
         }
+        self.weapon_events = buf;
     }
 
     /// Maps one weapon event onto the existing [`MissionEvent`] FX variants.
@@ -3023,6 +3090,52 @@ mod tests {
     }
 
     #[test]
+    fn held_trigger_through_a_death_restart_does_not_fire_on_spawn() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.inventory = Inventory::with_only(WeaponKind::Pistol); // semi: the latch decides
+        mission.enter_stage(Stage::StreetShootout);
+        mission.save_checkpoint(Stage::StreetShootout);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        let held = PlayerInput {
+            shoot: true,
+            ..PlayerInput::default()
+        };
+
+        // Die with the trigger held. The fail screen returns before the stage
+        // re-base, so nothing settles the latch before the restart replaces the
+        // inventory with one that has no trigger state at all.
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        assert_eq!(mission.stage, Stage::Failed);
+        mission.update(DT, &held, &mut level, &mut camera, &mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(
+            mission.stage,
+            Stage::StreetShootout,
+            "the restart must restore the street checkpoint"
+        );
+
+        // Holding the button through the death and the restart must not read as
+        // a fresh press on the restored spawn.
+        mission.update(DT, &held, &mut level, &mut camera, &mut events);
+        assert_eq!(
+            mission.weapon_mut().shots_fired, 0,
+            "a trigger held through the death and the restart must not fire on the restored spawn"
+        );
+
+        // The same test must not pass by disabling the trigger: released and
+        // pressed again, the restored pistol still fires the first round.
+        mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+        mission.update(DT, &held, &mut level, &mut camera, &mut events);
+        assert_eq!(
+            mission.weapon_mut().shots_fired, 1,
+            "a fresh press after the restart must still fire"
+        );
+    }
+
+    #[test]
     fn companions_stop_fighting_after_the_shootout() {
         let level = test_level(Vec::new());
         let mut mission = shooting_mission(&level);
@@ -3804,5 +3917,252 @@ mod tests {
             mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
         }
         assert!(camera.rail.is_none(), "the rail must finish fading");
+    }
+
+    // -- Steady-state allocation -------------------------------------------
+
+    /// A mission in the street shootout with a live police line.
+    fn shootout_with_cops(count: usize) -> (Mission, Level) {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.enter_stage(Stage::StreetShootout);
+        mission.cops = (0..count).map(|i| test_cop(4.0 + i as f32)).collect();
+        (mission, level)
+    }
+
+    #[test]
+    fn the_companion_lookup_buffer_is_reused_across_frames() {
+        let (mut mission, level) = shootout_with_cops(6);
+        let mut events = Vec::new();
+
+        // Warm up: the first pass fills the scratch buffer from the police line.
+        mission.update_companions(DT, &level, &mut events);
+        let capacity = mission.companion_cops.capacity();
+        let start = mission.companion_cops.as_ptr();
+        assert_eq!(
+            mission.companion_cops.len(),
+            mission.cops.len(),
+            "the pass must expose the whole police line"
+        );
+
+        // The workload shrinks as the line dies: a per-frame `collect` would
+        // hand back a smaller, freshly allocated buffer every frame.
+        for cop in &mut mission.cops {
+            cop.actor.health = 0.0;
+        }
+        for _ in 0..30 {
+            mission.update_companions(DT, &level, &mut events);
+        }
+        assert_eq!(
+            mission.companion_cops.len(),
+            mission.cops.len(),
+            "a dead cop stays in the lookup, flagged as dead"
+        );
+        assert!(
+            mission.companion_cops.iter().all(|(_, alive)| !alive),
+            "the dead line must be re-flagged every frame, not left stale"
+        );
+        assert_eq!(
+            mission.companion_cops.capacity(),
+            capacity,
+            "the companion lookup must reuse its buffer instead of reallocating"
+        );
+        assert_eq!(
+            mission.companion_cops.as_ptr(),
+            start,
+            "the companion lookup must not replace its buffer between frames"
+        );
+    }
+
+    #[test]
+    fn the_cop_shot_buffer_is_reused_across_frames() {
+        let (mut mission, level) = shootout_with_cops(4);
+        let mut events = Vec::new();
+
+        // Cops fire on their own cadence, so drive real passes until one has
+        // actually held a shot; the pin below is meaningless on an idle buffer.
+        let mut fired = 0;
+        let mut start: Option<*const (Vec3, Vec3, f32)> = None;
+        for _ in 0..2_000 {
+            mission.update_cops(DT, &level, &mut events);
+            if !mission.cop_shots.is_empty() {
+                fired += 1;
+                if start.is_none() {
+                    start = Some(mission.cop_shots.as_ptr());
+                }
+            }
+        }
+        assert!(fired > 1, "the shootout must produce cop shots repeatedly");
+        assert_eq!(
+            Some(mission.cop_shots.as_ptr()),
+            start,
+            "the cop shot list must reuse its buffer instead of reallocating"
+        );
+    }
+
+    #[test]
+    fn the_shot_target_buffer_is_reused_across_shots() {
+        let (mut mission, level) = shootout_with_cops(6);
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        // Warm up on a full police line, then thin it out: a per-shot `collect`
+        // would allocate a smaller buffer for every later shot.
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        let capacity = mission.shot_targets.capacity();
+        let start = mission.shot_targets.as_ptr();
+        assert_eq!(
+            mission.shot_targets.len(),
+            6,
+            "the shot must see the whole police line"
+        );
+
+        for cop in &mut mission.cops[1..] {
+            cop.actor.health = 0.0;
+        }
+        for _ in 0..12 {
+            // Semi-auto needs a fresh press for every shot, and the fire-rate
+            // gate needs time to pass.
+            mission.inventory.current_mut().tick(1.0);
+            mission.try_player_shot(false, false, &level, &camera, &mut events);
+            mission.try_player_shot(false, true, &level, &camera, &mut events);
+        }
+        assert_eq!(
+            mission.shot_targets.capacity(),
+            capacity,
+            "the shot target list must reuse its buffer instead of reallocating"
+        );
+        assert_eq!(
+            mission.shot_targets.as_ptr(),
+            start,
+            "the shot target list must not replace its buffer between shots"
+        );
+    }
+
+    #[test]
+    fn the_weapon_event_buffer_is_reused_across_frames() {
+        let (mut mission, mut level) = shootout_with_cops(6);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        // Warm up on one shot: its muzzle flash travels through the drain, so
+        // the buffer is proven to carry events before its identity is pinned.
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, MissionEvent::MuzzleFlash(..))),
+            "the drain must map the queued weapon event onto the FX stream"
+        );
+        assert!(
+            mission.weapon_events.is_empty(),
+            "the drain must hand the events on instead of keeping them"
+        );
+        // The growth is the proof that the events travelled through this buffer
+        // rather than through a list built for the frame: an unused buffer would
+        // still have no allocation at all.
+        assert!(
+            mission.weapon_events.capacity() > 0,
+            "the drain must route the weapon events through the mission-owned buffer"
+        );
+        let capacity = mission.weapon_events.capacity();
+        let start = mission.weapon_events.as_ptr();
+
+        // Frames with a queued event must keep both the buffer and the weapon
+        // queue's allocation: `take_events` would hand one fresh list per frame
+        // and drop the queue's capacity on every shot.
+        for _ in 0..8 {
+            mission.inventory.current_mut().tick(1.0);
+            mission.try_player_shot(false, false, &level, &camera, &mut events);
+            mission.try_player_shot(false, true, &level, &camera, &mut events);
+            assert_eq!(
+                mission.weapon_events.capacity(),
+                capacity,
+                "the weapon event drain must reuse its buffer instead of reallocating"
+            );
+            assert_eq!(
+                mission.weapon_events.as_ptr(),
+                start,
+                "the weapon event drain must not replace its buffer between frames"
+            );
+        }
+
+        // An empty frame takes the buffer out and puts it back untouched, so its
+        // identity must survive that path too.
+        for frame in 0..4 {
+            mission.update(DT, &PlayerInput::default(), &mut level, &mut camera, &mut events);
+            assert!(
+                mission.weapon_events.is_empty(),
+                "an idle frame must not leave events behind (frame {frame})"
+            );
+            assert_eq!(
+                mission.weapon_events.capacity(),
+                capacity,
+                "an empty frame must not shrink or replace the buffer (frame {frame})"
+            );
+            assert_eq!(
+                mission.weapon_events.as_ptr(),
+                start,
+                "an empty frame must not replace the buffer (frame {frame})"
+            );
+        }
+    }
+
+    #[test]
+    fn pursuit_routes_are_not_recloned_every_frame() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.getaway_path = (0..40).map(|i| Vec3::new(0.0, 0.0, i as f32 * 5.0)).collect();
+        mission.enter_stage(Stage::Getaway);
+        mission.enter_vehicle(&mut Vec::new());
+        assert!(!mission.pursuits.is_empty(), "entering the SUV spawns cruisers");
+        let mut events = Vec::new();
+
+        mission.update_pursuits(DT, &mut events);
+        let starts: Vec<*const Vec3> = mission.pursuits.iter().map(|p| p.path.as_ptr()).collect();
+        let lengths: Vec<usize> = mission.pursuits.iter().map(|p| p.path.len()).collect();
+
+        for _ in 0..30 {
+            mission.update_pursuits(DT, &mut events);
+        }
+        assert_eq!(mission.pursuits.len(), starts.len(), "no cruiser may vanish");
+        for (i, p) in mission.pursuits.iter().enumerate() {
+            assert_eq!(
+                p.path.as_ptr(),
+                starts[i],
+                "cruiser {i} must not re-clone the escape route every frame"
+            );
+            assert_eq!(
+                p.path.len(),
+                lengths[i],
+                "cruiser {i} must keep the route it spawned with"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restart_still_hands_cruisers_the_current_route() {
+        // The route is snapshotted at spawn, so the one thing that must survive
+        // the dropped per-frame clone is a restart: the cruisers are cleared
+        // and any cruiser spawned afterwards takes the new route.
+        let mut level = test_level(Vec::new());
+        level.getaway_path = (0..10).map(|i| Vec3::new(0.0, 0.0, i as f32)).collect();
+        let mut mission = Mission::new(&level);
+        mission.enter_stage(Stage::Getaway);
+        mission.enter_vehicle(&mut Vec::new());
+        mission.update_pursuits(DT, &mut Vec::new());
+
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert!(mission.pursuits.is_empty(), "a restart clears the cruisers");
+        level.getaway_path = (0..12).map(|i| Vec3::new(1.0, 0.0, i as f32)).collect();
+        mission.getaway_path = level.getaway_path.clone();
+        mission.spawn_pursuit();
+        let spawned = mission.pursuits.first().expect("a fresh cruiser");
+        assert_eq!(
+            spawned.path.len(),
+            level.getaway_path.len(),
+            "a cruiser spawned after a route change must take the current route"
+        );
+        assert_eq!(spawned.path.last().copied(), level.getaway_path.last().copied());
     }
 }

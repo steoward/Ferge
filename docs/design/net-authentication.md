@@ -10,6 +10,17 @@ Out of scope (dependencies, not solved here): finding 3 (stateless cookie
 before HELLO crypto), 4 (transport ACK auth), 6 (pre-establishment gating,
 partly landed), 7–8 (rekey resync / post-compromise recovery — see §6).
 
+**Status at HEAD `547f6d4`:** findings 2 and 5 are implemented, and the
+finding-3 cookie that this document treats as an external dependency has since
+landed too. Handshake v3 binds the version, cipher/identity suites, both
+ephemeral public keys, both nonces and the server identity key into `T2`,
+derives the session id and the HKDF salt from it, and uses role-labelled
+CONFIRM transcript digests (`crates/net/src/session.rs:12-56`); a version-1
+peer is never accepted. The HELLO cookie is enforced by default for every
+server (`session.rs:393`) with `without_hello_cookie` as the documented
+opt-out (`:359`, `:1462`). Everything below in §1–§5 is the pre-implementation
+record and describes the v1 wire layout, not HEAD.
+
 ---
 
 ## 1. Where the current handshake stands
@@ -188,9 +199,16 @@ no silent path from `Pinned` to `Tofu`).
 
 Residual: authentication does not fix finding 3 — an attacker HELLO still
 costs the server a sign+DH until a stateless cookie/cap pre-check exists.
-Sequence the work accordingly (D11): do not sign before the §5 pre-checks in
-the eventual implementation, and keep `SessionTable`'s cap-before-insert
-behaviour (`session.rs:746-762`) intact.
+**Landed at HEAD `547f6d4`:** that pre-check now exists. The v3 HELLO carries a
+stateless cookie and no key pair is generated until it verifies
+(`crates/net/src/session.rs:34-56`), enforced by default for every server
+(`hello_cookie: role == SessionRole::Server`, `session.rs:393`), with
+`without_hello_cookie` as the documented opt-out (`session.rs:359`,
+`session.rs:1462`). The residual above therefore applies only to a server that
+opts out of the cookie or to the legacy v2 handshake, which is never challenged.
+Sequence the remaining work accordingly (D11): do not sign before the §5
+pre-checks in the eventual implementation, and keep `SessionTable`'s
+cap-before-insert behaviour (`session.rs:746-762`) intact.
 
 ## 6. Rekey vs key rotation (do not conflate)
 
@@ -364,3 +382,40 @@ Rollback is a revert (v2 is wire-incompatible by design, §5/D10).
 - **D13 — Rekey assurance:** accept the HKDF ratchet (no post-compromise
   recovery, finding 8) for v2, or require a fresh-DH rekey in scope?
 
+## 10. Threat model the shipped code actually assumes (wave 18)
+
+Written down because the security-net review asked for it and no crate doc states
+it. Two layers exist and they make **different** promises:
+
+- **Session layer (`crates/net/src/session.rs`)** — authenticated. Every
+  `DATA`/`PING`/`CLOSE` frame is AEAD-sealed under the established key, the
+  replay window is only advanced *after* a successful open (`mark` runs
+  post-`open`, `session.rs:999-1002`), the transcript binds both ephemerals and
+  every `WELCOME` field, and a v3 `HELLO` without a cookie is challenged by
+  default (`session.rs:359,393`; opt-out `without_hello_cookie`, legacy v2 peers
+  exempt). A forged in-window frame therefore **cannot consume a sequence
+  number**, which is the property that matters against an off-path attacker.
+- **Transport layer (`crates/net/src/transport.rs`)** — **not** authenticated.
+  The reliable channel's control frames (ACK, sequence counters, retransmit
+  bookkeeping) are plaintext and carry no MAC. Anyone who can inject packets on
+  the path can forge them.
+
+Consequences, stated plainly rather than implied:
+
+1. The engine's usable deployment assumption today is a network where the path
+   is not hostile — LAN, loopback, a trusted host. There is no NAT-punching or
+   relay story that would change that.
+2. An **on-path** attacker can disturb the reliable channel (spoof ACKs to
+   force retransmits or a give-up latch, drop/duplicate datagrams). It cannot
+   forge application data, because that requires the session key.
+3. An **off-path** attacker can send anything to the port. Two classes have been
+   closed: oversized datagrams no longer kill the link (a third-party
+   `WSAEMSGSIZE` used to abort the drain loop and tear down netplay,
+   `transport.rs:935-958,1066-1078`), and unauthenticated `HELLO` floods are
+   bounded by the cookie plus a per-source bucket.
+4. **Still open by design decision:** authenticating transport control frames
+   needs a MAC over the header keyed by the session key *and* a framing bump.
+   That is a protocol change, not a patch — it is `D11`/finding 4 territory and
+   is deferred until those decisions are taken. Until it lands, documentation
+   and any server-browser UI must not describe the connection as
+   "encrypted and authenticated" without the trusted-path qualifier.

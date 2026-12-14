@@ -55,14 +55,15 @@ pub const REBINDABLE_ACTIONS: [Action; 10] = [
 
 /// Keys the prologue hard-codes outside the binding map.
 ///
-/// `F` is `enter_exit` in [`crate::input::InputState`], and Tab/Enter drive
+/// `F` ([`crate::input::ENTER_EXIT_KEY`]) is `enter_exit` in
+/// [`crate::input::InputState`], and Tab/Enter drive
 /// the pause menu itself; Escape is the capture cancel key. Capture refuses
 /// these so a rebind can never double-trigger one of those actions. The
 /// default Interact key `E` is also a menu confirm key, but it is a normal
 /// binding and stays capturable.
 pub const RESERVED_KEYS: &[(Key, &str)] = &[
     (Key::Escape, "PAUSE MENU"),
-    (Key::F, "ENTER/EXIT"),
+    (crate::input::ENTER_EXIT_KEY, "ENTER/EXIT"),
     (Key::Tab, "SETTINGS PAGES"),
     (Key::Enter, "MENU CONFIRM"),
 ];
@@ -762,7 +763,15 @@ impl PauseMenu {
     ///
     /// Moving the settings cursor by mouse also disarms a pending RESET
     /// confirmation: the confirm gesture is tied to the row it was armed on.
+    ///
+    /// While a capture is open the selection is frozen: the pointer path
+    /// (`PauseMenu` is driven by mouse hover and clicks too) must not move the
+    /// cursor away from "PRESS KEY FOR ...", or the captured key would land on
+    /// a row the player is no longer looking at.
     pub fn set_selected(&mut self, index: usize) {
+        if self.capturing {
+            return;
+        }
         if self.settings_open {
             let mut router = self.settings();
             let before = (router.page_index(), router.selected());
@@ -2916,6 +2925,36 @@ limiter=yes
         // Releasing and pressing again still reports the real edge.
         menu.resolve_input(|_| false);
         assert!(menu.resolve_input(|key| held.contains(&key)).jump);
+    }
+
+    /// The pointer path must not steer a capture. The app already returns
+    /// before its hover/click handling while capturing; enforcing it here too
+    /// means the guarantee holds for every caller of the public
+    /// [`PauseMenu::set_selected`], not just for that one.
+    #[test]
+    fn capture_freezes_pointer_selection() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true));
+        assert!(menu.is_capturing());
+
+        let row = menu.settings_selected;
+        let action = menu.selected_binding_action();
+        menu.set_selected(0);
+        assert!(
+            menu.is_capturing(),
+            "a pointer move must not cancel an open capture"
+        );
+        assert_eq!(
+            menu.settings_selected, row,
+            "a pointer move must not move the cursor away from the captured row"
+        );
+
+        // The captured key lands on the row the player started the capture on.
+        press(&mut menu, Key::J);
+        assert_eq!(menu.settings_selected, row);
+        assert_eq!(menu.bindings().keys_for_action(action), vec![Key::J]);
     }
 
     #[test]

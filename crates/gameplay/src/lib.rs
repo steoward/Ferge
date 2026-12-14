@@ -6,6 +6,26 @@ pub mod rage;
 pub mod save;
 pub mod script;
 
+/// True when every component of `value` is finite.
+///
+/// Every controller in this module integrates persistent state from step
+/// inputs, so a single non-finite `dt`, direction or target poisons `position`,
+/// `velocity` and friends permanently (`NaN` propagates through every later
+/// step and comparisons silently stop being true). Each `update` therefore
+/// refuses a non-finite step outright instead of sanitising afterwards.
+fn finite_vec3(value: ow_math::Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+/// `value` when finite, else `fallback`.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 pub mod character {
     use ow_ecs::component::{Health, Name, Position, Velocity};
     use ow_math::Vec3;
@@ -67,7 +87,16 @@ pub mod character {
             }
         }
 
+        /// Advances the character by `dt` seconds.
+        ///
+        /// A non-finite `dt` or `input_move` is refused: `speed`, `velocity`,
+        /// `position` and `move_direction` are integrated state, and one `NaN`
+        /// poisons every later step (the state machine below never settles
+        /// again because `speed` comparisons stop being true).
         pub fn update(&mut self, dt: f32, input_move: Vec3, input_jump: bool) {
+            if !dt.is_finite() || !super::finite_vec3(input_move) {
+                return;
+            }
             if !self.can_move || !self.health.is_alive() {
                 return;
             }
@@ -214,19 +243,38 @@ pub mod vehicle {
             }
         }
 
+        /// Advances the vehicle by `dt` seconds.
+        ///
+        /// A non-finite `dt` is refused, and the three public input fields are
+        /// read through a finite fallback for the step: they are `pub`, so a
+        /// caller can hand the controller a non-finite throttle, brake or steer,
+        /// which would otherwise poison `velocity`, `rotation` and `position`
+        /// for the rest of the vehicle's life.
+        ///
+        /// A non-finite or non-positive `mass` is refused outright rather than
+        /// clamped: `force / mass` has no meaning there (it yields an infinite
+        /// velocity), and a vehicle that cannot be simulated must visibly not
+        /// move instead of quietly acquiring a mass nobody chose.
         pub fn update(&mut self, dt: f32) {
+            if !dt.is_finite() || !self.mass.is_finite() || self.mass <= 0.0 {
+                return;
+            }
             if self.state == VehicleState::Destroyed {
                 return;
             }
 
+            let throttle = super::finite_or(self.throttle_input, 0.0);
+            let brake = super::finite_or(self.brake_input, 0.0);
+            let steer_input = super::finite_or(self.steer_input, 0.0);
+
             let forward = self.rotation.rotate_vector(Vec3::FORWARD);
 
-            if self.is_engine_running && self.throttle_input > 0.0 {
-                let force = forward * self.engine_force * self.throttle_input / self.mass;
+            if self.is_engine_running && throttle > 0.0 {
+                let force = forward * self.engine_force * throttle / self.mass;
                 self.velocity += force * dt;
             }
 
-            if self.brake_input > 0.0 || self.is_braking {
+            if brake > 0.0 || self.is_braking {
                 let brake_decel = self.brake_force * dt / self.mass * 10.0;
                 let current_speed = self.velocity.length();
                 if current_speed > brake_decel {
@@ -246,7 +294,7 @@ pub mod vehicle {
                 self.speed = self.velocity.dot(&forward);
             }
 
-            let steer_amount = self.steer_input * self.max_steering * (self.speed / self.max_speed);
+            let steer_amount = steer_input * self.max_steering * (self.speed / self.max_speed);
             let delta_rotation = ow_math::Quat::from_axis_angle(Vec3::UP, steer_amount * dt);
             self.rotation = (delta_rotation * self.rotation).normalize();
 
@@ -390,7 +438,15 @@ pub mod weapon {
             true
         }
 
+        /// Advances the reload timer by `dt` seconds.
+        ///
+        /// A non-finite `dt` is refused: `current_reload_time` is state, and a
+        /// `NaN` there means `<= 0.0` is never true again, so the weapon reloads
+        /// forever.
         pub fn update(&mut self, dt: f32) {
+            if !dt.is_finite() {
+                return;
+            }
             if self.state == WeaponState::Reloading {
                 self.current_reload_time -= dt;
                 if self.current_reload_time <= 0.0 {
@@ -469,7 +525,15 @@ pub mod ai {
             }
         }
 
+        /// Advances the AI by `dt` seconds towards `player_pos`.
+        ///
+        /// A non-finite `dt` or `player_pos` is refused: `position` is
+        /// integrated state, and a `NaN` there makes every range comparison
+        /// false for the rest of the level, so the agent freezes in place.
         pub fn update(&mut self, dt: f32, player_pos: Vec3) {
+            if !dt.is_finite() || !super::finite_vec3(player_pos) {
+                return;
+            }
             if !self.health.is_alive() {
                 self.state = AIState::Dead;
                 return;
@@ -651,7 +715,14 @@ pub mod quest {
             true
         }
 
+        /// Advances the quest timer by `dt` seconds.
+        ///
+        /// A non-finite `dt` is refused: a `NaN` in `current_time` never
+        /// reaches the time limit, so a timed quest can never fail.
         pub fn update(&mut self, dt: f32) {
+            if !dt.is_finite() {
+                return;
+            }
             if self.state != QuestState::Active {
                 return;
             }
@@ -804,10 +875,25 @@ pub mod world {
             }
         }
 
+        /// Advances a weather transition by `dt` seconds.
+        ///
+        /// A non-finite `dt` is refused, and a non-finite or zero
+        /// `transition_time` switches immediately instead of dividing into a
+        /// `NaN` intensity: zero already behaved that way (`inf.min(1.0)`), so
+        /// extending it to every unusable duration invents no new rule.
         pub fn update(&mut self, dt: f32) {
+            if !dt.is_finite() {
+                return;
+            }
             if self.current != self.target {
                 self.current_transition += dt;
-                let t = (self.current_transition / self.transition_time).min(1.0);
+                let duration = self.transition_time;
+                let t = if duration > 0.0 && duration.is_finite() {
+                    (self.current_transition / duration).min(1.0)
+                } else {
+                    1.0
+                };
+                let t = super::finite_or(t, 1.0);
                 self.intensity = t;
                 if t >= 1.0 {
                     self.current = self.target;
@@ -852,6 +938,155 @@ pub mod world {
                 gravity: Vec3::new(0.0, -9.81, 0.0),
                 spawn_points: Vec::new(),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_math::Vec3;
+
+    /// Step inputs a caller can hand a controller: `NaN` and both infinities.
+    const POISON: [f32; 3] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+
+    fn finite_vec(value: Vec3) -> bool {
+        value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+    }
+
+    /// `mass` divides every force in `VehicleController::update`, so an unusable
+    /// mass means the step cannot be integrated at all. It is refused, not
+    /// clamped: no minimum mass is invented on the caller's behalf, and a
+    /// restored mass steps normally again.
+    #[test]
+    fn a_vehicle_with_an_unusable_mass_refuses_the_step() {
+        for mass in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut vehicle = vehicle::VehicleController::new(1);
+            vehicle.start_engine();
+            vehicle.throttle_input = 1.0;
+            vehicle.steer_input = 1.0;
+            vehicle.update(0.1);
+            let position = vehicle.position;
+            let velocity = vehicle.velocity;
+            let speed = vehicle.speed;
+            let rotation = [vehicle.rotation.x, vehicle.rotation.y, vehicle.rotation.z, vehicle.rotation.w];
+            assert!(speed.is_finite() && velocity.x.is_finite(), "the baseline step must move");
+
+            vehicle.mass = mass;
+            vehicle.update(0.1);
+            assert_eq!(vehicle.position, position, "mass {mass} moved the vehicle");
+            assert_eq!(vehicle.velocity, velocity, "mass {mass} changed the velocity");
+            assert_eq!(vehicle.speed, speed, "mass {mass} changed the speed");
+            assert_eq!(
+                [vehicle.rotation.x, vehicle.rotation.y, vehicle.rotation.z, vehicle.rotation.w],
+                rotation,
+                "mass {mass} turned the vehicle"
+            );
+
+            vehicle.mass = 1500.0;
+            vehicle.update(0.1);
+            assert!(finite_vec(vehicle.velocity), "a restored mass must step again");
+            assert_ne!(vehicle.velocity, velocity, "a restored mass must step again");
+        }
+    }
+
+    /// Every controller integrates persistent state from a step input, so a
+    /// non-finite `dt`, direction or target must be refused before it is written:
+    /// a stored `NaN` never becomes finite again and silently disables every
+    /// range/time comparison that guards the entity's behaviour.
+    #[test]
+    fn non_finite_step_inputs_do_not_poison_controller_state() {
+        for bad in POISON {
+            // Character: speed, velocity and position are integrated.
+            let mut character = character::CharacterController::new(1, "hero");
+            character.update(0.1, Vec3::new(1.0, 0.0, 0.0), false);
+            let (pos, speed, vel) = (character.position.0, character.speed, character.velocity.0);
+            assert!(speed > 0.0, "the baseline step must actually move the character");
+            character.update(bad, Vec3::new(1.0, 0.0, 0.0), false);
+            assert_eq!(character.position.0, pos, "dt {bad} moved the character");
+            assert_eq!(character.speed, speed, "dt {bad} changed the character speed");
+            assert_eq!(character.velocity.0, vel, "dt {bad} changed the character velocity");
+            character.update(0.1, Vec3::new(bad, 0.0, 0.0), false);
+            assert_eq!(character.position.0, pos, "input_move.x {bad} moved the character");
+            character.update(0.1, Vec3::new(0.0, 0.0, 1.0), false);
+            assert_ne!(character.position.0, pos, "a clean step after a refused one still moves");
+
+            // Vehicle: velocity, rotation and position are integrated, and the
+            // three input fields are public.
+            let mut vehicle = vehicle::VehicleController::new(1);
+            vehicle.start_engine();
+            vehicle.throttle_input = 1.0;
+            vehicle.update(0.1);
+            let (vpos, vspeed, vvel) = (vehicle.position, vehicle.speed, vehicle.velocity);
+            vehicle.update(bad);
+            assert_eq!(vehicle.position, vpos, "dt {bad} moved the vehicle");
+            assert_eq!(vehicle.speed, vspeed, "dt {bad} changed the vehicle speed");
+            assert_eq!(vehicle.velocity, vvel, "dt {bad} changed the vehicle velocity");
+            vehicle.throttle_input = bad;
+            vehicle.update(0.1);
+            assert!(finite_vec(vehicle.position), "throttle {bad} poisoned the position");
+            assert!(finite_vec(vehicle.velocity), "throttle {bad} poisoned the velocity");
+            assert!(vehicle.speed.is_finite(), "throttle {bad} poisoned the speed");
+
+            // Weapon: a NaN timer never reaches zero, so the reload never ends.
+            let mut weapon = weapon::Weapon::new("pistol", weapon::WeaponType::Pistol);
+            weapon.current_ammo = 0;
+            weapon.reserve_ammo = 10;
+            assert!(weapon.reload());
+            let reload_time = weapon.current_reload_time;
+            weapon.update(bad);
+            assert_eq!(weapon.current_reload_time, reload_time, "dt {bad} changed the reload timer");
+            assert_eq!(weapon.state, weapon::WeaponState::Reloading);
+
+            // AI: a NaN position makes every range comparison false forever.
+            let mut agent = ai::AIController::new(1);
+            agent.patrol_points = vec![Vec3::new(10.0, 0.0, 0.0)];
+            agent.state = ai::AIState::Patrol;
+            agent.update(0.1, Vec3::ZERO);
+            let apos = agent.position.0;
+            assert_ne!(apos, Vec3::ZERO, "the baseline step must actually move the agent");
+            agent.update(bad, Vec3::ZERO);
+            assert_eq!(agent.position.0, apos, "dt {bad} moved the agent");
+            agent.update(0.1, Vec3::new(bad, 0.0, 0.0));
+            assert_eq!(agent.position.0, apos, "player_pos.x {bad} moved the agent");
+
+            // Quest: a NaN timer never reaches the limit, so a timed quest
+            // can never fail.
+            let mut quest = quest::Quest::new(1, "timed", "beat the clock");
+            quest.time_limit = Some(1.0);
+            // A pending required objective keeps the quest `Active`; with no
+            // objectives the baseline step would immediately complete it.
+            quest.objectives.push(quest::Objective::new(
+                1,
+                quest::ObjectiveType::Kill,
+                "clear the room",
+                3,
+            ));
+            assert!(quest.start());
+            quest.update(0.1);
+            let elapsed = quest.current_time;
+            assert!(elapsed > 0.0);
+            quest.update(bad);
+            assert_eq!(quest.current_time, elapsed, "dt {bad} changed the quest timer");
+            assert_eq!(quest.state, quest::QuestState::Active);
+
+            // Weather: a NaN transition keeps the intensity non-finite forever.
+            let mut weather = world::Weather::new();
+            weather.target = world::WeatherType::Rain;
+            weather.update(1.0);
+            let transition = weather.current_transition;
+            weather.update(bad);
+            assert_eq!(weather.current_transition, transition, "dt {bad} changed the transition");
+            assert!(weather.intensity.is_finite(), "dt {bad} poisoned the intensity");
+
+            // An unusable transition duration switches immediately instead of
+            // dividing into a NaN.
+            let mut instant = world::Weather::new();
+            instant.target = world::WeatherType::Snow;
+            instant.transition_time = bad;
+            instant.update(0.1);
+            assert_eq!(instant.current, instant.target, "transition_time {bad} stuck the weather");
+            assert!(instant.intensity.is_finite(), "transition_time {bad} poisoned the intensity");
         }
     }
 }

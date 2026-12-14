@@ -158,6 +158,13 @@ pub struct SmartStreamer {
     pub cull_distance: f32,
     pub max_resident_sectors: usize,
     sectors: HashMap<(i32, i32), WorldSector>,
+    /// Sanitized block size the cached sectors were built with.
+    ///
+    /// `sector_size` is a public tunable; when it changes, cached sectors keep
+    /// the extents of the old block size while the scan uses the new one, so
+    /// ranking would compare distances against stale geometry. The cache is
+    /// dropped (and reported) when this no longer matches.
+    built_sector_size: f32,
 }
 
 impl Default for SmartStreamer {
@@ -175,6 +182,7 @@ impl SmartStreamer {
             cull_distance: 600.0,             // Evict beyond 600m
             max_resident_sectors: 64,
             sectors: HashMap::new(),
+            built_sector_size: DEFAULT_SECTOR_SIZE,
         }
     }
 
@@ -192,7 +200,10 @@ impl SmartStreamer {
     /// A camera position with a non-finite component is rejected without
     /// touching the cache. Out-of-range tunables (zero/non-finite
     /// `sector_size`, negative/non-finite distances) are sanitized, and the
-    /// scan radius is bounded by [`MAX_SCAN_RADIUS`].
+    /// scan radius is bounded by [`MAX_SCAN_RADIUS`]. Changing `sector_size`
+    /// between updates invalidates the cached sector geometry: the former
+    /// residents are reported as unloaded and the cache is rebuilt at the new
+    /// block size.
     pub fn update(&mut self, cam_pos: Vec3, cam_forward: Vec3) -> SectorChanges {
         let mut to_load = Vec::new();
         let mut to_unload = Vec::new();
@@ -207,6 +218,22 @@ impl SmartStreamer {
         let cull_distance = sanitize_distance(self.cull_distance, 0.0);
         let hd_distance = sanitize_distance(self.hd_distance, 0.0);
         let lod1_distance = sanitize_distance(self.lod1_distance, hd_distance);
+
+        // Cached sectors still span the previous block size. Their bounds feed
+        // `horizontal_offset`, i.e. the priority and LOD of every candidate, so
+        // keeping them would rank this update against stale geometry. Drop the
+        // cache and report it as an unload instead of silently discarding state.
+        if self.built_sector_size != sector_size {
+            if !self.sectors.is_empty() {
+                for (&key, sector) in &self.sectors {
+                    if sector.state == StreamState::Resident {
+                        to_unload.push(key);
+                    }
+                }
+            }
+            self.sectors.clear();
+            self.built_sector_size = sector_size;
+        }
         let forward = if is_finite(cam_forward) {
             cam_forward.normalize()
         } else {
@@ -560,5 +587,34 @@ mod tests {
         assert!(unload.is_empty());
         assert_eq!(streamer.resident_count(), 8);
         assert!(streamer.sectors.len() <= 8);
+    }
+
+    /// `sector_size` is a public tunable, but the cached sectors carry the
+    /// extents of the block size they were created with. Re-tuning it mid-flight
+    /// left the scan on the new grid while priority and LOD ranked against the
+    /// old bounds (a 200 m streamer still measuring 80 m sectors), so residency
+    /// decisions were made on stale geometry.
+    #[test]
+    fn changing_sector_size_rebuilds_cached_sector_geometry() {
+        let mut streamer = SmartStreamer::new();
+        let (load, unload) = streamer.update(Vec3::new(10.0, 0.0, 10.0), Vec3::FORWARD);
+        assert!(!load.is_empty());
+        assert!(unload.is_empty());
+        let before = streamer.sectors.get(&(0, 0)).expect("camera sector");
+        assert!((before.bounds_max.x - before.bounds_min.x - 80.0).abs() < 1e-3);
+
+        streamer.sector_size = 200.0;
+        let (_load, unload) = streamer.update(Vec3::new(10.0, 0.0, 10.0), Vec3::FORWARD);
+        assert!(
+            unload.contains(&(0, 0)),
+            "sectors built with the old extents must be reported as unloaded: {unload:?}"
+        );
+
+        let after = streamer.sectors.get(&(0, 0)).expect("sector rebuilt");
+        assert!(
+            (after.bounds_max.x - after.bounds_min.x - 200.0).abs() < 1e-3,
+            "the rebuilt sector must span the new block size, got {:?}",
+            after.bounds_max.x - after.bounds_min.x
+        );
     }
 }

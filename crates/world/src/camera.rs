@@ -73,6 +73,11 @@ pub struct OrbitCameraRig {
     vehicle_base_distance: f32,
     /// FOV saved on entering vehicle mode, restored when leaving it.
     vehicle_base_fov: f32,
+    /// Distance the rig last wrote while in vehicle mode, used on exit to tell
+    /// its own value from one the caller tuned in the same frame.
+    vehicle_written_distance: f32,
+    /// FOV the rig last wrote while in vehicle mode (see above).
+    vehicle_written_fov: f32,
     /// Mode seen on the previous update, used to detect mode changes.
     last_mode: CameraMode,
 }
@@ -105,6 +110,8 @@ impl OrbitCameraRig {
             fov_degrees: 65.0,
             vehicle_base_distance: 4.5,
             vehicle_base_fov: 65.0,
+            vehicle_written_distance: 4.5,
+            vehicle_written_fov: 65.0,
             last_mode: CameraMode::Character,
         }
     }
@@ -118,7 +125,13 @@ impl OrbitCameraRig {
         let yaw = finite_or(self.yaw, 0.0);
         // Keep yaw bounded: at 1e7 rad an f32 ulp is about 1 rad, so an
         // unbounded accumulator silently loses the look direction.
-        self.yaw = (yaw + delta_yaw).rem_euclid(TAU);
+        //
+        // Both operands are wrapped *before* they are added: two individually
+        // finite values can still sum to `+∞` (3e38 + 3e38), and
+        // `∞.rem_euclid(TAU)` is NaN, which would leave the public `yaw` field
+        // non-finite between calls. Each wrapped term is below `TAU`, so the
+        // sum cannot overflow.
+        self.yaw = (yaw.rem_euclid(TAU) + delta_yaw.rem_euclid(TAU)).rem_euclid(TAU);
         let (lo, hi) = pitch_bounds(self.min_pitch, self.max_pitch);
         self.pitch = (finite_or(self.pitch, 0.0) + delta_pitch).clamp(lo, hi);
     }
@@ -152,16 +165,28 @@ impl OrbitCameraRig {
     }
 
     /// Computes the look-at pivot point from the target position and offsets.
+    ///
+    /// The fields are finite-checked individually, but their *sums* are not:
+    /// `target_position = (3e38, 3e38, 0)` and `height_offset = 3e38` are both
+    /// finite and add to `+∞`. Each sum is therefore re-checked and falls back
+    /// to the last finite term instead of propagating an infinite pivot into
+    /// the collision ray and the view matrix.
     pub fn compute_pivot(&self) -> Vec3 {
         let target = if finite_vec(self.target_position) {
             self.target_position
         } else {
             Vec3::ZERO
         };
-        let base_pivot = target + Vec3::new(0.0, finite_or(self.height_offset, 0.0), 0.0);
+        let lifted = target + Vec3::new(0.0, finite_or(self.height_offset, 0.0), 0.0);
+        let base_pivot = if finite_vec(lifted) { lifted } else { target };
         let yaw = self.effective_yaw();
         let right_dir = Vec3::new(yaw.cos(), 0.0, -yaw.sin()).normalize();
-        base_pivot + right_dir * finite_or(self.shoulder_offset, 0.0)
+        let pivot = base_pivot + right_dir * finite_or(self.shoulder_offset, 0.0);
+        if finite_vec(pivot) {
+            pivot
+        } else {
+            base_pivot
+        }
     }
 
     /// Computes the ideal unobstructed camera position based on yaw, pitch, and target distance.
@@ -309,9 +334,19 @@ impl OrbitCameraRig {
             };
             self.target_distance = self.vehicle_base_distance + speed_factor * 3.0; // Distance extends at high speeds
             self.fov_degrees = self.vehicle_base_fov + speed_factor * 15.0; // High-speed FOV rush
+            self.vehicle_written_distance = self.target_distance;
+            self.vehicle_written_fov = self.fov_degrees;
         } else if self.last_mode == CameraMode::Vehicle {
-            self.target_distance = self.vehicle_base_distance;
-            self.fov_degrees = self.vehicle_base_fov;
+            // Hand back the pre-vehicle tuning, but only for values the rig
+            // still owns: a caller that sets its own `target_distance` or
+            // `fov_degrees` in the same frame as the mode change keeps it
+            // instead of having it silently overwritten with the stale base.
+            if self.target_distance == self.vehicle_written_distance {
+                self.target_distance = self.vehicle_base_distance;
+            }
+            if self.fov_degrees == self.vehicle_written_fov {
+                self.fov_degrees = self.vehicle_base_fov;
+            }
         }
         self.last_mode = self.mode;
 
@@ -670,6 +705,85 @@ mod tests {
         cam.update(1.0 / 60.0, Vec3::ZERO, Vec3::ZERO, &[]);
         assert_eq!(cam.target_distance, base_distance);
         assert_eq!(cam.fov_degrees, base_fov);
+    }
+
+    /// Two finite yaw operands can still overflow: `3e38 + 3e38` is `+∞`, and
+    /// `∞.rem_euclid(TAU)` is NaN, which the old single-wrap left in the public
+    /// `yaw` field.
+    #[test]
+    fn rotate_wraps_operands_so_huge_finite_yaw_cannot_overflow() {
+        let mut cam = OrbitCameraRig::new();
+        cam.yaw = 3.0e38;
+        cam.rotate(3.0e38, 0.0);
+        assert!(
+            cam.yaw.is_finite(),
+            "a finite sum must not overflow to NaN: yaw = {}",
+            cam.yaw
+        );
+        assert!((0.0..TAU).contains(&cam.yaw), "yaw = {}", cam.yaw);
+    }
+
+    /// The rig hands back pre-vehicle tuning on exit, but it must not clobber a
+    /// value the caller tuned in the same frame as the mode change.
+    #[test]
+    fn vehicle_exit_keeps_tuning_set_in_the_same_frame() {
+        let mut cam = OrbitCameraRig::new();
+        let base_distance = cam.target_distance;
+        let base_fov = cam.fov_degrees;
+
+        cam.mode = CameraMode::Vehicle;
+        cam.update(
+            1.0 / 60.0,
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 50.0),
+            &[],
+        );
+        assert_ne!(cam.target_distance, base_distance);
+        assert_ne!(cam.fov_degrees, base_fov);
+
+        // Caller leaves vehicle mode and retunes the arm in the same frame.
+        // The values must differ from the ones vehicle mode just wrote
+        // (7.5 / 80.0 at this speed) so the rig cannot mistake them for its own.
+        cam.mode = CameraMode::Character;
+        cam.target_distance = 9.0;
+        cam.fov_degrees = 92.0;
+        cam.update(1.0 / 60.0, Vec3::ZERO, Vec3::ZERO, &[]);
+        assert_eq!(
+            cam.target_distance, 9.0,
+            "manual tuning set on the exit frame must survive"
+        );
+        assert_eq!(cam.fov_degrees, 92.0, "manual FOV must survive");
+
+        // An untouched exit still restores the pre-vehicle values.
+        cam.mode = CameraMode::Vehicle;
+        cam.update(
+            1.0 / 60.0,
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 50.0),
+            &[],
+        );
+        cam.mode = CameraMode::Character;
+        cam.update(1.0 / 60.0, Vec3::ZERO, Vec3::ZERO, &[]);
+        assert_eq!(cam.target_distance, 9.0);
+        assert_eq!(cam.fov_degrees, 92.0);
+    }
+
+    /// Each offset is finite on its own, yet `target + height` and
+    /// `base + shoulder` can each sum to `+∞`; the pivot must stay finite.
+    #[test]
+    fn compute_pivot_rejects_overflowing_offset_sums() {
+        let mut cam = OrbitCameraRig::new();
+        cam.target_position = Vec3::new(3.0e38, 3.0e38, 0.0);
+        cam.height_offset = 3.0e38;
+        cam.shoulder_offset = 3.0e38;
+        let pivot = cam.compute_pivot();
+        assert!(finite_vec(pivot), "pivot = {pivot:?}");
+
+        // The same fields with a normal target still track exactly.
+        cam.target_position = Vec3::new(10.0, 0.0, -4.0);
+        cam.height_offset = 1.6;
+        cam.shoulder_offset = 0.0;
+        assert_eq!(cam.compute_pivot(), Vec3::new(10.0, 1.6, -4.0));
     }
 
     #[test]

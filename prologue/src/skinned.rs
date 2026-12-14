@@ -3154,6 +3154,169 @@ mod tests {
         assert!(animator.aim_weight() < 0.01);
     }
 
+    /// A production `build_clip` channel set: every bone carries bind-pose
+    /// constant tracks for all three components, and only the arm is really
+    /// keyed. Authorship is per component, so the aim layer must take the arm's
+    /// rotation while the arm's translation stays on the locomotion layer.
+    #[test]
+    fn aim_overrides_only_the_components_its_clip_keys() {
+        let skeleton = humanoid_skeleton();
+        let seed_bind_tracks = |clip: &mut AnimationClip| {
+            for bone in 0..skeleton.len() {
+                clip.add_channel(
+                    bone,
+                    TransformTrack::new(AnimInterpolation::Step)
+                        .with_translation_keys(vec![Keyframe::new(0.0, Vec3::ZERO)])
+                        .with_rotation_keys(vec![Keyframe::new(0.0, Quat::IDENTITY)]),
+                );
+            }
+        };
+        // Built from the axis angle rather than decimal literals, so the
+        // quaternions are exactly the unit rotations they claim to be.
+        let (sin_z, cos_z) = std::f32::consts::FRAC_PI_8.sin_cos();
+        let locomotion_rotation = Quat::new(0.0, 0.0, sin_z, cos_z);
+        let (sin_y, cos_y) = std::f32::consts::FRAC_PI_4.sin_cos();
+        let aim_rotation = Quat::new(0.0, sin_y, 0.0, cos_y);
+
+        // Locomotion keys the spine rotation and translates the arm.
+        let mut walk = AnimationClip::new(PED_CLIP_WALK);
+        seed_bind_tracks(&mut walk);
+        walk.add_channel(
+            1,
+            TransformTrack::new(AnimInterpolation::Step)
+                .with_rotation_keys(vec![Keyframe::new(0.0, locomotion_rotation)]),
+        );
+        walk.add_channel(
+            3,
+            TransformTrack::new(AnimInterpolation::Step)
+                .with_translation_keys(vec![Keyframe::new(0.0, Vec3::new(0.0, 0.0, 5.0))]),
+        );
+
+        // The aim clip channels every bone, but only rotates the arm.
+        let mut aim = AnimationClip::new(PED_CLIP_AIM);
+        seed_bind_tracks(&mut aim);
+        aim.add_channel(
+            3,
+            TransformTrack::new(AnimInterpolation::Step)
+                .with_rotation_keys(vec![Keyframe::new(0.0, aim_rotation)]),
+        );
+
+        let mut animator = PedAnimator::from_clips(vec![walk, aim], &skeleton);
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.5, true, false));
+        }
+        assert!(animator.aim_weight() > 0.99);
+        let pose = animator.last_pose().expect("pose").clone();
+
+        assert!(
+            (pose.locals[3].position - Vec3::new(0.0, 0.0, 5.0)).length() < 1.0e-4,
+            "a bind-pose translation channel must not override the arm, got {:?}",
+            pose.locals[3].position
+        );
+        assert!(
+            (1.0 - pose.locals[3].rotation.dot(&aim_rotation).abs()) < 1.0e-4,
+            "an authored rotation must take the aim pose, got {:?}",
+            pose.locals[3].rotation
+        );
+        assert!(
+            (1.0 - pose.locals[1].rotation.dot(&locomotion_rotation).abs()) < 1.0e-4,
+            "an unauthored bone inside the mask keeps the locomotion pose, got {:?}",
+            pose.locals[1].rotation
+        );
+    }
+
+    /// [`MAX_FRAME_DT`] bounds one step, so a hitch cannot snap the aim layer in:
+    /// the ease stays at `1 - exp(-rate * 0.1)` whatever the caller passes.
+    #[test]
+    fn aim_ease_is_bounded_by_the_frame_clamp() {
+        let clips = || {
+            vec![
+                constant_clip(PED_CLIP_WALK, &[(0, Vec3::ZERO)]),
+                constant_clip(PED_CLIP_AIM, &[(3, Vec3::new(0.0, 2.0, 0.0))]),
+            ]
+        };
+        let eased = 1.0 - (-AIM_BLEND_RATE * MAX_FRAME_DT).exp();
+
+        let mut one_frame = PedAnimator::from_clips(clips(), &humanoid_skeleton());
+        one_frame.update(MAX_FRAME_DT, &ped_parameters(0.0, true, false));
+        assert!(
+            (one_frame.aim_weight() - eased).abs() < 1.0e-3,
+            "a 0.1 s step eases {eased}, got {}",
+            one_frame.aim_weight()
+        );
+
+        // A one-second hitch must not advance the layer further than the clamp.
+        let mut hitch = PedAnimator::from_clips(clips(), &humanoid_skeleton());
+        hitch.update(1.0, &ped_parameters(0.0, true, false));
+        assert!(
+            (hitch.aim_weight() - eased).abs() < 1.0e-3,
+            "a hitch is clamped to MAX_FRAME_DT, got {}",
+            hitch.aim_weight()
+        );
+        let pose = hitch.last_pose().expect("pose").clone();
+        assert!(
+            pose.locals[3].position.y < 2.0 * eased + 1.0e-3,
+            "the composite follows the eased weight, got {:?}",
+            pose.locals[3].position
+        );
+    }
+
+    /// The upper layer fades on its own, so an aim<->fire switch must not stall
+    /// or rewind the locomotion layer underneath it.
+    #[test]
+    fn an_upper_layer_switch_does_not_stall_the_locomotion_layer() {
+        // A long ramp, so the locomotion clock cannot wrap inside the window
+        // and every frame must advance the leg.
+        let mut walk = AnimationClip::new(PED_CLIP_WALK);
+        walk.add_channel(
+            4,
+            TransformTrack::new(AnimInterpolation::Linear).with_translation_keys(vec![
+                Keyframe::new(0.0, Vec3::ZERO),
+                Keyframe::new(20.0, Vec3::new(200.0, 0.0, 0.0)),
+            ]),
+        );
+        let mut animator = PedAnimator::from_clips(
+            vec![
+                walk,
+                constant_clip(PED_CLIP_AIM, &[(3, Vec3::new(0.0, 1.0, 0.0))]),
+                constant_clip(PED_CLIP_FIRE, &[(3, Vec3::new(0.0, 2.0, 0.0))]),
+            ],
+            &humanoid_skeleton(),
+        );
+        for _ in 0..30 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.5, true, false));
+        }
+        assert_eq!(animator.locomotion_state(), "walk");
+
+        let mut previous = animator.last_pose().expect("pose").locals[4].position.x;
+        // 200 units over a 20 s clip is 10 units/s, so one 1/60 s step moves
+        // the leg 0.1667 and the whole window must move the leg 10.
+        let step = 10.0 / 60.0;
+        let start = previous;
+        let mut switched_upper = false;
+        for frame in 0..60 {
+            // Trigger held from frame 10 on: the upper layer switches under a
+            // walking locomotion layer.
+            let shooting = frame >= 10;
+            animator.update(1.0 / 60.0, &ped_parameters(0.5, true, shooting));
+            switched_upper |= animator.upper_state() == "fire";
+            let x = animator.last_pose().expect("pose").locals[4].position.x;
+            let advanced = x - previous;
+            assert!(
+                advanced >= step * 0.9,
+                "the locomotion layer stalled at frame {frame}: advanced {advanced}, \
+                 expected {step}"
+            );
+            previous = x;
+        }
+        assert!(switched_upper, "the upper layer must reach its fire state");
+        assert!(
+            previous - start > 9.9,
+            "the leg must keep advancing at full rate, moved {}",
+            previous - start
+        );
+    }
+
     #[test]
     fn missing_clips_fall_back_explicitly() {
         let animator = PedAnimator::from_clips(

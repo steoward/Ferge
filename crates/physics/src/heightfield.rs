@@ -17,6 +17,19 @@ use crate::raycast::{Ray, RaycastHit};
 /// Tolerance used for barycentric coordinates and axis projections.
 const TRIANGLE_EPSILON: f32 = 1.0e-5;
 
+// Test-only probe: how many cells the last `Heightfield::raycast_dda` call on
+// this thread examined.
+//
+// It counts the *real* traversal (one increment per loop iteration, i.e. per
+// cell whose two triangles are tested) rather than re-implementing the walk, so
+// the cost pin cannot drift away from the shipped code. The increment is
+// `#[cfg(test)]`, so a shipped build keeps the loop exactly as it was, and the
+// per-thread cell keeps parallel tests from observing each other's counts.
+#[cfg(test)]
+thread_local! {
+    static CELLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A resolved contact between a shape and a heightfield.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeightfieldContact {
@@ -367,6 +380,8 @@ impl Heightfield {
         // a small tolerance rather than rejecting the hit on rounding noise.
         let max_t_epsilon = 1.0e-5 * max_t.abs().max(1.0);
         loop {
+            #[cfg(test)]
+            CELLS_VISITED.with(|visited| visited.set(visited.get() + 1));
             if let Some(mut hit) =
                 self.raycast_cell_local(&local, ix as usize, iz as usize, body_id, bary_epsilon)
             {
@@ -1114,22 +1129,28 @@ mod tests {
         best.is_finite().then_some(best)
     }
 
-    #[test]
-    fn raycast_fuzz_matches_brute_force() {
+    /// The heightfield the raycast fuzz/cost pins share: a deterministic 8x8
+    /// surface with heights in `0..10 m`.
+    fn fuzz_field() -> Heightfield {
         let mut heights = Vec::new();
         let mut lcg = 999u32;
         for _ in 0..64 {
             lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             heights.push((lcg % 1000) as f32 / 100.0);
         }
-        let field = Heightfield::new(Vec3::ZERO, 8, 1.0, heights);
+        Heightfield::new(Vec3::ZERO, 8, 1.0, heights)
+    }
 
+    /// The pseudo-random ray set shared by [`raycast_fuzz_matches_brute_force`]
+    /// and [`raycast_dda_visits_fewer_candidates_than_brute_force`], so the cost
+    /// claim is measured over exactly the rays the correctness pin checks.
+    fn fuzz_rays() -> Vec<Ray> {
+        let mut rays = Vec::new();
         let mut lcg = 7u32;
         let mut rand = |min: f32, max: f32| {
             lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             min + (lcg as f32 / u32::MAX as f32) * (max - min)
         };
-
         for trial in 0..1000 {
             let origin = Vec3::new(rand(-1.0, 8.0), rand(-2.0, 12.0), rand(-1.0, 8.0));
             let direction = if trial % 3 == 0 {
@@ -1140,7 +1161,23 @@ mod tests {
             if direction.length() < 1.0e-3 {
                 continue;
             }
-            let ray = Ray::new(origin, direction).with_max_distance(50.0);
+            rays.push(Ray::new(origin, direction).with_max_distance(50.0));
+        }
+        rays
+    }
+
+    fn reset_cell_visits() {
+        CELLS_VISITED.with(|visited| visited.set(0));
+    }
+
+    fn cell_visits() -> usize {
+        CELLS_VISITED.with(|visited| visited.get())
+    }
+
+    #[test]
+    fn raycast_fuzz_matches_brute_force() {
+        let field = fuzz_field();
+        for (trial, ray) in fuzz_rays().into_iter().enumerate() {
             let fast = field.raycast(&ray).map(|h| h.distance);
             let slow = brute_force_raycast(&field, &ray);
             match (fast, slow) {
@@ -1149,6 +1186,98 @@ mod tests {
                 other => panic!("trial {trial}: DDA/brute mismatch {other:?}"),
             }
         }
+    }
+
+    /// The DDA must be *cheaper*, not merely correct.
+    ///
+    /// For every ray of the shared fuzz set this compares the cells the real
+    /// traversal examines (one cell = two triangles, via the test-only probe)
+    /// against the triangles [`brute_force_raycast`] walks. Without this pin a
+    /// refactor could quietly turn the DDA into a full sweep and every
+    /// correctness test would still pass.
+    #[test]
+    fn raycast_dda_visits_fewer_candidates_than_brute_force() {
+        let field = fuzz_field();
+        let triangles = 2 * (field.resolution - 1) * (field.resolution - 1);
+
+        let mut rays = 0usize;
+        let mut hits = 0usize;
+        let mut strictly_fewer = 0usize;
+        let mut cells_total = 0usize;
+        let mut cells_hit_total = 0usize;
+        let mut worst_cells = 0usize;
+        for (trial, ray) in fuzz_rays().into_iter().enumerate() {
+            reset_cell_visits();
+            let fast = field.raycast(&ray);
+            let cells = cell_visits();
+            rays += 1;
+            cells_total += cells;
+            worst_cells = worst_cells.max(cells);
+
+            assert!(
+                cells <= triangles,
+                "trial {trial}: the DDA examined {cells} cells ({} triangles) but the \
+                 brute-force reference only has {triangles} triangles — the fast path \
+                 degenerated into a sweep",
+                cells * 2
+            );
+            // Same ray, same answer: the cost comparison must not silently
+            // compare different queries.
+            let slow = brute_force_raycast(&field, &ray);
+            assert_eq!(
+                fast.is_some(),
+                slow.is_some(),
+                "trial {trial}: hit/miss disagreement between DDA and brute force"
+            );
+            if fast.is_some() {
+                hits += 1;
+                cells_hit_total += cells;
+                if cells < triangles {
+                    strictly_fewer += 1;
+                }
+            }
+        }
+
+        assert!(rays > 0 && hits > 0, "no hitting ray: the comparison is vacuous");
+        assert!(
+            strictly_fewer > 0,
+            "the DDA never examined fewer candidates than the brute force"
+        );
+        // Concrete margin on the observed set: the average ray must touch far
+        // fewer than half the brute force's triangles, and no ray may come near
+        // a full sweep.
+        assert!(
+            cells_total * 2 < rays * triangles,
+            "mean candidates: {:.2} cells ({} triangles) vs {triangles} brute-force \
+             triangles over {rays} rays",
+            cells_total as f64 / rays as f64,
+            cells_total as f64 * 2.0 / rays as f64
+        );
+        assert!(
+            worst_cells * 4 < triangles,
+            "worst ray examined {worst_cells} cells ({} triangles) of {triangles}",
+            worst_cells * 2
+        );
+        // Hitting rays are the interesting case: even they must stay well under
+        // half the brute-force candidate count.
+        assert!(
+            cells_hit_total < hits * triangles / 2,
+            "hitting rays examined {:.2} cells ({} triangles) on average vs {triangles} \
+             brute-force triangles",
+            cells_hit_total as f64 / hits as f64,
+            cells_hit_total as f64 * 2.0 / hits as f64
+        );
+        println!(
+            "raycast candidate counts: rays={rays} hits={hits} strictly_fewer_hits={strictly_fewer} \
+             brute_force_triangles={triangles} dda_cells_mean={:.2} dda_triangles_mean={:.2} \
+             dda_cells_mean_on_hits={:.2} dda_triangles_mean_on_hits={:.2} dda_cells_worst={worst_cells} \
+             worst_ratio={:.3}",
+            cells_total as f64 / rays as f64,
+            cells_total as f64 * 2.0 / rays as f64,
+            cells_hit_total as f64 / hits as f64,
+            cells_hit_total as f64 * 2.0 / hits as f64,
+            worst_cells as f64 * 2.0 / triangles as f64
+        );
     }
 
     #[test]

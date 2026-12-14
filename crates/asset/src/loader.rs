@@ -11,9 +11,11 @@
 //! - External buffers (`uri` on a buffer): the URI is never fetched. Only the
 //!   supplied binary payload is decoded, as buffer 0; an accessor into any
 //!   other buffer returns `None`.
-//! - Sparse accessors (`sparse`): the sparse substitution is not applied. The
-//!   accessor's base data (from its `bufferView`, or nothing when the
-//!   `bufferView` is absent) is decoded as if it were dense.
+//! - Sparse accessors (`sparse`): the substitution is not implemented, so a
+//!   document that declares one is rejected with [`LoadError::Unsupported`].
+//!   Decoding it as dense would not be a graceful degradation: the base data of
+//!   a sparse accessor is all zeros where the sparse indices put nothing, so a
+//!   sparse POSITION accessor would load as a collapsed mesh instead of failing.
 
 use crate::glb::{
     bin_payload, json_payload, read_glb_chunks, GlbError,
@@ -162,6 +164,16 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
                 }
             })?;
 
+            // Sparse substitution is not implemented, and decoding it as dense is
+            // not a safe fallback: where the sparse indices put nothing the base
+            // data is zeros, so a sparse POSITION accessor would load as a mesh
+            // collapsed onto the origin. Fail loudly instead of rendering that.
+            if a.get_object("sparse").is_some() {
+                return Err(LoadError::Unsupported(format!(
+                    "sparse accessor {i}: substitution is not implemented"
+                )));
+            }
+
             accessors.push(GltfAccessor {
                 buffer_view: a.get("bufferView").and_then(JsonValue::as_usize),
                 byte_offset: a.get_usize("byteOffset", 0),
@@ -259,11 +271,25 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
                         })?;
                     let _ = positions_accessor;
 
+                    // Only triangle lists are decoded. Every consumer builds
+                    // triangles from the index buffer in threes, so a strip, fan,
+                    // line or point primitive would be drawn from unrelated
+                    // corners: the asset loads, the counts are plausible, and the
+                    // geometry is wrong. Reject the mode instead.
+                    let mode = p.get("mode").and_then(JsonValue::as_u32).unwrap_or(4);
+                    if mode != 4 {
+                        return Err(LoadError::InvalidValue {
+                            member: "primitives.mode",
+                            index: i,
+                            reason: format!("mode {mode} is not a triangle list (4)"),
+                        });
+                    }
+
                     primitives.push(GltfPrimitive {
                         attributes: attrs,
                         indices: p.get("indices").and_then(JsonValue::as_usize),
                         material: p.get("material").and_then(JsonValue::as_usize),
-                        mode: p.get("mode").and_then(JsonValue::as_u32).unwrap_or(4),
+                        mode,
                     });
                 }
             }
@@ -1405,5 +1431,78 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("glTF version"), "{message}");
         assert!(message.len() < 200, "error message leaked {} bytes", message.len());
+    }
+
+    /// A sparse accessor used to be decoded as if it were dense. That is not a
+    /// graceful degradation: where the sparse indices put nothing the base data
+    /// is zeros, so a sparse `POSITION` accessor loaded as a collapsed mesh —
+    /// every vertex at the origin — with no error anywhere.
+    #[test]
+    fn sparse_accessors_are_rejected_instead_of_decoded_as_dense() {
+        let sparse = r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","sparse":{"count":1,"indices":{"bufferView":0,"componentType":5123},"values":{"bufferView":0}}}"#;
+        let json = document_with(sparse, r#"{"buffer":0,"byteOffset":0,"byteLength":36}"#, r#"{"byteLength":36}"#);
+        let err = load_gltf_from_bytes(&json, vec![0; 36]).expect_err("sparse is unsupported");
+        assert!(
+            matches!(err, LoadError::Unsupported(ref reason) if reason.contains("sparse accessor 0")),
+            "{err:?}"
+        );
+
+        // A document that merely carries a null/absent `sparse` member is dense
+        // and must keep loading.
+        let dense = r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","sparse":null}"#;
+        let json = document_with(dense, r#"{"buffer":0,"byteOffset":0,"byteLength":36}"#, r#"{"byteLength":36}"#);
+        assert!(
+            load_gltf_from_bytes(&json, vec![0; 36]).is_ok(),
+            "a null sparse member declares nothing"
+        );
+    }
+
+    /// A `mode` other than 4 (triangle list) used to be parsed, stored and then
+    /// ignored: every consumer stitches triangles from the index buffer in
+    /// threes, so a strip, fan, line or point primitive was drawn from unrelated
+    /// corners — geometry that loads cleanly, reports a plausible triangle
+    /// count, and is wrong on screen.
+    #[test]
+    fn non_triangle_primitive_modes_are_rejected_at_load() {
+        let document = |mode_clause: &str| {
+            format!(
+                concat!(
+                    r#"{{"asset":{{"version":"2.0"}},"#,
+                    r#""buffers":[{{"byteLength":36}}],"#,
+                    r#""bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"#,
+                    r#""accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"#,
+                    r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}{mode_clause}}}]}}]"#,
+                    "}}"
+                ),
+                mode_clause = mode_clause
+            )
+        };
+
+        // No `mode` member means the default triangle list, and an explicit 4
+        // must keep loading.
+        assert!(
+            load_gltf_from_bytes(&document(""), vec![0; 36]).is_ok(),
+            "an omitted mode is a triangle list"
+        );
+        assert!(
+            load_gltf_from_bytes(&document(r#","mode":4"#), vec![0; 36]).is_ok(),
+            "mode 4 is a triangle list"
+        );
+
+        for mode in [0u32, 1, 2, 3, 5, 6] {
+            let err = load_gltf_from_bytes(&document(&format!(r#","mode":{mode}"#)), vec![0; 36])
+                .expect_err("only triangle lists decode");
+            assert!(
+                matches!(
+                    err,
+                    LoadError::InvalidValue {
+                        member: "primitives.mode",
+                        index: 0,
+                        ..
+                    }
+                ),
+                "mode {mode} must be a typed load error, got {err:?}"
+            );
+        }
     }
 }

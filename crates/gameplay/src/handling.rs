@@ -714,15 +714,17 @@ impl FourWheelVehicle {
             // Brakes: service brake plus mechanical handbrake. ABS only
             // modulates the hydraulic service brake; the handbrake is a
             // mechanical lock, so it stays at full force even while ABS is
-            // release-modulating the service brake (otherwise ABS defeats the
-            // drift the handbrake exists to initiate).
+            // release-modulating the service brake (otherwise ABS spins a
+            // handbrake-locked rear wheel back up and defeats the drift the
+            // handbrake exists to initiate). Every ABS target below is
+            // therefore computed against the service brake alone.
             let service_brake = self.handling.brake_force * brake_input * 0.25;
             let handbrake_force = if self.handbrake && !w.is_steering {
                 self.handling.handbrake_force * 0.5
             } else {
                 0.0
             };
-            let total_brake = service_brake + handbrake_force;
+            let service_torque = service_brake * radius;
             let brake_taper = (forward_speed.abs() / BRAKE_TAPER_SPEED).min(1.0);
 
             // ABS with hysteresis and a low-speed cut-out. It is a no-op when
@@ -732,10 +734,9 @@ impl FourWheelVehicle {
                 && forward_speed.abs() > ABS_MIN_SPEED
                 && service_brake * radius > peak_torque;
             let brake_torque_target =
-                (peak_torque / (total_brake * radius).max(1.0)).clamp(MIN_BRAKE_SCALE, 1.0);
-            let brake_force_target =
-                (tire_force0.abs() * radius * 0.8 / (total_brake * radius).max(1.0))
-                    .clamp(MIN_BRAKE_SCALE, 1.0);
+                (peak_torque / service_torque.max(1.0)).clamp(MIN_BRAKE_SCALE, 1.0);
+            let brake_force_target = (tire_force0.abs() * radius * 0.8 / service_torque.max(1.0))
+                .clamp(MIN_BRAKE_SCALE, 1.0);
             let engaged = if w.abs_active {
                 abs_available && normalized0.abs() > ABS_RELEASE_SLIP
             } else {
@@ -762,7 +763,8 @@ impl FourWheelVehicle {
             if w.abs_active {
                 self.abs_active = true;
             }
-            let brake_force = total_brake * w.brake_scale * brake_taper;
+            let brake_force =
+                (service_brake * w.brake_scale + handbrake_force) * brake_taper;
 
             // Wheel spin integration: I·ω̇ = T_drive − T_brake − Fx(ω)·r, solved
             // implicitly. Explicit Euler is only stable while dt·λ < 2 with
@@ -2210,6 +2212,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn abs_leaves_the_handbrake_locked_when_the_service_brake_is_modulating() {
+        // Braking and yanking the handbrake at once is the drift entry the
+        // handbrake exists for, and the prologue's destroyed-car path holds
+        // both pedals forever (prologue/src/vehicles.rs:478). ABS may release
+        // hydraulic pressure, but the handbrake is a mechanical rear lock: with
+        // it held the rear wheels cannot roll while the car is still moving.
+        fn peak_rear_spin_while_moving(abs_enabled: bool) -> f32 {
+            let mut car = settled_car(HandlingConfig {
+                // Strong enough that the service brake alone exceeds the tire's
+                // peak torque, i.e. the regime where ABS actually regulates.
+                brake_force: 40_000.0,
+                ..Default::default()
+            });
+            car.abs_enabled = abs_enabled;
+            car.linear_velocity = car.forward_vector() * 15.0;
+            car.set_inputs(0.0, 1.0, true, 0.0);
+            let mut peak = 0.0f32;
+            for _ in 0..45 {
+                car.update(1.0 / 60.0, 0.0);
+                if car.linear_velocity.length() > 3.0 {
+                    for w in &car.wheels[2..] {
+                        peak = peak.max(w.angular_velocity.abs());
+                    }
+                }
+            }
+            peak
+        }
+
+        // Control: with ABS off the mechanical lock behaves as specified.
+        let locked = peak_rear_spin_while_moving(false);
+        assert!(
+            locked < 0.5,
+            "the handbrake alone should hold the rear wheels still: {locked} rad/s"
+        );
+        let regulated = peak_rear_spin_while_moving(true);
+        assert!(
+            regulated < 0.5,
+            "ABS spun the handbrake-locked rear wheels back up to {regulated} rad/s"
+        );
+    }
+
     // ---- QA2-V07: zero drag is still bounded --------------------------------
 
     #[test]
@@ -2384,5 +2428,75 @@ mod tests {
         let max_slip = car.wheels.iter().map(|w| w.slip_ratio).fold(0.0, f32::max);
         assert_eq!(max_slip, MAX_REPORTED_SLIP, "burnout should pin the report cap");
         assert!(car.wheels.iter().any(|w| w.skid_intensity > 0.9));
+    }
+
+    // ---- QA-V12: combined slip is a friction ellipse ------------------------
+
+    #[test]
+    fn combined_slip_trades_longitudinal_force_for_lateral_force() {
+        // Proxy pin: per-wheel tire force is not exposed, so the ellipse is read
+        // off the chassis. Both runs start from the same settled pose and the
+        // same wheel spin, held exactly at the grip peak (slip -OPTIMAL_SLIP),
+        // and take a single 1e-4 s step, so neither the spin, the loads nor the
+        // slip can drift between the two runs. The second carries a large
+        // lateral contact-patch velocity, which is the only way this model can
+        // push the ellipse past 1 -- the lateral term is viscous
+        // (`v_lat * N * grip * 0.08`, saturated at `1.2 * N * grip`), so a
+        // sustained lock-up (|slip| ~ 1, where `lateral_grip_scale` is 0.3)
+        // keeps the combined demand below 1 and QA-V12 rates the finding Low for
+        // exactly that reason.
+        //
+        // If the ellipse combines the axes, the longitudinal share of the tire
+        // force is divided by the ellipse magnitude, so the forward loss must
+        // drop sharply. Capping each axis independently would leave it unchanged.
+        //
+        // What this would miss: an ellipse applied only to the reported/HUD
+        // force. A refactor that dropped `combination_scale` from the applied
+        // force vector fails this pin (verified by reverting it to 1.0).
+        fn one_step(lateral: f32) -> (f32, f32) {
+            let mut car = settled_car(HandlingConfig {
+                // No brake: the tire force is the only longitudinal actor, so the
+                // step measures grip rather than brake demand.
+                brake_force: 0.0,
+                ..Default::default()
+            });
+            let forward = car.forward_vector();
+            let right = car.right_vector();
+            car.linear_velocity = forward * 12.0 + right * lateral;
+            let radius = car.wheels[0].wheel_radius;
+            for w in &mut car.wheels {
+                w.angular_velocity = (12.0 - OPTIMAL_SLIP * 12.0) / radius;
+            }
+            let forward_before = car.linear_velocity.dot(&forward);
+            let lateral_before = car.linear_velocity.dot(&right);
+            car.update(1.0e-4, 0.0);
+            (
+                forward_before - car.linear_velocity.dot(&forward),
+                (lateral_before - car.linear_velocity.dot(&right)).abs(),
+            )
+        }
+
+        let (straight_loss, straight_lateral) = one_step(0.0);
+        let (sliding_loss, sliding_lateral) = one_step(30.0);
+
+        assert!(
+            straight_loss > 1.0e-4,
+            "the straight run must feel longitudinal grip: {straight_loss} m/s"
+        );
+        assert!(
+            straight_lateral < 1.0e-6,
+            "the straight run must have no lateral force: {straight_lateral} m/s"
+        );
+        // Guard against a vacuous sliding run: the lateral velocity must be
+        // acted on by the tires, not merely carried.
+        assert!(
+            sliding_lateral > 1.0e-4,
+            "the sliding run generated no lateral force: {sliding_lateral} m/s"
+        );
+        assert!(
+            sliding_loss < straight_loss * 0.85,
+            "combined slip did not trade longitudinal force for lateral force: \
+             {sliding_loss} m/s lost while sliding vs {straight_loss} m/s straight"
+        );
     }
 }

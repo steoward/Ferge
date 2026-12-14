@@ -706,5 +706,105 @@ mod tests {
         bytes.extend_from_slice(&(u32::MAX - 10).to_le_bytes());
         bytes.extend_from_slice(&[0; 4]);
         assert!(matches!(SaveGame::decode(&bytes), Err(SaveError::Corrupt(_))));
+    }    /// A payload with every float slot set to `bad`, wrapped in a valid header
+    /// and a correct checksum: the shape a hand-edited save has once someone
+    /// fixes the CRC. A save file is untrusted input, so `decode` has to survive
+    /// this without a poisoned or out-of-range world state.
+    fn poisoned_save_bytes(bad: f32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(GameMode::Story as u8);
+        payload.push(1);
+        payload.extend_from_slice(&(FLAG_HAS_VEHICLE | FLAG_ENGINE_RUNNING).to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes()); // saved_at_unix
+        payload.extend_from_slice(&f64::NAN.to_le_bytes()); // playtime_secs
+        payload.extend_from_slice(&0u32.to_le_bytes()); // mission_stage
+        payload.push(0); // character
+        for _ in 0..3 {
+            payload.extend_from_slice(&bad.to_le_bytes()); // player_position
+        }
+        payload.extend_from_slice(&bad.to_le_bytes()); // player_yaw
+        payload.extend_from_slice(&bad.to_le_bytes()); // player_health
+        payload.extend_from_slice(&0u32.to_le_bytes()); // cash
+        for _ in 0..13 {
+            payload.extend_from_slice(&bad.to_le_bytes()); // vehicle pos/rot/velocities
+        }
+        payload.extend_from_slice(&i32::MIN.to_le_bytes()); // gear
+        payload.extend_from_slice(&bad.to_le_bytes()); // engine_rpm
+        payload.push(200); // weather
+        payload.extend_from_slice(&bad.to_le_bytes()); // time_hours
+        payload.extend_from_slice(&0u64.to_le_bytes()); // drift_score
+        payload.extend_from_slice(&0u64.to_le_bytes()); // progress flags
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&SAVE_MAGIC);
+        out.extend_from_slice(&SAVE_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&crc32(&payload).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_hand_edited_save_loads_into_finite_in_range_state() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bytes = poisoned_save_bytes(bad);
+            let save = SaveGame::decode(&bytes)
+                .unwrap_or_else(|err| panic!("a checksum-valid save must decode, got {err:?}"));
+            assert!(
+                save.player_position.iter().all(|value| value.is_finite()),
+                "player_position survived as {:?}",
+                save.player_position
+            );
+            assert!(save.player_yaw.is_finite(), "yaw survived as {}", save.player_yaw);
+            assert!(
+                (0.0..=1000.0).contains(&save.player_health),
+                "health survived as {}",
+                save.player_health
+            );
+            assert!(save.playtime_secs.is_finite() && save.playtime_secs >= 0.0);
+            assert!(
+                (0.0..24.0).contains(&save.time_hours),
+                "time_hours survived as {}",
+                save.time_hours
+            );
+            let vehicle = save.vehicle.expect("the vehicle flag was set");
+            assert!(vehicle.position.iter().all(|value| value.is_finite()));
+            assert!(vehicle.linear_velocity.iter().all(|value| value.is_finite()));
+            assert!(vehicle.angular_velocity.iter().all(|value| value.is_finite()));
+            let len_sq: f32 = vehicle.rotation.iter().map(|value| value * value).sum();
+            assert!(
+                (len_sq - 1.0).abs() < 1e-3,
+                "rotation must come back a unit quaternion, got {len_sq}"
+            );
+            assert!((0.0..=12000.0).contains(&vehicle.engine_rpm));
+            assert!((-1..=6).contains(&vehicle.gear), "gear survived as {}", vehicle.gear);
+        }
+    }
+
+    #[test]
+    fn corrupt_save_headers_are_typed_errors_not_silent_substitutions() {
+        let valid = SaveGame::new(GameMode::Story, 1).encode();
+        assert!(matches!(SaveGame::decode(&[]), Err(SaveError::Corrupt(_))));
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(matches!(SaveGame::decode(&bad_magic), Err(SaveError::BadMagic)));
+
+        let mut bad_version = valid.clone();
+        bad_version[4] = 0xFF;
+        bad_version[5] = 0x00;
+        assert!(matches!(
+            SaveGame::decode(&bad_version),
+            Err(SaveError::UnsupportedVersion(0x00FF))
+        ));
+
+        let mut bad_checksum = valid.clone();
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 0xFF;
+        assert!(matches!(SaveGame::decode(&bad_checksum), Err(SaveError::Corrupt(_))));
+
+        let mut truncated = valid;
+        truncated.truncate(truncated.len() - 6);
+        assert!(matches!(SaveGame::decode(&truncated), Err(SaveError::Corrupt(_))));
     }
 }

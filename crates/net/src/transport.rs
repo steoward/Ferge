@@ -932,6 +932,32 @@ pub struct UdpLink {
 /// Largest payload a single UDP datagram can carry (IPv4: 65,507 bytes).
 const MAX_UDP_PAYLOAD: usize = 65_507;
 
+/// Winsock's "the datagram was larger than the buffer you passed" code.
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10_040;
+
+/// Whether `recv_from` failed only because the sender wrote more bytes than the
+/// read buffer holds.
+///
+/// Winsock reports that case as `WSAEMSGSIZE`, an otherwise `Uncategorized`
+/// `io::ErrorKind`, and consumes the datagram. It is therefore a dropped
+/// datagram and not a transport failure: surfacing it as an error would let any
+/// sender — the peer filter has not run yet — abort [`UdpLink::receive`] and so
+/// the caller's frame. The BSD-derived kernels behind the unix targets do not
+/// report it at all: they hand back a truncated datagram, which
+/// [`ReliableChannel::receive`] then rejects as malformed on its own.
+fn is_oversized_datagram(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(WSAEMSGSIZE)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 impl UdpLink {
     /// Binds a local UDP socket and targets `peer`.
     pub fn bind(
@@ -1012,7 +1038,10 @@ impl UdpLink {
     /// The receive buffer is sized from `max_payload`, so any configured
     /// payload fits. At most `max_datagrams_per_receive` datagrams are read per
     /// call (foreign datagrams count too, so a flood cannot spin one call
-    /// forever); the rest stay in the socket buffer for the next call.
+    /// forever); the rest stay in the socket buffer for the next call. A
+    /// datagram too large for the buffer is dropped and reported through
+    /// [`Self::take_error`], never as an [`std::io::Error`]: anyone who can
+    /// reach the port must not be able to fail the caller's frame.
     pub fn receive(&mut self, now: f64) -> std::io::Result<usize> {
         let mut count = 0usize;
         let limit = self.channel.config().max_datagrams_per_receive.max(1);
@@ -1040,6 +1069,18 @@ impl UdpLink {
                     ) =>
                 {
                     break;
+                }
+                Err(error) if is_oversized_datagram(&error) => {
+                    // The datagram held more than `HEADER_BYTES + max_payload`
+                    // bytes, so it cannot be ours. It is already gone, so keep
+                    // draining and report the drop through `take_error`.
+                    count += 1;
+                    if self.receive_error.is_none() {
+                        self.receive_error = Some(TransportError::PayloadTooLarge {
+                            size: self.buffer.len(),
+                            max: self.channel.config().max_payload,
+                        });
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -2054,6 +2095,68 @@ mod tests {
             matches!(seen, Some(TransportError::DeliveredFull { .. })),
             "expected delivered pressure, got {seen:?}"
         );
+    }
+
+    /// Anyone who can reach the port can write a datagram bigger than
+    /// `max_payload`, and according to the address filter that datagram may
+    /// even come from a host that is not the peer. Winsock reports the
+    /// resulting truncated read as `WSAEMSGSIZE`; before this pin that error
+    /// escaped [`UdpLink::receive`] and killed the call site's session. It has
+    /// to be a reported drop that leaves the link working.
+    #[test]
+    fn an_oversized_datagram_is_reported_and_does_not_fail_the_link() {
+        let a = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let b = UdpEndpoint::bind("127.0.0.1:0").unwrap();
+        let addr_a = a.local_addr().unwrap();
+        let addr_b = b.local_addr().unwrap();
+        let config = ReliableChannelConfig {
+            max_payload: 64,
+            ..channel()
+        };
+        let mut sender = UdpLink::from_endpoint(a, addr_b, config.clone());
+        let mut receiver = UdpLink::from_endpoint(b, addr_a, config);
+
+        // A third party, not the peer, writes well past the buffer size.
+        let foreign = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        foreign.send_to(&vec![0xEE; 4096], addr_b).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reported = None;
+        while reported.is_none() {
+            receiver
+                .receive(0.0)
+                .expect("an oversized datagram must not fail the link");
+            reported = receiver.take_error();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped datagram was never reported"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            matches!(reported, Some(TransportError::PayloadTooLarge { .. })),
+            "expected a size report, got {reported:?}"
+        );
+
+        // Liveness: the peer's next payload still arrives.
+        let payload = vec![7u8; 32];
+        sender.queue(payload.clone()).unwrap();
+        sender.poll(0.0).unwrap();
+        loop {
+            receiver
+                .receive(0.0)
+                .expect("the link must keep working after a dropped datagram");
+            let delivered = receiver.take_delivered();
+            if !delivered.is_empty() {
+                assert_eq!(delivered, vec![payload]);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the link stopped delivering after the oversized datagram"
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[test]

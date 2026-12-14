@@ -308,6 +308,13 @@ impl TerrainChunk {
 /// Each registered terrain chunk gets a matching [`WorldChunk`] carrying the
 /// heightfield's bounds and memory footprint, so distance LOD selection,
 /// per-frame load budgets and memory-budget eviction all apply unchanged.
+///
+/// `register_chunk` does not require non-overlapping footprints, so two chunks
+/// can cover the same XZ position (a hand-placed chunk, two sectors whose
+/// bounds disagree, or a shared edge where both footprints are closed). Every
+/// height and normal query therefore resolves an overlap by the **lowest
+/// [`SectorId`]**, which keeps the answer independent of `HashMap` iteration
+/// order; with non-overlapping chunks the rule never applies.
 pub struct TerrainStreamer {
     pub manager: StreamingManager,
     chunks: HashMap<SectorId, TerrainChunk>,
@@ -373,11 +380,19 @@ impl TerrainStreamer {
     }
 
     /// Height query across resident terrain chunks.
+    ///
+    /// When registered chunks overlap, the chunk stored under the **lowest
+    /// [`SectorId`]** answers. `chunks` is a `HashMap`, so picking the first
+    /// match would make the height depend on that map's randomized iteration
+    /// order — two `TerrainStreamer`s holding identical data could then report
+    /// different ground heights, and a replay would diverge.
     pub fn height_at(&self, world_pos: Vec3) -> Option<f32> {
-        self.chunks.values().find_map(|chunk| {
-            let height = chunk.height_at(world_pos)?;
-            self.is_resident(chunk.id).then_some(height)
-        })
+        self.chunks
+            .iter()
+            .filter(|(id, _)| self.is_resident(**id))
+            .filter_map(|(id, chunk)| chunk.height_at(world_pos).map(|height| (*id, height)))
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, height)| height)
     }
 
     /// Height query across *all registered* terrain chunks, ignoring streaming
@@ -385,11 +400,14 @@ impl TerrainStreamer {
     ///
     /// Only the normal stencil uses this: a normal is pure geometry, and
     /// gating the stencil on residency made a border normal change value when a
-    /// neighbour chunk loaded or evicted.
+    /// neighbour chunk loaded or evicted. Overlaps resolve by lowest
+    /// [`SectorId`], like [`Self::height_at`].
     fn height_at_registered(&self, world_pos: Vec3) -> Option<f32> {
         self.chunks
-            .values()
-            .find_map(|chunk| chunk.height_at(world_pos))
+            .iter()
+            .filter_map(|(id, chunk)| chunk.height_at(world_pos).map(|height| (*id, height)))
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, height)| height)
     }
 
     /// Surface normal query across resident terrain chunks.
@@ -400,12 +418,17 @@ impl TerrainStreamer {
     /// residency, so the result does not change as neighbours stream in or
     /// out; only the queried centre must be resident.
     pub fn normal_at(&self, world_pos: Vec3) -> Option<Vec3> {
+        // Overlaps resolve by lowest `SectorId`, matching `height_at`; taking
+        // the stencil centre from a different chunk than the centre height
+        // would mix two surfaces into one normal.
         let chunk = self
             .chunks
-            .values()
-            .find(|c| c.contains_xz(world_pos) && self.is_resident(c.id))?;
+            .iter()
+            .filter(|(id, chunk)| self.is_resident(**id) && chunk.contains_xz(world_pos))
+            .min_by_key(|(id, _)| **id)
+            .map(|(_, chunk)| chunk)?;
         let e = chunk.cell_size;
-        let h_center = self.height_at(world_pos)?;
+        let h_center = chunk.height_at(world_pos)?;
 
         let x0 = world_pos.x - e;
         let x1 = world_pos.x + e;
@@ -437,19 +460,30 @@ impl TerrainStreamer {
     /// caller-supplied one. Gameplay queries near LOD boundaries should prefer
     /// this over [`Self::height_at_lod`].
     pub fn height_at_current_lod(&self, world_pos: Vec3) -> Option<f32> {
-        self.chunks.values().find_map(|chunk| {
-            let lod = self.lod_of(chunk.id)?;
-            let height = chunk.height_at_lod(world_pos, lod)?;
-            Some(height)
-        })
+        self.chunks
+            .iter()
+            .filter_map(|(id, chunk)| {
+                let lod = self.lod_of(*id)?;
+                chunk
+                    .height_at_lod(world_pos, lod)
+                    .map(|height| (*id, height))
+            })
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, height)| height)
     }
 
     /// LOD-aware height query across resident terrain chunks.
     pub fn height_at_lod(&self, world_pos: Vec3, lod: ChunkLod) -> Option<f32> {
-        self.chunks.values().find_map(|chunk| {
-            let height = chunk.height_at_lod(world_pos, lod)?;
-            self.is_resident(chunk.id).then_some(height)
-        })
+        self.chunks
+            .iter()
+            .filter(|(id, _)| self.is_resident(**id))
+            .filter_map(|(id, chunk)| {
+                chunk
+                    .height_at_lod(world_pos, lod)
+                    .map(|height| (*id, height))
+            })
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, height)| height)
     }
 
     /// Ids of terrain chunks currently resident in the streaming manager.
@@ -584,6 +618,50 @@ mod tests {
         s.update(Vec3::new(100.0, 5.0, 100.0), Vec3::ZERO, 1);
         approx(s.height_at(pos).unwrap(), 5.0);
         approx(s.normal_at(pos).unwrap().y, 1.0);
+    }
+
+    /// Overlapping registrations must resolve the same way in every manager.
+    ///
+    /// The chunks live in a `HashMap`, so "first match wins" made the answer
+    /// depend on that map's randomized iteration order: two managers holding
+    /// identical data could report different ground heights at the same point
+    /// (and a seeded replay could diverge). The rule is now lowest `SectorId`,
+    /// and the normal's centre sample comes from that same chunk instead of a
+    /// second, possibly different, query.
+    #[test]
+    fn overlapping_chunks_resolve_by_lowest_sector_id() {
+        let pos = Vec3::new(100.0, 0.0, 100.0);
+        let low_id = SectorId::new(0, 0);
+        let high_id = SectorId::new(1, 0);
+        for trial in 0..16 {
+            let mut s = streamer();
+            // Two chunks claim the *same* footprint [0,200]^2 with different
+            // heights, so every query inside it has two candidate answers.
+            let low = TerrainChunk::flat(low_id, 200.0, 3, 1.0);
+            let mut high = TerrainChunk::flat(high_id, 200.0, 3, 9.0);
+            high.origin = Vec3::ZERO;
+            // Insertion order must not matter either.
+            if trial % 2 == 0 {
+                s.register_chunk(low);
+                s.register_chunk(high);
+            } else {
+                s.register_chunk(high);
+                s.register_chunk(low);
+            }
+            s.update(pos, Vec3::ZERO, 1);
+            assert!(s.is_resident(low_id) && s.is_resident(high_id));
+
+            approx(s.height_at(pos).unwrap(), 1.0);
+            approx(s.height_at_lod(pos, ChunkLod::High).unwrap(), 1.0);
+            approx(s.height_at_current_lod(pos).unwrap(), 1.0);
+            // Centre and stencil all come from the low-id surface, so the
+            // overlap cannot tilt the normal: mixing surfaces here produced a
+            // slope of (9 - 1) / 200 between two flat fields.
+            let normal = s.normal_at(pos).unwrap();
+            approx(normal.y, 1.0);
+            approx(normal.x, 0.0);
+            approx(normal.z, 0.0);
+        }
     }
 
     #[test]

@@ -1834,6 +1834,68 @@ mod tests {
         );
     }
 
+    /// `spawn_cops` is the production spawn path: every cop it builds must end
+    /// up finite, clear of solids and standing on the terrain — including a cop
+    /// whose marker sits inside a wall and whose marker Y is nowhere near the
+    /// ground under it.
+    ///
+    /// The scene is hand-built (no mocks): rising ground on a 9×9 field plus one
+    /// `Solid` box straddling the first marker. `spawn_cops` jitters each spawn
+    /// by up to 0.35 m, so the assertions are the invariants rather than exact
+    /// coordinates.
+    #[test]
+    fn spawn_cops_lands_every_cop_clear_of_solids_and_on_terrain() {
+        let res = 9usize;
+        let origin = Vec3::new(-4.0, 0.0, -4.0);
+        let mut heights = Vec::with_capacity(res * res);
+        for _iz in 0..res {
+            for ix in 0..res {
+                heights.push(ix as f32 * 0.5);
+            }
+        }
+        let mut level = test_level(vec![BoxCollider::solid(
+            Vec3::new(2.5, 3.0, 0.0),
+            Vec3::new(1.0, 3.0, 1.5),
+        )]);
+        level.set_terrain(Some(GroundField::new(ow_physics::Heightfield::new(
+            origin, res, 1.0, heights,
+        ))));
+        level.markers.push(Marker::new(
+            "cop_in_wall",
+            MarkerKind::CopSpawn,
+            Vec3::new(2.5, 0.0, 0.0),
+            0.5,
+        ));
+        level.markers.push(Marker::new(
+            "cop_on_slope",
+            MarkerKind::CopSpawn,
+            Vec3::new(-2.0, 0.0, 2.0),
+            0.5,
+        ));
+
+        let cops = spawn_cops(&level);
+        assert_eq!(cops.len(), 2, "both markers should spawn a cop");
+        for cop in &cops {
+            let feet = cop.actor.feet;
+            assert!(
+                feet.x.is_finite() && feet.y.is_finite() && feet.z.is_finite(),
+                "non-finite cop spawn {feet:?}"
+            );
+            assert!(
+                !collision::point_in_solid(&level, feet),
+                "cop spawned inside geometry: {feet:?}"
+            );
+            let ground = level
+                .terrain_height(feet.x, feet.z)
+                .expect("every spawned cop stands over terrain");
+            assert!(
+                feet.y >= ground - 1.0e-3,
+                "cop spawned below the terrain: {feet:?} < {ground}"
+            );
+            assert!(ground.is_finite(), "terrain under a cop is not finite");
+        }
+    }
+
     #[test]
     fn companion_and_player_ignore_hostile_dt() {
         let level = test_level(Vec::new());

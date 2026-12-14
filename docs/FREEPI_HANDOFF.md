@@ -32,7 +32,8 @@ agents. The full ledger, the decisions and the honest remainders are in
 themselves now say fixed-with-a-pin, already-fixed-at-HEAD (commit + pinning
 test), by-design-with-a-contract, or untraced.
 
-- The workspace suite is green (≈2 800 tests, 0 failed, 9 pre-existing ignores)
+- The workspace suite is green (≈2 800 tests, 0 failed, 8 `#[ignore]`d by
+  default — the count of `#[ignore]` attributes in the tree at HEAD)
   and strict workspace Clippy is clean. `cargo fmt --check` is still dirty in
   crates this wave never touched, so formatting was not applied.
 - Real defects fixed: RPF resource-version synthesis from a non-extension name

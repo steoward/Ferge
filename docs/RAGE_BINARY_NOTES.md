@@ -80,7 +80,11 @@ the screen, start either application or send input. The probe
 `status` action only, which reads pid, window handle, rect, CPU and working
 set and exits before the `ShowWindow`/`SetForegroundWindow` path. Its
 `capture` and `key` actions bring the window to the foreground and, for `key`,
-inject keystrokes, so neither was run.
+inject keystrokes, so neither was run. At HEAD `547f6d4` that is now enforced
+rather than merely avoided: both actions are refused unless `-AllowInteractive`
+is passed ([`tools/gta_live_probe.ps1`](../tools/gta_live_probe.ps1):48-63, with
+the observation-only rule stated in its header at lines 1-18), while `status`
+keeps the same read-only path (lines 103-106).
 
 | Property | Observed |
 | --- | --- |
@@ -115,6 +119,117 @@ What this sample does not establish:
   cadence were uncontrolled, the installed mod stack is part of the measured
   process and not part of RAGE, and per-operation internal throughput of the
   game is not observable from process counters.
+
+### Baseline re-verification and second sample, 2026-12-14 18:27-18:30 local
+
+The recorded identity still describes this machine. Re-running the sanctioned
+sampler (31 samples, 1 s apart; its JSON was written at 18:29:48) and
+`gta_live_probe.ps1 status` (18:27:17) returned the same image digest
+`bcb728432e0c15af3d77bf322f52d57236e6920f4d04a914e344741aa5a31f69`,
+file version `1.0.3411.0`, 55 PE directory entries / 26 resources and Evidence
+`ev_6caaf8bdd0b880718b84c9d561c188c77ac7ef38efe24e95c4a3e3fd13e5e3bb`. Nothing in
+section 1 is restated as new; only the counters below changed. Raw JSON:
+`.rea-analysis/w18_laneE1_gta5_2026-12-14_second.json` (gitignored). The sampler
+does not stamp its own start time, so the sampling window is bounded by the
+18:27:17 status read and the 18:29:48 file write rather than asserted as an
+exact start.
+
+The same process (PID 18808, started 12:25:58) is in a different window state
+than at 13:00, and that is the interesting part:
+
+| Observed | 13:00, window visible 1920x1081 | 18:27-18:30, window minimized `-32000,-32000` 160x28 |
+|---|---:|---:|
+| Working set (MiB) | 2359.7 | 74.3-74.4 |
+| Private bytes (MiB) | 8325.5 | 8326.0-8326.1 |
+| Virtual size (MiB) | 12824.6 | 12827.6 |
+| Threads | 97 | 99-101 |
+| Handles | 2691 | 2642 |
+| CPU over the sampling window | 1.953 s / 10.124 s | 7.156 s / 30.239 s |
+| CPU duty (core-equivalents) | 0.193 | 0.237 |
+| Cumulative CPU at sample | 629.64 s | 4572.16 s |
+
+Observed consequence for the earlier table: working set is trim-sensitive.
+Identical PID, start time and image, 32x apart, while private commit moved by
+0.6 MiB. The two rows of the earlier table therefore must not be read as a
+memory-footprint comparison of the two engines; in both states *private bytes*
+is the stable quantity and working set is not. Separately, minimizing the
+window did not lower the observed CPU duty in these windows (0.193 -> 0.237 of
+one core); the cause is not established here. Derived only from the two counter
+reads: between the 13:00 sample and the 18:27 status read (19,630 s of wall
+time) cumulative CPU advanced by 3913 s, about 0.199 core-equivalents on
+average.
+
+Engine-side shape in the same session (Ferge, not RAGE):
+
+- No `ferge-prologue` process was running, and the GUI Prologue was not
+  launched: it would take the desktop foreground away from the observed game.
+- The only engine artifact obtainable without a build was
+  `target/release/benchmark.exe`, mtime 2026-12-12 00:11 local. A rebuild from
+  HEAD `547f6d4` was attempted in this session and failed with `E0425`/`E0063`
+  in `crates/render/src/deferred.rs`, a file that was modified in the worktree at
+  that moment (other work in progress), so that failure is an artefact of an
+  in-flight edit and not a property of HEAD. The available binary's source
+  state is **not established**, so **no timing number from it is quoted here —
+  only process shape**:
+
+| Suite (binary above) | Samples @ interval | Wall | Threads | Working set (MiB) | Private (MiB) | Handles |
+|---|---|---:|---:|---:|---:|---:|
+| `audio` | 80 @ 25 ms | 2806 ms | 1 -> 2 | 8.2 -> 10.8 | 2.2 -> 4.4 | 144 -> 156 |
+| `navigation` | 49 @ 25 ms | 1593 ms | 1 -> 2 | 2.2 -> 15.9 | 0.4 -> 9.5 | 40 -> 158 |
+
+- Control: GTA V counters read immediately before and after those two runs were
+  unchanged (working set 74.4 MiB, private 8326.1 MiB, 101 threads, cumulative
+  CPU +0.08 s), so the engine runs did not perturb the observed process.
+- Not established: this is a headless single-suite microbenchmark process, not
+  the Prologue. The Prologue's own thread and memory shape was not re-measured,
+  and no rate is inferred from these numbers.
+
+First-minute file activity, writes only: the process started at 12:25:58, and a
+top-level metadata listing of the install directory (names, sizes and
+timestamps only; no file content opened, nothing written) shows six files
+written inside the first 80 s:
+
+| File | Bytes | Written |
+|---|---:|---|
+| `ReShade.log` | 0 | 12:26:01 |
+| `menyooLog.txt` | 0 | 12:26:01 |
+| `openCameraV.log` | 68 | 12:26:02 |
+| `OpenIV.log` | 0 | 12:26:02 |
+| `asiloader.log` | 1022 | 12:26:02 |
+| `ScriptHookV.log` | 4413 | 12:27:18 |
+
+These are the mod-stack logs of section 8.2, not game archives; no `.rpf` in
+that listing was written. The first minute's *reads* are not recoverable:
+NTFS last-access updates are disabled on this volume
+(`fsutil behavior query disablelastaccess` -> `DisableLastAccess = 1`), so the
+metadata records writes only. Top level was listed; subdirectories were not
+enumerated.
+
+Refused observations, and why:
+
+- **Module load ordering.** No recorded module-order artifact exists in the
+  repository, and a live one requires a module enumeration of the running
+  process (`EnumProcessModules`), which is outside the single sanctioned
+  read-only script. The 164-module count of section 8.1 therefore stays as
+  recorded and unrefreshed here. Note also that any such ordering would
+  describe the user mod stack as much as RAGE.
+- **A frame rate or per-operation throughput for either engine.** No
+  like-for-like harness exists; process counters cannot supply frame times.
+- **An idle engine process to sample.** None existed, and starting the
+  Prologue changes the desktop foreground.
+
+Engine-capability cross-check — no capability claim in this document needed
+correction: this document never says Ferge lacks a two-peer netplay driver, a
+canonical per-cascade shadow normal offset, glTF material `extras` authoring, or
+enforced v3 HELLO cookies. At HEAD `547f6d4` those exist at
+`prologue/src/netplay.rs:1`, `crates/render/src/deferred.rs:805-821`
+(`MIN_SHADOW_NORMAL_OFFSET`, `shadow_normal_offset`), `crates/asset/src/model.rs:283`
+with `crates/asset/src/loader.rs:189`, and `crates/net/src/auth.rs:40-51` with
+`crates/net/src/session.rs:83-94`. The asset-pipeline claim in section 8.4 was
+re-verified at HEAD in this session:
+`python prologue/tools/build_assets.py --check` -> `[check] 41 present, 0
+missing`, `[check] all assets present`, exit 0, `level.json (8 static objects)`;
+`--check` never writes (`prologue/tools/build_assets.py:17`).
 
 ## 2. Observed Image Layout
 

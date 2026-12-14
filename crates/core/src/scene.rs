@@ -45,6 +45,13 @@ impl SceneNode {
         self
     }
 
+    /// Sets this node's parent pointer.
+    ///
+    /// This is a descriptor-only builder for a standalone [`SceneNode`]: it
+    /// does not add `self.id` to the referenced parent's `children`, and a
+    /// node built this way never becomes part of a [`Scene`]. Nodes enter the
+    /// graph through [`Scene::create_node`], and links are made with
+    /// [`Scene::set_parent`], which maintains both sides and rejects cycles.
     pub fn with_parent(mut self, parent: NodeId) -> Self {
         self.parent = Some(parent);
         self
@@ -722,5 +729,30 @@ mod tests {
         });
 
         check_invariants(&scene);
+    }
+
+    /// `SceneNode::with_parent` is a descriptor-only builder (its doc now says
+    /// so): it writes one side of the link. Pin that, and pin that the scene
+    /// API is what produces a symmetric link, so nobody "fixes" the builder by
+    /// making it claim a back-reference it cannot maintain.
+    #[test]
+    fn with_parent_is_a_descriptor_only_link() {
+        let parent = SceneNode::new(NodeId(1), "parent");
+        let child = SceneNode::new(NodeId(2), "child").with_parent(NodeId(1));
+        assert_eq!(child.parent, Some(NodeId(1)));
+        assert!(
+            !parent.has_child(child.id),
+            "with_parent must not pretend the parent registered the child"
+        );
+
+        let scene = Scene::new("graph");
+        let real_parent = scene.create_node("parent");
+        let real_child = scene.create_node("child");
+        scene.set_parent(real_child, Some(real_parent));
+        assert!(scene.get_node(real_parent).expect("parent").has_child(real_child));
+        assert_eq!(
+            scene.get_node(real_child).expect("child").parent,
+            Some(real_parent)
+        );
     }
 }

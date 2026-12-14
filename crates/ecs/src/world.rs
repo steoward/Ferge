@@ -732,4 +732,31 @@ mod tests {
         let id = world.create_entity();
         assert!(id.id < 800);
     }
+
+    /// `WorldBuilder` was the one untested entry point into system
+    /// registration; it forwards to `add_system`, so pin that a built world
+    /// actually runs what it was given and that `system_count` is back to the
+    /// registered count once the stage has run (`in_flight_systems` restored).
+    #[test]
+    fn world_builder_registers_the_systems_it_is_given() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut world = WorldBuilder::new()
+            .with_system(RecordSystem {
+                name: "builder",
+                stage: SystemStage::Update,
+                priority: SystemPriority::NORMAL,
+                log: Arc::clone(&log),
+            })
+            .build();
+
+        assert_eq!(world.system_count(), 1);
+
+        world.run_systems(SystemStage::Update, 0.016);
+        assert_eq!(*log.lock().unwrap(), vec!["builder"]);
+        assert_eq!(world.system_count(), 1, "the run must not consume the system");
+
+        // A different stage must not run an `Update` system.
+        world.run_systems(SystemStage::Render, 0.016);
+        assert_eq!(*log.lock().unwrap(), vec!["builder"]);
+    }
 }

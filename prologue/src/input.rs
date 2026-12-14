@@ -6,8 +6,25 @@
 //! [`crate::smoke::Navigator`] instead, which derives its input from the live
 //! mission state rather than from a fixed frame script.
 
+use ow_input::action::Key;
 use ow_platform::xinput::{GamepadButton, GamepadState};
 use ow_platform::NativeWindow;
+
+/// Key that enters and exits vehicles.
+///
+/// Enter/exit is not a rebindable [`Action`](ow_input::action::Action), so this
+/// constant is the one place its key is written down: [`InputState::sample`]
+/// reads it and [`crate::menu::RESERVED_KEYS`] reserves the same key, which is
+/// what keeps a capture or a settings override from also binding it to a
+/// gameplay action (the double-trigger the reservation exists to prevent).
+pub const ENTER_EXIT_KEY: Key = Key::F;
+
+/// Virtual-key code the window is polled with for [`ENTER_EXIT_KEY`].
+///
+/// Kept next to the constant rather than hard-coded at the call site, and
+/// checked against [`crate::menu::key_vkey`] by test so the sampler and the
+/// menu's key table cannot drift apart.
+const ENTER_EXIT_VKEY: i32 = 0x46; // 'F'
 
 /// Camera radians per second at full right-stick deflection.
 pub const GAMEPAD_LOOK_SPEED: f32 = 5.5;
@@ -261,7 +278,7 @@ impl InputState {
         let (yaw, pitch) = mouse_look(mdx, mdy, sens, self.invert_y);
 
         let interact_raw = window.is_e_down();
-        let enter_raw = window.is_f_down();
+        let enter_raw = window.is_key_down(ENTER_EXIT_VKEY);
         let reload_raw = window.is_key_down(0x52); // 'R'
         let jump_raw = window.is_space_down();
         let shoot_raw = window.is_left_mouse_down();
@@ -587,6 +604,41 @@ mod tests {
         let (left, right) = rumble.tick(0.0);
         assert!((left - 0.2).abs() < 1e-6, "{left}");
         assert!((right - 0.1).abs() < 1e-6, "{right}");
+    }
+
+    /// Enter/exit is the one action the prologue samples outside the binding
+    /// map, so its key is a contract shared by three places: the sampler, the
+    /// menu's `Key` `->` virtual-key table, and [`crate::menu::RESERVED_KEYS`].
+    /// This pins all three together, plus the fact that it cannot be rebound.
+    #[test]
+    fn enter_exit_key_matches_the_reserved_key_contract() {
+        use crate::menu::{key_vkey, DEFAULT_BINDINGS, RESERVED_KEYS};
+        use ow_input::action::Action;
+
+        assert_eq!(ENTER_EXIT_KEY, Key::F, "the default enter/exit key is F");
+        assert_eq!(
+            key_vkey(ENTER_EXIT_KEY),
+            Some(ENTER_EXIT_VKEY),
+            "the sampler polls the same key the menu table maps"
+        );
+        assert!(
+            RESERVED_KEYS.contains(&(ENTER_EXIT_KEY, "ENTER/EXIT")),
+            "enter/exit must stay reserved, or capture could bind it elsewhere"
+        );
+
+        // Making it an action without the conflict system would resurrect the
+        // original double-trigger, so no rebindable action may claim the key.
+        for (action, keys) in DEFAULT_BINDINGS.iter() {
+            assert!(
+                !keys.contains(&ENTER_EXIT_KEY),
+                "{} must not claim the enter/exit key",
+                action.name()
+            );
+        }
+        assert!(
+            Action::from_name("enter_exit").is_none(),
+            "an INI bind.enter_exit=... line must be reported as unknown, not applied"
+        );
     }
 
     #[test]

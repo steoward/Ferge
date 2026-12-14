@@ -24,3 +24,56 @@ Produced by a read-only explorer (Muse Ember 1.1) on 2026-12-10. Method: `git lo
 - **BENCHMARKS BMP provenance** (`BENCHMARKS.md:204`): still accurate — `src/main.rs:274,358` generates `docs/render_frame.bmp` from the synthetic drawable.
 - **ROADMAP Next #3 (VM v2) and #8 (vehicle v2):** correctly still open — no commits since `90fcf58` touch `script.rs` or vehicle handling physics.
 - **Subject-A disclaimers** (README:92, BENCHMARKS:11, COMPARISON §5 header): present and accurate; the drift is in the Ferge-side numbers, not the estimates labelling.
+
+## Re-verification at `547f6d4` (R13)
+
+Checked mechanically against the current tree. "Closed" means the cited text now
+says something true; where a row pointed at a Lead-only file it was not touched.
+
+- **ROADMAP rows** (`In flight`/baseline, Done/Next): not touched — `docs/ROADMAP.md`
+  is Lead-only this wave. Current state: `:195` still records the `556d0ed`
+  baseline while `:177` documents the post-`556d0ed` wave to `8cfc977`; the
+  test-count text still quotes `1295` at `:145`, `:415`, `:499`.
+- **Test counts (README)**: closed. README **Tests** now carries the labelled
+  2026-12-14 run, the mechanically countable figure (2,998 `#[test]` attributes
+  at `547f6d4`: `crates/` 2,108, `prologue/` 712, root 178), the 8 `#[ignore]`s,
+  and marks the older 1,856-at-`556d0ed` figure superseded. `BENCHMARKS.md` §7
+  now points at README **Tests** instead of restating a stale count.
+  `tests/rage_real_assets.rs` has 11 `#[test]`s and `tests/prologue_scan.rs`
+  carries 5 assertions, so "eight of nine skip" and "no asserts" were both stale.
+- **Point-light shadows / GPU parity**: closed by rewording. `BENCHMARKS.md` names
+  `u_point_shadow_cube` (`gpu_deferred.rs:383`), the cube bind (`:2160`) and
+  `cast_shadows` (`:1052`), and states the 0.02 tolerance is asserted by the
+  benchmark binary, with an explicit `benchmark gpu` panicking without a GL
+  context at `src/bin/benchmark.rs:787`.
+- **AEAD boundary**: closed. README and COMPARISON now describe production
+  ChaCha20-Poly1305 + X25519 in-tree with the test AEAD kept only for the state
+  machine, and the HELLO-cookie default is cited at `session.rs:393` with the
+  opt-outs at `:359`/`:1472` (the previously cited `:1462` was wrong).
+- **Benchmark tables presented as current**: closed by qualification. `BENCHMARKS.md`
+  §1 now says where sections 4 and 7 disagree for the same measurement (archive
+  stream 240.5 MB/s vs 1556.8 MB/s for the same 3.71 MB read) the section 7 run
+  is the more recent, that section 7 is a 2026-12-07 record, and that none of it
+  is a RAGE throughput statement.
+- **`COMPARISON.md` external deps / audio / navigation / scripting rows**: closed.
+  The dependency list names RustCrypto + `miniz_oxide`/`crossbeam`/`winapi`, audio
+  lists occlusion/reverb/master bus, navigation lists off-mesh portals
+  (`navigation.rs:17,312`), and scripting is described as a synthetic VM subset.
+- **Controls (`F6`/`M`)**: closed. README now says F3 frame cap, F4 dead zone,
+  F5/F9 quick save/load at `prologue/src/app.rs:1164-1198`, no `0x4D` binding
+  exists in `prologue/src` (verified: zero matches), settings persist at
+  `:1189`/`:1196`, and `ferge-prologue` is documented with its bin target at
+  `prologue/Cargo.toml:13-15`.
+- **`performance.md` / `render-parity.md` snapshots**: closed. Both carry
+  superseded-snapshot banners with a per-finding mapping table
+  (`docs/reviews/snapshot-banners.md`), so their present-tense findings are
+  marked as review-time state.
+- **`docs/agent-dispatch.md` vs the OpenCode plugin**: closed, and the state
+  changed — `.opencode/plugins/ferge-routing/index.js` and its test are now
+  **tracked** (2 files) and `agent-dispatch.md:57-85` documents the OpenCode
+  runtime, so "no OpenCode section at HEAD / `.opencode/` untracked" is no
+  longer true in either direction.
+- **Crate table vs `Cargo.toml`**: still verified — 14 `ow-*` members match.
+- **GTA-side "measured" throughput**: no RAGE-side figure remains anywhere in
+  `README.md`/`COMPARISON.md`/`BENCHMARKS.md`; the surviving numbers are Ferge
+  figures from the benchmark binary, labelled with their run date.

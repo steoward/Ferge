@@ -548,17 +548,35 @@ impl GltfDocument {
             .collect()
     }
 
+    /// Total number of renderable triangles across every primitive.
+    ///
+    /// An indexed primitive is counted from its index accessor, because those
+    /// are the vertices the draw call consumes: a quad sharing its four corners
+    /// between two triangles has four positions but six indices, and counting
+    /// `POSITION` alone would report one triangle instead of two. Unindexed
+    /// primitives fall back to `POSITION`.
+    ///
+    /// The count follows [`GltfPrimitive::mode`]: a triangle list contributes
+    /// `count / 3`, a strip or fan `count - 2`, and every other mode nothing.
+    /// [`crate::loader`] rejects non-triangle-list modes, so documents it
+    /// produces only ever take the first branch; the others keep hand-built
+    /// documents honest rather than silently over-reporting.
     pub fn total_triangle_count(&self) -> usize {
         self.meshes
             .iter()
             .flat_map(|m| m.primitives.iter())
             .map(|p| {
-                let verts = p
-                    .positions()
+                let count = p
+                    .indices
                     .and_then(|a| self.accessors.get(a))
+                    .or_else(|| p.positions().and_then(|a| self.accessors.get(a)))
                     .map(|a| a.count)
                     .unwrap_or(0);
-                verts / 3
+                match p.mode {
+                    4 => count / 3,
+                    5 | 6 => count.saturating_sub(2),
+                    _ => 0,
+                }
             })
             .sum()
     }
@@ -636,5 +654,56 @@ mod tests {
         );
         // A hostile stride overflows instead of wrapping.
         assert_eq!(a.checked_span(Some(usize::MAX)), None);
+    }
+
+    /// A quad sharing its four corners between two triangles.
+    fn quad_document(mode: u32, indexed: bool) -> GltfDocument {
+        GltfDocument {
+            asset: GltfAsset::default(),
+            scene: None,
+            scenes: Vec::new(),
+            nodes: Vec::new(),
+            meshes: vec![GltfMesh {
+                name: None,
+                primitives: vec![GltfPrimitive {
+                    attributes: vec![("POSITION".to_string(), 0)],
+                    indices: indexed.then_some(1),
+                    material: None,
+                    mode,
+                }],
+            }],
+            accessors: vec![
+                accessor(4, AccessorType::Vec3, ComponentType::Float),
+                accessor(6, AccessorType::Scalar, ComponentType::UnsignedShort),
+            ],
+            buffer_views: Vec::new(),
+            buffers: Vec::new(),
+            materials: Vec::new(),
+            textures: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+        }
+    }
+
+    /// The index accessor, not `POSITION`, is what a draw call consumes: four
+    /// shared corners with six indices are two triangles, and counting positions
+    /// alone reported one.
+    #[test]
+    fn triangle_count_uses_the_index_accessor_of_an_indexed_primitive() {
+        assert_eq!(quad_document(4, true).total_triangle_count(), 2);
+        // Unindexed falls back to POSITION, so four corners are one whole
+        // triangle and the trailing vertex contributes nothing.
+        assert_eq!(quad_document(4, false).total_triangle_count(), 1);
+    }
+
+    /// Only a triangle list divides by three; strips and fans emit `count - 2`
+    /// triangles and every other mode emits none, so counting `count / 3`
+    /// everywhere over-reports a strip and invents triangles for points.
+    #[test]
+    fn triangle_count_follows_the_primitive_mode() {
+        assert_eq!(quad_document(5, true).total_triangle_count(), 4);
+        assert_eq!(quad_document(6, true).total_triangle_count(), 4);
+        assert_eq!(quad_document(0, true).total_triangle_count(), 0);
+        assert_eq!(quad_document(1, true).total_triangle_count(), 0);
     }
 }

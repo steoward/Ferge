@@ -352,7 +352,9 @@ fn best_humanoid_bones(skeleton: &Skeleton) -> HashMap<HumanoidBone, usize> {
 /// Transfers a source pose onto the target rig.
 ///
 /// Unmapped target bones keep their bind local transform. Root translation is
-/// carried over scaled by `root_motion_scale`.
+/// carried over scaled by `root_motion_scale`; a non-finite scale is treated as
+/// `1.0`, because a NaN there would poison the root position and every child
+/// transform through the parent chain.
 pub fn retarget_pose(
     source: &Skeleton,
     source_locals: &[Transform],
@@ -360,6 +362,11 @@ pub fn retarget_pose(
     mapping: &BoneMapping,
     root_motion_scale: f32,
 ) -> Vec<Transform> {
+    let root_motion_scale = if root_motion_scale.is_finite() {
+        root_motion_scale
+    } else {
+        1.0
+    };
     let source_global = local_to_model(source, source_locals);
     let mut target_locals: Vec<Transform> =
         target.bones.iter().map(|bone| bone.bind_local).collect();
@@ -703,5 +710,69 @@ mod tests {
             mapping.pairs.iter().map(|&(_, target)| target).collect();
         assert!(mapped.contains(&root));
         assert!(mapped.contains(&spine3));
+    }
+
+    fn assert_finite_pose(pose: &[Transform], context: &str) {
+        for (index, local) in pose.iter().enumerate() {
+            assert!(
+                local.position.x.is_finite()
+                    && local.position.y.is_finite()
+                    && local.position.z.is_finite(),
+                "{context}: bone {index} position {:?}",
+                local.position
+            );
+            assert!(
+                local.rotation.x.is_finite()
+                    && local.rotation.y.is_finite()
+                    && local.rotation.z.is_finite()
+                    && local.rotation.w.is_finite(),
+                "{context}: bone {index} rotation {:?}",
+                local.rotation
+            );
+        }
+    }
+
+    #[test]
+    fn retarget_pose_sanitizes_a_non_finite_root_motion_scale() {
+        let source = chain(&[
+            ("SKEL_Pelvis", Vec3::ZERO),
+            ("SKEL_Spine", Vec3::new(0.0, 0.2, 0.0)),
+        ]);
+        let target = chain(&[
+            ("SKEL_Pelvis", Vec3::ZERO),
+            ("SKEL_Spine", Vec3::new(0.0, 0.2, 0.0)),
+        ]);
+        let mapping = BoneMapping::humanoid(&source, &target);
+        assert!(!mapping.is_empty(), "the fixture must pair the pelvis");
+
+        let mut locals: Vec<Transform> = source.bones.iter().map(|b| b.bind_local).collect();
+        locals[0].position = Vec3::new(0.5, 1.5, 0.0);
+
+        for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let pose = retarget_pose(&source, &locals, &target, &mapping, scale);
+            assert_finite_pose(&pose, &format!("root_motion_scale {scale}"));
+        }
+    }
+
+    #[test]
+    fn retarget_pose_survives_a_degenerate_source_rotation() {
+        let source = chain(&[
+            ("SKEL_Pelvis", Vec3::ZERO),
+            ("SKEL_Spine", Vec3::new(0.0, 0.2, 0.0)),
+        ]);
+        let target = chain(&[
+            ("SKEL_Pelvis", Vec3::ZERO),
+            ("SKEL_Spine", Vec3::new(0.0, 0.2, 0.0)),
+        ]);
+        let mapping = BoneMapping::humanoid(&source, &target);
+        assert!(!mapping.is_empty(), "the fixture must pair the pelvis");
+
+        let mut locals: Vec<Transform> = source.bones.iter().map(|b| b.bind_local).collect();
+        // A zero-length quaternion cannot be normalised; a bad clip can carry one.
+        locals[0].rotation = Quat::new(0.0, 0.0, 0.0, 0.0);
+        locals[1].rotation = Quat::new(f32::NAN, 0.0, 0.0, 1.0);
+
+        let pose = retarget_pose(&source, &locals, &target, &mapping, 1.0);
+        assert_finite_pose(&pose, "degenerate source rotation");
     }
 }

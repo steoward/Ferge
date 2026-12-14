@@ -626,11 +626,14 @@ void main() {
 /// Smallest world-space normal offset applied before projecting a receiver.
 ///
 /// Canonical for both paths: the software reference exposes the same value as
-/// [`crate::deferred::MIN_SHADOW_NORMAL_OFFSET`] (a test pins the two together),
-/// and every per-light-type offset below is `max(this, one shadow texel at the
-/// receiver)`. The literal is spelled out because the shader audit in
-/// `shader.rs` substitutes this constant's source text into the generated
-/// cascade variant.
+/// [`crate::deferred::MIN_SHADOW_NORMAL_OFFSET`], and
+/// [`tests::cascade_shader_floor_matches_the_software_shadow_offset`] asserts
+/// that the two constants are equal *and* that the number reaching the
+/// generated shader source is that constant, so a drift in either declaration
+/// or in the substitution fails the suite. Every per-light-type offset below is
+/// `max(this, one shadow texel at the receiver)`. The literal is spelled out
+/// because [`cascade_lighting_fragment`] substitutes this constant into the
+/// generated cascade variant.
 const MIN_SHADOW_NORMAL_OFFSET: f32 = 0.02;
 
 /// The single-map directional shadow function of [`LIGHTING_FRAGMENT`].
@@ -1711,6 +1714,22 @@ impl FrameState {
         }
     }
 
+    /// Every boolean capability the frame captures and later rewrites, as
+    /// `(GL constant, saved value)` pairs.
+    ///
+    /// [`Self::restore`] applies exactly this list, so a capability that came
+    /// back with the wrong enable state, or that stopped being restored at all,
+    /// is a bookkeeping bug rather than a GL one and can be pinned headlessly
+    /// (`frame_state_restores_every_capability_it_captures`). The frame
+    /// disables all three of these inside its passes (qa-render-final F12).
+    fn capabilities(&self) -> [(u32, bool); 3] {
+        [
+            (gl::GL_BLEND, self.blend),
+            (gl::GL_DEPTH_TEST, self.depth_test),
+            (gl::GL_CULL_FACE, self.cull_face),
+        ]
+    }
+
     /// Writes every captured value back.
     unsafe fn restore(&self) {
         gl::glUseProgram(self.program);
@@ -1722,9 +1741,9 @@ impl FrameState {
             self.viewport[2],
             self.viewport[3],
         );
-        set_capability(gl::GL_BLEND, self.blend);
-        set_capability(gl::GL_DEPTH_TEST, self.depth_test);
-        set_capability(gl::GL_CULL_FACE, self.cull_face);
+        for (capability, enabled) in self.capabilities() {
+            set_capability(capability, enabled);
+        }
         restore_blend_func(
             self.blend_src_rgb,
             self.blend_dst_rgb,
@@ -3897,6 +3916,41 @@ impl Drop for GlResources {
 mod tests {
     use super::*;
 
+    /// The receiver-offset floor is declared twice - once here for the GLSL and
+    /// once in the software reference - so this test is the only thing keeping
+    /// them equal. It checks both the constant pair and the number that
+    /// actually reaches the generated shader source, because a substitution
+    /// that silently stops happening would otherwise keep the constants equal
+    /// while the shader kept an old literal.
+    #[test]
+    fn cascade_shader_floor_matches_the_software_shadow_offset() {
+        assert_eq!(
+            MIN_SHADOW_NORMAL_OFFSET,
+            crate::deferred::MIN_SHADOW_NORMAL_OFFSET,
+            "the GPU and software receiver-offset floors must be one value"
+        );
+
+        let source = cascade_lighting_fragment();
+        let line = source
+            .lines()
+            .find(|line| line.contains("offset_world = world + normal * max("))
+            .expect("the cascade shader must offset the receiver by the floor");
+        let literal = line
+            .split("max(")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .map(str::trim)
+            .expect("the offset is `max(<floor>, one cascade texel)`");
+        let emitted: f32 = literal
+            .parse()
+            .expect("the emitted floor must be a plain decimal literal");
+        assert_eq!(
+            emitted,
+            crate::deferred::MIN_SHADOW_NORMAL_OFFSET,
+            "the GLSL that reaches the compiler must use the software floor: {line}"
+        );
+    }
+
     /// Item 23 L7: the GPU material must read the same authored detail
     /// properties as the software deferred path, instead of only ever seeing
     /// its hard-coded defaults.
@@ -4638,6 +4692,120 @@ mod tests {
         assert_eq!(spot_shadow_light_index(&spots, &casters), None, "past the cap");
         casters[0] = true;
         assert_eq!(spot_shadow_light_index(&spots, &casters), Some(0));
+    }
+
+    /// The GPU shadow-owner search is bounded by the *software* cap, not by the
+    /// GPU's own constant (qa-render-final F1).
+    ///
+    /// Both paths shade only the first four point/spot lights, so both must
+    /// pick the shadow owner from the same prefix: a caster the shader never
+    /// samples must not trigger a full shadow render, and a caster the software
+    /// path does shade must own the map. Pinning the equality against
+    /// `deferred::MAX_POINT_LIGHTS`/`MAX_SPOT_LIGHTS` fails if either side's cap
+    /// drifts away from the other.
+    #[test]
+    fn gpu_light_caps_match_the_software_path() {
+        assert_eq!(
+            MAX_POINT_LIGHTS,
+            crate::deferred::MAX_POINT_LIGHTS,
+            "the point-light cap bounds the owner search on both paths"
+        );
+        assert_eq!(
+            MAX_SPOT_LIGHTS,
+            crate::deferred::MAX_SPOT_LIGHTS,
+            "the spot-light cap bounds the owner search on both paths"
+        );
+
+        // A caster exactly one index past the software cap owns nothing on
+        // either path; the same light at the last culled index owns the map.
+        let cap = crate::deferred::MAX_POINT_LIGHTS;
+        let mut points: Vec<GpuPointLight> = (0..=cap)
+            .map(|i| point_light(Vec3::new(i as f32, 2.0, 0.0), 10.0, false))
+            .collect();
+        points[cap].cast_shadows = true;
+        assert_eq!(
+            point_shadow_light_index(&points),
+            None,
+            "a caster past the software cap must not own the cube map"
+        );
+        points[cap - 1].cast_shadows = true;
+        assert_eq!(point_shadow_light_index(&points), Some(cap - 1));
+
+        let spots: Vec<GpuSpotLight> = (0..=cap)
+            .map(|i| spot_light(Vec3::new(i as f32, 5.0, 0.0)))
+            .collect();
+        let mut casters = vec![false; spots.len()];
+        casters[cap] = true;
+        assert_eq!(
+            spot_shadow_light_index(&spots, &casters),
+            None,
+            "a spot caster past the software cap must not own the spot map"
+        );
+        casters[cap - 1] = true;
+        assert_eq!(spot_shadow_light_index(&spots, &casters), Some(cap - 1));
+    }
+
+    /// Every capability the frame captures is restored with its own saved value
+    /// (qa-render-final F12).
+    ///
+    /// `FrameState::restore` applies exactly `FrameState::capabilities`, so this
+    /// pins the bookkeeping without a GL context: dropping cull face from the
+    /// restore list, or restoring one capability from another's field, fails
+    /// here instead of silently clobbering the caller's state on a desktop-only
+    /// run.
+    #[test]
+    fn frame_state_restores_every_capability_it_captures() {
+        let state = FrameState {
+            draw_framebuffer: 7,
+            read_framebuffer: 8,
+            viewport: [1, 2, 640, 480],
+            program: 9,
+            blend: true,
+            depth_test: false,
+            cull_face: true,
+            blend_src_rgb: 0x0302,
+            blend_dst_rgb: 0x0303,
+            blend_src_alpha: 0x0302,
+            blend_dst_alpha: 0x0303,
+            depth_func: 0x0201,
+            clear_color: [0.1, 0.2, 0.3, 0.4],
+            clear_depth: 0.75,
+            color_mask: [true, true, true, false],
+            active_texture: gl::GL_TEXTURE0 + 3,
+            textures: std::array::from_fn(|_| TextureUnitBindings::default()),
+        };
+        let saved = state.capabilities();
+        assert_eq!(
+            saved,
+            [
+                (gl::GL_BLEND, true),
+                (gl::GL_DEPTH_TEST, false),
+                (gl::GL_CULL_FACE, true),
+            ],
+            "blend, depth test and cull face must all be restored"
+        );
+        // Values are read from their own field: a restore that used
+        // `self.depth_test` for the cull-face entry cannot pass this.
+        let flipped = FrameState {
+            blend: false,
+            depth_test: true,
+            cull_face: false,
+            ..state
+        };
+        assert_eq!(
+            flipped.capabilities(),
+            [
+                (gl::GL_BLEND, false),
+                (gl::GL_DEPTH_TEST, true),
+                (gl::GL_CULL_FACE, false),
+            ]
+        );
+        // The three constants are distinct entries, so no capability is
+        // restored twice while another is dropped.
+        let mut constants: Vec<u32> = saved.iter().map(|(capability, _)| *capability).collect();
+        constants.sort_unstable();
+        constants.dedup();
+        assert_eq!(constants.len(), saved.len());
     }
 
     #[test]

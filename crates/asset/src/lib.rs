@@ -7,9 +7,11 @@
 //!
 //! The loader covers what an engine actually needs to render a skinned mesh:
 //! accessors, bufferViews, buffers, meshes (positions, normals, uvs, joints,
-//! weights), skins, and animation samplers/channels. Everything else in the
-//! spec (cameras, extensions, sparse accessors) is reported as `GlbError::Unsupported`
-//! rather than silently ignored.
+//! weights), skins, and animation samplers/channels. Cameras are parsed and
+//! kept as node references. What is *not* implemented is reported as
+//! [`LoadError::Unsupported`] instead of being silently ignored: sparse-accessor
+//! substitution fails the load rather than decoding base data as dense, and
+//! external buffer URIs are never fetched.
 
 pub mod async_streamer;
 pub mod glb;

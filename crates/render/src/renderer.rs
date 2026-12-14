@@ -434,6 +434,60 @@ mod tests {
     }
 
     #[test]
+    fn test_deferred_frame_rebuilds_when_the_resolution_changes() {
+        let mut renderer = Renderer::new(RenderConfig {
+            width: 640,
+            height: 480,
+            shadow_map_size: 512,
+            ..RenderConfig::default()
+        });
+        let first = renderer.deferred_frame();
+        assert_eq!(
+            (first.width, first.height, first.shadow.read().size),
+            (640, 480, 512)
+        );
+
+        // The same configuration must reuse the shared frame: rebuilding every
+        // query would throw away the shadow maps the passes just filled.
+        let again = renderer.deferred_frame();
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "an unchanged config must return the cached frame"
+        );
+
+        // Every size key is load-bearing: a cached frame left at the old size
+        // renders into targets that no longer match the window.
+        for (width, height, shadow_map_size) in [(800, 480, 512), (800, 600, 512), (800, 600, 2048)] {
+            renderer.set_config(RenderConfig {
+                width,
+                height,
+                shadow_map_size,
+                ..RenderConfig::default()
+            });
+            let frame = renderer.deferred_frame();
+            assert_eq!(
+                (frame.width, frame.height, frame.shadow.read().size),
+                (width, height, shadow_map_size),
+                "config {width}x{height} @ {shadow_map_size} returned a stale frame"
+            );
+            assert!(!Arc::ptr_eq(&first, &frame), "the frame must be rebuilt");
+        }
+
+        // A zero-sized window (minimised) must not produce zero-sized targets.
+        renderer.set_config(RenderConfig {
+            width: 0,
+            height: 0,
+            shadow_map_size: 0,
+            ..RenderConfig::default()
+        });
+        let degenerate = renderer.deferred_frame();
+        assert_eq!(
+            (degenerate.width, degenerate.height, degenerate.shadow.read().size),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
     fn test_render_resets_stats_around_passes() {
         let renderer = Renderer::new(RenderConfig::default());
         {

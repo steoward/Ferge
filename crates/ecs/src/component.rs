@@ -18,6 +18,12 @@ pub struct TransformComponent(pub Transform);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Name(pub String);
 
+/// Current and maximum health.
+///
+/// There is no engine-side upper bound on `max`: the maximum is a game-design
+/// value owned by the caller, not an engine invariant. Only finiteness is
+/// guaranteed here — `Health::new` coerces a non-finite or negative maximum to
+/// `0`, and `sanitize_current` keeps `current` finite and within `0..=max`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Health {
     pub current: f32,

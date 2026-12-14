@@ -991,4 +991,145 @@ mod tests {
         assert_eq!(diagonal([f32::INFINITY, 1.0, 1.0, 1.0]).inverse(), None);
         assert_eq!(diagonal([f32::NAN, 1.0, 1.0, 1.0]).inverse(), None);
     }
+
+    /// `perspective` had no test in this crate. A wrong sign or a transposed
+    /// depth row silently mirrors or shears the whole scene, so pin the clip
+    /// space mapping: near plane at z = -1, far plane at z = +1, `w = -z`, and
+    /// the frustum edge at the near plane landing on x = y = 1.
+    #[test]
+    fn perspective_maps_the_view_frustum_into_clip_space() {
+        let fov = std::f32::consts::FRAC_PI_3;
+        let aspect = 16.0f32 / 9.0;
+        let (near, far) = (0.5f32, 100.0f32);
+        let projection = Mat4::perspective(fov, aspect, near, far);
+
+        let ndc = |point: Vec3| {
+            let clip = projection * Vec4::new(point.x, point.y, point.z, 1.0);
+            assert!(clip.w != 0.0, "clip w must not vanish inside the frustum");
+            clip.xyz() / clip.w
+        };
+
+        let near_centre = ndc(Vec3::new(0.0, 0.0, -near));
+        assert!((near_centre.z + 1.0).abs() < 1e-5, "{near_centre:?}");
+        let far_centre = ndc(Vec3::new(0.0, 0.0, -far));
+        assert!((far_centre.z - 1.0).abs() < 1e-4, "{far_centre:?}");
+
+        let half_height = (fov * 0.5).tan() * near;
+        let top = ndc(Vec3::new(0.0, half_height, -near));
+        assert!((top.y - 1.0).abs() < 1e-5, "{top:?}");
+        let right = ndc(Vec3::new(half_height * aspect, 0.0, -near));
+        assert!((right.x - 1.0).abs() < 1e-5, "{right:?}");
+    }
+
+    #[test]
+    fn orthographic_maps_the_box_onto_the_clip_cube() {
+        let (left, right, bottom, top, near, far) = (-2.0f32, 6.0, -3.0, 5.0, 1.0, 11.0);
+        let projection = Mat4::orthographic(left, right, bottom, top, near, far);
+
+        let ndc = |point: Vec3| {
+            let clip = projection * Vec4::new(point.x, point.y, point.z, 1.0);
+            assert_eq!(clip.w, 1.0, "an orthogonal projection has w = 1");
+            clip.xyz()
+        };
+
+        let min = ndc(Vec3::new(left, bottom, -near));
+        let max = ndc(Vec3::new(right, top, -far));
+        for (actual, expected) in [(min, -1.0f32), (max, 1.0f32)] {
+            for component in [actual.x, actual.y, actual.z] {
+                assert!((component - expected).abs() < 1e-5, "{actual:?}");
+            }
+        }
+
+        // The box centre maps to the origin, so an off-centre box does not
+        // shift the near plane.
+        let centre = ndc(Vec3::new(
+            (left + right) * 0.5,
+            (bottom + top) * 0.5,
+            -(near + far) * 0.5,
+        ));
+        assert!(centre.length() < 1e-5, "{centre:?}");
+    }
+
+    /// The projection builders divide by their parameter spans, and the math
+    /// crate deliberately does not guard that: `crate::render::camera`
+    /// documents the split ("must keep unguarded `perspective` semantics for
+    /// callers that build matrices by hand") and sanitises its own lens fields
+    /// before calling here. Pin the degenerate output entry by entry so a later
+    /// "hardening" cannot silently change what projection consumers receive,
+    /// plus the consequence that such a matrix cannot be inverted.
+    #[test]
+    fn degenerate_projection_bounds_divide_by_zero_by_design() {
+        // `m` is column-major: index 0 is the x scale, 5 the y scale, 10 the
+        // depth scale and 14 the depth offset.
+        let cases = [
+            (
+                "empty box",
+                Mat4::orthographic(1.0, 1.0, 2.0, 3.0, 0.1, 10.0),
+                vec![0usize],
+            ),
+            (
+                "zero fov",
+                Mat4::perspective(0.0, 16.0 / 9.0, 0.1, 10.0),
+                vec![0, 5],
+            ),
+            (
+                "zero aspect",
+                Mat4::perspective(std::f32::consts::FRAC_PI_3, 0.0, 0.1, 10.0),
+                vec![0],
+            ),
+            (
+                "flat depth",
+                Mat4::perspective(std::f32::consts::FRAC_PI_3, 1.0, 2.0, 2.0),
+                vec![10, 14],
+            ),
+        ];
+
+        for (name, matrix, non_finite) in cases {
+            for index in non_finite {
+                assert!(
+                    !matrix.m[index].is_finite(),
+                    "{name}: entry {index} should divide by zero, got {}",
+                    matrix.m[index]
+                );
+            }
+            assert!(matrix.inverse().is_none(), "{name} must not invert");
+        }
+    }
+
+    /// The axis-rotation constructors had no test in this crate; a swapped or
+    /// left-handed axis silently rolls geometry. Pin each one against the
+    /// quaternion form and against its own axis being fixed.
+    #[test]
+    fn axis_rotation_constructors_match_the_quaternion_form() {
+        let angle = 0.7f32;
+        let cases = [
+            ("x", Mat4::rotation_x(angle), Vec3::RIGHT, Vec3::UP),
+            ("y", Mat4::rotation_y(angle), Vec3::UP, Vec3::FORWARD),
+            ("z", Mat4::rotation_z(angle), Vec3::FORWARD, Vec3::RIGHT),
+        ];
+
+        for (name, matrix, axis, perpendicular) in cases {
+            let expected = Quat::from_axis_angle(axis, angle).to_mat3();
+            for row in 0..3 {
+                for col in 0..3 {
+                    // `to_mat3` is row-major; `Mat4` storage is column-major.
+                    assert!(
+                        (matrix.m[col * 4 + row] - expected[row * 3 + col]).abs() < 1e-6,
+                        "rotation_{name} differs from the quaternion form at ({row}, {col})"
+                    );
+                }
+            }
+
+            let fixed = matrix.transform_vector(axis);
+            assert!(
+                (fixed - axis).length() < 1e-6,
+                "rotation_{name} must leave {axis:?} fixed, got {fixed:?}"
+            );
+            let moved = matrix.transform_vector(perpendicular);
+            assert!(
+                (moved - perpendicular).length() > 0.1,
+                "rotation_{name} must move {perpendicular:?}"
+            );
+        }
+    }
 }

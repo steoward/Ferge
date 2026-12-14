@@ -70,12 +70,13 @@ thread_local! {
     /// Shared scratch for the convenience wrappers. One per thread keeps
     /// repeated queries allocation-free without forcing callers to pass state.
     ///
-    /// The borrow is held for the whole query, so a query must not start
-    /// another query on the same thread: re-entering
-    /// [`NavGrid::find_path`]/[`NavGrid::find_path_cells`] from inside one
-    /// would panic on the `RefCell` instead of returning a path. Nothing in
-    /// this module calls back out, so the requirement only binds future
-    /// callbacks (cost functions, path consumers) added to the query path.
+    /// The borrow is held for the whole query, so a nested query on the same
+    /// thread cannot reuse it. Both wrappers therefore ask for the scratch with
+    /// `try_borrow_mut` and fall back to a freshly allocated [`NavScratch`] when
+    /// the borrow fails (see `find_path`/`find_path_cells`): a re-entrant call
+    /// costs an allocation and returns a correct path, it never panics. The
+    /// fallback cannot recurse because it does not touch this thread-local
+    /// again.
     static NAV_SCRATCH: RefCell<NavScratch> = RefCell::new(NavScratch::default());
 }
 
@@ -1238,6 +1239,30 @@ mod tests {
             .find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(49.5, 0.0, 49.5))
             .expect("TLS scratch must survive a larger grid");
         assert!((path.cost - 49.0 * SQRT2).abs() < 1.0e-3, "cost {}", path.cost);
+    }
+
+    /// A nested query must degrade to a fresh scratch instead of panicking on
+    /// the thread-local `RefCell` (QA-navigation F10). Holding the borrow here
+    /// is exactly the state a re-entrant callback would find.
+    #[test]
+    fn nested_query_on_a_held_thread_local_borrow_still_returns_a_path() {
+        let g = grid(8, 8);
+        NAV_SCRATCH.with(|scratch| {
+            let _held = scratch.borrow_mut();
+            let path = g
+                .find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(5.5, 0.0, 0.5))
+                .expect("nested find_path must not panic on the held borrow");
+            assert!(!path.points.is_empty());
+            let cells = g
+                .find_path_cells((0, 0), (5, 0))
+                .expect("nested find_path_cells must not panic either");
+            assert!(!cells.cells.is_empty());
+        });
+        // The shared scratch is still usable afterwards (the fallback query
+        // never handed it out twice).
+        assert!(g
+            .find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(7.5, 0.0, 7.5))
+            .is_some());
     }
 
     #[test]

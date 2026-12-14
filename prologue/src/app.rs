@@ -30,7 +30,7 @@ use crate::{
     mission::{
         Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
     },
-    render::{CameraView, Renderer},
+    render::{self, CameraView, Renderer, ShadowCaster},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
@@ -150,6 +150,13 @@ pub struct App {
     prev_dead_zone: bool,
     /// Previous state of the weapon switch keys (1/2/3 slots, Q cycle).
     prev_weapon_keys: [bool; 4],
+    /// Reusable event buffer for one fixed simulation step. Draining it every
+    /// step and keeping the allocation is what makes a steady-state frame (60
+    /// of them a second) allocation-free here.
+    sim_events: Vec<MissionEvent>,
+    /// One ground-shadow candidate per actor, gathered each frame and reused so
+    /// the submission costs no allocation in steady state.
+    shadow_casters: Vec<render::ShadowCaster>,
     /// Directory holding the per-mode quick-save slots.
     save_dir: PathBuf,
     /// Owns the GL context: declared last so it is dropped last.
@@ -410,6 +417,8 @@ impl App {
             prev_frame_cap: false,
             prev_dead_zone: false,
             prev_weapon_keys: [false; 4],
+            sim_events: Vec::with_capacity(32),
+            shadow_casters: Vec::with_capacity(24),
             save_dir,
             window,
         })
@@ -598,7 +607,7 @@ impl App {
             }
             MenuAction::RestartCheckpoint => {
                 let events = self.mission.restart_from_checkpoint(&mut self.level);
-                self.apply_events(events);
+                self.sim_events = self.apply_events(events);
                 self.camera.set_mode(CameraMode::ThirdPerson);
                 self.reset_hud_animations();
             }
@@ -609,7 +618,7 @@ impl App {
             // --- Meta input (mission screens) ---
             if self.mission.is_failed() && input.reload {
                 let events = self.mission.restart_from_checkpoint(&mut self.level);
-                self.apply_events(events);
+                self.sim_events = self.apply_events(events);
                 self.camera.set_mode(CameraMode::ThirdPerson);
                 self.reset_hud_animations();
             }
@@ -618,13 +627,13 @@ impl App {
             }
 
             // --- Simulation ---
-            let mut events: Vec<MissionEvent> = Vec::new();
+            let mut events = take_event_buffer(&mut self.sim_events);
             if !self.mission.is_failed() {
                 self.mission
                     .update(dt, input, &mut self.level, &mut self.camera, &mut events);
             }
             self.mission.tick_script(dt, &mut events);
-            self.apply_events(events);
+            self.sim_events = self.apply_events(events);
 
             let focus = self.camera.pivot;
             self.fx.update(dt, focus);
@@ -852,7 +861,37 @@ impl App {
         self.menu_click_held = held;
     }
 
+    /// Gathers one ground-shadow candidate per actor for this frame.
+    ///
+    /// The pass draws a blob only for candidates it accepts (on the ground,
+    /// finite), but the decision of *what* is an actor belongs here: the same
+    /// five actor lists the geometry builder walks, so a shadow cannot outlive
+    /// the body it belongs to or appear for an actor that is not drawn.
+    fn collect_shadow_casters(&mut self) {
+        let casters = &mut self.shadow_casters;
+        casters.clear();
+        let mut cast = |actor: &crate::actors::Actor| {
+            casters.push(ShadowCaster {
+                pos: actor.feet,
+                yaw: actor.yaw,
+                scale: render::CHARACTER_SHADOW_SCALE,
+                grounded: render::actor_is_grounded(actor.feet, actor.vel),
+            });
+        };
+        cast(&self.mission.player.actor);
+        cast(&self.mission.trevor.actor);
+        cast(&self.mission.brad.actor);
+        for hostage in &self.mission.hostages {
+            cast(&hostage.actor);
+        }
+        for cop in &self.mission.cops {
+            cast(&cop.actor);
+        }
+    }
+
     fn build_dynamic_geometry(&mut self, viewer: Vec3) {
+        self.collect_shadow_casters();
+        self.renderer.build_ground_shadows(&self.shadow_casters);
         self.mission.build_actors(
             &mut self.renderer.dyn_actors,
             &mut self.renderer.dyn_textured,
@@ -1008,13 +1047,19 @@ impl App {
         }
     }
 
-    fn apply_events(&mut self, events: Vec<MissionEvent>) {
+    /// Drains one simulation step's events into the FX/audio/rumble subsystems
+    /// and hands the (now empty) buffer back for the next step.
+    ///
+    /// The buffer is returned rather than dropped so a steady-state frame never
+    /// allocates for it: the step runs at a fixed 60 Hz, so a fresh `Vec` there
+    /// was an allocation per frame.
+    fn apply_events(&mut self, mut events: Vec<MissionEvent>) -> Vec<MissionEvent> {
         // Landed-shot feedback rides beside the FX stream (the `Blood` event
         // carries no headshot flag), so drain it first.
         for feedback in self.mission.drain_hit_feedback() {
             note_hit_feedback(&mut self.hud_extras, feedback);
         }
-        for e in events {
+        for e in events.drain(..) {
             match e {
                 MissionEvent::Sound(s) => {
                     let position = self.sound_position(s);
@@ -1049,6 +1094,7 @@ impl App {
                 MissionEvent::LevelDirty => self.renderer.upload_level(&self.level),
             }
         }
+        events
     }
 
     /// Writes the settings file, reporting a failure instead of dropping it.
@@ -1270,7 +1316,7 @@ impl App {
     fn apply_save(&mut self, save: &SaveGame) {
         self.mission.checkpoint = Some(checkpoint_from_save(save));
         let events = self.mission.restart_from_checkpoint(&mut self.level);
-        self.apply_events(events);
+        self.sim_events = self.apply_events(events);
         self.camera.set_mode(CameraMode::ThirdPerson);
         self.reset_hud_animations();
     }
@@ -1281,14 +1327,8 @@ impl App {
     }
 
     fn tick_toast(&mut self, dt: f32) {
-        if let Some(toast) = self.toast.as_mut() {
-            toast.remaining -= dt;
-            if toast.remaining <= 0.0 {
-                self.toast = None;
-            }
-        }
+        tick_toast_for_step(&mut self.toast, dt, self.menu.open);
     }
-
     /// Advances and applies the rumble envelope. Only talks to XInput while a
     /// pulse is alive, so an idle pad is never spammed with zero vibrations.
     fn tick_rumble(&mut self, dt: f32) {
@@ -1458,6 +1498,37 @@ fn consume_hud_step(extras: &mut HudExtras, drew: bool) {
     if drew {
         extras.dt = 0.0;
     }
+}
+
+/// Ages the toast line by one simulation step, skipped while the pause menu
+/// owns the screen.
+///
+/// [`App::draw_overlays`] paints the toast *before* the pause screen, so a
+/// message raised just before a pause — or raised by the pause menu itself, as
+/// the TAA refusal is — would spend its whole 2.5 s lifetime hidden underneath
+/// the overlay and be gone the moment the player resumes. Freezing the clock
+/// keeps the message intact until a frame can actually show it.
+fn tick_toast_for_step(toast: &mut Option<Toast>, dt: f32, paused: bool) {
+    if paused {
+        return;
+    }
+    if let Some(current) = toast.as_mut() {
+        current.remaining -= dt;
+    }
+    if toast.as_ref().is_some_and(|current| current.remaining <= 0.0) {
+        *toast = None;
+    }
+}
+
+/// Takes the reusable simulation event buffer, empty and ready for one step.
+///
+/// The step runs 60 times a second, so the buffer is drained rather than
+/// replaced: `apply_events` hands it back and the capacity survives, leaving a
+/// steady-state frame with no allocation for the event stream.
+fn take_event_buffer(buffer: &mut Vec<MissionEvent>) -> Vec<MissionEvent> {
+    let mut events = std::mem::take(buffer);
+    events.clear();
+    events
 }
 
 /// Routes one landed-shot feedback into the HUD hit markers. Headshots draw
@@ -2887,6 +2958,58 @@ mod tests {
         assert!((extras.dt - FIXED_DT).abs() < 1e-6);
         assert_eq!(extras.ammo.map(|g| g.magazine), Some(2));
         assert_eq!(extras.wanted_exact, Some(1.0));
+    }
+
+    #[test]
+    fn the_simulation_event_buffer_keeps_its_capacity_between_steps() {
+        let mut buffer = Vec::with_capacity(32);
+        let mut events = take_event_buffer(&mut buffer);
+        assert!(events.is_empty(), "a step must start from an empty buffer");
+        events.push(MissionEvent::Shake(0.1));
+        events.push(MissionEvent::LevelDirty);
+        let capacity = events.capacity();
+        let start = events.as_ptr();
+
+        // The drained buffer is what the next step takes.
+        buffer = events;
+        let next = take_event_buffer(&mut buffer);
+        assert!(next.is_empty(), "the drained buffer must come back empty");
+        assert_eq!(
+            next.capacity(),
+            capacity,
+            "the simulation event buffer must keep its allocation between steps"
+        );
+        assert_eq!(
+            next.as_ptr(),
+            start,
+            "the simulation event buffer must not be replaced between steps"
+        );
+    }
+
+    #[test]
+    fn a_paused_frame_does_not_expire_the_toast_it_hides() {
+        let mut toast = Some(Toast::new("SETTINGS SAVED".to_string()));
+
+        // Paused frames are drawn with the toast underneath the pause screen, so
+        // they must not spend its lifetime.
+        for _ in 0..600 {
+            tick_toast_for_step(&mut toast, FIXED_DT, true);
+        }
+        assert!(toast.is_some(), "the pause menu must not eat the message it hides");
+        assert_eq!(
+            toast.as_ref().map(|t| t.remaining),
+            Some(Toast::SECONDS),
+            "a paused frame must not age the toast"
+        );
+
+        // Resuming ages it from where it froze and it still expires normally.
+        tick_toast_for_step(&mut toast, FIXED_DT, false);
+        let aged = toast.as_ref().map(|t| t.remaining).expect("still shown");
+        assert!((aged - (Toast::SECONDS - FIXED_DT)).abs() < 1e-6);
+        for _ in 0..600 {
+            tick_toast_for_step(&mut toast, FIXED_DT, false);
+        }
+        assert!(toast.is_none(), "an unpaused toast must still expire");
     }
 
     #[test]

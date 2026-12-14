@@ -397,6 +397,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     }
 
     /// The last local handshake error, if the handshake was rejected.
+    ///
+    /// A new handshake attempt clears it: a rejection leaves a server endpoint
+    /// `Idle` (and a client endpoint retryable), so the answer always describes
+    /// the attempt in progress rather than one that a later success replaced.
     pub fn failure(&self) -> Option<HandshakeError> {
         self.failed
     }
@@ -453,6 +457,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     pub fn start(&mut self, now: f64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if self.role == SessionRole::Client && self.state == State::Idle {
+            // Same rule as the server HELLO arm: a new attempt owns the verdict.
+            self.failed = None;
             self.local_public = self.key_exchange.generate();
             if self.local_public.is_empty() {
                 // OS randomness failed: fail closed instead of panicking or
@@ -689,6 +695,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 if self.role != SessionRole::Server || self.state != State::Idle {
                     return out;
                 }
+                // A fresh HELLO supersedes whatever an earlier attempt reported:
+                // the rejection below stays observable until the endpoint is
+                // driven again.
+                self.failed = None;
                 // Version first: a foreign-version HELLO may not parse under
                 // the current layout, but it must still be reported as
                 // unsupported rather than silently dropped. Version 3 is
@@ -2578,6 +2588,43 @@ mod tests {
         let dead = now + config().timeout + 1.0;
         assert!(server.tick(dead).contains(&SessionOutput::TimedOut));
         assert!(server.is_closed());
+    }
+
+    /// A rejected HELLO leaves the endpoint `Idle` and retryable, so a later
+    /// accepted handshake must not keep reporting the earlier rejection:
+    /// [`Session::failure`] promises the state of *this* handshake, and a caller
+    /// that reads it after `Established` would otherwise destroy a healthy
+    /// session.
+    #[test]
+    fn a_session_that_establishes_after_a_rejected_hello_reports_no_failure() {
+        let now = 0.0;
+        let mut server =
+            Session::server_with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie();
+        let mut client = client_session(1);
+        let hello = client.start(now).pop().unwrap();
+
+        // A HELLO with a zero nonce is rejected without closing the endpoint.
+        let mut forged = hello.clone();
+        forged[5..5 + HANDSHAKE_NONCE_LEN].fill(0);
+        assert!(server
+            .receive(&forged, now)
+            .contains(&SessionOutput::Failed(HandshakeError::TranscriptMismatch)));
+        assert_eq!(server.failure(), Some(HandshakeError::TranscriptMismatch));
+        assert_eq!(server.state, State::Idle, "the endpoint stays retryable");
+
+        // The same endpoint then completes a real handshake.
+        let welcome = sent(server.receive(&hello, now)).expect("welcome");
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        assert!(server
+            .receive(&confirm, now)
+            .contains(&SessionOutput::Established));
+        assert!(server.is_established());
+        assert_eq!(
+            server.failure(),
+            None,
+            "an established session must not report a superseded rejection"
+        );
     }
 
     #[test]
