@@ -121,6 +121,17 @@ impl GtaVehicleModel {
     /// so a truncated or crafted cache file is rejected instead of panicking
     /// or allocating gigabytes.
     pub fn from_binary(name: &str, bytes: &[u8]) -> Result<Self, String> {
+        Self::decode_binary(name, bytes, false).map(|(model, _)| model)
+    }
+
+    /// Loads a display mesh from a legacy cache, substituting zero for each
+    /// non-finite texture coordinate. Returns the count of replaced components.
+    /// Positions, normals, colours, bounds and indices retain strict validation.
+    pub fn from_binary_with_uv_fallback(name: &str, bytes: &[u8]) -> Result<(Self, usize), String> {
+        Self::decode_binary(name, bytes, true)
+    }
+
+    fn decode_binary(name: &str, bytes: &[u8], repair_uv: bool) -> Result<(Self, usize), String> {
         const HEADER_SIZE: usize = 44;
         const VERTEX_SIZE: usize = 48;
         const INDEX_SIZE: usize = 4;
@@ -173,9 +184,18 @@ impl GtaVehicleModel {
         }
 
         let mut vertices = Vec::with_capacity(vert_count);
+        let mut replaced = 0;
         for i in 0..vert_count {
             let o = HEADER_SIZE + i * VERTEX_SIZE;
-            let values: [f32; 12] = std::array::from_fn(|slot| read_f32(o + slot * 4));
+            let mut values: [f32; 12] = std::array::from_fn(|slot| read_f32(o + slot * 4));
+            if repair_uv {
+                for coordinate in &mut values[6..8] {
+                    if !coordinate.is_finite() {
+                        *coordinate = 0.0;
+                        replaced += 1;
+                    }
+                }
+            }
             if !values.iter().all(|value| finite(*value)) {
                 return Err(format!("Non-finite vertex {i} in binary mesh"));
             }
@@ -199,7 +219,7 @@ impl GtaVehicleModel {
             indices.push(idx);
         }
 
-        Ok(Self {
+        let model = Self {
             name: name.to_string(),
             vertices,
             indices,
@@ -208,7 +228,8 @@ impl GtaVehicleModel {
             raw_yft_size: 0,
             decompressed_size: bytes.len(),
             source_path: "binary_cache".into(),
-        })
+        };
+        Ok((model, replaced))
     }
 
     /// Serializes the model into a standard glTF 2.0 binary container (.glb).
@@ -1335,18 +1356,22 @@ fn recover_vehicle_bones(image: &RageImage) -> Vec<RageBone> {
             .u64_at(offset)
             .and_then(|pointer| image.resolve_any(pointer))
         {
-            if let Some(name) = image.cstr_bounded(name_offset, MAX_VEHICLE_BONE_NAME) {
-                if name.eq_ignore_ascii_case("chassis") && offset >= 0x28 {
-                    let bones = walk_vehicle_bone_array(image, offset - 0x28);
-                    if bones.len() > best.len() {
-                        best = bones;
-                    }
+            if offset >= 0x28 && is_chassis_name(&image.image[name_offset..]) {
+                let bones = walk_vehicle_bone_array(image, offset - 0x28);
+                if bones.len() > best.len() {
+                    best = bones;
                 }
             }
         }
         offset += 8;
     }
     best
+}
+
+/// Compare exactly one fixed-size tag per candidate. A pointer may target a
+/// long unterminated tail shared by thousands of other records.
+fn is_chassis_name(bytes: &[u8]) -> bool {
+    bytes.get(..8).is_some_and(|tag| tag.eq_ignore_ascii_case(b"chassis\0"))
 }
 
 /// Upper bound for a vehicle bone array.
@@ -3736,6 +3761,34 @@ mod tests {
         assert!(GtaVehicleModel::from_binary("ok", &valid).is_ok());
     }
 
+    #[test]
+    fn legacy_binary_uv_fallback_is_opt_in_and_limited_to_texture_coordinates() {
+        let valid = GtaAssetPipeline::get_adder_model().to_binary();
+        let (original, count) = GtaVehicleModel::from_binary_with_uv_fallback("mesh", &valid).unwrap();
+        assert_eq!(count, 0);
+        for slot in 0..12 {
+            let mut bytes = valid.clone();
+            let offset = 44 + slot * 4;
+            bytes[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(GtaVehicleModel::from_binary("mesh", &bytes).is_err());
+            let result = GtaVehicleModel::from_binary_with_uv_fallback("mesh", &bytes);
+            if slot == 6 || slot == 7 {
+                let (mesh, replaced) = result.unwrap();
+                let mut uv = original.vertices[0].uv;
+                if slot == 6 {
+                    uv.x = 0.0;
+                } else {
+                    uv.y = 0.0;
+                }
+                assert_eq!(replaced, 1);
+                assert_eq!(mesh.vertices[0].uv, uv);
+                assert_eq!(mesh.indices, original.indices);
+            } else {
+                assert!(result.is_err(), "invalid component {slot} was accepted");
+            }
+        }
+    }
+
     // --- QA-GTA-02: allocation caps ---------------------------------------
 
     #[test]
@@ -4192,52 +4245,21 @@ mod tests {
         assert_eq!(vehicle.part("chassis").unwrap().triangle_count(), 2);
     }
 
-    /// Image whose every qword in the first half is a system pointer into a
-    /// NUL-free tail: an unbounded name read rescans the tail per pointer
-    /// (quadratic), a bounded one stops after `MAX_VEHICLE_BONE_NAME` bytes.
-    fn bone_scan_image(size: usize) -> RageImage {
-        let mut bytes = vec![b'A'; size];
-        let tail = size / 2;
-        let mut offset = 0usize;
-        while offset + 8 <= tail {
-            put_ptr(&mut bytes, offset, tail);
-            offset += 8;
-        }
-        RageImage {
-            header: crate::rage::RageHeader {
-                magic: crate::rage::RSC7_MAGIC,
-                version: crate::rage::RSC7_VERSION_FRAGMENT,
-                system_flags: 0,
-                graphics_flags: 0,
-            },
-            image: bytes,
-        }
-    }
-
     #[test]
-    fn vehicle_bone_scan_reads_names_with_a_bound() {
-        use std::time::{Duration, Instant};
-        fn best_of_three(size: usize) -> Duration {
-            let image = bone_scan_image(size);
-            (0..3)
-                .map(|_| {
-                    let start = Instant::now();
-                    assert!(recover_vehicle_bones(&image).is_empty());
-                    start.elapsed()
-                })
-                .min()
-                .expect("three runs")
-        }
+    fn chassis_tag_uses_only_the_eight_byte_prefix() {
+        assert!(is_chassis_name(b"ChAsSiS\0"));
+        assert!(is_chassis_name(b"chassis\0extra"));
+        assert!(!is_chassis_name(b"chassis"));
+        assert!(!is_chassis_name(b"chassis2\0"));
+        assert!(!is_chassis_name(b"chassi\0\0"));
 
-        let small = best_of_three(64 * 1024).max(Duration::from_millis(2));
-        let large = best_of_three(256 * 1024);
-        // Four times the image is linear (4x) with bounded name reads and
-        // quadratic (16x) when every pointer rescans the NUL-free tail; allow
-        // 12x.
-        assert!(
-            large < small * 12,
-            "vehicle bone scan is not linear: {small:?} for 64 KiB, {large:?} for 256 KiB"
-        );
+        // Repeated pointers to a NUL-free tail must never form a skeleton.
+        let mut image = synthetic_vehicle_fragment();
+        image.image = vec![b'A'; 65536];
+        for offset in (0..32768).step_by(8) {
+            put_ptr(&mut image.image, offset, 32768);
+        }
+        assert!(recover_vehicle_bones(&image).is_empty());
     }
 
     #[test]

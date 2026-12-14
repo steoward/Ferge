@@ -1,10 +1,8 @@
 //! Native XInput gamepad polling.
 //!
-//! The browser build is limited to the Gamepad API, which is affected by
-//! browser-specific button mappings, security prompts and per-tab focus rules.
-//! A native build talks to `xinput1_4.dll` (falling back to `xinput1_3.dll` and
-//! `xinput9_1_0.dll`) directly: real rumble motors, XInput's own button layout,
-//! and consistent reads at any presentation rate.
+//! Ferge talks to `xinput1_4.dll` (falling back to `xinput1_3.dll` and
+//! `xinput9_1_0.dll`) for native button mappings, rumble and consistent
+//! reads at any presentation rate.
 //!
 //! Only Windows has a backend; other targets report a disconnected pad so the
 //! engine code paths stay identical.

@@ -368,7 +368,7 @@ pub struct Car {
     pub throttle: f32,
     pub steer: f32,
     /// Distance travelled, for wheel rotation and HUD.
-    pub odometer: f32,
+    pub odometer: f64,
     /// Damage smoke accumulator.
     pub smoke_timer: f32,
     /// Normalized impact energy accumulated from crashes, 0..1. Deepens dents.
@@ -534,6 +534,7 @@ impl Car {
         if !moved.is_finite() {
             return;
         }
+        let moved = f64::from(moved);
         self.odometer = if self.odometer.is_finite() {
             self.odometer + moved
         } else {
@@ -886,12 +887,14 @@ impl Car {
         self.skids.append_to(out);
     }
 
-    /// Wheel placement of the procedural silhouettes:
-    /// (half track, wheelbase, axle height, radius).
-    fn wheel_setup(&self) -> (f32, f32, f32, f32) {
+    /// The two silhouettes have fixed wheel sizes. Share immutable geometry
+    /// across cars, initializing each size only on its first visible draw.
+    fn wheel_setup(&self) -> (f32, f32, f32, f32, &'static std::sync::OnceLock<MeshBuf>) {
+        static SMALL: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
+        static LARGE: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
         match self.model {
-            "policeold1" | "policeold2" => (0.92, 1.45, 0.36, 0.36),
-            _ => (1.0, 1.45, 0.42, 0.42),
+            "policeold1" | "policeold2" => (0.92, 1.45, 0.36, 0.36, &SMALL),
+            _ => (1.0, 1.45, 0.42, 0.42, &LARGE),
         }
     }
 
@@ -907,7 +910,7 @@ impl Car {
         } else {
             0.05
         };
-        (self.odometer / radius).rem_euclid(std::f32::consts::TAU)
+        (self.odometer / f64::from(radius)).rem_euclid(std::f64::consts::TAU) as f32
     }
 
     /// One wheel: a treaded cylinder closed on both sidewalls, hub caps and
@@ -954,7 +957,7 @@ impl Car {
     /// the procedural car. With `overlay_attached` false (real models), only
     /// wheels that have been torn off are drawn.
     fn append_wheels(&self, out: &mut MeshBuf, anchor: Vec3, overlay_attached: bool) {
-        let (half_track, wheelbase, axle_height, radius) = self.wheel_setup();
+        let (half_track, wheelbase, axle_height, radius, mesh) = self.wheel_setup();
         // Slightly larger than the baked silhouette wheel so the overlay
         // covers it instead of z-fighting with it.
         let draw_radius = radius + 0.02;
@@ -963,9 +966,6 @@ impl Car {
         let spin = self.wheel_spin(radius);
         let steer = sanitize_steer(self.steer) * 0.5;
         let body_rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
-        // The mesh depends only on the radius, so build it once per car
-        // instead of allocating four buffers every frame.
-        let wheel = Self::wheel_mesh(draw_radius);
 
         for (index, (side, along)) in [
             (-1.0f32, 1.0f32),
@@ -997,7 +997,8 @@ impl Car {
                 .rotate(Quat::from_axis_angle(Vec3::UP, wheel_yaw))
                 .rotate(Quat::from_axis_angle(Vec3::RIGHT, spin))
                 .rotate(Quat::from_axis_angle(Vec3::FORWARD, visual.roll));
-            out.append_transformed(&wheel, &transform, Vec4::ONE);
+            let wheel = mesh.get_or_init(|| Self::wheel_mesh(draw_radius));
+            out.append_transformed(wheel, &transform, Vec4::ONE);
         }
     }
 
@@ -1628,7 +1629,7 @@ mod tests {
         car.health = car.max_health * 0.1;
         car.brake_light = f32::NAN;
         car.smoke_timer = f32::NAN;
-        car.odometer = f32::NAN;
+        car.odometer = f64::NAN;
         car.drive(1.0 / 60.0, 1.0, 1.0, false, 1.0, 0.0);
 
         assert!(car.brake_light.is_finite(), "the brake light must recover");
@@ -1864,13 +1865,40 @@ mod tests {
     }
 
     #[test]
+    fn wheel_mesh_is_shared_by_size_and_hidden_wheels_emit_nothing() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        let mut out = MeshBuf::new();
+        car.append_wheels(&mut out, Vec3::ZERO, false);
+        assert!(out.verts.is_empty());
+        car.append_wheels(&mut out, Vec3::ZERO, true);
+        let large = car.wheel_setup().4.get().unwrap();
+        assert_eq!(out.verts.len(), large.verts.len() * 4);
+        let other = Car::suv(Vec3::ZERO, 0.0);
+        assert!(std::ptr::eq(large, other.wheel_setup().4.get().unwrap()));
+        car.model = "policeold1";
+        car.append_wheels(&mut out, Vec3::ZERO, true);
+        assert!(!std::ptr::eq(large, car.wheel_setup().4.get().unwrap()));
+    }
+
+    #[test]
+    fn wheel_spin_keeps_small_steps_after_long_drives() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        car.odometer = 10_000_000.0;
+        let radius = car.wheel_setup().3;
+        let before = car.wheel_spin(radius);
+        car.advance_odometer(0.01);
+        let delta = (car.wheel_spin(radius) - before).rem_euclid(std::f32::consts::TAU);
+        assert!((delta - 0.01 / radius).abs() < 1e-5);
+    }
+
+    #[test]
     fn wheel_spin_wraps_with_the_odometer() {
         let mut car = Car::suv(Vec3::ZERO, 0.0);
         let radius = car.wheel_setup().3;
         car.odometer = 1234.5;
         let before = car.wheel_spin(radius);
         assert!((0.0..std::f32::consts::TAU).contains(&before));
-        car.odometer += radius * std::f32::consts::TAU;
+        car.odometer += f64::from(radius) * std::f64::consts::TAU;
         let after = car.wheel_spin(radius);
         assert!(
             (before - after).abs() < 1e-2,

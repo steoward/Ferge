@@ -2269,6 +2269,19 @@ impl GpuDeferred {
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) {
+        self.render_for_overlays(objects, view, projection, lighting, bounds);
+    }
+
+    /// Renders the scene with explicit bounds and returns the exact projection
+    /// used for this frame's depth buffer, including any temporal jitter.
+    pub fn render_for_overlays(
+        &self,
+        objects: &[GpuObject],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+        bounds: (Vec3, Vec3),
+    ) -> Mat4 {
         let light_direction = lighting.direction;
         let light_color = lighting.color;
         let eye = lighting.eye;
@@ -2761,6 +2774,7 @@ impl GpuDeferred {
             self.taa_prev_view.set(*view);
             self.taa_prev_projection.set(*projection);
         }
+        render_projection
     }
 
     /// Uploads the uniforms shared by the single-map and cascade lighting
@@ -3529,8 +3543,9 @@ pub fn taa_jitter(frame: u32) -> Vec2 {
 }
 
 /// History weight for `frame`: `n / (n + 1)` over the first jitter cycle is
-/// the exact running mean of its samples, so the cycle averages uniformly
-/// after a reset; from the next cycle on the weight caps at
+/// the running-mean weight for uninterrupted, unmodified history. Reprojection,
+/// rejection and neighbourhood clipping can change a pixel's actual history.
+/// From the next cycle on the weight caps at
 /// [`TAA_HISTORY_WEIGHT`] so the image can still adapt.
 pub fn taa_history_weight(frame: u32) -> f32 {
     if frame < TAA_ACCUMULATION_FRAMES {
@@ -4497,8 +4512,11 @@ mod tests {
                     bone_count: 0,
                 },
             ];
-            gpu.render(&objects, view, &projection, &lighting);
+            let overlay =
+                gpu.render_for_overlays(&objects, view, &projection, &lighting, object_bounds(&objects));
             gpu.finish();
+            assert_eq!(overlay * *view, gpu.last_view_projection());
+            overlay
         };
         let resolved = || gpu.read_taa_resolved().expect("TAA history target");
         let max_diff = |a: &[Vec4], b: &[Vec4]| {
@@ -4519,7 +4537,8 @@ mod tests {
         assert!(gpu.taa_enabled());
 
         // First frame resolves at weight zero: identical to the lighting buffer.
-        render(Mat4::IDENTITY, &view);
+        let overlay = render(Mat4::IDENTITY, &view);
+        assert_eq!(overlay, jittered_projection(&projection, taa_jitter(0), 64, 64));
         let lighting_first = gpu.read_lighting();
         let first = resolved();
         assert!(
@@ -4683,6 +4702,7 @@ mod tests {
         // Disabling keeps the toggle honest; enabling again restarts.
         gpu.set_taa_enabled(false);
         assert!(!gpu.taa_enabled());
+        assert_eq!(render(Mat4::IDENTITY, &view), projection);
         gpu.set_taa_enabled(true);
         assert!(gpu.taa_enabled());
     }

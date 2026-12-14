@@ -807,13 +807,19 @@ pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> O
     {
         return None;
     }
-    let len = dir.length();
-    if !len.is_finite() || len < 1.0e-9 {
+    if !dir.x.is_finite() || !dir.y.is_finite() || !dir.z.is_finite() || dir == Vec3::ZERO {
         return None;
     }
-    // Leave already-unit directions bit-identical (callers pass normalized
-    // vectors), and scale only genuinely non-unit ones.
-    let dir = if (len - 1.0).abs() > 1.0e-4 { dir / len } else { dir };
+    // Preserve already-normalized inputs. Scale before division for very
+    // small directions and those whose true length exceeds f32::MAX.
+    let len = dir.length();
+    let dir = if !len.is_normal() {
+        dir.normalize()
+    } else if (len - 1.0).abs() > f32::EPSILON {
+        dir / len
+    } else {
+        dir
+    };
     with_index(level, |grid, candidates| {
         grid.collect_ray(origin, dir, max_dist, candidates);
         let mut best = raycast_candidates(level, candidates, origin, dir, max_dist);
@@ -2093,6 +2099,16 @@ mod tests {
         approx(unit.t, 4.0);
         approx(scaled.t, unit.t);
         approx(scaled.point.x, 4.0);
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        for scale in [f32::from_bits(1), 1.00005, f32::MAX] {
+            let direction = Vec3::RIGHT * scale;
+            assert!(raycast_level(&level, origin, direction, 3.9999).is_none());
+            approx(raycast_level(&level, origin, direction, 4.0).unwrap().t, 4.0);
+        }
+        assert!(raycast_level(&level, origin, Vec3::ZERO, 20.0).is_none());
+        let diagonal = test_level(vec![BoxCollider::solid(Vec3::splat(5.0), Vec3::ONE)]);
+        let hit = raycast_level(&diagonal, Vec3::ZERO, Vec3::splat(f32::MAX), 10.0).unwrap();
+        approx(hit.t, 4.0 * 3.0f32.sqrt());
     }
 
     /// A range that is negative (or NaN) is not a query: no t=0 hit even when

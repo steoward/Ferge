@@ -742,7 +742,13 @@ impl AssetLibrary {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         match ext {
             "bin" => {
-                let m = GtaVehicleModel::from_binary(name, &bytes)?;
+                let (m, replaced) = GtaVehicleModel::from_binary_with_uv_fallback(name, &bytes)?;
+                if replaced != 0 {
+                    eprintln!(
+                        "[ASSETS] {name}: replaced {replaced} non-finite UV components with zero ({})",
+                        path.display()
+                    );
+                }
                 Ok(Self::from_gta(m, path))
             }
             "glb" => {

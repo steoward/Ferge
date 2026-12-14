@@ -161,6 +161,26 @@ impl FrameBuffer {
 
     /// Exports framebuffer contents to a standard uncompressed 24-bit BMP file.
     pub fn save_bmp(&self, path: &Path) -> std::io::Result<()> {
+        // Validate the public dimensions and backing storage before truncating
+        // the destination. BMP stores signed dimensions and unsigned byte sizes.
+        let invalid = || {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid BMP dimensions or buffer")
+        };
+        let valid = 1..=i32::MAX as u32;
+        if !valid.contains(&self.width) || !valid.contains(&self.height) {
+            return Err(invalid());
+        }
+        let row_stride = self
+            .width
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(3))
+            .ok_or_else(invalid)?
+            & !3;
+        let image_size = row_stride.checked_mul(self.height).ok_or_else(invalid)?;
+        let file_size = image_size.checked_add(54).ok_or_else(invalid)?;
+        let width = self.width as usize;
+        let count = width * self.height as usize; // bounded by image_size
+        let pixels = self.color_buffer.get(..count).ok_or_else(invalid)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -168,13 +188,6 @@ impl FrameBuffer {
         }
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
-
-        let width = self.width as usize;
-        let height = self.height as usize;
-        let row_stride = (width * 3 + 3) & !3; // Pad row to 4-byte boundary
-        let padding_bytes = row_stride - width * 3;
-        let image_size = (row_stride * height) as u32;
-        let file_size = 54 + image_size;
 
         // BITMAPFILEHEADER (14 bytes)
         writer.write_all(b"BM")?;
@@ -196,24 +209,15 @@ impl FrameBuffer {
         writer.write_all(&0u32.to_le_bytes())?; // biClrUsed
         writer.write_all(&0u32.to_le_bytes())?; // biClrImportant
 
-        // Pixel data: bottom-to-top rows, B, G, R order. Rows are packed into
-        // one buffer and written once instead of issuing three-byte writes per
-        // pixel through the writer.
-        let mut pixels = Vec::with_capacity(image_size as usize);
-        for y in (0..height).rev() {
-            let row_start = y * width;
-            for x in 0..width {
-                let pixel = self.color_buffer[row_start + x];
-                let (r, g, b, _a) = u32_to_rgba(pixel);
-                pixels.push(b);
-                pixels.push(g);
-                pixels.push(r);
+        // Reuse one bottom-up BGR row. The trailing alignment bytes stay zero.
+        let mut row = vec![0u8; row_stride as usize];
+        for source in pixels.rchunks_exact(width) {
+            for (&pixel, bgr) in source.iter().zip(row.chunks_exact_mut(3)) {
+                let (r, g, b, _) = u32_to_rgba(pixel);
+                bgr.copy_from_slice(&[b, g, r]);
             }
-            if padding_bytes > 0 {
-                pixels.resize(pixels.len() + padding_bytes, 0);
-            }
+            writer.write_all(&row)?;
         }
-        writer.write_all(&pixels)?;
         writer.flush()?;
         Ok(())
     }
@@ -2182,6 +2186,35 @@ mod tests {
         let _ = std::fs::remove_file(ppm_path);
         let _ = std::fs::remove_file(bmp_path);
         let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn bmp_rows_cover_all_padding_lengths_and_validate_before_truncation() {
+        let path = std::env::temp_dir().join(format!("ow_bmp_rows_{}.bmp", std::process::id()));
+        for width in 1..=4 {
+            let mut fb = FrameBuffer::new(width, 2);
+            fb.color_buffer[..width as usize].fill(rgba_to_u32(1, 2, 3, 255));
+            fb.color_buffer[width as usize..].fill(rgba_to_u32(4, 5, 6, 255));
+            fb.save_bmp(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let mut expected = Vec::new();
+            for bgr in [[6, 5, 4], [3, 2, 1]] {
+                expected.extend(bgr.repeat(width as usize));
+                while expected.len() % 4 != 0 {
+                    expected.push(0);
+                }
+            }
+            assert_eq!(&bytes[54..], expected);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let mut fb = FrameBuffer::new(1, 1);
+        for (width, height) in [(0, 1), (2, 2), (65535, 65535), (u32::MAX, 1)] {
+            fb.width = width;
+            fb.height = height;
+            assert_eq!(fb.save_bmp(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// The row-buffered BMP writer must produce exactly the bytes of the old

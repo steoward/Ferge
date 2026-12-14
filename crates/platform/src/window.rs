@@ -402,6 +402,18 @@ impl ClipOwnership {
 #[cfg(windows)]
 static CURSOR_CLIP: Mutex<ClipOwnership> = Mutex::new(ClipOwnership { owner: None });
 
+/// Owns thread-affine window and graphics resources. Create, use and drop
+/// this window on its event-loop thread. Raw handles prevent cross-thread use.
+///
+/// ```compile_fail
+/// fn require_send<T: Send>() {}
+/// require_send::<ow_platform::NativeWindow>();
+/// ```
+///
+/// ```compile_fail
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<ow_platform::NativeWindow>();
+/// ```
 pub struct NativeWindow {
     #[cfg(windows)]
     hwnd: winapi::shared::windef::HWND,
@@ -425,17 +437,6 @@ pub struct NativeWindow {
     cursor_hidden: Mutex<Option<std::thread::ThreadId>>,
     mouse_anchor: parking_lot::Mutex<Option<(i32, i32)>>,
 }
-
-
-// SAFETY: every mutable field is synchronized (`AtomicBool`/`AtomicU32`,
-// `Mutex`, `RwLock`, `Arc<WindowState>`) and the Win32 handles are immutable
-// process-wide identifiers. The Win32 state that is per-thread is only changed
-// by the thread that owns it: capture release is guarded by `GetCapture`,
-// cursor show/hide by `cursor_hidden`, GL context switching by `hglrc`, and the
-// desktop-wide cursor clip by the global `CURSOR_CLIP` owner (a stale window's
-// release is a no-op).
-unsafe impl Send for NativeWindow {}
-unsafe impl Sync for NativeWindow {}
 
 impl NativeWindow {
     pub fn new(title: impl Into<String>, width: u32, height: u32) -> Result<Self, String> {
@@ -4310,19 +4311,12 @@ void main() {
 
         std::thread::scope(|scope| {
             scope.spawn(|| {
+                let other = hidden_window("Independent cursor owner");
                 let other_initial = unsafe { cursor_display_count() };
-                window.set_cursor_visible(false);
-                assert_eq!(
-                    unsafe { cursor_display_count() },
-                    other_initial,
-                    "hiding from another thread must not touch its counter"
-                );
-                window.set_cursor_visible(true);
-                assert_eq!(
-                    unsafe { cursor_display_count() },
-                    other_initial,
-                    "showing from another thread must not undo this thread's hide"
-                );
+                other.set_cursor_visible(false);
+                assert_eq!(unsafe { cursor_display_count() }, other_initial - 1);
+                drop(other);
+                assert_eq!(unsafe { cursor_display_count() }, other_initial);
             });
         });
 
@@ -4462,41 +4456,28 @@ void main() {
         assert_eq!(unsafe { gl::wglGetCurrentContext() }, owner_ctx);
     }
 
-    /// Dropping a window on a thread that does not own its current GL context
-    /// must not tear down the DC/window underneath the owning thread.
+    /// Each event loop owns its own window. Tearing down one loop must
+    /// leave a context current on a different thread intact.
     #[cfg(windows)]
     #[test]
-    fn test_cross_thread_drop_keeps_a_live_context_intact() {
-        let window = hidden_window("GL cross-thread drop");
+    fn test_independent_thread_drop_keeps_a_live_context_intact() {
+        let window = hidden_window("GL owner thread");
         if window.init_gl_context().is_err() {
             return; // no GPU/desktop session
         }
         let ctx = window.hglrc().expect("context");
-        let hwnd = window.hwnd();
-        let hdc = window.hdc();
         assert_eq!(unsafe { gl::wglGetCurrentContext() }, ctx);
-
-        std::thread::scope(|scope| {
-            scope.spawn(move || drop(window));
-        });
-
-        // The owning thread still has the context current: it must still be
-        // usable and its window must still exist.
+        std::thread::spawn(|| {
+            let other = hidden_window("GL second thread");
+            if other.init_gl_context().is_ok() {
+                drop(other);
+                assert!(unsafe { gl::wglGetCurrentContext() }.is_null());
+            }
+        })
+        .join()
+        .unwrap();
         assert_eq!(unsafe { gl::wglGetCurrentContext() }, ctx);
-        assert_ne!(
-            unsafe { winapi::um::winuser::IsWindow(hwnd) },
-            0,
-            "a context current on another thread must not lose its window"
-        );
-
-        // Clean up manually: unbind here, delete the (leaked by design)
-        // context, then destroy the window from its creating thread.
-        unsafe {
-            gl::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-            gl::wglDeleteContext(ctx);
-            winapi::um::winuser::ReleaseDC(hwnd, hdc);
-            winapi::um::winuser::DestroyWindow(hwnd);
-        }
+        assert_ne!(unsafe { winapi::um::winuser::IsWindow(window.hwnd()) }, 0);
     }
 
     /// A panic while recording a display list must still close the list,

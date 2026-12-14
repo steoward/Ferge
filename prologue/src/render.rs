@@ -731,32 +731,6 @@ fn taa_available(use_deferred: bool, has_pipeline: bool) -> bool {
     use_deferred && has_pipeline
 }
 
-/// Projection forward overlays must use to stay aligned with the deferred
-/// image they are drawn on top of.
-///
-/// When TAA is active the deferred frame was rasterised with the jittered
-/// projection (and the depth buffer the overlays test against was blitted from
-/// that same jittered G-buffer), so drawing water, ground shadows, emissive
-/// geometry or particles with the plain projection makes them swim by up to
-/// half a pixel per frame. The jittered projection is recovered from the
-/// view-projection the GPU pipeline stored for this frame
-/// ([`GpuDeferred::last_view_projection`] is `jittered_projection * view`).
-/// With TAA off, or a view that cannot be inverted, the plain projection is
-/// returned unchanged.
-fn overlay_projection(
-    proj: Mat4,
-    view: &Mat4,
-    taa_active: bool,
-    last_view_projection: Mat4,
-) -> Mat4 {
-    if !taa_active {
-        return proj;
-    }
-    view.inverse()
-        .map(|inverse| last_view_projection * inverse)
-        .unwrap_or(proj)
-}
-
 /// Blended overlay passes, in submission order.
 ///
 /// Water writes no depth, so additive emissive drawn *before* it would be
@@ -1159,7 +1133,7 @@ impl Renderer {
                 self.draw_sky(&proj, &view, env);
             }
             if let Some(gpu) = self.gpu_deferred.as_ref() {
-                {
+                let overlay_proj = {
                     let identity = Mat4::IDENTITY;
                     let mut objects: Vec<GpuObject> =
                         Vec::with_capacity(6 + self.dyn_textured.ranges.len());
@@ -1247,23 +1221,17 @@ impl Renderer {
                     // Empty (or a single cascade) keeps the legacy single
                     // shadow map inside the GPU pipeline.
                     .with_cascades(&shadow_cascades);
-                    gpu.render_with_bounds(&objects, &view, &proj, &lighting, self.scene_bounds);
+                    // Forward overlays depth-test against this frame's G-buffer.
+                    // Keep its exact projection even after a TAA reset or camera cut.
+                    let projection =
+                        gpu.render_for_overlays(&objects, &view, &proj, &lighting, self.scene_bounds);
                     self.draw_calls += objects.len() as u32;
                     self.triangles += objects
                         .iter()
                         .map(|object| object.indices.len() as u32 / 3)
                         .sum::<u32>();
-                }
-                // Overlays are drawn after the deferred post stack, on top of
-                // the (possibly TAA-resolved) image, and depth-test against the
-                // depth buffer blitted from its jittered G-buffer: they must
-                // use the same jittered projection to stay pixel-aligned.
-                let overlay_proj = overlay_projection(
-                    proj,
-                    &view,
-                    gpu.taa_enabled(),
-                    gpu.last_view_projection(),
-                );
+                    projection
+                };
                 unsafe {
                     self.pbr.bind();
                     // Overlay draws need the camera/light block even when the
@@ -2086,7 +2054,7 @@ fn build_ground_shadow(hw: f32, hl: f32) -> (Vec<Vertex>, Vec<u32>) {
 mod tests {
     use super::*;
     use crate::level::BoxCollider;
-    use ow_render::gpu_deferred::{jittered_projection, select_cascade_layer, taa_jitter};
+    use ow_render::gpu_deferred::select_cascade_layer;
 
     fn vertex_index_at(surface: &WaterSurface, x: f32, z: f32) -> usize {
         let col = ((x - surface.min.x) / (surface.max.x - surface.min.x)
@@ -2949,59 +2917,5 @@ mod tests {
         assert!(!taa_available(false, true), "forward path has no TAA");
         assert!(!taa_available(true, false), "no pipeline, no TAA");
         assert!(!taa_available(false, false));
-    }
-
-    #[test]
-    fn overlays_use_the_resolved_taa_projection() {
-        let proj = Mat4::perspective(
-            58f32.to_radians(),
-            16.0 / 9.0,
-            CAMERA_NEAR,
-            CAMERA_FAR,
-        );
-        let view = Mat4::look_at(
-            Vec3::new(4.0, 2.6, -2.0),
-            Vec3::new(0.0, 1.4, 8.0),
-            Vec3::UP,
-        );
-        // The deferred frame's jittered projection for one TAA frame, as the
-        // GPU pipeline would have used and stored it.
-        let jitter = taa_jitter(3);
-        assert_ne!(jitter, Vec2::ZERO, "frame 3 must jitter");
-        let jittered = jittered_projection(&proj, jitter, 1280, 720);
-        let last_view_projection = jittered * view;
-
-        let overlay = overlay_projection(proj, &view, true, last_view_projection);
-        for (got, want) in overlay.m.iter().zip(jittered.m.iter()) {
-            assert!((got - want).abs() < 1e-5, "overlay projection {got} != {want}");
-        }
-        assert_ne!(
-            overlay, proj,
-            "TAA overlays must not fall back to the unjittered projection"
-        );
-
-        // A world point lands on the same NDC pixel through the recovered
-        // projection as through the view-projection the frame was drawn with.
-        let world = Vec4::new(1.0, 0.5, 6.0, 1.0);
-        let through_overlay = overlay * view * world;
-        let through_last = last_view_projection * world;
-        assert!(
-            (through_overlay.x / through_overlay.w - through_last.x / through_last.w).abs()
-                < 1e-5
-        );
-        assert!(
-            (through_overlay.y / through_overlay.w - through_last.y / through_last.w).abs()
-                < 1e-5
-        );
-
-        // TAA off: the plain projection wins even with a stale stored VP.
-        assert_eq!(overlay_projection(proj, &view, false, last_view_projection), proj);
-        // An uninvertible view degrades to the plain projection instead of
-        // handing garbage to the overlay uniforms.
-        let singular = Mat4::IDENTITY.scale(Vec3::new(1.0, 0.0, 1.0));
-        assert_eq!(
-            overlay_projection(proj, &singular, true, last_view_projection),
-            proj
-        );
     }
 }

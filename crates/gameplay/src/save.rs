@@ -1,10 +1,8 @@
 //! Versioned, checksummed native save slots.
 //!
-//! Grand-V keeps its Story and Sandbox saves in browser storage, which is
-//! scoped to the launcher origin, can be cleared by the browser, and is capped
-//! by the storage quota. Ferge writes real files: one slot per mode, atomic
-//! replace, CRC-protected payload and an explicit format version so an old save
-//! is rejected with a clear error instead of crashing the game.
+//! Ferge stores Story and Sandbox saves in separate files. Each write uses
+//! atomic replacement, a CRC-protected payload and an explicit version so
+//! incompatible saves can be rejected before loading.
 
 use std::fmt::Write as _;
 use std::io;

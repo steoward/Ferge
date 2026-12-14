@@ -3,6 +3,8 @@
 Living backlog for the engine, kept in sync with merged commits. "Done" means
 implemented, tested and merged.
 
+[Current work](#current-work-against-gta-v-rage) · [Outstanding constraints](#blocked-or-out-of-scope)
+
 ## Done (highlights)
 
 - Deferred renderer: software reference + OpenGL GPU path (Prologue default),
@@ -132,7 +134,7 @@ implemented, tested and merged.
   pass with terrain depth (`2fa496a`).
 - Tests/docs: cross-subsystem pipeline tests (`f74809d`); facade doctests
   green (`36dee4b`); measured 1295-test suite recorded and QA rounds archived
-  (`69ac385`); Grand-V gap analysis resynced (`69cfb9a`).
+  (`69ac385`).
 - Infrastructure: prioritized async asset reads, RAGE-style VFS, job system,
   settings/save/pacing/XInput, generational memory pool.
 - Parallel rasterizer + Prologue app-loop wave (the two items listed as
@@ -319,8 +321,7 @@ implemented, tested and merged.
   before `handling.dat` parsing (`f91bc3f`), deterministic rebind shapes
   and pinned allocator invariants (`d43bfe8`); docs — wave-11 archive
   (`bf6d1e8`), wave-12 archive (`cabb522`), wave-14/15 archives (`de8cccf`),
-  dated perf/parity snapshot banners (`f30eafa`), Grand-V gap resync at
-  `e2d6e63` (`f8a9a5f`), README/COMPARISON figure and wording corrections
+  dated perf/parity snapshot banners (`f30eafa`), README/COMPARISON figure and wording corrections
   (`6d676bd`).
 - Post-`c06b705` wave to HEAD (`fbe6ccf`..`64ebff1`, 32 commits including
   the prior Next re-audit `fbe6ccf` and the wave-16 archive `b9fca31`,
@@ -364,7 +365,7 @@ implemented, tested and merged.
   (`925a61a`); docs — Next re-audit at `c06b705` (`fbe6ccf`), NG-edge
   resolved marker (`433dfff`), wave-16 QA review archived (`b9fca31`).
 
-## In flight
+## In flight at the 2026-12-13 sync
 
 Tree state at this sync (verified with `git status --short` at HEAD
 `64ebff1`, 2026-12-13, before this sync's own edits): **clean** — no
@@ -417,7 +418,31 @@ modified and no untracked files.
   OpenCode config in this repo verifies current model availability; do
   not treat this as a repo fact.
 
-## Next (ranked)
+## Current work against GTA V (RAGE)
+
+The [comparison](../COMPARISON.md) and [runtime observations](RAGE_BINARY_NOTES.md#runtime-observations)
+identify the Windows reference build and the limits of the evidence.
+The following local changes on 2026-12-14 supersede the corresponding
+findings in the archived audit below. See the [FreePi handoff](FREEPI_HANDOFF.md) for the verification state.
+
+| Audit item | Change | Remaining scope |
+|---|---|---|
+| 7 | The two wheel sizes share lazy meshes. Hidden attached wheels skip initialization. The odometer and phase reduction use `f64`. | Consumers assigning an `f32` to the public odometer must convert it. |
+| 13 | VM snapshots now bind to the serialized program using a cached SHA-256 digest. Changed bytecode, strings and native declarations fail before restore. | Hosts constructing snapshots must supply the new fingerprint and keep native implementations compatible. |
+| 14 | Vehicle skeleton candidates use an eight-byte, case-insensitive tag including NUL. Deterministic boundary tests replace a timing ratio. The display loader can substitute zero for non-finite UV components and logs the count. | Strict cache readers still reject every non-finite component. Other assembly findings need review. |
+| 15 | The Blender exporter includes both chunk headers in the total GLB length. The export smoke test checks header length and chunk boundaries. | Regenerate old malformed exports before use. The Rust container reader remains strict. |
+| 17 | The animation API documents the parent-order precondition and invalid-input panic. | State-machine and animator findings remain. |
+| 22 | Native windows are thread-affine. Compile-fail tests cover both traits. Cloth collision reuses its expanded bounds. | Other platform and physics findings remain. |
+| 23 | Deferred rendering returns the exact projection to overlays. BMP output reuses one row. TAA documentation explains clipping and rejection. | Author detail and wrinkle controls from assets. |
+| 24 | Level rays already used world distances and terrain triangle traversal. Extreme finite input scales and near-unit cutoffs now have tests. | Review LOS invalidation and remaining integration cases. |
+| 27 | Path flags reject empty values and missing values before short flags. Smoke validation checks durations and accuracy bounds. | Two-peer gameplay, converter and tooling work remain. |
+
+The current network protocol is v3 with legacy v2 support. At `07c0f75`
+the server constructors still default to `hello_cookie: false`. The cookie
+challenge is enforced for v3 when configured. See item 12 for follow-up.
+The separate [blocked items](#blocked-or-out-of-scope) still apply.
+
+## Archived ranked audit at `64ebff1`
 
 Re-audited 2026-12-13 against HEAD `64ebff1`
 (`git log --oneline c06b705..HEAD`, 32 commits including the prior Next
@@ -426,7 +451,7 @@ first 77 were reconciled by sync 4 and the `c06b705` re-audit), by reading
 each item's cited file:line at HEAD and `git log --oneline -- <file>` for
 its fixing commit (per-item evidence in `docs/reviews/roadmap-sync-5.md`).
 Item numbering is retained 1–27 for cross-reference stability; severity
-labels are current, so read the labels, not the position. Counts: **10
+labels and counts describe that revision. Counts: **10
 RESOLVED** (pruned below and in Done), **17 PARTIAL** (headline fixed,
 named remainder verified still present or untraced at HEAD with refreshed
 refs), **0 STILL OPEN**, **0 EXTERNAL/BLOCKED** in this list (the Blocked

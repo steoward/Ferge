@@ -227,9 +227,12 @@ pub fn local_to_model(skeleton: &Skeleton, locals: &[Transform]) -> Vec<Transfor
 ///
 /// The hierarchy is walked for `min(locals.len(), skeleton.len())` bones:
 /// locals with no matching bone are ignored, and a skeleton longer than
-/// `locals` is truncated exactly like [`local_to_model`]. The buffer always
-/// ends up a complete prefix, never partially filled. The skeleton must be a
-/// valid forest (parents before children, [`Skeleton::is_valid`]).
+/// `locals` is truncated exactly like [`local_to_model`]. For a valid forest
+/// ([`Skeleton::is_valid`]) the result is a complete prefix.
+///
+/// # Panics
+/// Debug builds reject invalid skeletons. In release builds a parent that
+/// does not precede its child can panic after partially filling `out`.
 pub fn local_to_model_into(
     skeleton: &Skeleton,
     locals: &[Transform],

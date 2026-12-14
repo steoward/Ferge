@@ -12,14 +12,13 @@ architectural capabilities of AAA engines such as Rockstar's RAGE (GTA V).
 
 ---
 
-## 🎨 Engine Identity & Chart Color Legend
+## Ferge and GTA V (RAGE)
 
-To eliminate ambiguity across all visual charts and performance graphs:
+[Compare the engines](COMPARISON.md) · [Read the benchmarks](BENCHMARKS.md) · [Track remaining work](docs/ROADMAP.md)
 
-| Swatch / Identifier | Engine | Technology & Implementation | Role in Benchmark |
-|:---:|:---|:---|:---|
-| 🟧 **Vibrant Orange (`#fb923c`)** | **Ferge** | Pure Rust (opt-level 3, LTO, SIMD-vectorized) | Our Clean-Room Independent Engine |
-| 🟦 **Vibrant Blue (`#38bdf8`)** | **Subject A (RAGE Original)** | C++ (GTA5.exe production runtime) | AAA Commercial Benchmark Baseline |
+The reference build is GTA V for Windows, version `1.0.3411.0`. The
+[reference measurements](docs/RAGE_BINARY_NOTES.md#runtime-observations)
+separate Windows process counters from static REA findings.
 
 ---
 
@@ -68,48 +67,6 @@ flowchart TD
     Rasterizer --> FB
     FB --> BMP
 ```
-
----
-
-## Visual Performance Benchmarks
-
-> **Historical figures:** the charts and Ferge values in this section are from
-> past runs of this repo's benchmark binary on the development machine (the
-> dated run recorded in BENCHMARKS.md §7 is 2026-12-07). They are **not**
-> re-measured at the current HEAD and must not be quoted as current
-> measurements; where figures conflict between sections, treat both as
-> historical records.
-
-### 1. Subsystem Throughput Comparison (Higher is Better)
-![Subsystem Processing Throughput](./docs/charts/throughput.svg)
-
-### 2. Simulation Frame Rate Headroom (Higher is Better)
-![Simulation Frame Rate Headroom](./docs/charts/simulation_fps.svg)
-
-### 3. Memory Footprint Comparison (Lower is Better)
-![Memory Footprint Comparison](./docs/charts/memory_footprint.svg)
-
-### 4. Progressive Texture Streaming Latency vs Distance (Lower is Better)
-![Progressive Texture Streaming Latency](./docs/charts/streaming_latency.svg)
-
----
-
-## High-Contrast Side-by-Side Comparison
-
-> **Subject-A figures are illustrative estimates, not measurements.** The Ferge values below come from past runs of this repo's benchmark binary on the development machine. There is no in-repo methodology that can instrument GTA5.exe's internal vector-math, pool, ECS, suspension, RPF or RSC7 throughput, so every Subject-A (RAGE Original) value in this table and in the charts above — and every ratio derived from it — is an illustrative estimate for architectural context, not a measured head-to-head result.
-
-| Subsystem & Benchmark | Engine Comparison | Ferge Measured Value / Subject-A Illustrative Estimate | Visual Comparison Bar | Illustrative Ratio |
-|:----------------------|:------------------|:---------------|:----------------------|:------------------:|
-| **SIMD Vector Math**<br>*(Vec3 Dot/Cross/Normalize)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **286.0 M ops/s**<br>95.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **3.0x Faster** 🏆 |
-| **Generational Memory Pool**<br>*(Insert / Lookup / Recyle)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **62.6 M ops/s**<br>22.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **2.8x Faster** 🏆 |
-| **ECS Entity Simulation**<br>*(5,000 Active Entities)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **959 FPS (1.04 ms)**<br>160 FPS (6.25 ms) | `████████████████████`<br>`███░░░░░░░░░░░░░░░░░` | **6.0x Faster** 🏆 |
-| **Vehicle Suspension Dynamics**<br>*(Hooke + Pacejka Tire Slip)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **0.26 µs / veh**<br>0.95 µs / veh | `████████████████████`<br>`█████░░░░░░░░░░░░░░░` | **3.6x Faster** 🏆 |
-| **RPFv7 Archive Streaming**<br>*(Local GTA 5 x64e.rpf)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **1,303.9 MB/s**<br>140.0 MB/s | `████████████████████`<br>`██░░░░░░░░░░░░░░░░░░` | **9.3x Faster** 🏆 |
-| **RSC7 3D Model Extraction**<br>*(GTA 5 .ydr Drawables)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **191.9k models/s**<br>55.0k models/s | `████████████████████`<br>`█████░░░░░░░░░░░░░░░` | **3.5x Faster** 🏆 |
-| **3D Framebuffer Rasterizer**<br>*(640x480 Phong Shading)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **213 FPS (4.70 ms)**<br>N/A (D3D11 HW) | `████████████████████`<br>`░░░░░░░░░░░░░░░░░░░░` | **CPU Pipeline** 🏆 |
-| **Active Memory Footprint**<br>*(Base Executable + System)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **4.2 MB**<br>850.0 MB | `█░░░░░░░░░░░░░░░░░░░`<br>`████████████████████` | **99.5% Smaller** 🏆 |
-
-> **Full Detailed Benchmarks**: See [BENCHMARKS.md](BENCHMARKS.md) for complete empirical data tables, cache hit analysis, and architectural comparisons.
 
 ---
 
@@ -162,7 +119,7 @@ All code in this repository was authored from scratch in Rust.
 | `ow-asset` | glTF 2.0 & binary GLB container loader (buffer 0 validated against the BIN chunk actually present, `2209574`), hostile-input-hardened JSON/VFS/model/loader/texture parsing (`eb95f91`), clean-room RPFv7 archive reader with bounded inflate, encrypted-entry rejection and NG-encryption reporting, buffered RPF I/O and reader resync after I/O errors (`ddcf60b`, `8cfc977`, `00d419b`, `eff3218`), RAGE RSC7 resource reader (.ydr/.ydd/.yft/.ytd, BC1/BC2/BC3/BC7) with vehicle/ped assembly and GLB export, PTFX rule decoding, `.ycd` clip-dictionary header parser, RAGE-style virtual filesystem, condvar async asset streamer with concurrent shutdown (`640c795`) |
 | `ow-gameplay` | Character controller, 4-wheel vehicle physics (transmission, slip, gear-aware drive, implicit wheel spin, capped suspension; `211a54a`), `handling.dat` parsing, weapons, AI, behavior trees, cooperative script fibers and the YSC-like script VM (call frames, waits retained across handoff, exact int/float comparisons, budgets, validated snapshots; `9f982ad`), grid A*, Verlet cloth/rope, versioned save slots (`9f3579b`) |
 | `ow-world` | World streaming with predictive velocity caching, camera-first eviction and deterministic load order (`41aefc3`), 24h day/night, dynamic weather, orbit camera rig (a pivot starting inside a collider resolves to its padded exit, `71c2e26`), ambient population & traffic (lanes/car-following, ped avoidance, intersection reservations; `4931779`), hierarchical grid navigation/A* with off-mesh portals, heightfield/water |
-| `ow-net` | Entity snapshot replication and reliable sequenced transport: quantized state, field-level deltas, interest management, bounded packet planning, AIMD congestion control with ACK/SACK retransmission over a lossy link, UDP link binding, session handshake with heartbeat/timeout, replay window, epoch-based key rotation, a multi-client session table, and production ChaCha20-Poly1305 AEAD + X25519 key exchange (RustCrypto) behind the `Aead`/`KeyExchange` traits, with authenticated handshake v2 (transcript binding, identity signatures, CONFIRM, trust policy), persistable shared TOFU pins with an atomic first-use pin decision (`8fd3f5b`, `245d128`) and non-minimal varint rejection (`8285ef5`) |
+| `ow-net` | Entity snapshot replication and reliable sequenced transport: quantized state, field-level deltas, interest management, bounded packet planning, AIMD congestion control with ACK/SACK retransmission over a lossy link, UDP link binding, session handshake with heartbeat/timeout, replay window, epoch-based key rotation, a multi-client session table, and production ChaCha20-Poly1305 AEAD + X25519 key exchange (RustCrypto) behind the `Aead`/`KeyExchange` traits, with authenticated handshake v3 and legacy v2 (transcript binding, identity signatures, CONFIRM, trust policy), persistable shared TOFU pins with an atomic first-use pin decision (`8fd3f5b`, `245d128`) and non-minimal varint rejection (`8285ef5`) |
 | `ow-platform` | Cross-platform windowing, parallel job system (joinable jobs + panic-safe `parallel_for`, `12e291d`, `e710259`), filesystem, atomic settings writes, frame pacing, XInput, timers, dynamic libraries |
 
 The workspace also builds `ferge-prologue` (the playable Ludendorff mission in
@@ -181,10 +138,7 @@ cargo run --bin ferge-prologue  # run the playable Prologue mission (GPU deferre
 cargo run --release --bin benchmark # run full performance benchmark suite
 ```
 
-## Native Runtime Advantages (vs. a browser port)
-
-A browser-hosted engine inherits `requestAnimationFrame`, storage quotas and the
-Gamepad API. A native build does not, and Ferge now uses that freedom:
+## Native runtime
 
 | Subsystem | Implementation | What it gives the game |
 |---|---|---|
@@ -200,14 +154,11 @@ exists in `prologue/src`. Settings are persisted where they change, not on
 exit (`prologue/src/app.rs:410-413`); **F5** writes the active per-mode
 quick-save slot.
 
-See [`docs/GRANDV_GAP_ANALYSIS.md`](docs/GRANDV_GAP_ANALYSIS.md) for the full
-comparison against the browser port (Grand-V) and the remaining gaps.
-
 ## Tests
 
-**1856 passing tests on this developer machine at `556d0ed`** across the workspace's integration suites and crate unit tests. The full suite currently passes; no newer passing count is claimed here.
-
-> **Count note:** 1856 is the count measured at `556d0ed` on the development machine, not a portable constant and not a count at the current HEAD. It includes the local, gitignored `tests/gta_extract.rs` extraction test, so a clean clone runs one fewer test. `tests/rage_real_assets.rs` has 11 tests; the asset-dependent ones return early (skip-pass, logged explicitly) when the local GTA asset tree is absent, and their assertions run only when those assets are present. `tests/prologue_scan.rs` asserts the archive hierarchy when the local GTA install is present and skips explicitly otherwise. For the current suite on your machine, run `cargo test --workspace`.
+**Local Windows run, 2026-12-14** — 2,840 tests passed, 8 ignored by default.
+The three deferred GPU tests also passed when run explicitly. The count
+depends on local tests and assets. It includes the local, gitignored `tests/gta_extract.rs` extraction test, so a clean clone runs one fewer test. `tests/rage_real_assets.rs` has 11 tests; the asset-dependent ones return early (skip-pass, logged explicitly) when the local GTA asset tree is absent, and their assertions run only when those assets are present. `tests/prologue_scan.rs` asserts the archive hierarchy when the local GTA install is present and skips explicitly otherwise. For the current suite on your machine, run `cargo test --workspace`.
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, camera-first budget evictions and deterministic load order (`41aefc3`), astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping (including a pivot that starts inside a collider resolving to its padded exit, `71c2e26`), ambient road network traffic (lane/car-following, ped avoidance, intersection reservations), 4-wheel vehicle suspension, automatic/gear-aware transmission, implicit wheel spin and capped suspension (`211a54a`), handbrake drift slip, script fiber cooperative yielding, script-VM wait retention across handoff, exact int/float comparisons and snapshot validation (`9f982ad`).
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, bounded binary inflate with TOC extent validation and encrypted-entry rejection (`8cfc977`), NG-encryption reporting with scan skip (`00d419b`), RPF reader resync after I/O errors and backslash-edge normalization (`eff3218`), local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction (including a short declared buffer length validated against the BIN chunk present, `2209574`), accessor buffer view offsets, skinned mesh extraction, hostile-input JSON/GLB/VFS/model/loader/texture hardening (`eb95f91`), `.ycd` count-mismatch reporting (`70e8920`), PTFX anchored-scalar demotion (`12a17d9`), GTA assembly recovery/fuzz-robustness pin (`a344530`), and the condvar async streamer under concurrent shutdown with panic-safe workers (`640c795`).
@@ -220,7 +171,7 @@ comparison against the browser port (Grand-V) and the remaining gaps.
 - **Virtual Filesystem** — overlay shadowing, case-insensitive fallback, traversal rejection and merged listings.
 - **Network Replication** — quantized state roundtrip, field-mask deltas, deterministic delta encoding, interest filtering, packet splitting with ordered reconstruction, and corrupt-packet rejection.
 - **Transport** — in-order delivery, cumulative/selective ACK retirement, RTO retransmission recovery, out-of-order buffering, duplicate suppression, receive-window overflow without false acks, and the delta planner driven end-to-end through a lossy loopback.
-- **Sessions & AEAD** — authenticated handshake v2 (transcript binding, identity signatures, CONFIRM, trust policy) over a lossy link, session-id agreement, production ChaCha20-Poly1305/X25519 data roundtrip, replay/tamper/cross-session rejection, heartbeat keep-alive, idle timeout and clean close, plus epoch rotation with replay-window reset and repeated rekeys under loss; AIMD congestion control in the transport tests, persistable shared TOFU pins with reportable HELLO failures (`8fd3f5b`), an atomic first-use pin decision and lossless pin persistence (`245d128`), and non-minimal varint rejection at the reader (`8285ef5`).
+- **Sessions & AEAD** — authenticated handshake v3 and legacy v2 (transcript binding, identity signatures, CONFIRM, trust policy) over a lossy link, session-id agreement, production ChaCha20-Poly1305/X25519 data roundtrip, replay/tamper/cross-session rejection, heartbeat keep-alive, idle timeout and clean close, plus epoch rotation with replay-window reset and repeated rekeys under loss; AIMD congestion control in the transport tests, persistable shared TOFU pins with reportable HELLO failures (`8fd3f5b`), an atomic first-use pin decision and lossless pin persistence (`245d128`), and non-minimal varint rejection at the reader (`8285ef5`).
 - **Input** — edge detection and accumulated mouse delta, cross-device bindings, radial dead zone, focus-loss release, axis cancellation, analog bindings/modifiers and device scoping, key rebinding with conflict handling and INI persistence, opt-in sub-frame tap latching, modifier-chord taps and one-shot tap release (`57828b0`, `5688c3a`, `c8ceefa`, `596775a`, `a2d57a3`, `36f5576`), plus prologue pad-merge/rumble/sensitivity sanitisation (`8b31fe9`).
 - **UI layer** — anchored placement in every corner and centre, column stacking with gaps, centre alignment inside the content box, proportional bar filling with clamping, data-driven menu/HUD rows (selection cursor, formatted values, wanted stars, player/cop counts) built from pause-menu and HUD state, exact HUD star clipping (`8cc115c`), and minimap blips fed from the live mission (cops, cruisers and the objective; `4f9eaed`).
 - **Skeletal Animation** — GLB skeleton/skin/clip recovery, upright skinned poses with moving vertices, smoothstep cross-fade weights, blended poses that stay between two source clips, upper/lower-body mask isolation, an additive aim overlay that scales with weight, humanoid bone matching across Mixamo and GTA names, global-delta retargeting onto a differently oriented rest pose, and a real Mixamo clip retargeted onto the GTA `SKEL_*` rig.
@@ -259,7 +210,7 @@ cargo test --test rage_real_assets
 python tools/blender_mcp/smoke_test.py
 ```
 
-## RAGE-Equivalent Subsystems Implemented
+## Ferge subsystems and their GTA V (RAGE) counterparts
 1. **RPFv7 Package Reader & Progressive Texture Streamer**: Clean-room archive format reader for OPEN (unencrypted) local archives, with bounded inflate/TOC-extent validation, encrypted-entry rejection and NG-encryption reporting (`8cfc977`, `00d419b`), buffered I/O with allocation-free hashed path lookup (`90fcf58`) and reader resync after I/O errors (`eff3218`); the glTF/GLB loader validates buffer 0 against the BIN chunk actually present (`2209574`). Features a progressive mipmap streamer maintaining resident textures across distance LOD pyramids under a byte VRAM budget with strict LRU budget eviction, fed by a condvar async streamer with concurrent shutdown and panic-safe workers (`640c795`). (Throughput figures formerly listed here — 240.5 MB/s, 83,428 FPS headroom — are historical 2026-12-07-run values from BENCHMARKS.md, not current measurements.)
 2. **Spatial World Streaming**: Chunks partition the world on a spatial grid with multi-tier LOD (High, Medium, Low/SLOD, Impostor). Predictive streaming anticipates camera movement based on vehicle speed, loading upcoming chunks along the velocity vector while strictly enforcing memory quotas via camera-first LRU eviction and deterministic load order (`41aefc3`).
 3. **4-Wheel Raycast Vehicle Dynamics**: Implements independent 4-wheel raycast suspension (Hooke's law with compression/rebound damping), speed-sensitive steering angle attenuation, longitudinal drivetrain traction (FWD/RWD/AWD with customizable drive bias), automatic multi-gear transmission with realistic engine RPM curves, and Pacejka-approximated lateral cornering grip with handbrake drift slip initiation. A GTA `handling.dat` parser (`handling_data.rs`) maps mass, brake force, steering lock, traction and drive bias onto the handling configuration while exposing every raw column; the drive model adds implicit wheel spin, capped suspension and gear-aware drive (`211a54a`).
@@ -274,7 +225,7 @@ python tools/blender_mcp/smoke_test.py
 12. **Parallel Job System**: Persistent worker pool with joinable job handles and a blocking, panic-safe `parallel_for` that lets the calling thread participate, with nested-call detection that runs inner loops inline instead of deadlocking a saturated pool (`ee7b138`, `12e291d`, `e710259`).
 13. **Entity Snapshot Replication**: Quantized entity state (position, velocity, heading, health, flags, kind, model), field-mask deltas against an acknowledged baseline, deterministic binary packets, interest-radius filtering with nearest-first caps, baseline history, and bounded packet planning that reconstructs the target world in order.
 14. **Reliable Datagram Transport**: Sequenced packets with cumulative + selective ACKs, adaptive RTO from RTT samples (Karn's rule), retransmission, duplicate suppression, receive windowing, AIMD congestion control with SACK fast retransmit and pacing (`d459d81`), fail-closed sequence/crypto errors (`b886f03`), a sequence latch that engages only when a payload actually needs a sequence (`3d6a0a0`) and non-minimal varint rejection (`8285ef5`), a thin non-blocking UDP endpoint, and a deterministic lossy-link simulator with loopback tests that drive the delta planner end to end.
-15. **Session Management & Production AEAD**: A handshake that agrees a session id and key, heartbeat/timeout handling, per-direction sequence numbers with a 64-bit sliding replay window, epoch-based key rotation announced inside the sealed channel, and authenticated frame protection behind `Aead`/`KeyExchange` traits with **production** implementations shipping in-tree — ChaCha20-Poly1305 AEAD and X25519 key exchange from the RustCrypto crates (`crates/net/src/rustcrypto.rs`, `SecureSession`/`SecureSessionTable` in `crates/net/src/secure.rs:31-34`), plus authenticated handshake v2 with transcript binding and identity signatures, half-open zombie-session rejection (`52873b8`), persistable shared TOFU pins with reportable HELLO failures (`8fd3f5b`) and an atomic first-use pin decision with lossless pin persistence (`245d128`). No cipher is hand-rolled; the insecure test AEAD remains only to exercise the state machine.
+15. **Session Management & Production AEAD**: A handshake that agrees a session id and key, heartbeat/timeout handling, per-direction sequence numbers with a 64-bit sliding replay window, epoch-based key rotation announced inside the sealed channel, and authenticated frame protection behind `Aead`/`KeyExchange` traits with **production** implementations shipping in-tree — ChaCha20-Poly1305 AEAD and X25519 key exchange from the RustCrypto crates (`crates/net/src/rustcrypto.rs`, `SecureSession`/`SecureSessionTable` in `crates/net/src/secure.rs:31-34`), plus authenticated handshake v3 and legacy v2 with transcript binding and identity signatures, half-open zombie-session rejection (`52873b8`), persistable shared TOFU pins with reportable HELLO failures (`8fd3f5b`) and an atomic first-use pin decision with lossless pin persistence (`245d128`). No cipher is hand-rolled; the insecure test AEAD remains only to exercise the state machine.
 16. **Deferred Rendering Pipeline**: Shadow maps with PCF for directional (cascaded, with orthographic cascade fitting `a797657` and cascades wired into the GPU deferred path `556d0ed`), spot and point lights in both paths — point lights cast cube-map shadows for the first casting point light (`u_point_shadow_cube`, `crates/render/src/gpu_deferred.rs:356`), G-buffer (albedo/roughness, normal/metallic, world position, depth, plus per-material detail/wrinkle maps on the GPU path), deferred Cook-Torrance GGX lighting with SSAO and TAA, directional, point and spot lights plus fog, and a post stack (bloom mip chain, tone mapping, simplified FXAA, vignette, film grain, chromatic aberration) writing an inspectable LDR target, plus an OpenGL GPU backend whose lighting matched the software reference with MAE 0.0065 in the historical 2026-12-07 run recorded in BENCHMARKS.md; the 0.02 tolerance is asserted by the benchmark binary (`cargo run --release --bin benchmark gpu`), not by `cargo test`, and an explicit `benchmark gpu` run **panics** without a GL context (`src/bin/benchmark.rs:755-757`; only the default suite skips); the software rasterizer and G-buffer apply the GL top-left fill rule on shared edges (`8dd98aa`, `45e3984`), the post stack uses exact non-pow2 texel mapping with GPU-mirrored bloom and alpha-preserving output (`96558ca`), and the GPU path draws from client arrays through the currently bound VAO without binding one of its own, snapshotting and restoring the caller's VAO state (`dd211c2`, `32ecdb2`), with the software rasterizer kept as the reference implementation.
 17. **GTA Character Skeleton Recovery**: Locates the `gr::Skeleton` bone array in a `.yft` resource image by pointer scanning and decodes the real 353-bone hierarchy and bind pose (packed parent index, local quaternions), feeding the humanoid retargeting path.
 18. **GTA Ped Mesh & Retargeted Render Path**: Extracts skinned geometries from `.ydd` drawable dictionaries across the full ped component set (head, upper, lower, hands, feet, teeth, hair, accessories), binds their original blend weights and per-vertex material colours to the recovered GTA skeleton, converts GTA's Z-up space to the engine's Y-up world, grounds the retargeted pose, and skins the real GTA mesh with Mixamo clips retargeted onto it.

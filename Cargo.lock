@@ -408,6 +408,7 @@ dependencies = [
  "ow-math",
  "ow-physics",
  "parking_lot",
+ "sha2",
 ]
 
 [[package]]

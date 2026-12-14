@@ -1,9 +1,7 @@
 //! Persistent native engine settings.
 //!
-//! Grand-V keeps its graphics, audio and controller options in browser storage
-//! scoped to the launcher origin. A native build has a real, per-user config
-//! file, so the options survive reinstalls, work offline, and can be edited or
-//! version-controlled by the player. The format is a deliberately small INI
+//! Graphics, audio and controller options live in a per-user file that can
+//! be edited offline. The format is a deliberately small INI
 //! subset: unknown keys are ignored, out-of-range values are clamped, and the
 //! file is written atomically so a crash mid-save cannot corrupt it.
 

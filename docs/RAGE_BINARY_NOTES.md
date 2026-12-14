@@ -21,6 +21,46 @@ binary are copied into the engine.
 The SHA-256 is the identity anchor: every later observation is only valid for
 this exact image.
 
+## Runtime observations
+
+On 2026-12-14 the image backing the running GTA V process matched the
+SHA-256 above. Windows reported file version `1.0.3411.0`. The
+[REA](https://github.com/morluto/rea) 6.4.0 PE resource parser examined
+55 directory entries and reported 26 resources, with complete coverage of
+that directory. Evidence ID
+`ev_6caaf8bdd0b880718b84c9d561c188c77ac7ef38efe24e95c4a3e3fd13e5e3bb`.
+These counts describe the PE resource directory. They say nothing about the
+number of loaded world assets or the internal renderer.
+
+To repeat the observation, run
+[`tools/measure_engine_processes.ps1`](../tools/measure_engine_processes.ps1)
+from PowerShell 7 with the REA CLI installed. By default it samples an
+existing GTA V process. Add `-IncludeFerge` when one Ferge Prologue
+process is also running. It emits JSON without capturing the screen,
+starting either application or sending input. Divide byte counts by
+1,048,576 for MiB and subtract the first CPU reading from the last for
+the CPU time in milliseconds.
+
+Windows supplied 11 samples per process, roughly one second apart, on the
+same machine. Ranges are sample minima and maxima. CPU time is the change
+in cumulative user and kernel time across all threads.
+
+| Process and workload | Interval | Working set (MiB) | Private bytes (MiB) | CPU seconds | Threads |
+|---|---:|---:|---:|---:|---:|
+| Ferge Prologue, debug build, procedural level, scripted smoke test, audio off | 10.127 s | 594.7–598.7 | 794.1–798.1 | 12.625 | 13 |
+| GTA V, running in the background | 10.116 s | 2358.3 | 8325.3 | 1.8125 | 95 |
+
+These samples predate the Blender exporter fix. The Prologue log recorded a
+procedural fallback with 18,202 triangles. After repairing the GLB headers,
+the separate render test loaded eight Blender batches with 19,106 triangles.
+Do not attribute the sampled memory to that later run.
+
+GTA V's scene, graphics settings and frame cadence were uncontrolled. An
+earlier background-only window even recorded a different working set of
+2063.1 MiB. The two workloads cannot establish relative performance, frame
+rate, engine overhead, or equivalent functionality. The table includes
+whole processes, including runtime and driver allocations.
+
 ## 2. Observed Image Layout
 
 Thirteen segments were reported by the loader.

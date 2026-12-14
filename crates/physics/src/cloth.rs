@@ -98,6 +98,7 @@ pub struct Cloth {
     particles: Vec<ClothParticle>,
     constraints: Vec<DistanceConstraint>,
     colliders: Vec<AABB>,
+    expanded_colliders: Vec<(Vec3, Vec3)>,
     width: usize,
     height: usize,
 }
@@ -174,6 +175,7 @@ impl Cloth {
             particles,
             constraints,
             colliders: Vec::new(),
+            expanded_colliders: Vec::new(),
             width,
             height,
         }
@@ -326,7 +328,9 @@ impl Cloth {
         // here; they were skipped per particle before and never moved
         // anything. Surviving colliders keep their original order, so the
         // correction sequence is exactly the same as the unoptimized loop.
-        let mut expanded: Vec<(Vec3, Vec3)> = Vec::with_capacity(self.colliders.len());
+        let expanded = &mut self.expanded_colliders;
+        expanded.clear();
+        expanded.reserve(self.colliders.len());
         let mut union_min = Vec3::splat(f32::INFINITY);
         let mut union_max = Vec3::splat(f32::NEG_INFINITY);
         for collider in &self.colliders {
@@ -370,7 +374,7 @@ impl Cloth {
             {
                 continue;
             }
-            for &(min, max) in &expanded {
+            for &(min, max) in expanded.iter() {
                 let inside = p.position.x >= min.x
                     && p.position.x <= max.x
                     && p.position.y >= min.y
@@ -909,6 +913,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn broadphase_reuses_storage_without_retaining_stale_bounds() {
+        let mut c = cloth();
+        for i in 0..8 {
+            c.add_collider(AABB::new(Vec3::splat(50.0 + i as f32), Vec3::splat(60.0)));
+        }
+        c.collide();
+        let storage = c.expanded_colliders.as_ptr();
+        assert_eq!(c.expanded_colliders.len(), 8);
+        c.clear_colliders();
+        c.add_collider(AABB::new(Vec3::splat(f32::NAN), Vec3::ONE));
+        c.collide();
+        assert!(c.expanded_colliders.is_empty());
+        c.add_collider(AABB::new(Vec3::splat(80.0), Vec3::splat(81.0)));
+        c.collide();
+        assert_eq!(c.expanded_colliders.len(), 1);
+        assert_eq!(c.expanded_colliders.as_ptr(), storage);
     }
 
     #[test]

@@ -1079,8 +1079,10 @@ def export_gta_glb(
     json_bytes += b" " * ((4 - len(json_bytes) % 4) % 4)
     bin_bytes = bytes(binary) + b"\x00" * ((4 - len(binary) % 4) % 4)
 
+    # Both padded chunks have their own eight-byte length/type header.
+    total = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
     with open(path, "wb") as handle:
-        handle.write(struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(json_bytes) + len(bin_bytes)))
+        handle.write(struct.pack("<III", 0x46546C67, 2, total))
         handle.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
         handle.write(json_bytes)
         handle.write(struct.pack("<II", len(bin_bytes), 0x004E4942))

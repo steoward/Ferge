@@ -10,3 +10,4 @@ ow-ecs = { path = "../ecs" }
 ow-input = { path = "../input" }
 ow-physics = { path = "../physics" }
 parking_lot = "0.12"
+sha2 = "0.10"

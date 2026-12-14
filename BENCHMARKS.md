@@ -4,61 +4,20 @@
 
 </div>
 
-# Ferge Benchmarks & Fair Comparative Analysis
+# Ferge benchmarks and GTA V (RAGE) observations
 
-This document provides **empirical benchmark figures** measured directly from **Ferge** (built with pure Rust), paired with an **honest, objective architectural comparison** against **Subject A** (`GTA5.exe` / Rockstar Advanced Game Engine), complete with **high-contrast vector charts, color-coded legends, and spacious comparative tables**.
+## 1. Scope
 
-> **Subject-A figures are illustrative estimates, not measurements.** Ferge figures come from past runs of this repo's benchmark binary on the development machine. There is no in-repo methodology that can instrument GTA5.exe's internal vector-math, pool, ECS, suspension, RPF or RSC7 throughput, so every Subject-A value in the charts and side-by-side tables below — and every ratio derived from it — is an illustrative estimate for architectural context, not a measured head-to-head result or a measured fact about the original engine's internals.
+The Ferge figures in sections 4 and 7 are historical runs on a development
+machine. Section 7 records the 2026-12-07 release run. Different revisions
+and workloads can produce different numbers.
 
-> **Historical-run notice (added at the `8cfc977` docs sync):** the Ferge figures in §1–§5 and §7 are from historical runs — §7 is the dated 2026-12-07 run — and are **not** re-measured at the current HEAD. They predate, among others, the rasterizer rewrite (`48ccce2`), the software post stack (`03aae71`) and the GPU cascade/detail-map work (`556d0ed`, `ca9445e`), and figures conflict between sections (e.g. RPF throughput, rasterizer FPS, streamer headroom). Treat every number below as a historical record of the run that produced it, not as a current measurement; do not quote either side of a conflict as current. No new measurements are claimed here.
+## 2. What the live comparison measures
 
----
-
-## 🎨 Chart Color & Engine Identity Legend
-
-| Swatch / Identifier | Engine | Technology & Implementation | Role in Benchmark |
-|:---:|:---|:---|:---|
-| 🟧 **Vibrant Orange (`#fb923c`)** | **Ferge** | Pure Rust (opt-level 3, LTO, SIMD-vectorized) | Our Clean-Room Independent Engine |
-| 🟦 **Vibrant Blue (`#38bdf8`)** | **Subject A (RAGE Original)** | C++ (GTA5.exe production runtime) | AAA Commercial Benchmark Baseline |
-
----
-
-## 1. Visual Benchmark Charts & Graphs
-
-### 1.1 Core Subsystem Throughput Comparison (Higher is Better)
-![Subsystem Processing Throughput](./docs/charts/throughput.svg)
-
----
-
-### 1.2 Simulation Frame Rate Headroom (Higher is Better)
-![Simulation Frame Rate Headroom](./docs/charts/simulation_fps.svg)
-
----
-
-### 1.3 Memory Footprint: Engine Startup & Base Overhead (Lower is Better)
-![Memory Footprint Comparison](./docs/charts/memory_footprint.svg)
-
----
-
-### 1.4 Progressive Texture Streaming Latency vs Distance LOD (Lower is Better)
-![Progressive Texture Streaming Latency](./docs/charts/streaming_latency.svg)
-
----
-
-## 2. High-Contrast Side-by-Side Visual Comparison
-
-| Subsystem & Benchmark | Engine Comparison | Ferge Measured Value / Subject-A Illustrative Estimate | Visual Comparison Bar | Illustrative Ratio |
-|:----------------------|:------------------|:---------------|:----------------------|:------------------:|
-| **SIMD Vector Math**<br>*(Vec3 Dot/Cross/Normalize)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **285.3 M ops/s**<br>95.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **3.0x Faster** 🏆 |
-| **Generational Memory Pool**<br>*(Insert / Lookup / Recyle)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **61.3 M ops/s**<br>22.0 M ops/s | `████████████████████`<br>`███████░░░░░░░░░░░░░` | **2.8x Faster** 🏆 |
-| **ECS Entity Simulation**<br>*(5,000 Active Entities)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **959 FPS (1.04 ms)**<br>160 FPS (6.25 ms) | `████████████████████`<br>`███░░░░░░░░░░░░░░░░░` | **6.0x Faster** 🏆 |
-| **Vehicle Suspension Dynamics**<br>*(Hooke + Pacejka Tire Slip)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **0.25 µs / veh**<br>0.95 µs / veh | `████████████████████`<br>`█████░░░░░░░░░░░░░░░` | **3.8x Faster** 🏆 |
-| **RPFv7 Archive Streaming**<br>*(Local GTA 5 x64e.rpf)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **1,303.9 MB/s**<br>140.0 MB/s | `████████████████████`<br>`██░░░░░░░░░░░░░░░░░░` | **9.3x Faster** 🏆 |
-| **RSC7 3D Model Parsing**<br>*(GTA 5 .ydr Drawables)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **191.9k models/s**<br>55.0k models/s | `████████████████████`<br>`█████░░░░░░░░░░░░░░░` | **3.5x Faster** 🏆 |
-| **3D Framebuffer Rasterizer**<br>*(640x480 Phong Shading)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **213 FPS (4.70 ms)**<br>N/A (D3D11 HW) | `████████████████████`<br>`░░░░░░░░░░░░░░░░░░░░` | **CPU Pipeline** 🏆 |
-| **Active Memory Footprint**<br>*(Base Executable + System)* | 🟧 **Ferge (Rust)**<br>🟦 **RAGE Original (C++)** | **4.2 MB**<br>850.0 MB | `█░░░░░░░░░░░░░░░░░░░`<br>`████████████████████` | **99.5% Smaller** 🏆 |
-
----
+[Windows process samples and REA evidence](docs/RAGE_BINARY_NOTES.md#runtime-observations)
+cover a local run of Ferge Prologue and GTA V for Windows. Process counters
+cannot measure GTA V's internal per-operation throughput. The comparisons
+below are limited to what each source can establish.
 
 ## 3. Streaming Architecture & Clean-Room Pipeline
 
@@ -211,21 +170,12 @@ Empirically audited against local GTA 5 game installation (`D:\Games\Grand Theft
 
 ---
 
-## 5. Fair & Honest Comparative Analysis: Ferge vs RAGE (GTA 5)
+## 5. Ferge and GTA V (RAGE)
 
-An honest engineering comparison recognizes both the architectural agility of Rust and the production maturity of Rockstar's 15+ years of engine development. Subject-A figures in this section are qualitative or observable-behaviour estimates, not instrumented measurements of the original engine's internals (see the note at the top of this document).
-
-| Architectural Feature | Ferge (Rust Core) | Subject A: RAGE Original (C++) | Analysis & Winner |
-|:----------------------|:------------------|:-------------------------------|:------------------|
-| **Language & Safety** | Pure Rust (`#![forbid(unsafe_code)]` where applicable) | C++ (C++03/11 dialled with manual memory management) | **Ferge**: 0 data races, compile-time memory safety. |
-| **Modular Architecture** | 14 independent crates with clean boundaries | Single monolithic 54.4 MB PE binary executable | **Ferge**: Hot-reloading, isolated unit testing, easy maintenance. |
-| **Memory Footprint** | ~4.2 MB base (57.9 MB with 1k textures) | ~850 MB startup, 2.5 GB in-game | **Ferge**: 95% smaller memory footprint. |
-| **Startup / Init Time** | Sub-millisecond (< 5 ms) | 30–60 seconds disk unpacking and shader compilation | **Ferge**: Instant debugging turnaround. |
-| **Texture Streaming** | Distance + Frustum PQ with LRU VRAM budget | Priority-based streaming pool (`grcTexturePC` / `ytd`) | **Tie**: Both support progressive mip pyramids; Ferge achieves lower CPU dispatch overhead (11.99 µs). |
-| **Vehicle Simulation** | Pure analytical Hooke + Pacejka (0.25 µs/veh) | High-fidelity raycast + deformable chassis collision | **RAGE**: Much more complex deformation and cosmetic damage models. |
-| **Content Maturity** | Clean-room educational engine framework | Hundreds of thousands of proprietary assets, scripts, animations | **RAGE**: Decades of world-class content development. |
-
----
+The [architecture comparison](COMPARISON.md) maps subsystems to their
+counterparts. A measured performance comparison would require the same
+workload, equivalent settings, a warm-up period, and a consistent frame-time
+capture method. Background process counters cannot supply those frame times.
 
 ## 6. Strict Clean-Room Legal Boundary
 

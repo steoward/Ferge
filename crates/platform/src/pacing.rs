@@ -1,15 +1,12 @@
 //! Native frame pacing and fixed-timestep simulation clock.
 //!
-//! A browser port is bound to `requestAnimationFrame` and its compositor: the
-//! simulation inherits whatever cadence the browser decides to hand out, and a
-//! "frame cap" is only a soft request. A native Win32 loop owns the scheduler,
-//! so Ferge decouples the simulation rate from the presentation rate here:
+//! The Win32 loop decouples the simulation rate from the presentation rate.
 //!
 //! * the simulation always advances in whole `1 / simulation_hz` steps, which
 //!   keeps vehicle handling, drivetrain shifts and script timing deterministic
 //!   at 60 Hz, 120 Hz, 144 Hz or uncapped,
 //! * presentation is limited by a real sleep + spin deadline on the multimedia
-//!   timer, not by a browser callback,
+//!   timer,
 //! * the leftover fraction of a step is exposed as `alpha` so a renderer can
 //!   interpolate instead of juddering,
 //! * frame statistics include the 1% low, which is what actually makes a game

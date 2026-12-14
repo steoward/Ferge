@@ -1,6 +1,5 @@
 //! Native runtime tests: frame pacing, settings persistence, save slots and
-//! XInput mapping. These cover the code paths a browser-hosted build cannot
-//! provide, so they run headless without a window, GPU or gamepad.
+//! XInput mapping. The tests run headless without a window, GPU or gamepad.
 
 use std::path::PathBuf;
 

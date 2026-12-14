@@ -96,13 +96,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 } else if let Some(v) = other.strip_prefix("--height=") {
                     opts.height = parse_dimension("--height", v)?;
                 } else if let Some(v) = other.strip_prefix("--assets=") {
-                    opts.assets = Some(PathBuf::from(v));
+                    opts.assets = Some(inline_path("--assets", v)?);
                 } else if let Some(v) = other.strip_prefix("--screenshot=") {
-                    opts.screenshot = Some(PathBuf::from(v));
+                    opts.screenshot = Some(inline_path("--screenshot", v)?);
                 } else if let Some(v) = other.strip_prefix("--shot-every=") {
                     opts.shot_every = Some(v.parse().map_err(|_| format!("bad --shot-every={v}"))?);
                 } else if let Some(v) = other.strip_prefix("--shot-prefix=") {
-                    opts.shot_prefix = Some(PathBuf::from(v));
+                    opts.shot_prefix = Some(inline_path("--shot-prefix", v)?);
                 } else {
                     return Err(format!("unknown argument `{other}`"));
                 }
@@ -111,6 +111,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
     }
 
     Ok(Some(opts))
+}
+
+/// The inline form also accepts literal paths beginning with a dash.
+#[cfg(windows)]
+fn inline_path(flag: &str, value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err(format!("{flag} needs a non-empty path"));
+    }
+    Ok(PathBuf::from(value))
 }
 
 /// Takes the value that follows `flag`.
@@ -123,7 +132,8 @@ fn next_value(
     flag: &str,
 ) -> Result<String, String> {
     match it.next() {
-        Some(v) if !v.starts_with("--") => Ok(v),
+        Some(v) if v.is_empty() => Err(format!("{flag} needs a non-empty value")),
+        Some(v) if !v.starts_with('-') => Ok(v),
         Some(v) => Err(format!("{flag} needs a value (got the flag `{v}`)")),
         None => Err(format!("{flag} needs a value")),
     }
@@ -178,6 +188,7 @@ OPTIONS:
     -h, --help           Show this help
 
 EXAMPLES:
+    ferge-prologue --assets=-literal-path
     ferge-prologue --frames 120
     ferge-prologue --smoke --frames 3600 --screenshot prologue\\smoke.bmp
     ferge-prologue --assets prologue\\assets --width 1600 --height 900"
@@ -293,6 +304,17 @@ mod tests {
             parsed(&["--shot-prefix=out/frame"]).shot_prefix,
             Some(PathBuf::from("out/frame"))
         );
+    }
+
+    #[test]
+    fn paths_require_values_and_allow_inline_dash_prefixes() {
+        for flag in ["--assets", "--screenshot", "--shot-prefix"] {
+            assert!(parse(&[&format!("{flag}=")]).is_err());
+            assert!(parse(&[flag, ""]).is_err());
+            assert!(parse(&[flag, "-h"]).is_err());
+            assert!(parse(&[flag, "-other"]).is_err());
+        }
+        assert_eq!(parsed(&["--assets=-h"]).assets, Some(PathBuf::from("-h")));
     }
 
     #[test]

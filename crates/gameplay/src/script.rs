@@ -650,27 +650,33 @@ impl ScriptProgram {
     /// Serializes the program back into the documented container format.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&SCRIPT_MAGIC);
-        out.extend_from_slice(&SCRIPT_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.globals.to_le_bytes());
-        out.extend_from_slice(&self.locals.to_le_bytes());
-
-        out.extend_from_slice(&(self.strings.len() as u32).to_le_bytes());
-        for string in &self.strings {
-            out.extend_from_slice(&(string.len() as u32).to_le_bytes());
-            out.extend_from_slice(string.as_bytes());
-        }
-
-        out.extend_from_slice(&(self.natives.len() as u32).to_le_bytes());
-        for native in &self.natives {
-            out.extend_from_slice(&(native.name.len() as u32).to_le_bytes());
-            out.extend_from_slice(native.name.as_bytes());
-            out.push(native.arity);
-        }
-
-        out.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.code);
+        self.encode_into(|bytes| out.extend_from_slice(bytes));
         out
+    }
+
+    // Serialize and hash the same byte stream, including version, constants
+    // and native declarations. Snapshotting never needs a second code buffer.
+    fn encode_into(&self, mut write: impl FnMut(&[u8])) {
+        write(&SCRIPT_MAGIC);
+        write(&SCRIPT_VERSION.to_le_bytes());
+        write(&self.globals.to_le_bytes());
+        write(&self.locals.to_le_bytes());
+
+        write(&(self.strings.len() as u32).to_le_bytes());
+        for string in &self.strings {
+            write(&(string.len() as u32).to_le_bytes());
+            write(string.as_bytes());
+        }
+
+        write(&(self.natives.len() as u32).to_le_bytes());
+        for native in &self.natives {
+            write(&(native.name.len() as u32).to_le_bytes());
+            write(native.name.as_bytes());
+            write(&[native.arity]);
+        }
+
+        write(&(self.code.len() as u32).to_le_bytes());
+        write(&self.code);
     }
 
     /// Parses a container produced by [`ScriptProgram::to_bytes`].
@@ -1263,9 +1269,10 @@ pub enum ScriptWaitSnapshot {
 /// any pending wait. The program and native registry are not included: restore
 /// the snapshot into a VM built from the same program.
 ///
-/// The snapshot carries no program fingerprint (VM2-12): shape checks reject
-/// differently-shaped programs, but a same-shaped impostor is accepted, so save
-/// systems must key snapshots to the program identity and version themselves.
+/// Restore checks the SHA-256 of the serialized program, including its
+/// version, string table and native declarations. Hosts must still provide
+/// compatible native implementations. This identity check does not
+/// authenticate save data.
 ///
 /// A snapshot is a checkpoint, not a transaction log: external effects of
 /// natives and [`ScriptContext`] mutations (globals, events) are not captured.
@@ -1277,6 +1284,8 @@ pub enum ScriptWaitSnapshot {
 /// though restoring it reproduces the same bits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptVmSnapshot {
+    /// SHA-256 of [`ScriptProgram::to_bytes`] for the originating VM.
+    pub program_fingerprint: [u8; 32],
     pub pc: usize,
     pub stack: Vec<ScriptValue>,
     pub locals: Vec<ScriptValue>,
@@ -1353,6 +1362,7 @@ pub enum VmStatus {
 #[derive(Debug)]
 pub struct ScriptVm {
     program: ScriptProgram,
+    program_fingerprint: std::sync::OnceLock<[u8; 32]>,
     registry: NativeRegistry,
     pc: usize,
     stack: Vec<ScriptValue>,
@@ -1383,6 +1393,7 @@ impl ScriptVm {
         let globals = vec![ScriptValue::Int(0); program.globals as usize];
         Self {
             program,
+            program_fingerprint: std::sync::OnceLock::new(),
             registry,
             pc: 0,
             stack: Vec::new(),
@@ -2003,6 +2014,17 @@ impl ScriptVm {
         }
     }
 
+    fn program_fingerprint(&self) -> [u8; 32] {
+        // A VM's program is immutable. Pay the hashing cost once and only
+        // when the host actually requests a checkpoint or restore.
+        *self.program_fingerprint.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            self.program.encode_into(|bytes| digest.update(bytes));
+            digest.finalize().into()
+        })
+    }
+
     /// Captures the resumable state of this thread as plain data.
     ///
     /// The reported wait is the VM's retained wait record, kept up to date by
@@ -2010,6 +2032,7 @@ impl ScriptVm {
     /// handed to the fiber (VM2-01).
     pub fn snapshot(&self) -> ScriptVmSnapshot {
         ScriptVmSnapshot {
+            program_fingerprint: self.program_fingerprint(),
             pc: self.pc,
             stack: self.stack.clone(),
             locals: self.locals.clone(),
@@ -2056,6 +2079,9 @@ impl ScriptVm {
 
     /// Checks that a snapshot can be applied to this VM without corrupting it.
     fn validate_snapshot(&self, snapshot: &ScriptVmSnapshot) -> Result<(), ScriptError> {
+        if snapshot.program_fingerprint != self.program_fingerprint() {
+            return Err(ScriptError::InvalidSnapshot("program fingerprint mismatch".into()));
+        }
         let code_len = self.program.code.len();
         if snapshot.pc > code_len {
             return Err(ScriptError::InvalidSnapshot(format!(
@@ -2950,6 +2976,46 @@ mod tests {
         );
         assert_eq!(vm.instructions_executed(), 6);
         assert_eq!(vm.last_error(), None);
+    }
+
+    #[test]
+    fn snapshot_binds_code_constants_and_native_declarations_before_restore() {
+        use sha2::{Digest, Sha256};
+
+        let mut builder = ScriptProgramBuilder::new().globals(1);
+        builder.string("alpha");
+        builder.native("tick", 0);
+        builder.emit(Instruction::PushInt(7)).emit(Instruction::Return);
+        let program = builder.build();
+        let bytes = program.to_bytes();
+        let vm = ScriptVm::new(program.clone(), NativeRegistry::new());
+        let mut saved = vm.snapshot();
+        saved.globals[0] = ScriptValue::Int(42);
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(saved.program_fingerprint, expected);
+        let restored = ScriptVm::from_snapshot(
+            ScriptProgram::from_bytes(&bytes).unwrap(),
+            NativeRegistry::new(),
+            &saved,
+        ).unwrap();
+        assert_eq!(restored.snapshot(), saved);
+
+        let mut changed_code = program.clone();
+        changed_code.code[1] ^= 1;
+        let mut changed_string = program.clone();
+        changed_string.strings[0] = "bravo".into();
+        let mut changed_native = program;
+        changed_native.natives[0].arity = 1;
+        for other in [changed_code, changed_string, changed_native] {
+            assert_eq!(other.to_bytes().len(), bytes.len());
+            let mut target = ScriptVm::new(other, NativeRegistry::new());
+            let before = target.snapshot();
+            assert!(matches!(
+                target.restore_snapshot(&saved),
+                Err(ScriptError::InvalidSnapshot(reason)) if reason.contains("fingerprint")
+            ));
+            assert_eq!(target.snapshot(), before);
+        }
     }
 
     #[test]

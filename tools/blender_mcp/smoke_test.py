@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -24,6 +25,19 @@ HERE = Path(__file__).resolve().parent
 ADDON = HERE / "blender_addon" / "ferge_gta_pipeline.py"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("FERGE_TEST_PORT", "9877"))
+
+
+def validate_glb(path: Path) -> int:
+    data = path.read_bytes()
+    magic, version, size = struct.unpack_from("<4sII", data)
+    assert (magic, version, size) == (b"glTF", 2, len(data)), "invalid GLB header"
+    offset = 12
+    for expected in (b"JSON", b"BIN\x00"):
+        length, kind = struct.unpack_from("<I4s", data, offset)
+        assert kind == expected and length % 4 == 0, "invalid GLB chunk"
+        offset += 8 + length
+    assert offset == size, "GLB chunks must fill the declared file"
+    return size
 
 
 def find_blender() -> str:
@@ -158,7 +172,7 @@ def main() -> int:
 
         glb = send("export.glb", objects=["FACIAL_Skel"], path=str(output / "face.glb"))
         assert glb["ok"], glb
-        size = Path(glb["path"]).stat().st_size
+        size = validate_glb(Path(glb["path"]))
         assert size > 512, f"glb too small: {size}"
         print(f"ok  export.glb: {size} bytes")
 

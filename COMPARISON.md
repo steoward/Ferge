@@ -4,9 +4,15 @@
 
 </div>
 
-# Architecture & Feature Comparison: Ferge vs Subject A (RAGE)
+# Ferge vs GTA V (RAGE)
 
-**Subject A** — `GTA5.exe` (GTA V / Enhanced, legally owned build)
+[Runtime observations and REA evidence](docs/RAGE_BINARY_NOTES.md#runtime-observations) · [Open implementation gaps](docs/ROADMAP.md)
+
+The tables compare responsibilities. GTA V subsystem descriptions are
+architectural interpretations unless backed by a specific measurement.
+Matching a subsystem name or a file format does not demonstrate parity.
+
+**Subject A** — `GTA5.exe` (GTA V for Windows, version `1.0.3411.0`)
 **Subject B** — Ferge (clean-room Rust reimplementation in this repo)
 
 This document compares the two on **architecture**, **subsystem decomposition**
@@ -19,9 +25,10 @@ Subject B; publicly derivable format facts and identifiers are documented
 
 ## 1. Measured Physical Facts
 
-All Subject A figures were extracted from the shipped binary via headless
-Ghidra 12.1.4 and REA binary analysis tools (loader-level facts: sections, import table, function bodies, PE resource hashes).
-All Subject B figures were measured from the Rust source code.
+The [binary inventory](docs/RAGE_BINARY_NOTES.md) records the REA and
+Ghidra 12.1.4 results. Function counts are analysis candidates. The Rust
+column describes the source tree. Direct performance ratios would require
+a matched workload and equivalent measurements.
 
 | Measured Characteristic | Subject A (GTA5.exe / RAGE) | Subject B: Ferge Engine (Rust) |
 |:------------------------|:----------------------------|:-------------------------------|
@@ -38,7 +45,7 @@ All Subject B figures were measured from the Rust source code.
 
 ## 2. Layered Architecture Comparison
 
-Both engines decompose into equivalent logical layers, but diverge fundamentally in structural modularity:
+The following map groups related responsibilities from each engine.
 
 | Architectural Layer | Subject A (RAGE) | Subject B: Ferge Engine (Rust) |
 |:--------------------|:-----------------|:-------------------------------|

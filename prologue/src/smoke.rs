@@ -59,13 +59,15 @@ impl SmokeReport {
         }
         // Statistics feed `summary()` and CI logs; NaN/inf there would hide a
         // broken run behind a PASS, so they are a validation failure.
-        for (name, value) in [
-            ("wall_seconds", self.wall_seconds),
-            ("elapsed", f64::from(self.elapsed)),
-            ("accuracy", f64::from(self.accuracy)),
+        for (name, value, upper) in [
+            ("wall_seconds", self.wall_seconds, f64::MAX),
+            ("elapsed", f64::from(self.elapsed), f64::MAX),
+            ("accuracy", f64::from(self.accuracy), 1.0),
         ] {
             if !value.is_finite() {
                 errs.push(format!("non-finite statistic {name}={value}"));
+            } else if !(0.0..=upper).contains(&value) {
+                errs.push(format!("out-of-range statistic {name}={value}"));
             }
         }
         if self.final_stage != Some(Stage::Passed) {
@@ -686,6 +688,23 @@ mod tests {
         assert_rejected("wall_seconds", |r| r.wall_seconds = f64::NAN);
         assert_rejected("elapsed", |r| r.elapsed = f32::INFINITY);
         assert_rejected("accuracy", |r| r.accuracy = f32::NAN);
+    }
+
+    #[test]
+    fn statistics_respect_duration_and_accuracy_bounds() {
+        let mut report = complete_report();
+        report.wall_seconds = -0.1;
+        report.elapsed = -1.0;
+        report.accuracy = 1.01;
+        assert_eq!(report.validate().len(), 3);
+        report.wall_seconds = 0.0;
+        report.elapsed = 0.0;
+        report.accuracy = -0.01;
+        assert_eq!(report.validate().len(), 1);
+        for accuracy in [0.0, 1.0] {
+            report.accuracy = accuracy;
+            assert!(report.validate().is_empty());
+        }
     }
 
     #[test]
