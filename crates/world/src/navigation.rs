@@ -69,6 +69,13 @@ static NEXT_GRID_VERSION: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     /// Shared scratch for the convenience wrappers. One per thread keeps
     /// repeated queries allocation-free without forcing callers to pass state.
+    ///
+    /// The borrow is held for the whole query, so a query must not start
+    /// another query on the same thread: re-entering
+    /// [`NavGrid::find_path`]/[`NavGrid::find_path_cells`] from inside one
+    /// would panic on the `RefCell` instead of returning a path. Nothing in
+    /// this module calls back out, so the requirement only binds future
+    /// callbacks (cost functions, path consumers) added to the query path.
     static NAV_SCRATCH: RefCell<NavScratch> = RefCell::new(NavScratch::default());
 }
 
@@ -96,6 +103,18 @@ struct PortalLink {
 
 impl NavGrid {
     /// Fully walkable grid; `origin` is the corner of cell `(0, 0)`.
+    ///
+    /// Keep-out and degenerate inputs are repaired rather than rejected: `width`
+    /// and `height` are raised to at least 1, a non-finite or non-positive
+    /// `cell_size` becomes `1.0`, and a non-finite `origin` becomes
+    /// [`Vec3::ZERO`]. Cell coordinates are therefore always interpolable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height` overflows `usize`. The grid is dense (one
+    /// entry per cell), so such a request could not be allocated anyway;
+    /// callers must validate their dimensions instead of relying on a silent
+    /// wrap, which would build a short grid indexing past its arrays.
     pub fn new(width: usize, height: usize, cell_size: f32, origin: Vec3) -> Self {
         let width = width.max(1);
         let height = height.max(1);

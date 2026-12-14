@@ -199,6 +199,12 @@ fn choose_next_lane(network: &RoadNetwork, current_lane_id: u32) -> Option<u32> 
 }
 
 /// Deterministic unit vector used to break exact overlaps between entities.
+///
+/// The `index` term exists so a caller can offset one entity's escape from
+/// another's. Every current call site passes `0`: the escape direction must then
+/// depend on the entity id alone, because `index` is a *position in a `Vec`* and
+/// feeding it an entity's neighbour index would make the result depend on
+/// iteration order rather than on the pair (QA-population F11).
 fn deterministic_escape(id: u64, index: usize) -> Vec3 {
     let angle = (id as f32 * 0.618 + index as f32 * 1.37).sin() * std::f32::consts::TAU;
     Vec3::new(angle.cos(), 0.0, angle.sin())

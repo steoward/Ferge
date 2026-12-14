@@ -32,7 +32,7 @@ pub use glb::{GlbHeader, GlbChunk, read_glb_chunks};
 pub use json::{JsonValue, parse_json, JsonError};
 pub use model::{
     GltfDocument, GltfAsset, GltfScene, GltfNode, GltfMesh, GltfPrimitive,
-    GltfAccessor, GltfBufferView, GltfBuffer, GltfMaterial, GltfSkin,
+    GltfAccessor, GltfBufferView, GltfBuffer, GltfMaterial, GltfMaterialExtras, GltfSkin,
     GltfAnimation, GltfAnimationSampler, GltfAnimationChannel, GltfTexture,
     ComponentType, AccessorType, Interpolation as GltfInterpolation, TargetPath,
 };

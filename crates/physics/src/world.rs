@@ -515,7 +515,10 @@ impl PhysicsWorld {
         }
 
         let j = -(1.0 + contact.restitution) * normal_velocity / inv_sum;
-        if j <= 0.0 {
+        // `normal_velocity`/`restitution` can still be non-finite through other
+        // public fields (a NaN `rotation`, for example); never apply a
+        // non-finite impulse.
+        if !j.is_finite() || j <= 0.0 {
             return;
         }
         let impulse = normal * j;
@@ -582,10 +585,25 @@ impl PhysicsWorld {
         }
     }
 
+    /// Contacts gathered during the substeps of the last [`step`](Self::step).
+    ///
+    /// This is a per-step scratch view, not persistent state: [`step`](Self::step)
+    /// clears it before returning, so it reads empty from outside the step.
+    /// Persistent collision information must be taken from
+    /// [`get_collision_events`](Self::get_collision_events) (via the callbacks
+    /// registered with [`add_collision_callback`](Self::add_collision_callback)),
+    /// which are deduplicated per body pair before they are dispatched.
     pub fn get_contacts(&self) -> &[Contact] {
         &self.contacts
     }
 
+    /// Contacts reported by the last [`step`](Self::step), one per body pair.
+    ///
+    /// A pair touched by several substeps produces a single event carrying the
+    /// deepest contact, so the slice length is the number of distinct pairs
+    /// that touched during the frame, not the number of substep contacts.
+    /// [`step`](Self::step) clears the slice before returning, so it is only
+    /// observable from a registered collision callback.
     pub fn get_collision_events(&self) -> &[CollisionEvent] {
         &self.collision_events
     }
@@ -670,6 +688,35 @@ fn shape_support(body: &RigidBody) -> Option<SupportShape> {
     }
 }
 
+/// Restitution the solver may use for a pair.
+///
+/// `restitution` is a public field, so a non-finite value (or two NaN bodies
+/// whose `max` is NaN) can otherwise reach `Contact` and turn the impulse into
+/// `1 + inf` / NaN. Non-finite input is treated as perfectly inelastic; values
+/// above 1 stay allowed because they are a deliberate energy-adding choice.
+fn pair_restitution(a: &RigidBody, b: &RigidBody) -> f32 {
+    let value = a.restitution.max(b.restitution);
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Friction the solver may use for a pair (mean of the two bodies).
+///
+/// Same public-field guard as [`pair_restitution`]: a non-finite mean would
+/// silently become a full tangential stop in the solver's `min(..)` clamp
+/// instead of a reported value.
+fn pair_friction(a: &RigidBody, b: &RigidBody) -> f32 {
+    let value = (a.friction + b.friction) * 0.5;
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
 /// Contact between an infinite plane and a sphere, box or capsule.
 ///
 /// The returned contact is oriented as `body_a = plane`, `body_b = shape`, and
@@ -712,8 +759,8 @@ fn plane_contact(
         point: center - n * signed,
         normal: -n,
         penetration,
-        restitution: plane.restitution.max(shape.restitution),
-        friction: (plane.friction + shape.friction) * 0.5,
+        restitution: pair_restitution(plane, shape),
+        friction: pair_friction(plane, shape),
     })
 }
 
@@ -749,8 +796,8 @@ fn collide_bodies(a: &RigidBody, b: &RigidBody) -> Option<Contact> {
                 // GJK reports A -> B; the solver expects B -> A.
                 normal: -hit.normal,
                 penetration: hit.depth,
-                restitution: a.restitution.max(b.restitution),
-                friction: (a.friction + b.friction) * 0.5,
+                restitution: pair_restitution(a, b),
+                friction: pair_friction(a, b),
             })
         }
     }
@@ -1352,6 +1399,46 @@ mod tests {
         assert!(count <= 2, "events multiplied by substeps: {count}");
     }
 
+    /// Pins the documented lifetime of the diagnostic slices: contacts and
+    /// events are per-step scratch, visible to callbacks, cleared on return.
+    #[test]
+    fn contact_and_event_slices_are_cleared_when_step_returns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        world.add_collision_callback(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let sphere = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(sphere).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, -1.0, 0.0);
+            body.sleep_threshold = 0.0;
+            body.gravity_scale = 0.0;
+        }
+
+        world.step(1.0 / 60.0);
+        assert!(
+            seen.load(Ordering::Relaxed) > 0,
+            "callback saw no event, so the slice check below is vacuous"
+        );
+        assert!(
+            world.get_collision_events().is_empty(),
+            "collision events outlived the step"
+        );
+        assert!(
+            world.get_contacts().is_empty(),
+            "contacts outlived the step"
+        );
+    }
+
     /// V2-12: a sleeping body must wake when an awake body hits it.
     #[test]
     fn sleeping_body_wakes_on_impact() {
@@ -1406,6 +1493,47 @@ mod tests {
             velocity.x.is_finite() && velocity.y.is_finite() && velocity.z.is_finite(),
             "velocity poisoned: {velocity:?}"
         );
+    }
+
+    /// Same public-field bypass as V2-18, but through `restitution` /
+    /// `friction`: a non-finite material value used to reach `Contact` and
+    /// produce a non-finite impulse (`1 + inf`, or `NaN` from two NaN bodies).
+    #[test]
+    fn non_finite_restitution_does_not_poison_velocity() {
+        for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            let plane = world.create_body(BodyType::Static);
+            {
+                let body = world.get_body_mut(plane).unwrap();
+                body.collider_shape = Some(ColliderShape::Plane(Vec3::UP, 0.0));
+                body.restitution = value;
+                body.friction = value;
+            }
+            let sphere = world.create_body(BodyType::Dynamic);
+            {
+                let body = world.get_body_mut(sphere).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(1.0));
+                body.position = Vec3::new(0.0, 0.5, 0.0);
+                body.velocity = Vec3::new(0.0, -1.0, 0.0);
+                body.restitution = value;
+                body.friction = value;
+            }
+
+            world.step(1.0 / 60.0);
+            let body = world.get_body(sphere).unwrap();
+            let velocity = body.velocity;
+            assert!(
+                velocity.x.is_finite() && velocity.y.is_finite() && velocity.z.is_finite(),
+                "restitution {value} poisoned velocity: {velocity:?}"
+            );
+            assert!(
+                body.position.x.is_finite()
+                    && body.position.y.is_finite()
+                    && body.position.z.is_finite(),
+                "restitution {value} poisoned position: {:?}",
+                body.position
+            );
+        }
     }
 
     /// Exhaustive O(n²) reference for the substep decision.

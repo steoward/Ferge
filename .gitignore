@@ -19,6 +19,9 @@ __pycache__/
 
 .rea-analysis/
 
+# --- Swarm coordination notes (local only) ---
+.swarm/
+
 # --- Generated / proprietary local artifacts (never pushed) ---
 crates/asset/game/
 test_p0.yft

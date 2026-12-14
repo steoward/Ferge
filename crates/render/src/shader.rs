@@ -1583,6 +1583,7 @@ pub const GPU_LIGHTING_SET_UNIFORMS: &[&str] = &[
     "u_shadow_bias",
     "u_inv_resolution",
     "u_shadow_inv_size",
+    "u_shadow_texel_world",
     "u_light_dir",
     "u_light_color",
     "u_eye",
@@ -1606,11 +1607,13 @@ pub const GPU_LIGHTING_SET_UNIFORMS: &[&str] = &[
     "u_spot_light_vp",
     "u_spot_shadow_bias",
     "u_spot_shadow_inv_size",
+    "u_spot_shadow_texel_per_unit",
     "u_spot_shadow_index",
     "u_point_shadow_cube",
     "u_point_shadow_pos",
     "u_point_shadow_faces",
     "u_point_shadow_bias",
+    "u_point_shadow_texel_per_unit",
     "u_point_shadow_index",
 ];
 

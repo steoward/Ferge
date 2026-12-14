@@ -27,5 +27,6 @@ ow-audio = { path = "../crates/audio" }
 ow-animation = { path = "../crates/animation" }
 ow-gameplay = { path = "../crates/gameplay" }
 ow-world = { path = "../crates/world" }
+ow-net = { path = "../crates/net" }
 
 # Audio uses a direct `winmm` link in `src/audio.rs` — no extra crate dependency.

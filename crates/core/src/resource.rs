@@ -506,6 +506,61 @@ mod tests {
         assert_eq!(manager.total_memory(), 0);
     }
 
+    /// A reader must never observe a resource before its bytes are accounted:
+    /// that torn view is what lets a later `unload_all` subtract a size that was
+    /// never added. `register` therefore keeps the registry write guard for the
+    /// whole insert-and-account step.
+    ///
+    /// Deterministic instead of a stress race: the test parks the accounting
+    /// lock, which forces the registrar to sit inside its critical section while
+    /// the reader probes. Splitting the step into two lock acquisitions makes the
+    /// probe observe the unaccounted resource immediately.
+    #[test]
+    fn a_registration_is_never_visible_before_it_is_accounted() {
+        let manager = Arc::new(ResourceManager::new());
+        let accounting = manager.total_memory.write();
+        let registrar = {
+            let manager = Arc::clone(&manager);
+            std::thread::spawn(move || manager.register(TestResource::new("tiny", 7)))
+        };
+
+        // Wait until the registrar has taken its id: it is then at, or just
+        // before, the critical section.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *manager.next_id.read() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the registrar thread never started"
+            );
+            std::hint::spin_loop();
+        }
+
+        let mut torn = false;
+        for _ in 0..100_000 {
+            let visible = manager
+                .resources
+                .try_read()
+                .is_some_and(|resources| !resources.is_empty());
+            if visible {
+                torn = true;
+                break;
+            }
+        }
+
+        // Release the accounting lock before asserting so the registrar always
+        // finishes instead of leaking a blocked thread on failure.
+        drop(accounting);
+        let handle = registrar.join().expect("registrar thread");
+
+        assert!(
+            !torn,
+            "a reader observed the resource before its bytes were accounted"
+        );
+        assert_eq!(manager.resource_count(), 1);
+        assert_eq!(manager.total_memory(), 7);
+        assert!(manager.get(handle).is_some());
+    }
+
     #[test]
     fn concurrent_double_unregister_unloads_exactly_once() {
         let manager = Arc::new(ResourceManager::new());

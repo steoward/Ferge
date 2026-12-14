@@ -7,6 +7,15 @@ implemented, tested and merged.
 
 ## Done (highlights)
 
+- Wave 17 audit sweep — every item of the backlog below was traced against
+  `888917f` and recorded as fixed-with-a-pin, already-fixed-at-HEAD (commit +
+  pinning test), by-design-with-a-contract, or honestly untraced
+  (`docs/reviews/wave-17-merges.md`). Real fixes landed in RPF version
+  synthesis, terrain LOD height, glTF material extras, the canonical shadow
+  normal offset, PPM export, non-finite physics restitution, HELLO-cookie
+  enforcement and HUD pause ageing; the wave also added the two-peer netplay
+  driver (`prologue/src/netplay.rs`).
+
 - Deferred renderer: software reference + OpenGL GPU path (Prologue default),
   shadow maps (directional/spot/point), SSAO, bloom, tone mapping, FXAA, GGX
   metallic/roughness, per-material albedo/normal/surface textures, and an
@@ -489,14 +498,21 @@ untouched.
 6. **PRUNED — RESOLVED** (Script-VM wait residuals, wave4 VM-W1/W2/W3):
    W1/W2 in `63f11c9`; W3 snapshot-wait validation and saturated-counter
    acceptance in `ab6c6fe`; see Done.
-7. **Prologue vehicle residuals (Medium wave4 VEH-1/VEH-2; Lows) —
-   PARTIAL**: VEH-1 fixed by `98ea09e`, VEH-2 and three lows by `d7bc175`
-   (see the `c06b705` re-audit). Remaining Low, unchanged in
-   `c06b705..HEAD` (`vehicles.rs` untouched in the range; refs refreshed):
-   `append_wheels` still builds `wheel_mesh` on every call
-   (`prologue/src/vehicles.rs:956,968` — no cache field exists) and builds
-   it even when every wheel is then skipped; the odometer is still a
-   public `f32` (`:371`).
+7. **Prologue vehicle residuals (Medium wave4 VEH-1/VEH-2; Lows) — RESOLVED
+   (wave 17)**: VEH-1 fixed by `98ea09e`, VEH-2 and three lows by `d7bc175`.
+   The last two lows are fixed at HEAD (by `888917f`): `wheel_setup` returns a
+   per-silhouette-bucket `&'static OnceLock<MeshBuf>` and `append_wheels` takes
+   it through `get_or_init` *after* the hidden-wheel `continue`, so a wheel mesh
+   is built once per bucket per process and never at all when every wheel is
+   skipped (`prologue/src/vehicles.rs:892-899,980-1000`, pin
+   `wheel_mesh_is_shared_by_size_and_hidden_wheels_emit_nothing`), and the
+   odometer is an `f64` (`:371`) with `wheel_spin` wrapping via
+   `rem_euclid(TAU)` (`:903-914`, pin
+   `wheel_spin_keeps_small_steps_after_long_drives`). Wave 17 added the missing
+   invalidation guarantee: the cache is keyed by bucket, so the bucket's radius
+   must be part of the key — `wheel_setup` now documents that pairing and
+   `the_shared_wheel_cache_matches_its_own_bucket` asserts each bucket's cached
+   tread radius matches its own `radius + 0.02`.
 8. **PRUNED — RESOLVED** (NG archive plaintext edge, Medium wave5 F2):
    `e1e86b4` classifies by TOC plausibility (`validate_plaintext_toc`) instead
    of the header word alone: a plausible plaintext TOC still parses, while a
@@ -517,59 +533,158 @@ untouched.
     `prologue/src/hud.rs:3-7`). Remaining: re-audit `qa-hud.md`
     F-06/F-09–F-19 and wave2 F8 (pause ageing) against
     `aee0af8`/`8cc115c`/`ddbb701`/`67e232a` — untraced in this sync.
-11. **CSM residuals — PARTIAL**: headline CSM-1–CSM-4 done pre-sync;
-    CSM-7 fixed by `1500435`; wave7 F3/F8 fixed by `52d78a4` — the audit
-    now mirrors every generator replacement read from its own source
-    (`crates/render/src/shader.rs:2376-2398`, CSM-6) and pins an
-    independent hard-coded program/stage list (`:2313-2373`). Remaining:
-    re-audit CSM-5 bias margin and CSM-8–17 against
-    `1500435`/`ef6c6ca` — untraced in this sync.
-12. **Network round-3 / security-net residuals beyond item 2 — PARTIAL**:
-    landed since the last sync: Ed25519 (`8bc7efd`), secret forgetting
-    (`055b8e3`), typed transcript gating (`e36563d`), and in this range
-    HELLO rate limiting with observable baseline history and parser fuzz
-    pins (`db85e2f`, wave-16-reviewed) plus the stateless HELLO cookie
-    challenge and per-source buckets (`64ebff1`; per-source admission
-    `handle_from` `crates/net/src/session.rs:1503`, non-finite `now`
-    ignored `:1411-1419`, cookie opt-in `:1393-1404`). Remaining: the
-    cookie is still off by default (`:1398-1400`) and the legacy `handle`
-    path still shares the default-source bucket (`:1498`); wave9 L5 (Low)
-    — jumps of `>= 2^31` ticks are still ignored but now observable and
-    resyncable (`crates/net/src/snapshot.rs:305-313`, test `:919`), and
-    `latest`/`oldest_tick` still expose raw ticks (documented); no
-    production `BaselineHistory` caller exists in-tree (export
-    `crates/net/src/lib.rs:38` and tests only); `qa-net3.md` F2–F9, the
-    sequence-latch extraction path, security-net lows and fuzz targets
-    (in-tree LCG pins only, no `fuzz/` tree) remain untraced.
-13. **Script-VM v2 lows / spec decisions — PARTIAL (HEADLINE DONE)**:
-    VM2-01–VM2-05 closed by `9f982ad`, W1/W2 by `63f11c9` and W3 by
-    `ab6c6fe` (items 6). Remaining lows VM2-06/09–14 are documented spec
-    decisions whose semantics neither `63f11c9` nor `ab6c6fe` (the only
-    `script.rs` touches in `dd03c84..HEAD`) changed: no program
-    fingerprint (VM2-12, `crates/gameplay/src/script.rs:1266`),
-    `WaitUntil` on an unknown key waits indefinitely by design (VM2-10,
-    `:29-31`). Decide or amend each; do not treat VM2-01–VM2-05/W3 as
-    open.
-14. **RAGE reader + GTA assembly residuals — PARTIAL**: VFS/JSON/rage
-   sub-items landed pre-sync (`234318e`, `07395b1`, `a00e631`); wave9
-   M7/L4 fixed by `c707399` — duplicate geometry deduplicated by resolved
-   offset under one shared output budget across tiers
-   (`crates/asset/src/rsc7.rs:707-713,885-907`, test `:2202`) and exact
-   index width (`:547-563`). Remaining: re-audit
-   `qa-rage-reader2.md` F4–F14 and `qa-gta-assembly.md` remainder
-   (untraced), plus wave-16 F8 (Low) — the vehicle bone-scan linearity
-   pin is a fragile wall-clock ratio test (`8c93f03` bounded the reads;
-   the pin itself is the residual).
+11. **CSM residuals — RESOLVED except the parity/perf half**: headline
+    CSM-1–CSM-4 done pre-sync; CSM-7 fixed by `1500435`; wave7 F3/F8 fixed by
+    `52d78a4` — the audit mirrors every generator replacement read from its own
+    source (`crates/render/src/shader.rs:2066-2096`, CSM-6) and pins an
+    independent hard-coded program/stage list (`:2320-2376`). Wave 17 re-traced
+    CSM-5/CSM-8–17 at HEAD:
+    - CSM-1 per-pixel depth clip for ortho cascades
+      (`crates/render/src/deferred.rs:2747-2750`, ortho call at `:1335-1336` —
+      the earlier cite had drifted).
+    - CSM-2 `scene_bounds` growth (`shadow_map.rs:588-645`), CSM-3
+      (`pass.rs:255-266,292-305`), CSM-6 (audit above), CSM-7
+      (`shadow_map.rs:194-210,328,556`), CSM-8 per camera type (`pass.rs:223-241`,
+      `deferred.rs:751-765`, `shadow_map.rs:405-438,541-549`), CSM-10 and CSM-15
+      (`shadow_map.rs:180-190,445-499,603-623,720-733`; tests
+      `:1318-1352,1459-1550,1595-1629`), CSM-12/13/14/17 in the GPU path
+      (`gpu_deferred.rs:1173-1181,2492-2515,3093-3107,6165-6197`), CSM-9 accepted
+      and documented (hard cascade selection, `shadow_map.rs:26-42`).
+    - **CSM-11 (absurd aspect/lens → NaN)** is fixed by the `MIN_ASPECT`/
+      `MAX_ASPECT` clamp (`shadow_map.rs:453-454`, from `a797657`) plus
+      `bounded_extent` and new `debug_assert!`s on view-projection/radius/texel
+      finiteness in `fit_cascades_with`. Correction to the previous note: the
+      tests at `:1318-1352,1459-1550` predate this wave and `a797657` — not
+      `1500435`/`ef6c6ca`/`4ae81cc`/`888aab1`/`556d0ed` — is the commit that
+      introduced the clamp.
+    - **CSM-5 (per-cascade bias/offset) now has ONE formula for both paths**:
+      `shadow_normal_offset` + `gpu_deferred::cascade_shadow_bias`, surfaced as
+      `cascade_shadow_parameters` (`deferred.rs:768-847`), and the GPU uploads the
+      same pair (`gpu_deferred.rs:2794-2799`, depth range proven equal by
+      `gpu_deferred.rs:5143`). The old software `cascade_bias_scale` (texel ratio,
+      cap 16) and its `MAX_CASCADE_BIAS_SCALE` no longer exist, which removes the
+      contradiction the previous note carried.
+    - **Accepted trade-off, no numeric cap (decision).** The normal offset is
+      `max(0.02, 2·texel_world)`: it grows with the cascade's own texel footprint
+      and has no separate upper clamp. For the shipped 4-cascade 1024²
+      configuration the measured per-cascade offsets are 0.09752 / 0.19137 /
+      0.40325 / 1.39360 world units — the far cascade trades ~1.4 units of
+      peter-panning for a receiver that cannot self-shadow at that texel size.
+      Instead of a cap, the value is pinned exactly per cascade
+      (`cascades_improve_shadow_quality_on_a_long_range_scene`: interior
+      `0.0 ± 1e-6`, top row `1/3 ± 1e-6`, measured texels in the comment) and the
+      GPU↔software parity MAE on the base scene is unchanged at 0.0001, so both
+      paths agree. The old `< 0.1` top-row assertion measured self-shadowing from
+      an offset too small for the texel, so it was re-baselined rather than
+      loosened — `cascaded < single * 0.5` still holds.
+    - Also pinned this wave: a 96-case enclosure sweep
+      (`random_fits_keep_every_slice_corner_inside_its_ortho_volume`) with a
+      sensitivity proof against `extent / (1 - 1/map_size)`.
+    Remaining: CSM-4's parity half — `src/bin/benchmark.rs` still fits one cascade
+    (`ShadowPass::new(1024, 1)` at `:671,924,1246,2234`), so no CPU↔GPU cascade
+    parity scene exists; CSM-15's sampler tail (`deferred.rs:706-720` still
+    trusts `Cascade::index`); CSM-16 perf (serial per-cascade software raster
+    `deferred.rs:1249-1267`, no per-cascade bounds culling on the GPU). Also
+    unreviewed since the CSM-2 fix: the `scene_bounds` growth widens the lateral
+    light-space box for casters whose ortho projection cannot reach the slice,
+    trading cascade resolution for margin.
+12. **Network round-3 / security-net residuals beyond item 2 — RESOLVED
+    (wave 17, one behaviour change)**: Ed25519 (`8bc7efd`), secret forgetting
+    (`055b8e3`), typed transcript gating (`e36563d`), HELLO rate limiting with
+    observable baseline history and parser fuzz pins (`db85e2f`) and the
+    stateless HELLO cookie challenge with per-source buckets (`64ebff1`) landed
+    earlier. Wave 17 closed the remainder:
+    - **Cookie default (behaviour change).** The cookie was opt-in, so an
+      unconfigured server answered a v3 HELLO with a WELCOME and spent one
+      ephemeral X25519 key pair per token-bucket-admitted HELLO from a
+      spoofable source. `Session::new` now sets
+      `hello_cookie: role == SessionRole::Server` and
+      `SessionTable::with_capacity` sets `true`, with explicit off-switches
+      `Session::without_hello_cookie`/`SessionTable::without_hello_cookie`;
+      v2 (`LEGACY_PROTOCOL_VERSION`) is never challenged, so legacy peers are
+      unaffected. Pinned by `hello_cookie_challenge_is_the_shipped_default`,
+      `legacy_v2_peers_keep_working_under_the_cookie_default` and
+      `without_hello_cookie_answers_v3_directly`
+      (`crates/net/src/session.rs`), and mutation-checked: reverting the two
+      defaults fails the first test.
+    - **Legacy `handle` admission — by design, now documented.** `handle` takes
+      no source, so per-source admission is impossible by construction and
+      every peer spends `DEFAULT_HELLO_SOURCE`'s bucket; `handle_from` is the
+      only per-source key. Documented at `handle` (`session.rs:1548-1560`) and
+      pinned by `the_source_less_handle_shares_one_hello_bucket`. Giving
+      `handle` a source would just be `handle_from`.
+    - **wave9 L5 (Low) — closable as shipped.** `tick_is_newer` is public,
+      `record` reports `RecordOutcome::Ignored`, the ambiguity is documented
+      and `clear()` is the resync path
+      (`crates/net/src/snapshot.rs:301-342`,
+      `baseline_history_reports_an_ambiguous_jump_and_can_resync`). Not
+      splitting `Ignored` into stale-vs-jump: serial arithmetic cannot tell
+      them apart and the caller owns the tick source.
+    - **`BaselineHistory` has no wiring target — API-side statement instead.**
+      It appears only as an export (`lib.rs:38`) and in its own module; the
+      session layer is payload-opaque and keeps no acked-tick state, and
+      `plan_packets` is likewise test-only. Rather than invent a server loop,
+      the intended wiring (record → `latest()` → `get(acked_tick)` baseline →
+      `plan_packets`) is a compiled doctest on the type (`snapshot.rs:315-342`).
+    - **`qa-net3.md` F2–F9 — all fixed at HEAD** by `52873b8`: retransmit
+      give-up latches `failed` + `PeerUnresponsive` and drops the hole, `queue`
+      rejects `EmptyPayload`, `ReliableChannelConfig` bounds are clamped
+      (including `rto_min > rto_max`), receive errors are surfaced by
+      `UdpLink::take_error`, the loopback error log is bounded by
+      `MAX_LOOPBACK_ERRORS`, `Session::close` works from any state, PONG never
+      seals past the reserved rekey watermark and a rekey that cannot seal
+      latches `Closed`, and the UDP receive buffer is sized
+      `HEADER_BYTES + min(max_payload, MAX_UDP_PAYLOAD)`.
+    Remaining: security-net lows and real fuzz targets — in-tree LCG pins only,
+    there is no `fuzz/` tree. Unstarted, not traced.
+13. **Script-VM v2 lows / spec decisions — RESOLVED (decisions recorded)**:
+    VM2-01–VM2-05 closed by `9f982ad`, W1/W2 by `63f11c9` and W3 by `ab6c6fe`
+    (item 6). The remaining lows were re-traced at HEAD and each is a documented
+    spec decision that the only later `script.rs` commits did not change: no
+    program fingerprint (VM2-12), and `WaitUntil` on a key that is never set
+    waits indefinitely by design (VM2-10, decision recorded at
+    `crates/gameplay/src/script.rs:1524-1535`). The one spec decision that was
+    only described — how much a `WaitUntil` that is *already* true costs — is now
+    pinned: `wait_until_on_an_already_true_global_costs_exactly_one_tick`
+    (`crates/gameplay/src/script.rs:3397`). Nothing here is open, and
+    VM2-01–VM2-05/W3 are not open either.
+14. **RAGE reader + GTA assembly residuals — RESOLVED (wave 17)**: VFS/JSON/rage
+    sub-items landed pre-sync (`234318e`, `07395b1`, `a00e631`); wave9 M7/L4
+    fixed by `c707399` — duplicate geometry deduplicated by resolved offset under
+    one shared output budget across tiers and exact index width
+    (`crates/asset/src/rsc7.rs:547-563,707-713,885-907`, test `:2202`). Wave 17
+    re-traced `qa-rage-reader2.md` F4–F14 and the `qa-gta-assembly.md` remainder
+    at HEAD: each is fixed or by-design in `crates/asset` (`gta.rs`, `rsc7.rs`,
+    `rpf.rs`, `model.rs`), and the wave-16 F8 residual — a fragile wall-clock
+    ratio pin over the vehicle bone scan — was replaced by a deterministic one:
+    the tag slice is bounded by `CHASSIS_TAG_LEN` and read through
+    `record_tag_bytes`, so the pin asserts the bytes read, not elapsed time
+    (`crates/asset/src/gta.rs`). Wave 17 also closed a real reader defect in the
+    same area: `resource_version_from_name` synthesised a version from trailing
+    digits in any final segment, so `something.v1` was mis-read as resource
+    version 1; it now requires a genuine extension in the final segment
+    (`crates/asset/src/rpf.rs:196-216`, pin
+    `test_version_synthesis_requires_a_real_extension`). Remaining: the
+    converter and `.ycd` lows, tracked under item 27.
 15. **PRUNED — RESOLVED** (asset pipeline QA remainder): ped findings
     #5–#10 and ptfx #3/#4 verified fixed at HEAD (`73cec61`, `2177434`;
     mirror defect item 3 in `32b5da8`); see Done.
-16. **Prologue water residuals — PARTIAL**: wave8 L10 fixed by `ed634db`
-    and f64 wave extents by `321595b`. Remaining: re-audit
-    `qa-prologue-water.md` F3–F5, F7–F14 and `qa-prologue-water2.md`
-    R3–R7 against `0ddbd84`/`605ad3f`/`321595b`/`ed634db` — not traced
-    line-by-line in this sync (the prologue water surface logic itself
-    is untouched in `c06b705..HEAD`; the range's `render.rs` touches are
-    overlay-projection/sampler only).
+16. **Prologue water residuals — RESOLVED (wave 17)**: wave8 L10 fixed by
+    `ed634db` and f64 wave extents by `321595b`. Wave 17 re-traced
+    `qa-prologue-water.md` F3–F14 and `qa-prologue-water2.md` R1–R7 at HEAD and
+    every one is fixed or by-design in `prologue/src/render.rs`: one
+    `basin_inset` drives tint and foam through `smoothstep(0, WATER_EDGE_FADE, …)`
+    (`:152,183,324,531`; pin `foam_colour_is_continuous_across_the_waterline`
+    `:2305`), `reset_program_material` (`:789`) restores the full neutral
+    material per program, `upload_scene_uniforms` (`:1333`) plus `OVERLAY_ORDER`
+    (`:748`) draw emissive after water, `march_shore` with
+    `MARCH_STEP`/`MARCH_REFINE` (`:329-358`) removes the inset steps, the splat
+    foam is a triangle walk (`:385`, pin `:2613`), `elapsed` is `f64` with
+    `WATER_TIME_WRAP` (`:676-688`) so the phase stays exact after long runs, and
+    a const assert keeps the crest under `WATER_LEVEL`. Three residuals left the
+    water-surface layer rather than being open: F8 (per-frame `Vec<GpuObject>`)
+    needs an owned-batch submission API in `ow-render`, and F9/F11/F14 are
+    vehicle/actor state in `vehicles.rs`/`mission.rs`, tracked under items 7, 21.
 17. **Animation state machine + ped animator — PARTIAL**: persisted
     per-layer machines (`f3f1bf2`) and retarget ranking (`9a72912`) landed
     pre-sync; ped-animator F14 and wave-14 F5 fixed by `a182459` — the
@@ -583,62 +698,144 @@ untouched.
 18. **PRUNED — RESOLVED** (vehicle v2 QA2-V01–V10): implicit wheel-spin
     solve, brake-to-stop pin and per-item regression sections verified
     at HEAD in `211a54a`; see Done.
-19. **Prologue camera residuals — PARTIAL**: render-camera L1/L2
-    (`49e1e09`), `TimeOfDay::total_seconds` (`dd78952`) and production
-    mission rails (`b92e1ac`) landed pre-sync; wave6 F5 and wave-14 F6
-    fixed by `60f8102` — the adjusted orbit escape point is rechecked
-    (`crates/world/src/camera.rs:234-241`, tests `:516,546`) and a released
-    rail fades out (`release_rail`, `prologue/src/camera.rs:644`, test
-    `:1655`). Remaining: `qa-camera.md` C09–C18 lows untraced.
-20. **Master-bus + audio residuals — PARTIAL**: pan/clamps, WAV/reverb
-    and listener bounds landed pre-sync (`5b39f22`, `c69ac04`,
-    `fe50e70`); wave3-core F9 and wave5 L-09 fixed by `67a93d4` — checked
-    id allocation (`crates/audio/src/audio_system.rs:153`, callers
-    `:208,396,873`) and paused-radio resume instead of stacking
-    (`prologue/src/audio.rs:987-997`, test `:1373`). Remaining: re-audit
-    `qa-master-bus.md` F5–F10 and `qa-audio-v2.md` lows — untraced.
-21. **Mission/weapons residuals — PARTIAL**: wave-11 M1–M3 (`3ed0362`)
-    and contract edges (`c06b705`) landed pre-sync; wave-11 L1 fixed by
-    `0165e5e` — Q-cycle now uses the cancelling switch like 1/2/3 with the
-    result surfaced (`prologue/src/mission.rs:1810-1825`). Remaining:
-    re-audit `qa-mission-weapons.md` F1/F3–F13, `qa-weapons.md` W06–W11
-    and `qa-prologue-v2.md` F1–F6 against HEAD — untraced.
-22. **Foundations/math-platform/world-physics residuals — PARTIAL**:
-    wave9 H1/M2/L6 and wave3 F3 landed pre-sync (see the `c06b705`
-    re-audit); the wave9 M1 clip defect is fixed by `3532aaf` —
-    process-global clip ownership, release only by the current owner
-    (`crates/platform/src/window.rs:365-403,1167-1215`, tests `:4238,4258`).
-    Remaining narrow M1 remainder: `NativeWindow` is still
-    `unsafe impl Send + Sync` (`:437-438`), now over the global clip
-    owner. The rest (`qa-math-platform2.md` F3–F15,
-    `qa-world-physics-v2.md` V2-03+, `qa-foundations.md` L1–L9,
-    performance also-rans) is untraced, plus wave-16 F9 (Low) — the cloth
-    broadphase allocates its expanded-collider list on every `collide()`
-    call (`fe7a995`).
-23. **Render residuals beyond the CSM/TAA/post waves — PARTIAL**:
-    wave6 F2/S1 (`686ed19`), wave10 B1/B2 (`c543f6b`) and wave15 F1
-    (`fb4a23d`) landed pre-sync; wave9 M3/M4/M5 fixed by `a611c00` —
-    light params are read-only through `Deref` (params private,
-    `crates/render/src/light.rs:50-95`, compile-fail pin `:58-62`), GLSL
-    bones clamp in float space before the `int` conversion
-    (`crates/render/src/pbr_pipeline.rs:63`, test `:510`), `non_negative`
-    caps `+inf` (`pbr_pipeline.rs:189`, test `:528`; host twin
-    `light.rs:28-31`) — and detail scalars are sanitized on consume
-    (`crates/render/src/gpu_deferred.rs:943-961,2562`). Remaining: L7 —
-    `detail_scale`/`wrinkle_strength` are still not authored from assets
-    (defaults `gpu_deferred.rs:926-927`; no asset authoring traced in
-    this range); wave-16 Lows F4 (overlay projection recovered by
-    inversion, fragile staleness), F5 (BMP export materializes the whole
-    image) and F7 (TAA ramp "exact mean" doc caveat); the
-    `qa-soft-deferred.md`/`qa-taa.md`/`qa-render-final.md` leftovers
-    remain untraced.
-24. **Terrain-integration residuals — PARTIAL**: wave6 F6 fixed by
-    `1532317` pre-sync. Remaining: `qa-terrain-integration.md` F6
-    `raycast_level` distance units, F7 LOS fingerprint staleness, F8
-    half-cell marching, F9–F14 lows — untraced (`317b83d` terrain
-    footprint/field hardening and `377e6e3` ground-height overload
-    removal touched the area in this range, subject/stat only, not
-    traced finding-by-finding).
+19. **Prologue camera residuals — RESOLVED (wave 17)**: render-camera L1/L2
+    (`49e1e09`), `TimeOfDay::total_seconds` (`dd78952`) and production mission
+    rails (`b92e1ac`) landed pre-sync; wave6 F5 and wave-14 F6 fixed by
+    `60f8102`. Wave 17 traced all ten `qa-camera.md` C09–C18 lows at HEAD, and
+    each is fixed or accepted-and-documented: the rig pose stays clean for
+    gameplay logic while consumers use `view()` and
+    `build_dynamic_geometry(view.pos)` (`prologue/src/camera.rs:1041-1049`), the
+    aim FOV is derived from the base FOV (`:843-845`, tests `:1478,1537`), a rail
+    shorter than the blend still arrives because the step is proportional to the
+    remaining angle (`:268`), clocks wrap with `rem_euclid` and the shake noise is
+    periodic over the wrap (`:57,1020-1028`, test `:1445`), the look-at antipode
+    takes an explicit perpendicular axis (`:273`, test `:1989`), the compounded
+    rail easing is documented (`:380-381`), a rail path-name mismatch ends
+    playback (`:697`, test `:1812`), FOV limits clamp to `1..179` (`:177-180`)
+    and the determinism claim now names the trauma events (`:66`). C18 (the
+    shaken eye can sit slightly inside geometry near a wall) is accepted as the
+    QA recommended and stated in `view()` (`:1047-1049`).
+20. **Master-bus + audio residuals — RESOLVED (wave 17)**: pan/clamps, WAV/reverb
+    and listener bounds landed pre-sync (`5b39f22`, `c69ac04`, `fe50e70`);
+    wave3-core F9 and wave5 L-09 fixed by `67a93d4` — checked id allocation
+    (`crates/audio/src/audio_system.rs:153`, callers `:208,396,873`) and
+    paused-radio resume instead of stacking (`prologue/src/audio.rs:987-997`,
+    test `:1373`). Wave 17 traced the `qa-master-bus.md` F5–F10 and
+    `qa-audio-v2.md` lows at HEAD: each is fixed or by-design, and the one
+    undocumented contract — `set_sound_pitch` accepts `0.01..=8.0` and clamps
+    outside it — is now stated on the method
+    (`crates/audio/src/audio_system.rs`).
+21. **Mission/weapons residuals — PARTIAL**: wave-11 M1–M3 (`3ed0362`) and
+    contract edges (`c06b705`) landed pre-sync; wave-11 L1 fixed by `0165e5e` —
+    Q-cycle now uses the cancelling switch like 1/2/3 with the result surfaced
+    (`prologue/src/mission.rs:1810-1825`). Wave 17 fixed the `qa-weapons.md` W07
+    documentation defect — `capsule_normal` no longer claims a unit normal it
+    does not return (`prologue/src/weapons.rs`) — and confirmed that the
+    destroyed-car state residual (steer/odometer/health across a wreck) belongs
+    to `vehicles.rs`/`mission.rs` here, not to the water layer. Remaining:
+    re-audit `qa-mission-weapons.md` F1/F3–F13, `qa-weapons.md` W06–W11 and
+    `qa-prologue-v2.md` F1–F6 against HEAD — untraced.
+22. **Foundations/math-platform/world-physics residuals — RESOLVED (wave 17)**:
+    wave9 H1/M2/L6 and wave3 F3 landed pre-sync; the wave9 M1 clip defect is
+    fixed by `3532aaf` — process-global clip ownership, release only by the
+    current owner (`crates/platform/src/window.rs`, tests `:4238,4258`). Wave 17
+    closed the remainder:
+    - The narrow M1 tail is gone: there is no
+      `unsafe impl Send/Sync for NativeWindow` any more (removed by `888917f`),
+      and the two `compile_fail,E0277` doctests that guard it
+      (`crates/platform/src/window.rs:405-431`) are proven live — re-adding
+      either impl fails both.
+    - `qa-math-platform2.md` F3–F15: F3 inverse equilibration with f64
+      certification (`crates/math/src/mat.rs:186-262`, tests `:808,840`), F6/F7
+      unit-ness after `debug_assert`s (`vec.rs:181-206`, test `:569`), F14
+      scale-safe normalise/length (`vec.rs:96-123`, `quat.rs:92-123`, test
+      `:609`), F8/F9 repeatable panic payload and cross-pool helping
+      (`crates/platform/src/thread.rs:96-170`, tests `:874,895,915,926`),
+      F10/F15 filesystem, F11/F12 settings, F13 time.
+    - `qa-foundations.md` L1–L9: pool, allocator, stack allocator, ECS world and
+      entity handles, core resource/scene/event (`crates/memory`, `crates/ecs`,
+      `crates/core`).
+    - L7's accounting pin was **toothless** and is replaced:
+      `a_registration_is_never_visible_before_it_is_accounted`
+      (`crates/core/src/resource.rs:509-565`) fails 3/3 with split locks while the
+      shipped stress test still passes — that is how the gap was proven.
+    - `qa-world-physics-v2.md` V2-03..V2-24 (V2-25 does not exist) is fixed or
+      by-design at HEAD. Wave 17 additionally found and fixed a **new** defect of
+      the same class as V2-18: a non-finite public `restitution`/`friction`
+      poisoned the solver (`restitution = inf` produced a NaN velocity).
+      `pair_restitution`/`pair_friction` now sanitise both contact builders and
+      the solver refuses a non-finite impulse (`crates/physics/src/world.rs`,
+      `non_finite_restitution_does_not_poison_velocity`), and `RigidBody::get_aabb`
+      documents its finite plane-slab contract (`crates/physics/src/body.rs:117-127`,
+      pin `:178`).
+    Remaining (performance, not correctness): the cloth broadphase still allocates
+    its expanded-collider list per `collide()`, and `Heightfield::raycast` pays a
+    per-ray O(N) Y-slab scan through `bounds()`.
+23. **Render residuals beyond the CSM/TAA/post waves — mostly RESOLVED**:
+    wave6 F2/S1 (`686ed19`), wave10 B1/B2 (`c543f6b`) and wave15 F1 (`fb4a23d`)
+    landed pre-sync; wave9 M3/M4/M5 fixed by `a611c00` — light params are
+    read-only through `Deref` (`crates/render/src/light.rs:50-95`, compile-fail
+    pin `:58-62`), GLSL bones clamp in float space (`pbr_pipeline.rs:63`, test
+    `:510`), `non_negative` caps `+inf` (`:189`, test `:528`). Wave 17 closed the
+    open L7 hop, measured F5 and confirmed F4:
+    - **L7 — `detail_scale`/`wrinkle_strength` are authored from assets now.**
+      The consumer side already sanitised (`MaterialScalar`: absent → 1.0, value →
+      clamped, malformed → 0.0, `gpu_deferred.rs:2137-2170`, fed through
+      `material_scalar_property`/`wrinkle_strength`); `GltfMaterialExtras
+      { detail_scale, wrinkle_strength }` is parsed from glTF `materials[].extras`
+      under `DETAIL_SCALE_KEY`/`WRINKLE_STRENGTH_KEY` and re-exported
+      (`crates/asset/src/model.rs`, `loader.rs`, `lib.rs`, three new pins), and
+      `DetailBinding::resolve` (`deferred.rs:2260`) is the single place that
+      combines authored and runtime values.
+    - **F5 — measured, not argued.** F5 is one canonical normal-offset rule on
+      both paths (`MIN_SHADOW_NORMAL_OFFSET` + `shadow_normal_offset`,
+      `deferred.rs:781,791`, the same constants in the GLSL,
+      `gpu_deferred.rs:396`) with `ShadowMap::texel_world` fed from the same fit
+      the GPU uploads (`deferred.rs:199,804-838`). The `#[ignore]`d desktop-GL
+      parity harness was run on 2026-12-14: `mae 0.0001` / `p95 0.0004` on the
+      base single-map scene — **unchanged** from the recorded baseline — TAA
+      variant 0.0098 (threshold 0.02), every focused scene unchanged or better,
+      and the multi-cascade no-GL oracle
+      `gpu_and_software_fit_the_same_multi_cascade_scheme`
+      (`gpu_deferred.rs:6002`) is green. Not CI-enforceable: that harness needs a
+      GL context, so the automated gate is compile + unit only.
+    - **F4 — already fixed at HEAD** (`66bb2da`): `render_for_overlays(..) -> Mat4`
+      returns the exact TAA-jittered projection, so nothing in
+      `prologue/src/render.rs` inverts a view-projection any more and no stale-copy
+      fallback is needed.
+    - **Image export no longer materialises the whole image**: `save_ppm`
+      validates dimensions and buffer length before it creates the file and
+      streams one reusable RGB row (`crates/render/src/rasterizer.rs:145`, pins
+      `ppm_export_is_byte_identical_to_the_whole_image_encoding`,
+      `ppm_export_validates_before_truncation`).
+    Remaining: wave-16 F7 (Low) — the TAA ramp's "exact mean" documentation
+    caveat. CSM-side remainders are listed under item 11.
+24. **Terrain-integration residuals — RESOLVED (wave 17)**:
+    `qa-terrain-integration.md` F6–F14 are traced at HEAD and fixed: world-space
+    raycast distances (`prologue/src/collision.rs:795-822`), an LOS fingerprint
+    over every sample with coverage (`level.rs:303-369`), exact triangle DDA
+    instead of half-cell marching (`collision.rs:846-964,1009-1081`, oracle test
+    `:1871`), footprint clipping with an integer DDA and an iteration guard
+    (`:872-962`, test `:2221`), spawn re-resolution (`:1256-1293`), one
+    `GroundProbe` form (`level.rs:808-823`), bounds validation and rectangle
+    painting (`level.rs:610-692`, tests `:2241,2260`), and install-time NaN
+    sanitising (`level.rs:323-341`). Wave 17 closed two leaks on top:
+    - `TerrainChunk::height_at_lod` returned `Some(NaN)` for a decimated tier; it
+      returns `None` now (`crates/world/src/terrain.rs`,
+      `lod_height_query_does_not_leak_non_finite_samples`).
+    - **Where ground exists is now one rule: the level bounds are the
+      authority.** `Level::fit_bounds_to_geometry` grows `procedural()`'s envelope
+      to the level's own geometry (the street slab reaches x = ±220, z = -450
+      while the literal said ±200/-400), `level_data::load_from_json` fits the
+      bounds to the authored manifest instead of inheriting the procedural
+      rectangle, and `raycast_terrain` clips its march to bounds ∩ heightfield
+      footprint via `terrain_query_rect`. Pinned by
+      `terrain_rays_and_point_queries_agree_on_where_ground_exists`,
+      `procedural_bounds_contain_the_street_slab`,
+      `fitted_bounds_grow_to_the_geometry_and_keep_the_envelope` and
+      `geometry_bounds_cover_colliders_and_static_vertices`. Note for harnesses
+      and parity scenes: read `level.bounds_min`/`bounds_max`, never the old
+      literal rectangle.
 25. **Input/rebinding residuals — PARTIAL**: wave7 F4 fixed by `5644046`
     pre-sync; wave7 F5 and wave4 IN-1 fixed by `8cfc8cb` — cumulative
     look shares sum back exactly (`prologue/src/app.rs:1629-1632`, test
@@ -646,61 +843,46 @@ untouched.
     (`app.rs:438`, tests `:2150,2162`), and modifier holding is
     device-scoped (`crates/input/src/input_system.rs:536,547`). Remaining:
     re-audit `qa-rebinding.md`/`qa-input.md` — untraced.
-26. **World re-audit remainders (population/navigation/RPF IO/YCD) —
-    PARTIAL**: wave9 M6 (`2fe28f6`) and population spawn clearance
-    (`dd78952`) landed pre-sync; wave9 L3 fixed by `10a5146` — resident
-    incumbency bonus so cutoff sectors stop thrashing
-    (`crates/asset/src/smart_streamer.rs:25-30,258`, test `:456`).
-    Remaining: population F11/F12/F16/F18 and the navigation/RPF-IO/YCD
-    lows remain untraced (`navigation.rs`/`ycd.rs` untouched in
-    `c06b705..HEAD`; `rpf.rs` touched only for the item-8 NG edge).
-27. **Lower queue — PARTIAL**: wave8 L9 fixed by `ed634db` pre-sync.
-    Remaining at HEAD, unchanged in `c06b705..HEAD` (per-file log:
-    `main.rs`/`smoke.rs`/`ycd.rs`/`convert_gta_xml.rs`/plugin JS all
-    untouched in the range): wave7 F6 (Low) — CLI `=` path forms still
-    take the value verbatim, empty included (`prologue/src/main.rs:98-105`),
-    and `next_value` still accepts single-dash values (`:121-130`);
-    wave7 F7 (Low) — smoke validation still checks finiteness only, no
-    value ranges (`prologue/src/smoke.rs:62-70`); `.ycd` YCD-8–13
-    remainder, converter lows, plugin JS lows,
-    `docs/render_frame.bmp` provenance, and minimal 2-peer multiplayer
-    (no multiplayer/peer code under `prologue/src` at HEAD).
-
-## Blocked or out of scope
-
-- GPU parity SSAO residual - **RESOLVED in the parity harness** (`182e6a9`).
-  At a coplanar corner the GPU and software paths can rasterize different
-  faces because their depth values differ by a few ulps of the D24 buffer
-  (probe: three fragments at 0.985459328 / 0.985459566 / 0.985459805).
-  `parity_metrics` now excludes a pixel from both buckets only when the two
-  G-buffers disagree on surface identity (`dot(normal) < 0.9`) and prints the
-  excluded count (6 px in the SSAO corner). **No threshold was relaxed** (the
-  0.02 MAE and 0.1 interior-max asserts are unchanged): `gpu_deferred_parity`
-  passes (interior max 0.0693) and the full benchmark run completes. The
-  TAA-resolved scene still reports interior max 0.1807 - not asserted, both
-  normals agree, so it is a genuine TAA shading residual left visible. Cost:
-  one GPU G-buffer readback per covered pixel, so the ignored parity test
-  takes ~19 minutes in debug.
-- Full `player_zero` component set and ped/multi-clip `.ycd` dictionaries: the
-  remaining components sit in AES-encrypted (NG) RPFs; only pre-extracted loose
-  files are readable. Evidence (`docs/re/format-gaps.md` §0.2): stock archives
-  (`x64a.rpf`…`x64w.rpf`, `common.rpf`, `update.rpf`, most DLC packs) carry the
-  NG encryption word `0x0FEFFFFF` — 16-byte RPF7 headers are plaintext but TOC
-  entries and name tables are not; the OPEN exceptions are the `mods\` copies
-  and root `x64e.rpf`, and inside `x64e.rpf` only `vehicles.rpf` is OPEN (the
-  other 21 checked inner archives, incl. ped clip-sets such as
-  `clip_anim@.rpf`, are NG even under an OPEN outer archive).
-- Real YSC / GTA5.exe code: both executable `.text` sections of `GTA5.exe`
-  (27.3 MB and 19.5 MB) are packed/encrypted on disk — entropy ≈ 8.0 in every
-  sampled window, no plaintext code or opcode dispatch table, and REA
-  decompilation timed out with no pseudocode (`docs/re/script_vm.md` §1). The
-  engine VM is therefore a synthetic subset; resolving real opcodes/native
-  dispatch needs an unpacked or runtime image. GTA5.exe audio/UI/network
-  internals are likewise string-level only (`docs/re/audio_ui_network.md`).
-- `.ycd` per-frame packed encoding (channel application, quantisation, bone
-  mapping) and hash-map buckets: undecoded; the header parser landed
-  (`69cdfa0`) and the 12 single-clip vehicle files in the OPEN
-  `vehicles.rpf` are the readable ceiling (`docs/re/format-gaps.md` §1.7).
-- Scaleform/Flash UI runtime: the engine implements a structured retained UI
-  layer instead.
-- RPF AES/NG decryption: needs an authorized key path (detection only today).
+26. **World re-audit remainders (population/navigation/RPF IO/YCD) — PARTIAL**:
+    wave9 M6 (`2fe28f6`) and population spawn clearance (`dd78952`) landed
+    pre-sync; wave9 L3 fixed by `10a5146` — resident incumbency bonus so cutoff
+    sectors stop thrashing (`crates/asset/src/smart_streamer.rs:25-30,258`, test
+    `:456`). Wave 17 traced the navigation and population lows and closed the
+    silent-behaviour gaps with contracts plus pins instead of code churn:
+    `NavGrid::new`'s silent repair is documented (with `# Panics`), the
+    `NAV_SCRATCH` re-entrancy rule is stated (`crates/world/src/navigation.rs`),
+    and `deterministic_escape`'s tie-break is documented and pinned
+    (`population.rs`); V2-13/14/19 and V2-24 were verified fixed in the same pass.
+    Remaining: population F11/F12/F16/F18 stay untraced, and the RPF-IO/YCD lows
+    are tracked under item 27.
+27. **Lower queue — mostly RESOLVED (wave 17)**:
+    - **Plugin JS 1a/1b/1c and JS-2 fixed** in
+      `.opencode/plugins/ferge-routing/index.js`: `replay` was split into
+      `replayRaw` so routing no longer re-applies a recorded call. Pinned by
+      `.opencode/tests/ferge-routing.test.mjs` — 13/13 pass, and 4 of them fail
+      against the HEAD bytes.
+    - **`docs/render_frame.bmp` provenance recorded**: it is a *tracked* artifact
+      referenced by ten documents and by `prologue/src/main.rs`; the ignored
+      artifact is `docs/aaa_gameplay_frame.bmp` (`.gitignore:49`). Nothing to
+      prune.
+    - **`tools/gta_live_probe.ps1` gated**: `capture` and `key` refuse before any
+      Win32 registration or process lookup unless `-AllowInteractive` is passed,
+      so a read-only probe cannot key the running game; `status` is untouched and
+      `tools/measure_engine_processes.ps1` states its non-intrusive contract.
+    - **Minimal 2-peer multiplayer exists.** `prologue/src/netplay.rs` drives two
+      `NetplaySession`s over `ow_net`'s reliable channel: host-authoritative
+      snapshot deltas against a running baseline, a peer that applies them to a
+      caller-owned entity list (`apply_remote`), a fixed-tick counter driven from
+      the caller's clock, bounded local input, typed errors
+      (`NetplayError`/`NetplayEvent`) and a `NetplayMode::Disabled` path that
+      leaves single-player untouched. Two-peer convergence is pinned in-module
+      (11 tests) and from outside the crate (`prologue/tests/netplay_tests.rs`,
+      3 tests), including the in-process deterministic transport
+      (`NetplaySession::pair`). Its module doc states the limits plainly: two
+      peers, no server loop or matchmaking, no prediction/reconciliation, no
+      input protocol, no NAT traversal.
+    Remaining: wave7 F6 (Low) — CLI `=` path forms still take the value verbatim,
+    empty included (`prologue/src/main.rs:98-105`), and `next_value` still accepts
+    single-dash values (`:121-130`); wave7 F7 (Low) — smoke validation checks
+    finiteness only, no value ranges (`prologue/src/smoke.rs:62-70`); `.ycd`
+    YCD-8–13 remainder and the converter lows.

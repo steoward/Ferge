@@ -403,14 +403,27 @@ impl ClipOwnership {
 static CURSOR_CLIP: Mutex<ClipOwnership> = Mutex::new(ClipOwnership { owner: None });
 
 /// Owns thread-affine window and graphics resources. Create, use and drop
-/// this window on its event-loop thread. Raw handles prevent cross-thread use.
+/// this window on its event-loop thread.
 ///
-/// ```compile_fail
+/// `NativeWindow` is deliberately neither `Send` nor `Sync`: the `HWND`/`HDC`
+/// and the GL context handle are raw pointers owned by the thread that created
+/// them, and `SetCapture`, `ShowCursor` and `wglMakeCurrent` are all per-thread
+/// Win32/WGL state that only that thread may mutate. There is no `unsafe impl
+/// Send`/`Sync` here any more, and there must never be one: the only shared
+/// state is the process-global clip owner (`CURSOR_CLIP`), which is
+/// `Mutex`-guarded on its own and therefore needs no auto-trait claim from the
+/// window.
+///
+/// The pins below are `E0277` (trait bound not satisfied) so they keep testing
+/// the auto-trait verdict itself: an unrelated doc breakage cannot make them
+/// pass for the wrong reason, and a re-added `unsafe impl` fails them.
+///
+/// ```compile_fail,E0277
 /// fn require_send<T: Send>() {}
 /// require_send::<ow_platform::NativeWindow>();
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// fn require_sync<T: Sync>() {}
 /// require_sync::<ow_platform::NativeWindow>();
 /// ```

@@ -311,6 +311,35 @@ impl Delta {
 /// the tick source is known to have jumped. [`tick_is_newer`] is the same
 /// wrap-aware comparison for callers reading [`BaselineHistory::latest`] and
 /// [`BaselineHistory::oldest_tick`], whose ticks are raw values.
+///
+/// # Wiring
+///
+/// This type holds no session state and this crate never calls it: the layer
+/// that owns both the world snapshots and the per-client acknowledged tick does
+/// (the session layer is payload-opaque, see the crate docs). The shape is one
+/// record per simulation tick, and the acknowledged tick's snapshot as the
+/// [`plan_packets`](crate::plan_packets) baseline:
+///
+/// ```
+/// use ow_math::Vec3;
+/// use ow_net::{
+///     plan_packets, BaselineHistory, EntityState, RecordOutcome, ReplicationConfig, Snapshot,
+/// };
+///
+/// let mut history = BaselineHistory::new(64);
+/// let mut world = Snapshot::new(1);
+/// world.insert(7, EntityState::default());
+/// assert_eq!(history.record(world), RecordOutcome::Recorded);
+///
+/// let latest = history.latest().expect("just recorded");
+/// // What the client acknowledged: the delta baseline for this tick.
+/// let known = history
+///     .get(latest.tick)
+///     .cloned()
+///     .unwrap_or_else(|| Snapshot::new(latest.tick));
+/// let plan = plan_packets(&known, latest, Vec3::ZERO, &ReplicationConfig::default());
+/// assert!(plan.is_empty(), "a client at the latest tick is already up to date");
+/// ```
 #[derive(Debug, Clone)]
 pub struct BaselineHistory {
     capacity: usize,

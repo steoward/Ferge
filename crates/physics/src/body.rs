@@ -111,6 +111,19 @@ impl RigidBody {
         self.is_sleeping = false;
     }
 
+    /// World-space bounds of this body's collider, or `None` without one.
+    ///
+    /// Sphere, box and capsule return their exact world AABB.
+    ///
+    /// `ColliderShape::Plane` is an infinite halfspace and therefore has no
+    /// AABB at all. For those this returns a bounded *representative* slab
+    /// around the plane point `normal * distance` (±1000 in X/Z, ±1 in Y): it
+    /// is only a finite hint for callers that insist on a box, and it is **not**
+    /// the plane's extent, not a culling volume, and not a contact region.
+    /// `PhysicsWorld` never uses it for planes — its broadphase pairs each
+    /// infinite plane with every candidate body directly — and the substep
+    /// pre-scan skips plane extents, so nothing in the solver depends on this
+    /// approximation (QA-01 residual).
     pub fn get_aabb(&self) -> Option<(Vec3, Vec3)> {
         self.collider_shape.as_ref().map(|shape| {
             match shape {
@@ -151,4 +164,45 @@ pub struct BodyShape {
     pub position: Vec3,
     pub rotation: Quat,
     pub scale: Vec3,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// QA-01 residual: the plane bounds are a documented finite hint only, so
+    /// they must at least stay finite, ordered, and contain the plane point
+    /// (including for degenerate normals and extreme distances) — a caller
+    /// must never receive an inverted or non-finite box from a public field.
+    #[test]
+    fn plane_bounds_are_a_finite_hint_containing_the_plane_point() {
+        for (normal, distance) in [
+            (Vec3::UP, 0.0),
+            (Vec3::new(1.0, 0.0, 0.0), 12.5),
+            (Vec3::new(0.0, 1.0, 1.0), -3.0),
+            (Vec3::ZERO, 4.0),
+            (Vec3::UP, 1.0e30),
+        ] {
+            let mut body = RigidBody::new(7, BodyType::Static);
+            body.collider_shape = Some(ColliderShape::Plane(normal, distance));
+            let (min, max) = body.get_aabb().expect("plane bodies have a hint box");
+            for a in [min.x, min.y, min.z, max.x, max.y, max.z] {
+                assert!(a.is_finite(), "non-finite bound for {normal:?}/{distance}");
+            }
+            assert!(min.x <= max.x && min.y <= max.y && min.z <= max.z);
+
+            let point = normal.normalize() * distance;
+            let slack = 1.0e-3 * distance.abs().max(1.0);
+            for (low, high, value) in [
+                (min.x, max.x, point.x),
+                (min.y, max.y, point.y),
+                (min.z, max.z, point.z),
+            ] {
+                assert!(
+                    value >= low - slack && value <= high + slack,
+                    "plane point {point:?} outside [{min:?}, {max:?}]"
+                );
+            }
+        }
+    }
 }

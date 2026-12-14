@@ -22,6 +22,19 @@
 //! [`Cascade::split_far`] and [`Cascade::texel_world`]. See the `ShadowPass`
 //! documentation in `pass.rs` for the wiring the deferred and GPU passes
 //! must provide.
+//!
+//! # Cascade selection (CSM-9, by design)
+//!
+//! [`select_cascade`] hard-selects exactly one cascade per receiver: there is
+//! no cross-cascade blend band, on purpose. Blending would have to sample two
+//! depth maps and mix them by view-depth in both the software lighting pass and
+//! the GLSL lighting program, and the softened penumbra it buys is small next
+//! to the cost of a second depth fetch per pixel on every receiver. The seam
+//! is therefore an accepted, documented artefact: across a split the PCF
+//! kernel's world width and the per-cascade bias step by the inter-cascade
+//! texel ratio, so penumbra softness changes abruptly along the split
+//! distance. Callers that need a seam-free look should use fewer, larger
+//! cascades or a single map.
 
 use ow_math::{Mat4, Vec3};
 use ow_platform::gl;
@@ -658,6 +671,20 @@ fn fit_cascades_with(
         }
 
         let projection = Mat4::orthographic(-radius, radius, -radius, radius, near, far);
+        let view_projection = projection * view;
+        // The module's promise is a usable matrix for *any* input, not merely
+        // a finite one: every published fitted cascade is checked where it is
+        // produced, so a regression in the clamps above fails loudly in debug
+        // builds and the release tests below instead of silently sampling a
+        // black shadow map (CSM-11).
+        debug_assert!(
+            view_projection.m.iter().all(|value| value.is_finite()),
+            "cascade {index}: non-finite view-projection from radius {radius}, depth {near}..{far}"
+        );
+        debug_assert!(
+            radius.is_finite() && radius > 0.0 && texel.is_finite() && texel > 0.0,
+            "cascade {index}: degenerate volume radius {radius}, texel {texel}"
+        );
         cascades.push(Cascade {
             index: index as u32,
             split_near,
@@ -668,7 +695,7 @@ fn fit_cascades_with(
             far,
             view,
             projection,
-            view_projection: projection * view,
+            view_projection,
             texel_world: texel,
         });
     }
@@ -679,6 +706,10 @@ fn fit_cascades_with(
 ///
 /// Distances before the first split select cascade `0`; distances at or past
 /// the last split select the final cascade. An empty slice returns `None`.
+///
+/// The selection is hard: one cascade per receiver and no blend band, so the
+/// penumbra and bias step across a split (see the module-level "Cascade
+/// selection" note, CSM-9).
 ///
 /// The choice is the upper bound over `split_far` (the count of boundaries at
 /// or below `view_depth`, clamped to the last cascade), exactly like the GPU
@@ -1418,6 +1449,148 @@ mod tests {
         }
     }
 
+    /// Deterministic LCG so the sweep is reproducible without a dependency.
+    fn lcg(state: &mut u64) -> f32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*state >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    #[test]
+    fn random_fits_keep_every_slice_corner_inside_its_ortho_volume() {
+        let mut state = 0x5eed_1234_abcd_9876u64;
+        for case in 0..96 {
+            let position = Vec3::new(
+                (lcg(&mut state) - 0.5) * 500.0,
+                (lcg(&mut state) - 0.5) * 500.0,
+                (lcg(&mut state) - 0.5) * 500.0,
+            );
+            let target = position
+                + Vec3::new(
+                    (lcg(&mut state) - 0.5) * 100.0,
+                    (lcg(&mut state) - 0.5) * 100.0,
+                    (lcg(&mut state) - 0.5) * 100.0,
+                );
+            let view = if (target - position).length_squared() > 1.0e-2 {
+                view_at(position, target)
+            } else {
+                view_at(position, position + Vec3::new(0.0, 0.0, -1.0))
+            };
+            let near = 0.05 + lcg(&mut state) * 2.0;
+            let far = near + 5.0 + lcg(&mut state) * 4000.0;
+            let aspect = 0.2 + lcg(&mut state) * 4.0;
+            let fov = 0.2 + lcg(&mut state) * 2.1;
+            let light = Vec3::new(
+                lcg(&mut state) * 2.0 - 1.0,
+                lcg(&mut state) * 2.0 - 1.0,
+                lcg(&mut state) * 2.0 - 1.0,
+            );
+            let count = 1 + case % MAX_CASCADES;
+            let size = [1u32, 2, 3, 7, 64, 512, 2048][case as usize % 7];
+            let bounds = match case % 4 {
+                0 => None,
+                1 => Some((
+                    Vec3::new(-30.0, -5.0, -30.0),
+                    Vec3::new(30.0, 40.0, 30.0),
+                )),
+                2 => Some((
+                    Vec3::new(200.0, -2.0, -2.0),
+                    Vec3::new(240.0, 12.0, 2.0),
+                )),
+                _ => Some((Vec3::splat(-4000.0), Vec3::splat(4000.0))),
+            };
+            let params = CascadeParams {
+                view,
+                fov_y: fov,
+                aspect,
+                near,
+                far,
+                light_direction: light,
+                scene_bounds: bounds,
+            };
+            let config = CascadeConfig {
+                cascade_count: count,
+                split_lambda: lcg(&mut state),
+                shadow_map_size: size,
+                depth_padding: lcg(&mut state) * 4.0,
+                stabilize: case % 3 != 0,
+            };
+            let cascades = fit_cascades(&params, &config);
+            assert_eq!(cascades.len(), count as usize, "case {case}");
+            for cascade in &cascades {
+                assert!(
+                    cascade.view_projection.m.iter().all(|value| value.is_finite()),
+                    "case {case}: non-finite fit {:?}",
+                    cascade.view_projection.m
+                );
+                assert!(
+                    cascade.radius.is_finite()
+                        && cascade.radius > 0.0
+                        && cascade.texel_world.is_finite()
+                        && cascade.texel_world > 0.0
+                        && cascade.near.is_finite()
+                        && cascade.far.is_finite()
+                        && cascade.far > cascade.near,
+                    "case {case}: bad volume radius {} texel {} depth {}..{}",
+                    cascade.radius,
+                    cascade.texel_world,
+                    cascade.near,
+                    cascade.far
+                );
+                assert!(
+                    cascade.split_near <= cascade.split_far,
+                    "case {case}: inverted split range"
+                );
+                let corners = frustum_slice_corners(
+                    &view,
+                    fov,
+                    aspect,
+                    cascade.split_near,
+                    cascade.split_far,
+                );
+                for corner in corners {
+                    // A far cascade can be thousands of units wide, so the
+                    // enclosure is only asserted to a relative tolerance.
+                    assert_contains(cascade, corner, 5.0e-3);
+                }
+            }
+
+            // The orthographic path (CSM-8) owns the same guarantee for its
+            // rectangular prism slices, so every case is fitted twice.
+            let ortho_bounds = (
+                -10.0 - lcg(&mut state) * 200.0,
+                10.0 + lcg(&mut state) * 200.0,
+                -5.0 - lcg(&mut state) * 40.0,
+                5.0 + lcg(&mut state) * 40.0,
+            );
+            let ortho = fit_cascades_orthographic(&params, &config, ortho_bounds);
+            assert_eq!(ortho.len(), count as usize, "ortho case {case}");
+            for cascade in &ortho {
+                assert!(
+                    cascade.view_projection.m.iter().all(|value| value.is_finite()),
+                    "ortho case {case}: non-finite fit {:?}",
+                    cascade.view_projection.m
+                );
+                assert!(
+                    cascade.radius.is_finite()
+                        && cascade.radius > 0.0
+                        && cascade.texel_world.is_finite()
+                        && cascade.texel_world > 0.0,
+                    "ortho case {case}: bad volume radius {}",
+                    cascade.radius
+                );
+                let corners = frustum_slice_corners_orthographic(
+                    &view,
+                    ortho_bounds,
+                    cascade.split_near,
+                    cascade.split_far,
+                );
+                for corner in corners {
+                    assert_contains(cascade, corner, 5.0e-3);
+                }
+            }
+        }
+    }
+
     #[test]
     fn map_size_one_skips_texel_snapping_and_still_encloses_the_slice() {
         let view = view_at(Vec3::new(3.0, 4.0, -5.0), Vec3::new(0.0, 1.0, 2.0));
@@ -1455,4 +1628,6 @@ mod tests {
         }
     }
 }
+
+
 

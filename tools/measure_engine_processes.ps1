@@ -1,6 +1,22 @@
 # Sample already-running processes without changing focus, input or game state.
 # Example (PowerShell 7): ./tools/measure_engine_processes.ps1 -IncludeFerge
 # Supply the workload and graphics settings separately when publishing results.
+#
+# Non-intrusive by construction — this script only reads OS counters:
+#  - Workload data comes from Get-Process / Process.Refresh(): CPU times,
+#    working set, private bytes and thread count. No focus change, no
+#    SetForegroundWindow, no ShowWindow, no keybd_event, no input of any kind.
+#  - It never attaches to, debugs, suspends or reads the address space of the
+#    target process, and it never modifies or deletes its files.
+#  - The only file access is static: VersionInfo of the image plus
+#    `rea inspect-pe-resources <image>` (a PE parser run against the file on
+#    disk), so `rea` must be on PATH.
+#  - Nothing is written to disk; the JSON report goes to stdout.
+#  - It requires exactly one running instance of each sampled process name and
+#    aborts instead of guessing when a name is missing or ambiguous.
+# The interactive counterpart (tools/gta_live_probe.ps1) is the only tool in
+# tools/ that can take focus or inject input, and it refuses those actions
+# unless -AllowInteractive is passed explicitly.
 [CmdletBinding()]
 param(
     [ValidateRange(2, 601)][int]$Samples = 11,

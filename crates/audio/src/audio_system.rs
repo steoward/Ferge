@@ -534,7 +534,13 @@ impl AudioSystem {
         }
     }
 
-    /// Sets the playback pitch, clamped to a finite positive range.
+    /// Sets the playback pitch for every live voice of `id`.
+    ///
+    /// The supported range is `0.01..=8.0` (0.01 = two octaves down, 8.0 =
+    /// three octaves up): finite values outside it are clamped to the bound, so
+    /// a rate above 8x plays at 8x rather than running away, and a zero or
+    /// negative rate becomes the lower bound. A non-finite value restores 1.0
+    /// instead of silencing the voice.
     pub fn set_sound_pitch(&self, id: u32, pitch: f32) {
         let pitch = sanitize_pitch(pitch);
         for voice in self.voices.write().iter_mut() {

@@ -186,6 +186,7 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
             let mut material = GltfMaterial {
                 name: m.get_str("name").map(|s| s.to_string()),
                 double_sided: m.get("doubleSided").and_then(JsonValue::as_bool).unwrap_or(false),
+                extras: GltfMaterialExtras::from_json(m.get("extras")),
                 ..Default::default()
             };
 
@@ -1044,6 +1045,71 @@ mod tests {
         let model = load_gltf_from_bytes(&json, vec![1; 16]).expect("payload bounds buffer 0");
         assert_eq!(model.document.buffers[0].byte_length, 16);
         assert_eq!(model.document.buffers[0].byte_length, model.binary.len());
+    }
+
+    /// A one-material document whose material may carry an `extras` object.
+    fn material_document(extras: &str) -> String {
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[],"materials":[{{"name":"skin","doubleSided":true{extras}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn material_extras_author_detail_scale_and_wrinkle_strength() {
+        // Roadmap item 23 L7: the renderer already consumes these two named
+        // material properties; this is the asset-side authoring path.
+        let json = material_document(r#","extras":{"detail_scale":[4,2],"wrinkle_strength":0.25}"#);
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("materials parse");
+        let material = &model.document.materials[0];
+        assert_eq!(material.extras.detail_scale, Some([4.0, 2.0]));
+        assert_eq!(material.extras.wrinkle_strength, Some(0.25));
+        // The rest of the material still parses as before.
+        assert_eq!(material.name.as_deref(), Some("skin"));
+        assert!(material.double_sided);
+
+        // A single number is a uniform factor on both axes, matching the
+        // renderer's scalar-to-Vec2 property coercion.
+        let json = material_document(r#","extras":{"detail_scale":3}"#);
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("scalar detail_scale parses");
+        assert_eq!(model.document.materials[0].extras.detail_scale, Some([3.0, 3.0]));
+    }
+
+    #[test]
+    fn material_without_extras_authors_nothing() {
+        // No extras: the renderer's own defaults must apply unchanged, so
+        // nothing may be fabricated here.
+        let model = load_gltf_from_bytes(&material_document(""), Vec::new()).expect("materials parse");
+        let extras = model.document.materials[0].extras;
+        assert_eq!(extras, GltfMaterialExtras::default());
+        assert!(extras.detail_scale.is_none());
+        assert!(extras.wrinkle_strength.is_none());
+    }
+
+    #[test]
+    fn material_extras_author_nothing_from_hostile_values() {
+        // Out of `f32` range, wrong shape, wrong type and null all author
+        // nothing rather than a poisoned or invented factor.
+        for extras in [
+            r#","extras":{"detail_scale":[1e40,2],"wrinkle_strength":1e40}"#,
+            r#","extras":{"detail_scale":[1,2,3],"wrinkle_strength":"0.5"}"#,
+            r#","extras":{"detail_scale":"big","wrinkle_strength":null}"#,
+            r#","extras":{"detail_scale":null}"#,
+            r#","extras":[]"#,
+        ] {
+            let model = load_gltf_from_bytes(&material_document(extras), Vec::new())
+                .expect("hostile extras still load");
+            let parsed = model.document.materials[0].extras;
+            assert!(
+                parsed.detail_scale.is_none(),
+                "detail_scale authored from {extras}: {:?}",
+                parsed.detail_scale
+            );
+            assert!(
+                parsed.wrinkle_strength.is_none(),
+                "wrinkle_strength authored from {extras}: {:?}",
+                parsed.wrinkle_strength
+            );
+        }
     }
 
     #[test]

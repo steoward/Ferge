@@ -1356,10 +1356,16 @@ fn recover_vehicle_bones(image: &RageImage) -> Vec<RageBone> {
             .u64_at(offset)
             .and_then(|pointer| image.resolve_any(pointer))
         {
-            if offset >= 0x28 && is_chassis_name(&image.image[name_offset..]) {
-                let bones = walk_vehicle_bone_array(image, offset - 0x28);
-                if bones.len() > best.len() {
-                    best = bones;
+            if offset >= 0x28 {
+                let end = name_offset
+                    .saturating_add(CHASSIS_TAG_LEN)
+                    .min(image.len());
+                record_tag_bytes(&image.image[name_offset..end]);
+                if is_chassis_name(&image.image[name_offset..end]) {
+                    let bones = walk_vehicle_bone_array(image, offset - 0x28);
+                    if bones.len() > best.len() {
+                        best = bones;
+                    }
                 }
             }
         }
@@ -1368,10 +1374,37 @@ fn recover_vehicle_bones(image: &RageImage) -> Vec<RageBone> {
     best
 }
 
+/// Bytes the chassis classifier may compare per candidate: the eight-byte tag
+/// (`chassis\0`) of a vehicle bone record.
+const CHASSIS_TAG_LEN: usize = 8;
+
 /// Compare exactly one fixed-size tag per candidate. A pointer may target a
-/// long unterminated tail shared by thousands of other records.
-fn is_chassis_name(bytes: &[u8]) -> bool {
-    bytes.get(..8).is_some_and(|tag| tag.eq_ignore_ascii_case(b"chassis\0"))
+/// long unterminated tail shared by thousands of other records, so the caller
+/// hands this function at most [`CHASSIS_TAG_LEN`] bytes and never lets it
+/// search for a terminator.
+fn is_chassis_name(tag: &[u8]) -> bool {
+    tag.get(..CHASSIS_TAG_LEN)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(b"chassis\0"))
+}
+
+// Test-only instrumentation of the chassis scan's work: the number of image
+// bytes handed to [`is_chassis_name`] on this thread.
+//
+// The scan is only linear in the image size because each candidate costs one
+// tag comparison instead of a rescan of an unterminated tail. Pinning that
+// with a wall-clock ratio is flaky by construction (wave-16 F8), so the
+// regression test counts examined bytes instead - an exact, deterministic
+// number.
+#[cfg(test)]
+thread_local! {
+    static CHASSIS_TAG_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn record_tag_bytes(tag: &[u8]) {
+    #[cfg(test)]
+    CHASSIS_TAG_BYTES.with(|bytes| bytes.set(bytes.get() + tag.len()));
+    #[cfg(not(test))]
+    let _ = tag;
 }
 
 /// Upper bound for a vehicle bone array.
@@ -4260,6 +4293,60 @@ mod tests {
             put_ptr(&mut image.image, offset, 32768);
         }
         assert!(recover_vehicle_bones(&image).is_empty());
+    }
+
+    /// Image whose every qword in the first half is a system pointer into one
+    /// shared NUL-free tail. An unbounded name read rescans the tail per
+    /// pointer (quadratic); a bounded one compares a single tag per candidate.
+    fn bone_scan_image(size: usize) -> RageImage {
+        let mut bytes = vec![b'A'; size];
+        let tail = size / 2;
+        for offset in (0..tail).step_by(8) {
+            put_ptr(&mut bytes, offset, tail);
+        }
+        let mut image = synthetic_vehicle_fragment();
+        image.image = bytes;
+        image
+    }
+
+    /// Pins the *bounded* name read deterministically. Wave-16 F8: the previous
+    /// pin compared wall-clock timings and failed spuriously on loaded CI
+    /// machines, so it counts the image bytes the classifier examines instead.
+    /// Each candidate may hand over at most one eight-byte tag, which makes the
+    /// scan linear: the quadratic rescan of the shared NUL-free tail would
+    /// examine `tail` bytes per candidate, orders of magnitude above this bound.
+    #[test]
+    fn vehicle_bone_scan_examines_a_bounded_tag_per_candidate() {
+        fn scanned_bytes(size: usize) -> (usize, usize) {
+            let image = bone_scan_image(size);
+            CHASSIS_TAG_BYTES.with(|bytes| bytes.set(0));
+            assert!(recover_vehicle_bones(&image).is_empty());
+            (CHASSIS_TAG_BYTES.with(|bytes| bytes.get()), size / 2 / 8)
+        }
+
+        for size in [64 * 1024, 256 * 1024] {
+            let (examined, candidates) = scanned_bytes(size);
+            // Every pointer slot in the image was considered exactly once...
+            assert!(
+                examined > 0,
+                "the scan must actually examine candidate names"
+            );
+            // ...and each one cost at most a fixed-size tag, never a tail scan.
+            assert!(
+                examined <= candidates * CHASSIS_TAG_LEN,
+                "{size}-byte image examined {examined} name bytes for {candidates} candidates, \
+                 more than one {CHASSIS_TAG_LEN}-byte tag each"
+            );
+        }
+
+        // Four times the image is four times the work: linear, not quadratic.
+        let (small, small_candidates) = scanned_bytes(64 * 1024);
+        let (large, large_candidates) = scanned_bytes(256 * 1024);
+        assert_eq!(large_candidates, small_candidates * 4);
+        assert!(
+            large <= small * 4 + 16 * CHASSIS_TAG_LEN,
+            "work grew superlinearly: {small} bytes for 64 KiB, {large} for 256 KiB"
+        );
     }
 
     #[test]

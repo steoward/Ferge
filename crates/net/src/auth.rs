@@ -871,7 +871,10 @@ mod tests {
             AuthenticatedTrust::Pinned(server_public),
             Arc::new(verifier),
         );
-        let mut server = SecureSession::server_secure(config, Arc::new(server_identity));
+        // Single HELLO/WELCOME round trip: drive the pre-cookie mode (the
+        // enforced HELLO cookie challenge has its own tests in `session`).
+        let mut server = SecureSession::server_secure(config, Arc::new(server_identity))
+            .without_hello_cookie();
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = sent(server.receive(&hello, now)).expect("welcome");
@@ -909,10 +912,13 @@ mod tests {
             AuthenticatedTrust::Pinned(wrong_pin),
             Arc::new(verifier),
         );
+        // Single HELLO/WELCOME round trip: drive the pre-cookie mode (the
+        // enforced HELLO cookie challenge has its own tests in `session`).
         let mut server = SecureSession::server_secure(
             config,
             Arc::new(Ed25519Identity::from_seed([0x42; 32])),
-        );
+        )
+        .without_hello_cookie();
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = sent(server.receive(&hello, now)).expect("welcome");

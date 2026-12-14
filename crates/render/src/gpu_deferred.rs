@@ -39,6 +39,7 @@ use ow_platform::gl;
 use ow_platform::GlProgram;
 
 use crate::mesh::Vertex;
+use crate::material::{Material, MaterialProperty};
 
 use std::cell::{Cell, RefCell};
 
@@ -348,6 +349,9 @@ uniform mat4 u_light_view_proj;
 uniform float u_shadow_bias;
 uniform vec2 u_inv_resolution;
 uniform vec2 u_shadow_inv_size;
+// World size of one directional shadow texel, so the receiver offset scales
+// with the fitted cascade/map instead of a fixed 0.02 (qa-render-final F5).
+uniform float u_shadow_texel_world;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_eye;
@@ -371,15 +375,27 @@ uniform sampler2D u_spot_shadow_map;
 uniform mat4 u_spot_light_vp;
 uniform float u_spot_shadow_bias;
 uniform vec2 u_spot_shadow_inv_size;
+// World size of one spot-map texel per unit of receiver distance
+// (2 tan(fov/2) / size), so the receiver offset tracks the cone's texel size.
+uniform float u_spot_shadow_texel_per_unit;
 // Index of the spot light whose single shadow map was rendered (-1 = none).
 uniform int u_spot_shadow_index;
 uniform samplerCube u_point_shadow_cube;
 uniform vec3 u_point_shadow_pos;
 uniform mat4 u_point_shadow_faces[6];
 uniform float u_point_shadow_bias;
+// World size of one cube-face texel per unit of receiver distance (2 / size).
+uniform float u_point_shadow_texel_per_unit;
 // Index of the point light whose single cube shadow map was rendered (-1 = none).
 uniform int u_point_shadow_index;
 out vec4 fragColor;
+
+// Receiver normal offset for a shadow texel, mirroring
+// crate::deferred::shadow_normal_offset: at least one texel, floored at the
+// legacy offset so a very small texel still clears the depth bias.
+float shadow_normal_offset(float texel_world) {
+    return max(0.02, max(texel_world, 0.0));
+}
 
 // Zero-length vectors would make GLSL normalize undefined (NaN on some
 // drivers); return zero instead so downstream dots stay finite.
@@ -535,7 +551,7 @@ void main() {
     vec3 l = safe_normalize(-u_light_dir);
     vec3 view = safe_normalize(u_eye - world);
 
-    float shadow = shadow_factor(world + normal * 0.02);
+    float shadow = shadow_factor(world + normal * shadow_normal_offset(u_shadow_texel_world));
     float ao = ambient_occlusion(world, normal);
     vec3 color = shade(normal, view, l, u_light_color, albedo, roughness, metallic) * shadow * ao;
     for (int i = 0; i < 4; i++) {
@@ -552,7 +568,10 @@ void main() {
         // other light keeps its own distance falloff.
         float point_shadow = 1.0;
         if (i == u_point_shadow_index) {
-            point_shadow = point_shadow_factor(world + normal * 0.02);
+            // One cube texel at this receiver's distance (the cube face spans
+            // 90 degrees, so the texel grows linearly with distance).
+            float texel = u_point_shadow_texel_per_unit * distance;
+            point_shadow = point_shadow_factor(world + normal * shadow_normal_offset(texel));
         }
         vec3 radiance = u_point_light_color[i] * u_point_light_intensity[i] * falloff * falloff * point_shadow;
         color += shade(normal, view, delta / distance, radiance, albedo, roughness, metallic) * ao;
@@ -577,7 +596,12 @@ void main() {
             0.0,
             1.0);
         float falloff = 1.0 - distance / u_spot_light_radius[i];
-        float spot_shadow = (i == u_spot_shadow_index) ? spot_shadow_factor(world + normal * 0.02) : 1.0;
+        float spot_shadow = 1.0;
+        if (i == u_spot_shadow_index) {
+            // One texel of the perspective spot map at this receiver's distance.
+            float texel = u_spot_shadow_texel_per_unit * distance;
+            spot_shadow = spot_shadow_factor(world + normal * shadow_normal_offset(texel));
+        }
         vec3 radiance = u_spot_light_color[i] * u_spot_light_intensity[i] * falloff * falloff * cone * spot_shadow;
         color += shade(normal, view, to_light, radiance, albedo, roughness, metallic) * ao;
     }
@@ -601,9 +625,12 @@ void main() {
 
 /// Smallest world-space normal offset applied before projecting a receiver.
 ///
-/// The single-map path uses this constant directly; the cascade path keeps it
-/// as a floor and grows the offset to one shadow texel for far cascades, where
-/// a texel is much wider than the legacy offset.
+/// Canonical for both paths: the software reference exposes the same value as
+/// [`crate::deferred::MIN_SHADOW_NORMAL_OFFSET`] (a test pins the two together),
+/// and every per-light-type offset below is `max(this, one shadow texel at the
+/// receiver)`. The literal is spelled out because the shader audit in
+/// `shader.rs` substitutes this constant's source text into the generated
+/// cascade variant.
 const MIN_SHADOW_NORMAL_OFFSET: f32 = 0.02;
 
 /// The single-map directional shadow function of [`LIGHTING_FRAGMENT`].
@@ -695,7 +722,7 @@ int cascade_layer(float view_depth) {{
         )
         .replace(SINGLE_SHADOW_FACTOR, &shadow_factor)
         .replace(
-            "float shadow = shadow_factor(world + normal * 0.02);",
+            "float shadow = shadow_factor(world + normal * shadow_normal_offset(u_shadow_texel_world));",
             "float shadow = shadow_factor(world, normal);",
         )
 }
@@ -938,6 +965,36 @@ impl GpuMaterial {
         }
     }
 
+    /// Authors the material scalars from a [`Material`]'s authored properties.
+    ///
+    /// The software deferred path reads its detail inputs from the material
+    /// properties [`crate::deferred::DETAIL_SCALE_PROPERTY`] and
+    /// [`crate::deferred::WRINKLE_STRENGTH_PROPERTY`]. Without this
+    /// constructor the GPU fields were reachable only by hand, so the same
+    /// asset rendered with different detail tiling and wrinkle weight on the
+    /// two back ends (roadmap item 23 L7).
+    ///
+    /// Property forms match the software path exactly: a `Vec2` scale, or a
+    /// uniform `Float` scale applied to both axes; strength is a `Float` or an
+    /// `Int`. A non-finite scale component falls back to one, a non-finite
+    /// strength to zero, and the strength is clamped to `0..=1`. The flat
+    /// surface scalars come from [`Material::roughness`]/[`Material::metallic`].
+    ///
+    /// Texture slots stay zero: the GPU path binds GL texture ids owned by the
+    /// renderer, which a [`Material`] does not carry. Set them on the result,
+    /// e.g. `GpuMaterial { albedo, ..GpuMaterial::from_material(&material) }`.
+    pub fn from_material(material: &Material) -> Self {
+        Self {
+            roughness: finite_or(material.roughness, 0.0).clamp(0.0, 1.0),
+            metallic: finite_or(material.metallic, 0.0).clamp(0.0, 1.0),
+            detail_scale: material_vec2(material, crate::deferred::DETAIL_SCALE_PROPERTY)
+                .map(|scale| Vec2::new(finite_or(scale.x, 1.0), finite_or(scale.y, 1.0)))
+                .unwrap_or(Vec2::ONE),
+            wrinkle_strength: crate::deferred::wrinkle_strength(material),
+            ..Self::default()
+        }
+    }
+
     /// Finite, in-range detail and wrinkle scalars for the GL uniforms.
     ///
     /// Mirrors the Prologue boundary: a non-finite `detail_scale` component
@@ -961,6 +1018,25 @@ impl GpuMaterial {
             wrinkle_strength: finite_or(self.wrinkle_strength, 0.0).clamp(0.0, 1.0),
             ..self
         }
+    }
+}
+
+/// Returns `value` when finite, `fallback` otherwise.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// A `Vec2`-or-uniform-`Float` material property, like the software path's
+/// [`crate::deferred::DETAIL_SCALE_PROPERTY`] reader.
+fn material_vec2(material: &Material, name: &str) -> Option<Vec2> {
+    match material.get_property(name)? {
+        MaterialProperty::Vec2(value) => Some(*value),
+        MaterialProperty::Float(value) => Some(Vec2::new(*value, *value)),
+        _ => None,
     }
 }
 
@@ -1310,6 +1386,7 @@ struct LightingUniforms {
     shadow_bias: UniformLocation,
     inv_resolution: UniformLocation,
     shadow_inv_size: UniformLocation,
+    shadow_texel_world: UniformLocation,
     light_dir: UniformLocation,
     light_color: UniformLocation,
     eye: UniformLocation,
@@ -1324,11 +1401,13 @@ struct LightingUniforms {
     spot_light_vp: UniformLocation,
     spot_shadow_bias: UniformLocation,
     spot_shadow_inv_size: UniformLocation,
+    spot_shadow_texel_per_unit: UniformLocation,
     spot_shadow_index: UniformLocation,
     point_shadow_cube: UniformLocation,
     point_shadow_pos: UniformLocation,
     point_shadow_faces: [UniformLocation; 6],
     point_shadow_bias: UniformLocation,
+    point_shadow_texel_per_unit: UniformLocation,
     point_shadow_index: UniformLocation,
 }
 
@@ -1343,6 +1422,7 @@ impl LightingUniforms {
             shadow_bias: UniformLocation::resolve(program, "u_shadow_bias"),
             inv_resolution: UniformLocation::resolve(program, "u_inv_resolution"),
             shadow_inv_size: UniformLocation::resolve(program, "u_shadow_inv_size"),
+            shadow_texel_world: UniformLocation::resolve(program, "u_shadow_texel_world"),
             light_dir: UniformLocation::resolve(program, "u_light_dir"),
             light_color: UniformLocation::resolve(program, "u_light_color"),
             eye: UniformLocation::resolve(program, "u_eye"),
@@ -1400,6 +1480,10 @@ impl LightingUniforms {
             spot_light_vp: UniformLocation::resolve(program, "u_spot_light_vp"),
             spot_shadow_bias: UniformLocation::resolve(program, "u_spot_shadow_bias"),
             spot_shadow_inv_size: UniformLocation::resolve(program, "u_spot_shadow_inv_size"),
+            spot_shadow_texel_per_unit: UniformLocation::resolve(
+                program,
+                "u_spot_shadow_texel_per_unit",
+            ),
             spot_shadow_index: UniformLocation::resolve(program, "u_spot_shadow_index"),
             point_shadow_cube: UniformLocation::resolve(program, "u_point_shadow_cube"),
             point_shadow_pos: UniformLocation::resolve(program, "u_point_shadow_pos"),
@@ -1407,6 +1491,10 @@ impl LightingUniforms {
                 UniformLocation::resolve(program, &format!("u_point_shadow_faces[{face}]"))
             }),
             point_shadow_bias: UniformLocation::resolve(program, "u_point_shadow_bias"),
+            point_shadow_texel_per_unit: UniformLocation::resolve(
+                program,
+                "u_point_shadow_texel_per_unit",
+            ),
             point_shadow_index: UniformLocation::resolve(program, "u_point_shadow_index"),
         }
     }
@@ -1826,6 +1914,12 @@ pub struct GpuDeferred {
     taa_prev_projection: Cell<Mat4>,
     /// View-projection used by the most recent frame (includes TAA jitter), so
     /// forward overlays can align with the deferred image.
+    ///
+    /// `Mat4::IDENTITY` before the first frame and after
+    /// [`GpuDeferred::reset_taa_history`]. Overlays that need the *projection*
+    /// take it as the return value of [`GpuDeferred::render_for_overlays`]
+    /// instead: recovering it as `last_view_projection * view⁻¹` trusts a stale
+    /// cell and amplifies error at extreme eye positions (wave-16 F4).
     taa_last_view_projection: Cell<Mat4>,
     quad: [f32; 8],
 }
@@ -2194,6 +2288,9 @@ impl GpuDeferred {
 
     /// Drops the temporal history: the next frame resolves at weight zero.
     /// Call this on camera cuts, teleports, FOV changes or scene swaps.
+    ///
+    /// Also clears the frame projection report so a caller cannot read the
+    /// previous camera's matrices as if they described the next frame.
     pub fn reset_taa_history(&self) {
         self.taa_has_history.set(false);
         self.taa_history.set(0);
@@ -2201,6 +2298,7 @@ impl GpuDeferred {
         self.taa_prev_view_projection.set(Mat4::IDENTITY);
         self.taa_prev_view.set(Mat4::IDENTITY);
         self.taa_prev_projection.set(Mat4::IDENTITY);
+        self.taa_last_view_projection.set(Mat4::IDENTITY);
     }
 
     /// The view-projection used by the most recent frame, TAA jitter included.
@@ -2325,7 +2423,8 @@ impl GpuDeferred {
             }
             mark = std::time::Instant::now();
         };
-        let light_view_projection = light_view_projection(bounds, light_direction);
+        let (light_view_projection, light_texel_world) =
+            light_view_projection(bounds, light_direction, self.shadow_size as u32);
         // Cascades past the array cap are dropped; one cascade (or none)
         // keeps the legacy single-map path untouched.
         let submitted_cascades = lighting.cascades.len();
@@ -2629,6 +2728,12 @@ impl GpuDeferred {
                     .expect("the cascade program exists once cascades are active");
                 cascade_lighting.program.bind();
                 self.upload_lighting(&cascade_lighting.uniforms, &upload);
+                // Declared by both variants; the cascade shader derives its
+                // offset from `u_cascade_texel[layer]` instead.
+                cascade_lighting
+                    .uniforms
+                    .shadow_texel_world
+                    .set_1f(light_texel_world);
                 bind_array_unit(3, self.cascade_targets.borrow().texture);
                 cascade_lighting.cascade.shadow_map.set_1i(3);
                 let gpu_size = self.shadow_size as u32;
@@ -2655,6 +2760,9 @@ impl GpuDeferred {
                 self.lighting_uniforms
                     .light_view_proj
                     .set_mat4(&light_view_projection);
+                self.lighting_uniforms
+                    .shadow_texel_world
+                    .set_1f(light_texel_world);
                 self.upload_lighting(&self.lighting_uniforms, &upload);
             }
             draw_quad(&self.quad);
@@ -2873,6 +2981,15 @@ impl GpuDeferred {
                 1.0 / self.spot_shadow_size as f32,
                 1.0 / self.spot_shadow_size as f32,
             );
+            // Same texel-per-unit-distance the software path derives for the
+            // owner spot light, so both offset receivers by one texel.
+            uniforms.spot_shadow_texel_per_unit.set_1f(
+                crate::deferred::perspective_texel_world(
+                    spot_cone_fov(upload.spot_lights[index].outer_cone_cosine),
+                    self.spot_shadow_size as u32,
+                    1.0,
+                ),
+            );
         }
         uniforms
             .point_shadow_index
@@ -2898,6 +3015,14 @@ impl GpuDeferred {
                     .get(index)
                     .copied()
                     .unwrap_or(upload.shadow_bias),
+            );
+            // A cube face spans 90 degrees: one texel is `2 * distance / size`.
+            uniforms.point_shadow_texel_per_unit.set_1f(
+                crate::deferred::perspective_texel_world(
+                    std::f32::consts::FRAC_PI_2,
+                    self.point_shadow_size as u32,
+                    1.0,
+                ),
             );
         }
     }
@@ -3515,7 +3640,10 @@ fn cone_cosine(value: f32) -> f32 {
 }
 
 /// Perspective FOV of the spot shadow cone, safe for out-of-range cosines.
-fn spot_cone_fov(outer_cone_cosine: f32) -> f32 {
+///
+/// Shared with the software reference, which derives the same per-unit texel
+/// size for the owner spot light's receiver offset.
+pub fn spot_cone_fov(outer_cone_cosine: f32) -> f32 {
     (2.0 * cone_cosine(outer_cone_cosine).acos()).clamp(0.1, 3.0)
 }
 
@@ -3768,6 +3896,114 @@ impl Drop for GlResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 23 L7: the GPU material must read the same authored detail
+    /// properties as the software deferred path, instead of only ever seeing
+    /// its hard-coded defaults.
+    #[test]
+    fn gpu_material_authors_detail_inputs_from_material_properties() {
+        let mut material = Material::new("authored");
+        material.set_property(
+            crate::deferred::DETAIL_SCALE_PROPERTY,
+            MaterialProperty::Vec2(Vec2::new(4.0, 2.0)),
+        );
+        material.set_property(
+            crate::deferred::WRINKLE_STRENGTH_PROPERTY,
+            MaterialProperty::Float(0.25),
+        );
+
+        let gpu = GpuMaterial::from_material(&material);
+        assert_eq!(gpu.detail_scale, Vec2::new(4.0, 2.0));
+        assert_eq!(gpu.wrinkle_strength, 0.25);
+        // Texture ids are the renderer's, not the material's.
+        assert_eq!((gpu.albedo, gpu.normal, gpu.surface, gpu.detail, gpu.wrinkle), (0, 0, 0, 0, 0));
+    }
+
+    /// Absent properties keep the neutral defaults the shader expects, and the
+    /// surface scalars follow the material's own roughness/metallic.
+    #[test]
+    fn gpu_material_without_detail_properties_stays_neutral() {
+        let material = Material::new("plain").with_roughness(0.3).with_metallic(0.7);
+        let gpu = GpuMaterial::from_material(&material);
+        assert_eq!(gpu.detail_scale, Vec2::ONE);
+        assert_eq!(gpu.wrinkle_strength, 1.0);
+        assert!((gpu.roughness - 0.3).abs() < 1e-6 && (gpu.metallic - 0.7).abs() < 1e-6);
+    }
+
+    /// A uniform `Float` scale applies to both axes (as on the software path),
+    /// and hostile values sanitise instead of reaching the GL uniforms.
+    #[test]
+    fn gpu_material_accepts_uniform_scale_and_sanitizes_hostile_values() {
+        let mut uniform = Material::new("uniform");
+        uniform.set_property(crate::deferred::DETAIL_SCALE_PROPERTY, MaterialProperty::Float(3.0));
+        assert_eq!(GpuMaterial::from_material(&uniform).detail_scale, Vec2::new(3.0, 3.0));
+
+        let mut hostile = Material::new("hostile");
+        hostile.set_property(
+            crate::deferred::DETAIL_SCALE_PROPERTY,
+            MaterialProperty::Vec2(Vec2::new(f32::NAN, f32::INFINITY)),
+        );
+        hostile.set_property(
+            crate::deferred::WRINKLE_STRENGTH_PROPERTY,
+            MaterialProperty::Float(f32::NAN),
+        );
+        let gpu = GpuMaterial::from_material(&hostile);
+        assert_eq!(gpu.detail_scale, Vec2::ONE, "non-finite scales fall back to one");
+        assert_eq!(gpu.wrinkle_strength, 0.0, "non-finite strength falls back to zero");
+
+        let mut over = Material::new("over");
+        over.set_property(crate::deferred::WRINKLE_STRENGTH_PROPERTY, MaterialProperty::Float(4.0));
+        assert_eq!(GpuMaterial::from_material(&over).wrinkle_strength, 1.0);
+    }
+
+    /// Wave-16 F4: an overlay must be drawn with the *jittered* projection the
+    /// deferred pass rendered with, never the camera's raw projection.
+    ///
+    /// `render_for_overlays` hands that matrix back by value, so no caller has
+    /// to invert a view-projection to recover it (a stale cell plus an inverse
+    /// is what made the old path wrong). This pins the property on the pure
+    /// helper the two paths share: composing the returned projection with the
+    /// view reproduces the frame's view-projection exactly, and using the raw
+    /// projection instead would visibly shift the overlay.
+    #[test]
+    fn overlay_projection_carries_the_taa_jitter() {
+        let view = Mat4::look_at(Vec3::new(3.0, 2.0, 6.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        let (width, height) = (1920.0f32, 1080.0f32);
+
+        let jitter = taa_jitter(0);
+        assert_ne!(jitter, Vec2::ZERO, "the TAA jitter is non-zero at frame 0");
+        let jittered = jittered_projection(&projection, jitter, 1920, 1080);
+        let frame_vp = jittered * view;
+
+        for sample in [
+            Vec3::new(0.5, -0.25, 0.75),
+            Vec3::new(-4.0, 3.0, 9.0),
+            Vec3::new(1.0, -2.0, 0.5),
+        ] {
+            let direct = frame_vp * Vec4::new(sample.x, sample.y, sample.z, 1.0);
+            let composed = jittered * (view * Vec4::new(sample.x, sample.y, sample.z, 1.0));
+            assert!(
+                (direct.x - composed.x).abs() < 1e-3
+                    && (direct.y - composed.y).abs() < 1e-3
+                    && (direct.z - composed.z).abs() < 1e-3,
+                "the overlay projection must compose to the frame VP at {sample:?}"
+            );
+        }
+
+        // The raw projection is off by this frame's jitter: an overlay built
+        // from it would be drawn a fraction of a pixel away from the image.
+        let to_pixels = |matrix: Mat4| {
+            let clip = matrix * Vec4::new(0.5, -0.25, 0.75, 1.0);
+            (clip.x / clip.w * 0.5 * width, clip.y / clip.w * 0.5 * height)
+        };
+        let (jittered_x, jittered_y) = to_pixels(frame_vp);
+        let (raw_x, raw_y) = to_pixels(projection * view);
+        assert!(
+            (jittered_x - raw_x).abs() > 1e-3 || (jittered_y - raw_y).abs() > 1e-3,
+            "a raw overlay projection must not match the jittered frame"
+        );
+    }
 
     #[test]
     fn cube_faces_cover_each_axis_direction() {
@@ -5812,7 +6048,11 @@ fn object_bounds(objects: &[GpuObject]) -> (Vec3, Vec3) {
 }
 
 /// Orthographic light volume fitted to explicit world bounds.
-fn light_view_projection((min, max): (Vec3, Vec3), direction: Vec3) -> Mat4 {
+///
+/// Returns the view-projection and the world size of one shadow texel, so the
+/// receiver offset can track the fitted map exactly like the software path
+/// does with [`ShadowMap::texel_world`](crate::deferred::ShadowMap::texel_world).
+fn light_view_projection((min, max): (Vec3, Vec3), direction: Vec3, size: u32) -> (Mat4, f32) {
     let center = (min + max) * 0.5;
     let radius = ((max - min).length() * 0.5).max(1.0);
     let direction = direction.normalize();
@@ -5824,7 +6064,7 @@ fn light_view_projection((min, max): (Vec3, Vec3), direction: Vec3) -> Mat4 {
     };
     let view = Mat4::look_at(eye, center, up);
     let projection = Mat4::orthographic(-radius, radius, -radius, radius, 0.05, radius * 6.0);
-    projection * view
+    (projection * view, 2.0 * radius / size.max(1) as f32)
 }
 
 impl Drop for GpuDeferred {

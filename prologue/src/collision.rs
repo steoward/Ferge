@@ -824,7 +824,8 @@ pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> O
         grid.collect_ray(origin, dir, max_dist, candidates);
         let mut best = raycast_candidates(level, candidates, origin, dir, max_dist);
         if let Some(terrain) = &level.terrain {
-            if let Some(hit) = raycast_terrain(terrain, origin, dir, max_dist) {
+            let bounds = (level.bounds_min, level.bounds_max);
+            if let Some(hit) = raycast_terrain(terrain, bounds, origin, dir, max_dist) {
                 if best.is_none_or(|b| hit.t < b.t) {
                     best = Some(hit);
                 }
@@ -840,11 +841,13 @@ pub fn raycast_level(level: &Level, origin: Vec3, dir: Vec3, max_dist: f32) -> O
 /// [`Heightfield::raycast`]'s per-ray full-field bounds scan, and it never
 /// treats "origin below the surface" as a hit: only forward triangle
 /// intersections count (a horizontal ray under a deck is not blocked by it,
-/// exactly like the `ow_physics` oracle). The walk is clipped to the XZ
-/// footprint and bounded by the cell count, so huge `max_dist` values cannot
-/// stall it.
+/// exactly like the `ow_physics` oracle). The walk is clipped to
+/// [`terrain_query_rect`] -- the heightfield footprint *and* the level bounds,
+/// which is exactly where [`Level::terrain_height`] answers -- and bounded by
+/// the cell count, so huge `max_dist` values cannot stall it.
 fn raycast_terrain(
     terrain: &GroundField,
+    bounds: (Vec3, Vec3),
     origin: Vec3,
     dir: Vec3,
     max_dist: f32,
@@ -869,7 +872,7 @@ fn raycast_terrain(
     {
         return None;
     }
-    let (t_enter, t_exit) = ray_footprint(field, origin, dir)?;
+    let (t_enter, t_exit) = terrain_query_rect(field, bounds, origin, dir)?;
     let max_t = max_dist.min(t_exit);
     if t_enter > max_t {
         return None;
@@ -963,10 +966,26 @@ fn raycast_terrain(
     best
 }
 
-/// Ray clip against the heightfield's XZ footprint: the parameter range
-/// `[enter, exit]` inside it (`enter` may be negative when the origin is
-/// already inside), or `None` when the ray misses.
-fn ray_footprint(field: &Heightfield, origin: Vec3, dir: Vec3) -> Option<(f32, f32)> {
+/// Rectangle where the terrain answers queries, and the ray clip against it:
+/// the parameter range `[enter, exit]` inside the rectangle (`enter` may be
+/// negative when the origin is already inside), or `None` when the ray misses.
+///
+/// The rectangle is the heightfield footprint **clipped to the level bounds**,
+/// because [`Level::terrain_height`] and [`Level::ground_normal`] refuse
+/// anything outside the bounds. The footprint alone is not that rectangle: the
+/// field is square (it is sized from the larger bounds span, so it overshoots
+/// the shorter axis). Coverage normally keeps the overshoot empty, but the
+/// bounds and the geometry that paints coverage are written in different places
+/// (a hand-authored literal versus `Level`'s own colliders), so any drift
+/// between them made a terrain ray report ground in the band where the matching
+/// point query reports "no ground". [`Level::fit_bounds_to_geometry`] removes
+/// the drift; clipping here makes one rectangle the only rule.
+fn terrain_query_rect(
+    field: &Heightfield,
+    bounds: (Vec3, Vec3),
+    origin: Vec3,
+    dir: Vec3,
+) -> Option<(f32, f32)> {
     let extent = field.extent();
     let mut t0 = f32::NEG_INFINITY;
     let mut t1 = f32::INFINITY;
@@ -974,16 +993,22 @@ fn ray_footprint(field: &Heightfield, origin: Vec3, dir: Vec3) -> Option<(f32, f
         (
             origin.x,
             dir.x,
-            field.origin.x,
-            field.origin.x + extent,
+            field.origin.x.max(bounds.0.x),
+            (field.origin.x + extent).min(bounds.1.x),
         ),
         (
             origin.z,
             dir.z,
-            field.origin.z,
-            field.origin.z + extent,
+            field.origin.z.max(bounds.0.z),
+            (field.origin.z + extent).min(bounds.1.z),
         ),
     ] {
+        // An empty rectangle (bounds that miss the field entirely) is a miss.
+        // The explicit NaN tests keep the range comparison total, so hostile
+        // bounds cannot turn the clip into an unbounded march.
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return None;
+        }
         if d.abs() < 1.0e-9 {
             if o < lo || o > hi {
                 return None;
@@ -2039,6 +2064,69 @@ mod tests {
         assert_eq!(procedural.terrain_height(250.0, 0.0), None);
         // ...and past the floor's own edge there is no invented plane.
         assert_eq!(procedural.terrain_height(0.0, 57.0), None);
+    }
+
+    /// Terrain rays and terrain point queries must agree on where ground
+    /// exists. The procedural snow slab paints heightfield coverage out to
+    /// x = ±220; the level bounds follow that geometry (`fit_bounds_to_geometry`)
+    /// and the terrain march clips to the same rectangle, so both answer out
+    /// there and both refuse past it.
+    #[test]
+    fn terrain_rays_and_point_queries_agree_on_where_ground_exists() {
+        let level = Level::procedural();
+        for x in [150.0f32, 200.5, 210.0, 219.0] {
+            let p = Vec3::new(x, 5.0, -100.0);
+            let h = level
+                .terrain_height(p.x, p.z)
+                .unwrap_or_else(|| panic!("no terrain surface at x = {x}"));
+            approx(h, 0.0);
+            assert!(level.ground_normal(p.x, p.z).is_some(), "normal at x = {x}");
+            let hit = raycast_level(&level, p, Vec3::DOWN, 20.0)
+                .unwrap_or_else(|| panic!("terrain ray missed ground at x = {x}"));
+            approx(hit.point.y, 0.0);
+        }
+
+        // Past the slab's own edge neither query invents a surface: the
+        // heightfield footprint is a square that overshoots the bounds, so the
+        // march must not walk the bare footprint.
+        for x in [221.0f32, 240.0] {
+            let p = Vec3::new(x, 5.0, -100.0);
+            assert_eq!(level.terrain_height(p.x, p.z), None, "x = {x}");
+            assert_eq!(level.ground_normal(p.x, p.z), None, "x = {x}");
+            assert!(
+                raycast_level(&level, p, Vec3::DOWN, 20.0).is_none(),
+                "terrain ray hit ground at x = {x}"
+            );
+        }
+
+        // A cropped bounds rectangle is one rule for both: the terrain march
+        // follows the point query's gate instead of the footprint's coverage.
+        let mut cropped = Level::procedural();
+        cropped.bounds_max.x = 190.0;
+        let terrain = cropped.terrain.as_ref().expect("terrain");
+        let bounds = (cropped.bounds_min, cropped.bounds_max);
+        assert!(
+            raycast_terrain(
+                terrain,
+                bounds,
+                Vec3::new(210.0, 5.0, -100.0),
+                Vec3::DOWN,
+                20.0
+            )
+            .is_none(),
+            "the terrain march must clip to the level bounds"
+        );
+        assert!(
+            raycast_terrain(
+                terrain,
+                bounds,
+                Vec3::new(150.0, 5.0, -100.0),
+                Vec3::DOWN,
+                20.0
+            )
+            .is_some(),
+            "inside the bounds the march still answers"
+        );
     }
 
     /// F4: steep terrain blocks the move instead of embedding the capsule.

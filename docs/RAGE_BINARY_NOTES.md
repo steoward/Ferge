@@ -43,7 +43,9 @@ the CPU time in milliseconds.
 
 Windows supplied 11 samples per process, roughly one second apart, on the
 same machine. Ranges are sample minima and maxima. CPU time is the change
-in cumulative user and kernel time across all threads.
+in cumulative user and kernel time across all threads. The table is the
+earlier two-process record and is kept as recorded; the next subsection
+re-samples the GTA V side only.
 
 | Process and workload | Interval | Working set (MiB) | Private bytes (MiB) | CPU seconds | Threads |
 |---|---:|---:|---:|---:|---:|
@@ -60,6 +62,59 @@ earlier background-only window even recorded a different working set of
 2063.1 MiB. The two workloads cannot establish relative performance, frame
 rate, engine overhead, or equivalent functionality. The table includes
 whole processes, including runtime and driver allocations.
+
+### Refresh sample, 2026-12-14 13:00 local (UTC+04:00)
+
+A second read-only pass ran
+[`tools/measure_engine_processes.ps1`](../tools/measure_engine_processes.ps1)
+with its default sampling (11 samples, 1 s apart) against the already-running
+game, plus one `Get-Process` counter read for start time and virtual size. It
+ran under Windows PowerShell 5.1.26100 (the paragraph above names PowerShell 7,
+which is what the script was written for; the output schema is the same). The
+raw JSON is kept locally at `.rea-analysis/w17_process_samples_2026-12-14.json`
+(gitignored). The
+sampler reads Windows process counters and runs `rea inspect-pe-resources`
+against the installed image file; it does not attach to the process, capture
+the screen, start either application or send input. The probe
+[`tools/gta_live_probe.ps1`](../tools/gta_live_probe.ps1) was used with its
+`status` action only, which reads pid, window handle, rect, CPU and working
+set and exits before the `ShowWindow`/`SetForegroundWindow` path. Its
+`capture` and `key` actions bring the window to the foreground and, for `key`,
+inject keystrokes, so neither was run.
+
+| Property | Observed |
+| --- | --- |
+| Process | `GTA5`, PID 18808, session 1, priority Normal |
+| Image path / version | `D:\Games\Grand Theft Auto V\GTA5.exe`, file version `1.0.3411.0` |
+| Image SHA-256 | `bcb728…a31f69` — identical to section 1 |
+| PE resources (REA) | 55 directory entries, 26 resources, coverage complete, Evidence `ev_6caaf8bd…e3bb` — the same Evidence ID as the earlier pass |
+| Window | title `Grand Theft Auto V`, 1920x1081 at (0,0), visible |
+| Session start / uptime | 12:25:58 local; 34 min at sample time |
+| Working set | 2359.7 MiB in all 11 samples (peak 2359.8 MiB) |
+| Private bytes | 8325.5 MiB in all 11 samples |
+| Virtual size | 12824.6 MiB (peak 12832 MiB) |
+| Handles / threads | 2691 / 97, constant in all 11 samples |
+| CPU time over the window | 627.69 s → 629.64 s, i.e. 1.953 s across all threads in 10.124 s wall |
+
+Host: Intel Core i7-9700K (8 cores / 8 logical), 31.9 GB RAM, Windows 11 Pro
+build 26300 — the same host as `docs/reviews/benchmark-run-2026-12-11.md`.
+
+What this sample does not establish:
+
+- **It was not an active-frame sample.** 1.953 s of CPU across all threads in
+  10.124 s of wall time is about 0.19 of one core on average, so the window
+  was largely idle. Process counters in this state say nothing about a
+  rendering or simulation frame, and nothing here is a frame rate.
+- **The Ferge row was not re-measured.** No `ferge-prologue` process was
+  running, and starting one would take the foreground window and CPU time
+  away from the observed game, so no Ferge benchmark run was launched during
+  this sample. The most recent recorded Ferge run remains
+  `docs/reviews/benchmark-run-2026-12-11.md` (HEAD `2209574`, a different tree
+  from the current HEAD), not a measurement of the current tree.
+- **The other limits above still apply.** Scene, graphics settings and frame
+  cadence were uncontrolled, the installed mod stack is part of the measured
+  process and not part of RAGE, and per-operation internal throughput of the
+  game is not observable from process counters.
 
 ## 2. Observed Image Layout
 

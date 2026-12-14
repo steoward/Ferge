@@ -6,6 +6,8 @@
 //! glTF idiom and it is preserved here — a missing member is `None`, not a
 //! sentinel index.
 
+use crate::json::JsonValue;
+
 /// Numeric component type of an accessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComponentType {
@@ -257,6 +259,77 @@ pub struct GltfBuffer {
     pub uri: Option<String>,
 }
 
+/// Author-supplied deferred-shading detail knobs read from a material's glTF
+/// `extras` object.
+///
+/// glTF has no core member for a detail-albedo tiling factor or a wrinkle
+/// normal-map weight, and the renderer takes them as named material
+/// properties ([`DETAIL_SCALE_KEY`](Self::DETAIL_SCALE_KEY) and
+/// [`WRINKLE_STRENGTH_KEY`](Self::WRINKLE_STRENGTH_KEY)). `extras` is the
+/// specification's extension point for exactly this kind of per-asset
+/// parameter, so an author can supply them in the document instead of the
+/// engine inventing a default:
+///
+/// ```json
+/// "extras": { "detail_scale": [4.0, 2.0], "wrinkle_strength": 0.25 }
+/// ```
+///
+/// Both keys are optional and independent. `detail_scale` accepts either a
+/// two-element array (`[x, y]`, one factor per UV axis) or a single number
+/// applied to both axes. Nothing is authored when a key is absent, when the
+/// value is not a finite number, or when a non-finite component would enter
+/// the UV multiplier — the renderer's own defaults then apply unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GltfMaterialExtras {
+    /// `extras.detail_scale`, when the document authored a usable value.
+    pub detail_scale: Option<[f32; 2]>,
+    /// `extras.wrinkle_strength`, when the document authored a usable value.
+    /// Kept exactly as authored (finite); the renderer clamps it to its
+    /// `0..=1` shader range.
+    pub wrinkle_strength: Option<f32>,
+}
+
+impl GltfMaterialExtras {
+    /// Material-property key for the detail-albedo UV multiplier. Must stay
+    /// equal to `ow_render::deferred::DETAIL_SCALE_PROPERTY`.
+    pub const DETAIL_SCALE_KEY: &'static str = "detail_scale";
+    /// Material-property key for the wrinkle normal-map weight. Must stay
+    /// equal to `ow_render::deferred::WRINKLE_STRENGTH_PROPERTY`.
+    pub const WRINKLE_STRENGTH_KEY: &'static str = "wrinkle_strength";
+
+    /// Reads the extras from a material's `extras` member.
+    pub fn from_json(extras: Option<&JsonValue>) -> Self {
+        let Some(extras) = extras else {
+            return Self::default();
+        };
+        let detail_scale = extras.get(Self::DETAIL_SCALE_KEY).and_then(|value| {
+            if let Some(uniform) = value.as_f32() {
+                return Some([uniform, uniform]);
+            }
+            let axes = value.number_array();
+            // Exactly two axes: a longer array is ambiguous and a shorter one
+            // cannot express a per-axis factor (a single number is handled
+            // above as the uniform case).
+            if axes.len() != 2 {
+                return None;
+            }
+            let x = axes[0];
+            let y = axes[1];
+            let narrowed = [x as f32, y as f32];
+            let finite = x.is_finite() && y.is_finite() && narrowed[0].is_finite() && narrowed[1].is_finite();
+            finite.then_some(narrowed)
+        });
+        let wrinkle_strength = extras
+            .get(Self::WRINKLE_STRENGTH_KEY)
+            .and_then(JsonValue::as_f32)
+            .filter(|value| value.is_finite());
+        Self {
+            detail_scale,
+            wrinkle_strength,
+        }
+    }
+}
+
 /// A material, reduced to the metallic-roughness inputs the renderer uses.
 #[derive(Debug, Clone)]
 pub struct GltfMaterial {
@@ -266,6 +339,9 @@ pub struct GltfMaterial {
     pub roughness_factor: f32,
     pub base_color_texture: Option<usize>,
     pub double_sided: bool,
+    /// Per-material deferred-shading detail knobs from the document's
+    /// `extras`; see [`GltfMaterialExtras`].
+    pub extras: GltfMaterialExtras,
 }
 
 impl Default for GltfMaterial {
@@ -277,6 +353,7 @@ impl Default for GltfMaterial {
             roughness_factor: 1.0,
             base_color_texture: None,
             double_sided: false,
+            extras: GltfMaterialExtras::default(),
         }
     }
 }

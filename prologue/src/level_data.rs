@@ -93,6 +93,15 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, String> {
         }
     }
 
+    // ---- bounds ----
+    // The procedural envelope describes a level that is not this one: every
+    // terrain query is clamped to the bounds (`Level::terrain_height`), the
+    // collision fingerprint hashes them and the renderer fits its light volume
+    // to them, so keeping that rectangle while replacing the collider set left
+    // the world inconsistently bounded. Grow them to contain the authored
+    // geometry.
+    level.fit_bounds_to_geometry();
+
     // The ground heightfield follows the final collider set (procedural or
     // Blender-authored), so collision queries see the same floor everywhere.
     level.rebuild_terrain();

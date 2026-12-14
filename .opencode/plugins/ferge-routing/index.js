@@ -12,9 +12,16 @@ const correction = [
   "If tools are unavailable, answer in plain text using the evidence already supplied.",
 ].join(" ");
 const completeReasons = new Set(["stop", "end", "tool_calls", "function_call", "length"]);
+const doneFrame = /^data:\s*\[DONE\]$/;
 
-const callStart = /<\/?(?:subagent|agent|prompt|parameter|model|tool_call|function_calls|invoke|shell|command)(?=[\s/>])|<\|tool_(?:call(?:s_section)?_(?:start|begin|end)|sep)\|>|\{\s*"(?:tool_calls?|function_calls?|invoke)"\s*:|\{\s*"(?:name|tool)"\s*:\s*"(?:subagent|shell)"\s*,/i;
-const partialCall = /(?:<\/?[a-z_]{0,20}|<\|[a-z_]{0,36}\|?|\{[^{}\r\n]{0,100})$/i;
+const callStart = /<\/?(?:subagent|agent|prompt|parameter|model|tool_call|function_calls|invoke|shell|command)(?=[\s/>])|<\|tool_(?:call(?:s_section)?_(?:start|begin|end)|sep)\|>|\{\s*"(?:tool_calls?|function_calls?|invoke)"\s*:|\{\s*"(?:name|tool)"\s*:\s*"(?:subagent|shell)"\s*[,}]/i;
+// A tail is held back only while it can still grow into one of those call
+// starts: a partial element/delimiter name, a bare `{` (optionally followed by
+// whitespace), or `{` + a quoted key fragment. The quoted-key branch is capped
+// because it must stay bounded, but a `{` alone is held until real content
+// decides it, so `{` + whitespace + `"tool_calls"` split across frames is still
+// caught instead of being released early.
+const partialCall = /(?:<\/?[a-z_]{0,20}|<\|[a-z_]{0,36}\|?|\{\s*|\{\s*"[^{}\r\n]{0,100})$/i;
 
 function replaceEventData(frame, transform) {
   const lines = frame.split(/\r?\n/);
@@ -42,6 +49,21 @@ export function guardChatStream(body, { correcting, onBlocked }) {
   let buffer = "";
   let reported = false;
   const choices = new Map();
+
+  // The `[DONE]` sentinel ends the stream for a compliant client, so text that
+  // is still held back has to be replayed before it rather than after it.
+  function takeHeldText() {
+    let frames = "";
+    for (const [index, state] of choices) {
+      if (!state.tail) continue;
+      frames += `data: ${JSON.stringify({
+        choices: [{ index, delta: { content: state.tail } }],
+      })}\n\n`;
+      state.tail = "";
+    }
+    choices.clear();
+    return frames;
+  }
 
   function guardEvent(frame) {
     return replaceEventData(frame, (event) => {
@@ -97,13 +119,23 @@ export function guardChatStream(body, { correcting, onBlocked }) {
       buffer += chunk;
       let boundary = /\r?\n\r?\n/.exec(buffer);
       while (boundary) {
-        controller.enqueue(guardEvent(buffer.slice(0, boundary.index)) + boundary[0]);
+        const frame = buffer.slice(0, boundary.index);
+        const held = doneFrame.test(frame.trim()) ? takeHeldText() : "";
+        controller.enqueue(held + guardEvent(frame) + boundary[0]);
         buffer = buffer.slice(boundary.index + boundary[0].length);
         boundary = /\r?\n\r?\n/.exec(buffer);
       }
     },
     flush(controller) {
-      if (buffer) controller.enqueue(guardEvent(buffer));
+      if (buffer) {
+        controller.enqueue(guardEvent(buffer));
+        buffer = "";
+      }
+      // An abnormally truncated stream sends neither a finish event nor the
+      // `[DONE]` sentinel, so `guardEvent` cannot re-emit the text it held
+      // back: forward each surviving tail as a final content delta instead of
+      // losing the last fragment of the reply.
+      controller.enqueue(takeHeldText());
     },
   })).pipeThrough(new TextEncoderStream());
 }
@@ -129,9 +161,17 @@ export default {
       const { sessionID, response } = event;
       if (
         !response.ok || !response.body ||
-        !response.headers.get("content-type")?.includes("text/event-stream") ||
-        !new URL(event.request.url).pathname.endsWith("/chat/completions")
+        !response.headers.get("content-type")?.includes("text/event-stream")
       ) return;
+      // A relative or malformed request URL must not abort the hook: fall back
+      // to the raw URL's path portion so the stream is still guarded.
+      let pathname;
+      try {
+        pathname = new URL(event.request.url).pathname;
+      } catch {
+        pathname = String(event.request?.url ?? "").split(/[?#]/)[0];
+      }
+      if (!pathname.endsWith("/chat/completions")) return;
 
       // Only a guarded chat stream consumes the pending correction; another
       // primary response in between must not turn the retry into a fresh failure.

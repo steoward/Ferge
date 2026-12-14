@@ -1,18 +1,36 @@
-# Observe or drive a running GTA V window from an agent session.
+# OBSERVATION-ONLY TOOL — `status` is safe, `capture`/`key` are NOT.
 #
-# The game may be running minimized in the background. This probe restores it
-# only for the duration of an action, captures the screen or sends one key,
-# and then minimizes it again so the desktop is left as it was found.
+# The running GTA V process is treated as observation-only: it must never
+# receive input, must never have its focus changed, and its assets must never be
+# read or extracted. Sampling its counters is fine; driving it is not.
+#
+#   status   read-only: queries the pid, window handle, rect, CPU time and
+#            working set with Get-Process and GetWindowRect, then exits before
+#            any ShowWindow/SetForegroundWindow/keybd_event call. Always allowed.
+#   capture  INTERACTIVE: restores the window, calls SetForegroundWindow and
+#            screen-captures the desktop. It steals focus from whatever the
+#            human is doing, so it is refused unless -AllowInteractive is given.
+#   key      INTERACTIVE: the same focus theft PLUS a keybd_event keystroke
+#            injected into the game. Refused unless -AllowInteractive is given.
+#
+# Only pass -AllowInteractive when a human has explicitly sanctioned driving the
+# game (it is a deliberate, visible exception to the observation-only rule). A
+# bare `capture`/`key` exits with an error and touches nothing.
+#
+# The game may be running minimized in the background. An interactive action
+# restores it for the duration of that action only and minimizes it again, so
+# the desktop is left as it was found.
 #
 # Examples:
 #   powershell -File tools/gta_live_probe.ps1 status
-#   powershell -File tools/gta_live_probe.ps1 capture -Out .rea-analysis/gta.png
-#   powershell -File tools/gta_live_probe.ps1 key -Key ESC -CaptureAfter
+#   powershell -File tools/gta_live_probe.ps1 capture -AllowInteractive -Out .rea-analysis/gta.png
+#   powershell -File tools/gta_live_probe.ps1 key -AllowInteractive -Key ESC -CaptureAfter
 #
 # Notes:
 #  - Captures use CopyFromScreen, so the game must be foreground and not in an
 #    exclusive-fullscreen mode that bypasses desktop composition.
-#  - No game files are modified; this only observes the window or sends input.
+#  - No game files are modified or read; the probe only observes the window or,
+#    when explicitly allowed, sends input.
 
 [CmdletBinding()]
 param(
@@ -21,10 +39,28 @@ param(
     [string]$Out = '.rea-analysis\gta_live.png',
     [string]$Key = 'ESC',
     [int]$WaitMs = 2000,
-    [switch]$CaptureAfter
+    [switch]$CaptureAfter,
+    [switch]$AllowInteractive
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Refuse the interactive actions up front — before any Win32 type registration,
+# process lookup or window call — because `capture`/`key` restore the window,
+# take foreground focus and (for `key`) inject input, which the observation-only
+# rule forbids by default. `status` never enters this branch, so its behaviour
+# is byte-for-byte unchanged.
+if ($Action -ne 'status' -and -not $AllowInteractive) {
+    $danger = if ($Action -eq 'key') {
+        'and injects a keystroke into the game'
+    } else {
+        'and screen-captures the desktop'
+    }
+    throw ("The '{0}' action is interactive: it restores the GTA V window and takes foreground focus {1}. " +
+        'The running game is observation-only, so this is refused by default. ' +
+        "Use 'status' for a read-only probe, or pass -AllowInteractive when a human has explicitly " +
+        'sanctioned driving the game.') -f $Action, $danger
+}
 
 if (-not ('GtaWindow' -as [type])) {
     Add-Type @'

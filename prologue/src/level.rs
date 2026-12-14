@@ -272,6 +272,12 @@ pub struct Level {
     pub getaway_path: Vec<Vec3>,
     pub enemy_path: Vec<Vec3>,
     pub companion_route: Vec<Vec3>,
+    /// Axis-aligned world bounds: the authority on where the level ends.
+    ///
+    /// Terrain queries clamp to them, the collision fingerprint hashes them and
+    /// the renderer fits its light volume to them. [`Level::procedural`] and
+    /// [`crate::level_data::load_from_json`] grow them to contain the level's
+    /// own geometry via [`Level::fit_bounds_to_geometry`].
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     /// Walkable ground surface sampled from the level's floor geometry.
@@ -563,6 +569,13 @@ impl Level {
 
     /// Height of the terrain surface at world XZ, when a heightfield exists,
     /// the position is inside the level bounds and the sample cell is covered.
+    ///
+    /// The level bounds are the single authority on where ground exists. The
+    /// heightfield footprint may overshoot them (it is square, sized from the
+    /// larger bounds span), so [`crate::collision::raycast_level`] clips its
+    /// terrain march to the same rectangle; bounds and geometry are kept in step
+    /// by [`Level::fit_bounds_to_geometry`], so a terrain ray never reports
+    /// ground where this query reports "no ground".
     pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
         if x < self.bounds_min.x
             || x > self.bounds_max.x
@@ -575,6 +588,8 @@ impl Level {
     }
 
     /// Upward normal of the terrain surface at world XZ.
+    ///
+    /// Same bounds rule as [`Level::terrain_height`].
     pub fn ground_normal(&self, x: f32, z: f32) -> Option<Vec3> {
         if x < self.bounds_min.x
             || x > self.bounds_max.x
@@ -705,6 +720,9 @@ impl Level {
             getaway_path: Vec::new(),
             enemy_path: Vec::new(),
             companion_route: Vec::new(),
+            // Envelope only: `fit_bounds_to_geometry` grows this to contain the
+            // geometry built below, so the rectangle always covers the ground
+            // the terrain queries are clamped to.
             bounds_min: Vec3::new(-200.0, -2.0, -400.0),
             bounds_max: Vec3::new(200.0, 40.0, 60.0),
             terrain: None,
@@ -797,12 +815,76 @@ impl Level {
             Vec3::new(-2.4, 0.0, 38.0),
         ];
 
+        // The declared bounds follow the geometry that was just built: the
+        // street slab reaches x = ±220, past the literal 200 above.
+        level.fit_bounds_to_geometry();
         // Ground surface for collision and actor grounding, sampled from the
         // floor geometry that was just built.
         level.rebuild_terrain();
 
         level
     }
+
+    /// Grows the level bounds so they contain every collider and static vertex.
+    ///
+    /// The bounds are the authority on where the world ends: terrain queries are
+    /// clamped to them ([`Level::terrain_height`]), the collision fingerprint
+    /// hashes them and the renderer fits its light volume to them. Hand-authored
+    /// literals drift from the geometry they describe -- the street's snow slab
+    /// spans x = ±220 while [`Level::procedural`] declared 200 -- and a terrain
+    /// raycast, which walks the heightfield footprint painted from that slab,
+    /// then reported ground in the overlap band where the point query reported
+    /// none. The bounds only ever grow, so authored margins (headroom above the
+    /// level, padding around it) survive; a level with no geometry keeps its
+    /// envelope.
+    pub fn fit_bounds_to_geometry(&mut self) {
+        let Some((min, max)) = geometry_bounds(&self.colliders, &self.batches) else {
+            return;
+        };
+        self.bounds_min = Vec3::new(
+            self.bounds_min.x.min(min.x),
+            self.bounds_min.y.min(min.y),
+            self.bounds_min.z.min(min.z),
+        );
+        self.bounds_max = Vec3::new(
+            self.bounds_max.x.max(max.x),
+            self.bounds_max.y.max(max.y),
+            self.bounds_max.z.max(max.z),
+        );
+    }
+}
+
+/// Union of every collider box and static-batch vertex, or `None` when the
+/// level contributes no finite geometry at all.
+fn geometry_bounds(colliders: &[BoxCollider], batches: &[StaticBatch]) -> Option<(Vec3, Vec3)> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let mut grow = |lo: Vec3, hi: Vec3| {
+        if !finite(lo) || !finite(hi) {
+            return;
+        }
+        min = Vec3::new(min.x.min(lo.x), min.y.min(lo.y), min.z.min(lo.z));
+        max = Vec3::new(max.x.max(hi.x), max.y.max(hi.y), max.z.max(hi.z));
+    };
+    for c in colliders {
+        grow(c.min(), c.max());
+    }
+    for batch in batches {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for v in &batch.mesh.verts {
+            let p = v.position;
+            if !finite(p) {
+                continue;
+            }
+            lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        // An empty (or entirely non-finite) batch contributes nothing.
+        grow(lo, hi);
+    }
+    (min.x <= max.x && min.y <= max.y && min.z <= max.z).then_some((min, max))
 }
 
 /// Argument form accepted by [`Level::ground_height`].
@@ -1787,5 +1869,117 @@ mod tests {
             level.terrain_revision > baked_revision,
             "re-bake did not bump the terrain revision"
         );
+    }
+
+    fn snow_batch(mesh: MeshBuf) -> StaticBatch {
+        StaticBatch {
+            name: "snow".to_string(),
+            texture: TextureSlot::Snow,
+            mesh,
+            metallic: 0.0,
+            roughness: 1.0,
+            env_mode: 1,
+        }
+    }
+
+    #[test]
+    fn geometry_bounds_cover_colliders_and_static_vertices() {
+        let colliders = vec![
+            BoxCollider::floor(Vec3::new(0.0, -0.5, -100.0), Vec3::new(220.0, 0.5, 250.0)),
+            BoxCollider::solid(Vec3::new(4.0, 8.0, 12.0), Vec3::new(2.0, 8.0, 2.0)),
+        ];
+        let (min, max) = geometry_bounds(&colliders, &[]).expect("collider bounds");
+        assert_eq!(min, Vec3::new(-220.0, -1.0, -350.0));
+        assert_eq!(max, Vec3::new(220.0, 16.0, 150.0));
+
+        // Visible geometry without a collider still has to fall inside the
+        // bounds: the renderer fits its light volume to them.
+        let mut mesh = MeshBuf::new();
+        mesh.aabb(
+            Vec3::new(30.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 2.0),
+            Vec4::ONE,
+            1.0,
+        );
+        let (min, max) = geometry_bounds(&[], &[snow_batch(mesh)]).expect("batch bounds");
+        assert_eq!(min, Vec3::new(29.0, 0.0, -2.0));
+        assert_eq!(max, Vec3::new(31.0, 2.0, 2.0));
+
+        // Non-finite samples are ignored instead of poisoning the rectangle.
+        let mut mixed = MeshBuf::new();
+        mixed.aabb(Vec3::new(5.0, 0.5, 5.0), Vec3::splat(0.5), Vec4::ONE, 1.0);
+        mixed
+            .verts
+            .push(ow_render::mesh::Vertex::new(Vec3::new(f32::NAN, 0.0, 0.0)));
+        let (min, max) = geometry_bounds(&[], &[snow_batch(mixed)]).expect("finite samples kept");
+        assert_eq!(min, Vec3::new(4.5, 0.0, 4.5));
+        assert_eq!(max, Vec3::new(5.5, 1.0, 5.5));
+
+        // A batch with no finite sample contributes nothing at all.
+        let mut bad = MeshBuf::new();
+        bad.verts
+            .push(ow_render::mesh::Vertex::new(Vec3::new(f32::INFINITY, 0.0, 0.0)));
+        assert!(geometry_bounds(&[], &[snow_batch(bad)]).is_none());
+        assert!(geometry_bounds(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn fitted_bounds_grow_to_the_geometry_and_keep_the_envelope() {
+        let mut level = Level {
+            source: LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders: vec![
+                // The street slab: 220 m to each side, well past the literal.
+                BoxCollider::floor(Vec3::new(0.0, -0.5, -100.0), Vec3::new(220.0, 0.5, 250.0)),
+                // A low wall: the envelope's headroom must survive.
+                BoxCollider::solid(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0)),
+            ],
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::new(-200.0, -2.0, -400.0),
+            bounds_max: Vec3::new(200.0, 40.0, 60.0),
+            terrain: None,
+            terrain_revision: 0,
+        };
+        level.fit_bounds_to_geometry();
+        // Grown along every axis the geometry reaches past, and never shrunk:
+        // the authored headroom above the level stays (the geometry's -1..16 m
+        // is inside the envelope's -2..40 m).
+        assert_eq!(level.bounds_min, Vec3::new(-220.0, -2.0, -400.0));
+        assert_eq!(level.bounds_max, Vec3::new(220.0, 40.0, 150.0));
+
+        // Terrain queries follow the fitted bounds: the slab is ground now.
+        level.rebuild_terrain();
+        assert_eq!(level.terrain_height(210.0, -100.0), Some(0.0));
+
+        // A level with no geometry keeps its envelope instead of collapsing.
+        let mut empty = level.clone();
+        empty.colliders.clear();
+        empty.batches.clear();
+        empty.bounds_min = Vec3::new(-1.0, -2.0, -1.0);
+        empty.bounds_max = Vec3::new(1.0, 2.0, 1.0);
+        empty.fit_bounds_to_geometry();
+        assert_eq!(empty.bounds_min, Vec3::new(-1.0, -2.0, -1.0));
+        assert_eq!(empty.bounds_max, Vec3::new(1.0, 2.0, 1.0));
+    }
+
+    /// The procedural level's declared bounds must contain the ground it
+    /// builds: the street slab reaches x = ±220, and terrain queries are
+    /// clamped to the bounds, so a stale literal made a raycast report ground
+    /// where `terrain_height` reported none.
+    #[test]
+    fn procedural_bounds_contain_the_street_slab() {
+        let level = Level::procedural();
+        assert!(
+            level.bounds_min.x <= -220.0 && level.bounds_max.x >= 220.0,
+            "bounds {:?}..{:?} clip the snow slab",
+            level.bounds_min,
+            level.bounds_max
+        );
+        assert_eq!(level.terrain_height(210.0, -100.0), Some(0.0));
+        assert_eq!(level.terrain_height(-210.0, -100.0), Some(0.0));
     }
 }

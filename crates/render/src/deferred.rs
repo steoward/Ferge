@@ -187,9 +187,16 @@ impl GBuffer {
 
 /// Directional shadow map with PCF sampling.
 #[derive(Debug, Clone)]
-pub struct ShadowMap {    pub size: u32,
+pub struct ShadowMap {
+    pub size: u32,
     pub depth: Vec<f32>,
     pub light_view_proj: Mat4,
+    /// World size of one texel of the light volume this map was fitted with.
+    ///
+    /// Set by the fit ([`DeferredFrame::render_shadows`],
+    /// [`DeferredFrame::update_cascades`]); `0.0` means "unknown", which the
+    /// receiver offset floors at [`MIN_SHADOW_NORMAL_OFFSET`].
+    pub texel_world: f32,
 }
 
 impl ShadowMap {
@@ -199,6 +206,7 @@ impl ShadowMap {
             size,
             depth: vec![1.0; (size * size) as usize],
             light_view_proj: Mat4::identity(),
+            texel_world: 0.0,
         }
     }
 
@@ -765,38 +773,89 @@ fn fit_cascades_for(
     }
 }
 
-/// Maximum factor applied to the shadow bias and normal offset of far
-/// cascades, relative to cascade 0.
-const MAX_CASCADE_BIAS_SCALE: f32 = 16.0;
-
-/// Bias/offset scale for one cascade: its texel size relative to cascade 0.
+/// Smallest world-space normal offset applied before projecting a shadow
+/// receiver.
 ///
-/// A fixed normalized-depth bias covers fewer texels as the cascade's texels
-/// grow, and the fixed world normal offset shrinks in texel units the same
-/// way. Scaling both by `texel_world_i / texel_world_0` keeps the margin
-/// roughly constant; the factor is clamped so a far cascade cannot balloon
-/// the offset without bound. Cascade 0 always scales by exactly 1.
-fn cascade_bias_scale(cascades: &[Cascade], index: usize) -> f32 {
-    let base = cascades.first().map(|cascade| cascade.texel_world).unwrap_or(0.0);
-    let texel = cascades
-        .get(index)
-        .map(|cascade| cascade.texel_world)
-        .unwrap_or(base);
-    if base.is_finite() && base > 1.0e-6 && texel.is_finite() {
-        (texel / base).clamp(1.0, MAX_CASCADE_BIAS_SCALE)
+/// Canonical for both paths: the GPU shader hard-codes the same value through
+/// [`crate::gpu_deferred`], and every offset helper here is mirrored there.
+pub const MIN_SHADOW_NORMAL_OFFSET: f32 = 0.02;
+
+/// Canonical receiver normal offset for a shadow-map texel.
+///
+/// Pushing a receiver along its normal by at least one shadow texel is what
+/// keeps a surface out of its own texel's depth range at every scale: the
+/// legacy `0.02` is far below a texel for large ortho fits it under-offsets
+/// (acne relies on the depth bias alone), while a fixed offset that dwarfs the
+/// texel at centimetre scales leaks light through thin geometry. Non-finite
+/// input degrades to the floor instead of pushing the receiver to infinity.
+pub fn shadow_normal_offset(texel_world: f32) -> f32 {
+    let texel = if texel_world.is_finite() {
+        texel_world.max(0.0)
     } else {
-        1.0
-    }
+        0.0
+    };
+    texel.max(MIN_SHADOW_NORMAL_OFFSET)
+}
+
+/// World size of one texel of a right-angle cube shadow face at `distance`.
+///
+/// A cube face spans 90 degrees, so a face of `size` texels covers `2 *
+/// distance` world units at that distance.
+pub fn cube_face_texel_world(size: u32, distance: f32) -> f32 {
+    let size = size.max(1) as f32;
+    let distance = if distance.is_finite() {
+        distance.max(0.0)
+    } else {
+        0.0
+    };
+    2.0 * distance / size
+}
+
+/// World size of one texel of a perspective shadow map at `distance`.
+///
+/// `fov` is the vertical field of view the map was fitted with; a non-finite
+/// or degenerate angle degenerates to the map floor the GPU also clamps to.
+pub fn perspective_texel_world(fov: f32, size: u32, distance: f32) -> f32 {
+    let size = size.max(1) as f32;
+    let distance = if distance.is_finite() {
+        distance.max(0.0)
+    } else {
+        0.0
+    };
+    let half = if fov.is_finite() {
+        (fov.abs() * 0.5).clamp(1.0e-4, std::f32::consts::FRAC_PI_2)
+    } else {
+        1.0e-4
+    };
+    2.0 * distance * half.tan() / size
+}
+
+/// Normal offset and depth bias for one fitted cascade, shared by the software
+/// path and the GPU uniform upload so the two can never drift apart.
+///
+/// The offset is [`shadow_normal_offset`] of the cascade's own texel size; the
+/// bias is [`crate::gpu_deferred::cascade_shadow_bias`], which rescales the
+/// legacy margin to the cascade's tighter depth range.
+pub fn cascade_shadow_parameters(cascade: &Cascade, map_size: u32, bias: f32) -> (f32, f32) {
+    let texel = if cascade.texel_world.is_finite() {
+        cascade.texel_world.max(0.0)
+    } else {
+        0.0
+    };
+    (
+        shadow_normal_offset(texel),
+        crate::gpu_deferred::cascade_shadow_bias(bias, texel, cascade.far - cascade.near, map_size),
+    )
 }
 
 /// Directional shadow factor for a world point.
 ///
 /// Selects the cascade containing the point by camera-space view depth and
 /// samples that cascade's map with the same fractional PCF as the single-map
-/// path. The normal offset and the depth bias are scaled by the selected
-/// cascade's texel size relative to cascade 0. Without fitted cascades (or
-/// with just one) this is exactly [`ShadowMap::directional_factor`] on the
-/// first map with the original `world + normal * 0.02` offset.
+/// path. The normal offset and the depth bias come from
+/// [`cascade_shadow_parameters`], the exact pair the GPU uploads per cascade
+/// (`u_cascade_texel`/`u_cascade_bias`). Without fitted cascades (or with just
+/// one) this samples the first map with the legacy margin.
 fn directional_shadow_factor(
     shadow: &ShadowCascades,
     camera: Option<&Camera>,
@@ -804,23 +863,33 @@ fn directional_shadow_factor(
     normal: Vec3,
     bias: f32,
 ) -> f32 {
-    let offset_world = world + normal * 0.02;
+    let map_size = shadow.first().size;
+    // One texel of the map actually being sampled: the fitted cascade's, or the
+    // legacy single map's own ortho extent.
+    let single_texel = shadow.first().texel_world;
+    let offset_world = world + normal * shadow_normal_offset(single_texel);
     if shadow.cascades().len() <= 1 {
         return shadow.first().directional_factor(offset_world, bias);
     }
+    // Layer selection uses the unoffset receiver, exactly like the cascade
+    // shader's `-(u_cascade_view * vec4(world, 1.0)).z`.
     let view_depth = camera
-        .map(|camera| {
-            let view = camera.view_matrix * Vec4::new(offset_world.x, offset_world.y, offset_world.z, 1.0);
-            -view.z
-        })
+        .map(|camera| -(camera.view_matrix * Vec4::new(world.x, world.y, world.z, 1.0)).z)
         .unwrap_or(0.0);
     let index = select_cascade(shadow.cascades(), view_depth)
         .map(|cascade| cascade.index as usize)
         .unwrap_or(0);
-    let scale = cascade_bias_scale(shadow.cascades(), index);
+    let Some(cascade) = shadow
+        .cascades()
+        .get(index.min(shadow.cascades().len() - 1))
+        .copied()
+    else {
+        return shadow.first().directional_factor(offset_world, bias);
+    };
+    let (offset, cascade_bias) = cascade_shadow_parameters(&cascade, map_size, bias);
     shadow.map(index).directional_factor(
-        world + normal * 0.02 * scale,
-        bias * scale,
+        world + normal * offset,
+        cascade_bias,
     )
 }
 
@@ -1002,6 +1071,7 @@ impl DeferredFrame {
         let cascades = fit_cascades_for(camera, light_direction, size, &config, scene_bounds);
         for (map, cascade) in shadow.maps_mut().iter_mut().zip(&cascades) {
             map.light_view_proj = cascade.view_projection;
+            map.texel_world = cascade.texel_world;
         }
         shadow.set_cascades(cascades.clone());
         cascades
@@ -1080,7 +1150,8 @@ impl DeferredFrame {
         let view = Mat4::look_at(eye, center, up);
         let projection = Mat4::orthographic(-radius, radius, -radius, radius, 0.05, radius * 6.0);
         shadow.light_view_proj = projection * view;
-
+        // One ortho texel, so receivers offset by the map's own resolution.
+        shadow.texel_world = 2.0 * radius / shadow.size as f32;
         let light_view_proj = shadow.light_view_proj;
         let size = shadow.size as usize;
         let bands = worker_bands().min(size);
@@ -1260,6 +1331,7 @@ impl DeferredFrame {
         shadow.resize(requested_size, cascades.len() as u32);
         for (map, cascade) in shadow.maps_mut().iter_mut().zip(cascades) {
             map.light_view_proj = cascade.view_projection;
+            map.texel_world = cascade.texel_world;
             // Orthographic: keep straddling triangles and clip per pixel.
             self.rasterize_shadow(renderer, map, false);
         }
@@ -1469,7 +1541,11 @@ impl DeferredFrame {
 
     pub fn render_lighting(&self, renderer: &Renderer, use_ssao: bool) {
         let camera = renderer.get_camera(0);
-        let lights = renderer.with_lights(prepare_lights);
+        // Read the map sizes without holding the frame locks across the
+        // renderer lock: `prepare_lights` only needs the two edge lengths.
+        let point_size = self.point_shadow.read().faces[0].size;
+        let spot_size = self.spot_shadow.read().size;
+        let lights = renderer.with_lights(|lights| prepare_lights(lights, point_size, spot_size));
         let gbuffer = self.gbuffer.read();
         let shadow = self.shadow.read();
         let spot_shadow = self.spot_shadow.read();
@@ -1514,7 +1590,11 @@ impl DeferredFrame {
                         }
                         let falloff = 1.0 - distance / light.range;
                         let point_factor = if light.cast_shadows && light.shadow_owner {
-                            if point_shadow.is_lit(world + normal * 0.02, light.shadow_bias) {
+                            // Offsets the receiver by at least one cube texel at
+                            // its own distance, like the GPU point-shadow path.
+                            let offset =
+                                shadow_normal_offset(light.shadow_texel_per_unit * distance);
+                            if point_shadow.is_lit(world + normal * offset, light.shadow_bias) {
                                 1.0
                             } else {
                                 0.0
@@ -1540,7 +1620,10 @@ impl DeferredFrame {
                         .clamp(0.0, 1.0);
                         let falloff = 1.0 - distance / light.range;
                         let spot_factor = if light.cast_shadows && light.shadow_owner {
-                            if spot_shadow.is_lit(world + normal * 0.02, light.shadow_bias) {
+                            // Same texel-derived offset as the GPU spot path.
+                            let offset =
+                                shadow_normal_offset(light.shadow_texel_per_unit * distance);
+                            if spot_shadow.is_lit(world + normal * offset, light.shadow_bias) {
                                 1.0
                             } else {
                                 0.0
@@ -1876,6 +1959,11 @@ struct PreparedLight {
     /// Whether this light owns the single shadow map of its type.
     shadow_owner: bool,
     shadow_bias: f32,
+    /// World size of one texel of this light's shadow map per unit of receiver
+    /// distance: `2 / size` for a right-angle cube face, `2 tan(fov/2) / size`
+    /// for the spot cone. Zero for a directional light, whose cascades carry a
+    /// constant texel size instead.
+    shadow_texel_per_unit: f32,
 }
 
 /// Maximum point lights the lighting pass shades, matching the GPU's
@@ -1923,7 +2011,11 @@ fn capped_lights(lights: &[Light]) -> Vec<&Light> {
 /// light is allowed to sample the map (`shadow_owner`); every later casting
 /// light is treated as unshadowed, matching the GPU shader's owner-index checks.
 /// The list is capped like the GPU's [directional; 4 point; 4 spot] uniforms.
-fn prepare_lights(lights: &[Light]) -> Vec<PreparedLight> {
+///
+/// `point_size`/`spot_size` are the shadow map edge lengths the frame renders,
+/// which turn into each light's per-unit-distance texel size (the GPU uploads
+/// the same pair as `u_point_shadow_texel_per_unit`/`u_spot_shadow_texel_per_unit`).
+fn prepare_lights(lights: &[Light], point_size: u32, spot_size: u32) -> Vec<PreparedLight> {
     let kept = capped_lights(lights);
     let owner = |kind: LightType| {
         kept.iter()
@@ -1948,6 +2040,20 @@ fn prepare_lights(lights: &[Light]) -> Vec<PreparedLight> {
                 LightType::Area => false,
             };
             let radiance = light.color * light.intensity;
+            let outer_cosine = light.outer_cone_angle.to_radians().cos();
+            let shadow_texel_per_unit = match light_type {
+                LightType::Point => perspective_texel_world(
+                    std::f32::consts::FRAC_PI_2, // a cube face spans 90 degrees
+                    point_size,
+                    1.0,
+                ),
+                LightType::Spot => perspective_texel_world(
+                    crate::gpu_deferred::spot_cone_fov(outer_cosine),
+                    spot_size,
+                    1.0,
+                ),
+                _ => 0.0,
+            };
             PreparedLight {
                 light_type,
                 direction,
@@ -1958,11 +2064,12 @@ fn prepare_lights(lights: &[Light]) -> Vec<PreparedLight> {
                     finite_or(radiance.z, 0.0),
                 ),
                 range: light.range,
-                outer_cosine: light.outer_cone_angle.to_radians().cos(),
+                outer_cosine,
                 inner_cosine: light.inner_cone_angle.to_radians().cos(),
                 cast_shadows: light.cast_shadows,
                 shadow_owner,
                 shadow_bias: light.shadow_bias,
+                shadow_texel_per_unit,
             }
         })
         .collect()
@@ -1991,7 +2098,8 @@ pub const DETAIL_SCALE_PROPERTY: &str = "detail_scale";
 pub const WRINKLE_NORMAL_PROPERTY: &str = "wrinkle_normal";
 
 /// Material property holding the wrinkle blend weight: `Float`, clamped to
-/// `0..=1`. Defaults to `1.0` when a wrinkle normal is present.
+/// `0..=1`. Absent defaults to `1.0` when a wrinkle normal is present; a
+/// present-but-unreadable value means `0.0` (see [`wrinkle_strength`]).
 pub const WRINKLE_STRENGTH_PROPERTY: &str = "wrinkle_strength";
 
 /// Material property holding the packed surface map: `r` = roughness,
@@ -2018,11 +2126,51 @@ fn material_vec2(material: &Material, name: &str) -> Option<Vec2> {
     }
 }
 
-fn material_float(material: &Material, name: &str) -> Option<f32> {
-    match material.get_property(name)? {
-        MaterialProperty::Float(value) => Some(*value),
-        MaterialProperty::Int(value) => Some(*value as f32),
-        _ => None,
+/// Outcome of reading a scalar material property.
+///
+/// "The author did not set this" and "the author set something this reader
+/// cannot use" are different facts: the first keeps the documented default, the
+/// second must not be silently upgraded to a strong default (qa-render-final
+/// F8a). Both render paths read scalars through [`material_scalar_property`] so
+/// they can never disagree about which case they are in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MaterialScalar {
+    /// The property is not present: the documented default applies.
+    Absent,
+    /// The property is present and holds a usable finite value.
+    Value(f32),
+    /// The property is present but unreadable: wrong type, or a non-finite
+    /// number. Consumers fall back to the neutral value, never to the default.
+    Malformed,
+}
+
+/// Reads a `Float`/`Int` material property, keeping absent and unreadable apart.
+pub fn material_scalar_property(material: &Material, name: &str) -> MaterialScalar {
+    match material.get_property(name) {
+        None => MaterialScalar::Absent,
+        Some(MaterialProperty::Float(value)) => {
+            if value.is_finite() {
+                MaterialScalar::Value(*value)
+            } else {
+                MaterialScalar::Malformed
+            }
+        }
+        Some(MaterialProperty::Int(value)) => MaterialScalar::Value(*value as f32),
+        Some(_) => MaterialScalar::Malformed,
+    }
+}
+
+/// Wrinkle blend weight for a material, shared by the software and GPU paths.
+///
+/// Absent keeps the documented full strength (`1.0`); an unreadable value
+/// settles on the neutral `0.0`, so a mistyped `wrinkle_strength` turns the
+/// effect off instead of quietly turning it fully on. The result is always
+/// finite and inside `0..=1`.
+pub fn wrinkle_strength(material: &Material) -> f32 {
+    match material_scalar_property(material, WRINKLE_STRENGTH_PROPERTY) {
+        MaterialScalar::Absent => 1.0,
+        MaterialScalar::Value(value) => value.clamp(0.0, 1.0),
+        MaterialScalar::Malformed => 0.0,
     }
 }
 
@@ -2109,11 +2257,7 @@ impl<'a> DetailBinding<'a> {
             };
         };
         let scale = material_vec2(material, DETAIL_SCALE_PROPERTY).unwrap_or(Vec2::ONE);
-        let wrinkle_strength = finite_or(
-            material_float(material, WRINKLE_STRENGTH_PROPERTY).unwrap_or(1.0),
-            0.0,
-        )
-        .clamp(0.0, 1.0);
+        let wrinkle_strength = wrinkle_strength(material);
         Self {
             scale: Vec2::new(finite_or(scale.x, 1.0), finite_or(scale.y, 1.0)),
             albedo: TexelSource::resolve(material.get_property(DETAIL_ALBEDO_PROPERTY), textures),
@@ -4102,7 +4246,7 @@ mod tests {
                 .with_shadows(true),
             Light::new("spot2", LightType::Spot).with_shadows(true),
         ];
-        let prepared = prepare_lights(&lights);
+        let prepared = prepare_lights(&lights, 256, 512);
         assert_eq!(
             prepared.len(),
             3,
@@ -4116,9 +4260,109 @@ mod tests {
         assert!((prepared[1].outer_cosine - 45f32.to_radians().cos()).abs() < 1.0e-6);
     }
 
+    /// qa-render-final F5: one canonical, per-light-type normal offset shared by
+    /// both paths. The GPU is the source of truth, so these are the exact
+    /// numbers its uniforms receive.
     #[test]
-    fn prepare_lights_matches_the_gpu_light_caps() {
-        let mut lights = Vec::new();
+    fn receiver_offsets_are_the_canonical_formula_for_every_light_type() {
+        // Directional: one texel of the fitted ortho map, floored at the legacy
+        // offset (a test map with no fit reports 0.0 texels).
+        assert_eq!(shadow_normal_offset(0.0), MIN_SHADOW_NORMAL_OFFSET);
+        assert_eq!(shadow_normal_offset(0.01), MIN_SHADOW_NORMAL_OFFSET);
+        assert_eq!(shadow_normal_offset(0.25), 0.25);
+        assert_eq!(shadow_normal_offset(f32::NAN), MIN_SHADOW_NORMAL_OFFSET);
+        let map = ShadowMap::new(1024);
+        assert_eq!(map.texel_world, 0.0, "an unfitted map reports no texel size");
+
+        // Point: a cube face spans 90 degrees, so one texel is 2 * d / size.
+        assert!((cube_face_texel_world(256, 4.0) - 8.0 / 256.0).abs() < 1.0e-9);
+        assert_eq!(cube_face_texel_world(256, 0.0), 0.0);
+        assert_eq!(cube_face_texel_world(256, f32::NAN), 0.0);
+
+        // Spot/perspective: one texel is 2 * d * tan(fov/2) / size.
+        let fov = crate::gpu_deferred::spot_cone_fov(0.5);
+        let expected = 2.0 * (fov * 0.5).tan() / 512.0;
+        assert!((perspective_texel_world(fov, 512, 1.0) - expected).abs() < 1.0e-6);
+
+        // The prepared lights carry exactly the per-unit texel the GPU uploads
+        // for `u_point_shadow_texel_per_unit` / `u_spot_shadow_texel_per_unit`.
+        let spot = Light::new("spot", LightType::Spot)
+            .with_position(Vec3::new(1.0, 2.0, 3.0))
+            .with_direction(Vec3::new(0.0, 0.0, -1.0))
+            .with_cone_angles(30.0, 45.0)
+            .with_shadows(true);
+        let lights = vec![
+            Light::new("point", LightType::Point)
+                .with_position(Vec3::new(0.0, 1.0, 0.0))
+                .with_shadows(true),
+            spot,
+        ];
+        let prepared = prepare_lights(&lights, 256, 512);
+        let point = &prepared[0];
+        let spot = &prepared[1];
+        assert!((point.shadow_texel_per_unit - 2.0 / 256.0).abs() < 1.0e-7);
+        let spot_fov = crate::gpu_deferred::spot_cone_fov(spot.outer_cosine);
+        let per_unit = 2.0 * (spot_fov * 0.5).tan() / 512.0;
+        assert!((spot.shadow_texel_per_unit - per_unit).abs() < 1.0e-7);
+        // At the light's surface the offset is the legacy floor, and it grows
+        // with receiver distance until the texel exceeds it.
+        assert_eq!(
+            shadow_normal_offset(point.shadow_texel_per_unit * 0.5),
+            MIN_SHADOW_NORMAL_OFFSET
+        );
+        assert!(shadow_normal_offset(spot.shadow_texel_per_unit * 100.0) > MIN_SHADOW_NORMAL_OFFSET);
+    }
+
+    /// qa-render-final F8(a): "not authored" and "authored but unreadable" must
+    /// not collapse into the same value, on either path.
+    #[test]
+    fn absent_wrinkle_strength_is_neutral_but_malformed_is_off() {
+        let plain = Material::new("plain");
+        assert_eq!(
+            material_scalar_property(&plain, WRINKLE_STRENGTH_PROPERTY),
+            MaterialScalar::Absent
+        );
+        assert_eq!(wrinkle_strength(&plain), 1.0, "absent keeps the documented default");
+
+        // A value of the wrong type is what a typo/authoring mistake produces.
+        let mut mistyped = Material::new("mistyped");
+        mistyped.set_property(
+            WRINKLE_STRENGTH_PROPERTY,
+            MaterialProperty::Vec2(Vec2::new(0.5, 0.0)),
+        );
+        assert_eq!(
+            material_scalar_property(&mistyped, WRINKLE_STRENGTH_PROPERTY),
+            MaterialScalar::Malformed
+        );
+        assert_eq!(
+            wrinkle_strength(&mistyped),
+            0.0,
+            "a malformed strength turns the effect off, never fully on"
+        );
+        // The visible consequence: the normal is left unperturbed.
+        let textures = std::collections::HashMap::new();
+        let binding = DetailBinding::resolve(Some(&mistyped), &textures);
+        assert_eq!(binding.wrinkle_strength, 0.0);
+
+        // Integers are legible scalars, not malformed ones.
+        let mut integer = Material::new("integer");
+        integer.set_property(WRINKLE_STRENGTH_PROPERTY, MaterialProperty::Int(1));
+        assert_eq!(
+            material_scalar_property(&integer, WRINKLE_STRENGTH_PROPERTY),
+            MaterialScalar::Value(1.0)
+        );
+        assert_eq!(wrinkle_strength(&integer), 1.0);
+
+        // Both paths go through the same reader, so they agree by construction.
+        assert_eq!(crate::gpu_deferred::GpuMaterial::from_material(&plain).wrinkle_strength, 1.0);
+        assert_eq!(
+            crate::gpu_deferred::GpuMaterial::from_material(&mistyped).wrinkle_strength,
+            0.0
+        );
+    }
+
+    #[test]
+    fn prepare_lights_matches_the_gpu_light_caps() {        let mut lights = Vec::new();
         for index in 0..6 {
             lights.push(
                 Light::new(format!("point{index}"), LightType::Point)
@@ -4136,7 +4380,7 @@ mod tests {
         lights.push(Light::new("sun0", LightType::Directional).with_shadows(true));
         lights.push(Light::new("sun1", LightType::Directional).with_shadows(true));
 
-        let prepared = prepare_lights(&lights);
+        let prepared = prepare_lights(&lights, 256, 512);
         let count = |kind: LightType| prepared.iter().filter(|l| l.light_type == kind).count();
         assert_eq!(count(LightType::Directional), 1, "one directional like the GPU");
         assert_eq!(count(LightType::Point), MAX_POINT_LIGHTS);
@@ -4921,10 +5165,34 @@ mod tests {
             cascaded < single * 0.5,
             "cascades must tighten the near shadow: single {single} cascaded {cascaded}"
         );
-        assert!(
-            cascaded < 0.1,
-            "the near cascade should be fully shadowed: {cascaded}"
-        );
+        // Exact per-receiver expectations instead of a flat average budget, so a
+        // regression in any single receiver fails instead of being averaged away.
+        //
+        // These receivers are 0.5 world units in front of the camera, below every
+        // cascade split, so layer selection clamps them to cascade 0 and the
+        // canonical receiver offset is one cascade-0 texel: `texel_world`
+        // 0.09752 (c1 0.19137, c2 0.40325, c3 1.39360 for the same 4-cascade fit;
+        // the GPU uploads these same numbers as `u_cascade_texel[layer]`). The
+        // offset runs along the receiver normal (+Y, sideways to the -Z sun), so
+        // the cluster's top row (y = +0.2) is pushed into the outer ring of the
+        // 3x3 PCF kernel at the occluder's edge: exactly 3 of 9 taps escape, so
+        // the lit fraction is exactly 1/3. That is the contract the software and
+        // GPU paths now share, not an accident of the fit.
+        let shadow = frame.shadow.read();
+        for point in &receivers {
+            let factor = directional_shadow_factor(&shadow, Some(&camera), *point, Vec3::UP, 0.002);
+            if point.y <= 0.0 {
+                assert!(
+                    factor.abs() <= 1.0e-6,
+                    "interior receiver {point:?} must stay fully shadowed: {factor}"
+                );
+            } else {
+                assert!(
+                    (factor - 1.0 / 3.0).abs() <= 1.0e-6,
+                    "the top-row receiver {point:?} must sit exactly in the outer PCF ring: {factor}"
+                );
+            }
+        }
     }
 
     // -- Cascade rasterisation and bias ------------------------------------
@@ -5041,18 +5309,40 @@ mod tests {
         let camera = renderer.get_camera(0).expect("camera");
         let cascades = frame.update_cascades(&camera, Vec3::new(0.0, 0.0, -1.0));
         assert_eq!(cascades.len(), 4);
-        assert_eq!(cascade_bias_scale(&cascades, 0), 1.0);
-        let mut previous = 1.0;
-        for index in 1..cascades.len() {
-            let scale = cascade_bias_scale(&cascades, index);
+        let bias = 0.001f32;
+        let size = frame.shadow.read().first().size;
+        let mut previous = (0.0f32, 0.0f32);
+        for cascade in &cascades {
+            let (offset, cascade_bias) = cascade_shadow_parameters(cascade, size, bias);
+            // Delegation is structural — `cascade_shadow_parameters` *is*
+            // `shadow_normal_offset` plus `gpu_deferred::cascade_shadow_bias` —
+            // so asserting the equality here would only restate the body. What
+            // has to hold is that the pair actually moved away from the raw
+            // request for a cascade whose texel covers real world distance, and
+            // that it never shrinks as the cascade gets coarser.
+            assert!(cascade_bias >= bias, "never weaker than the requested bias");
+            if cascade.index as usize + 1 == cascades.len() {
+                assert!(
+                    cascade_bias > bias,
+                    "the far cascade must scale the bias above the raw request: {cascade_bias} vs {bias}"
+                );
+            }
             assert!(
-                scale >= previous,
-                "scale must not shrink: {previous} -> {scale}"
+                offset >= MIN_SHADOW_NORMAL_OFFSET,
+                "the offset is floored at the legacy value"
             );
-            assert!(scale <= MAX_CASCADE_BIAS_SCALE);
-            previous = scale;
+            assert!(
+                offset >= previous.0 && cascade_bias >= previous.1,
+                "cascade {} must not shrink: {previous:?} -> {offset}, {cascade_bias}",
+                cascade.index
+            );
+            previous = (offset, cascade_bias);
         }
-        assert!(previous > 1.0, "far cascades have larger texels");
+        assert!(
+            previous.0 > MIN_SHADOW_NORMAL_OFFSET,
+            "a far cascade offsets by more than the legacy 0.02: {}",
+            previous.0
+        );
     }
 
     #[test]
@@ -5067,16 +5357,23 @@ mod tests {
         let depth = (cascade.split_near + cascade.split_far) * 0.5;
         let world = camera.position + Vec3::new(0.0, 0.0, -depth);
         let bias = 0.001f32;
-        let scale = cascade_bias_scale(&cascades, index);
-        assert!(scale > 2.0, "far cascade needs a meaningful scale: {scale}");
+        let size = frame.shadow.read().first().size;
+        let (_, cascade_bias) = cascade_shadow_parameters(&cascade, size, bias);
+        assert!(
+            cascade_bias > bias * 2.0,
+            "the far cascade needs a meaningful bias: {cascade_bias}"
+        );
 
+        // A receiver this close to the stored surface is lit with the
+        // per-cascade bias and shadowed by the flat requested bias.
+        let gap = cascade_bias * 0.9;
+        assert!(gap > bias, "the scaled bias must cover more than {bias}");
         {
             let mut shadow = frame.shadow.write();
             let map = &mut shadow.maps_mut()[index];
             map.light_view_proj = cascade.view_projection;
             let (_, _, receiver_depth) = map.project(world).expect("receiver projects");
-            // Too close for the base bias, inside the scaled bias.
-            map.depth.fill(receiver_depth - bias * (1.0 + scale) * 0.5);
+            map.depth.fill(receiver_depth - gap);
         }
         let shadow = frame.shadow.read();
         assert_eq!(

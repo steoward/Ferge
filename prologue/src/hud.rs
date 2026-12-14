@@ -1330,18 +1330,23 @@ fn fill_panels(panels: &mut crate::ui::HudPanels, h: &HudState) {
 /// nothing feeds them here, and the wanted row only ever sees the integer
 /// [`HudState::wanted`]. Use [`draw_with_dt`] for a real frame step and
 /// [`draw_with_extras`] when the app owns the extras state.
-pub unsafe fn draw(h: &HudState) {
-    draw_with_dt(h, crate::FIXED_DT);
+///
+/// Returns whether the frame was drawn (see [`draw_with_dt`]).
+pub unsafe fn draw(h: &HudState) -> bool {
+    draw_with_dt(h, crate::FIXED_DT)
 }
 
 /// [`draw`], advancing the fades and pulses by `dt` seconds instead of a fixed
 /// step. Call it once per frame with the real frame time.
-pub unsafe fn draw_with_dt(h: &HudState, dt: f32) {
+///
+/// Returns whether the frame was drawn: `false` on a degenerate viewport, where
+/// the thread-local step is left unconsumed for the next real frame.
+pub unsafe fn draw_with_dt(h: &HudState, dt: f32) -> bool {
     HUD_EXTRAS.with(|cell| {
         let mut extras = cell.borrow_mut();
         extras.dt = dt;
-        draw_with_extras(h, &mut extras);
-    });
+        draw_with_extras(h, &mut extras)
+    })
 }
 
 /// Draws the HUD, feeding the optional widgets from `extras`.
@@ -1349,10 +1354,17 @@ pub unsafe fn draw_with_dt(h: &HudState, dt: f32) {
 /// The retained panels and their cache are unchanged; every new widget is
 /// immediate-mode and laid out from the pure helpers above. `extras` is
 /// mutable so hit markers age and the caller can keep the state across frames.
-pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
+///
+/// Returns whether this call consumed `extras.dt` (aged the widgets). A
+/// degenerate viewport skips the whole draw and returns `false`, leaving the
+/// animation state — including the accumulated step — untouched, so a
+/// minimized or zero-sized frame cannot silently eat the hit markers, the
+/// damage vignette or the wanted pulse. Callers that zero `extras.dt` after a
+/// draw must only do it when this returns `true`.
+pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) -> bool {
     // A zero or non-finite viewport would divide by zero in the ortho setup.
     if !(h.win_w.is_finite() && h.win_h.is_finite()) || h.win_w <= 0.0 || h.win_h <= 0.0 {
-        return;
+        return false;
     }
     // Retained-mode panels: objective, money/police, health and weapon. The
     // wanted text is suppressed because the star row below is the single
@@ -1413,6 +1425,7 @@ pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) {
     gl::glDisable(gl::GL_BLEND);
     gl::glEnable(gl::GL_DEPTH_TEST);
     end_2d();
+    true
 }
 
 /// Wanted level shown this frame: fractional when supplied and wanted is
@@ -2991,6 +3004,46 @@ mod tests {
             heading_deg: 0.0,
             player_yaw: 0.0,
             blips: &[],
+        }
+    }
+
+    /// wave2 F8 (second half): a skipped draw must not consume the step.
+    ///
+    /// `draw_with_extras` reports whether it actually aged the widgets, so the
+    /// app can keep the accumulated step for the next real frame instead of
+    /// silently dropping it on a minimized/zero-size frame.
+    #[test]
+    fn a_skipped_draw_reports_it_and_keeps_the_animation_step() {
+        let mut extras = HudExtras {
+            dt: 0.1,
+            ..HudExtras::default()
+        };
+        extras.wanted_stars.observe(3.0, 0.0);
+        extras.hits.hit(false);
+
+        for (win_w, win_h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (-8.0, 720.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::INFINITY),
+        ] {
+            let mut state = hud_state();
+            state.win_w = win_w;
+            state.win_h = win_h;
+            // Safe: every degenerate viewport returns before any GL call.
+            let drew = unsafe { draw_with_extras(&state, &mut extras) };
+            assert!(!drew, "a degenerate viewport must not draw ({win_w}x{win_h})");
+            // Nothing was aged and the step is still available.
+            assert_eq!(extras.dt, 0.1, "the step must survive a skipped draw");
+            assert_eq!(extras.hits.len(), 1);
+            let marker = extras.hits.iter().next().copied().expect("marker kept");
+            assert_eq!(marker.age, 0.0, "a skipped draw must not age the marker");
+            assert_eq!(
+                extras.wanted_stars.pulse(),
+                1.0,
+                "a skipped draw must not decay the wanted pulse"
+            );
         }
     }
 

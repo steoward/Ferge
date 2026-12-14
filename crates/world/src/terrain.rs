@@ -269,9 +269,13 @@ impl TerrainChunk {
 
     /// Height query evaluated on the decimated triangle surface for `lod`.
     ///
-    /// This is a rendering/streaming helper: collision and gameplay should use
-    /// [`Self::height_at`] (full resolution). LOD transitions are not
-    /// morph-blended, so adjacent tiers can differ by metres at a spike.
+    /// Returns `None` outside the chunk or when the decimated interpolation is
+    /// non-finite, which only public-field mutation of `heights` can produce:
+    /// the same guarantee [`Self::height_at`] gives, so a poisoned sample never
+    /// reaches placement through the LOD path. This is a rendering/streaming
+    /// helper: collision should use [`Self::height_at`] (full resolution). LOD
+    /// transitions are not morph-blended, so adjacent tiers can differ by
+    /// metres at a spike.
     pub fn height_at_lod(&self, world_pos: Vec3, lod: ChunkLod) -> Option<f32> {
         if !self.contains_xz(world_pos) {
             return None;
@@ -288,13 +292,14 @@ impl TerrainChunk {
         let h01 = self.sample(ix0, iz1);
         let h11 = self.sample(ix1, iz1);
 
-        Some(if fx + fz <= 1.0 {
+        let height = if fx + fz <= 1.0 {
             h00 + fx * (h10 - h00) + fz * (h01 - h00)
         } else {
             let a = 1.0 - fx;
             let b = 1.0 - fz;
             h11 + a * (h01 - h11) + b * (h10 - h11)
-        })
+        };
+        height.is_finite().then_some(height)
     }
 }
 
@@ -777,6 +782,44 @@ mod tests {
         let spike = Vec3::new(2.0, 0.0, 2.0);
         approx(s.height_at_current_lod(spike).unwrap(), 0.0);
         approx(s.height_at_lod(spike, ChunkLod::High).unwrap(), 10.0);
+    }
+
+    /// F14 (qa-terrain-integration, `crates/world` half): a stored non-finite
+    /// sample must not leak through the LOD query path either.
+    /// `TerrainChunk::height_at` filters it, but `height_at_lod` used to return
+    /// `Some(NaN)` whenever a decimated tier sampled the poisoned corner, and
+    /// the gameplay-facing `TerrainStreamer::height_at_current_lod` handed that
+    /// straight on to placement.
+    #[test]
+    fn lod_height_query_does_not_leak_non_finite_samples() {
+        let mut chunk = TerrainChunk::flat(SectorId::new(0, 0), 8.0, 9, 5.0);
+        chunk.heights[0] = f32::NAN;
+
+        let poisoned = Vec3::new(0.5, 0.0, 0.5);
+        assert_eq!(chunk.height_at(poisoned), None);
+        // Full resolution delegates to `height_at`, which already filters.
+        assert_eq!(chunk.height_at_lod(poisoned, ChunkLod::High), None);
+        // Strides 2 and 4 both bracket sample (0, 0) at this position.
+        assert_eq!(chunk.height_at_lod(poisoned, ChunkLod::Medium), None);
+        assert_eq!(chunk.height_at_lod(poisoned, ChunkLod::Low), None);
+
+        // A decimated query that never reads the bad sample still answers.
+        approx(
+            chunk.height_at_lod(Vec3::new(6.5, 0.0, 6.5), ChunkLod::Medium)
+                .expect("untouched corner stays queryable"),
+            5.0,
+        );
+
+        // The streamer's gameplay-facing current-LOD query inherits it.
+        let mut s = streamer();
+        s.register_chunk(chunk);
+        s.update(Vec3::new(500.0, 0.0, 4.0), Vec3::ZERO, 1);
+        assert_eq!(s.lod_of(SectorId::new(0, 0)), Some(ChunkLod::Low));
+        assert_eq!(
+            s.height_at_current_lod(poisoned),
+            None,
+            "current-LOD gameplay query must not return NaN"
+        );
     }
 
     #[test]

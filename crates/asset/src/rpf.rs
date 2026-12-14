@@ -188,11 +188,23 @@ impl RpfResourceFileEntry {
 
 /// Best-effort RSC7 resource version for a file name.
 ///
-/// Only the extension is consulted: the archive TOC does not carry the
-/// version. Unknown extensions report 0 rather than a guessed version.
+/// Only a real extension is consulted: the archive TOC does not carry the
+/// version. A name with no dot at all (`"ydr"`), a trailing dot (`"clip."`) or
+/// a leading dot (`".ytd"`, where the dot is part of the file name rather than
+/// an extension, matching `Path::extension`) reports 0 - the documented
+/// "unknown" version - instead of a guessed one.
 fn resource_version_from_name(name: &str) -> u32 {
     let lower = name.to_ascii_lowercase();
-    match lower.rsplit('.').next().unwrap_or("") {
+    // Only the final path segment can carry an extension; a directory that
+    // happens to end in `.ytd` must not lend its suffix to the file.
+    let file_name = lower.rsplit(['/', '\\']).next().unwrap_or("");
+    let Some((stem, extension)) = file_name.rsplit_once('.') else {
+        return 0;
+    };
+    if stem.is_empty() || extension.is_empty() {
+        return 0;
+    }
+    match extension {
         "ydr" => RSC7_VERSION_DRAWABLE,
         "ydd" => RSC7_VERSION_DRAWABLE_DICT,
         "yft" => RSC7_VERSION_FRAGMENT,
@@ -1494,6 +1506,36 @@ mod tests {
             ..entry
         };
         assert_eq!(unknown_extension.rsc7_header().version, 0);
+    }
+
+    /// RPF-IO F9: only a real extension may synthesize an RSC7 version. A
+    /// dot-less name, a trailing dot and a dot-prefixed name all used to be
+    /// mapped to whatever followed the split, so `"ydr"` and `".ytd"` claimed a
+    /// drawable/texture-dictionary version for a name that carries none.
+    #[test]
+    fn test_version_synthesis_requires_a_real_extension() {
+        assert_eq!(resource_version_from_name("adder.yft"), RSC7_VERSION_FRAGMENT);
+        assert_eq!(resource_version_from_name("ADD.ydr"), RSC7_VERSION_DRAWABLE);
+        assert_eq!(resource_version_from_name("veh.ydd"), RSC7_VERSION_DRAWABLE_DICT);
+        assert_eq!(resource_version_from_name("txd.ytd"), RSC7_VERSION_TEXTURE_DICT);
+        assert_eq!(resource_version_from_name("bnd.ybn"), RSC7_VERSION_BOUNDS);
+
+        // No extension at all: the name itself is not an extension.
+        for name in ["ydr", "ytd", "a/b/adder.yft.bak", "clip.bin", ""] {
+            assert_eq!(
+                resource_version_from_name(name),
+                0,
+                "{name:?} must not synthesize a version"
+            );
+        }
+        // Empty stem or empty extension: the dot is part of the name.
+        for name in [".ytd", "clip.", ".", "a/.yft"] {
+            assert_eq!(
+                resource_version_from_name(name),
+                0,
+                "{name:?} has no extension, only a dot in the name"
+            );
+        }
     }
 
     #[test]

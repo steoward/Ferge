@@ -137,7 +137,26 @@ impl FrameBuffer {
     }
 
     /// Exports framebuffer contents to a standard binary PPM (P6) file.
+    ///
+    /// Rows are streamed through one reusable RGB row, so peak memory stays at
+    /// one scanline instead of a full copy of the image. Dimensions and backing
+    /// storage are validated before the destination is truncated, so a
+    /// hand-built framebuffer cannot leave a half-written file behind.
     pub fn save_ppm(&self, path: &Path) -> std::io::Result<()> {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid PPM dimensions or buffer",
+            )
+        };
+        let valid = 1..=i32::MAX as u32;
+        if !valid.contains(&self.width) || !valid.contains(&self.height) {
+            return Err(invalid());
+        }
+        let width = self.width as usize;
+        let row_bytes = width.checked_mul(3).ok_or_else(invalid)?;
+        let count = width * self.height as usize;
+        let pixels = self.color_buffer.get(..count).ok_or_else(invalid)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -147,14 +166,14 @@ impl FrameBuffer {
         let mut writer = BufWriter::new(file);
         write!(writer, "P6\n{} {}\n255\n", self.width, self.height)?;
 
-        let mut rgb_bytes = Vec::with_capacity((self.width * self.height * 3) as usize);
-        for &pixel in &self.color_buffer {
-            let (r, g, b, _a) = u32_to_rgba(pixel);
-            rgb_bytes.push(r);
-            rgb_bytes.push(g);
-            rgb_bytes.push(b);
+        let mut row = vec![0u8; row_bytes];
+        for source in pixels.chunks_exact(width) {
+            for (&pixel, rgb) in source.iter().zip(row.chunks_exact_mut(3)) {
+                let (r, g, b, _a) = u32_to_rgba(pixel);
+                rgb.copy_from_slice(&[r, g, b]);
+            }
+            writer.write_all(&row)?;
         }
-        writer.write_all(&rgb_bytes)?;
         writer.flush()?;
         Ok(())
     }
@@ -2276,6 +2295,70 @@ mod tests {
 
         let _ = std::fs::remove_file(bmp_path);
         let _ = std::fs::remove_dir(dir);
+    }
+
+    /// The row-buffered PPM writer must produce exactly the bytes of the old
+    /// whole-image encoding: same header, same top-down R,G,B order, no padding.
+    #[test]
+    fn ppm_export_is_byte_identical_to_the_whole_image_encoding() {
+        let dir = std::env::temp_dir().join("ow_test_rasterizer_ppm_bytes");
+        let ppm_path = dir.join("reference.ppm");
+
+        // Width 5 keeps the row buffer from lining up with any power of two,
+        // and height 3 keeps every row distinct.
+        let mut fb = FrameBuffer::new(5, 3);
+        for (i, pixel) in fb.color_buffer.iter_mut().enumerate() {
+            let i = i as u32;
+            *pixel = rgba_to_u32(
+                (i * 7 % 256) as u8,
+                (i * 13 % 256) as u8,
+                (i * 29 % 256) as u8,
+                255,
+            );
+        }
+
+        fb.save_ppm(&ppm_path).expect("Failed to save PPM");
+        let produced = std::fs::read(&ppm_path).unwrap();
+
+        // Independent reference encoder: the exact old per-pixel layout.
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"P6\n5 3\n255\n");
+        for &pixel in &fb.color_buffer {
+            let (r, g, b, _a) = u32_to_rgba(pixel);
+            expected.extend_from_slice(&[r, g, b]);
+        }
+
+        assert_eq!(produced, expected);
+
+        let _ = std::fs::remove_file(ppm_path);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    /// A short buffer or an impossible size must be rejected before the
+    /// destination file is touched, exactly like the BMP writer.
+    #[test]
+    fn ppm_export_validates_before_truncation() {
+        let path = std::env::temp_dir().join(format!("ow_ppm_valid_{}.ppm", std::process::id()));
+        let mut fb = FrameBuffer::new(2, 2);
+        fb.color_buffer.fill(rgba_to_u32(9, 8, 7, 255));
+        fb.save_ppm(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(before.starts_with(b"P6\n2 2\n255\n"));
+        // Top-down rows: the first pixel is the first colour byte triple.
+        assert_eq!(&before[11..], &[9, 8, 7, 9, 8, 7, 9, 8, 7, 9, 8, 7]);
+
+        let mut fb = FrameBuffer::new(1, 1);
+        for (width, height) in [(0, 1), (1, 0), (2, 2), (65535, 65535), (u32::MAX, 1)] {
+            fb.width = width;
+            fb.height = height;
+            assert_eq!(
+                fb.save_ppm(&path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{width}x{height} must be rejected"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

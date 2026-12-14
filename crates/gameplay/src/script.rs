@@ -1526,6 +1526,12 @@ impl ScriptVm {
     /// again without going through a fiber re-checks the wait instead of
     /// resuming past it; [`ScriptVm::snapshot`] keeps reporting it until
     /// execution actually resumes.
+    ///
+    /// A wait armed by this call is reported before it is evaluated, so a
+    /// condition that is already true still costs one further `tick` before
+    /// the fiber resumes. That latency is the documented yield contract, not a
+    /// missed wake-up: keeping it means a script's frame count does not depend
+    /// on when a host happened to set the global it waits on (VM2-10).
     pub fn tick(&mut self, ctx: &mut ScriptContext) -> ScriptYield {
         if self.status == VmStatus::Finished {
             self.pending_wait = None;
@@ -3360,6 +3366,42 @@ mod tests {
         // A large update finally passes the wait and runs the rest.
         restored_manager.update(31.0);
         assert!(restored_manager.vm(restored_id).is_none());
+    }
+
+    /// VM2-10 (decided, not deferred): a `WaitUntilCondition` whose global is
+    /// already set still costs exactly one tick, because `tick` reports the
+    /// wait it just armed before evaluating it. Pinning the latency keeps a
+    /// script's frame count independent of when the host set the global.
+    #[test]
+    fn wait_until_on_an_already_true_global_costs_exactly_one_tick() {
+        let mut builder = ScriptProgramBuilder::new();
+        let flag = builder.string("FLAG");
+        emit(
+            &mut builder,
+            &[
+                Instruction::PushString(flag),
+                Instruction::WaitUntilCondition,
+                Instruction::PushInt(7),
+                Instruction::Return,
+            ],
+        );
+        let program = builder.build();
+        let mut ctx = ScriptContext::new();
+        ctx.set_global("FLAG", 1);
+        let mut vm = ScriptVm::new(program, NativeRegistry::new());
+
+        // Tick 1 reaches the wait and reports it without evaluating it.
+        assert!(matches!(vm.tick(&mut ctx), ScriptYield::WaitUntil(_)));
+        assert_eq!(vm.status(), VmStatus::Waiting);
+        assert!(
+            vm.stack().is_empty(),
+            "the post-wait PushInt must not run in the waiting tick: {:?}",
+            vm.stack()
+        );
+
+        // Tick 2 re-checks the live context, so the fiber resumes and finishes.
+        assert!(matches!(vm.tick(&mut ctx), ScriptYield::Done));
+        assert_eq!(vm.stack(), &[ScriptValue::Int(7)]);
     }
 
     #[test]

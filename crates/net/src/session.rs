@@ -31,8 +31,9 @@
 //! authenticated as associated data, so tampering, cross-session injection and
 //! replays are rejected by a 64-bit sliding [`ReplayWindow`].
 //!
-//! The HELLO can additionally be guarded by a stateless cookie challenge
-//! ([`Session::with_hello_cookie`], [`SessionTable::with_hello_cookie`]):
+//! The HELLO is guarded by a stateless cookie challenge, on by default for
+//! every server ([`Session::without_hello_cookie`],
+//! [`SessionTable::without_hello_cookie`] turn it off):
 //!
 //! ```text
 //! client                                      server
@@ -48,10 +49,11 @@
 //! previous bucket and only then generates its own key pair, so a forged or
 //! expired cookie never costs an X25519 operation. The cookie is an optional
 //! suffix of the HELLO encoding: a peer that never receives a challenge keeps
-//! sending the original encoding. Version 3 is the cookie protocol: while an
-//! endpoint enforces HELLO cookies, a version-3 HELLO must complete the
-//! challenge before any key pair exists. Version 2 is the documented legacy
-//! exception and is never challenged, so pre-cookie peers keep working.
+//! sending the original encoding. Version 3 is the cookie protocol: a
+//! version-3 HELLO must complete the challenge before any key pair exists.
+//! Version 2 is the documented legacy exception and is never challenged, so
+//! pre-cookie peers keep working; the per-source token bucket and the session
+//! table's capacity cap remain their admission bound.
 //!
 //! Production callers should build sessions through the secure constructors
 //! in [`crate::secure`], which plug in the vetted RustCrypto primitives from
@@ -335,11 +337,27 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     /// verifies. Version 2 is the documented legacy path and is never
     /// challenged.
     ///
+    /// This is the default for a server session; the call is kept for
+    /// symmetry with [`Self::without_hello_cookie`] and for readers.
+    ///
     /// The cookie secret is drawn from [`KeyExchange::handshake_nonce`] on the
     /// first challenge; a [`SessionTable`] shares one secret across the
     /// sessions it creates (see [`SessionTable::with_hello_cookie`]).
     pub fn with_hello_cookie(mut self) -> Self {
         self.hello_cookie = true;
+        self
+    }
+
+    /// Turns the HELLO cookie challenge off for this server.
+    ///
+    /// Only for a deployment that already bounds HELLO work another way (a
+    /// front proxy that challenges connections, or a pre-cookie peer set) and
+    /// for tests that drive raw handshake bytes: without the cookie, an
+    /// unauthenticated HELLO costs the server an ephemeral key pair. Version-3
+    /// peers are then answered with a WELCOME directly, exactly as version-2
+    /// peers always are.
+    pub fn without_hello_cookie(mut self) -> Self {
+        self.hello_cookie = false;
         self
     }
 
@@ -372,7 +390,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             started: false,
             last_received: 0.0,
             last_sent: 0.0,
-            hello_cookie: false,
+            hello_cookie: role == SessionRole::Server,
             cookie_secret: [0; 32],
             cookie: None,
         }
@@ -1278,10 +1296,12 @@ impl<A: Aead, K: KeyExchange> Drop for Session<A, K> {
 /// cookie, which is verified in constant time for the current or previous time
 /// bucket before any key exchange work. Version 2 is the documented legacy
 /// path: its HELLOs predate the cookie and are accepted without one even when
-/// cookies are enforced. The mode is off by default because the token bucket
-/// remains the compatible bound for deployments that do not require a cookie.
-/// A challenge is returned as `(0, Send(..))` because no session exists for
-/// it.
+/// cookies are enforced. The challenge is on by default because version 3 is
+/// the cookie protocol and neither the token bucket nor the session cap can
+/// stop a spoofed-source flood from spending one key exchange per HELLO;
+/// [`Self::without_hello_cookie`] restores the pre-cookie behaviour for a
+/// deployment that bounds that work elsewhere. A challenge is returned as
+/// `(0, Send(..))` because no session exists for it.
 pub struct SessionTable<A: Aead + Clone, K: KeyExchange + Clone> {
     config: SessionConfig,
     aead: A,
@@ -1365,7 +1385,7 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
             hello_rate: DEFAULT_HELLO_RATE,
             hello_buckets: std::collections::BTreeMap::new(),
             max_hello_sources: DEFAULT_HELLO_SOURCES,
-            hello_cookie: false,
+            hello_cookie: true,
             cookie_secret: [0; 32],
         }
     }
@@ -1424,11 +1444,23 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     /// A cookie-less HELLO is answered with a challenge (tagged session id 0)
     /// instead of a WELCOME, and the client retries the same HELLO with the
     /// cookie. Version-2 HELLOs are the documented legacy exception: they
-    /// predate the cookie and are never challenged. Off by default, so peers
-    /// that never received a challenge keep working and the token bucket
-    /// remains the compatible bound.
+    /// predate the cookie and are never challenged. This is the default (see
+    /// [`Self::without_hello_cookie`] to turn it off).
     pub fn with_hello_cookie(mut self) -> Self {
         self.hello_cookie = true;
+        self
+    }
+
+    /// Answers version-3 HELLOs with a WELCOME directly, without the stateless
+    /// cookie challenge.
+    ///
+    /// Off-default escape hatch for a deployment whose HELLO work is already
+    /// bounded elsewhere (a front proxy, a trusted local peer set): without the
+    /// cookie every unauthenticated HELLO costs this server an ephemeral key
+    /// pair, so the token bucket ([`Self::with_hello_rate_limit`]) is the only
+    /// remaining bound and a spoofed-source flood gets that work done.
+    pub fn without_hello_cookie(mut self) -> Self {
+        self.hello_cookie = false;
         self
     }
 
@@ -1516,9 +1548,14 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     /// Feeds one message from any client. Outputs are tagged with the session
     /// they belong to.
     ///
-    /// Every peer shares [`DEFAULT_HELLO_SOURCE`]'s HELLO bucket; a networked
-    /// caller that knows the peer address should use [`Self::handle_from`] so
-    /// one flooding peer cannot starve the others.
+    /// This entry point has no peer identity, so every HELLO from every peer
+    /// spends the same [`DEFAULT_HELLO_SOURCE`] bucket: a peer that floods
+    /// HELLOs delays every other peer's handshake until the bucket refills (the
+    /// total admitted work stays bounded, but admission is not per peer). It is
+    /// therefore only correct for a caller that already serialises one peer per
+    /// table (or for local tests); a networked caller must pass the peer
+    /// address to [`Self::handle_from`], which is the only way to key admission
+    /// per source.
     ///
     /// Local handshake failures of rejected HELLOs are dropped here so a
     /// forged-message flood produces no response; use
@@ -2247,6 +2284,13 @@ mod tests {
         )
     }
 
+    /// Server session for handshake-mechanics tests.
+    ///
+    /// The shipped default enforces the HELLO cookie challenge; the mechanics
+    /// tests below drive raw HELLO/WELCOME bytes, so they configure the
+    /// pre-cookie mode explicitly. Cookie tests opt back in with
+    /// [`Session::with_hello_cookie`], and the enforced default itself is
+    /// covered by the `hello_cookie_*` and `session_table_cookie_*` tests.
     fn server_session(seed: u8) -> Session<TestAead, TestKeyExchange> {
         Session::server_with_identity(
             config(),
@@ -2254,6 +2298,7 @@ mod tests {
             TestKeyExchange::new(seed),
             identity(seed),
         )
+        .without_hello_cookie()
     }
 
     fn config() -> SessionConfig {
@@ -2435,7 +2480,10 @@ mod tests {
                 ChaCha20Poly1305Aead::new(),
                 X25519KeyExchange::new(),
                 identity(2),
-            );
+            )
+            // Pre-cookie mode: this pins the silence/error sequence for keys
+            // that fail before any cookie round trip.
+            .without_hello_cookie();
             let outputs = server.receive(&hello_with_key(key), 1.0);
             assert!(
                 !outputs.iter().any(|output| matches!(output, SessionOutput::Send(_))),
@@ -2572,7 +2620,9 @@ mod tests {
 
     #[test]
     fn session_table_routes_multiple_clients() {
-        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+            .without_hello_cookie();
         let mut clients: Vec<Session<TestAead, TestKeyExchange>> = (0..2)
             .map(|i| client_session(10 + i))
             .collect();
@@ -2623,7 +2673,8 @@ mod tests {
     #[test]
     fn session_table_never_exceeds_its_capacity() {
         let mut table =
-            SessionTable::with_capacity_and_identity(config(), TestAead, TestKeyExchange::new(7), 4, identity(2));
+            SessionTable::with_capacity_and_identity(config(), TestAead, TestKeyExchange::new(7), 4, identity(2))
+            .without_hello_cookie();
         assert_eq!(table.max_sessions(), 4);
         let now = 0.0;
         for seed in 0..32u8 {
@@ -2637,7 +2688,9 @@ mod tests {
 
     #[test]
     fn duplicate_session_id_does_not_replace_the_established_session() {
-        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+            .without_hello_cookie();
         let now = 0.0;
         let mut first = client_session(10);
         let hello = first.start(now).pop().unwrap();
@@ -3075,7 +3128,10 @@ mod tests {
         )
         // This test is about table lock-out, not the HELLO budget: keep all
         // 1000 attempts admitted so the forged-flood coverage is unchanged.
-        .with_hello_rate_limit(2000, 2000.0);
+        .with_hello_rate_limit(2000, 2000.0)
+        // The legitimate-client half below asserts a WELCOME, so drive the
+        // pre-cookie mode (the enforced default has its own tests).
+        .without_hello_cookie();
         for i in 0..1000u32 {
             let outputs = table.handle(&hello((i % 251) as u8, &LOW_ORDER_POINT), 0.0);
             assert!(outputs.is_empty(), "forged HELLO {i} produced a response");
@@ -3122,7 +3178,10 @@ mod tests {
             8,
             identity(2),
         )
-        .with_hello_rate_limit(2, 1.0);
+        .with_hello_rate_limit(2, 1.0)
+        // Counting key generations requires the admitted HELLO to reach the key
+        // exchange, which the enforced cookie challenge would defer.
+        .without_hello_cookie();
 
         // Five well-formed HELLOs at one instant: only the two-token burst is
         // admitted, so only two sessions ever generate a key pair.
@@ -3159,6 +3218,7 @@ mod tests {
     fn hello_rate_limit_sanitizes_degenerate_configuration() {
         let table =
             SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie()
                 .with_hello_rate_limit(0, f64::NAN);
         assert_eq!(table.hello_rate_limit(), (1, DEFAULT_HELLO_RATE));
 
@@ -3208,7 +3268,9 @@ mod tests {
             ChaCha20Poly1305Aead::new(),
             X25519KeyExchange::new(),
             identity(2),
-        );
+        )
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        .without_hello_cookie();
         let mut w = Writer::new();
         w.write_u8(KIND_HELLO);
         w.write_u16(PROTOCOL_VERSION);
@@ -3245,7 +3307,9 @@ mod tests {
 
     #[test]
     fn session_table_close_evicts_a_half_open_session() {
-        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+            .without_hello_cookie();
         let mut client = client_session(10);
         let hello = client.start(0.0).pop().unwrap();
         let (id, _welcome) = first_send(table.handle(&hello, 0.0)).expect("welcome");
@@ -3300,7 +3364,8 @@ mod tests {
     #[test]
     fn failed_key_generation_leaves_no_half_open_session() {
         let mut server =
-            Session::server_with_identity(config(), TestAead, EmptyKeyExchange, identity(2));
+            Session::server_with_identity(config(), TestAead, EmptyKeyExchange, identity(2))
+                .without_hello_cookie();
         let mut w = Writer::new();
         w.write_u8(KIND_HELLO);
         w.write_u16(PROTOCOL_VERSION);
@@ -3411,7 +3476,9 @@ mod tests {
             ChaCha20Poly1305Aead::new(),
             X25519KeyExchange::new(),
             identity(2),
-        );
+        )
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        .without_hello_cookie();
         let mut w = Writer::new();
         w.write_u8(KIND_HELLO);
         w.write_u16(PROTOCOL_VERSION);
@@ -3555,7 +3622,9 @@ mod tests {
                 claimed: TestIdentity::new(2),
                 signer: TestIdentity::new(99),
             }),
-        );
+        )
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        .without_hello_cookie();
         let hello = client.start(0.0).pop().unwrap();
         let welcome = sent(server.receive(&hello, 0.0)).expect("welcome");
         let outputs = client.receive(&welcome, 0.1);
@@ -4099,7 +4168,8 @@ mod tests {
         w.write_raw(&[0x22; 32]);
         let hello = w.into_inner();
         let mut table =
-            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+            .without_hello_cookie();
 
         // The default stays response-free (the forged-flood contract).
         assert!(table.handle(&hello, 0.0).is_empty());
@@ -4186,7 +4256,8 @@ mod tests {
     #[test]
     fn session_table_reports_a_colliding_hello() {
         let mut table =
-            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+            .without_hello_cookie();
         let now = 0.0;
         let mut first = client_session(10);
         let hello = first.start(now).pop().unwrap();
@@ -4218,7 +4289,9 @@ mod tests {
             TestKeyExchange::new(7),
             max,
             identity(2),
-        );
+        )
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        .without_hello_cookie();
         let now = 0.0;
         let mut ids = Vec::new();
         for seed in 0..max as u8 {
@@ -4256,7 +4329,8 @@ mod tests {
         // not constructible in a test; force the reserved value on an
         // otherwise complete `WelcomeSent` session instead.
         let mut table =
-            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+            .without_hello_cookie();
 
         let mut silent = server_session(2);
         silent.state = State::WelcomeSent;
@@ -4758,6 +4832,94 @@ mod tests {
         assert_eq!(client.session_id(), server.session_id());
     }
 
+    /// The shipped default: a version-3 HELLO through a table that was never
+    /// configured completes the stateless cookie challenge before any key
+    /// exchange work, and the challenge itself holds no table slot.
+    #[test]
+    fn hello_cookie_challenge_is_the_shipped_default() {
+        let now = 0.0;
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        let mut client = client_session(10);
+        let hello = client.start(now).pop().unwrap();
+
+        let (tag, challenge) = first_send(table.handle(&hello, now)).expect("challenge");
+        assert_eq!(tag, 0, "a challenge is tagged with session id 0");
+        assert_eq!(
+            challenge[0], KIND_HELLO_CHALLENGE,
+            "an unconfigured table must challenge a v3 HELLO"
+        );
+        assert_eq!(challenge.len(), 3 + HELLO_COOKIE_LEN);
+        assert!(table.is_empty(), "a challenge must not occupy a slot");
+
+        let retry = sent(client.receive(&challenge, now)).expect("retried HELLO");
+        assert_ne!(retry, hello, "the retry must carry the cookie");
+        let (id, welcome) = first_send(table.handle(&retry, now)).expect("welcome");
+        assert_ne!(id, 0);
+        assert_eq!(welcome[0], KIND_WELCOME);
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        let outputs = table.handle(&confirm, now);
+        assert!(outputs
+            .iter()
+            .any(|(_, output)| *output == SessionOutput::Established));
+        let ack = first_send(outputs).expect("ack").1;
+        assert!(client
+            .receive(&ack, now)
+            .contains(&SessionOutput::Established));
+        assert!(table.is_established(id));
+    }
+
+    /// Legacy version-2 peers predate the cookie: the enforced default never
+    /// challenges them, so they keep working end to end.
+    #[test]
+    fn legacy_v2_peers_keep_working_under_the_cookie_default() {
+        let now = 0.0;
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        let mut client = client_session(1);
+        client.version = LEGACY_PROTOCOL_VERSION;
+
+        let hello = client.start(now).pop().unwrap();
+        let (id, welcome) = first_send(table.handle(&hello, now)).expect("legacy welcome");
+        assert_eq!(
+            welcome[0], KIND_WELCOME,
+            "a v2 HELLO must never be challenged"
+        );
+        assert_eq!(
+            u16::from_le_bytes([welcome[1], welcome[2]]),
+            LEGACY_PROTOCOL_VERSION,
+            "the WELCOME must answer in the peer's version"
+        );
+        let confirm = sent(client.receive(&welcome, now)).expect("confirm");
+        let outputs = table.handle(&confirm, now);
+        assert!(outputs
+            .iter()
+            .any(|(_, output)| *output == SessionOutput::Established));
+        let ack = first_send(outputs).expect("ack").1;
+        assert!(client
+            .receive(&ack, now)
+            .contains(&SessionOutput::Established));
+        assert!(table.is_established(id));
+    }
+
+    /// [`SessionTable::without_hello_cookie`] restores the pre-cookie default:
+    /// the same version-3 HELLO is answered with a WELCOME immediately.
+    #[test]
+    fn without_hello_cookie_answers_v3_directly() {
+        let now = 0.0;
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie();
+        let mut client = client_session(10);
+        let hello = client.start(now).pop().unwrap();
+        let (id, welcome) = first_send(table.handle(&hello, now)).expect("welcome");
+        assert_eq!(
+            welcome[0], KIND_WELCOME,
+            "the opt-out must answer without a challenge"
+        );
+        assert_ne!(id, 0);
+    }
+
     // -- Per-source HELLO budget -------------------------------------------
 
     #[test]
@@ -4784,6 +4946,40 @@ mod tests {
         assert!(
             first_send(table.handle_from(0x600D, &hello, 0.0)).is_some(),
             "another source keeps its own budget"
+        );
+    }
+
+    /// [`SessionTable::handle`] has no peer identity to key on, so every peer
+    /// spends [`DEFAULT_HELLO_SOURCE`]'s bucket: a peer that floods delays the
+    /// rest of that table's handshakes until a refill. This pins the documented
+    /// contract (a per-source key needs [`SessionTable::handle_from`]) so the
+    /// source-less entry point cannot silently change meaning.
+    #[test]
+    fn the_source_less_handle_shares_one_hello_bucket() {
+        let mut table = SessionTable::with_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            identity(2),
+        )
+        .without_hello_cookie()
+        .with_hello_rate_limit(1, 1.0);
+
+        let mut first = client_session(1);
+        let hello = first.start(0.0).pop().unwrap();
+        assert!(first_send(table.handle(&hello, 0.0)).is_some());
+
+        // A different peer, same instant: the one shared token is gone.
+        let mut second = client_session(2);
+        let hello = second.start(0.0).pop().unwrap();
+        assert!(
+            table.handle(&hello, 0.0).is_empty(),
+            "the source-less path must share one bucket across peers"
+        );
+        // The same shared bucket, after one refill period.
+        assert!(
+            first_send(table.handle(&hello, 1.0)).is_some(),
+            "the shared bucket refills like any other source"
         );
     }
 

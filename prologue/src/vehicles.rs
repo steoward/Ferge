@@ -889,6 +889,12 @@ impl Car {
 
     /// The two silhouettes have fixed wheel sizes. Share immutable geometry
     /// across cars, initializing each size only on its first visible draw.
+    ///
+    /// The cache key is the silhouette bucket, so the bucket owns the radius:
+    /// a model that returns `SMALL` must return the small radius (and likewise
+    /// for `LARGE`), otherwise the shared mesh no longer matches the radius its
+    /// transforms assume. `the_shared_wheel_cache_matches_its_own_bucket` pins
+    /// that pairing, which is the invalidation condition for this cache.
     fn wheel_setup(&self) -> (f32, f32, f32, f32, &'static std::sync::OnceLock<MeshBuf>) {
         static SMALL: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
         static LARGE: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
@@ -1878,6 +1884,33 @@ mod tests {
         car.model = "policeold1";
         car.append_wheels(&mut out, Vec3::ZERO, true);
         assert!(!std::ptr::eq(large, car.wheel_setup().4.get().unwrap()));
+    }
+
+    #[test]
+    fn the_shared_wheel_cache_matches_its_own_bucket() {
+        // The mesh is shared per silhouette bucket and never rebuilt, so the
+        // bucket's radius is part of the cache key: if a model ever took a
+        // bucket while reporting a different radius, every car of that bucket
+        // would draw wheels built for the wrong size. Pin both buckets.
+        for model in ["pursuit", "policeold1"] {
+            let mut car = Car::suv(Vec3::ZERO, 0.0);
+            car.model = model;
+            let (_, _, _, radius, mesh) = car.wheel_setup();
+            let draw_radius = radius + 0.02;
+            let mut out = MeshBuf::new();
+            car.append_wheels(&mut out, Vec3::ZERO, true);
+            let built = mesh.get().expect("a visible wheel initializes its bucket");
+            // The wheel axis is X, so the tread radius lives in the YZ plane.
+            let max_r = built
+                .verts
+                .iter()
+                .map(|v| (v.position.y * v.position.y + v.position.z * v.position.z).sqrt())
+                .fold(0.0f32, f32::max);
+            assert!(
+                (max_r - draw_radius).abs() < 1e-4,
+                "{model}: cached wheel radius {max_r} does not match its bucket radius {draw_radius}"
+            );
+        }
     }
 
     #[test]

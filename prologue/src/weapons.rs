@@ -1314,9 +1314,12 @@ fn nearest_hit(
 
 /// Outward normal of a capsule at `point`.
 ///
-/// Side hits use the radial direction and cap hits the axis direction. A hit
-/// exactly on the axis (point-blank exits) still resolves outward instead of
-/// pointing back into the capsule.
+/// Side hits use the radial direction and cap hits answer `UP`/`DOWN`. A point
+/// exactly on the axis has no defined outward direction (with a real radius it
+/// is unreachable): the mid-axis fallback faces the shooter (`-dir`), which is
+/// the correct outward normal for an entry hit and its reverse for an exit hit.
+/// Nothing downstream distinguishes the two, so that degenerate case stays a
+/// documented limitation rather than a claimed invariant (qa-weapons QA-W07).
 fn capsule_normal(point: Vec3, feet: Vec3, radius: f32, height: f32, dir: Vec3) -> Vec3 {
     let bottom = feet.y + radius;
     let top = (feet.y + height - radius).max(bottom);

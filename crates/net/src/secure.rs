@@ -201,6 +201,16 @@ mod tests {
         }
     }
 
+    /// Server session for single-round-trip handshake tests.
+    ///
+    /// The shipped default enforces the HELLO cookie challenge; these tests
+    /// drive one HELLO/WELCOME exchange and assert its exact output, so they
+    /// use the pre-cookie mode explicitly. [`link`] keeps the default, and the
+    /// enforced challenge has its own tests in `session`.
+    fn mechanics_server(identity: Arc<TestIdentity>) -> SecureSession {
+        SecureSession::server_secure(config(), identity).without_hello_cookie()
+    }
+
     fn link() -> (Loopback, SecureSession, SecureSession) {
         let loopback = Loopback::new(
             ReliableChannelConfig::default(),
@@ -377,7 +387,7 @@ mod tests {
     fn secure_session_table_establishes_and_routes() {
         let now = 0.0;
         let server_identity = Arc::new(TestIdentity::new(12));
-        let mut table = SecureSessionTable::secure(config(), server_identity);
+        let mut table = SecureSessionTable::secure(config(), server_identity).without_hello_cookie();
         let mut client =
             SecureSession::client_unauthenticated(config(), Arc::new(TestIdentity::new(11)));
 
@@ -430,7 +440,7 @@ mod tests {
             AuthenticatedTrust::Pinned(pin),
             Arc::new(TestIdentity::new(11)),
         );
-        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+        let mut server = mechanics_server(Arc::new(TestIdentity::new(12)));
 
         let hello = client.start(now).pop().unwrap();
         let welcome = server
@@ -512,7 +522,7 @@ mod tests {
         let now = 0.0;
         let mut client =
             SecureSession::client_unauthenticated(config(), Arc::new(TestIdentity::new(11)));
-        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+        let mut server = mechanics_server(Arc::new(TestIdentity::new(12)));
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = server
@@ -546,8 +556,7 @@ mod tests {
             AuthenticatedTrust::Pinned(pin),
             Arc::new(TestIdentity::new(11)),
         );
-        let mut impostor =
-            SecureSession::server_secure(config(), Arc::new(TestIdentity::new(13)));
+        let mut impostor = mechanics_server(Arc::new(TestIdentity::new(13)));
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = sent(impostor.receive(&hello, now)).expect("self-consistent welcome");
@@ -578,7 +587,7 @@ mod tests {
             AuthenticatedTrust::Tofu(store.clone()),
             Arc::new(TestIdentity::new(11)),
         );
-        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+        let mut server = mechanics_server(Arc::new(TestIdentity::new(12)));
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = sent(server.receive(&hello, now)).expect("welcome");
@@ -602,7 +611,7 @@ mod tests {
             AuthenticatedTrust::Tofu(store.clone()),
             Arc::new(TestIdentity::new(11)),
         );
-        let mut server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+        let mut server = mechanics_server(Arc::new(TestIdentity::new(12)));
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = sent(server.receive(&hello, now)).expect("welcome");

@@ -7,7 +7,7 @@ function event(delta, finish_reason = null) {
   return `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\r\n\r\n`;
 }
 
-async function replay(frames, correcting = false) {
+async function replayRaw(frames, correcting = false) {
   const bytes = new TextEncoder().encode(frames.join("") + "data: [DONE]\r\n\r\n");
   const input = new ReadableStream({
     start(controller) {
@@ -23,6 +23,11 @@ async function replay(frames, correcting = false) {
     onBlocked: () => { blocked += 1; },
   })).text();
   assert.ok(output.endsWith("data: [DONE]\r\n\r\n"));
+  return { output, blocked };
+}
+
+async function replay(frames, correcting = false) {
+  const { output, blocked } = await replayRaw(frames, correcting);
   const choices = [...output.matchAll(/^data: (\{.*\})$/gm)]
     .flatMap((match) => JSON.parse(match[1]).choices ?? []);
   return {
@@ -190,4 +195,42 @@ test("an empty dispatch triggers just one native session continuation", async ()
   assert.match(await run(primary), /تعذّر توجيه استدعاء الأداة/);
   await hooks.get("experimental.idle")({ sessionID });
   assert.equal(continuations.length, 1);
+});
+
+// Regressions for the serialized-call matching gaps: a JSON call whose object
+// closes without a trailing comma, and a lone brace released before the key
+// that identifies it arrived.
+test("blocks a serialized call whose JSON ends without a trailing comma", async () => {
+  const output = await replay([
+    event({ content: '{"name":"shell"}' }),
+    event({}, "stop"),
+  ]);
+  assert.deepEqual(output, { content: "", calls: [], blocked: 1 });
+});
+
+test("keeps a lone brace held across whitespace until the JSON key arrives", async () => {
+  const output = await replay([
+    event({ content: `{${" ".repeat(101)}` }),
+    event({ content: '"tool_calls": []}' }),
+    event({}, "stop"),
+  ]);
+  assert.deepEqual(output, { content: "", calls: [], blocked: 1 });
+});
+
+test("still guards a chat stream whose request URL is relative", async () => {
+  const { hooks } = await setupPlugin();
+  const event = responseEvent("ses_relative", blockedResponse());
+  event.request = { url: "/inference/openai/v1/chat/completions" };
+  hooks.get("http.response")(event);
+  assert.doesNotMatch(await event.response.text(), /private/);
+});
+
+test("replays held text before [DONE] when a stream ends without a finish event", async () => {
+  const { output } = await replayRaw([event({ content: "text <frag" })]);
+  assert.ok(
+    output.indexOf("text <frag") < output.indexOf("[DONE]"),
+    "the replayed tail must be emitted before [DONE]",
+  );
+  const output2 = await replay([event({ content: "text <frag" })]);
+  assert.deepEqual(output2, { content: "text <frag", calls: [], blocked: 0 });
 });

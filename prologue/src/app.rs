@@ -631,7 +631,9 @@ impl App {
             self.update_audio();
         }
 
-        feed_hud_extras(&mut self.hud_extras, &self.mission, dt);
+        // The pause menu owns the screen and freezes the simulation, so the HUD
+        // behind it freezes too instead of ageing under the overlay.
+        feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, self.menu.open);
         self.tick_toast(dt);
         self.tick_rumble(dt);
     }
@@ -912,11 +914,12 @@ impl App {
                 let blips = mission_blips(&self.mission, &self.level, anchor);
                 let mut extras = self.hud_extras;
                 let state = self.hud_state(w as f32, h as f32, &blips);
-                hud::draw_with_extras(&state, &mut extras);
+                let drew = hud::draw_with_extras(&state, &mut extras);
+                // Only a draw that actually aged the widgets may consume the
+                // step fed by the simulation: a degenerate viewport draws
+                // nothing and must leave it for the next real frame.
+                consume_hud_step(&mut extras, drew);
                 self.hud_extras = extras;
-                // The step fed by the simulation was consumed by this draw:
-                // presentation-only redraws must not age the widgets again.
-                self.hud_extras.dt = 0.0;
             }
 
             match self.mission.stage {
@@ -1429,6 +1432,32 @@ fn feed_hud_extras(extras: &mut HudExtras, mission: &Mission, dt: f32) {
     // The display level folds the scripted beat's fractional phase; the
     // public integer level alone would never show a half star.
     extras.wanted_exact = Some(mission.wanted_display());
+}
+
+/// [`feed_hud_extras`] for one fixed simulation step, skipped while the pause
+/// menu owns the screen.
+///
+/// The pause menu freezes the simulation, so the HUD behind it must freeze too:
+/// feeding the step while it is open would keep the damage vignette, the hit
+/// markers and the wanted-star pulse ageing underneath an overlay the player
+/// reads as a still frame, and they would jump when the game resumes.
+fn feed_hud_extras_for_step(extras: &mut HudExtras, mission: &Mission, dt: f32, paused: bool) {
+    if paused {
+        return;
+    }
+    feed_hud_extras(extras, mission, dt);
+}
+
+/// Consumes the HUD's accumulated animation step once a draw has used it.
+///
+/// `hud::draw_with_extras` reports `false` when it drew nothing (a degenerate
+/// viewport); the step the simulation fed must then survive to the next real
+/// frame instead of being zeroed, or a minimised window silently eats the hit
+/// markers and fades.
+fn consume_hud_step(extras: &mut HudExtras, drew: bool) {
+    if drew {
+        extras.dt = 0.0;
+    }
 }
 
 /// Routes one landed-shot feedback into the HUD hit markers. Headshots draw
@@ -2820,6 +2849,60 @@ mod tests {
         // The accumulated step is clamped so a hitch cannot skip animations.
         feed_hud_extras(&mut extras, &mission, 100.0);
         assert_eq!(extras.dt, 0.25);
+    }
+
+    #[test]
+    fn hud_extras_freeze_while_the_pause_menu_is_open() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.weapon_mut().in_magazine = 7;
+        mission.wanted = 3;
+        let mut extras = HudExtras {
+            dt: 0.0,
+            ..HudExtras::default()
+        };
+
+        // A live frame feeds the step, the ammo gauge and the wanted row.
+        feed_hud_extras_for_step(&mut extras, &mission, FIXED_DT, false);
+        assert!((extras.dt - FIXED_DT).abs() < 1e-6);
+        assert_eq!(extras.ammo.map(|g| g.magazine), Some(7));
+        assert_eq!(extras.wanted_exact, Some(3.0));
+
+        // With the pause menu open nothing is fed: no step accumulates and the
+        // widgets keep the state they were frozen in.
+        extras.dt = 0.0;
+        mission.wanted = 1;
+        mission.weapon_mut().in_magazine = 2;
+        feed_hud_extras_for_step(&mut extras, &mission, FIXED_DT, true);
+        assert_eq!(extras.dt, 0.0, "a paused frame must not age the widgets");
+        assert_eq!(
+            extras.ammo.map(|g| g.magazine),
+            Some(7),
+            "the ammo gauge must stay frozen behind the pause menu"
+        );
+        assert_eq!(extras.wanted_exact, Some(3.0));
+
+        // Resuming feeds again from the frozen state.
+        feed_hud_extras_for_step(&mut extras, &mission, FIXED_DT, false);
+        assert!((extras.dt - FIXED_DT).abs() < 1e-6);
+        assert_eq!(extras.ammo.map(|g| g.magazine), Some(2));
+        assert_eq!(extras.wanted_exact, Some(1.0));
+    }
+
+    #[test]
+    fn a_hud_draw_that_drew_nothing_keeps_the_pending_step() {
+        let mut extras = HudExtras {
+            dt: 0.05,
+            ..HudExtras::default()
+        };
+        // A zero-sized viewport makes `hud::draw_with_extras` return `false`
+        // before touching the extras: the fed step must survive.
+        consume_hud_step(&mut extras, false);
+        assert_eq!(extras.dt, 0.05, "a skipped draw must not eat the step");
+        // A real draw consumed it, so a presentation-only redraw after it does
+        // not age the widgets twice.
+        consume_hud_step(&mut extras, true);
+        assert_eq!(extras.dt, 0.0);
     }
 
     #[test]
