@@ -32,22 +32,22 @@ Legend: **[pin]** verified with pin · **[read]** verified by reading ·
 
 ## 1. Frame ordering
 
-`Renderer::render` (`render.rs:1084`) has exactly two paths, and both end with
+`Renderer::render` (`render.rs:1176`) has exactly two paths, and both end with
 `glDepthMask(1)` + `GlProgram::unbind()`:
 
-**Forward path** (`render.rs:1249-1325`):
+**Forward path** (`render.rs:1347-1423`):
 
 | # | Step | Call | State it changes |
 |---|------|------|------------------|
-| 1 | clear | `glViewport`/`glClearColor`/`glClear` (`:1250`) | — |
-| 2 | sky dome | `draw_sky` (`:1505`) | depth write off, cull off; restores both |
-| 3 | PBR statics | street, bank, realbank, props (`:1271-1292`) | material uniforms per group |
-| 4 | ground shadows | `draw_ground_shadows` (`:1488`) | blend on, depth write off |
-| 5 | actors | `dyn_actors` + `draw_textured` (`:1297-1318`) | binds `pbr` again after the shadow program |
-| 6 | overlays | `draw_overlays` (`:1424`) | per pass, restored at the end of each |
-| 7 | tail | `glDepthMask(1)`, `unbind` (`:1323`) | — |
+| 1 | clear | `glViewport`/`glClearColor`/`glClear` (`:1348`) | — |
+| 2 | sky dome | `draw_sky` (`:1353`) | depth write off, cull off; restores both |
+| 3 | PBR statics | street, bank, realbank, props (`:1372-1390`) | material uniforms per group |
+| 4 | ground shadows | `draw_ground_shadows` (`:1393`) | blend on, depth write off |
+| 5 | actors | `dyn_actors` + `draw_textured` (`:1406-1416`) | binds `pbr` again after the shadow program |
+| 6 | overlays | `draw_overlays` (`:1419`) | per pass, restored at the end of each |
+| 7 | tail | `glDepthMask(1)`, `unbind` (`:1421`) | — |
 
-**Deferred path** (`render.rs:1128-1247`): clear + sky, then the G-buffer/lighting
+**Deferred path** (`render.rs:1226-1343`): clear + sky, then the G-buffer/lighting
 pass through `ow_render::gpu_deferred`, then the forward overlays against that
 frame's G-buffer projection (`render_for_overlays` returns the projection it used,
 so a TAA reset or camera cut cannot desynchronise the overlays from the opaque
@@ -58,8 +58,8 @@ is drawn *first* and every later pass depth-tests `LEQUAL` against the cleared
 depth. Nothing pins that order.
 
 **[read]** Each overlay pass restores the GL state it changed before it returns
-(`draw_water` `:1482-1484`, `draw_emissive` `:1415-1417`, `draw_particles`
-`:1389-1391`: depth-mask 1, blend off, cull on). Because the passes are
+(`draw_water` `:1580-1582`, `draw_emissive` `:1513-1515`, `draw_particles`
+`:1487-1489`: depth-mask 1, blend off, cull on). Because the passes are
 independent, a pass that is skipped (empty water, no emissive geometry, no
 particles) cannot leave state behind for the next one. No pin covers this — a
 new pass that forgets its tail would only show up as a visual regression.
@@ -77,13 +77,13 @@ uploads cannot disturb the scene uniforms.
 
 ## 2. `OVERLAY_ORDER`
 
-`OVERLAY_ORDER = [Water, Emissive, Particles]` (`render.rs:748`) is iterated by
-`draw_overlays` (`:1424`).
+`OVERLAY_ORDER = [Water, Emissive, Particles]` (`render.rs:837`) is iterated by
+`draw_overlays` in `prologue/src/render.rs`.
 
-**[pin]** `overlay_order_draws_emissive_after_water` (`render.rs:2711`) pins the
+**[pin]** `overlay_order_draws_emissive_after_water` (`render.rs:3638`) pins the
 relative order: an additive emissive pass under the water plane would be dimmed by
 the water's alpha blend, so emissive must come after water. `draw_emissive` uses
-`SRC_ALPHA, ONE` (additive, `:1402`) while water and particles use
+`SRC_ALPHA, ONE` (additive, `:1500`) while water and particles use
 `SRC_ALPHA, ONE_MINUS_SRC_ALPHA`.
 
 **[read]** All three are depth-tested but not depth-written, so their mutual order
@@ -92,21 +92,21 @@ truth for that and should not be inlined anywhere.
 
 ## 3. Water pass and PBR-state neutralisation
 
-`draw_water` (`render.rs:1439`) enables blend, disables depth writes and culling,
+`draw_water` in `prologue/src/render.rs` enables blend, disables depth writes and culling,
 binds `pbr`, uploads the scene block, then sets `u_has_normal_map = 1`,
 `u_normal_map = 1`, binds the water normal texture to unit 1, draws, and calls
-`reset_material_state()` (`:1480`) before restoring GL state.
+`reset_material_state()` (`:1578`) before restoring GL state.
 
-`reset_program_material` (`render.rs:789`) restores the eleven material flags and
-scalars from `NEUTRAL_MATERIAL` (`:770`), rebinds units 1, 2, 7 and 8 to texture
+`reset_program_material` (`render.rs:878`) restores the eleven material flags and
+scalars from `NEUTRAL_MATERIAL` (`:859`), rebinds units 1, 2, 7 and 8 to texture
 0, and leaves unit 0 active. The samplers keep conventional units regardless of
 their flags (albedo 0, normal 1, specular 2, detail 7, wrinkle 8) so an enabled
 flag can never sample another map's texture.
 
-**[pin]** `neutral_material_uses_conventional_sampler_units` (`render.rs:2697`)
+**[pin]** `neutral_material_uses_conventional_sampler_units` (`render.rs:3624`)
 pins the unit assignments and that every `has_*` flag is off.
-**[pin]** `neutral_forward_material_disables_detail_and_wrinkle` (`:2955`) and
-`forward_textured_material_carries_detail_inputs` (`:2929`) pin the forward
+**[pin]** `neutral_forward_material_disables_detail_and_wrinkle` (`:3882`) and
+`forward_textured_material_carries_detail_inputs` (`:3856`) pin the forward
 program's detail/wrinkle contract.
 **[read]** `draw_water` calls the same reset as `draw_textured`'s tail, so the
 "state after water" and "state after a textured batch" can never diverge — that
@@ -274,12 +274,12 @@ absence of cascades from being a special case.
 
 ## 6. Deferred / TAA handoff
 
-`set_taa_enabled` (`render.rs:994`) and `taa_available` (`render.rs:730`) gate TAA
+`set_taa_enabled` and `taa_available` in `prologue/src/render.rs` gate TAA
 on the deferred path only; `render` re-applies the flag to the GPU pipeline every
-frame (`:1100-1104`) because the setter is idempotent and only drops history when
+frame (`:1192-1196`) because the setter is idempotent and only drops history when
 the value actually changes.
 
-**[pin]** `taa_toggle_is_only_available_on_the_deferred_path` (`render.rs:3019`).
+**[pin]** `taa_toggle_is_only_available_on_the_deferred_path` (`render.rs:3946`).
 
 **[read]** `use_gpu_deferred` is only ever set true when a GPU pipeline exists
 (`app.rs:307`, through `settle_gpu_deferred(...)`), and the `Some` comes from
@@ -301,13 +301,13 @@ why the assignment stays a single line calling one named function.
 
 ## 7. Resize is transactional
 
-`Renderer::resize` (`render.rs:947`) delegates to `commit_resize`
-(`render.rs:698`), which: skips `0x0` (minimised window) requests, rebuilds the
+`Renderer::resize` in `prologue/src/render.rs` delegates to `commit_resize`,
+which: skips `0x0` (minimised window) requests, rebuilds the
 deferred targets *before* committing the new size when the pipeline is stale, and
 propagates a rebuild failure instead of committing.
 
 **[pin]** `resize_commits_the_new_size_only_after_the_deferred_rebuild`
-(`render.rs:2605`) drives the minimised, unchanged, failed-rebuild, successful,
+(`render.rs:3532`) drives the minimised, unchanged, failed-rebuild, successful,
 already-sized, deferred-disabled and stale-pipeline cases. Mutation-tested:
 swallowing the rebuild error turns the expected `Err("out of memory")` into
 `Ok(Some((1920, 1080)))` and the pin fails.
@@ -318,15 +318,15 @@ the transactional property is pinned headlessly, without a GL window.
 
 ## 8. Snow and the billboard path
 
-`build_snow` (`render.rs:1530`) → `push_snow_quads` (`:1679`) turns the snow
+`build_snow` → `push_snow_quads` (both in `prologue/src/render.rs`) turns the snow
 field's packed `[f32; 7]` flakes into quads using a camera basis, and
 `fx::Fx::build` (`fx.rs:595`) does the same for particles and flashes through
 `fx::quad_basis` (`fx.rs:214`).
 
 **[pin]** `snow_quads_drop_hostile_flakes_and_keep_a_finite_basis`
-(`render.rs:2537`), `fx_quads_survive_a_poisoned_camera_basis`
-(`fx.rs:1361`), `screen_flash_drops_non_finite_gain_and_tint`
-(`render.rs:2592`). All three were mutation-tested.
+(`render.rs:2937`), `fx_quads_survive_a_poisoned_camera_basis`
+(`fx.rs:1399`), `screen_flash_drops_non_finite_gain_and_tint`
+(`render.rs:3519`). All three were mutation-tested.
 
 **[read]** The basis arrives straight from gameplay
 (`camera_basis(&camera.view())` in `app.rs`) and would otherwise reach the vertex
@@ -379,12 +379,12 @@ a vertex buffer without a finite check. Current state in the prologue:
 
 | Value | Guard | Mark |
 |-------|-------|------|
-| Camera (`fov`, position, look) | `sanitized_camera_view` (`:1608`) applies `is_finite` per field and clamps FOV to 1..179; called first thing in `render` (`:1094`) | **[pin]** `hostile_camera_views_are_sanitised_before_uniforms` (`:2981`) |
-| Environment (sun, fog, ambient) | `Env::params` (`:585`) returns a constant table; no gameplay floats | **[read]** |
-| Detail scale/strength | `sanitized_detail` (`:1781`) | **[pin]** `non_finite_detail_inputs_are_sanitised_for_both_paths` (`:2863`) |
+| Camera (`fov`, position, look) | `sanitized_camera_view` (`:1749`) applies `is_finite` per field and clamps FOV to 1..179; called first thing in `render` (`:1186`) | **[pin]** `hostile_camera_views_are_sanitised_before_uniforms` (`:3908`) |
+| Environment (sun, fog, ambient) | `Env::params` (`:649`) returns a constant table; no gameplay floats | **[read]** |
+| Detail scale/strength | `sanitized_detail` (`:1922`) | **[pin]** `non_finite_detail_inputs_are_sanitised_for_both_paths` (`:3790`) |
 | Billboard basis | `fx::quad_basis` (`fx.rs:214`) | **[pin]** §8 |
-| Snow focus / intensity | `Snow::update` keeps the last finite focus; `set_intensity` has explicit `is_finite` branches | **[pin]** `snow_keeps_recentring_after_a_poisoned_focus` (`fx.rs:1338`), `snow_intensity_rejects_non_finite_values` (`fx.rs:1310`) |
-| Screen-flash gain/tint | `screen_flash_color` (`:1712`) | **[pin]** §8 |
+| Snow focus / intensity | `Snow::update` keeps the last finite focus; `set_intensity` has explicit `is_finite` branches | **[pin]** `snow_keeps_recentring_after_a_poisoned_focus` (`fx.rs:1376`), `snow_intensity_rejects_non_finite_values` (`fx.rs:1348`) |
+| Screen-flash gain/tint | `screen_flash_color` (`:1853`) | **[pin]** §8 |
 | Water tint | derived from `p.fog_color`, i.e. the constant table | **[read]** |
 
 The rule that bit `crates/render/src/material.rs` earlier this wave —
