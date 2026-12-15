@@ -31,8 +31,8 @@ pub use secure::{SecureSession, SecureSessionTable};
 pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
 pub use serialize::{NetError, Reader, Writer};
 pub use session::{
-    ReplayWindow, Session, SessionConfig, SessionOutput, SessionRole, SessionTable,
-    PROTOCOL_VERSION, REKEY_HIGH_WATER,
+    ReplayWindow, Session, SessionConfig, SessionFault, SessionOutput, SessionRole, SessionTable,
+    PROTOCOL_VERSION,
 };
 pub use snapshot::{
     tick_is_newer, BaselineHistory, Delta, EntityDelta, RecordOutcome, Snapshot,

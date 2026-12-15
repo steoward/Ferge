@@ -31,11 +31,11 @@ Measured by me on the worktree as of **2026-12-15** (the tree as of this run; no
 commit is named in the document, because the wave-20 commit does not exist yet):
 
 ```
-git grep -o "#[test]" -- '*.rs' | wc -l      -> 3,079
+git grep -o '#\[test\]' -- '*.rs' | wc -l    -> 3,079
   crates/   2,146
   prologue/   755
   root (src/ + tests/)  178
-git grep -o "#[ignore" -- '*.rs' | wc -l     -> 9
+git grep -o '#\[ignore' -- '*.rs' | wc -l   -> 9
 cargo test --workspace --no-fail-fast -j 2   -> 57 suites, 3,081 passed,
                                                 0 failed, 8 ignored (exit 0)
 ```
@@ -44,8 +44,8 @@ The attribute count and the executed-test count are different measures and are n
 expected to match: the local worktree also compiles the gitignored
 `tests/gta_extract.rs` (`.gitignore:10`), so a clean clone runs one fewer test —
 the same caveat the English README states. For reference, the previous commit's
-tree (`547f6d4`, docs commit `7311130`) counts 2,885 attributes; the wave-19
-commit is `58eea00`.
+tree at `547f6d4` counts 2,885 attributes; the wave-19
+commit is `58eea00` and the wave-20 commit is `61d2420`, which counts 3,079.
 
 ## 3. Inventory: every falsifiable claim, with its verdict
 
@@ -294,9 +294,9 @@ lines keep them.
 
 1. `README.md:174` states **2,894** `#[test]` attributes at `547f6d4` while the
    same sentence's components (2,027 + 680 + 178) sum to **2,885**, which is also
-   what `git grep -o "#[test]" 547f6d4 -- '*.rs'` returns. The figure is wrong by 9
+   what `git grep -o '#\[test\]' 547f6d4 -- '*.rs'` returns. The figure is wrong by 9
    and is now stale besides (current worktree: 3,079).
-2. `COMPARISON.md:37` states **14 `ow-*` crates**, and `README.md`'s crate table
+2. `COMPARISON.md:37` states **14 `ow-*` crates**, and the crate table in `README.md` (14 rows, ~`README.md:113-126`)
    carries the same claim implicitly as 14 rows; `crates/` holds **15** since
    `58eea00` added the shader crate, and neither table listed it.
 3. `COMPARISON.md:40` states **33 DLLs, 445 symbols**, which no document in the
@@ -359,8 +359,8 @@ old:
 The tree at `547f6d4` carries 2,894 `#[test]` attributes
 (`crates/` 2,027, `prologue/` 680, root `src/`+`tests/` 178) and 7 `#[ignore]`
 attributes (`git grep -o '#\[test\]' 547f6d4`, `git grep -n '^\s*#\[ignore'
-547f6d4 -- '*.rs'`; a plain `#[ignore` grep returns one extra hit because the
-smoke test's module doc quotes the attribute, so count the attribute form). The
+547f6d4 -- '*.rs'`; an unescaped `#[ignore` is a character class in ripgrep and is
+rejected outright, so count the attribute form). The
 attribute count is mechanically countable; the pass count is
 whatever your machine reports, so only labelled runs are quoted. An earlier
 1,856 figure measured at `556d0ed` (2026-12-10) is superseded by the 2026-12-14
@@ -372,8 +372,8 @@ The tree that run was measured against (`547f6d4`) carries 2,885 `#[test]`
 attributes (`crates/` 2,027, `prologue/` 680, root `src/`+`tests/` 178 — the parts
 sum to 2,885; this paragraph printed 2,894 until wave 20, which no count of that
 commit supports) and 7 `#[ignore]` attributes (`git grep -o '#\[test\]' 547f6d4 --
-'*.rs'`, `git grep -n '^\s*#\[ignore' 547f6d4 -- '*.rs'`; a plain `#[ignore` grep
-returns extra hits because the smoke test's module doc quotes the attribute, so
+'*.rs'`, `git grep -n '^\s*#\[ignore' 547f6d4 -- '*.rs'`; an unescaped `#[ignore`
+is a character class rather than a literal, so
 count the attribute form). An earlier 1,856 figure measured at `556d0ed`
 (2026-12-10) is superseded by the 2026-12-14 run and is no longer presented as the
 current count.

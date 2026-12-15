@@ -22,8 +22,8 @@ before looking at any result:
 
 - **Stratum 1 (exhaustive).** Every assertion in the crate, scanned mechanically
   for the five shapes listed below. 1356 of 1356 seen.
-- **Stratum 2 (by module weight).** The seven modules that hold 82% of the
-  assertions: `deferred` (270), `gpu_deferred` (259), `shader` (144), `particles`
+- **Stratum 2 (by module weight).** The seven modules that hold 77% of the
+  assertions (1,043 of 1,356): `deferred` (270), `gpu_deferred` (259), `shader` (144), `particles`
   (109), `rasterizer` (93), `shadow_map` (90), `gpu_mesh` (78).
 - **Stratum 3 (by name).** Every test whose name promises a behaviour
   (`cap`, `clamp`, `reject`, `evict`, `sensitive`, `only`, `never`, ...), because a

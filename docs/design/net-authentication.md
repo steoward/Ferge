@@ -212,16 +212,30 @@ cap-before-insert behaviour (`session.rs:746-762`) intact.
 
 ## 6. Rekey vs key rotation (do not conflate)
 
-- **Rekey (in-session, exists):** epoch ratchet `HKDF(key, epoch, REKEY_LABEL)`
-  (`session.rs:570-624`), announced sealed, no fresh DH, no post-compromise
-  recovery (finding 8). Authentication adds nothing per-epoch: REKEY frames
-  are already AEAD-authenticated under the transcript-bound key, and the
-  transcript deliberately does **not** change across epochs. Keep the
-  high-water trigger; finding 7's lost-REKEY wedge is a separate fix.
+- **Rekey (in-session) — REMOVED in wave 21.** This document promised an epoch
+  ratchet `HKDF(key, epoch, REKEY_LABEL)` announced by a sealed control frame.
+  That mechanism no longer exists: `security-net` #7 decided to delete it rather
+  than repair it, because the control channel is UDP and — until #4 lands —
+  unauthenticated, so a reliable rekey sub-protocol (ACK, retry, a two-epoch
+  grace window) would have been built inside the one layer with no
+  authentication, to save one re-handshake. What is in the tree now:
+  `TAG_REKEY`, `rekey()`, `rotate()`, `install_next_epoch()`, `next_key()`,
+  `REKEY_HIGH_WATER` and the previous-epoch key/window are all gone; tag 7 is
+  reserved forever as `TAG_RETIRED_REKEY` and a peer that sends it gets a typed
+  terminal `SessionOutput::Fault(SessionFault::RemovedMessage { tag: 7 })`
+  instead of being silently ignored; and rotation means `close()` plus a fresh
+  handshake, which yields a new session id. The wire version is **not** bumped —
+  the removed frame was in-channel and never negotiated — and the reasoning is
+  recorded in `docs/reviews/wave-20-net.md` §#7. Authentication adds nothing
+  per-epoch, and there is no per-epoch anything any more. Post-compromise
+  recovery is still absent and is still the open decision (#8: mix a fresh DH
+  shared secret into the ratchet if in-band rotation ever returns; the
+  `next_key` construction is retained in `wave-20-net.md` §#8 as the thing to
+  fix, not as code).
 - **Ephemeral rotation (exists, per handshake):** both X25519 ephemerals are
   fresh per session. For the forward-secrecy claim to be real, each side must
   **drop its ephemeral secret immediately after `derive_key`** — today
-  `X25519KeyExchange` retains it for the session (`rustcrypto.rs:92-126`;
+  `X25519KeyExchange` held it for the session (`rustcrypto.rs:92-126`; the session layer now wipes it on key install — see `security-net.md` #13, corrected in wave 20;
   also finding 13). Spec: clear on derive (test doubles exempt, §8); past
   sessions then survive a later identity-key compromise.
 - **Identity rotation (new):** rotating the server's long-term Ed25519 key
@@ -379,8 +393,14 @@ Rollback is a revert (v2 is wire-incompatible by design, §5/D10).
 - **D12 — If B or C:** Noise pattern IK vs XX (+ fingerprint UX), or PAKE
   choice, password/room-code provisioning, and server-side online-guessing
   rate limits.
-- **D13 — Rekey assurance:** accept the HKDF ratchet (no post-compromise
-  recovery, finding 8) for v2, or require a fresh-DH rekey in scope?
+- **D13 — Rekey assurance: resolved by removal (wave 21).** The question was
+  whether to accept the HKDF ratchet with no post-compromise recovery, or to
+  require a fresh-DH rekey. Neither: the in-band rekey itself was deleted
+  (`security-net` #7), so there is no epoch ratchet to assure and rotation is a
+  re-handshake with fresh ephemerals, which has the forward secrecy a fresh-DH
+  rekey was wanted for. If in-band rotation ever returns, #8's decision applies
+  — mix a fresh DH shared secret into the ratchet — and the acceptance criteria
+  for that are written in `docs/reviews/wave-20-net.md` §#8.
 
 ## 10. Threat model the shipped code actually assumes (wave 18)
 

@@ -3,7 +3,10 @@
 Base commit: `58eea00` (wave 19). Files touched: `prologue/src/hud.rs`
 (`+554/-1`), `prologue/src/ui.rs` (`+161/-52`). Nothing else: `mission.rs` did
 not need to change (the panel has always lived in `hud`/`ui`), and
-`prologue/src/render.rs`, `crates/**` and `docs/ROADMAP.md` were never opened.
+`prologue/src/render.rs`, `crates/**` and `docs/ROADMAP.md` were never opened by
+this item. (Wave 20 as a whole did change `crates/render/**` and
+`docs/ROADMAP.md`; those are the other items' work, and this claim is scoped to
+the mission-panel item, not to the wave.)
 
 Two defects, both measured before anything was edited:
 
@@ -116,7 +119,7 @@ Seven new pins in `hud::tests`, one renamed (stronger) pin in `ui::tests`:
 
 | pin | what it would catch |
 | --- | --- |
-| `mission_panels_keep_the_reference_geometry_and_never_leave_the_window` | any movement at 1280×720, exact rect equality on both screens |
+| `mission_panels_keep_the_reference_geometry_at_the_reference_size` | any movement at 1280×720, exact rect equality on both screens |
 | `the_mission_panels_refuse_at_the_measured_content_floor` | a content change that silently invalidates the 232 / 153 literals, and both sides of each flip |
 | `the_mission_panels_refuse_at_the_measured_width_floor` | the same, across: both sides of 332 and 316, and anything that leaves a narrow window |
 | `the_mission_refusal_keeps_the_outcome_and_the_continue_key` | a fallback that drops the outcome or the key, or keeps trying to draw the detail at 120 px |
@@ -151,10 +154,17 @@ thread 'hud::tests::the_mission_panels_refuse_at_the_measured_content_floor' (14
 assertion `left == right` failed: at 1280x231 the PASSED screen should not show "ACCURACY:  42%", got ["MISSION PASSED", "PROLOGUE", "TIME:      01:35", "HAUL:      $179,000", "HOSTILES:  12", "ACCURACY:  42%", "PRESS ENTER"]
 ```
 
-Five of the six went red; the sixth
-(`mission_panels_keep_the_reference_geometry_and_never_leave_the_window`) stayed
+Five of the seven new pins went red under this revert; the geometry pin
+(`mission_panels_keep_the_reference_geometry_at_the_reference_size`) stayed
 green on purpose — the reference rectangle never moved, which is the property it
-exists to protect. The other three failures, for the record:
+exists to protect. The seventh, the width-floor pin, was **not** part of this
+experiment: it builds its trees through `mission_passed_tree` /
+`mission_failed_tree` and asserts on the produced text, so a mutation on the draw
+side (the reference height, the anchor, the wrapped reason) does not reach it. Its
+evidence is its own measured thresholds, 332/331 and 316/315, and it is not
+claimed here to have failed under a revert it never saw. An earlier version of
+this paragraph said "five of the six", which was one short of the pin count. The
+other three failures, for the record:
 
 ```text
 thread 'hud::tests::the_mission_reason_wraps_and_hard_splits_inside_the_panel' (24488) panicked at prologue\src\hud.rs:4522:25:
@@ -172,9 +182,13 @@ a wrapped reason needs more height: Rect { x: 400.0, y: 276.0, w: 480.0, h: 168.
 ```
 
 With the production half restored both gates are green:
-`cargo test -p ferge-prologue -j 2` → 698 + 9 + 18 + 21 + 3 + 3 passed, 0
-failed, 3 ignored (pre-existing);
+`cargo test -p ferge-prologue -j 2` → 699 lib + 9/18/21/3/3 integration passed,
+0 failed, 2 ignored (both the pre-existing GPU smoke tests in
+`tests/smoke_render.rs`; the crate also carries one ignored doc-test target);
 `cargo clippy -p ferge-prologue --all-targets -j 2 -- -D warnings` → exit 0.
+(An earlier version of this line said 698 lib tests and 3 ignored; the crate's
+lib target reports 699, and the third ignore was a doc-test target counted as a
+test.)
 
 ## What the fallback keeps, and what it drops
 
@@ -195,16 +209,18 @@ nothing else.
 ## Did this need a new layout primitive?
 
 No second layout engine, and nothing that `ui.rs` did not already contain — but
-two things were private and are now available:
+two things that were not reachable from `hud.rs` now are:
 
 - `ui::widget_size(&Widget, width) -> Vec2`, a one-line wrapper over the
-  existing `Widget::measure`. The fit decision and the drawing must agree, so
-  the decision has to ask the same code the layout runs rather than duplicate
-  its arithmetic.
-- `ui::hard_split_words(text, scale, max_width)`, applied **only** to the
-  mission `reason`. `WrapWords` deliberately keeps a word wider than the line
-  whole — a pinned contract (`wrap_text_keeps_an_overlong_word_on_its_own_line`)
-  that is right for a HUD label — so the split happens before the shared wrapper
-  sees the text instead of changing what the shared wrapper does. The wrap width
-  is `panel.w - 2 * RESULT_PANEL_PADDING`, taken from the panel, never a
-  literal.
+  existing `Widget::measure`, made `pub` so `hud.rs` can call it. The fit
+  decision and the drawing must agree, so the decision has to ask the same code
+  the layout runs rather than duplicate its arithmetic.
+- `hard_split_words(text, scale, max_width)`, **module-private** to `ui.rs` and
+  applied only to the mission `reason` inside the tree builders. `WrapWords`
+  deliberately keeps a word wider than the line whole — a pinned contract
+  (`wrap_text_keeps_an_overlong_word_on_its_own_line`) that is right for a HUD
+  label — so the split happens before the shared wrapper sees the text instead
+  of changing what the shared wrapper does. The wrap width is
+  `panel.w - 2 * RESULT_PANEL_PADDING`, taken from the panel, never a literal.
+  It stays private because nothing outside `ui.rs` should be deciding to
+  hard-split a word.

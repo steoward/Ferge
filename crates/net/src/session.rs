@@ -31,6 +31,17 @@
 //! authenticated as associated data, so tampering, cross-session injection and
 //! replays are rejected by a 64-bit sliding [`ReplayWindow`].
 //!
+//! A session keeps the key its handshake installed for its whole life: **key
+//! rotation is a re-handshake.** Older versions also rotated in-band, by
+//! sealing a `REKEY` frame (tag 7) that made both ends derive the next key and
+//! switch epoch; that required a reliable delivery of the announcement inside an
+//! unreliable channel, and a lost announcement left the sender on a key the peer
+//! could not open. The frame, the derivation and the previous-epoch fallback are
+//! gone. A caller that wants a new key closes the session and runs [`Session`]
+//! again. The receive path still recognises tag 7 and refuses it with
+//! [`SessionFault::RemovedMessage`], because a peer that still speaks the old
+//! version deserves an error rather than silence.
+//!
 //! The HELLO is guarded by a stateless cookie challenge, on by default for
 //! every server ([`Session::without_hello_cookie`],
 //! [`SessionTable::without_hello_cookie`] turn it off):
@@ -99,12 +110,17 @@ const TAG_DATA: u8 = 3;
 const TAG_PING: u8 = 4;
 const TAG_PONG: u8 = 5;
 const TAG_CLOSE: u8 = 6;
-const TAG_REKEY: u8 = 7;
-/// Domain label for epoch key derivation.
-const REKEY_LABEL: &[u8] = b"ferge-net-rekey-v1";
-/// Sequence at which an established session proactively rotates its key,
-/// leaving room for the REKEY frame and in-flight frames before `u32::MAX`.
-pub const REKEY_HIGH_WATER: u32 = u32::MAX - 1024;
+/// Tag 7 was `REKEY`, the in-band key rotation this protocol version removed.
+///
+/// Nothing seals this tag any more — a session rotates by re-handshaking — but
+/// the receive path still has to recognise it: a peer that speaks the older
+/// protocol sends it, and ignoring an unknown tag would leave that peer's
+/// rotation half-applied and invisible. The value stays reserved forever.
+/// Reusing 7 for a different message would make an old peer's REKEY frame look
+/// like the new message — the peer would "silently agree" to whatever that
+/// message did, which is a session-hijacking class of bug. An assertion in the
+/// tests pins the numbering so a future tag cannot take this value.
+const TAG_RETIRED_REKEY: u8 = 7;
 
 /// Overwrites secret bytes before releasing them.
 ///
@@ -161,6 +177,18 @@ impl Default for SessionConfig {
     }
 }
 
+/// A frame this protocol version refuses, reported so a caller can say why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionFault {
+    /// A sealed frame carried `tag`, one of the messages this protocol version
+    /// removed. The session is over: the peer speaks a wire protocol this end
+    /// no longer accepts, so continuing would mean two different sessions.
+    RemovedMessage {
+        /// The tag byte that was removed, as it appeared on the wire.
+        tag: u8,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionOutput {
     /// Queue this message on the reliable channel.
@@ -171,6 +199,9 @@ pub enum SessionOutput {
     Established,
     /// The peer closed the session.
     Closed,
+    /// A frame was refused and the session ended. Terminal, like [`Self::Closed`],
+    /// but it names what was wrong: see [`SessionFault`].
+    Fault(SessionFault),
     /// Heartbeat or handshake deadline expired.
     TimedOut,
     /// The handshake was rejected locally. Nothing is sent on the wire.
@@ -252,11 +283,11 @@ pub struct Session<A: Aead, K: KeyExchange> {
     session_id: u32,
     key: Vec<u8>,
     /// Current key epoch; every sealed frame carries it.
+    ///
+    /// A session keeps the epoch its handshake installed, which is 0: the
+    /// field survives because the epoch is part of the wire format and of the
+    /// nonce/AAD domain, not because a session can move to another one.
     epoch: u16,
-    /// Key and replay window of the previous epoch, for late frames.
-    previous_key: Vec<u8>,
-    previous_epoch: u16,
-    previous_window: ReplayWindow,
     send_sequence: u32,
     receive_window: ReplayWindow,
     local_nonce: [u8; HANDSHAKE_NONCE_LEN],
@@ -372,9 +403,6 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             session_id: 0,
             key: Vec::new(),
             epoch: 0,
-            previous_key: Vec::new(),
-            previous_epoch: 0,
-            previous_window: ReplayWindow::new(),
             send_sequence: 0,
             receive_window: ReplayWindow::new(),
             local_nonce: [0; HANDSHAKE_NONCE_LEN],
@@ -445,7 +473,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     /// paths, but the generic trait cannot observe it, so it is not part of
     /// this answer.
     pub fn retains_secret(&self) -> bool {
-        !self.key.is_empty() || !self.previous_key.is_empty()
+        !self.key.is_empty()
     }
 
     pub fn session_id(&self) -> Option<u32> {
@@ -619,7 +647,6 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     fn forget_secrets(&mut self) {
         self.key_exchange.forget_secret();
         wipe_secret(&mut self.key);
-        wipe_secret(&mut self.previous_key);
     }
 
     /// Clears material from an aborted HELLO so a forged message leaves no
@@ -652,7 +679,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
             return None;
         }
         // Never reuse a (key, nonce) pair: stop at the sequence limit instead
-        // of wrapping. A rekey installs a fresh key and resets the counter.
+        // of wrapping. Only a new handshake installs a fresh key and resets
+        // the counter, so the limit is terminal for this session.
         if self.send_sequence == u32::MAX {
             return None;
         }
@@ -991,14 +1019,13 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 let Ok(sequence) = reader.read_u32() else {
                     return out;
                 };
-                let (key, window) = if epoch == self.epoch {
-                    (&self.key, &mut self.receive_window)
-                } else if epoch == self.previous_epoch && !self.previous_key.is_empty() {
-                    (&self.previous_key, &mut self.previous_window)
-                } else {
+                // A session holds exactly the epoch its handshake installed:
+                // a frame sealed under any other epoch belongs to a session
+                // this one replaced, because rotation is a re-handshake now.
+                if epoch != self.epoch {
                     return out;
-                };
-                if !window.would_accept(sequence as u64) {
+                }
+                if !self.receive_window.would_accept(sequence as u64) {
                     return out;
                 }
                 let Ok(ciphertext) = reader.read_raw(reader.remaining()) else {
@@ -1006,10 +1033,10 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 };
                 let nonce = nonce_for(self.role.peer(), epoch, sequence);
                 let aad = aad_for(session_id, epoch, sequence);
-                let Some(plaintext) = self.aead.open(key, &nonce, &aad, ciphertext) else {
+                let Some(plaintext) = self.aead.open(&self.key, &nonce, &aad, ciphertext) else {
                     return out;
                 };
-                window.mark(sequence as u64);
+                self.receive_window.mark(sequence as u64);
                 let Some((&tag, body)) = plaintext.split_first() else {
                     return out;
                 };
@@ -1025,7 +1052,6 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     TAG_DATA | TAG_PING | TAG_PONG | TAG_CLOSE => {
                         self.state == State::Established
                     }
-                    TAG_REKEY => self.state == State::Established && epoch == self.epoch,
                     _ => false,
                 };
                 if meaningful {
@@ -1073,25 +1099,25 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                         out.push(SessionOutput::Payload(body.to_vec()));
                     }
                     TAG_PING if self.state == State::Established => {
-                        // PONGs must not consume the sequences reserved for the
-                        // REKEY announcement; above the mark, tick() rotates.
-                        let pong = if self.send_sequence < REKEY_HIGH_WATER {
-                            self.seal_frame(TAG_PONG, &[])
-                        } else {
-                            None
-                        };
-                        if let Some(pong) = pong {
+                        if let Some(pong) = self.seal_frame(TAG_PONG, &[]) {
                             self.last_sent = now;
                             out.push(SessionOutput::Send(pong));
                         }
                     }
                     TAG_PONG => {}
-                    TAG_REKEY => {
-                        // Ignore duplicates and delayed REKEYs from an older
-                        // epoch; only the current epoch may rotate the key.
-                        if self.state == State::Established && epoch == self.epoch {
-                            self.rotate();
-                        }
+                    TAG_RETIRED_REKEY => {
+                        // A peer that still runs the version with in-band
+                        // rotation. Dropping the frame silently would leave it
+                        // on a key this session no longer holds, so the two
+                        // ends would disagree without either saying so: refuse
+                        // it loudly and end the session instead. The tag is
+                        // only readable under this session's own key, so the
+                        // report cannot be forged by a third party.
+                        self.state = State::Closed;
+                        self.forget_secrets();
+                        out.push(SessionOutput::Fault(SessionFault::RemovedMessage {
+                            tag: TAG_RETIRED_REKEY,
+                        }));
                     }
                     TAG_CLOSE if self.state == State::Established => {
                         self.state = State::Closed;
@@ -1107,14 +1133,13 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
     }
 
     /// Encrypts an application payload, or `None` before establishment or once
-    /// the sequence is at [`REKEY_HIGH_WATER`].
+    /// the sequence space is exhausted.
     ///
-    /// The last sequences before `u32::MAX` are reserved for the REKEY
-    /// announcement: at the high-water mark this refuses so the caller's
-    /// [`Self::tick`] can rotate the key first. A burst of seals therefore
-    /// cannot burn the announcement window.
+    /// The `u32` sequence counter is the only bound: nothing reserves room for
+    /// an in-band rotation any more, so a session seals until the counter
+    /// reaches its limit, where [`Self::tick`] closes it instead of going mute.
     pub fn seal(&mut self, payload: &[u8], now: f64) -> Option<Vec<u8>> {
-        if self.state != State::Established || self.send_sequence >= REKEY_HIGH_WATER {
+        if self.state != State::Established || self.send_sequence == u32::MAX {
             return None;
         }
         let message = self.seal_frame(TAG_DATA, payload)?;
@@ -1148,76 +1173,17 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         self.epoch
     }
 
-    /// Derives the next epoch key from the current one (both sides can do it,
-    /// so no key material travels on the wire).
-    fn next_key(&self) -> Option<Vec<u8>> {
-        self.aead
-            .derive_key(&self.key, &self.epoch.to_le_bytes(), REKEY_LABEL)
-    }
-
-    /// Installs an already-derived epoch key, keeping the previous key for
-    /// frames that were already in flight, and resets the current replay window.
-    fn install_next_epoch(&mut self, next: Vec<u8>) {
-        debug_assert!(self.epoch < u16::MAX, "the epoch must not wrap");
-        // The previous epoch's key is no longer needed once another rotation
-        // happens; wipe it rather than dropping it untouched.
-        wipe_secret(&mut self.previous_key);
-        self.previous_key = std::mem::take(&mut self.key);
-        self.previous_epoch = self.epoch;
-        self.previous_window = std::mem::take(&mut self.receive_window);
-        self.key = next;
-        self.epoch = self.epoch.wrapping_add(1);
-        self.send_sequence = 0;
-        self.receive_window = ReplayWindow::new();
-    }
-
-    /// Switches to the next key epoch if one can be derived.
-    fn rotate(&mut self) -> bool {
-        // Never wrap the epoch: a repeated epoch would reuse the nonce domain.
-        if self.epoch == u16::MAX {
-            return false;
-        }
-        match self.next_key() {
-            Some(next) => {
-                self.install_next_epoch(next);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Announces a key rotation inside the sealed channel, then switches the
-    /// sender to the new epoch. Because the channel is ordered, the peer sees
-    /// the REKEY frame before any frame sealed with the new key.
-    ///
-    /// At the epoch limit the session closes instead of wrapping.
-    pub fn rekey(&mut self, now: f64) -> Option<Vec<u8>> {
-        if self.state != State::Established {
-            return None;
-        }
-        if self.epoch == u16::MAX {
-            self.state = State::Closed;
-            self.forget_secrets();
-            return None;
-        }
-        // Derive before announcing: if no next key exists both sides must stay
-        // on the current epoch.
-        let mut next = self.next_key()?;
-        let message = match self.seal_frame(TAG_REKEY, &[]) {
-            Some(message) => message,
-            None => {
-                // Sequence space exhausted: nothing can be announced, so the
-                // session is terminal rather than silently mute.
-                wipe_secret(&mut next);
-                self.state = State::Closed;
-                self.forget_secrets();
-                return None;
-            }
-        };
-        self.last_sent = now;
-        self.install_next_epoch(next);
-        Some(message)
-    }
+    // In-band key rotation is gone: `Session::rekey`, the `REKEY` frame it
+    // announced, the ratchet that derived the next key (`next_key`), the
+    // previous-epoch key and window kept for late frames, and the high-water
+    // reservation that existed only to leave room for the announcement.
+    //
+    // Rotation is a re-handshake: the caller builds a new `Session` and runs
+    // the handshake again, which installs a fresh key and resets both sequence
+    // counters through the ordinary `install_key` path. Nothing here is
+    // unreachable-but-kept for a future rotation: #8 will decide the key
+    // schedule for a rotation that no longer exists in-band, and re-adding a
+    // ratchet nobody calls would be that decision half-made.
 
     /// Drives heartbeats and deadlines.
     pub fn tick(&mut self, now: f64) -> Vec<SessionOutput> {
@@ -1230,17 +1196,13 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     self.state = State::Closed;
                     self.forget_secrets();
                     out.push(SessionOutput::TimedOut);
-                } else if self.send_sequence >= REKEY_HIGH_WATER {
-                    // Rotate well before the u32 sequence space runs out; if no
-                    // next key can be announced, close instead of stalling.
-                    match self.rekey(now) {
-                        Some(message) => out.push(SessionOutput::Send(message)),
-                        None => {
-                            self.state = State::Closed;
-                            self.forget_secrets();
-                            out.push(SessionOutput::Closed);
-                        }
-                    }
+                } else if self.send_sequence == u32::MAX {
+                    // The sequence space is terminal for this session: there
+                    // is no in-band rotation to hand it a fresh counter, so
+                    // close instead of going mute until the timeout fires.
+                    self.state = State::Closed;
+                    self.forget_secrets();
+                    out.push(SessionOutput::Closed);
                 } else if now - self.last_sent >= self.config.ping_interval {
                     if let Some(ping) = self.seal_frame(TAG_PING, &[]) {
                         self.last_sent = now;
@@ -2319,23 +2281,6 @@ mod tests {
         }
     }
 
-    fn link() -> (Loopback, Session<TestAead, TestKeyExchange>, Session<TestAead, TestKeyExchange>) {
-        let loopback = Loopback::new(
-            ReliableChannelConfig::default(),
-            LinkConfig {
-                latency: 0.02,
-                jitter: 0.01,
-                loss: 0.1,
-                duplicate: 0.05,
-                reorder: 0.02,
-            },
-            0xBEEF,
-        );
-        let client = client_session(1);
-        let server = server_session(2);
-        (loopback, client, server)
-    }
-
     /// One simulated step: deliver, process, queue replies, run heartbeats.
     #[allow(clippy::too_many_arguments)]
     fn pump(
@@ -2383,7 +2328,37 @@ mod tests {
         Session<TestAead, TestKeyExchange>,
         f64,
     ) {
-        let (mut loopback, mut client, mut server) = link();
+        establish_pair(1, 2)
+    }
+
+    /// Handshakes a fresh pair with the given key-exchange seeds.
+    ///
+    /// Distinct seeds stand in for the fresh ephemeral keys a real handshake
+    /// draws, so two calls produce two different session keys — which is what
+    /// makes "the old session's frames do not open in the new one" observable
+    /// with deterministic test crypto.
+    fn establish_pair(
+        client_seed: u8,
+        server_seed: u8,
+    ) -> (
+        Loopback,
+        Session<TestAead, TestKeyExchange>,
+        Session<TestAead, TestKeyExchange>,
+        f64,
+    ) {
+        let mut loopback = Loopback::new(
+            ReliableChannelConfig::default(),
+            LinkConfig {
+                latency: 0.02,
+                jitter: 0.01,
+                loss: 0.1,
+                duplicate: 0.05,
+                reorder: 0.02,
+            },
+            0xBEEF,
+        );
+        let mut client = client_session(client_seed);
+        let mut server = server_session(server_seed);
         let mut now = 0.0;
         for message in client.start(now) {
             loopback.client.queue(message).unwrap();
@@ -2639,23 +2614,30 @@ mod tests {
     }
 
     #[test]
-    fn sequence_exhaustion_stops_sealing_until_a_rekey() {
+    fn sequence_exhaustion_stops_sealing_until_a_rehandshake() {
         let (_loopback, mut client, _server, now) = establish();
 
         client.send_sequence = u32::MAX;
         assert!(client.seal(b"at the limit", now).is_none());
         assert_eq!(client.send_sequence, u32::MAX, "counter must not wrap");
 
-        // A rekey rotates the key and resets the sequence, restoring sending.
-        assert!(client.rotate());
-        assert_eq!(client.send_sequence, 0);
-        assert!(client.seal(b"after rekey", now).is_some());
-
-        // With one sequence left a REKEY announcement still fits.
+        // The bound is the sequence space itself: nothing is reserved above it
+        // for an announcement, so the counter stops exactly at the limit.
         client.send_sequence = u32::MAX - 1;
-        assert!(client.rekey(now).is_some());
-        assert_eq!(client.send_sequence, 0);
-        assert!(client.seal(b"after announced rekey", now).is_some());
+        assert!(client.seal(b"last data", now).is_some());
+        assert_eq!(client.send_sequence, u32::MAX);
+
+        // Only a new handshake installs a fresh key and a fresh counter; that
+        // is what the caller does instead of rotating in-band. The handshake
+        // itself costs one sequence (its CONFIRM frame), so the counter is
+        // near zero rather than at the limit.
+        let (_link, mut fresh, _server, fresh_now) = establish_pair(3, 4);
+        assert!(
+            fresh.send_sequence <= 2,
+            "a new session starts a fresh counter, not at {}",
+            fresh.send_sequence
+        );
+        assert!(fresh.seal(b"after the rehandshake", fresh_now).is_some());
     }
 
     fn first_send(outputs: Vec<(u32, SessionOutput)>) -> Option<(u32, Vec<u8>)> {
@@ -2852,92 +2834,116 @@ mod tests {
     }
 
     #[test]
-    fn rekey_rotates_both_sides_and_resets_the_replay_window() {
-        let (mut loopback, mut client, mut server, mut now) = establish();
-        assert_eq!(client.epoch(), 0);
-        assert_eq!(server.epoch(), 0);
-        // Sealed under epoch 0 before the rotation.
-        let old_frame = client.seal(b"old", now).unwrap();
-
-        let rekey = client.rekey(now).unwrap();
-        loopback.client.queue(rekey).unwrap();
-        for _ in 0..800 {
-            now += 1.0 / 120.0;
-            pump(
-                &mut loopback,
-                &mut client,
-                &mut server,
-                now,
-                &mut Vec::new(),
-                &mut Vec::new(),
-            );
-            if server.epoch() == 1 {
-                break;
-            }
-        }
-        assert_eq!(server.epoch(), 1);
-        assert_eq!(client.epoch(), 1);
-
-        // The previous epoch is still accepted once, through its own window.
-        let first = server.receive(&old_frame, now);
-        assert!(first.contains(&SessionOutput::Payload(b"old".to_vec())));
-        assert!(server.receive(&old_frame, now).is_empty(), "replay");
-
-        // New-epoch data flows and is replay-protected too.
-        let new_frame = client.seal(b"new", now).unwrap();
-        assert!(server
-            .receive(&new_frame, now)
-            .contains(&SessionOutput::Payload(b"new".to_vec())));
-        assert!(server.receive(&new_frame, now).is_empty(), "replay");
-    }
-
-    #[test]
-    fn repeated_rekeys_survive_loss() {
-        let (mut loopback, mut client, mut server, mut now) = establish();
-        for round in 1..=3u16 {
-            let rekey = client.rekey(now).unwrap();
-            loopback.client.queue(rekey).unwrap();
-            for _ in 0..1200 {
-                now += 1.0 / 120.0;
-                pump(
-                    &mut loopback,
-                    &mut client,
-                    &mut server,
-                    now,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                );
-                if server.epoch() == round {
-                    break;
-                }
-            }
-            assert_eq!(server.epoch(), round, "server epoch after round {round}");
-            assert_eq!(client.epoch(), round, "client epoch after round {round}");
-        }
-
-        let frame = client.seal(b"after rotations", now).unwrap();
-        assert!(server
-            .receive(&frame, now)
-            .contains(&SessionOutput::Payload(b"after rotations".to_vec())));
-    }
-
-    #[test]
-    fn rekey_from_old_epoch_rotates_exactly_once() {
+    fn a_retired_rekey_frame_ends_the_session_with_a_named_fault() {
         let (_loopback, mut client, mut server, now) = establish();
-        assert_eq!(server.epoch(), 0);
+        // The frame a peer that still speaks the removed protocol sends: sealed
+        // by the real encoder under this session's own key and epoch, carrying
+        // tag 7. Nothing here is synthesized — this is the byte string on the
+        // wire, and it is the only way the tag is readable at all.
+        let retired = client.seal_frame(TAG_RETIRED_REKEY, &[]).unwrap();
 
-        // Two distinct REKEY frames sealed under epoch 0 before rotating.
-        let first = client.seal_frame(TAG_REKEY, &[]).unwrap();
-        let second = client.seal_frame(TAG_REKEY, &[]).unwrap();
+        let outputs = server.receive(&retired, now);
+        assert_eq!(
+            outputs,
+            vec![SessionOutput::Fault(SessionFault::RemovedMessage { tag: 7 })],
+            "a removed in-band rotation must be reported, not ignored"
+        );
+        assert!(server.is_closed(), "the session cannot outlive the refusal");
+        assert!(
+            server.key.is_empty(),
+            "a refused frame must not leave the session key behind"
+        );
+        assert_eq!(server.epoch(), 0, "no rotation may be inferred from it");
 
-        server.receive(&first, now);
-        assert_eq!(server.epoch(), 1);
+        // An unrecognised tag is a different thing: this version ignores tags
+        // it never knew, and only tag 7 is named. Without this leg the fault
+        // above could be a generic "any unknown tag kills the session".
+        let (_loopback, mut client, mut server, now) = establish();
+        let unknown = client.seal_frame(200, &[]).unwrap();
+        let outputs = server.receive(&unknown, now);
+        assert!(
+            outputs.is_empty(),
+            "an unknown tag must stay ignored: {outputs:?}"
+        );
+        assert!(!server.is_closed(), "an unknown tag must not end the session");
+    }
 
-        // The duplicate and the delayed second REKEY are still openable
-        // through the previous epoch's key/window, but must not rotate again.
-        server.receive(&first, now);
-        server.receive(&second, now);
-        assert_eq!(server.epoch(), 1);
+    #[test]
+    fn the_retired_rekey_tag_is_reserved_and_no_live_message_takes_it() {
+        // Wave-18's lesson: a tag number that comes back as a different message
+        // makes an old peer's frame look like the new one. The value is
+        // reserved, and the retirement arm refuses it before it can mean
+        // anything else (see the fault pin above).
+        assert_eq!(TAG_RETIRED_REKEY, 7, "the retired tag keeps its value");
+        let live = [
+            ("CONFIRM", TAG_CONFIRM),
+            ("CONFIRM_ACK", TAG_CONFIRM_ACK),
+            ("DATA", TAG_DATA),
+            ("PING", TAG_PING),
+            ("PONG", TAG_PONG),
+            ("CLOSE", TAG_CLOSE),
+        ];
+        for (name, tag) in live {
+            assert_ne!(
+                tag, TAG_RETIRED_REKEY,
+                "{name} took the retired REKEY tag {TAG_RETIRED_REKEY}"
+            );
+        }
+        // And the reservation is enforced in behaviour, not only in this list:
+        // a frame carrying the retired value is refused even though the value
+        // is a plain byte on the wire.
+        let (_loopback, mut client, mut server, now) = establish();
+        let reserved = client.seal_frame(7, &[]).unwrap();
+        assert!(
+            server
+                .receive(&reserved, now)
+                .contains(&SessionOutput::Fault(SessionFault::RemovedMessage { tag: 7 })),
+            "the reserved value must be refused, not accepted as a new message"
+        );
+    }
+
+    #[test]
+    fn rotation_is_a_rehandshake_and_the_new_session_carries_traffic() {
+        // The first session, established and carrying traffic.
+        let (_loopback, mut client, mut server, now) = establish();
+        let before = client.seal(b"before the rotation", now).unwrap();
+        assert!(server
+            .receive(&before, now)
+            .contains(&SessionOutput::Payload(b"before the rotation".to_vec())));
+        let old_id = client.session_id();
+
+        // Rotation: the caller builds new sessions and handshakes again. Both
+        // ends are replaced, and — this is the property the in-band rotation
+        // never had — not one byte of the old channel participates, so there is
+        // no rotation message whose loss could wedge either end.
+        let (_new_link, mut new_client, mut new_server, new_now) = establish_pair(3, 4);
+        assert!(new_client.is_established() && new_server.is_established());
+        assert_ne!(
+            new_client.session_id(),
+            old_id,
+            "a fresh handshake must derive a fresh session"
+        );
+        assert_eq!(new_client.epoch(), 0, "a new session starts at epoch 0");
+
+        // The old key does not carry into the new session.
+        assert!(
+            new_server.receive(&before, new_now).is_empty(),
+            "a frame sealed before the rotation must not be usable after it"
+        );
+
+        // Traffic flows in the new session, both ways.
+        let after = new_client.seal(b"after the rotation", new_now).unwrap();
+        assert!(new_server
+            .receive(&after, new_now)
+            .contains(&SessionOutput::Payload(b"after the rotation".to_vec())));
+        let back = new_server.seal(b"acknowledged", new_now).unwrap();
+        assert!(new_client
+            .receive(&back, new_now)
+            .contains(&SessionOutput::Payload(b"acknowledged".to_vec())));
+
+        // And the old pair was never waiting on anything: it still seals, so
+        // nothing was left half-rotated when the caller moved on.
+        assert!(client.seal(b"the old pair is untouched", now).is_some());
     }
 
     /// Runs the handshake up to (but not including) the final CONFIRM: both
@@ -3063,22 +3069,21 @@ mod tests {
     }
 
     #[test]
-    fn tick_rekeys_at_the_high_water_mark() {
-        let (_loopback, mut client, mut server, now) = establish();
-        client.send_sequence = REKEY_HIGH_WATER;
-        let outputs = client.tick(now);
-        let rekey = outputs
-            .iter()
-            .find_map(|output| match output {
-                SessionOutput::Send(message) => Some(message.clone()),
-                _ => None,
-            })
-            .expect("high-water tick must announce a rekey");
-        assert_eq!(client.epoch(), 1);
-        assert_eq!(client.send_sequence, 0, "a rekey resets the sequence");
-
-        server.receive(&rekey, now);
-        assert_eq!(server.epoch(), 1, "the peer adopts the announced epoch");
+    fn no_high_water_reservation_remains_for_a_rotation() {
+        // The old mark existed to keep room for the REKEY announcement. With no
+        // announcement there is no reservation: a session seals right up to the
+        // last sequence instead of stopping 1024 short of it.
+        let (_loopback, mut client, _server, now) = establish();
+        client.send_sequence = u32::MAX - 2;
+        assert!(client.seal(b"one", now).is_some());
+        assert!(client.seal(b"two", now).is_some());
+        assert_eq!(client.send_sequence, u32::MAX, "both seals were allowed");
+        assert!(client.seal(b"past the limit", now).is_none());
+        assert_eq!(
+            client.send_sequence,
+            u32::MAX,
+            "a refused seal must not consume a sequence"
+        );
     }
 
     #[test]
@@ -3092,26 +3097,6 @@ mod tests {
     }
 
     #[test]
-    fn seal_reserves_the_high_water_window_for_rekey() {
-        let (_loopback, mut client, _server, now) = establish();
-        client.send_sequence = REKEY_HIGH_WATER - 1;
-        assert!(client.seal(b"last data", now).is_some());
-        assert_eq!(client.send_sequence, REKEY_HIGH_WATER);
-
-        // A seal burst cannot consume the announcement window.
-        assert!(client.seal(b"past the mark", now).is_none());
-        assert_eq!(
-            client.send_sequence, REKEY_HIGH_WATER,
-            "a refused seal must not consume a sequence"
-        );
-
-        // The reserved window still allows the REKEY announcement.
-        assert!(client.rekey(now).is_some());
-        assert_eq!(client.epoch(), 1);
-        assert!(client.seal(b"new epoch", now).is_some());
-    }
-
-    #[test]
     fn close_at_sequence_exhaustion_still_closes() {
         let (_loopback, mut client, _server, now) = establish();
         client.send_sequence = u32::MAX;
@@ -3120,14 +3105,6 @@ mod tests {
             "no CLOSE frame can be sealed at the limit"
         );
         assert!(client.is_closed(), "the local session must still close");
-    }
-
-    #[test]
-    fn rekey_at_the_epoch_limit_closes_instead_of_wrapping() {
-        let (_loopback, mut client, _server, now) = establish();
-        client.epoch = u16::MAX;
-        assert!(client.rekey(now).is_none());
-        assert!(client.is_closed());
     }
 
     #[test]
@@ -3366,31 +3343,22 @@ mod tests {
     }
 
     #[test]
-    fn pongs_cannot_consume_the_reserved_rekey_window() {
+    fn pongs_stop_at_the_sequence_limit() {
         let (_loopback, mut client, mut server, now) = establish();
-        client.send_sequence = REKEY_HIGH_WATER;
+        client.send_sequence = u32::MAX;
         let ping = server.seal_frame(TAG_PING, &[]).unwrap();
         let outputs = client.receive(&ping, now);
         assert!(
             outputs.is_empty(),
-            "the PONG must be dropped in the reserved window: {outputs:?}"
+            "no PONG can be sealed at the limit: {outputs:?}"
         );
-        assert_eq!(client.send_sequence, REKEY_HIGH_WATER);
-
-        // tick() can still announce the rekey.
-        let outputs = client.tick(now);
-        assert!(outputs
-            .iter()
-            .any(|output| matches!(output, SessionOutput::Send(_))));
-        assert_eq!(client.epoch(), 1);
-    }
-
-    #[test]
-    fn rekey_at_sequence_exhaustion_latches_closed() {
-        let (_loopback, mut client, _server, now) = establish();
-        client.send_sequence = u32::MAX;
-        assert!(client.rekey(now).is_none());
-        assert!(client.is_closed());
+        assert_eq!(
+            client.send_sequence,
+            u32::MAX,
+            "a heartbeat must not wrap the counter"
+        );
+        // Ending the session is `tick`'s decision, not a side effect of a PONG.
+        assert!(!client.is_closed());
     }
 
     #[test]
@@ -3450,7 +3418,6 @@ mod tests {
         assert!(!server.key.is_empty());
         server.close(now);
         assert!(server.key.is_empty(), "close must wipe the session key");
-        assert!(server.previous_key.is_empty());
 
         assert!(!client.key.is_empty());
         client.tick(now + config().timeout + 1.0);
@@ -3464,14 +3431,10 @@ mod tests {
         assert!(client.retains_secret(), "an established session holds a key");
         assert!(server.retains_secret());
 
-        // A rekey keeps the previous epoch key for late frames.
-        assert!(client.rekey(now).is_some());
-        assert!(client.retains_secret());
-
         client.close(now);
         assert!(
             !client.retains_secret(),
-            "close must wipe current and previous keys"
+            "close must wipe the session key"
         );
 
         server.tick(now + config().timeout + 1.0);
@@ -3561,7 +3524,6 @@ mod tests {
             identity(1),
         );
         session.key = vec![7; 16];
-        session.previous_key = vec![9; 16];
         drop(session);
         assert_eq!(forgotten.load(Ordering::Relaxed), 1);
     }

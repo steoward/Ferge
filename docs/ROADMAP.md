@@ -7,6 +7,33 @@ implemented, tested and merged.
 
 ## Done (highlights)
 
+- **Wave 21 — the in-band rekey is deleted, not repaired** (`security-net` #7;
+  record: `docs/reviews/wave-20-net.md` §#7, contract:
+  `docs/design/net-authentication.md` §6). The decision was made in wave 20 and
+  implemented here: `TAG_REKEY`, `rekey()`, `rotate()`, `install_next_epoch()`,
+  `next_key()`, `REKEY_LABEL`, `REKEY_HIGH_WATER` and the previous-epoch
+  key/window are gone, and rotation is a caller-driven re-handshake with fresh
+  ephemerals. The reason is a measurement, not taste: the control channel is UDP
+  and, until `security-net` #4 lands, unauthenticated, so repairing the rekey
+  meant building a reliable sub-protocol — ACK, retry, two-epoch grace — inside
+  the one layer with no authentication, to save one handshake. Three things make
+  the deletion safe rather than merely smaller: **tag 7 is reserved forever** as
+  `TAG_RETIRED_REKEY` and a frame that carries it is refused with a typed
+  terminal `SessionOutput::Fault(SessionFault::RemovedMessage { tag: 7 })`, so
+  an older peer's rotation is reported instead of silently swallowed and a future
+  message can never take the value (both directions pinned, both shown failing
+  first); **the wire version is not bumped**, and the argument is written from
+  the code — the removed frame was in-channel and never negotiated, while a bump
+  could only be a handshake-version bump that breaks every v3 peer including the
+  ones that never rotated; and **rotation is pinned to keep working**, twice —
+  once as a pure session pair and once over the lossy loopback with the real
+  ChaCha20-Poly1305/X25519 stack, asserting the session id changes, a
+  pre-rotation frame does not open, and payload flows again. Eight tests left
+  with the behaviour they tested and five replaced them. Post-compromise
+  recovery is still absent and is still open (#8): if in-band rotation ever
+  returns it must mix a fresh DH shared secret, and the acceptance criteria for
+  that are written down.
+
 - **Wave 20 — four items carried over from wave 19, closed with measurements**
   (records: `docs/reviews/wave-20-mission-panels.md`,
   `docs/reviews/wave-20-net.md`, `docs/reviews/wave-20-test-quality.md`,
@@ -154,7 +181,8 @@ implemented, tested and merged.
   AEAD (ChaCha20-Poly1305) + X25519 behind the seam; AIMD congestion control
   with SACK fast retransmit and pacing, incl. the empty-shared-secret
   handshake fail-open fix (`d459d81`); protocol hardening — state gating,
-  bounded queues, exact parsing, atomic deltas, proactive rekey (`c9c5426`);
+  bounded queues, exact parsing, atomic deltas, proactive rekey (`c9c5426`;
+  **removed in wave 21** — see the net entry below);
   pending-expiry latch, seal-time rekey reservation, exact queue bounds and
   fallible encoders (`2361dc1`).
 - Input: edge detection, accumulated mouse delta, cross-device bindings,
@@ -484,8 +512,10 @@ modified and no untracked files.
   pre-wave-17 count. **Wave 18 re-measured at its own commit**: every suite
   green, 0 failed, the same 8 ignored reports (7 `#[ignore]` attributes plus
   one ignored doctest), strict workspace clippy clean. Mechanically countable
-  anchors at `547f6d4`: 2,894 `#[test]` attributes (`crates/` 2,027,
-  `prologue/` 680, root `src/`+`tests/` 178) and 7 `#[ignore]` attributes;
+  anchors at `547f6d4`: 2,885 `#[test]` attributes (`crates/` 2,027,
+  `prologue/` 680, root `src/`+`tests/` 178 — the parts sum to 2,885; this
+  paragraph said 2,894 until wave 20, and no count of that commit supports it)
+  and 7 `#[ignore]` attributes;
   attribute counts are not passing counts. The 1295 count at `69ac385`
   is superseded.
 - Full suite currently passes; no newer passing count is claimed here.
@@ -760,7 +790,9 @@ untouched.
       `UdpLink::take_error`, the loopback error log is bounded by
       `MAX_LOOPBACK_ERRORS`, `Session::close` works from any state, PONG never
       seals past the reserved rekey watermark and a rekey that cannot seal
-      latches `Closed`, and the UDP receive buffer is sized
+      latches `Closed` (**both rekey clauses describe code that wave 21
+      deleted; they were true at `2361dc1` and are kept here as the history
+      they are**), and the UDP receive buffer is sized
       `HEADER_BYTES + min(max_payload, MAX_UDP_PAYLOAD)`.
     Remaining: security-net lows and real fuzz targets — in-tree LCG pins only,
     there is no `fuzz/` tree. Unstarted, not traced.

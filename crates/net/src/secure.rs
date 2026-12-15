@@ -212,6 +212,15 @@ mod tests {
     }
 
     fn link() -> (Loopback, SecureSession, SecureSession) {
+        link_with(11, 12)
+    }
+
+    /// A link whose peers use the given identity seeds.
+    ///
+    /// Distinct seeds give distinct identities and, with them, distinct
+    /// ephemeral keys, so two calls are two genuinely different sessions — the
+    /// property a re-handshake rotation depends on.
+    fn link_with(client_seed: u8, server_seed: u8) -> (Loopback, SecureSession, SecureSession) {
         let loopback = Loopback::new(
             ReliableChannelConfig::default(),
             LinkConfig {
@@ -224,8 +233,8 @@ mod tests {
             0xBEEF,
         );
         let client =
-            SecureSession::client_unauthenticated(config(), Arc::new(TestIdentity::new(11)));
-        let server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(12)));
+            SecureSession::client_unauthenticated(config(), Arc::new(TestIdentity::new(client_seed)));
+        let server = SecureSession::server_secure(config(), Arc::new(TestIdentity::new(server_seed)));
         (loopback, client, server)
     }
 
@@ -270,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn secure_handshake_data_replay_and_rekey_over_loopback() {
+    fn secure_handshake_data_replay_and_rehandshake_over_loopback() {
         let (mut loopback, mut client, mut server) = link();
         let mut client_payloads = Vec::new();
         let mut server_payloads = Vec::new();
@@ -337,49 +346,71 @@ mod tests {
             "replayed frame must be rejected"
         );
 
-        // One REKEY rotates both sides.
-        assert_eq!(client.epoch(), 0);
-        assert_eq!(server.epoch(), 0);
-        let rekey = client.rekey(now).unwrap();
-        loopback.client.queue(rekey).unwrap();
-        for _ in 0..1200 {
-            now += 1.0 / 120.0;
+        // Rotation is a re-handshake: the caller builds new sessions and runs
+        // the handshake again. Both ends are replaced, and nothing is announced
+        // inside the old channel — there is no rotation message left to lose,
+        // so a lost frame cannot wedge a rotation that does not exist in-band.
+        let old_frame = client.seal(b"sealed before the rotation", now).unwrap();
+        let old_session_id = client.session_id();
+        let (mut new_loopback, mut new_client, mut new_server) = link_with(21, 22);
+        let mut new_client_payloads = Vec::new();
+        let mut new_server_payloads = Vec::new();
+        for message in new_client.start(0.0) {
+            new_loopback.client.queue(message).unwrap();
+        }
+        let mut new_now = 0.0;
+        for _ in 0..3000 {
+            new_now += 1.0 / 120.0;
             pump(
-                &mut loopback,
-                &mut client,
-                &mut server,
-                now,
-                &mut client_payloads,
-                &mut server_payloads,
+                &mut new_loopback,
+                &mut new_client,
+                &mut new_server,
+                new_now,
+                &mut new_client_payloads,
+                &mut new_server_payloads,
             );
-            if server.epoch() == 1 {
+            if new_client.is_established() && new_server.is_established() {
                 break;
             }
         }
-        assert_eq!(server.epoch(), 1, "server must adopt the new epoch");
-        assert_eq!(client.epoch(), 1, "client switched when it sent REKEY");
+        assert!(
+            new_client.is_established() && new_server.is_established(),
+            "the re-handshake must establish"
+        );
+        assert_ne!(
+            new_client.session_id(),
+            old_session_id,
+            "a fresh handshake derives a fresh session"
+        );
+        assert_eq!(new_client.epoch(), 0, "a new session starts at epoch 0");
 
-        // Data flows again under the rotated key.
-        let frame = client.seal(b"after rekey", now).unwrap();
-        loopback.client.queue(frame).unwrap();
+        // A frame sealed on the old key does not belong to the new session.
+        assert!(
+            new_server.receive(&old_frame, new_now).is_empty(),
+            "the pre-rotation frame must not open through the new session"
+        );
+
+        // Data flows again in the new session, both ways.
+        let frame = new_client.seal(b"after rotation", new_now).unwrap();
+        new_loopback.client.queue(frame).unwrap();
         for _ in 0..600 {
-            now += 1.0 / 120.0;
+            new_now += 1.0 / 120.0;
             pump(
-                &mut loopback,
-                &mut client,
-                &mut server,
-                now,
-                &mut client_payloads,
-                &mut server_payloads,
+                &mut new_loopback,
+                &mut new_client,
+                &mut new_server,
+                new_now,
+                &mut new_client_payloads,
+                &mut new_server_payloads,
             );
-            if server_payloads.last().map(Vec::as_slice) == Some(b"after rekey".as_slice()) {
+            if new_server_payloads.last().map(Vec::as_slice) == Some(b"after rotation".as_slice()) {
                 break;
             }
         }
         assert_eq!(
-            server_payloads.last().unwrap().as_slice(),
-            b"after rekey",
-            "data must flow in the new epoch"
+            new_server_payloads.last().unwrap().as_slice(),
+            b"after rotation",
+            "data must flow in the re-handshaked session"
         );
     }
 

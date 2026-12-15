@@ -532,7 +532,7 @@ impl ReliableChannel {
                 // Never wrap the sequence space: a reused sequence would
                 // overwrite a still-pending entry (leaking its byte count) and
                 // make the peer's window arithmetic treat new data as ancient
-                // duplicates. Latch dead instead; the session above rekeys long
+                // duplicates. Latch dead instead; the session above closes long
                 // before this ceiling. This is checked only once a payload is
                 // actually ready to consume a sequence: with nothing to send,
                 // retransmissions and ACK retirement continue normally.

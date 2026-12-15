@@ -4396,7 +4396,7 @@ mod tests {
     /// The two reference rectangles, pinned as literals because they are what the
     /// player sees today and no defect requires them to move.
     #[test]
-    fn mission_panels_keep_the_reference_geometry_and_never_leave_the_window() {
+    fn mission_panels_keep_the_reference_geometry_at_the_reference_size() {
         let hd = Vec2::new(1280.0, 720.0);
         for (name, tree) in mission_surfaces(hd) {
             let (panel, _) = mission_panel_and_content(&tree, hd);
