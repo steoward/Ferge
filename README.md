@@ -124,10 +124,12 @@ All code in this repository was authored from scratch in Rust.
 | `ow-world` | World streaming with predictive velocity caching, camera-first eviction and deterministic load order (`41aefc3`), 24h day/night, dynamic weather, orbit camera rig (a pivot starting inside a collider resolves to its padded exit, `71c2e26`), ambient population & traffic (lanes/car-following, ped avoidance, intersection reservations; `4931779`), hierarchical grid navigation/A* with off-mesh portals, heightfield/water |
 | `ow-net` | Entity snapshot replication and reliable sequenced transport: quantized state, field-level deltas, interest management, bounded packet planning, AIMD congestion control with ACK/SACK retransmission over a lossy link, UDP link binding, session handshake with heartbeat/timeout, replay window, epoch-based key rotation, a multi-client session table, and production ChaCha20-Poly1305 AEAD + X25519 key exchange (RustCrypto) behind the `Aead`/`KeyExchange` traits, with authenticated handshake v3 and legacy v2 (transcript binding, identity signatures, CONFIRM, trust policy), the v3 HELLO cookie enforced by default on every server (`crates/net/src/session.rs:393`, opt-out `without_hello_cookie`), persistable shared TOFU pins with an atomic first-use pin decision (`8fd3f5b`, `245d128`) and non-minimal varint rejection (`8285ef5`) |
 | `ow-platform` | Cross-platform windowing, parallel job system (joinable jobs + panic-safe `parallel_for`, `12e291d`, `e710259`), filesystem, atomic settings writes, frame pacing, XInput, timers, dynamic libraries |
+| `ow-shader` | HLSL → SPIR-V → GLSL authoring path beside the Rust-embedded GLSL: shells out to the Vulkan SDK tools (`dxc`, `spirv-val`, `spirv-cross`, `glslangValidator`), links no crates, returns a typed `ToolchainAbsent` state instead of panicking when they are missing, and verifies translated output against a sha256 golden set (`58eea00`) |
 
-The workspace also builds `ferge-prologue` (the playable Ludendorff mission in
-`prologue/`, bin defined at `prologue/Cargo.toml:13-15`) and the root `ferge`
-showcase package.
+The workspace builds one `ow-*` crate per subsystem under `crates/` — the current
+list is `Cargo.toml`, not a count restated here. It also builds `ferge-prologue`
+(the playable Ludendorff mission in `prologue/`, bin defined at
+`prologue/Cargo.toml:13-15`) and the root `ferge` showcase package.
 
 ## Build & Verify
 
@@ -171,17 +173,30 @@ quick-save slot.
 wave-17 merge (`888917f`, see [the wave-17 record](docs/reviews/wave-17-merges.md)),
 which added tests — for example the netplay driver suite in
 `prologue/tests/netplay_tests.rs` — so 2,840 is the pre-wave-17 figure, not a
-count taken at HEAD. The tree at `547f6d4` carries 2,894 `#[test]` attributes
-(`crates/` 2,027, `prologue/` 680, root `src/`+`tests/` 178) and 7 `#[ignore]`
-attributes (`git grep -o '#\[test\]' 547f6d4`, `git grep -n '^\s*#\[ignore'
-547f6d4 -- '*.rs'`; a plain `#[ignore` grep returns one extra hit because the
-smoke test's module doc quotes the attribute, so count the attribute form). The
-attribute count is mechanically countable; the pass count is
-whatever your machine reports, so only labelled runs are quoted. An earlier
-1,856 figure measured at `556d0ed` (2026-12-10) is superseded by the 2026-12-14
-run and is no longer presented as the current count.
+count taken at HEAD. The tree that run was measured against (`547f6d4`) carries 2,885 `#[test]`
+attributes (`crates/` 2,027, `prologue/` 680, root `src/`+`tests/` 178 — the parts
+sum to 2,885; this paragraph printed 2,894 until wave 20, which no count of that
+commit supports) and 7 `#[ignore]` attributes (`git grep -o '#\[test\]' 547f6d4 --
+'*.rs'`, `git grep -n '^\s*#\[ignore' 547f6d4 -- '*.rs'`; a plain `#[ignore` grep
+returns extra hits because the smoke test's module doc quotes the attribute, so
+count the attribute form). An earlier 1,856 figure measured at `556d0ed`
+(2026-12-10) is superseded by the 2026-12-14 run and is no longer presented as the
+current count.
+
+On the worktree as of **2026-12-15** the same commands return 3,079 `#[test]`
+attributes (`crates/` 2,146, `prologue/` 755, root `src/`+`tests/` 178) and 9
+`#[ignore]` attributes (`git grep -o '#\[test\]' -- '*.rs'`, `git grep -n
+'^\s*#\[ignore' -- '*.rs'`), while `cargo test --workspace --no-fail-fast -j 2` on
+that worktree reported 57 suites, 3,081 passed, 0 failed and 8 ignored. No commit is
+named for those two numbers: they describe a tree that was not committed when they
+were taken, and naming a hash that does not resolve would repeat the defect this
+paragraph is repairing. The two counts are different measures and need not agree —
+the attribute count covers tracked files only, while the run also compiles the
+gitignored `tests/gta_extract.rs` (`.gitignore:10`), so a clean clone runs one fewer
+test. The attribute count is mechanically countable; the pass count is whatever your
+machine reports, so only labelled runs are quoted.
 The three deferred GPU tests also passed when run explicitly. The count
-depends on local tests and assets. It includes the local, gitignored `tests/gta_extract.rs` extraction test, so a clean clone runs one fewer test. `tests/rage_real_assets.rs` has 11 tests; the asset-dependent ones return early (skip-pass, logged explicitly) when the local GTA asset tree is absent, and their assertions run only when those assets are present. `tests/prologue_scan.rs` asserts the archive hierarchy when the local GTA install is present and skips explicitly otherwise. For the current suite on your machine, run `cargo test --workspace`.
+depends on local tests and assets. `tests/rage_real_assets.rs` has 11 tests; the asset-dependent ones return early (skip-pass, logged explicitly) when the local GTA asset tree is absent, and their assertions run only when those assets are present. `tests/prologue_scan.rs` asserts the archive hierarchy when the local GTA install is present and skips explicitly otherwise. For the current suite on your machine, run `cargo test --workspace`.
 
 - **World & Simulation** — sector conversions, predictive velocity streaming, camera-first budget evictions and deterministic load order (`41aefc3`), astronomical sun/moon orbits, dynamic weather blending, puddle wetness accumulation, camera collision clamping (including a pivot that starts inside a collider resolving to its padded exit, `71c2e26`), ambient road network traffic (lane/car-following, ped avoidance, intersection reservations), 4-wheel vehicle suspension, automatic/gear-aware transmission, implicit wheel spin and capped suspension (`211a54a`), handbrake drift slip, script fiber cooperative yielding, script-VM wait retention across handoff, exact int/float comparisons and snapshot validation (`9f982ad`).
 - **Asset & Archive Pipeline** — RPFv7 header parsing, OpenIV TOC directory hierarchy reconstruction, compressed/uncompressed file streaming, sector alignment padding, bounded binary inflate with TOC extent validation and encrypted-entry rejection (`8cfc977`), NG-encryption reporting with scan skip (`00d419b`), RPF reader resync after I/O errors and backslash-edge normalization (`eff3218`), local GTA 5 installation verification, glTF 2.0 document parsing, binary GLB chunk extraction (including a short declared buffer length validated against the BIN chunk present, `2209574`), accessor buffer view offsets, skinned mesh extraction, hostile-input JSON/GLB/VFS/model/loader/texture hardening (`eb95f91`), `.ycd` count-mismatch reporting (`70e8920`), PTFX anchored-scalar demotion (`12a17d9`), GTA assembly recovery/fuzz-robustness pin (`a344530`), and the condvar async streamer under concurrent shutdown with panic-safe workers (`640c795`).

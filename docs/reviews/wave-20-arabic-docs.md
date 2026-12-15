@@ -290,15 +290,15 @@ where a figure could have been read that way (`BENCHMARKS_ar.md` §1 and
 `COMPARISON_ar.md` §5) already carried explicit disclaimers, and the rewritten
 lines keep them.
 
-## 7. Contradictions inside the English set (for the Lead to decide; not edited here)
+## 7. Contradictions inside the English set (surfaced here, fixed in §9)
 
 1. `README.md:174` states **2,894** `#[test]` attributes at `547f6d4` while the
    same sentence's components (2,027 + 680 + 178) sum to **2,885**, which is also
    what `git grep -o "#[test]" 547f6d4 -- '*.rs'` returns. The figure is wrong by 9
    and is now stale besides (current worktree: 3,079).
-2. `README.md:37` (crate table intro) and `COMPARISON.md:37` state **14 `ow-*`
-   crates**; `crates/` holds **15** since `58eea00` added the shader crate, and
-   neither English table lists it.
+2. `COMPARISON.md:37` states **14 `ow-*` crates**, and `README.md`'s crate table
+   carries the same claim implicitly as 14 rows; `crates/` holds **15** since
+   `58eea00` added the shader crate, and neither table listed it.
 3. `COMPARISON.md:40` states **33 DLLs, 445 symbols**, which no document in the
    repository supports (`RAGE_BINARY_NOTES.md:311`: 54 referenced DLL names).
 4. `COMPARISON.md:113` cites `crates/net/src/rustcrypto.rs:28,101` and
@@ -318,3 +318,184 @@ citations hold — "353 bone records in `player_zero.yft`" matches
 `docs/RAGE_FORMAT_NOTES.md:410,437`, and the "at least 300" recovery threshold
 matches `tests/rage_real_assets.rs:319` and `crates/asset/src/rage.rs:4312`. No
 change is proposed for it.
+
+## 9. The English set was also wrong, in five places
+
+The wave-20 brief treated the English documents as the corrected reference. Eight
+of the claims in §7 show that is only partly true: the English set was audited for
+benchmark attribution and legal framing (both correct — see below) but not for
+counts and line citations. Ownership of `README.md`, `COMPARISON.md` and
+`docs/reviews/doc-drift.md` was extended for exactly those five items. Same
+standard as the Arabic pass: reduce claims rather than invent replacements, label
+historical figures with the run they came from, and cite a commit only if it
+resolves.
+
+Deliberately **not** reopened, because the earlier audit settled them with
+evidence: the `BENCHMARKS.md` §4/§7 attribution and its caveats, the GTA V legal
+boundary in `README.md` §Legal Clean-Room Notice and `BENCHMARKS.md` §6, and the
+dated-run framing of the README **Tests** section (the 2026-12-14 run, the 1,856
+figure at `556d0ed`, and the gitignored-`gta_extract.rs` caveat all stay).
+`docs/reviews/wave-19-hlsl.md`, `docs/reviews/hlsl-shadow-parity.md`,
+`qa-prologue-render.md` and `docs/design/**` were not touched.
+
+Numstat for this pass:
+
+```
+26  11  README.md
+ 4   4  COMPARISON.md
+ 1   1  docs/reviews/doc-drift.md
+```
+
+### 9.1 (a) `README.md` — the test count that contradicted itself
+
+The paragraph printed 2,894 `#[test]` attributes at `547f6d4` while the numbers in
+the same sentence (2,027 + 680 + 178) sum to 2,885, which is also what
+`git grep -o '#\[test\]' 547f6d4 -- '*.rs'` returns. The figure was corrected to
+what the commit actually holds and the paragraph was then brought to the current
+tree the way the Arabic README was.
+
+old:
+```
+The tree at `547f6d4` carries 2,894 `#[test]` attributes
+(`crates/` 2,027, `prologue/` 680, root `src/`+`tests/` 178) and 7 `#[ignore]`
+attributes (`git grep -o '#\[test\]' 547f6d4`, `git grep -n '^\s*#\[ignore'
+547f6d4 -- '*.rs'`; a plain `#[ignore` grep returns one extra hit because the
+smoke test's module doc quotes the attribute, so count the attribute form). The
+attribute count is mechanically countable; the pass count is
+whatever your machine reports, so only labelled runs are quoted. An earlier
+1,856 figure measured at `556d0ed` (2026-12-10) is superseded by the 2026-12-14
+run and is no longer presented as the current count.
+```
+new:
+```
+The tree that run was measured against (`547f6d4`) carries 2,885 `#[test]`
+attributes (`crates/` 2,027, `prologue/` 680, root `src/`+`tests/` 178 — the parts
+sum to 2,885; this paragraph printed 2,894 until wave 20, which no count of that
+commit supports) and 7 `#[ignore]` attributes (`git grep -o '#\[test\]' 547f6d4 --
+'*.rs'`, `git grep -n '^\s*#\[ignore' 547f6d4 -- '*.rs'`; a plain `#[ignore` grep
+returns extra hits because the smoke test's module doc quotes the attribute, so
+count the attribute form). An earlier 1,856 figure measured at `556d0ed`
+(2026-12-10) is superseded by the 2026-12-14 run and is no longer presented as the
+current count.
+
+On the worktree as of **2026-12-15** the same commands return 3,079 `#[test]`
+attributes (`crates/` 2,146, `prologue/` 755, root `src/`+`tests/` 178) and 9
+`#[ignore]` attributes (`git grep -o '#\[test\]' -- '*.rs'`, `git grep -n
+'^\s*#\[ignore' -- '*.rs'`), while `cargo test --workspace --no-fail-fast -j 2` on
+that worktree reported 57 suites, 3,081 passed, 0 failed and 8 ignored. No commit is
+named for that pair: it describes a tree that was not committed when the numbers
+were taken, and naming a hash that does not resolve would repeat the defect this
+paragraph is repairing. The two counts are different measures and need not agree —
+the attribute count covers tracked files only, while the run also compiles the
+gitignored `tests/gta_extract.rs` (`.gitignore:10`), so a clean clone runs one fewer
+test. The attribute count is mechanically countable; the pass count is whatever your
+machine reports, so only labelled runs are quoted.
+```
+
+The sentence that followed repeated the `gta_extract.rs` caveat, so the duplicate
+was removed: `... The count depends on local tests and assets. It includes the
+local, gitignored \`tests/gta_extract.rs\` extraction test, so a clean clone runs one
+fewer test. \`tests/rage_real_assets.rs\` has 11 tests; ...` became `... The count
+depends on local tests and assets. \`tests/rage_real_assets.rs\` has 11 tests; ...`.
+Every other caveat in that paragraph is unchanged.
+
+### 9.2 (b) `COMPARISON.md` — the crate count, and the missing shader crate
+
+`COMPARISON.md:37` carried the "14" figure. Cut rather than corrected, because the
+count moves every wave and the English documents are not the place to enumerate it.
+
+old → new:
+```
+| Top-level units | 1 monolithic executable | 14 `ow-*` crates under `crates/`, plus `prologue` and the root `ferge` package |
+```
+→
+```
+| Top-level units | 1 monolithic executable | one `ow-*` crate per subsystem under `crates/` (the current list is `Cargo.toml`, not a count restated here), plus `prologue` and the root `ferge` package |
+```
+
+`README.md` had no "14" sentence; the claim was implicit in a 14-row table that
+omitted the shader crate. The table's other rows were checked and hold (each names
+a subsystem and, where given, a commit that resolves), so the fix is a **row**, not
+a smaller table:
+
+new row (after `ow-platform`) and a reworded closing line:
+```
+| `ow-shader` | HLSL → SPIR-V → GLSL authoring path beside the Rust-embedded GLSL: shells out to the Vulkan SDK tools (`dxc`, `spirv-val`, `spirv-cross`, `glslangValidator`), links no crates, returns a typed `ToolchainAbsent` state instead of panicking when they are missing, and verifies translated output against a sha256 golden set (`58eea00`) |
+```
+```
+The workspace builds one `ow-*` crate per subsystem under `crates/` — the current
+list is `Cargo.toml`, not a count restated here. It also builds `ferge-prologue`
+...
+```
+Evidence for the row: `crates/shader/src/lib.rs:1-23` (translation path, shell-out
+tool list, `ToolchainAbsent`, `golden`/`sha256` modules, no dependencies in
+`crates/shader/Cargo.toml`), crate landed in `58eea00`.
+
+### 9.3 (c) `COMPARISON.md` — the DLL and symbol counts
+
+Restated as what the notes actually record, with the citation, and the invented
+pair named as retracted rather than silently swapped. Both places that carried it
+were fixed.
+
+old → new (`:40`):
+```
+| External library deps | **33 DLLs, 445 symbols** | ... |
+```
+→
+```
+| External library deps | **54 referenced DLL names** (`docs/RAGE_BINARY_NOTES.md:311`; the notes record no imported-symbol total, and earlier versions of this table stated 33 libraries / 445 symbols, which nothing in the repository supports) | ... |
+```
+old → new (`:52`):
+```
+| Platform / OS | direct Win32 (33 DLLs: D3D9, DINPUT8, XINPUT, DSOUND) | ... |
+```
+→
+```
+| Platform / OS | direct Win32 (including D3D9, DINPUT8, XINPUT, DSOUND) | ... |
+```
+
+No reconciled figure was invented: 54 is the number of *referenced DLL names* the
+notes count, not an import count, and the row says so.
+
+### 9.4 (d) `COMPARISON.md` — the stale network citations
+
+old → new:
+```
+(`crates/net/src/rustcrypto.rs:28,101`, type aliases `SecureSession`/`SecureSessionTable` in `crates/net/src/secure.rs:31-34`)
+```
+→
+```
+(`crates/net/src/rustcrypto.rs:31,110`, type aliases `SecureSession`/`SecureSessionTable` in `crates/net/src/secure.rs:98,101`)
+```
+
+The rest of that paragraph was re-checked against the current worktree and holds:
+`crates/net/src/session.rs:393` is the line that sets
+`hello_cookie: role == SessionRole::Server`, `Session::without_hello_cookie` is at
+`:359` and `SessionTable::without_hello_cookie` at `:1472`, and
+`crates/net/src/transport.rs:10` is the AIMD doc comment. `prologue/src/netplay.rs:1-37`
+still carries the "not a playable two-peer mode" limits inside those 37 lines.
+
+### 9.5 (e) `docs/reviews/doc-drift.md` — consistency only
+
+The row describing the pre-audit state said the README carried "240.5 MB/s (but
+also 1,303.9 MB/s in the same README)". That second figure no longer exists in
+either language, so the row now records the removal instead of presenting it as a
+live claim.
+
+old → new: `RPF 240.5 MB/s (but also 1,303.9 MB/s in the same README)` →
+`RPF 240.5 MB/s (a 1,303.9 MB/s figure also appeared in that README; wave 20 removed
+it from both the English and Arabic sets, so it is history here and no longer a live
+claim)`.
+
+### 9.6 Claims that are now simply gone from the English set
+
+- **`2,894` `#[test]` attributes** — replaced by the true 2,885 for `547f6d4` plus
+  measured current-worktree counts. The 2,894 figure is not restated anywhere.
+- **`14` crates** — no count anywhere in the English set; both documents now point
+  at `Cargo.toml`.
+- **`33 DLLs, 445 symbols`** — both occurrences gone. The count was not replaced
+  with a reconciled import figure, because none exists: the only number the
+  repository supports is the notes' 54 *referenced DLL names*, and that is what the
+  row now says.
+- **`1,303.9 MB/s`** — not reintroduced; `doc-drift.md` mentions it only as a
+  removed historical figure.
