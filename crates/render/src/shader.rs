@@ -134,10 +134,18 @@ impl ShaderProgram {
     }
 
     /// Creates a vehicle contact ambient occlusion soft ground shadow shader program definition.
+    ///
+    /// The source pair comes from [`ground_shadow_sources`], which defaults to
+    /// the hand-written `#version 130` constants and only switches to the
+    /// HLSL-derived `#version 450` goldens when [`select_ground_shadow_program`]
+    /// accepted the driver's reported GL version. The Rust path stays compiled
+    /// in either way, so a build on a machine with no shader toolchain behaves
+    /// exactly as it did before the HLSL path existed.
     pub fn ground_shadow() -> Self {
+        let (vertex, fragment) = ground_shadow_sources();
         Self::new("Vehicle_GroundShadow")
-            .with_vertex_shader(Shader::vertex(GROUND_SHADOW_VERTEX_SHADER))
-            .with_fragment_shader(Shader::fragment(GROUND_SHADOW_FRAGMENT_SHADER))
+            .with_vertex_shader(Shader::vertex(vertex))
+            .with_fragment_shader(Shader::fragment(fragment))
     }
 }
 
@@ -690,6 +698,246 @@ void main() {
 "#;
 
 // =============================================================================
+// HLSL-derived source path (wave 19)
+//
+// `shaders/hlsl/*.hlsl` is cross-compiled to SPIR-V and lowered to
+// `#version 450` GLSL under `shaders/generated/` (see `shaders/README.md` and
+// `docs/design/hlsl-shader-path.md`). The Rust constants above stay the default
+// and stay compiled in; the HLSL-derived text is embedded at compile time, so
+// selecting it needs no toolchain at run time.
+//
+// The two paths are not interchangeable on every driver: a `#version 450`
+// source with `layout(binding = ...)` uniform blocks fails to compile on a
+// compatibility context that only reports 3.3, and this engine creates its
+// context through the legacy `opengl32.dll` + `PIXELFORMATDESCRIPTOR` path
+// (`crates/platform/src/window.rs`), so it never *asks* for a version. The
+// selection therefore keys off the driver's reported `GL_VERSION`, and the
+// decision is a pure function of that string so it is testable without a GPU.
+// =============================================================================
+
+/// Lowest GL version on which the HLSL-derived `#version 450` sources may be
+/// handed to the driver.
+pub const HLSL_DERIVED_MIN_GL: (u32, u32) = (4, 5);
+
+/// Which GLSL text a ported pass hands to the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShaderSourceKind {
+    /// The hand-written shader constants in this crate (the default).
+    #[default]
+    RustConstant,
+    /// The `#version 450` GLSL generated from `shaders/hlsl/<Name>.hlsl`.
+    HlslDerived,
+}
+
+/// Parses the `<major>.<minor>` prefix of a `GL_VERSION` string.
+///
+/// Returns `None` for anything that does not start with two numeric components,
+/// so a garbage string can never be read as "new enough".
+pub fn parse_gl_version(version: &str) -> Option<(u32, u32)> {
+    let trimmed = version.trim_start();
+    let prefix: String = trimmed
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '.')
+        .collect();
+    let mut parts = prefix.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Whether the driver-gated HLSL-derived arm may be selected at runtime.
+///
+/// Deliberately `false`. Selecting the derived arm needs two things, and the
+/// second one does not exist yet:
+///
+/// 1. **No uniform-block binding collision.** *Fixed.* The ground-shadow
+///    stages are linked into one program and `layout(binding = N)` is
+///    program-global, so the two `cbuffer`s must not claim the same point.
+///    `shaders/hlsl/GroundShadowFragment.hlsl` now says `register(b1)` while
+///    the vertex stage keeps `register(b0)`, and
+///    `ow_shader::shipped` pins that the two goldens declare distinct
+///    bindings (they both said `binding = 0` before that fix).
+/// 2. **A real uniform-block upload path.** *Open.* The tree has no
+///    `glUniformBlockBinding`, no `glBindBufferBase` and no `GL_UNIFORM_BUFFER`
+///    anywhere outside this crate's GLSL parser; the uploader is
+///    `glUniform{1f,1i,Matrix4fv}` behind `if location >= 0`. Block-qualified
+///    names are the correct *lookup* spelling, but nothing fills the buffer, so
+///    selecting the derived arm today would draw the pass with intensity 0 and
+///    mode 0 on a driver that accepts it.
+///
+/// Flipping this to `true` requires (2) to exist and to be exercised against a
+/// real GL context, under the GPU-oracle rule in
+/// `docs/design/hlsl-shader-path.md`: a shader path is only "working" when a
+/// frame rendered with it is compared against the reference frame, not when
+/// `glslangValidator` accepts the text. The pin
+/// `shipped_selection_stays_on_the_rust_constant_until_the_arm_is_enabled`
+/// fails the moment this constant flips, which is the point: enabling is a
+/// decision, not a side effect.
+pub const HLSL_GROUND_SHADOW_ARM_ENABLED: bool = false;
+
+/// The gate itself: which source the driver version *would* justify.
+///
+/// `driver_version` is the string `glGetString(GL_VERSION)` returns; the
+/// HLSL-derived path is justified only when that version is at least
+/// [`HLSL_DERIVED_MIN_GL`]. Everything else — an older driver, an empty string
+/// or a string that does not start with a version — keeps the Rust constant.
+///
+/// This is the pure predicate and it is tested as such. Whether the verdict is
+/// actually used is [`HLSL_GROUND_SHADOW_ARM_ENABLED`]'s decision, applied by
+/// [`select_ground_shadow_program`].
+pub fn ground_shadow_gate(driver_version: &str) -> ShaderSourceKind {
+    match parse_gl_version(driver_version) {
+        Some(version) if version >= HLSL_DERIVED_MIN_GL => ShaderSourceKind::HlslDerived,
+        _ => ShaderSourceKind::RustConstant,
+    }
+}
+
+/// The source the shipped binary selects for this driver version.
+///
+/// Returns [`ShaderSourceKind::RustConstant`] regardless of the driver until
+/// [`HLSL_GROUND_SHADOW_ARM_ENABLED`] is deliberately turned on, so a driver
+/// that reports 4.5+ cannot reach an arm whose uniform blocks nothing uploads.
+pub fn select_ground_shadow_program(driver_version: &str) -> ShaderSourceKind {
+    if !HLSL_GROUND_SHADOW_ARM_ENABLED {
+        return ShaderSourceKind::RustConstant;
+    }
+    ground_shadow_gate(driver_version)
+}
+
+/// Uniform names the ground-shadow pass resolves with `glGetUniformLocation`.
+///
+/// The HLSL path differs structurally here and this is the single most likely
+/// way the port renders black with no error: `cbuffer` becomes a UBO, so the
+/// plain name returns `-1` and the upload silently writes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundShadowUniforms {
+    pub model: &'static str,
+    pub view: &'static str,
+    pub proj: &'static str,
+    pub intensity: &'static str,
+    pub kind: &'static str,
+}
+
+/// Uniform names for [`GROUND_SHADOW_VERTEX_SHADER`] + [`GROUND_SHADOW_FRAGMENT_SHADER`].
+pub const GROUND_SHADOW_UNIFORMS_RUST: GroundShadowUniforms = GroundShadowUniforms {
+    model: "u_model",
+    view: "u_view",
+    proj: "u_proj",
+    intensity: "u_shadow_intensity",
+    kind: "u_shadow_type",
+};
+
+/// Uniform names for the HLSL-derived goldens: block-instance qualified, with
+/// the block instance equal to the HLSL `cbuffer` name. Renaming a `cbuffer` is
+/// a breaking change for the upload path; two tests say so —
+/// `hlsl_derived_ground_shadow_declares_the_same_interface` reads the names back
+/// out of the embedded GLSL, and `shadow_upload_names_match_the_declared_glsl_for_each_source`
+/// in `ferge-prologue` parses the declarations out of both source pairs.
+pub const GROUND_SHADOW_UNIFORMS_HLSL: GroundShadowUniforms = GroundShadowUniforms {
+    model: "GroundShadowFrame.u_model",
+    view: "GroundShadowFrame.u_view",
+    proj: "GroundShadowFrame.u_proj",
+    intensity: "GroundShadowParams.u_shadow_intensity",
+    kind: "GroundShadowParams.u_shadow_type",
+};
+
+/// Both ground-shadow source kinds with their GLSL pair and uniform names.
+///
+/// The table is the reference copy for review and tests: [`ground_shadow_row`]
+/// indexes it, and a pin asserts every row's literal names match what
+/// [`ground_shadow_uniforms_for`] hands the uploader. The uploaded names
+/// themselves travel through `ground_shadow_uniforms()` — the uploader never
+/// reads this table — which is why the pin exists rather than a comment.
+pub const GROUND_SHADOW_SOURCES: &[(ShaderSourceKind, &str, &str, &GroundShadowUniforms)] = &[
+    (
+        ShaderSourceKind::RustConstant,
+        GROUND_SHADOW_VERTEX_SHADER,
+        GROUND_SHADOW_FRAGMENT_SHADER,
+        &GROUND_SHADOW_UNIFORMS_RUST,
+    ),
+    (
+        ShaderSourceKind::HlslDerived,
+        ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+        ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL,
+        &GROUND_SHADOW_UNIFORMS_HLSL,
+    ),
+];
+
+/// The row of [`GROUND_SHADOW_SOURCES`] for one kind.
+pub fn ground_shadow_row(kind: ShaderSourceKind) -> &'static (ShaderSourceKind, &'static str, &'static str, &'static GroundShadowUniforms) {
+    match kind {
+        ShaderSourceKind::RustConstant => &GROUND_SHADOW_SOURCES[0],
+        ShaderSourceKind::HlslDerived => &GROUND_SHADOW_SOURCES[1],
+    }
+}
+/// The GLSL source pair for the ground-shadow pass.
+pub fn ground_shadow_sources_for(kind: ShaderSourceKind) -> (&'static str, &'static str) {
+    match kind {
+        ShaderSourceKind::RustConstant => {
+            (GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER)
+        }
+        ShaderSourceKind::HlslDerived => (
+            ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+            ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL,
+        ),
+    }
+}
+
+/// The uniform-name set matching [`ground_shadow_sources_for`].
+pub fn ground_shadow_uniforms_for(kind: ShaderSourceKind) -> &'static GroundShadowUniforms {
+    match kind {
+        ShaderSourceKind::RustConstant => &GROUND_SHADOW_UNIFORMS_RUST,
+        ShaderSourceKind::HlslDerived => &GROUND_SHADOW_UNIFORMS_HLSL,
+    }
+}
+
+// One process-wide switch, defaulting to the Rust constant so behaviour is
+// unchanged unless a caller that has actually read `GL_VERSION` flips it.
+static GROUND_SHADOW_SOURCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Chooses the ground-shadow source from a `GL_VERSION` string **and** records
+/// it, so the GLSL pair and the uniform-name set can never come from different
+/// kinds. This is the only entry point a renderer needs.
+pub fn select_and_set_ground_shadow_source(driver_version: &str) -> ShaderSourceKind {
+    let kind = select_ground_shadow_program(driver_version);
+    set_ground_shadow_source(kind);
+    kind
+}
+
+/// Records the selected ground-shadow source.
+///
+/// Crate-private on purpose: it is the hook the tests use to drive the derived
+/// arm, and a shipped caller could otherwise bypass
+/// [`HLSL_GROUND_SHADOW_ARM_ENABLED`]. Shipped code goes through
+/// [`select_and_set_ground_shadow_source`], which applies the enable constant.
+pub(crate) fn set_ground_shadow_source(kind: ShaderSourceKind) {
+    GROUND_SHADOW_SOURCE.store(
+        kind == ShaderSourceKind::HlslDerived,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The currently selected ground-shadow source.
+pub fn ground_shadow_source() -> ShaderSourceKind {
+    if GROUND_SHADOW_SOURCE.load(std::sync::atomic::Ordering::Relaxed) {
+        ShaderSourceKind::HlslDerived
+    } else {
+        ShaderSourceKind::RustConstant
+    }
+}
+
+/// The GLSL pair for the selected ground-shadow source.
+pub fn ground_shadow_sources() -> (&'static str, &'static str) {
+    ground_shadow_sources_for(ground_shadow_source())
+}
+
+/// The uniform-name set for the selected ground-shadow source.
+pub fn ground_shadow_uniforms() -> &'static GroundShadowUniforms {
+    ground_shadow_uniforms_for(ground_shadow_source())
+}
+
+// =============================================================================
 // GLSL interface validation
 //
 // The shaders in this crate are compiled by drivers at runtime, where a typo in
@@ -723,6 +971,21 @@ pub struct VertexAttribute {
     pub location: Option<u32>,
 }
 
+/// One uniform block (`uniform type_X { ... } Instance;`).
+///
+/// HLSL `cbuffer` declarations lower to these, and their members are reachable
+/// only through the block instance, so `glGetUniformLocation(program, "u_model")`
+/// returns `-1` even though the name appears in the source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniformBlock {
+    /// Block type name, e.g. `type_GroundShadowFrame`.
+    pub block_name: String,
+    /// Instance the members are qualified with, e.g. `GroundShadowFrame`.
+    pub instance: String,
+    /// Member names in declaration order.
+    pub members: Vec<String>,
+}
+
 /// Interface declarations extracted from one GLSL source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlslInterface {
@@ -737,6 +1000,16 @@ pub struct GlslInterface {
     pub varyings_out: Vec<String>,
     /// User-defined fragment outputs (`out` declarations).
     pub fragment_outputs: Vec<String>,
+    /// `layout(location = N)` of each fragment/consumer input, in name order.
+    ///
+    /// Names are *not* comparable across the two source paths: spirv-cross
+    /// derives varyings from HLSL semantics (`out_var_TEXCOORD0`), so the
+    /// link verdict has to come from locations, not names.
+    pub varyings_in_locations: Vec<(String, Option<u32>)>,
+    /// `layout(location = N)` of each varying output, in name order.
+    pub varyings_out_locations: Vec<(String, Option<u32>)>,
+    /// Uniform blocks (`uniform type_X { ... } Instance;`) with their members.
+    pub uniform_blocks: Vec<UniformBlock>,
     pub uses_gl_frag_data: bool,
     pub uses_gl_frag_color: bool,
 }
@@ -899,8 +1172,10 @@ pub fn validate_glsl(
         std::collections::BTreeMap::new();
     let mut vertex_attributes: std::collections::BTreeMap<String, VertexAttribute> =
         std::collections::BTreeMap::new();
-    let mut varyings_in = std::collections::BTreeSet::new();
-    let mut varyings_out = std::collections::BTreeSet::new();
+    let mut varyings_in: std::collections::BTreeMap<String, Option<u32>> =
+        std::collections::BTreeMap::new();
+    let mut varyings_out: std::collections::BTreeMap<String, Option<u32>> =
+        std::collections::BTreeMap::new();
     let mut fragment_outputs = std::collections::BTreeSet::new();
     let mut vertex_input_keywords: std::collections::BTreeMap<&'static str, String> =
         std::collections::BTreeMap::new();
@@ -941,32 +1216,32 @@ pub fn validate_glsl(
                     record_keyword(&mut vertex_input_keywords, "in", &declaration.name);
                 }
                 ShaderStage::Fragment => {
-                    varyings_in.insert(declaration.name.clone());
+                    varyings_in.insert(declaration.name.clone(), declaration.location);
                     record_keyword(&mut fragment_input_keywords, "in", &declaration.name);
                 }
                 _ => {
-                    varyings_in.insert(declaration.name.clone());
+                    varyings_in.insert(declaration.name.clone(), declaration.location);
                 }
             },
             InterfaceKind::Out => {
                 if stage == ShaderStage::Fragment {
                     fragment_outputs.insert(declaration.name.clone());
                 } else {
-                    varyings_out.insert(declaration.name.clone());
+                    varyings_out.insert(declaration.name.clone(), declaration.location);
                     record_keyword(&mut vertex_output_keywords, "out", &declaration.name);
                 }
             }
             InterfaceKind::Varying => match stage {
                 ShaderStage::Vertex => {
-                    varyings_out.insert(declaration.name.clone());
+                    varyings_out.insert(declaration.name.clone(), declaration.location);
                     record_keyword(&mut vertex_output_keywords, "varying", &declaration.name);
                 }
                 ShaderStage::Fragment => {
-                    varyings_in.insert(declaration.name.clone());
+                    varyings_in.insert(declaration.name.clone(), declaration.location);
                     record_keyword(&mut fragment_input_keywords, "varying", &declaration.name);
                 }
                 _ => {
-                    varyings_in.insert(declaration.name.clone());
+                    varyings_in.insert(declaration.name.clone(), declaration.location);
                 }
             },
         }
@@ -1012,21 +1287,188 @@ pub fn validate_glsl(
         validate_vertex_attributes(&vertex_attributes, version, has_explicit_location_extension)?;
     }
 
+    let varyings_in_locations: Vec<(String, Option<u32>)> = varyings_in.into_iter().collect();
+    let varyings_out_locations: Vec<(String, Option<u32>)> = varyings_out.into_iter().collect();
+
     Ok(GlslInterface {
         version,
         profile,
         uniforms: uniforms.into_keys().collect(),
         vertex_attributes: vertex_attributes.into_values().collect(),
-        varyings_in: varyings_in.into_iter().collect(),
-        varyings_out: varyings_out.into_iter().collect(),
+        varyings_in: varyings_in_locations
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
+        varyings_out: varyings_out_locations
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
         fragment_outputs: fragment_outputs.into_iter().collect(),
+        varyings_in_locations,
+        varyings_out_locations,
+        uniform_blocks: scan_uniform_blocks(&code),
         uses_gl_frag_data,
         uses_gl_frag_color,
     })
 }
 
+impl GlslInterface {
+    /// Every name a host must pass to `glGetUniformLocation`.
+    ///
+    /// Loose uniforms keep their own name; block members are qualified
+    /// `<Instance>.<member>`, which is the only form that resolves once an
+    /// HLSL `cbuffer` has become a UBO.
+    pub fn uniform_location_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.uniforms.clone();
+        for block in &self.uniform_blocks {
+            for member in &block.members {
+                names.push(format!("{}.{}", block.instance, member));
+            }
+        }
+        names.sort();
+        names
+    }
+}
+
+/// Extracts `uniform <Block> { ... } <Instance>;` declarations.
+///
+/// `split_statements` drops everything inside braces, so a uniform block is
+/// invisible to `parse_declaration`: without this scan a cbuffer-derived shader
+/// appears to declare no uniforms at all, and every uniform check on it would be
+/// vacuous rather than wrong.
+fn scan_uniform_blocks(code: &str) -> Vec<UniformBlock> {
+    let characters: Vec<char> = code.chars().collect();
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        if !starts_with_word(&characters, index, "uniform") {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + "uniform".len();
+        skip_whitespace(&characters, &mut cursor);
+        let name_start = cursor;
+        while cursor < characters.len() && is_identifier_char(characters[cursor]) {
+            cursor += 1;
+        }
+        let block_name: String = characters[name_start..cursor].iter().collect();
+        skip_whitespace(&characters, &mut cursor);
+        if block_name.is_empty() || characters.get(cursor) != Some(&'{') {
+            index += 1;
+            continue;
+        }
+        let body_start = cursor + 1;
+        let mut depth = 0usize;
+        let mut close = None;
+        while cursor < characters.len() {
+            match characters[cursor] {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(cursor);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        let Some(close) = close else { break };
+        let body: String = characters[body_start..close].iter().collect();
+        let mut after = close + 1;
+        skip_whitespace(&characters, &mut after);
+        let instance_start = after;
+        while after < characters.len() && is_identifier_char(characters[after]) {
+            after += 1;
+        }
+        let instance: String = characters[instance_start..after].iter().collect();
+        blocks.push(UniformBlock {
+            block_name,
+            instance,
+            members: block_members(&body),
+        });
+        index = after;
+    }
+    blocks
+}
+
+/// Member names of a uniform block body, in declaration order.
+fn block_members(body: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    for statement in body.split(';') {
+        let mut text = statement.trim();
+        while text.starts_with("layout") {
+            match text.find(')') {
+                Some(close) => text = text[close + 1..].trim(),
+                None => break,
+            }
+        }
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(open) = text.find('[') {
+            text = text[..open].trim_end();
+        }
+        if let Some(name) = last_identifier(text) {
+            members.push(name);
+        }
+    }
+    members
+}
+
+fn last_identifier(text: &str) -> Option<String> {
+    let characters: Vec<char> = text.chars().collect();
+    let mut end = characters.len();
+    while end > 0 && !is_identifier_char(characters[end - 1]) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_identifier_char(characters[start - 1]) {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    Some(characters[start..end].iter().collect())
+}
+
+fn is_identifier_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
+}
+
+fn skip_whitespace(characters: &[char], cursor: &mut usize) {
+    while matches!(characters.get(*cursor), Some(character) if character.is_whitespace()) {
+        *cursor += 1;
+    }
+}
+
+fn starts_with_word(characters: &[char], index: usize, word: &str) -> bool {
+    if index > 0 {
+        let previous = characters[index - 1];
+        if is_identifier_char(previous) {
+            return false;
+        }
+    }
+    let mut cursor = index;
+    for expected in word.chars() {
+        match characters.get(cursor) {
+            Some(actual) if *actual == expected => cursor += 1,
+            _ => return false,
+        }
+    }
+    !matches!(characters.get(cursor), Some(character) if is_identifier_char(*character))
+}
 /// Validates every stage of one program and cross-checks declared uniforms
 /// against the names the host code uploads.
+///
+/// It audits [`GlslInterface::uniforms`] only: uniform *blocks* are invisible to
+/// this helper, so on an HLSL-derived program every block member would be
+/// reported as `set_not_declared`. That is why the derived ground-shadow pair is
+/// validated per stage with [`validate_glsl`] and audited through
+/// [`GlslInterface::uniform_location_names`] instead of being handed to this
+/// function — see the parity test in this module. A future port that routes a
+/// cbuffer-bearing shader through here will get a false failure, not a real one.
 pub fn validate_program(
     sources: &[(&str, ShaderStage)],
     set_uniforms: &[&str],
@@ -2682,5 +3124,398 @@ void main() { color = vec4(v_typo, 1.0); }\n";
             })
         ));
     }
+
+    // -- wave 19: HLSL-derived ground-shadow path ---------------------------
+
+    /// Serialises the tests that read or write the process-wide switch:
+    /// `GROUND_SHADOW_SOURCE` is global and the harness runs tests on parallel
+    /// threads, so a bare `assert_eq!(ground_shadow_source(), …)` could observe
+    /// another test mid-flip.
+    fn switch_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    #[test]
+    fn ground_shadow_selection_is_gated_on_the_reported_driver_version() {
+        // Real `GL_VERSION` strings, not invented ones.
+        assert_eq!(
+            ground_shadow_gate("4.6.0 NVIDIA 566.36"),
+            ShaderSourceKind::HlslDerived
+        );
+        assert_eq!(
+            ground_shadow_gate("4.5.13447 Compatibility Profile Context"),
+            ShaderSourceKind::HlslDerived
+        );
+        assert_eq!(
+            ground_shadow_gate("3.3.0 - Build 10.18.10.5161"),
+            ShaderSourceKind::RustConstant
+        );
+        assert_eq!(
+            ground_shadow_gate("4.4.0 ATI"),
+            ShaderSourceKind::RustConstant
+        );
+        // A string that is not a version must fall back, never panic.
+        assert_eq!(ground_shadow_gate(""), ShaderSourceKind::RustConstant);
+        assert_eq!(
+            ground_shadow_gate("not a version"),
+            ShaderSourceKind::RustConstant
+        );
+        assert_eq!(
+            ground_shadow_gate("OpenGL ES 3.2 NVIDIA 566.36"),
+            ShaderSourceKind::RustConstant
+        );
+
+        assert_eq!(
+            parse_gl_version("4.5.13447 Compatibility Profile Context"),
+            Some((4, 5))
+        );
+        assert_eq!(parse_gl_version("3.3.0 - Build 10.18.10.5161"), Some((3, 3)));
+        assert_eq!(parse_gl_version("not a version"), None);
+        assert_eq!(parse_gl_version("4"), None);
+    }
+
+    #[test]
+    fn shipped_selection_stays_on_the_rust_constant_until_the_arm_is_enabled() {
+        let _switch = switch_lock();
+        // Enabling the derived arm is a deliberate act: it needs a uniform-block
+        // upload path (there is none) and a frame rendered through it under the
+        // GPU-oracle rule. If this assertion fails, someone flipped
+        // `HLSL_GROUND_SHADOW_ARM_ENABLED` — go and satisfy those two first.
+        // `black_box` because the flag is a compile-time constant: without it the
+        // assertion folds to `assert!(true)` and clippy rightly complains.
+        let arm_enabled = std::hint::black_box(HLSL_GROUND_SHADOW_ARM_ENABLED);
+        assert!(
+            !arm_enabled,
+            "the HLSL ground-shadow arm was enabled: it needs a UBO upload path and a \
+             GPU-compared frame before any driver may select it"
+        );
+        for version in [
+            "4.6.0 NVIDIA 566.36",
+            "4.5.13447 Compatibility Profile Context",
+            "4.3.0 - Build 10.18.10.5161",
+            "3.3.0 - Build 10.18.10.5161",
+            "",
+            "not a version",
+        ] {
+            assert_eq!(
+                select_ground_shadow_program(version),
+                ShaderSourceKind::RustConstant,
+                "{version:?} must not select an arm nothing can upload to"
+            );
+            assert_eq!(
+                select_and_set_ground_shadow_source(version),
+                ShaderSourceKind::RustConstant,
+                "{version:?} must record the Rust constant"
+            );
+            assert_eq!(ground_shadow_source(), ShaderSourceKind::RustConstant);
+            assert_eq!(
+                ground_shadow_sources(),
+                (GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER),
+                "{version:?} must keep the Rust GLSL pair"
+            );
+        }
+        // The gate predicate is still right; only the shipping decision is off.
+        assert_eq!(
+            ground_shadow_gate("4.6.0 NVIDIA 566.36"),
+            ShaderSourceKind::HlslDerived
+        );
+    }
+
+    #[test]
+    fn ground_shadow_uniform_set_matches_the_struct_table() {
+        // `GROUND_SHADOW_SET_UNIFORMS` is a hand-written copy of the Rust pair's
+        // names that the program audit uses. Two hand-written copies drift, so
+        // this pins them to each other.
+        let mut from_table = vec![
+            GROUND_SHADOW_UNIFORMS_RUST.model,
+            GROUND_SHADOW_UNIFORMS_RUST.view,
+            GROUND_SHADOW_UNIFORMS_RUST.proj,
+            GROUND_SHADOW_UNIFORMS_RUST.intensity,
+            GROUND_SHADOW_UNIFORMS_RUST.kind,
+        ];
+        let mut from_list = GROUND_SHADOW_SET_UNIFORMS.to_vec();
+        from_table.sort_unstable();
+        from_list.sort_unstable();
+        assert_eq!(
+            from_table, from_list,
+            "GROUND_SHADOW_SET_UNIFORMS must list exactly the Rust arm's five names"
+        );
+    }
+
+    #[test]
+    fn ground_shadow_defaults_to_the_rust_constant_and_switches_back() {
+        let _switch = switch_lock();
+        // Default on a process that never read `GL_VERSION`.
+        assert_eq!(ground_shadow_source(), ShaderSourceKind::RustConstant);
+        assert_eq!(
+            ground_shadow_sources(),
+            (GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER)
+        );
+        assert_eq!(ground_shadow_uniforms().proj, "u_proj");
+        assert_eq!(ground_shadow_uniforms().kind, "u_shadow_type");
+
+        set_ground_shadow_source(ShaderSourceKind::HlslDerived);
+        assert_eq!(
+            ground_shadow_sources(),
+            (
+                ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+                ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL
+            )
+        );
+        assert_eq!(
+            ground_shadow_uniforms().model,
+            "GroundShadowFrame.u_model"
+        );
+
+        // The pass itself reads the switch, so the wiring is not decorative.
+        let program = ShaderProgram::ground_shadow();
+        let vertex = program.vertex_shader.as_ref().expect("a vertex stage");
+        assert_eq!(vertex.source, ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL);
+
+        set_ground_shadow_source(ShaderSourceKind::RustConstant);
+        assert_eq!(ground_shadow_source(), ShaderSourceKind::RustConstant);
+        assert_eq!(
+            ground_shadow_sources(),
+            (GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER)
+        );
+    }
+
+    #[test]
+    fn hlsl_derived_ground_shadow_declares_the_same_interface() {
+        let rust_vertex = validate_glsl(GROUND_SHADOW_VERTEX_SHADER, ShaderStage::Vertex)
+            .expect("the Rust vertex source validates");
+        let rust_fragment = validate_glsl(GROUND_SHADOW_FRAGMENT_SHADER, ShaderStage::Fragment)
+            .expect("the Rust fragment source validates");
+        let hlsl_vertex = validate_glsl(
+            ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+            ShaderStage::Vertex,
+        )
+        .expect("the HLSL-derived vertex golden validates as GLSL");
+        let hlsl_fragment = validate_glsl(
+            ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL,
+            ShaderStage::Fragment,
+        )
+        .expect("the HLSL-derived fragment golden validates as GLSL");
+
+        // Attributes: the names differ on purpose (spirv-cross derives them from
+        // semantics), the locations may not.
+        let rust_locations: Vec<Option<u32>> = rust_vertex
+            .vertex_attributes
+            .iter()
+            .map(|attribute| attribute.location)
+            .collect();
+        let hlsl_locations: Vec<Option<u32>> = hlsl_vertex
+            .vertex_attributes
+            .iter()
+            .map(|attribute| attribute.location)
+            .collect();
+        assert_eq!(rust_locations, vec![Some(0), Some(3)]);
+        assert_eq!(
+            hlsl_locations, rust_locations,
+            "position must stay at 0 and uv at 3, or the ground-shadow pass samples \
+             the wrong attribute"
+        );
+        assert_eq!(
+            hlsl_vertex
+                .vertex_attributes
+                .iter()
+                .map(|attribute| attribute.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["in_var_POSITION", "in_var_TEXCOORD0"],
+            "the derived attribute names are spirv-cross artefacts, not an API"
+        );
+
+        // Varyings: the Rust path links by name (GLSL 130), the derived path by
+        // location (GLSL 450). Both are checked in the form their version uses.
+        assert_eq!(
+            rust_vertex.varyings_out, rust_fragment.varyings_in,
+            "the GLSL 130 pair links by name"
+        );
+        assert_eq!(rust_vertex.varyings_out, vec!["v_local_uv".to_string()]);
+        assert_ne!(
+            hlsl_vertex.varyings_out, hlsl_fragment.varyings_in,
+            "the derived pair deliberately renames the varying between stages"
+        );
+        let out_locations: Vec<Option<u32>> = hlsl_vertex
+            .varyings_out_locations
+            .iter()
+            .map(|(_, location)| *location)
+            .collect();
+        let in_locations: Vec<Option<u32>> = hlsl_fragment
+            .varyings_in_locations
+            .iter()
+            .map(|(_, location)| *location)
+            .collect();
+        assert_eq!(out_locations, vec![Some(0)]);
+        assert_eq!(
+            out_locations, in_locations,
+            "the derived stages must agree on the varying location, since their names differ"
+        );
+
+        // One fragment output on both paths.
+        assert_eq!(rust_fragment.fragment_outputs.len(), 1);
+        assert_eq!(hlsl_fragment.fragment_outputs.len(), 1);
+
+        // Uniforms: the derived source is a `#version 450` shader with cbuffers,
+        // so its declared set is the block-qualified one, and a name-only lookup
+        // of the Rust names finds nothing — the trap this switch could fall into.
+        assert_eq!(
+            hlsl_vertex.uniform_blocks.len(),
+            1,
+            "the vertex golden has exactly one cbuffer (GroundShadowFrame)"
+        );
+        assert_eq!(
+            hlsl_vertex.uniform_blocks[0].instance, "GroundShadowFrame",
+            "a renamed cbuffer breaks the qualified upload names"
+        );
+        assert_eq!(
+            hlsl_fragment.uniform_blocks.len(),
+            1,
+            "the fragment golden has exactly one cbuffer (GroundShadowParams)"
+        );
+        assert_eq!(hlsl_fragment.uniform_blocks[0].instance, "GroundShadowParams");
+        let declared: Vec<String> = hlsl_vertex
+            .uniform_location_names()
+            .into_iter()
+            .chain(hlsl_fragment.uniform_location_names())
+            .collect();
+        for name in [
+            GROUND_SHADOW_UNIFORMS_HLSL.model,
+            GROUND_SHADOW_UNIFORMS_HLSL.view,
+            GROUND_SHADOW_UNIFORMS_HLSL.proj,
+            GROUND_SHADOW_UNIFORMS_HLSL.intensity,
+            GROUND_SHADOW_UNIFORMS_HLSL.kind,
+        ] {
+            assert!(
+                declared.iter().any(|candidate| candidate == name),
+                "{name} must be declared as a block-qualified name, got {declared:?}"
+            );
+        }
+        assert!(
+            declared.iter().all(|name| !GROUND_SHADOW_SET_UNIFORMS.contains(&name.as_str())),
+            "no bare Rust uniform name may survive in the derived source"
+        );
+        let naive = audit_uniforms(
+            hlsl_vertex
+                .uniform_location_names()
+                .into_iter()
+                .chain(hlsl_fragment.uniform_location_names()),
+            GROUND_SHADOW_SET_UNIFORMS,
+        );
+        assert_eq!(
+            naive.set_not_declared.len(),
+            GROUND_SHADOW_SET_UNIFORMS.len(),
+            "a name-only audit of the derived source must report every Rust uniform as \
+             missing: that is why the upload path uses the qualified names"
+        );
+
+        // The Rust path stays clean under the same audit.
+        let rust_declared = rust_vertex
+            .uniforms
+            .iter()
+            .cloned()
+            .chain(rust_fragment.uniforms.iter().cloned());
+        let rust_audit = audit_uniforms(rust_declared, GROUND_SHADOW_SET_UNIFORMS);
+        assert!(
+            rust_audit.is_clean(),
+            "the Rust ground-shadow pair must stay clean: {rust_audit:?}"
+        );
+    }
+
+    #[test]
+    fn ground_shadow_source_table_agrees_with_the_accessors() {
+        let _switch = switch_lock();
+        assert_eq!(GROUND_SHADOW_SOURCES.len(), 2);
+
+        // Row 0: the Rust arm. The names are written out as literals so that a
+        // sign flip or a typo in the table fails here, and the GLSL is the
+        // constant the prologue compiles.
+        let (kind, vertex, fragment, uniforms) = GROUND_SHADOW_SOURCES[0];
+        assert_eq!(kind, ShaderSourceKind::RustConstant);
+        assert_eq!(vertex, GROUND_SHADOW_VERTEX_SHADER);
+        assert_eq!(fragment, GROUND_SHADOW_FRAGMENT_SHADER);
+        assert!(vertex.starts_with("#version 130"), "the Rust pair is GLSL 130");
+        assert_eq!(
+            *uniforms,
+            GroundShadowUniforms {
+                model: "u_model",
+                view: "u_view",
+                proj: "u_proj",
+                intensity: "u_shadow_intensity",
+                kind: "u_shadow_type",
+            },
+            "the Rust arm's five names"
+        );
+
+        // Row 1: the derived arm. Its names are block-qualified, which is the
+        // whole point of keeping two sets.
+        let (kind, vertex, fragment, uniforms) = GROUND_SHADOW_SOURCES[1];
+        assert_eq!(kind, ShaderSourceKind::HlslDerived);
+        assert_eq!(vertex, ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL);
+        assert_eq!(fragment, ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL);
+        assert!(vertex.starts_with("#version 450"), "the derived pair is GLSL 450");
+        assert_eq!(
+            *uniforms,
+            GroundShadowUniforms {
+                model: "GroundShadowFrame.u_model",
+                view: "GroundShadowFrame.u_view",
+                proj: "GroundShadowFrame.u_proj",
+                intensity: "GroundShadowParams.u_shadow_intensity",
+                kind: "GroundShadowParams.u_shadow_type",
+            },
+            "the derived arm's five names, each qualified by its cbuffer"
+        );
+
+        // `ground_shadow_row` maps a kind to its row. Comparing by value (a
+        // `const` is inlined per use site, so pointer identity proves nothing)
+        // catches swapped arms and reordered rows.
+        for row in GROUND_SHADOW_SOURCES.iter() {
+            let selected = ground_shadow_row(row.0);
+            assert_eq!(selected.1, row.1, "{:?} row selected the wrong GLSL pair", row.0);
+            assert_eq!(selected.2, row.2, "{:?} row selected the wrong fragment", row.0);
+            assert_eq!(
+                *selected.3, *row.3,
+                "{:?} row selected the wrong uniform names",
+                row.0
+            );
+        }
+
+        // After the gate runs, the source pair and the name set describe the
+        // arm it recorded, for any driver string.
+        for version in [
+            "4.6.0 NVIDIA 566.36",
+            "3.3.0 - Build 10.18.10.5161",
+            "",
+            "not a version",
+        ] {
+            let kind = select_and_set_ground_shadow_source(version);
+            assert_eq!(kind, ground_shadow_source(), "{version:?} switch");
+            assert_eq!(
+                ground_shadow_sources(),
+                (GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER),
+                "{version:?} pair"
+            );
+            assert_eq!(ground_shadow_uniforms().model, "u_model", "{version:?} names");
+        }
+        set_ground_shadow_source(ShaderSourceKind::RustConstant);
+    }
+    #[test]
+    fn hlsl_derived_sources_are_the_embedded_goldens() {
+        assert_eq!(
+            ground_shadow_sources_for(ShaderSourceKind::HlslDerived).0,
+            ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL
+        );
+        assert_eq!(
+            ground_shadow_sources_for(ShaderSourceKind::HlslDerived).1,
+            ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL
+        );
+        assert!(ground_shadow_sources_for(ShaderSourceKind::HlslDerived)
+            .0
+            .starts_with("#version 450"));
+        assert!(ground_shadow_sources_for(ShaderSourceKind::RustConstant)
+            .0
+            .starts_with("#version 130"));
+    }
 }
+
 

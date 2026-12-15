@@ -64,14 +64,16 @@ independent, a pass that is skipped (empty water, no emissive geometry, no
 particles) cannot leave state behind for the next one. No pin covers this — a
 new pass that forgets its tail would only show up as a visual regression.
 
-**[gap — low]** In the deferred path `draw_ground_shadows` binds the shadow
-program and `draw_overlays` may draw nothing at all (empty water, no emissive, no
-particles), leaving the shadow program bound when `GlProgram::unbind()` runs.
-Since R18 the shadow pass may also skip binding entirely (no grounded actors).
-It is harmless either way because nothing draws between those calls, but the
-invariant "pbr is bound when the overlay block starts" is still not enforced;
-`upload_scene_uniforms` is called *before* the shadow pass that rebinds the
-program, which is why it works at all.
+**[closed, R19]** In the deferred path `draw_ground_shadows` used to leave the
+shadow program bound, and `draw_overlays` may draw nothing at all (empty water, no
+emissive, no particles), so the shadow program was still bound when
+`GlProgram::unbind()` ran. The pass now binds `pbr` itself before it returns, so
+the invariant "pbr is bound when the overlay block starts" is enforced by the pass
+instead of by call ordering. The empty-buffer early-return is safe for the same
+reason: both call sites bind `pbr` before the shadow pass, so returning early
+leaves exactly the state the full pass would have left. `upload_scene_uniforms`
+still runs *before* the shadow pass, which is why the shadow program's own uniform
+uploads cannot disturb the scene uniforms.
 
 ## 2. `OVERLAY_ORDER`
 
@@ -139,13 +141,16 @@ How it works now:
   positions/yaws and degenerate footprints are dropped instead of being baked in
   as NaN or a flipped-winding quad.
 - The transforms are baked into the vertex buffer, not pushed as instanced
-  attributes, so the whole crowd is **one draw call**; this GL path has no
-  instanced attribute divisor, which is why the "one call" and the "per-instance
-  transform" are the same mechanism here rather than two.
+  attributes, so the whole crowd is **one draw call per caster kind present**
+  (one, or two when both kinds are on screen); this GL path has no instanced
+  attribute divisor, which is why the "one call" and the "per-instance transform"
+  are the same mechanism here rather than two.
 - An empty buffer skips the draw entirely (`draw_ground_shadows` early-returns),
   so a frame with nobody on the ground submits no shadow draw at all.
-- `u_shadow_type` is now `1` (character: dual foot ellipses + torso core AO).
-  `0` is the shader's vehicle mode, which nothing submits — see the gap below.
+- Two shader modes are now submitted: `u_shadow_type = 1` for characters (dual
+  foot ellipses + torso core AO) and `0` for vehicles (chassis box + four tire
+  patches). The mode is carried per draw, not per vertex — see the vehicle
+  paragraph below for why that is the only option on this path.
 
 **[pin]** `ground_shadow_submission_is_one_blob_per_grounded_actor`,
 `ground_shadow_blob_follows_its_actor_yaw`, and
@@ -163,12 +168,94 @@ different pin fail.
 deferred opaque pass: both are correct for a blended decal that must not
 depth-write, since it is depth-tested against already-written geometry.
 
-**[gap — low, new]** Vehicles cast nothing. The shadow shader's `u_shadow_type = 0`
-mode (chassis box + four tire patches) is currently unused, and cars, pursuits
-and the train have no contact shadow at all. Wiring them up is a second caster
-kind (footprint scale plus the other shader mode, i.e. a second draw call or a
-type in the vertex stream) and was deliberately left out of the smallest honest
-fix.
+**Vehicles, closed (R19).** The shader's `u_shadow_type = 0` mode now has a
+submitter: `App::collect_shadow_casters` pushes a second kind of caster for
+`self.mission.car`, `police_cars` and every `pursuits[].car`, i.e. the same actor
+lists the geometry builder already walks, so a vehicle shadow cannot outlive its
+body — the caster vector is rebuilt from live cars every frame and nothing holds a
+car index across frames.
+
+Two decisions are recorded in the code rather than here:
+
+- **Why two draw calls and not a per-vertex kind.** `ShadowKind` → `ShadowRange`
+  (`render.rs`): the vertex format is `ow_render::mesh::Vertex`, which is the
+  engine's shared contract with the deferred path, and the shader text itself
+  lives in `crates/render/src/shader.rs`. Reading a kind out of the vertex stream
+  would mean widening `Vertex` and editing the shared shader constant; the mode
+  can only be per-draw state, so the pass draws one index range per kind present
+  from a single vertex+index buffer. The ranges tile the index buffer exactly, and
+  a pin asserts that tiling.
+- **Why vehicles get their own grounding threshold.**
+  `VEHICLE_GROUNDED_MAX_VERTICAL_SPEED = 1.5` m/s against the walker's `0.5`: a
+  walker's vertical speed is a step bob or a kerb, so 0.5 is already generous; a
+  car's suspension breathes and its body sways by more than that while all four
+  tires are on the road, while a genuine ramp or bridge launch is several m/s.
+  Copying the ped constant would have made every accelerating car drop its shadow.
+  The blob is also placed at `Car::ground_y` — the road height `Car::build`
+  anchors to — not at the chassis centre height, which is why a car on a crest
+  keeps its blob on the road.
+
+The train is deliberately excluded: a 40 m rail vehicle is modelled as one body
+with per-bogie patches, and one quad stretched over its length would be a lie
+about where the weight is. Destroyed and wrecked cars still cast — they are still
+drawn and still on the ground.
+
+**[pin]** `vehicle_shadow_casters_draw_in_vehicle_mode`,
+`mixed_crowd_submits_one_range_per_kind`,
+`airborne_vehicle_casts_nothing_and_grounds_on_its_own_threshold`, plus the three
+character pins above. Together: N vehicles produce N quads in vehicle mode with
+the vehicle footprint (asserted against the literal `1.35 × 2.65`, not the named
+constant, so a footprint that shrinks to a walker's fails); a mixed crowd produces
+exactly one range per kind with the right count each and ranges that tile the
+buffer; the mode and index window that each draw call binds are asserted through
+`shadow_draw_params`, not merely the range they came from; an airborne vehicle
+produces none, and the two grounding thresholds are shown to disagree at 1.2 m/s.
+Mutation-tested: grouping every caster under one kind, binding character mode for
+every range, copying the ped threshold onto vehicles, and shrinking the vehicle
+footprint each make a different pin fail.
+
+**The upload names follow the selected shader source (R19, closed).** The pass now
+has two possible source pairs — the `#version 130` Rust constants and the
+HLSL-derived `#version 450` goldens — and the second one addresses every
+ground-shadow uniform through a UBO block instance (`GroundShadowFrame.u_model`,
+`GroundShadowParams.u_shadow_type`). Uploading the bare names against that source
+returns location `-1` from `glGetUniformLocation`, `set_uniform_*` writes nothing,
+and the pass draws with mode `0` (walker blobs under the chassis) and intensity
+`0` (invisible) **without a single GL error** — the silent-wrong-image class.
+`draw_ground_shadows` therefore takes all five names from
+`shader::ground_shadow_uniforms_for(kind)` indexed by `self.shadow_source`, the
+same value that selected the program text at construction (§ `Renderer::new`), and
+the intensity is a named constant rather than an inline literal. Adding a uniform
+or renaming a `cbuffer` now changes one table beside the shader text, not two
+places that can drift apart.
+
+**[pin]** `shadow_upload_names_match_the_declared_glsl_for_each_source` parses each
+source pair with `shader::validate_glsl` and compares the *declared* name set
+against the uploader's table in both directions, with a distinct message each way:
+an uploaded name the GLSL does not declare (`-1`, silent no-op) and a declared name
+the uploader never sets (left at its GL default). `shadow_uploads_follow_the_selected_source_kind`
+covers both halves separately, because the shipped selector and the version gate
+are now different questions: it drives the pure `ground_shadow_gate` for the
+Rust↔derived table mapping, and asserts that the *shipped* selector answers
+`RustConstant` for `"4.6.0"`, `"4.5.0"`, `"4.5"`, `"3.3.0 (Core Profile)"` and
+`""` — the derived arm is implemented and deliberately not enabled
+(`HLSL_GROUND_SHADOW_ARM_ENABLED = false`), so the shipped names stay bare on
+every driver. That is also the pin that makes a stale `HlslDerived` capture
+impossible, and it asserts behaviour rather than restating the constant.
+`ground_shadow_uploads_record_the_names_and_values_the_draw_emits` replaces the
+old constant-only intensity pin, which could not see the upload: `draw_ground_shadows`
+now builds a pure plan of `(name, value)` entries (`[Mat4(proj), Mat4(view),
+Float(intensity)]`, then `Mat4(model, IDENTITY)`) and applies it through one
+`ShadowUpload::apply` site, so the values are inspectable headlessly. It uses
+deliberately non-default matrices (`proj.m[0] = 7.5`, `view.m[5] = -3.25`) so a
+swapped or dropped value cannot pass. Mutation-tested: making the lookup ignore
+its kind fails the declaration pin; changing the intensity **argument** in the
+plan to `0.70` fails with `left: Float("u_shadow_intensity", 0.7)` /
+`right: Float("u_shadow_intensity", 0.78)`. Stated boundary: the pins prove the
+name and value a frame *would* upload; the GL call itself is not observed, so a
+direct `set_uniform_*` re-introduced inside `draw_ground_shadows` — bypassing the
+plan — would be invisible to them. What the refactor buys is that there is no
+literal left in the draw to edit.
 
 ## 5. Shadow cascades
 
@@ -195,12 +282,22 @@ the value actually changes.
 **[pin]** `taa_toggle_is_only_available_on_the_deferred_path` (`render.rs:3019`).
 
 **[read]** `use_gpu_deferred` is only ever set true when a GPU pipeline exists
-(`app.rs:291`: `opts.gpu_deferred && renderer.gpu_deferred.is_some()`), and the
-`Some` comes from `render.rs:969`. The invariant "`use_gpu_deferred` implies
-`gpu_deferred.is_some()`" is enforced at the call site, not by the type: if it
-were ever violated, `render` would clear and draw the sky for the deferred path
-and then fall through and clear again for the forward path. Harmless (double
-clear) but worth knowing before adding a second assignment site.
+(`app.rs:307`, through `settle_gpu_deferred(...)`), and the `Some` comes from
+`render.rs:969`. The invariant "`use_gpu_deferred` implies `gpu_deferred.is_some()`"
+is enforced at the call site, not by the type: if it were ever violated, `render`
+would clear and draw the sky for the deferred path and then fall through and
+clear again for the forward path. Harmless (double clear, second sky draw) but
+worth knowing before adding a second assignment site.
+
+**[pin]** `gpu_deferred_never_outruns_the_pipeline` (`app.rs:2668`) pins the
+decision itself as a truth table, so an edit that drops the capability operand
+fails a test; a `debug_assert!` at the assignment site catches a violation in a
+debug run. Not made structural: the field is a `pub bool` on the renderer
+(`render.rs:746`), owned by another lane this wave, so making the flag
+unrepresentable without the pipeline is a change to that type, not to this
+decision. The residual is stated honestly rather than papered over: a *second*
+assignment site added later would bypass both the pin and the assert, which is
+why the assignment stays a single line calling one named function.
 
 ## 7. Resize is transactional
 
@@ -238,11 +335,42 @@ buffer unguarded; the guard mirrors `ow_render::particles`' private
 deliberately does not re-normalise a usable basis, so a sane camera's quad output
 is bit-identical to before the guard.
 
-**[gap — low]** `push_quad`/`push_decal_quad`/`push_flash_quad` compute life
-alpha as `(life / max_life).clamp(0.0, 1.0)`. That is only safe because
-`max_life` is always a positive literal and the particle pool already rejects
-non-finite state via `particle_is_finite`; the clamp itself would propagate NaN.
-Read-verified, not pinned.
+**Closed (was `[gap — low]`) — the life-alpha denominator is sanitised before the
+division.** `push_decal_quad` (`fx.rs:871`), `push_flash_quad` (`fx.rs:882`) and
+`push_quad` (`fx.rs:897`) now call one helper, `fx::life_alpha(life, max_life)`
+(`fx.rs:855`), which tests `max_life` *before* dividing. `(life / max_life).clamp(0.0, 1.0)`
+propagated NaN in two ways, and the clamp could not have helped in either: a NaN
+`max_life` gives `NaN` (`f32::clamp` does not sanitise NaN), and `inf / inf` is
+also `NaN`. It was worse than "would propagate NaN if a future emitter stored a
+bad lifetime": the *zero* lifetime case was already wrong-but-finite, returning
+`1.0` — i.e. a dead effect drawn at full alpha forever instead of fading out.
+Agreed behaviour, now pinned: a zero, negative or NaN `max_life` is a fully faded
+quad (alpha `0.0`), and an infinite one is never expired (alpha `1.0`); before the
+guard, `+inf` faded it to `0.0` and `0.0` drew it at `1.0` — both silently wrong.
+
+**[pin]** one per geometry path: `decal_alpha_survives_a_hostile_lifetime`,
+`flash_alpha_survives_a_hostile_lifetime`,
+`particle_alpha_survives_a_hostile_lifetime` (`fx.rs`). Each covers `0.0`, `-1.0`,
+`NaN` and `+inf`, asserts the four quad positions are finite and the alpha is in
+`0..=1`, and asserts a *specific* value for the zero case rather than finiteness
+alone (`left: 1.0 / right: 0.0` is the pre-guard failure — a finite wrong answer).
+
+**The root fix is one layer down, in `crates/render/src/particles.rs:153`
+`Particle::t()`**, which is the contract these prologue helpers mirror (the same
+relationship `quad_basis` has with `particles::billboard_basis`, §8 above). It had
+the identical hole — `if self.lifetime <= 0.0` is false for NaN, so
+`(age / NaN).clamp(0.0, 1.0)` returned NaN straight into `size` and `color` —
+and is now guarded by an explicit `is_nan` branch, pinned by
+`the_life_alpha_stays_finite_for_a_hostile_lifetime`. Non-NaN behaviour there is
+unchanged: a zero or negative lifetime still reads as fully expired (`1.0`, the
+`age`-style forward fraction in that module), and an infinite one still reads as
+fresh (`0.0`).
+
+*Path correction:* this review's first version located the `push_*_quad` helpers
+in `crates/render/src/particles.rs`. They are `prologue/src/fx.rs` functions over
+`fx`'s own `Decal`/`Flash`/`Particle` types; `crates/render/**` is outside this
+review's remit, as its own scope note says. The gap text is corrected here so the
+review of record does not carry a wrong path.
 
 ## 9. Gameplay state that reaches GL
 
@@ -318,30 +446,44 @@ same lane as this review.
 
 ## Gaps, in priority order
 
-1. **Vehicles cast no contact shadow** (§4, new). The character path is closed,
-   but cars, pursuits and the train are still unshadowed and the shader's
-   `u_shadow_type = 0` vehicle mode has no submitter. Needs a second caster kind
-   (footprint + shader mode), which is why it was not folded into the smallest
-   honest fix.
-2. **Overlay passes and their GL-state tails are read-verified only** (§1). A new
+1. **Overlay passes and their GL-state tails are read-verified only** (§1). A new
    pass that forgets to restore depth-mask/blend/cull would regress silently.
    A headless pin is possible for the pure part (an ordering/state table), not
    for the GL calls themselves.
-3. **`push_*_quad` life-alpha assumes a positive `max_life`** (§8). True today;
-   the clamp would propagate NaN if a future emitter ever stores a bad lifetime.
-4. **Deferred fall-through if `use_gpu_deferred` ever outruns the pipeline** (§6).
-   Double clear, harmless, unenforced by the type.
-5. **The shadow program can stay bound when every overlay pass is empty** (§1):
-   `draw_ground_shadows` may now skip binding entirely, and when it does bind and
-   the overlays draw nothing, `GlProgram::unbind()` is what ends the frame. No
-   draw happens in between, so it is harmless; it is written down because the
-   invariant "pbr is bound when the overlay block starts" is still only true by
-   ordering.
+2. ~~**Vehicles cast no contact shadow** (§4)~~ — **closed** (R19): vehicles are a
+   second caster kind taken from the same actor lists, submitting the shader's
+   `u_shadow_type = 0` mode as one index range per kind, with its own grounding
+   threshold. Four new pins, mutation-proved.
+3. ~~**`push_*_quad` life-alpha assumes a positive `max_life`** (§8)~~ —
+   **closed**: one `fx::life_alpha` helper sanitises the denominator at all three
+   call sites, pinned per geometry path, and the same hole in the mirrored
+   `particles::Particle::t()` contract is closed with it. This entry mis-located
+   the helpers in `crates/render/src/particles.rs`; they are `prologue/src/fx.rs`.
+4. ~~**Deferred fall-through if `use_gpu_deferred` ever outruns the pipeline** (§6)~~ —
+   **closed as a pinned invariant**, not made structural: the decision moved into
+   `settle_gpu_deferred` and `gpu_deferred_never_outruns_the_pipeline` pins its
+   truth table, with a `debug_assert!` at the assignment. The type-level fix would
+   need the `pub bool` on the renderer to change, which is that lane's file.
+5. ~~**The shadow program can stay bound when every overlay pass is empty** (§1)~~ —
+   **closed** (R19): `draw_ground_shadows` ends by binding PBR itself, so the
+   invariant "pbr is bound when the overlay block starts" is now enforced by the
+   pass rather than by call ordering. The empty-buffer early-return keeps it too:
+   both call sites bind PBR before the shadow pass, so the early return leaves the
+   state exactly as the pass would have left it. This is a GL-state claim, so it
+   is `[read]`-verified, not pinned — the state change is not observable headlessly.
+   What would make it observable: a GL state tracker (wrapping `glEnable`/
+   `glUseProgram`/`glDepthMask` in a recording shim and asserting the bound program
+   at the first overlay draw), which is today a test of the shim rather than of the
+   renderer, or a GPU capture with `apitrace`/RenderDoc asserting the same thing on
+   a real frame. Either would cost a capture artefact in CI; neither is a headless
+   `#[test]`.
 
 Closed since the first version of this review: per-actor ground shadows (§4, now
-pinned), the unconditional forward-path cascade refit (§5), and the mojibake doc
-comment on the old `ground_shadow_matrix` (the function is now the documented
-free function `render::ground_shadow_matrix`, and the `3×3` text is gone with it).
+pinned), vehicle shadows as a second caster kind (§4, pinned), the shadow program
+leaking into the overlay block (§1 gap 5), the unconditional forward-path cascade
+refit (§5), and the mojibake doc comment on the old `ground_shadow_matrix` (the
+function is now the documented free function `render::ground_shadow_matrix`, and
+the `3×3` text is gone with it).
 
 ## What is *not* in scope of this review
 

@@ -795,6 +795,69 @@ mod tests {
         approx(n.z, expected.z);
     }
 
+    /// V2-24, pinned as measured bias rather than changed: a chunk-local stencil
+    /// is one-sided at a border, and that answer is *documented* on
+    /// [`TerrainChunk::normal_at`], not accidental.
+    ///
+    /// The two chunks below sample the same surface `h = x^2` across the seam at
+    /// world `x = 4`. Chunk-local, the left chunk reports slope **7** (it can only
+    /// difference `h(4) - h(3)`) and the right chunk reports **9**
+    /// (`h(5) - h(4)`), so the surfaces meet at an angle that is not there. The
+    /// streamer's central difference reaches into the registered neighbour and
+    /// reports the true slope **8** — the value the review recorded as missing.
+    ///
+    /// The chunk-local half is not fixed by giving a chunk neighbour links: the
+    /// cross-seam answer already exists as [`TerrainStreamer::normal_at`], which
+    /// is the documented API for border queries, so this test pins both answers
+    /// (7 / 9 one-sided, 8 across the seam) instead of letting either drift.
+    #[test]
+    fn chunk_local_border_normals_are_one_sided_by_design() {
+        let heights_a: Vec<f32> = (0..5)
+            .flat_map(|_z| (0..5).map(|x| (x * x) as f32))
+            .collect();
+        let heights_b: Vec<f32> = (0..5)
+            .flat_map(|_z| (0..5).map(|x| ((4 + x) * (4 + x)) as f32))
+            .collect();
+        let chunk_a = TerrainChunk::new(SectorId::new(0, 0), Vec3::ZERO, 5, 1.0, heights_a);
+        let chunk_b = TerrainChunk::new(
+            SectorId::new(1, 0),
+            Vec3::new(4.0, 0.0, 0.0),
+            5,
+            1.0,
+            heights_b,
+        );
+
+        // Both chunks own world x = 4; each answers with its own one-sided slope.
+        // The slope is recovered from the normal as `-n.x / n.y` and compared
+        // as a slope, not as a component: the normals are within 0.4% of each
+        // other while the slopes differ by 29%, which is exactly why this bias is
+        // easy to miss in a normal-space test.
+        let at = Vec3::new(4.0, 0.0, 2.0);
+        let slope_of = |n: Vec3| -n.x / n.y;
+        let left = chunk_a.normal_at(at).unwrap();
+        approx(slope_of(left), 7.0);
+        let right = chunk_b.normal_at(at).unwrap();
+        approx(slope_of(right), 9.0);
+        assert!(
+            (slope_of(left) - slope_of(right)).abs() > 1.0,
+            "the one-sided seam bias is what this pins: slope {} vs {}",
+            slope_of(left),
+            slope_of(right)
+        );
+
+        // The cross-seam API answers with the central difference, and its answer
+        // is neither of the two one-sided ones.
+        let mut s = streamer();
+        s.register_chunk(chunk_a);
+        s.register_chunk(chunk_b);
+        s.update(at, Vec3::ZERO, 1);
+        let n = s.normal_at(at).unwrap();
+        let expected = Vec3::new(-8.0, 1.0, 0.0).normalize();
+        approx(n.x, expected.x);
+        approx(n.y, expected.y);
+        approx(n.z, expected.z);
+    }
+
     #[test]
     fn border_normal_is_independent_of_neighbour_residency() {
         let heights_a: Vec<f32> = (0..5)

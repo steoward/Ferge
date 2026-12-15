@@ -1,0 +1,191 @@
+//! The checked-in goldens, embedded at compile time.
+//!
+//! Embedding is what makes the HLSL-derived GLSL selectable at runtime on a
+//! machine with no shader toolchain: the bytes travel in the binary, and the
+//! Rust constants stay the default. Paths are relative to this file, so they
+//! point outside the crate into `shaders/` — deliberate, because the goldens
+//! are reviewed next to the HLSL that generates them.
+//!
+//! The files are LF-normalised in the tree (`shaders/README.md`): the tool
+//! writes CRLF on Windows and LF on Unix, and `include_str!` must not make the
+//! embedded bytes depend on the checkout platform.
+
+use crate::translate::Stage;
+
+/// HLSL-derived GLSL for `GROUND_SHADOW_VERTEX_SHADER`.
+pub const GROUND_SHADOW_VERTEX_GLSL: &str =
+    include_str!("../../../shaders/generated/GroundShadowVertex.glsl");
+/// HLSL-derived GLSL for `GROUND_SHADOW_FRAGMENT_SHADER`.
+pub const GROUND_SHADOW_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/GroundShadowFragment.glsl");
+/// HLSL-derived GLSL for the sky-dome vertex stage.
+pub const SKY_DOME_VERTEX_GLSL: &str =
+    include_str!("../../../shaders/generated/SkyDomeVertex.glsl");
+/// HLSL-derived GLSL for the sky-dome fragment stage.
+pub const SKY_DOME_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/SkyDomeFragment.glsl");
+/// HLSL-derived GLSL for the shared fullscreen-quad vertex stage.
+pub const QUAD_VERTEX_GLSL: &str = include_str!("../../../shaders/generated/QuadVertex.glsl");
+/// HLSL-derived GLSL for the bloom downsample stage (a combined sampler).
+pub const DOWNSAMPLE_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/DownsampleFragment.glsl");
+
+/// SHA-256 of [`GROUND_SHADOW_VERTEX_GLSL`].
+pub const GROUND_SHADOW_VERTEX_GLSL_SHA256: &str =
+    "f1b7d6b441ff8a7687ac2d4f492cc21d27fc80c7af599d6a064b6c0ad088a4b5";
+/// SHA-256 of [`GROUND_SHADOW_FRAGMENT_GLSL`].
+pub const GROUND_SHADOW_FRAGMENT_GLSL_SHA256: &str =
+    "a17efad730db0196b24dfeb435fdd2ce59842b4a8d009fd821d8121311525e97";
+/// SHA-256 of [`SKY_DOME_VERTEX_GLSL`].
+pub const SKY_DOME_VERTEX_GLSL_SHA256: &str =
+    "6bd106a8c36e4c3991966be5dbc0b2872dbddc73bc5e698db7e8286e457e34a4";
+/// SHA-256 of [`SKY_DOME_FRAGMENT_GLSL`].
+pub const SKY_DOME_FRAGMENT_GLSL_SHA256: &str =
+    "b5ae9254da83d98c7244886d40dc422e8b36158c4b37f1aaa7723fc977a39673";
+/// SHA-256 of [`QUAD_VERTEX_GLSL`].
+pub const QUAD_VERTEX_GLSL_SHA256: &str =
+    "93071b17cd0eedee83f2d6899e5e962203c00453904357550408455063443ce8";
+/// SHA-256 of [`DOWNSAMPLE_FRAGMENT_GLSL`].
+pub const DOWNSAMPLE_FRAGMENT_GLSL_SHA256: &str =
+    "fe84fc38942318b74b8f0ab8b61123c60e63d463995880e13be7f13a8d25d58e";
+
+/// One embedded golden, with the stage it has to be compiled as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShippedGolden {
+    /// File stem under `shaders/generated/`.
+    pub name: &'static str,
+    /// Stage the golden must be compiled as.
+    pub stage: Stage,
+    /// The GLSL text.
+    pub glsl: &'static str,
+    /// Its SHA-256, hex.
+    pub sha256: &'static str,
+}
+
+/// Every golden checked into `shaders/generated/`, in tree order.
+pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
+    ShippedGolden {
+        name: "DownsampleFragment",
+        stage: Stage::Fragment,
+        glsl: DOWNSAMPLE_FRAGMENT_GLSL,
+        sha256: DOWNSAMPLE_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "GroundShadowFragment",
+        stage: Stage::Fragment,
+        glsl: GROUND_SHADOW_FRAGMENT_GLSL,
+        sha256: GROUND_SHADOW_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "GroundShadowVertex",
+        stage: Stage::Vertex,
+        glsl: GROUND_SHADOW_VERTEX_GLSL,
+        sha256: GROUND_SHADOW_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "QuadVertex",
+        stage: Stage::Vertex,
+        glsl: QUAD_VERTEX_GLSL,
+        sha256: QUAD_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "SkyDomeFragment",
+        stage: Stage::Fragment,
+        glsl: SKY_DOME_FRAGMENT_GLSL,
+        sha256: SKY_DOME_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "SkyDomeVertex",
+        stage: Stage::Vertex,
+        glsl: SKY_DOME_VERTEX_GLSL,
+        sha256: SKY_DOME_VERTEX_GLSL_SHA256,
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256;
+
+    #[test]
+    fn embedded_goldens_match_their_pinned_digests() {
+        for golden in SHIPPED_GOLDENS {
+            assert_eq!(
+                sha256::hex(golden.glsl.as_bytes()),
+                golden.sha256,
+                "{} digest moved",
+                golden.name
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_goldens_start_at_glsl_450() {
+        for golden in SHIPPED_GOLDENS {
+            assert!(
+                golden.glsl.starts_with("#version 450"),
+                "{} must be raw spirv-cross --version 450 output",
+                golden.name
+            );
+            assert!(!golden.glsl.trim().is_empty(), "{} is empty", golden.name);
+        }
+    }
+
+    /// Every `layout(binding = N, ...)` point a GLSL text declares.
+    fn block_bindings(glsl: &str) -> Vec<u32> {
+        let mut bindings = Vec::new();
+        for line in glsl.lines() {
+            let Some(rest) = line.split("binding = ").nth(1) else {
+                continue;
+            };
+            let digits: String = rest
+                .chars()
+                .take_while(|character| character.is_ascii_digit())
+                .collect();
+            if let Ok(binding) = digits.parse::<u32>() {
+                bindings.push(binding);
+            }
+        }
+        bindings
+    }
+
+    #[test]
+    fn ground_shadow_stages_do_not_share_a_uniform_block_binding() {
+        // HLSL registers are per stage; a GL uniform block's binding point is
+        // program-global. Both stages are linked into one program, so the two
+        // `cbuffer`s must not claim the same point: with `register(b0)` in both
+        // they did, and the driver either aliases the two buffers or fails the
+        // link and `Renderer::new` returns "shadow shader: ...".
+        let vertex = block_bindings(GROUND_SHADOW_VERTEX_GLSL);
+        let fragment = block_bindings(GROUND_SHADOW_FRAGMENT_GLSL);
+        assert_eq!(vertex, vec![0], "GroundShadowFrame keeps binding point 0");
+        assert_eq!(
+            fragment,
+            vec![1],
+            "GroundShadowParams must sit on its own binding point"
+        );
+        for binding in &vertex {
+            assert!(
+                !fragment.contains(binding),
+                "both ground-shadow stages declare binding = {binding}: the blocks \
+                 would alias or the program would fail to link"
+            );
+        }
+        // Only stages of the *same program* may not share a point: the sky,
+        // quad and downsample programs link their own pairs, and each starts at
+        // binding 0, which is legal because binding points are per program.
+    }
+
+    #[test]
+    fn embedded_goldens_carry_no_carriage_returns() {
+        // The tree keeps the goldens LF-normalised so the embedded bytes are the
+        // same on every platform; the tool itself emits CRLF on Windows.
+        for golden in SHIPPED_GOLDENS {
+            assert!(
+                !golden.glsl.contains('\r'),
+                "{} is not LF-normalised",
+                golden.name
+            );
+        }
+    }
+}

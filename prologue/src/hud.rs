@@ -294,6 +294,123 @@ pub unsafe fn text_centered(s: &str, cx: f32, y: f32, scale: f32, color: [f32; 4
     text_shadow(s, cx - text_width(s, scale) * 0.5, y, scale, color);
 }
 
+// ---------------------------------------------------------------------------
+// Pause-menu geometry
+// ---------------------------------------------------------------------------
+
+/// Width of the pause panel at and above the reference window size.
+pub const PAUSE_PANEL_W: f32 = 640.0;
+
+/// Height of the pause panel at and above the reference window size.
+///
+/// The panel is deliberately taller than the menu it holds (the tallest page,
+/// AUDIO, needs [`PAUSE_CONTENT_H`]), because shrinking it on a roomy window
+/// would move a menu that has no defect there.
+pub const PAUSE_PANEL_H: f32 = 460.0;
+
+/// Gap the panel keeps to the window edge when the window is smaller than it.
+pub const PAUSE_PANEL_MARGIN: f32 = 8.0;
+
+/// Tallest content the pause surface has to show, measured from the shipped
+/// widget trees at 1280x720.
+///
+/// AUDIO is the tallest page (two sliders and three section headers); the main
+/// menu needs 248.1 px and the other pages less. The value is derived, not
+/// chosen: `pause_panel_rect_covers_the_tallest_page` re-measures every page
+/// and fails when a row is added, so the constant cannot quietly become a lie.
+pub const PAUSE_CONTENT_H: f32 = 404.8;
+
+/// Smallest window height the pause menu is laid out for, including the
+/// panel's edge margin.
+pub const PAUSE_MIN_VIEWPORT_H: f32 = PAUSE_CONTENT_H + 2.0 * PAUSE_PANEL_MARGIN;
+
+/// Whether the pause surface can be shown honestly in `viewport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseFit {
+    /// The menu fits: every row and the footer are inside the window.
+    Fits,
+    /// The window is shorter than [`PAUSE_MIN_VIEWPORT_H`], so the menu is
+    /// refused and [`pause_too_small_tree`] is drawn instead of a clipped menu.
+    TooSmall,
+}
+
+/// See [`PauseFit`].
+///
+/// The check is on height only: the panel clamps its own width and wraps its
+/// refusal text, so a narrow window is still readable.
+pub fn pause_menu_fit(viewport: Vec2) -> PauseFit {
+    if sanitize_extent(viewport.y) >= PAUSE_MIN_VIEWPORT_H {
+        PauseFit::Fits
+    } else {
+        PauseFit::TooSmall
+    }
+}
+
+/// Panel rectangle for the pause surface: [`PAUSE_PANEL_W`] x
+/// [`PAUSE_PANEL_H`] centred in `viewport`, shrunk to fit and kept inside the
+/// window when the window is smaller.
+///
+/// Centring alone is not enough: at 360 px of height a 460 px panel centred by
+/// [`centered_origin`] starts 50 px above the top edge and its title is drawn
+/// off-screen. Clamping the height first and the position second keeps the
+/// whole panel - title, rows and footer - inside the window it is drawn into,
+/// and reproduces the reference rectangle exactly at 1280x720.
+pub fn pause_panel_rect(viewport: Vec2) -> Rect {
+    let (vw, vh) = (sanitize_extent(viewport.x), sanitize_extent(viewport.y));
+    let w = PAUSE_PANEL_W.min((vw - 32.0).max(0.0));
+    let h = PAUSE_PANEL_H.min((vh - 2.0 * PAUSE_PANEL_MARGIN).max(0.0));
+    Rect::new(
+        ((vw - w) * 0.5).max(0.0),
+        ((vh - h) * 0.5).max(0.0),
+        w,
+        h,
+    )
+}
+
+/// The refusal card drawn instead of the pause menu when the window is too
+/// short for it ([`PauseFit::TooSmall`]).
+///
+/// It says what is wrong and what to do, and it is the one pause-surface layout
+/// that any window height can hold: its text is a wrapped paragraph, so it
+/// stays readable down to a sliver of a window instead of clipping silently.
+pub const PAUSE_TOO_SMALL_TEXT: &str = "THIS WINDOW IS TOO SHORT TO SHOW THE PAUSE MENU. MAKE THE WINDOW AT LEAST 421 PIXELS TALL. ESC RESUMES THE GAME.";
+
+pub fn pause_too_small_tree(viewport: Vec2) -> crate::ui::UiTree {
+    use crate::ui::{Align, Direction, StackLayout, Widget};
+
+    let panel = pause_panel_rect(viewport);
+    let text_w = (panel.w - 48.0).max(1.0);
+    let children = vec![
+        Widget::Label {
+            text: "PAUSED".to_string(),
+            scale: 1.6,
+            color: GOLD,
+        },
+        Widget::Spacer { height: 8.0 },
+        Widget::Paragraph {
+            // The number is the contract's floor; `the_refusal_says_the_real_floor`
+            // keeps these two from drifting apart.
+            text: PAUSE_TOO_SMALL_TEXT.to_string(),
+            scale: 1.0,
+            color: DIM,
+            max_width: text_w,
+        },
+    ];
+    let root = Widget::Panel {
+        color: [0.035, 0.04, 0.05, 0.94],
+        accent: Some(GOLD),
+        size: Some(Vec2::new(panel.w, panel.h)),
+        layout: StackLayout {
+            direction: Direction::Column,
+            gap: 8.0,
+            padding: 24.0,
+            align: Align::Start,
+        },
+        children,
+    };
+    crate::ui::UiTree::new(root).with_anchor(crate::ui::Anchor::TopLeft, Vec2::new(panel.x, panel.y))
+}
+
 /// Formats `n` with thousands separators: `1,234,567`, digits only.
 ///
 /// The currency sign is the caller's: the HUD templates in [`crate::ui`] write
@@ -2214,12 +2331,13 @@ pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
 
     rect(0.0, 0.0, win_w, win_h, [0.0, 0.0, 0.0, 0.52]);
 
-    let panel_w = 640.0;
-    let panel_h = 460.0;
-    // Centred, but never hung off the top-left corner on a small window.
-    let origin = centered_origin(Vec2::new(win_w, win_h), Vec2::new(panel_w, panel_h));
-    let x = origin.x;
-    let y = origin.y;
+    let viewport = Vec2::new(win_w, win_h);
+    // Same geometry as the shipped retained tree (`ui::MenuModel::tree`), so
+    // reviving this immediate-mode path cannot reintroduce the clip that
+    // `pause_panel_rect` exists to prevent.
+    let panel = pause_panel_rect(viewport);
+    let (x, y) = (panel.x, panel.y);
+    let (panel_w, panel_h) = (panel.w, panel.h);
     rect(x, y, panel_w, panel_h, [0.035, 0.04, 0.05, 0.94]);
     rect(x, y, panel_w, 4.0, GOLD);
     rect(x, y + 64.0, panel_w, 1.0, [0.22, 0.24, 0.28, 1.0]);
@@ -3910,5 +4028,287 @@ mod tests {
             Vec2::ZERO
         );
         assert_eq!(centered_origin(Vec2::new(-40.0, -40.0), panel), Vec2::ZERO);
+    }
+    /// Every rectangle a pause-surface tree draws, so a pin can assert that the
+    /// whole surface - panel, title, rows and footer - is on screen and not just
+    /// the selectable rows.
+    fn command_bounds(tree: &crate::ui::UiTree, viewport: Vec2) -> Vec<Rect> {
+        use crate::ui::UiCommand;
+        let mut out = Vec::new();
+        for command in tree.layout(viewport) {
+            match command {
+                UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => out.push(rect),
+                UiCommand::Text {
+                    text,
+                    position,
+                    scale,
+                    ..
+                } => out.push(Rect::new(
+                    position.x,
+                    position.y,
+                    text_width(&text, scale),
+                    CHAR_H * scale,
+                )),
+                UiCommand::TextRight {
+                    text,
+                    right,
+                    y,
+                    scale,
+                    ..
+                } => out.push(Rect::new(
+                    right - text_width(&text, scale),
+                    y,
+                    text_width(&text, scale),
+                    CHAR_H * scale,
+                )),
+                UiCommand::TextCentered {
+                    text,
+                    center_x,
+                    y,
+                    scale,
+                    ..
+                } => out.push(Rect::new(
+                    center_x - text_width(&text, scale) * 0.5,
+                    y,
+                    text_width(&text, scale),
+                    CHAR_H * scale,
+                )),
+            }
+        }
+        out
+    }
+
+    /// The pause menu as it is actually built, followed by each settings page,
+    /// named for assertion messages.
+    fn pause_surfaces(viewport: Vec2) -> Vec<(&'static str, crate::ui::UiTree)> {
+        let mut menu = crate::menu::PauseMenu::new(0.8, true, 1.0);
+        menu.open = true;
+        let tab = crate::menu::MenuKeys {
+            tab: true,
+            ..Default::default()
+        };
+        let mut out = vec![("MENU", menu.model(true).tree(viewport))];
+        for page in ["AUDIO", "VIDEO", "INPUT", "GAME"] {
+            menu.handle(tab);
+            menu.handle(crate::menu::MenuKeys::default());
+            out.push((page, menu.model(true).tree(viewport)));
+        }
+        out
+    }
+
+    /// The panel keeps the reference rectangle at the development size and
+    /// otherwise shrinks into the window instead of hanging off an edge.
+    #[test]
+    fn pause_panel_rect_keeps_the_reference_geometry_and_never_leaves_the_window() {
+        // Exact equality: 1280x720 is where the menu has always been drawn, and
+        // moving it there would be the same regression class as the status
+        // line's anchor.
+        assert_eq!(
+            pause_panel_rect(Vec2::new(1280.0, 720.0)),
+            Rect::new(320.0, 130.0, 640.0, 460.0)
+        );
+
+        for (win_w, win_h) in [
+            (1280.0, 720.0),
+            (1280.0, 600.0),
+            (1280.0, 520.0),
+            (1280.0, 480.0),
+            (1280.0, 360.0),
+            (1280.0, 200.0),
+            (640.0, 480.0),
+        ] {
+            let panel = pause_panel_rect(Vec2::new(win_w, win_h));
+            assert!(
+                panel.x >= 0.0 && panel.y >= 0.0,
+                "the pause panel starts outside the window on {win_w}x{win_h} ({panel:?})"
+            );
+            assert!(
+                panel.x + panel.w <= win_w + 0.001 && panel.y + panel.h <= win_h + 0.001,
+                "the pause panel runs off the window on {win_w}x{win_h} ({panel:?})"
+            );
+            assert!(
+                panel.w <= PAUSE_PANEL_W + 0.001 && panel.h <= PAUSE_PANEL_H + 0.001,
+                "the pause panel was inflated past its reference size on {win_w}x{win_h} ({panel:?})"
+            );
+        }
+        // Degenerate and non-finite viewports collapse instead of going negative.
+        assert_eq!(pause_panel_rect(Vec2::ZERO), Rect::new(0.0, 0.0, 0.0, 0.0));
+        assert_eq!(
+            pause_panel_rect(Vec2::new(f32::NAN, f32::INFINITY)),
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
+    /// The reference layout is a contract, not a by-product of the centring
+    /// arithmetic: every row and both framed labels must stay exactly where the
+    /// player has always seen them.
+    #[test]
+    fn the_pause_menu_does_not_move_at_the_development_size() {
+        use crate::ui::UiCommand;
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut menu = crate::menu::PauseMenu::new(0.8, true, 1.0);
+        menu.open = true;
+        let tree = menu.model(true).tree(viewport);
+
+        assert_eq!(
+            tree.interactive_rects(viewport),
+            vec![
+                Rect::new(344.0, 219.9, 592.0, 11.2),
+                Rect::new(344.0, 241.099_99, 592.0, 11.2),
+                Rect::new(344.0, 262.3, 592.0, 11.2),
+                Rect::new(344.0, 283.5, 592.0, 11.2),
+                Rect::new(344.0, 304.7, 592.0, 11.2),
+                Rect::new(344.0, 325.900_02, 592.0, 11.2),
+            ],
+            "the six pause rows moved at the development size"
+        );
+
+        let framed: Vec<(String, Vec2)> = tree
+            .layout(viewport)
+            .into_iter()
+            .filter_map(|command| match command {
+                UiCommand::Text {
+                    text, position, ..
+                } if text == "PAUSED" || text.starts_with("UP/DOWN SELECT") => {
+                    Some((text, position))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            framed,
+            vec![
+                ("PAUSED".to_string(), Vec2::new(344.0, 154.0)),
+                (
+                    "UP/DOWN SELECT   LEFT/RIGHT ADJUST   ENTER CONFIRM   TAB SETTINGS   ESC RESUME"
+                        .to_string(),
+                    Vec2::new(344.0, 371.100_04)
+                ),
+            ],
+            "the pause title or footer moved at the development size"
+        );
+    }
+
+    /// Every supported window height shows the whole pause surface, and every
+    /// height below the contract shows the refusal card - never a clipped menu.
+    ///
+    /// Widths are swept as well: the panel clamps its own width and the key-hint
+    /// line shrinks to fit, so a narrow window must not push text out of the
+    /// panel either.
+    #[test]
+    fn every_pause_screen_stays_inside_the_window_at_every_tested_height() {
+        // Heights the lead's brief names, plus the minimum the contract admits.
+        for win_h in [720.0, 600.0, 520.0, 480.0, 440.0, PAUSE_MIN_VIEWPORT_H] {
+            for win_w in [1280.0, 1024.0, 800.0, 640.0, 560.0, 480.0, 400.0] {
+                let viewport = Vec2::new(win_w, win_h);
+                assert_eq!(pause_menu_fit(viewport), PauseFit::Fits);
+                let panel = pause_panel_rect(viewport);
+                for (name, tree) in pause_surfaces(viewport) {
+                    for rect in command_bounds(&tree, viewport) {
+                        assert!(
+                            rect.x >= -0.001
+                                && rect.y >= -0.001
+                                && rect.x + rect.w <= viewport.x + 0.001
+                                && rect.y + rect.h <= viewport.y + 0.001,
+                            "{name} draws {rect:?} outside a {win_w}x{win_h} window"
+                        );
+                        assert!(
+                            rect.x + rect.w <= panel.x + panel.w + 0.001,
+                            "{name} draws {rect:?} past the right edge of its panel \
+                             ({panel:?}) on a {win_w}x{win_h} window"
+                        );
+                    }
+                    for rect in tree.interactive_rects(viewport) {
+                        assert!(
+                            rect.y >= -0.001 && rect.y + rect.h <= viewport.y + 0.001,
+                            "{name} puts a row at {rect:?} outside a {win_w}x{win_h} window"
+                        );
+                    }
+                }
+            }
+        }
+
+        for (win_w, win_h) in [
+            (1280.0, 420.0),
+            (1280.0, 360.0),
+            (1280.0, 200.0),
+            (480.0, 360.0),
+            (200.0, 200.0),
+        ] {
+            let viewport = Vec2::new(win_w, win_h);
+            assert_eq!(
+                pause_menu_fit(viewport),
+                PauseFit::TooSmall,
+                "{win_w}x{win_h} is below the {PAUSE_MIN_VIEWPORT_H} px contract"
+            );
+            for (name, tree) in pause_surfaces(viewport) {
+                assert!(
+                    tree.interactive_rects(viewport).is_empty(),
+                    "{name} still offers rows on a {win_w}x{win_h} window instead of refusing"
+                );
+                for rect in command_bounds(&tree, viewport) {
+                    assert!(
+                        rect.x >= -0.001
+                            && rect.y >= -0.001
+                            && rect.x + rect.w <= viewport.x + 0.001
+                            && rect.y + rect.h <= viewport.y + 0.001,
+                        "{name} draws its refusal at {rect:?}, outside a {win_w}x{win_h} window"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The refusal card quotes the real floor: a player resizing the window has
+    /// to be told a height that the layout actually accepts, so the number in
+    /// the text and the contract in code must be the same number.
+    #[test]
+    fn the_refusal_says_the_real_floor() {
+        let floor = PAUSE_MIN_VIEWPORT_H.ceil() as u32;
+        assert!(
+            PAUSE_TOO_SMALL_TEXT.contains(&floor.to_string()),
+            "the refusal says {:?} but the floor is {floor} px",
+            PAUSE_TOO_SMALL_TEXT
+        );
+        assert!(
+            PAUSE_TOO_SMALL_TEXT.contains("ESC RESUMES"),
+            "the refusal must tell the player how to get out: {PAUSE_TOO_SMALL_TEXT:?}"
+        );
+    }
+
+    /// [`PAUSE_CONTENT_H`] is measured, not guessed: this pin re-measures the
+    /// shipped trees and fails when a page grows, so the minimum window height
+    /// cannot quietly become too small.
+    #[test]
+    fn the_pause_content_contract_covers_the_tallest_page() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let panel = pause_panel_rect(viewport);
+        let mut tallest = 0.0f32;
+        let mut which = "";
+        for (name, tree) in pause_surfaces(viewport) {
+            // The panel itself is a command; the content is what it holds.
+            let bottom = command_bounds(&tree, viewport)
+                .iter()
+                .filter(|rect| **rect != panel)
+                .fold(0.0f32, |acc, rect| acc.max(rect.y + rect.h));
+            let content = bottom - panel.y;
+            if content > tallest {
+                tallest = content;
+                which = name;
+            }
+        }
+        assert_eq!(
+            which, "AUDIO",
+            "the AUDIO page is the tallest pause surface (tallest {tallest})"
+        );
+        assert!(
+            (tallest - PAUSE_CONTENT_H).abs() <= 1.0,
+            "{which} now needs {tallest} px of panel: update PAUSE_CONTENT_H and PAUSE_MIN_VIEWPORT_H"
+        );
+        // And the contract really does admit that page at the smallest height.
+        assert!(
+            tallest + 2.0 * PAUSE_PANEL_MARGIN <= PAUSE_MIN_VIEWPORT_H + 0.001,
+            "{which} needs {tallest} px of panel, which does not fit a {PAUSE_MIN_VIEWPORT_H} px window"
+        );
     }
 }

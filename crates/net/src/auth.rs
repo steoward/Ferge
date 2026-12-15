@@ -365,7 +365,7 @@ fn parse_pin_hex(text: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut pin = [0u8; 32];
-    for (slot, pair) in pin.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in pin.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         *slot = (high * 16 + low) as u8;

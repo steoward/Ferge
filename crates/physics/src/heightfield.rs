@@ -1255,28 +1255,20 @@ mod tests {
         );
         assert!(
             worst_cells * 4 < triangles,
-            "worst ray examined {worst_cells} cells ({} triangles) of {triangles}",
-            worst_cells * 2
+            "worst ray examined {worst_cells} cells ({} triangles) of {triangles} \
+             ({:.3} of the brute-force DDA)",
+            worst_cells * 2,
+            worst_cells as f64 * 2.0 / triangles as f64
         );
         // Hitting rays are the interesting case: even they must stay well under
         // half the brute-force candidate count.
         assert!(
             cells_hit_total < hits * triangles / 2,
             "hitting rays examined {:.2} cells ({} triangles) on average vs {triangles} \
-             brute-force triangles",
+             brute-force triangles, over {hits} hitting rays ({strictly_fewer} of {rays} \
+             rays examined strictly fewer than the full triangle set)",
             cells_hit_total as f64 / hits as f64,
             cells_hit_total as f64 * 2.0 / hits as f64
-        );
-        println!(
-            "raycast candidate counts: rays={rays} hits={hits} strictly_fewer_hits={strictly_fewer} \
-             brute_force_triangles={triangles} dda_cells_mean={:.2} dda_triangles_mean={:.2} \
-             dda_cells_mean_on_hits={:.2} dda_triangles_mean_on_hits={:.2} dda_cells_worst={worst_cells} \
-             worst_ratio={:.3}",
-            cells_total as f64 / rays as f64,
-            cells_total as f64 * 2.0 / rays as f64,
-            cells_hit_total as f64 / hits as f64,
-            cells_hit_total as f64 * 2.0 / hits as f64,
-            worst_cells as f64 * 2.0 / triangles as f64
         );
     }
 

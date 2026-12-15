@@ -244,7 +244,9 @@ impl SkinnedModel {
         }
         let vertex_count = positions_raw.len() / 3;
         let base_positions: Vec<Vec3> = positions_raw
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| Vec3::new(c[0], c[1], c[2]))
             .collect();
 
@@ -254,7 +256,9 @@ impl SkinnedModel {
             .unwrap_or_default();
         let base_normals: Vec<Vec3> = if normals_raw.len() == positions_raw.len() {
             normals_raw
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| Vec3::new(c[0], c[1], c[2]).normalize())
                 .collect()
         } else {
@@ -266,7 +270,9 @@ impl SkinnedModel {
             .unwrap_or_default();
         let base_uvs: Vec<Vec2> = if uvs_raw.len() >= vertex_count * 2 {
             uvs_raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| Vec2::new(c[0], c[1]))
                 .collect()
         } else {
@@ -278,7 +284,9 @@ impl SkinnedModel {
             .unwrap_or_default();
         let base_tangents: Vec<Vec3> = if tangents_raw.len() >= vertex_count * 4 {
             tangents_raw
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| Vec3::new(c[0], c[1], c[2]))
                 .collect()
         } else {
@@ -1977,7 +1985,8 @@ fn group_material_ranges(materials: &[u16], indices: &[u32]) -> Vec<(u16, u32, u
     let material_of = |index: u32| materials.get(index as usize).copied().unwrap_or(0);
     let mut current = material_of(indices[0]);
     let mut start = 0u32;
-    for (triangle, triangle_indices) in indices.chunks_exact(3).enumerate() {
+    let (triangles, _trailing) = indices.as_chunks::<3>();
+    for (triangle, triangle_indices) in triangles.iter().enumerate() {
         let material = material_of(triangle_indices[0]);
         if material != current {
             ranges.push((current, start, triangle as u32 * 3 - start));
@@ -2040,8 +2049,8 @@ fn build_clip(
     let mut clip = AnimationClip::new(name);
     clip.wrap_mode = ow_animation::clip::WrapMode::Loop;
 
-    for bone_index in 0..skeleton.len() {
-        let bind = skeleton.bones[bone_index].bind_local;
+    for (bone_index, bone) in skeleton.bones.iter().enumerate() {
+        let bind = bone.bind_local;
         let mut track = TransformTrack::new(AnimInterpolation::Linear);
         track.translation = VectorTrack::constant(bind.position);
         track.rotation = QuaternionTrack::constant(bind.rotation);

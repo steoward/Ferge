@@ -153,52 +153,120 @@ impl Marker {
 pub enum ColliderTag {
     /// Solid wall: blocks movement, stops bullets and supports a stance.
     Solid,
-    /// Interior floor or an opened door: supports a stance, blocks neither
-    /// movement nor sight.
+    /// Interior floor or furniture: supports a stance, blocks neither movement
+    /// nor sight.
     ///
-    /// A `Floor` is walkable and is **not** cover — furniture-height floor
-    /// colliders (the bank counters at `level.rs:1314`, for one) no longer stop
-    /// sight or fire, while a closed `Door` still does — and that is a known
-    /// trade-off: retagging an opened door to `Floor` is what makes it passable,
-    /// so the tag cannot also mean "still opaque". The ground plane is not
-    /// affected: floor slabs baked into the heightfield are tested by the
-    /// terrain raycast, which is a separate surface.
+    /// A `Floor` is ground you walk on and stand on, and it is **not** cover —
+    /// furniture-height floor colliders (the bank counter runs in
+    /// [`Level::procedural`]) do not stop sight or fire. That is a plain design
+    /// choice, not a side effect: walls and closed [`ColliderTag::Door`]s are the
+    /// cover. The ground plane is not affected, because the floor slabs baked into
+    /// the heightfield are tested by the terrain raycast, which is a separate
+    /// surface.
     Floor,
-    /// Door that can be opened by the script: blocks sight until the script
-    /// retags it as [`ColliderTag::Floor`] (see `mission::open_vault`).
+    /// Door that can be opened by the script: stops sight, and stops neither
+    /// movement nor a stance — a closed door never blocked a walk (see
+    /// [`ColliderTag::blocks_movement`]). The script opens it by retagging it
+    /// [`ColliderTag::OpenDoor`] (see `mission::open_vault`).
     Door,
+    /// A door the script has opened: standable, but neither solid nor opaque.
+    ///
+    /// A separate tag from [`ColliderTag::Floor`] on purpose, and the purpose is
+    /// vocabulary, not a bug fix: it stops "an opened door" and "a floor" from
+    /// sharing one tag, so making furniture opaque later cannot silently make a
+    /// doorway opaque. Nothing about the shipped level changes: at `b3c1a09` a
+    /// `Floor` was already not cover (`blocks_rays` was `Solid | Door`), so the
+    /// vault doorway was already see-through once wave 18 gave the raycast a tag
+    /// filter. The state transition is `Door -> OpenDoor` and only the script
+    /// performs it.
+    OpenDoor,
 }
 
 impl ColliderTag {
+    /// Every variant, in documentation order.
+    ///
+    /// The matrix test walks this, so a new variant cannot be added while the
+    /// documented answer table keeps saying nothing about it. It is also the list
+    /// [`Self::schema_name`] is total over.
+    pub const ALL: [ColliderTag; 4] = [
+        ColliderTag::Solid,
+        ColliderTag::Floor,
+        ColliderTag::Door,
+        ColliderTag::OpenDoor,
+    ];
+
+    /// The name this tag is written as in a level manifest and in
+    /// `prologue/assets/schema/level.schema.json`.
+    ///
+    /// One definition site for the wire name: the loader parses with
+    /// [`Self::from_schema_name`], and a test checks that the schema's tag enum
+    /// lists exactly these names — so the schema cannot reject a value the loader
+    /// accepts.
+    pub fn schema_name(self) -> &'static str {
+        match self {
+            ColliderTag::Solid => "solid",
+            ColliderTag::Floor => "floor",
+            ColliderTag::Door => "door",
+            ColliderTag::OpenDoor => "open_door",
+        }
+    }
+
+    /// Inverse of [`Self::schema_name`]; `None` for a name no variant owns.
+    pub fn from_schema_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.schema_name() == name)
+    }
+
     /// Whether a collider with this tag is a surface a capsule can stand on.
     ///
     /// This is the vertical-support set: [`crate::collision`] resolves landings
-    /// against it and [`Level::ground_height`] reports it. A `Door` is excluded
-    /// — standing on a closed door is not standing on ground — and the script
-    /// retags an opened door to `Floor`, so a door becomes stance only when it
-    /// is open and walkable.
+    /// against it and [`Level::ground_height`] reports it. A closed `Door` is
+    /// excluded — standing on a closed door is not standing on ground — while an
+    /// opened one ([`ColliderTag::OpenDoor`]) is included, so that the door box
+    /// still standing in the doorway is walkable ground when the script opens it.
+    ///
+    /// What that means concretely: `mission::open_vault` deletes the door's
+    /// geometry but *keeps* its collider, so after the vault opens the 3.6 m box
+    /// is still there. A capsule whose feet are inside `(0.0, 3.6)` gets snapped
+    /// onto its top and `Level::ground_height` reports 3.6 over the doorway, which
+    /// is what lets `cover_candidate` ground a cop in the opening. That is not new
+    /// — it is exactly what the old `Door -> Floor` retag did — and it is intended:
+    /// the alternative is a hole in the floor probe where the door used to be.
     pub fn supports_stance(self) -> bool {
-        matches!(self, ColliderTag::Solid | ColliderTag::Floor)
+        match self {
+            ColliderTag::Solid | ColliderTag::Floor | ColliderTag::OpenDoor => true,
+            ColliderTag::Door => false,
+        }
     }
 
     /// Whether a collider with this tag blocks a horizontal move.
     ///
-    /// Walls only: floors and doors are walked through, so a doorway stays
-    /// passable whatever its scripted state is.
+    /// Walls only — and note what that has always meant for doors: **a closed
+    /// door never blocked movement**. The "you cannot get into the vault while it
+    /// is shut" property does not live here; the mission gates the vault with
+    /// prompts and markers, and the only thing the closed door blocks is sight and
+    /// fire. Do not "fix" this by making `Door` solid: the doorway is walked
+    /// through on purpose while the script is still animating the blast.
     pub fn blocks_movement(self) -> bool {
-        matches!(self, ColliderTag::Solid)
+        match self {
+            ColliderTag::Solid => true,
+            ColliderTag::Floor | ColliderTag::Door | ColliderTag::OpenDoor => false,
+        }
     }
 
     /// Whether a collider with this tag stops a line-of-sight or bullet ray.
     ///
-    /// Walls and closed doors do; a `Floor` does not. That is the same
-    /// distinction the movement code makes, and it is what keeps an opened
-    /// vault door (retagged `Floor`) from blocking shots through its own
-    /// doorway. Downward sight lines still stop at the ground: the floor slabs
-    /// that carry terrain are baked into the heightfield, which the raycast
-    /// tests separately from the collider set.
+    /// Walls and closed doors do; floors and opened doors do not — a `Floor` as
+    /// a design choice (it is ground, not cover), an `OpenDoor` because the
+    /// doorway it stands in has to stay passable. This is the only one of the
+    /// three predicates that distinguishes a closed door from an open one, so it
+    /// is the whole of the "the vault is shut" contract. Downward sight lines
+    /// still stop at the ground: the floor slabs that carry terrain are baked into
+    /// the heightfield, which the raycast tests separately from the collider set.
     pub fn blocks_rays(self) -> bool {
-        matches!(self, ColliderTag::Solid | ColliderTag::Door)
+        match self {
+            ColliderTag::Solid | ColliderTag::Door => true,
+            ColliderTag::Floor | ColliderTag::OpenDoor => false,
+        }
     }
 }
 
@@ -700,6 +768,17 @@ impl Level {
         let cell_size = span / (resolution - 1) as f32;
         let origin = Vec3::new(min.x, 0.0, min.z);
 
+        // `Floor` only, deliberately: the heightfield is the ground *plane*, and
+        // an `OpenDoor` is a standable box standing where a floor is not — it is
+        // not ground. Baking it would make the heightfield depend on mission
+        // state, and would claim floor over the doorway wherever nothing else
+        // covers it. Note what this filter is *not* guarding against: it does not
+        // change the shipped numbers. `rebuild_terrain` keeps the **lowest** top
+        // per cell (`if top < heights[i]` below), the door box is 3.6 m tall and
+        // both shipped sources carry a y = 0.0 slab spanning the doorway, so
+        // `min(0.0, 3.6) = 0.0` either way. The pin for the real reason is
+        // `terrain_bake_ignores_an_open_door`, which uses a synthetic level
+        // precisely because the shipped geometry masks the difference.
         let floors: Vec<&BoxCollider> = self
             .colliders
             .iter()
@@ -1839,6 +1918,58 @@ mod tests {
         }
     }
 
+    /// The tag matrix is public and documented on [`ColliderTag`]: stance,
+    /// movement and sight are three different questions, and this table is the
+    /// only place all four answers are written down together.
+    ///
+    /// "All four" is enforced, not asserted in prose. The three predicates are
+    /// exhaustive `match self` with no `_` arm, so a fifth variant does not
+    /// compile until someone answers all three questions for it; and the table
+    /// below is checked for coverage against [`ALL`], so a variant cannot be
+    /// added while the table silently keeps saying nothing about it.
+    ///
+    /// The history behind the split, for whoever is tempted to re-merge the tags:
+    /// before wave 18 `raycast_candidates` had **no tag filter at all**
+    /// (`git show b3c1a09^:prologue/src/collision.rs`), so every collider stopped
+    /// a ray and an opened doorway blocked shots whatever tag it carried. Wave 18
+    /// added the `blocks_rays` filter; wave 19 gave an opened door its own tag so
+    /// that decision no longer rides on what a floor means.
+    #[test]
+    fn collider_tag_matrix_is_the_documented_one() {
+        const ALL: [ColliderTag; 4] = [
+            ColliderTag::Solid,
+            ColliderTag::Floor,
+            ColliderTag::Door,
+            ColliderTag::OpenDoor,
+        ];
+        // (tag, supports a stance, blocks a move, blocks a ray)
+        let cases = [
+            (ColliderTag::Solid, true, true, true),
+            (ColliderTag::Floor, true, false, false),
+            (ColliderTag::Door, false, false, true),
+            (ColliderTag::OpenDoor, true, false, false),
+        ];
+        assert_eq!(
+            cases.len(),
+            ALL.len(),
+            "every variant needs one row in this table"
+        );
+        for tag in ALL {
+            assert_eq!(
+                cases.iter().filter(|(c, ..)| *c == tag).count(),
+                1,
+                "{tag:?} must appear exactly once"
+            );
+            let (_, stance, movement, rays) = cases
+                .iter()
+                .find(|(c, ..)| *c == tag)
+                .expect("covered above");
+            assert_eq!(tag.supports_stance(), *stance, "{tag:?}: stance");
+            assert_eq!(tag.blocks_movement(), *movement, "{tag:?}: movement");
+            assert_eq!(tag.blocks_rays(), *rays, "{tag:?}: rays");
+        }
+    }
+
     #[test]
     fn ground_field_queries_degrade_on_a_malformed_grid() {
         // `Heightfield`'s fields are public, so `GroundField::new` can receive a
@@ -1884,6 +2015,79 @@ mod tests {
         let normal = field.normal_at(1.5, 1.5).expect("flat field has a normal");
         assert!(normal.y > 0.99, "flat field normal is not up: {normal:?}");
         assert!(field.sample_covered(3, 3));
+    }
+
+    /// `rebuild_terrain` bakes `Floor` only; an opened door is a standable box,
+    /// not ground, and baking it would make the heightfield depend on mission
+    /// state.
+    ///
+    /// Synthetic on purpose. On the shipped level the difference is invisible —
+    /// the bake keeps the **lowest** top per cell and both sources carry a y = 0.0
+    /// slab under the doorway, so `min(0.0, 3.6)` bakes to 0.0 whether or not the
+    /// filter admits `OpenDoor`. Here the second level has no floor under the door
+    /// at all, so widening the filter to `Floor | OpenDoor` bakes a 3.6 m street
+    /// and this test fails; the third level is the shipped arrangement, and it
+    /// pins *why* the shipped level cannot tell the difference.
+    #[test]
+    fn terrain_bake_ignores_an_open_door() {
+        let open_door = |center: Vec3, half: Vec3| BoxCollider {
+            center,
+            half,
+            tag: ColliderTag::OpenDoor,
+            id: 0,
+        };
+        let level_with = |colliders: Vec<BoxCollider>| Level {
+            source: LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders,
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::new(-20.0, -5.0, -20.0),
+            bounds_max: Vec3::new(20.0, 10.0, 20.0),
+            terrain: None,
+            terrain_revision: 0,
+        };
+
+        // Nothing but an opened door: there is no ground to bake.
+        let mut door_only = level_with(vec![open_door(Vec3::new(0.0, 1.8, 0.0), Vec3::new(2.0, 1.8, 2.0))]);
+        door_only.rebuild_terrain();
+        assert!(
+            door_only.terrain.is_none(),
+            "an opened door is not ground: baked {:?}",
+            door_only.terrain_height(0.0, 0.0)
+        );
+        assert_eq!(door_only.terrain_height(0.0, 0.0), None);
+
+        // The shipped arrangement: a y = 0.0 slab under the door. Lowest top wins,
+        // so the door's 3.6 m box cannot lift the cell even if it were admitted.
+        let mut covered = level_with(vec![
+            BoxCollider::floor(Vec3::new(0.0, -0.25, 0.0), Vec3::new(10.0, 0.25, 10.0)),
+            open_door(Vec3::new(0.0, 1.8, 0.0), Vec3::new(2.0, 1.8, 2.0)),
+        ]);
+        covered.rebuild_terrain();
+        assert_eq!(
+            covered.terrain_height(0.0, 0.0),
+            Some(0.0),
+            "the floor under the doorway must decide the baked height, not the door"
+        );
+
+        // A mixed cell where the door is *taller* than the floor around it and the
+        // floor does not reach under it: still no ground under the door, ground
+        // everywhere the floor covers.
+        let mut beside = level_with(vec![
+            BoxCollider::floor(Vec3::new(6.0, -0.25, 0.0), Vec3::new(2.0, 0.25, 10.0)),
+            open_door(Vec3::new(0.0, 1.8, 0.0), Vec3::new(2.0, 1.8, 2.0)),
+        ]);
+        beside.rebuild_terrain();
+        assert_eq!(beside.terrain_height(6.0, 0.0), Some(0.0));
+        assert_eq!(
+            beside.terrain_height(0.0, 0.0),
+            None,
+            "the doorway has no ground because only the opened door stands there"
+        );
     }
 
     #[test]

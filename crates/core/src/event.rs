@@ -51,7 +51,7 @@ impl EventBus {
     {
         let id = SubscriptionId(
             self.next_subscription
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("EventBus: subscription id space exhausted"),
         );
         let listener: ListenerFn = Box::new(listener);

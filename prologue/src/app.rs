@@ -30,7 +30,7 @@ use crate::{
     mission::{
         Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
     },
-    render::{self, CameraView, Renderer, ShadowCaster},
+    render::{self, CameraView, Renderer, ShadowCaster, ShadowKind},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
@@ -231,6 +231,19 @@ fn settle_taa_request(requested: bool, supported: bool) -> (bool, Option<&'stati
     }
 }
 
+/// Settles the GPU deferred opt-in against the pipeline that actually exists.
+///
+/// `use_gpu_deferred` must not outrun the pipeline: `Renderer::render` clears the
+/// frame and draws the sky as soon as the flag is set, and only then tests for
+/// the pipeline, so a flag without one double-clears and draws the sky twice
+/// (`qa-prologue-render.md` §6, gap 4). This is that decision, pulled out of the
+/// single assignment site so it can be pinned: dropping the capability operand
+/// fails `gpu_deferred_never_outruns_the_pipeline` instead of silently restoring
+/// the fall-through.
+fn settle_gpu_deferred(requested: bool, pipeline_present: bool) -> bool {
+    requested && pipeline_present
+}
+
 /// Settles the TAA row for a settings batch and decides what to persist.
 ///
 /// Returns the value the menu should display, the refusal message when the
@@ -291,7 +304,11 @@ impl App {
 
         let renderer = Renderer::new(w, h, &level)?;
         let mut renderer = renderer;
-        renderer.use_gpu_deferred = opts.gpu_deferred && renderer.gpu_deferred.is_some();
+        renderer.use_gpu_deferred = settle_gpu_deferred(opts.gpu_deferred, renderer.gpu_deferred.is_some());
+        debug_assert!(
+            !renderer.use_gpu_deferred || renderer.gpu_deferred.is_some(),
+            "the deferred flag must not outrun the pipeline"
+        );
         renderer.use_gpu_skinning = opts.gpu_skinning;
 
         let mut assets = assets;
@@ -861,31 +878,66 @@ impl App {
         self.menu_click_held = held;
     }
 
-    /// Gathers one ground-shadow candidate per actor for this frame.
+    /// Gathers one ground-shadow candidate per drawn body for this frame.
     ///
     /// The pass draws a blob only for candidates it accepts (on the ground,
-    /// finite), but the decision of *what* is an actor belongs here: the same
-    /// five actor lists the geometry builder walks, so a shadow cannot outlive
-    /// the body it belongs to or appear for an actor that is not drawn.
+    /// finite), but the decision of *what* is a body belongs here: the same
+    /// actor and vehicle lists the geometry builder walks, in the same order, so
+    /// a shadow cannot outlive the body it belongs to or appear for a body that
+    /// is not drawn.
+    ///
+    /// Two shapes feed it. A person is placed by its feet and its own walk
+    /// velocity; a vehicle is placed by its last road height (`Car::ground_y`,
+    /// which is what `Car::build` anchors the chassis to) and its chassis
+    /// velocity, and it grounds against the vehicle threshold rather than the
+    /// walker one — see `render::vehicle_is_grounded` for why the two differ.
+    /// The train is deliberately absent: it is a 40 m rail vehicle whose contact
+    /// patches are per-bogie, and one blob under its middle would be a lie.
     fn collect_shadow_casters(&mut self) {
         let casters = &mut self.shadow_casters;
         casters.clear();
-        let mut cast = |actor: &crate::actors::Actor| {
-            casters.push(ShadowCaster {
-                pos: actor.feet,
-                yaw: actor.yaw,
-                scale: render::CHARACTER_SHADOW_SCALE,
-                grounded: render::actor_is_grounded(actor.feet, actor.vel),
-            });
-        };
-        cast(&self.mission.player.actor);
-        cast(&self.mission.trevor.actor);
-        cast(&self.mission.brad.actor);
-        for hostage in &self.mission.hostages {
-            cast(&hostage.actor);
+        {
+            let mut cast = |actor: &crate::actors::Actor| {
+                casters.push(ShadowCaster {
+                    pos: actor.feet,
+                    yaw: actor.yaw,
+                    scale: ShadowKind::Character.footprint(),
+                    kind: ShadowKind::Character,
+                    grounded: render::actor_is_grounded(actor.feet, actor.vel),
+                });
+            };
+            cast(&self.mission.player.actor);
+            cast(&self.mission.trevor.actor);
+            cast(&self.mission.brad.actor);
+            for hostage in &self.mission.hostages {
+                cast(&hostage.actor);
+            }
+            for cop in &self.mission.cops {
+                cast(&cop.actor);
+            }
         }
-        for cop in &self.mission.cops {
-            cast(&cop.actor);
+        {
+            let mut cast = |car: &crate::vehicles::Car| {
+                let chassis = car.pos();
+                // The contact patch, not the chassis centre: the blob belongs on
+                // the surface the wheels are on, and `ground_y` is exactly the
+                // height `Car::build` anchors the body to.
+                let patch = Vec3::new(chassis.x, car.ground_y, chassis.z);
+                casters.push(ShadowCaster {
+                    pos: patch,
+                    yaw: car.yaw,
+                    scale: ShadowKind::Vehicle.footprint(),
+                    kind: ShadowKind::Vehicle,
+                    grounded: render::vehicle_is_grounded(patch, car.vehicle.linear_velocity),
+                });
+            };
+            cast(&self.mission.car);
+            for car in &self.mission.police_cars {
+                cast(car);
+            }
+            for pursuit in &self.mission.pursuits {
+                cast(&pursuit.car);
+            }
         }
     }
 
@@ -2604,6 +2656,26 @@ mod tests {
             weapon_switch_feedback(SwitchResult::Reloading, "COMBAT PISTOL"),
             Some("WEAPON SWITCH: RELOADING".to_string())
         );
+    }
+
+    /// Gap 4 of `docs/reviews/qa-prologue-render.md`: `use_gpu_deferred` must not
+    /// outrun the pipeline. The deferred branch in `render.rs` clears the frame
+    /// and draws the sky before it tests for the pipeline, so the forbidden
+    /// combination costs a double clear and a second sky draw. This pins the
+    /// decision behind the single assignment: an edit that drops the capability
+    /// operand (`use_gpu_deferred = opts.gpu_deferred`) fails here.
+    #[test]
+    fn gpu_deferred_never_outruns_the_pipeline() {
+        assert!(
+            !settle_gpu_deferred(true, false),
+            "a request without a pipeline must not enable the deferred path"
+        );
+        assert!(settle_gpu_deferred(true, true), "requested and present");
+        assert!(
+            !settle_gpu_deferred(false, true),
+            "an explicit opt-out is still an opt-out"
+        );
+        assert!(!settle_gpu_deferred(false, false));
     }
 
     #[test]

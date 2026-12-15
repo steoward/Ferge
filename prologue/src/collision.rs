@@ -1120,8 +1120,11 @@ fn raycast_candidates(
     for &index in candidates {
         let c = &level.colliders[index as usize];
         // Sight and fire agree with walkability: walls and closed doors stop a
-        // ray, floors (including an opened vault door, which the script retags
-        // to `Floor`) do not.
+        // ray; floors do not (design choice — ground is not cover) and neither do
+        // opened doors (the script retags `Door -> OpenDoor`, and a doorway has to
+        // stay passable). This filter is what makes a closed vault opaque; before
+        // wave 18 this loop had no tag filter at all and every collider stopped a
+        // ray.
         if !c.tag.blocks_rays() {
             continue;
         }
@@ -1365,10 +1368,11 @@ mod tests {
             rng.range(0.2, 3.0),
             rng.range(0.2, 3.0),
         );
-        let tag = match rng.next_u32() % 3 {
+        let tag = match rng.next_u32() % 4 {
             0 => ColliderTag::Solid,
             1 => ColliderTag::Floor,
-            _ => ColliderTag::Door,
+            2 => ColliderTag::Door,
+            _ => ColliderTag::OpenDoor,
         };
         BoxCollider {
             center,
@@ -1388,10 +1392,13 @@ mod tests {
         let mut res = MoveResult::default();
 
         capsule.feet.y += delta.y;
+        // The reference restates the stance rule on purpose (the pre-fix capsule
+        // code and ground_below were the two places it was stated): if the
+        // predicate and this copy ever disagree, these pins fail.
         for c in level
             .colliders
             .iter()
-            .filter(|c| matches!(c.tag, ColliderTag::Solid | ColliderTag::Floor))
+            .filter(|c| matches!(c.tag, ColliderTag::Solid | ColliderTag::Floor | ColliderTag::OpenDoor))
         {
             if !overlaps_xz(capsule, c) {
                 continue;
@@ -1470,10 +1477,13 @@ mod tests {
 
     fn ground_below_reference(level: &Level, from: Vec3, step: f32) -> Option<f32> {
         let mut best: Option<f32> = None;
+        // The reference restates the stance rule on purpose (the pre-fix capsule
+        // code and ground_below were the two places it was stated): if the
+        // predicate and this copy ever disagree, these pins fail.
         for c in level
             .colliders
             .iter()
-            .filter(|c| matches!(c.tag, ColliderTag::Solid | ColliderTag::Floor))
+            .filter(|c| matches!(c.tag, ColliderTag::Solid | ColliderTag::Floor | ColliderTag::OpenDoor))
         {
             let (cmin, cmax) = (c.min(), c.max());
             if from.x < cmin.x || from.x > cmax.x || from.z < cmin.z || from.z > cmax.z {
@@ -1804,7 +1814,7 @@ mod tests {
         let collider_floor = |p: Vec3| -> Option<f32> {
             let mut best: Option<f32> = None;
             for c in &level.colliders {
-                if !matches!(c.tag, ColliderTag::Floor | ColliderTag::Solid) {
+                if !matches!(c.tag, ColliderTag::Floor | ColliderTag::Solid | ColliderTag::OpenDoor) {
                     continue;
                 }
                 let (cmin, cmax) = (c.min(), c.max());
@@ -1970,7 +1980,7 @@ mod tests {
         let mut flipped = 0;
         for c in &mut level.colliders {
             if c.tag == ColliderTag::Door {
-                c.tag = ColliderTag::Floor;
+                c.tag = ColliderTag::OpenDoor;
                 flipped += 1;
             }
         }
@@ -2555,13 +2565,13 @@ mod tests {
         assert!((lifted.x - buried.x).abs() < 1.0e-6 && (lifted.z - buried.z).abs() < 1.0e-6);
     }
 
-    /// A door top is not a stance surface: the point probe must report the floor
-    /// under an actor, not the closed door standing over it.
+    /// A door top is not a stance surface while the door is closed: the point
+    /// probe must report the floor under an actor, not the closed door standing
+    /// over it.
     ///
     /// The pair is deliberate — same box, same position; only the tag differs.
-    /// `Door` (closed) is not walkable-on, `Floor` (what `open_vault` retags it
-    /// to) is. The pre-fix probe counted every tag, so it answered `3.3` for
-    /// both and the player stood on a closed door.
+    /// `Door` (closed) is not walkable-on, `OpenDoor` (what `open_vault` retags
+    /// it to) is.
     #[test]
     fn a_door_top_is_not_ground() {
         let door = BoxCollider {
@@ -2577,11 +2587,11 @@ mod tests {
             "the closed door top must not be a stance surface"
         );
 
-        // Once the script opens the door the collider is a `Floor`, and its top
-        // is a real surface again.
+        // Once the script opens the door the collider is an `OpenDoor`, and its
+        // top is a real surface again.
         let opened = test_level(vec![
             BoxCollider {
-                tag: ColliderTag::Floor,
+                tag: ColliderTag::OpenDoor,
                 ..door
             },
             floor,
@@ -2590,8 +2600,8 @@ mod tests {
     }
 
     /// Sight and fire agree with walkability: a closed door stops a ray, the
-    /// same collider opened by the script (retagged `Floor`) does not, and a
-    /// wall always does.
+    /// same collider opened by the script (`OpenDoor`) does not, a wall always
+    /// does, and a `Floor` (ground, not cover) never does.
     #[test]
     fn an_opened_door_does_not_block_sight_or_fire() {
         let mut level = test_level(vec![BoxCollider {
@@ -2605,10 +2615,19 @@ mod tests {
 
         // `mission::open_vault` retags the door; the doorway is now walkable and
         // must also stop blocking shots through it.
-        level.colliders[0].tag = ColliderTag::Floor;
+        level.colliders[0].tag = ColliderTag::OpenDoor;
         assert!(
             raycast_level(&level, from, dir, 20.0).is_none(),
             "the opened door still blocks the shot"
+        );
+
+        // A `Floor` is ground, not cover: furniture-height floor colliders do not
+        // stop sight or fire either. That is the accepted trade-off, pinned here
+        // so it cannot drift back without this failing.
+        level.colliders[0].tag = ColliderTag::Floor;
+        assert!(
+            raycast_level(&level, from, dir, 20.0).is_none(),
+            "a floor collider must not stop a shot"
         );
 
         // The wall case is unchanged.

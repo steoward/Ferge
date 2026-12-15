@@ -76,11 +76,12 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, String> {
                 .map(parse_vec3)
                 .transpose()?
                 .unwrap_or(Vec3::new(0.5, 0.5, 0.5));
-            let tag = match c.get_str("tag").unwrap_or("solid") {
-                "floor" => ColliderTag::Floor,
-                "door" => ColliderTag::Door,
-                _ => ColliderTag::Solid,
-            };
+            // Wire names live in one place — `ColliderTag::schema_name` — and the
+            // `level_tests` schema pin holds `level.schema.json` to the same list.
+            // An authored `open_door` keeps the door's walkable-but-not-cover
+            // behaviour; an unknown name still falls back to `Solid`.
+            let tag = ColliderTag::from_schema_name(c.get_str("tag").unwrap_or("solid"))
+                .unwrap_or(ColliderTag::Solid);
             v.push(BoxCollider {
                 center,
                 half,

@@ -7,7 +7,4 @@ description = "World streaming, environment, atmosphere, population, and camera 
 
 [dependencies]
 ow-math = { path = "../math" }
-ow-core = { path = "../core" }
-ow-ecs = { path = "../ecs" }
 ow-physics = { path = "../physics" }
-parking_lot = "0.12"

@@ -499,14 +499,18 @@ fn sanitized_indices(indices: &[u32], vertex_count: usize) -> Cow<'_, [u32]> {
     let complete = indices.len() - indices.len() % 3;
     let clean = complete == indices.len()
         && indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .all(|triangle| triangle.iter().all(valid));
     if clean {
         Cow::Borrowed(indices)
     } else {
         Cow::Owned(
             indices[..complete]
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .filter(|triangle| triangle.iter().all(valid))
                 .flatten()
                 .copied()

@@ -20,6 +20,22 @@ pub enum WavError {
     MissingData,
     UnsupportedFormat(u16),
     UnsupportedBits(u16),
+    /// The declared block alignment cannot describe whole frames.
+    ///
+    /// This is a separate variant because the bit depth is *not* the fault: a
+    /// reader handed [`WavError::UnsupportedBits`] would go and check a field
+    /// that is correct. The measured header values are carried so the report
+    /// names the fields that are actually wrong.
+    BlockAlign {
+        /// Bytes per frame declared in `fmt` (`nBlockAlign`).
+        block_align: u16,
+        /// Sample rate declared in `fmt`.
+        sample_rate: u32,
+        /// Channel count declared in `fmt`.
+        channels: u16,
+        /// Declared size of the `data` chunk in bytes.
+        data_len: usize,
+    },
     InvalidChannels(u16),
     InvalidSampleRate(u32),
 }
@@ -35,6 +51,16 @@ impl fmt::Display for WavError {
             WavError::MissingData => f.write_str("WAV file has no data chunk"),
             WavError::UnsupportedFormat(tag) => write!(f, "unsupported WAV codec tag {tag:#06x}"),
             WavError::UnsupportedBits(bits) => write!(f, "unsupported WAV bit depth {bits}"),
+            WavError::BlockAlign {
+                block_align,
+                sample_rate,
+                channels,
+                data_len,
+            } => write!(
+                f,
+                "WAV block alignment is not frame aligned: {block_align}-byte blocks, \
+                 {channels} channel(s) at {sample_rate} Hz, {data_len} data bytes"
+            ),
             WavError::InvalidChannels(ch) => write!(f, "invalid WAV channel count {ch}"),
             WavError::InvalidSampleRate(rate) => write!(f, "invalid WAV sample rate {rate}"),
         }
@@ -136,7 +162,14 @@ pub fn decode_wav_named(name: impl Into<String>, bytes: &[u8]) -> Result<Sound, 
     }
     let frame_size = bytes_per_sample * fmt.channels as usize;
     if frame_size == 0 || (fmt.block_align as usize) < frame_size {
-        return Err(WavError::UnsupportedBits(fmt.bits));
+        // The depth is fine; the declared block cannot hold one frame. Report
+        // the alignment and the measured header values, not the bit depth.
+        return Err(WavError::BlockAlign {
+            block_align: fmt.block_align,
+            sample_rate: fmt.sample_rate,
+            channels: fmt.channels,
+            data_len: data.len(),
+        });
     }
     // Validate the codec/depth pair up front: an empty data chunk would
     // otherwise skip `decode_sample` and let an unsupported depth through.
@@ -375,18 +408,59 @@ mod tests {
         let fmt = fmt_payload(1, 1, 8000, 0, 16);
         assert!(matches!(
             decode_wav(&wav_file(&fmt, &[0, 0])),
-            Err(WavError::UnsupportedBits(16))
+            Err(WavError::BlockAlign {
+                block_align: 0,
+                sample_rate: 8000,
+                channels: 1,
+                data_len: 2
+            })
         ));
         let fmt = fmt_payload(1, 1, 8000, 1, 16); // block_align < frame_size
         assert!(matches!(
             decode_wav(&wav_file(&fmt, &[0, 0])),
-            Err(WavError::UnsupportedBits(16))
+            Err(WavError::BlockAlign {
+                block_align: 1,
+                sample_rate: 8000,
+                channels: 1,
+                data_len: 2
+            })
         ));
         let fmt = fmt_payload(1, 1, 8000, 1, 0);
         assert!(matches!(
             decode_wav(&wav_file(&fmt, &[0])),
             Err(WavError::UnsupportedBits(0))
         ));
+    }
+
+    #[test]
+    fn a_short_block_align_names_the_block_not_the_bit_depth() {
+        // 2 channels x 16 bits needs four bytes per frame. The file declares a
+        // three-byte block - one byte short of a whole frame - and its `data`
+        // chunk holds one such block, so it is also one byte short of a frame.
+        // The bit depth is valid, so the error must name the alignment.
+        let fmt = fmt_payload(1, 2, 48000, 3, 16);
+        let error = decode_wav(&wav_file(&fmt, &[0, 0, 0])).unwrap_err();
+        let text = error.to_string();
+        match error {
+            WavError::BlockAlign {
+                block_align,
+                sample_rate,
+                channels,
+                data_len,
+            } => assert_eq!(
+                (block_align, sample_rate, channels, data_len),
+                (3, 48_000, 2, 3),
+                "the report must carry the measured header values"
+            ),
+            other => panic!(
+                "a block-align fault must not be reported as {other} (the depth is valid 16-bit)"
+            ),
+        }
+        assert_eq!(
+            text,
+            "WAV block alignment is not frame aligned: 3-byte blocks, \
+             2 channel(s) at 48000 Hz, 3 data bytes"
+        );
     }
 
     #[test]

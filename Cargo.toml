@@ -21,8 +21,12 @@ members = [
     "crates/asset",
     "crates/world",
     "crates/net",
+    "crates/shader",
     "prologue",
 ]
+
+[workspace.dependencies]
+ow-shader = { path = "crates/shader" }
 
 [profile.release]
 opt-level = 3

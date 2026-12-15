@@ -15,10 +15,8 @@ name = "ferge-prologue"
 path = "src/main.rs"
 
 [dependencies]
-ow-core = { path = "../crates/core" }
 ow-input = { path = "../crates/input" }
 ow-math = { path = "../crates/math" }
-ow-memory = { path = "../crates/memory" }
 ow-render = { path = "../crates/render" }
 ow-physics = { path = "../crates/physics" }
 ow-platform = { path = "../crates/platform" }

@@ -14,7 +14,7 @@ use ow_render::mesh::Vertex;
 use ow_render::gpu_deferred::{GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject};
 use ow_render::pass::ShadowPass;
 use ow_render::{
-    GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER, PBR_FRAGMENT_SHADER,
+    shader, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
 };
 use ow_world::WaterBody;
@@ -74,12 +74,25 @@ const _: () = assert!(SHADOW_CASCADE_COUNT >= 2);
 /// fixed lift beats a per-frame surface probe.
 const GROUND_SHADOW_LIFT: f32 = 0.02;
 
-/// Vertical speed above which an actor is treated as airborne.
+/// Vertical speed above which a walker is treated as airborne.
 ///
 /// The prologue's peds walk and fall but never jump, so this only has to
 /// separate "standing on the road" from "mid-fall": anything slower than a
 /// walking bob is grounded and casts a blob.
 const GROUNDED_MAX_VERTICAL_SPEED: f32 = 0.5;
+
+/// Vertical speed above which a vehicle is treated as airborne.
+///
+/// Deliberately looser than the walker bound, and for a structural reason rather
+/// than by taste: a ped's vertical speed is dominated by its walk bob and by the
+/// kerb-height steps it takes, which are centimetres per frame, so a tight bound
+/// is what separates walking from falling. A car has no walk cycle — its body's
+/// vertical speed is suspension breathing (centimetres at roughly 1 Hz) — while
+/// the only thing that should suppress a vehicle's blob is a genuine launch off
+/// the bank or the bridge, which happens at several metres per second. Copying
+/// the ped value here would trade a real classification (is the car in the air?)
+/// for a much noisier one (is the suspension settled this instant?).
+const VEHICLE_GROUNDED_MAX_VERTICAL_SPEED: f32 = 1.5;
 
 /// Half-extents of a character's contact blob (x across the feet, z along them).
 ///
@@ -87,6 +100,23 @@ const GROUNDED_MAX_VERTICAL_SPEED: f32 = 0.5;
 /// square of the quad, so a ~0.5 m half-extent puts the feet and the torso core
 /// AO at human scale.
 pub const CHARACTER_SHADOW_SCALE: Vec3 = Vec3::new(0.52, 1.0, 0.62);
+
+/// Half-extents of a vehicle's contact blob (x across the track, z along the
+/// wheelbase).
+///
+/// The shader's vehicle mode draws a chassis box plus four tire patches inside
+/// the unit square, so this is the old static blob's footprint (`1.35 x 2.65`,
+/// roughly a sedan's half-width and half-length) restored as a per-car
+/// footprint: one blob per car, scaled to the body it belongs to.
+pub const VEHICLE_SHADOW_SCALE: Vec3 = Vec3::new(1.35, 1.0, 2.65);
+
+/// Contact strength handed to `u_shadow_intensity`.
+///
+/// A constant rather than an inline literal in the draw so a pin can hold it: the
+/// failure this file was just cured of (uploads resolving to location `-1` on the
+/// HLSL-derived source) leaves the uniform at its GL default of `0.0`, i.e. an
+/// invisible shadow with no error. `0.78` is the value the pass has always used.
+pub const GROUND_SHADOW_INTENSITY: f32 = 0.78;
 
 /// True when every component of `v` is finite (`ow_math::Vec3` has no predicate).
 fn vec3_is_finite(v: Vec3) -> bool {
@@ -441,7 +471,10 @@ impl WaterSurface {
             // Walk triangles, not vertices: a long thin box (rails, ballast)
             // has its only vertices at the far ends, outside the river, yet
             // its faces cross the surface along the whole span.
-            for tri in indices.chunks_exact(3) {
+            //
+            // `.0` keeps the old `chunks_exact` semantics exactly: a trailing
+            // partial triangle is ignored, not read.
+            for tri in indices.as_chunks::<3>().0 {
                 let (Some(a), Some(b), Some(c)) = (
                     verts.get(tri[0] as usize),
                     verts.get(tri[1] as usize),
@@ -661,12 +694,32 @@ pub struct Renderer {
     pub sky_verts: Vec<Vertex>,
     pub sky_indices: Vec<u32>,
 
-    /// One ground-contact blob per grounded actor, rebuilt every frame.
+    /// One ground-contact blob per grounded body, rebuilt every frame.
     ///
     /// The per-blob transforms are baked into the vertices rather than pushed
-    /// as instanced attributes, so a crowd of any size is one draw call on a
-    /// GL path that has no instanced attribute divisor.
+    /// as instanced attributes, so a crowd of any size is one buffer on a GL
+    /// path that has no instanced attribute divisor. The buffer is shared by
+    /// both shadow kinds; [`ShadowRange`]s slice it into at most two draws,
+    /// because the kind can only be bound as state (`u_shadow_type`), not
+    /// carried per vertex without touching the engine's shader and vertex
+    /// layout.
     dyn_shadows: MeshBuf,
+
+    /// Index ranges of the frame's blobs, one per kind that is present.
+    ///
+    /// Reused every frame (see [`Self::build_ground_shadows`]) so steady-state
+    /// submission allocates nothing.
+    shadow_ranges: Vec<ShadowRange>,
+
+    /// Which source [`Self::shadow`] was compiled from, captured once at
+    /// construction.
+    ///
+    /// The upload names come from this value, never from a literal, and never
+    /// from a fresh read of the process-wide switch: the program that was
+    /// actually compiled is the one that decides whether a name resolves, so a
+    /// switch flipped after construction must not move the uploads to names the
+    /// linked program does not declare.
+    shadow_source: shader::ShaderSourceKind,
 
     pub width: i32,
     pub height: i32,
@@ -866,7 +919,17 @@ impl Renderer {
         .map_err(|e| format!("PBR shader: {e}"))?;
         let sky = GlProgram::from_source(SKY_DOME_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER)
             .map_err(|e| format!("sky shader: {e}"))?;
-        let shadow = GlProgram::from_source(GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER)
+        // Driver gate for the HLSL-derived ground-shadow GLSL. The engine
+        // creates its context through the legacy `opengl32.dll` +
+        // `PIXELFORMATDESCRIPTOR` path, so it never *asks* for a version:
+        // whatever the driver reports is what has to compile. The generated
+        // source is `#version 450` with `layout(binding = ...)` uniform blocks,
+        // so the Rust `#version 130` constants stay the default and the derived
+        // pair is only used when the reported version allows it.
+        let driver_version = gl::get_driver_string(gl::GL_VERSION);
+        let shadow_source = shader::select_and_set_ground_shadow_source(&driver_version);
+        let (shadow_vertex, shadow_fragment) = shader::ground_shadow_sources_for(shadow_source);
+        let shadow = GlProgram::from_source(shadow_vertex, shadow_fragment)
             .map_err(|e| format!("shadow shader: {e}"))?;
 
         let (sky_verts, sky_indices) = build_sky_dome(16, 24, 600.0, -40.0);
@@ -888,6 +951,8 @@ impl Renderer {
             sky_verts,
             sky_indices,
             dyn_shadows: MeshBuf::new(),
+            shadow_ranges: Vec::with_capacity(ShadowKind::ALL.len()),
+            shadow_source,
             width: width as i32,
             height: height as i32,
             bank_static: MeshBuf::new(),
@@ -1517,35 +1582,53 @@ impl Renderer {
         gl::glEnable(gl::GL_CULL_FACE);
     }
 
-    /// Soft ground-contact blobs under the actors.
+    /// Soft ground-contact blobs under the actors and vehicles.
     ///
-    /// One blended quad per grounded actor, transformed into place by
+    /// One blended quad per grounded body, transformed into place by
     /// [`ground_shadow_matrix`] in [`Renderer::build_ground_shadows`] and baked
-    /// into a single buffer, so the whole crowd costs one draw call.
+    /// into a single buffer. That buffer is drawn once per kind present (at most
+    /// two calls) because the shader's mode is a uniform, not a vertex
+    /// attribute — see [`ShadowRange`] for why the kind cannot travel per vertex
+    /// in this crate.
     ///
     /// # Safety
     /// Requires the GL context documented at the top of the module.
     unsafe fn draw_ground_shadows(&mut self, proj: &Mat4, view: &Mat4) {
         if self.dyn_shadows.indices.is_empty() {
+            // Nothing to draw. Both callers bind the PBR program before this
+            // pass, so returning early cannot leave the shadow program bound.
             return;
         }
+        // Every name and value below comes from the plan for the source
+        // `self.shadow` was compiled from. A literal here resolves to location -1
+        // on the derived source and writes nothing, silently — and the plan is
+        // what the upload pin records, so a wrong value at this call site is
+        // catchable without a GL context.
+        let plan = ground_shadow_uploads(self.shadow_source, proj, view);
         self.shadow.bind();
-        self.shadow.set_uniform_mat4("u_proj", proj);
-        self.shadow.set_uniform_mat4("u_view", view);
-        self.shadow.set_uniform_1f("u_shadow_intensity", 0.78);
+        for upload in plan.setup {
+            upload.apply(&self.shadow);
+        }
         gl::glEnable(gl::GL_BLEND);
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
         gl::glDepthMask(0);
-        // The blobs are character footprints: the shader's `1` mode draws the
-        // dual foot ellipses plus the torso core AO, and its `0` mode the
-        // vehicle chassis/tire pattern. Vehicles are not submitted yet.
-        self.shadow.set_uniform_1i("u_shadow_type", 1);
-        self.shadow.set_uniform_mat4("u_model", &Mat4::IDENTITY);
-        draw_mesh(&self.dyn_shadows.verts, &self.dyn_shadows.indices);
-        self.draw_calls += 1;
-        self.triangles += self.dyn_shadows.indices.len() as u32 / 3;
+        plan.model.apply(&self.shadow);
+        // One call per kind, each with its own `u_shadow_type`. Copying the
+        // range by value keeps the borrow of `self.shadow_ranges` out of the
+        // counters below; there are at most two, and `ShadowRange` is `Copy`.
+        for i in 0..self.shadow_ranges.len() {
+            let (mode, first, last) = shadow_draw_params(self.shadow_ranges[i]);
+            ShadowUpload::Int(plan.kind, mode).apply(&self.shadow);
+            draw_mesh(&self.dyn_shadows.verts, &self.dyn_shadows.indices[first..last]);
+            self.draw_calls += 1;
+            self.triangles += (last - first) as u32 / 3;
+        }
         gl::glDepthMask(1);
         gl::glDisable(gl::GL_BLEND);
+        // Leave the PBR program bound: the overlay passes bind it themselves,
+        // but a frame with no water, no emissive and no particles would
+        // otherwise end on the shadow program and rely on the final `unbind`.
+        self.pbr.bind();
     }
 
     /// Sky dome gradient, drawn before the opaque scene.
@@ -1578,14 +1661,15 @@ impl Renderer {
         push_snow_quads(&mut self.dyn_particles, flakes, cam_right, cam_up);
     }
 
-    /// Fills this frame's ground-contact blobs; returns how many will be drawn.
+    /// Fills this frame's ground-contact blobs; returns how many were written.
     ///
-    /// The frame driver gathers one [`ShadowCaster`] per actor it knows about
+    /// The frame driver gathers one [`ShadowCaster`] per body it knows about
     /// (see `App::collect_shadow_casters`) and this pass decides which of them
-    /// are drawn; an empty result skips the draw entirely, so a level with
-    /// nobody standing on the ground submits no shadow call at all.
+    /// are drawn. Both output buffers are cleared here, so an empty result skips
+    /// the draw entirely: a level with nobody on the ground submits no shadow
+    /// call at all, and the ranges always describe the buffer they came with.
     pub fn build_ground_shadows(&mut self, casters: &[ShadowCaster]) -> usize {
-        push_ground_shadow_quads(&mut self.dyn_shadows, casters)
+        push_ground_shadow_quads(&mut self.dyn_shadows, &mut self.shadow_ranges, casters)
     }
 
 
@@ -2130,31 +2214,108 @@ fn build_sky_dome(rings: usize, sectors: usize, radius: f32, y_offset: f32) -> (
     (verts, indices)
 }
 
-/// One actor's candidate ground-contact blob, gathered by the frame driver.
+/// Which body a contact blob belongs to, and therefore which shader mode draws
+/// it.
 ///
-/// The frame driver owns the actor list, so it also owns the decision of who is
-/// on the ground; this record carries that decision into the pass instead of
-/// letting the pass reach back into the simulation.
+/// The two modes are the shader's own branch on `u_shadow_type`: `0` paints a
+/// chassis box with four tire patches, `1` two foot ellipses with a torso core
+/// AO. They are not interchangeable — feeding a car's footprint to the walker
+/// mode draws two giant feet under the car — so the kind travels with the caster
+/// and becomes the uniform of the draw call that covers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowKind {
+    /// Walking body: dual foot ellipses plus torso core AO (`u_shadow_type = 1`).
+    Character,
+    /// Wheeled body: chassis box plus four tire patches (`u_shadow_type = 0`).
+    Vehicle,
+}
+
+impl ShadowKind {
+    /// Submission order, which is also the order of the ranges in a frame.
+    ///
+    /// Fixed so the buffer layout is a function of the caster list alone: the
+    /// pins can then assert exact ranges instead of "a range somewhere".
+    pub const ALL: [ShadowKind; 2] = [ShadowKind::Character, ShadowKind::Vehicle];
+
+    /// The `u_shadow_type` value this kind needs bound before its draw.
+    pub fn shader_type(self) -> i32 {
+        match self {
+            ShadowKind::Character => 1,
+            ShadowKind::Vehicle => 0,
+        }
+    }
+
+    /// The canonical footprint a caster of this kind is submitted with.
+    pub fn footprint(self) -> Vec3 {
+        match self {
+            ShadowKind::Character => CHARACTER_SHADOW_SCALE,
+            ShadowKind::Vehicle => VEHICLE_SHADOW_SCALE,
+        }
+    }
+}
+
+/// One draw call's worth of blobs: an index range in the shared shadow buffer
+/// plus the mode the program must be in for it.
+///
+/// This exists because of how the two kinds have to reach the GPU. The pass
+/// could in principle carry the kind as a per-vertex attribute and draw
+/// everything once, but that would mean editing the ground-shadow GLSL in
+/// `crates/render/src/shader.rs` and widening `ow_render::mesh::Vertex` — the
+/// shader is shared with the deferred pipeline and the vertex layout is the
+/// engine's contract, so neither is a prologue decision. Without an attribute,
+/// the kind can only be per-draw state (`u_shadow_type`), so the honest shape is
+/// **one vertex buffer, one index buffer, and one draw call per kind that is
+/// present** — at most two per frame, both from the same buffer, so the
+/// transform-baking that keeps the crowd cheap is untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowRange {
+    /// Mode this range is drawn in.
+    pub kind: ShadowKind,
+    /// First index of this kind's blobs in the shared index buffer.
+    pub start: u32,
+    /// Index count for this range: 6 per blob.
+    pub count: u32,
+}
+
+/// One body's candidate ground-contact blob, gathered by the frame driver.
+///
+/// The frame driver owns the actor and vehicle lists, so it also owns the
+/// decision of who is on the ground; this record carries that decision into the
+/// pass instead of letting the pass reach back into the simulation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowCaster {
-    /// Foot position. `y` is the surface the actor stands on, not the ground
-    /// plane: a ped on the bank casts its blob on the bank.
+    /// Contact position. `y` is the surface the body rests on, not the ground
+    /// plane: a ped on the bank casts its blob on the bank, and a car casts its
+    /// blob on the road height it last drove on.
     pub pos: Vec3,
     /// Facing, used to align the blob's long axis with the body.
     pub yaw: f32,
-    /// Half-extents of the quad before yaw/translation.
+    /// Half-extents of the quad before yaw/translation
+    /// ([`ShadowKind::footprint`] is the canonical value for each kind).
     pub scale: Vec3,
-    /// Set by [`actor_is_grounded`]. A jumping actor casts nothing.
+    /// Which body this is, i.e. which shader mode draws it.
+    pub kind: ShadowKind,
+    /// Set by [`actor_is_grounded`]/[`vehicle_is_grounded`]. An airborne body
+    /// casts nothing.
     pub grounded: bool,
 }
 
-/// Whether an actor standing at `feet` with velocity `vel` rests on the ground.
+/// Whether a walker standing at `feet` with velocity `vel` rests on the ground.
 ///
 /// A non-finite position is treated as airborne so a poisoned actor cannot
 /// place a blob at infinity; the vertical-speed threshold is the pass's own
 /// policy (see [`GROUNDED_MAX_VERTICAL_SPEED`]).
 pub fn actor_is_grounded(feet: Vec3, vel: Vec3) -> bool {
     vec3_is_finite(feet) && vel.y.abs() <= GROUNDED_MAX_VERTICAL_SPEED
+}
+
+/// Whether a vehicle whose contact patch is at `pos` rests on the ground.
+///
+/// Same shape as [`actor_is_grounded`] with its own, deliberately looser
+/// threshold — see [`VEHICLE_GROUNDED_MAX_VERTICAL_SPEED`] for why a car's
+/// vertical speed means something different from a walker's.
+pub fn vehicle_is_grounded(pos: Vec3, vel: Vec3) -> bool {
+    vec3_is_finite(pos) && vel.y.abs() <= VEHICLE_GROUNDED_MAX_VERTICAL_SPEED
 }
 
 /// Places a contact blob: translate to `pos`, yaw about +Y, then scale.
@@ -2170,13 +2331,120 @@ pub fn ground_shadow_matrix(pos: Vec3, yaw: f32, scale: Vec3) -> Mat4 {
     )
 }
 
-/// Appends one quad per grounded, finite caster; returns how many were written.
+/// Whether this caster can be drawn at all.
+///
+/// The three rejections are the same for both kinds: airborne (the frame driver
+/// already decided), a non-finite transform, or a footprint that would either
+/// collapse to zero area or flip the winding (the pass leaves face culling on,
+/// so a negative extent would silently disappear *and* leave a hole).
+fn shadow_caster_is_drawable(caster: &ShadowCaster) -> bool {
+    if !caster.grounded || !vec3_is_finite(caster.pos) || !caster.yaw.is_finite() {
+        return false;
+    }
+    let scale = caster.scale;
+    vec3_is_finite(scale) && scale.x > 0.0 && scale.z > 0.0
+}
+
+/// What one shadow draw call needs: the mode to bind, and the index window.
+///
+/// Split from [`Renderer::draw_ground_shadows`] so the value that actually
+/// reaches `u_shadow_type` — not just the range it came from — is reachable
+/// without a GL context. The draw itself stays read-verified; this is the honest
+/// boundary of a headless pin.
+fn shadow_draw_params(range: ShadowRange) -> (i32, usize, usize) {
+    let first = range.start as usize;
+    let last = first + range.count as usize;
+    (range.kind.shader_type(), first, last)
+}
+
+/// The uniform-name table the ground-shadow upload must use for `kind`.
+///
+/// These names are deliberately *not* constants of this file. The HLSL-derived
+/// source puts every ground-shadow uniform inside a UBO block instance
+/// (`GroundShadowFrame.u_model`, `GroundShadowParams.u_shadow_type`), so a bare
+/// name resolves to location `-1`, `GlProgram::set_uniform_*` silently writes
+/// nothing, and the pass draws with `u_shadow_type` = 0 (walker blobs under the
+/// chassis) and `u_shadow_intensity` = 0 (invisible). No GL error is raised at
+/// any point, which is why this is a table lookup and not four literals: the
+/// table lives beside the shader text in `ow_render::shader`, is indexed by the
+/// same [`shader::ShaderSourceKind`] that selected that text, and must not be
+/// copied into the prologue where the two could be edited apart.
+fn shadow_upload_uniforms(kind: shader::ShaderSourceKind) -> &'static shader::GroundShadowUniforms {
+    shader::ground_shadow_uniforms_for(kind)
+}
+
+/// One uniform write the ground-shadow pass performs, recorded without GL.
+///
+/// The value travels with the name so a pin can assert the *argument the draw
+/// passes*, not just the constant it was derived from: replacing the intensity at
+/// the call site with a literal keeps a constant check green, and this does not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShadowUpload {
+    Mat4(&'static str, Mat4),
+    Float(&'static str, f32),
+    Int(&'static str, i32),
+}
+
+impl ShadowUpload {
+    /// Performs the recorded call. `GlProgram::set_uniform_*` no-ops on a name the
+    /// linked program does not declare, which is exactly why the names come from
+    /// [`ground_shadow_uploads`] and are pinned against the declarations.
+    fn apply(self, program: &GlProgram) {
+        match self {
+            ShadowUpload::Mat4(name, value) => program.set_uniform_mat4(name, &value),
+            ShadowUpload::Float(name, value) => program.set_uniform_1f(name, value),
+            ShadowUpload::Int(name, value) => program.set_uniform_1i(name, value),
+        }
+    }
+}
+
+/// Everything one ground-shadow draw binds, in the order it binds it.
+///
+/// [`ShadowUploadPlan::setup`] goes out before the blend/depth state changes,
+/// [`ShadowUploadPlan::model`] after them and before the first draw, and
+/// [`ShadowUploadPlan::kind`] is the name the per-range mode is written to
+/// immediately before each range is drawn. Building the plan is pure, so the
+/// values a real frame uploads are reachable from a test; only the GL calls
+/// themselves are not.
+struct ShadowUploadPlan {
+    setup: [ShadowUpload; 3],
+    model: ShadowUpload,
+    kind: &'static str,
+}
+
+/// The uniform plan for a ground-shadow draw from `kind`'s source pair.
+fn ground_shadow_uploads(
+    kind: shader::ShaderSourceKind,
+    proj: &Mat4,
+    view: &Mat4,
+) -> ShadowUploadPlan {
+    let uniforms = shadow_upload_uniforms(kind);
+    ShadowUploadPlan {
+        setup: [
+            ShadowUpload::Mat4(uniforms.proj, *proj),
+            ShadowUpload::Mat4(uniforms.view, *view),
+            ShadowUpload::Float(uniforms.intensity, GROUND_SHADOW_INTENSITY),
+        ],
+        model: ShadowUpload::Mat4(uniforms.model, Mat4::IDENTITY),
+        kind: uniforms.kind,
+    }
+}
+
+/// Appends one quad per drawable caster and records one index range per kind;
+/// returns how many blobs were written.
 ///
 /// Split out of [`Renderer::build_ground_shadows`] so the submission policy is
-/// testable without a GL context: a caster that is airborne, carries a
-/// non-finite position/yaw/scale or a degenerate footprint is skipped instead
-/// of being baked into the buffer as NaN or a zero-area quad.
-fn push_ground_shadow_quads(buf: &mut MeshBuf, casters: &[ShadowCaster]) -> usize {
+/// testable without a GL context. `ranges` is cleared first and ends up holding
+/// at most one entry per [`ShadowKind`], in [`ShadowKind::ALL`] order, with each
+/// range's `start` equal to the previous range's end — the ranges tile the index
+/// buffer exactly, so the draw loop can never skip or repeat a blob.
+fn push_ground_shadow_quads(
+    buf: &mut MeshBuf,
+    ranges: &mut Vec<ShadowRange>,
+    casters: &[ShadowCaster],
+) -> usize {
+    buf.clear();
+    ranges.clear();
     let local = [
         Vec3::new(-1.0, 0.0, -1.0),
         Vec3::new(1.0, 0.0, -1.0),
@@ -2184,29 +2452,31 @@ fn push_ground_shadow_quads(buf: &mut MeshBuf, casters: &[ShadowCaster]) -> usiz
         Vec3::new(-1.0, 0.0, 1.0),
     ];
     let mut written = 0;
-    for caster in casters {
-        if !caster.grounded || !vec3_is_finite(caster.pos) || !caster.yaw.is_finite() {
-            continue;
+    for kind in ShadowKind::ALL {
+        let start = buf.indices.len() as u32;
+        for caster in casters.iter().filter(|c| c.kind == kind) {
+            if !shadow_caster_is_drawable(caster) {
+                continue;
+            }
+            let scale = caster.scale;
+            let matrix = ground_shadow_matrix(caster.pos, caster.yaw, scale);
+            let corner = |v: Vec3| matrix.transform_point(v);
+            buf.quad_uv(
+                corner(local[0]),
+                corner(local[1]),
+                corner(local[2]),
+                corner(local[3]),
+                Vec3::UP,
+                Vec2::ZERO,
+                Vec2::ONE,
+                Vec4::ONE,
+            );
+            written += 1;
         }
-        let scale = caster.scale;
-        // A non-positive extent would flip the winding (the pass leaves face
-        // culling on) or collapse the quad; both are worse than no blob.
-        if !vec3_is_finite(scale) || scale.x <= 0.0 || scale.z <= 0.0 {
-            continue;
+        let count = buf.indices.len() as u32 - start;
+        if count > 0 {
+            ranges.push(ShadowRange { kind, start, count });
         }
-        let matrix = ground_shadow_matrix(caster.pos, caster.yaw, scale);
-        let corner = |v: Vec3| matrix.transform_point(v);
-        buf.quad_uv(
-            corner(local[0]),
-            corner(local[1]),
-            corner(local[2]),
-            corner(local[3]),
-            Vec3::UP,
-            Vec2::ZERO,
-            Vec2::ONE,
-            Vec4::ONE,
-        );
-        written += 1;
     }
     written
 }
@@ -2543,9 +2813,12 @@ mod tests {
         surface.apply_level(&level);
         surface.animate(0.7);
 
-        assert!(surface.indices.len().is_multiple_of(3));
+        // Same guarantee as `is_multiple_of(3)`, but it names what the loop
+        // below needs: whole triangles and nothing stranded at the end.
+        let (triangles, tail) = surface.indices.as_chunks::<3>();
+        assert!(tail.is_empty(), "index buffer must hold whole triangles: {tail:?}");
         assert_eq!(surface.verts.len(), surface.base.len());
-        for tri in surface.indices.chunks_exact(3) {
+        for tri in triangles {
             for index in tri {
                 assert!((*index as usize) < surface.verts.len());
             }
@@ -2713,39 +2986,86 @@ mod tests {
         assert!((spans(|v| v.position.y) - 1.0).abs() < 1.0e-6);
     }
 
-    /// The shadow pass draws one blob per grounded actor, under that actor's own
-    /// XZ and at that actor's own surface height, which is exactly what its doc
-    /// comment claims. An airborne actor casts nothing, and a frame with nobody
-    /// on the ground submits no shadow draw at all.
+    /// Pushes casters through the submission path and hands back everything the
+    /// draw loop reads: the buffer, the ranges, and the blob count.
+    fn submit_shadows(casters: &[ShadowCaster]) -> (MeshBuf, Vec<ShadowRange>, usize) {
+        let mut buf = MeshBuf::new();
+        let mut ranges = Vec::new();
+        let written = push_ground_shadow_quads(&mut buf, &mut ranges, casters);
+        (buf, ranges, written)
+    }
+
+    fn character_at(x: f32, y: f32, z: f32) -> ShadowCaster {
+        ShadowCaster {
+            pos: Vec3::new(x, y, z),
+            yaw: 0.0,
+            scale: ShadowKind::Character.footprint(),
+            kind: ShadowKind::Character,
+            grounded: true,
+        }
+    }
+
+    fn vehicle_at(x: f32, y: f32, z: f32) -> ShadowCaster {
+        ShadowCaster {
+            pos: Vec3::new(x, y, z),
+            yaw: 0.0,
+            scale: ShadowKind::Vehicle.footprint(),
+            kind: ShadowKind::Vehicle,
+            grounded: true,
+        }
+    }
+
+    /// X and Z extent of a run of shadow vertices.
+    fn shadow_spans(verts: &[ow_render::mesh::Vertex]) -> (f32, f32) {
+        let span = |mut values: Vec<f32>| {
+            values.sort_by(|a, b| a.partial_cmp(b).expect("finite spans"));
+            values[values.len() - 1] - values[0]
+        };
+        (
+            span(verts.iter().map(|v| v.position.x).collect()),
+            span(verts.iter().map(|v| v.position.z).collect()),
+        )
+    }
+
+    /// Centre of a four-corner blob.
+    fn blob_centre(blob: &[ow_render::mesh::Vertex]) -> Vec3 {
+        let sum = blob.iter().fold(Vec3::ZERO, |sum, v| sum + v.position);
+        sum * 0.25
+    }
+
+    /// The shadow pass draws one blob per grounded body, under that body's own
+    /// XZ and at its own surface height, which is exactly what its doc comment
+    /// claims. An airborne body casts nothing, and a frame with nobody on the
+    /// ground submits no shadow draw at all.
     #[test]
     fn ground_shadow_submission_is_one_blob_per_grounded_actor() {
         let casters = [
-            ShadowCaster {
-                pos: Vec3::new(10.0, 0.0, -4.0),
-                yaw: 0.0,
-                scale: CHARACTER_SHADOW_SCALE,
-                grounded: true,
-            },
+            character_at(10.0, 0.0, -4.0),
             // On the bank: the blob must sit on the bank, not on the road plane.
             ShadowCaster {
-                pos: Vec3::new(-3.0, 1.75, 8.0),
                 yaw: 1.2,
-                scale: CHARACTER_SHADOW_SCALE,
-                grounded: true,
+                ..character_at(-3.0, 1.75, 8.0)
             },
             // Airborne over the bank: jumped clear of the surface.
             ShadowCaster {
-                pos: Vec3::new(20.0, 3.0, 2.0),
-                yaw: 0.0,
-                scale: CHARACTER_SHADOW_SCALE,
                 grounded: false,
+                ..character_at(20.0, 3.0, 2.0)
             },
         ];
 
-        let mut buf = MeshBuf::new();
-        assert_eq!(push_ground_shadow_quads(&mut buf, &casters), 2);
+        let (buf, ranges, written) = submit_shadows(&casters);
+        assert_eq!(written, 2);
         assert_eq!(buf.verts.len(), 8, "two blobs, four corners each");
         assert_eq!(buf.indices.len(), 12);
+        assert_eq!(
+            ranges,
+            [ShadowRange {
+                kind: ShadowKind::Character,
+                start: 0,
+                count: 12,
+            }],
+            "one range, and it covers the whole buffer"
+        );
         for v in &buf.verts {
             assert!(
                 v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite(),
@@ -2757,12 +3077,15 @@ mod tests {
         // Blob N is quad N, centred on caster N.
         let grounded = [&casters[0], &casters[1]];
         for (blob, caster) in buf.verts.chunks(4).zip(grounded) {
-            let centre = blob
-                .iter()
-                .fold(Vec3::ZERO, |sum, v| sum + v.position)
-                * 0.25;
-            assert!((centre.x - caster.pos.x).abs() < 1.0e-5, "blob XZ follows the actor");
-            assert!((centre.z - caster.pos.z).abs() < 1.0e-5, "blob XZ follows the actor");
+            let centre = blob_centre(blob);
+            assert!(
+                (centre.x - caster.pos.x).abs() < 1.0e-5,
+                "blob XZ follows the actor"
+            );
+            assert!(
+                (centre.z - caster.pos.z).abs() < 1.0e-5,
+                "blob XZ follows the actor"
+            );
             assert!(
                 (centre.y - (caster.pos.y + GROUND_SHADOW_LIFT)).abs() < 1.0e-5,
                 "blob height follows the surface the actor stands on"
@@ -2778,81 +3101,201 @@ mod tests {
         );
 
         // Nobody grounded: nothing to draw, so the pass skips its call entirely.
-        let mut empty = MeshBuf::new();
-        assert_eq!(push_ground_shadow_quads(&mut empty, &casters[2..]), 0);
+        let (empty, no_ranges, none) = submit_shadows(&casters[2..]);
+        assert_eq!(none, 0);
         assert!(empty.indices.is_empty());
+        assert!(no_ranges.is_empty(), "an empty buffer has no ranges");
 
         // Hostile or degenerate footprints are dropped rather than baked in.
-        let mut hostile = MeshBuf::new();
-        assert_eq!(
-            push_ground_shadow_quads(
-                &mut hostile,
-                &[
-                    ShadowCaster {
-                        pos: Vec3::new(f32::NAN, 0.0, 0.0),
-                        ..casters[0]
-                    },
-                    ShadowCaster {
-                        scale: Vec3::new(0.0, 1.0, 1.0),
-                        ..casters[0]
-                    },
-                    ShadowCaster {
-                        scale: Vec3::new(1.0, 1.0, -1.0),
-                        ..casters[0]
-                    },
-                    ShadowCaster {
-                        yaw: f32::INFINITY,
-                        ..casters[0]
-                    },
-                ],
-            ),
-            0
-        );
+        let (hostile, hostile_ranges, hostile_count) = submit_shadows(&[
+            ShadowCaster {
+                pos: Vec3::new(f32::NAN, 0.0, 0.0),
+                ..casters[0]
+            },
+            ShadowCaster {
+                scale: Vec3::new(0.0, 1.0, 1.0),
+                ..casters[0]
+            },
+            ShadowCaster {
+                scale: Vec3::new(1.0, 1.0, -1.0),
+                ..casters[0]
+            },
+            ShadowCaster {
+                yaw: f32::INFINITY,
+                ..casters[0]
+            },
+        ]);
+        assert_eq!(hostile_count, 0);
         assert!(hostile.verts.is_empty());
+        assert!(hostile_ranges.is_empty());
+    }
+
+    /// A mixed crowd needs both shader modes, so it costs exactly two calls over
+    /// one buffer, plus the property the draw loop relies on: the ranges tile the
+    /// index buffer, with no gap and no overlap, and each range holds only its
+    /// own kind's blobs.
+    #[test]
+    fn mixed_crowd_submits_one_range_per_kind() {
+        let casters = [
+            character_at(0.0, 0.0, 0.0),
+            character_at(1.0, 0.0, 0.0),
+            vehicle_at(5.0, 0.0, 5.0),
+        ];
+        let (buf, ranges, written) = submit_shadows(&casters);
+        assert_eq!(written, 3);
+        assert_eq!(buf.verts.len(), 12);
+        assert_eq!(buf.indices.len(), 18);
+        assert_eq!(
+            ranges,
+            [
+                ShadowRange {
+                    kind: ShadowKind::Character,
+                    start: 0,
+                    count: 12,
+                },
+                ShadowRange {
+                    kind: ShadowKind::Vehicle,
+                    start: 12,
+                    count: 6,
+                },
+            ],
+            "characters first, then vehicles, tiling the buffer"
+        );
+        let mut next = 0;
+        for range in &ranges {
+            assert_eq!(range.start, next, "ranges must not overlap or skip");
+            next += range.count;
+        }
+        assert_eq!(next as usize, buf.indices.len());
+
+        // What each call binds, and which indices it draws: the walkers in the
+        // character mode over the first index window, the car in vehicle mode
+        // over the second. This is the value that reaches `u_shadow_type`.
+        assert_eq!(
+            shadow_draw_params(ranges[0]),
+            (1, 0, 12),
+            "walkers bind the on-foot mode"
+        );
+        assert_eq!(
+            shadow_draw_params(ranges[1]),
+            (0, 12, 18),
+            "the car binds the vehicle mode"
+        );
+
+        // The character range covers exactly the two walkers (four corners each).
+        let characters = &buf.verts[0..8];
+        assert!((blob_centre(&characters[0..4]).x - 0.0).abs() < 1.0e-5);
+        assert!((blob_centre(&characters[4..8]).x - 1.0).abs() < 1.0e-5);
+        // The vehicle range covers exactly the car, on its own footprint.
+        let vehicle = &buf.verts[8..12];
+        let centre = blob_centre(vehicle);
+        assert!((centre.x - 5.0).abs() < 1.0e-5);
+        assert!((centre.z - 5.0).abs() < 1.0e-5);
+        let (x_span, z_span) = shadow_spans(vehicle);
+        assert!(
+            (x_span - 2.7).abs() < 1.0e-5 && (z_span - 5.3).abs() < 1.0e-5,
+            "a car blob is 2.7 x 5.3 m, not a walker footprint: {x_span} x {z_span}"
+        );
+    }
+
+    /// Vehicles are submitted in the shader's vehicle mode with the vehicle
+    /// footprint, and the range — not the caster — is what the draw loop reads
+    /// its `u_shadow_type` from, so the mode is pinned where it is bound.
+    #[test]
+    fn vehicle_shadow_casters_draw_in_vehicle_mode() {
+        assert_eq!(ShadowKind::Vehicle.shader_type(), 0);
+        assert_eq!(ShadowKind::Character.shader_type(), 1);
+        // The numbers, not the alias: a footprint that shrank to a walker's
+        // would still satisfy `footprint() == VEHICLE_SHADOW_SCALE` while the
+        // car rendered with two giant feet.
+        assert_eq!(ShadowKind::Vehicle.footprint(), Vec3::new(1.35, 1.0, 2.65));
+        assert_eq!(ShadowKind::Character.footprint(), Vec3::new(0.52, 1.0, 0.62));
+        assert_eq!(ShadowKind::ALL, [ShadowKind::Character, ShadowKind::Vehicle]);
+
+        let casters = [vehicle_at(2.0, 0.0, 5.0), vehicle_at(-7.0, 0.4, 1.0)];
+        let (buf, ranges, written) = submit_shadows(&casters);
+        assert_eq!(written, 2);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(
+            ranges[0].kind.shader_type(),
+            0,
+            "the range carries the mode the draw binds"
+        );
+        assert_eq!(ranges[0].count, 12);
+        // Each blob sits on its own car, at its own road height.
+        for (blob, caster) in buf.verts.chunks(4).zip(&casters) {
+            let centre = blob_centre(blob);
+            assert!((centre.x - caster.pos.x).abs() < 1.0e-5);
+            assert!((centre.z - caster.pos.z).abs() < 1.0e-5);
+            assert!((centre.y - (caster.pos.y + GROUND_SHADOW_LIFT)).abs() < 1.0e-5);
+            let (x_span, z_span) = shadow_spans(blob);
+            assert!((x_span - 2.7).abs() < 1.0e-5);
+            assert!((z_span - 5.3).abs() < 1.0e-5);
+        }
+    }
+
+    /// A vehicle that is not grounded casts nothing, and it grounds against its
+    /// own threshold rather than the walker's — the two are different questions.
+    #[test]
+    fn airborne_vehicle_casts_nothing_and_grounds_on_its_own_threshold() {
+        let airborne = ShadowCaster {
+            grounded: false,
+            ..vehicle_at(1.0, 2.0, 1.0)
+        };
+        let (buf, ranges, written) = submit_shadows(&[airborne]);
+        assert_eq!(written, 0);
+        assert!(ranges.is_empty());
+        assert!(buf.indices.is_empty());
+
+        // A poisoned contact patch is dropped by the same policy as a walker's.
+        let poisoned = ShadowCaster {
+            pos: Vec3::new(f32::NAN, 0.0, 0.0),
+            ..vehicle_at(1.0, 0.0, 1.0)
+        };
+        assert_eq!(submit_shadows(&[poisoned]).2, 0);
+
+        // Suspension breathing (a metre per second of body motion) is contact;
+        // a real launch is not.
+        let patch = Vec3::new(1.0, 0.0, 1.0);
+        assert!(vehicle_is_grounded(patch, Vec3::new(0.0, 1.2, 0.0)));
+        assert!(!vehicle_is_grounded(patch, Vec3::new(0.0, 3.0, 0.0)));
+        assert!(!vehicle_is_grounded(patch, Vec3::new(0.0, -9.0, 0.0)));
+        assert!(!vehicle_is_grounded(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::ZERO
+        ));
+        // The vehicle bound is deliberately looser than the walker's, and that
+        // difference is the point: the same 1.2 m/s is a fall for a person.
+        assert!(!actor_is_grounded(patch, Vec3::new(0.0, 1.2, 0.0)));
+        assert!(vehicle_is_grounded(patch, Vec3::new(0.0, 1.2, 0.0)));
     }
 
     /// The footprint reaches the vertices: a long, thin blob turns with its
-    /// actor instead of staying axis-aligned.
+    /// body instead of staying axis-aligned.
     #[test]
     fn ground_shadow_blob_follows_its_actor_yaw() {
         let caster = ShadowCaster {
-            pos: Vec3::new(4.0, 0.0, -6.0),
-            yaw: 0.0,
             scale: Vec3::new(0.5, 1.0, 1.5),
-            grounded: true,
-        };
-        let spans = |buf: &MeshBuf| {
-            let xs: Vec<f32> = buf.verts.iter().map(|v| v.position.x).collect();
-            let zs: Vec<f32> = buf.verts.iter().map(|v| v.position.z).collect();
-            let span = |values: &[f32]| {
-                values.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
-                    - values.iter().cloned().fold(f32::INFINITY, f32::min)
-            };
-            (span(&xs), span(&zs))
+            ..character_at(4.0, 0.0, -6.0)
         };
 
-        let mut forward = MeshBuf::new();
-        push_ground_shadow_quads(&mut forward, &[caster]);
-        let (x_span, z_span) = spans(&forward);
+        let (forward, _, _) = submit_shadows(&[caster]);
+        let (x_span, z_span) = shadow_spans(&forward.verts);
         assert!((x_span - 1.0).abs() < 1.0e-5, "x half-extent 0.5");
         assert!((z_span - 3.0).abs() < 1.0e-5, "z half-extent 1.5");
 
-        let mut turned = MeshBuf::new();
-        push_ground_shadow_quads(
-            &mut turned,
-            &[ShadowCaster {
-                yaw: std::f32::consts::FRAC_PI_2,
-                ..caster
-            }],
-        );
-        let (x_span, z_span) = spans(&turned);
+        let (turned, _, _) = submit_shadows(&[ShadowCaster {
+            yaw: std::f32::consts::FRAC_PI_2,
+            ..caster
+        }]);
+        let (x_span, z_span) = shadow_spans(&turned.verts);
         assert!(
             (x_span - 3.0).abs() < 1.0e-5 && (z_span - 1.0).abs() < 1.0e-5,
             "a quarter turn swaps the footprint axes: {x_span} x {z_span}"
         );
     }
 
-    /// The arbitration the frame driver applies to each actor: a walking bob is
+    /// The arbitration the frame driver applies to each walker: a walking bob is
     /// on the ground, a fall is not, and a poisoned position never is.
     #[test]
     fn actor_grounding_policy_separates_walking_from_falling() {
@@ -2873,6 +3316,201 @@ mod tests {
             Vec3::new(1.0, f32::INFINITY, 0.0),
             Vec3::ZERO
         ));
+    }
+
+    /// The upload table for each source kind must be exactly the set of names
+    /// that source's GLSL declares.
+    ///
+    /// This is the anti-drift pin for the silent-wrong-image class: the
+    /// HLSL-derived goldens put every uniform in a UBO block instance, a bare
+    /// name then resolves to `-1`, `set_uniform_*` writes nothing and the pass
+    /// draws with mode 0 and intensity 0 without a single GL error. Asserted
+    /// against the *declared* names parsed out of the GLSL, not against a second
+    /// hand-written list, so renaming a cbuffer or adding a uniform cannot leave
+    /// the uploader behind.
+    #[test]
+    fn shadow_upload_names_match_the_declared_glsl_for_each_source() {
+        use std::collections::BTreeSet;
+
+        for kind in [
+            shader::ShaderSourceKind::RustConstant,
+            shader::ShaderSourceKind::HlslDerived,
+        ] {
+            let uniforms = shadow_upload_uniforms(kind);
+            let table: BTreeSet<&str> = [uniforms.model, uniforms.view, uniforms.proj,
+                uniforms.intensity, uniforms.kind]
+                .into_iter()
+                .collect();
+            assert_eq!(table.len(), 5, "{kind:?}: the five names must be distinct");
+
+            let (vertex, fragment) = shader::ground_shadow_sources_for(kind);
+            // Each stage is validated on its own. `validate_program` also links
+            // the stages by varying name, and the derived pair deliberately
+            // renames varyings between stages (`out_var_TEXCOORD0`), so linking
+            // would fail here for a reason that has nothing to do with uniforms.
+            // A per-stage parse yields the declared names in the form
+            // `glGetUniformLocation` takes them, which is exactly the form the
+            // uploader hands to `set_uniform_*`.
+            let declared: BTreeSet<String> = [
+                (vertex, ow_render::ShaderStage::Vertex),
+                (fragment, ow_render::ShaderStage::Fragment),
+            ]
+            .into_iter()
+            .flat_map(|(source, stage)| {
+                shader::validate_glsl(source, stage)
+                    .unwrap_or_else(|error| panic!("{kind:?} {stage:?}: {error}"))
+                    .uniform_location_names()
+            })
+            .collect();
+            let declared: BTreeSet<&str> = declared.iter().map(String::as_str).collect();
+            // Both directions, each named, because the two failures mean
+            // different things: a name the GLSL does not declare resolves to
+            // location -1 and writes nothing (the silent-wrong-image bug), while
+            // a declared name the uploader never sets stays at its GL default and
+            // draws black/zero. Neither ground-shadow interface has std140
+            // padding members (`_sky_pad0`-style members belong to the sky and
+            // downsample ports, not this pair); if one ever appears here, exclude
+            // it by name with a comment — never by loosening this comparison.
+            let not_declared: Vec<&str> = table.difference(&declared).copied().collect();
+            let never_uploaded: Vec<&str> = declared.difference(&table).copied().collect();
+            assert!(
+                not_declared.is_empty(),
+                "{kind:?}: the uploader names {not_declared:?}, which this GLSL does not \
+                 declare — every lookup returns -1 and writes nothing"
+            );
+            assert!(
+                never_uploaded.is_empty(),
+                "{kind:?}: this GLSL declares {never_uploaded:?}, which the uploader never \
+                 sets — those uniforms keep their GL defaults"
+            );
+
+            match kind {
+                shader::ShaderSourceKind::RustConstant => {
+                    assert!(
+                        table.iter().all(|name| !name.contains('.')),
+                        "the 130 constants declare plain uniforms: {table:?}"
+                    );
+                    assert!(vertex.starts_with("#version 130"));
+                }
+                shader::ShaderSourceKind::HlslDerived => {
+                    assert!(
+                        table.iter().all(|name| name.contains('.')),
+                        "a UBO member is addressed as block.member, and a bare name \
+                         resolves to -1: {table:?}"
+                    );
+                    assert!(vertex.starts_with("#version 450"));
+                    let rust = shader::GROUND_SHADOW_UNIFORMS_RUST;
+                    for bare in [rust.model, rust.view, rust.proj, rust.intensity, rust.kind] {
+                        assert!(
+                            !table.contains(bare),
+                            "{bare} must not survive as a bare name on the derived source"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The draw uploads through the table for the source it was built from.
+    #[test]
+    fn shadow_uploads_follow_the_selected_source_kind() {
+        use shader::ShaderSourceKind::{HlslDerived, RustConstant};
+
+        // The version gate itself: what a driver would justify, before the
+        // shipped arm switch has its say.
+        assert_eq!(
+            shadow_upload_uniforms(shader::ground_shadow_gate("4.6.0")),
+            &shader::GROUND_SHADOW_UNIFORMS_HLSL
+        );
+        assert_eq!(
+            shadow_upload_uniforms(shader::ground_shadow_gate("3.3.0 (Core Profile)")),
+            &shader::GROUND_SHADOW_UNIFORMS_RUST
+        );
+        // A driver string that says nothing must keep the constants.
+        assert_eq!(
+            shadow_upload_uniforms(shader::ground_shadow_gate("")),
+            &shader::GROUND_SHADOW_UNIFORMS_RUST
+        );
+
+        // The shipped selector is gated off: while the derived arm has no UBO
+        // upload path (`glUniformBlockBinding`/`glBindBufferBase` appear nowhere
+        // outside the GLSL parser) it must answer RustConstant for every driver,
+        // so a running renderer can never capture `HlslDerived` into
+        // `Renderer::shadow_source` — the field's only writer is this call.
+        for version in ["4.6.0", "4.5.0", "4.5", "3.3.0 (Core Profile)", ""] {
+            assert_eq!(
+                shadow_upload_uniforms(shader::select_ground_shadow_program(version)),
+                &shader::GROUND_SHADOW_UNIFORMS_RUST,
+                "{version:?}: the derived arm is not enabled, so the shipped names stay bare"
+            );
+        }
+
+        // Both arms exist and differ in every name: collapsing them (the exact
+        // bug this test exists for) fails here before any GL call.
+        let rust = shadow_upload_uniforms(RustConstant);
+        let hlsl = shadow_upload_uniforms(HlslDerived);
+        for (bare, qualified) in [
+            (rust.model, hlsl.model),
+            (rust.view, hlsl.view),
+            (rust.proj, hlsl.proj),
+            (rust.intensity, hlsl.intensity),
+            (rust.kind, hlsl.kind),
+        ] {
+            assert_ne!(bare, qualified, "both arms must name their own source");
+        }
+    }
+
+    /// The `(name, value)` pairs the draw emits, recorded without a GL context.
+    ///
+    /// Written this way because asserting `GROUND_SHADOW_INTENSITY == 0.78` proves
+    /// nothing about the frame: inlining `0.7` at the call site keeps such a pin
+    /// green. The plan carries the value each `set_uniform_*` would receive, so a
+    /// wrong argument at `draw_ground_shadows`'s call site fails here — verified
+    /// by mutating the argument, not the constant (`left: Float("u_shadow_intensity",
+    /// 0.7)` against `right: Float("u_shadow_intensity", 0.78)`).
+    #[test]
+    fn ground_shadow_uploads_record_the_names_and_values_the_draw_emits() {
+        // Distinct, non-default matrices so a swapped or dropped value cannot pass.
+        let mut proj = Mat4::IDENTITY;
+        proj.m[0] = 7.5;
+        let mut view = Mat4::IDENTITY;
+        view.m[5] = -3.25;
+
+        for kind in [
+            shader::ShaderSourceKind::RustConstant,
+            shader::ShaderSourceKind::HlslDerived,
+        ] {
+            let plan = ground_shadow_uploads(kind, &proj, &view);
+            let names = shadow_upload_uniforms(kind);
+            assert_eq!(
+                plan.setup,
+                [
+                    ShadowUpload::Mat4(names.proj, proj),
+                    ShadowUpload::Mat4(names.view, view),
+                    ShadowUpload::Float(names.intensity, GROUND_SHADOW_INTENSITY),
+                ],
+                "{kind:?}: projection, then view, then intensity"
+            );
+            assert_eq!(
+                plan.model,
+                ShadowUpload::Mat4(names.model, Mat4::IDENTITY),
+                "{kind:?}: the blob transform is baked into the vertices"
+            );
+            assert_eq!(plan.kind, names.kind, "{kind:?}: the per-range mode name");
+            assert_eq!(
+                plan.setup[2],
+                ShadowUpload::Float(names.intensity, 0.78),
+                "{kind:?}: the strength the pass has always used"
+            );
+        }
+
+        // The two arms must record different names; a plan that ignores its kind
+        // is the drift this pair of pins exists for.
+        let rust = ground_shadow_uploads(shader::ShaderSourceKind::RustConstant, &proj, &view);
+        let hlsl = ground_shadow_uploads(shader::ShaderSourceKind::HlslDerived, &proj, &view);
+        assert_ne!(rust.setup, hlsl.setup);
+        assert_ne!(rust.model, hlsl.model);
+        assert_ne!(rust.kind, hlsl.kind);
     }
 
     /// `NaN <= 0.002` is false, so the early-out alone would upload NaN into GL

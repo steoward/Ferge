@@ -7,6 +7,31 @@ implemented, tested and merged.
 
 ## Done (highlights)
 
+- **Wave 19 — HLSL authoring path alongside the Rust-embedded GLSL** (record:
+  `docs/reviews/wave-19-hlsl.md`; contract: `docs/design/hlsl-shader-path.md`).
+  Six shaders were ported to `shaders/hlsl/**` and cross-compiled offline
+  (`dxc` → SPIR-V → `spirv-cross` → `#version 450` GLSL) into
+  `shaders/generated/**`, chosen to cover failure modes rather than to be easy:
+  ground-shadow vertex+fragment, sky-dome vertex+fragment, a fullscreen quad,
+  and the 4-tap bloom downsample. The wave's durable output is the six traps it
+  produced and documented with evidence (`shaders/README.md`): HLSL has no
+  attribute slots, so `[[vk::location(n)]]` is mandatory; the generated
+  row-major matrix form is *correct* and must not be "fixed"; `cbuffer` members
+  need block-qualified upload names or the pass renders black silently; HLSL
+  `max()` is lowered NaN-aware while GLSL `max` is not; a sampled texture is
+  recombined into a renamed combined sampler; and the translation cache key is
+  byte-sensitive while the output is not. Reproducibility is enforced by a
+  pinned regeneration test rather than asserted, and the goldens are
+  LF-normalised with `.gitattributes` keeping them that way. Honest limits, in
+  the wave document: interface equivalence is **not** pixel equivalence — no GPU
+  parity run exists for any ported shader — and the derived arm is **not
+  enabled**: a driver-gated selector exists and is tested as a pure predicate,
+  but `HLSL_GROUND_SHADOW_ARM_ENABLED` is `false`, because the goldens need
+  distinct uniform-block binding points (fixed in the HLSL and pinned) and no
+  uniform-block upload path exists yet, so the Rust constants remain what the
+  engine actually runs. At most one shipped pass per wave may switch, only after
+  the GPU oracle speaks.
+
 - Wave 17 audit sweep — every item of the backlog below was traced against
   `888917f` and recorded as fixed-with-a-pin, already-fixed-at-HEAD (commit +
   pinning test), by-design-with-a-contract, or honestly untraced
@@ -1067,11 +1092,22 @@ untouched.
       `cop spawned inside geometry: Vec3 { 2.5, 3.25, 0.35 }`).
       **Accepted trade-off, recorded in the `ColliderTag::Floor` docs**: a
       `Floor` is walkable and is not cover, so furniture-height floor colliders
-      (the bank counters at `level.rs:1314`) no longer stop sight or fire. The
-      clean fix is a fourth tag — `open_vault` retags to `OpenDoor`
+      (the bank counters at `level.rs:1314`) no longer stop sight or fire.
+      The clean fix is a fourth tag — `open_vault` retags to `OpenDoor`
       (stance-supporting, non-opaque) instead of `Floor` — which is a public
-      enum change touching `mission.rs` and any `match` over the tag, so it is
-      deliberately **not** taken at commit time. Open by decision.
+      enum change touching `mission.rs` and any `match` over the tag, so it was
+      deliberately **not** taken at commit time. **Taken in wave 19**: an
+      **opened** door (`Door → OpenDoor`) is not cover and not solid, and the
+      three predicates are now exhaustive `match arms` so a fifth tag cannot
+      compile without an answer; the honest history is that *before wave 18 the
+      raycast had no tag filter at all*, so every collider stopped a ray — wave
+      18 added the `blocks_rays` filter and wave 19 split the tag so that
+      "opened door" and "floor" stop sharing one meaning. Also corrected in
+      wave 19: a **closed** door has never blocked movement (`blocks_movement`
+      is `Solid` only), the `rebuild_terrain` `Floor` filter is right because a
+      heightfield must not depend on mission state rather than because of a
+      3.6 m lift that the y=0 slab already prevents, and the tag matrix, the
+      schema enum and the bake are each pinned.
     - **Vehicle ABS/handbrake — see item 18** (the one overclaimed V2 row).
     - **Prologue render pass hardening (RESOLVED).** Five defects, four of the
       silent kind: `Snow::set_intensity` stored `NaN` through `NaN.clamp(0,1)`

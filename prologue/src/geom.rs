@@ -336,7 +336,8 @@ pub fn recompute_normals(mesh: &mut MeshBuf) {
     for v in mesh.verts.iter_mut() {
         v.normal = Vec3::ZERO;
     }
-    for tri in mesh.indices.chunks_exact(3) {
+    let (triangles, _trailing) = mesh.indices.as_chunks::<3>();
+    for tri in triangles {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= mesh.verts.len() || i1 >= mesh.verts.len() || i2 >= mesh.verts.len() {
             continue;

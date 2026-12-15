@@ -130,7 +130,8 @@ impl GtaMaterial {
             }
             PedTextureMap::Normal => self.normal = Some(asset),
             PedTextureMap::Specular => {
-                for pixel in asset.texture.data.chunks_exact_mut(4) {
+                let (pixels, _trailing) = asset.texture.data.as_chunks_mut::<4>();
+                for pixel in pixels {
                     let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
                     pixel[0] = 255 - g;
                     pixel[1] = b;
@@ -1768,7 +1769,8 @@ mod tests {
 
         let mut blue_sum = 0u64;
         let mut distinct = std::collections::HashSet::new();
-        for pixel in tex.data.chunks_exact(4) {
+        let (pixels, _trailing) = tex.data.as_chunks::<4>();
+        for pixel in pixels {
             assert_eq!(pixel[3], 255, "normal map must be opaque");
             blue_sum += pixel[2] as u64;
             distinct.insert([pixel[0], pixel[1], pixel[2]]);

@@ -425,11 +425,11 @@ fn real_ped_texture_dictionary_decodes_to_rgba() {
     // A real face texture is not a single flat colour.
     let first = [rgba[0], rgba[1], rgba[2], rgba[3]];
     assert!(
-        rgba.chunks_exact(4).any(|pixel| pixel != first),
+        rgba.as_chunks::<4>().0.iter().any(|pixel| pixel != &first),
         "decoded texture is a flat colour"
     );
     // Alpha of an opaque ped diffuse is mostly 255.
-    let opaque = rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
+    let opaque = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
     assert!(opaque > rgba.len() / 4 / 2);
 }
 

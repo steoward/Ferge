@@ -4,9 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-ow-core = { path = "../core" }
 ow-math = { path = "../math" }
-ow-ecs = { path = "../ecs" }
-ow-asset = { path = "../asset" }
 ow-platform = { path = "../platform" }
+ow-shader = { workspace = true }
 parking_lot = "0.12"

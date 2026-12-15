@@ -116,13 +116,48 @@ fn blowing_the_vault_removes_the_door_and_its_geometry() {
         "a door collider survived the detonation"
     );
     assert!(
+        level.colliders.iter().any(|c| c.tag == ColliderTag::OpenDoor),
+        "the vault door was not retagged as an open door"
+    );
+    // The doorway the door stood in no longer stops sight or fire: a shot down
+    // the vault corridor must reach past the plane the closed door occupied.
+    let shot = ferge_prologue::collision::raycast_level(
+        &level,
+        Vec3::new(0.0, 1.2, VAULT_DOOR_Z - 8.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        16.0,
+    );
+    assert!(
+        shot.is_none_or(|h| h.point.z > VAULT_DOOR_Z + 0.3),
+        "the opened vault door still blocks a shot through its own doorway: {shot:?}"
+    );
+    assert!(
         !level.batches.iter().any(|b| b.name.starts_with("vault_door")),
         "the vault door is still in the static batches"
     );
-    // The door plane must now be walkable.
+    // The doorway is stance-supporting now, and that is the *only* question that
+    // separates an `OpenDoor` from a closed `Door`. It is deliberately not asked
+    // with `point_in_solid`: that function tests `tag == Solid` plus the terrain,
+    // so a *closed* `Door` passes it too and the assertion could never fail.
+    let door_top = level
+        .colliders
+        .iter()
+        .find(|c| c.tag == ColliderTag::OpenDoor)
+        .expect("the retag is asserted above")
+        .max()
+        .y;
     assert!(
-        !ferge_prologue::collision::point_in_solid(&level, Vec3::new(0.0, 1.0, VAULT_DOOR_Z)),
-        "the vault doorway is still blocked"
+        door_top > 3.0,
+        "the vault door should be a tall box, got top {door_top}"
+    );
+    // The probe y and step matter: at y = 4.0 the wall above the opening (top
+    // 5.7 m) is still within reach and wins, so the stance question has to be
+    // asked from inside the opening. From here a *closed* door reports the floor
+    // (0.0) because `Door` is not stance-supporting; only `OpenDoor` reports 3.6.
+    assert_eq!(
+        level.ground_height(Vec3::new(0.0, 1.0, VAULT_DOOR_Z), 3.0),
+        Some(door_top),
+        "the opened door must be the stance surface in its own doorway"
     );
 }
 
@@ -491,9 +526,70 @@ fn checkpoint_round_trips_wanted_vault_and_weapon_state() {
         level.colliders.iter().all(|c| c.tag != ColliderTag::Door),
         "the vault door is still a door after restoring an open checkpoint"
     );
+    assert!(
+        level.colliders.iter().any(|c| c.tag == ColliderTag::OpenDoor),
+        "the restored checkpoint left the vault door closed"
+    );
     // ...and a street checkpoint rebuilds the police line.
     assert!(!mission.cops.is_empty());
     assert!(events.iter().any(|e| matches!(e, MissionEvent::LevelDirty)));
+}
+
+#[test]
+fn opening_the_vault_twice_is_a_no_op() {
+    // The retag looks idempotent — `open_vault` only rewrites `Door` — but nothing
+    // pinned it, and a second pass runs on every restart from an open checkpoint.
+    // What would break silently: a level that gained a second `OpenDoor`, lost the
+    // first one, resurrected the door geometry or emitted `LevelDirty` twice.
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    mission.checkpoint = Some(Checkpoint {
+        stage: Stage::StreetShootout,
+        pos: Vec3::new(0.0, 0.0, -10.0),
+        yaw: 1.25,
+        health: 63.0,
+        cash: 123_456,
+        magazine: 17,
+        reserve: 211,
+        inventory: None,
+        vault_open: true,
+        collected: [true, false, true],
+        cops_killed: 4,
+        in_vehicle: false,
+        car_pos: Vec3::new(1.0, 0.4, -40.0),
+        car_yaw: 0.5,
+        wanted: 4,
+    });
+
+    for pass in 1..=2 {
+        let events = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(
+            level
+                .colliders
+                .iter()
+                .filter(|c| c.tag == ColliderTag::OpenDoor)
+                .count(),
+            1,
+            "pass {pass}: the vault door must be exactly one open door"
+        );
+        assert!(
+            level.colliders.iter().all(|c| c.tag != ColliderTag::Door),
+            "pass {pass}: a closed door survived the restart"
+        );
+        assert!(
+            !level.batches.iter().any(|b| b.name.starts_with("vault_door")),
+            "pass {pass}: the door geometry came back"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::LevelDirty))
+                .count(),
+            1,
+            "pass {pass}: exactly one upload per restart"
+        );
+        assert!(mission.vault_open, "pass {pass}: the vault closed itself");
+    }
 }
 
 #[test]

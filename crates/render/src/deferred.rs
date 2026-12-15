@@ -1394,8 +1394,10 @@ impl DeferredFrame {
             let mut cube = self.point_shadow.write();
             cube.ensure_size(requested_size.clamp(64, 256));
             cube.set_position(position, 0.1, range.max(1.0));
-            for face in 0..6 {
-                self.rasterize_shadow(renderer, &mut cube.faces[face], true);
+            // Iterate the faces themselves: the counter was only ever an index
+            // into the face array, and each face rasterises with its own view.
+            for face in cube.faces.iter_mut() {
+                self.rasterize_shadow(renderer, face, true);
             }
         } else {
             // No casting point light: clear the previous frame's cube.

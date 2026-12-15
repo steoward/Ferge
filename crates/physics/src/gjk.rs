@@ -513,12 +513,15 @@ fn reduce_simplex(simplex: &mut Simplex) -> Vec3 {
     let mut best_mask = 1u32;
     let mut best = simplex.points[0].vertex;
     let mut best_d = best.length_squared();
+    // `Simplex::points` is `Copy`, so the loop iterates a snapshot and does not
+    // borrow `simplex` while `best`/`kept` are being built from it.
+    let points = simplex.points;
     for mask in 1u32..(1u32 << n) {
         let mut pts = [Vec3::ZERO; 4];
         let mut len = 0usize;
-        for i in 0..n {
+        for (i, p) in points.iter().take(n).enumerate() {
             if mask & (1 << i) != 0 {
-                pts[len] = simplex.points[i].vertex;
+                pts[len] = p.vertex;
                 len += 1;
             }
         }
@@ -539,17 +542,15 @@ fn reduce_simplex(simplex: &mut Simplex) -> Vec3 {
         }
     }
 
-    let mut kept = [simplex.points[0]; 4];
+    let mut kept = [points[0]; 4];
     let mut len = 0usize;
-    for i in 0..n {
+    for (i, p) in points.iter().take(n).enumerate() {
         if best_mask & (1 << i) != 0 {
-            kept[len] = simplex.points[i];
+            kept[len] = *p;
             len += 1;
         }
     }
-    for (i, p) in kept.iter().take(len).enumerate() {
-        simplex.points[i] = *p;
-    }
+    simplex.points[..len].copy_from_slice(&kept[..len]);
     simplex.count = len;
     best
 }

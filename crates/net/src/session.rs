@@ -1257,12 +1257,12 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     out.push(SessionOutput::TimedOut);
                 }
             }
-            State::HelloSent | State::Handshaking | State::WelcomeSent => {
-                if now - self.started_at > self.config.handshake_timeout {
-                    self.state = State::Closed;
-                    self.forget_secrets();
-                    out.push(SessionOutput::TimedOut);
-                }
+            State::HelloSent | State::Handshaking | State::WelcomeSent
+                if now - self.started_at > self.config.handshake_timeout =>
+            {
+                self.state = State::Closed;
+                self.forget_secrets();
+                out.push(SessionOutput::TimedOut);
             }
             _ => {}
         }

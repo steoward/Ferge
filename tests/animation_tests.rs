@@ -271,8 +271,8 @@ fn additive_layer_lists_zero_weight_is_identity() {
     let base = Pose::identity(2);
     let layer = Pose::identity(2);
     let result = pose_additive(&base, &layer, 1.0);
-    for i in 0..2 {
-        assert!(result.locals[i].position.length() < 1e-6);
+    for local in &result.locals {
+        assert!(local.position.length() < 1e-6);
     }
 }
 
@@ -466,12 +466,12 @@ fn rest_pose_produces_no_warp() {
 
     // In the rest pose, M_i = bind_model_i * inverse_bind_i must be identity.
     for m in &matrices {
-        for i in 0..16 {
+        for (i, value) in m.m.iter().enumerate() {
             let expected = match i {
                 0 | 5 | 10 | 15 => 1.0,
                 _ => 0.0,
             };
-            assert!((m.m[i] - expected).abs() < 1e-5, "identity mismatch at {}: {}", i, m.m[i]);
+            assert!((*value - expected).abs() < 1e-5, "identity mismatch at {}: {}", i, value);
         }
     }
 

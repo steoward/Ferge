@@ -837,9 +837,39 @@ fn decal_basis(normal: Vec3) -> (Vec3, Vec3, Vec3) {
     (n, tangent, n.cross(tangent))
 }
 
+/// Remaining-life fraction in `0..=1`, for a **countdown** `life`/`max_life`
+/// pair (`life -= dt`, so `1.0` is a fresh effect and `0.0` is expired).
+///
+/// The denominator is sanitised *before* the division: `f32::clamp` does not
+/// sanitise NaN — `NaN.clamp(0.0, 1.0)` is `NaN` — so `life / NaN` would pass
+/// straight through the clamp into a vertex colour. Three cases, all pinned
+/// per geometry path:
+///
+/// - `max_life` zero, negative or NaN: there is no meaningful fraction, so the
+///   effect is treated as expired (`0.0`, full fade-out) rather than drawn at a
+///   bogus alpha.
+/// - `max_life` infinite: "never expires", i.e. still at full life (`1.0`).
+///   (`inf / inf` would otherwise be NaN, which is exactly the trap.)
+/// - otherwise the plain quotient, clamped — a non-finite `life` lands on `0.0`
+///   or `1.0` through the clamp or the NaN branch, never in between.
+fn life_alpha(life: f32, max_life: f32) -> f32 {
+    if max_life.is_nan() || max_life <= 0.0 {
+        return 0.0;
+    }
+    if max_life.is_infinite() {
+        return 1.0;
+    }
+    let t = life / max_life;
+    if t.is_nan() {
+        0.0
+    } else {
+        t.clamp(0.0, 1.0)
+    }
+}
+
 /// Appends one oriented, alpha-faded quad for a surface decal.
 fn push_decal_quad(out: &mut MeshBuf, d: &Decal) {
-    let t = (d.life / d.max_life).clamp(0.0, 1.0);
+    let t = life_alpha(d.life, d.max_life);
     let bitangent = d.normal.cross(d.tangent);
     let h = d.tangent * d.size;
     let v = bitangent * d.size;
@@ -850,7 +880,7 @@ fn push_decal_quad(out: &mut MeshBuf, d: &Decal) {
 
 /// Appends one camera-facing quad for a muzzle flash.
 fn push_flash_quad(out: &mut MeshBuf, f: &Flash, cam_right: Vec3, cam_up: Vec3) {
-    let t = (f.life / f.max_life).clamp(0.0, 1.0);
+    let t = life_alpha(f.life, f.max_life);
     // Shrink slightly as it dies so it reads as a puff, not a popping dot.
     let scale = f.size * (0.7 + 0.3 * t);
     let color = Vec4::new(f.color.x, f.color.y, f.color.z, f.color.w * t);
@@ -865,7 +895,7 @@ fn push_flash_quad(out: &mut MeshBuf, f: &Flash, cam_right: Vec3, cam_up: Vec3) 
 /// Appends one camera-facing quad for `p`, keeping the original appearance
 /// math (kind-dependent growth, life-based alpha fade).
 fn push_quad(out: &mut MeshBuf, p: &Particle, cam_right: Vec3, cam_up: Vec3) {
-    let t = (p.life / p.max_life).clamp(0.0, 1.0);
+    let t = life_alpha(p.life, p.max_life);
     let scale = match p.kind {
         ParticleKind::Smoke | ParticleKind::Dust => p.size * (1.0 + (1.0 - t) * 1.8),
         _ => p.size,
@@ -940,9 +970,9 @@ mod tests {
     fn assert_same_quads(actual: &MeshBuf, expected: &MeshBuf) {
         assert_eq!(actual.verts.len(), expected.verts.len());
         assert_eq!(actual.indices.len(), expected.indices.len());
-        let mut remaining: Vec<&[ow_render::mesh::Vertex]> =
-            actual.verts.chunks_exact(4).collect();
-        for quad in expected.verts.chunks_exact(4) {
+        let mut remaining: Vec<&[ow_render::mesh::Vertex; 4]> =
+            actual.verts.as_chunks::<4>().0.iter().collect();
+        for quad in expected.verts.as_chunks::<4>().0 {
             let index = remaining
                 .iter()
                 .position(|candidate| *candidate == quad)
@@ -965,7 +995,9 @@ mod tests {
         fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
         let zs: Vec<f32> = out
             .verts
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|quad| quad[0].position.z)
             .collect();
         assert_eq!(zs, vec![-10.0, -5.0, 0.0]);
@@ -1258,7 +1290,13 @@ mod tests {
         let mut out = MeshBuf::new();
         fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
 
-        let ids: Vec<f32> = out.verts.chunks_exact(4).map(|q| q[0].color.x).collect();
+        let ids: Vec<f32> = out
+            .verts
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|q| q[0].color.x)
+            .collect();
         let expected: Vec<f32> = (0..count).map(|i| i as f32).collect();
         assert_eq!(ids, expected);
     }
@@ -1521,5 +1559,200 @@ mod tests {
                 "{event:?} spawned nothing"
             );
         }
+    }
+
+    /// Gap 3, decal path: the life-alpha denominator is sanitised *before* the
+    /// division. `(life / max_life).clamp(0.0, 1.0)` is NaN for a NaN lifetime,
+    /// and `inf / inf` is NaN too, so a hostile `max_life` used to put NaN into
+    /// the vertex colour while the positions stayed finite. A decal's life counts
+    /// *down*, so a meaningless `max_life` means "fully faded" (alpha 0) and an
+    /// infinite one means "never expired" (alpha 1); both are pinned.
+    #[test]
+    fn decal_alpha_survives_a_hostile_lifetime() {
+        let decal = |life: f32, max_life: f32| Decal {
+            pos: Vec3::new(0.0, 0.0, 5.0),
+            normal: Vec3::UP,
+            tangent: Vec3::RIGHT,
+            size: 0.25,
+            life,
+            max_life,
+            color: Vec4::new(0.5, 0.25, 0.75, 1.0),
+        };
+        let build = |d: &Decal| {
+            let mut out = MeshBuf::new();
+            push_decal_quad(&mut out, d);
+            out
+        };
+
+        for (max_life, label) in [
+            (0.0f32, "zero"),
+            (-1.0, "negative"),
+            (f32::NAN, "NaN"),
+        ] {
+            let out = build(&decal(DECAL_LIFE, max_life));
+            assert_eq!(
+                out.verts.len(),
+                4,
+                "a {label} max_life must still emit one quad"
+            );
+            for v in &out.verts {
+                assert!(
+                    v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite(),
+                    "a {label} max_life reached the vertex buffer: {v:?}"
+                );
+                assert!(
+                    (0.0..=1.0).contains(&v.color.w),
+                    "a {label} max_life must keep alpha in 0..=1, got {}",
+                    v.color.w
+                );
+                assert_eq!(
+                    v.color.w, 0.0,
+                    "a {label} max_life has no remaining life, so the decal is fully faded"
+                );
+            }
+        }
+
+        let immortal = build(&decal(DECAL_LIFE, f32::INFINITY));
+        assert_eq!(immortal.verts.len(), 4);
+        for v in &immortal.verts {
+            assert!(
+                v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite()
+            );
+            assert_eq!(
+                v.color.w, 1.0,
+                "an infinite lifetime is never expired: full alpha"
+            );
+        }
+
+        // Control: half a lifetime is exactly half alpha and nothing else moves,
+        // so the guard is not a blanket 0.0 or 1.0.
+        let half = build(&decal(DECAL_LIFE * 0.5, DECAL_LIFE));
+        assert_eq!(half.verts[0].color.w, 0.5);
+        assert_eq!(half.verts[0].color.x, 0.5, "the rgb channels are untouched");
+    }
+
+    /// Gap 3, muzzle-flash path. The flash also scales its quad by the same
+    /// fraction, so a NaN there blanked the alpha *and* resized the quad.
+    #[test]
+    fn flash_alpha_survives_a_hostile_lifetime() {
+        let flash = |life: f32, max_life: f32| Flash {
+            pos: Vec3::new(0.0, 0.0, 5.0),
+            life,
+            max_life,
+            size: 0.2,
+            color: Vec4::new(1.0, 0.9, 0.6, 1.0),
+        };
+        let build = |f: &Flash| {
+            let mut out = MeshBuf::new();
+            push_flash_quad(&mut out, f, Vec3::RIGHT, Vec3::UP);
+            out
+        };
+
+        for (max_life, label) in [
+            (0.0f32, "zero"),
+            (-1.0, "negative"),
+            (f32::NAN, "NaN"),
+        ] {
+            let out = build(&flash(MUZZLE_FLASH_LIFE, max_life));
+            assert_eq!(
+                out.verts.len(),
+                4,
+                "a {label} max_life must still emit one quad"
+            );
+            for v in &out.verts {
+                assert!(
+                    v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite(),
+                    "a {label} max_life reached the vertex buffer: {v:?}"
+                );
+                assert!(
+                    (0.0..=1.0).contains(&v.color.w),
+                    "a {label} max_life must keep alpha in 0..=1, got {}",
+                    v.color.w
+                );
+                assert_eq!(v.color.w, 0.0, "a {label} max_life is fully faded");
+            }
+            // `scale = size * (0.7 + 0.3 * t)`, so the zero fraction leaves the
+            // quad at exactly 70% — a specific value, not merely "finite".
+            let expected = 0.2 * 0.7;
+            assert_eq!(
+                out.verts[0].position.x, -expected,
+                "a {label} max_life must keep the smallest legal scale"
+            );
+            assert_eq!(out.verts[0].position.y, -expected);
+        }
+
+        let immortal = build(&flash(MUZZLE_FLASH_LIFE, f32::INFINITY));
+        assert_eq!(
+            immortal.verts[0].color.w, 1.0,
+            "an infinite lifetime is never expired: full alpha"
+        );
+        let full = 0.2 * (0.7 + 0.3);
+        assert_eq!(
+            immortal.verts[0].position.x, -full,
+            "an infinite lifetime keeps the quad at full scale"
+        );
+
+        // Control: half a lifetime is exactly half alpha and a 85% scale.
+        let half = build(&flash(MUZZLE_FLASH_LIFE * 0.5, MUZZLE_FLASH_LIFE));
+        assert_eq!(half.verts[0].color.w, 0.5);
+        assert_eq!(half.verts[0].position.x, -(0.2 * (0.7 + 0.3 * 0.5)));
+    }
+
+    /// Gap 3, particle path. `push_quad` multiplies the alpha by the fraction and
+    /// grows smoke/dust by `1 - t`, so one NaN fraction poisoned the colour and
+    /// the scale at once.
+    #[test]
+    fn particle_alpha_survives_a_hostile_lifetime() {
+        let build = |life: f32, max_life: f32| {
+            let mut p = particle(Vec3::new(0.0, 0.0, 5.0), life, Vec4::ONE);
+            p.max_life = max_life;
+            let mut out = MeshBuf::new();
+            push_quad(&mut out, &p, Vec3::RIGHT, Vec3::UP);
+            out
+        };
+
+        for (max_life, label) in [
+            (0.0f32, "zero"),
+            (-1.0, "negative"),
+            (f32::NAN, "NaN"),
+        ] {
+            let out = build(1.0, max_life);
+            assert_eq!(
+                out.verts.len(),
+                4,
+                "a {label} max_life must still emit one quad"
+            );
+            for v in &out.verts {
+                assert!(
+                    v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite(),
+                    "a {label} max_life reached the vertex buffer: {v:?}"
+                );
+                assert!(
+                    (0.0..=1.0).contains(&v.color.w),
+                    "a {label} max_life must keep alpha in 0..=1, got {}",
+                    v.color.w
+                );
+                assert_eq!(
+                    v.color.w, 0.0,
+                    "a {label} max_life has no remaining life, so the particle is invisible"
+                );
+            }
+        }
+
+        let immortal = build(1.0, f32::INFINITY);
+        assert_eq!(
+            immortal.verts[0].color.w, 1.0,
+            "an infinite lifetime is never expired: full alpha"
+        );
+
+        // Control: half a lifetime is exactly half alpha; a spark has no growth,
+        // so the quad keeps its base size.
+        let half = build(0.5, 1.0);
+        assert_eq!(half.verts[0].color.w, 0.5);
+        assert_eq!(
+            half.verts[1].position.x + half.verts[0].position.x,
+            0.0,
+            "a spark quad stays centred on the particle"
+        );
     }
 }

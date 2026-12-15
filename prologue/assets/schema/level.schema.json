@@ -68,9 +68,9 @@
           },
           "tag": {
             "type": "string",
-            "enum": ["solid", "floor", "door"],
+            "enum": ["solid", "floor", "door", "open_door"],
             "default": "solid",
-            "description": "floor boxes are walkable, door boxes become floor when the vault opens."
+            "description": "solid boxes block movement, sight and fire; floor boxes are walkable ground and not cover; door boxes block sight until the vault opens, which retags them to open_door."
           },
           "id": {
             "type": "integer",

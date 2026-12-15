@@ -139,12 +139,26 @@ pub struct Particle {
 }
 
 impl Particle {
-    /// Normalized age in `0..=1`.
+    /// Normalized age in `0..=1`: the life-alpha factor that scales size and
+    /// colour, and the contract the prologue's quad builders mirror.
+    ///
+    /// The denominator is tested *before* the division because `f32::clamp` does
+    /// not sanitise NaN — `NaN.clamp(0.0, 1.0)` is `NaN`, which would then reach
+    /// a vertex attribute through `size` and `color`. `NaN` fails every
+    /// comparison (including `<= 0.0`), so it needs its own branch rather than
+    /// being folded into the non-positive case: a lifetime of zero or a negative
+    /// one is fully expired, while an infinite one means "never expires" and must
+    /// keep reading as fresh. Both fields are public, so nothing here may rely on
+    /// `emit` having sanitised them first.
     pub fn t(&self) -> f32 {
-        if self.lifetime <= 0.0 {
+        if self.lifetime.is_nan() || self.lifetime <= 0.0 {
+            return 1.0;
+        }
+        let raw = self.age / self.lifetime;
+        if raw.is_nan() {
             1.0
         } else {
-            (self.age / self.lifetime).clamp(0.0, 1.0)
+            raw.clamp(0.0, 1.0)
         }
     }
 
@@ -806,7 +820,7 @@ mod tests {
         let (right, up) = (Vec3::RIGHT, Vec3::UP);
         let corners = instance.expand(right, up);
         let facing = right.cross(up);
-        for triangle in ParticleInstance::QUAD_INDICES.chunks_exact(3) {
+        for triangle in ParticleInstance::QUAD_INDICES.as_chunks::<3>().0 {
             let a = corners[triangle[0] as usize].position;
             let b = corners[triangle[1] as usize].position;
             let c = corners[triangle[2] as usize].position;
@@ -1220,5 +1234,129 @@ mod tests {
         // Equal material and depth: the stable sort keeps pool order.
         assert_eq!(first[0].color, Vec4::new(1.0, 0.0, 0.0, 1.0));
         assert_eq!(first[1].color, Vec4::new(0.0, 1.0, 0.0, 1.0));
+    }
+
+    /// The life-alpha factor is the `max_life` denominator behind every particle
+    /// quad: `t()` scales size and colour, so a non-finite value here reaches a
+    /// vertex attribute. `clamp` does not sanitise NaN, and NaN is the one
+    /// hostile value that survives every comparison-based guard — which is why it
+    /// needs its own branch rather than being folded into the `<= 0.0` case.
+    ///
+    /// The early return is *load-bearing*, and only for the negative half of
+    /// `lifetime <= 0.0`: a NaN lifetime reaches the `raw.is_nan()` branch and a
+    /// zero one produces `inf` (or `0/0`) and clamps to the same `1.0`, but a
+    /// negative lifetime divides into a negative fraction, which the clamp turns
+    /// into `0.0` — a dead particle reported as fresh. Both `age > 0` and
+    /// `age == 0` are pinned, because the latter lands on `-0.0` rather than
+    /// `0.0`: a second, quiet way to get "not expired" out of an expired
+    /// particle.
+    #[test]
+    fn the_life_alpha_stays_finite_for_a_hostile_lifetime() {
+        // Zero, negative and non-finite: reachable through the public `Particle`
+        // fields (and, for the config route below, through an emitter config).
+        // The expected value is part of the row: "finite and in range" is
+        // satisfied by a wrong-but-finite answer.
+        let hostile = [
+            (0.0f32, 1.0f32, "zero"),
+            (-1.0, 1.0, "negative"),
+            (f32::NAN, 1.0, "NaN"),
+            (f32::NEG_INFINITY, 1.0, "negatively infinite"),
+            (f32::INFINITY, 0.0, "infinite"),
+        ];
+
+        for (lifetime, expected, label) in hostile {
+            let mut system = ParticleSystem::new(config());
+            push_particle(&mut system, Vec3::ZERO, lifetime, 0.25);
+            let t = system.particles[0].t();
+            assert!(
+                t.is_finite(),
+                "t() must stay finite for a {label} lifetime, got {t}"
+            );
+            assert!(
+                (0.0..=1.0).contains(&t),
+                "t() must stay a normalized age for a {label} lifetime, got {t}"
+            );
+            assert_eq!(
+                t, expected,
+                "a {label} lifetime must read as {expected}, got {t}"
+            );
+        }
+
+        // The early return, isolated: only a negative lifetime distinguishes it
+        // from the branches below, so these two rows are the ones that fail if
+        // it is ever deleted as redundant.
+        for age in [0.0f32, 5.0] {
+            let mut expired = ParticleSystem::new(config());
+            push_particle(&mut expired, Vec3::ZERO, -1.0, age);
+            let t = expired.particles[0].t();
+            assert_eq!(
+                t, 1.0,
+                "a negative lifetime is fully expired at age {age}, got {t}"
+            );
+        }
+
+        // The numerator is the same trap from the other side.
+        let mut poisoned_age = ParticleSystem::new(config());
+        push_particle(&mut poisoned_age, Vec3::ZERO, 1.0, f32::NAN);
+        assert!(
+            poisoned_age.particles[0].t().is_finite(),
+            "t() must stay finite for a NaN age, got {}",
+            poisoned_age.particles[0].t()
+        );
+
+        // Through the whole quad: a hostile lifetime must not reach `size` or
+        // `color` as a non-finite value.
+        for (lifetime, _expected, label) in hostile {
+            let mut system = ParticleSystem::new(config());
+            push_particle(&mut system, Vec3::ZERO, lifetime, 0.25);
+            for vertex in system.build_vertices() {
+                assert!(
+                    vertex.size.is_finite() && vertex.color.w.is_finite(),
+                    "a {label} lifetime reached the vertex buffer: {vertex:?}"
+                );
+            }
+        }
+
+        // The one hostile lifetime that is still drawable: "never expires" must
+        // produce a finite quad (a NaN alpha here would be invisible to a
+        // finiteness check that only looked at positions).
+        let mut immortal = ParticleSystem::new(config());
+        push_particle(&mut immortal, Vec3::ZERO, f32::INFINITY, 5.0);
+        let vertices = immortal.build_vertices();
+        assert_eq!(vertices.len(), 1, "an infinite lifetime is still drawable");
+        assert!(
+            vertices
+                .iter()
+                .all(|v| v.size.is_finite() && v.color.w.is_finite()),
+            "an infinite lifetime must still draw a finite quad: {vertices:?}"
+        );
+
+        // The config route never stores a hostile lifetime in the first place:
+        // these particles are dead on arrival, not NaN.
+        for (lifetime, _expected, label) in hostile {
+            let mut emitter = ParticleSystem::new(ParticleEmitterConfig {
+                max_particles: 8,
+                spawn_rate: 0.0,
+                lifetime: (lifetime, lifetime),
+                ..config()
+            });
+            emitter.emit(Vec3::ZERO, 4);
+            for vertex in emitter.build_vertices() {
+                assert!(
+                    vertex.size.is_finite() && vertex.color.w.is_finite(),
+                    "a {label} config lifetime reached the vertex buffer: {vertex:?}"
+                );
+            }
+        }
+
+        // Controls: the guard is not a blanket `1.0`. A healthy particle still
+        // interpolates, and an infinite lifetime still reads as fresh.
+        let mut controls = ParticleSystem::new(config());
+        push_particle(&mut controls, Vec3::ZERO, 1.0, 0.25);
+        push_particle(&mut controls, Vec3::ZERO, 1.0, 2.0);
+        push_particle(&mut controls, Vec3::ZERO, f32::INFINITY, 1.0e30);
+        assert_eq!(controls.particles[0].t(), 0.25);
+        assert_eq!(controls.particles[1].t(), 1.0);
+        assert_eq!(controls.particles[2].t(), 0.0);
     }
 }

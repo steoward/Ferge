@@ -1,0 +1,164 @@
+# HLSL alongside Rust — the shader authoring path
+
+Status: **wave 19, landed.** Written before the code and kept afterwards as the
+contract; where this document and the tree disagree, the tree is what runs and
+the difference is a defect in this document. Two clauses deliberately do not
+describe the shipped state and are labelled as such — the derived arm is
+implemented but not enabled, and the parity oracle has not been run.
+
+## Why two paths instead of one
+
+Every shader in this engine is currently a Rust string literal: `shader.rs`
+holds six complete programs (`PBR_VERTEX_SHADER`, `PBR_FRAGMENT_SHADER`,
+`SKY_DOME_*`, `GROUND_SHADOW_*`), and `gpu_deferred.rs`/`pbr_pipeline.rs`
+assemble the deferred passes from fragments. That has one real advantage — the
+shader is a Rust value, so it can be tested, counted and validated without a
+GPU — and one real cost: GLSL's shading language is *not* what the rest of the
+industry authors effects in, and there is no cross-compilation story if this
+engine ever grows a second graphics backend.
+
+HLSL is added **alongside**, never instead. The Rust constants are what every
+driver runs today, because the derived selection is gated off
+(`HLSL_GROUND_SHADOW_ARM_ENABLED = false`). Nothing may break on a machine with
+no shader toolchain installed — unless `FERGE_REQUIRE_SHADER_TOOLCHAIN=1`, which
+exists so CI can turn a silent skip into a failure.
+
+## The pipeline
+
+```
+shaders/hlsl/<Name>.hlsl
+        │  dxc -T vs_6_0|ps_6_0 -E VSMain|PSMain -spirv -fvk-use-gl-layout -O3
+        ▼
+   <temp>.spv  ── spirv-val ──▶ must exit 0
+        │  spirv-cross --version 450
+        ▼
+shaders/generated/<Name>.glsl   (checked in, spirv-cross text with \r\n -> \n)
+        │  glslangValidator
+        ▼
+   exit 0, and the interface is compared against the Rust constant it mirrors
+```
+
+Tool locations are taken from `PATH`; the pinned local toolchain is
+`C:\VulkanSDK\1.4.357.0\Bin` (`dxc.exe`, `spirv-cross.exe`,
+`glslangValidator.exe`, `spirv-val.exe`).
+
+## The guarantees, stated precisely
+
+What a passing test suite means:
+
+1. **The HLSL compiles** — `dxc` exits 0 for the declared stage and entry.
+2. **The SPIR-V is valid** — `spirv-val` exits 0.
+3. **The cross-compiled GLSL compiles** — `glslangValidator` exits 0.
+4. **The golden is regenerable** — regenerating from the HLSL reproduces the
+   checked-in `.glsl` after newline normalisation (`\r\n` → `\n`), or the
+   difference is explained in the file's header. Normalisation is required, not
+   cosmetic: `spirv-cross --output` writes CRLF on Windows and LF elsewhere, so
+   the raw bytes are not portable while the normalised text is.
+5. **The interface matches** — the HLSL-derived GLSL declares the same vertex
+   attributes, uniforms and samplers as the Rust constant it mirrors, checked
+   with the existing `GlslInterface`/`UniformAudit` machinery rather than a new
+   parser.
+
+   This check exists for **one port so far** (ground shadow: attribute
+   locations `{0, 3}`, the varying, the two cbuffer instances and all five
+   block-qualified uniform names, in
+   `hlsl_derived_ground_shadow_declares_the_same_interface`). For the other
+   five the wave proves conditions 1-4 only, so their goldens are guarded by a
+   digest and by regeneration, not by an interface comparison. Write the
+   comparison before switching a pass to its derived source; do not read this
+   list as "all six are interface-checked".
+
+   Also note what the machinery cannot see: `validate_program` audits
+   `interface.uniforms` and ignores `uniform_blocks`, so on a derived program it
+   would report every block member as set-but-not-declared. The derived pair is
+   audited per stage with `validate_glsl` + `uniform_location_names` for exactly
+   that reason, and `ow_shader::shipped::block_bindings` exists only to read
+   `binding = N` out of the text, because `UniformBlock` carries no binding
+   field. That scanner cannot answer whether two stages of one program collide on
+   a binding point; `do_not_share_a_uniform_block_binding` does, by parsing both
+   goldens.
+
+What a passing test suite does **not** mean, and must never be claimed:
+
+- **It is not pixel equivalence.** String, interface and structural equivalence
+  can all hold while the image is wrong (a transposed matrix, a flipped Y, a
+  depth-range convention). Only a GPU comparison can settle that. The nearest
+  thing in this tree is `cargo run --bin benchmark`, which runs the
+  lighting-parity scenes as part of its default set and reports a mean absolute
+  error against the reference frame — it takes an optional scene-name filter as
+  its only argument and has no `--gpu-parity` flag (an earlier draft of this
+  document cited one, and it does not exist). It also has never been run against
+  a derived shader; until it has, a port's image is unverified.
+- **It is not version-portability.** `spirv-cross --version 450` emits GLSL
+  4.50; `shader.rs` declares `MIN_SUPPORTED_GLSL_VERSION = 130`. A golden that
+  only compiles as 4.50 cannot replace a `#version 130` constant on a driver
+  that only offers the floor, so the wiring decision (below) is per shader, not
+  global.
+- **It is not a licence claim.** The HLSL in this tree is written here, ported
+  from this tree's own GLSL; `dxc` and `spirv-cross` are tools invoked at build
+  or test time, not linked code, and no shader text is copied from another
+  engine. `dxc` ships in the Vulkan SDK and Windows SDK; the pipeline therefore
+  has an *optional tool dependency*, which is why absence must be a typed,
+  tested state rather than an `unwrap`.
+
+## Absence must fail closed
+
+`ow-shader` returns a typed outcome, and the four failure kinds are distinct
+because the operator response is different for each:
+
+| Outcome | Meaning | What the engine must do |
+| --- | --- | --- |
+| `ToolchainAbsent` | `dxc`/`spirv-cross` not found | fall back to the Rust constant; never emit an empty string |
+| `HlslRejected` | `dxc` refused the source (with its stderr) | that is a build-time defect; the golden must not be regenerated |
+| `CrossCompileRejected` | `spirv-cross` refused the SPIR-V | as above |
+| `InvalidSpirv` | `spirv-val` refused the module | as above |
+
+An empty or partial shader string reaching `glShaderSource` is the failure mode
+this table exists to prevent: GL would compile nothing, the program would fail to
+link, and the pass would draw black — silently, on a machine that merely lacks a
+tool.
+
+## Caching
+
+Translation is cached by a key derived from **everything that changes the
+output**: the full HLSL source text, the stage, the entry point, the target GLSL
+version, the dxc flags and the spirv-cross flags. A cache key missing any one of
+those ships a stale shader after an edit, which is worse than no cache at all.
+The key tuple is documented at its definition and asserted by a test that edits
+only a comment (must not change the output) and then only a constant (must).
+
+## Wiring rule
+
+At most one shipped pass may be switched to HLSL-derived GLSL per wave, and not
+before the GPU parity comparison has been run on it and recorded with a date, a
+machine and a workload in that wave's record under `docs/reviews/`. The switch is
+explicit and documented; the Rust constant stays compiled in so the fallback is
+the same code path the engine shipped before.
+
+The shipped state after wave 19: **nothing is switched.** Ground shadow has the
+whole chain — version gate, table-driven names, both-stage interface pin, golden
+regeneration, binding separation — and it is disabled anyway, because a `cbuffer`
+needs a uniform-block upload path and the engine has none. Enabling it is a
+deliberate edit of `HLSL_GROUND_SHADOW_ARM_ENABLED`, guarded by a pin that fails
+the moment the constant is flipped without the rest. Two prerequisites must land
+first: a UBO upload path, and a GPU parity number for the pass.
+
+## Anti-drift
+
+Two sources of truth for one shader is a maintenance liability, and the honest
+mitigation is a test, not a promise:
+
+- the interface comparison above (attribute/uniform/sampler sets must be equal),
+- a golden that must be regenerable,
+- a digest pin per golden, so a silently regenerated file cannot pass, and
+- the wave record naming which pass is live — wave 19's record says ground shadow
+  is ported and *not* enabled, and names the two prerequisites that would change
+  that.
+
+A per-shader owner in `docs/ROADMAP.md` was in the original draft of this
+section; it was never written and is not claimed here. What replaces it is the
+wave record's list of the six ports and their state, which a reviewer updates in
+the same commit that adds a port — weaker than an owner, but real.
+
+If the two paths ever diverge in a way the interface test cannot see, the answer
+is to delete the Rust constant for that shader — not to keep both and hope.

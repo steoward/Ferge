@@ -261,11 +261,9 @@ dependencies = [
  "ow-animation",
  "ow-asset",
  "ow-audio",
- "ow-core",
  "ow-gameplay",
  "ow-input",
  "ow-math",
- "ow-memory",
  "ow-net",
  "ow-physics",
  "ow-platform",
@@ -377,7 +375,6 @@ dependencies = [
 name = "ow-audio"
 version = "0.1.0"
 dependencies = [
- "ow-core",
  "ow-math",
  "parking_lot",
 ]
@@ -394,7 +391,6 @@ dependencies = [
 name = "ow-ecs"
 version = "0.1.0"
 dependencies = [
- "ow-core",
  "ow-math",
  "parking_lot",
 ]
@@ -403,12 +399,8 @@ dependencies = [
 name = "ow-gameplay"
 version = "0.1.0"
 dependencies = [
- "ow-core",
  "ow-ecs",
- "ow-input",
  "ow-math",
- "ow-physics",
- "parking_lot",
  "sha2",
 ]
 
@@ -416,7 +408,6 @@ dependencies = [
 name = "ow-input"
 version = "0.1.0"
 dependencies = [
- "ow-core",
  "ow-math",
  "parking_lot",
 ]
@@ -428,10 +419,6 @@ version = "0.1.0"
 [[package]]
 name = "ow-memory"
 version = "0.1.0"
-dependencies = [
- "ow-core",
- "parking_lot",
-]
 
 [[package]]
 name = "ow-net"
@@ -450,10 +437,7 @@ dependencies = [
 name = "ow-physics"
 version = "0.1.0"
 dependencies = [
- "ow-core",
- "ow-ecs",
  "ow-math",
- "parking_lot",
 ]
 
 [[package]]
@@ -461,7 +445,6 @@ name = "ow-platform"
 version = "0.1.0"
 dependencies = [
  "crossbeam",
- "ow-core",
  "ow-math",
  "parking_lot",
  "winapi",
@@ -471,23 +454,22 @@ dependencies = [
 name = "ow-render"
 version = "0.1.0"
 dependencies = [
- "ow-asset",
- "ow-core",
- "ow-ecs",
  "ow-math",
  "ow-platform",
+ "ow-shader",
  "parking_lot",
 ]
+
+[[package]]
+name = "ow-shader"
+version = "0.1.0"
 
 [[package]]
 name = "ow-world"
 version = "0.1.0"
 dependencies = [
- "ow-core",
- "ow-ecs",
  "ow-math",
  "ow-physics",
- "parking_lot",
 ]
 
 [[package]]

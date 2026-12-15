@@ -1944,7 +1944,9 @@ fn triangle_is_usable(vertices: &[RageVertex], triangle: [u32; 3]) -> bool {
 fn valid_triangle_count(geometry: &RageGeometry) -> usize {
     geometry
         .indices
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|triangle| {
             triangle_is_usable(&geometry.vertices, [triangle[0], triangle[1], triangle[2]])
         })
@@ -2127,7 +2129,7 @@ fn assemble_vehicle_parts(
             std::collections::HashMap<u32, u32>,
         > = std::collections::BTreeMap::new();
 
-        for triangle in geometry.indices.chunks_exact(3) {
+        for triangle in geometry.indices.as_chunks::<3>().0 {
             let triangle = [triangle[0], triangle[1], triangle[2]];
             if !triangle_is_usable(&geometry.vertices, triangle) {
                 continue;

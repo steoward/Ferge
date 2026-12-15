@@ -321,11 +321,11 @@ fn terrain_heightfield_matches_floor_colliders_on_flat_regions() {
 /// step window, counts only tags that support a stance and folds in the terrain
 /// surface.
 ///
-/// "Stance" is [`ColliderTag::supports_stance`] — `Solid` and `Floor` — because
-/// that is the set the capsule code lands on. A `Door` is not one: standing on a
-/// closed door is not standing on ground, and the script retags an opened door
-/// as `Floor` when it becomes walkable. The door assertions below are the other
-/// half of the contract, so the probe cannot silently widen back to every tag.
+/// "Stance" is [`ColliderTag::supports_stance`] — `Solid`, `Floor` and an opened
+/// `OpenDoor` — because that is the set the capsule code lands on. A closed
+/// `Door` is not one: standing on a closed door is not standing on ground. The
+/// door assertions below are the other half of the contract, so the probe cannot
+/// silently widen back to every tag.
 #[test]
 fn ground_probe_reads_the_highest_surface_within_the_step_window() {
     let mut level = bare_level(vec![
@@ -362,12 +362,12 @@ fn ground_probe_reads_the_highest_surface_within_the_step_window() {
     // which is the floor and not the door two metres above it.
     assert_eq!(level.ground_height(Vec3::new(0.0, 10.0, 0.0), 0.0), Some(1.0));
 
-    // The same box opened: `mission::open_vault` retags the door as a floor, and
-    // then its top is a surface the probe does climb.
+    // The same box opened: `mission::open_vault` retags the door `Door ->
+    // OpenDoor`, and then its top is a surface the probe does climb.
     let opened = bare_level(vec![BoxCollider {
         center: Vec3::new(0.0, 2.5, 0.0),
         half: Vec3::new(5.0, 0.5, 5.0),
-        tag: ColliderTag::Floor,
+        tag: ColliderTag::OpenDoor,
         id: 1,
     }]);
     assert_eq!(opened.ground_height(Vec3::new(0.0, 10.0, 0.0), 0.0), Some(3.0));
@@ -512,8 +512,8 @@ fn vault_door_mutation_invalidates_the_collision_index() {
         hit.point
     );
 
-    // The vault blast re-tags the door as floor; the index must notice.
-    level.colliders[door].tag = ColliderTag::Floor;
+    // The vault blast re-tags the door as an opened door; the index must notice.
+    level.colliders[door].tag = ColliderTag::OpenDoor;
     let revision_after = level_collision_revision(&level);
     assert_ne!(
         revision_before, revision_after,
@@ -525,8 +525,8 @@ fn vault_door_mutation_invalidates_the_collision_index() {
     invalidate_collision_index();
     assert_eq!(collision::collision_revision(), revision + 1);
 
-    // Behavioural check on a minimal level: a door is not walkable ground,
-    // the same box re-tagged as a floor is.
+    // Behavioural check on a minimal level: a closed door is not walkable
+    // ground, the same box opened by the script is.
     let mut bare = bare_level(vec![BoxCollider {
         center: Vec3::new(0.0, 1.0, 0.0),
         half: Vec3::new(1.0, 1.0, 0.25),
@@ -534,7 +534,7 @@ fn vault_door_mutation_invalidates_the_collision_index() {
         id: 1,
     }]);
     assert_eq!(ground_below(&bare, Vec3::new(0.0, 3.0, 0.0), 1.0), None);
-    bare.colliders[0].tag = ColliderTag::Floor;
+    bare.colliders[0].tag = ColliderTag::OpenDoor;
     assert_eq!(ground_below(&bare, Vec3::new(0.0, 3.0, 0.0), 1.0), Some(2.0));
 }
 
@@ -588,5 +588,47 @@ fn camera_rail_paths_sample_inside_the_level_bounds() {
             );
             assert!(view.fov_deg.is_finite());
         }
+    }
+}
+
+/// `level.schema.json` must accept exactly the collider tags the loader knows.
+///
+/// The schema is a separate artifact with no compile-time link to the code, so
+/// before this pin it could (and did) reject `open_door` — a value
+/// `level_data` accepts — leaving an author who follows the schema unable to
+/// express what the loader supports. Both sides now come from
+/// `ColliderTag::schema_name`, and this reads the schema off disk to prove it.
+#[test]
+fn the_schema_lists_exactly_the_tag_names_the_loader_accepts() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/schema/level.schema.json"
+    );
+    let schema = std::fs::read_to_string(path).expect("level schema is missing");
+
+    // The tag property's enum is the only `"enum": [...]` list in the file that
+    // starts with "solid"; take that one and split it by hand (no JSON dep here).
+    let start = schema
+        .find("\"enum\": [\"solid\"")
+        .expect("the tag enum vanished from the schema");
+    let rest = &schema[start..];
+    let end = rest.find(']').expect("an unterminated enum in the schema");
+    let listed: Vec<&str> = rest["\"enum\": [".len()..end]
+        .split(',')
+        .map(|name| name.trim().trim_matches('"'))
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    let expected: Vec<&str> = ColliderTag::ALL.iter().map(|t| t.schema_name()).collect();
+    assert_eq!(
+        listed, expected,
+        "the schema's tag enum and ColliderTag::schema_name have drifted apart"
+    );
+    // And the loader really does accept every name the schema offers.
+    for name in &listed {
+        assert!(
+            ColliderTag::from_schema_name(name).is_some(),
+            "the schema offers `{name}` but the loader cannot parse it"
+        );
     }
 }

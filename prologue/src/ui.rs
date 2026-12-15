@@ -2096,6 +2096,11 @@ impl MenuModel {
         if let Some(settings) = &self.settings {
             return settings.tree(self.settings_selected, viewport);
         }
+        // A window too short for the menu gets the refusal card rather than a
+        // panel whose rows are cut off the bottom or its title off the top.
+        if hud::pause_menu_fit(viewport) == hud::PauseFit::TooSmall {
+            return hud::pause_too_small_tree(viewport);
+        }
         let gold = [0.94, 0.78, 0.32, 1.0];
         let dim = [0.72, 0.74, 0.78, 1.0];
 
@@ -2120,18 +2125,26 @@ impl MenuModel {
                 enabled: row.enabled,
             });
         }
+        let panel_rect = hud::pause_panel_rect(viewport);
+        let width = panel_rect.w;
         children.push(Widget::Spacer { height: 14.0 });
+        // The key-hint line is 468 px wide at scale 1.0, wider than the row
+        // area of any window below 548 px, so below that width it shrinks to
+        // fit instead of running out of the panel. It keeps its exact scale -
+        // and its separators, which a wrapping paragraph would collapse - at
+        // the reference size.
+        let hint = hud::text_width(&self.footer, 1.0);
+        let room = (width - 48.0).max(1.0);
+        let hint_scale = if hint > room { room / hint } else { 1.0 };
         children.push(Widget::Label {
             text: self.footer.clone(),
-            scale: 1.0,
+            scale: hint_scale,
             color: dim,
         });
-
-        let width = 640.0f32.min(viewport.x - 32.0);
         let panel = Widget::Panel {
             color: [0.035, 0.04, 0.05, 0.94],
             accent: Some(gold),
-            size: Some(Vec2::new(width, 460.0)),
+            size: Some(Vec2::new(width, panel_rect.h)),
             layout: StackLayout {
                 direction: Direction::Column,
                 gap: 10.0,
@@ -2140,7 +2153,7 @@ impl MenuModel {
             },
             children,
         };
-        UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+        UiTree::new(panel).with_anchor(Anchor::TopLeft, Vec2::new(panel_rect.x, panel_rect.y))
     }
 
     /// Keyboard focus over the menu rows, starting on the selected row.
@@ -2225,6 +2238,10 @@ impl SettingsPage {
         let bar_fill = [0.32, 0.62, 0.90, 1.0];
         let bar_background = [0.08, 0.09, 0.10, 1.0];
 
+        if hud::pause_menu_fit(viewport) == hud::PauseFit::TooSmall {
+            return hud::pause_too_small_tree(viewport);
+        }
+
         let selected = selected.min(self.row_count().saturating_sub(1));
         let mut children = vec![
             Widget::Label {
@@ -2267,11 +2284,12 @@ impl SettingsPage {
             color: dim,
         });
 
-        let width = 640.0f32.min(viewport.x - 32.0);
+        let panel_rect = hud::pause_panel_rect(viewport);
+        let width = panel_rect.w;
         let panel = Widget::Panel {
             color: [0.035, 0.04, 0.05, 0.94],
             accent: Some(gold),
-            size: Some(Vec2::new(width, 460.0)),
+            size: Some(Vec2::new(width, panel_rect.h)),
             layout: StackLayout {
                 direction: Direction::Column,
                 gap: 8.0,
@@ -2280,7 +2298,7 @@ impl SettingsPage {
             },
             children,
         };
-        UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+        UiTree::new(panel).with_anchor(Anchor::TopLeft, Vec2::new(panel_rect.x, panel_rect.y))
     }
 }
 

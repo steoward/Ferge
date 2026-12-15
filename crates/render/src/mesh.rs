@@ -252,7 +252,7 @@ pub fn compute_tangents_into(
     bitangents.clear();
     bitangents.resize(verts.len(), Vec3::ZERO);
 
-    for chunk in indices.chunks_exact(3) {
+    for chunk in indices.as_chunks::<3>().0 {
         let i0 = chunk[0] as usize;
         let i1 = chunk[1] as usize;
         let i2 = chunk[2] as usize;

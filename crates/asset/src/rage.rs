@@ -999,7 +999,12 @@ impl RageTexture {
             texture_format::ATI2 => decode_bc5(data, width, height, &mut out),
             texture_format::BC7 => decode_bc7(data, width, height, &mut out),
             texture_format::A1R5G5B5 => {
-                for (source, target) in data.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<4>().0.iter_mut())
+                {
                     let color = u16::from_le_bytes([source[0], source[1]]);
                     target[0] = expand5(u32::from((color >> 10) & 0x1F));
                     target[1] = expand5(u32::from((color >> 5) & 0x1F));
@@ -1009,7 +1014,12 @@ impl RageTexture {
             }
             texture_format::A8R8G8B8 | texture_format::X8R8G8B8 => {
                 // Stored as BGRA bytes.
-                for (source, target) in data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<4>().0.iter_mut())
+                {
                     target[0] = source[2];
                     target[1] = source[1];
                     target[2] = source[0];
@@ -1025,7 +1035,7 @@ impl RageTexture {
                 out[..length].copy_from_slice(&data[..length]);
             }
             texture_format::L8 => {
-                for (source, target) in data.iter().zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
                     target[0] = *source;
                     target[1] = *source;
                     target[2] = *source;
@@ -1033,7 +1043,7 @@ impl RageTexture {
                 }
             }
             texture_format::A8 => {
-                for (source, target) in data.iter().zip(out.chunks_exact_mut(4)) {
+                for (source, target) in data.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
                     target[0] = 255;
                     target[1] = 255;
                     target[2] = 255;
@@ -2959,7 +2969,7 @@ mod tests {
             let block = write_bc7_mode6(color, color, [0; 16]);
             let texture = bc7_texture(4, 4, block.to_vec());
             let rgba = texture.decode_rgba().expect("bc7 decodes");
-            for texel in rgba.chunks_exact(4) {
+            for texel in rgba.as_chunks::<4>().0 {
                 assert_eq!(texel, &color[..], "solid colour {color:?}");
             }
         }
@@ -3060,7 +3070,7 @@ mod tests {
         );
         let mut out = [0u8; 64];
         decode_bc7(&block, 4, 4, &mut out);
-        for texel in out.chunks_exact(4) {
+        for texel in out.as_chunks::<4>().0 {
             assert_eq!(texel, &[10, 20, 30, 40]);
         }
     }
@@ -4973,7 +4983,11 @@ mod tests {
             .decode_rgba()
             .expect("npot dxt1 decodes");
         assert_eq!(rgba.len(), 6 * 10 * 4);
-        assert!(rgba.chunks_exact(4).all(|pixel| pixel == [255, 0, 0, 255]));
+        assert!(rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel == &[255, 0, 0, 255]));
     }
 
     /// Lays out a one-texture dictionary whose mip data pointer is at 0x400.
@@ -5310,7 +5324,7 @@ mod tests {
             );
             let first = &rgba[..4];
             assert!(
-                rgba.chunks_exact(4).any(|texel| texel != first),
+                rgba.as_chunks::<4>().0.iter().any(|texel| texel != first),
                 "the decoded BC7 texture is uniform, which suggests a broken decode"
             );
             return;
@@ -5360,13 +5374,13 @@ mod tests {
             assert_eq!((texture.width, texture.height), (*width, *height));
             assert_eq!(rgba.len(), *width as usize * *height as usize * 4);
             // BC5 carries red and green; blue is zero and alpha stays opaque.
-            for (pixel, texel) in rgba.chunks_exact(4).enumerate() {
+            for (pixel, texel) in rgba.as_chunks::<4>().0.iter().enumerate() {
                 assert_eq!((texel[2], texel[3]), (0, 255), "pixel {pixel}");
             }
             // A real texture is not one flat value.
             let first = [rgba[0], rgba[1]];
             assert!(
-                rgba.chunks_exact(4).any(|texel| texel[..2] != first),
+                rgba.as_chunks::<4>().0.iter().any(|texel| texel[..2] != first),
                 "{relative} decodes uniformly, which suggests a broken decode"
             );
             checked += 1;

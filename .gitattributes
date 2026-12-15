@@ -1,0 +1,13 @@
+# Byte-sensitive files. Git must not rewrite their line endings on checkout.
+
+# HLSL sources are hashed byte-for-byte to form the ow-shader translation cache
+# key (crates/shader/src/translate.rs), and the generated GLSL is pinned by
+# SHA-256 in crates/shader/src/shipped.rs. With core.autocrlf=true (the setting
+# on the development machine) a checkout would hand the compiler CRLF on Windows
+# and LF elsewhere, making both the cache key and the digests platform-dependent
+# and turning a green test suite red on somebody else's machine.
+#
+# `-text` means "do not touch": the repository bytes are the working-tree bytes,
+# which is exactly what a golden needs.
+shaders/hlsl/**      -text
+shaders/generated/** -text

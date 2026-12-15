@@ -755,9 +755,9 @@ mod tests {
 
         // Submitted while the only worker is busy with the gate read.
         for id in 1..=32 {
-            assert!(streamer.submit(ReadRequest::new(id, low.clone(), 0.0)));
+            assert!(streamer.submit(ReadRequest::new(id, low.clone(), 0.0_f32)));
         }
-        assert!(streamer.submit(ReadRequest::new(999, high, 100.0)));
+        assert!(streamer.submit(ReadRequest::new(999, high, 100.0_f32)));
 
         gate.release();
         streamer.shutdown();
@@ -801,7 +801,7 @@ mod tests {
         assert!(completed.iter().all(|read| read.result.is_ok()));
         assert_eq!(streamer.pending(), 0);
         assert_eq!(streamer.in_flight(), 0);
-        assert!(!streamer.submit(ReadRequest::new(64, dir.path().join("late.bin"), 1.0)));
+        assert!(!streamer.submit(ReadRequest::new(64, dir.path().join("late.bin"), 1.0_f32)));
         streamer.shutdown(); // Idempotent.
     }
 

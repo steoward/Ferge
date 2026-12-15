@@ -1,0 +1,7 @@
+[package]
+name = "ow-shader"
+version = "0.1.0"
+edition = "2021"
+description = "HLSL -> SPIR-V -> GLSL translation path for Ferge (shells out to the Vulkan SDK tools)"
+
+[dependencies]

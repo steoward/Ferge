@@ -273,11 +273,12 @@ impl FramePacer {
         // Exact integer split in nanoseconds, in O(1). A subtraction loop
         // would spin up to `max_steps_per_frame` times for an absurd budget.
         let step_nanos = self.fixed_dt.as_nanos();
-        let whole_steps = if step_nanos == 0 {
-            0
-        } else {
-            (self.accumulator.as_nanos() / step_nanos).min(u32::MAX as u128) as u32
-        };
+        let whole_steps = self
+            .accumulator
+            .as_nanos()
+            .checked_div(step_nanos)
+            .unwrap_or(0)
+            .min(u32::MAX as u128) as u32;
         let steps = whole_steps.min(self.config.max_steps_per_frame);
         self.accumulator -= self.fixed_dt * steps;
 

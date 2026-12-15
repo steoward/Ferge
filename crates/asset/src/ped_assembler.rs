@@ -412,7 +412,9 @@ impl PedPartMesh {
     /// positions and a non-zero area.
     pub fn has_valid_triangle(&self) -> bool {
         self.indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .any(|triangle| self.triangle_is_usable(triangle))
     }
 
@@ -776,7 +778,7 @@ fn append_part(
     // Keep only usable triangles and remember which vertices they use.
     let mut used = vec![false; part.vertices.len()];
     let mut kept: Vec<[u32; 3]> = Vec::new();
-    for triangle in part.indices.chunks_exact(3) {
+    for triangle in part.indices.as_chunks::<3>().0 {
         if !part.triangle_is_usable(triangle) {
             continue;
         }

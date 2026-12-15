@@ -43,7 +43,7 @@ use ow_render::pass::RenderPass;
 
 /// Library crates under `crates/` in the workspace members. The prologue is an
 /// application, not a library crate. Pinned to `Cargo.toml` by a test.
-const WORKSPACE_LIBRARY_CRATES: usize = 14;
+const WORKSPACE_LIBRARY_CRATES: usize = 15;
 
 /// Frame size of the showcase raster. `docs/render_frame.bmp` is generated at
 /// exactly this size, so changing it changes the committed artifact.
@@ -1437,8 +1437,10 @@ mod tests {
         );
         assert!(
             first[BMP_HEADER_BYTES as usize..]
-                .chunks_exact(3)
-                .any(|pixel| pixel != [0, 0, 0]),
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|pixel| pixel != &[0, 0, 0]),
             "the exported frame must not be blank"
         );
     }

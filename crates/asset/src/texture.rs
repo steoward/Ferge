@@ -71,7 +71,7 @@ impl TextureRgba {
     /// Creates a texture filled with a constant RGBA color.
     pub fn from_color(width: u32, height: u32, color: [u8; 4]) -> Self {
         let mut tex = Self::new(width, height);
-        for pixel in tex.data.chunks_exact_mut(4) {
+        for pixel in tex.data.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&color);
         }
         tex
@@ -2044,7 +2044,12 @@ mod tests {
 
         // A rectangle larger than the texture is clipped, not wrapped.
         tex.fill_rect(0, 0, u32::MAX, u32::MAX, [9, 8, 7, 255]);
-        assert!(tex.data.chunks_exact(4).all(|p| p == [9, 8, 7, 255]));
+        assert!(tex
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p == &[9, 8, 7, 255]));
     }
 
     #[test]
@@ -2075,7 +2080,12 @@ mod tests {
 
         // A huge radius centred inside covers the whole texture.
         tex.draw_circle(4, 4, i32::MAX, [5, 6, 7, 255], true);
-        assert!(tex.data.chunks_exact(4).all(|p| p == [5, 6, 7, 255]));
+        assert!(tex
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p == &[5, 6, 7, 255]));
     }
 
     #[test]

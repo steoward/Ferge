@@ -167,8 +167,10 @@ impl FrameBuffer {
         write!(writer, "P6\n{} {}\n255\n", self.width, self.height)?;
 
         let mut row = vec![0u8; row_bytes];
+        // The row width is a runtime value, so this stays `chunks_exact`:
+        // `as_chunks` takes the chunk size as a const generic.
         for source in pixels.chunks_exact(width) {
-            for (&pixel, rgb) in source.iter().zip(row.chunks_exact_mut(3)) {
+            for (&pixel, rgb) in source.iter().zip(row.as_chunks_mut::<3>().0) {
                 let (r, g, b, _a) = u32_to_rgba(pixel);
                 rgb.copy_from_slice(&[r, g, b]);
             }
@@ -229,9 +231,11 @@ impl FrameBuffer {
         writer.write_all(&0u32.to_le_bytes())?; // biClrImportant
 
         // Reuse one bottom-up BGR row. The trailing alignment bytes stay zero.
+        // `rchunks_exact` has no stable `as_rchunks` counterpart and the row
+        // width is runtime, so this stays as it is.
         let mut row = vec![0u8; row_stride as usize];
         for source in pixels.rchunks_exact(width) {
-            for (&pixel, bgr) in source.iter().zip(row.chunks_exact_mut(3)) {
+            for (&pixel, bgr) in source.iter().zip(row.as_chunks_mut::<3>().0) {
                 let (r, g, b, _) = u32_to_rgba(pixel);
                 bgr.copy_from_slice(&[b, g, r]);
             }
@@ -616,7 +620,7 @@ impl Rasterizer {
                     triangles.push([i, i + 1, i + 2]);
                 }
             } else {
-                for chunk in indices.chunks_exact(3) {
+                for chunk in indices.as_chunks::<3>().0 {
                     let (i0, i1, i2) = (chunk[0] as usize, chunk[1] as usize, chunk[2] as usize);
                     if i0 < transformed.len() && i1 < transformed.len() && i2 < transformed.len() {
                         triangles.push([i0, i1, i2]);
@@ -732,7 +736,7 @@ impl Rasterizer {
                 .sum();
         } else if indices.is_empty() {
             let tile = TileBounds::full(width, height);
-            for chunk in transformed.chunks_exact(3) {
+            for chunk in transformed.as_chunks::<3>().0 {
                 self.process_triangle(
                     fb,
                     &chunk[0],
@@ -748,7 +752,7 @@ impl Rasterizer {
             }
         } else {
             let tile = TileBounds::full(width, height);
-            for chunk in indices.chunks_exact(3) {
+            for chunk in indices.as_chunks::<3>().0 {
                 let (i0, i1, i2) = (chunk[0] as usize, chunk[1] as usize, chunk[2] as usize);
                 if i0 < transformed.len() && i1 < transformed.len() && i2 < transformed.len() {
                     self.process_triangle(

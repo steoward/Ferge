@@ -216,6 +216,26 @@ impl PhysicsWorld {
 
     /// Number of substeps for this frame, including the anti-tunnelling
     /// adaptive count and the `MAX_SUBSTEPS` safety cap.
+    ///
+    /// The cap bounds the substep **count**, never the velocity, so it implies a
+    /// speed bound rather than a speed limit: `needed_substeps` asks for
+    /// `ceil(speed * dt / width)` substeps (where `width` is the thinner of the
+    /// two collider extents), so a body only gets its per-substep displacement
+    /// kept below `width` while `speed <= MAX_SUBSTEPS * width / dt`. At the
+    /// shipped default timestep (`1/60` s) that is `30720 * width` m/s — 1536 m/s
+    /// through the 5 cm wall the `V2-10` pins use, and 30.7 m/s through a 1 mm
+    /// collider.
+    ///
+    /// Above that bound the extra substeps are simply not taken and contact is
+    /// not guaranteed: the body is sampled at 512 points along its path instead
+    /// of every `width`, so whether it is stopped or passes clean through
+    /// depends on where those samples land. That outcome is **not** monotone in
+    /// speed (measured against the same 5 cm wall: 4.6 km/s stopped, 9.2 km/s
+    /// passed through, 20 km/s stopped again), which is why this is documented as
+    /// a bounded-cost decision instead of an anti-tunnelling guarantee. Nothing
+    /// shipped reaches it: the prologue drives its own `collision.rs` movement at
+    /// `FIXED_DT`, and the shipped vehicle sim caps itself at
+    /// `MAX_LINEAR_SPEED = 100` m/s.
     fn substep_count(&self, dt: f32, time_step: f32) -> usize {
         let mut sub_steps = ((dt / time_step).ceil() as usize).max(1);
         // Adaptive substepping keeps per-substep displacement below the
@@ -225,9 +245,8 @@ impl PhysicsWorld {
         if let Some(needed) = self.needed_substeps(dt, sub_steps) {
             sub_steps = sub_steps.max(needed).max(1);
         }
-        // The cap is a frame-safety limit, not a guarantee: above roughly
-        // `MAX_SUBSTEPS * min_extent / dt` (e.g. ~20 km/s against a 0.05 m
-        // wall) a body can still tunnel.
+        // Frame-safety cap on the cost, not a guarantee on the contact; see the
+        // doc comment above for the implied bound and its non-monotone failure.
         sub_steps.min(MAX_SUBSTEPS)
     }
 
@@ -876,7 +895,7 @@ mod tests {
                 }
             }
         }
-        out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        out.sort_by_key(|c| (c.0, c.1));
         out
     }
 
@@ -895,7 +914,7 @@ mod tests {
                 .iter()
                 .map(|c| (c.body_a, c.body_b, c.penetration))
                 .collect();
-            got.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            got.sort_by_key(|c| (c.0, c.1));
 
             assert_eq!(got.len(), expected.len(), "seed {seed}");
             for (g, e) in got.iter().zip(expected.iter()) {
@@ -1362,6 +1381,88 @@ mod tests {
             world.substep_count(1.0 / 60.0, 1.0 / 60.0),
             MAX_SUBSTEPS
         );
+    }
+
+    /// V2-10, pinned decision: `MAX_SUBSTEPS` bounds the work done per frame, not
+    /// the speed, and past its implied bound contact is not guaranteed.
+    ///
+    /// The measured answer to "does a too-fast body tunnel, or is it clamped":
+    /// **neither, uniformly** — nothing clamps the velocity, and past the budget
+    /// the body is sampled only 512 times along its path, so whether it is caught
+    /// or passes clean through depends on where those samples land. Against one
+    /// 5 cm wall: 4.6 km/s is stopped dead, 9.2 km/s passes through, 20 km/s is
+    /// stopped again. So the review's "tunnels at >= 20 km/s" is not a threshold
+    /// at all, and the implied bound is a *documented* limit:
+    /// `MAX_SUBSTEPS * width / dt`, i.e. `30720 * width` m/s at the default
+    /// `1/60` s timestep — 1536 m/s against this wall's 5 cm extent.
+    ///
+    /// Nothing shipped can reach it. The prologue does not drive `PhysicsWorld`
+    /// at all (it moves capsules with its own `collision.rs` at `FIXED_DT`), and
+    /// the shipped vehicle sim caps itself at `MAX_LINEAR_SPEED = 100` m/s, so
+    /// this stays a library bound plus a pinned answer rather than a code change.
+    #[test]
+    fn substep_budget_bounds_speed_without_clamping_it() {
+        let dt = 1.0 / 60.0;
+        // 0.1 m sphere against a 5 cm wall: the interaction width is the thinner
+        // of the two extents, so `width = 0.05`.
+        let width = 0.05f32;
+        let bound = MAX_SUBSTEPS as f32 * width / dt;
+        assert!(
+            (bound - 1536.0).abs() < 1.0e-3,
+            "the implied speed bound moved: {bound} m/s"
+        );
+
+        // (final x, substep count, speed after one step) for a mover that starts
+        // 2 m short of the wall at `speed` m/s.
+        let fire = |speed: f32| -> (f32, usize, f32) {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            let mover = world.create_body(BodyType::Dynamic);
+            {
+                let body = world.get_body_mut(mover).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(0.1));
+                body.position = Vec3::new(-2.0, 0.0, 0.0);
+                body.velocity = Vec3::new(speed, 0.0, 0.0);
+                body.gravity_scale = 0.0;
+            }
+            let wall = world.create_body(BodyType::Static);
+            {
+                let body = world.get_body_mut(wall).unwrap();
+                body.collider_shape = Some(ColliderShape::Box(Vec3::new(0.05, 5.0, 5.0)));
+                body.position = Vec3::ZERO;
+            }
+            let substeps = world.substep_count(dt, dt);
+            world.step(dt);
+            let body = world.get_body(mover).unwrap();
+            (body.position.x, substeps, body.velocity.length())
+        };
+
+        // At the budget: the count saturates exactly at the cap and the wall still
+        // stops the body, leaving it in front of the wall with no speed.
+        let (x, substeps, speed) = fire(bound);
+        assert_eq!(substeps, MAX_SUBSTEPS, "the bound must land on the cap");
+        assert!(x < 0.0, "at the bound the wall must stop the body: x = {x}");
+        assert!(speed < 1.0e-3, "a caught body must be stopped: |v| = {speed}");
+
+        // 6x the bound: the count is capped, the velocity is untouched, and the
+        // samples are too coarse to catch the wall — the body passes through.
+        let (x, substeps, speed) = fire(6.0 * bound);
+        assert_eq!(substeps, MAX_SUBSTEPS);
+        assert!(
+            x > 100.0,
+            "beyond the budget the body should pass through: x = {x}"
+        );
+        assert!(
+            speed > 9.0e3,
+            "nothing clamps the velocity: |v| = {speed} of {}",
+            6.0 * bound
+        );
+
+        // And the failure is not monotone: 20 km/s is stopped by the same wall
+        // that 9.2 km/s went through, three times faster and still caught.
+        let (x, substeps, speed) = fire(20_000.0);
+        assert_eq!(substeps, MAX_SUBSTEPS);
+        assert!(x < 0.0, "20 km/s must be caught by this wall: x = {x}");
+        assert!(speed < 1.0e-3, "a caught body must be stopped: |v| = {speed}");
     }
 
     /// V2-11: one corner touch across substeps must report one event per pair.

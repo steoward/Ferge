@@ -117,7 +117,7 @@ static NEXT_BUILDER_ENTITY_ID: AtomicU64 = AtomicU64::new(0);
 /// a wrapped id would collide with a live builder entity id.
 fn allocate_builder_id(counter: &AtomicU64) -> u64 {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .expect("EntityBuilder: entity id space exhausted")
 }
 

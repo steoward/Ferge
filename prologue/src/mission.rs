@@ -2304,12 +2304,22 @@ fn beat_native_registry(bridge: Arc<Mutex<BeatBridge>>) -> NativeRegistry {
 /// Detonates the vault: the door collider becomes walkable and its geometry is
 /// dropped from the static batches.
 ///
+/// The retag is `Door -> `[`ColliderTag::OpenDoor`], not `Floor`: an opened door
+/// is walked through and stopped by nothing, while a `Floor` is the ground a
+/// level is built on. The two meanings used to share one tag, which is why this
+/// splits them — changing what a floor means from now on cannot change what an
+/// opened doorway means as a side effect.
+///
+/// Idempotent by construction: the loop only rewrites `Door`, so a level that is
+/// re-opened after a restart keeps its `OpenDoor` and gains nothing
+/// (`opening_the_vault_twice_is_a_no_op`).
+///
 /// Does not emit [`MissionEvent::LevelDirty`]: callers own the event so a
 /// restart that also re-opens the level still uploads it exactly once.
 fn open_vault(level: &mut Level) {
     for c in &mut level.colliders {
         if c.tag == ColliderTag::Door {
-            c.tag = ColliderTag::Floor;
+            c.tag = ColliderTag::OpenDoor;
         }
     }
     // The Blender manifest suffixes every batch with its object index
