@@ -1024,11 +1024,25 @@ pub struct UniformAudit {
     /// Set by the Rust side but absent from GLSL (a typo or a removed
     /// declaration would otherwise silently no-op).
     pub set_not_declared: Vec<String>,
+    /// Uploads written as a bare name whose only declaration is a member of a
+    /// uniform block, paired with the name that would actually resolve.
+    ///
+    /// `layout(std140) uniform type_GroundShadowParams { float u_gain; }
+    /// GroundShadowParams;` contains the token `u_gain`, but
+    /// `glGetUniformLocation(program, "u_gain")` returns `-1`; the member is
+    /// addressable only as `GroundShadowParams.u_gain`. This row exists because
+    /// neither neighbour can express it: in `set_not_declared` the name looks
+    /// absent from the source (so the reader hunts a typo that is not there) and
+    /// in the clean case the pass renders with the block's defaults and no GL
+    /// error. See [`GlslInterface::uniform_location_names`].
+    pub bare_block_member_uploads: Vec<(String, String)>,
 }
 
 impl UniformAudit {
     pub fn is_clean(&self) -> bool {
-        self.declared_not_set.is_empty() && self.set_not_declared.is_empty()
+        self.declared_not_set.is_empty()
+            && self.set_not_declared.is_empty()
+            && self.bare_block_member_uploads.is_empty()
     }
 }
 
@@ -1318,6 +1332,13 @@ impl GlslInterface {
     /// Loose uniforms keep their own name; block members are qualified
     /// `<Instance>.<member>`, which is the only form that resolves once an
     /// HLSL `cbuffer` has become a UBO.
+    ///
+    /// This is the *declared-anywhere* predicate: it answers "does this program
+    /// have a location for what I am about to upload". It is deliberately not
+    /// the same question as [`GlslInterface::uniforms`], which is
+    /// *declared-loose* — the names a `#version 130` host sees when there are no
+    /// blocks at all. For a block-free source the two coincide, which is why the
+    /// distinction stayed invisible until a `cbuffer`-derived port arrived.
     pub fn uniform_location_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.uniforms.clone();
         for block in &self.uniform_blocks {
@@ -1327,6 +1348,30 @@ impl GlslInterface {
         }
         names.sort();
         names
+    }
+
+    /// Block members as `(bare, qualified)` pairs.
+    ///
+    /// Used to explain a bare upload that the source *does* contain: the name is
+    /// only reachable through its instance, so the upload silently writes
+    /// nothing. A block declared without an instance name (GLSL allows
+    /// `uniform Block { ... };`, members then live in the global namespace) has
+    /// no qualified form and contributes nothing here — in that form the bare
+    /// member name really is addressable.
+    pub fn block_member_addresses(&self) -> Vec<(String, String)> {
+        let mut addresses: Vec<(String, String)> = self
+            .uniform_blocks
+            .iter()
+            .filter(|block| !block.instance.is_empty())
+            .flat_map(|block| {
+                block
+                    .members
+                    .iter()
+                    .map(|member| (member.clone(), format!("{}.{}", block.instance, member)))
+            })
+            .collect();
+        addresses.sort();
+        addresses
     }
 }
 
@@ -1462,13 +1507,22 @@ fn starts_with_word(characters: &[char], index: usize, word: &str) -> bool {
 /// Validates every stage of one program and cross-checks declared uniforms
 /// against the names the host code uploads.
 ///
-/// It audits [`GlslInterface::uniforms`] only: uniform *blocks* are invisible to
-/// this helper, so on an HLSL-derived program every block member would be
-/// reported as `set_not_declared`. That is why the derived ground-shadow pair is
-/// validated per stage with [`validate_glsl`] and audited through
-/// [`GlslInterface::uniform_location_names`] instead of being handed to this
-/// function — see the parity test in this module. A future port that routes a
-/// cbuffer-bearing shader through here will get a false failure, not a real one.
+/// Two questions are asked and they are not the same one:
+///
+/// * *Declared-anywhere* — the audit compares uploads against
+///   [`GlslInterface::uniform_location_names`] through
+///   [`audit_program_uniforms`], so a `cbuffer`-derived program is audited
+///   rather than silently passing with an empty declared set.
+/// * *Declared-loose* — [`GlslInterface::uniforms`] is what a `#version 130`
+///   host sees. For a block-free program the two agree, and
+///   [`audit_uniforms`] keeps that comparison available for callers that only
+///   ever handle loose uniforms.
+///
+/// Varyings are still matched **by name** across stages, exactly as before: a
+/// varying is not a block member and is never matched against one. That is also
+/// why the spirv-cross pair cannot be linked here — it renames
+/// `out_var_TEXCOORD0` to `in_var_TEXCOORD0` — so a ported pair is validated per
+/// stage with [`validate_glsl`] and audited with [`audit_program_uniforms`].
 pub fn validate_program(
     sources: &[(&str, ShaderStage)],
     set_uniforms: &[&str],
@@ -1504,13 +1558,43 @@ pub fn validate_program(
         }
     }
 
-    let audit = audit_uniforms(
-        interfaces
-            .iter()
-            .flat_map(|interface| interface.uniforms.iter().map(String::as_str)),
-        set_uniforms,
-    );
+    let audit = audit_program_uniforms(&interfaces, set_uniforms);
     Ok(ProgramReport { interfaces, audit })
+}
+
+/// Audits uploads against every stage's declared-anywhere uniform set.
+///
+/// Separated from [`validate_program`] so a program whose stages cannot be linked
+/// by varying name — every spirv-cross port — can still have its uniform
+/// interface checked. The result flags a bare upload of a block member in
+/// [`UniformAudit::bare_block_member_uploads`]; that upload resolves to location
+/// `-1`, so it is neither a typo nor a harmless extra.
+pub fn audit_program_uniforms(interfaces: &[GlslInterface], set: &[&str]) -> UniformAudit {
+    let declared = interfaces
+        .iter()
+        .flat_map(GlslInterface::uniform_location_names);
+    let mut audit = audit_uniforms(declared, set);
+
+    let addresses: Vec<(String, String)> = interfaces
+        .iter()
+        .flat_map(GlslInterface::block_member_addresses)
+        .collect();
+    for name in set {
+        let base = uniform_base_name(name);
+        // Already qualified (`Instance.member`) or a genuine stranger: the first
+        // is what a block member needs, the second is `set_not_declared`'s job.
+        if base.contains('.') || !audit.set_not_declared.iter().any(|other| other == base) {
+            continue;
+        }
+        if let Some((bare, qualified)) = addresses.iter().find(|(member, _)| member == base) {
+            audit
+                .bare_block_member_uploads
+                .push((bare.clone(), qualified.clone()));
+        }
+    }
+    audit.bare_block_member_uploads.sort();
+    audit.bare_block_member_uploads.dedup();
+    audit
 }
 
 /// Compares declared uniform base names with the names the Rust side sets.
@@ -1528,6 +1612,10 @@ where
     UniformAudit {
         declared_not_set: declared.difference(&set).cloned().collect(),
         set_not_declared: set.difference(&declared).cloned().collect(),
+        // Set by [`audit_program_uniforms`], which is the only caller that has the
+        // block structure to fill it in. A caller that only knows names cannot
+        // tell a missing uniform from an unaddressable one.
+        bare_block_member_uploads: Vec::new(),
     }
 }
 
@@ -3419,6 +3507,244 @@ void main() { color = vec4(v_typo, 1.0); }\n";
         assert!(
             rust_audit.is_clean(),
             "the Rust ground-shadow pair must stay clean: {rust_audit:?}"
+        );
+    }
+
+    /// Reads the block interface out of the *shipped* spirv-cross goldens, so the
+    /// parser is pinned to the form the generator emits rather than to a hand
+    /// written sample: `layout(binding = 1, std140) uniform type_X { … } X;`.
+    #[test]
+    fn block_members_are_addressable_only_through_their_instance() {
+        let vertex = validate_glsl(
+            ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+            ShaderStage::Vertex,
+        )
+        .expect("the derived vertex golden validates");
+        let fragment = validate_glsl(
+            ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL,
+            ShaderStage::Fragment,
+        )
+        .expect("the derived fragment golden validates");
+
+        // Declared-loose is *empty* on a cbuffer shader: this is the blind spot
+        // that made every uniform check on the derived arm vacuous.
+        assert!(
+            vertex.uniforms.is_empty() && fragment.uniforms.is_empty(),
+            "a cbuffer shader declares no loose uniforms: vertex {:?}, fragment {:?}",
+            vertex.uniforms,
+            fragment.uniforms
+        );
+
+        assert_eq!(
+            fragment.block_member_addresses(),
+            vec![
+                (
+                    "u_shadow_intensity".to_string(),
+                    "GroundShadowParams.u_shadow_intensity".to_string()
+                ),
+                (
+                    "u_shadow_type".to_string(),
+                    "GroundShadowParams.u_shadow_type".to_string()
+                ),
+            ],
+            "the fragment block's members and instance, as spirv-cross emitted them"
+        );
+        assert_eq!(
+            vertex
+                .block_member_addresses()
+                .iter()
+                .map(|(bare, _)| bare.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u_model", "u_proj", "u_view"],
+            "the vertex block carries the three matrices"
+        );
+        // The qualified name is the one that resolves; the bare one is what the
+        // prologue used to upload.
+        assert_eq!(
+            vertex.uniform_location_names(),
+            vec![
+                "GroundShadowFrame.u_model".to_string(),
+                "GroundShadowFrame.u_proj".to_string(),
+                "GroundShadowFrame.u_view".to_string(),
+            ]
+        );
+    }
+
+    /// Failing-first pin 1: the bare uploads the prologue actually used.
+    ///
+    /// Removing the `bare_block_member_uploads` half of
+    /// [`audit_program_uniforms`] makes this fail with `bare_block_member_uploads:
+    /// []` against the five pairs below; removing the qualified-name half from
+    /// [`GlslInterface::uniform_location_names`] makes the clean case below fail
+    /// instead.
+    #[test]
+    fn a_bare_upload_of_a_block_member_names_the_address_that_would_resolve() {
+        let vertex = validate_glsl(
+            ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+            ShaderStage::Vertex,
+        )
+        .expect("the derived vertex golden validates");
+        let fragment = validate_glsl(
+            ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL,
+            ShaderStage::Fragment,
+        )
+        .expect("the derived fragment golden validates");
+        let stages = [vertex, fragment];
+
+        // The Rust arm's names, uploaded against the derived arm's text.
+        let bare = audit_program_uniforms(&stages, GROUND_SHADOW_SET_UNIFORMS);
+        assert!(!bare.is_clean());
+        assert_eq!(
+            bare.bare_block_member_uploads,
+            vec![
+                (
+                    "u_model".to_string(),
+                    "GroundShadowFrame.u_model".to_string()
+                ),
+                ("u_proj".to_string(), "GroundShadowFrame.u_proj".to_string()),
+                (
+                    "u_shadow_intensity".to_string(),
+                    "GroundShadowParams.u_shadow_intensity".to_string()
+                ),
+                (
+                    "u_shadow_type".to_string(),
+                    "GroundShadowParams.u_shadow_type".to_string()
+                ),
+                ("u_view".to_string(), "GroundShadowFrame.u_view".to_string()),
+            ],
+            "every bare upload must be paired with the name that resolves"
+        );
+
+        // The qualified names are what the prologue uses now: clean.
+        let qualified: Vec<&str> = vec![
+            GROUND_SHADOW_UNIFORMS_HLSL.proj,
+            GROUND_SHADOW_UNIFORMS_HLSL.view,
+            GROUND_SHADOW_UNIFORMS_HLSL.model,
+            GROUND_SHADOW_UNIFORMS_HLSL.intensity,
+            GROUND_SHADOW_UNIFORMS_HLSL.kind,
+        ];
+        let audit = audit_program_uniforms(&stages, &qualified);
+        assert!(
+            audit.is_clean(),
+            "the qualified upload names must audit clean: {audit:?}"
+        );
+
+        // A member that is genuinely never uploaded is still a failure — the
+        // audit did not become a rubber stamp.
+        let missing: Vec<&str> = qualified
+            .iter()
+            .copied()
+            .filter(|name| *name != GROUND_SHADOW_UNIFORMS_HLSL.intensity)
+            .collect();
+        let audit = audit_program_uniforms(&stages, &missing);
+        assert_eq!(
+            audit.declared_not_set,
+            vec![GROUND_SHADOW_UNIFORMS_HLSL.intensity.to_string()],
+            "dropping one upload must be reported, not tolerated"
+        );
+        assert!(!audit.is_clean());
+    }
+
+    /// Failing-first pin 2: `validate_program` now audits block members, and its
+    /// varying check is exactly as strict as before.
+    ///
+    /// A block-bearing pair that *does* link by name: the bare audit reports the
+    /// members as unaddressable, the qualified audit is clean. Then the fragment
+    /// input is renamed to a name that only exists as a block member — that must
+    /// still be `UnmatchedVarying`, because a varying is not a uniform.
+    #[test]
+    fn validate_program_sees_block_members_without_matching_them_as_varyings() {
+        const VERTEX: &str = r#"#version 450
+layout(std140) uniform VertexFrame
+{
+    mat4 u_model;
+    mat4 u_view;
+    mat4 u_proj;
+} Frame;
+in vec3 a_position;
+in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    v_uv = a_uv;
+    gl_Position = Frame.u_proj * Frame.u_view * Frame.u_model * vec4(a_position, 1.0);
+}
+"#;
+        const FRAGMENT: &str = r#"#version 450
+layout(std140) uniform Params
+{
+    float u_gain;
+} Block;
+in vec2 v_uv;
+out vec4 FragColor;
+void main() {
+    FragColor = vec4(v_uv, Block.u_gain, 1.0);
+}
+"#;
+
+        let report = validate_program(
+            &[(VERTEX, ShaderStage::Vertex), (FRAGMENT, ShaderStage::Fragment)],
+            &["u_proj", "u_view", "u_model", "u_gain"],
+        )
+        .expect("the two stages link by varying name");
+        assert_eq!(
+            report.audit.bare_block_member_uploads,
+            vec![
+                ("u_gain".to_string(), "Block.u_gain".to_string()),
+                ("u_model".to_string(), "Frame.u_model".to_string()),
+                ("u_proj".to_string(), "Frame.u_proj".to_string()),
+                ("u_view".to_string(), "Frame.u_view".to_string()),
+            ],
+            "validate_program must audit block members, not an empty declared set"
+        );
+
+        let clean = validate_program(
+            &[(VERTEX, ShaderStage::Vertex), (FRAGMENT, ShaderStage::Fragment)],
+            &["Frame.u_proj", "Frame.u_view", "Frame.u_model", "Block.u_gain"],
+        )
+        .expect("the two stages link by varying name");
+        assert!(
+            clean.audit.is_clean(),
+            "qualified uploads must audit clean: {:?}",
+            clean.audit
+        );
+
+        // Same pair, fragment input named after a block member: still unmatched.
+        let renamed = FRAGMENT.replace("in vec2 v_uv;", "in vec2 u_gain;");
+        let error = validate_program(
+            &[(VERTEX, ShaderStage::Vertex), (renamed.as_str(), ShaderStage::Fragment)],
+            &["Frame.u_proj", "Frame.u_view", "Frame.u_model", "Block.u_gain"],
+        )
+        .expect_err("a varying whose name only exists as a block member must not match");
+        assert_eq!(
+            error,
+            ShaderValidationError::UnmatchedVarying {
+                name: "u_gain".to_string()
+            },
+            "a uniform block member is not a varying output"
+        );
+
+        // The shipped derived pair keeps its own verdict: spirv-cross renames the
+        // varying between stages, so this function still cannot link it — the
+        // reason a ported pair is validated per stage.
+        let error = validate_program(
+            &[
+                (
+                    ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+                    ShaderStage::Vertex,
+                ),
+                (
+                    ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL,
+                    ShaderStage::Fragment,
+                ),
+            ],
+            &["GroundShadowFrame.u_model"],
+        )
+        .expect_err("the derived pair is not name-linkable");
+        assert_eq!(
+            error,
+            ShaderValidationError::UnmatchedVarying {
+                name: "in_var_TEXCOORD0".to_string()
+            }
         );
     }
 

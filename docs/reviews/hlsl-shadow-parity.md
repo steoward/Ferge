@@ -190,6 +190,23 @@ did not feed the goldens through `validate_program`, because making that test
 green is not a reviewer's edit. Record it as the shape of the first failure the
 port will hit, and do **not** respond to it by editing a golden.
 
+> **Follow-up (R20): the blind spot above is closed, and the prediction was
+> measured before it was fixed.** The audit was extended rather than loosened.
+> `GlslInterface::uniform_location_names` (declared-*anywhere*: loose names plus
+> `<Instance>.member`) and `GlslInterface::uniforms` (declared-*loose*) are now
+> two named predicates, and the new `audit_program_uniforms` audits against the
+> first; `validate_program` uses it, so a `cbuffer`-bearing program is no longer
+> audited against an empty declared set. A bare upload whose only declaration is
+> a block member is reported in its own bucket,
+> `UniformAudit::bare_block_member_uploads`, as a `(bare, addressable)` pair —
+> it is neither a typo (the text does contain the name) nor harmless (the write
+> resolves to location `-1` and the pass keeps the block's defaults). The
+> varying check is untouched: it still matches by name, and a pin asserts that a
+> fragment input named after a block member is still `UnmatchedVarying`. Two
+> pins ground this in the shipped goldens: as measured, the derived pair under the
+> Rust arm's bare names reports all five members unaddressable, and one dropped
+> upload is still caught as `declared_not_set`.
+
 **Version floor.** Every golden is `#version 450` with UBOs; the engine declares
 `MIN_SUPPORTED_GLSL_VERSION = 130`. A 450 golden cannot stand in for a `#version
 130` constant on a driver that only offers the floor, so the per-shader wiring
@@ -286,6 +303,12 @@ casters before submission (`render::shadow_caster_is_drawable`).
   varyings are renamed, samplers are recombined under a generated name. A drop-in
   swap of a golden for its Rust constant renders black and silently, and trips
   the engine's own validator with two misleading errors first.
+- **The validator's UBO blind spot is closed (R20)**: `validate_program` now
+  audits block members through `audit_program_uniforms`, with declared-loose and
+  declared-anywhere kept as separate predicates and a bare upload of a block
+  member reported as its own failure kind. It still does not *link* the derived
+  pair — the varying match is by name and stays that strict — so a ported pair is
+  audited per stage. See the follow-up note in §2.
 - **Regenerability is real**: all six goldens reproduce byte for byte with the
   pinned SDK, LF-normalised as documented. It was unenforced at the time of
   measurement (no test in the tree ran that comparison) and was enforced later in
