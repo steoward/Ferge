@@ -177,9 +177,52 @@ fn wrapped_extent(text: &str, scale: f32, max_width: f32) -> (usize, f32) {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Transitions
-// ---------------------------------------------------------------------------
+/// Size `widget` needs when it is given `width` pixels: its padding plus the
+/// sum of its children and gaps, measured the same way [`UiTree::layout`] does.
+///
+/// Exposed so a screen can ask whether its own panel fits the window before it
+/// commits to a size - see `hud::mission_end_fit`. It is a measurement, not a
+/// layout: it allocates nothing and draws nothing. The width it reports is the
+/// widest line the panel cannot wrap or shrink, which is what a horizontal fit
+/// decision needs.
+pub fn widget_size(widget: &Widget, width: f32) -> Vec2 {
+    widget.measure(Vec2::new(width, 0.0))
+}
+
+/// Splits `text` into words that each fit `max_width`, hard-splitting a single
+/// token that cannot.
+///
+/// [`wrap_text`] deliberately keeps an overlong word whole on its own line,
+/// which is the right call for a HUD label but wrong inside a panel: the word
+/// would paint straight through the panel's edge. Splitting it here keeps the
+/// shared wrapper's documented contract while guaranteeing that no rendered
+/// line is wider than the panel's inner width.
+fn hard_split_words(text: &str, scale: f32, max_width: f32) -> String {
+    let max_width = max_width.max(0.0);
+    let char_w = (hud::CHAR_W * scale).max(f32::MIN_POSITIVE);
+    let chunk_chars = ((max_width / char_w).floor() as usize).max(1);
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if hud::text_width(word, scale) <= max_width {
+            out.push_str(word);
+            continue;
+        }
+        let mut count = 0usize;
+        for ch in word.chars() {
+            if count == chunk_chars {
+                out.push(' ');
+                count = 0;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
 
 /// A timed, eased interpolation between two scalar values.
 ///
@@ -2413,6 +2456,13 @@ fn result_panel_width(viewport: Vec2, preferred: f32) -> f32 {
 }
 
 /// Retained panel for the "mission passed" screen.
+///
+/// The panel is centred when the window is roomy - the rectangle is exactly the
+/// pre-wave-20 one at the reference size - and clamped onto the window when it
+/// is not. The height is measured from the children rather than assumed, so the
+/// panel compresses onto its content on a short window instead of hanging off
+/// the top and bottom; when even the content cannot fit, the caller gets the
+/// refusal card from `hud::mission_too_small_tree` rather than a clipped panel.
 pub fn mission_passed_tree(
     elapsed: f32,
     cash: u32,
@@ -2457,22 +2507,22 @@ pub fn mission_passed_tree(
         color: dim,
     });
 
-    let panel = Widget::Panel {
-        color: [0.03, 0.04, 0.05, 0.86],
-        accent: Some(gold),
-        size: Some(Vec2::new(result_panel_width(viewport, 520.0), 260.0)),
-        layout: StackLayout {
-            direction: Direction::Column,
-            gap: 8.0,
-            padding: 24.0,
-            align: Align::Center,
-        },
+    result_panel(
         children,
-    };
-    UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+        viewport,
+        520.0,
+        hud::MISSION_PASSED_PANEL_H,
+        [0.03, 0.04, 0.05, 0.86],
+        gold,
+        true,
+    )
 }
 
 /// Retained panel for the "mission failed" screen.
+///
+/// Same contract as [`mission_passed_tree`], plus the reason is a wrapping
+/// paragraph pinned to the panel's inner width: the failure text is a runtime
+/// string, so its length cannot be a layout assumption.
 pub fn mission_failed_tree(reason: &str, checkpoint: &str, viewport: Vec2) -> UiTree {
     let white = [0.96, 0.96, 0.96, 1.0];
     let red = [0.88, 0.24, 0.20, 1.0];
@@ -2480,42 +2530,88 @@ pub fn mission_failed_tree(reason: &str, checkpoint: &str, viewport: Vec2) -> Ui
     let dim = [0.72, 0.74, 0.78, 1.0];
     let gold = [0.94, 0.78, 0.32, 1.0];
 
-    let panel = Widget::Panel {
-        color: [0.03, 0.03, 0.04, 0.88],
-        accent: Some(red),
-        size: Some(Vec2::new(result_panel_width(viewport, 480.0), 168.0)),
+    let width = hud::mission_panel_width(viewport, 480.0);
+    let inner_width = (width - 2.0 * RESULT_PANEL_PADDING).max(1.0);
+    let children = vec![
+        Widget::Label {
+            text: "MISSION FAILED".into(),
+            scale: 2.8,
+            color: white,
+        },
+        Widget::Paragraph {
+            text: hard_split_words(reason, 1.5, inner_width),
+            scale: 1.5,
+            color: reason_color,
+            max_width: inner_width,
+        },
+        Widget::Label {
+            text: format!("CHECKPOINT: {}", checkpoint),
+            scale: 1.2,
+            color: dim,
+        },
+        Widget::Spacer { height: 8.0 },
+        Widget::Label {
+            text: "PRESS R TO RETRY".into(),
+            scale: 1.5,
+            color: gold,
+        },
+    ];
+    result_panel(
+        children,
+        viewport,
+        480.0,
+        hud::MISSION_FAILED_PANEL_H,
+        [0.03, 0.03, 0.04, 0.88],
+        red,
+        false,
+    )
+}
+
+/// Padding a mission result panel keeps inside its own background.
+const RESULT_PANEL_PADDING: f32 = 24.0;
+
+/// Measures `children` at the clamped panel width and returns either the panel
+/// placed inside the window or the refusal card.
+///
+/// The measurement is the panel's own: `ui::widget_height` sums the children and
+/// the padding exactly the way the layout will, so the fit decision and the
+/// drawing cannot disagree.
+fn result_panel(
+    children: Vec<Widget>,
+    viewport: Vec2,
+    preferred_w: f32,
+    reference_h: f32,
+    color: [f32; 4],
+    accent: [f32; 4],
+    passed: bool,
+) -> UiTree {
+    let mut panel = Widget::Panel {
+        color,
+        accent: Some(accent),
+        size: None,
         layout: StackLayout {
             direction: Direction::Column,
             gap: 8.0,
-            padding: 24.0,
+            padding: RESULT_PANEL_PADDING,
             align: Align::Center,
         },
-        children: vec![
-            Widget::Label {
-                text: "MISSION FAILED".into(),
-                scale: 2.8,
-                color: white,
-            },
-            Widget::Label {
-                text: reason.into(),
-                scale: 1.5,
-                color: reason_color,
-            },
-            Widget::Label {
-                text: format!("CHECKPOINT: {}", checkpoint),
-                scale: 1.2,
-                color: dim,
-            },
-            Widget::Spacer { height: 8.0 },
-            Widget::Label {
-                text: "PRESS R TO RETRY".into(),
-                scale: 1.5,
-                color: gold,
-            },
-        ],
+        children,
     };
-    UiTree::new(panel).with_anchor(Anchor::Center, Vec2::ZERO)
+    let width = hud::mission_panel_width(viewport, preferred_w);
+    let content = widget_size(&panel, width);
+    if hud::mission_end_fit(viewport, content.x, content.y) == hud::MissionFit::TooSmall {
+        return hud::mission_too_small_tree(viewport, passed);
+    }
+    // The panel is never narrower than the widest line it cannot wrap, so a
+    // narrow-but-tall window cannot squeeze the title out of the panel either.
+    let preferred_w = preferred_w.max(content.x);
+    let rect = hud::mission_panel_rect(viewport, preferred_w, reference_h, content.y);
+    if let Widget::Panel { size, .. } = &mut panel {
+        *size = Some(Vec2::new(rect.w, rect.h));
+    }
+    UiTree::new(panel).with_anchor(Anchor::TopLeft, Vec2::new(rect.x, rect.y))
 }
+
 
 // ---------------------------------------------------------------------------
 // HUD panels
@@ -3755,21 +3851,34 @@ mod tests {
         }
     }
 
+    /// The result panels sit at the exact rectangle they have always been drawn
+    /// at, and stay centred on the development size.
+    ///
+    /// Wave 20 replaced the `Anchor::Center` + zero-offset shortcut with a
+    /// clamped rectangle (the pattern the pause menu took in wave 19), so the
+    /// pin is the rectangle itself now. That is strictly stronger: the old
+    /// anchor check would have passed a panel that had walked across the
+    /// screen with its anchor intact.
     #[test]
-    fn mission_result_trees_anchor_at_the_centre() {
+    fn mission_result_trees_place_the_panel_at_the_reference_rect() {
         let viewport = Vec2::new(1280.0, 720.0);
-        for tree in [
-            mission_passed_tree(10.0, 0, 0, 0.0, viewport),
-            mission_failed_tree("OUT OF TIME", "STREET", viewport),
+        for (tree, expected) in [
+            (
+                mission_passed_tree(10.0, 0, 0, 0.0, viewport),
+                Rect::new(380.0, 230.0, 520.0, 260.0),
+            ),
+            (
+                mission_failed_tree("OUT OF TIME", "STREET", viewport),
+                Rect::new(400.0, 276.0, 480.0, 168.0),
+            ),
         ] {
-            assert_eq!(tree.anchor, Anchor::Center);
-            assert_eq!(tree.offset, Vec2::ZERO);
             let rect = match tree.layout(viewport).first() {
                 Some(UiCommand::Rect { rect, .. }) => *rect,
                 other => panic!("expected a panel rect, got {other:?}"),
             };
-            assert_eq!(rect.x + rect.w * 0.5, viewport.x * 0.5);
-            assert_eq!(rect.y + rect.h * 0.5, viewport.y * 0.5);
+            assert_eq!(rect, expected);
+            assert_eq!(rect.x + rect.w * 0.5, viewport.x * 0.5, "no longer centred");
+            assert_eq!(rect.y + rect.h * 0.5, viewport.y * 0.5, "no longer centred");
         }
     }
 

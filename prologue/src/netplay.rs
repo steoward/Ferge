@@ -486,10 +486,18 @@ impl NetplaySession {
             };
             match message {
                 NetMessage::Delta(delta) => {
-                    if let Err(error) = self.remote.apply_delta(&delta) {
-                        // A malformed or inconsistent delta must not kill the
-                        // session: drop it and keep the previous state.
-                        let _ = error;
+                    if self.remote.apply_delta(&delta).is_err() {
+                        // A delta the snapshot refuses — an update for an entity
+                        // this peer never received, or a field mask `ow_net` does
+                        // not define — is one unusable datagram, not a dead link:
+                        // `apply_delta` validates the whole delta before it
+                        // mutates anything, so the previous state survives intact.
+                        // Counted like every other unusable datagram (see
+                        // `dropped_datagrams`) and skipped. Trusting it instead
+                        // would let a forged update replace the authoritative
+                        // state; returning an error would let one packet end the
+                        // session.
+                        self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
                         continue;
                     }
                     if !self.connected {
@@ -714,6 +722,8 @@ fn wrap_heading(yaw: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ow_net::snapshot::{Delta, EntityDelta};
+    use ow_net::state::FIELD_POSITION;
 
     fn entity(id: u32, x: f32) -> NetplayEntity {
         NetplayEntity::new(id, Vec3::new(x, 0.0, 0.0), Vec3::ZERO, 0.0)
@@ -997,6 +1007,118 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(session.dropped_datagrams(), 1);
         assert!(!session.is_connected());
+    }
+
+    /// The *decodable* delta that the snapshot still refuses. Wave 18 pinned the
+    /// codec rejection above and left this inner error unpinned: the delta
+    /// decodes, so the session is past the `Err(_)` arm, and then
+    /// [`Snapshot::apply_delta`] says no — an update for an entity this peer never
+    /// received, or a field mask `ow_net` does not define. Nothing failed when
+    /// this arm was deleted, made unreachable or turned into a session error.
+    ///
+    /// Everything here is real: a genuine `NetMessage::Delta` built with the
+    /// genuine encoder, sent through a genuine UDP socket by a genuine
+    /// `UdpLink`. No transport is mocked; the payload is simply hostile, which is
+    /// the threat model the module states (a peer address is not authenticated).
+    #[test]
+    fn a_delta_the_snapshot_cannot_apply_is_dropped_not_fatal() {
+        let (mut session, peer_endpoint, local_addr) = udp_session(NetplayMode::Join, 30.0);
+        let mut peer_link =
+            UdpLink::from_endpoint(peer_endpoint, local_addr, ReliableChannelConfig::default());
+        let state = entity(1, 0.0).to_state();
+
+        // (1) An update for an id this peer has never seen.
+        let unknown_entity = Delta {
+            tick: 1,
+            baseline_tick: 0,
+            added: Vec::new(),
+            updated: vec![EntityDelta {
+                id: 4_242,
+                mask: FIELD_POSITION,
+                state,
+            }],
+            removed: Vec::new(),
+        };
+        // (2) A mask bit that is not a field at all — a real decoder keeps it.
+        let unknown_field = Delta {
+            tick: 2,
+            baseline_tick: 0,
+            added: Vec::new(),
+            updated: vec![EntityDelta {
+                id: 1,
+                mask: 1 << 15,
+                state,
+            }],
+            removed: Vec::new(),
+        };
+        for (now, delta) in [(1.0, unknown_entity), (2.0, unknown_field)] {
+            peer_link
+                .queue(NetMessage::Delta(delta).encode().expect("a delta encodes"))
+                .expect("the peer queues the packet");
+            peer_link.poll(now).expect("the peer sends it");
+            let events = session
+                .poll(now)
+                .expect("an unusable delta must not fail the frame");
+            assert!(events.is_empty(), "a rejected delta reports nothing: {events:?}");
+            assert_eq!(
+                session.remote_len(),
+                0,
+                "a refused delta must not half-apply its other sections"
+            );
+            assert!(
+                !session.is_connected(),
+                "a refused delta must not connect the peer"
+            );
+        }
+        assert_eq!(
+            session.dropped_datagrams(),
+            2,
+            "each unusable delta is counted, exactly once"
+        );
+
+        // The session is not wedged: the next good delta still applies, and the
+        // refusal did not consume the connection event it should have produced.
+        let good = Delta {
+            tick: 3,
+            baseline_tick: 0,
+            added: vec![(7, entity(7, 1.0).to_state())],
+            updated: Vec::new(),
+            removed: Vec::new(),
+        };
+        peer_link
+            .queue(NetMessage::Delta(good).encode().expect("a delta encodes"))
+            .expect("the peer queues the packet");
+        // The channel paces sends, so give it a bounded number of retries rather
+        // than assuming one frame is enough.
+        let mut events = Vec::new();
+        let mut now = 3.0;
+        for _ in 0..200 {
+            peer_link.poll(now).expect("the peer retries");
+            now += 0.01;
+            events.extend(session.poll(now).expect("the good delta applies"));
+            if !events.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, NetplayEvent::Connected)),
+            "the good delta must connect the peer: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                NetplayEvent::Delta { tick: 3, added: 1, .. }
+            )),
+            "the good delta must be reported: {events:?}"
+        );
+        assert_eq!(session.remote_len(), 1);
+        assert_eq!(
+            session.dropped_datagrams(),
+            2,
+            "a good delta must not be counted as a drop"
+        );
     }
 
     /// The fatal half: a peer that never acknowledges is a dead channel, so the

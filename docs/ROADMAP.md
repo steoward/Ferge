@@ -7,6 +7,51 @@ implemented, tested and merged.
 
 ## Done (highlights)
 
+- **Wave 20 — four items carried over from wave 19, closed with measurements**
+  (records: `docs/reviews/wave-20-mission-panels.md`,
+  `docs/reviews/wave-20-net.md`, `docs/reviews/wave-20-test-quality.md`,
+  `docs/reviews/wave-20-arabic-docs.md`).
+  1. **The mission end panels fit or refuse** — the same house rule the pause menu
+     adopted in wave 19. Three axes were measured rather than guessed: the PASSED
+     panel flips to a refusal card at 232 px of height (231 still shows it), the
+     FAILED panel at 153 px, and a panel too narrow for its own title refuses at
+     332/316 px of width. The reference rectangles at 1280×720 are unchanged to
+     the pixel. The reported "22 px reason overflow at 640×480" did **not**
+     reproduce with any reason the mission can produce today (the shipped strings
+     are 31 characters, 279 px inside a 432 px inner width); the real defect is a
+     contract hole — `reason` is a runtime `String` — and it was worse elsewhere:
+     a 72-character reason ran 160.5 px past the panel at the *reference* size.
+     The pins therefore use a long reason and a long single token, not today's
+     literals.
+  2. **`netplay.rs`'s inner delta-refusal path is pinned, and pinning it exposed a
+     defect** — the `let _ = error; continue;` swallowed the refusal, so `poll`'s
+     own documented promise that a datagram that arrives but cannot be used is
+     counted in `dropped_datagrams` was false for exactly that case. It is now
+     counted, which is what makes the path observable: revert the counter and the
+     pin fails on the count, make the refusal fatal and it fails on the events.
+     The same wave turned the two loopback-UDP silent skips into
+     `FERGE_REQUIRE_LOOPBACK=1` loud failures, with both branches forced and
+     printed in the record.
+  3. **The `ow-render` suite was mutation-tested instead of eyeballed** — 22
+     production mutations, 19 caught, and the three survivors were real coverage
+     gaps (an index equal to `vertex_count`, shed order under memory pressure, a
+     finite-but-singular lens with `near = 0`), each now pinned and re-verified
+     `CAUGHT` under the same mutation. Two survivors were documented as genuine
+     equivalent mutants rather than "strengthened" into something else. The
+     headline is honest in the other direction too: this suite is mostly
+     load-bearing, and wave 19's decorative pins were the outlier. The record also
+     carries a method warning for anyone repeating it — restoring a mutated file
+     with `File.Copy` preserves the backup's mtime, and cargo fingerprints on
+     mtime, so the mutant's object code can survive the restore.
+  4. **The Arabic document set stopped carrying numbers the English set had
+     already retracted** — the "14 crates", the "100% pass rate on CI", and two
+     benchmark rows whose `Mat4`/`Transform` timings the optimiser had deleted
+     outright (they were recorded as "under 1 ns" because the work was removed, not
+     because it was fast). Claims were reduced, not replaced: unmeasured numbers
+     were deleted, historical ones were labelled with their run date, and the
+     standing rule — no frame-rate, parity or performance claim against GTA V
+     (RAGE) — is now stated in the Arabic set in the same words as the English one.
+
 - **Wave 19 — HLSL authoring path alongside the Rust-embedded GLSL** (record:
   `docs/reviews/wave-19-hlsl.md`; contract: `docs/design/hlsl-shader-path.md`).
   Six shaders were ported to `shaders/hlsl/**` and cross-compiled offline

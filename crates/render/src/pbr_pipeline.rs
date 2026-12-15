@@ -449,27 +449,59 @@ mod tests {
     use super::*;
     use crate::shader::{validate_program, ProgramReport, ShaderStage};
 
-    fn program_report() -> ProgramReport {
+    /// Every uniform base name either stage of the modern PBR program declares.
+    ///
+    /// Nothing uploads this program yet, so this literal list is the contract a
+    /// future uploader has to meet: a rename on either side has to break this
+    /// test rather than turn into a silent `glGetUniformLocation` returning -1.
+    const PBR_UNIFORM_CONTRACT: &[&str] = &[
+        "u_albedo_map", "u_ambient_ground", "u_ambient_sky",
+        "u_base_color", "u_bones", "u_cam_pos",
+        "u_clearcoat", "u_clearcoat_roughness", "u_emissive",
+        "u_fog_color", "u_fog_density", "u_has_albedo_map",
+        "u_has_normal_map", "u_has_shadow_map", "u_has_specular_map",
+        "u_headlight_color", "u_headlight_dir", "u_headlight_pos",
+        "u_headlights_enabled", "u_is_skinned", "u_light_space_matrix",
+        "u_metallic", "u_model", "u_normal_map",
+        "u_num_point_lights", "u_point_color", "u_point_pos",
+        "u_point_radius", "u_proj", "u_roughness",
+        "u_shadow_map", "u_specular_map", "u_sun_color",
+        "u_sun_dir", "u_sun_intensity", "u_view",
+    ];
+
+    fn program_report(set_uniforms: &[&str]) -> ProgramReport {
         validate_program(
             &[
                 (MODERN_PBR_VERTEX_SHADER, ShaderStage::Vertex),
                 (MODERN_PBR_FRAGMENT_SHADER, ShaderStage::Fragment),
             ],
-            &[],
+            set_uniforms,
         )
         .expect("the modern PBR program must validate")
     }
 
     #[test]
     fn pbr_program_validates_with_matching_stage_interfaces() {
-        let report = program_report();
+        let report = program_report(PBR_UNIFORM_CONTRACT);
         assert_eq!(report.interfaces[0].version, 130);
         assert_eq!(report.interfaces[1].version, 130);
         assert_eq!(
             report.interfaces[1].varyings_in, report.interfaces[0].varyings_out,
             "every fragment input must be produced by the vertex stage"
         );
-        assert!(report.audit.set_not_declared.is_empty());
+        // Non-empty, so the two audits below can never go vacuous again: this is
+        // the trap the `&[]` version of this test fell into for a whole wave.
+        assert_eq!(PBR_UNIFORM_CONTRACT.len(), 36, "the PBR uniform contract");
+        assert_eq!(
+            report.audit.declared_not_set,
+            Vec::<String>::new(),
+            "every uniform the shader declares must appear in PBR_UNIFORM_CONTRACT"
+        );
+        assert_eq!(
+            report.audit.set_not_declared,
+            Vec::<String>::new(),
+            "every name in PBR_UNIFORM_CONTRACT must be declared by the shader"
+        );
         assert_eq!(report.interfaces[1].fragment_outputs, vec!["FragColor"]);
     }
 

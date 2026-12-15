@@ -722,6 +722,50 @@ mod tests {
         assert_eq!(streamer.resident_bytes.len(), streamer.textures.len());
     }
 
+    #[test]
+    fn pressure_shedding_demotes_the_farthest_texture_first() {
+        // Three identical textures, all resident at five mips and all far enough
+        // to want the baseline mip. The budget is exactly what they occupy, so
+        // the 90% pressure threshold forces demotions; the ordering decides
+        // which textures pay, and it must be the farthest one first.
+        let build = |budget: usize| -> TextureStreamer {
+            let mut streamer = TextureStreamer::new(budget);
+            for (index, id) in [TextureId(1), TextureId(2), TextureId(3)]
+                .iter()
+                .enumerate()
+            {
+                let distance = 1.0e5 * 10f32.powi(index as i32);
+                streamer.register_texture(StreamableTexture::new(
+                    *id,
+                    "far",
+                    1024,
+                    1024,
+                    TextureFormat::Bc1Dxt1,
+                    Vec3::new(0.0, 0.0, distance),
+                ));
+                force_resident(&mut streamer, *id, 5);
+            }
+            streamer
+        };
+        let occupied = build(usize::MAX / 2).current_vram_used();
+        let mut streamer = build(occupied);
+
+        streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
+
+        let farthest = streamer.get_texture(TextureId(3)).expect("texture 3");
+        assert!(
+            farthest.resident_mips < 5,
+            "the farthest texture must be the first one demoted, got {}",
+            farthest.resident_mips
+        );
+        let nearest = streamer.get_texture(TextureId(1)).expect("texture 1");
+        assert_eq!(
+            nearest.resident_mips, 5,
+            "the nearest texture must keep its mips while farther ones are shed"
+        );
+        assert_cache_consistent(&streamer);
+    }
+
     fn force_resident(streamer: &mut TextureStreamer, id: TextureId, mips: u8) {
         let tex = streamer.textures.get_mut(&id).expect("texture");
         let old = streamer

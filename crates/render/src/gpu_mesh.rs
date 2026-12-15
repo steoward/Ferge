@@ -984,6 +984,12 @@ mod tests {
         assert!(sanitized_indices(&[u32::MAX, 0, 1], vertices.len()).is_empty());
         assert!(sanitized_indices(&[0, u32::MAX, 1], vertices.len()).is_empty());
         assert!(sanitized_indices(&[0, 1, u32::MAX], vertices.len()).is_empty());
+        // The count itself is out of range: the last legal index is
+        // `vertex_count - 1`, so `vertex_count` must be dropped too.
+        let count = vertices.len() as u32;
+        assert!(sanitized_indices(&[0, 1, count], vertices.len()).is_empty());
+        // ... while the last legal index keeps the triangle.
+        assert!(!sanitized_indices(&[0, 1, count - 1], vertices.len()).is_empty());
 
         // (3) A trailing incomplete triangle is dropped whole; the complete
         // triangles before it survive in order.

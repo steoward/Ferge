@@ -505,6 +505,10 @@ mod tests {
             (std::f32::consts::PI, 0.1, 200.0),
             (60f32.to_radians(), 1.0, 1.0),
             (60f32.to_radians(), 0.0, 0.0),
+            // Zero near with a positive far: without the `MIN_NEAR` floor the
+            // projection collapses to two identical rows and is singular, while
+            // still finite, so only the invertibility assertion sees it.
+            (60f32.to_radians(), 0.0, 200.0),
             (60f32.to_radians(), 50.0, 5.0),
             (60f32.to_radians(), f32::NAN, f32::INFINITY),
             (60f32.to_radians(), 1.0e38, 3.0e38),

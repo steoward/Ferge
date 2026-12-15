@@ -28,6 +28,24 @@
 //! rather than inside it — joining the two needs production glue (routing
 //! `SessionOutput::Send`/`Payload` through the netplay loop), not a test change.
 //! Anything else would be a fake link pretending that glue exists.
+//!
+//! # Skips, and `FERGE_REQUIRE_LOOPBACK`
+//!
+//! Two tests here need a machine that can send a datagram to itself. When it
+//! cannot, they print a `SKIP:` line naming what was missing and return green —
+//! a default that keeps a hardened container usable, but a loopback test that
+//! never ran is not a loopback test that passed, so a bare CI box would report
+//! green having exercised nothing.
+//!
+//! Set `FERGE_REQUIRE_LOOPBACK=1` (or `true`) to turn every one of those skips
+//! into a panic that names the missing piece. The default is the printed skip;
+//! the variable is the CI gate — the same arrangement as
+//! `crates/shader/tests/pipeline.rs` and its `FERGE_REQUIRE_SHADER_TOOLCHAIN`.
+//!
+//! On the machine where this was written loopback UDP works, so the absence
+//! branch is *forced* rather than observed: the probe was made to report "no
+//! loopback", both branches were run, and the probe was restored. The outputs
+//! are recorded in the wave-20 netplay report.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -73,6 +91,48 @@ fn loopback_udp_works() -> bool {
     }
     let mut buffer = [0u8; 8];
     matches!(receiver.recv_from(&mut buffer), Ok((5, _)))
+}
+
+/// Whether a missing loopback must fail the run instead of skipping it.
+///
+/// `FERGE_REQUIRE_LOOPBACK=1` is for CI: without it an unrunnable test reports
+/// `SKIP:` and the suite stays usable on a hardened box, but a loopback test
+/// that never ran is not a loopback test that passed.
+fn loopback_is_required() -> bool {
+    std::env::var("FERGE_REQUIRE_LOOPBACK")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Gives up on `test` because `reason` made it unrunnable.
+///
+/// A printed skip by default, a panic naming the reason under
+/// `FERGE_REQUIRE_LOOPBACK`.
+fn give_up(test: &str, reason: &str) {
+    if loopback_is_required() {
+        panic!(
+            "{test}: {reason}, and FERGE_REQUIRE_LOOPBACK is set. These tests need one \
+             usable loopback UDP socket pair (bind 127.0.0.1:0 twice and send to \
+             yourself); enable loopback in the container or firewall, or unset \
+             FERGE_REQUIRE_LOOPBACK to report this as a skip instead of a failure."
+        );
+    }
+    println!("SKIP: {test}: {reason}");
+}
+
+/// Runs the loopback probe and gives up with a named reason if it fails.
+///
+/// Returns whether the test may proceed.
+fn loopback_or_skip(test: &str) -> bool {
+    if loopback_udp_works() {
+        return true;
+    }
+    give_up(
+        test,
+        "this machine cannot send a datagram to 127.0.0.1 (probe: bind two sockets, \
+         send five bytes, read them back)",
+    );
+    false
 }
 
 /// An OS-assigned free port, read back from a probe socket.
@@ -209,10 +269,7 @@ fn assert_world_matches(world: &[NetplayEntity], expected: &[NetplayEntity]) {
 /// receives it over real sockets, and a later delta updates it again.
 #[test]
 fn two_peers_converge_over_loopback_udp() {
-    if !loopback_udp_works() {
-        eprintln!(
-            "skipping two_peers_converge_over_loopback_udp: loopback UDP is unavailable here"
-        );
+    if !loopback_or_skip("two_peers_converge_over_loopback_udp") {
         return;
     }
 
@@ -294,8 +351,7 @@ fn two_peers_converge_over_loopback_udp() {
 /// counted, and the session keeps running.
 #[test]
 fn a_garbage_datagram_leaves_the_session_alive() {
-    if !loopback_udp_works() {
-        eprintln!("skipping a_garbage_datagram_leaves_the_session_alive: loopback UDP is unavailable here");
+    if !loopback_or_skip("a_garbage_datagram_leaves_the_session_alive") {
         return;
     }
 
@@ -303,7 +359,10 @@ fn a_garbage_datagram_leaves_the_session_alive() {
     // protocol: the same shape as a wedged or spoofed peer at runtime, without
     // needing to fake anything inside the session.
     let Ok(spoofer) = UdpSocket::bind("127.0.0.1:0") else {
-        eprintln!("skipping a_garbage_datagram_leaves_the_session_alive: no loopback socket");
+        give_up(
+            "a_garbage_datagram_leaves_the_session_alive",
+            "no loopback socket could be bound for the spoofer",
+        );
         return;
     };
     spoofer
@@ -328,8 +387,9 @@ fn a_garbage_datagram_leaves_the_session_alive() {
         }
     }
     let Some((mut guest, guest_addr)) = guest else {
-        eprintln!(
-            "skipping a_garbage_datagram_leaves_the_session_alive: no loopback port came free"
+        give_up(
+            "a_garbage_datagram_leaves_the_session_alive",
+            "no loopback port came free for the guest session after 8 attempts",
         );
         return;
     };

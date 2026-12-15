@@ -411,6 +411,158 @@ pub fn pause_too_small_tree(viewport: Vec2) -> crate::ui::UiTree {
     crate::ui::UiTree::new(root).with_anchor(crate::ui::Anchor::TopLeft, Vec2::new(panel.x, panel.y))
 }
 
+// ---------------------------------------------------------------------------
+// Mission result panels
+// ---------------------------------------------------------------------------
+
+/// Height of the "mission passed" panel at and above the reference window size.
+pub const MISSION_PASSED_PANEL_H: f32 = 260.0;
+
+/// Height of the "mission failed" panel at and above the reference window size.
+pub const MISSION_FAILED_PANEL_H: f32 = 168.0;
+
+/// Gap a mission result panel keeps to the top and bottom window edge it is
+/// clamped against.
+///
+/// The reference window has room to spare, so the gap only appears on a window
+/// that is smaller than the panel's design size.
+pub const MISSION_PANEL_MARGIN: f32 = 8.0;
+
+/// Gap a mission result panel keeps to the left and right window edge.
+///
+/// Wider than [`MISSION_PANEL_MARGIN`] because that is the margin the pre-wave-20
+/// `result_panel_width` already used (`viewport.x - 32.0`), and the horizontal
+/// clamping it described was right - it was only ever a *width* clamp, with no
+/// height to go with it.
+pub const MISSION_PANEL_MARGIN_X: f32 = 16.0;
+
+/// Whether a mission result panel fits the viewport at the size its content
+/// needs.
+///
+/// Unlike the pause menu there is no single floor constant: the "failed" panel
+/// carries a `reason` string whose length is not known at compile time, so the
+/// caller measures its own panel and asks. Both axes are checked, because a
+/// panel that is too narrow for its title clips exactly as badly as one that is
+/// too short for its rows:
+///
+/// - height floor: `content_h + 2 * MISSION_PANEL_MARGIN`
+/// - width floor: `min_w + 2 * MISSION_PANEL_MARGIN_X`
+///
+/// `min_w` is the widest line the panel cannot wrap or shrink (its title plus
+/// its padding); `content_h` is its full measured height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissionFit {
+    /// The measured content fits, so the panel is drawn (compressed if needed).
+    Fits,
+    /// The measured content does not fit, so the panel is refused entirely.
+    TooSmall,
+}
+
+/// See [`MissionFit`].
+pub fn mission_end_fit(viewport: Vec2, min_w: f32, content_h: f32) -> MissionFit {
+    let needed_h = sanitize_extent(content_h) + 2.0 * MISSION_PANEL_MARGIN;
+    let needed_w = sanitize_extent(min_w) + 2.0 * MISSION_PANEL_MARGIN_X;
+    if sanitize_extent(viewport.y) >= needed_h && sanitize_extent(viewport.x) >= needed_w {
+        MissionFit::Fits
+    } else {
+        MissionFit::TooSmall
+    }
+}
+
+/// Width of a mission result panel: the design width, clamped to the window.
+pub fn mission_panel_width(viewport: Vec2, preferred: f32) -> f32 {
+    preferred.min((sanitize_extent(viewport.x) - 2.0 * MISSION_PANEL_MARGIN_X).max(0.0))
+}
+
+/// Top-left rectangle of a mission result panel.
+///
+/// Centred like it always was, then clamped so it never leaves the window: the
+/// panel is never taller than `desired_h` and never taller than the window
+/// allows. `content_h` is the panel's own measured height, so the panel can
+/// shrink onto its content when the window is short but the content still fits
+/// - it is never drawn shorter than what it has to show.
+pub fn mission_panel_rect(
+    viewport: Vec2,
+    preferred_w: f32,
+    desired_h: f32,
+    content_h: f32,
+) -> Rect {
+    let vw = sanitize_extent(viewport.x);
+    let vh = sanitize_extent(viewport.y);
+    let w = mission_panel_width(viewport, preferred_w);
+    let content = sanitize_extent(content_h);
+    let want = desired_h.max(content);
+    let room = (vh - 2.0 * MISSION_PANEL_MARGIN).max(0.0);
+    // Compress onto the room the window gives, but never below the content: a
+    // panel drawn shorter than its content would clip, which is the defect this
+    // whole block exists to prevent. When even the content cannot fit, the
+    // caller has already chosen the refusal card (see `mission_end_fit`), so a
+    // panel compressed all the way to the room only ever exists for a caller
+    // that asked for one anyway.
+    let h = want.min(room).max(content.min(room));
+    Rect::new(((vw - w) * 0.5).max(0.0), ((vh - h) * 0.5).max(0.0), w, h)
+}
+
+/// The card drawn instead of a mission result panel when the window is too
+/// short for its content.
+///
+/// It keeps the two things the player cannot do without - which way the mission
+/// went and the key that moves them on - and drops the detail (the run's
+/// statistics on a pass, the reason and checkpoint on a failure), which is the
+/// part a window this short cannot show. Nothing here is a link in a chain: the
+/// key it names is handled by the app independently of the tree.
+pub fn mission_too_small_tree(viewport: Vec2, passed: bool) -> crate::ui::UiTree {
+    use crate::ui::{Align, Direction, StackLayout, Widget};
+
+    let (title, body, gold) = if passed {
+        (
+            "MISSION PASSED",
+            "THIS WINDOW IS TOO SHORT TO SHOW THE FULL SUMMARY. PRESS ENTER TO CONTINUE.",
+            GOLD,
+        )
+    } else {
+        (
+            "MISSION FAILED",
+            "THIS WINDOW IS TOO SHORT TO SHOW THE FULL REPORT. PRESS R TO RETRY.",
+            [0.88, 0.24, 0.20, 1.0],
+        )
+    };
+    let width = mission_panel_width(viewport, if passed { 520.0 } else { 480.0 });
+    let children = vec![
+        Widget::Label {
+            text: title.to_string(),
+            scale: 1.6,
+            color: gold,
+        },
+        Widget::Spacer { height: 8.0 },
+        Widget::Paragraph {
+            text: body.to_string(),
+            scale: 1.0,
+            color: DIM,
+            max_width: (width - 48.0).max(1.0),
+        },
+    ];
+    let mut root = Widget::Panel {
+        color: [0.035, 0.04, 0.05, 0.94],
+        accent: Some(gold),
+        size: None,
+        layout: StackLayout {
+            direction: Direction::Column,
+            gap: 8.0,
+            padding: 24.0,
+            align: Align::Start,
+        },
+        children,
+    };
+    let content = crate::ui::widget_size(&root, width);
+    let preferred: f32 = if passed { 520.0 } else { 480.0 };
+    let panel = mission_panel_rect(viewport, preferred.max(content.x), 0.0, content.y);
+    if let Widget::Panel { size, .. } = &mut root {
+        *size = Some(Vec2::new(panel.w, panel.h));
+    }
+    crate::ui::UiTree::new(root).with_anchor(crate::ui::Anchor::TopLeft, Vec2::new(panel.x, panel.y))
+}
+
 /// Formats `n` with thousands separators: `1,234,567`, digits only.
 ///
 /// The currency sign is the caller's: the HUD templates in [`crate::ui`] write
@@ -4094,6 +4246,407 @@ mod tests {
             out.push((page, menu.model(true).tree(viewport)));
         }
         out
+    }
+
+    /// The longest failure reason the shipped mission can produce today, with
+    /// room to spare: `mission.rs` fails with "The getaway truck was destroyed"
+    /// (31 characters), so this is 72 characters of the same shape - the text
+    /// the wrap has to hold when a writer lengthens a reason later.
+    const LONG_REASON: &str =
+        "YOU WERE WASTED BY THE LUDENDORFF STREET SAINTS WHILE CARRYING THE FULL HAUL TO THE DOCKS";
+
+    /// One reason-shaped token sixty characters wide: `wrap_text` keeps an
+    /// overlong word whole, so this is the case that needs the hard split.
+    const TOKEN_REASON: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    /// The inner padding a mission result panel keeps (`ui::RESULT_PANEL_PADDING`).
+    const RESULT_PADDING: f32 = 24.0;
+
+    /// Both mission result screens as they are actually built, including the
+    /// two reason shapes that cannot fit a line, named for assertion messages.
+    fn mission_surfaces(viewport: Vec2) -> Vec<(&'static str, crate::ui::UiTree)> {
+        vec![
+            (
+                "PASSED",
+                crate::ui::mission_passed_tree(95.5, 179_000, 12, 0.42, viewport),
+            ),
+            (
+                "FAILED",
+                crate::ui::mission_failed_tree(
+                    "The getaway truck was destroyed",
+                    "TELLER COUNTER",
+                    viewport,
+                ),
+            ),
+            (
+                "FAILED-LONG",
+                crate::ui::mission_failed_tree(LONG_REASON, "TELLER COUNTER", viewport),
+            ),
+            (
+                "FAILED-TOKEN",
+                crate::ui::mission_failed_tree(TOKEN_REASON, "VAULT", viewport),
+            ),
+        ]
+    }
+
+    /// The other axis of the same contract: a window too narrow for a line that
+    /// cannot wrap is refused exactly like one too short for its rows.
+    ///
+    /// The floors are measured from the shipped titles, not chosen: "MISSION
+    /// PASSED" at scale 3.0 is 252 px and "MISSION FAILED" at 2.8 is 235.2 px,
+    /// plus 48 px of panel padding and 2 x 16 px of window margin - 332 and
+    /// 315.2. The pair below is one pixel apart on each side of that line.
+    #[test]
+    fn the_mission_panels_refuse_at_the_measured_width_floor() {
+        for (win_w, passed, drawn) in [
+            (332.0, true, "ACCURACY:  42%"),
+            (331.0, true, "ACCURACY:  42%"),
+            (316.0, false, "getaway truck was destroyed"),
+            (315.0, false, "getaway truck was destroyed"),
+        ] {
+            let viewport = Vec2::new(win_w, 720.0);
+            let tree = if passed {
+                crate::ui::mission_passed_tree(95.5, 179_000, 12, 0.42, viewport)
+            } else {
+                crate::ui::mission_failed_tree(
+                    "The getaway truck was destroyed",
+                    "VAULT",
+                    viewport,
+                )
+            };
+            let texts = mission_texts(&tree, viewport);
+            let is_refusal = texts.iter().any(|text| text.contains("SHORT"));
+            let wanted = if passed { 332.0 } else { 316.0 };
+            assert_eq!(
+                is_refusal,
+                win_w < wanted,
+                "at {win_w}x720 the {} screen should {} be the refusal card, got {texts:?}",
+                if passed { "PASSED" } else { "FAILED" },
+                if win_w < wanted { "" } else { "not" }
+            );
+            // Whatever is drawn, it is drawn inside the window it was told about.
+            let (panel, content) = mission_panel_and_content(&tree, viewport);
+            assert!(
+                panel.x >= -0.001 && panel.x + panel.w <= win_w + 0.001,
+                "panel {panel:?} leaves a {win_w} px wide window"
+            );
+            for rect in content {
+                assert!(
+                    rect.x >= -0.001 && rect.x + rect.w <= win_w + 0.001,
+                    "{rect:?} leaves a {win_w} px wide window"
+                );
+            }
+            if !is_refusal {
+                // The reason wraps at this width, so the phrase is read across
+                // the lines the panel actually draws.
+                let joined = texts.join(" ");
+                assert!(
+                    joined.contains(drawn),
+                    "at {win_w}x720 the panel should show {drawn:?}, got {texts:?}"
+                );
+            }
+        }
+    }
+
+    /// Every string a mission tree draws, in draw order.
+    fn mission_texts(tree: &crate::ui::UiTree, viewport: Vec2) -> Vec<String> {
+        use crate::ui::UiCommand;
+        tree.layout(viewport)
+            .into_iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. }
+                | UiCommand::TextRight { text, .. }
+                | UiCommand::TextCentered { text, .. } => Some(text),
+                UiCommand::Rect { .. } | UiCommand::Outline { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The panel background a mission tree draws, plus everything inside it.
+    ///
+    /// The background is the first `Rect` the tree emits, which is also the only
+    /// way to see the panel's real rectangle: the layout clamps and compresses
+    /// it, so no constant here can stand in for it.
+    fn mission_panel_and_content(
+        tree: &crate::ui::UiTree,
+        viewport: Vec2,
+    ) -> (Rect, Vec<Rect>) {
+        use crate::ui::UiCommand;
+        let panel = match tree.layout(viewport).first() {
+            Some(UiCommand::Rect { rect, .. }) => *rect,
+            other => panic!("a mission tree must start with its panel background, got {other:?}"),
+        };
+        let content = command_bounds(tree, viewport)
+            .into_iter()
+            .filter(|rect| *rect != panel)
+            .collect();
+        (panel, content)
+    }
+
+    /// Height the content of a mission panel needs, including its padding.
+    fn mission_content_h(tree: &crate::ui::UiTree, viewport: Vec2) -> f32 {
+        let (panel, content) = mission_panel_and_content(tree, viewport);
+        let bottom = content
+            .iter()
+            .map(|rect| rect.y + rect.h)
+            .fold(panel.y, f32::max);
+        bottom - panel.y + RESULT_PADDING
+    }
+
+    /// The two reference rectangles, pinned as literals because they are what the
+    /// player sees today and no defect requires them to move.
+    #[test]
+    fn mission_panels_keep_the_reference_geometry_and_never_leave_the_window() {
+        let hd = Vec2::new(1280.0, 720.0);
+        for (name, tree) in mission_surfaces(hd) {
+            let (panel, _) = mission_panel_and_content(&tree, hd);
+            let expected = if name == "PASSED" {
+                Rect::new(380.0, 230.0, 520.0, 260.0)
+            } else {
+                Rect::new(400.0, 276.0, 480.0, 168.0)
+            };
+            assert_eq!(panel, expected, "{name} moved at the development size");
+        }
+    }
+
+    /// The measured content floor each result screen has to show, and the exact
+    /// height at which it stops being drawn.
+    ///
+    /// These are measurements, not choices: `mission_content_h` re-measures the
+    /// shipped trees on every run, so changing a row in `ui::mission_*_tree`
+    /// fails this pin instead of silently invalidating the two literals - the
+    /// same contract `PAUSE_CONTENT_H` carries for the pause menu.
+    #[test]
+    fn the_mission_panels_refuse_at_the_measured_content_floor() {
+        let tall = Vec2::new(1280.0, 720.0);
+        let surfaces = mission_surfaces(tall);
+        let passed_h = mission_content_h(&surfaces[0].1, tall);
+        let failed_h = mission_content_h(&surfaces[1].1, tall);
+        assert!(
+            (passed_h - 216.0).abs() < 0.5,
+            "PASSED content measured {passed_h}, the flip pin below says 216"
+        );
+        assert!(
+            (failed_h - 137.0).abs() < 0.5,
+            "FAILED content measured {failed_h}, the flip pin below says 137"
+        );
+
+        // Both sides of each boundary, one pixel apart: 216 + 2*8 = 232 and
+        // 137 + 2*8 = 153 are the last heights that still draw the full panel.
+        for (win_h, outcome, shown, refused) in [
+            (232.0, "PASSED", "ACCURACY:  42%", false),
+            (231.0, "PASSED", "ACCURACY:  42%", true),
+            (153.0, "FAILED", "The getaway truck was destroyed", false),
+            (152.0, "FAILED", "The getaway truck was destroyed", true),
+        ] {
+            let viewport = Vec2::new(1280.0, win_h);
+            let tree = if outcome == "PASSED" {
+                crate::ui::mission_passed_tree(95.5, 179_000, 12, 0.42, viewport)
+            } else {
+                crate::ui::mission_failed_tree(
+                    "The getaway truck was destroyed",
+                    "TELLER COUNTER",
+                    viewport,
+                )
+            };
+            let texts = mission_texts(&tree, viewport);
+            let shows_detail = texts.iter().any(|text| text == shown);
+            let is_refusal = texts.iter().any(|text| text.contains("SHORT"));
+            assert_eq!(
+                shows_detail, !refused,
+                "at 1280x{win_h} the {outcome} screen should {} show {shown:?}, got {texts:?}",
+                if refused { "not" } else { "still" }
+            );
+            assert_eq!(
+                is_refusal, refused,
+                "at 1280x{win_h} the {outcome} screen refusal state is wrong: {texts:?}"
+            );
+        }
+    }
+
+    /// The refusal card keeps the outcome and the key that moves the player on,
+    /// and drops the detail - that is the whole point of the fallback.
+    #[test]
+    fn the_mission_refusal_keeps_the_outcome_and_the_continue_key() {
+        let tiny = Vec2::new(640.0, 120.0);
+        for (name, tree) in mission_surfaces(tiny) {
+            let (panel, content) = mission_panel_and_content(&tree, tiny);
+            let texts = mission_texts(&tree, tiny);
+            // The card wraps its body, so the sentence is read across lines.
+            let joined = texts.join(" ");
+            let (title, key) = if name == "PASSED" {
+                ("MISSION PASSED", "PRESS ENTER")
+            } else {
+                ("MISSION FAILED", "PRESS R TO RETRY")
+            };
+            assert!(
+                texts.iter().any(|text| text == title),
+                "{name} at 120 px must still show {title:?}, got {texts:?}"
+            );
+            assert!(
+                joined.contains(key),
+                "{name} at 120 px must still name {key:?}, got {texts:?}"
+            );
+            assert!(
+                joined.contains("SHORT"),
+                "{name} at 120 px must be the refusal card, got {texts:?}"
+            );
+            assert!(
+                !joined.contains("ACCURACY")
+                    && !joined.contains("CHECKPOINT")
+                    && !joined.contains("HAUL"),
+                "{name} at 120 px must not try to show the detail, got {texts:?}"
+            );
+            // Even the refusal card stays inside the window it refuses.
+            for rect in content {
+                assert!(
+                    rect.y >= -0.001 && rect.y + rect.h <= 120.0 + 0.001,
+                    "{name} refusal drew {rect:?} outside a 120 px window"
+                );
+            }
+            assert!(
+                panel.y >= -0.001 && panel.y + panel.h <= 120.0 + 0.001,
+                "{name} refusal panel {panel:?} leaves a 120 px window"
+            );
+        }
+    }
+
+    /// Nothing a mission screen draws leaves the window, at any supported shape,
+    /// and nothing leaves the panel either: no silent clip, no overflow.
+    #[test]
+    fn every_mission_screen_stays_inside_the_window_and_its_panel() {
+        for (win_w, win_h) in [
+            (1280.0, 720.0),
+            (1280.0, 600.0),
+            (1280.0, 300.0),
+            (1280.0, 232.0),
+            (1280.0, 160.0),
+            (1280.0, 120.0),
+            (1024.0, 768.0),
+            (800.0, 600.0),
+            (640.0, 480.0),
+            (560.0, 420.0),
+            (480.0, 480.0),
+            (400.0, 400.0),
+            (300.0, 300.0),
+            (200.0, 200.0),
+        ] {
+            let viewport = Vec2::new(win_w, win_h);
+            for (name, tree) in mission_surfaces(viewport) {
+                let (panel, content) = mission_panel_and_content(&tree, viewport);
+                assert!(
+                    panel.x >= -0.001
+                        && panel.y >= -0.001
+                        && panel.x + panel.w <= win_w + 0.001
+                        && panel.y + panel.h <= win_h + 0.001,
+                    "{name}: panel {panel:?} leaves the {win_w}x{win_h} window"
+                );
+                for rect in content {
+                    assert!(
+                        rect.x >= -0.001
+                            && rect.y >= -0.001
+                            && rect.x + rect.w <= win_w + 0.001
+                            && rect.y + rect.h <= win_h + 0.001,
+                        "{name}: {rect:?} leaves the {win_w}x{win_h} window"
+                    );
+                    assert!(
+                        rect.x + rect.w <= panel.x + panel.w + 0.001
+                            && rect.y + rect.h <= panel.y + panel.h + 0.001,
+                        "{name}: {rect:?} leaves its panel {panel:?} at {win_w}x{win_h}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The failure reason wraps on words, hard-splits a token that cannot fit,
+    /// and keeps every character while it does.
+    #[test]
+    fn the_mission_reason_wraps_and_hard_splits_inside_the_panel() {
+        use crate::ui::UiCommand;
+        for win_w in [1280.0, 1024.0, 800.0, 640.0, 480.0, 400.0] {
+            for reason in [LONG_REASON, TOKEN_REASON] {
+                let viewport = Vec2::new(win_w, 720.0);
+                let tree = crate::ui::mission_failed_tree(reason, "TELLER COUNTER", viewport);
+                let (panel, content) = mission_panel_and_content(&tree, viewport);
+                let mut lines = Vec::new();
+                for command in tree.layout(viewport) {
+                    if let UiCommand::Text {
+                        text,
+                        position,
+                        scale,
+                        color,
+                    } = command
+                    {
+                        assert!(
+                            position.x + text_width(&text, scale) <= panel.x + panel.w + 0.001,
+                            "{win_w} px wide: {text:?} runs past the panel edge {:?}",
+                            panel.x + panel.w
+                        );
+                        // The reason is the only paragraph-coloured run in the tree.
+                        if color == [0.90, 0.80, 0.80, 1.0] {
+                            lines.push(text);
+                        }
+                    }
+                }
+                assert!(
+                    lines.len() > 1,
+                    "{win_w} px wide: the reason should have wrapped, got {lines:?}"
+                );
+                let joined: String = lines.iter().flat_map(|line| line.chars()).collect();
+                let kept: String = joined.chars().filter(|ch| *ch != ' ').collect();
+                let wanted: String = reason.chars().filter(|ch| *ch != ' ').collect();
+                assert_eq!(kept, wanted, "{win_w} px wide: the wrap lost characters");
+                // Nothing inside the panel may be clipped vertically either.
+                for rect in content {
+                    assert!(
+                        rect.y + rect.h <= panel.y + panel.h + 0.001,
+                        "{win_w} px wide: {rect:?} is clipped by the panel bottom {:?}",
+                        panel.y + panel.h
+                    );
+                }
+            }
+        }
+    }
+
+    /// A reason that wraps needs more room, and the panel grows to give it: the
+    /// reference height is a design size, not a clip.
+    #[test]
+    fn a_long_mission_reason_grows_the_panel_instead_of_overflowing() {
+        let reference = Vec2::new(1280.0, 720.0);
+        let shipped =
+            crate::ui::mission_failed_tree("The getaway truck was destroyed", "VAULT", reference);
+        let (shipped_panel, _) = mission_panel_and_content(&shipped, reference);
+        assert_eq!(
+            shipped_panel.h, 168.0,
+            "the shipped reason must not move the panel"
+        );
+
+        // Four copies of the long reason is what a writer produces by accident;
+        // the panel has to grow rather than paint below its own background.
+        let essay = [LONG_REASON; 4].join(" ");
+        let long = crate::ui::mission_failed_tree(&essay, "VAULT", reference);
+        let (long_panel, long_content) = mission_panel_and_content(&long, reference);
+        assert!(
+            long_panel.h > shipped_panel.h,
+            "a wrapped reason needs more height: {:?} vs {:?}",
+            long_panel,
+            shipped_panel
+        );
+        let bottom = long_content
+            .iter()
+            .map(|rect| rect.y + rect.h)
+            .fold(long_panel.y, f32::max);
+        assert!(
+            bottom <= long_panel.y + long_panel.h + 0.001,
+            "the grown panel {long_panel:?} still clips its content at {bottom}"
+        );
+        // It grows downwards from a centred origin, so it still does not leave
+        // the window it grew inside.
+        assert!(
+            long_panel.y >= 0.0 && long_panel.y + long_panel.h <= reference.y,
+            "the grown panel {long_panel:?} leaves the window"
+        );
     }
 
     /// The panel keeps the reference rectangle at the development size and
