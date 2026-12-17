@@ -538,12 +538,13 @@ fn vault_door_mutation_invalidates_the_collision_index() {
     assert_eq!(ground_below(&bare, Vec3::new(0.0, 3.0, 0.0), 1.0), Some(2.0));
 }
 
-/// The shipped manifest's envelope is the union of its own colliders and
-/// static vertices, never the procedural rectangle `Level::procedural()`
-/// carries. The old loader seeded that already-fitted rectangle and
-/// `fit_bounds_to_geometry` could only grow it, so the shipped level kept the
-/// procedural y/z padding (y up to 40, z up to 60) that the manifest authors
-/// nowhere.
+/// The shipped manifest's envelope is either exactly the union of its own
+/// colliders and static vertices (no `bounds` declared: the default) or
+/// exactly the declared `bounds` box, which must contain that union. It is
+/// never the procedural rectangle `Level::procedural()` carries: the old
+/// loader seeded that already-fitted rectangle and `fit_bounds_to_geometry`
+/// could only grow it, so the shipped level kept the procedural y/z padding
+/// (y up to 40, z up to 60) that the manifest authors nowhere.
 #[test]
 fn shipped_manifest_bounds_are_fitted_to_its_own_geometry() {
     let Some(level) = ferge_prologue::level_data::load_from_json(&assets_root())
@@ -566,14 +567,59 @@ fn shipped_manifest_bounds_are_fitted_to_its_own_geometry() {
             grow(v.position, v.position);
         }
     }
-    assert_eq!(
-        level.bounds_min, min,
-        "the envelope has padding that is not authored geometry"
-    );
-    assert_eq!(
-        level.bounds_max, max,
-        "the envelope has padding that is not authored geometry"
-    );
+
+    // `bounds` is optional: absent = tight (the default), present = the
+    // envelope exactly. Reading the manifest keeps this pin honest either way
+    // instead of forbidding a justified margin outright.
+    let manifest_text = std::fs::read_to_string(assets_root().join("generated").join("level.json"))
+        .expect("the shipped manifest is readable");
+    let manifest =
+        ow_asset::json::parse_json(&manifest_text).expect("the shipped manifest is JSON");
+    let declared = manifest.get("bounds").map(|bounds| {
+        let corner = |key: &str| {
+            let components = bounds
+                .get(key)
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("bounds.{key} is missing"));
+            Vec3::new(
+                components[0].as_f64().unwrap() as f32,
+                components[1].as_f64().unwrap() as f32,
+                components[2].as_f64().unwrap() as f32,
+            )
+        };
+        (corner("min"), corner("max"))
+    });
+    match declared {
+        Some((declared_min, declared_max)) => {
+            assert_eq!(
+                level.bounds_min, declared_min,
+                "the declared envelope is not honoured exactly"
+            );
+            assert_eq!(
+                level.bounds_max, declared_max,
+                "the declared envelope is not honoured exactly"
+            );
+            assert!(
+                declared_min.x <= min.x
+                    && declared_min.y <= min.y
+                    && declared_min.z <= min.z
+                    && declared_max.x >= max.x
+                    && declared_max.y >= max.y
+                    && declared_max.z >= max.z,
+                "the declared envelope {declared_min:?}..{declared_max:?} misses the geometry {min:?}..{max:?}"
+            );
+        }
+        None => {
+            assert_eq!(
+                level.bounds_min, min,
+                "the envelope has padding that is not authored geometry"
+            );
+            assert_eq!(
+                level.bounds_max, max,
+                "the envelope has padding that is not authored geometry"
+            );
+        }
+    }
 
     let inside = |p: Vec3| {
         p.x >= level.bounds_min.x
@@ -705,4 +751,35 @@ fn the_schema_lists_exactly_the_tag_names_the_loader_accepts() {
             "the schema offers `{name}` but the loader cannot parse it"
         );
     }
+}
+
+/// The loader reads an optional top-level `bounds` envelope (min/max). The
+/// schema is a separate artifact with no compile-time link to the code, so this
+/// text pin keeps it documented: an author following the schema must be able to
+/// express a margin, and must be told that absent means geometry-tight.
+#[test]
+fn the_schema_documents_the_optional_bounds_envelope() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/schema/level.schema.json"
+    );
+    let schema = std::fs::read_to_string(path).expect("level schema is missing");
+
+    assert!(schema.contains("\"bounds\": {"), "the schema lost its bounds field");
+    assert!(
+        schema.contains("\"min\": { \"$ref\": \"#/definitions/vec3\" }"),
+        "bounds.min is not documented as a vec3"
+    );
+    assert!(
+        schema.contains("\"max\": { \"$ref\": \"#/definitions/vec3\" }"),
+        "bounds.max is not documented as a vec3"
+    );
+    assert!(
+        schema.contains("Absent (the default) means geometry-tight"),
+        "the geometry-tight default is no longer documented"
+    );
+    assert!(
+        schema.contains("contain that union"),
+        "the containment rule is no longer documented"
+    );
 }

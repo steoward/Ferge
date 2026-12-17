@@ -15,8 +15,93 @@ use crate::level::{
     StaticBatch, TextureSlot,
 };
 
-/// Returns `Ok(None)` when no manifest exists.
-pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, String> {
+/// Why a level manifest could not be loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LevelDataError {
+    /// The manifest declared a `bounds` envelope that cannot be used.
+    Bounds(BoundsError),
+    /// Any other malformed manifest content, with the loader's message.
+    Manifest(String),
+}
+
+impl From<String> for LevelDataError {
+    fn from(message: String) -> Self {
+        Self::Manifest(message)
+    }
+}
+
+impl std::fmt::Display for LevelDataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bounds(error) => error.fmt(f),
+            Self::Manifest(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LevelDataError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bounds(error) => Some(error),
+            Self::Manifest(_) => None,
+        }
+    }
+}
+
+/// A manifest `bounds` declaration that cannot be used as the level envelope.
+///
+/// Kept typed rather than folded into an error string so a caller can tell a
+/// bad envelope apart from the other manifest errors and inspect both boxes:
+/// the one the author declared and the geometry it had to contain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundsError {
+    /// The declared envelope, `(min, max)`.
+    pub declared: (Vec3, Vec3),
+    /// `(min, max)` union of the level's colliders and static vertices, or
+    /// `None` when the manifest carries no finite geometry.
+    pub geometry: Option<(Vec3, Vec3)>,
+    /// Which rule the declaration broke.
+    pub reason: BoundsErrorReason,
+}
+
+/// Why a declared manifest envelope was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundsErrorReason {
+    /// A component of `min` or `max` is NaN or infinite.
+    NonFinite,
+    /// `min` is above `max` on at least one axis.
+    Inverted,
+    /// The envelope does not contain the level geometry.
+    TooSmall,
+}
+
+impl std::fmt::Display for BoundsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (min, max) = self.declared;
+        write!(f, "bounds: declared envelope min {min:?} max {max:?} ")?;
+        match self.reason {
+            BoundsErrorReason::NonFinite => write!(f, "has a non-finite component"),
+            BoundsErrorReason::Inverted => write!(f, "is inverted (min > max on an axis)"),
+            BoundsErrorReason::TooSmall => match self.geometry {
+                Some((gmin, gmax)) => write!(
+                    f,
+                    "does not contain the level geometry min {gmin:?} max {gmax:?}"
+                ),
+                None => write!(f, "does not contain the level geometry"),
+            },
+        }
+    }
+}
+
+impl std::error::Error for BoundsError {}
+
+/// Loads the Blender-authored manifest at `<assets_root>/generated/level.json`.
+///
+/// Returns `Ok(None)` when no manifest exists. The level's envelope is the
+/// exact union of the manifest's colliders and static vertices unless the
+/// manifest declares an explicit `bounds` box, which must be finite, ordered
+/// and contain that union (see [`LevelDataError::Bounds`]).
+pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, LevelDataError> {
     let manifest = assets_root.join("generated").join("level.json");
     if !manifest.exists() {
         return Ok(None);
@@ -115,19 +200,27 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, String> {
     level.bounds_min = Vec3::splat(f32::INFINITY);
     level.bounds_max = Vec3::splat(f32::NEG_INFINITY);
     level.fit_bounds_to_geometry();
-    // No finite collider or vertex at all (nothing to fit): a degenerate
-    // envelope at the origin disables terrain cleanly instead of leaving the
-    // infinite sentinels above for the renderer to fit a light volume to.
-    let fitted = level.bounds_min.x.is_finite()
-        && level.bounds_min.y.is_finite()
-        && level.bounds_min.z.is_finite()
-        && level.bounds_max.x.is_finite()
-        && level.bounds_max.y.is_finite()
-        && level.bounds_max.z.is_finite()
-        && level.bounds_min.x <= level.bounds_max.x
-        && level.bounds_min.y <= level.bounds_max.y
-        && level.bounds_min.z <= level.bounds_max.z;
-    if !fitted {
+    // The union of the authored geometry, or `None` when there is nothing
+    // finite to fit. Read before a declaration may replace the envelope.
+    let geometry = if bounds_are_usable(level.bounds_min, level.bounds_max) {
+        Some((level.bounds_min, level.bounds_max))
+    } else {
+        None
+    };
+    if let Some((min, max)) = declared_bounds(&root)? {
+        // An authored `bounds` is an explicit statement about the world's
+        // extent: it is validated against the geometry and then *is* the
+        // envelope (not unioned with it), so an authored margin is honoured
+        // as written and can never silently shrink below geometry.
+        let (min, max) =
+            validate_declared_bounds(min, max, geometry).map_err(LevelDataError::Bounds)?;
+        level.bounds_min = min;
+        level.bounds_max = max;
+    } else if geometry.is_none() {
+        // No declaration and no finite collider or vertex at all (nothing to
+        // fit): a degenerate envelope at the origin disables terrain cleanly
+        // instead of leaving the infinite sentinels above for the renderer to
+        // fit a light volume to.
         level.bounds_min = Vec3::ZERO;
         level.bounds_max = Vec3::ZERO;
     }
@@ -232,6 +325,111 @@ fn parse_vec3(v: &JsonValue) -> Result<Vec3, String> {
             .ok_or_else(|| format!("component {index} is not a finite number"))
     };
     Ok(Vec3::new(component(0)?, component(1)?, component(2)?))
+}
+
+fn finite_vec3(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn ordered_envelope(min: Vec3, max: Vec3) -> bool {
+    min.x <= max.x && min.y <= max.y && min.z <= max.z
+}
+
+/// `true` when a fitted envelope is finite and ordered on every axis.
+fn bounds_are_usable(min: Vec3, max: Vec3) -> bool {
+    finite_vec3(min) && finite_vec3(max) && ordered_envelope(min, max)
+}
+
+/// `true` when `outer` (min, max) contains `inner` (min, max) on every axis.
+fn contains_box(outer_min: Vec3, outer_max: Vec3, inner_min: Vec3, inner_max: Vec3) -> bool {
+    outer_min.x <= inner_min.x
+        && outer_min.y <= inner_min.y
+        && outer_min.z <= inner_min.z
+        && outer_max.x >= inner_max.x
+        && outer_max.y >= inner_max.y
+        && outer_max.z >= inner_max.z
+}
+
+/// Reads the manifest's optional `bounds` envelope.
+///
+/// Absent means "geometry-tight": the caller keeps the fitted union. A present
+/// envelope must be exactly `{ "min": [x, y, z], "max": [x, y, z] }`; unknown
+/// keys are rejected so a typo cannot silently mean "no margin".
+fn declared_bounds(root: &JsonValue) -> Result<Option<(Vec3, Vec3)>, String> {
+    let Some(bounds) = root.get("bounds") else {
+        return Ok(None);
+    };
+    let JsonValue::Object(pairs) = bounds else {
+        return Err("bounds: expected an object with 'min' and 'max'".into());
+    };
+    if let Some((key, _)) = pairs.iter().find(|(key, _)| key != "min" && key != "max") {
+        return Err(format!(
+            "bounds: unknown field '{key}' (expected only 'min' and 'max')"
+        ));
+    }
+    let min = vec3_for_bounds(bounds, "min")?;
+    let max = vec3_for_bounds(bounds, "max")?;
+    Ok(Some((min, max)))
+}
+
+/// Reads one corner of a declared envelope.
+///
+/// Uses `as_f64` + a cast instead of the general [`parse_vec3`]: a number that
+/// overflows `f32` becomes an infinity here so [`validate_declared_bounds`] can
+/// reject it as a non-finite envelope, naming the field, rather than as a
+/// generic vector parse error.
+fn vec3_for_bounds(obj: &JsonValue, key: &str) -> Result<Vec3, String> {
+    let value = obj
+        .get(key)
+        .ok_or_else(|| format!("bounds: missing '{key}'"))?;
+    let a = value
+        .as_array()
+        .ok_or_else(|| format!("bounds.{key}: expected [x, y, z]"))?;
+    if a.len() != 3 {
+        return Err(format!(
+            "bounds.{key}: expected 3 components, found {}",
+            a.len()
+        ));
+    }
+    let component = |index: usize| {
+        a[index]
+            .as_f64()
+            .map(|v| v as f32)
+            .ok_or_else(|| format!("bounds.{key}: component {index} is not a number"))
+    };
+    Ok(Vec3::new(component(0)?, component(1)?, component(2)?))
+}
+
+/// Validates a declared envelope against the geometry it must contain.
+///
+/// Returns the envelope unchanged when it is usable. It becomes the level's
+/// bounds *exactly*: it is never unioned with the geometry, so an authored
+/// margin is honoured as written. An envelope that is non-finite, inverted or
+/// smaller than the geometry is rejected with a typed error carrying both
+/// boxes; nothing is silently clamped.
+fn validate_declared_bounds(
+    declared_min: Vec3,
+    declared_max: Vec3,
+    geometry: Option<(Vec3, Vec3)>,
+) -> Result<(Vec3, Vec3), BoundsError> {
+    let declared = (declared_min, declared_max);
+    let fail = |reason| BoundsError {
+        declared,
+        geometry,
+        reason,
+    };
+    if !finite_vec3(declared_min) || !finite_vec3(declared_max) {
+        return Err(fail(BoundsErrorReason::NonFinite));
+    }
+    if !ordered_envelope(declared_min, declared_max) {
+        return Err(fail(BoundsErrorReason::Inverted));
+    }
+    if let Some((geometry_min, geometry_max)) = geometry {
+        if !contains_box(declared_min, declared_max, geometry_min, geometry_max) {
+            return Err(fail(BoundsErrorReason::TooSmall));
+        }
+    }
+    Ok(declared)
 }
 
 fn read_glb_mesh(path: &Path) -> Result<MeshBuf, String> {
@@ -602,7 +800,186 @@ mod tests {
             Ok(_) => panic!("a malformed manifest must be rejected"),
             Err(error) => error,
         };
-        assert!(error.contains("center"), "{error}");
-        assert!(error.contains("component 0"), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("center"), "{message}");
+        assert!(message.contains("component 0"), "{message}");
+    }
+
+    /// Writes a one-triangle GLB at the origin.
+    ///
+    /// Tests that need a deterministic geometry union must load at least one
+    /// authored mesh: with none, the loader keeps the procedural batches as a
+    /// fallback and the union is the procedural world.
+    fn write_tiny_mesh(dir: &TempDir) {
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let binary = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        std::fs::write(
+            dir.path().join("generated").join("tiny.glb"),
+            glb(json, &binary),
+        )
+        .unwrap();
+    }
+
+    /// Declared envelopes are validated against the geometry and then *are*
+    /// the envelope: a margin is honoured as written, never unioned away.
+    #[test]
+    fn a_declared_bounds_envelope_is_honoured_exactly() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_tiny_mesh(&dir);
+        // The floor collider spans (-2, 0, -1)..(2, 1, 1).
+        let manifest = r#"{
+            "version": 1,
+            "static_objects": [{"name": "tiny", "glb": "tiny.glb", "texture": "bank"}],
+            "colliders": [{"center": [0, 0.5, 0], "half_extents": [2, 0.5, 1], "tag": "floor"}],
+            "bounds": {"min": [-5, -1, -4], "max": [6, 2, 5]},
+            "markers": []
+        }"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+
+        let level = load_from_json(dir.path()).unwrap().expect("manifest parsed");
+        // Exactly the declared box: not clamped back to the geometry and not
+        // widened by the procedural rectangle.
+        assert_eq!(level.bounds_min, Vec3::new(-5.0, -1.0, -4.0));
+        assert_eq!(level.bounds_max, Vec3::new(6.0, 2.0, 5.0));
+
+        // A box exactly equal to the geometry is valid: containment is
+        // inclusive, so the boundary is not an off-by-one rejection.
+        let manifest = manifest.replace(
+            "\"min\": [-5, -1, -4], \"max\": [6, 2, 5]",
+            "\"min\": [-2, 0, -1], \"max\": [2, 1, 1]",
+        );
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+        let level = load_from_json(dir.path()).unwrap().expect("exact envelope accepted");
+        assert_eq!(level.bounds_min, Vec3::new(-2.0, 0.0, -1.0));
+        assert_eq!(level.bounds_max, Vec3::new(2.0, 1.0, 1.0));
+    }
+
+    /// A declared envelope smaller than the geometry would clip the world: it
+    /// is rejected with both boxes in the typed error, not silently grown.
+    #[test]
+    fn a_declared_bounds_envelope_that_misses_the_geometry_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_tiny_mesh(&dir);
+        let manifest = r#"{
+            "version": 1,
+            "static_objects": [{"name": "tiny", "glb": "tiny.glb", "texture": "bank"}],
+            "colliders": [{"center": [0, 0.5, 0], "half_extents": [2, 0.5, 1]}],
+            "bounds": {"min": [-1, 0, -1], "max": [2, 1, 1]},
+            "markers": []
+        }"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+
+        let error = match load_from_json(dir.path()) {
+            Ok(_) => panic!("an envelope smaller than the geometry must be rejected"),
+            Err(error) => error,
+        };
+        let LevelDataError::Bounds(bounds) = error else {
+            panic!("expected a bounds error, got {error}");
+        };
+        assert_eq!(bounds.reason, BoundsErrorReason::TooSmall);
+        assert_eq!(
+            bounds.declared,
+            (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(2.0, 1.0, 1.0))
+        );
+        assert_eq!(
+            bounds.geometry,
+            Some((Vec3::new(-2.0, 0.0, -1.0), Vec3::new(2.0, 1.0, 1.0)))
+        );
+        // The message names the declared box and the geometry, so a log alone
+        // explains the rejection.
+        let message = bounds.to_string();
+        assert!(message.contains("declared envelope"), "{message}");
+        assert!(message.contains("-1.0"), "{message}");
+        assert!(message.contains("-2.0"), "{message}");
+    }
+
+    #[test]
+    fn an_inverted_bounds_declaration_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let manifest = r#"{
+            "version": 1,
+            "static_objects": [],
+            "colliders": [],
+            "bounds": {"min": [1, 0, 0], "max": [0, 1, 1]},
+            "markers": []
+        }"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+
+        let error = match load_from_json(dir.path()) {
+            Ok(_) => panic!("an inverted envelope must be rejected"),
+            Err(error) => error,
+        };
+        let LevelDataError::Bounds(bounds) = error else {
+            panic!("expected a bounds error, got {error}");
+        };
+        assert_eq!(bounds.reason, BoundsErrorReason::Inverted);
+        assert!(bounds.to_string().contains("inverted"), "{bounds}");
+    }
+
+    #[test]
+    fn a_non_finite_bounds_declaration_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        // 1e300 is a valid JSON number but overflows f32: the declaration is
+        // rejected as non-finite instead of becoming an infinite envelope.
+        let manifest = r#"{
+            "version": 1,
+            "static_objects": [],
+            "colliders": [],
+            "bounds": {"min": [1e300, 0, 0], "max": [1, 1, 1]},
+            "markers": []
+        }"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+
+        let error = match load_from_json(dir.path()) {
+            Ok(_) => panic!("a non-finite envelope must be rejected"),
+            Err(error) => error,
+        };
+        let LevelDataError::Bounds(bounds) = error else {
+            panic!("expected a bounds error, got {error}");
+        };
+        assert_eq!(bounds.reason, BoundsErrorReason::NonFinite);
+        assert!(bounds.to_string().contains("non-finite"), "{bounds}");
+    }
+
+    /// The declared envelope is the authority on where the level *ends*, not a
+    /// promise of ground: a ray just outside the geometry but inside the
+    /// declared box still misses, because no floor was authored there.
+    #[test]
+    fn a_ray_just_outside_the_geometry_respects_the_declared_envelope() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_tiny_mesh(&dir);
+        // Floor top y = 1 under x, z in [-2, 2]; the declared envelope
+        // reaches x = 10.
+        let manifest = r#"{
+            "version": 1,
+            "static_objects": [{"name": "tiny", "glb": "tiny.glb", "texture": "bank"}],
+            "colliders": [{"center": [0, 0.5, 0], "half_extents": [2, 0.5, 2], "tag": "floor"}],
+            "bounds": {"min": [-10, -1, -10], "max": [10, 2, 10]},
+            "markers": []
+        }"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+
+        let level = load_from_json(dir.path()).unwrap().expect("manifest parsed");
+        // x = 3 is inside the declared envelope but outside the floor.
+        assert!(level.bounds_min.x <= 3.0 && 3.0 <= level.bounds_max.x);
+        assert_eq!(level.terrain_height(3.0, 0.0), None);
+        assert!(
+            raycast_level(&level, Vec3::new(3.0, 5.0, 0.0), Vec3::DOWN, 20.0).is_none(),
+            "the envelope must not manufacture ground outside the geometry"
+        );
+        // Inside the geometry the same ray lands on the floor.
+        let hit = raycast_level(&level, Vec3::new(1.5, 5.0, 0.0), Vec3::DOWN, 20.0)
+            .expect("the floor is hittable inside the geometry");
+        assert!((hit.point.y - 1.0).abs() < 1e-4, "hit at {:?}", hit.point);
     }
 }

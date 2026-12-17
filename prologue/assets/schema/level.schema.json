@@ -20,6 +20,16 @@
       "type": "string",
       "const": "metres"
     },
+    "bounds": {
+      "type": "object",
+      "description": "Optional world envelope. Absent (the default) means geometry-tight: the envelope is exactly the union of every collider box and static vertex. Present means this box is the envelope exactly - it is not unioned with the geometry - and it must be finite, ordered (min <= max on every axis) and contain that union; otherwise the manifest is rejected. Terrain queries clamp to the envelope, so declare a margin only when a real consumer needs one.",
+      "required": ["min", "max"],
+      "additionalProperties": false,
+      "properties": {
+        "min": { "$ref": "#/definitions/vec3" },
+        "max": { "$ref": "#/definitions/vec3" }
+      }
+    },
     "static_objects": {
       "type": "array",
       "description": "One GLB per draw batch. Each becomes a StaticBatch in the engine.",
