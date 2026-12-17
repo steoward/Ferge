@@ -5,6 +5,7 @@
 //! path a real playthrough takes.
 
 use ferge_prologue::actors::{Cop, Player};
+use ferge_prologue::audio::Sound;
 use ferge_prologue::camera::CameraRig;
 use ferge_prologue::input::PlayerInput;
 use ferge_prologue::level::{ColliderTag, Level, VAULT_DOOR_Z};
@@ -1143,4 +1144,108 @@ fn weapon_events_are_drained_outside_the_shootout() {
         );
     }
     assert!(!h.mission.weapon_mut().is_reloading(), "the reload never finished");
+}
+
+// ---------------------------------------------------------------------------
+// Siren bed across a checkpoint restart (mission audit)
+// ---------------------------------------------------------------------------
+
+/// A checkpoint shaped like the ones the mission saves on stage entry.
+fn restore_point(stage: Stage, wanted: u32) -> Checkpoint {
+    Checkpoint {
+        stage,
+        pos: Vec3::new(0.0, 0.0, -10.0),
+        yaw: 1.25,
+        health: 63.0,
+        cash: 123_456,
+        magazine: 17,
+        reserve: 211,
+        inventory: None,
+        vault_open: true,
+        collected: [true, false, true],
+        cops_killed: 4,
+        in_vehicle: false,
+        car_pos: Vec3::new(1.0, 0.4, -40.0),
+        car_yaw: 0.5,
+        wanted,
+    }
+}
+
+fn siren_loops(events: &[MissionEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, MissionEvent::Loop(Sound::Siren)))
+        .count()
+}
+
+fn siren_stops(events: &[MissionEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, MissionEvent::StopLoop(Sound::Siren)))
+        .count()
+}
+
+#[test]
+fn a_street_restart_restarts_the_siren_exactly_once() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    mission.checkpoint = Some(restore_point(Stage::StreetShootout, 4));
+
+    // Dying in the street fight stops the siren for the fail screen.
+    mission.stage = Stage::StreetShootout;
+    mission.wanted = 4;
+    mission.player.alive = false;
+    mission.player.health = 0.0;
+    let mut camera = CameraRig::new();
+    let mut events = Vec::new();
+    mission.update(
+        FIXED_DT,
+        &PlayerInput::default(),
+        &mut level,
+        &mut camera,
+        &mut events,
+    );
+    assert_eq!(mission.stage, Stage::Failed);
+    assert_eq!(
+        siren_stops(&events),
+        1,
+        "the fail screen must stop the siren: {events:?}"
+    );
+
+    // The shootout has no police-arrival frame to restart the siren, so the
+    // restart itself must. Exactly one request: the audio loop call is
+    // idempotent, so a second one would not stack - but the count is the pin.
+    let events = mission.restart_from_checkpoint(&mut level);
+    assert_eq!(mission.stage, Stage::StreetShootout);
+    assert_eq!(
+        siren_loops(&events),
+        1,
+        "a street restart must restart the siren exactly once: {events:?}"
+    );
+    assert_eq!(
+        siren_stops(&events),
+        0,
+        "a restart must not stop a siren it did not start: {events:?}"
+    );
+}
+
+#[test]
+fn a_non_police_restart_does_not_restart_the_siren() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    mission.checkpoint = Some(restore_point(Stage::CollectCash, 0));
+
+    let events = mission.restart_from_checkpoint(&mut level);
+
+    assert_eq!(mission.stage, Stage::CollectCash);
+    assert_eq!(
+        siren_loops(&events),
+        0,
+        "a non-police restart must not start the siren: {events:?}"
+    );
+    assert_eq!(
+        siren_stops(&events),
+        0,
+        "a non-police restart must not touch the siren: {events:?}"
+    );
 }

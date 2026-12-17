@@ -869,6 +869,16 @@ impl Mission {
         events.push(MissionEvent::LevelDirty);
 
         self.enter_stage(cp.stage);
+
+        // The fail screen stops the siren bed, and only the police-arrival
+        // frame (or a live pursuit during the getaway) starts it again. A
+        // street checkpoint restarts straight into the shootout, past that
+        // frame, so the police line rebuilt above would fight in silence. The
+        // loop call is idempotent: exactly one request cannot stack voices.
+        if self.stage == Stage::StreetShootout {
+            events.push(MissionEvent::Loop(Sound::Siren));
+        }
+
         events
     }
 
