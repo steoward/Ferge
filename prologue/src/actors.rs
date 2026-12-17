@@ -25,6 +25,13 @@ pub const PLAYER_RADIUS: f32 = 0.35;
 pub const PLAYER_HEIGHT: f32 = 1.80;
 pub const PLAYER_MAX_HEALTH: f32 = 100.0;
 
+/// Cap on the speed that advances the procedural animation clocks.
+///
+/// Real actors move at a few metres per second; the cap only exists so a
+/// hostile huge (but finite) velocity cannot overflow the phase/clock into
+/// `∞` (and then into `NaN` through `∞ × 0`), without changing normal cadence.
+const MAX_ANIM_SPEED: f32 = 100.0;
+
 // ---------------------------------------------------------------------------
 // Shared actor
 // ---------------------------------------------------------------------------
@@ -153,15 +160,21 @@ impl Actor {
     }
 
     pub fn speed(&self) -> f32 {
-        (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt()
+        // `hypot` instead of `sqrt(x² + z²)`: the squares of huge finite
+        // velocities overflow to `∞`, which the animation clocks would then
+        // turn into `NaN` (`∞ × 0`).
+        self.vel.x.hypot(self.vel.z)
     }
 
     pub fn damage(&mut self, amount: f32) -> bool {
-        if !self.is_alive() {
+        // A hostile amount must not flip the actor dead (`NaN`), kill it
+        // through `∞`, or overheal it (negative): damage is a finite,
+        // non-negative quantity by contract.
+        if !self.is_alive() || !amount.is_finite() || amount < 0.0 {
             return false;
         }
         self.health = (self.health - amount).max(0.0);
-        self.hits += 1;
+        self.hits = self.hits.saturating_add(1);
         self.flinch = 0.22;
         self.alerted = true;
         if self.health <= 0.0 {
@@ -175,8 +188,15 @@ impl Actor {
 
     pub fn tick(&mut self, dt: f32) {
         let dt = sanitize_dt(dt);
-        self.phase += self.speed() * dt * 2.4;
-        self.anim_clock += dt * (0.35 + self.speed() * 0.35);
+        // Bound the speed feeding the clocks and wrap the phase: a hostile
+        // huge velocity (or a very long session) must not lose sine precision
+        // or reach `∞`/`NaN`. Real cadence is unchanged below the cap.
+        let speed = self.speed();
+        let anim_speed = if speed.is_finite() { speed.min(MAX_ANIM_SPEED) } else { 0.0 };
+        let phase = if self.phase.is_finite() { self.phase } else { 0.0 };
+        self.phase = (phase + anim_speed * dt * 2.4).rem_euclid(std::f32::consts::TAU);
+        let clock = if self.anim_clock.is_finite() { self.anim_clock } else { 0.0 };
+        self.anim_clock = clock + dt * (0.35 + anim_speed * 0.35);
         if let Some(clip) = clip_for_actor(self) {
             self.anim.set_target(clip);
             self.anim.update(dt);
@@ -199,7 +219,7 @@ impl Actor {
         } else {
             0.0
         };
-        self.aim_blend += (aim_target - self.aim_blend) * (dt * 10.0).min(1.0);
+        self.aim_blend += (aim_target - self.aim_blend) * (1.0 - (-10.0 * dt).exp());
         self.flash = (self.flash - dt).max(0.0);
         self.flinch = (self.flinch - dt).max(0.0);
         self.cooldown = (self.cooldown - dt).max(0.0);
@@ -254,6 +274,12 @@ impl Actor {
         let delta = Vec3::new(self.vel.x * dt, self.vel.y * dt, self.vel.z * dt);
         let mut cap = self.capsule();
         let res = collision::move_capsule(level, &mut cap, delta);
+        // A huge finite velocity can overflow the position sum inside the
+        // sweep. Keep the last good pose instead of storing ∞/NaN.
+        if !vec3_finite(cap.feet) {
+            self.vel = Vec3::ZERO;
+            return;
+        }
         self.feet = cap.feet;
         // Keep on the ground only when it is within a step of the feet: a floor
         // far below is a fall, not a snap (the probe is already windowed, this
@@ -595,7 +621,8 @@ impl Player {
     }
 
     pub fn damage(&mut self, amount: f32) -> bool {
-        if !self.alive {
+        // Same contract as `Actor::damage`: a hostile amount is not a hit.
+        if !self.alive || !amount.is_finite() || amount < 0.0 {
             return false;
         }
         self.health = (self.health - amount).max(0.0);
@@ -610,7 +637,13 @@ impl Player {
     }
 
     pub fn heal(&mut self, amount: f32) {
-        self.health = (self.health + amount).min(self.max_health);
+        // Healing is finite and non-negative: a negative amount must not hurt
+        // and `NaN` must not saturate the bar. `min`/`max` (not `clamp`) so a
+        // hostile public `max_health` cannot panic.
+        if !amount.is_finite() || amount < 0.0 {
+            return;
+        }
+        self.health = (self.health + amount).max(0.0).min(self.max_health);
         self.actor.health = self.health;
     }
 
@@ -1059,6 +1092,11 @@ impl Cop {
     }
 
     pub fn damage(&mut self, amount: f32) -> bool {
+        // A rejected hostile amount is not a hit: it must not suppress or
+        // alert the cop either.
+        if !amount.is_finite() || amount < 0.0 {
+            return false;
+        }
         let killed = self.actor.damage(amount);
         if self.actor.is_alive() {
             self.suppress(HIT_SUPPRESSION);
@@ -1264,7 +1302,7 @@ pub fn spawn_cops(level: &Level) -> Vec<Cop> {
     covers
         .iter()
         .enumerate()
-        .map(|(i, p)| {
+        .filter_map(|(i, p)| {
             let yaw = angle_to(*p, Vec3::new(0.0, 0.0, 0.0));
             let mut c = Cop::new(*p + Vec3::new(0.0, 0.02, 0.0), yaw, *p);
             // Slight per-cop jitter so the line is not perfectly regular.
@@ -1285,9 +1323,16 @@ pub fn spawn_cops(level: &Level) -> Vec<Cop> {
                 .filter(|h| h.is_finite());
             if let Some(h) = ground {
                 c.actor.feet.y = h;
+                // Grounding is a second vertical move after the resolve loop:
+                // it can lower the capsule into a solid (or lift it under
+                // one), so resolve again before accepting the spawn.
+                c.actor.feet = collision::resolve_spawn(level, c.actor.feet);
             }
             c.actor.health = 100.0;
-            c
+            // A hostile collider can still leave the resolve non-finite; such
+            // a cop would be permanently inert, so skip it like a hostile
+            // marker instead of spawning it.
+            vec3_finite(c.actor.feet).then_some(c)
         })
         .collect()
 }
@@ -1438,6 +1483,146 @@ mod tests {
         assert_eq!(actor.speed(), 5.0);
         actor.vel = Vec3::new(0.0, 9.0, 0.0);
         assert_eq!(actor.speed(), 0.0);
+    }
+
+    /// A huge but finite velocity squares to `∞` in the naive planar speed,
+    /// and `∞ × 0` is `NaN`: one zero frame used to poison both animation
+    /// clocks. The clocks must stay finite and the phase wrapped.
+    #[test]
+    fn huge_finite_velocity_keeps_the_animation_clocks_finite() {
+        let mut actor = Actor::new("TEST", Faction::Player, Vec3::ZERO, 0.0, "michael");
+        actor.vel = Vec3::new(3.0e38, 0.0, 0.0);
+        assert!(
+            actor.speed().is_finite(),
+            "planar speed overflowed on a finite velocity: {}",
+            actor.speed()
+        );
+        actor.tick(1.0);
+        assert!(
+            actor.phase.is_finite() && actor.anim_clock.is_finite(),
+            "clocks after a huge speed: phase {} clock {}",
+            actor.phase,
+            actor.anim_clock
+        );
+        actor.vel = Vec3::new(3.0e38, 0.0, 3.0e38);
+        actor.tick(0.0);
+        assert!(
+            actor.phase.is_finite() && actor.anim_clock.is_finite(),
+            "a zero frame turned a huge speed into NaN"
+        );
+        assert!(
+            (0.0..std::f32::consts::TAU).contains(&actor.phase),
+            "phase is not wrapped: {}",
+            actor.phase
+        );
+        // A poisoned velocity must freeze the clocks, not advance them at the
+        // cap (`NaN.min(cap)` returns the cap).
+        let phase = actor.phase;
+        actor.vel = Vec3::new(f32::NAN, 0.0, 0.0);
+        actor.tick(1.0);
+        assert_eq!(actor.phase, phase, "a NaN velocity advanced the phase");
+        assert!(actor.anim_clock.is_finite());
+    }
+
+    /// A finite velocity can still overflow the position sum inside the
+    /// collision sweep; the actor must keep its last good pose instead of
+    /// storing `∞`.
+    #[test]
+    fn integrate_keeps_the_last_good_pose_when_the_move_overflows() {
+        let level = test_level(Vec::new());
+        let start = Vec3::new(3.0e38, 0.0, 0.0);
+        let mut actor = Actor::new("TEST", Faction::Player, start, 0.0, "michael");
+        actor.vel = Vec3::new(3.0e38, 0.0, 0.0);
+        actor.integrate(&level, 1.0);
+        assert!(
+            actor.feet.x.is_finite() && actor.feet.y.is_finite() && actor.feet.z.is_finite(),
+            "an overflowing move stored a non-finite pose: {:?}",
+            actor.feet
+        );
+        assert_eq!(actor.feet, start, "the last good pose must be kept");
+        assert_eq!(actor.vel, Vec3::ZERO, "the overflowing velocity is dropped");
+    }
+
+    /// `damage` takes a quantity from another subsystem (weapon damage), so a
+    /// hostile one must not be a kill (`NaN`/`∞`) or a heal (negative) switch.
+    #[test]
+    fn damage_ignores_hostile_amounts() {
+        let mut actor = Actor::new("TEST", Faction::Police, Vec3::ZERO, 0.0, "police_trooper");
+        for amount in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -25.0] {
+            assert!(!actor.damage(amount), "hostile amount {amount} counted as a kill");
+            assert_eq!(actor.health, 100.0, "amount {amount} changed health");
+            assert!(actor.is_alive(), "amount {amount} killed the actor");
+            assert_eq!(actor.hits, 0, "amount {amount} counted as a hit");
+            assert_eq!(actor.flinch, 0.0);
+        }
+        assert!(actor.damage(150.0), "real lethal damage must still report the kill");
+        assert_eq!(actor.health, 0.0);
+        assert_eq!(actor.state, ActorState::Dead);
+        assert!(!actor.damage(10.0), "a dead actor takes no further damage");
+        assert_eq!(actor.health, 0.0);
+
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        assert!(!cop.damage(f32::NAN));
+        assert!(cop.is_alive());
+        assert_eq!(cop.actor.health, 100.0);
+        assert_eq!(cop.suppression, 0.0, "a rejected hit must not suppress");
+        assert!(!cop.damage(-40.0));
+        assert_eq!(cop.actor.health, 100.0, "negative damage must not heal a cop");
+    }
+
+    #[test]
+    fn hit_counter_saturates_instead_of_overflowing() {
+        let mut actor = Actor::new("TEST", Faction::Hostage, Vec3::ZERO, 0.0, "hostage");
+        actor.hits = u32::MAX;
+        actor.damage(1.0);
+        assert_eq!(actor.hits, u32::MAX, "the hit counter must saturate");
+        assert!(actor.is_alive());
+    }
+
+    /// The player mirrors `Actor::damage`/`heal` with its own health field, so
+    /// the same hostile amounts must not kill, heal or desync the two copies.
+    #[test]
+    fn player_damage_and_heal_reject_hostile_amounts() {
+        let mut player = Player::new(Vec3::ZERO, 0.0);
+        assert!(!player.damage(f32::NAN));
+        assert_eq!(player.health, PLAYER_MAX_HEALTH);
+        assert!(player.alive);
+        assert!(!player.damage(-40.0));
+        assert_eq!(player.health, PLAYER_MAX_HEALTH, "negative damage must not heal");
+        player.heal(f32::NAN);
+        assert_eq!(player.health, PLAYER_MAX_HEALTH);
+        player.heal(f32::INFINITY);
+        assert_eq!(player.health, PLAYER_MAX_HEALTH);
+
+        assert!(!player.damage(30.0));
+        assert_eq!(player.health, 70.0);
+        player.heal(-20.0);
+        assert_eq!(player.health, 70.0, "negative heal must not hurt");
+        player.heal(15.0);
+        assert_eq!(player.health, 85.0);
+        assert_eq!(player.actor.health, player.health);
+
+        assert!(player.damage(1000.0));
+        assert_eq!(player.health, 0.0);
+        assert!(!player.alive);
+    }
+
+    /// The aim ease is frame-rate independent: the old `(dt * 10).min(1)`
+    /// snapped 0 → 1 in one frame on any hitch of 100 ms or more.
+    #[test]
+    fn aim_easing_does_not_snap_on_a_hitch() {
+        let mut actor = Actor::new("TEST", Faction::Player, Vec3::ZERO, 0.0, "michael");
+        actor.state = ActorState::Aim;
+        actor.tick(0.2);
+        assert!(
+            actor.aim_blend > 0.5 && actor.aim_blend < 1.0,
+            "aim snapped on a hitch: {}",
+            actor.aim_blend
+        );
+        for _ in 0..60 {
+            actor.tick(1.0 / 60.0);
+        }
+        assert!(actor.aim_blend > 0.99, "aim did not converge: {}", actor.aim_blend);
     }
 
     #[test]
@@ -1905,6 +2090,65 @@ mod tests {
             );
             assert!(ground.is_finite(), "terrain under a cop is not finite");
         }
+    }
+
+    /// Grounding is a second vertical move after `resolve_spawn`'s loop, so it
+    /// can lower a cop into a solid the earlier resolve never saw. The spawn
+    /// path must re-resolve before accepting the pose.
+    #[test]
+    fn spawn_cops_re_resolves_after_grounding() {
+        use ow_physics::Heightfield;
+        // Flat ground at 0, with a solid slab over it that the marker floats
+        // above: resolving at the marker Y misses the slab, then grounding at
+        // Y = 0 lowers the cop straight into it.
+        let mut level = test_level(vec![BoxCollider::solid(
+            Vec3::ZERO,
+            Vec3::new(2.0, 1.0, 2.0),
+        )]);
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::new(-20.0, 0.0, -20.0),
+            41,
+            1.0,
+            0.0,
+        ))));
+        level.markers.push(Marker::new(
+            "cop_above_slab",
+            MarkerKind::CopSpawn,
+            Vec3::new(0.0, 10.0, 0.0),
+            0.5,
+        ));
+
+        let cops = spawn_cops(&level);
+        assert_eq!(cops.len(), 1);
+        let feet = cops[0].actor.feet;
+        assert!(feet.y.is_finite());
+        assert!(
+            !collision::point_in_solid(&level, feet),
+            "grounding put the cop inside the slab: {feet:?}"
+        );
+    }
+
+    /// A collider with non-finite extents can leave `resolve_spawn` with a
+    /// non-finite point. A cop that can never be posed is skipped like a
+    /// hostile marker rather than spawned permanently inert.
+    #[test]
+    fn spawn_cops_skips_a_spawn_that_resolves_non_finite() {
+        let mut level = test_level(vec![BoxCollider::solid(
+            Vec3::ZERO,
+            Vec3::new(f32::INFINITY, 1.0, f32::INFINITY),
+        )]);
+        level.markers.push(Marker::new(
+            "hostile_collider",
+            MarkerKind::CopSpawn,
+            Vec3::ZERO,
+            0.5,
+        ));
+        let cops = spawn_cops(&level);
+        assert!(
+            cops.is_empty(),
+            "a cop with a non-finite pose must be skipped: {:?}",
+            cops.first().map(|c| c.actor.feet)
+        );
     }
 
     #[test]
