@@ -303,6 +303,25 @@ fn sort_keyed(entries: &mut [(u32, f32, ParticleInstance)]) {
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
 }
 
+/// Stable back-to-front order by squared distance to `camera_position`.
+///
+/// Transparent billboards must be blended in this order: the farthest
+/// instance is drawn first so nearer ones composite over it. Equal distances
+/// keep their previous order because the sort is stable.
+///
+/// The depth key is the squared distance, the same key
+/// [`ParticleSystem::build_instances`] sorts by; comparing squared distances
+/// avoids a square root and orders exactly like the distance for
+/// non-negative values. Non-finite positions order deterministically through
+/// [`f32::total_cmp`] instead of panicking.
+pub fn sort_instances_back_to_front(instances: &mut [ParticleInstance], camera_position: Vec3) {
+    instances.sort_by(|a, b| {
+        let depth_a = (a.position - camera_position).length_squared();
+        let depth_b = (b.position - camera_position).length_squared();
+        depth_b.total_cmp(&depth_a)
+    });
+}
+
 /// Pool + emitter.
 #[derive(Clone, Debug)]
 pub struct ParticleSystem {
@@ -544,6 +563,18 @@ impl ParticleSystem {
     /// Live particles in pool order; expired entries are skipped.
     pub fn live_particles(&self) -> impl Iterator<Item = &Particle> {
         self.particles.iter().filter(|p| p.is_alive())
+    }
+
+    /// Writes one instance per live particle into `out`, reusing its
+    /// allocation.
+    ///
+    /// `out` is cleared first and stays in pool order: the draw owns the
+    /// back-to-front ordering ([`sort_instances_back_to_front`]) because it is
+    /// the one that blends. Expired pool entries are skipped exactly like
+    /// [`Self::live_particles`].
+    pub fn build_instances_into(&self, out: &mut Vec<ParticleInstance>) {
+        out.clear();
+        out.extend(self.live_particles().map(instance_from_particle));
     }
 
     /// Deterministic per-instance data for the live particles.
@@ -887,6 +918,74 @@ mod tests {
         }
     }
 
+    /// The billboard plane is the camera's plane for *any* camera basis: a
+    /// non-axis-aligned, non-unit, skewed pair of axes must be normalized and
+    /// orthogonalized, not replaced by the world XY plane.
+    ///
+    /// This is the pin for the deferred audit's "`expand` is XY-plane" claim:
+    /// the old implementation ignored its basis entirely, so every assertion
+    /// below (exact corner positions on the camera plane, camera-facing normal,
+    /// square corners) failed on it.
+    #[test]
+    fn expand_uses_an_arbitrary_camera_basis() {
+        let instance = ParticleInstance {
+            position: Vec3::new(-2.0, 0.5, 4.0),
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+            size: 0.75,
+        };
+
+        // An arbitrary look direction plus a `right`/`up` input pair that is
+        // neither world-aligned, unit length, nor orthogonal.
+        let view = Vec3::new(1.0, -3.0, 2.0).normalize();
+        let right_input = view.cross(Vec3::UP) * 3.0;
+        let up_input = right_input.cross(view) * 0.5 + right_input * 0.25;
+        // The documented contract, computed independently of the module:
+        // normalize `right`, then re-orthogonalize `up` against it.
+        let right = right_input.normalize();
+        let up = (up_input - right * up_input.dot(&right)).normalize();
+
+        let corners = instance.expand(right_input, up_input);
+
+        // The world XY plane is the documented *fallback*, never the result
+        // for a valid arbitrary basis.
+        assert_ne!(
+            corners,
+            instance.expand(Vec3::RIGHT, Vec3::UP),
+            "an arbitrary camera basis must not collapse onto the XY plane"
+        );
+
+        let eps = 1.0e-5;
+        for (corner, offset) in corners.iter().zip(ParticleInstance::QUAD_OFFSETS) {
+            let expected = instance.position
+                + right * (offset.x * instance.size)
+                + up * (offset.y * instance.size);
+            assert!(
+                (corner.position - expected).length() < eps,
+                "corner {corner:?} is not on the camera basis, expected {expected:?}"
+            );
+            assert_eq!(corner.color, instance.color);
+            assert_eq!(corner.size, instance.size);
+        }
+
+        // The quad faces the camera: its normal opposes the look direction.
+        assert!(
+            right.cross(up).dot(&view) < -0.99,
+            "the expanded quad must face the camera"
+        );
+
+        // ... and it is a square, not the sheared parallelogram a raw
+        // (non-orthogonalized) `up` would produce.
+        let edge_x = corners[1].position - corners[0].position;
+        let edge_y = corners[2].position - corners[0].position;
+        assert!((edge_x.length() - instance.size).abs() < eps);
+        assert!((edge_y.length() - instance.size).abs() < eps);
+        assert!(
+            edge_x.dot(&edge_y).abs() < eps,
+            "the quad corners must be square after orthogonalization"
+        );
+    }
+
     #[test]
     fn expand_falls_back_to_xy_for_a_degenerate_basis() {
         let instance = ParticleInstance {
@@ -1152,6 +1251,74 @@ mod tests {
         assert_eq!(buffer.capacity(), capacity);
     }
 
+    /// `alive_count` and the vertex builders agree on the live set even while
+    /// an expired particle is still sitting in the pool: nothing has retained
+    /// it away yet, so the pool length is *not* the alive count.
+    ///
+    /// This is the pin for the deferred audit's `alive_count`/`build_vertices`
+    /// claims: on the old implementation `alive_count` returned
+    /// `self.particles.len()` (3) and `build_vertices` emitted all three pool
+    /// entries, so both assertions below failed.
+    #[test]
+    fn alive_count_and_built_vertices_match_the_live_set() {
+        let mut system = ParticleSystem::new(config());
+        push_particle(&mut system, Vec3::new(1.0, 0.0, 0.0), 1.0, 0.0);
+        push_particle(&mut system, Vec3::new(2.0, 0.0, 0.0), 1.0, 2.0);
+        push_particle(&mut system, Vec3::new(3.0, 0.0, 0.0), 1.0, 0.5);
+
+        assert_eq!(system.particles().len(), 3, "the expired entry is still pooled");
+        assert_eq!(system.alive_count(), 2, "an expired pool entry is not alive");
+        assert_eq!(system.alive_count(), system.live_particles().count());
+
+        let live: Vec<Vec3> = system.live_particles().map(|p| p.position).collect();
+        // Pre-fill the buffer with a stale vertex: the builder must replace it,
+        // not append to it.
+        let mut buffer = vec![ParticleVertex {
+            position: Vec3::splat(f32::NAN),
+            color: Vec4::ZERO,
+            size: 0.0,
+        }];
+        system.build_vertices_into(&mut buffer);
+        assert_eq!(
+            buffer.iter().map(|v| v.position).collect::<Vec<_>>(),
+            live,
+            "built vertices must be exactly the live particles, in pool order"
+        );
+        assert_eq!(system.build_vertices().len(), system.alive_count());
+    }
+
+    /// An expired particle whose pool space is recycled by a later emission
+    /// must leave the alive set: `emit` retains dead entries away when the
+    /// pool is full, so the count tracks the new live set, not the old pool.
+    #[test]
+    fn a_recycled_expired_particle_leaves_the_alive_set() {
+        let mut system = ParticleSystem::new(ParticleEmitterConfig {
+            max_particles: 2,
+            spawn_rate: 0.0,
+            lifetime: (1.0, 1.0),
+            ..config()
+        });
+        push_particle(&mut system, Vec3::new(9.0, 0.0, 0.0), 1.0, 2.0);
+        push_particle(&mut system, Vec3::new(8.0, 0.0, 0.0), 1.0, 2.0);
+        assert_eq!(system.alive_count(), 0, "both entries are expired");
+        assert!(system.build_vertices().is_empty());
+
+        // The pool is full of dead entries: emission reclaims their space.
+        system.emit(Vec3::new(1.0, 2.0, 3.0), 2);
+        assert_eq!(system.particles().len(), 2, "the pool stays at its cap");
+        assert_eq!(system.alive_count(), 2);
+        assert_eq!(system.alive_count(), system.live_particles().count());
+
+        let vertices = system.build_vertices();
+        assert_eq!(vertices.len(), system.alive_count());
+        assert!(
+            vertices.iter().all(|v| {
+                v.position != Vec3::new(9.0, 0.0, 0.0) && v.position != Vec3::new(8.0, 0.0, 0.0)
+            }),
+            "a recycled expired entry must not reappear in the vertex buffer: {vertices:?}"
+        );
+    }
+
     #[test]
     fn pool_and_vertex_buffers_stay_bounded_and_deterministic() {
         let mut system = ParticleSystem::with_seed(
@@ -1189,6 +1356,63 @@ mod tests {
         assert_eq!(
             system.build_instances(0, Vec3::new(0.0, 0.0, 5.0)),
             system.build_instances(0, Vec3::new(0.0, 0.0, 5.0))
+        );
+    }
+
+    /// `build_instances_into` is the reusable-buffer twin of
+    /// `build_instances`: it replaces stale contents, writes exactly the live
+    /// set, and keeps its allocation across calls.
+    #[test]
+    fn build_instances_into_reuses_the_buffer_and_writes_the_live_set() {
+        let mut system = ParticleSystem::new(config());
+        push_particle(&mut system, Vec3::new(1.0, 0.0, 0.0), 1.0, 0.0);
+        push_particle(&mut system, Vec3::new(2.0, 0.0, 0.0), 1.0, 2.0);
+        push_particle(&mut system, Vec3::new(3.0, 0.0, 0.0), 1.0, 0.5);
+
+        // Pre-fill with a stale instance: the builder must replace, not append.
+        let mut buffer = Vec::with_capacity(16);
+        buffer.push(ParticleInstance {
+            position: Vec3::splat(f32::NAN),
+            uv: Vec2::ZERO,
+            color: Vec4::ZERO,
+            size: 0.0,
+        });
+        system.build_instances_into(&mut buffer);
+        assert_eq!(buffer.len(), system.alive_count());
+        assert_eq!(
+            buffer.iter().map(|i| i.position).collect::<Vec<_>>(),
+            vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)],
+            "expired pool entries are skipped, live ones keep pool order"
+        );
+
+        let capacity = buffer.capacity();
+        system.build_instances_into(&mut buffer);
+        assert_eq!(buffer.len(), system.alive_count());
+        assert_eq!(buffer.capacity(), capacity, "the buffer allocation is reused");
+    }
+
+    /// The blend order is far-to-near and stable: equal depths keep their
+    /// input order so a batch never flickers between frames.
+    #[test]
+    fn sort_instances_back_to_front_is_stable_and_far_first() {
+        let instance = |id: f32, z: f32| ParticleInstance {
+            position: Vec3::new(0.0, 0.0, z),
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+            size: id,
+        };
+        // `size` is the identity; positions differ only in depth.
+        let mut instances = vec![
+            instance(1.0, 1.0),
+            instance(2.0, 5.0),
+            instance(3.0, 3.0),
+            instance(4.0, 5.0),
+        ];
+        sort_instances_back_to_front(&mut instances, Vec3::ZERO);
+        assert_eq!(
+            instances.iter().map(|i| i.size).collect::<Vec<_>>(),
+            vec![2.0, 4.0, 3.0, 1.0],
+            "farthest first, ties in input order"
         );
     }
 
