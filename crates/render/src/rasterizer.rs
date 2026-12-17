@@ -1070,11 +1070,14 @@ impl Rasterizer {
         {
             return false;
         }
-        // Shared-edge ownership: see `is_top_left_edge`. The edge functions
-        // below are `w0` for v1->v2, `w1` for v2->v0 and `w2` for v0->v1.
-        let top_left0 = is_top_left_edge(dx12, dy12);
-        let top_left1 = is_top_left_edge(dx20, dy20);
-        let top_left2 = is_top_left_edge(dx01, dy01);
+        // Shared-edge ownership. Each edge is evaluated in its canonical
+        // (top-left) direction: the two triangles sharing an edge then hold
+        // the same origin and direction, so they compute bit-identical edge
+        // values with opposite signs instead of two differently rounded
+        // numbers. See `canonical_edge` and `canonical_edge_covers`.
+        let edge0 = canonical_edge(sv1.screen, sv2.screen);
+        let edge1 = canonical_edge(sv2.screen, sv0.screen);
+        let edge2 = canonical_edge(sv0.screen, sv1.screen);
 
         // Precompute Gouraud vertex colors if requested
         let (color0, color1, color2) = if self.shading_model == ShadingModel::Gouraud {
@@ -1152,6 +1155,12 @@ impl Rasterizer {
             let base_d1 = (min_x as f32 + 0.5) as f64 - sv2.screen.x as f64;
             let base_d2 = (min_x as f32 + 0.5) as f64 - sv0.screen.x as f64;
 
+            // y terms of the canonical edge functions; the x terms are
+            // evaluated per pixel from the same origin in every triangle.
+            let ey0 = py - edge0.oy;
+            let ey1 = py - edge1.oy;
+            let ey2 = py - edge2.oy;
+
             // Each edge function is monotonic along x (the f64 accumulator is
             // exact for integer steps and f32 rounding is monotonic), so the
             // set of pixels passing `w >= -eps_edge` is an interval. Solve each
@@ -1165,11 +1174,22 @@ impl Rasterizer {
             // Narrow rows barely benefit from span narrowing: the per-row
             // solve costs about as much as the few pixels it can skip.
             if max_x_i - min_x_i >= 16 {
-                for &(a, dy, base_d) in &[
+                for (&(a, dy, base_d), edge) in [
                     (a0, dy12, base_d0),
                     (a1, dy20, base_d1),
                     (a2, dy01, base_d2),
-                ] {
+                ]
+                .iter()
+                .zip([edge0, edge1, edge2])
+                {
+                    // The solve below bounds the edge's own-direction value
+                    // from below. A non-owner is covered on the opposite side
+                    // (`w_canonical < -eps`), so narrowing it with this
+                    // interval could skip passing pixels; only owners are
+                    // narrowed.
+                    if !edge.owns {
+                        continue;
+                    }
                     let q_lo = (base_d + (x_lo - min_x_i) as f64).abs();
                     let q_hi = (base_d + (x_hi - min_x_i) as f64).abs();
                     let q_max = q_lo.max(q_hi);
@@ -1230,6 +1250,21 @@ impl Rasterizer {
             let mut d2 = base_d2 + (x_lo - min_x_i) as f64;
 
             for x in x_lo..=x_hi {
+                let px = x as f32 + 0.5;
+
+                // Canonical edge functions: same origin, same direction and
+                // same operations in both triangles sharing an edge, so the
+                // two values are bit-identical with opposite signs.
+                let t0 = edge0.dx * ey0;
+                let u0 = edge0.dy * (px - edge0.ox);
+                let t1 = edge1.dx * ey1;
+                let u1 = edge1.dy * (px - edge1.ox);
+                let t2 = edge2.dx * ey2;
+                let u2 = edge2.dy * (px - edge2.ox);
+                let wc0 = t0 - u0;
+                let wc1 = t1 - u1;
+                let wc2 = t2 - u2;
+
                 // Barycentric edge functions, incremental along x. `p*` is the
                 // x-dependent product cancelling against `a*` in `w*`; both
                 // feed the per-edge tolerance.
@@ -1243,12 +1278,13 @@ impl Rasterizer {
                 d1 += 1.0;
                 d2 += 1.0;
 
-                // Sub-pixel barycentric check: the epsilon keeps neighbouring
-                // triangles crack-free, the top-left rule decides which one
-                // owns a shared edge.
-                if !edge_covers(w0, edge_epsilon(a0, p0), top_left0)
-                    || !edge_covers(w1, edge_epsilon(a1, p1), top_left1)
-                    || !edge_covers(w2, edge_epsilon(a2, p2), top_left2)
+                // Sub-pixel barycentric check on the canonical values: the
+                // owner takes the tolerance band `w >= -eps` and the other
+                // triangle takes `w < -eps`, so a shared-edge pixel is owned
+                // by exactly one of them (see `canonical_edge_covers`).
+                if !canonical_edge_covers(wc0, edge_epsilon(t0, u0), edge0.owns)
+                    || !canonical_edge_covers(wc1, edge_epsilon(t1, u1), edge1.owns)
+                    || !canonical_edge_covers(wc2, edge_epsilon(t2, u2), edge2.owns)
                 {
                     continue;
                 }
@@ -1514,11 +1550,12 @@ fn edge_epsilon(term_a: f32, term_b: f32) -> f32 {
 
 /// Pixel coverage of one edge under the OpenGL top-left fill rule.
 ///
-/// `w` is the edge function at the pixel centre: positive inside the
-/// triangle, zero exactly on the edge. `eps` is the per-edge tolerance from
-/// [`edge_epsilon`]; the top-left rule decides which of the two triangles
-/// sharing an edge owns the tolerance band, so a shared-edge pixel is never
-/// written twice (and never dropped).
+/// The pre-canonical rule, kept for the test-only reference implementation and
+/// the mutation control: `w` is this triangle's own edge function, so the two
+/// triangles sharing an edge evaluate it from different origins and the values
+/// are not exact negations. The production path uses
+/// [`canonical_edge_covers`].
+#[cfg(test)]
 #[inline(always)]
 fn edge_covers(w: f32, eps: f32, top_left: bool) -> bool {
     if top_left {
@@ -1541,6 +1578,68 @@ fn edge_covers(w: f32, eps: f32, top_left: bool) -> bool {
 #[inline(always)]
 fn is_top_left_edge(dx: f32, dy: f32) -> bool {
     dy < 0.0 || (dy == 0.0 && dx > 0.0)
+}
+
+/// One triangle edge prepared for shared-edge-consistent coverage.
+///
+/// The edge is stored in its canonical (top-left) direction, so the two
+/// triangles sharing an edge hold the same origin and direction and evaluate
+/// bit-identical edge functions with opposite signs. `owns` records whether
+/// this triangle traverses the edge in that canonical direction, i.e. whether
+/// it owns a pixel centre exactly on the shared edge under the GL top-left
+/// rule.
+#[derive(Debug, Clone, Copy)]
+struct EdgeSetup {
+    ox: f32,
+    oy: f32,
+    dx: f32,
+    dy: f32,
+    owns: bool,
+}
+
+/// Builds the canonical evaluation of the screen-space edge `from -> to`.
+///
+/// Reversing an edge negates both deltas exactly in IEEE arithmetic, so the
+/// two triangles sharing an edge derive the same canonical direction (the
+/// top-left one) and the same origin from either traversal order.
+#[inline]
+fn canonical_edge(from: Vec3, to: Vec3) -> EdgeSetup {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    if is_top_left_edge(dx, dy) {
+        EdgeSetup {
+            ox: from.x,
+            oy: from.y,
+            dx,
+            dy,
+            owns: true,
+        }
+    } else {
+        EdgeSetup {
+            ox: to.x,
+            oy: to.y,
+            dx: -dx,
+            dy: -dy,
+            owns: false,
+        }
+    }
+}
+
+/// Coverage of one edge evaluated in its canonical (top-left) direction.
+///
+/// `w` is the canonical edge function, positive on the side the owner covers.
+/// Both triangles sharing an edge compute the same `w`, so the owner
+/// (`owns == true`) takes `w >= -eps` while the other takes `w < -eps`:
+/// exactly one of the two covers every pixel, with no crack and no
+/// double-coverage. This is the GL top-left fill rule with the tolerance band
+/// assigned to the owner.
+#[inline(always)]
+fn canonical_edge_covers(w: f32, eps: f32, owns: bool) -> bool {
+    if owns {
+        w >= -eps
+    } else {
+        w < -eps
+    }
 }
 
 /// Normalizes `v` unless it is already exactly unit length; degenerate vectors
@@ -2811,8 +2910,18 @@ mod tests {
     }
 
     // ---- Reference implementation -------------------------------------------
-    // Verbatim copy of the pre-optimization rasterization loop and shading,
-    // kept here to prove the optimized path produces identical output.
+    // Direct per-pixel evaluation of the same coverage rule as the optimized
+    // path (the pre-canonical rule is kept for the mutation control), used to
+    // prove the optimized incremental path produces identical output.
+
+    /// Which shared-edge rule the reference implementation applies.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EdgeRule {
+        /// The production rule: one canonical evaluation per edge.
+        Canonical,
+        /// The pre-canonical rule: each triangle evaluates its own edge.
+        Legacy,
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn rasterize_triangle_reference(
@@ -2825,6 +2934,7 @@ mod tests {
         light_color: Vec3,
         cam_pos: Vec3,
         stats: &mut RasterizerStats,
+        rule: EdgeRule,
     ) {
         let sv0 = rasterizer.to_screen(v0, fb.width as f32, fb.height as f32);
         let mut sv1 = rasterizer.to_screen(v1, fb.width as f32, fb.height as f32);
@@ -2956,6 +3066,11 @@ mod tests {
         let top_left0 = is_top_left_edge(dx12, dy12);
         let top_left1 = is_top_left_edge(dx20, dy20);
         let top_left2 = is_top_left_edge(dx01, dy01);
+        // Same canonical edge setups the production path builds, so both
+        // rules can be evaluated directly per pixel below.
+        let edge0 = canonical_edge(sv1.screen, sv2.screen);
+        let edge1 = canonical_edge(sv2.screen, sv0.screen);
+        let edge2 = canonical_edge(sv0.screen, sv1.screen);
 
         // Precompute Gouraud vertex colors if requested
         let (color0, color1, color2) = if rasterizer.shading_model == ShadingModel::Gouraud {
@@ -3036,13 +3151,25 @@ mod tests {
                 let w1 = t1 - u1;
                 let w2 = t2 - u2;
 
-                // Sub-pixel barycentric check: the epsilon keeps neighbouring
-                // triangles crack-free, the top-left rule decides which one
-                // owns a shared edge.
-                if !edge_covers(w0, edge_epsilon(t0, u0), top_left0)
-                    || !edge_covers(w1, edge_epsilon(t1, u1), top_left1)
-                    || !edge_covers(w2, edge_epsilon(t2, u2), top_left2)
-                {
+                // Sub-pixel barycentric check. `Canonical` evaluates each edge
+                // once in the top-left direction (identical for both triangles
+                // sharing it); `Legacy` evaluates this triangle's own edge.
+                let covered = if rule == EdgeRule::Canonical {
+                    let ct0 = edge0.dx * (py - edge0.oy);
+                    let cu0 = edge0.dy * (px - edge0.ox);
+                    let ct1 = edge1.dx * (py - edge1.oy);
+                    let cu1 = edge1.dy * (px - edge1.ox);
+                    let ct2 = edge2.dx * (py - edge2.oy);
+                    let cu2 = edge2.dy * (px - edge2.ox);
+                    canonical_edge_covers(ct0 - cu0, edge_epsilon(ct0, cu0), edge0.owns)
+                        && canonical_edge_covers(ct1 - cu1, edge_epsilon(ct1, cu1), edge1.owns)
+                        && canonical_edge_covers(ct2 - cu2, edge_epsilon(ct2, cu2), edge2.owns)
+                } else {
+                    edge_covers(w0, edge_epsilon(t0, u0), top_left0)
+                        && edge_covers(w1, edge_epsilon(t1, u1), top_left1)
+                        && edge_covers(w2, edge_epsilon(t2, u2), top_left2)
+                };
+                if !covered {
                     continue;
                 }
 
@@ -3529,6 +3656,7 @@ mod tests {
                         light_color,
                         cam_pos,
                         &mut reference_stats,
+                        EdgeRule::Canonical,
                     );
                     rasterizer.rasterize_triangle(
                         &mut fb_optimized,
@@ -3756,7 +3884,16 @@ mod tests {
         match (in0 as u8) + (in1 as u8) + (in2 as u8) {
             0 => {}
             3 => rasterize_triangle_reference(
-                rasterizer, fb, v0, v1, v2, light_dir, light_color, cam_pos, stats,
+                rasterizer,
+                fb,
+                v0,
+                v1,
+                v2,
+                light_dir,
+                light_color,
+                cam_pos,
+                stats,
+                EdgeRule::Canonical,
             ),
             1 => {
                 let (v_in, v_out1, v_out2) = if in0 {
@@ -3771,8 +3908,16 @@ mod tests {
                 let new_v1 = lerp_transformed(v_in, v_out1, t1);
                 let new_v2 = lerp_transformed(v_in, v_out2, t2);
                 rasterize_triangle_reference(
-                    rasterizer, fb, v_in, &new_v1, &new_v2, light_dir, light_color, cam_pos,
+                    rasterizer,
+                    fb,
+                    v_in,
+                    &new_v1,
+                    &new_v2,
+                    light_dir,
+                    light_color,
+                    cam_pos,
                     stats,
+                    EdgeRule::Canonical,
                 );
             }
             2 => {
@@ -3788,12 +3933,28 @@ mod tests {
                 let new_v1 = lerp_transformed(v_in1, v_out, t1);
                 let new_v2 = lerp_transformed(v_in2, v_out, t2);
                 rasterize_triangle_reference(
-                    rasterizer, fb, v_in1, v_in2, &new_v2, light_dir, light_color, cam_pos,
+                    rasterizer,
+                    fb,
+                    v_in1,
+                    v_in2,
+                    &new_v2,
+                    light_dir,
+                    light_color,
+                    cam_pos,
                     stats,
+                    EdgeRule::Canonical,
                 );
                 rasterize_triangle_reference(
-                    rasterizer, fb, v_in1, &new_v2, &new_v1, light_dir, light_color, cam_pos,
+                    rasterizer,
+                    fb,
+                    v_in1,
+                    &new_v2,
+                    &new_v1,
+                    light_dir,
+                    light_color,
+                    cam_pos,
                     stats,
+                    EdgeRule::Canonical,
                 );
             }
             _ => unreachable!(),
@@ -4436,5 +4597,310 @@ mod tests {
             Vec3::ONE,
         );
         assert_eq!(rasterizer.stats().triangles_rendered, 2);
+    }
+
+    // ---- Watertight quad rasterization --------------------------------------
+
+    /// The two triangulations of a quad whose corners are ordered
+    /// bottom-left, bottom-right, top-left, top-right: the anti-diagonal
+    /// (0-3) and the main diagonal (1-2).
+    const QUAD_TRIANGULATIONS: [[[usize; 3]; 2]; 2] =
+        [[[0, 1, 3], [0, 3, 2]], [[0, 1, 2], [2, 1, 3]]];
+
+    fn quad_vertices(corners: [Vec3; 4], view: &Mat4, proj: &Mat4) -> [TransformedVertex; 4] {
+        corners.map(|corner| {
+            let view_pos = view.transform_point(corner);
+            TransformedVertex {
+                clip_pos: *proj * Vec4::new(view_pos.x, view_pos.y, view_pos.z, 1.0),
+                world_pos: corner,
+                world_normal: Vec3::UP,
+                uv: Vec2::ZERO,
+                color: Vec4::ONE,
+            }
+        })
+    }
+
+    /// Rasterizes both triangles of the quad with `draw`, each into its own
+    /// framebuffer, and returns how many of them covered each pixel. The
+    /// framebuffers are cleared to depth 1.0 and every quad fragment is
+    /// nearer than that, so a depth other than the clear value marks
+    /// coverage.
+    fn quad_coverage(
+        width: u32,
+        height: u32,
+        vertices: &[TransformedVertex; 4],
+        triangles: [[usize; 3]; 2],
+        mut draw: impl FnMut(&mut FrameBuffer, [&TransformedVertex; 3]),
+    ) -> Vec<u8> {
+        let mut coverage = vec![0u8; (width * height) as usize];
+        for tri in triangles {
+            let mut fb = FrameBuffer::new(width, height);
+            fb.clear(0, 1.0);
+            draw(&mut fb, [&vertices[tri[0]], &vertices[tri[1]], &vertices[tri[2]]]);
+            for (count, &depth) in coverage.iter_mut().zip(&fb.depth_buffer) {
+                if depth != 1.0 {
+                    *count += 1;
+                }
+            }
+        }
+        coverage
+    }
+
+    /// Pixels whose centre lies at least `margin` pixels inside the projected
+    /// quad; `screen` is indexed by corner and the perimeter order is
+    /// `0, 1, 3, 2`.
+    fn quad_interior(width: u32, height: u32, screen: [(f32, f32); 4], margin: f32) -> Vec<bool> {
+        const PERIMETER: [usize; 4] = [0, 1, 3, 2];
+        let mut area = 0.0f64;
+        for k in 0..4 {
+            let (x0, y0) = screen[PERIMETER[k]];
+            let (x1, y1) = screen[PERIMETER[(k + 1) % 4]];
+            area += x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64;
+        }
+        let sign = if area >= 0.0 { 1.0f32 } else { -1.0 };
+        let mut interior = vec![false; (width * height) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let mut inside = true;
+                for k in 0..4 {
+                    let (x0, y0) = screen[PERIMETER[k]];
+                    let (x1, y1) = screen[PERIMETER[(k + 1) % 4]];
+                    let (ex, ey) = (x1 - x0, y1 - y0);
+                    let len = (ex * ex + ey * ey).sqrt();
+                    if len == 0.0 {
+                        inside = false;
+                        break;
+                    }
+                    let distance = sign * (ex * (py - y0) - ey * (px - x0)) / len;
+                    if distance < margin {
+                        inside = false;
+                        break;
+                    }
+                }
+                interior[(y * width + x) as usize] = inside;
+            }
+        }
+        interior
+    }
+
+    fn screen_positions(
+        rasterizer: &Rasterizer,
+        vertices: &[TransformedVertex; 4],
+        width: u32,
+        height: u32,
+    ) -> [(f32, f32); 4] {
+        vertices.map(|v| {
+            let sv = rasterizer.to_screen(&v, width as f32, height as f32);
+            (sv.screen.x, sv.screen.y)
+        })
+    }
+
+    /// Runs the quad sweep and returns `(bad, interior)` counts, summed over
+    /// every configuration: `bad` pixels covered twice or (when inside) not
+    /// at all, and `interior` pixels checked. `rule` selects the rule the
+    /// test-only reference implementation applies; `None` uses the
+    /// production rasterizer.
+    fn sweep_quads(rule: Option<EdgeRule>) -> (usize, usize) {
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.parallel = false;
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+        let light = LightSetup::new(Vec3::UP, Vec3::ONE, 0.2);
+
+        let mut bad = 0usize;
+        let mut interior_total = 0usize;
+        for &(width, height) in &[(64u32, 64u32), (100, 100), (97, 61), (37, 53)] {
+            let proj = Mat4::perspective(
+                60.0f32.to_radians(),
+                width as f32 / height as f32,
+                0.1,
+                100.0,
+            );
+            for &half in &[0.3f32, 0.75, 1.0, 2.5] {
+                for &depth in &[1.7f32, 2.0, 3.0, 4.3, 7.9] {
+                    for &(cx, cy) in &[(0.0f32, 0.0f32), (0.37, -0.21), (-0.8, 0.55)] {
+                        for &angle in &[0.0f32, 0.5, 1.1] {
+                            let (sin, cos) = angle.sin_cos();
+                            let corner = |x: f32, y: f32| {
+                                Vec3::new(cx + x * cos - y * sin, cy + x * sin + y * cos, -depth)
+                            };
+                            let corners = [
+                                corner(-half, -half),
+                                corner(half, -half),
+                                corner(-half, half),
+                                corner(half, half),
+                            ];
+                            let vertices = quad_vertices(corners, &Mat4::identity(), &proj);
+                            let screen = screen_positions(&rasterizer, &vertices, width, height);
+                            let interior = quad_interior(width, height, screen, 1.0);
+                            for triangles in QUAD_TRIANGULATIONS {
+                                let mut draw = |fb: &mut FrameBuffer, tri: [&TransformedVertex; 3]| {
+                                    let mut stats = RasterizerStats::default();
+                                    match rule {
+                                        None => {
+                                            rasterizer.rasterize_triangle(
+                                                fb,
+                                                tri[0],
+                                                tri[1],
+                                                tri[2],
+                                                &light,
+                                                Vec3::ZERO,
+                                                None,
+                                                None,
+                                                &mut stats,
+                                                TileBounds::full(width, height),
+                                            );
+                                        }
+                                        Some(rule) => rasterize_triangle_reference(
+                                            &rasterizer,
+                                            fb,
+                                            tri[0],
+                                            tri[1],
+                                            tri[2],
+                                            Vec3::UP,
+                                            Vec3::ONE,
+                                            Vec3::ZERO,
+                                            &mut stats,
+                                            rule,
+                                        ),
+                                    }
+                                };
+                                let coverage =
+                                    quad_coverage(width, height, &vertices, triangles, &mut draw);
+                                for (&count, &inside) in coverage.iter().zip(&interior) {
+                                    if count > 1 {
+                                        bad += 1;
+                                    }
+                                    if inside {
+                                        interior_total += 1;
+                                        if count != 1 {
+                                            bad += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (bad, interior_total)
+    }
+
+    /// The reported case (found while pinning particle instancing): at 64x64
+    /// with fov 60, a centred quad of size 2 at z = 2 (camera at (0, 0, -1), so
+    /// 3 units in front) split like `ParticleInstance::QUAD_INDICES`
+    /// (`[0, 1, 3]`, `[0, 3, 2]`): pixel (14, 49) on the shared diagonal was
+    /// covered by neither triangle.
+    #[test]
+    fn quad_diagonal_pixel_is_covered_by_exactly_one_triangle() {
+        const SIZE: u32 = 64;
+        const PIXEL: (u32, u32) = (14, 49);
+
+        let proj = Mat4::perspective(60.0f32.to_radians(), 1.0, 0.1, 100.0);
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO, Vec3::UP);
+        let corners = [
+            Vec3::new(-1.0, -1.0, 2.0),
+            Vec3::new(1.0, -1.0, 2.0),
+            Vec3::new(-1.0, 1.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+        ];
+        let vertices = quad_vertices(corners, &view, &proj);
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.parallel = false;
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+        let light = LightSetup::new(Vec3::UP, Vec3::ONE, 0.2);
+
+        // Fingerprint of the reported case: the canonical shared edge at the
+        // pixel centre evaluates to w = -6.866455e-5 with epsilon
+        // 4.4365144e-5 (reported as -6.87e-5 and 4.44e-5), so the tolerance
+        // band rejected it from both sides.
+        let screen = screen_positions(&rasterizer, &vertices, SIZE, SIZE);
+        let edge = canonical_edge(
+            Vec3::new(screen[0].0, screen[0].1, 0.0),
+            Vec3::new(screen[3].0, screen[3].1, 0.0),
+        );
+        let (px, py) = (PIXEL.0 as f32 + 0.5, PIXEL.1 as f32 + 0.5);
+        let t = edge.dx * (py - edge.oy);
+        let u = edge.dy * (px - edge.ox);
+        let (w, eps) = (t - u, edge_epsilon(t, u));
+        assert!(
+            (w - -6.87e-5).abs() <= 1e-7 && (eps - 4.44e-5).abs() <= 1e-7,
+            "case fingerprint changed: w = {w:e}, eps = {eps:e}"
+        );
+
+        let coverage = quad_coverage(SIZE, SIZE, &vertices, QUAD_TRIANGULATIONS[0], |fb, tri| {
+            let mut stats = RasterizerStats::default();
+            rasterizer.rasterize_triangle(
+                fb,
+                tri[0],
+                tri[1],
+                tri[2],
+                &light,
+                Vec3::ZERO,
+                None,
+                None,
+                &mut stats,
+                TileBounds::full(SIZE, SIZE),
+            );
+        });
+        assert_eq!(
+            coverage[(PIXEL.1 * SIZE + PIXEL.0) as usize], 1,
+            "pixel {PIXEL:?} must be covered by exactly one triangle"
+        );
+
+        // Mutation control: the pre-canonical rule drops the pixel.
+        let legacy = quad_coverage(SIZE, SIZE, &vertices, QUAD_TRIANGULATIONS[0], |fb, tri| {
+            let mut stats = RasterizerStats::default();
+            rasterize_triangle_reference(
+                &rasterizer,
+                fb,
+                tri[0],
+                tri[1],
+                tri[2],
+                Vec3::UP,
+                Vec3::ONE,
+                Vec3::ZERO,
+                &mut stats,
+                EdgeRule::Legacy,
+            );
+        });
+        assert_eq!(
+            legacy[(PIXEL.1 * SIZE + PIXEL.0) as usize], 0,
+            "the legacy rule was expected to drop pixel {PIXEL:?}"
+        );
+    }
+
+    /// Sweeps quads over sizes, depths, centres, viewports, rotations and both
+    /// triangulations: every pixel with its centre clearly inside the quad is
+    /// covered exactly once and no pixel is ever covered twice.
+    #[test]
+    fn quad_sweep_has_no_cracks_or_double_coverage() {
+        let (bad, interior) = sweep_quads(None);
+        assert_eq!(bad, 0, "{bad} pixels were cracked or double-covered");
+        assert!(
+            interior > 100_000,
+            "the sweep checked only {interior} interior pixels"
+        );
+    }
+
+    /// Mutation control for the sweep: the pre-canonical rule over the same
+    /// configurations must be caught with cracks or double coverage, while
+    /// the canonical rule through the same reference path stays clean. That
+    /// proves the sweep discriminates the rule and not the drawing path.
+    #[test]
+    fn quad_sweep_detects_the_legacy_shared_edge_rule() {
+        let (legacy_bad, _) = sweep_quads(Some(EdgeRule::Legacy));
+        assert!(
+            legacy_bad > 0,
+            "the sweep did not detect the legacy shared-edge rule"
+        );
+        let (canonical_bad, _) = sweep_quads(Some(EdgeRule::Canonical));
+        assert_eq!(
+            canonical_bad, 0,
+            "the reference canonical rule must pass the sweep"
+        );
     }
 }
