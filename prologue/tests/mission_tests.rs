@@ -9,11 +9,14 @@ use ferge_prologue::camera::CameraRig;
 use ferge_prologue::input::PlayerInput;
 use ferge_prologue::level::{ColliderTag, Level, VAULT_DOOR_Z};
 use ferge_prologue::mission::{
-    Checkpoint, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
+    BeatEnd, Checkpoint, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
 };
 use ferge_prologue::smoke::{SmokeReport, SmokeRun};
 use ferge_prologue::weapons::{Inventory, WeaponKind, WeaponSlot};
 use ferge_prologue::FIXED_DT;
+use ow_gameplay::script::{
+    Instruction, NativeRegistry, ScriptError, ScriptManager, ScriptProgramBuilder, ScriptVm,
+};
 use ow_math::Vec3;
 
 fn assets_root() -> std::path::PathBuf {
@@ -786,6 +789,44 @@ fn a_player_shot_hits_the_nearest_cop_once() {
     assert_eq!(blood, 1, "damage FX must fire exactly once");
 }
 
+#[test]
+fn a_double_death_and_restart_cycle_keeps_the_checkpoint_state() {
+    // Restart is an Option replacement, not a rewind: a second death/restart
+    // cycle must restore exactly the same checkpoint, not a half-torn-down
+    // one (the beat, inventory and wanted are all rebuilt per restart).
+    let mut h = Harness::new(4_000);
+    assert!(
+        h.run_until(4_000, |m| m.stage == Stage::StreetShootout),
+        "never reached the shootout: {:?} after {} frames",
+        h.mission.stage,
+        h.frames
+    );
+    let checkpoint = h.mission.checkpoint.clone().expect("street checkpoint");
+    let shots = h.mission.inventory_shots();
+
+    for cycle in 1..=2 {
+        h.mission.player.alive = false;
+        h.mission.player.health = 0.0;
+        h.step();
+        assert_eq!(h.mission.stage, Stage::Failed, "cycle {cycle}");
+        assert_eq!(h.mission.wanted, 0, "cycle {cycle}: fail must drop the stars");
+
+        let _ = h.mission.restart_from_checkpoint(&mut h.level);
+
+        assert_eq!(h.mission.stage, Stage::StreetShootout, "cycle {cycle}");
+        assert!(h.mission.player.alive, "cycle {cycle}: player still dead");
+        assert!(h.mission.player.health > 0.0, "cycle {cycle}: no health");
+        assert_eq!(h.mission.wanted, checkpoint.wanted, "cycle {cycle}: wanted");
+        assert_eq!(h.mission.vault_open, checkpoint.vault_open, "cycle {cycle}: vault");
+        assert!(!h.mission.cops.is_empty(), "cycle {cycle}: no police line");
+        assert_eq!(
+            h.mission.inventory_shots(),
+            shots,
+            "cycle {cycle}: the shootout statistics were lost"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Script-beat driving (qa-prologue-v2 F5)
 // ---------------------------------------------------------------------------
@@ -830,6 +871,63 @@ fn the_driver_ticks_the_police_beat_after_update() {
     );
     assert_eq!(ticking.mission.wanted, 4);
     assert_eq!(silent.mission.wanted, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Beat VM faults (qa-prologue-v2 F6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_faulted_beat_fiber_is_named_in_the_beat_end_not_just_truncated() {
+    // Drive a real beat: a VM that divides by zero on its first tick. The
+    // manager reports the fiber before dropping it, exactly as it does for the
+    // mission's police beat.
+    let mut faulting = ScriptProgramBuilder::new();
+    faulting
+        .emit(Instruction::PushInt(1))
+        .emit(Instruction::PushInt(0))
+        .emit(Instruction::Div)
+        .emit(Instruction::Return);
+    let mut manager = ScriptManager::new();
+    manager.spawn_vm(
+        "ProloguePoliceArrival",
+        ScriptVm::new(faulting.build(), NativeRegistry::new()),
+    );
+
+    let finished = manager.update(FIXED_DT);
+    assert_eq!(manager.active_fiber_count(), 0, "the fault ends the fiber");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].name, "ProloguePoliceArrival");
+    assert_eq!(finished[0].last_error, Some(ScriptError::DivisionByZero));
+
+    let end = BeatEnd::classify(0, &finished);
+    assert_eq!(
+        end,
+        BeatEnd::Faulted {
+            fiber: "ProloguePoliceArrival".to_string(),
+            error: ScriptError::DivisionByZero,
+        },
+        "a faulted fiber must be named, not reported as a bare truncation"
+    );
+    assert_ne!(end, BeatEnd::Truncated);
+
+    // Control: the same beat without a fault, after both escalation phases,
+    // is Completed - the fault branch must not swallow the clean path.
+    let mut clean = ScriptProgramBuilder::new();
+    clean.emit(Instruction::PushInt(4)).emit(Instruction::Return);
+    let mut manager = ScriptManager::new();
+    manager.spawn_vm(
+        "ProloguePoliceArrival",
+        ScriptVm::new(clean.build(), NativeRegistry::new()),
+    );
+    let finished = manager.update(FIXED_DT);
+    assert_eq!(manager.active_fiber_count(), 0);
+    assert_eq!(finished[0].last_error, None);
+    assert_eq!(BeatEnd::classify(4, &finished), BeatEnd::Completed);
+
+    // A beat that ended early with no reported fault is still Truncated:
+    // absence of a fault is not invented into one.
+    assert_eq!(BeatEnd::classify(0, &[]), BeatEnd::Truncated);
 }
 
 // ---------------------------------------------------------------------------

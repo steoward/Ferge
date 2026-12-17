@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use ow_gameplay::handling::HandlingConfig;
 use ow_gameplay::script::{
-    Instruction, NativeContext, NativeRegistry, ScriptManager, ScriptProgram, ScriptProgramBuilder,
-    ScriptVm,
+    FinishedFiber, Instruction, NativeContext, NativeRegistry, ScriptError, ScriptManager,
+    ScriptProgram, ScriptProgramBuilder, ScriptVm,
 };
 use ow_math::Vec3;
 
@@ -361,10 +361,12 @@ pub struct Mission {
     /// equipped weapon, so the totals survive but per-weapon attribution does
     /// not.
     checkpoint_shots: (u32, u32),
-    /// Reload progress (0..1) captured with the current checkpoint, so a
-    /// checkpoint saved mid-reload does not restore an empty magazine with no
-    /// reload running. Validated by [`Self::checkpoint_shots_source`].
-    checkpoint_reload: f32,
+    /// Reload progress (0..1) per inventory slot captured with the current
+    /// checkpoint, so a checkpoint saved mid-reload does not restore an empty
+    /// magazine with no reload running - neither for the equipped weapon nor
+    /// for a holstered one, which keeps reloading in the background. Validated
+    /// by [`Self::checkpoint_shots_source`].
+    checkpoint_reloads: [f32; WeaponSlot::COUNT],
     /// The checkpoint [`Self::checkpoint_shots`] were captured with. A
     /// checkpoint replaced from outside (a save load) no longer matches, so
     /// the loaded mission starts from zero instead of inheriting the previous
@@ -381,6 +383,12 @@ pub struct Mission {
 
     /// Wanted level escalated by scripted beats (0..=5).
     pub wanted: u32,
+    /// How the last OWSC beat ended, if one ended since the mission started.
+    ///
+    /// The manager drops a finished fiber together with a faulted VM's error,
+    /// so this keeps the beat's end (including the faulting fiber's name and
+    /// error) readable by the app after the beat itself is gone.
+    pub last_beat_end: Option<BeatEnd>,
     /// OWSC beat currently driving mission state, if any.
     script_beat: Option<ScriptBeat>,
     /// Landed-shot feedback waiting for the HUD, in shot order. Drained every
@@ -488,13 +496,14 @@ impl Mission {
             camera_reset: false,
             trigger_needs_sync: false,
             checkpoint_shots: (0, 0),
-            checkpoint_reload: 0.0,
+            checkpoint_reloads: [0.0; WeaponSlot::COUNT],
             checkpoint_shots_source: None,
             time_scale: 1.0,
             fade: 1.0,
             crash_done: false,
             stage_log: Vec::new(),
             wanted: 0,
+            last_beat_end: None,
             script_beat: None,
             hit_feedback: Vec::new(),
             getaway_path: level.getaway_path.clone(),
@@ -714,11 +723,14 @@ impl Mission {
             wanted: self.wanted,
         };
         self.checkpoint_shots = self.inventory_shots();
-        self.checkpoint_reload = if self.weapon().is_reloading() {
-            self.weapon().reload_progress()
-        } else {
-            0.0
-        };
+        self.checkpoint_reloads = [0.0; WeaponSlot::COUNT];
+        for slot in WeaponSlot::ALL {
+            if let Some(weapon) = self.inventory.slot(slot) {
+                if weapon.is_reloading() {
+                    self.checkpoint_reloads[slot.index()] = weapon.reload_progress();
+                }
+            }
+        }
         self.checkpoint_shots_source = Some(checkpoint.clone());
         self.checkpoint = Some(checkpoint);
     }
@@ -771,21 +783,27 @@ impl Mission {
         // previous mission's accuracy instead.
         if self.checkpoint_shots_source.as_ref() != Some(&cp) {
             self.checkpoint_shots = (0, 0);
-            self.checkpoint_reload = 0.0;
+            self.checkpoint_reloads = [0.0; WeaponSlot::COUNT];
         }
         let (shots_fired, shots_hit) = self.checkpoint_shots;
         let weapon = self.weapon_mut();
         weapon.shots_fired = shots_fired;
         weapon.shots_hit = shots_hit;
         // A reload that was running when the checkpoint was saved resumes where
-        // it left off: the progress is private to the weapon, so replay it
-        // through the public reload API instead of restoring the timer.
-        let reload = self.checkpoint_reload;
-        if reload > 0.0 {
-            self.weapon_mut().begin_reload();
-            if self.weapon().is_reloading() {
-                let elapsed = self.weapon().spec().reload_time * reload;
-                self.weapon_mut().tick(elapsed);
+        // it left off, in every slot: the progress is private to the weapon, so
+        // replay it through the public reload API instead of restoring a timer.
+        for slot in WeaponSlot::ALL {
+            let progress = self.checkpoint_reloads[slot.index()];
+            if progress <= 0.0 {
+                continue;
+            }
+            let Some(weapon) = self.inventory.slot_mut(slot) else {
+                continue;
+            };
+            weapon.begin_reload();
+            if weapon.is_reloading() {
+                let elapsed = weapon.spec().reload_time * progress;
+                weapon.tick(elapsed);
             }
         }
         // The camera still carries the recoil applied before the restart and
@@ -833,7 +851,12 @@ impl Mission {
             open_vault(level);
         }
         self.vault_open = cp.vault_open;
-        self.c4_planted = cp.vault_open;
+        // The checkpoint does not carry the C4: a BlowVault checkpoint is only
+        // reachable with the charge already planted, and every later stage has
+        // detonated it, so the stage decides. `vault_open` alone lost the
+        // charge (and its position) when the detonation was retried.
+        self.c4_planted = cp.vault_open || cp.stage == Stage::BlowVault;
+        self.c4_pos = if self.c4_planted { C4_POS } else { Vec3::ZERO };
 
         // A street checkpoint must rebuild the police line, otherwise retrying
         // after death leaves the shootout with nothing to fight.
@@ -1013,7 +1036,14 @@ impl Mission {
         if beat.manager.context.total_time >= beat.arm_after {
             beat.manager.context.set_global(BEAT_ARMED_GLOBAL, 1);
         }
-        beat.manager.update(dt);
+        // The manager drops finished fibers at the end of this call, taking a
+        // faulted VM's error with them: keep the first fault so the beat end
+        // below can still name the fiber and its error.
+        for fiber in beat.manager.update(dt) {
+            if fiber.last_error.is_some() && beat.fault.is_none() {
+                beat.fault = Some(fiber);
+            }
+        }
 
         let (wanted, subtitle) = {
             let mut state = beat.bridge.lock().expect("script beat bridge poisoned");
@@ -1039,19 +1069,30 @@ impl Mission {
         if beat.manager.active_fiber_count() > 0 {
             self.script_beat = Some(beat);
         } else {
-            // The manager drops finished fibers (and any VM error with them),
-            // so the end of the beat is the only observable trace of a fault.
-            match beat_end(self.wanted) {
+            // The manager has already dropped the finished fibers (and their
+            // VM errors), so classify from the fault kept on the beat.
+            let fault: &[FinishedFiber] = match &beat.fault {
+                Some(fault) => std::slice::from_ref(fault),
+                None => &[],
+            };
+            let end = BeatEnd::classify(self.wanted, fault);
+            match &end {
                 BeatEnd::Completed => {
                     println!("[MISSION] script beat ended (wanted {})", self.wanted);
                 }
                 BeatEnd::Truncated => eprintln!(
                     "[MISSION] script beat ended before its final escalation \
-                     (wanted {}, expected {}): the VM was truncated or faulted \
-                     (ScriptManager does not expose a dropped fiber's last error)",
+                     (wanted {}, expected {}): the VM was truncated or returned \
+                     early without reporting a fault",
+                    self.wanted, POLICE_BEAT_FINAL_WANTED
+                ),
+                BeatEnd::Faulted { fiber, error } => eprintln!(
+                    "[MISSION] script beat ended on a VM fault in fiber '{fiber}': \
+                     {error} (wanted {}, expected {})",
                     self.wanted, POLICE_BEAT_FINAL_WANTED
                 ),
             }
+            self.last_beat_end = Some(end);
         }
     }
 
@@ -1067,11 +1108,15 @@ impl Mission {
         // The beat overwrites the subtitle as soon as it arms, so hold it back
         // for exactly the time the stage's opening line still needs.
         let arm_after = self.subtitle_time.max(0.0);
+        // A new beat owns the end report: a stale fault from the previous run
+        // must not be attributed to it.
+        self.last_beat_end = None;
         self.script_beat = Some(ScriptBeat {
             manager,
             bridge,
             arm_after,
             wanted_ramp: 1.0,
+            fault: None,
         });
     }
 
@@ -1174,7 +1219,7 @@ impl Mission {
 
         if near && input.interact {
             self.c4_planted = true;
-            self.c4_pos = Vec3::new(0.0, 1.0, VAULT_DOOR_Z - 0.55);
+            self.c4_pos = C4_POS;
             events.push(MissionEvent::Sound(Sound::Impact));
             self.set_stage(Stage::BlowVault);
         }
@@ -2178,21 +2223,44 @@ const POLICE_BEAT_FINAL_WANTED: u32 = 4;
 /// next level lands.
 const WANTED_RAMP_SECONDS: f32 = 0.5;
 
-/// How a beat ended, judged from the last wanted level it queued.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BeatEnd {
-    /// Every escalation phase ran.
+/// How a scripted beat ended.
+///
+/// A finished fiber is dropped by the manager at the end of the tick that
+/// finished it, together with a faulted VM's last error, so the end is
+/// classified from the [`FinishedFiber`] report [`ScriptManager::update`]
+/// returns plus the last wanted level the beat queued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeatEnd {
+    /// Every escalation phase ran and no fiber reported a fault.
     Completed,
-    /// The fiber ended before the last phase. A VM fault maps to `Done`, so
-    /// an early end is the only trace of one the manager leaves behind.
+    /// The fiber ended before the last phase without a VM error: the program
+    /// returned early or was truncated.
     Truncated,
+    /// A fiber ended on a VM fault. Keeps the fiber's name and its error,
+    /// which the manager has already dropped by the time the beat ends.
+    Faulted { fiber: String, error: ScriptError },
 }
 
-fn beat_end(wanted: u32) -> BeatEnd {
-    if wanted < POLICE_BEAT_FINAL_WANTED {
-        BeatEnd::Truncated
-    } else {
-        BeatEnd::Completed
+impl BeatEnd {
+    /// Classifies the end of a beat from its last wanted level and the fibers
+    /// that finished during its final update.
+    ///
+    /// A reported fault wins over the wanted level: it explains the end even
+    /// when the beat had already queued its last escalation.
+    pub fn classify(wanted: u32, finished: &[FinishedFiber]) -> Self {
+        for fiber in finished {
+            if let Some(error) = &fiber.last_error {
+                return Self::Faulted {
+                    fiber: fiber.name.clone(),
+                    error: error.clone(),
+                };
+            }
+        }
+        if wanted < POLICE_BEAT_FINAL_WANTED {
+            Self::Truncated
+        } else {
+            Self::Completed
+        }
     }
 }
 
@@ -2217,6 +2285,10 @@ struct ScriptBeat {
     /// [`Mission::wanted_display`] so the HUD shows a fractional star while
     /// the beat moves toward the next level.
     wanted_ramp: f32,
+    /// First fiber that finished with a VM fault. The manager drops the fiber
+    /// and its error, so keeping this here is the only way the beat end can
+    /// still name them.
+    fault: Option<FinishedFiber>,
 }
 
 /// Assembles the police-arrival beat: a loop over two escalation phases.
@@ -2300,6 +2372,9 @@ fn beat_native_registry(bridge: Arc<Mutex<BeatBridge>>) -> NativeRegistry {
 // ---------------------------------------------------------------------------
 // Level mutation
 // ---------------------------------------------------------------------------
+
+/// Where the C4 charge sits on the vault door once it is planted.
+const C4_POS: Vec3 = Vec3::new(0.0, 1.0, VAULT_DOOR_Z - 0.55);
 
 /// Detonates the vault: the door collider becomes walkable and its geometry is
 /// dropped from the static batches.
@@ -2638,9 +2713,67 @@ mod tests {
 
     #[test]
     fn a_beat_that_stops_before_its_last_phase_is_classified_as_truncated() {
-        assert_eq!(beat_end(POLICE_BEAT_FINAL_WANTED), BeatEnd::Completed);
-        assert_eq!(beat_end(POLICE_BEAT_FINAL_WANTED - 1), BeatEnd::Truncated);
-        assert_eq!(beat_end(0), BeatEnd::Truncated);
+        assert_eq!(
+            BeatEnd::classify(POLICE_BEAT_FINAL_WANTED, &[]),
+            BeatEnd::Completed
+        );
+        assert_eq!(
+            BeatEnd::classify(POLICE_BEAT_FINAL_WANTED - 1, &[]),
+            BeatEnd::Truncated
+        );
+        assert_eq!(BeatEnd::classify(0, &[]), BeatEnd::Truncated);
+    }
+
+    /// A beat manager whose single fiber divides by zero on its first tick.
+    fn faulting_beat_manager() -> ScriptManager {
+        let mut builder = ScriptProgramBuilder::new();
+        builder
+            .emit(Instruction::PushInt(1))
+            .emit(Instruction::PushInt(0))
+            .emit(Instruction::Div)
+            .emit(Instruction::Return);
+        let mut manager = ScriptManager::new();
+        manager.spawn_vm(
+            "FaultingBeat",
+            ScriptVm::new(builder.build(), NativeRegistry::new()),
+        );
+        manager
+    }
+
+    #[test]
+    fn a_faulted_beat_names_its_fiber_and_error_instead_of_only_truncating() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut events = Vec::new();
+
+        mission.script_beat = Some(ScriptBeat {
+            manager: faulting_beat_manager(),
+            bridge: Arc::new(Mutex::new(BeatBridge::default())),
+            arm_after: 0.0,
+            wanted_ramp: 1.0,
+            fault: None,
+        });
+        mission.tick_script(DT, &mut events);
+
+        assert!(mission.script_beat.is_none(), "the faulted beat must be dropped");
+        assert_eq!(
+            mission.last_beat_end,
+            Some(BeatEnd::Faulted {
+                fiber: "FaultingBeat".to_string(),
+                error: ScriptError::DivisionByZero,
+            }),
+            "a faulted fiber must be named, not just classified as truncated"
+        );
+        assert_eq!(mission.wanted, 0);
+
+        // Control: the real police beat ends cleanly and is still Completed.
+        mission.enter_stage(Stage::PoliceArrival);
+        assert_eq!(mission.last_beat_end, None, "a new beat clears the old report");
+        for _ in 0..300 {
+            mission.tick_script(DT, &mut events);
+        }
+        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.last_beat_end, Some(BeatEnd::Completed));
     }
 
     // -- Weapon integration ------------------------------------------------
@@ -2850,7 +2983,251 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_lethal_player_shot_counts_the_kill_once() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(3.0)];
+        mission.cops[0].actor.health = 0.5;
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+
+        assert_eq!(mission.cops_killed, 1, "a kill increments the count exactly once");
+        assert_eq!(
+            mission.weapon_mut().shots_hit,
+            1,
+            "a killing shot still counts as a hit"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::Sound(Sound::Impact)))
+                .count(),
+            1,
+            "the kill report fires exactly once"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::Blood(..)))
+                .count(),
+            1
+        );
+
+        // The dead cop is skipped: a second shot cannot count the same kill
+        // again (the stale target snapshot must be neutralized by the alive
+        // flag, not by luck).
+        mission.inventory.current_mut().tick(1.0);
+        mission.try_player_shot(false, false, &level, &camera, &mut events);
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert_eq!(mission.cops_killed, 1, "one cop was counted twice");
+        assert_eq!(mission.weapon_mut().shots_hit, 1, "a dead cop cannot be hit again");
+    }
+
+    #[test]
+    fn a_lethal_companion_shot_counts_the_kill_once() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(3.0)];
+        mission.cops[0].actor.health = 0.5;
+        let mut events = Vec::new();
+        let dir = Vec3::new(0.0, 0.0, 1.0);
+
+        mission.resolve_companion_shot(Vec3::ZERO, dir, 50.0, &mut events);
+        assert_eq!(mission.cops_killed, 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::Sound(Sound::Impact)))
+                .count(),
+            1
+        );
+
+        mission.resolve_companion_shot(Vec3::ZERO, dir, 50.0, &mut events);
+        assert_eq!(mission.cops_killed, 1, "the dead cop cannot be killed twice");
+    }
+
+    #[test]
+    fn a_headshot_shakes_once_and_a_body_shot_does_not() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let mut events = Vec::new();
+        let point = Vec3::new(0.0, 1.7, 3.0);
+        let normal = Vec3::new(0.0, 0.0, -1.0);
+
+        mission.push_weapon_event(
+            WeaponEvent::ActorHit {
+                actor: 0,
+                point,
+                normal,
+                headshot: true,
+            },
+            Vec3::ZERO,
+            Vec3::FORWARD,
+            &mut events,
+        );
+        let shakes: Vec<f32> = events
+            .iter()
+            .filter_map(|e| match e {
+                MissionEvent::Shake(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shakes, vec![0.08], "a headshot shakes exactly once");
+
+        events.clear();
+        mission.push_weapon_event(
+            WeaponEvent::ActorHit {
+                actor: 0,
+                point,
+                normal,
+                headshot: false,
+            },
+            Vec3::ZERO,
+            Vec3::FORWARD,
+            &mut events,
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, MissionEvent::Shake(_))),
+            "a body shot must not shake"
+        );
+    }
+
+    #[test]
+    fn a_dry_fire_emits_no_shot_fx_and_reports_once_per_hold() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.weapon_mut().in_magazine = 0;
+        mission.weapon_mut().reserve = 0;
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert_eq!(mission.weapon_mut().shots_fired, 0);
+        assert!(events.is_empty(), "a dry fire has no shot FX: {events:?}");
+        assert!(
+            mission.weapon_mut().events().is_empty(),
+            "the dry event must be drained"
+        );
+
+        // Holding the trigger does not repeat the dry report...
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert!(events.is_empty());
+        // ...and a fresh press after release is a new hold, still with no FX
+        // beyond the (unmapped) dry click.
+        mission.try_player_shot(false, false, &level, &camera, &mut events);
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert!(events.is_empty());
+        assert_eq!(mission.weapon_mut().shots_fired, 0);
+    }
+
+    #[test]
+    fn an_empty_magazine_reloads_through_the_mission_then_fires() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(3.0)];
+        mission.weapon_mut().in_magazine = 0;
+        mission.weapon_mut().reserve = 60;
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert!(
+            mission.weapon_mut().is_reloading(),
+            "an empty magazine with reserve must auto-reload"
+        );
+        assert_eq!(mission.weapon_mut().shots_fired, 0, "an empty gun cannot fire");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::MuzzleFlash(..))));
+
+        let reload = mission.weapon().spec().reload_time;
+        mission.weapon_mut().tick(reload + 0.01);
+        assert!(!mission.weapon_mut().is_reloading());
+        let capacity = mission.weapon().spec().magazine;
+        assert_eq!(mission.weapon_mut().in_magazine, capacity);
+
+        // The trigger was kept held across the reload: it now fires the round.
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+        assert_eq!(mission.weapon_mut().shots_fired, 1);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::MuzzleFlash(..))));
+    }
+
+    #[test]
+    fn one_shot_emits_exactly_one_muzzle_one_report_and_one_blood() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.cops = vec![test_cop(3.0)];
+        let camera = test_camera();
+        let mut events = Vec::new();
+
+        mission.try_player_shot(false, true, &level, &camera, &mut events);
+
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::MuzzleFlash(..)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::Sound(Sound::Rifle)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, MissionEvent::Blood(..)))
+                .count(),
+            1
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, MissionEvent::Impact(..))));
+        assert_eq!(events.len(), 3, "no duplicate FX per shot: {events:?}");
+    }
+
     // -- Review regressions (qa-mission-weapons / qa-prologue-v2) ------------
+
+    #[test]
+    fn a_restart_at_the_vault_keeps_the_planted_charge() {
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        // The charge is planted before the detonation stage starts, so the
+        // BlowVault checkpoint is only ever saved with it in place.
+        mission.enter_stage(Stage::PlantC4);
+        mission.c4_planted = true;
+        mission.c4_pos = Vec3::new(0.0, 1.0, VAULT_DOOR_Z - 0.55);
+        mission.enter_stage(Stage::BlowVault);
+        assert!(
+            !mission.checkpoint.as_ref().expect("checkpoint").vault_open,
+            "the detonation checkpoint predates the open vault"
+        );
+
+        let mut events = Vec::new();
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        assert_eq!(mission.stage, Stage::Failed);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(mission.stage, Stage::BlowVault);
+        assert!(
+            mission.c4_planted,
+            "the planted charge vanished when the detonation retried"
+        );
+        assert!(
+            (mission.c4_pos - Vec3::new(0.0, 1.0, VAULT_DOOR_Z - 0.55)).length() < 1e-6,
+            "the charge position was lost: {:?}",
+            mission.c4_pos
+        );
+    }
 
     #[test]
     fn checkpoint_restart_gives_back_applied_recoil_and_resets_aim() {
@@ -2978,6 +3355,55 @@ mod tests {
         assert!(!mission.weapon_mut().is_reloading());
         let capacity = mission.weapon().spec().magazine;
         assert_eq!(mission.weapon_mut().in_magazine, capacity);
+    }
+
+    #[test]
+    fn checkpoint_restart_resumes_holstered_reloads_too() {
+        // Reloads keep running on holstered weapons (`the_mission_ticks_every_inventory_weapon`),
+        // so a checkpoint taken mid-reload must restore every slot's progress,
+        // not only the equipped weapon's.
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.stage = Stage::Getaway;
+        let reload = {
+            let pistol = mission.inventory.slot_mut(WeaponSlot::Pistol).expect("pistol");
+            pistol.in_magazine = 1;
+            pistol.begin_reload();
+            assert!(pistol.is_reloading());
+            let reload = pistol.spec().reload_time;
+            pistol.tick(reload * 0.5);
+            reload
+        };
+        let progress = mission
+            .inventory
+            .slot(WeaponSlot::Pistol)
+            .expect("pistol")
+            .reload_progress();
+        assert!(progress > 0.4 && progress < 0.6, "progress {progress}");
+        mission.save_checkpoint(Stage::Getaway);
+
+        let mut events = Vec::new();
+        mission.player.alive = false;
+        mission.check_death(&mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        let pistol = mission.inventory.slot(WeaponSlot::Pistol).expect("pistol");
+        assert!(
+            pistol.is_reloading(),
+            "the holstered reload did not resume after the restart"
+        );
+        assert!(
+            (pistol.reload_progress() - progress).abs() < 1e-3,
+            "progress {} vs {progress}",
+            pistol.reload_progress()
+        );
+
+        // Finishing it refills that slot from its own reserve.
+        let _ = reload; // the reload time is the same API used above
+        mission.inventory.slot_mut(WeaponSlot::Pistol).expect("pistol").tick(reload);
+        let pistol = mission.inventory.slot(WeaponSlot::Pistol).expect("pistol");
+        assert!(!pistol.is_reloading());
+        assert_eq!(pistol.in_magazine, pistol.spec().magazine);
     }
 
     #[test]
