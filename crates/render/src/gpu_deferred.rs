@@ -824,7 +824,7 @@ void main() {
 /// matches (moving objects, disocclusions), and clamps the rest to the
 /// current 3x3 neighbourhood so it cannot ghost. Non-finite colours are
 /// sanitised so one NaN can never enter the history. Runs only when TAA is
-/// enabled; the parity harness keeps it off.
+/// enabled; the parity harness has a dedicated TAA-enabled variant.
 ///
 /// The clamp also bounds what the resolve can produce: `lo..hi` contains the
 /// current texel by construction, history is clamped into the same box and
@@ -840,8 +840,18 @@ void main() {
 /// contrast, not the history blend - `taa_ema_phase_weights_stay_near_the_uniform_cycle_average`
 /// pins those numbers.
 ///
+/// Measured on the parity scene once the history is actually accepted: MAE
+/// 0.0151 (gate 0.02), p95 0.1000, and the worst "interior" pixel (0.3345) is
+/// a cube corner where the two rasterizers pick perpendicular faces at the
+/// same depth (software normal (0,0,1), GPU (0,1,0), depth 0.9932 vs 0.9930) -
+/// a point sample of one face against a temporal average over both. It used
+/// to read MAE 0.0098 only because the position attachment went through the
+/// HDR colour sanitiser: negative world coordinates were clamped to zero, so
+/// rejection discarded all history there and the resolve was the last
+/// jittered sample.
+///
 /// Attachment 0 is the resolved HDR colour, attachment 1 the world position
-/// saved for next frame's rejection test.
+/// saved for next frame's rejection test (RGBA32F: it must keep its sign).
 const TAA_FRAGMENT: &str = r#"#version 130
 in vec2 v_uv;
 uniform sampler2D u_current;
@@ -862,6 +872,14 @@ bool finite3(vec3 c) {
 // RGBA16F history can neither poison nor saturate.
 vec3 sanitize3(vec3 c, vec3 fallback) {
     return finite3(c) ? clamp(c, vec3(0.0), vec3(60000.0)) : fallback;
+}
+
+// The world-position attachment is RGBA32F, so it only needs the non-finite
+// guard: clamping it to the HDR colour range would fold every negative world
+// coordinate to zero, and the next frame's rejection test would then discard
+// valid history for every pixel with a negative x/y/z.
+vec3 sanitize_position3(vec3 p) {
+    return finite3(p) ? clamp(p, vec3(-60000.0), vec3(60000.0)) : vec3(0.0);
 }
 
 void main() {
@@ -904,7 +922,7 @@ void main() {
         }
     }
     gl_FragData[0] = vec4(sanitize3(resolved, current), current4.a);
-    gl_FragData[1] = vec4(sanitize3(position.xyz, vec3(0.0)), position.a);
+    gl_FragData[1] = vec4(sanitize_position3(position.xyz), position.a);
 }
 "#;
 
@@ -3483,6 +3501,328 @@ fn gl_error_name(error: u32) -> &'static str {
     }
 }
 
+// =============================================================================
+// Uniform block uploads (std140)
+//
+// The HLSL-derived ground-shadow pair addresses its uniforms through two
+// `cbuffer`-derived uniform blocks, so `glUniform*` has nowhere to write once a
+// buffer is bound: the values must be packed into a uniform buffer object
+// (UBO) at the std140 offsets the linked program reports. `ow_platform::gl`
+// exposes no UBO entry points (nothing in the engine used one before this
+// path), so they are resolved here through its public `get_proc_address`,
+// exactly as the shim resolves its own.
+// =============================================================================
+
+/// `GL_UNIFORM_BUFFER` (core since GL 3.1).
+const GL_UNIFORM_BUFFER: u32 = 0x8A11;
+/// `GL_UNIFORM_BUFFER_BINDING`, for restoring the caller's binding.
+const GL_UNIFORM_BUFFER_BINDING: u32 = 0x8A28;
+/// `GL_UNIFORM_BLOCK_BINDING`.
+const GL_UNIFORM_BLOCK_BINDING: u32 = 0x8A3F;
+/// `GL_UNIFORM_BLOCK_DATA_SIZE`.
+const GL_UNIFORM_BLOCK_DATA_SIZE: u32 = 0x8A40;
+/// What `glGetUniformBlockIndex` returns for a block the program lacks.
+const GL_INVALID_INDEX: u32 = u32::MAX;
+
+type GlGetUniformBlockIndex =
+    unsafe extern "system" fn(u32, *const std::os::raw::c_char) -> u32;
+type GlUniformBlockBinding = unsafe extern "system" fn(u32, u32, u32);
+type GlBindBufferBase = unsafe extern "system" fn(u32, u32, u32);
+type GlGetActiveUniformBlockiv = unsafe extern "system" fn(u32, u32, u32, *mut i32);
+
+/// Loads one GL entry point through the cached [`gl_proc`] helper.
+macro_rules! gl_entry_point {
+    ($name:ident, $gl:literal, $type:ty) => {
+        fn $name() -> Option<$type> {
+            use std::sync::atomic::AtomicPtr;
+            static PROC: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+            gl_proc($gl, &PROC)
+        }
+    };
+}
+
+gl_entry_point!(
+    get_uniform_block_index,
+    "glGetUniformBlockIndex",
+    GlGetUniformBlockIndex
+);
+gl_entry_point!(
+    uniform_block_binding,
+    "glUniformBlockBinding",
+    GlUniformBlockBinding
+);
+gl_entry_point!(bind_buffer_base, "glBindBufferBase", GlBindBufferBase);
+gl_entry_point!(
+    get_active_uniform_blockiv,
+    "glGetActiveUniformBlockiv",
+    GlGetActiveUniformBlockiv
+);
+
+/// Whether the driver exposes everything the uniform-buffer upload needs.
+fn uniform_buffer_supported() -> bool {
+    get_uniform_block_index().is_some()
+        && uniform_block_binding().is_some()
+        && bind_buffer_base().is_some()
+        && get_active_uniform_blockiv().is_some()
+}
+
+unsafe fn gl_get_uniform_block_index(program: u32, name: &str) -> u32 {
+    let (Some(function), Ok(name)) =
+        (get_uniform_block_index(), std::ffi::CString::new(name))
+    else {
+        return GL_INVALID_INDEX;
+    };
+    function(program, name.as_ptr())
+}
+
+unsafe fn gl_uniform_block_binding(program: u32, block_index: u32, binding: u32) {
+    if let Some(function) = uniform_block_binding() {
+        function(program, block_index, binding);
+    }
+}
+
+unsafe fn gl_bind_buffer_base(target: u32, index: u32, buffer: u32) {
+    if let Some(function) = bind_buffer_base() {
+        function(target, index, buffer);
+    }
+}
+
+unsafe fn gl_get_active_uniform_blockiv(
+    program: u32,
+    block_index: u32,
+    property: u32,
+    value: &mut i32,
+) {
+    if let Some(function) = get_active_uniform_blockiv() {
+        function(program, block_index, property, value);
+    }
+}
+
+/// One std140 uniform block backed by a GL uniform buffer object.
+///
+/// Created from the block metadata in [`crate::shader`], it allocates the
+/// buffer, binds it at the block's `layout(binding = N)` point and points the
+/// program's block there. Values are written with [`UniformBlock::upload`];
+/// once the buffer is bound, `glUniform*` on the block's members no longer
+/// reaches the shader.
+pub struct UniformBlock {
+    binding: u32,
+    buffer: u32,
+    /// Bytes the driver reports for the block; may exceed the packed size for
+    /// its own tail padding.
+    allocation: usize,
+    /// Bytes the table packs; the prefix of the buffer that is uploaded.
+    packed: usize,
+}
+
+impl UniformBlock {
+    /// Allocates and binds the buffer for `block` in `program`.
+    ///
+    /// The driver's reported block size and binding are checked against the
+    /// table first: a mismatch means the golden and the packing disagree, and
+    /// uploading anyway would write the wrong bytes at the wrong point.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context with `program` linked.
+    pub unsafe fn new(
+        program: &GlProgram,
+        block: &crate::shader::GroundShadowBlock,
+    ) -> Result<Self, String> {
+        if !uniform_buffer_supported() {
+            return Err("the driver does not expose uniform buffer objects".to_string());
+        }
+        let block_index = gl_get_uniform_block_index(program.id(), block.block_name);
+        if block_index == GL_INVALID_INDEX {
+            return Err(format!(
+                "program declares no uniform block `{}`",
+                block.block_name
+            ));
+        }
+        let mut size = 0i32;
+        gl_get_active_uniform_blockiv(
+            program.id(),
+            block_index,
+            GL_UNIFORM_BLOCK_DATA_SIZE,
+            &mut size,
+        );
+        // The driver's size must hold the packed members; a larger value is
+        // its own tail padding (std140 fixes the member offsets, not the
+        // block's storage granularity), a smaller one means the table is wrong.
+        if (size as usize) < block.size {
+            return Err(format!(
+                "`{}` is {size} bytes on the driver, the table packs {}",
+                block.block_name, block.size
+            ));
+        }
+        let mut binding = 0i32;
+        gl_get_active_uniform_blockiv(
+            program.id(),
+            block_index,
+            GL_UNIFORM_BLOCK_BINDING,
+            &mut binding,
+        );
+        if binding as u32 != block.binding {
+            return Err(format!(
+                "`{}` is linked at binding {binding}, the golden says {}",
+                block.block_name, block.binding
+            ));
+        }
+        gl_uniform_block_binding(program.id(), block_index, block.binding);
+        let mut buffer = 0u32;
+        gl::glGenBuffers(1, &mut buffer);
+        if buffer == 0 {
+            return Err("glGenBuffers returned no uniform buffer".to_string());
+        }
+        gl::glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+        gl::glBufferData(
+            GL_UNIFORM_BUFFER,
+            size as isize,
+            std::ptr::null(),
+            gl::GL_DYNAMIC_DRAW,
+        );
+        gl::glBindBuffer(GL_UNIFORM_BUFFER, 0);
+        gl_bind_buffer_base(GL_UNIFORM_BUFFER, block.binding, buffer);
+        Ok(Self {
+            binding: block.binding,
+            buffer,
+            allocation: size as usize,
+            packed: block.size,
+        })
+    }
+
+    /// Binding point this block is bound to.
+    pub fn binding(&self) -> u32 {
+        self.binding
+    }
+
+    /// Writes `bytes` (exactly the block's std140 size) into the buffer.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    pub unsafe fn upload(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() != self.packed || bytes.len() > self.allocation {
+            return Err(format!(
+                "block takes {} packed bytes ({} allocated), got {}",
+                self.packed,
+                self.allocation,
+                bytes.len()
+            ));
+        }
+        let mut previous = 0i32;
+        gl::glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &mut previous);
+        gl::glBindBuffer(GL_UNIFORM_BUFFER, self.buffer);
+        gl::glBufferSubData(
+            GL_UNIFORM_BUFFER,
+            0,
+            bytes.len() as isize,
+            bytes.as_ptr() as *const _,
+        );
+        gl::glBindBuffer(GL_UNIFORM_BUFFER, previous as u32);
+        Ok(())
+    }
+}
+
+impl Drop for UniformBlock {
+    fn drop(&mut self) {
+        unsafe {
+            if self.buffer != 0 {
+                gl::glDeleteBuffers(1, &self.buffer);
+                self.buffer = 0;
+            }
+        }
+    }
+}
+
+/// Both uniform blocks of the HLSL-derived ground-shadow program.
+///
+/// Constructing this binds the two UBOs, so from then on the program reads its
+/// uniforms from the buffers: upload through [`GroundShadowBlocks::upload`] or
+/// the pass draws with the block defaults (zero).
+pub struct GroundShadowBlocks {
+    pub frame: UniformBlock,
+    pub params: UniformBlock,
+}
+
+impl GroundShadowBlocks {
+    /// Binds both blocks of the linked ground-shadow program.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context with `program` linked.
+    pub unsafe fn new(program: &GlProgram) -> Result<Self, String> {
+        let frame = UniformBlock::new(program, &crate::shader::GROUND_SHADOW_FRAME_BLOCK)?;
+        match UniformBlock::new(program, &crate::shader::GROUND_SHADOW_PARAMS_BLOCK) {
+            Ok(params) => Ok(Self { frame, params }),
+            // `frame` drops here, deleting its buffer.
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Uploads one frame's matrices and shadow parameters.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    pub unsafe fn upload(
+        &self,
+        model: &Mat4,
+        view: &Mat4,
+        proj: &Mat4,
+        intensity: f32,
+        kind: i32,
+    ) -> Result<(), String> {
+        self.frame
+            .upload(&ground_shadow_frame_bytes(model, view, proj))?;
+        self.params
+            .upload(&ground_shadow_params_bytes(intensity, kind))
+    }
+}
+
+/// std140 byte offsets of `u_model`, `u_view` and `u_proj`.
+pub const GROUND_SHADOW_FRAME_MATRIX_OFFSETS: [usize; 3] = [0, 64, 128];
+/// std140 byte offset of `u_shadow_intensity`.
+pub const GROUND_SHADOW_INTENSITY_OFFSET: usize = 0;
+/// std140 byte offset of `u_shadow_type`.
+pub const GROUND_SHADOW_TYPE_OFFSET: usize = 4;
+
+/// Writes one `f32` at `offset` in native byte order (what GL reads).
+fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// Packs the `GroundShadowFrame` std140 block.
+///
+/// The matrices are stored column-major, the same 16 floats
+/// `glUniformMatrix4fv(..., GL_FALSE, ...)` reads on the Rust arm; the golden's
+/// `layout(row_major)` qualifier is what makes those bytes mean the original
+/// `u_proj * u_view * u_model * v`.
+pub fn ground_shadow_frame_bytes(
+    model: &Mat4,
+    view: &Mat4,
+    proj: &Mat4,
+) -> [u8; crate::shader::GROUND_SHADOW_FRAME_SIZE] {
+    let mut bytes = [0u8; crate::shader::GROUND_SHADOW_FRAME_SIZE];
+    for (offset, matrix) in GROUND_SHADOW_FRAME_MATRIX_OFFSETS
+        .into_iter()
+        .zip([model, view, proj])
+    {
+        for (index, value) in matrix.m.iter().enumerate() {
+            write_f32(&mut bytes, offset + index * 4, *value);
+        }
+    }
+    bytes
+}
+
+/// Packs the `GroundShadowParams` std140 block (`float` then `int`).
+pub fn ground_shadow_params_bytes(
+    intensity: f32,
+    kind: i32,
+) -> [u8; crate::shader::GROUND_SHADOW_PARAMS_SIZE] {
+    let mut bytes = [0u8; crate::shader::GROUND_SHADOW_PARAMS_SIZE];
+    write_f32(&mut bytes, GROUND_SHADOW_INTENSITY_OFFSET, intensity);
+    bytes[GROUND_SHADOW_TYPE_OFFSET..GROUND_SHADOW_TYPE_OFFSET + 4]
+        .copy_from_slice(&kind.to_ne_bytes());
+    bytes
+}
+
 /// Whether the default framebuffer can receive the forward-overlay depth
 /// blit. A window created without a depth buffer silently discards it.
 fn can_blit_depth(depth_bits: i32) -> bool {
@@ -4808,6 +5148,436 @@ mod tests {
         assert_eq!(constants.len(), saved.len());
     }
 
+    // -- HLSL ground-shadow arm through the uniform-block upload path -------
+
+    /// Size of the offscreen probe both arms render into.
+    const PROBE_SIZE: i32 = 64;
+    /// Clear colour: distinguishable from the shadow fragment's own colour.
+    const PROBE_BACKGROUND: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+    /// The prologue's `GROUND_SHADOW_INTENSITY`; the parity holds at any value,
+    /// this one keeps the probe at the shipped strength.
+    const PROBE_INTENSITY: f32 = 0.78;
+
+    /// Whether a pixel shows the shadow fragment's constant colour rather than
+    /// the probe background. Blending is off, so coverage is exact.
+    fn probe_covered(pixel: &[u8; 4]) -> bool {
+        let background = [
+            (PROBE_BACKGROUND[0] * 255.0).round() as i32,
+            (PROBE_BACKGROUND[1] * 255.0).round() as i32,
+            (PROBE_BACKGROUND[2] * 255.0).round() as i32,
+        ];
+        pixel
+            .iter()
+            .zip(background)
+            .take(3)
+            .any(|(&value, expected)| (value as i32 - expected).abs() > 8)
+    }
+
+    /// The shading signal: the fragment writes `total_shadow` into alpha.
+    fn probe_alpha(pixel: &[u8; 4]) -> f32 {
+        pixel[3] as f32 / 255.0
+    }
+
+    /// Renders the ground-shadow quad with `program` into `framebuffer` and
+    /// returns top-down RGBA8 rows; `before_draw` performs the uniform uploads.
+    ///
+    /// The quad is the pass's real geometry (a unit quad at z = 0 with UVs
+    /// spanning 0..1) and the matrices are non-trivial on purpose: with an
+    /// identity transform a transposed matrix upload would be invisible.
+    unsafe fn probe_ground_shadow(
+        framebuffer: u32,
+        program: &GlProgram,
+        before_draw: impl FnOnce(),
+    ) -> Vec<[u8; 4]> {
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        gl::glViewport(0, 0, PROBE_SIZE, PROBE_SIZE);
+        gl::glClearColor(
+            PROBE_BACKGROUND[0],
+            PROBE_BACKGROUND[1],
+            PROBE_BACKGROUND[2],
+            PROBE_BACKGROUND[3],
+        );
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+        program.bind();
+        before_draw();
+        let positions: [[f32; 3]; 4] = [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        gl::glEnableVertexAttribArray(0);
+        gl::glVertexAttribPointer(0, 3, gl::GL_FLOAT, false, 0, positions.as_ptr() as *const _);
+        gl::glEnableVertexAttribArray(3);
+        gl::glVertexAttribPointer(3, 2, gl::GL_FLOAT, false, 0, uvs.as_ptr() as *const _);
+        gl::glDrawArrays(gl::GL_TRIANGLE_STRIP, 0, 4);
+        gl::glDisableVertexAttribArray(0);
+        gl::glDisableVertexAttribArray(3);
+        gl::glFinish();
+
+        let width = PROBE_SIZE as usize;
+        let mut raw = vec![0u8; width * width * 4];
+        gl::glReadPixels(
+            0,
+            0,
+            PROBE_SIZE,
+            PROBE_SIZE,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            raw.as_mut_ptr() as *mut _,
+        );
+        let mut out = vec![[0u8; 4]; width * width];
+        for y in 0..width {
+            for x in 0..width {
+                let source = ((width - 1 - y) * width + x) * 4;
+                out[y * width + x] =
+                    [raw[source], raw[source + 1], raw[source + 2], raw[source + 3]];
+            }
+        }
+        out
+    }
+
+    /// Parity numbers of one probe pair, in the shape the benchmark's lighting
+    /// parity reports them.
+    #[derive(Debug)]
+    struct ProbeMetrics {
+        mae: f32,
+        p95: f32,
+        interior_mae: f32,
+        edge_mae: f32,
+        edge_pixels: usize,
+        reference_covered: usize,
+        candidate_covered: usize,
+        missing: usize,
+        extra: usize,
+    }
+
+    /// Compares the alpha channel (the shading signal) over every pixel either
+    /// image covers, splitting interior from edge pixels by the reference's
+    /// local alpha gradient.
+    fn probe_metrics(reference: &[[u8; 4]], candidate: &[[u8; 4]]) -> ProbeMetrics {
+        let width = PROBE_SIZE as usize;
+        let height = width;
+        let reference_covered: Vec<bool> = reference.iter().map(probe_covered).collect();
+        let candidate_covered: Vec<bool> = candidate.iter().map(probe_covered).collect();
+        let mut differences = Vec::new();
+        let (mut interior_error, mut interior_count) = (0.0f32, 0usize);
+        let (mut edge_error, mut edge_count) = (0.0f32, 0usize);
+        for (index, (reference_pixel, candidate_pixel)) in
+            reference.iter().zip(candidate).enumerate()
+        {
+            if !reference_covered[index] && !candidate_covered[index] {
+                continue;
+            }
+            let difference =
+                (probe_alpha(reference_pixel) - probe_alpha(candidate_pixel)).abs();
+            differences.push(difference);
+            let (x, y) = (index % width, index / width);
+            let mut edge = false;
+            for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+                    edge = true;
+                    break;
+                }
+                let neighbour = ny as usize * width + nx as usize;
+                if reference_covered[neighbour] != reference_covered[index]
+                    || (probe_alpha(&reference[neighbour]) - probe_alpha(reference_pixel)).abs()
+                        > 0.05
+                {
+                    edge = true;
+                    break;
+                }
+            }
+            if edge {
+                edge_error += difference;
+                edge_count += 1;
+            } else {
+                interior_error += difference;
+                interior_count += 1;
+            }
+        }
+        let mut sorted = differences.clone();
+        sorted.sort_by(f32::total_cmp);
+        let p95 = sorted
+            .get((sorted.len().saturating_sub(1) as f32 * 0.95).round() as usize)
+            .copied()
+            .unwrap_or(0.0);
+        ProbeMetrics {
+            mae: differences.iter().sum::<f32>() / differences.len().max(1) as f32,
+            p95,
+            interior_mae: interior_error / interior_count.max(1) as f32,
+            edge_mae: edge_error / edge_count.max(1) as f32,
+            edge_pixels: edge_count,
+            reference_covered: reference_covered.iter().filter(|c| **c).count(),
+            candidate_covered: candidate_covered.iter().filter(|c| **c).count(),
+            missing: reference_covered
+                .iter()
+                .zip(&candidate_covered)
+                .filter(|(reference, candidate)| **reference && !**candidate)
+                .count(),
+            extra: reference_covered
+                .iter()
+                .zip(&candidate_covered)
+                .filter(|(reference, candidate)| !**reference && **candidate)
+                .count(),
+        }
+    }
+
+    /// Mean absolute alpha difference over every pixel either image covers.
+    fn mean_alpha_difference(first: &[[u8; 4]], second: &[[u8; 4]]) -> f32 {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for (a, b) in first.iter().zip(second) {
+            if !probe_covered(a) && !probe_covered(b) {
+                continue;
+            }
+            sum += (probe_alpha(a) - probe_alpha(b)).abs();
+            count += 1;
+        }
+        sum / count.max(1) as f32
+    }
+
+    /// The std140 packing is the upload path's byte contract: matrices at their
+    /// offsets in column-major order, params at 0/4, tail padding zeroed.
+    #[test]
+    fn ground_shadow_block_packing_matches_the_std140_layout() {
+        let model = Mat4::translation(Vec3::new(1.0, -2.0, 0.5))
+            * Mat4::rotation_z(0.3)
+            * Mat4::scaling(Vec3::new(0.5, 2.0, 1.0));
+        let view = Mat4::look_at(Vec3::new(0.0, 1.0, 4.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+
+        let frame = ground_shadow_frame_bytes(&model, &view, &projection);
+        for (offset, matrix) in GROUND_SHADOW_FRAME_MATRIX_OFFSETS
+            .into_iter()
+            .zip([&model, &view, &projection])
+        {
+            for (index, expected) in matrix.m.iter().enumerate() {
+                let at = offset + index * 4;
+                let actual = f32::from_ne_bytes(frame[at..at + 4].try_into().unwrap());
+                assert_eq!(
+                    actual, *expected,
+                    "element {index} of the matrix at offset {offset}"
+                );
+            }
+        }
+        // The last matrix ends exactly at the block size: std140 laid the
+        // three mat4 back to back with no padding between them.
+        assert_eq!(
+            GROUND_SHADOW_FRAME_MATRIX_OFFSETS[2] + std::mem::size_of::<Mat4>(),
+            crate::shader::GROUND_SHADOW_FRAME_SIZE
+        );
+
+        let params = ground_shadow_params_bytes(0.78, 1);
+        assert_eq!(GROUND_SHADOW_INTENSITY_OFFSET, 0);
+        assert_eq!(GROUND_SHADOW_TYPE_OFFSET, 4);
+        assert_eq!(
+            params.len(),
+            GROUND_SHADOW_TYPE_OFFSET + std::mem::size_of::<i32>(),
+            "the params block is exactly the two members, no tail"
+        );
+        assert_eq!(f32::from_ne_bytes(params[0..4].try_into().unwrap()), 0.78);
+        assert_eq!(i32::from_ne_bytes(params[4..8].try_into().unwrap()), 1);
+    }
+
+    /// Desktop-GL oracle for the HLSL ground-shadow arm.
+    ///
+    /// Renders the pass's real quad with both source pairs: the Rust
+    /// `#version 130` constants addressed by `glUniform*`, and the
+    /// `#version 450` goldens addressed through the uniform-buffer upload path.
+    /// Compares alpha (the shading signal) and reports MAE/p95/interior/edge
+    /// MAE/coverage for both shadow modes. Also proves the upload is
+    /// load-bearing: with the buffers bound but zeroed the pass must draw
+    /// nothing, and halving the uploaded intensity must move the image.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn hlsl_ground_shadow_arm_matches_the_rust_constant() {
+        use crate::shader::{GROUND_SHADOW_FRAGMENT_SHADER, GROUND_SHADOW_VERTEX_SHADER};
+
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render ground-shadow parity probe".to_string(),
+            width: PROBE_SIZE as u32,
+            height: PROBE_SIZE as u32,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+
+        let rust = GlProgram::from_source(GROUND_SHADOW_VERTEX_SHADER, GROUND_SHADOW_FRAGMENT_SHADER)
+            .expect("the Rust ground-shadow pair compiles");
+        let derived = GlProgram::from_source(
+            ow_shader::shipped::GROUND_SHADOW_VERTEX_GLSL,
+            ow_shader::shipped::GROUND_SHADOW_FRAGMENT_GLSL,
+        )
+        .expect("the HLSL-derived ground-shadow pair compiles");
+
+        let model = Mat4::translation(Vec3::new(0.1, -0.05, 0.0))
+            * Mat4::rotation_z(0.35)
+            * Mat4::scaling(Vec3::new(1.2, 0.85, 1.0));
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 2.5), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 10.0);
+
+        unsafe {
+            let mut framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut framebuffer);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            let color = create_color_texture(
+                PROBE_SIZE,
+                PROBE_SIZE,
+                gl::GL_RGBA as i32,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+            );
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                color,
+                0,
+            );
+            assert_eq!(
+                gl::glCheckFramebufferStatus(GL_FRAMEBUFFER),
+                GL_FRAMEBUFFER_COMPLETE,
+                "the probe target must be complete"
+            );
+            gl::glDisable(gl::GL_DEPTH_TEST);
+            gl::glDisable(gl::GL_BLEND);
+            gl::glDisable(gl::GL_CULL_FACE);
+
+            let blocks = GroundShadowBlocks::new(&derived).expect("the derived blocks bind");
+            assert_eq!(blocks.frame.binding(), 0, "GroundShadowFrame is binding 0");
+            assert_eq!(blocks.params.binding(), 1, "GroundShadowParams is binding 1");
+
+            for (kind, label, min_coverage) in
+                [(0, "vehicle", 500usize), (1, "character", 200)]
+            {
+                // The Rust arm, uploaded exactly as the prologue does today.
+                let reference = probe_ground_shadow(framebuffer, &rust, || {
+                    rust.set_uniform_mat4("u_model", &model);
+                    rust.set_uniform_mat4("u_view", &view);
+                    rust.set_uniform_mat4("u_proj", &projection);
+                    rust.set_uniform_1f("u_shadow_intensity", PROBE_INTENSITY);
+                    rust.set_uniform_1i("u_shadow_type", kind);
+                });
+                // The derived arm through the uniform-buffer upload path.
+                let uploaded = probe_ground_shadow(framebuffer, &derived, || {
+                    blocks
+                        .upload(&model, &view, &projection, PROBE_INTENSITY, kind)
+                        .expect("the ground-shadow blocks upload");
+                });
+
+                let metrics = probe_metrics(&reference, &uploaded);
+                println!(
+                    "  [{label}] ground-shadow parity (derived UBO vs Rust glUniform): MAE {:.5} | p95 {:.5} | interior MAE {:.5} | edge MAE {:.5} ({} px) | coverage rust {} px, hlsl {} px, missing {}, extra {}",
+                    metrics.mae,
+                    metrics.p95,
+                    metrics.interior_mae,
+                    metrics.edge_mae,
+                    metrics.edge_pixels,
+                    metrics.reference_covered,
+                    metrics.candidate_covered,
+                    metrics.missing,
+                    metrics.extra,
+                );
+                assert!(
+                    metrics.reference_covered > min_coverage,
+                    "[{label}] the probe must cover a real area: {} px",
+                    metrics.reference_covered
+                );
+                assert!(metrics.mae < 0.02, "[{label}] MAE {:.5} exceeds 0.02", metrics.mae);
+                assert!(metrics.p95 < 0.02, "[{label}] p95 {:.5} exceeds 0.02", metrics.p95);
+                assert!(
+                    metrics.edge_mae < 0.01,
+                    "[{label}] edge MAE {:.5} exceeds 0.01",
+                    metrics.edge_mae
+                );
+
+                // Teeth: the buffers are bound, so a zeroed upload must draw
+                // nothing. Otherwise the pass could still be running on
+                // leftover glUniform state and the comparison above would not
+                // say the buffer is what the shader reads.
+                let zeroed = probe_ground_shadow(framebuffer, &derived, || {
+                    blocks
+                        .frame
+                        .upload(&[0u8; crate::shader::GROUND_SHADOW_FRAME_SIZE])
+                        .expect("zero frame");
+                    blocks
+                        .params
+                        .upload(&[0u8; crate::shader::GROUND_SHADOW_PARAMS_SIZE])
+                        .expect("zero params");
+                });
+                assert_eq!(
+                    zeroed.iter().filter(|pixel| probe_covered(pixel)).count(),
+                    0,
+                    "[{label}] a zeroed block must discard every fragment"
+                );
+                // And the uploaded intensity, not anything else, drives the result.
+                let halved = probe_ground_shadow(framebuffer, &derived, || {
+                    blocks
+                        .upload(&model, &view, &projection, PROBE_INTENSITY * 0.5, kind)
+                        .expect("half-intensity upload");
+                });
+                let moved = mean_alpha_difference(&reference, &halved);
+                assert!(
+                    moved > 0.05,
+                    "[{label}] the buffer is not what the shader reads: halving the \
+                     intensity moved the image by only {moved:.5}"
+                );
+            }
+
+            // -- The failure mode the UBO path replaced ------------------------
+            // Unbind both blocks and upload by qualified name: this is what the
+            // pass did before it was wired to the blocks, and what a derived
+            // program selected without them would still do. Measured rather
+            // than assumed: whether `glUniform*` reaches a block member with no
+            // buffer bound decides whether the named path could render at all.
+            gl_bind_buffer_base(GL_UNIFORM_BUFFER, 0, 0);
+            gl_bind_buffer_base(GL_UNIFORM_BUFFER, 1, 0);
+            let uniform_reference = probe_ground_shadow(framebuffer, &rust, || {
+                rust.set_uniform_mat4("u_model", &model);
+                rust.set_uniform_mat4("u_view", &view);
+                rust.set_uniform_mat4("u_proj", &projection);
+                rust.set_uniform_1f("u_shadow_intensity", PROBE_INTENSITY);
+                rust.set_uniform_1i("u_shadow_type", 0);
+            });
+            let uniform_only = probe_ground_shadow(framebuffer, &derived, || {
+                derived.set_uniform_mat4("GroundShadowFrame.u_model", &model);
+                derived.set_uniform_mat4("GroundShadowFrame.u_view", &view);
+                derived.set_uniform_mat4("GroundShadowFrame.u_proj", &projection);
+                derived.set_uniform_1f("GroundShadowParams.u_shadow_intensity", PROBE_INTENSITY);
+                derived.set_uniform_1i("GroundShadowParams.u_shadow_type", 0);
+            });
+            let metrics = probe_metrics(&uniform_reference, &uniform_only);
+            println!(
+                "  [qualified glUniform, blocks unbound] ground-shadow parity: MAE {:.5} | p95 {:.5} | coverage rust {} px, hlsl {} px",
+                metrics.mae, metrics.p95, metrics.reference_covered, metrics.candidate_covered
+            );
+            println!(
+                "  [qualified glUniform, blocks unbound] locations: model {} view {} proj {} intensity {} type {}",
+                derived.get_uniform_location("GroundShadowFrame.u_model"),
+                derived.get_uniform_location("GroundShadowFrame.u_view"),
+                derived.get_uniform_location("GroundShadowFrame.u_proj"),
+                derived.get_uniform_location("GroundShadowParams.u_shadow_intensity"),
+                derived.get_uniform_location("GroundShadowParams.u_shadow_type"),
+            );
+            assert!(
+                metrics.mae >= 0.02,
+                "glUniform reached the derived program's blocks after all; measured MAE {:.5}",
+                metrics.mae
+            );
+
+            let error = take_gl_error();
+            assert_eq!(error, 0, "GL error {} ({})", error, gl_error_name(error));
+
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl::glDeleteFramebuffers(1, &framebuffer);
+            gl::glDeleteTextures(1, &color);
+        }
+    }
+
     #[test]
     fn spot_cone_fov_is_finite_for_out_of_range_cosines() {
         for value in [
@@ -4956,6 +5726,89 @@ mod tests {
             "resolved frame contains non-finite colours"
         );
 
+        // Regression pin: the history position attachment is RGBA32F and must
+        // keep signed world coordinates. It used to be written through the HDR
+        // colour sanitiser (clamped to [0, 60000]), so every pixel with a
+        // negative world coordinate failed the next frame's rejection test and
+        // TAA degenerated to the plain jittered sample there - the TAA parity
+        // variant's visible residual at (435, 219) was exactly such a pixel,
+        // alternating between two faces with its history always rejected.
+        render(Mat4::IDENTITY, &view);
+        let lighting_second = gpu.read_lighting();
+        let second = resolved();
+        let read_history_position = |x: i32, y: i32| {
+            let mut pixel = [0f32; 4];
+            unsafe {
+                with_read_framebuffer(
+                    gpu.taa_targets.get().framebuffers[gpu.taa_history.get()],
+                    || {
+                        gl::glReadBuffer(GL_COLOR_ATTACHMENT0 + 1);
+                        gl::glReadPixels(
+                            x,
+                            63 - y,
+                            1,
+                            1,
+                            gl::GL_RGBA,
+                            GL_FLOAT,
+                            pixel.as_mut_ptr() as *mut _,
+                        );
+                    },
+                );
+            }
+            pixel
+        };
+        // A pixel on the checker wall (z < 0, which the old clamp folded to 0)
+        // whose shading changed the most between the two jitter phases.
+        let mut pin = None;
+        let mut best = 0.0f32;
+        for y in 1..63usize {
+            for x in 1..63usize {
+                let index = y * 64 + x;
+                let position = gpu.read_gbuffer_pixel(x as i32, 63 - y as i32)[2];
+                if position.w < 0.5 || position.z >= -1.0 {
+                    continue;
+                }
+                let change = (lighting_second[index].x - lighting_first[index].x)
+                    .abs()
+                    .max((lighting_second[index].y - lighting_first[index].y).abs())
+                    .max((lighting_second[index].z - lighting_first[index].z).abs());
+                if change > best {
+                    best = change;
+                    pin = Some((x, y, index, position));
+                }
+            }
+        }
+        let (x, y, index, position) = pin.expect("a negative-coordinate checker pixel");
+        assert!(
+            best > 0.1,
+            "pin pixel does not change between jitter phases: {best}"
+        );
+        let stored = read_history_position(x as i32, y as i32);
+        assert!(
+            (stored[0] - position.x).abs() < 1.0e-3
+                && (stored[1] - position.y).abs() < 1.0e-3
+                && (stored[2] - position.z).abs() < 1.0e-3,
+            "history position ({}, {}, {}) lost the world position ({}, {}, {})",
+            stored[0],
+            stored[1],
+            stored[2],
+            position.x,
+            position.y,
+            position.z
+        );
+        let blended = (second[index].x - lighting_second[index].x)
+            .abs()
+            .max((second[index].y - lighting_second[index].y).abs())
+            .max((second[index].z - lighting_second[index].z).abs());
+        println!(
+            "  [TAA] signed-position pin ({x}, {y}): world ({:.4},{:.4},{:.4}) stored ({:.4},{:.4},{:.4}) | phase change {best:.4} | blend {blended:.4}",
+            position.x, position.y, position.z, stored[0], stored[1], stored[2]
+        );
+        assert!(
+            blended > best * 0.3,
+            "resolved pixel ({x}, {y}) is not blended: |resolved - current| {blended} vs phase change {best}"
+        );
+
         // Static camera: the accumulation settles.
         for _ in 0..24 {
             render(Mat4::IDENTITY, &view);
@@ -5006,6 +5859,27 @@ mod tests {
         assert!(
             resolved_error < 0.02,
             "TAA diverges from the supersampled average: {resolved_error}"
+        );
+        // Per-pixel bound: the mean above can hide one pixel that never
+        // averages. Every resolved pixel must stay within a bounded distance
+        // of the uniform cycle average, which catches a resolve that stops
+        // blending or locks onto a single jitter phase.
+        let resolved_max_error = resolved_cycle
+            .iter()
+            .zip(average.iter())
+            .map(|(p, q)| {
+                (p.x - q.x)
+                    .abs()
+                    .max((p.y - q.y).abs())
+                    .max((p.z - q.z).abs())
+            })
+            .fold(0.0f32, f32::max);
+        println!("  [TAA] per-pixel max error vs cycle average: {resolved_max_error:.6}");
+        // Measured 0.1356 at HEAD; 0.2 leaves driver-rounding headroom while
+        // still tripping if the resolve locks onto one phase (>= 0.3 here).
+        assert!(
+            resolved_max_error < 0.2,
+            "a resolved pixel is {resolved_max_error} away from the cycle average"
         );
         assert!(
             resolved_error < worst_single_error,
