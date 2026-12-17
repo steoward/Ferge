@@ -2283,9 +2283,17 @@ const VAULT_OPEN_BIT: u32 = 53;
 // `SaveProgress::magazine/reserve`, exactly like older builds did. A payload
 // that fails the checksum or names an unknown weapon is also treated as
 // absent instead of equipping a silently wrong weapon.
+//
+// Version 2 adds the mission's aggregate shot statistics in the bits the
+// legacy ammo pair occupies (`SaveStats`): the inventory payload already
+// carries every slot's magazine and reserve, so the pair is redundant once an
+// inventory is present. Version 1 payloads stay readable and load with zero
+// statistics; the version tag is what says which meaning the pair has.
 const INVENTORY_VERSION_SHIFT: u32 = 35;
 const INVENTORY_VERSION_MASK: u64 = 0x7;
-const INVENTORY_VERSION: u64 = 1;
+const INVENTORY_VERSION: u64 = 2;
+/// Oldest payload version still understood: it has no shot statistics.
+const INVENTORY_VERSION_LEGACY: u64 = 1;
 const INVENTORY_CHECK_SHIFT: u32 = 54;
 const INVENTORY_CHECK_MASK: u64 = 0x3FF;
 const INVENTORY_TAG_SHIFT: u32 = 62;
@@ -2297,6 +2305,16 @@ const INVENTORY_MAGAZINE_SHIFT: u32 = 2;
 const INVENTORY_MAGAZINE_MAX: u32 = 0x1F;
 const INVENTORY_RESERVE_SHIFT: u32 = 7;
 const INVENTORY_RESERVE_MAX: u32 = 0xFFF;
+
+// Version 2 shot statistics, in the legacy ammo pair's 32 bits. Each count
+// saturates at 16 bits, like every other narrow field in this payload: a
+// prologue mission fires far fewer than 65535 shots, so the round trip is
+// exact in practice, and a saturated pair still restores a sane accuracy.
+const SHOTS_FIRED_SHIFT: u32 = 0;
+const SHOTS_HIT_SHIFT: u32 = 16;
+const SHOTS_MASK: u64 = 0xFFFF;
+/// Bits of `flags` the legacy ammo pair occupies and version 2 reuses.
+const LEGACY_AMMO_MASK: u64 = 0xFFFF_FFFF;
 
 /// Mission state that `SaveGame` has no dedicated field for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2345,6 +2363,36 @@ impl SaveProgress {
             in_vehicle: flags & (1 << IN_VEHICLE_BIT) != 0,
             vault_open: flags & (1 << VAULT_OPEN_BIT) != 0,
         }
+    }
+}
+
+/// Shot statistics carried by a version 2 prologue payload.
+///
+/// They live in the legacy ammo pair's bits (see [`SaveStats::encode`]); a
+/// version 1 or 0 payload has no statistics and decodes to `None`, which the
+/// checkpoint path documents as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SaveStats {
+    shots_fired: u32,
+    shots_hit: u32,
+}
+
+impl SaveStats {
+    fn encode(self) -> u64 {
+        (u64::from(self.shots_fired.min(SHOTS_MASK as u32)) << SHOTS_FIRED_SHIFT)
+            | (u64::from(self.shots_hit.min(SHOTS_MASK as u32)) << SHOTS_HIT_SHIFT)
+    }
+
+    /// Statistics of a version 2 payload; `None` for older payloads, whose
+    /// bits are the legacy ammo pair.
+    fn decode(flags: u64) -> Option<Self> {
+        if inventory_version(flags) != INVENTORY_VERSION {
+            return None;
+        }
+        Some(Self {
+            shots_fired: ((flags >> SHOTS_FIRED_SHIFT) & SHOTS_MASK) as u32,
+            shots_hit: ((flags >> SHOTS_HIT_SHIFT) & SHOTS_MASK) as u32,
+        })
     }
 }
 
@@ -2438,14 +2486,21 @@ fn encode_inventory(snapshot: &InventorySnapshot) -> (u64, u64) {
     (payload, flags)
 }
 
+/// Version tag of the prologue payload in `flags` (0 for a legacy save).
+fn inventory_version(flags: u64) -> u64 {
+    (flags >> INVENTORY_VERSION_SHIFT) & INVENTORY_VERSION_MASK
+}
+
 /// Decodes the inventory snapshot written by [`encode_inventory`].
 ///
 /// Returns `None` for a legacy save (no version tag), and for any payload
 /// that fails its checksum or cannot be decoded: callers fall back to the
 /// legacy single-Rifle restore instead of panicking or equipping a wrong
-/// weapon.
+/// weapon. Version 1 payloads still decode: their inventory layout is the
+/// same, only the ammo pair's meaning differs (see [`SaveStats`]).
 fn decode_inventory(drift_score: u64, flags: u64) -> Option<InventorySnapshot> {
-    if (flags >> INVENTORY_VERSION_SHIFT) & INVENTORY_VERSION_MASK != INVENTORY_VERSION {
+    let version = inventory_version(flags);
+    if version != INVENTORY_VERSION && version != INVENTORY_VERSION_LEGACY {
         return None;
     }
     let checksum = (flags >> INVENTORY_CHECK_SHIFT) & INVENTORY_CHECK_MASK;
@@ -2467,8 +2522,6 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
     save.cash = mission.cash;
     save.weather = 0;
     save.time_hours = 12.0;
-    // The equipped weapon's ammo stays in the legacy flags layout so an older
-    // build can still read a new save; the whole inventory rides alongside it.
     let progress = SaveProgress {
         magazine: mission.weapon().in_magazine,
         reserve: mission.weapon().reserve,
@@ -2480,7 +2533,16 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
     };
     let (inventory_payload, inventory_flags) =
         encode_inventory(&InventorySnapshot::capture(&mission.inventory));
-    save.flags = progress.encode() | inventory_flags;
+    let (shots_fired, shots_hit) = mission.inventory_shots();
+    let stats = SaveStats {
+        shots_fired,
+        shots_hit,
+    };
+    // Version 2: the legacy ammo pair carries the aggregate shot statistics.
+    // The inventory payload below already stores every slot's ammo, so the
+    // pair is redundant for it; a version 1 reader still reads the pair as
+    // ammo, which is exactly why the version tag must distinguish them.
+    save.flags = (progress.encode() & !LEGACY_AMMO_MASK) | stats.encode() | inventory_flags;
     save.drift_score = inventory_payload;
 
     // The SUV is stored even on foot: the checkpoint needs its parking spot
@@ -2500,13 +2562,34 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
     save
 }
 
+/// Ammo of the weapon [`InventorySnapshot::restore`] equips: the saved
+/// current slot, or the first carried one when that slot is empty.
+fn inventory_ammo(snapshot: &InventorySnapshot) -> (u32, u32) {
+    let equipped = snapshot
+        .slots
+        .get(snapshot.current.index())
+        .and_then(|slot| *slot)
+        .or_else(|| snapshot.slots.iter().flatten().next().copied());
+    equipped.map_or((0, 0), |weapon| (weapon.magazine, weapon.reserve))
+}
+
 /// Rebuilds a mission checkpoint from a save, restoring the stage, player,
-/// weapon inventory, cash, vault and vehicle state the mission needs to
-/// resume. A save written before the inventory existed decodes to `None` and
-/// falls back to the legacy single-Rifle restore.
+/// weapon inventory and statistics, cash, vault and vehicle state the mission
+/// needs to resume. A save written before the inventory existed decodes to
+/// `None` and falls back to the legacy single-Rifle restore; one written
+/// before the statistics existed loads them as zero.
 fn checkpoint_from_save(save: &SaveGame) -> Checkpoint {
     let progress = SaveProgress::decode(save.flags);
     let inventory = decode_inventory(save.drift_score, save.flags);
+    let stats = SaveStats::decode(save.flags);
+    // A version 2 payload puts the statistics where the legacy ammo pair used
+    // to be, so the ammo comes from the inventory. Only an older payload (or
+    // one without any inventory) still carries it in the pair.
+    let (magazine, reserve) = match (&inventory, stats) {
+        (Some(inventory), Some(_)) => inventory_ammo(inventory),
+        (None, Some(_)) => (0, 0),
+        (_, None) => (progress.magazine, progress.reserve),
+    };
     let (car_pos, car_yaw) = match save.vehicle {
         Some(vehicle) => (
             Vec3::new(
@@ -2533,8 +2616,8 @@ fn checkpoint_from_save(save: &SaveGame) -> Checkpoint {
         yaw: save.player_yaw,
         health,
         cash: save.cash,
-        magazine: progress.magazine,
-        reserve: progress.reserve,
+        magazine,
+        reserve,
         inventory,
         vault_open: progress.vault_open,
         collected: progress.collected,
@@ -2543,6 +2626,11 @@ fn checkpoint_from_save(save: &SaveGame) -> Checkpoint {
         car_pos,
         car_yaw,
         wanted: progress.wanted.min(5),
+        shots_fired: stats.map_or(0, |stats| stats.shots_fired),
+        shots_hit: stats.map_or(0, |stats| stats.shots_hit),
+        // The payload has no room for the transient reload timer: a loaded
+        // mission starts its reloads fresh, from the saved magazines.
+        reloads: [0.0; WeaponSlot::COUNT],
     }
 }
 
@@ -3465,6 +3553,8 @@ mod tests {
         mission.player.health = 66.0;
         mission.weapon_mut().in_magazine = 12;
         mission.weapon_mut().reserve = 34;
+        mission.weapon_mut().shots_fired = 12;
+        mission.weapon_mut().shots_hit = 9;
         mission.cops_killed = 3;
         mission.wanted = 2;
         mission.vault_open = true;
@@ -3482,8 +3572,15 @@ mod tests {
         assert_eq!(save.player_position, [position.x, position.y, position.z]);
 
         let progress = SaveProgress::decode(save.flags);
-        assert_eq!(progress.magazine, 12);
-        assert_eq!(progress.reserve, 34);
+        // Version 2: the legacy ammo pair carries the shot statistics; the
+        // ammo itself is in the inventory payload asserted below.
+        assert_eq!(
+            SaveStats::decode(save.flags),
+            Some(SaveStats {
+                shots_fired: 12,
+                shots_hit: 9,
+            })
+        );
         assert_eq!(progress.cops_killed, 3);
         assert_eq!(progress.wanted, 2);
         assert!(progress.in_vehicle);
@@ -3503,7 +3600,9 @@ mod tests {
     #[test]
     fn checkpoint_from_save_restores_the_fields() {
         let level = Level::procedural();
-        let mission = Mission::new(&level);
+        let mut mission = Mission::new(&level);
+        mission.weapon_mut().shots_fired = 12;
+        mission.weapon_mut().shots_hit = 9;
         let save = save_from_mission(&mission, GameMode::Story, 1);
         let checkpoint = checkpoint_from_save(&save);
 
@@ -3513,12 +3612,103 @@ mod tests {
         assert_eq!(checkpoint.reserve, mission.weapon().reserve);
         assert_eq!(checkpoint.collected, mission.cash_collected);
         assert!(!checkpoint.in_vehicle);
+        assert_eq!((checkpoint.shots_fired, checkpoint.shots_hit), (12, 9));
+        assert_eq!(
+            checkpoint.reloads,
+            [0.0; WeaponSlot::COUNT],
+            "the payload carries no transient reload timer"
+        );
         assert_eq!(
             checkpoint.inventory,
             decode_inventory(save.drift_score, save.flags),
             "the decoded checkpoint carries the packed inventory"
         );
         assert!(checkpoint.inventory.is_some());
+    }
+
+    /// The finding's contract: a quick-save followed by a quick-load brings the
+    /// mission's aggregate accuracy back bit-exactly instead of starting the
+    /// loaded mission at 0%.
+    #[test]
+    fn a_save_load_restores_accuracy_exactly() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        // A shootout spread over two weapons: the aggregate is what a save
+        // keeps (the checkpoint applies it to the equipped weapon on load).
+        mission.weapon_mut().shots_fired = 12;
+        mission.weapon_mut().shots_hit = 9;
+        let mut camera = CameraRig::new();
+        assert!(mission.switch_weapon(WeaponSlot::Pistol, &mut camera).switched());
+        mission.weapon_mut().shots_fired = 3;
+        mission.weapon_mut().shots_hit = 1;
+        let accuracy = mission.accuracy();
+        assert_eq!(mission.inventory_shots(), (15, 10));
+
+        let save = save_from_mission(&mission, GameMode::Story, 1);
+        let mut fresh = Mission::new(&level);
+        fresh.checkpoint = Some(checkpoint_from_save(&save));
+        let _ = fresh.restart_from_checkpoint(&mut level);
+
+        assert_eq!(fresh.inventory_shots(), (15, 10));
+        assert_eq!(fresh.accuracy(), accuracy, "accuracy must round-trip exactly");
+    }
+
+    /// Old saves keep loading: a version 1 payload has no statistics field, so
+    /// it decodes with the documented zero default and its ammo pair intact.
+    #[test]
+    fn a_v1_payload_loads_its_inventory_with_zero_statistics() {
+        let snapshot = InventorySnapshot {
+            slots: [
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Pistol,
+                    magazine: 4,
+                    reserve: 55,
+                }),
+                Some(WeaponSnapshot {
+                    kind: WeaponKind::Rifle,
+                    magazine: 17,
+                    reserve: 90,
+                }),
+                None,
+            ],
+            current: WeaponSlot::Carbine,
+        };
+        let payload = pack_inventory(&snapshot);
+        let flags = (INVENTORY_VERSION_LEGACY << INVENTORY_VERSION_SHIFT)
+            | (inventory_checksum(payload) << INVENTORY_CHECK_SHIFT)
+            | SaveProgress {
+                magazine: 17,
+                reserve: 90,
+                ..SaveProgress::default()
+            }
+            .encode();
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        save.flags = flags;
+        save.drift_score = payload;
+
+        let checkpoint = checkpoint_from_save(&save);
+        assert_eq!(
+            checkpoint.inventory,
+            Some(snapshot),
+            "a v1 save still loads its inventory"
+        );
+        assert_eq!(
+            (checkpoint.magazine, checkpoint.reserve),
+            (17, 90),
+            "a v1 payload keeps the legacy ammo pair"
+        );
+        assert_eq!(
+            (checkpoint.shots_fired, checkpoint.shots_hit),
+            (0, 0),
+            "a v1 payload without the field loads as zero"
+        );
+
+        // And the restored mission really starts at zero accuracy.
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.checkpoint = Some(checkpoint);
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(mission.accuracy(), 0.0);
     }
 
     #[test]

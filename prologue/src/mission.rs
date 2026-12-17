@@ -275,6 +275,19 @@ pub struct Checkpoint {
     /// so a PoliceArrival checkpoint predates its beat and restarts it via
     /// `enter_stage`, while later stages restore the level the beat left.
     pub wanted: u32,
+    /// Shots fired and hit across the whole inventory when this checkpoint was
+    /// captured ([`Mission::inventory_shots`]).
+    ///
+    /// Zero for a checkpoint that predates the field: a v1 save payload has
+    /// no shot statistics, and the documented default is zero.
+    pub shots_fired: u32,
+    pub shots_hit: u32,
+    /// Reload progress (0..1) per inventory slot at capture time.
+    ///
+    /// Zero when no reload was running, and for a checkpoint read from a save
+    /// file: the payload carries the shot statistics, not the transient
+    /// reload timer, so a loaded mission starts its reloads fresh.
+    pub reloads: [f32; WeaponSlot::COUNT],
 }
 
 // ---------------------------------------------------------------------------
@@ -353,25 +366,6 @@ pub struct Mission {
     /// the fail screen returns before the normal re-base, so this flag is the
     /// only place that can tell a held trigger from a fresh press.
     trigger_needs_sync: bool,
-    /// Weapon statistics aggregated over the whole inventory when the current
-    /// checkpoint was captured, restored on restart so a completed shootout
-    /// keeps its accuracy on the Passed screen even after switching weapons.
-    /// They live beside [`Checkpoint`] because the save layer builds
-    /// checkpoints from its own literals; restart puts the aggregate on the
-    /// equipped weapon, so the totals survive but per-weapon attribution does
-    /// not.
-    checkpoint_shots: (u32, u32),
-    /// Reload progress (0..1) per inventory slot captured with the current
-    /// checkpoint, so a checkpoint saved mid-reload does not restore an empty
-    /// magazine with no reload running - neither for the equipped weapon nor
-    /// for a holstered one, which keeps reloading in the background. Validated
-    /// by [`Self::checkpoint_shots_source`].
-    checkpoint_reloads: [f32; WeaponSlot::COUNT],
-    /// The checkpoint [`Self::checkpoint_shots`] were captured with. A
-    /// checkpoint replaced from outside (a save load) no longer matches, so
-    /// the loaded mission starts from zero instead of inheriting the previous
-    /// mission's accuracy.
-    checkpoint_shots_source: Option<Checkpoint>,
     /// Slow-motion factor applied by the train finale.
     pub time_scale: f32,
     /// Screen fade 0..1 (black).
@@ -495,9 +489,6 @@ impl Mission {
             camera_aim_reset: None,
             camera_reset: false,
             trigger_needs_sync: false,
-            checkpoint_shots: (0, 0),
-            checkpoint_reloads: [0.0; WeaponSlot::COUNT],
-            checkpoint_shots_source: None,
             time_scale: 1.0,
             fade: 1.0,
             crash_done: false,
@@ -705,7 +696,16 @@ impl Mission {
 
     fn save_checkpoint(&mut self, stage: Stage) {
         self.last_checkpoint_name = stage.checkpoint();
-        let checkpoint = Checkpoint {
+        let (shots_fired, shots_hit) = self.inventory_shots();
+        let mut reloads = [0.0; WeaponSlot::COUNT];
+        for slot in WeaponSlot::ALL {
+            if let Some(weapon) = self.inventory.slot(slot) {
+                if weapon.is_reloading() {
+                    reloads[slot.index()] = weapon.reload_progress();
+                }
+            }
+        }
+        self.checkpoint = Some(Checkpoint {
             stage,
             pos: self.player.position(),
             yaw: self.player.actor.yaw,
@@ -721,18 +721,10 @@ impl Mission {
             car_pos: self.car.pos(),
             car_yaw: self.car.yaw,
             wanted: self.wanted,
-        };
-        self.checkpoint_shots = self.inventory_shots();
-        self.checkpoint_reloads = [0.0; WeaponSlot::COUNT];
-        for slot in WeaponSlot::ALL {
-            if let Some(weapon) = self.inventory.slot(slot) {
-                if weapon.is_reloading() {
-                    self.checkpoint_reloads[slot.index()] = weapon.reload_progress();
-                }
-            }
-        }
-        self.checkpoint_shots_source = Some(checkpoint.clone());
-        self.checkpoint = Some(checkpoint);
+            shots_fired,
+            shots_hit,
+            reloads,
+        });
     }
 
     /// Restores the last checkpoint (R on the fail screen).
@@ -754,6 +746,9 @@ impl Mission {
             car_pos: SUV_SPAWN,
             car_yaw: SUV_SPAWN_YAW,
             wanted: 0,
+            shots_fired: 0,
+            shots_hit: 0,
+            reloads: [0.0; WeaponSlot::COUNT],
         });
 
         self.player = Player::new(cp.pos, cp.yaw);
@@ -777,23 +772,19 @@ impl Mission {
             }
         };
         // The shootout statistics belong to the checkpoint too: dying in the
-        // getaway must not wipe the accuracy of the shootout that preceded it.
-        // A checkpoint the mission did not save itself (loaded from a save
-        // file, which carries no shot statistics) must not inherit the
-        // previous mission's accuracy instead.
-        if self.checkpoint_shots_source.as_ref() != Some(&cp) {
-            self.checkpoint_shots = (0, 0);
-            self.checkpoint_reloads = [0.0; WeaponSlot::COUNT];
-        }
-        let (shots_fired, shots_hit) = self.checkpoint_shots;
+        // getaway must not wipe the accuracy of the shootout that preceded it,
+        // and a save load restores exactly what its payload captured. A
+        // checkpoint without the field (an old save, or a literal built by an
+        // external caller) documents zero, so the loaded mission starts from
+        // zero instead of inheriting the previous mission's accuracy.
         let weapon = self.weapon_mut();
-        weapon.shots_fired = shots_fired;
-        weapon.shots_hit = shots_hit;
+        weapon.shots_fired = cp.shots_fired;
+        weapon.shots_hit = cp.shots_hit;
         // A reload that was running when the checkpoint was saved resumes where
         // it left off, in every slot: the progress is private to the weapon, so
         // replay it through the public reload API instead of restoring a timer.
         for slot in WeaponSlot::ALL {
-            let progress = self.checkpoint_reloads[slot.index()];
+            let progress = cp.reloads[slot.index()];
             if progress <= 0.0 {
                 continue;
             }
@@ -3421,17 +3412,44 @@ mod tests {
     }
 
     #[test]
-    fn loading_a_save_does_not_inherit_the_previous_missions_accuracy() {
+    fn a_checkpoint_round_trips_shot_statistics_exactly() {
         let mut level = test_level(Vec::new());
         let mut mission = shooting_mission(&level);
         mission.stage = Stage::Getaway;
         mission.weapon_mut().shots_fired = 12;
         mission.weapon_mut().shots_hit = 9;
+        let accuracy = mission.accuracy();
         mission.save_checkpoint(Stage::Getaway);
 
+        let checkpoint = mission.checkpoint.clone().expect("checkpoint");
+        assert_eq!((checkpoint.shots_fired, checkpoint.shots_hit), (12, 9));
+
+        // Wreck the live statistics: the restart must restore the checkpoint's.
+        mission.weapon_mut().shots_fired = 0;
+        mission.weapon_mut().shots_hit = 0;
+        mission.player.alive = false;
+        let mut events = Vec::new();
+        mission.check_death(&mut events);
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(mission.weapon_mut().shots_fired, 12);
+        assert_eq!(mission.weapon_mut().shots_hit, 9);
+        assert_eq!(
+            mission.accuracy(),
+            accuracy,
+            "accuracy must be restored exactly, not just approximately"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_without_shot_statistics_loads_as_zero() {
         // Quick-loading replaces the checkpoint from outside
-        // (app::apply_save -> checkpoint_from_save); the save format carries
-        // no shot statistics at all.
+        // (app::apply_save -> checkpoint_from_save). A v1 payload has no
+        // statistics field, so the checkpoint documents the zero default.
+        let mut level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        mission.weapon_mut().shots_fired = 12;
+        mission.weapon_mut().shots_hit = 9;
         mission.checkpoint = Some(Checkpoint {
             stage: Stage::Getaway,
             pos: Vec3::new(4.0, 0.0, -20.0),
@@ -3448,6 +3466,9 @@ mod tests {
             car_pos: Vec3::new(4.0, 0.4, -24.0),
             car_yaw: 0.5,
             wanted: 2,
+            shots_fired: 0,
+            shots_hit: 0,
+            reloads: [0.0; WeaponSlot::COUNT],
         });
         let _ = mission.restart_from_checkpoint(&mut level);
 
@@ -3458,8 +3479,8 @@ mod tests {
         assert_eq!(mission.weapon_mut().shots_hit, 0);
         assert_eq!(mission.accuracy(), 0.0);
 
-        // The stale stats must not return through the checkpoint the restart
-        // re-captured.
+        // The zero must not return to the old statistics through the
+        // checkpoint the restart re-captured.
         mission.weapon_mut().shots_fired = 5;
         mission.weapon_mut().shots_hit = 5;
         let mut events = Vec::new();
@@ -4009,6 +4030,9 @@ mod tests {
             car_pos: Vec3::new(1.0, 0.4, -14.0),
             car_yaw: 0.5,
             wanted: 2,
+            shots_fired: 0,
+            shots_hit: 0,
+            reloads: [0.0; WeaponSlot::COUNT],
         });
         let _ = mission.restart_from_checkpoint(&mut level);
 

@@ -505,6 +505,9 @@ fn checkpoint_round_trips_wanted_vault_and_weapon_state() {
         car_pos: Vec3::new(1.0, 0.4, -40.0),
         car_yaw: 0.5,
         wanted: 4,
+        shots_fired: 0,
+        shots_hit: 0,
+        reloads: [0.0; WeaponSlot::COUNT],
     };
     mission.checkpoint = Some(checkpoint.clone());
     // Corrupt the live state: the restore must bring it back from the checkpoint.
@@ -563,6 +566,9 @@ fn opening_the_vault_twice_is_a_no_op() {
         car_pos: Vec3::new(1.0, 0.4, -40.0),
         car_yaw: 0.5,
         wanted: 4,
+        shots_fired: 0,
+        shots_hit: 0,
+        reloads: [0.0; WeaponSlot::COUNT],
     });
 
     for pass in 1..=2 {
@@ -635,6 +641,9 @@ fn checkpoint_restores_a_switched_inventory() {
         car_pos: Vec3::new(1.0, 0.4, -40.0),
         car_yaw: 0.5,
         wanted: 4,
+        shots_fired: 0,
+        shots_hit: 0,
+        reloads: [0.0; WeaponSlot::COUNT],
     });
 
     // Wreck the live inventory: the restart must rebuild every slot.
@@ -690,6 +699,9 @@ fn a_street_quick_load_does_not_respawn_an_owned_pickup() {
         car_pos: Vec3::new(1.0, 0.4, -40.0),
         car_yaw: 0.5,
         wanted: 4,
+        shots_fired: 0,
+        shots_hit: 0,
+        reloads: [0.0; WeaponSlot::COUNT],
     };
     mission.checkpoint = Some(owned.clone());
     let _ = mission.restart_from_checkpoint(&mut level);
@@ -734,6 +746,9 @@ fn destroyed_getaway_truck_fails_with_an_explosion_and_restart_rebuilds_it() {
         car_pos: Vec3::new(0.0, 0.4, -50.0),
         car_yaw: std::f32::consts::PI,
         wanted: 4,
+        shots_fired: 0,
+        shots_hit: 0,
+        reloads: [0.0; WeaponSlot::COUNT],
     });
     mission.stage = Stage::Getaway;
     mission.in_vehicle = true;
@@ -1168,6 +1183,9 @@ fn restore_point(stage: Stage, wanted: u32) -> Checkpoint {
         car_pos: Vec3::new(1.0, 0.4, -40.0),
         car_yaw: 0.5,
         wanted,
+        shots_fired: 0,
+        shots_hit: 0,
+        reloads: [0.0; WeaponSlot::COUNT],
     }
 }
 
