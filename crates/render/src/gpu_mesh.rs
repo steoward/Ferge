@@ -21,8 +21,9 @@
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
+use std::sync::OnceLock;
 
-use ow_math::{Vec2, Vec3, Vec4};
+use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::gl;
 
 use crate::mesh::Vertex;
@@ -80,6 +81,15 @@ pub const ENGINE_VERTEX_ATTRIBUTES: [(u32, i32, usize); 6] = [
     (5, 3, offset_of!(Vertex, bitangent)),
 ];
 
+/// First attribute location of the per-instance matrix columns.
+///
+/// [`VERTEX_ATTRIBUTES`] ends at location 8 and [`ENGINE_VERTEX_ATTRIBUTES`]
+/// at 5, so 9..=12 never collide with the per-vertex layout. Each instance
+/// matrix is uploaded as four `vec4` columns with a divisor of one, so a
+/// shader consuming them declares four `mat4`-style attribute columns at
+/// these locations.
+pub const INSTANCE_ATTRIBUTE_BASE: u32 = 9;
+
 /// The OpenGL entry points [`GpuMesh`] needs.
 ///
 /// Implemented by [`RealGl`] in production and by a recording fake in tests,
@@ -102,6 +112,26 @@ trait MeshGl {
         pointer: *const c_void,
     );
     fn draw_elements(&self, mode: u32, count: i32, ty: u32, indices: *const c_void);
+    /// Uploads per-instance data to the currently bound array buffer.
+    ///
+    /// Separate from [`MeshGl::buffer_data`] only so the recording fake can
+    /// tell instance bytes from vertex bytes; the real implementation is the
+    /// same `glBufferData(GL_ARRAY_BUFFER, ..)`.
+    fn buffer_data_instances(&self, size: isize, data: *const c_void, usage: u32);
+    /// Updates per-instance data in the currently bound array buffer.
+    fn buffer_sub_data_instances(&self, offset: isize, size: isize, data: *const c_void);
+    /// Sets how many instances advance an attribute (`glVertexAttribDivisor`).
+    fn vertex_attrib_divisor(&self, index: u32, divisor: u32);
+    /// Draws `instance_count` copies of an indexed draw
+    /// (`glDrawElementsInstanced`).
+    fn draw_elements_instanced(
+        &self,
+        mode: u32,
+        count: i32,
+        ty: u32,
+        indices: *const c_void,
+        instance_count: u32,
+    );
     fn delete_buffer(&self, buffer: u32);
     fn delete_vertex_array(&self, vao: u32);
     fn get_error(&self) -> u32;
@@ -160,6 +190,33 @@ impl MeshGl for RealGl {
         unsafe { gl::glDrawElements(mode, count, ty, indices) };
     }
 
+    fn buffer_data_instances(&self, size: isize, data: *const c_void, usage: u32) {
+        unsafe { gl::glBufferData(gl::GL_ARRAY_BUFFER, size, data, usage) };
+    }
+
+    fn buffer_sub_data_instances(&self, offset: isize, size: isize, data: *const c_void) {
+        unsafe { gl::glBufferSubData(gl::GL_ARRAY_BUFFER, offset, size, data) };
+    }
+
+    fn vertex_attrib_divisor(&self, index: u32, divisor: u32) {
+        if let Some(divisor_fn) = vertex_attrib_divisor_fn() {
+            unsafe { divisor_fn(index, divisor) };
+        }
+    }
+
+    fn draw_elements_instanced(
+        &self,
+        mode: u32,
+        count: i32,
+        ty: u32,
+        indices: *const c_void,
+        instance_count: u32,
+    ) {
+        if let Some(draw_fn) = draw_elements_instanced_fn() {
+            unsafe { draw_fn(mode, count, ty, indices, instance_count) };
+        }
+    }
+
     fn delete_buffer(&self, buffer: u32) {
         unsafe { gl::glDeleteBuffers(1, &buffer) };
     }
@@ -177,6 +234,52 @@ impl MeshGl for RealGl {
         unsafe { gl::glGetIntegerv(pname, &mut value) };
         value
     }
+}
+
+/// `glDrawElementsInstanced` entry point.
+type DrawElementsInstancedFn =
+    unsafe extern "system" fn(mode: u32, count: i32, ty: u32, indices: *const c_void, instance_count: u32);
+
+/// `glVertexAttribDivisor` entry point.
+type VertexAttribDivisorFn = unsafe extern "system" fn(index: u32, divisor: u32);
+
+/// Loads a GL entry point by name, caching the result for the process.
+///
+/// The platform bindings do not export the instancing entry points, so they
+/// are resolved through the same `get_proc_address` the rest of the GL loader
+/// uses. A missing entry point yields `None` and every instanced operation
+/// degrades to a no-op instead of a crash: the mesh still uploads, it just
+/// cannot draw instanced.
+fn draw_elements_instanced_fn() -> Option<DrawElementsInstancedFn> {
+    static FUNCTION: OnceLock<Option<DrawElementsInstancedFn>> = OnceLock::new();
+    *FUNCTION.get_or_init(|| {
+        let address = gl::get_proc_address("glDrawElementsInstanced");
+        if address.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null address returned by the GL loader is the
+            // driver's entry point for the queried name; the signature is the
+            // one the OpenGL specification defines for it.
+            Some(unsafe {
+                std::mem::transmute::<*const c_void, DrawElementsInstancedFn>(address)
+            })
+        }
+    })
+}
+
+fn vertex_attrib_divisor_fn() -> Option<VertexAttribDivisorFn> {
+    static FUNCTION: OnceLock<Option<VertexAttribDivisorFn>> = OnceLock::new();
+    *FUNCTION.get_or_init(|| {
+        let address = gl::get_proc_address("glVertexAttribDivisor");
+        if address.is_null() {
+            None
+        } else {
+            // SAFETY: as for `draw_elements_instanced_fn`.
+            Some(unsafe {
+                std::mem::transmute::<*const c_void, VertexAttribDivisorFn>(address)
+            })
+        }
+    })
 }
 
 /// A GL error observed by a [`GpuMesh`] operation.
@@ -632,6 +735,230 @@ impl MeshBatch {
     }
 }
 
+/// An owned, reusable instanced submission batch for one mesh.
+///
+/// One draw call renders every instance: the base mesh is uploaded like
+/// [`MeshBatch`] (same VAO/VBO/EBO and [`ENGINE_VERTEX_ATTRIBUTES`]), and a
+/// second buffer holds one [`Mat4`] per instance at attribute locations
+/// [`INSTANCE_ATTRIBUTE_BASE`]..`+3` (one `vec4` column each, divisor one).
+/// The caller owns the batch and refills it every frame; after the first
+/// full-size submission the steady state creates no GL objects and performs
+/// no heap allocation.
+///
+/// Hostile input follows one policy:
+///
+/// - non-finite instance matrices are dropped before upload, keeping the
+///   order of the rest (a transform with a NaN could never be drawn);
+/// - an empty instance list clears the draw count and touches no GL: the
+///   batch draws nothing until a non-empty submission;
+/// - duplicate matrices are distinct instances, not deduplicated;
+/// - a count that does not fit the GL `u32` instance count or an `isize` byte
+///   size is rejected (nothing is uploaded, the previous state is kept).
+///
+/// Like [`MeshBatch`], a batch whose first creation failed stays inert and is
+/// never retried; [`InstancedMeshBatch::is_ready`] reports it.
+#[derive(Debug, Default)]
+pub struct InstancedMeshBatch {
+    mesh: Option<GpuMesh>,
+    instance_buffer: u32,
+    instance_capacity: usize,
+    instance_count: u32,
+    failed: bool,
+}
+
+impl InstancedMeshBatch {
+    /// Creates an empty batch; the GPU objects appear on first submission.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Uploads `vertices`/`indices` and `instances`, reusing the GPU buffers
+    /// after the first successful upload. Returns whether the batch can draw
+    /// afterwards.
+    pub fn submit(&mut self, vertices: &[Vertex], indices: &[u32], instances: &[Mat4]) -> bool {
+        self.submit_with(&RealGl, vertices, indices, instances)
+    }
+
+    fn submit_with(
+        &mut self,
+        api: &impl MeshGl,
+        vertices: &[Vertex],
+        indices: &[u32],
+        instances: &[Mat4],
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        let instances = sanitized_instances(instances);
+        if instances.is_empty() {
+            self.instance_count = 0;
+            return false;
+        }
+        let Some(instance_count) = instance_draw_count(instances.len()) else {
+            return false;
+        };
+        let Some(instance_bytes) = instance_byte_size(instances.len()) else {
+            return false;
+        };
+
+        if self.mesh.is_none() {
+            let mesh = GpuMesh::create_with_layout(
+                api,
+                vertices,
+                indices,
+                true,
+                &ENGINE_VERTEX_ATTRIBUTES,
+            );
+            if mesh.vao == 0 {
+                // Keep the inert mesh (and its error): a broken context must
+                // not be retried every frame.
+                self.mesh = Some(mesh);
+                self.failed = true;
+                return false;
+            }
+            self.mesh = Some(mesh);
+            self.instance_buffer = api.gen_buffer();
+            if self.instance_buffer == 0 {
+                self.release_with(api);
+                self.failed = true;
+                return false;
+            }
+            self.configure_instances(api, instance_bytes, &instances);
+            self.instance_capacity = instances.len();
+        } else {
+            if let Some(mut mesh) = self.mesh.take() {
+                mesh.update_vertices_with(api, vertices);
+                mesh.update_indices_with(api, indices);
+                self.mesh = Some(mesh);
+            }
+            self.upload_instances(api, &instances, instance_bytes);
+        }
+        self.instance_count = instance_count;
+        self.is_ready()
+    }
+
+    /// Records the instance buffer's layout in the mesh VAO.
+    fn configure_instances(&self, api: &impl MeshGl, bytes: isize, instances: &[Mat4]) {
+        let Some(mesh) = &self.mesh else {
+            return;
+        };
+        let previous_vao = api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32;
+        let previous_array_buffer = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
+
+        api.bind_vertex_array(mesh.vao);
+        api.bind_buffer(gl::GL_ARRAY_BUFFER, self.instance_buffer);
+        api.buffer_data_instances(bytes, data_ptr(instances), gl::GL_DYNAMIC_DRAW);
+        let stride = size_of::<Mat4>() as i32;
+        for column in 0..4u32 {
+            let location = INSTANCE_ATTRIBUTE_BASE + column;
+            api.enable_vertex_attrib_array(location);
+            api.vertex_attrib_pointer(
+                location,
+                4,
+                gl::GL_FLOAT,
+                false,
+                stride,
+                (column as usize * size_of::<Vec4>()) as *const c_void,
+            );
+            api.vertex_attrib_divisor(location, 1);
+        }
+        api.bind_buffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
+        api.bind_vertex_array(previous_vao);
+    }
+
+    /// Uploads a new instance list into the existing buffer.
+    fn upload_instances(&mut self, api: &impl MeshGl, instances: &[Mat4], bytes: isize) {
+        if self.instance_buffer == 0 {
+            return;
+        }
+        let previous_array_buffer = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
+        api.bind_buffer(gl::GL_ARRAY_BUFFER, self.instance_buffer);
+        if instances.len() > self.instance_capacity {
+            api.buffer_data_instances(bytes, data_ptr(instances), gl::GL_DYNAMIC_DRAW);
+            self.instance_capacity = instances.len();
+        } else {
+            api.buffer_sub_data_instances(0, bytes, data_ptr(instances));
+        }
+        api.bind_buffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
+    }
+
+    /// Whether the batch has a drawable mesh and at least one instance.
+    pub fn is_ready(&self) -> bool {
+        self.instance_count > 0
+            && self
+                .mesh
+                .as_ref()
+                .is_some_and(|mesh| mesh.vao != 0 && mesh.index_count > 0)
+    }
+
+    /// Number of instances the next draw submits.
+    pub fn instance_count(&self) -> u32 {
+        self.instance_count
+    }
+
+    /// Instances the instance buffer has room for without re-specifying it.
+    pub fn instance_capacity(&self) -> usize {
+        self.instance_capacity
+    }
+
+    /// Draws every instance in one call; a no-op before the first submission,
+    /// after a failed one, or when the instance list is empty.
+    pub fn draw(&self) {
+        self.draw_with(&RealGl);
+    }
+
+    fn draw_with(&self, api: &impl MeshGl) {
+        let Some(mesh) = &self.mesh else {
+            return;
+        };
+        if self.instance_count == 0 || mesh.vao == 0 {
+            return;
+        }
+        let Some(count) = draw_count(mesh.index_count) else {
+            return;
+        };
+        let previous_vao = api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32;
+        api.bind_vertex_array(mesh.vao);
+        api.draw_elements_instanced(
+            gl::GL_TRIANGLES,
+            count,
+            gl::GL_UNSIGNED_INT,
+            std::ptr::null(),
+            self.instance_count,
+        );
+        api.bind_vertex_array(previous_vao);
+    }
+
+    /// The GPU mesh, once created.
+    pub fn mesh(&self) -> Option<&GpuMesh> {
+        self.mesh.as_ref()
+    }
+
+    /// The most recent GL error observed by the batch's mesh, if any.
+    pub fn last_error(&self) -> Option<GlError> {
+        self.mesh.as_ref().and_then(GpuMesh::last_error)
+    }
+
+    /// Deletes the instance buffer and the mesh's objects exactly once.
+    fn release_with(&mut self, api: &impl MeshGl) {
+        if self.instance_buffer != 0 {
+            api.delete_buffer(self.instance_buffer);
+            self.instance_buffer = 0;
+        }
+        if let Some(mut mesh) = self.mesh.take() {
+            mesh.release(api);
+        }
+        self.instance_capacity = 0;
+        self.instance_count = 0;
+    }
+}
+
+impl Drop for InstancedMeshBatch {
+    fn drop(&mut self) {
+        self.release_with(&RealGl);
+    }
+}
+
 fn usage_for(dynamic: bool) -> u32 {
     if dynamic {
         gl::GL_DYNAMIC_DRAW
@@ -649,6 +976,40 @@ fn buffer_size(len: usize, element_size: usize) -> Option<isize> {
 /// Draw count for an index list, or `None` when it does not fit in `i32`.
 fn draw_count(index_count: usize) -> Option<i32> {
     i32::try_from(index_count).ok()
+}
+
+/// Byte size of `count` instance matrices, or `None` when it does not fit the
+/// `isize` GL takes.
+fn instance_byte_size(count: usize) -> Option<isize> {
+    buffer_size(count, size_of::<Mat4>())
+}
+
+/// GL instance count for `count` submitted instances, or `None` when it does
+/// not fit the `u32` GL takes. One batch is one draw, so this is where a huge
+/// instance list is bounded.
+fn instance_draw_count(count: usize) -> Option<u32> {
+    u32::try_from(count).ok()
+}
+
+/// Whether every element of `matrix` is finite.
+fn is_finite_matrix(matrix: &Mat4) -> bool {
+    matrix.m.iter().all(|value| value.is_finite())
+}
+
+/// Borrows the instances when they are all finite, otherwise returns a copy
+/// without the non-finite ones (order of the rest preserved).
+fn sanitized_instances(instances: &[Mat4]) -> Cow<'_, [Mat4]> {
+    if instances.iter().all(is_finite_matrix) {
+        Cow::Borrowed(instances)
+    } else {
+        Cow::Owned(
+            instances
+                .iter()
+                .copied()
+                .filter(is_finite_matrix)
+                .collect(),
+        )
+    }
 }
 
 /// Upload source pointer: null for empty slices instead of a dangling pointer.
@@ -797,6 +1158,16 @@ mod tests {
             count: i32,
             kind: u32,
         },
+        DrawElementsInstanced {
+            mode: u32,
+            count: i32,
+            kind: u32,
+            instance_count: u32,
+        },
+        AttribDivisor {
+            index: u32,
+            divisor: u32,
+        },
         DeleteBuffer(u32),
         DeleteVertexArray(u32),
     }
@@ -816,6 +1187,7 @@ mod tests {
         pending_errors: RefCell<VecDeque<u32>>,
         uploaded_vertices: RefCell<Vec<Vertex>>,
         uploaded_indices: RefCell<Vec<u32>>,
+        uploaded_instances: RefCell<Vec<Mat4>>,
     }
 
     impl FakeGl {
@@ -903,6 +1275,32 @@ mod tests {
                     matches!(call, Call::DeleteBuffer(_) | Call::DeleteVertexArray(_))
                 })
                 .cloned()
+                .collect()
+        }
+
+        fn instanced_draws(&self) -> Vec<(i32, u32)> {
+            self.calls
+                .borrow()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::DrawElementsInstanced {
+                        count,
+                        instance_count,
+                        ..
+                    } => Some((*count, *instance_count)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn divisor_calls(&self) -> Vec<(u32, u32)> {
+            self.calls
+                .borrow()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::AttribDivisor { index, divisor } => Some((*index, *divisor)),
+                    _ => None,
+                })
                 .collect()
         }
     }
@@ -1001,6 +1399,55 @@ mod tests {
                 mode,
                 count,
                 kind,
+            });
+        }
+
+        fn buffer_data_instances(&self, size: isize, data: *const c_void, _usage: u32) {
+            self.calls.borrow_mut().push(Call::BufferData {
+                target: gl::GL_ARRAY_BUFFER,
+                size,
+                usage: gl::GL_DYNAMIC_DRAW,
+                null: data.is_null(),
+            });
+            if !data.is_null() && size > 0 {
+                let count = size as usize / size_of::<Mat4>();
+                let uploaded = unsafe { std::slice::from_raw_parts(data.cast::<Mat4>(), count) };
+                self.uploaded_instances.borrow_mut().extend_from_slice(uploaded);
+            }
+        }
+
+        fn buffer_sub_data_instances(&self, offset: isize, size: isize, data: *const c_void) {
+            self.calls.borrow_mut().push(Call::BufferSubData {
+                target: gl::GL_ARRAY_BUFFER,
+                offset,
+                size,
+            });
+            if !data.is_null() && size > 0 {
+                let count = size as usize / size_of::<Mat4>();
+                let uploaded = unsafe { std::slice::from_raw_parts(data.cast::<Mat4>(), count) };
+                self.uploaded_instances.borrow_mut().extend_from_slice(uploaded);
+            }
+        }
+
+        fn vertex_attrib_divisor(&self, index: u32, divisor: u32) {
+            self.calls
+                .borrow_mut()
+                .push(Call::AttribDivisor { index, divisor });
+        }
+
+        fn draw_elements_instanced(
+            &self,
+            mode: u32,
+            count: i32,
+            kind: u32,
+            _indices: *const c_void,
+            instance_count: u32,
+        ) {
+            self.calls.borrow_mut().push(Call::DrawElementsInstanced {
+                mode,
+                count,
+                kind,
+                instance_count,
             });
         }
 
@@ -1727,5 +2174,257 @@ mod tests {
         assert!(!batch.submit_with(&fake, &[], &[]));
         assert!(fake.calls.borrow().is_empty());
         assert!(batch.mesh().is_none());
+    }
+
+    // -- Instanced submission ---------------------------------------------
+
+    fn translation_instances(count: usize) -> Vec<Mat4> {
+        (0..count)
+            .map(|i| Mat4::translation(Vec3::new(i as f32, 0.0, 0.0)))
+            .collect()
+    }
+
+    /// The DoD: 1,000 instances of one mesh submit as **one** batch and draw
+    /// in one call, with every per-instance transform uploaded in order.
+    #[test]
+    fn instanced_batch_submits_a_thousand_instances_as_one_draw() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let indices = [0u32, 1, 2];
+        let instances = translation_instances(1000);
+        let mut batch = InstancedMeshBatch::new();
+
+        assert!(batch.submit_with(&fake, &vertices, &indices, &instances));
+        assert_eq!(batch.instance_count(), 1000);
+        assert_eq!(batch.instance_capacity(), 1000);
+        assert_eq!(
+            fake.uploaded_instances.borrow().as_slice(),
+            instances.as_slice(),
+            "per-instance transforms must upload in submission order"
+        );
+
+        // One matrix is four vec4 columns at the reserved locations, each
+        // advancing once per instance.
+        assert_eq!(
+            fake.divisor_calls(),
+            vec![
+                (INSTANCE_ATTRIBUTE_BASE, 1),
+                (INSTANCE_ATTRIBUTE_BASE + 1, 1),
+                (INSTANCE_ATTRIBUTE_BASE + 2, 1),
+                (INSTANCE_ATTRIBUTE_BASE + 3, 1),
+            ]
+        );
+        let stride = size_of::<Mat4>() as i32;
+        let instance_attribs: Vec<_> = fake
+            .attribute_calls()
+            .into_iter()
+            .filter(|(index, ..)| *index >= INSTANCE_ATTRIBUTE_BASE)
+            .collect();
+        assert_eq!(
+            instance_attribs,
+            vec![(9, 4, stride, 0), (10, 4, stride, 16), (11, 4, stride, 32), (12, 4, stride, 48)]
+        );
+
+        fake.calls.borrow_mut().clear();
+        batch.draw_with(&fake);
+        assert_eq!(fake.instanced_draws(), vec![(3, 1000)]);
+        assert!(
+            !fake
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| matches!(call, Call::DrawElements { .. })),
+            "instances must not fall back to per-instance draws"
+        );
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn instanced_batch_reuses_its_gpu_objects_across_frames() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let indices = [0u32, 1, 2];
+        let instances = translation_instances(1000);
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(&fake, &vertices, &indices, &instances));
+        let ids = {
+            let mesh = batch.mesh().unwrap();
+            (mesh.vao, mesh.vbo, mesh.ebo)
+        };
+
+        fake.calls.borrow_mut().clear();
+        for _ in 0..64 {
+            assert!(batch.submit_with(&fake, &vertices, &indices, &instances));
+        }
+
+        assert!(!fake
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| matches!(call, Call::GenVertexArray | Call::GenBuffer)));
+        assert!(
+            !fake
+                .buffer_data_calls()
+                .iter()
+                .any(|(target, size, ..)| *target == gl::GL_ARRAY_BUFFER
+                    && *size == (instances.len() * size_of::<Mat4>()) as isize),
+            "an unchanged instance count must update in place"
+        );
+        assert_eq!(
+            fake.calls
+                .borrow()
+                .iter()
+                .filter(|call| matches!(call, Call::BufferSubData { .. }))
+                .count(),
+            64 * 3,
+            "one vertex, one index and one instance update per frame"
+        );
+        assert_eq!(batch.mesh().map(|mesh| (mesh.vao, mesh.vbo, mesh.ebo)), Some(ids));
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn instanced_batch_reallocates_only_when_the_instance_count_grows() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let indices = [0u32, 1, 2];
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(&fake, &vertices, &indices, &translation_instances(2)));
+        assert_eq!(batch.instance_capacity(), 2);
+
+        fake.calls.borrow_mut().clear();
+        assert!(batch.submit_with(&fake, &vertices, &indices, &translation_instances(3)));
+        assert_eq!(batch.instance_capacity(), 3);
+        assert!(fake.buffer_data_calls().iter().any(|(target, size, usage, _)| {
+            *target == gl::GL_ARRAY_BUFFER && *size == (3 * size_of::<Mat4>()) as isize && *usage == gl::GL_DYNAMIC_DRAW
+        }));
+
+        // Shrinking overwrites in place and keeps the allocation.
+        fake.calls.borrow_mut().clear();
+        assert!(batch.submit_with(&fake, &vertices, &indices, &translation_instances(1)));
+        assert_eq!(batch.instance_capacity(), 3);
+        assert!(fake.buffer_data_calls().is_empty());
+        assert_eq!(batch.instance_count(), 1);
+
+        batch.release_with(&fake);
+    }
+
+    /// Hostile instances: a NaN and an infinite matrix are dropped before
+    /// upload, and the finite ones keep their order.
+    #[test]
+    fn instanced_batch_drops_non_finite_transforms() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let indices = [0u32, 1, 2];
+        let first = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let second = Mat4::translation(Vec3::new(2.0, 0.0, 0.0));
+        let hostile = [
+            first,
+            Mat4 { m: [f32::NAN; 16] },
+            second,
+            Mat4::translation(Vec3::new(f32::INFINITY, 0.0, 0.0)),
+        ];
+
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(&fake, &vertices, &indices, &hostile));
+
+        assert_eq!(batch.instance_count(), 2);
+        assert_eq!(fake.uploaded_instances.borrow().as_slice(), &[first, second]);
+        fake.calls.borrow_mut().clear();
+        batch.draw_with(&fake);
+        assert_eq!(fake.instanced_draws(), vec![(3, 2)]);
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn empty_instance_submission_clears_the_draw_without_gl() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let indices = [0u32, 1, 2];
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(&fake, &vertices, &indices, &translation_instances(2)));
+
+        fake.calls.borrow_mut().clear();
+        assert!(!batch.submit_with(&fake, &vertices, &indices, &[]));
+        assert_eq!(batch.instance_count(), 0);
+        assert!(!batch.is_ready());
+        assert!(fake.calls.borrow().is_empty(), "an empty batch touches no GL");
+
+        batch.draw_with(&fake);
+        assert!(fake.calls.borrow().is_empty());
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn instanced_batch_restores_the_previous_vertex_array() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(&fake, &vertices, &[0, 1, 2], &translation_instances(4)));
+        fake.vao_binding.set(5);
+        fake.calls.borrow_mut().clear();
+
+        batch.draw_with(&fake);
+
+        assert_eq!(fake.vao_binding.get(), 5);
+        let calls = fake.calls.borrow();
+        let mesh_vao = batch.mesh().unwrap().vao;
+        assert!(matches!(&calls[0], Call::BindVertexArray(vao) if *vao == mesh_vao));
+        assert!(matches!(calls.last(), Some(Call::BindVertexArray(5))));
+        drop(calls);
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn instanced_batch_draw_is_a_noop_before_submission() {
+        let fake = FakeGl::new();
+        let batch = InstancedMeshBatch::new();
+        assert!(!batch.is_ready());
+        batch.draw_with(&fake);
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn instanced_batch_stays_inert_when_the_first_creation_fails() {
+        let fake = FakeGl::new();
+        fake.inject_failure();
+        let mut batch = InstancedMeshBatch::new();
+
+        assert!(!batch.submit_with(&fake, &triangle_vertices(), &[0, 1, 2], &translation_instances(4)));
+        assert!(!batch.is_ready());
+
+        // The failed context is not retried every frame.
+        fake.calls.borrow_mut().clear();
+        assert!(!batch.submit_with(&fake, &triangle_vertices(), &[0, 1, 2], &translation_instances(4)));
+        assert!(fake.calls.borrow().is_empty());
+        batch.draw_with(&fake);
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn instanced_counts_reject_overflow() {
+        assert_eq!(size_of::<Mat4>(), 64);
+        assert_eq!(instance_byte_size(0), Some(0));
+        assert_eq!(instance_byte_size(1), Some(64));
+        assert_eq!(instance_byte_size(1000), Some(64000));
+        assert_eq!(instance_byte_size(usize::MAX), None);
+        assert_eq!(instance_draw_count(0), Some(0));
+        assert_eq!(instance_draw_count(u32::MAX as usize), Some(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(instance_draw_count(u32::MAX as usize + 1), None);
+    }
+
+    #[test]
+    fn instanced_sanitizer_borrows_clean_lists() {
+        let clean = translation_instances(3);
+        assert!(matches!(sanitized_instances(&clean), Cow::Borrowed(_)));
+        let dirty = [Mat4 { m: [f32::NAN; 16] }];
+        assert!(matches!(sanitized_instances(&dirty), Cow::Owned(_)));
+        assert!(sanitized_instances(&dirty).is_empty());
     }
 }

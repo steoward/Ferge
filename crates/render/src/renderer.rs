@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use parking_lot::RwLock;
 use ow_math::Mat4;
-use crate::camera::Camera;
+use crate::camera::{Camera, CameraType};
 use crate::deferred::DeferredFrame;
 use crate::gpu_deferred::GpuObject;
 use crate::mesh::Mesh;
@@ -70,6 +70,186 @@ impl RenderObject {
     pub fn with_material(mut self, material_id: u32) -> Self {
         self.material_id = Some(material_id);
         self
+    }
+}
+
+/// One level of a mesh's LOD chain, registered through
+/// [`Renderer::register_mesh_lod`].
+#[derive(Debug, Clone)]
+pub struct MeshLod {
+    pub mesh: Mesh,
+    /// Exclusive upper bound of the range this level serves, in the group's
+    /// metric units (world units for [`LodMetric::Distance`], pixels for
+    /// [`LodMetric::ScreenRadius`]).
+    ///
+    /// Ranges are half-open: a metric exactly equal to a bound belongs to the
+    /// *next* level, so a value crossing one threshold changes the level
+    /// exactly once. The bound of the last level is ignored - it serves
+    /// everything above the previous bound. Registration sanitises bounds
+    /// (non-finite becomes [`f32::INFINITY`], negative becomes `0.0`) and
+    /// stably sorts the levels ascending; a level whose bound equals the one
+    /// before it spans an empty range and is never selected.
+    pub max: f32,
+}
+
+impl MeshLod {
+    pub fn new(mesh: Mesh, max: f32) -> Self {
+        Self { mesh, max }
+    }
+}
+
+/// The metric a [`MeshLodGroup`] selects its levels by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LodMetric {
+    /// Distance from the camera to the object's transformed bounding-sphere
+    /// centre, in world units.
+    Distance,
+    /// Projected radius of the object's bounding sphere, in pixels. Uses the
+    /// camera's vertical field of view and viewport (or its orthographic
+    /// height), so the same mesh switches at the same on-screen size at any
+    /// resolution. The bound is the highest-detail level's bounding sphere, so
+    /// every level of one object switches at the same size.
+    ScreenRadius,
+}
+
+/// A mesh registered as a chain of LOD levels, keyed by the id
+/// [`Renderer::register_mesh_lod`] returns.
+#[derive(Debug, Clone)]
+pub struct MeshLodGroup {
+    pub metric: LodMetric,
+    pub levels: Vec<MeshLod>,
+}
+
+impl MeshLodGroup {
+    pub fn new(metric: LodMetric) -> Self {
+        Self {
+            metric,
+            levels: Vec::new(),
+        }
+    }
+
+    pub fn with_level(mut self, mesh: Mesh, max: f32) -> Self {
+        self.levels.push(MeshLod::new(mesh, max));
+        self
+    }
+}
+
+/// One instance inside an [`ObjectDrawBatch`]: the transform to draw the
+/// batch's mesh with, and the material it resolved to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectInstance {
+    pub transform: Mat4,
+    /// Resolved material id of this instance (always the batch's material;
+    /// kept per instance so a batch carries its full per-instance data).
+    pub material_id: Option<u32>,
+}
+
+/// Stable identity of an [`ObjectDrawBatch`].
+///
+/// The field order is the sort order: mesh id, then LOD level, then material
+/// id (`None` before `Some`). Batches are emitted in this order, so two runs
+/// over the same object set submit in the same order no matter how the
+/// objects were inserted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectBatchKey {
+    pub mesh_id: u32,
+    pub lod: u32,
+    pub material_id: Option<u32>,
+}
+
+/// A run of objects that share one mesh level and one material: a single
+/// instanced submission with one transform per instance.
+///
+/// Built by [`Renderer::object_batches`] / [`Renderer::for_each_object_batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectDrawBatch {
+    pub key: ObjectBatchKey,
+    pub instances: Vec<ObjectInstance>,
+}
+
+/// Selects a LOD index from a sanitised, ascending level list.
+///
+/// A metric of exactly a level's bound selects the next level (half-open
+/// ranges). A NaN metric is treated as `0.0`, which selects the highest-detail
+/// level; an infinite metric selects the last level. Without a camera the
+/// highest-detail level is kept, so a scene rendered before a camera is
+/// registered never loses geometry to LOD.
+fn select_lod(
+    levels: &[MeshLod],
+    metric: LodMetric,
+    camera: Option<&Camera>,
+    transform: &Mat4,
+) -> usize {
+    let Some(camera) = camera else {
+        return 0;
+    };
+    let Some(first) = levels.first() else {
+        return 0;
+    };
+    let (center, radius) = first.mesh.bounding_sphere;
+    let world_center = transform.transform_point(center);
+    let value = match metric {
+        LodMetric::Distance => (world_center - camera.position).length(),
+        LodMetric::ScreenRadius => {
+            projected_sphere_radius(radius, transform, camera, world_center)
+        }
+    };
+    // One hostile-input policy: a NaN metric keeps full detail, +infinity
+    // selects the cheapest level. The comparison below does exactly that once
+    // NaN is folded to 0.
+    let value = if value.is_nan() { 0.0 } else { value };
+    levels
+        .iter()
+        .position(|level| value < level.max)
+        .unwrap_or(levels.len() - 1)
+}
+
+/// Projected radius, in pixels, of a bounding sphere drawn with `transform`.
+///
+/// Returns NaN for a non-finite radius/scale (folded to the highest-detail
+/// level by [`select_lod`]) and +infinity for an unusable projection (nearest
+/// level). A zero-height viewport legitimately projects to zero pixels.
+fn projected_sphere_radius(
+    radius: f32,
+    transform: &Mat4,
+    camera: &Camera,
+    world_center: ow_math::Vec3,
+) -> f32 {
+    let m = &transform.m;
+    let column_length = |column: usize| {
+        ow_math::Vec3::new(m[column * 4], m[column * 4 + 1], m[column * 4 + 2]).length()
+    };
+    let scale = column_length(0).max(column_length(1)).max(column_length(2));
+    if !scale.is_finite() || !radius.is_finite() {
+        return f32::NAN;
+    }
+    let world_radius = (radius * scale).max(0.0);
+    let viewport_height = camera.viewport.height as f32;
+    match camera.camera_type {
+        CameraType::Perspective => {
+            let distance = (world_center - camera.position).length();
+            if !distance.is_finite() || distance <= 0.0 {
+                return f32::INFINITY;
+            }
+            // Clamp the lens the same way the camera's own projection does, so
+            // a hostile public fov_y cannot turn the metric into NaN.
+            let fov_y = if camera.fov_y.is_finite() {
+                camera
+                    .fov_y
+                    .clamp(1.0e-3, std::f32::consts::PI - 1.0e-3)
+            } else {
+                std::f32::consts::FRAC_PI_3
+            };
+            let focal = viewport_height / (2.0 * (fov_y * 0.5).tan());
+            world_radius * focal / distance
+        }
+        CameraType::Orthographic => {
+            let extent = (camera.ortho_top - camera.ortho_bottom).abs();
+            if !extent.is_finite() || extent <= 0.0 {
+                return f32::INFINITY;
+            }
+            world_radius * viewport_height / extent
+        }
     }
 }
 
@@ -158,6 +338,10 @@ pub struct Renderer {
     config: RenderConfig,
     cameras: RwLock<Vec<Camera>>,
     meshes: RwLock<HashMap<u32, Mesh>>,
+    /// LOD chains keyed by the id their group was registered under. The ids
+    /// share one counter with [`Renderer::meshes`], so a group id never
+    /// collides with a plain mesh id.
+    lod_groups: RwLock<HashMap<u32, MeshLodGroup>>,
     materials: RwLock<HashMap<u32, Material>>,
     lights: RwLock<Vec<Light>>,
     objects: RwLock<Vec<RenderObject>>,
@@ -174,6 +358,7 @@ impl Renderer {
             config,
             cameras: RwLock::new(Vec::new()),
             meshes: RwLock::new(HashMap::new()),
+            lod_groups: RwLock::new(HashMap::new()),
             materials: RwLock::new(HashMap::new()),
             lights: RwLock::new(Vec::new()),
             objects: RwLock::new(Vec::new()),
@@ -205,25 +390,99 @@ impl Renderer {
         id
     }
 
+    /// Registers a LOD chain as one mesh and returns its id, or `None` when the
+    /// chain has no levels.
+    ///
+    /// The group id shares the mesh id counter, so it can be passed to
+    /// [`Renderer::add_object`] exactly like a [`Renderer::register_mesh`] id.
+    /// The chain is copied out of `group` with its bounds sanitised:
+    ///
+    /// - a non-finite bound becomes [`f32::INFINITY`], a negative one `0.0`;
+    /// - levels are stably sorted ascending, so registration order only breaks
+    ///   ties (a zero-width level is unreachable);
+    /// - an empty chain registers nothing and returns `None`.
+    ///
+    /// The levels are owned by the group: they do not appear in
+    /// [`Renderer::with_meshes`], and [`Renderer::for_each_mesh`] visits the
+    /// highest-detail level once.
+    pub fn register_mesh_lod(&self, group: MeshLodGroup) -> Option<u32> {
+        if group.levels.is_empty() {
+            return None;
+        }
+        let mut levels = group.levels;
+        for level in &mut levels {
+            level.max = if level.max.is_finite() {
+                level.max.max(0.0)
+            } else {
+                f32::INFINITY
+            };
+        }
+        // Stable: equal bounds keep registration order.
+        levels.sort_by(|a, b| a.max.total_cmp(&b.max));
+
+        let mut next_id = self.next_mesh_id.write();
+        let id = *next_id;
+        *next_id += 1;
+        self.lod_groups.write().insert(
+            id,
+            MeshLodGroup {
+                metric: group.metric,
+                levels,
+            },
+        );
+        Some(id)
+    }
+
     pub fn unregister_mesh(&self, id: u32) {
         self.meshes.write().remove(&id);
+        self.lod_groups.write().remove(&id);
+    }
+
+    /// Number of registered LOD chains.
+    pub fn lod_group_count(&self) -> usize {
+        self.lod_groups.read().len()
+    }
+
+    /// A copy of the LOD chain registered under `id`, if any.
+    pub fn get_mesh_lod(&self, id: u32) -> Option<MeshLodGroup> {
+        self.lod_groups.read().get(&id).cloned()
     }
 
     /// Deprecated for hot paths: clones the whole mesh. Prefer
     /// [`Renderer::for_each_mesh`] or [`Renderer::with_meshes`].
+    ///
+    /// A LOD group id returns its highest-detail level.
     pub fn get_mesh(&self, id: u32) -> Option<Mesh> {
-        self.meshes.read().get(&id).cloned()
+        if let Some(mesh) = self.meshes.read().get(&id) {
+            return Some(mesh.clone());
+        }
+        self.lod_groups
+            .read()
+            .get(&id)
+            .and_then(|group| group.levels.first())
+            .map(|level| level.mesh.clone())
     }
 
     /// Deprecated for hot paths: clones every vertex of every mesh. Prefer
     /// [`Renderer::for_each_mesh`] or [`Renderer::with_meshes`].
+    ///
+    /// A LOD group is cloned at its highest-detail level only.
     pub fn get_all_meshes(&self) -> Vec<Mesh> {
-        self.meshes.read().values().cloned().collect()
+        let mut meshes: Vec<Mesh> = self.meshes.read().values().cloned().collect();
+        meshes.extend(
+            self.lod_groups
+                .read()
+                .values()
+                .filter_map(|group| group.levels.first().map(|level| level.mesh.clone())),
+        );
+        meshes
     }
 
     /// Visits every registered mesh by reference, without cloning.
     ///
-    /// The mesh map stays read-locked for the duration of the callback, so the
+    /// A LOD group is visited once, at its highest-detail level.
+    ///
+    /// The mesh maps stay read-locked for the duration of the callback, so the
     /// callback must not call back into methods that write-lock meshes.
     pub fn for_each_mesh<F>(&self, mut f: F)
     where
@@ -233,12 +492,20 @@ impl Renderer {
         for mesh in meshes.values() {
             f(mesh);
         }
+        let groups = self.lod_groups.read();
+        for group in groups.values() {
+            if let Some(level) = group.levels.first() {
+                f(&level.mesh);
+            }
+        }
     }
 
     /// Runs `f` with read access to the registered mesh map.
     ///
     /// This is the borrowed alternative to [`Renderer::get_all_meshes`] for
     /// callers that need lookups or a slice instead of a plain iteration.
+    /// LOD chains are not part of this flat map; resolve them through
+    /// [`Renderer::for_each_mesh`] or [`Renderer::get_mesh`].
     pub fn with_meshes<R>(&self, f: impl FnOnce(&HashMap<u32, Mesh>) -> R) -> R {
         let meshes = self.meshes.read();
         f(&meshes)
@@ -319,6 +586,11 @@ impl Renderer {
         self.render_passes.write().remove(index);
     }
 
+    /// Runs every enabled pass in submission order.
+    ///
+    /// The pass list stays read-locked while the passes execute, so a pass
+    /// must not add or remove passes (or otherwise take a write lock on the
+    /// same list) from [`RenderPass::execute`]: that would deadlock.
     pub fn render(&self) {
         // Reset counters in a short-lived guard; passes may take seconds and
         // must not block readers/writers of the stats for the whole frame.
@@ -352,7 +624,7 @@ impl Renderer {
     }
 
     pub fn mesh_count(&self) -> usize {
-        self.meshes.read().len()
+        self.meshes.read().len() + self.lod_groups.read().len()
     }
 
     pub fn material_count(&self) -> usize {
@@ -395,25 +667,188 @@ impl Renderer {
     /// Visits every drawable in the scene. When no [`RenderObject`] was added,
     /// every registered mesh is drawn once with an identity transform and no
     /// material, which keeps the simple demo path working.
+    ///
+    /// Objects whose mesh id is not registered are skipped; an unregistered
+    /// material id degrades to `None` instead of failing the draw.
+    ///
+    /// A mesh registered through [`Renderer::register_mesh_lod`] is resolved
+    /// to the level selected by camera 0 (see [`LodMetric`]); without a camera
+    /// its highest-detail level is kept. Meshes without a LOD chain draw
+    /// exactly as before, so a scene that registers none renders unchanged.
+    ///
+    /// The object, mesh, LOD and material maps stay read-locked for the
+    /// duration of the callback, so the callback must not call back into
+    /// methods that write-lock them (e.g. [`Renderer::register_mesh`]): that
+    /// would deadlock.
     pub fn for_each_object<F>(&self, mut f: F)
     where
         F: FnMut(&Mesh, Option<&Material>, Mat4),
     {
+        // Clone the camera before taking the other locks: the callback runs
+        // under them and must never find the camera lock already held.
+        let camera = self.cameras.read().first().cloned();
         let objects = self.objects.read();
         let meshes = self.meshes.read();
+        let lod_groups = self.lod_groups.read();
         let materials = self.materials.read();
         if objects.is_empty() {
             for mesh in meshes.values() {
                 f(mesh, None, Mat4::identity());
             }
+            for group in lod_groups.values() {
+                if let Some(level) = group.levels.first() {
+                    f(&level.mesh, None, Mat4::identity());
+                }
+            }
         } else {
             for object in objects.iter() {
-                if let Some(mesh) = meshes.get(&object.mesh_id) {
+                if let Some((mesh, _lod)) = resolve_mesh(
+                    &meshes,
+                    &lod_groups,
+                    camera.as_ref(),
+                    object.mesh_id,
+                    &object.transform,
+                ) {
                     let material = object.material_id.and_then(|id| materials.get(&id));
                     f(mesh, material, object.transform);
                 }
             }
         }
+    }
+
+    /// Groups the scene's objects into instanced batches, in stable order.
+    ///
+    /// Each object is LOD-resolved against `camera` exactly like
+    /// [`Renderer::for_each_object`] resolves against camera 0, then grouped by
+    /// `(mesh id, LOD level, resolved material id)`. Batches are sorted by
+    /// [`ObjectBatchKey`] and instances keep their insertion order inside a
+    /// batch, so the same object set always submits in the same order. With no
+    /// objects the same fallback set as `for_each_object` is emitted (one
+    /// identity instance per registered mesh, highest-detail LOD). Passing
+    /// `None` selects the highest-detail LOD level for every object.
+    ///
+    /// Hostile input follows one policy:
+    ///
+    /// - an object whose transform has a non-finite element is skipped (it
+    ///   could never be drawn correctly);
+    /// - an object whose mesh id is not registered is skipped, and a dangling
+    ///   material id resolves to `None`, exactly like `for_each_object`;
+    /// - duplicate ids are not deduplicated: every object is its own instance;
+    /// - there is no artificial instance cap: a batch holds one instance per
+    ///   object, so memory stays linear in the object list (the GPU-side count
+    ///   is what saturates at `u32::MAX`, see
+    ///   [`crate::gpu_mesh::InstancedMeshBatch`]).
+    pub fn object_batches(&self, camera: Option<&Camera>) -> Vec<ObjectDrawBatch> {
+        let mut items = self.resolved_objects(camera);
+        // Stable sort: equal keys keep insertion order for their instances.
+        items.sort_by_key(|(key, _)| *key);
+        let mut batches: Vec<ObjectDrawBatch> = Vec::new();
+        for (key, instance) in items {
+            match batches.last_mut() {
+                Some(batch) if batch.key == key => batch.instances.push(instance),
+                _ => batches.push(ObjectDrawBatch {
+                    key,
+                    instances: vec![instance],
+                }),
+            }
+        }
+        batches
+    }
+
+    /// Submits the scene's instanced batches to `f`: one call per
+    /// [`ObjectDrawBatch`] with the batch's mesh level, material and instances.
+    ///
+    /// This is the instanced counterpart of [`Renderer::for_each_object`];
+    /// the ordering and hostile-input rules are those of
+    /// [`Renderer::object_batches`] (pass `None` for the camera to use camera
+    /// 0). The mesh, LOD and material maps stay read-locked for the callback,
+    /// so it must not write-lock them.
+    pub fn for_each_object_batch<F>(&self, camera: Option<&Camera>, mut f: F)
+    where
+        F: FnMut(&Mesh, Option<&Material>, &ObjectDrawBatch),
+    {
+        let camera = match camera {
+            Some(camera) => Some(camera.clone()),
+            None => self.cameras.read().first().cloned(),
+        };
+        let batches = self.object_batches(camera.as_ref());
+        if batches.is_empty() {
+            return;
+        }
+        let meshes = self.meshes.read();
+        let lod_groups = self.lod_groups.read();
+        let materials = self.materials.read();
+        for batch in &batches {
+            let mesh = match lod_groups.get(&batch.key.mesh_id) {
+                Some(group) => group
+                    .levels
+                    .get(batch.key.lod as usize)
+                    .map(|level| &level.mesh),
+                None => meshes.get(&batch.key.mesh_id),
+            };
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let material = batch.key.material_id.and_then(|id| materials.get(&id));
+            f(mesh, material, batch);
+        }
+    }
+
+    /// Resolves the scene's objects into `(batch key, instance)` pairs.
+    fn resolved_objects(&self, camera: Option<&Camera>) -> Vec<(ObjectBatchKey, ObjectInstance)> {
+        let objects = self.objects.read();
+        let meshes = self.meshes.read();
+        let lod_groups = self.lod_groups.read();
+        let materials = self.materials.read();
+        let mut items = Vec::new();
+        if objects.is_empty() {
+            let mut ids: Vec<u32> = meshes.keys().copied().collect();
+            ids.extend(lod_groups.keys().copied());
+            ids.sort_unstable();
+            for mesh_id in ids {
+                items.push((
+                    ObjectBatchKey {
+                        mesh_id,
+                        lod: 0,
+                        material_id: None,
+                    },
+                    ObjectInstance {
+                        transform: Mat4::identity(),
+                        material_id: None,
+                    },
+                ));
+            }
+        } else {
+            for object in objects.iter() {
+                // One policy for hostile transforms: never batch a matrix
+                // with a non-finite element.
+                if !object.transform.m.iter().all(|value| value.is_finite()) {
+                    continue;
+                }
+                let Some((_mesh, lod)) = resolve_mesh(
+                    &meshes,
+                    &lod_groups,
+                    camera,
+                    object.mesh_id,
+                    &object.transform,
+                ) else {
+                    continue;
+                };
+                let material_id = object.material_id.filter(|id| materials.contains_key(id));
+                items.push((
+                    ObjectBatchKey {
+                        mesh_id: object.mesh_id,
+                        lod: lod as u32,
+                        material_id,
+                    },
+                    ObjectInstance {
+                        transform: object.transform,
+                        material_id,
+                    },
+                ));
+            }
+        }
+        items
     }
 
     /// Shared deferred targets, sized from the render config. Recreated when
@@ -437,6 +872,25 @@ impl Renderer {
     }
 }
 
+/// Resolves one object's mesh id to a mesh level.
+///
+/// LOD groups take precedence over the flat mesh map; the id spaces share one
+/// counter, so at most one of the two contains `mesh_id`. Returns the selected
+/// mesh and its LOD index (`0` for plain meshes).
+fn resolve_mesh<'a>(
+    meshes: &'a HashMap<u32, Mesh>,
+    lod_groups: &'a HashMap<u32, MeshLodGroup>,
+    camera: Option<&Camera>,
+    mesh_id: u32,
+    transform: &Mat4,
+) -> Option<(&'a Mesh, usize)> {
+    if let Some(group) = lod_groups.get(&mesh_id) {
+        let lod = select_lod(&group.levels, group.metric, camera, transform);
+        return group.levels.get(lod).map(|level| (&level.mesh, lod));
+    }
+    meshes.get(&mesh_id).map(|mesh| (mesh, 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,7 +898,7 @@ mod tests {
     use crate::light::LightType;
     use crate::mesh::Vertex;
     use crate::pass::{RenderPass, RenderPassType};
-    use ow_math::Vec3;
+    use ow_math::{Vec3, Vec4};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -570,6 +1024,52 @@ mod tests {
         );
     }
 
+    /// `for_each_object` is the draw enumeration, so its two modes are
+    /// contracts: with no objects it falls back to one identity draw per
+    /// registered mesh and no material; with objects it resolves ids and skips
+    /// dangling ones instead of panicking or dropping the frame.
+    #[test]
+    fn for_each_object_resolves_registered_ids_and_skips_dangling_ones() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let mesh_a = renderer.register_mesh(sample_mesh("alpha", 3));
+        let mesh_b = renderer.register_mesh(sample_mesh("beta", 5));
+        let material = renderer.register_material(Material::new("mat"));
+
+        // No RenderObject: every mesh once, identity, no material.
+        let mut fallback = Vec::new();
+        renderer.for_each_object(|mesh, mat, transform| {
+            fallback.push((mesh.name.clone(), mat.map(|m| m.name.clone()), transform));
+        });
+        fallback.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            fallback,
+            vec![
+                ("alpha".to_string(), None, Mat4::identity()),
+                ("beta".to_string(), None, Mat4::identity()),
+            ]
+        );
+
+        // Objects: a registered mesh + material resolves; a dangling mesh id
+        // is skipped; a dangling material id degrades to `None`.
+        let transform = Mat4::identity();
+        renderer.add_object(RenderObject::new(mesh_a, transform).with_material(material));
+        renderer.add_object(RenderObject::new(999, transform));
+        renderer.add_object(RenderObject::new(mesh_b, transform).with_material(999));
+
+        let mut seen = Vec::new();
+        renderer.for_each_object(|mesh, mat, transform| {
+            seen.push((mesh.name.clone(), mat.map(|m| m.name.clone()), transform));
+        });
+        assert_eq!(
+            seen,
+            vec![
+                ("alpha".to_string(), Some("mat".to_string()), transform),
+                ("beta".to_string(), None, transform),
+            ],
+            "the dangling mesh id must be skipped, not drawn or panic"
+        );
+    }
+
     /// The object list is rebuilt every frame, but its allocation must not be:
     /// after the first frame the same buffer is cleared and refilled, so the
     /// pointer and capacity stay put.
@@ -669,5 +1169,459 @@ mod tests {
         renderer.render();
 
         assert!(ran.load(Ordering::SeqCst), "probe pass did not run");
+    }
+
+    // -- LOD selection -----------------------------------------------------
+
+    /// A mesh whose bounding sphere is the unit sphere at the origin, so LOD
+    /// metrics are exactly the distance from the camera (or its projection).
+    fn unit_sphere_mesh(name: &str) -> Mesh {
+        Mesh::new(name).with_vertices(vec![
+            Vertex::new(Vec3::new(-1.0, 0.0, 0.0)),
+            Vertex::new(Vec3::new(1.0, 0.0, 0.0)),
+        ])
+    }
+
+    fn camera_at(position: Vec3, fov_y: f32, viewport_height: u32) -> Camera {
+        let mut camera = Camera::new_perspective(position, fov_y, 0.1, 10_000.0);
+        camera.set_viewport(crate::camera::Viewport::new(0, 0, 1280, viewport_height));
+        camera.update();
+        camera
+    }
+
+    fn three_level_distance_group() -> MeshLodGroup {
+        MeshLodGroup::new(LodMetric::Distance)
+            .with_level(unit_sphere_mesh("near"), 10.0)
+            .with_level(unit_sphere_mesh("mid"), 30.0)
+            .with_level(unit_sphere_mesh("far"), f32::INFINITY)
+    }
+
+    /// Builds a renderer with one object of `mesh_id` at `transform` and
+    /// returns the names `for_each_object` yields.
+    fn object_mesh_names(
+        renderer: &Renderer,
+        mesh_id: u32,
+        transform: Mat4,
+    ) -> Vec<String> {
+        renderer.clear_objects();
+        renderer.add_object(RenderObject::new(mesh_id, transform));
+        let mut names = Vec::new();
+        renderer.for_each_object(|mesh, _, _| names.push(mesh.name.clone()));
+        names
+    }
+
+    /// Thresholds are half-open: a metric exactly on a bound belongs to the
+    /// next level, so crossing one bound changes the level exactly once.
+    #[test]
+    fn lod_switches_at_the_documented_thresholds() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let id = renderer.register_mesh_lod(three_level_distance_group()).unwrap();
+        renderer.add_camera(camera_at(Vec3::ZERO, 60f32.to_radians(), 720));
+
+        let selected = |distance: f32| {
+            object_mesh_names(&renderer, id, Mat4::translation(Vec3::new(distance, 0.0, 0.0)))
+        };
+        assert_eq!(selected(0.0), vec!["near"]);
+        assert_eq!(selected(9.999), vec!["near"]);
+        assert_eq!(selected(10.0), vec!["mid"], "the bound belongs to the next level");
+        assert_eq!(selected(10.001), vec!["mid"]);
+        assert_eq!(selected(29.999), vec!["mid"]);
+        assert_eq!(selected(30.0), vec!["far"]);
+        assert_eq!(selected(1.0e9), vec!["far"]);
+
+        // Without a camera the highest-detail level is kept.
+        let bare = Renderer::new(RenderConfig::default());
+        let id = bare.register_mesh_lod(three_level_distance_group()).unwrap();
+        assert_eq!(object_mesh_names(&bare, id, Mat4::translation(Vec3::new(1.0e9, 0.0, 0.0))), vec!["near"]);
+    }
+
+    /// Screen-size LOD is resolution independent: the same projected radius
+    /// selects the same level whatever the distance, and the projection is
+    /// exactly `radius * (height / 2) / tan(fov / 2) / distance`.
+    #[test]
+    fn lod_screen_radius_uses_the_projection() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let group = MeshLodGroup::new(LodMetric::ScreenRadius)
+            .with_level(unit_sphere_mesh("small"), 4.0)
+            .with_level(unit_sphere_mesh("medium"), 8.0)
+            .with_level(unit_sphere_mesh("large"), f32::INFINITY);
+        let id = renderer.register_mesh_lod(group).unwrap();
+        // fov 90 degrees, 100 px tall: focal = 100 / (2 * tan(45)) = 50, so a
+        // unit sphere at distance d covers 50 / d pixels.
+        renderer.add_camera(camera_at(Vec3::ZERO, std::f32::consts::FRAC_PI_2, 100));
+
+        let selected = |distance: f32| {
+            object_mesh_names(&renderer, id, Mat4::translation(Vec3::new(distance, 0.0, 0.0)))
+        };
+        assert_eq!(selected(25.0), vec!["small"], "2 px");
+        assert_eq!(selected(10.0), vec!["medium"], "5 px");
+        assert_eq!(selected(5.0), vec!["large"], "10 px");
+
+        // Orthographic: the pixel radius is the world radius over the box
+        // height, independent of distance.
+        let mut ortho = Camera::new_orthographic(Vec3::ZERO, -8.0, 8.0, -5.0, 5.0, 0.1, 100.0);
+        ortho.set_viewport(crate::camera::Viewport::new(0, 0, 100, 100));
+        ortho.update();
+        let renderer = Renderer::new(RenderConfig::default());
+        let id = renderer.register_mesh_lod(
+            MeshLodGroup::new(LodMetric::ScreenRadius)
+                .with_level(unit_sphere_mesh("small"), 8.0)
+                .with_level(unit_sphere_mesh("large"), f32::INFINITY),
+        ).unwrap();
+        renderer.add_camera(ortho);
+        // 1 world unit over a 10-unit box on 100 px is 10 px.
+        assert_eq!(object_mesh_names(&renderer, id, Mat4::identity()), vec!["large"]);
+        assert_eq!(
+            object_mesh_names(&renderer, id, Mat4::translation(Vec3::new(100.0, 0.0, 0.0))),
+            vec!["large"],
+            "orthographic size does not depend on distance"
+        );
+    }
+
+    /// A sweep across a threshold up and back changes the level exactly once
+    /// each way, by exactly one level, and never oscillates: selection is a
+    /// pure function of the metric, with no per-frame state to flicker.
+    #[test]
+    fn lod_selection_has_no_flicker_across_a_threshold() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let id = renderer.register_mesh_lod(three_level_distance_group()).unwrap();
+        renderer.add_camera(camera_at(Vec3::ZERO, 60f32.to_radians(), 720));
+        renderer.add_object(RenderObject::new(id, Mat4::identity()));
+
+        let level_at = |distance: f32| {
+            renderer.objects.write()[0].transform =
+                Mat4::translation(Vec3::new(distance, 0.0, 0.0));
+            renderer.object_batches(Some(&renderer.get_camera(0).unwrap()))[0].key.lod
+        };
+
+        // 0..=50 crosses both bounds (10 and 30). Sweeping back must be the
+        // exact mirror: selection keeps no state between calls.
+        let upward: Vec<u32> = (0..=1000).map(|i| level_at(i as f32 * 0.05)).collect();
+        let downward: Vec<u32> = (0..=1000).rev().map(|i| level_at(i as f32 * 0.05)).collect();
+        assert_eq!(downward, upward.iter().rev().copied().collect::<Vec<_>>());
+        let upward_again: Vec<u32> = (0..=1000).map(|i| level_at(i as f32 * 0.05)).collect();
+        assert_eq!(upward_again, upward, "the same sweep must repeat exactly");
+
+        let mut changes = Vec::new();
+        for pair in upward.windows(2) {
+            assert!(pair[1] >= pair[0], "the level must never go back: {pair:?}");
+            if pair[1] != pair[0] {
+                assert_eq!(pair[1], pair[0] + 1, "a threshold changes exactly one level");
+                changes.push(pair[0]);
+            }
+        }
+        assert_eq!(changes, vec![0, 1], "one switch per threshold, in order");
+
+        // Re-evaluating the same distance never changes the answer.
+        for distance in [9.99, 10.0, 10.01, 29.99, 30.0, 30.01] {
+            renderer.objects.write()[0].transform =
+                Mat4::translation(Vec3::new(distance, 0.0, 0.0));
+            let camera = renderer.get_camera(0).unwrap();
+            let first = renderer.object_batches(Some(&camera))[0].key.lod;
+            for _ in 0..8 {
+                assert_eq!(renderer.object_batches(Some(&camera))[0].key.lod, first);
+            }
+        }
+    }
+
+    /// Bounds are sanitised and stably sorted; an empty chain is rejected and
+    /// a zero-width level is never selected.
+    #[test]
+    fn lod_hostile_bounds_are_sanitised_and_sorted() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let group = MeshLodGroup::new(LodMetric::Distance)
+            .with_level(unit_sphere_mesh("nan"), f32::NAN)
+            .with_level(unit_sphere_mesh("negative"), -5.0)
+            .with_level(unit_sphere_mesh("twenty"), 20.0)
+            .with_level(unit_sphere_mesh("ten"), 10.0);
+        let id = renderer.register_mesh_lod(group).unwrap();
+        let stored = renderer.get_mesh_lod(id).unwrap();
+        assert_eq!(
+            stored.levels.iter().map(|level| level.max).collect::<Vec<_>>(),
+            vec![0.0, 10.0, 20.0, f32::INFINITY]
+        );
+        assert_eq!(
+            stored.levels.iter().map(|level| level.mesh.name.as_str()).collect::<Vec<_>>(),
+            vec!["negative", "ten", "twenty", "nan"]
+        );
+        assert_eq!(renderer.lod_group_count(), 1);
+        assert_eq!(renderer.mesh_count(), 1, "a LOD group counts as one mesh");
+        assert_eq!(renderer.get_mesh(id).unwrap().name, "negative");
+
+        // Empty chain: nothing is registered.
+        assert_eq!(
+            renderer.register_mesh_lod(MeshLodGroup::new(LodMetric::Distance)),
+            None
+        );
+
+        // Duplicate bounds: the earlier level spans an empty range and is
+        // never selected.
+        let renderer = Renderer::new(RenderConfig::default());
+        let id = renderer.register_mesh_lod(
+            MeshLodGroup::new(LodMetric::Distance)
+                .with_level(unit_sphere_mesh("first"), 10.0)
+                .with_level(unit_sphere_mesh("duplicate"), 10.0)
+                .with_level(unit_sphere_mesh("last"), f32::INFINITY),
+        ).unwrap();
+        renderer.add_camera(camera_at(Vec3::ZERO, 60f32.to_radians(), 720));
+        let mut seen = Vec::new();
+        for i in 0..=400 {
+            let distance = i as f32 * 0.1;
+            seen.extend(object_mesh_names(
+                &renderer,
+                id,
+                Mat4::translation(Vec3::new(distance, 0.0, 0.0)),
+            ));
+        }
+        assert!(seen.iter().any(|name| name == "first"));
+        assert!(seen.iter().any(|name| name == "last"));
+        assert!(!seen.iter().any(|name| name == "duplicate"));
+
+        // Unregistering removes the chain.
+        renderer.unregister_mesh(id);
+        assert_eq!(renderer.lod_group_count(), 0);
+        assert_eq!(renderer.mesh_count(), 0);
+    }
+
+    // -- Instanced batches -------------------------------------------------
+
+    /// The DoD at the renderer level: 1,000 objects of one mesh and material
+    /// become one batch carrying every transform, in insertion order.
+    #[test]
+    fn a_thousand_instances_of_one_mesh_submit_as_one_batch() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let mesh = renderer.register_mesh(sample_mesh("crowd", 3));
+        let material = renderer.register_material(Material::new("mat"));
+        let transforms: Vec<Mat4> = (0..1000)
+            .map(|i| Mat4::translation(Vec3::new(i as f32, (i % 7) as f32, 0.0)))
+            .collect();
+        for &transform in &transforms {
+            renderer.add_object(RenderObject::new(mesh, transform).with_material(material));
+        }
+
+        let batches = renderer.object_batches(None);
+        assert_eq!(batches.len(), 1, "one batch per mesh/material");
+        assert_eq!(
+            batches[0].key,
+            ObjectBatchKey {
+                mesh_id: mesh,
+                lod: 0,
+                material_id: Some(material)
+            }
+        );
+        assert_eq!(batches[0].instances.len(), 1000);
+        for (instance, transform) in batches[0].instances.iter().zip(&transforms) {
+            assert_eq!(instance.transform, *transform);
+            assert_eq!(instance.material_id, Some(material));
+        }
+
+        let mut submissions = 0;
+        renderer.for_each_object_batch(None, |mesh, material, batch| {
+            submissions += 1;
+            assert_eq!(mesh.name, "crowd");
+            assert_eq!(material.map(|material| material.name.as_str()), Some("mat"));
+            assert_eq!(batch.instances.len(), 1000);
+        });
+        assert_eq!(submissions, 1, "one submission for the whole batch");
+    }
+
+    /// Batch order is the stable key order, independent of insertion order,
+    /// while instances keep their insertion order inside a batch.
+    #[test]
+    fn batches_sort_by_key_and_keep_instance_order() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let mesh_a = renderer.register_mesh(sample_mesh("a", 2));
+        let mesh_b = renderer.register_mesh(sample_mesh("b", 2));
+        let material_x = renderer.register_material(Material::new("x"));
+        let material_y = renderer.register_material(Material::new("y"));
+
+        // Interleave every (mesh, material) pair, two instances each.
+        let mut expected: HashMap<ObjectBatchKey, Vec<Mat4>> = HashMap::new();
+        for i in 0..2 {
+            for (mesh, material) in [
+                (mesh_b, material_y),
+                (mesh_a, material_x),
+                (mesh_b, material_x),
+                (mesh_a, material_y),
+            ] {
+                let transform = Mat4::translation(Vec3::new(i as f32, mesh as f32, material as f32));
+                renderer.add_object(RenderObject::new(mesh, transform).with_material(material));
+                expected
+                    .entry(ObjectBatchKey { mesh_id: mesh, lod: 0, material_id: Some(material) })
+                    .or_default()
+                    .push(transform);
+            }
+        }
+
+        let batches = renderer.object_batches(None);
+        let keys: Vec<ObjectBatchKey> = batches.iter().map(|batch| batch.key).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "batches are emitted in key order");
+        assert_eq!(keys.len(), 4);
+        for batch in &batches {
+            let transforms: Vec<Mat4> =
+                batch.instances.iter().map(|instance| instance.transform).collect();
+            assert_eq!(transforms, expected[&batch.key], "{:?}", batch.key);
+        }
+    }
+
+    /// The empty-object fallback emits exactly the same draw set as
+    /// `for_each_object`: every registered mesh once, identity, no material,
+    /// and a LOD chain at its highest-detail level only.
+    #[test]
+    fn object_batches_fallback_matches_for_each_object() {
+        let renderer = Renderer::new(RenderConfig::default());
+        renderer.register_mesh(sample_mesh("plain", 3));
+        renderer.register_mesh_lod(three_level_distance_group());
+
+        let mut draws = Vec::new();
+        renderer.for_each_object(|mesh, material, transform| {
+            draws.push((mesh.name.clone(), material.map(|m| m.name.clone()), transform));
+        });
+        draws.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let batches = renderer.object_batches(None);
+        assert_eq!(batches.len(), renderer.mesh_count());
+        assert_eq!(batches.len(), 2);
+
+        let mut batched = Vec::new();
+        renderer.for_each_object_batch(None, |mesh, material, batch| {
+            for instance in &batch.instances {
+                batched.push((mesh.name.clone(), material.map(|m| m.name.clone()), instance.transform));
+            }
+        });
+        batched.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(draws, batched);
+
+        // An empty scene submits nothing.
+        let empty = Renderer::new(RenderConfig::default());
+        assert!(empty.object_batches(None).is_empty());
+        let mut submitted = 0;
+        empty.for_each_object_batch(None, |_, _, _| submitted += 1);
+        assert_eq!(submitted, 0);
+    }
+
+    /// One policy for hostile objects: non-finite transforms and dangling
+    /// mesh ids are skipped, dangling materials degrade to `None`, and
+    /// duplicate ids are distinct instances rather than deduplicated.
+    #[test]
+    fn hostile_objects_follow_the_batch_policy() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let mesh = renderer.register_mesh(sample_mesh("mesh", 3));
+        let material = renderer.register_material(Material::new("material"));
+        let good = Mat4::translation(Vec3::new(1.0, 2.0, 3.0));
+
+        renderer.add_object(RenderObject::new(mesh, good).with_material(material));
+        renderer.add_object(RenderObject::new(mesh, Mat4 { m: [f32::NAN; 16] }));
+        renderer.add_object(RenderObject::new(mesh, Mat4::translation(Vec3::new(f32::INFINITY, 0.0, 0.0))));
+        renderer.add_object(RenderObject::new(999, good));
+        renderer.add_object(RenderObject::new(mesh, good).with_material(999));
+        renderer.add_object(RenderObject::new(mesh, good).with_material(material));
+
+        let batches = renderer.object_batches(None);
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        let without_material = &batches[0];
+        let with_material = &batches[1];
+        assert_eq!(without_material.key.material_id, None, "a dangling material degrades");
+        assert_eq!(without_material.instances.len(), 1);
+        assert_eq!(with_material.key.material_id, Some(material));
+        assert_eq!(with_material.instances.len(), 2, "duplicates stay distinct instances");
+        assert_eq!(with_material.instances[0].transform, good);
+        assert_eq!(with_material.instances[1].transform, good);
+    }
+
+    /// A very large object list stays one batch per key; nothing is capped or
+    /// dropped and the count is carried exactly.
+    #[test]
+    fn a_huge_object_list_stays_one_batch_per_key() {
+        const COUNT: usize = 100_000;
+        let renderer = Renderer::new(RenderConfig::default());
+        let mesh = renderer.register_mesh(sample_mesh("huge", 1));
+        for i in 0..COUNT {
+            renderer.add_object(RenderObject::new(mesh, Mat4::translation(Vec3::new(i as f32, 0.0, 0.0))));
+        }
+
+        let batches = renderer.object_batches(None);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].instances.len(), COUNT);
+        assert_eq!(batches[0].instances[COUNT - 1].transform, Mat4::translation(Vec3::new((COUNT - 1) as f32, 0.0, 0.0)));
+    }
+
+    /// Batching only reorders opaque draws, so the software G-buffer must be
+    /// pixel-identical whether the objects were inserted in scene order or in
+    /// batch-key order.
+    #[test]
+    fn batching_does_not_change_the_software_scene_pixels() {
+        use crate::pass::GeometryPass;
+
+        fn quad_mesh(half: f32) -> Mesh {
+            let vertex = |x: f32, y: f32| {
+                Vertex::new(Vec3::new(x, y, 0.0)).with_normal(Vec3::FORWARD)
+            };
+            Mesh::new("quad")
+                .with_vertices(vec![
+                    vertex(-half, -half),
+                    vertex(half, -half),
+                    vertex(half, half),
+                    vertex(-half, half),
+                ])
+                .with_indices(vec![0, 1, 2, 0, 2, 3])
+        }
+
+        fn scene(insertion_order: &[usize]) -> Renderer {
+            let renderer = Renderer::new(RenderConfig {
+                width: 64,
+                height: 64,
+                shadow_map_size: 256,
+                ..RenderConfig::default()
+            });
+            let mut camera =
+                Camera::new_perspective(Vec3::new(0.0, 0.0, 5.0), 60f32.to_radians(), 0.1, 100.0);
+            camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
+            camera.projection_matrix = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+            renderer.add_camera(camera);
+
+            let mesh = renderer.register_mesh(quad_mesh(1.0));
+            let materials: Vec<u32> = [
+                Vec4::new(1.0, 0.0, 0.0, 1.0),
+                Vec4::new(0.0, 1.0, 0.0, 1.0),
+                Vec4::new(0.0, 0.0, 1.0, 1.0),
+            ]
+            .into_iter()
+            .map(|color| renderer.register_material(Material::new("m").with_base_color(color)))
+            .collect();
+            // Three overlapping quads at distinct depths.
+            let objects: Vec<RenderObject> = (0..3)
+                .map(|i| {
+                    RenderObject::new(mesh, Mat4::translation(Vec3::new(i as f32 * 0.25, 0.0, -(i as f32) * 0.5)))
+                        .with_material(materials[i])
+                })
+                .collect();
+            for &index in insertion_order {
+                renderer.add_object(objects[index]);
+            }
+            renderer
+        }
+
+        type Pixels = (Vec<Vec4>, Vec<Vec4>, Vec<Vec4>, Vec<f32>);
+        fn render(renderer: &Renderer) -> Pixels {
+            let frame = renderer.deferred_frame();
+            GeometryPass::new().execute(renderer);
+            let gbuffer = frame.gbuffer.read();
+            (
+                gbuffer.albedo.pixels.clone(),
+                gbuffer.normal.pixels.clone(),
+                gbuffer.position.pixels.clone(),
+                gbuffer.depth.depth.clone(),
+            )
+        }
+
+        let in_scene_order = render(&scene(&[0, 1, 2]));
+        let in_batch_order = render(&scene(&[2, 0, 1]));
+        assert_eq!(in_scene_order, in_batch_order, "reordering opaque draws changed a pixel");
+
+        // The scene actually shades something (not an empty black vs black).
+        assert!(in_scene_order.0.iter().filter(|pixel| pixel.x > 0.5).count() > 100);
     }
 }
