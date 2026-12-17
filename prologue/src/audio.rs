@@ -264,7 +264,8 @@ const RADIO_LOOP_SECONDS: f32 = 4.0;
 
 /// Stealing priority of the radio bed. It is a persistent music voice, so
 /// ordinary SFX must not evict it while [`Audio::radio_active`] still reports
-/// it as playing.
+/// it as playing. The same value is preset for admission, so a bed that was
+/// stopped (cap `0`, stealing) wins the steal when it restarts.
 const RADIO_PRIORITY: f32 = 10.0;
 
 /// Reverb zone covering the bank interior: a wet AABB that fades out through
@@ -873,8 +874,32 @@ impl Audio {
         self.play_loop_at(s, None)
     }
 
+    /// Whether loop `s` still runs, reconciling the cached flag with the
+    /// mixer's live voice table.
+    ///
+    /// A voice can disappear without this wrapper being told (voice stealing,
+    /// [`AudioSystem::set_voice_cap`]`(0)`), so a cached `true` is only a
+    /// hint. A stale entry is cleared and its occlusion source forgotten, so
+    /// the next [`Self::play_loop`] restarts the loop instead of refusing and
+    /// [`Self::set_loop_position`] stops driving a dead voice. A paused voice
+    /// still owns its slot and counts as running.
+    fn loop_running(&mut self, s: Sound) -> bool {
+        let running = self
+            .ids
+            .get(&s)
+            .is_some_and(|&id| self.system.is_sound_active(id));
+        let cached = self.looping.get(&s).copied().unwrap_or(false);
+        if cached != running {
+            self.looping.insert(s, running);
+            if !running {
+                self.occlusion.untrack(s);
+            }
+        }
+        running
+    }
+
     pub fn play_loop_at(&mut self, s: Sound, position: Option<Vec3>) -> bool {
-        if !self.enabled || self.looping.get(&s).copied().unwrap_or(false) {
+        if !self.enabled || self.loop_running(s) {
             return false;
         }
         let Some(&id) = self.ids.get(&s) else {
@@ -896,8 +921,13 @@ impl Audio {
     }
 
     /// Moves an active loop (for example the siren following the police car).
+    ///
+    /// The cached loop flag is reconciled with the live voice table first: a
+    /// loop whose voice was stolen or stopped by the mixer is no longer
+    /// tracked, and this call is ignored until [`Self::play_loop`] restarts it
+    /// (a paused loop is still active and is moved in place).
     pub fn set_loop_position(&mut self, s: Sound, position: Vec3) {
-        if !self.looping.get(&s).copied().unwrap_or(false) {
+        if !self.loop_running(s) {
             return;
         }
         if let Some(&id) = self.ids.get(&s) {
@@ -907,7 +937,7 @@ impl Audio {
     }
 
     pub fn stop_loop(&mut self, s: Sound) {
-        if !self.looping.get(&s).copied().unwrap_or(false) {
+        if !self.loop_running(s) {
             return;
         }
         self.looping.insert(s, false);
@@ -999,12 +1029,15 @@ impl Audio {
             return false;
         }
         self.radio_active = false;
+        // Preset the priority *before* admission: `set_sound_priority` only
+        // raises a live voice, so a restart under a full cap was scored with
+        // priority 0 and could be refused by any priority incumbent.
+        self.system
+            .set_sound_admission_priority(self.radio_id, RADIO_PRIORITY);
         if self
             .system
             .play_looping_sound_on(self.radio_id, None, ChannelGroup::Music)
         {
-            self.system
-                .set_sound_priority(self.radio_id, RADIO_PRIORITY);
             self.radio_active = true;
             self.played.push("radio");
             true
@@ -1254,6 +1287,13 @@ mod tests {
 
     fn silent_audio(enabled: bool) -> Audio {
         Audio::new(Path::new("__missing_audio_assets__"), enabled)
+    }
+
+    /// A long, audible looping asset for the loop-cache pins.
+    fn looping_tone() -> ow_audio::Sound {
+        ow_audio::Sound::new("loop", ow_audio::SoundFormat::PCM16, 48_000, 1)
+            .with_samples(vec![0.5; 4_800])
+            .with_playback_mode(PlaybackMode::Loop)
     }
 
     #[test]
@@ -1597,6 +1637,52 @@ mod tests {
     }
 
     #[test]
+    fn a_stolen_loop_restarts_and_still_follows_position() {
+        // The loop cache is a hint: a Siren evicted by voice stealing used to
+        // stay cached as running, so `play_loop` refused forever and
+        // `set_loop_position` kept driving a dead voice.
+        let mut audio = silent_audio(true);
+        audio.system.set_listener_orientation(Vec3::FORWARD, Vec3::UP);
+        audio.system.set_voice_cap(1);
+
+        let siren = audio.system.register_sound(looping_tone());
+        audio.ids.insert(Sound::Siren, siren);
+        assert!(audio.play_loop(Sound::Siren));
+
+        // An equally audible second voice steals the only slot.
+        let stolen_by = audio.system.register_sound(looping_tone());
+        assert!(audio.system.play_sound(stolen_by, None));
+        assert!(!audio.system.is_sound_active(siren), "the loop was evicted");
+
+        // A position update while the loop is dead must not keep tracking it.
+        audio.set_loop_position(Sound::Siren, Vec3::new(500.0, 0.0, 0.0));
+        assert!(
+            !audio.occlusion.sources.contains_key(&Sound::Siren),
+            "a dead loop must not keep an occlusion source"
+        );
+
+        // The live voice table wins over the stale cache: the loop restarts.
+        assert!(audio.play_loop(Sound::Siren), "a stolen loop must restart");
+        assert!(audio.system.is_sound_active(siren));
+
+        // The restarted loop follows position updates: facing +Z puts right
+        // at -X, so +X pans hard left.
+        audio.set_loop_position(Sound::Siren, Vec3::new(10.0, 0.0, 0.0));
+        let mut out = vec![0.0; 480 * 2];
+        audio.system.mix_interleaved(&mut out);
+        let rms = |channel: usize| {
+            let samples: Vec<f32> = out.iter().skip(channel).step_by(2).copied().collect();
+            (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+        };
+        assert!(rms(0) > rms(1) * 4.0, "left {} right {}", rms(0), rms(1));
+
+        // A paused loop still owns its slot, so play_loop must not stack.
+        audio.system.pause_sound(siren);
+        assert!(!audio.play_loop(Sound::Siren));
+        assert_eq!(audio.system.voice_ids_for_sound(siren).len(), 1);
+    }
+
+    #[test]
     fn non_finite_listener_is_ignored() {
         let mut audio = silent_audio(false);
         let inside = Vec3::new(0.0, CEILING_Y * 0.5, 20.0);
@@ -1644,6 +1730,34 @@ mod tests {
         );
         assert_eq!(audio.system.voice_count(), 1);
         assert!(audio.radio_playing());
+    }
+
+    #[test]
+    fn radio_wins_admission_against_a_priority_incumbent() {
+        // AV2-7 edge 3: RADIO_PRIORITY used to protect the bed only after it
+        // was admitted, so a restart under a full cap was scored with
+        // priority 0 and could be refused by a priority incumbent.
+        let mut audio = silent_audio(true);
+        audio.system.set_voice_cap(1);
+
+        let sfx = audio.system.register_sound(
+            ow_audio::Sound::new("sfx", ow_audio::SoundFormat::PCM16, 48_000, 1)
+                .with_samples(vec![1.0; 64]),
+        );
+        assert!(audio.system.play_sound_on(sfx, None, ChannelGroup::SFX));
+        // Priority 4 leaves the SFX at 5.0 audibility: above the radio's
+        // un-preset 0.5 (volume 0.5), below its 5.5 with RADIO_PRIORITY 10.
+        audio.system.set_sound_priority(sfx, 4.0);
+
+        assert!(
+            audio.start_radio(),
+            "the music bed must win the steal, not be refused"
+        );
+        assert!(audio.radio_playing());
+        assert!(
+            !audio.system.is_sound_active(sfx),
+            "the lower-priority SFX is the victim"
+        );
     }
 
     /// Emulates the app's per-frame `sync_radio`: the stage decides whether

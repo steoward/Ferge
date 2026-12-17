@@ -79,6 +79,10 @@ pub struct AudioSystem {
     next_sound_id: RwLock<u32>,
     next_voice_id: RwLock<u32>,
     next_zone_id: RwLock<u32>,
+    /// Priority preset for future voices of a sound id, applied at admission
+    /// (see [`AudioSystem::set_sound_admission_priority`]). Read before the
+    /// `voices` lock, like the other per-sound state.
+    admission_priorities: RwLock<HashMap<u32, f32>>,
     /// Live voice cap; starts at [`AudioConfig::max_voices`].
     voice_cap: AtomicUsize,
     is_initialized: RwLock<bool>,
@@ -176,6 +180,7 @@ impl AudioSystem {
             next_sound_id: RwLock::new(0),
             next_voice_id: RwLock::new(0),
             next_zone_id: RwLock::new(0),
+            admission_priorities: RwLock::new(HashMap::new()),
             voice_cap: AtomicUsize::new(voice_cap),
             is_initialized: RwLock::new(false),
             #[cfg(test)]
@@ -213,6 +218,7 @@ impl AudioSystem {
     pub fn unregister_sound(&self, id: u32) {
         self.stop_sound(id);
         self.sounds.write().remove(&id);
+        self.admission_priorities.write().remove(&id);
     }
 
     pub fn get_sound(&self, id: u32) -> Option<Sound> {
@@ -226,25 +232,39 @@ impl AudioSystem {
     /// being admitted as a full-volume 2D bed.
     ///
     /// When the voice cap is full the newcomer is scored as a fresh voice
-    /// (volume `1`, no occlusion, priority `0`): [`Self::set_sound_priority`]
-    /// only raises live voices, so an incumbent keeps its priority advantage
-    /// over a future voice. A paused incumbent scores zero audibility and can
-    /// be evicted by any newcomer, which frees its slot.
+    /// (volume `1`, no occlusion, priority from
+    /// [`Self::set_sound_admission_priority`], `0` by default):
+    /// [`Self::set_sound_priority`] only raises live voices, so an incumbent
+    /// keeps its priority advantage over a future voice unless the caller
+    /// presets one. A paused incumbent scores zero audibility and can be
+    /// evicted by any newcomer, which frees its slot.
     pub fn play_sound(&self, id: u32, position: Option<Vec3>) -> bool {
         self.play_sound_on(id, position, ChannelGroup::Master)
     }
 
     /// Starts a new voice routed to a specific mixer bus.
+    ///
+    /// Shares [`Self::play_sound`]'s admission contract: a non-finite
+    /// `position` is rejected (`false`) and a full voice cap may refuse a
+    /// newcomer that is less audible than the voices already playing.
     pub fn play_sound_on(&self, id: u32, position: Option<Vec3>, group: ChannelGroup) -> bool {
         self.start_voice(id, position, None, group)
     }
 
     /// Starts a voice that loops regardless of the asset's playback mode.
+    ///
+    /// Shares [`Self::play_sound`]'s admission contract: a non-finite
+    /// `position` is rejected (`false`) and a full voice cap may refuse a
+    /// newcomer that is less audible than the voices already playing.
     pub fn play_looping_sound(&self, id: u32, position: Option<Vec3>) -> bool {
         self.start_voice(id, position, Some(true), ChannelGroup::Master)
     }
 
     /// Looping variant routed to a specific bus.
+    ///
+    /// Shares [`Self::play_sound`]'s admission contract: a non-finite
+    /// `position` is rejected (`false`) and a full voice cap may refuse a
+    /// newcomer that is less audible than the voices already playing.
     pub fn play_looping_sound_on(
         &self,
         id: u32,
@@ -297,6 +317,18 @@ impl AudioSystem {
             )
         };
 
+        // A caller can preset the priority of a future voice (for example the
+        // radio bed restarting under a full cap). Unlike `set_sound_priority`,
+        // which only raises live voices, this preset is part of the admission
+        // score below and of the voice that is created. It is read before the
+        // `voices` lock, so lock order is unchanged.
+        let admission_priority = self
+            .admission_priorities
+            .read()
+            .get(&id)
+            .copied()
+            .unwrap_or(0.0);
+
         // Laziness (AU-10): only snapshot the shared state when the cap is
         // full. Snapshot before taking the voice lock so building it never
         // stalls the mixer, and so lock order stays
@@ -341,7 +373,7 @@ impl AudioSystem {
                     1.0,
                     Some(&sound_audibility),
                     position,
-                    0.0,
+                    admission_priority,
                     1.0,
                     group,
                     listener_position,
@@ -408,7 +440,7 @@ impl AudioSystem {
             low_pass_hz: 20_000.0,
             occlusion: 0.0,
             occlusion_params: OcclusionParams::default(),
-            priority: 0.0,
+            priority: admission_priority,
             filter: LowPass::default(),
         });
         true
@@ -642,6 +674,23 @@ impl AudioSystem {
                 voice.priority = priority;
             }
         }
+    }
+
+    /// Presets the stealing priority of `id`'s future voices.
+    ///
+    /// [`Self::set_sound_priority`] only raises voices that already exist, so
+    /// a sound that is started (or restarted) while the voice cap is full is
+    /// otherwise scored as a fresh voice with priority `0` and can be refused
+    /// even though it is meant to outrank ordinary SFX. The preset is part of
+    /// the newcomer's admission score and becomes the priority of the voice it
+    /// creates. The default is `0`, which keeps admission identical to the
+    /// behaviour before this API existed. Values are sanitised like
+    /// [`Self::set_sound_priority`]: non-finite becomes `0` and negative is
+    /// clamped to `0`.
+    pub fn set_sound_admission_priority(&self, id: u32, priority: f32) {
+        self.admission_priorities
+            .write()
+            .insert(id, sanitize_priority(priority));
     }
 
     /// Sets the stealing priority of a single voice.
@@ -1543,6 +1592,56 @@ mod tests {
             vec![0, 2],
             "the low-priority voice must be stolen first"
         );
+    }
+
+    #[test]
+    fn admission_priority_applies_to_a_future_voice() {
+        // AV2-7 edge 3: the candidate was always scored with priority 0, so a
+        // priority incumbent refused a newcomer no matter how important the
+        // newcomer's sound was meant to be.
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 1,
+            ..Default::default()
+        });
+        let incumbent = system.register_sound(tone(48000, 1.0, 440.0));
+        let candidate = system.register_sound(tone(48000, 1.0, 440.0));
+
+        assert!(system.play_sound(incumbent, Some(Vec3::new(10.0, 0.0, 0.0))));
+        system.set_sound_priority(incumbent, 5.0);
+
+        // No preset: the equal newcomer still loses, exactly as before.
+        assert!(!system.play_sound(candidate, Some(Vec3::new(10.0, 0.0, 0.0))));
+        assert_eq!(system.voice_ids(), vec![0]);
+
+        // The preset is part of the admission score...
+        system.set_sound_admission_priority(candidate, 6.0);
+        assert!(system.play_sound(candidate, Some(Vec3::new(10.0, 0.0, 0.0))));
+        assert_eq!(system.voice_ids(), vec![1]);
+
+        // ...and of the voice it created: an equal newcomer cannot evict it.
+        assert!(!system.play_sound(incumbent, Some(Vec3::new(10.0, 0.0, 0.0))));
+        assert_eq!(system.voice_ids(), vec![1]);
+    }
+
+    #[test]
+    fn admission_priority_is_sanitised_like_a_live_priority() {
+        let system = AudioSystem::new(AudioConfig {
+            max_voices: 1,
+            ..Default::default()
+        });
+        let incumbent = system.register_sound(tone(48000, 1.0, 440.0));
+        let candidate = system.register_sound(tone(48000, 1.0, 440.0));
+        assert!(system.play_sound(incumbent, Some(Vec3::new(10.0, 0.0, 0.0))));
+        system.set_sound_priority(incumbent, 5.0);
+
+        for garbage in [f32::NAN, f32::INFINITY, -5.0] {
+            system.set_sound_admission_priority(candidate, garbage);
+            assert!(
+                !system.play_sound(candidate, Some(Vec3::new(10.0, 0.0, 0.0))),
+                "{garbage} must sanitise to priority 0"
+            );
+        }
+        assert_eq!(system.voice_ids(), vec![0]);
     }
 
     #[test]
