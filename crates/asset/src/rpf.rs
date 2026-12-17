@@ -522,8 +522,16 @@ impl<R: Read + Seek> RpfArchive<R> {
             let mut visited_directories: HashSet<usize> = HashSet::new();
             let mut expansions = 0usize;
             let expansion_budget = raw_entries.len().max(1);
+            // The expansion budget alone still lets every directory claim
+            // every entry: `entries` expansions times `entries` children is
+            // quadratic work (a 1 MiB TOC is ~4 billion path formats), and a
+            // crafted archive can push the stack once per claimed child. A
+            // well-formed tree visits each entry exactly once, so a linear
+            // budget leaves real archives untouched while bounding the work.
+            let mut child_visits = 0usize;
+            let child_visit_budget = raw_entries.len().saturating_mul(4).saturating_add(16);
             let mut stack = vec![(0usize, String::new())];
-            while let Some((dir_idx, current_path)) = stack.pop() {
+            'expand: while let Some((dir_idx, current_path)) = stack.pop() {
                 if !visited_directories.insert(dir_idx) {
                     continue;
                 }
@@ -540,6 +548,10 @@ impl<R: Read + Seek> RpfArchive<R> {
                 for i in start_idx..start_idx.saturating_add(count) {
                     if i >= raw_entries.len() {
                         break;
+                    }
+                    child_visits += 1;
+                    if child_visits > child_visit_budget {
+                        break 'expand;
                     }
                     let child_name = raw_entries[i].name().to_string();
                     let child_path = if current_path.is_empty() {
@@ -2366,6 +2378,1009 @@ mod tests {
         assert!(
             matches!(error, RpfError::UnsupportedEncryption(RpfEncryption::Aes)),
             "{error:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic hostile-input sweep (rpf-fuzz)
+    // -----------------------------------------------------------------------
+    //
+    // `RpfArchive` parses untrusted bytes: TOC counts, offsets and extents are
+    // attacker-controlled, directory ranges may overlap, cycle or point outside
+    // the TOC, and payloads may claim encryption or compression. This is a
+    // normal `#[test]`, not a `cargo-fuzz` target, following
+    // `crates/net/tests/fuzz_decoders.rs`: the corpus is generated from valid
+    // seeds with a fixed xorshift seed, so every failure is reproducible byte
+    // for byte and the sweep needs no new dependency.
+    //
+    // Per case the sweep asserts:
+    // - no panic (caught and reported with the exact input),
+    // - bounded work: bytes read are a linear function of the input length
+    //   (a whole-sweep watchdog turns a loop into a failure, not a stuck
+    //   suite),
+    // - bounded allocation: peak heap use is a constant multiple of the input
+    //   length (thread-local meter, so parallel tests cannot pollute it),
+    // - typed rejects: an in-memory archive never reports `RpfError::Io` after
+    //   its header was read, and a rejected read is always an `RpfError`
+    //   variant, never a panic or a silently truncated success.
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Allocator that tracks live heap bytes and their peak per thread.
+    struct PeakAllocator;
+
+    thread_local! {
+        static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+        static PEAK_BYTES: Cell<usize> = const { Cell::new(0) };
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note_alloc(size: usize) {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        let _ = LIVE_BYTES.try_with(|live| {
+            let now = live.get() + size;
+            live.set(now);
+            let _ = PEAK_BYTES.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    fn note_dealloc(size: usize) {
+        let _ = LIVE_BYTES.try_with(|live| live.set(live.get().saturating_sub(size)));
+    }
+
+    unsafe impl GlobalAlloc for PeakAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let pointer = System.alloc(layout);
+            if !pointer.is_null() {
+                note_alloc(layout.size());
+            }
+            pointer
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let pointer = System.alloc_zeroed(layout);
+            if !pointer.is_null() {
+                note_alloc(layout.size());
+            }
+            pointer
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_pointer = System.realloc(pointer, layout, new_size);
+            if !new_pointer.is_null() {
+                note_dealloc(layout.size());
+                note_alloc(new_size);
+            }
+            new_pointer
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            note_dealloc(layout.size());
+            System.dealloc(pointer, layout);
+        }
+    }
+
+    #[global_allocator]
+    static PEAK_ALLOCATOR: PeakAllocator = PeakAllocator;
+
+    /// Runs `work` and returns its value with the peak heap bytes it allocated
+    /// on this thread above what was already live.
+    fn measure_peak<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let baseline = LIVE_BYTES.with(Cell::get);
+        PEAK_BYTES.with(|peak| peak.set(baseline));
+        let value = work();
+        let peak = PEAK_BYTES.with(Cell::get);
+        (value, peak.saturating_sub(baseline))
+    }
+
+    /// Runs `work` and returns its value with the number of heap allocations
+    /// it made on this thread.
+    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATIONS.with(|count| count.set(0));
+        let value = work();
+        (value, ALLOCATIONS.with(Cell::get))
+    }
+
+    /// Metered in-memory archive source: counts the bytes read and seeks made
+    /// so one case's work can be asserted against its input length.
+    struct MeteredReader<'a> {
+        inner: Cursor<&'a [u8]>,
+        bytes_read: &'a Cell<u64>,
+        seeks: &'a Cell<u64>,
+    }
+
+    impl Read for MeteredReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buf)?;
+            self.bytes_read.set(self.bytes_read.get() + read as u64);
+            Ok(read)
+        }
+    }
+
+    impl Seek for MeteredReader<'_> {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.seeks.set(self.seeks.get() + 1);
+            self.inner.seek(position)
+        }
+    }
+
+    /// xorshift32 with a fixed seed: the corpus is identical on every run.
+    struct Rng(u32);
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u32() as usize) % bound.max(1)
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next_u32() >> 24) as u8
+        }
+    }
+
+    /// Values on the parser's branch boundaries: zero and huge counts, the
+    /// top bit that selects resource entries, the directory marker and the
+    /// encryption words.
+    const INTERESTING_WORDS: [u32; 13] = [
+        0,
+        1,
+        2,
+        0x10,
+        0xFF,
+        0xFFFF,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xFFFF_FFFF,
+        RPF7_DIRECTORY_IDENT,
+        0x0FEFFFFF,
+        RPF7_OPEN_ENCRYPTION,
+        RPF7_MAGIC,
+    ];
+
+    /// Hand-assembles an RPF7 container from raw TOC words and a name table.
+    fn assemble_rpf(encryption: u32, names: &[u8], entries: &[[u32; 4]]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(16 + entries.len() * 16 + names.len());
+        bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&encryption.to_le_bytes());
+        for entry in entries {
+            for word in entry {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(names);
+        bytes
+    }
+
+    /// Four TOC words of a binary-file entry.
+    fn binary_entry(
+        name_offset: u16,
+        file_size: u32,
+        sector: u32,
+        uncompressed_size: u32,
+        encrypted: u32,
+    ) -> [u32; 4] {
+        let packed = u64::from(name_offset)
+            | (u64::from(file_size & 0x00FF_FFFF) << 16)
+            | (u64::from(sector & 0x00FF_FFFF) << 40);
+        [
+            packed as u32,
+            (packed >> 32) as u32,
+            uncompressed_size,
+            encrypted,
+        ]
+    }
+
+    /// Four TOC words of a resource-file entry.
+    fn resource_entry(
+        name_offset: u16,
+        file_size: u32,
+        sector: u32,
+        system_flags: u32,
+        graphics_flags: u32,
+    ) -> [u32; 4] {
+        [
+            u32::from(name_offset) | ((file_size & 0xFFFF) << 16),
+            ((file_size >> 16) & 0xFF) | ((sector & 0x7F_FFFF) << 8),
+            system_flags,
+            graphics_flags,
+        ]
+    }
+
+    /// Valid archives as seeds, plus the hostile TOC shapes the parser must
+    /// survive. Every seed is also tried as every prefix.
+    fn fuzz_seeds() -> Vec<Vec<u8>> {
+        // The crate's own generators: raw, compressed and nested binary
+        // entries, plus a resource entry with a real DEFLATE body.
+        let mut seeds: Vec<Vec<u8>> = vec![
+            create_synthetic_rpf(&[
+                ("plain.bin", b"plain payload", false),
+                ("packed.bin", &[0x42u8; 1536], true),
+                ("Textures/Diffuse.DDS", b"dds", false),
+            ]),
+            create_synthetic_resource_rpf(&[SyntheticResourceEntry {
+                name: "res.ycd",
+                system_flags: 0x2002_0000,
+                graphics_flags: 0xE000_0000,
+                image: &(0..2 * RAGE_PAGE_SIZE).map(|i| (i % 251) as u8).collect::<Vec<u8>>(),
+            }]),
+            // Hand-assembled minimal archive: one empty root directory.
+            assemble_rpf(RPF7_OPEN_ENCRYPTION, &[0], &[[0, RPF7_DIRECTORY_IDENT, 0, 0]]),
+        ];
+
+        // Root with one zero-length binary payload.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"a.bin\0");
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(1, 0, 0, 0, 0),
+            ],
+        ));
+
+        // Root range includes itself (the pinned cycle shape) plus a file.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"file.bin\0");
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 0, 2],
+                binary_entry(1, 0, 0, 0, 0),
+            ],
+        ));
+
+        // Two directories pointing at each other.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"dir\0");
+        names.extend_from_slice(b"f.bin\0");
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 2],
+                [1, RPF7_DIRECTORY_IDENT, 0, 2],
+                binary_entry(5, 0, 0, 0, 0),
+            ],
+        ));
+
+        // Every directory claims every entry: child visits would be quadratic
+        // without a bound.
+        let mut entries = vec![[0, RPF7_DIRECTORY_IDENT, 1, 23]];
+        for _ in 1..24 {
+            entries.push([1, RPF7_DIRECTORY_IDENT, 1, 23]);
+        }
+        seeds.push(assemble_rpf(RPF7_OPEN_ENCRYPTION, &[0, b'd', 0], &entries));
+
+        // A directory range that starts past the TOC and saturates.
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &[0],
+            &[[0, RPF7_DIRECTORY_IDENT, u32::MAX, u32::MAX]],
+        ));
+
+        // A binary entry whose extent lies entirely outside the stream.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"huge.bin\0");
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(1, 0x00FF_FFFF, 0x00FF_FFFF, u32::MAX, 0),
+            ],
+        ));
+
+        // Zero stored size but a huge claimed uncompressed size: the payload
+        // extent is then the uncompressed one.
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(1, 0, 0, u32::MAX, 0),
+            ],
+        ));
+
+        // Compressed flag over TOC bytes used as the payload.
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(1, 64, 0, 1 << 20, 0),
+            ],
+        ));
+
+        // A zlib-looking prefix over garbage: the inflater fallback path.
+        let mut bytes = assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(1, 16, 1, 64, 0),
+            ],
+        );
+        bytes.resize(512, 0);
+        bytes.extend_from_slice(&[0x78, 0x9C]);
+        bytes.extend_from_slice(&[0xFF; 14]);
+        seeds.push(bytes);
+
+        // Encrypted-entry flag inside a plain archive.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"enc.bin\0");
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(1, 0, 0, 0, 1),
+            ],
+        ));
+
+        // NG/AES header word over a structurally plaintext TOC: the listing
+        // still parses, every read must report the encryption.
+        seeds.push(assemble_rpf(
+            0x0FEFFFFF,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(1, 0, 0, 0, 0),
+            ],
+        ));
+
+        // NG/AES header word over a ciphertext-looking TOC.
+        seeds.push(assemble_rpf(
+            0x0FEFFFFF,
+            &[0],
+            &[[0, 0, 0xDEAD_BEEF, 0x400]],
+        ));
+
+        // Truncated resource: smaller than the 16-byte in-archive prefix.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"t.ycd\0");
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                resource_entry(1, 8, 0, 0xFFFF_FFFF, 0xFFFF_FFFF),
+            ],
+        ));
+
+        // Resource with zero flag words.
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                resource_entry(1, 32, 0, 0, 0),
+            ],
+        ));
+
+        // Resource whose "compressed" body is the TOC itself.
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &names,
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                resource_entry(1, 64, 0, 0x2002_0000, 0xE000_0000),
+            ],
+        ));
+
+        // Named entries with an empty name table.
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &[],
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 1],
+                binary_entry(5, 0, 0, 0, 0),
+            ],
+        ));
+
+        // Name offsets past the name table and non-UTF-8 names.
+        seeds.push(assemble_rpf(
+            RPF7_OPEN_ENCRYPTION,
+            &[0, 0xFF, 0xFE, 0x80],
+            &[
+                [0, RPF7_DIRECTORY_IDENT, 1, 2],
+                binary_entry(0xFFFF, 0, 0, 0, 0),
+                binary_entry(1, 0, 0, 0, 0),
+            ],
+        ));
+
+        // A coherent all-zero TOC: one root directory over zeroed entries.
+        let mut entries = vec![[0u32; 4]; 8];
+        entries[0] = [0, RPF7_DIRECTORY_IDENT, 1, 7];
+        seeds.push(assemble_rpf(RPF7_OPEN_ENCRYPTION, &[0], &entries));
+
+        // A header with no TOC and no names at all.
+        seeds.push(assemble_rpf(RPF7_OPEN_ENCRYPTION, &[], &[]));
+
+        // A deep directory chain: path strings repeat every ancestor prefix.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"deepname\0");
+        let depth = 16u32;
+        let mut entries = vec![[0, RPF7_DIRECTORY_IDENT, 1, 1]];
+        for index in 1..=depth {
+            let (start, count) = if index < depth {
+                (index + 1, 1)
+            } else {
+                (0, 0)
+            };
+            entries.push([1, RPF7_DIRECTORY_IDENT, start, count]);
+        }
+        seeds.push(assemble_rpf(RPF7_OPEN_ENCRYPTION, &names, &entries));
+
+        seeds
+    }
+
+    /// One mutation of `seed`, biased towards the parser's boundary shapes:
+    /// bit flips, truncation, extension, deletion, splicing, targeted header
+    /// and TOC word overwrites, and magic forcing so a mutated seed still
+    /// reaches the parser.
+    fn mutate(rng: &mut Rng, seed: &[u8], corpus: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = seed.to_vec();
+        let roll = rng.below(10);
+        if roll == 0 && !bytes.is_empty() {
+            let at = rng.below(bytes.len());
+            bytes[at] ^= 1 << rng.below(8);
+        } else if roll == 1 && !bytes.is_empty() {
+            let at = rng.below(bytes.len());
+            bytes[at] = rng.byte();
+        } else if roll == 2 {
+            let len = rng.below(bytes.len() + 1);
+            bytes.truncate(len);
+        } else if roll == 3 {
+            for _ in 0..1 + rng.below(8) {
+                bytes.push(rng.byte());
+            }
+        } else if roll == 4 && !bytes.is_empty() {
+            let at = rng.below(bytes.len());
+            bytes.remove(at);
+        } else if roll == 5 {
+            let at = rng.below(bytes.len() + 1);
+            for _ in 0..rng.below(5) {
+                bytes.insert(at, rng.byte());
+            }
+        } else if roll == 6 {
+            let other = &corpus[rng.below(corpus.len())];
+            if !other.is_empty() && !bytes.is_empty() {
+                let from = rng.below(other.len());
+                let to = from + rng.below(other.len() - from + 1);
+                let at = rng.below(bytes.len());
+                bytes.splice(at..at, other[from..to].iter().copied());
+            }
+        } else if roll == 7 && bytes.len() >= 16 {
+            // Header word: entry count, name-table length or encryption.
+            let at = 4 * (1 + rng.below(3));
+            let value = INTERESTING_WORDS[rng.below(INTERESTING_WORDS.len())];
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        } else if roll == 8 && bytes.len() >= 32 {
+            // One TOC word of one entry.
+            let entries = (bytes.len() - 16) / 16;
+            let at = 16 + rng.below(entries) * 16 + rng.below(4) * 4;
+            let value = INTERESTING_WORDS[rng.below(INTERESTING_WORDS.len())];
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        } else if bytes.len() >= 4 {
+            // Keep the magic so the parser is actually reached.
+            bytes[0..4].copy_from_slice(&RPF7_MAGIC.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// A random archive whose header claim is coherent, so the TOC read and
+    /// path reconstruction are reached with random entry words.
+    fn random_archive(rng: &mut Rng) -> Vec<u8> {
+        let len = 16 + rng.below(400);
+        let available = len - 16;
+        let entry_count = rng.below(available / 16 + 1);
+        let names_length = rng.below(available - entry_count * 16 + 1);
+        let encryption = INTERESTING_WORDS[rng.below(INTERESTING_WORDS.len())];
+
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&(entry_count as u32).to_le_bytes());
+        bytes.extend_from_slice(&(names_length as u32).to_le_bytes());
+        bytes.extend_from_slice(&encryption.to_le_bytes());
+        for _ in 0..available {
+            bytes.push(rng.byte());
+        }
+        bytes
+    }
+
+    /// Per-archive probe outcome.
+    #[derive(Default)]
+    struct Probe {
+        parsed: bool,
+        entries: usize,
+        readable: usize,
+    }
+
+    /// Aggregate sweep counters, printed with `--nocapture`.
+    #[derive(Default)]
+    struct SweepStats {
+        cases: usize,
+        parsed: usize,
+        entries_probed: usize,
+        payloads_read: usize,
+        max_peak: usize,
+        max_bytes_read: u64,
+        max_seeks: u64,
+    }
+
+    const MUTATIONS_PER_SEED: usize = 64;
+    const RANDOM_CASES: usize = 400;
+    const MAX_PROBED_ENTRIES: usize = 16;
+
+    /// Peak heap bytes allowed for a case on an input of `len` bytes.
+    ///
+    /// The parse is a small multiple of the input (TOC tables are validated
+    /// against the stream before reserving), but a read may legitimately
+    /// inflate: DEFLATE expands at most ~1032:1 and miniz_oxide starts its
+    /// output buffer at `2 * input` and doubles it, so ~4096 bytes per input
+    /// byte covers a worst-case bomb while a count-based preallocation (a
+    /// 16-byte file claiming 10M entries would need 160 MiB) is still far
+    /// over budget.
+    fn allocation_budget(len: usize) -> usize {
+        4096 + 4096 * len
+    }
+
+    /// Bytes the archive may read for an input of `len` bytes: the stream once
+    /// at open plus at most one extent-checked read per probed entry and API.
+    fn read_budget(len: usize) -> u64 {
+        (MAX_PROBED_ENTRIES as u64 * 5 + 2) * len as u64 + 4096
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        let shown = &bytes[..bytes.len().min(64)];
+        let mut text = String::with_capacity(shown.len() * 2 + 8);
+        for byte in shown {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        if bytes.len() > shown.len() {
+            text.push_str("..");
+        }
+        text
+    }
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string())
+    }
+
+    /// Runs `work`, turning a panic into a failure that names the input.
+    fn no_panic<T>(label: &str, input: &[u8], work: impl FnOnce() -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(value) => value,
+            Err(payload) => panic!(
+                "{label} panicked on a {}-byte input ({}): {}",
+                input.len(),
+                hex(input),
+                panic_message(payload)
+            ),
+        }
+    }
+
+    /// A compact description of a read outcome; never formats the returned
+    /// buffer itself (a successful inflate can be megabytes).
+    fn outcome(result: &Result<Vec<u8>, RpfError>) -> String {
+        match result {
+            Ok(bytes) => {
+                let len = bytes.len();
+                format!("Ok({len} bytes)")
+            }
+            Err(error) => format!("Err({error:?})"),
+        }
+    }
+
+    /// A raw read is extent-checked against the stream before it reads, so on
+    /// an in-memory archive it never yields more bytes than the archive holds
+    /// and never fails with I/O.
+    fn check_raw_read(input: &[u8], result: &Result<Vec<u8>, RpfError>) {
+        match result {
+            Ok(bytes) => assert!(
+                bytes.len() <= input.len(),
+                "raw read returned {} bytes from a {}-byte archive",
+                bytes.len(),
+                input.len()
+            ),
+            Err(error) => check_error(error),
+        }
+    }
+
+    /// A decompressed read may inflate past the input size, but a failure must
+    /// still be a typed error, never I/O from an in-memory source.
+    fn check_typed_read(result: &Result<Vec<u8>, RpfError>) {
+        if let Err(error) = result {
+            check_error(error);
+        }
+    }
+
+    fn check_error(error: &RpfError) {
+        assert!(
+            !matches!(error, RpfError::Io(_)),
+            "in-memory archive reported an I/O error: {error}"
+        );
+    }
+
+    /// The only legitimate I/O error from an in-memory parse is the 16-byte
+    /// header read on a short input; after that every extent is validated.
+    fn check_parse_error(input: &[u8], error: &RpfError) {
+        if matches!(error, RpfError::Io(_)) {
+            assert!(
+                input.len() < 16,
+                "in-memory archive of {} bytes reported I/O: {error}",
+                input.len()
+            );
+        }
+        assert!(
+            !matches!(error, RpfError::InvalidMagic(_))
+                || !input.starts_with(&RPF7_MAGIC.to_le_bytes()),
+            "RPF7 magic present but rejected as invalid: {error}"
+        );
+    }
+
+    fn probe_reader(reader: MeteredReader<'_>, input: &[u8]) -> Probe {
+        match RpfArchive::from_reader(reader) {
+            Ok(mut archive) => probe_archive(&mut archive, input),
+            Err(error) => {
+                check_parse_error(input, &error);
+                Probe::default()
+            }
+        }
+    }
+
+    /// Invariants every accepted archive must satisfy, then reads through the
+    /// public entry APIs on a deterministic sample of entries.
+    fn probe_archive<R: Read + Seek>(archive: &mut RpfArchive<R>, input: &[u8]) -> Probe {
+        let mut probe = Probe {
+            parsed: true,
+            ..Probe::default()
+        };
+
+        // An accepted TOC can never describe more entries than its bytes hold
+        // (16 per entry), and addressable counts can never exceed the entries.
+        assert!(
+            archive.entries().len() <= input.len() / 16,
+            "accepted {} entries from a {}-byte archive",
+            archive.entries().len(),
+            input.len()
+        );
+        assert!(
+            archive.total_files() + archive.total_directories() <= archive.entries().len(),
+            "file/folder counts ({} + {}) exceed {} entries",
+            archive.total_files(),
+            archive.total_directories(),
+            archive.entries().len()
+        );
+
+        // Every non-empty virtual path is assigned to an entry that resolves.
+        for entry in archive.entries() {
+            let path = entry.virtual_path();
+            if !path.is_empty() {
+                assert!(
+                    archive.lookup_index(path).is_some(),
+                    "assigned path {path:?} does not resolve"
+                );
+            }
+        }
+
+        let count = archive.entries().len();
+        let mut indices = Vec::new();
+        if count <= MAX_PROBED_ENTRIES {
+            indices.extend(0..count);
+        } else {
+            let half = MAX_PROBED_ENTRIES / 2;
+            indices.extend(0..half);
+            indices.extend(count - half..count);
+            for step in 0..half {
+                indices.push((step * 7919 + 13) % count);
+            }
+            indices.sort_unstable();
+            indices.dedup();
+        }
+
+        for index in indices {
+            let entry = archive.entries()[index].clone();
+            probe.entries += 1;
+            probe_entry(archive, &entry, input, &mut probe);
+        }
+        probe
+    }
+
+    /// Drives every read API on one entry.
+    fn probe_entry<R: Read + Seek>(
+        archive: &mut RpfArchive<R>,
+        entry: &RpfEntry,
+        input: &[u8],
+        probe: &mut Probe,
+    ) {
+        match entry {
+            RpfEntry::Directory(_) => {
+                assert!(matches!(
+                    archive.read_entry_raw(entry),
+                    Err(RpfError::InvalidTOC(_))
+                ));
+                assert!(matches!(
+                    archive.read_entry_decompressed(entry),
+                    Err(RpfError::InvalidTOC(_))
+                ));
+            }
+            RpfEntry::BinaryFile(binary) => {
+                let raw = archive.read_entry_raw(entry);
+                check_raw_read(input, &raw);
+                if raw.is_ok() {
+                    probe.readable += 1;
+                }
+
+                let cooked = archive.read_entry_decompressed(entry);
+                check_typed_read(&cooked);
+                if !archive.encryption().is_unencrypted() {
+                    assert!(
+                        matches!(cooked, Err(RpfError::UnsupportedEncryption(_))),
+                        "encrypted archive read did not report the encryption: {}",
+                        outcome(&cooked)
+                    );
+                } else if binary.is_encrypted {
+                    assert!(
+                        matches!(cooked, Err(RpfError::EncryptedEntry(_))),
+                        "encrypted entry read did not report the entry: {}",
+                        outcome(&cooked)
+                    );
+                }
+
+                let mut sink = Vec::new();
+                match archive.stream_entry_raw(entry, &mut sink) {
+                    Ok(written) => {
+                        assert_eq!(written, sink.len());
+                        assert!(written <= input.len());
+                        probe.readable += 1;
+                    }
+                    Err(error) => check_error(&error),
+                }
+
+                if !binary.virtual_path.is_empty() {
+                    let raw = archive.read_raw_by_path(&binary.virtual_path);
+                    check_raw_read(input, &raw);
+                    let cooked = archive.read_decompressed_by_path(&binary.virtual_path);
+                    check_typed_read(&cooked);
+                }
+            }
+            RpfEntry::ResourceFile(resource) => {
+                let raw = archive.read_entry_raw(entry);
+                check_raw_read(input, &raw);
+                if raw.is_ok() {
+                    probe.readable += 1;
+                }
+
+                let cooked = archive.read_entry_decompressed(entry);
+                check_typed_read(&cooked);
+                if !archive.encryption().is_unencrypted() {
+                    assert!(
+                        matches!(cooked, Err(RpfError::UnsupportedEncryption(_))),
+                        "encrypted archive read did not report the encryption: {}",
+                        outcome(&cooked)
+                    );
+                }
+
+                if !resource.virtual_path.is_empty() {
+                    let raw = archive.read_raw_by_path(&resource.virtual_path);
+                    check_raw_read(input, &raw);
+                    let cooked = archive.read_decompressed_by_path(&resource.virtual_path);
+                    check_typed_read(&cooked);
+                }
+            }
+        }
+    }
+
+    /// One fuzz case: parse and probe `input`, asserting no panic, bounded
+    /// allocation, bounded I/O and typed errors.
+    fn drive_case(input: &[u8], stats: &mut SweepStats) {
+        let bytes_read = Cell::new(0u64);
+        let seeks = Cell::new(0u64);
+        let reader = MeteredReader {
+            inner: Cursor::new(input),
+            bytes_read: &bytes_read,
+            seeks: &seeks,
+        };
+        let budget = allocation_budget(input.len());
+
+        let (probe, peak) = no_panic("RPF archive", input, || {
+            measure_peak(|| probe_reader(reader, input))
+        });
+
+        stats.cases += 1;
+        if probe.parsed {
+            stats.parsed += 1;
+        }
+        stats.entries_probed += probe.entries;
+        stats.payloads_read += probe.readable;
+        stats.max_peak = stats.max_peak.max(peak);
+        stats.max_bytes_read = stats.max_bytes_read.max(bytes_read.get());
+        stats.max_seeks = stats.max_seeks.max(seeks.get());
+
+        assert!(
+            peak <= budget,
+            "RPF allocated {peak} bytes for a {}-byte input (budget {budget}): {}",
+            input.len(),
+            hex(input)
+        );
+        assert!(
+            bytes_read.get() <= read_budget(input.len()),
+            "RPF read {} bytes for a {}-byte input (budget {}): {}",
+            bytes_read.get(),
+            input.len(),
+            read_budget(input.len()),
+            hex(input)
+        );
+    }
+
+    fn run_sweep() -> SweepStats {
+        let seeds = fuzz_seeds();
+        let mut rng = Rng::new(0xF0_0D_BA_11);
+        let mut stats = SweepStats::default();
+
+        // Every prefix of every seed: truncation is the classic parser bug.
+        for seed in &seeds {
+            for len in 0..=seed.len() {
+                drive_case(&seed[..len], &mut stats);
+            }
+        }
+
+        // Seeded mutations, biased towards TOC words and header claims.
+        for _ in 0..seeds.len() * MUTATIONS_PER_SEED {
+            let seed = &seeds[rng.below(seeds.len())];
+            let mutated = mutate(&mut rng, seed, &seeds);
+            drive_case(&mutated, &mut stats);
+        }
+
+        // Pure random bytes, half of them with a coherent RPF7 header so the
+        // TOC parse and path reconstruction are reached.
+        for index in 0..RANDOM_CASES {
+            let bytes = if index % 2 == 0 {
+                let len = rng.below(257);
+                (0..len).map(|_| rng.byte()).collect()
+            } else {
+                random_archive(&mut rng)
+            };
+            drive_case(&bytes, &mut stats);
+        }
+
+        // File-backed `open` goes through the buffered reader: the same probes
+        // on a few whole seeds, plus a truncated file that must be a typed
+        // error rather than a panic.
+        for (index, seed) in seeds.iter().take(4).enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "ow_asset_rpf_fuzz_{}_{index}.rpf",
+                std::process::id()
+            ));
+            std::fs::write(&path, seed).expect("write fuzz archive");
+            match RpfArchive::open(&path) {
+                Ok(mut archive) => {
+                    let probe = probe_archive(&mut archive, seed);
+                    stats.parsed += 1;
+                    stats.entries_probed += probe.entries;
+                    stats.payloads_read += probe.readable;
+                }
+                Err(error) => check_parse_error(seed, &error),
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "ow_asset_rpf_fuzz_{}_truncated.rpf",
+            std::process::id()
+        ));
+        let mut short = RPF7_MAGIC.to_le_bytes().to_vec();
+        short.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&path, short).expect("write truncated archive");
+        let truncated = RpfArchive::open(&path);
+        assert!(
+            truncated.is_err(),
+            "a 12-byte file cannot carry a 16-byte header"
+        );
+        assert!(
+            matches!(truncated.err(), Some(RpfError::Io(_))),
+            "a short header is an I/O error"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        stats
+    }
+
+    #[test]
+    fn rpf_survives_hostile_inputs_without_panics_hangs_or_unbounded_allocation() {
+        // A hang would never return; run the sweep on a worker and turn a
+        // missed deadline into a failure instead of a stuck suite. The
+        // deadline is two orders of magnitude above the ~1 s a debug build
+        // needs.
+        let (sender, receiver) = mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(run_sweep).map_err(panic_message);
+            let _ = sender.send(outcome);
+        });
+        let stats = match receiver.recv_timeout(Duration::from_secs(120)) {
+            Ok(Ok(stats)) => stats,
+            Ok(Err(message)) => panic!("{message}"),
+            Err(_) => panic!("the RPF fuzz sweep did not finish within 120 s (possible hang)"),
+        };
+
+        println!(
+            "rpf fuzz: {} inputs; parsed {}; probed {} entries; {} payloads read; \
+             peak allocation {} B; max bytes read {}; max seeks {}",
+            stats.cases,
+            stats.parsed,
+            stats.entries_probed,
+            stats.payloads_read,
+            stats.max_peak,
+            stats.max_bytes_read,
+            stats.max_seeks,
+        );
+        assert!(
+            stats.cases >= 5000,
+            "the corpus must stay substantial: {}",
+            stats.cases
+        );
+        assert!(
+            stats.parsed > 0,
+            "no hostile input parsed: the entry code was never reached"
+        );
+        assert!(
+            stats.payloads_read > 0,
+            "no entry payload was read successfully"
+        );
+    }
+
+    /// A crafted TOC where every directory claims every entry used to make the
+    /// path reconstruction do `entries²` child visits, each formatting a path:
+    /// at 64 entries that is ~4 000 visits, and a 1 MiB archive is ~4 billion.
+    /// The child-visit budget keeps the work linear. The pin counts real heap
+    /// allocations during the parse (a thread-local meter, so parallel tests
+    /// do not interfere): the bounded loop needs a constant per entry, the
+    /// quadratic one needs two per (parent, child) pair.
+    #[test]
+    fn test_directory_child_visits_are_bounded() {
+        let count = 64usize;
+        let mut toc = vec![[0, RPF7_DIRECTORY_IDENT, 1, (count - 1) as u32]];
+        for _ in 1..count {
+            toc.push([1, RPF7_DIRECTORY_IDENT, 1, (count - 1) as u32]);
+        }
+        let bytes = assemble_rpf(RPF7_OPEN_ENCRYPTION, &[0, b'd', 0], &toc);
+
+        let (parsed, allocations) = measure_allocations(|| RpfArchive::from_bytes(bytes));
+        assert!(
+            parsed.is_ok(),
+            "overlapping directory ranges must still parse: {}",
+            parsed.err().map(|error| error.to_string()).unwrap_or_default()
+        );
+        // Without the budget the visit loop alone allocates ~2 * 64 * 63
+        // times; with it, a linear multiple of the 64 entries.
+        assert!(
+            allocations < count * count,
+            "path reconstruction made {allocations} allocations for {count} entries - \
+             the quadratic child-visit loop is back"
         );
     }
 }
