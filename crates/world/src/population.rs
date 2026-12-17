@@ -77,6 +77,12 @@ const PED_WANDER_RADIUS: f32 = 10.0;
 const PED_ARRIVE_RADIUS: f32 = 1.5;
 /// Minimum centre distance a pedestrian is pushed out to from a vehicle (m).
 const PED_VEHICLE_MIN_DISTANCE: f32 = 1.2;
+/// Bounded Gauss-Seidel passes over the vehicle set before the escape search.
+const PED_VEHICLE_PROJECTION_PASSES: usize = 8;
+/// Horizontal directions sampled by the deterministic escape search.
+const PED_VEHICLE_ESCAPE_DIRECTIONS: usize = 32;
+/// Tolerance for treating a minimum-distance constraint as satisfied (m).
+const PED_VEHICLE_PROJECTION_EPSILON: f32 = 1.0e-4;
 /// Minimum centre distance between a freshly spawned entity and any other
 /// entity of the opposite kind (m).
 const SPAWN_CLEARANCE: f32 = 1.5;
@@ -973,6 +979,145 @@ fn sidewalk_hint(network: &RoadNetwork, position: Vec3, target: Vec3) -> Option<
 }
 
 // ---------------------------------------------------------------------------
+// Pedestrian-vehicle projection
+// ---------------------------------------------------------------------------
+
+/// Canonical order for vehicle centres, independent of `Vec` insertion order.
+fn canonical_position_cmp(a: &Vec3, b: &Vec3) -> std::cmp::Ordering {
+    a.x.total_cmp(&b.x)
+        .then(a.y.total_cmp(&b.y))
+        .then(a.z.total_cmp(&b.z))
+}
+
+/// True when `point` clears every minimum-distance circle.
+fn clears_vehicles(point: Vec3, centers: &[Vec3], radius: f32) -> bool {
+    centers.iter().all(|center| {
+        let distance = (point - *center).length();
+        distance.is_finite() && distance >= radius - PED_VEHICLE_PROJECTION_EPSILON
+    })
+}
+
+/// Distance along the unit `direction` at which a ray from `origin` leaves
+/// every circle of `centers`, or zero when the origin already clears them.
+fn ray_exit_distance(origin: Vec3, direction: Vec3, centers: &[Vec3], radius: f32) -> f32 {
+    let mut exit = 0.0_f32;
+    // A ray never re-enters a circle it has left, so every iteration must pass
+    // a new circle's exit: one iteration per circle is enough.
+    for _ in 0..centers.len() {
+        let mut advanced = false;
+        for center in centers {
+            let offset = origin + direction * exit - *center;
+            if offset.length() >= radius {
+                continue;
+            }
+            let along = offset.dot(&direction);
+            let outside = offset.length_squared() - radius * radius;
+            let discriminant = along * along - outside;
+            if discriminant > 0.0 {
+                let circle_exit = -along + discriminant.sqrt();
+                if circle_exit > exit {
+                    exit = circle_exit;
+                    advanced = true;
+                }
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    exit
+}
+
+/// Horizontal escape direction `index`: evenly spaced angles rotated by the
+/// entity seed, so the search is deterministic and covers every side.
+fn escape_direction(index: usize, seed: u64) -> Vec3 {
+    let turn = std::f32::consts::TAU / PED_VEHICLE_ESCAPE_DIRECTIONS as f32;
+    let base = (seed as f32 * 0.618).sin() * std::f32::consts::TAU;
+    let angle = base + index as f32 * turn;
+    Vec3::new(angle.cos(), 0.0, angle.sin())
+}
+
+/// Pushes `position` out of every minimum-distance circle around `vehicles`.
+///
+/// Constraints are resolved with a bounded number of Gauss-Seidel passes in a
+/// canonical centre order, so the result does not depend on the order of
+/// `vehicles`. Overlapping vehicles can make the passes oscillate between two
+/// circles; when that happens a deterministic escape search takes the shortest
+/// ray exit over [`PED_VEHICLE_ESCAPE_DIRECTIONS`] evenly spaced horizontal
+/// directions. The circles are bounded, so some direction always escapes and
+/// the returned point clears every circle for finite input. [`escape_seed`]
+/// breaks exact centre coincidences and rotates the search. With point-vehicle
+/// circles no configuration is ever truly enclosed; if a future hull shape can
+/// enclose a pedestrian, the shortest-exit search is the documented
+/// deterministic fallback.
+fn project_out_of_vehicles(position: Vec3, vehicles: &[Vec3], escape_seed: u64) -> Vec3 {
+    if !is_finite(position) {
+        return position;
+    }
+    let mut centers: Vec<Vec3> = vehicles.iter().copied().filter(|c| is_finite(*c)).collect();
+    if centers.is_empty() {
+        return position;
+    }
+    centers.sort_by(canonical_position_cmp);
+    let radius = PED_VEHICLE_MIN_DISTANCE;
+    if clears_vehicles(position, &centers, radius) {
+        return position;
+    }
+
+    let mut projected = position;
+    for pass in 0..PED_VEHICLE_PROJECTION_PASSES {
+        let mut pushed = false;
+        for center in &centers {
+            let delta = projected - *center;
+            let distance = delta.length();
+            if distance >= radius {
+                continue;
+            }
+            let direction = if distance > 1.0e-3 {
+                delta / distance
+            } else {
+                deterministic_escape(escape_seed, pass)
+            };
+            projected = *center + direction * radius;
+            pushed = true;
+        }
+        if !pushed || clears_vehicles(projected, &centers, radius) {
+            break;
+        }
+    }
+    if clears_vehicles(projected, &centers, radius) {
+        return projected;
+    }
+
+    // The passes did not settle: take the shortest exit over fixed directions.
+    let mut best: Option<(f32, Vec3)> = None;
+    for index in 0..PED_VEHICLE_ESCAPE_DIRECTIONS {
+        let direction = escape_direction(index, escape_seed);
+        let exit = ray_exit_distance(position, direction, &centers, radius);
+        if best.is_none_or(|(best_exit, _)| exit < best_exit) {
+            best = Some((exit, direction));
+        }
+    }
+    match best {
+        Some((exit, direction)) => {
+            let point = position + direction * (exit + PED_VEHICLE_PROJECTION_EPSILON);
+            if clears_vehicles(point, &centers, radius) {
+                point
+            } else {
+                // Triangle-inequality escape: at this distance from `position`
+                // every circle is behind the point, whatever the direction.
+                let farthest = centers
+                    .iter()
+                    .map(|center| (position - *center).length())
+                    .fold(0.0_f32, f32::max);
+                position + direction * (farthest + 2.0 * radius + 1.0)
+            }
+        }
+        None => position,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Population management
 // ---------------------------------------------------------------------------
 
@@ -1280,19 +1425,11 @@ impl PopulationManager {
         }
 
         // Hard projection: a vehicle can never end a frame inside a pedestrian.
+        // Resolve all overlapping vehicles together instead of one at a time,
+        // which could leave the last push inside an earlier vehicle.
+        let vehicle_centers: Vec<Vec3> = self.vehicles.iter().map(|v| v.position).collect();
         for ped in &mut self.pedestrians {
-            for vehicle in &self.vehicles {
-                let delta = ped.position - vehicle.position;
-                let distance = delta.length();
-                if distance < PED_VEHICLE_MIN_DISTANCE {
-                    let push = if distance > 1.0e-3 {
-                        delta / distance
-                    } else {
-                        deterministic_escape(ped.id, 0)
-                    };
-                    ped.position += push * (PED_VEHICLE_MIN_DISTANCE - distance);
-                }
-            }
+            ped.position = project_out_of_vehicles(ped.position, &vehicle_centers, ped.id);
         }
     }
 
@@ -2150,6 +2287,74 @@ mod tests {
             distance >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3,
             "pedestrian left {distance} m from the vehicle"
         );
+    }
+
+    #[test]
+    fn pedestrian_never_left_inside_overlapping_vehicles() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        // Ped squeezed between two vehicles 1.5 m apart: pushing along the line
+        // alternates between the two 1.2 m targets, so one sequential pass
+        // leaves the pedestrian inside one of them.
+        manager.pedestrians.push(test_ped(
+            3,
+            Vec3::new(0.75, 0.0, 50.0),
+            Vec3::new(0.75, 0.0, 80.0),
+        ));
+        manager
+            .vehicles
+            .push(test_vehicle(9, 10, 2, Vec3::new(0.0, 0.0, 50.0), 0.0));
+        manager
+            .vehicles
+            .push(test_vehicle(10, 10, 2, Vec3::new(1.5, 0.0, 50.0), 0.0));
+
+        manager.update_pedestrians(DT);
+        let position = manager.pedestrians[0].position;
+        for vehicle in &manager.vehicles {
+            let distance = (position - vehicle.position).length();
+            assert!(
+                distance >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3,
+                "pedestrian left {distance} m from vehicle {}",
+                vehicle.id
+            );
+        }
+    }
+
+    #[test]
+    fn pedestrian_projection_is_order_independent() {
+        // A squeezed centre (the passes cycle) plus an off-axis vehicle, so
+        // both the pass path and the escape search are exercised.
+        let centers = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.5, 0.0, 0.0),
+            Vec3::new(0.75, 0.0, 0.5),
+        ];
+        let start = Vec3::new(0.75, 0.0, 0.1);
+        let baseline = project_out_of_vehicles(start, &centers, 11);
+        for permutation in [[2, 0, 1], [1, 2, 0], [2, 1, 0]] {
+            let reordered: Vec<Vec3> = permutation.iter().map(|index| centers[*index]).collect();
+            let projected = project_out_of_vehicles(start, &reordered, 11);
+            assert_eq!(
+                (
+                    baseline.x.to_bits(),
+                    baseline.y.to_bits(),
+                    baseline.z.to_bits()
+                ),
+                (
+                    projected.x.to_bits(),
+                    projected.y.to_bits(),
+                    projected.z.to_bits()
+                ),
+                "projection depends on vehicle order: {baseline:?} vs {projected:?}"
+            );
+        }
+        for center in centers {
+            let distance = (baseline - center).length();
+            assert!(
+                distance >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3,
+                "projection left {distance} m from a vehicle"
+            );
+        }
     }
 
     #[test]
