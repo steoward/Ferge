@@ -397,6 +397,19 @@ impl TerrainStreamer {
         self.chunks.insert(chunk.id, chunk);
     }
 
+    /// Unregisters a terrain chunk from the streaming manager and drops its
+    /// source data.
+    ///
+    /// A resident chunk releases its budget charge exactly once and emits one
+    /// unload request through the manager; a queued load is cancelled.
+    /// Returns the removed terrain data, or `None` when `id` was not
+    /// registered, so a repeated unregister is a typed no-op. The same id can
+    /// be registered again afterwards.
+    pub fn unregister_chunk(&mut self, id: SectorId) -> Option<TerrainChunk> {
+        self.manager.unregister_chunk(id);
+        self.chunks.remove(&id)
+    }
+
     /// Advances streaming (LOD targets, load queue, eviction) for one frame.
     pub fn update(&mut self, camera_pos: Vec3, velocity: Vec3, frame: u64) {
         self.manager.update(camera_pos, velocity, frame);
@@ -678,6 +691,42 @@ mod tests {
         s.update(Vec3::new(100.0, 5.0, 100.0), Vec3::ZERO, 1);
         approx(s.height_at(pos).unwrap(), 5.0);
         approx(s.normal_at(pos).unwrap().y, 1.0);
+    }
+
+    #[test]
+    fn unregistering_a_terrain_chunk_removes_it_and_allows_reregistration() {
+        let mut s = streamer();
+        let id = SectorId::new(0, 0);
+        let pos = Vec3::new(100.0, 0.0, 100.0);
+        s.register_chunk(TerrainChunk::flat(id, 200.0, 3, 5.0));
+        s.update(Vec3::new(100.0, 5.0, 100.0), Vec3::ZERO, 1);
+        assert!(s.is_resident(id));
+        approx(s.height_at(pos).unwrap(), 5.0);
+        let charged = s.manager.get_chunk(id).unwrap().memory_size_bytes;
+        assert_eq!(s.manager.budget.current_memory_bytes, charged);
+
+        let removed = s
+            .unregister_chunk(id)
+            .expect("registered terrain chunk is removed");
+        assert_eq!(removed.id, id);
+        assert!(s.terrain_chunk(id).is_none());
+        assert!(!s.is_resident(id));
+        assert_eq!(s.lod_of(id), None);
+        assert_eq!(s.height_at(pos), None, "removed chunk must not answer");
+        assert_eq!(s.normal_at(pos), None);
+        assert_eq!(s.height_at_current_lod(pos), None);
+        assert_eq!(s.manager.total_chunks(), 0);
+        assert_eq!(s.manager.budget.current_memory_bytes, 0);
+
+        // Double unregister is a typed no-op.
+        assert!(s.unregister_chunk(id).is_none());
+        assert_eq!(s.manager.total_chunks(), 0);
+        assert_eq!(s.manager.budget.current_memory_bytes, 0);
+
+        // The same sector registers again and streams normally.
+        s.register_chunk(TerrainChunk::flat(id, 200.0, 3, 7.0));
+        s.update(Vec3::new(100.0, 5.0, 100.0), Vec3::ZERO, 2);
+        approx(s.height_at(pos).unwrap(), 7.0);
     }
 
     /// Overlapping registrations must resolve the same way in every manager.
@@ -1374,6 +1423,16 @@ mod tests {
             self.resident.remove(&id);
         }
 
+        /// Mirrors `TerrainStreamer::unregister_chunk`: drop the heightfield
+        /// and every bookkeeping entry derived from it. Returns whether it
+        /// existed, like the streamer's typed `Option` result.
+        fn unregister(&mut self, id: SectorId) -> bool {
+            self.resident.remove(&id);
+            self.memory.remove(&id);
+            self.stream_bounds.remove(&id);
+            self.chunks.remove(&id).is_some()
+        }
+
         /// The manager replaces non-finite camera components with the last
         /// finite camera point.
         fn sanitize_camera(&mut self, camera: Vec3) -> Vec3 {
@@ -1618,6 +1677,9 @@ mod tests {
         normal_none: usize,
         overlaps: usize,
         hostile_queries: usize,
+        unregisters: usize,
+        reregistrations: usize,
+        removed_queries: usize,
     }
 
     /// Accounting invariants that hold at every step: the charged bytes are
@@ -1630,6 +1692,11 @@ mod tests {
             .iter()
             .fold(0usize, |total, id| total.saturating_add(model.memory[id]));
         assert_eq!(s.manager.budget.current_memory_bytes, charged);
+        assert_eq!(
+            s.manager.total_chunks(),
+            model.chunks.len(),
+            "registered chunk count"
+        );
         assert!(s.manager.budget.current_memory_bytes <= s.manager.budget.max_memory_bytes);
 
         let stats = s.manager.stats();
@@ -1872,6 +1939,63 @@ mod tests {
                     );
                 }
                 63..=72 => {}
+                73..=82 if !model.chunks.is_empty() => {
+                    let ids = model.sorted_ids();
+                    let id = ids[rng.below(ids.len())];
+
+                    // A point only this chunk covers, found before removal:
+                    // afterwards no chunk can answer there, so any hit would
+                    // prove the removed chunk is still live.
+                    let mut probe = None;
+                    {
+                        let chunk = &model.chunks[&id];
+                        let extent = chunk.extent();
+                        for fx in [0.1f32, 0.5, 0.9] {
+                            for fz in [0.1f32, 0.5, 0.9] {
+                                let pos = Vec3::new(
+                                    chunk.origin.x + extent * fx,
+                                    0.0,
+                                    chunk.origin.z + extent * fz,
+                                );
+                                if model.covering_count(pos) == 1 {
+                                    probe = Some(pos);
+                                }
+                            }
+                        }
+                    }
+
+                    assert!(s.unregister_chunk(id).is_some(), "registered {id:?}");
+                    assert!(model.unregister(id), "model knew {id:?}");
+                    counts.unregisters += 1;
+
+                    // Double unregister is a typed no-op: nothing is released
+                    // or requested a second time.
+                    let requests = s.manager.pending_requests();
+                    let bytes = s.manager.budget.current_memory_bytes;
+                    assert!(s.unregister_chunk(id).is_none());
+                    assert_eq!(s.manager.pending_requests(), requests);
+                    assert_eq!(s.manager.budget.current_memory_bytes, bytes);
+                    assert!(s.terrain_chunk(id).is_none());
+                    assert!(!s.is_resident(id));
+                    assert_eq!(s.lod_of(id), None);
+
+                    if let Some(probe) = probe {
+                        assert_eq!(s.height_at(probe), None, "removed chunk answers");
+                        assert_eq!(s.normal_at(probe), None, "removed chunk answers");
+                        assert_eq!(s.height_at_current_lod(probe), None);
+                        counts.removed_queries += 1;
+                    }
+
+                    // Re-registering the same sector must work from scratch.
+                    if rng.chance(50) {
+                        let chunk = random_terrain_chunk(&mut rng, id);
+                        let reference = model_chunk_of(&chunk);
+                        s.register_chunk(chunk);
+                        model.register(id, reference);
+                        counts.reregistrations += 1;
+                    }
+                }
+                73..=82 => {}
                 _ => {}
             }
 
@@ -1893,8 +2017,20 @@ mod tests {
             counts.hostile_queries > 0,
             "the sequence must exercise hostile query positions"
         );
+        assert!(
+            counts.unregisters > 0,
+            "the sequence must exercise true chunk removal"
+        );
+        assert!(
+            counts.reregistrations > 0,
+            "a removed sector must be registered again"
+        );
+        assert!(
+            counts.removed_queries > 0,
+            "a removed chunk must be queried after removal"
+        );
         println!(
-            "terrain model check: {} steps, {} queries ({} answered / {} none), {} LOD, {} normals ({} present / {} suppressed), {} overlapping, {} hostile",
+            "terrain model check: {} steps, {} queries ({} answered / {} none), {} LOD, {} normals ({} present / {} suppressed), {} overlapping, {} hostile, {} unregistered ({} re-registered, {} removed-only queries)",
             STEPS,
             counts.queries,
             counts.height_some,
@@ -1905,6 +2041,9 @@ mod tests {
             counts.normal_none,
             counts.overlaps,
             counts.hostile_queries,
+            counts.unregisters,
+            counts.reregistrations,
+            counts.removed_queries,
         );
     }
 

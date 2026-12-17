@@ -262,7 +262,8 @@ pub struct StreamingStats {
     pub queued_chunks: usize,
     /// Cumulative successful loads since construction.
     pub loads: u64,
-    /// Cumulative resident unloads (leaving radius, eviction, re-register, manual).
+    /// Cumulative resident unloads (leaving radius, eviction, re-register,
+    /// unregister, manual).
     pub unloads: u64,
     /// Cumulative unloads forced by the memory budget.
     pub evictions: u64,
@@ -403,6 +404,25 @@ impl StreamingManager {
         chunk.state = ChunkState::Unloaded;
         chunk.current_lod = ChunkLod::Impostor;
         self.chunks.insert(chunk.id, chunk);
+    }
+
+    /// Removes a registered chunk from the world grid.
+    ///
+    /// A resident chunk releases its budget charge, leaves the active set and
+    /// emits exactly one [`StreamRequest::Unload`] so the caller can release
+    /// the renderer and physics payloads; a queued load is cancelled instead.
+    /// Returns the removed definition, or `None` when `id` was not registered:
+    /// an unknown id is a no-op, so a repeated call can never release another
+    /// chunk's charge or emit a second unload request.
+    ///
+    /// Registering the same id again afterwards is allowed and starts from
+    /// `Unloaded`, exactly like a fresh registration.
+    pub fn unregister_chunk(&mut self, id: SectorId) -> Option<WorldChunk> {
+        if !self.chunks.contains_key(&id) {
+            return None;
+        }
+        self.unload_chunk(id);
+        self.chunks.remove(&id)
     }
 
     pub fn get_chunk(&self, id: SectorId) -> Option<&WorldChunk> {
@@ -1409,5 +1429,100 @@ mod tests {
             Vec3::new(f32::INFINITY, f32::NAN, f32::NEG_INFINITY),
         );
         assert_eq!(focus, Vec3::ZERO);
+    }
+
+    #[test]
+    fn unregister_releases_a_resident_chunk_exactly_once() {
+        let mut m = manager(10_000.0, usize::MAX);
+        let id = SectorId::new(0, 0);
+        m.register_chunk(WorldChunk::new(id, 100.0, -10.0, 10.0, 100));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, 100);
+        assert_eq!(m.active_chunk_count(), 1);
+        m.drain_requests();
+
+        let removed = m.unregister_chunk(id).expect("registered chunk is removed");
+        assert_eq!(removed.id, id);
+        assert_eq!(m.total_chunks(), 0);
+        assert_eq!(m.active_chunk_count(), 0);
+        assert_eq!(m.budget.current_memory_bytes, 0);
+        assert_eq!(m.drain_requests(), vec![StreamRequest::Unload { id }]);
+        let stats = m.stats();
+        assert_eq!(stats.resident_chunks, 0);
+        assert_eq!(stats.resident_bytes, 0);
+        assert_eq!(stats.unloads, 1);
+
+        // Double unregister: typed no-op, no second release or request.
+        assert!(m.unregister_chunk(id).is_none());
+        assert_eq!(m.budget.current_memory_bytes, 0);
+        assert!(m.drain_requests().is_empty());
+        assert_eq!(m.stats().unloads, 1);
+
+        // The same id can be registered again and streams normally.
+        m.register_chunk(WorldChunk::new(id, 100.0, -10.0, 10.0, 100));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 2);
+        assert_eq!(m.budget.current_memory_bytes, 100);
+        assert!(m.get_chunk(id).unwrap().is_resident());
+    }
+
+    #[test]
+    fn unregister_cancels_a_queued_load_without_a_spurious_unload() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.budget.max_loading_per_frame = 1;
+        let near = SectorId::new(0, 0);
+        let far = SectorId::new(1, 0);
+        m.register_chunk(WorldChunk::new(near, 100.0, -10.0, 10.0, 100));
+        m.register_chunk(WorldChunk::new(far, 100.0, -10.0, 10.0, 100));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert!(m.get_chunk(near).unwrap().is_resident());
+        assert_eq!(m.get_chunk(far).unwrap().state, ChunkState::Queued);
+        m.drain_requests();
+
+        assert!(m.unregister_chunk(far).is_some());
+        assert_eq!(m.total_chunks(), 1);
+        assert_eq!(m.budget.current_memory_bytes, 100);
+        assert!(
+            m.drain_requests().is_empty(),
+            "a chunk that never became resident has nothing to unload"
+        );
+
+        // The cancelled queue entry must not resurrect it.
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 2);
+        assert!(m.get_chunk(far).is_none());
+        assert_eq!(m.budget.current_memory_bytes, 100);
+    }
+
+    #[test]
+    fn unregister_unknown_chunk_is_a_no_op() {
+        let mut m = manager(10_000.0, usize::MAX);
+        assert!(m.unregister_chunk(SectorId::new(3, 3)).is_none());
+        assert_eq!(m.total_chunks(), 0);
+        assert_eq!(m.budget.current_memory_bytes, 0);
+        assert!(m.drain_requests().is_empty());
+    }
+
+    #[test]
+    fn unregister_after_saturated_accounting_recomputes_the_charge() {
+        let mut m = manager(10_000.0, usize::MAX);
+        for x in 0..2 {
+            m.register_chunk(WorldChunk::new(
+                SectorId::new(x, 0),
+                100.0,
+                -10.0,
+                10.0,
+                usize::MAX,
+            ));
+        }
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, usize::MAX);
+
+        m.unregister_chunk(SectorId::new(0, 0));
+        assert_eq!(
+            m.budget.current_memory_bytes,
+            usize::MAX,
+            "the surviving resident chunk is still charged"
+        );
+        m.unregister_chunk(SectorId::new(1, 0));
+        assert_eq!(m.budget.current_memory_bytes, 0);
     }
 }
