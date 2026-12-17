@@ -13,6 +13,7 @@
 #![allow(dead_code)]
 
 pub mod actors;
+pub mod ambient;
 pub mod assets;
 pub mod audio;
 pub mod camera;
@@ -27,12 +28,16 @@ pub mod level;
 pub mod level_data;
 pub mod menu;
 pub mod mission;
+pub mod missions;
+pub mod navigator;
 pub mod netplay;
 pub mod render;
 pub mod skinned;
 pub mod ui;
 pub mod vehicles;
+pub mod wanted;
 pub mod weapons;
+pub mod world_stream;
 
 #[cfg(windows)]
 pub mod app;
