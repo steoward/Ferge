@@ -80,20 +80,22 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
 | `PbrVertex.glsl` | 5522 | `0D1D4EFD2BB9A22A` |
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
+| `PbrFragment.glsl` | 15560 | `EB43639E817886E4` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
-## Nine traps this pipeline actually produced
+## Ten traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
 texture (`DOWNSAMPLE_FRAGMENT`), trap 6 while auditing the cache, trap 7 while
 porting the first multi-target, multi-sampler shader (`TAA_FRAGMENT`), trap 8
 while porting `LIGHTING_FRAGMENT` - the first shader with a cube sampler,
-uniform arrays indexed at runtime, and a component-wise vector ternary - and
-trap 9 while porting the first skinned vertex shader (`PbrVertex`: a bone
-matrix palette indexed by converted float attributes and two `mat4 -> mat3`
-casts).
+uniform arrays indexed at runtime, and a component-wise vector ternary - trap 9
+while porting the first skinned vertex shader (`PbrVertex`: a bone matrix
+palette indexed by converted float attributes and two `mat4 -> mat3` casts), and
+trap 10 while porting `PBR_FRAGMENT`, the first port that builds a matrix from
+three vectors and multiplies it by one.
 Each would have shipped a wrong, invisible or unreproducible shader, and each is
 written up with the observation that produced it rather than from first
 principles.
@@ -358,6 +360,18 @@ for a `#version 130` constant on a driver at the version floor.
 - the clamp-then-convert order survives the round trip. The source's `(x > 0.0) ? min(x, 127.0) : 0.0` becomes the NaN-aware min chain inside the ternary (`_84`), and only then `int(_84)`. Declaring the indices as `uint4`/`int4` attributes would move the conversion to the input load, where a negative or NaN index takes a different path - the golden is the evidence that the conversion stayed in the shader.
 - the weighted matrix sum is exploded per column, in source operand order: `mat4 _113 = spvWorkaroundRowMajor(...) * in_var_BLENDWEIGHT.x;` ... `vec4 _147 = ((_113[0] + _117[0]) + _133[0]) + _145[0];`. The 4th column is summed separately and the position transform rebuilds the matrix from all four: `_166 = _72 * mat4(_147, _149, _151, ((_113[3] + _117[3]) + _133[3]) + _145[3]);`.
 - `mat3(m)` casts keep only the upper-left 3x3. `mat3(skin_mat)` is `mat3(_147.xyz, _149.xyz, _151.xyz)` - the translation column is dropped for the normal basis but kept for the position above - and `mat3(u_model)` is `mat3(spvWorkaroundRowMajor(PbrVertexParams.u_model)[0].xyz, ...)` with the workaround applied to the source matrix once per column before the cast. A rewrite that transposes the 3x3, reuses it for the position, or drops the workaround still compiles, validates and rotates every normal wrongly.
+
+### 10. A GLSL matrix built from vectors is the transpose of the HLSL constructor
+
+`mat3(T, B, N)` in GLSL takes the three vectors as **columns**; `float3x3(T, B, N)` in HLSL takes them as **rows**. The two matrices are transposes, and nothing in the type system notices: `mul(float3x3(T, B, N), sampled)` compiles, validates and returns `dot(T, sampled), dot(B, sampled), dot(N, sampled)` - the normal projected onto the frame axes instead of transformed by them. Every normal-mapped surface would shade wrong, silently.
+
+The port writes the vector on the left, `mul(sampled, float3x3(T, B, N))`, which is the same `T * x + B * y + N * z`. `spirv-cross` then rewrites the vector-times-matrix product back into the familiar GLSL form, so `shaders/generated/PbrFragment.glsl` reads
+
+```glsl
+vec3 _263 = mat3(_249, _261, _225) * ((_234.xyz * 2.0) - vec3(1.0));
+```
+
+- exactly the original shape, with the constructor's operands in HLSL row order but printed as GLSL columns. Do not "fix" the HLSL to match the golden's visual order: the golden is already the transpose rewrite, and swapping the `mul` operands swaps it back.
 
 ## What is *not* claimed here
 

@@ -21,6 +21,8 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL: &str =
 /// HLSL-derived GLSL for the lighting pass (ambient occlusion included).
 pub const LIGHTING_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/LightingFragment.glsl");
+/// HLSL-derived GLSL for the forward PBR fragment stage (five samplers).
+pub const PBR_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/PbrFragment.glsl");
 /// HLSL-derived GLSL for the skinned PBR vertex stage (bone palette).
 pub const PBR_VERTEX_GLSL: &str = include_str!("../../../shaders/generated/PbrVertex.glsl");
 /// HLSL-derived GLSL for the sky-dome vertex stage.
@@ -48,6 +50,9 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`LIGHTING_FRAGMENT_GLSL`].
 pub const LIGHTING_FRAGMENT_GLSL_SHA256: &str =
     "9a9195d12ce88562ba05ac09c673992db0b9526db34c2ce97905bde2ccc75cb5";
+/// SHA-256 of [`PBR_FRAGMENT_GLSL`].
+pub const PBR_FRAGMENT_GLSL_SHA256: &str =
+    "eb43639e817886e42af69986523fa6b28f3d66c73c15916603fdcbdb702a260d";
 /// SHA-256 of [`PBR_VERTEX_GLSL`].
 pub const PBR_VERTEX_GLSL_SHA256: &str =
     "0d1d4efd2bb9a22aae200fb3825b4b1b15e027d801f5913accda89d5f91abcfd";
@@ -114,6 +119,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Fragment,
         glsl: LIGHTING_FRAGMENT_GLSL,
         sha256: LIGHTING_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "PbrFragment",
+        stage: Stage::Fragment,
+        glsl: PBR_FRAGMENT_GLSL,
+        sha256: PBR_FRAGMENT_GLSL_SHA256,
     },
     ShippedGolden {
         name: "PbrVertex",
