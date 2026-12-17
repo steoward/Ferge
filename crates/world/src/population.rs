@@ -83,6 +83,10 @@ const PED_VEHICLE_PROJECTION_PASSES: usize = 8;
 const PED_VEHICLE_ESCAPE_DIRECTIONS: usize = 32;
 /// Tolerance for treating a minimum-distance constraint as satisfied (m).
 const PED_VEHICLE_PROJECTION_EPSILON: f32 = 1.0e-4;
+/// Largest step the triangle-inequality escape takes (m). A centre farther
+/// than this is already clear, and the bound keeps the escape point
+/// representable when coordinates approach the f32 range.
+const PED_VEHICLE_ESCAPE_MAX_STEP: f64 = 1.0e6;
 /// Minimum centre distance between a freshly spawned entity and any other
 /// entity of the opposite kind (m).
 const SPAWN_CLEARANCE: f32 = 1.5;
@@ -990,10 +994,15 @@ fn canonical_position_cmp(a: &Vec3, b: &Vec3) -> std::cmp::Ordering {
 }
 
 /// True when `point` clears every minimum-distance circle.
+///
+/// An infinite distance is a clear miss: two finite centres at opposite f32
+/// extremes overflow the subtraction to `inf`, which is still outside the
+/// radius. `NaN` is not clear, hence the ordered comparison instead of an
+/// `is_finite` gate.
 fn clears_vehicles(point: Vec3, centers: &[Vec3], radius: f32) -> bool {
     centers.iter().all(|center| {
         let distance = (point - *center).length();
-        distance.is_finite() && distance >= radius - PED_VEHICLE_PROJECTION_EPSILON
+        distance >= radius - PED_VEHICLE_PROJECTION_EPSILON
     })
 }
 
@@ -1007,7 +1016,9 @@ fn ray_exit_distance(origin: Vec3, direction: Vec3, centers: &[Vec3], radius: f3
         let mut advanced = false;
         for center in centers {
             let offset = origin + direction * exit - *center;
-            if offset.length() >= radius {
+            // `inf` (opposite extremes) and `NaN` are never inside: only a
+            // definite `Less` is.
+            if offset.length().partial_cmp(&radius) != Some(std::cmp::Ordering::Less) {
                 continue;
             }
             let along = offset.dot(&direction);
@@ -1015,7 +1026,7 @@ fn ray_exit_distance(origin: Vec3, direction: Vec3, centers: &[Vec3], radius: f3
             let discriminant = along * along - outside;
             if discriminant > 0.0 {
                 let circle_exit = -along + discriminant.sqrt();
-                if circle_exit > exit {
+                if circle_exit.is_finite() && circle_exit > exit {
                     exit = circle_exit;
                     advanced = true;
                 }
@@ -1050,29 +1061,38 @@ fn escape_direction(index: usize, seed: u64) -> Vec3 {
 /// circles no configuration is ever truly enclosed; if a future hull shape can
 /// enclose a pedestrian, the shortest-exit search is the documented
 /// deterministic fallback.
-fn project_out_of_vehicles(position: Vec3, vehicles: &[Vec3], escape_seed: u64) -> Vec3 {
+fn project_out_of_vehicles(
+    position: Vec3,
+    vehicles: &[Vec3],
+    escape_seed: u64,
+    centers: &mut Vec<Vec3>,
+) -> Vec3 {
     if !is_finite(position) {
         return position;
     }
-    let mut centers: Vec<Vec3> = vehicles.iter().copied().filter(|c| is_finite(*c)).collect();
+    // Reuse the caller's buffer: this runs once per pedestrian per frame.
+    centers.clear();
+    centers.extend(vehicles.iter().copied().filter(|c| is_finite(*c)));
     if centers.is_empty() {
         return position;
     }
     centers.sort_by(canonical_position_cmp);
     let radius = PED_VEHICLE_MIN_DISTANCE;
-    if clears_vehicles(position, &centers, radius) {
+    if clears_vehicles(position, centers, radius) {
         return position;
     }
 
     let mut projected = position;
     for pass in 0..PED_VEHICLE_PROJECTION_PASSES {
         let mut pushed = false;
-        for center in &centers {
+        for center in centers.iter() {
             let delta = projected - *center;
             let distance = delta.length();
             if distance >= radius {
                 continue;
             }
+            // A NaN distance is not `> 1.0e-3` either, so it resolves to the
+            // deterministic escape direction instead of a NaN offset.
             let direction = if distance > 1.0e-3 {
                 delta / distance
             } else {
@@ -1081,11 +1101,11 @@ fn project_out_of_vehicles(position: Vec3, vehicles: &[Vec3], escape_seed: u64) 
             projected = *center + direction * radius;
             pushed = true;
         }
-        if !pushed || clears_vehicles(projected, &centers, radius) {
+        if !pushed || clears_vehicles(projected, centers, radius) {
             break;
         }
     }
-    if clears_vehicles(projected, &centers, radius) {
+    if clears_vehicles(projected, centers, radius) {
         return projected;
     }
 
@@ -1093,7 +1113,7 @@ fn project_out_of_vehicles(position: Vec3, vehicles: &[Vec3], escape_seed: u64) 
     let mut best: Option<(f32, Vec3)> = None;
     for index in 0..PED_VEHICLE_ESCAPE_DIRECTIONS {
         let direction = escape_direction(index, escape_seed);
-        let exit = ray_exit_distance(position, direction, &centers, radius);
+        let exit = ray_exit_distance(position, direction, centers, radius);
         if best.is_none_or(|(best_exit, _)| exit < best_exit) {
             best = Some((exit, direction));
         }
@@ -1101,20 +1121,56 @@ fn project_out_of_vehicles(position: Vec3, vehicles: &[Vec3], escape_seed: u64) 
     match best {
         Some((exit, direction)) => {
             let point = position + direction * (exit + PED_VEHICLE_PROJECTION_EPSILON);
-            if clears_vehicles(point, &centers, radius) {
+            if is_finite(point) && clears_vehicles(point, centers, radius) {
                 point
             } else {
-                // Triangle-inequality escape: at this distance from `position`
-                // every circle is behind the point, whatever the direction.
-                let farthest = centers
-                    .iter()
-                    .map(|center| (position - *center).length())
-                    .fold(0.0_f32, f32::max);
-                position + direction * (farthest + 2.0 * radius + 1.0)
+                // Triangle-inequality escape: the documented deterministic
+                // last resort.
+                let escape = triangle_escape(position, direction, centers, radius);
+                if clears_vehicles(escape, centers, radius) {
+                    escape
+                } else {
+                    // Never return a non-finite point: keep the old one.
+                    position
+                }
             }
         }
         None => position,
     }
+}
+
+/// Triangle-inequality escape from `position` along `direction`: the step
+/// passes every centre within a representable distance, so every circle is
+/// behind the point, whatever the direction.
+///
+/// Distances are accumulated in f64 and the step is bounded. Two finite
+/// centres at opposite f32 extremes overflow the f32 subtraction to `inf`, and
+/// an infinite step would turn a zero direction component into
+/// `0 * inf = NaN` and poison the position. A centre farther than
+/// [`PED_VEHICLE_ESCAPE_MAX_STEP`] is already clear at the bounded step.
+fn triangle_escape(position: Vec3, direction: Vec3, centers: &[Vec3], radius: f32) -> Vec3 {
+    let farthest = centers.iter().fold(0.0_f64, |farthest, center| {
+        let dx = position.x as f64 - center.x as f64;
+        let dy = position.y as f64 - center.y as f64;
+        let dz = position.z as f64 - center.z as f64;
+        // `f64::max` ignores a NaN operand, so a NaN centre distance cannot
+        // poison the step.
+        farthest.max((dx * dx + dy * dy + dz * dz).sqrt())
+    });
+    let step = (farthest + f64::from(2.0 * radius + 1.0)).min(PED_VEHICLE_ESCAPE_MAX_STEP);
+    Vec3::new(
+        escape_axis(position.x, direction.x, step),
+        escape_axis(position.y, direction.y, step),
+        escape_axis(position.z, direction.z, step),
+    )
+}
+
+/// One axis of [`triangle_escape`]: `position + direction * step` evaluated in
+/// f64 and clamped to the f32 range. A zero direction component contributes
+/// exactly zero, never `0 * inf`.
+fn escape_axis(position: f32, direction: f32, step: f64) -> f32 {
+    let shifted = position as f64 + direction as f64 * step;
+    shifted.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,8 +1484,14 @@ impl PopulationManager {
         // Resolve all overlapping vehicles together instead of one at a time,
         // which could leave the last push inside an earlier vehicle.
         let vehicle_centers: Vec<Vec3> = self.vehicles.iter().map(|v| v.position).collect();
+        let mut centers_scratch = Vec::new();
         for ped in &mut self.pedestrians {
-            ped.position = project_out_of_vehicles(ped.position, &vehicle_centers, ped.id);
+            ped.position = project_out_of_vehicles(
+                ped.position,
+                &vehicle_centers,
+                ped.id,
+                &mut centers_scratch,
+            );
         }
     }
 
@@ -2330,10 +2392,10 @@ mod tests {
             Vec3::new(0.75, 0.0, 0.5),
         ];
         let start = Vec3::new(0.75, 0.0, 0.1);
-        let baseline = project_out_of_vehicles(start, &centers, 11);
+        let baseline = project_out_of_vehicles(start, &centers, 11, &mut Vec::new());
         for permutation in [[2, 0, 1], [1, 2, 0], [2, 1, 0]] {
             let reordered: Vec<Vec3> = permutation.iter().map(|index| centers[*index]).collect();
-            let projected = project_out_of_vehicles(start, &reordered, 11);
+            let projected = project_out_of_vehicles(start, &reordered, 11, &mut Vec::new());
             assert_eq!(
                 (
                     baseline.x.to_bits(),
@@ -2355,6 +2417,71 @@ mod tests {
                 "projection left {distance} m from a vehicle"
             );
         }
+    }
+
+    #[test]
+    fn opposite_extreme_vehicle_centre_keeps_projection_finite() {
+        // Two finite centres at opposite f32 extremes overflow the subtraction
+        // to `inf`. That is a clear miss, not an overlap: treating it as "not
+        // clear" used to drive the escape fallback to `position + dir * inf`.
+        let position = Vec3::new(-3.0e38, 0.0, 0.0);
+        let center = Vec3::new(3.0e38, 0.0, 0.0);
+        assert!((position - center).length().is_infinite());
+        assert!(clears_vehicles(position, &[center], PED_VEHICLE_MIN_DISTANCE));
+
+        let projected = project_out_of_vehicles(position, &[center], 5, &mut Vec::new());
+        assert!(is_finite(projected), "projection produced {projected:?}");
+        let distance = (projected - center).length();
+        assert!(
+            distance >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3,
+            "projection left the pedestrian inside the hull ({distance})"
+        );
+    }
+
+    #[test]
+    fn triangle_escape_stays_finite_across_the_f32_range() {
+        let position = Vec3::new(-3.0e38, 0.0, 0.0);
+        let center = Vec3::new(3.0e38, 0.0, 0.0);
+        for direction in [Vec3::RIGHT, Vec3::FORWARD, Vec3::new(0.0, 1.0, 0.0)] {
+            let escape = triangle_escape(position, direction, &[center], PED_VEHICLE_MIN_DISTANCE);
+            assert!(is_finite(escape), "{direction:?} produced {escape:?}");
+            let distance = (escape - center).length();
+            assert!(
+                distance >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3,
+                "{direction:?} left the escape inside the hull ({distance})"
+            );
+        }
+        // A zero direction component stays exactly zero: no `0 * inf = NaN`.
+        let escape = triangle_escape(position, Vec3::RIGHT, &[center], PED_VEHICLE_MIN_DISTANCE);
+        assert_eq!(escape.y, 0.0);
+        assert_eq!(escape.z, 0.0);
+        // A NaN centre distance is ignored instead of poisoning the escape.
+        let nan_center = Vec3::new(f32::NAN, 0.0, 0.0);
+        let escape = triangle_escape(position, Vec3::RIGHT, &[nan_center], PED_VEHICLE_MIN_DISTANCE);
+        assert!(is_finite(escape), "NaN centre produced {escape:?}");
+    }
+
+    #[test]
+    fn nan_distance_is_never_clear() {
+        // `NaN >= radius` is false: a NaN distance must not count as clear,
+        // while an infinite one does.
+        let nan_point = Vec3::new(f32::NAN, 0.0, 0.0);
+        let nan_center = Vec3::new(0.0, f32::NAN, 0.0);
+        assert!(!clears_vehicles(
+            nan_point,
+            &[Vec3::ZERO],
+            PED_VEHICLE_MIN_DISTANCE
+        ));
+        assert!(!clears_vehicles(
+            Vec3::ZERO,
+            &[nan_center],
+            PED_VEHICLE_MIN_DISTANCE
+        ));
+        // An exact overlap has distance zero, not NaN: the projection resolves
+        // it through the deterministic escape direction.
+        let projected = project_out_of_vehicles(Vec3::ZERO, &[Vec3::ZERO], 7, &mut Vec::new());
+        assert!(is_finite(projected));
+        assert!((projected - Vec3::ZERO).length() >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3);
     }
 
     #[test]
