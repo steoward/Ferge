@@ -109,9 +109,28 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, String> {
     // terrain query is clamped to the bounds (`Level::terrain_height`), the
     // collision fingerprint hashes them and the renderer fits its light volume
     // to them, so keeping that rectangle while replacing the collider set left
-    // the world inconsistently bounded. Grow them to contain the authored
-    // geometry.
+    // the world inconsistently bounded. `fit_bounds_to_geometry` only ever
+    // grows, so it must start from nothing: `Level::procedural()` is a source
+    // of defaults here, not of the world's extent.
+    level.bounds_min = Vec3::splat(f32::INFINITY);
+    level.bounds_max = Vec3::splat(f32::NEG_INFINITY);
     level.fit_bounds_to_geometry();
+    // No finite collider or vertex at all (nothing to fit): a degenerate
+    // envelope at the origin disables terrain cleanly instead of leaving the
+    // infinite sentinels above for the renderer to fit a light volume to.
+    let fitted = level.bounds_min.x.is_finite()
+        && level.bounds_min.y.is_finite()
+        && level.bounds_min.z.is_finite()
+        && level.bounds_max.x.is_finite()
+        && level.bounds_max.y.is_finite()
+        && level.bounds_max.z.is_finite()
+        && level.bounds_min.x <= level.bounds_max.x
+        && level.bounds_min.y <= level.bounds_max.y
+        && level.bounds_min.z <= level.bounds_max.z;
+    if !fitted {
+        level.bounds_min = Vec3::ZERO;
+        level.bounds_max = Vec3::ZERO;
+    }
 
     // The ground heightfield follows the final collider set (procedural or
     // Blender-authored), so collision queries see the same floor everywhere.
@@ -340,6 +359,7 @@ impl AsI32Local for JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collision::raycast_level;
 
     /// Minimal GLB container: a JSON chunk and a BIN chunk, both padded to a
     /// multiple of four bytes.
@@ -488,6 +508,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A small authored level must get a small envelope. Before the fix the
+    /// loader seeded `Level::procedural()`'s already-fitted rectangle
+    /// (~440 x 510 m) and `fit_bounds_to_geometry` could only grow it, so this
+    /// manifest kept the procedural world while owning two metres of geometry.
+    #[test]
+    fn an_authored_manifest_is_bounded_by_its_own_geometry() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        // One triangle at the origin corner, inside the collider below.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let binary = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        std::fs::write(dir.path().join("generated").join("tiny.glb"), glb(json, &binary)).unwrap();
+        let manifest = r#"{
+            "version": 1,
+            "static_objects": [{"name": "tiny", "glb": "tiny.glb", "texture": "bank"}],
+            "colliders": [{"center": [0, 0.5, 0], "half_extents": [2, 0.5, 1]}],
+            "markers": []
+        }"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+
+        let level = load_from_json(dir.path()).unwrap().expect("manifest parsed");
+        // The collider is the outermost authored thing: (-2, 0, -1)..(2, 1, 1).
+        assert_eq!(level.bounds_min, Vec3::new(-2.0, 0.0, -1.0));
+        assert_eq!(level.bounds_max, Vec3::new(2.0, 1.0, 1.0));
+        assert_ne!(
+            level.bounds_min,
+            Level::procedural().bounds_min,
+            "the authored level inherited the procedural envelope"
+        );
+
+        // A ray far outside the authored level finds no ground. The far XZ
+        // point sits inside the procedural rectangle, so this is exactly the
+        // query the inherited envelope used to consider.
+        assert!(
+            raycast_level(&level, Vec3::new(40.0, 10.0, 40.0), Vec3::DOWN, 100.0).is_none(),
+            "a ray outside the authored level reported ground"
+        );
+        assert_eq!(level.terrain_height(40.0, 40.0), None);
+        // Inside, the same ray still lands on the collider top.
+        let hit = raycast_level(&level, Vec3::new(0.0, 10.0, 0.0), Vec3::DOWN, 20.0)
+            .expect("the authored collider is still hittable");
+        assert!((hit.point.y - 1.0).abs() < 1e-4, "hit at {:?}", hit.point);
     }
 
     #[test]

@@ -538,6 +538,80 @@ fn vault_door_mutation_invalidates_the_collision_index() {
     assert_eq!(ground_below(&bare, Vec3::new(0.0, 3.0, 0.0), 1.0), Some(2.0));
 }
 
+/// The shipped manifest's envelope is the union of its own colliders and
+/// static vertices, never the procedural rectangle `Level::procedural()`
+/// carries. The old loader seeded that already-fitted rectangle and
+/// `fit_bounds_to_geometry` could only grow it, so the shipped level kept the
+/// procedural y/z padding (y up to 40, z up to 60) that the manifest authors
+/// nowhere.
+#[test]
+fn shipped_manifest_bounds_are_fitted_to_its_own_geometry() {
+    let Some(level) = ferge_prologue::level_data::load_from_json(&assets_root())
+        .expect("the shipped manifest parses")
+    else {
+        return; // assets not generated in this checkout
+    };
+
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut grow = |lo: Vec3, hi: Vec3| {
+        min = Vec3::new(min.x.min(lo.x), min.y.min(lo.y), min.z.min(lo.z));
+        max = Vec3::new(max.x.max(hi.x), max.y.max(hi.y), max.z.max(hi.z));
+    };
+    for c in &level.colliders {
+        grow(c.min(), c.max());
+    }
+    for batch in &level.batches {
+        for v in &batch.mesh.verts {
+            grow(v.position, v.position);
+        }
+    }
+    assert_eq!(
+        level.bounds_min, min,
+        "the envelope has padding that is not authored geometry"
+    );
+    assert_eq!(
+        level.bounds_max, max,
+        "the envelope has padding that is not authored geometry"
+    );
+
+    let inside = |p: Vec3| {
+        p.x >= level.bounds_min.x
+            && p.x <= level.bounds_max.x
+            && p.y >= level.bounds_min.y
+            && p.y <= level.bounds_max.y
+            && p.z >= level.bounds_min.z
+            && p.z <= level.bounds_max.z
+    };
+    for m in &level.markers {
+        assert!(
+            inside(m.pos),
+            "marker {} at {:?} is outside the level bounds",
+            m.name,
+            m.pos
+        );
+    }
+    for path in &level.camera_paths {
+        for key in &path.keys {
+            assert!(
+                inside(key.pos),
+                "{} key at {:?} is outside the level bounds",
+                path.name,
+                key.pos
+            );
+        }
+    }
+    for p in level
+        .getaway_path
+        .iter()
+        .chain(&level.enemy_path)
+        .chain(&level.companion_route)
+    {
+        assert!(inside(*p), "navigation point {p:?} is outside the level bounds");
+    }
+    assert!(level.terrain.is_some(), "the shipped level lost its terrain");
+}
+
 #[test]
 fn camera_rail_paths_sample_inside_the_level_bounds() {
     let level = level();
