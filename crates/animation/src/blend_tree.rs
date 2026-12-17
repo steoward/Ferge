@@ -269,7 +269,7 @@ impl BlendTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ow_math::Vec3;
+    use ow_math::{Quat, Transform, Vec3};
 
     /// Clip `n` poses bone 0 at `10n` on the x axis, so a blend result names
     /// its inputs directly.
@@ -399,5 +399,216 @@ mod tests {
 
         assert!((evaluate_x(fade) - 5.0).abs() < 1e-5);
         assert!((evaluate_x(additive) - 10.0).abs() < 1e-5);
+    }
+
+    // -- Hostile-input sweep ------------------------------------------------
+    //
+    // A blend tree is asset data: child counts, axis positions, ranges and
+    // weights can all disagree with each other. The sweep builds deterministic
+    // random trees from the public constructors and evaluates them with a
+    // hostile parameter set, asserting totality (no panic), a pose sized to
+    // the rig and finite locals.
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next() as usize) % values.len()]
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() as usize) % bound
+            }
+        }
+    }
+
+    /// Parameters an asset can carry: ordinary values, empty ranges,
+    /// inverted/degenerate ranges, NaN and infinities.
+    const HOSTILE_FLOATS: [f32; 12] = [
+        0.0,
+        -0.0,
+        0.5,
+        1.0,
+        -1.0,
+        1.0e30,
+        f32::MAX,
+        f32::MIN,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.0e-30,
+    ];
+
+    /// Weights that stay inside the documented blend contract: interpolation
+    /// plus one step of extrapolation.
+    const WEIGHTS: [f32; 6] = [0.0, 0.5, 1.0, -1.0, 2.0, -2.0];
+
+    fn random_node(rng: &mut Rng, depth: usize, clip_bound: usize, weights: &[f32]) -> BlendNode {
+        let choice = rng.below(if depth == 0 { 1 } else { 5 });
+        match choice {
+            0 => BlendNode::Clip {
+                clip: rng.below(clip_bound),
+            },
+            1 => {
+                let children = rng.below(4);
+                BlendNode::Blend1D {
+                    children: (0..children)
+                        .map(|_| random_node(rng, depth - 1, clip_bound, weights))
+                        .collect(),
+                    positions: (0..rng.below(5)).map(|_| rng.pick(&HOSTILE_FLOATS)).collect(),
+                    t: rng.pick(&HOSTILE_FLOATS),
+                }
+            }
+            2 => BlendNode::Blend2D {
+                children: (0..rng.below(6))
+                    .map(|_| random_node(rng, depth - 1, clip_bound, weights))
+                    .collect(),
+                x_range: (rng.pick(&HOSTILE_FLOATS), rng.pick(&HOSTILE_FLOATS)),
+                y_range: (rng.pick(&HOSTILE_FLOATS), rng.pick(&HOSTILE_FLOATS)),
+                x: rng.pick(&HOSTILE_FLOATS),
+                y: rng.pick(&HOSTILE_FLOATS),
+            },
+            3 => BlendNode::Additive {
+                base: Box::new(random_node(rng, depth - 1, clip_bound, weights)),
+                layer: Box::new(random_node(rng, depth - 1, clip_bound, weights)),
+                weight: rng.pick(weights),
+            },
+            _ => BlendNode::CrossFade {
+                a: Box::new(random_node(rng, depth - 1, clip_bound, weights)),
+                b: Box::new(random_node(rng, depth - 1, clip_bound, weights)),
+                t: rng.pick(&HOSTILE_FLOATS),
+            },
+        }
+    }
+
+    fn assert_pose_sane(pose: &Pose, bone_count: usize, context: &str) {
+        assert_eq!(pose.locals.len(), bone_count, "{context}: pose size");
+        for (bone, local) in pose.locals.iter().enumerate() {
+            for (axis, value) in [
+                ("position", local.position),
+                ("scale", local.scale),
+            ] {
+                assert!(
+                    value.x.is_finite() && value.y.is_finite() && value.z.is_finite(),
+                    "{context}: bone {bone} {axis} {value:?}"
+                );
+            }
+            let rotation = local.rotation;
+            assert!(
+                rotation.x.is_finite()
+                    && rotation.y.is_finite()
+                    && rotation.z.is_finite()
+                    && rotation.w.is_finite(),
+                "{context}: bone {bone} rotation {rotation:?}"
+            );
+        }
+    }
+
+    fn evaluate_random_tree(seed: u64, weights: &[f32]) -> Vec<(Pose, usize, String)> {
+        let mut rng = Rng::new(seed);
+        // A small bank plus out-of-range indices: the sampler rejects clips it
+        // does not own, exactly like a host with a truncated clip table.
+        let bank = [
+            Transform::new(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            Transform::new(Vec3::ZERO, Quat::from_axis_angle(Vec3::UP, 0.7), Vec3::splat(2.0)),
+            Transform::new(Vec3::new(-3.0, 2.0, 0.5), Quat::IDENTITY, Vec3::splat(0.5)),
+        ];
+        let mut results = Vec::new();
+        for case in 0..256 {
+            let bone_count = rng.below(7);
+            let tree = random_node(&mut rng, 4, bank.len() + 3, weights);
+            let mut sampler = |clip: usize, _time: f32| {
+                let mut pose = Pose::identity(bone_count);
+                if let Some(local) = bank.get(clip) {
+                    pose.locals.fill(*local);
+                }
+                pose
+            };
+            let pose = evaluate(&tree, bone_count, rng.pick(&HOSTILE_FLOATS), &mut sampler);
+            results.push((pose, bone_count, format!("case {case}: {tree:?}")));
+        }
+        results
+    }
+
+    /// Hostile trees (mismatched child/axis counts, NaN parameters, empty
+    /// nodes) must be total and always return a pose sized to the rig.
+    #[test]
+    fn hostile_tree_sweep_never_panics_and_returns_rig_sized_poses() {
+        for (pose, bone_count, context) in evaluate_random_tree(0x0B1E_77EE, &WEIGHTS) {
+            assert_eq!(pose.locals.len(), bone_count, "{context}: pose size");
+        }
+    }
+
+    /// With weights inside the documented blend contract (interpolation plus
+    /// one step of extrapolation) every output component stays finite even
+    /// when the axis parameters are hostile.
+    #[test]
+    fn tree_sweep_with_finite_weights_stays_finite() {
+        for (pose, bone_count, context) in evaluate_random_tree(0x0B1E_77EE, &WEIGHTS) {
+            assert_pose_sane(&pose, bone_count, &context);
+        }
+    }
+
+    /// An additive node with moderate weights extrapolates but stays
+    /// representable; a transform must not overflow or collapse to NaN.
+    #[test]
+    fn additive_extrapolation_stays_finite_for_moderate_weights() {
+        for weight in [-2.0, -1.0, 0.0, 0.5, 1.0, 2.0] {
+            let node = BlendNode::Additive {
+                base: Box::new(BlendNode::Clip { clip: 0 }),
+                layer: Box::new(BlendNode::Clip { clip: 1 }),
+                weight,
+            };
+            let mut sampler = |clip: usize, _time: f32| {
+                let mut pose = Pose::identity(1);
+                pose.locals[0].scale = if clip == 0 { Vec3::splat(0.5) } else { Vec3::splat(3.0) };
+                pose
+            };
+            let pose = BlendTree::new(node).evaluate(1, 0.0, &mut sampler);
+            assert_pose_sane(&pose, 1, &format!("weight {weight}"));
+        }
+    }
+
+    /// A 1D axis whose positions are unsorted, duplicated, non-finite or not
+    /// aligned with its children must still pick a real child and stay inside
+    /// the children's value range.
+    #[test]
+    fn blend_1d_survives_hostile_axes() {
+        let mut rng = Rng::new(0x00A1_11CE);
+        for case in 0..256 {
+            let children = rng.below(5);
+            let positions = rng.below(6);
+            let node = BlendNode::Blend1D {
+                children: clips(&(0..children).collect::<Vec<_>>()),
+                positions: (0..positions).map(|_| rng.pick(&HOSTILE_FLOATS)).collect(),
+                t: rng.pick(&HOSTILE_FLOATS),
+            };
+            let mut sampler = |clip: usize, _time: f32| pose_at(clip);
+            let pose = BlendTree::new(node).evaluate(1, 0.0, &mut sampler);
+            assert_eq!(pose.locals.len(), 1, "case {case}");
+            let x = pose.locals[0].position.x;
+            assert!(x.is_finite(), "case {case}: {x}");
+            let max = (children.saturating_sub(1)) as f32 * 10.0;
+            assert!(
+                (-1.0e-5..=max + 1.0e-5).contains(&x),
+                "case {case}: {x} outside 0..={max}"
+            );
+        }
     }
 }

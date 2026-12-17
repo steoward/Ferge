@@ -94,7 +94,7 @@ fn skeleton_from_rage(rage: &ow_asset::rage::RageSkeleton) -> Option<Skeleton> {
 }
 
 /// Whether every component of `transform` is finite.
-fn transform_is_finite(transform: &Transform) -> bool {
+pub(crate) fn transform_is_finite(transform: &Transform) -> bool {
     [
         transform.position.x,
         transform.position.y,
@@ -365,6 +365,90 @@ mod tests {
                 continue;
             }
             assert!(load_gta_skeleton_from(&path).is_some(), "rejected {relative}");
+        }
+    }
+
+    /// A fragment is arbitrary bytes from the asset tree: a malformed file
+    /// must be rejected, never panic, and anything accepted must be a valid
+    /// finite skeleton.
+    #[test]
+    fn malformed_fragments_are_rejected_without_panicking() {
+        let directory = std::env::temp_dir();
+        let path = directory.join(format!(
+            "ferge-gta-rig-hostile-{}.yft",
+            std::process::id()
+        ));
+        let corpus: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0u8; 4],
+            vec![0u8; 64],
+            vec![0xFFu8; 256],
+            b"RSC7".to_vec(),
+            b"RSC7\x00\x00\x00\x00".to_vec(),
+            (0..512).map(|i| i as u8).collect(),
+        ];
+        for (case, bytes) in corpus.iter().enumerate() {
+            std::fs::write(&path, bytes).expect("write the hostile fragment");
+            if let Some(skeleton) = load_gta_skeleton_from(&path) {
+                assert!(skeleton.is_valid(), "case {case}");
+                assert!(
+                    skeleton.bones.iter().all(|bone| transform_is_finite(&bone.bind_local)
+                        && transform_is_finite(&bone.bind_model)
+                        && transform_is_finite(&bone.inverse_bind)),
+                    "case {case}"
+                );
+            }
+        }
+        // A path that does not exist is the ordinary missing-asset case.
+        assert!(load_gta_skeleton_from(&path.with_extension("missing")).is_none());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Recovered bones are attacker-shaped numbers: out-of-range or cyclic
+    /// parents, NaN translations, infinite scales, zero quaternions. The
+    /// conversion must return a valid finite skeleton or nothing.
+    #[test]
+    fn hostile_recovered_skeletons_are_rejected_or_valid() {
+        let base = rage_from_skeleton(&gta_humanoid_skeleton());
+        assert!(skeleton_from_rage(&base).is_some(), "the control must be accepted");
+
+        let mut cases: Vec<RageSkeleton> = Vec::new();
+        let mut bad_parent = base.clone();
+        bad_parent.bones[1].parent_index = i32::MAX;
+        cases.push(bad_parent);
+        let mut cycle = base.clone();
+        cycle.bones[0].parent_index = 1;
+        cases.push(cycle);
+        let mut nan_translation = base.clone();
+        nan_translation.bones[2].translation = Vec3::new(f32::NAN, 0.0, 0.0);
+        cases.push(nan_translation);
+        let mut inf_scale = base.clone();
+        inf_scale.bones[3].scale = Vec3::splat(f32::INFINITY);
+        cases.push(inf_scale);
+        let mut nan_rotation = base.clone();
+        nan_rotation.bones[4].rotation = Vec4::new(f32::NAN, 0.0, 0.0, 1.0);
+        cases.push(nan_rotation);
+        let mut zero_scale = base.clone();
+        zero_scale.bones[5].scale = Vec3::ZERO;
+        cases.push(zero_scale);
+        let mut truncated = base.clone();
+        truncated.bones.truncate(MIN_HUMANOID_BONES - 1);
+        cases.push(truncated);
+
+        for (case, rage) in cases.iter().enumerate() {
+            if let Some(skeleton) = skeleton_from_rage(rage) {
+                assert!(skeleton.is_valid(), "case {case}");
+                assert!(
+                    skeleton.bones.iter().all(|bone| transform_is_finite(&bone.bind_local)
+                        && transform_is_finite(&bone.bind_model)
+                        && transform_is_finite(&bone.inverse_bind)),
+                    "case {case}: a non-finite skeleton was accepted"
+                );
+                let joints = humanoid_joints(&skeleton);
+                for joint in REQUIRED_HUMANOID_JOINTS {
+                    assert!(joints.contains(&joint), "case {case}: missing {joint:?}");
+                }
+            }
         }
     }
 

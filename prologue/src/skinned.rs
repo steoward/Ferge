@@ -33,6 +33,7 @@ use ow_render::mesh::Vertex;
 
 use crate::actors::{Actor, ActorState};
 use crate::geom::MeshBuf;
+use crate::gta_rig::transform_is_finite;
 use crate::input::PlayerInput;
 use crate::render::{MaterialTextures, RangeSkin, TexturedBatch};
 
@@ -86,10 +87,27 @@ impl BoneMask {
         };
         // Half weight on the seam bone, full weight on everything above it.
         mask.weights[spine] = 0.5;
-        let mut stack: Vec<usize> = skeleton.children(spine);
+        // A visited set, not a weight check: `bones` is public, so the walk can
+        // meet a cycle (or a bone parented to itself) and must still terminate.
+        let mut visited = vec![false; skeleton.len()];
+        visited[spine] = true;
+        let mut stack: Vec<usize> = skeleton
+            .children(spine)
+            .into_iter()
+            .filter(|child| !visited[*child])
+            .collect();
         while let Some(index) = stack.pop() {
+            if visited[index] {
+                continue;
+            }
+            visited[index] = true;
             mask.weights[index] = 1.0;
-            stack.extend(skeleton.children(index));
+            stack.extend(
+                skeleton
+                    .children(index)
+                    .into_iter()
+                    .filter(|child| !visited[*child]),
+            );
         }
         mask
     }
@@ -233,7 +251,10 @@ impl SkinnedModel {
         let skin_index = document.nodes[mesh_node]
             .skin
             .ok_or("skinned mesh node has no skin")?;
-        let skin_def = &document.skins[skin_index];
+        let skin_def = document
+            .skins
+            .get(skin_index)
+            .ok_or("GLB skin index is out of range")?;
 
         // Geometry.
         let positions_raw = loaded
@@ -310,8 +331,20 @@ impl SkinnedModel {
             .indices
             .and_then(|a| loaded.accessor_u32(a))
             .unwrap_or_else(|| (0..vertex_count as u32).collect());
+        if indices.iter().any(|index| *index as usize >= vertex_count) {
+            return Err("GLB index references a missing vertex".into());
+        }
 
         // -- Skeleton ------------------------------------------------------
+        // A joint index addresses `document.nodes`; a hostile container can
+        // name one past the array.
+        if skin_def
+            .joints
+            .iter()
+            .any(|joint| *joint >= document.nodes.len())
+        {
+            return Err("GLB skin joint index is out of range".into());
+        }
         let mut parent_of = vec![None; document.nodes.len()];
         for (i, node) in document.nodes.iter().enumerate() {
             for child in &node.children {
@@ -342,6 +375,10 @@ impl SkinnedModel {
         }
         // Parents before children.
         needed.sort_by_key(|n| (depth(*n), *n));
+        // Bone indices are 16-bit in the skin and the GPU palette.
+        if needed.len() > u16::MAX as usize {
+            return Err("GLB skeleton exceeds the 16-bit bone index".into());
+        }
 
         let mut node_to_bone: HashMap<usize, usize> = HashMap::new();
         let mut skeleton = Skeleton::new();
@@ -380,6 +417,13 @@ impl SkinnedModel {
         }
         if skeleton.len() < 4 || !skeleton.is_valid() {
             return Err("recovered skeleton is degenerate".into());
+        }
+        if !skeleton.bones.iter().all(|bone| {
+            transform_is_finite(&bone.bind_local)
+                && transform_is_finite(&bone.bind_model)
+                && transform_is_finite(&bone.inverse_bind)
+        }) {
+            return Err("recovered skeleton has non-finite bind transforms".into());
         }
         let upper_mask = BoneMask::upper_body(&skeleton);
 
@@ -534,7 +578,16 @@ impl SkinnedModel {
                 influence.normalize();
                 influences.push(influence);
             }
-            indices.extend(geometry.indices.iter().map(|index| base + index));
+            // Only indices that address this geometry's own vertices, and only
+            // when the merged offset cannot overflow: a hostile index is
+            // dropped, never wrapped into another geometry's range.
+            indices.extend(geometry.indices.iter().filter_map(|index| {
+                if (*index as usize) < geometry.vertices.len() {
+                    base.checked_add(*index)
+                } else {
+                    None
+                }
+            }));
         }
         if base_positions.is_empty() {
             return Err("ped geometries had no vertices".into());
@@ -712,12 +765,20 @@ impl SkinnedModel {
         }
 
         // Upper-body override: replace part of the base pose.
-        if pose.upper_weight > 0.0 && !pose.upper.is_empty() {
+        // A non-finite layer weight times a zero mask weight is `0 * inf = NaN`,
+        // so it is sanitised before the product; NaN means "no override" and
+        // infinities clamp like any other weight.
+        let upper_weight = if pose.upper_weight.is_nan() {
+            0.0
+        } else {
+            pose.upper_weight.clamp(0.0, 1.0)
+        };
+        if upper_weight > 0.0 && !pose.upper.is_empty() {
             let mut upper = vec![Transform::identity(); bones];
             let mut upper_acc = vec![0.0f32; bones];
             if blend_clip_weights(&self.clips, pose.upper, time, &mut upper, &mut upper_acc) > 0.0 {
                 for (bone, slot) in base.iter_mut().enumerate() {
-                    let w = (self.upper_mask.weight(bone) * pose.upper_weight).clamp(0.0, 1.0);
+                    let w = (self.upper_mask.weight(bone) * upper_weight).clamp(0.0, 1.0);
                     if w <= 0.0 {
                         continue;
                     }
@@ -803,6 +864,11 @@ impl SkinnedModel {
         source_weights: &[(&str, f32)],
         mapping: &BoneMapping,
     ) -> bool {
+        // `retarget_pose` walks both hierarchies; a public malformed skeleton
+        // would index a parent that does not precede its child.
+        if !self.skeleton.is_valid() || !source.skeleton.is_valid() {
+            return false;
+        }
         let mut source_locals = vec![Transform::identity(); source.skeleton.len()];
         let mut accumulator = vec![0.0f32; source.skeleton.len()];
         if blend_clip_weights(
@@ -875,6 +941,11 @@ impl SkinnedModel {
         material_textures: &[MaterialTextures],
     ) -> bool {
         if pose.locals.len() != source.skeleton.len() {
+            return false;
+        }
+        // Same forest precondition as `retarget_locals`: reject malformed
+        // hierarchies before `retarget_pose` indexes their parents.
+        if !self.skeleton.is_valid() || !source.skeleton.is_valid() {
             return false;
         }
         let locals = retarget_pose(&source.skeleton, &pose.locals, &self.skeleton, mapping, 1.0);
@@ -1092,7 +1163,19 @@ impl SkinnedModel {
     /// Evaluates the current local pose into skinning matrices and skinned
     /// positions/normals (model space).
     fn compute_pose(&mut self) {
-        self.scratch_model = local_to_model(&self.skeleton, &self.scratch_locals);
+        if self.skeleton.is_valid() {
+            self.scratch_model = local_to_model(&self.skeleton, &self.scratch_locals);
+        } else {
+            // A malformed hierarchy (`bones` is public) has no forward-
+            // kinematics solution; hold the bind pose instead of tripping
+            // `local_to_model`'s forest precondition.
+            self.scratch_model = self
+                .skeleton
+                .bones
+                .iter()
+                .map(|bone| bone.bind_model)
+                .collect();
+        }
 
         self.scratch_matrices.clear();
         for (model, bone) in self.scratch_model.iter().zip(self.skeleton.bones.iter()) {
@@ -1787,7 +1870,17 @@ fn advance_layer_with_idle(
     idle_override: Option<(usize, &Pose)>,
 ) -> LayerStep {
     let previous = playback.state;
-    let replay = playback.time + dt;
+    // The persisted clock is hostile input on the next frame: a huge or
+    // non-finite accumulated time would otherwise reach `rem_euclid` as NaN
+    // The persisted clock is hostile input on the next frame: a huge or
+    // non-finite accumulated time would otherwise reach `rem_euclid` as NaN
+    // and freeze every later sample. Negative steps do not rewind.
+    let elapsed = playback.time + dt;
+    let replay = if elapsed.is_finite() {
+        elapsed.max(0.0)
+    } else {
+        0.0
+    };
     let update = machine.replay(previous, replay, params);
 
     let mut state = machine.current_state().unwrap_or(previous);
@@ -1974,11 +2067,14 @@ fn loop_period(machine: &StateMachine<'_>, clips: &[AnimationClip], state: usize
         return None;
     }
     let speed = (state.speed * clip.speed).abs();
-    Some(if speed > 1.0e-6 {
+    let period = if speed > 1.0e-6 {
         clip.duration / speed
     } else {
         clip.duration
-    })
+    };
+    // An infinite speed or duration makes the period zero/NaN/infinite;
+    // wrapping by it would turn the clock into NaN instead of bounding it.
+    (period.is_finite() && period > 0.0).then_some(period)
 }
 
 /// Locomotion layer: idle/walk/run selected by the `speed` parameter with
@@ -2139,15 +2235,28 @@ fn blend_clip_weights(
 ) -> f32 {
     out.fill(Transform::identity());
     accumulator.fill(0.0);
+    // Weights are relative shares, so rescale by the largest usable one: raw
+    // shares near `f32::MAX` overflow the running denominator to infinity,
+    // which turns the blend factor into NaN (`inf / inf`) and poisons the
+    // pose. Non-finite shares have no meaning and are dropped, like
+    // non-finite skinning weights.
+    let largest = weights
+        .iter()
+        .filter(|(name, weight)| weight.is_finite() && *weight > 0.0 && clips.contains_key(*name))
+        .map(|(_, weight)| *weight)
+        .fold(0.0f32, f32::max);
+    if largest <= 0.0 {
+        return 0.0;
+    }
     let mut total = 0.0;
     for (clip_name, weight) in weights {
-        let weight = weight.max(0.0);
-        if weight <= 0.0 {
+        if !weight.is_finite() || *weight <= 0.0 {
             continue;
         }
         let Some(clip) = clips.get(*clip_name) else {
             continue;
         };
+        let weight = *weight / largest;
         total += weight;
         let sample = clip.sample(time, out.len());
         for bone in 0..out.len() {
@@ -2383,6 +2492,7 @@ pub fn animation_dirs(local: &Path, legacy: &Path) -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ow_asset::rage::RageVertex;
 
     fn find_animation(file: &str) -> Option<std::path::PathBuf> {
         [
@@ -3702,6 +3812,71 @@ mod tests {
         );
     }
 
+    /// A hostile step must never leave the persisted clock NaN/infinite: the
+    /// next frame wraps it with `rem_euclid` and would stay NaN forever. An
+    /// infinite clip speed has no usable loop period either.
+    #[test]
+    fn playback_clock_stays_finite_under_hostile_steps() {
+        let clips = vec![ramp_clip("michael_walk", 0, Vec3::new(1.0, 0.0, 0.0))];
+        let mut machine = StateMachine::new(&clips, 1);
+        machine.add_state(MachineState::new("walk", 0));
+        let mut playback = LayerPlayback::default();
+        let mut events = Vec::new();
+        for dt in [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::MAX,
+            f32::MAX,
+            -1.0,
+            1.0 / 60.0,
+        ] {
+            advance_layer(
+                "locomotion",
+                &mut machine,
+                &clips,
+                &mut playback,
+                LAYER_FADE,
+                dt,
+                &ParameterSet::new(),
+                &mut events,
+            );
+            assert!(
+                playback.time.is_finite() && playback.time >= 0.0,
+                "dt {dt} left the clock at {}",
+                playback.time
+            );
+        }
+
+        // A clock restored from a hostile save is the same hazard.
+        playback.time = f32::INFINITY;
+        advance_layer(
+            "locomotion",
+            &mut machine,
+            &clips,
+            &mut playback,
+            LAYER_FADE,
+            1.0 / 60.0,
+            &ParameterSet::new(),
+            &mut events,
+        );
+        assert!(
+            playback.time.is_finite(),
+            "a poisoned persisted clock must recover, got {}",
+            playback.time
+        );
+
+        let mut fast = clips;
+        fast[0].speed = f32::INFINITY;
+        let mut machine = StateMachine::new(&fast, 1);
+        machine.add_state(MachineState::new("walk", 0));
+        assert_eq!(
+            loop_period(&machine, &fast, 0),
+            None,
+            "an infinite speed has no finite loop period"
+        );
+    }
+
     #[test]
     fn events_fire_once_per_entry_across_rebuilt_machines() {
         let clips = vec![ramp_clip("walk", 0, Vec3::new(1.0, 0.0, 0.0))];
@@ -4404,5 +4579,739 @@ mod tests {
         assert_eq!(gpu.bone_palettes.len(), 1);
         assert_eq!(gpu.range_skins[0].bone_count, 1);
         assert_eq!(gpu.range_skins[0].bone_start, 0);
+    }
+
+    // -- Hostile-input sweep ------------------------------------------------
+    //
+    // The ped animation path consumes asset data: clip banks whose channels
+    // name bones the rig does not have, weights that are NaN or overflow, masks
+    // sized for another skeleton, and GLB/RAGE containers with indices past
+    // their buffers. The sweep below is deterministic (fixed xorshift seeds) and
+    // dependency-free; it asserts totality (no panic), output sizes bounded by
+    // the rig, and the documented invariants (normalised or rejected weights,
+    // bind pose not counted as authored).
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next() as usize) % values.len()]
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() as usize) % bound
+            }
+        }
+
+        fn range(&mut self, low: f32, high: f32) -> f32 {
+            let unit = (self.next() >> 40) as f32 / (1u64 << 24) as f32;
+            low + (high - low) * unit
+        }
+    }
+
+    /// Every f32 class an asset can carry.
+    const HOSTILE_FLOATS: [f32; 14] = [
+        0.0,
+        -0.0,
+        0.5,
+        1.0,
+        -1.0,
+        1.0e30,
+        f32::MAX,
+        f32::MIN,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.0e-30,
+        2.0,
+        -2.0,
+    ];
+
+    /// Hostile weights specifically: the blend/share values a caller or an
+    /// asset supplies.
+    const HOSTILE_WEIGHTS: [f32; 10] = [
+        0.0,
+        0.5,
+        1.0,
+        -1.0,
+        2.0,
+        1.0e30,
+        f32::MAX,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+
+    const HOSTILE_TIMES: [f32; 10] = [
+        0.0,
+        -0.0,
+        0.25,
+        -1.0,
+        1.0e30,
+        f32::MAX,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.0e-30,
+    ];
+
+    fn assert_transform_finite(local: &Transform, context: &str) {
+        let (p, r, s) = (local.position, local.rotation, local.scale);
+        assert!(
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.z.is_finite()
+                && r.x.is_finite()
+                && r.y.is_finite()
+                && r.z.is_finite()
+                && r.w.is_finite()
+                && s.x.is_finite()
+                && s.y.is_finite()
+                && s.z.is_finite(),
+            "{context}: {local:?}"
+        );
+    }
+
+    fn random_transform(rng: &mut Rng) -> Transform {
+        Transform::new(
+            Vec3::new(
+                rng.pick(&HOSTILE_FLOATS),
+                rng.pick(&HOSTILE_FLOATS),
+                rng.pick(&HOSTILE_FLOATS),
+            ),
+            Quat::new(
+                rng.pick(&HOSTILE_FLOATS),
+                rng.pick(&HOSTILE_FLOATS),
+                rng.pick(&HOSTILE_FLOATS),
+                rng.pick(&HOSTILE_FLOATS),
+            ),
+            Vec3::new(
+                rng.pick(&HOSTILE_FLOATS),
+                rng.pick(&HOSTILE_FLOATS),
+                rng.pick(&HOSTILE_FLOATS),
+            ),
+        )
+    }
+
+    /// A valid chain whose names cover both humanoid families, so the
+    /// upper-body mask has a spine to find. `hostile_bind` fills the bind pose
+    /// with NaN/infinite transforms (structure-only sweeps); a real rig is
+    /// finite-checked at load, so finiteness sweeps ask for finite binds.
+    fn hostile_skeleton(rng: &mut Rng, bone_count: usize, hostile_bind: bool) -> Skeleton {
+        const NAMES: [&str; 7] = [
+            "mixamorig:Hips",
+            "mixamorig:Spine",
+            "mixamorig:Spine1",
+            "mixamorig:LeftArm",
+            "mixamorig:LeftUpLeg",
+            "mixamorig:LeftFoot",
+            "SKEL_Head",
+        ];
+        let mut skeleton = Skeleton::new();
+        for bone in 0..bone_count {
+            let index = if bone == 0 {
+                skeleton.add_root(NAMES[0])
+            } else {
+                skeleton.add_child(NAMES[bone % NAMES.len()], bone - 1)
+            };
+            skeleton.bones[index].bind_local = if hostile_bind {
+                random_transform(rng)
+            } else {
+                Transform::new(
+                    Vec3::new(
+                        rng.range(-1.0, 1.0),
+                        rng.range(-1.0, 1.0),
+                        rng.range(-1.0, 1.0),
+                    ),
+                    Quat::from_axis_angle(Vec3::UP, rng.range(-3.0, 3.0)),
+                    Vec3::new(
+                        rng.range(0.5, 2.0),
+                        rng.range(0.5, 2.0),
+                        rng.range(0.5, 2.0),
+                    ),
+                )
+            };
+        }
+        skeleton.recompute_bind_pose();
+        skeleton
+    }
+
+    /// One clip with hostile channel counts, bone indices, key times and
+    /// values. `finite_values` keeps the sampled transforms ordinary while
+    /// every structural field stays hostile.
+    fn hostile_clip(
+        rng: &mut Rng,
+        bone_count: usize,
+        finite_values: bool,
+        name: &str,
+    ) -> AnimationClip {
+        let mut clip = AnimationClip::new(name);
+        let channels = rng.below(5);
+        for _ in 0..channels {
+            let bone = rng.pick(&[
+                0,
+                bone_count.saturating_sub(1),
+                bone_count,
+                bone_count + 7,
+                usize::MAX,
+            ]);
+            let interpolation = rng.pick(&[
+                AnimInterpolation::Step,
+                AnimInterpolation::Linear,
+                AnimInterpolation::Cubic,
+            ]);
+            let mut track = TransformTrack::new(interpolation);
+            let keys = rng.below(4);
+            let times: Vec<f32> = (0..keys)
+                .map(|_| {
+                    if finite_values {
+                        rng.range(0.0, 2.0)
+                    } else {
+                        rng.pick(&HOSTILE_TIMES)
+                    }
+                })
+                .collect();
+            let value = |rng: &mut Rng| -> Vec3 {
+                if finite_values {
+                    Vec3::new(
+                        rng.range(-10.0, 10.0),
+                        rng.range(-10.0, 10.0),
+                        rng.range(-10.0, 10.0),
+                    )
+                } else {
+                    Vec3::new(
+                        rng.pick(&HOSTILE_FLOATS),
+                        rng.pick(&HOSTILE_FLOATS),
+                        rng.pick(&HOSTILE_FLOATS),
+                    )
+                }
+            };
+            track.translation = VectorTrack::new(interpolation)
+                .with_keys(times.iter().map(|time| Keyframe::new(*time, value(rng))).collect());
+            track.rotation = QuaternionTrack::new(interpolation).with_keys(
+                times
+                    .iter()
+                    .map(|time| {
+                        let rotation = if finite_values {
+                            Quat::from_axis_angle(Vec3::UP, rng.range(-3.0, 3.0))
+                        } else {
+                            Quat::new(
+                                rng.pick(&HOSTILE_FLOATS),
+                                rng.pick(&HOSTILE_FLOATS),
+                                rng.pick(&HOSTILE_FLOATS),
+                                rng.pick(&HOSTILE_FLOATS),
+                            )
+                        };
+                        Keyframe::new(*time, rotation)
+                    })
+                    .collect(),
+            );
+            track.scale = VectorTrack::new(interpolation).with_keys(
+                times
+                    .iter()
+                    .map(|time| {
+                        let scale = if finite_values {
+                            Vec3::new(
+                                rng.range(0.5, 2.0),
+                                rng.range(0.5, 2.0),
+                                rng.range(0.5, 2.0),
+                            )
+                        } else {
+                            value(rng)
+                        };
+                        Keyframe::new(*time, scale)
+                    })
+                    .collect(),
+            );
+            clip.add_channel(bone, track);
+        }
+        // Metadata hostile to the time domain: zero, huge and NaN durations,
+        // NaN/infinite speeds and every wrap mode.
+        match rng.below(5) {
+            0 => clip.duration = 0.0,
+            1 => clip.duration = f32::MAX,
+            2 => clip.duration = f32::NAN,
+            3 => clip.duration = -1.0,
+            _ => {}
+        }
+        clip.wrap_mode = rng.pick(&[WrapMode::Once, WrapMode::Loop, WrapMode::PingPong]);
+        clip.speed = rng.pick(&HOSTILE_FLOATS);
+        clip
+    }
+
+    fn hostile_params(rng: &mut Rng) -> ParameterSet {
+        ParameterSet::from_pairs([
+            ("speed", rng.pick(&HOSTILE_FLOATS)),
+            ("aiming", rng.pick(&HOSTILE_FLOATS)),
+            ("shooting", rng.pick(&HOSTILE_FLOATS)),
+        ])
+    }
+
+    /// Any clip bank, mask and parameter sequence must leave the animator
+    /// total and the pose sized to the rig, with the aim weight in `0..=1`.
+    #[test]
+    fn ped_animator_survives_hostile_clip_banks() {
+        let mut rng = Rng::new(0x9EED_9EED);
+        for case in 0..120 {
+            let bone_count = rng.below(10);
+            let skeleton = hostile_skeleton(&mut rng, bone_count, true);
+            let clips: Vec<AnimationClip> = (0..rng.below(6))
+                .map(|index| hostile_clip(&mut rng, bone_count, false, &format!("clip{index}")))
+                .collect();
+            let mut animator = PedAnimator::from_clips(clips, &skeleton);
+            for _ in 0..8 {
+                let dt = rng.pick(&HOSTILE_FLOATS);
+                let params = hostile_params(&mut rng);
+                let pose = animator.update(dt, &params);
+                assert_eq!(pose.locals.len(), bone_count, "case {case}: pose size");
+                let aim = animator.aim_weight();
+                assert!(
+                    aim.is_finite() && (0.0..=1.0).contains(&aim),
+                    "case {case}: aim weight {aim}"
+                );
+                let _ = animator.take_events();
+            }
+            for state in ["idle", "walk", "run", "aim", "fire", "bogus"] {
+                let _ = animator.clip_name_for_state(state);
+            }
+            assert!(animator.missing_required_clips().len() <= 5);
+        }
+    }
+
+    /// With structurally hostile clips whose sampled values are ordinary, a
+    /// hostile weight sequence must still produce finite poses.
+    #[test]
+    fn ped_animator_poses_stay_finite_for_hostile_weights() {
+        let mut rng = Rng::new(0xF1E1D_F1E1D);
+        for case in 0..120 {
+            let bone_count = rng.below(9);
+            let skeleton = hostile_skeleton(&mut rng, bone_count, false);
+            let clips: Vec<AnimationClip> = (0..1 + rng.below(4))
+                .map(|index| hostile_clip(&mut rng, bone_count, true, &format!("clip{index}")))
+                .collect();
+            let mask = BlendMask::filled(bone_count, rng.pick(&HOSTILE_WEIGHTS));
+            let mut animator = PedAnimator::from_clips(clips, &skeleton).with_upper_mask(mask);
+            for frame in 0..6 {
+                let dt = rng.pick(&[0.0, 1.0 / 60.0, 0.1, f32::MAX, f32::NAN, f32::INFINITY, -1.0]);
+                let params = hostile_params(&mut rng);
+                let pose = animator.update(dt, &params);
+                assert_eq!(pose.locals.len(), bone_count, "case {case}");
+                for (bone, local) in pose.locals.iter().enumerate() {
+                    assert_transform_finite(local, &format!("case {case} frame {frame} bone {bone}"));
+                }
+            }
+        }
+    }
+
+    /// A mask from a different rig never extends the pose or panics; the
+    /// animator normalises it to its own bone count.
+    #[test]
+    fn upper_masks_of_every_size_are_bounded() {
+        let skeleton = humanoid_skeleton();
+        for mask in [
+            BlendMask::all(0),
+            BlendMask::all(1),
+            BlendMask::all(1000),
+            BlendMask::filled(0, f32::NAN),
+            BlendMask::filled(3, f32::INFINITY),
+            BlendMask::filled(100, -1.0),
+        ] {
+            let mut animator =
+                PedAnimator::from_clips(walk_and_run(), &skeleton).with_upper_mask(mask);
+            for _ in 0..4 {
+                let pose = animator.update(0.1, &ped_parameters(0.0, true, false));
+                assert_eq!(pose.locals.len(), skeleton.len());
+                let aim = animator.aim_weight();
+                assert!(aim.is_finite() && (0.0..=1.0).contains(&aim));
+            }
+        }
+    }
+
+    /// A model whose skeleton and clip bank agree with the animator: one
+    /// vertex per bone, each riding its own bone at full weight.
+    fn model_for(skeleton: Skeleton, clips: HashMap<String, AnimationClip>) -> SkinnedModel {
+        let bone_count = skeleton.len();
+        let mut model = tiny_model();
+        model.skin = Skin::new(
+            (0..bone_count)
+                .map(|bone| {
+                    let mut influence = VertexInfluences::default();
+                    influence.push(bone as u16, 1.0);
+                    influence
+                })
+                .collect(),
+        );
+        model.base_positions = vec![Vec3::new(1.0, 0.0, 0.0); bone_count];
+        model.base_normals = vec![Vec3::UP; bone_count];
+        model.base_colors = vec![Vec4::ONE; bone_count];
+        model.base_uvs = vec![Vec2::ZERO; bone_count];
+        model.base_tangents = vec![Vec3::RIGHT; bone_count];
+        model.base_bitangents = vec![Vec3::FORWARD; bone_count];
+        model.vertex_materials = vec![0; bone_count];
+        model.material_ranges = vec![(0, 0, bone_count as u32)];
+        model.indices = (0..bone_count as u32).collect();
+        model.upper_mask = BoneMask::new(bone_count);
+        model.scratch_positions = vec![Vec3::ZERO; bone_count];
+        model.scratch_normals = vec![Vec3::ZERO; bone_count];
+        model.scratch_locals = vec![Transform::identity(); bone_count];
+        model.scratch_weights = vec![0.0; bone_count];
+        model.skeleton = skeleton;
+        model.clips = clips;
+        model
+    }
+
+    /// `append_layered` with hostile layer weights must not write a non-finite
+    /// vertex or more vertices than the model owns.
+    #[test]
+    fn layered_append_survives_hostile_layer_weights() {
+        let mut rng = Rng::new(0x1A7E_1A7E);
+        for case in 0..100 {
+            let bone_count = 1 + rng.below(8);
+            let skeleton = hostile_skeleton(&mut rng, bone_count, false);
+            let mut clips = HashMap::new();
+            clips.insert(
+                "michael_walk".to_string(),
+                hostile_clip(&mut rng, bone_count, true, "michael_walk"),
+            );
+            clips.insert(
+                "michael_sprint".to_string(),
+                hostile_clip(&mut rng, bone_count, true, "michael_sprint"),
+            );
+            let mut model = model_for(skeleton, clips);
+
+            let base = [("michael_walk", rng.pick(&HOSTILE_WEIGHTS))];
+            let upper = [("michael_sprint", rng.pick(&HOSTILE_WEIGHTS))];
+            let additive = if rng.below(2) == 0 {
+                None
+            } else {
+                Some(("michael_sprint", rng.pick(&HOSTILE_WEIGHTS)))
+            };
+            let layered = LayeredPose {
+                base: &base,
+                upper: &upper,
+                upper_weight: rng.pick(&HOSTILE_WEIGHTS),
+                additive,
+            };
+            let mut out = MeshBuf::new();
+            let appended = model.append_layered(
+                &mut out,
+                Vec3::new(rng.range(-2.0, 2.0), 0.0, rng.range(-2.0, 2.0)),
+                rng.range(-3.0, 3.0),
+                Vec4::ONE,
+                rng.pick(&HOSTILE_TIMES),
+                &layered,
+            );
+            assert_eq!(
+                out.verts.len(),
+                if appended { model.vertex_count() } else { 0 },
+                "case {case}: output size"
+            );
+            for (vertex, rendered) in out.verts.iter().enumerate() {
+                assert!(
+                    rendered.position.x.is_finite()
+                        && rendered.position.y.is_finite()
+                        && rendered.position.z.is_finite(),
+                    "case {case} vertex {vertex}: {:?}",
+                    rendered.position
+                );
+            }
+        }
+    }
+
+    /// The wrappers reject a mismatched animator before consuming a frame, in
+    /// both directions and for an empty rig.
+    #[test]
+    fn wrappers_reject_mismatched_bone_counts_without_stepping() {
+        let mut model = tiny_model();
+        for animator_skeleton in [Skeleton::new(), humanoid_skeleton()] {
+            let mut animator = PedAnimator::from_clips(walk_and_run(), &animator_skeleton);
+            let aim_before = animator.aim_weight();
+            let mut out = MeshBuf::new();
+            assert!(!model.append_state_machine(
+                &mut out,
+                Vec3::ZERO,
+                0.0,
+                Vec4::ONE,
+                &mut animator,
+                0.5,
+                &ped_parameters(0.0, true, true),
+            ));
+            assert!(out.verts.is_empty());
+            assert_eq!(
+                animator.aim_weight(),
+                aim_before,
+                "a rejected call must not consume a frame"
+            );
+        }
+        // An empty machine on an empty rig is the degenerate case that must
+        // still produce a rig-sized pose.
+        let mut empty = PedAnimator::from_clips(Vec::new(), &Skeleton::new());
+        let pose = empty.update(0.1, &ped_parameters(f32::NAN, true, true));
+        assert!(pose.locals.is_empty());
+        assert_eq!(empty.bone_count(), 0);
+        assert!(empty.aim_weight().is_finite());
+    }
+
+    /// `from_model` clones exactly the model's bank and rig size, including
+    /// an empty bank.
+    #[test]
+    fn from_model_mirrors_the_model_bank() {
+        let mut clips = HashMap::new();
+        clips.insert(
+            "michael_walk".to_string(),
+            constant_clip("michael_walk", &[(0, Vec3::ONE)]),
+        );
+        clips.insert(
+            "trooper_stance".to_string(),
+            constant_clip("trooper_stance", &[(1, Vec3::ONE)]),
+        );
+        let model = model_for(humanoid_skeleton(), clips);
+        let animator = PedAnimator::from_model(&model);
+        assert_eq!(animator.bone_count(), model.bone_count());
+        assert_eq!(animator.clip_count(), model.clips.len());
+        assert_eq!(animator.clip_name_for_state("walk"), Some("michael_walk"));
+
+        let empty = model_for(humanoid_skeleton(), HashMap::new());
+        let animator = PedAnimator::from_model(&empty);
+        assert!(animator.is_empty());
+        assert_eq!(animator.bone_count(), empty.bone_count());
+    }
+
+    /// A cycle in the public bone hierarchy must not make the upper-body mask
+    /// walk forever. The worker thread is bounded by a timeout so a broken
+    /// implementation fails the pin instead of hanging the suite.
+    #[test]
+    fn upper_body_mask_terminates_on_a_cyclic_skeleton() {
+        let mut skeleton = Skeleton::new();
+        skeleton
+            .bones
+            .push(ow_animation::Bone::new("mixamorig:Spine", 1));
+        skeleton
+            .bones
+            .push(ow_animation::Bone::new("mixamorig:LeftArm", 0));
+        assert!(!skeleton.is_valid(), "the fixture must be malformed");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let upper = BoneMask::upper_body(&skeleton);
+            let from_names = BoneMask::from_skeleton(&skeleton, |name| name.contains("Spine"));
+            let _ = sender.send((upper.weights, from_names.weights));
+        });
+        let (upper, from_names) = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the mask walk must terminate on a cycle");
+        assert_eq!(upper.len(), 2);
+        assert_eq!(from_names.len(), 2);
+        assert!(upper.iter().chain(from_names.iter()).all(|w| w.is_finite()));
+    }
+
+    /// Forward kinematics has a documented debug-build precondition that the
+    /// skeleton is a forest. A malformed public hierarchy reaching the append
+    /// path must degrade, not panic.
+    #[test]
+    fn appending_a_pose_survives_a_malformed_skeleton() {
+        let mut model = tiny_model();
+        model.skeleton.bones[0].parent = 0; // self-parent: not a forest
+        assert!(!model.skeleton.is_valid());
+
+        let mut out = MeshBuf::new();
+        assert!(model.append_pose(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            &Pose::identity(1)
+        ));
+        assert_eq!(out.verts.len(), 1);
+        assert!(out.verts[0].position.x.is_finite());
+
+        // The retarget entry points reject an invalid source or target rather
+        // than indexing a parent that does not precede its child.
+        let source = tiny_model();
+        let mapping = BoneMapping {
+            pairs: vec![(0, 0)],
+        };
+        let textures: Vec<MaterialTextures> = Vec::new();
+        let mut batch = TexturedBatch::default();
+        assert!(!model.append_pose_retargeted_textured(
+            &mut batch,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            &source,
+            &Pose::identity(1),
+            &mapping,
+            &textures,
+        ));
+        assert!(batch.verts.is_empty());
+    }
+
+    fn rage_geometry(vertices: Vec<RageVertex>, indices: Vec<u32>) -> RageGeometry {
+        RageGeometry {
+            lod_index: 0,
+            geometry_index: 0,
+            declaration: ow_asset::rage::VertexDeclaration::gta_v1(),
+            vertices,
+            indices,
+        }
+    }
+
+    /// Indices from a hostile geometry must never overflow the merged vertex
+    /// offset or address a vertex that was never appended.
+    #[test]
+    fn from_rage_keeps_indices_inside_the_merged_vertex_buffer() {
+        let first = rage_geometry(
+            vec![RageVertex::default(), RageVertex::default()],
+            vec![0, 1, 0],
+        );
+        let hostile = rage_geometry(vec![RageVertex::default()], vec![u32::MAX, 5, 0]);
+        let skeleton = humanoid_skeleton();
+
+        let model = SkinnedModel::from_rage("ped", &[(first, 0), (hostile, 0)], skeleton)
+            .expect("valid vertices");
+        assert!(!model.indices.is_empty());
+        for index in &model.indices {
+            assert!(
+                (*index as usize) < model.vertex_count(),
+                "index {index} outside {} vertices",
+                model.vertex_count()
+            );
+        }
+    }
+
+    /// Hostile skin weights are normalised or rejected, and bone indices past
+    /// the skeleton are dropped rather than shortening the influence list.
+    #[test]
+    fn from_rage_normalises_or_rejects_hostile_skin_weights() {
+        let mut rng = Rng::new(0x5C1_5C1);
+        for _ in 0..64 {
+            let bone_count = 1 + rng.below(3);
+            let skeleton = hostile_skeleton(&mut rng, bone_count, false);
+            let vertex = RageVertex {
+                blend_weights: [
+                    rng.pick(&HOSTILE_WEIGHTS),
+                    rng.pick(&HOSTILE_WEIGHTS),
+                    rng.pick(&HOSTILE_WEIGHTS),
+                    rng.pick(&HOSTILE_WEIGHTS),
+                ],
+                blend_indices: [
+                    rng.below(bone_count + 2) as u32,
+                    rng.below(bone_count + 2) as u32,
+                    rng.below(bone_count + 2) as u32,
+                    rng.below(bone_count + 2) as u32,
+                ],
+                ..RageVertex::default()
+            };
+            let geometry = rage_geometry(vec![vertex], vec![0]);
+            let model = SkinnedModel::from_rage("ped", &[(geometry, 0)], skeleton.clone())
+                .expect("one vertex is enough");
+            let influence = model.skin.influences[0];
+            let mut sum = 0.0f64;
+            for weight in &influence.weights {
+                assert!(weight.weight.is_finite() && weight.weight >= 0.0);
+                assert!((weight.bone_index as usize) < skeleton.len());
+                sum += f64::from(weight.weight);
+            }
+            assert!(
+                sum == 0.0 || (sum - 1.0).abs() < 1.0e-5,
+                "weights neither normalised nor rejected: {sum}"
+            );
+        }
+    }
+
+    /// Replaces `from` with `to` inside the container. Both must be the same
+    /// length so the GLB chunk headers stay valid and the loader reaches the
+    /// patched field.
+    fn patch_bytes(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut out = bytes.to_vec();
+        let position = out
+            .windows(from.len())
+            .position(|window| window == from)
+            .unwrap_or_else(|| panic!("fixture does not contain {:?}", String::from_utf8_lossy(from)));
+        out[position..position + from.len()].copy_from_slice(to);
+        out
+    }
+
+    /// An out-of-range skin index or joint index in an otherwise valid GLB is
+    /// container data, not a reason to panic.
+    #[test]
+    fn from_glb_rejects_out_of_range_skin_and_joint_indices() {
+        let bytes = animation_glb_fixture();
+        assert!(SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, &bytes).is_ok());
+
+        let bad_skin = patch_bytes(&bytes, br#""mesh":0,"skin":0"#, br#""mesh":0,"skin":9"#);
+        assert!(SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, &bad_skin).is_err());
+
+        let bad_joint = patch_bytes(&bytes, br#""joints":[0,1,2,3,4]"#, br#""joints":[0,1,2,3,9]"#);
+        assert!(SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, &bad_joint).is_err());
+    }
+
+    /// Deterministic byte mutations and truncations of a valid GLB: every
+    /// outcome is `Err` or a model that keeps the documented invariants.
+    #[test]
+    fn from_glb_is_total_on_mutated_assets() {
+        let bytes = animation_glb_fixture();
+        let mut corpus: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            bytes[..4.min(bytes.len())].to_vec(),
+            bytes[..12.min(bytes.len())].to_vec(),
+            bytes[..bytes.len() / 2].to_vec(),
+            bytes[..bytes.len() - 1].to_vec(),
+        ];
+        let mut rng = Rng::new(0x610B_610B);
+        for _ in 0..96 {
+            let mut mutated = bytes.clone();
+            for _ in 0..1 + rng.below(6) {
+                let index = rng.below(mutated.len());
+                mutated[index] = (rng.next() & 0xFF) as u8;
+            }
+            corpus.push(mutated);
+        }
+
+        for (case, candidate) in corpus.iter().enumerate() {
+            let Ok(model) = SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, candidate) else {
+                continue;
+            };
+            assert!(model.skeleton.is_valid(), "case {case}: skeleton");
+            assert_eq!(
+                model.skin.influences.len(),
+                model.vertex_count(),
+                "case {case}: one influence per vertex"
+            );
+            for influence in &model.skin.influences {
+                let sum = influence.total_weight();
+                assert!(
+                    sum == 0.0 || (sum - 1.0).abs() < 1.0e-4,
+                    "case {case}: weights {sum} neither normalised nor rejected"
+                );
+            }
+            assert!(
+                model
+                    .indices
+                    .iter()
+                    .all(|index| (*index as usize) < model.vertex_count()),
+                "case {case}: index outside the vertex buffer"
+            );
+            assert!(model.base_positions.iter().all(|p| p.x.is_finite()
+                && p.y.is_finite()
+                && p.z.is_finite()));
+        }
     }
 }

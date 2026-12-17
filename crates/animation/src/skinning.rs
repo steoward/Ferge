@@ -79,7 +79,10 @@ impl VertexInfluences {
     /// scaling them.
     pub fn normalize(&mut self) {
         for w in &mut self.weights {
-            if !w.weight.is_finite() {
+            // Negative shares are as unusable as non-finite ones: skinning is
+            // a convex combination, and one negative weight can cancel the
+            // others while still summing to one.
+            if !w.weight.is_finite() || w.weight < 0.0 {
                 w.weight = 0.0;
             }
         }
@@ -156,9 +159,12 @@ pub fn pack_skinning_matrices_flat(matrices: &[Mat4], out: &mut [f32]) {
 ///
 /// Every buffer length is respected: vertices past the end of `base_positions`
 /// or `out_positions` are skipped, and an influence that names a bone outside
-/// `matrices` or carries a non-finite weight is ignored. A vertex with no
-/// applicable influence keeps its `base_positions` value, so truncated or
-/// mismatched asset data degrades to the bind pose instead of panicking.
+/// `matrices` or carries a non-finite weight is ignored. The remaining weights
+/// are renormalised before they are accumulated, so asset weights that do not
+/// sum to one (or overflow an `f32` sum) still produce a convex combination
+/// instead of drifting or overflowing the vertex. A vertex with no applicable
+/// influence keeps its `base_positions` value, so truncated or mismatched
+/// asset data degrades to the bind pose instead of panicking.
 pub fn apply_skinning_positions(
     skin: &Skin,
     base_positions: &[Vec3],
@@ -173,8 +179,19 @@ pub fn apply_skinning_positions(
     for (i, influence) in skin.influences.iter().take(count).enumerate() {
         let base = base_positions[i];
 
+        let total: f64 = influence
+            .weights
+            .iter()
+            .filter(|w| w.weight.is_finite() && w.weight > 0.0)
+            .filter(|w| matrices.get(w.bone_index as usize).is_some())
+            .map(|w| f64::from(w.weight))
+            .sum();
+        if total <= 0.0 {
+            out_positions[i] = base;
+            continue;
+        }
+
         let mut accumulated = Vec3::ZERO;
-        let mut applied = false;
         for w in &influence.weights {
             if !w.weight.is_finite() || w.weight <= 0.0 {
                 continue;
@@ -182,10 +199,10 @@ pub fn apply_skinning_positions(
             let Some(m) = matrices.get(w.bone_index as usize) else {
                 continue;
             };
-            accumulated += m.transform_point(base) * w.weight;
-            applied = true;
+            let weight = (f64::from(w.weight) / total) as f32;
+            accumulated += m.transform_point(base) * weight;
         }
-        out_positions[i] = if applied { accumulated } else { base };
+        out_positions[i] = accumulated;
     }
 }
 
@@ -196,7 +213,7 @@ pub fn apply_skinning_positions(
 /// costly, so this uses the same 3×3 rotation block — which is exact whenever
 /// the bone's scale is uniform (the overwhelmingly common case).
 ///
-/// Buffer bounds and unusable influences follow
+/// Buffer bounds, weight renormalisation and unusable influences follow
 /// [`apply_skinning_positions`]: a vertex with no applicable influence keeps
 /// its `base_normals` value.
 pub fn apply_skinning_normals(
@@ -213,8 +230,19 @@ pub fn apply_skinning_normals(
     for (i, influence) in skin.influences.iter().take(count).enumerate() {
         let base = base_normals[i];
 
+        let total: f64 = influence
+            .weights
+            .iter()
+            .filter(|w| w.weight.is_finite() && w.weight > 0.0)
+            .filter(|w| matrices.get(w.bone_index as usize).is_some())
+            .map(|w| f64::from(w.weight))
+            .sum();
+        if total <= 0.0 {
+            out_normals[i] = base;
+            continue;
+        }
+
         let mut accumulated = Vec3::ZERO;
-        let mut applied = false;
         for w in &influence.weights {
             if !w.weight.is_finite() || w.weight <= 0.0 {
                 continue;
@@ -222,14 +250,10 @@ pub fn apply_skinning_normals(
             let Some(m) = matrices.get(w.bone_index as usize) else {
                 continue;
             };
-            accumulated += m.transform_vector(base) * w.weight;
-            applied = true;
+            let weight = (f64::from(w.weight) / total) as f32;
+            accumulated += m.transform_vector(base) * weight;
         }
-        out_normals[i] = if applied {
-            accumulated.normalize()
-        } else {
-            base
-        };
+        out_normals[i] = accumulated.normalize();
     }
 }
 
@@ -259,21 +283,42 @@ pub fn total_warp(base: &[Vec3], deformed: &[Vec3]) -> f32 {
 
 /// A bone's rotation and translation extracted from a matrix, used when
 /// importing or re-exporting poses.
+///
+/// Asset matrices are not guaranteed to be rigid transforms, or even finite.
+/// Every returned component is therefore sanitised: a non-finite entry reads
+/// as zero, a column length saturates at `f32::MAX` instead of overflowing,
+/// and the rotation is always a finite unit quaternion (`Quat::IDENTITY` when
+/// the matrix has no recoverable rotation).
 pub fn decompose_matrix(m: &Mat4) -> (Vec3, Quat, Vec3) {
-    let translation = Vec3::new(m.m[12], m.m[13], m.m[14]);
+    let finite_or_zero = |value: f32| if value.is_finite() { value } else { 0.0 };
+    let translation = Vec3::new(
+        finite_or_zero(m.m[12]),
+        finite_or_zero(m.m[13]),
+        finite_or_zero(m.m[14]),
+    );
 
     // Column lengths give the scale; averaging lateral and vertical is a
-    // deliberate approximation that assumes near-uniform scale.
-    let sx = Vec3::new(m.m[0], m.m[1], m.m[2]).length();
-    let sy = Vec3::new(m.m[4], m.m[5], m.m[6]).length();
-    let sz = Vec3::new(m.m[8], m.m[9], m.m[10]).length();
+    // deliberate approximation that assumes near-uniform scale. Accumulated
+    // in f64 so a column of huge-but-finite entries cannot overflow to
+    // infinity, then saturated into f32.
+    let column_length = |x: f32, y: f32, z: f32| {
+        let length = (x as f64).hypot(y as f64).hypot(z as f64);
+        if length.is_finite() {
+            length.min(f64::from(f32::MAX)) as f32
+        } else {
+            0.0
+        }
+    };
+    let sx = column_length(m.m[0], m.m[1], m.m[2]);
+    let sy = column_length(m.m[4], m.m[5], m.m[6]);
+    let sz = column_length(m.m[8], m.m[9], m.m[10]);
     let scale = Vec3::new(sx, sy, sz);
 
     // Normalised 3×3 block -> quaternion (Shepperd's method). Each column is
     // divided by its own length: a collapsed or non-finite axis only makes its
     // own column unusable, and falling back to a shared denominator for all
     // three would rescale the valid columns and lose the rotation with them.
-    let denominator = |length: f32| if length.is_finite() && length > 0.0 { length } else { 1.0 };
+    let denominator = |length: f32| if length > 0.0 { length } else { 1.0 };
     let (sx, sy, sz) = (denominator(sx), denominator(sy), denominator(sz));
     let r = [
         [m.m[0] / sx, m.m[4] / sx, m.m[8] / sx],
@@ -324,6 +369,19 @@ pub fn decompose_matrix(m: &Mat4) -> (Vec3, Quat, Vec3) {
             (r[0][1] - r[1][0]) / s,
         )
         .normalize()
+    };
+    // A collapsed basis yields a zero (or NaN) quaternion; `normalize` keeps
+    // it as-is, so reject it explicitly rather than hand callers a "rotation"
+    // that is not one.
+    let rotation = if rotation.x.is_finite()
+        && rotation.y.is_finite()
+        && rotation.z.is_finite()
+        && rotation.w.is_finite()
+        && rotation.length() > 0.0
+    {
+        rotation.normalize()
+    } else {
+        Quat::IDENTITY
     };
 
     (translation, rotation, scale)
@@ -482,6 +540,215 @@ mod tests {
                 near(rotation.rotate_vector(probe), source.rotation.rotate_vector(probe)),
                 "rotated {probe:?} to {:?}",
                 rotation.rotate_vector(probe)
+            );
+        }
+    }
+
+    // -- Hostile-input sweep ------------------------------------------------
+    //
+    // Asset-shaped data is adversarial by accident: quantised weights, a
+    // truncated buffer, a bone index from a partially recovered skeleton. The
+    // sweep below drives the public skinning entry points with deterministic
+    // hostile combinations and asserts totality (no panic), bounded output
+    // (never larger than the caller's buffers) and finiteness for finite
+    // inputs. A fixed xorshift seed makes every failure reproduce exactly.
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next() as usize) % values.len()]
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() as usize) % bound
+            }
+        }
+    }
+
+    fn finite_vec(v: Vec3, context: &str) {
+        assert!(
+            v.x.is_finite() && v.y.is_finite() && v.z.is_finite(),
+            "{context}: {v:?}"
+        );
+    }
+
+    /// Every hostile weight combination must leave a vertex finite: the
+    /// accumulated result is a weighted average, so a huge-but-finite weight
+    /// must not overflow to infinity and a NaN must not poison the vertex.
+    #[test]
+    fn skinning_stays_finite_for_hostile_weights() {
+        let mut rng = Rng::new(0x5EED_5EED);
+        let weights = [
+            0.0,
+            -0.0,
+            1.0,
+            0.5,
+            2.0,
+            1.0e-30,
+            1.0e30,
+            3.0e38,
+            -1.0,
+            -3.0e38,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let matrices = [
+            Mat4::IDENTITY,
+            translation(2.0, -1.0, 0.5),
+            Mat4::IDENTITY.rotate(Quat::from_axis_angle(Vec3::UP, 0.9)),
+            Mat4::IDENTITY.scale(Vec3::new(2.0, 3.0, 4.0)),
+        ];
+        let bases = [
+            Vec3::ZERO,
+            Vec3::ONE,
+            Vec3::new(-4.0, 2.5, 7.0),
+            Vec3::new(1.0e6, -1.0e6, 1.0e6),
+        ];
+
+        for case in 0..512 {
+            let bone_count = rng.below(8);
+            let vertices = rng.below(8);
+            let mut skin = Skin::new(Vec::with_capacity(vertices));
+            for _ in 0..vertices {
+                let mut influences = VertexInfluences::default();
+                for _ in 0..4 {
+                    // Bone indices deliberately reach just past the palette.
+                    let bone = rng.below(bone_count + 2) as u16;
+                    influences.push(bone, rng.pick(&weights));
+                }
+                skin.influences.push(influences);
+            }
+            let matrix_count = rng.below(6);
+            let palette: Vec<Mat4> = (0..matrix_count).map(|_| rng.pick(&matrices)).collect();
+            let base: Vec<Vec3> = (0..rng.below(10)).map(|_| rng.pick(&bases)).collect();
+            let out_len = rng.below(10);
+            let sentinel = Vec3::new(7.0, 8.0, 9.0);
+            let mut positions = vec![sentinel; out_len];
+            let mut normals = vec![sentinel; out_len];
+
+            apply_skinning_positions(&skin, &base, &palette, &mut positions);
+            apply_skinning_normals(&skin, &base, &palette, &mut normals);
+
+            let count = skin.influences.len().min(base.len()).min(out_len);
+            for i in 0..out_len {
+                if i < count {
+                    finite_vec(positions[i], &format!("case {case} position {i}"));
+                    finite_vec(normals[i], &format!("case {case} normal {i}"));
+                } else {
+                    assert_eq!(positions[i], sentinel, "case {case}: wrote past the mesh");
+                    assert_eq!(normals[i], sentinel, "case {case}: wrote past the mesh");
+                }
+            }
+        }
+    }
+
+    /// `normalize` must always produce a convex combination or reject the
+    /// vertex entirely: zero weights, never negatives, never NaN, and a sum of
+    /// either 0 or exactly 1.
+    #[test]
+    fn influence_normalisation_is_a_convex_combination_or_rejection() {
+        let mut rng = Rng::new(0x00C0_FFEE);
+        let weights = [
+            0.0,
+            1.0,
+            2.0,
+            0.25,
+            1.0e30,
+            3.0e38,
+            -3.0e38,
+            -1.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for case in 0..512 {
+            let mut influences = VertexInfluences::default();
+            for _ in 0..rng.below(8) {
+                influences.push(rng.below(6) as u16, rng.pick(&weights));
+            }
+            // Half the cases also write the public array directly, as a
+            // copied-in asset buffer would: negative and non-finite entries
+            // must be sanitised too, not only what `push` accepted.
+            if rng.below(2) == 0 {
+                let slot = rng.below(MAX_INFLUENCES);
+                influences.weights[slot] = BoneWeight {
+                    bone_index: rng.below(6) as u16,
+                    weight: rng.pick(&weights),
+                };
+            }
+            influences.normalize();
+
+            let mut sum = 0.0f64;
+            for w in &influences.weights {
+                assert!(w.weight.is_finite(), "case {case}: {w:?}");
+                assert!(w.weight >= 0.0, "case {case}: negative weight {w:?}");
+                sum += f64::from(w.weight);
+            }
+            assert!(
+                sum == 0.0 || (sum - 1.0).abs() < 1.0e-5,
+                "case {case}: sum {sum} is neither rejected nor normalised"
+            );
+            assert!(
+                influences.influence_count() <= MAX_INFLUENCES,
+                "case {case}: more influences than the vertex layout holds"
+            );
+        }
+    }
+
+    /// A hostile matrix must not escape `decompose_matrix` as a NaN or a
+    /// non-unit "rotation": callers feed the result straight into bind poses.
+    #[test]
+    fn decompose_matrix_is_total_for_hostile_matrices() {
+        let mut rng = Rng::new(0x0BAD_CAFE);
+        let entries = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            1.0e-30,
+            1.0e30,
+            f32::MAX,
+            -f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for case in 0..512 {
+            let mut m = Mat4::IDENTITY;
+            for entry in &mut m.m {
+                *entry = rng.pick(&entries);
+            }
+            let (translation, rotation, scale) = decompose_matrix(&m);
+
+            finite_vec(translation, &format!("case {case} translation"));
+            finite_vec(scale, &format!("case {case} scale"));
+            let length = rotation.length();
+            assert!(
+                rotation.x.is_finite()
+                    && rotation.y.is_finite()
+                    && rotation.z.is_finite()
+                    && rotation.w.is_finite()
+                    && (length - 1.0).abs() < 1.0e-4,
+                "case {case}: rotation {rotation:?} (length {length}) is not a unit rotation"
             );
         }
     }
