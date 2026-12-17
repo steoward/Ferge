@@ -143,6 +143,15 @@ uniform sampler2D u_normal_map;
 uniform int u_has_specular_map;
 uniform sampler2D u_specular_map;
 
+// Detail/wrinkle maps: the same interface the forward PBR shader declares, so a
+// future forward-path migration cannot silently drop a populated slot.
+uniform int u_has_detail;
+uniform sampler2D u_detail_map;
+uniform int u_has_wrinkle;
+uniform sampler2D u_wrinkle_map;
+uniform vec2 u_detail_scale;
+uniform float u_wrinkle_strength;
+
 uniform int u_has_shadow_map;
 uniform sampler2D u_shadow_map;
 
@@ -284,6 +293,12 @@ void main() {
     vec4 albedo_tex = (u_has_albedo_map == 1) ? texture(u_albedo_map, v_uv) : vec4(1.0);
     vec3 linear_rgb = (u_has_albedo_map == 1) ? pow(albedo_tex.rgb, vec3(2.2)) : albedo_tex.rgb;
     vec4 albedo = vec4(linear_rgb * u_base_color.rgb * v_color.rgb, albedo_tex.a * u_base_color.a * v_color.a);
+    // Detail albedo: a clamped multiplier at the scaled UV, matching the
+    // forward and deferred paths.
+    if (u_has_detail == 1) {
+        vec4 detail = texture(u_detail_map, v_uv * u_detail_scale);
+        albedo.rgb *= clamp(detail.rgb, 0.0, 1.0);
+    }
     // Diffuse reflectance is an energy fraction: keep it inside [0, 1] and
     // reject NaN, which clamp() would propagate.
     albedo.rgb = vec3(bounded(albedo.r, 1.0), bounded(albedo.g, 1.0), bounded(albedo.b, 1.0));
@@ -302,6 +317,22 @@ void main() {
         vec3 B = safe_normalize(cross(N, T), vec3(0.0, 0.0, 1.0));
         mat3 TBN = mat3(T, B, N);
         N = safe_normalize(TBN * normal_sample, N);
+    }
+
+    // Wrinkle normal: the same raw-TBN blend as the forward shader, sampled at
+    // the detail-scaled UV the software deferred path uses.
+    if (u_has_wrinkle == 1) {
+        vec3 wrinkle =
+            clamp(texture(u_wrinkle_map, v_uv * u_detail_scale).rgb * 2.0 - 1.0, -1.0, 1.0);
+        vec3 WT = safe_normalize(v_world_tangent, vec3(1.0, 0.0, 0.0));
+        vec3 WB = safe_normalize(v_world_bitangent, vec3(0.0, 0.0, 1.0));
+        vec3 perturbed = safe_normalize(WT * wrinkle.x + WB * wrinkle.y + N * wrinkle.z, N);
+        float strength = bounded(u_wrinkle_strength, 1.0);
+        if (strength > 0.0) {
+            vec3 blended = N * (1.0 - strength) + perturbed * strength;
+            // A fully cancelling blend keeps the unperturbed normal.
+            N = safe_normalize(blended, N);
+        }
     }
 
     // 3. Metallic / Roughness
@@ -460,9 +491,11 @@ mod tests {
     const PBR_UNIFORM_CONTRACT: &[&str] = &[
         "u_albedo_map", "u_ambient_ground", "u_ambient_sky",
         "u_base_color", "u_bones", "u_cam_pos",
-        "u_clearcoat", "u_clearcoat_roughness", "u_emissive",
+        "u_clearcoat", "u_clearcoat_roughness", "u_detail_map",
+        "u_detail_scale", "u_emissive",
         "u_fog_color", "u_fog_density", "u_has_albedo_map",
-        "u_has_normal_map", "u_has_shadow_map", "u_has_specular_map",
+        "u_has_detail", "u_has_normal_map", "u_has_shadow_map", "u_has_specular_map",
+        "u_has_wrinkle",
         "u_headlight_color", "u_headlight_dir", "u_headlight_pos",
         "u_headlights_enabled", "u_is_skinned", "u_light_space_matrix",
         "u_metallic", "u_model", "u_normal_map",
@@ -470,6 +503,7 @@ mod tests {
         "u_point_radius", "u_proj", "u_roughness",
         "u_shadow_map", "u_specular_map", "u_sun_color",
         "u_sun_dir", "u_sun_intensity", "u_view",
+        "u_wrinkle_map", "u_wrinkle_strength",
     ];
 
     fn program_report(set_uniforms: &[&str]) -> ProgramReport {
@@ -494,7 +528,7 @@ mod tests {
         );
         // Non-empty, so the two audits below can never go vacuous again: this is
         // the trap the `&[]` version of this test fell into for a whole wave.
-        assert_eq!(PBR_UNIFORM_CONTRACT.len(), 36, "the PBR uniform contract");
+        assert_eq!(PBR_UNIFORM_CONTRACT.len(), 42, "the PBR uniform contract");
         assert_eq!(
             report.audit.declared_not_set,
             Vec::<String>::new(),
@@ -608,5 +642,43 @@ mod tests {
             !body.contains("? x : 0.0"),
             "an uncapped +inf re-enters the shading as NaN: {body}"
         );
+    }
+
+    /// The detail/wrinkle interface the forward shader declares must be
+    /// declared here too, listed in the uploader contract, and actually sampled:
+    /// a future forward-path migration must not silently drop it again.
+    #[test]
+    fn detail_and_wrinkle_uniforms_are_declared_and_contracted() {
+        for declaration in [
+            "uniform sampler2D u_detail_map;",
+            "uniform sampler2D u_wrinkle_map;",
+            "uniform int u_has_detail;",
+            "uniform int u_has_wrinkle;",
+            "uniform vec2 u_detail_scale;",
+            "uniform float u_wrinkle_strength;",
+        ] {
+            assert!(
+                MODERN_PBR_FRAGMENT_SHADER.contains(declaration),
+                "modern PBR fragment shader is missing {declaration}"
+            );
+        }
+        for uniform in [
+            "u_detail_map",
+            "u_wrinkle_map",
+            "u_has_detail",
+            "u_has_wrinkle",
+            "u_detail_scale",
+            "u_wrinkle_strength",
+        ] {
+            assert!(
+                PBR_UNIFORM_CONTRACT.contains(&uniform),
+                "PBR_UNIFORM_CONTRACT is missing {uniform}"
+            );
+        }
+        // Declared, contracted and actually sampled - not dead declarations.
+        assert!(MODERN_PBR_FRAGMENT_SHADER.contains("texture(u_detail_map, v_uv * u_detail_scale)"));
+        assert!(MODERN_PBR_FRAGMENT_SHADER.contains("texture(u_wrinkle_map, v_uv * u_detail_scale)"));
+        assert!(MODERN_PBR_FRAGMENT_SHADER.contains("u_has_detail == 1"));
+        assert!(MODERN_PBR_FRAGMENT_SHADER.contains("u_has_wrinkle == 1"));
     }
 }

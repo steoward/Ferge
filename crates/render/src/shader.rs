@@ -269,11 +269,13 @@ uniform vec3 u_cam_pos;
 
 const float PI = 3.141592653589793;
 
-// Zero-length vectors (degenerate triangles, opposite tangent frames) would
-// make GLSL normalize undefined; keep the wrinkle frame finite instead.
+// Zero-length or non-finite vectors (degenerate triangles, opposite tangent
+// frames, poisoned vertex data) would make GLSL normalize undefined; keep the
+// shading frame finite instead. The upper bound rejects NaN and +inf lengths:
+// dividing by an infinite length yields inf/inf = NaN, not a unit vector.
 vec3 safe_normalize(vec3 v) {
     float len = length(v);
-    return len > 1.0e-5 ? v / len : vec3(0.0);
+    return (len > 1.0e-5 && len <= 3.4028235e38) ? v / len : vec3(0.0);
 }
 
 // Normal Distribution Function: Trowbridge-Reitz GGX
@@ -397,18 +399,22 @@ void main() {
     }
     
     // 2. Normal, View Direction, and Vectors
-    vec3 N = normalize(v_world_normal);
+    vec3 N = safe_normalize(v_world_normal);
     if (u_has_normal_map == 1) {
         vec3 sampled = texture(u_normal_map, v_uv).rgb * 2.0 - 1.0;
-        vec3 T = normalize(v_tangent);
-        vec3 B = normalize(v_bitangent);
-        N = normalize(mat3(T, B, N) * sampled);
+        vec3 T = safe_normalize(v_tangent);
+        vec3 B = safe_normalize(v_bitangent);
+        N = safe_normalize(mat3(T, B, N) * sampled);
     }
+    // The pre-wrinkle normal: a fully cancelling blend restores this instead of
+    // re-deriving from the raw vertex normal (which would drop the normal map).
+    vec3 base_normal = N;
     // Wrinkle normal: decoded like a normal map and applied through the raw
     // TBN (tangent/bitangent normalized but never orthogonalized), then blended
-    // by strength. Mirrors the deferred software and G-buffer paths.
+    // by strength. The UV is scaled exactly like the software deferred path
+    // (DetailBinding::sample), so detail and wrinkle resolve one coordinate.
     if (u_has_wrinkle == 1) {
-        vec3 wrinkle = clamp(texture(u_wrinkle_map, v_uv).rgb * 2.0 - 1.0, -1.0, 1.0);
+        vec3 wrinkle = clamp(texture(u_wrinkle_map, v_uv * u_detail_scale).rgb * 2.0 - 1.0, -1.0, 1.0);
         vec3 T = safe_normalize(v_tangent);
         vec3 B = safe_normalize(v_bitangent);
         vec3 perturbed = safe_normalize(T * wrinkle.x + B * wrinkle.y + N * wrinkle.z);
@@ -418,7 +424,7 @@ void main() {
             N = safe_normalize(blended);
             // A fully cancelling blend keeps the unperturbed normal.
             if (dot(N, N) < 1.0e-8) {
-                N = normalize(v_world_normal);
+                N = base_normal;
             }
         }
     }
@@ -2308,6 +2314,7 @@ pub const GPU_COPY_SET_UNIFORMS: &[&str] = &["u_source"];
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ow_math::{Vec2, Vec3};
 
     #[test]
     fn test_shader_program_pipeline_creation() {
@@ -2379,6 +2386,127 @@ mod tests {
                 "PBR_SET_UNIFORMS is missing {uniform}"
             );
         }
+    }
+
+    /// The UV one texture fetch resolves, evaluated for a concrete input.
+    ///
+    /// Only the forms the detail/wrinkle fetches use are supported; anything
+    /// else panics so a rewritten expression cannot slip past the pin.
+    fn sampled_uv(shader: &str, sampler: &str, uv: Vec2, detail_scale: Vec2) -> Vec2 {
+        let opener = format!("texture({sampler}, ");
+        let start = shader
+            .find(&opener)
+            .unwrap_or_else(|| panic!("missing `{opener}`"))
+            + opener.len();
+        let rest = &shader[start..];
+        let end = rest.find(')').expect("closed texture call");
+        let expression: String = rest[..end].split_whitespace().collect();
+        match expression.as_str() {
+            "v_uv" => uv,
+            "v_uv*u_detail_scale" => Vec2::new(uv.x * detail_scale.x, uv.y * detail_scale.y),
+            other => panic!("unsupported UV expression `{other}`"),
+        }
+    }
+
+    /// The software deferred path samples detail and wrinkle at one scaled UV
+    /// (`DetailBinding::sample`); the forward path must resolve the same
+    /// coordinate instead of sampling the wrinkle unscaled.
+    #[test]
+    fn pbr_wrinkle_uv_is_scaled_like_the_deferred_software_path() {
+        let uv = Vec2::new(0.25, 0.5);
+        let detail_scale = Vec2::new(2.0, 3.0);
+        let wrinkle_uv = sampled_uv(PBR_FRAGMENT_SHADER, "u_wrinkle_map", uv, detail_scale);
+        assert_eq!(
+            wrinkle_uv,
+            Vec2::new(0.5, 1.5),
+            "the wrinkle fetch must sample at uv * detail_scale, as DetailBinding::sample does"
+        );
+        assert_eq!(
+            wrinkle_uv,
+            sampled_uv(PBR_FRAGMENT_SHADER, "u_detail_map", uv, detail_scale),
+            "detail and wrinkle must resolve the same coordinate"
+        );
+    }
+
+    /// The fragment shader's normal/wrinkle block (section 2, up to the view
+    /// vector).
+    fn normal_block(shader: &str) -> &str {
+        let start = shader
+            .find("// 2. Normal, View Direction, and Vectors")
+            .expect("normal section");
+        let end = start
+            + shader[start..]
+                .find("vec3 V = normalize(v_view_dir);")
+                .expect("view vector after the normal section");
+        &shader[start..end]
+    }
+
+    /// Every `normalize(` call in `block` that is not the `safe_normalize` helper.
+    fn bare_normalize_calls(block: &str) -> Vec<String> {
+        let mut calls = Vec::new();
+        let mut rest = block;
+        let mut consumed = 0;
+        while let Some(offset) = rest.find("normalize(") {
+            let absolute = consumed + offset;
+            if !block[..absolute].ends_with("safe_") {
+                calls.push(block[absolute..].lines().next().unwrap_or_default().trim().to_string());
+            }
+            let advance = offset + "normalize(".len();
+            rest = &rest[advance..];
+            consumed += advance;
+        }
+        calls
+    }
+
+    /// CPU twin of the forward shader's `safe_normalize`.
+    ///
+    /// The guard is read back from the GLSL before applying it, so a shader
+    /// edit that changes the semantics fails here instead of passing a stale
+    /// copy.
+    fn forward_safe_normalize(v: Vec3) -> Vec3 {
+        let source = PBR_FRAGMENT_SHADER;
+        let opener = "vec3 safe_normalize(vec3 v) {";
+        let start = source.find(opener).expect("safe_normalize is declared");
+        let end = start + source[start..].find('}').expect("safe_normalize is closed");
+        let body = &source[start..=end];
+        assert!(
+            body.contains("(len > 1.0e-5 && len <= 3.4028235e38) ? v / len : vec3(0.0)"),
+            "the CPU twin mirrors this guard: {body}"
+        );
+        let len = v.length();
+        if (1.0e-5..=f32::MAX).contains(&len) {
+            v / len
+        } else {
+            Vec3::ZERO
+        }
+    }
+
+    /// A non-finite or non-unit normal must not leak into the forward frame,
+    /// and the cancelling wrinkle blend must restore the pre-wrinkle normal.
+    #[test]
+    fn pbr_normal_path_sanitises_non_finite_and_non_unit_inputs() {
+        for (label, input) in [
+            ("NaN", Vec3::new(f32::NAN, 1.0, 0.0)),
+            ("+inf", Vec3::new(f32::INFINITY, 0.0, 0.0)),
+        ] {
+            let out = forward_safe_normalize(input);
+            assert!(
+                out.x.is_finite() && out.y.is_finite() && out.z.is_finite(),
+                "{label} leaked into the frame: {out:?}"
+            );
+        }
+        // A non-unit but valid direction is rescaled to unit length unchanged.
+        let out = forward_safe_normalize(Vec3::new(3.0, 4.0, 0.0));
+        assert!((out.x - 0.6).abs() < 1.0e-6, "{out:?}");
+        assert!((out.y - 0.8).abs() < 1.0e-6, "{out:?}");
+        assert_eq!(out.z, 0.0);
+        assert!((out.length() - 1.0).abs() < 1.0e-6, "{out:?}");
+
+        let block = normal_block(PBR_FRAGMENT_SHADER);
+        let bare = bare_normalize_calls(block);
+        assert!(bare.is_empty(), "raw normalize in the normal block: {bare:?}");
+        assert!(block.contains("vec3 base_normal = N;"));
+        assert!(block.contains("N = base_normal;"));
     }
 }
 
