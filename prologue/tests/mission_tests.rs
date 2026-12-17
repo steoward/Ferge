@@ -1249,3 +1249,81 @@ fn a_non_police_restart_does_not_restart_the_siren() {
         "a non-police restart must not touch the siren: {events:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Pursuit cruisers share the getaway SUV's handling
+// ---------------------------------------------------------------------------
+
+/// Enters the getaway SUV through the real update path and returns the
+/// cruisers it spawned.
+fn spawn_getaway_pursuits(
+    handling: Option<ow_gameplay::handling::HandlingConfig>,
+) -> Vec<ferge_prologue::vehicles::PursuitCar> {
+    let mut level = Level::procedural();
+    let mut mission = Mission::with_suv_handling(&level, handling);
+    mission.stage = Stage::Getaway;
+    // Next to the SUV, so the on-foot branch enters it and spawns the cruisers.
+    mission.player = Player::new(mission.car.pos(), 0.0);
+    let mut camera = CameraRig::new();
+    let mut events = Vec::new();
+    mission.update(
+        FIXED_DT,
+        &PlayerInput::default(),
+        &mut level,
+        &mut camera,
+        &mut events,
+    );
+    mission.pursuits
+}
+
+#[test]
+fn pursuit_cruisers_spawn_with_the_missions_configured_handling() {
+    use ferge_prologue::vehicles::Car;
+    use ow_gameplay::handling::{ChassisGeometry, HandlingConfig};
+
+    // Distinct from the SUV baseline in every pinned dimension, so a cruiser
+    // built with `PursuitCar::new` (None) cannot pass by accident.
+    let configured = HandlingConfig {
+        mass: 2600.0,
+        gear_ratios: [-2.5, 3.1, 2.0, 1.4, 1.05, 0.85, 0.7],
+        chassis: ChassisGeometry {
+            track: 1.92,
+            wheelbase: 3.05,
+            wheel_radius: 0.41,
+            mount_height: 0.42,
+        },
+        ..HandlingConfig::default()
+    };
+    let baseline = Car::suv_handling();
+    assert_ne!(configured.mass, baseline.mass);
+    assert_ne!(configured.gear_ratios, baseline.gear_ratios);
+    assert_ne!(configured.chassis, baseline.chassis);
+
+    let pursuits = spawn_getaway_pursuits(Some(configured.clone()));
+    assert!(!pursuits.is_empty(), "entering the SUV must spawn cruisers");
+    for (i, p) in pursuits.iter().enumerate() {
+        let handling = &p.car.vehicle.handling;
+        assert_eq!(handling.mass, configured.mass, "cruiser {i} mass");
+        assert_eq!(
+            handling.gear_ratios, configured.gear_ratios,
+            "cruiser {i} gear ratios"
+        );
+        assert_eq!(handling.chassis, configured.chassis, "cruiser {i} chassis");
+    }
+
+    // Control: a default mission keeps the SUV baseline exactly as before.
+    let pursuits = spawn_getaway_pursuits(None);
+    assert!(!pursuits.is_empty(), "entering the SUV must spawn cruisers");
+    for (i, p) in pursuits.iter().enumerate() {
+        let handling = &p.car.vehicle.handling;
+        assert_eq!(handling.mass, baseline.mass, "default cruiser {i} mass");
+        assert_eq!(
+            handling.gear_ratios, baseline.gear_ratios,
+            "default cruiser {i} gear ratios"
+        );
+        assert_eq!(
+            handling.chassis, baseline.chassis,
+            "default cruiser {i} chassis"
+        );
+    }
+}

@@ -2056,11 +2056,15 @@ impl Mission {
         let idx = self.pursuits.len();
         let back = self.car.pos() - Vec3::new(0.0, 0.0, 20.0) * (idx as f32 + 1.0);
         let lane = if idx.is_multiple_of(2) { -3.5 } else { 3.5 };
-        let mut p = PursuitCar::new(
+        // The pursuer runs the same handling as the prey: when a
+        // `handling.dat` row was loaded for the getaway SUV, the cruisers get
+        // it too instead of silently falling back to the SUV baseline.
+        let mut p = PursuitCar::with_handling(
             back + Vec3::new(lane, 0.4, 0.0),
             0.0,
             self.getaway_path.clone(),
             lane,
+            self.suv_handling.clone(),
         );
         p.index = 0;
         self.pursuits.push(p);
