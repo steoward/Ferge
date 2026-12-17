@@ -37,6 +37,11 @@
 //! - **Duplicate ids**: a `NavGraph` addresses nodes by index, so two nodes
 //!   with the same name stay two distinct nodes (the manifest loader rejects
 //!   that case before it reaches here), and every edge becomes its own lane.
+//! - **Absurd lane lengths**: an authored street span is split every
+//!   `MAX_AUTHORED_LANE` metres, but never into more than
+//!   `MAX_AUTHORED_LANE_STEPS` segments, so a huge finite span is clamped
+//!   instead of driving the authoring loop to `usize::MAX` points. The clamp
+//!   is reported on stderr. A non-finite or degenerate span is skipped.
 //! - **Bodies never end a step inside a collider**: each body is resolved out
 //!   of the level's solids after the step, and one that cannot be resolved is
 //!   removed in the same step.
@@ -74,6 +79,18 @@ const MIN_SPAWN_RING: f32 = 1.0;
 /// Longest lane authored by [`street_authored`] (m): long pursuit spans are
 /// subdivided so a vehicle follows a bend instead of cutting it.
 const MAX_AUTHORED_LANE: f32 = 60.0;
+
+/// Hard ceiling on the segments one authored span is split into.
+///
+/// [`MAX_AUTHORED_LANE`] alone does not bound the count: a huge finite span
+/// (1e30 m from a hostile or corrupt manifest) requests ~1.7e28 segments, the
+/// `usize` cast saturates and the loop pushes points until the process dies.
+/// The shipped district is under a kilometre end to end, so even one span
+/// across all of it needs fewer than 20 segments; 64 segments (about 3.8 km of
+/// lane) leaves headroom for future districts while keeping one span's
+/// contribution to 64 nodes, 128 lanes and 256 sidewalk zones. Anything longer
+/// is clamped and reported.
+const MAX_AUTHORED_LANE_STEPS: usize = 64;
 
 /// Fallback speed limit for converted lanes without one (km/h).
 const DEFAULT_SPEED_LIMIT_KMH: f32 = 35.0;
@@ -426,12 +443,32 @@ fn crossing_directions(directions: &[Vec3]) -> bool {
     false
 }
 
+/// Segments one authored span is split into, and whether the hard ceiling
+/// clamped it.
+///
+/// A finite span is split every [`MAX_AUTHORED_LANE`] metres, at least once;
+/// one longer than [`MAX_AUTHORED_LANE_STEPS`] segments is clamped to the
+/// ceiling. A non-finite or sub-millimetre span returns zero segments: the
+/// same skip the authoring loop always applied to it.
+fn subdivision_steps(length: f32) -> (usize, bool) {
+    if !length.is_finite() || length <= 1.0e-3 {
+        return (0, false);
+    }
+    let requested = (length / MAX_AUTHORED_LANE).ceil();
+    if requested > MAX_AUTHORED_LANE_STEPS as f32 {
+        (MAX_AUTHORED_LANE_STEPS, true)
+    } else {
+        ((requested as usize).max(1), false)
+    }
+}
+
 /// Authors a two-way street along the level's pursuit route (or the street
 /// axis when the level has none), with sidewalks on both sides of every lane.
 ///
-/// Long spans are subdivided to [`MAX_AUTHORED_LANE`] so a bend is followed
-/// segment by segment. The lane width is the whole road strip, so vehicles
-/// keep to their own side and pedestrian hints land on the kerb.
+/// Long spans are subdivided to [`MAX_AUTHORED_LANE`] (at most
+/// [`MAX_AUTHORED_LANE_STEPS`] segments) so a bend is followed segment by
+/// segment. The lane width is the whole road strip, so vehicles keep to their
+/// own side and pedestrian hints land on the kerb.
 fn street_authored(level: &Level, speed_limit_kmh: f32) -> AuthoredRoadGraph {
     let path = if level.getaway_path.len() >= 2 {
         level.getaway_path.clone()
@@ -443,16 +480,25 @@ fn street_authored(level: &Level, speed_limit_kmh: f32) -> AuthoredRoadGraph {
     };
 
     let mut points = vec![path[0]];
+    let mut clamped_spans = 0u64;
     for pair in path.windows(2) {
         let span = pair[1] - pair[0];
-        let length = span.length();
-        if !length.is_finite() || length <= 1.0e-3 {
+        let (steps, clamped) = subdivision_steps(span.length());
+        if steps == 0 {
             continue;
         }
-        let steps = ((length / MAX_AUTHORED_LANE).ceil() as usize).max(1);
+        if clamped {
+            clamped_spans += 1;
+        }
         for step in 1..=steps {
             points.push(pair[0] + span * (step as f32 / steps as f32));
         }
+    }
+    if clamped_spans > 0 {
+        eprintln!(
+            "[AMBIENT] {clamped_spans} street span(s) clamped to {MAX_AUTHORED_LANE_STEPS} \
+             segments (hostile level geometry)"
+        );
     }
 
     let mut graph = AuthoredRoadGraph::default();
@@ -1843,5 +1889,63 @@ mod tests {
             "pedestrians never considered a crossing: {:?}",
             life.stats()
         );
+    }
+
+    #[test]
+    fn a_huge_authored_span_is_capped_instead_of_looping_forever() {
+        // Pre-fix, 1e30 m requested ~1.7e28 segments: the float-to-usize cast
+        // saturates to usize::MAX and the authoring loop never returned.
+        assert_eq!(subdivision_steps(1.0e30), (MAX_AUTHORED_LANE_STEPS, true));
+
+        let mut level = Level::empty();
+        level.getaway_path = vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0e30)];
+        let life = street_life(&level, AmbientConfig::default());
+        assert_eq!(
+            life.road_network().nodes.len(),
+            MAX_AUTHORED_LANE_STEPS + 1,
+            "the start node plus one node per capped segment"
+        );
+        assert_eq!(life.road_network().lanes.len(), MAX_AUTHORED_LANE_STEPS * 2);
+        assert_eq!(life.sidewalks().len(), MAX_AUTHORED_LANE_STEPS * 4);
+    }
+
+    #[test]
+    fn a_normal_authored_span_keeps_its_subdivision() {
+        // 150 m at 60 m per lane is three segments, far below the ceiling.
+        assert_eq!(subdivision_steps(150.0), (3, false));
+        assert_eq!(subdivision_steps(1.0), (1, false));
+        // The ceiling itself is not a clamp; one metre past it is.
+        let ceiling = MAX_AUTHORED_LANE * MAX_AUTHORED_LANE_STEPS as f32;
+        assert_eq!(
+            subdivision_steps(ceiling),
+            (MAX_AUTHORED_LANE_STEPS, false)
+        );
+        assert_eq!(
+            subdivision_steps(ceiling + 1.0),
+            (MAX_AUTHORED_LANE_STEPS, true)
+        );
+
+        let mut level = Level::empty();
+        level.getaway_path = vec![Vec3::ZERO, Vec3::new(0.0, 0.0, -150.0)];
+        let life = street_life(&level, AmbientConfig::default());
+        assert_eq!(life.road_network().nodes.len(), 4);
+        assert_eq!(life.road_network().lanes.len(), 6);
+    }
+
+    #[test]
+    fn a_non_finite_authored_span_is_rejected() {
+        assert_eq!(subdivision_steps(f32::NAN), (0, false));
+        assert_eq!(subdivision_steps(f32::INFINITY), (0, false));
+
+        let mut level = Level::empty();
+        level.getaway_path = vec![
+            Vec3::ZERO,
+            Vec3::new(f32::NAN, 0.0, -100.0),
+            Vec3::new(0.0, 0.0, f32::INFINITY),
+        ];
+        let life = street_life(&level, AmbientConfig::default());
+        assert_eq!(life.road_network().nodes.len(), 1, "only the finite start");
+        assert_eq!(life.road_network().lanes.len(), 0);
+        assert_eq!(life.sidewalks().len(), 0);
     }
 }

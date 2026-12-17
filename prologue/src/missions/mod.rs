@@ -562,6 +562,20 @@ impl<H> MissionRun<H> {
         self.apply(host, step);
     }
 
+    /// Runs the current objective's exit hook for an open attempt.
+    ///
+    /// Enter opens an attempt and this closes it, so a failure that arrives
+    /// before the objective was entered (the time limit on the first update,
+    /// or right after a transition) runs no exit hook at all. Returns the
+    /// hook's step, or [`Step::Continue`] when there is no open attempt.
+    fn exit_current(&mut self, host: &mut H, outcome: &Outcome) -> Step {
+        if !self.entered {
+            return Step::Continue;
+        }
+        self.entered = false;
+        self.def.objectives[self.current].hooks.exit(host, outcome)
+    }
+
     fn apply(&mut self, host: &mut H, step: Step) {
         match step {
             Step::Continue => {}
@@ -584,9 +598,7 @@ impl<H> MissionRun<H> {
             });
         }
 
-        let exit = self.def.objectives[index]
-            .hooks
-            .exit(host, &Outcome::Completed);
+        let exit = self.exit_current(host, &Outcome::Completed);
         match exit {
             // A failing exit is a failure of the mission, reported through the
             // same policy as an update failure.
@@ -624,10 +636,9 @@ impl<H> MissionRun<H> {
             reason: reason.clone(),
         });
 
-        // Exit runs exactly once per attempt, even when the attempt failed.
-        let exit = self.def.objectives[index]
-            .hooks
-            .exit(host, &Outcome::Failed(reason.clone()));
+        // Exit runs exactly once per attempt, and only when the attempt was
+        // entered: a pre-enter failure (the time limit) has no exit to run.
+        let exit = self.exit_current(host, &Outcome::Failed(reason.clone()));
         if let Step::Fail(exit_reason) = exit {
             // Recorded, but the attempt already ended with the first reason.
             self.history.push(Record::Failed {
@@ -793,6 +804,9 @@ mod tests {
     struct Toy {
         entered: Vec<&'static str>,
         exited: Vec<(&'static str, Outcome)>,
+        /// Every hook call in order, as (hook, objective): pairing is asserted
+        /// on one sequence rather than on two independent lists.
+        calls: Vec<(&'static str, &'static str)>,
         ticks: u32,
     }
 
@@ -833,6 +847,7 @@ mod tests {
         fn enter(&mut self, host: &mut Toy) -> Step {
             self.ticks = 0;
             host.entered.push(self.id);
+            host.calls.push(("enter", self.id));
             Step::Continue
         }
 
@@ -852,6 +867,7 @@ mod tests {
 
         fn exit(&mut self, host: &mut Toy, outcome: &Outcome) -> Step {
             host.exited.push((self.id, outcome.clone()));
+            host.calls.push(("exit", self.id));
             self.exit.clone()
         }
     }
@@ -919,6 +935,24 @@ mod tests {
     }
 
     #[test]
+    fn an_attempt_runs_enter_then_exit_exactly_once() {
+        let mut host = Toy::default();
+        let def = MissionDef::new(
+            "one",
+            "One",
+            vec![ObjectiveDef::with_hooks("a", Scripted::new("a", 1))],
+        );
+        let mut run = MissionRun::start(def).expect("valid");
+
+        assert_eq!(run.update(&mut host, FIXED_DT), &Status::Passed);
+        assert_eq!(host.calls, [("enter", "a"), ("exit", "a")]);
+
+        // A finished run is inert: the attempt is not exited a second time.
+        run.update(&mut host, FIXED_DT);
+        assert_eq!(host.calls, [("enter", "a"), ("exit", "a")]);
+    }
+
+    #[test]
     fn a_two_objective_mission_runs_to_failure() {
         let mut host = Toy::default();
         let def = MissionDef::new(
@@ -968,6 +1002,44 @@ mod tests {
         assert_eq!(run.status(), &Status::Passed);
         assert_eq!(run.banked_cash(), 5);
         assert_eq!(host.entered, ["a", "b", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_checkpoint_retry_pairs_enter_and_exit_per_attempt() {
+        let mut host = Toy::default();
+        let mut run =
+            MissionRun::start(failing_mission(FailurePolicy::RetryFromCheckpoint)).expect("valid");
+        for _ in 0..5 {
+            run.update(&mut host, FIXED_DT);
+        }
+
+        assert_eq!(run.status(), &Status::Passed);
+        assert_eq!(
+            host.calls,
+            [
+                ("enter", "a"),
+                ("exit", "a"),
+                ("enter", "b"),
+                ("exit", "b"),
+                ("enter", "a"),
+                ("exit", "a"),
+                ("enter", "b"),
+                ("exit", "b"),
+                ("enter", "c"),
+                ("exit", "c"),
+            ],
+            "every attempt enters once and exits once"
+        );
+        assert_eq!(
+            host.exited,
+            [
+                ("a", Outcome::Completed),
+                ("b", Outcome::Failed("b broke".to_string())),
+                ("a", Outcome::Completed),
+                ("b", Outcome::Completed),
+                ("c", Outcome::Completed),
+            ]
+        );
     }
 
     #[test]
@@ -1067,6 +1139,53 @@ mod tests {
             }
             other => panic!("expected a time-limit failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_time_limit_before_enter_runs_no_exit_hook() {
+        // The first update is already over budget, so the objective never
+        // enters; its exit must not run either.
+        let mut host = Toy::default();
+        let def = MissionDef::new(
+            "limit",
+            "Limit",
+            vec![ObjectiveDef::with_hooks(
+                "wait",
+                Scripted::new("wait", u32::MAX),
+            )],
+        )
+        .time_limit(0.5);
+        let mut run = MissionRun::start(def).expect("valid");
+
+        assert!(matches!(run.update(&mut host, 1.0), Status::Failed(_)));
+        assert!(
+            host.calls.is_empty(),
+            "exited without entering: {:?}",
+            host.calls
+        );
+        assert_eq!(host.ticks, 0, "the objective never updated");
+    }
+
+    #[test]
+    fn a_time_limit_right_after_a_transition_runs_no_exit_for_the_next_objective() {
+        let mut host = Toy::default();
+        let def = MissionDef::new(
+            "limit",
+            "Limit",
+            vec![
+                ObjectiveDef::with_hooks("a", Scripted::new("a", 1)),
+                ObjectiveDef::with_hooks("b", Scripted::new("b", u32::MAX)),
+            ],
+        )
+        .time_limit(1.0);
+        let mut run = MissionRun::start(def).expect("valid");
+
+        run.update(&mut host, 0.25); // a enters and completes
+        assert_eq!(host.calls, [("enter", "a"), ("exit", "a")]);
+
+        // b is current but was never entered when the budget expires.
+        assert!(matches!(run.update(&mut host, 2.0), Status::Failed(_)));
+        assert_eq!(host.calls, [("enter", "a"), ("exit", "a")]);
     }
 
     #[test]
