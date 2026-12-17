@@ -2280,20 +2280,28 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// Unique scratch directory removed on drop. `None` when the system temp
-    /// directory is unavailable so tests can skip instead of failing.
+    /// Unique scratch directory removed on drop.
+    ///
+    /// Creation failure is fatal on purpose: a test that returned early when
+    /// the temp directory is unavailable would pass without exercising
+    /// anything, which is worse than a red run.
     struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let path = std::env::temp_dir().join(format!(
                 "ferge-prologue-assets-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir_all(&path).ok()?;
-            Some(Self(path))
+            std::fs::create_dir_all(&path).unwrap_or_else(|error| {
+                panic!(
+                    "a temp dir is required for this test: cannot create {}: {error}",
+                    path.display()
+                )
+            });
+            Self(path)
         }
 
         fn path(&self) -> &Path {
@@ -2305,6 +2313,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The environment variable that opts a test into skipping when the
+    /// shipped assets are absent.
+    const ALLOW_MISSING_ASSETS: &str = "FERGE_ALLOW_MISSING_ASSETS";
+
+    /// Handles a test that needs assets which may not be present locally.
+    ///
+    /// Returning silently would make the pin pass without testing anything, so
+    /// the default is a failure naming the missing input.
+    /// `FERGE_ALLOW_MISSING_ASSETS=1` opts into the skip and prints why.
+    fn missing_assets(test: &str, what: &str) {
+        let opted_out = std::env::var(ALLOW_MISSING_ASSETS)
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if opted_out {
+            println!("SKIP: {test}: {what} is absent and {ALLOW_MISSING_ASSETS} is set");
+            return;
+        }
+        panic!(
+            "{test}: {what} is absent. Provide the assets, or set \
+             {ALLOW_MISSING_ASSETS}=1 to skip (a skip proves nothing)"
+        );
     }
 
     fn empty_library(roots: AssetRoots) -> AssetLibrary {
@@ -2332,9 +2363,7 @@ mod tests {
 
     #[test]
     fn read_many_delivers_every_file_exactly_once_in_submission_order() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
 
         let sizes = [1usize, 7, 64, 1024, 4096];
         let mut reads = Vec::new();
@@ -2373,9 +2402,7 @@ mod tests {
 
     #[test]
     fn decode_bmp_matches_the_disk_decoder() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let source = TextureRgba {
             width: 3,
             height: 2,
@@ -2393,9 +2420,7 @@ mod tests {
 
     #[test]
     fn missing_files_still_fall_back() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
 
         // A missing file is reported as an error, never a hang, so callers keep
         // their synchronous fallback behaviour.
@@ -2898,9 +2923,7 @@ mod tests {
 
     #[test]
     fn decode_bmp_matches_the_disk_decoder_on_malformed_headers() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let mut base = [0u8; 54];
         base[0..2].copy_from_slice(b"BM");
         base[10..14].copy_from_slice(&54u32.to_le_bytes());
@@ -2937,9 +2960,7 @@ mod tests {
 
     #[test]
     fn decode_bmp_matches_the_disk_decoder_for_32_bit_top_down_data() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let (width, height) = (2u32, 2u32);
         let mut bmp = Vec::new();
         bmp.extend_from_slice(b"BM");
@@ -2971,9 +2992,7 @@ mod tests {
 
     #[test]
     fn read_many_routes_duplicate_ids_by_path() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let present = dir.path().join("present.bin");
         let data = vec![0xABu8; 64 * 1024];
         std::fs::write(&present, &data).unwrap();
@@ -2999,9 +3018,7 @@ mod tests {
     /// in its submission slot with the exact bytes.
     #[test]
     fn read_many_blocks_on_completions_for_a_single_worker_burst() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
 
         let count = 48u64;
         let mut reads = Vec::new();
@@ -3056,9 +3073,7 @@ mod tests {
 
     #[test]
     fn glb_short_attribute_accessors_fall_back_instead_of_panicking() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         // Three positions but one normal: indexing the normal accessor per
         // position would panic.
         let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":48}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}]}"#;
@@ -3083,9 +3098,7 @@ mod tests {
 
     #[test]
     fn glb_out_of_range_indices_are_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         // Three positions and the index 9, which no vertex provides.
         let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":42}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#;
         let mut binary = Vec::new();
@@ -3106,9 +3119,7 @@ mod tests {
 
     #[test]
     fn glb_non_finite_positions_are_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         // A NaN position would poison the model bounds and every transform
         // derived from them.
         let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
@@ -3127,9 +3138,7 @@ mod tests {
 
     #[test]
     fn glb_non_finite_attributes_fall_back_to_defaults() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         // One finite position and one infinite normal: the normal accessor
         // is dropped instead of uploading an infinity to the shader.
         let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":24}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12},{"buffer":0,"byteOffset":12,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}]}"#;
@@ -3150,9 +3159,7 @@ mod tests {
 
     #[test]
     fn glb_undecodable_indices_are_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         // Indices declared as floats: no unsigned index list can be decoded,
         // so the primitive must be rejected rather than silently dropped.
         let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":24}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":12},{"buffer":0,"byteOffset":12,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}"#;
@@ -3590,10 +3597,18 @@ mod tests {
         .iter()
         .all(|file| animations.join(file).is_file());
         if !complete_roster {
+            missing_assets(
+                "shipped_bank_resolves_every_machine_state_for_player_and_cop",
+                "the authored animation roster in game/assets/animations",
+            );
             return;
         }
         let library = AssetLibrary::load(roots);
         let Some(model) = library.skinned_character.as_ref() else {
+            missing_assets(
+                "shipped_bank_resolves_every_machine_state_for_player_and_cop",
+                "the skinned player character",
+            );
             return;
         };
         for role in PedRole::ALL {

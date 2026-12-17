@@ -1620,22 +1620,30 @@ mod tests {
         assert_eq!(mesh.indices, vec![0, 1, 2]);
     }
 
-    /// Unique scratch directory removed on drop. `None` when the system temp
-    /// directory is unavailable so tests can skip instead of failing.
+    /// Unique scratch directory removed on drop.
+    ///
+    /// Creation failure is fatal on purpose: a test that returned early when
+    /// the temp directory is unavailable would pass without exercising
+    /// anything, which is worse than a red run.
     struct TempDir(std::path::PathBuf);
 
     impl TempDir {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "ferge-level-data-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .ok()?
+                    .expect("the system clock is before the Unix epoch")
                     .as_nanos()
             ));
-            std::fs::create_dir_all(path.join("generated")).ok()?;
-            Some(Self(path))
+            std::fs::create_dir_all(path.join("generated")).unwrap_or_else(|error| {
+                panic!(
+                    "a temp dir is required for this test: cannot create {}: {error}",
+                    path.display()
+                )
+            });
+            Self(path)
         }
 
         fn path(&self) -> &Path {
@@ -1655,9 +1663,7 @@ mod tests {
     /// manifest kept the procedural world while owning two metres of geometry.
     #[test]
     fn an_authored_manifest_is_bounded_by_its_own_geometry() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         // One triangle at the origin corner, inside the collider below.
         let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
         let binary = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
@@ -1696,9 +1702,7 @@ mod tests {
 
     #[test]
     fn collider_extents_and_ids_are_sanitized() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let manifest = r#"{
             "version": 1,
             "static_objects": [],
@@ -1726,9 +1730,7 @@ mod tests {
 
     #[test]
     fn a_malformed_manifest_is_rejected_instead_of_loading_partial_data() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let manifest = r#"{
             "version": 1,
             "static_objects": [],
@@ -1765,9 +1767,7 @@ mod tests {
     /// the envelope: a margin is honoured as written, never unioned away.
     #[test]
     fn a_declared_bounds_envelope_is_honoured_exactly() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_tiny_mesh(&dir);
         // The floor collider spans (-2, 0, -1)..(2, 1, 1).
         let manifest = r#"{
@@ -1801,9 +1801,7 @@ mod tests {
     /// is rejected with both boxes in the typed error, not silently grown.
     #[test]
     fn a_declared_bounds_envelope_that_misses_the_geometry_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_tiny_mesh(&dir);
         let manifest = r#"{
             "version": 1,
@@ -1840,9 +1838,7 @@ mod tests {
 
     #[test]
     fn an_inverted_bounds_declaration_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let manifest = r#"{
             "version": 1,
             "static_objects": [],
@@ -1865,9 +1861,7 @@ mod tests {
 
     #[test]
     fn a_non_finite_bounds_declaration_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         // 1e300 is a valid JSON number but overflows f32: the declaration is
         // rejected as non-finite instead of becoming an infinite envelope.
         let manifest = r#"{
@@ -1895,9 +1889,7 @@ mod tests {
     /// declared box still misses, because no floor was authored there.
     #[test]
     fn a_ray_just_outside_the_geometry_respects_the_declared_envelope() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_tiny_mesh(&dir);
         // Floor top y = 1 under x, z in [-2, 2]; the declared envelope
         // reaches x = 10.
@@ -1993,9 +1985,7 @@ mod tests {
     /// per-sector batch lookup works.
     #[test]
     fn a_two_sector_district_fixture_loads() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let district = load_district_manifest(&dir, &two_sector_manifest(""))
             .unwrap()
@@ -2101,9 +2091,7 @@ mod tests {
     /// honoured exactly, and one smaller than the geometry is a typed error.
     #[test]
     fn a_district_declared_envelope_is_honoured_and_validated() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
 
         let declared = two_sector_manifest(
@@ -2138,9 +2126,7 @@ mod tests {
     /// envelopes are a manifest error (touching faces are allowed).
     #[test]
     fn overlapping_sectors_are_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         // East's collider moved onto west's block: the envelopes now overlap.
         let manifest =
@@ -2156,9 +2142,7 @@ mod tests {
     /// are a normal partition boundary.
     #[test]
     fn touching_sectors_are_allowed() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         // West ends at x = -8; east's collider now starts exactly there.
         let manifest = two_sector_manifest("").replace(
@@ -2176,9 +2160,7 @@ mod tests {
     /// Policy: a portal must lead to a sector that exists.
     #[test]
     fn a_portal_to_a_missing_sector_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest =
             two_sector_manifest("").replace("\"target\": \"east\"", "\"target\": \"north\"");
@@ -2192,9 +2174,7 @@ mod tests {
     /// Policy: graph edges name existing nodes.
     #[test]
     fn a_graph_edge_to_a_missing_node_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest =
             two_sector_manifest("").replace("\"to\": \"jct_e\"", "\"to\": \"jct_north\"");
@@ -2209,9 +2189,7 @@ mod tests {
     /// them up by name), unlike revision 1 which keeps duplicates.
     #[test]
     fn duplicate_markers_are_rejected_in_a_district() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest =
             two_sector_manifest("").replace("\"name\": \"east_marker\"", "\"name\": \"west_marker\"");
@@ -2226,9 +2204,7 @@ mod tests {
     /// mesh.
     #[test]
     fn non_finite_or_degenerate_transforms_are_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         for replacement in [
             "\"translation\": [1e300, 0, 0]",
@@ -2252,9 +2228,7 @@ mod tests {
     /// Policy: a revision-2 manifest must declare sectors.
     #[test]
     fn a_v2_manifest_without_sectors_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let error = match load_district_manifest(&dir, r#"{"version": 2, "generator": "test"}"#) {
             Ok(_) => panic!("v2 without sectors must be rejected"),
             Err(error) => error,
@@ -2267,9 +2241,7 @@ mod tests {
     /// routes. This is the pin for the v2-carry package.
     #[test]
     fn revision_two_carries_camera_and_vehicle_paths_like_revision_one() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let colliders = r#"[
             {"center": [0, 0.5, 0], "half_extents": [2, 0.5, 2], "tag": "floor"},
             {"center": [5, 1, 0], "half_extents": [1, 1, 1], "tag": "solid", "id": 7}
@@ -2354,9 +2326,7 @@ mod tests {
     /// documented empty defaults instead of inheriting anything.
     #[test]
     fn a_district_without_shared_content_keeps_empty_defaults() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let district = load_district_manifest(&dir, &two_sector_manifest(""))
             .unwrap()
@@ -2371,9 +2341,7 @@ mod tests {
     /// camera key coordinate is a manifest error, not a silently zeroed point.
     #[test]
     fn a_district_rejects_malformed_shared_content_like_revision_one() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let manifest = r#"{
             "version": 2,
             "sectors": [{"name": "street"}],
@@ -2395,9 +2363,7 @@ mod tests {
     /// An unknown revision is rejected rather than guessed as revision 1.
     #[test]
     fn an_unknown_manifest_version_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let manifest = r#"{"version": 3, "static_objects": [], "colliders": [], "markers": []}"#;
         std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
         let error = match load_from_json(dir.path()) {
@@ -2412,9 +2378,7 @@ mod tests {
     /// district reader wraps the same level as one sector.
     #[test]
     fn revision_one_manifests_keep_their_historical_behaviour() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_tiny_mesh(&dir);
         let manifest = r#"{
             "static_objects": [{"name": "tiny", "glb": "tiny.glb", "texture": "bank"}],
@@ -2499,9 +2463,7 @@ mod tests {
     /// opening anything, with a typed error naming the field and the value.
     #[test]
     fn manifest_glb_paths_are_contained_in_both_revisions() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let cases = [
             (r"..\..\secret", PathErrorReason::ParentTraversal),
             (
@@ -2556,9 +2518,7 @@ mod tests {
     /// path under `generated/` still loads in both revisions.
     #[test]
     fn nested_relative_glb_paths_still_load_in_both_revisions() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let nested = dir.path().join("generated").join("nested").join("deep");
         std::fs::create_dir_all(&nested).unwrap();
         let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
@@ -2593,9 +2553,7 @@ mod tests {
     /// not-found handling, not a traversal rejection.
     #[test]
     fn missing_nested_glb_paths_are_not_mistaken_for_traversal() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let glb_path = "nested/deep/missing.glb";
         // Revision 1 historically skips a missing mesh and keeps the
         // procedural build; the point is that the path is not rejected.
@@ -2710,9 +2668,7 @@ mod tests {
     /// flattened level's collider indices.
     #[test]
     fn a_district_with_interiors_loads_them_with_resolved_doors() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(
             r#"[
@@ -2754,9 +2710,7 @@ mod tests {
     /// runtime, not the loader, makes each crossing one-shot.
     #[test]
     fn portal_cycles_are_valid_and_both_interiors_load() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(
             r#"[{"id": "westside", "sectors": ["west"]}, {"id": "eastside", "sectors": ["east"]}]"#,
@@ -2778,9 +2732,7 @@ mod tests {
 
     #[test]
     fn duplicate_interior_ids_are_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(
             r#"[{"id": "shop", "sectors": ["west"]}, {"id": "shop", "sectors": ["east"]}]"#,
@@ -2790,9 +2742,7 @@ mod tests {
 
     #[test]
     fn an_interior_naming_an_unknown_sector_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(r#"[{"id": "shop", "sectors": ["north"]}]"#);
         rejected_interiors(&dir, &manifest, "unknown sector");
@@ -2800,9 +2750,7 @@ mod tests {
 
     #[test]
     fn a_sector_cannot_belong_to_two_interiors() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(
             r#"[{"id": "shop", "sectors": ["west"]}, {"id": "police", "sectors": ["west"]}]"#,
@@ -2814,9 +2762,7 @@ mod tests {
     /// never be entered.
     #[test]
     fn an_interior_no_portal_leads_into_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(r#"[{"id": "annex", "sectors": ["east"]}]"#)
             .replace(r#""target": "east""#, r#""target": "west""#);
@@ -2827,9 +2773,7 @@ mod tests {
     /// not own is rejected, not attached to whatever sector happens to match.
     #[test]
     fn a_door_outside_its_interior_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(
             r#"[{"id": "bank", "sectors": ["west"],
@@ -2841,9 +2785,7 @@ mod tests {
     /// A declared door must actually be a door collider.
     #[test]
     fn a_door_naming_a_non_door_collider_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(
             r#"[{"id": "bank", "sectors": ["west"],
@@ -2856,9 +2798,7 @@ mod tests {
     /// silently reading another sector's collider.
     #[test]
     fn a_door_outside_its_sector_range_is_rejected() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = interior_manifest(
             r#"[{"id": "bank", "sectors": ["west"],
@@ -2869,9 +2809,7 @@ mod tests {
 
     #[test]
     fn a_non_array_interiors_field_is_rejected_in_a_district() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         write_district_meshes(&dir);
         let manifest = two_sector_manifest(r#", "interiors": 42"#);
         rejected_interiors(&dir, &manifest, "expected an array");
@@ -2881,9 +2819,7 @@ mod tests {
     /// and the historical single-sector wrap still comes back.
     #[test]
     fn revision_one_still_ignores_interiors() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let manifest = r#"{"version": 1, "static_objects": [], "colliders": [], "markers": [],
             "interiors": [{"id": "ignored"}]}"#;
         let (district, interiors) = load_interiors_manifest(&dir, manifest)
