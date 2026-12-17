@@ -12,11 +12,23 @@
 //! payload carries the *handle* of the level-owned object (its index in
 //! `Level::batches` / `Level::colliders`) together with its world bounds, not a
 //! second copy of the bytes. A chunk's `memory_size_bytes` charges its share of
-//! everything it references: a payload spanning `N` sectors is charged `1/N` in
-//! each, so the sum over all sectors equals the whole level and eviction sees
-//! the real cost. Payloads are registered in every sector their XZ bounds
-//! overlap, so geometry and colliders stay queryable while *any* sector they
-//! touch is resident.
+//! everything it references. A payload of `cost` bytes spanning `s` sectors is
+//! charged `max(ceil(cost / s), PAYLOAD_OVERHEAD_BYTES)` in each: a rounded-up
+//! split, deliberately not the exact `cost / s`. Summed over the `s` sectors
+//! the total lies in `[cost, cost + s * PAYLOAD_OVERHEAD_BYTES]`:
+//!
+//! - Lower bound: every sector pays at least `ceil(cost / s) >= cost / s`, so
+//!   the total is at least `cost`.
+//! - Upper bound: `ceil(cost / s) <= (cost + s - 1) / s`, so when the ceiling
+//!   dominates the total is at most `cost + s - 1`, and otherwise it is
+//!   `s * PAYLOAD_OVERHEAD_BYTES`. Both are at most
+//!   `cost + s * PAYLOAD_OVERHEAD_BYTES`, because `cost >= 0` and
+//!   `PAYLOAD_OVERHEAD_BYTES >= 1`.
+//!
+//! Eviction therefore sees at least the real cost, and over-charges by at most
+//! one minimum charge per shared sector. Payloads are registered in every
+//! sector their XZ bounds overlap, so geometry and colliders stay queryable
+//! while *any* sector they touch is resident.
 //!
 //! # Hostile input
 //!
@@ -74,6 +86,9 @@ const CHUNK_OVERHEAD_BYTES: usize = 64;
 
 /// Minimum bytes charged for one referenced payload, so a chunk that
 /// references many cheap objects still costs something.
+///
+/// It is also the most the rounded-up split in [`payload_share`] can
+/// over-charge per sector; see the module docs for the bound.
 const PAYLOAD_OVERHEAD_BYTES: usize = 8;
 
 /// Camera-driven residency for one Prologue level.
@@ -417,9 +432,17 @@ fn planned_payload(
 }
 
 /// The bytes one sector is charged for a payload it shares with others.
+///
+/// The split rounds up and keeps a minimum,
+/// `max(ceil(cost / sectors), PAYLOAD_OVERHEAD_BYTES)`, so the sectors' total
+/// never under-charges the payload: it lies in
+/// `[cost, cost + sectors * PAYLOAD_OVERHEAD_BYTES]` (see the module docs).
 fn payload_share(payload: &PlannedPayload) -> usize {
     let sectors = payload.sectors.len().max(1);
-    (payload.cost / sectors).max(PAYLOAD_OVERHEAD_BYTES)
+    payload
+        .cost
+        .div_ceil(sectors)
+        .max(PAYLOAD_OVERHEAD_BYTES)
 }
 
 /// The chunk for `id`, created on first use with the level's vertical extent.
@@ -807,6 +830,63 @@ mod tests {
             stream.resident_batch_lods(),
             vec![(0, ChunkLod::High)],
             "a shared batch is drawn once at its best resident LOD"
+        );
+    }
+
+    #[test]
+    fn payload_charges_are_conservative_and_within_the_documented_bound() {
+        // The per-sector split rounds up: for every (cost, sectors) pair the
+        // sectors' total must cover the real cost and stay inside the
+        // documented `[cost, cost + sectors * PAYLOAD_OVERHEAD_BYTES]` bound.
+        let bounds = AABB::new(Vec3::ZERO, Vec3::ONE);
+        for (cost, sector_count) in [
+            (0usize, 1usize),
+            (1, 1),
+            (PAYLOAD_OVERHEAD_BYTES, 1),
+            (100, 1),
+            (10, 4),
+            // Truncation charged 33 per sector here: 99 < 100.
+            (100, 3),
+            (9, 4),
+            (1000, 7),
+            (10_000, MAX_SECTORS_PER_PAYLOAD),
+            // Ceiling division must not overflow at the integer limit.
+            (usize::MAX, 3),
+        ] {
+            let payload = PlannedPayload {
+                handle: 0,
+                bounds,
+                sectors: (0..sector_count as i32)
+                    .map(|x| SectorId::new(x, 0))
+                    .collect(),
+                cost,
+            };
+            let share = payload_share(&payload);
+            let total = share.saturating_mul(sector_count);
+            assert!(
+                share >= PAYLOAD_OVERHEAD_BYTES,
+                "cost {cost} over {sector_count} sectors: share {share}"
+            );
+            assert!(
+                total >= cost,
+                "cost {cost} over {sector_count} sectors: charged only {total}"
+            );
+            assert!(
+                total <= cost.saturating_add(sector_count * PAYLOAD_OVERHEAD_BYTES),
+                "cost {cost} over {sector_count} sectors: charged {total}"
+            );
+        }
+
+        // A payload living in a single sector is charged its exact cost.
+        let level = test_level(vec![collider_at(50.0, 50.0)], Vec::new());
+        let mut stream = WorldStream::new(test_config(500.0), test_budget(usize::MAX));
+        stream.register_level(&level);
+        let chunk = stream
+            .chunk(SectorId::new(0, 0))
+            .expect("registered sector");
+        assert_eq!(
+            chunk.memory_size_bytes,
+            CHUNK_OVERHEAD_BYTES + std::mem::size_of::<BoxCollider>()
         );
     }
 
