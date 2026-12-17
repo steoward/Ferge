@@ -522,9 +522,13 @@ impl Wanted {
 
     /// Scripted override: the mission sets the level directly.
     ///
-    /// The value is clamped to [`MAX_STARS`]. The module stays the authority
-    /// afterwards: the forced level still decays through evasion and still
-    /// spawns/withdraws waves like any other level.
+    /// The value is clamped to [`MAX_STARS`]. The reported event follows the
+    /// real direction: a rise is [`WantedEvent::Escalated`], a drop is
+    /// [`WantedEvent::Deescalated`] (with every wave above the new level
+    /// withdrawn in the same call, newest wave first), and an unchanged level
+    /// reports nothing. The module stays the authority afterwards: the forced
+    /// level still decays through evasion and still spawns/withdraws waves
+    /// like any other level.
     pub fn force_level(&mut self, level: u32) {
         let to = level.min(MAX_STARS);
         let from = self.level;
@@ -540,7 +544,12 @@ impl Wanted {
         if from == 0 {
             self.begin_pursuit();
         }
-        self.push_event(WantedEvent::Escalated { from, to });
+        if to > from {
+            self.push_event(WantedEvent::Escalated { from, to });
+        } else {
+            self.push_event(WantedEvent::Deescalated { from, to });
+        }
+        self.despawn_waves_above(to);
     }
 
     /// Pays the bribe with `available` cash, clearing the level instantly.
@@ -855,6 +864,94 @@ mod tests {
             "a forced level must still decay: {}",
             wanted.level()
         );
+    }
+
+    #[test]
+    fn forcing_a_lower_level_reports_deescalation_and_withdraws_waves() {
+        let mut wanted = Wanted::with_rules(fast_rules());
+        wanted.force_level(5);
+        wanted.tick(DT, Vec3::ZERO, false);
+        tick_seconds(&mut wanted, 1.05, Vec3::ZERO, false);
+        let active: Vec<u32> = wanted.waves().iter().map(|wave| wave.index).collect();
+        assert_eq!(active.len(), 2, "two level-5 waves are active");
+        let _ = events(&mut wanted);
+
+        wanted.force_level(2);
+
+        assert_eq!(wanted.level(), 2);
+        assert!(
+            wanted.waves().is_empty(),
+            "waves above the new level must despawn in the same call"
+        );
+        let dropped = events(&mut wanted);
+        assert_eq!(
+            dropped,
+            vec![
+                WantedEvent::Deescalated { from: 5, to: 2 },
+                WantedEvent::WaveDespawned { index: active[1] },
+                WantedEvent::WaveDespawned { index: active[0] },
+            ],
+            "one Deescalated, then the despawns newest wave first"
+        );
+        assert!(
+            !dropped
+                .iter()
+                .any(|event| matches!(event, WantedEvent::Escalated { .. })),
+            "a drop is never an escalation"
+        );
+    }
+
+    #[test]
+    fn forcing_a_higher_level_reports_escalation() {
+        let mut wanted = Wanted::with_rules(fast_rules());
+        wanted.force_level(2);
+        let _ = events(&mut wanted);
+
+        wanted.force_level(5);
+
+        assert_eq!(wanted.level(), 5);
+        assert_eq!(
+            events(&mut wanted),
+            vec![WantedEvent::Escalated { from: 2, to: 5 }]
+        );
+    }
+
+    #[test]
+    fn forcing_the_same_level_reports_nothing() {
+        let mut wanted = Wanted::with_rules(fast_rules());
+        wanted.force_level(3);
+        wanted.tick(DT, Vec3::ZERO, false);
+        let waves = wanted.waves().len();
+        let _ = events(&mut wanted);
+
+        wanted.force_level(3);
+
+        assert_eq!(wanted.level(), 3);
+        assert_eq!(wanted.waves().len(), waves, "a no-op keeps the response");
+        assert!(events(&mut wanted).is_empty());
+    }
+
+    #[test]
+    fn checkpoint_round_trip_keeps_the_forced_level() {
+        let mut wanted = Wanted::with_rules(fast_rules());
+        wanted.force_level(4);
+        wanted.tick(DT, Vec3::ZERO, false);
+
+        // A checkpoint stores the star level; a restart restores it into a
+        // fresh authority (mission.rs rebuilds `Wanted::new()` then forces).
+        let saved = wanted.level();
+        let mut restored = Wanted::new();
+        restored.force_level(saved);
+        assert_eq!(restored.level(), saved);
+        assert!(
+            restored.heat() > 0.0,
+            "a restored level must sit in its star band, not at zero heat"
+        );
+
+        // The in-memory round trip keeps the level and the live response.
+        let clone = wanted.clone();
+        assert_eq!(clone.level(), wanted.level());
+        assert_eq!(clone.waves(), wanted.waves());
     }
 
     // -- Evasion and clearance --------------------------------------------
