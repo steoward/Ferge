@@ -42,6 +42,22 @@ use ow_render::gpu_deferred::{
 };
 use ow_platform::gl;
 
+// The district render path lives in the Prologue app crate, which the `ferge`
+// facade package cannot depend on without a Cargo manifest change. Including
+// the real library source as a module keeps the benchmark on the actual
+// `DistrictScene`/`DistrictPlan` types instead of a copy that would drift.
+// Warnings are allowed only inside this borrowed module: the Prologue's own
+// gate (`cargo clippy -p ferge-prologue`) owns its lint level, and the
+// benchmark target must not fail on a lint in code it merely includes. Tests
+// are excluded so `cargo test --bin benchmark` still runs only its own suite.
+#[cfg(not(test))]
+#[allow(warnings)]
+#[path = "../../prologue/src/lib.rs"]
+mod prologue;
+#[cfg(not(test))]
+#[allow(unused_imports)]
+pub use prologue::*;
+
 struct PositionIntegrator;
 impl System for PositionIntegrator {
     fn stage(&self) -> SystemStage {
@@ -120,6 +136,10 @@ fn main() {
     if want("texture") { bench_texture_streaming(); }
     if want("rsc7") { bench_rsc7(); }
     if want("rasterizer") { bench_rasterizer(); }
+    #[cfg(not(test))]
+    {
+        if want("district") { district_bench::run(); }
+    }
 
     println!("\nAll benchmark suites completed successfully.\n");
 }
@@ -4068,6 +4088,597 @@ fn bench_rasterizer() {
         stats.fragments_processed,
         stats.fragments_passed
     );
+}
+
+/// District render-path benchmark: the Prologue's `DistrictScene` planner.
+///
+/// The district path lives in the Prologue app crate, which the `ferge` facade
+/// package cannot depend on without a manifest change, so `prologue` above is
+/// the real library source included as a module: this exercises the actual
+/// `DistrictScene`/`DistrictPlan` types instead of a copy that would drift.
+///
+/// Everything printed is measured on this host; only deterministic counters
+/// are asserted (visibility against a brute-force reference, batch and
+/// triangle totals, LOD tallies), never wall-clock thresholds.
+#[cfg(not(test))]
+mod district_bench {
+    use std::collections::BTreeSet;
+
+    use ow_render::mesh::Mesh;
+    use ow_render::renderer::{LodMetric, MeshLodGroup};
+
+    use super::geom::MeshBuf;
+    use super::render::{
+        DistrictCamera, DistrictMaterial, DistrictObject, DistrictPlan, DistrictScene,
+        DISTRICT_MAX_LODS,
+    };
+    use super::*;
+
+    const VIEW_WIDTH: u32 = 1280;
+    const VIEW_HEIGHT: u32 = 720;
+    const PROTOTYPES: u32 = 3;
+    const CHUNKS: u32 = 8;
+    const RESIDENT_CHUNKS: u32 = 6;
+    const MATERIALS: u32 = 4;
+
+    /// One LOD level: a 12-triangle box at LOD0, a 2-triangle quad at LOD1 and
+    /// a single triangle at LOD2, so the triangle counter distinguishes levels.
+    fn lod_mesh(level: usize) -> Mesh {
+        let mut buf = MeshBuf::new();
+        match level {
+            0 => buf.aabb(Vec3::ZERO, Vec3::splat(0.5), Vec4::ONE, 1.0),
+            1 => buf.quad(
+                Vec3::new(-0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(-0.5, 0.0, 0.5),
+                Vec3::UP,
+                Vec4::ONE,
+            ),
+            _ => buf.tri(
+                Vec3::new(0.0, 0.0, 0.5),
+                Vec3::new(-0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, -0.5),
+                Vec3::UP,
+                Vec4::ONE,
+            ),
+        }
+        Mesh::new(format!("district-lod{level}"))
+            .with_vertices(buf.verts)
+            .with_indices(buf.indices)
+    }
+
+    /// A three-level distance-LOD prototype chain.
+    fn prototype_group(bounds: [f32; 3]) -> MeshLodGroup {
+        let mut group = MeshLodGroup::new(LodMetric::Distance);
+        for (level, max) in bounds.into_iter().enumerate() {
+            group = group.with_level(lod_mesh(level), max);
+        }
+        group
+    }
+
+    /// Street-level camera looking down the district, built like the
+    /// Prologue's own perspective view at 1280x720.
+    fn district_camera() -> DistrictCamera {
+        let eye = Vec3::new(0.0, 6.0, -35.0);
+        let fov_y = 60f32.to_radians();
+        let view = Mat4::look_at(eye, Vec3::new(0.0, 0.0, 40.0), Vec3::UP);
+        let projection =
+            Mat4::perspective(fov_y, VIEW_WIDTH as f32 / VIEW_HEIGHT as f32, 0.1, 900.0);
+        DistrictCamera::new(eye, projection * view, fov_y, VIEW_HEIGHT as f32)
+    }
+
+    /// A district-sized object set: a square grid of props at 3 m spacing
+    /// around the origin with the camera standing in it, four materials, three
+    /// LOD prototypes and eight stream chunks (six resident).
+    fn build_scene(objects: u32) -> DistrictScene {
+        let side = (objects as f32).sqrt().ceil() as u32;
+        let mut scene = DistrictScene::new();
+        for index in 0..PROTOTYPES {
+            scene
+                .register_prototype(prototype_group([
+                    25.0 + index as f32 * 5.0,
+                    80.0,
+                    f32::INFINITY,
+                ]))
+                .expect("district prototype");
+        }
+        for i in 0..objects {
+            let col = i % side;
+            let row = i / side;
+            let transform = Mat4::translation(Vec3::new(
+                (col as f32 - side as f32 * 0.5) * 3.0,
+                0.0,
+                (row as f32 - side as f32 * 0.5) * 3.0 - 10.0,
+            )) * Mat4::rotation_y((i % 16) as f32 * (std::f32::consts::TAU / 16.0));
+            scene.add_object(DistrictObject::new(
+                (row + col) % PROTOTYPES,
+                DistrictMaterial::ALL[((row * 7 + col) % MATERIALS) as usize],
+                transform,
+                (row + col) % CHUNKS,
+            ));
+        }
+        scene.set_resident_chunks(0..RESIDENT_CHUNKS);
+        scene
+    }
+
+    /// OpenGL clip-volume containment for a world point.
+    fn point_in_clip(view_projection: &Mat4, point: Vec3) -> bool {
+        let clip = *view_projection * Vec4::new(point.x, point.y, point.z, 1.0);
+        clip.w > 0.0
+            && clip.x.abs() <= clip.w
+            && clip.y.abs() <= clip.w
+            && clip.z.abs() <= clip.w
+    }
+
+    /// Six inward-facing world-space frustum planes, derived independently of
+    /// the planner: the clip-space boundary planes (`x = ±w`, `y = ±w`,
+    /// `z = ±w`) are pushed through the transpose of the view-projection and
+    /// normalised, instead of the planner's clip-row extraction.
+    fn clip_planes(view_projection: &Mat4) -> [Vec4; 6] {
+        let m = &view_projection.m;
+        // Column-major `m[col * 4 + row]`: (Mᵀ p)[row] = Σ m[row * 4 + col] p[col].
+        let transform = |p: Vec4| {
+            let mut out = [0.0f32; 4];
+            for row in 0..4 {
+                for col in 0..4 {
+                    let coefficient = match col {
+                        0 => p.x,
+                        1 => p.y,
+                        2 => p.z,
+                        _ => p.w,
+                    };
+                    out[row] += m[row * 4 + col] * coefficient;
+                }
+            }
+            Vec4::new(out[0], out[1], out[2], out[3])
+        };
+        [
+            transform(Vec4::new(1.0, 0.0, 0.0, 1.0)),
+            transform(Vec4::new(-1.0, 0.0, 0.0, 1.0)),
+            transform(Vec4::new(0.0, 1.0, 0.0, 1.0)),
+            transform(Vec4::new(0.0, -1.0, 0.0, 1.0)),
+            transform(Vec4::new(0.0, 0.0, 1.0, 1.0)),
+            transform(Vec4::new(0.0, 0.0, -1.0, 1.0)),
+        ]
+        .map(|plane| {
+            let length = Vec3::new(plane.x, plane.y, plane.z).length();
+            if length.is_finite() && length > 1.0e-6 {
+                plane * (1.0 / length)
+            } else {
+                Vec4::new(0.0, 0.0, 0.0, 1.0)
+            }
+        })
+    }
+
+    /// Whether a bounding sphere intersects the frustum described by `planes`.
+    fn sphere_intersects(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
+        planes.iter().all(|plane| {
+            plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w
+                >= -radius
+        })
+    }
+
+    /// Brute-force reference over every object, with no batching at all.
+    ///
+    /// `box_visible` is the strict test the Prologue's own reference frame
+    /// uses (project the eight LOD0 box corners): the plan may never lose one
+    /// of those. `sphere_visible` models the planner's documented conservative
+    /// contract (bounding sphere vs frustum), derived above from the
+    /// clip-space planes. LOD selection is re-derived independently too.
+    struct Reference {
+        box_visible: BTreeSet<[u32; 16]>,
+        sphere_visible: BTreeSet<[u32; 16]>,
+        triangles: u64,
+        lod_instances: [u32; DISTRICT_MAX_LODS],
+    }
+
+    fn reference(scene: &DistrictScene, camera: &DistrictCamera) -> Reference {
+        let planes = clip_planes(&camera.view_projection);
+        let mut reference = Reference {
+            box_visible: BTreeSet::new(),
+            sphere_visible: BTreeSet::new(),
+            triangles: 0,
+            lod_instances: [0; DISTRICT_MAX_LODS],
+        };
+        for object in scene.objects() {
+            if !scene.chunk_is_resident(object.chunk)
+                || !object.transform.m.iter().all(|value| value.is_finite())
+            {
+                continue;
+            }
+            let Some(group) = scene.prototype(object.prototype) else {
+                continue;
+            };
+            let Some(first) = group.levels.first() else {
+                continue;
+            };
+            let (min, max) = first.mesh.bounding_box;
+            let (center, radius) = first.mesh.bounding_sphere;
+            let world_center = object.transform.transform_point(center);
+            // Largest axis scale, re-derived from the linear columns.
+            let world_radius = radius
+                * (0..3)
+                    .map(|col| {
+                        Vec3::new(
+                            object.transform.m[col * 4],
+                            object.transform.m[col * 4 + 1],
+                            object.transform.m[col * 4 + 2],
+                        )
+                        .length()
+                    })
+                    .fold(0.0f32, f32::max);
+            let distance = (world_center - camera.position).length();
+            let lod = group
+                .levels
+                .iter()
+                .position(|level| distance < level.max)
+                .unwrap_or(group.levels.len() - 1);
+
+            let corners = (0..8).map(|corner| {
+                Vec3::new(
+                    if corner & 1 == 0 { min.x } else { max.x },
+                    if corner & 2 == 0 { min.y } else { max.y },
+                    if corner & 4 == 0 { min.z } else { max.z },
+                )
+            });
+            let box_visible = corners
+                .map(|corner| object.transform.transform_point(corner))
+                .any(|point| point_in_clip(&camera.view_projection, point));
+            let sphere_visible = sphere_intersects(&planes, world_center, world_radius);
+
+            if box_visible {
+                reference
+                    .box_visible
+                    .insert(object.transform.m.map(f32::to_bits));
+            }
+            if sphere_visible {
+                reference
+                    .sphere_visible
+                    .insert(object.transform.m.map(f32::to_bits));
+                reference.triangles += group.levels[lod].mesh.triangle_count() as u64;
+                reference.lod_instances[lod] += 1;
+            }
+        }
+        reference
+    }
+
+    /// Every transform a plan submits, as exact bits.
+    fn planned_transforms(plan: &DistrictPlan) -> BTreeSet<[u32; 16]> {
+        plan.batches
+            .iter()
+            .flat_map(|batch| batch.instances.iter())
+            .map(|instance| instance.transform.m.map(f32::to_bits))
+            .collect()
+    }
+
+    /// One size's measured counters and timings.
+    struct SceneReport {
+        objects: u32,
+        resident: u32,
+        visible: u32,
+        culled: u32,
+        batches: u32,
+        triangles: u32,
+        lod0_triangles: u32,
+        lod_instances: [u32; DISTRICT_MAX_LODS],
+        lod_triangles: [u32; DISTRICT_MAX_LODS],
+        reference_visible: usize,
+        sphere_reference_visible: usize,
+        conservative: usize,
+        missing: usize,
+        sphere_missing: usize,
+        sphere_extra: usize,
+        plan_ms: f64,
+        pack_ms: f64,
+        expand_ms: f64,
+        expanded_vertices: usize,
+    }
+
+    /// Plans `scene` `frames` times, asserts every deterministic counter
+    /// against the brute-force reference and returns the measured report.
+    fn measure(
+        scene: &DistrictScene,
+        camera: &DistrictCamera,
+        frames: u32,
+    ) -> SceneReport {
+        let plan = scene.plan(camera);
+        let stats = plan.stats;
+        let planned = planned_transforms(&plan);
+        let reference = reference(scene, camera);
+
+        let missing = reference.box_visible.difference(&planned).count();
+        let sphere_missing = reference.sphere_visible.difference(&planned).count();
+        let sphere_extra = planned.difference(&reference.sphere_visible).count();
+        let conservative = planned.difference(&reference.box_visible).count();
+        let instances: usize = plan.batches.iter().map(|batch| batch.instances.len()).sum();
+
+        assert_eq!(stats.objects, scene.object_count() as u32, "objects counter");
+        assert_eq!(stats.invalid, 0, "the scene has no hostile transforms");
+        assert_eq!(stats.unresolved, 0, "every prototype is registered");
+        assert_eq!(stats.visible as usize, planned.len(), "visible is submitted");
+        assert_eq!(stats.visible as usize, instances, "every instance is in a batch");
+        assert_eq!(stats.batches, plan.batches.len() as u32, "batches counter");
+        assert_eq!(
+            stats.resident,
+            scene
+                .objects()
+                .iter()
+                .filter(|object| object.chunk < RESIDENT_CHUNKS)
+                .count() as u32,
+            "residency counter is the objects in resident chunks"
+        );
+        assert!(
+            planned.is_subset(
+                &scene
+                    .objects()
+                    .iter()
+                    .filter(|object| object.chunk < RESIDENT_CHUNKS)
+                    .map(|object| object.transform.m.map(f32::to_bits))
+                    .collect()
+            ),
+            "a streamed-out object was submitted"
+        );
+        assert_eq!(
+            stats.culled + stats.visible,
+            stats.resident,
+            "resident = visible + culled when nothing is invalid/unresolved"
+        );
+        assert_eq!(missing, 0, "the plan culled a box-corner-visible object");
+        assert_eq!(
+            sphere_missing, 0,
+            "the plan culled a sphere-visible object"
+        );
+        assert_eq!(
+            sphere_extra, 0,
+            "the plan kept objects the sphere reference rejects"
+        );
+        assert_eq!(
+            stats.triangles as u64, reference.triangles,
+            "submitted triangles must be the selected LOD levels' geometry"
+        );
+        assert_eq!(
+            stats.lod_instances, reference.lod_instances,
+            "per-LOD instance tally"
+        );
+        assert!(
+            plan.batches.windows(2).all(|pair| pair[0].key < pair[1].key),
+            "batches are emitted in stable key order"
+        );
+        assert!(
+            plan.batches.iter().all(|batch| !batch.instances.is_empty()),
+            "an empty batch would be a wasted draw"
+        );
+        assert_eq!(scene.plan(camera), plan, "planning is deterministic");
+
+        let mut lod_triangles = [0u32; DISTRICT_MAX_LODS];
+        for batch in &plan.batches {
+            if let Some(level) = scene
+                .prototype(batch.key.mesh_id)
+                .and_then(|group| group.levels.get(batch.key.lod as usize))
+            {
+                lod_triangles[batch.key.lod as usize] +=
+                    level.mesh.triangle_count() as u32 * batch.instances.len() as u32;
+            }
+        }
+        assert_eq!(
+            lod_triangles.iter().sum::<u32>(),
+            stats.triangles,
+            "per-LOD triangle tally adds up to the submitted total"
+        );
+
+        let lod0_triangles: u32 = plan
+            .batches
+            .iter()
+            .map(|batch| {
+                scene
+                    .prototype(batch.key.mesh_id)
+                    .and_then(|group| group.levels.first())
+                    .map(|level| level.mesh.triangle_count() as u32 * batch.instances.len() as u32)
+                    .unwrap_or(0)
+            })
+            .sum();
+
+        // Best of a few rounds: the host may be shared with other builds, and a
+        // single sample would report their contention as district cost.
+        let frames = frames.max(1);
+        let rounds = 3;
+        for _ in 0..3 {
+            std::hint::black_box(scene.plan(camera));
+        }
+        let mut plan_ms = f64::INFINITY;
+        let mut checksum = 0u64;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            for _ in 0..frames {
+                let planned = scene.plan(camera);
+                checksum = checksum.wrapping_add(
+                    planned.stats.visible as u64
+                        + planned.stats.batches as u64
+                        + planned.stats.triangles as u64,
+                );
+            }
+            plan_ms = plan_ms.min(t0.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+        std::hint::black_box(checksum);
+
+        // CPU half of `Renderer::draw_district`: pack each batch's instance
+        // matrices into one reused buffer.
+        let mut matrices: Vec<Mat4> = Vec::new();
+        let mut pack_ms = f64::INFINITY;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            for _ in 0..frames {
+                for batch in &plan.batches {
+                    matrices.clear();
+                    matrices.extend(batch.instances.iter().map(|instance| instance.transform));
+                }
+            }
+            pack_ms = pack_ms.min(t0.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+        std::hint::black_box(&matrices);
+
+        // Software fallback half: expand every instance into one scratch mesh
+        // with the Prologue's own `MeshBuf::append_transformed`.
+        let level_buffers: Vec<Vec<MeshBuf>> = (0..scene.prototype_count())
+            .map(|index| {
+                scene
+                    .prototype(index as u32)
+                    .map(|group| {
+                        group
+                            .levels
+                            .iter()
+                            .map(|level| MeshBuf {
+                                verts: level.mesh.vertex_buffer.vertices.clone(),
+                                indices: level.mesh.index_buffer.indices.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut scratch = MeshBuf::new();
+        let mut expanded_vertices = 0usize;
+        let mut expand_ms = f64::INFINITY;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            for _ in 0..frames {
+                expanded_vertices = 0;
+                for batch in &plan.batches {
+                    let source = &level_buffers[batch.key.mesh_id as usize][batch.key.lod as usize];
+                    scratch.clear();
+                    for instance in &batch.instances {
+                        scratch.append_transformed(source, &instance.transform, Vec4::ONE);
+                    }
+                    expanded_vertices += scratch.verts.len();
+                }
+            }
+            expand_ms = expand_ms.min(t0.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+        std::hint::black_box(scratch.tri_count());
+
+        SceneReport {
+            objects: stats.objects,
+            resident: stats.resident,
+            visible: stats.visible,
+            culled: stats.culled,
+            batches: stats.batches,
+            triangles: stats.triangles,
+            lod0_triangles,
+            lod_instances: stats.lod_instances,
+            lod_triangles,
+            reference_visible: reference.box_visible.len(),
+            sphere_reference_visible: reference.sphere_visible.len(),
+            conservative,
+            missing,
+            sphere_missing,
+            sphere_extra,
+            plan_ms,
+            pack_ms,
+            expand_ms,
+            expanded_vertices,
+        }
+    }
+
+    fn print_scene_report(label: &str, report: &SceneReport) {
+        println!(
+            "  {label} {} objects, {}/{} chunks resident:",
+            report.objects, RESIDENT_CHUNKS, CHUNKS
+        );
+        println!(
+            "    submitted : {:>6} visible | {:>6} culled | {:>3} batches | {:>8} tris",
+            report.visible, report.culled, report.batches, report.triangles
+        );
+        println!(
+            "    reference : box {:>6} visible | missing {} | sphere {:>6} visible | missing {} | extra {}",
+            report.reference_visible,
+            report.missing,
+            report.sphere_reference_visible,
+            report.sphere_missing,
+            report.sphere_extra
+        );
+        println!(
+            "    conservative keeps over the box test: {} (sphere straddles a frustum plane)",
+            report.conservative
+        );
+        for (level, instances) in report.lod_instances.iter().enumerate() {
+            if *instances == 0 {
+                continue;
+            }
+            println!(
+                "    LOD {level}     : {:>6} instances | {:>8} tris",
+                instances, report.lod_triangles[level]
+            );
+        }
+        println!(
+            "    per-object submission would be {:>6} draws / {:>8} tris at LOD0",
+            report.visible, report.lod0_triangles
+        );
+        println!(
+            "    software  : plan {:>7.3} ms/frame | pack {:>7.3} ms | expand {:>7.3} ms ({} verts) [best of 3]",
+            report.plan_ms, report.pack_ms, report.expand_ms, report.expanded_vertices
+        );
+    }
+
+    pub fn run() {
+        bench_section("District Render Path - cull/LOD/instance (ferge-prologue)");
+
+        let camera = district_camera();
+        let scene = build_scene(10_000);
+        let report = measure(&scene, &camera, 32);
+        print_scene_report("district", &report);
+        assert_eq!(report.objects, 10_000);
+        assert!(
+            report.batches < report.visible,
+            "a district must submit in batches, not one draw per object"
+        );
+        assert!(
+            report.triangles < report.lod0_triangles,
+            "LOD selection must submit less than every object at LOD0"
+        );
+
+        // A prop behind the camera is rejected by the frustum test.
+        let mut probe = DistrictScene::new();
+        let prototype = probe
+            .register_prototype(prototype_group([f32::INFINITY; 3]))
+            .expect("probe prototype");
+        probe.add_object(DistrictObject::new(
+            prototype,
+            DistrictMaterial::Street,
+            Mat4::translation(Vec3::new(0.0, 0.0, -100.0)),
+            0,
+        ));
+        let probe_plan = probe.plan(&camera);
+        assert_eq!(probe_plan.stats.culled, 1, "behind-camera prop is culled");
+        assert_eq!(probe_plan.stats.visible, 0);
+        println!(
+            "  behind-camera probe: 1 object | {} culled | {} visible",
+            probe_plan.stats.culled, probe_plan.stats.visible
+        );
+
+        println!("\n  scaling rows (same camera, growing district footprint; plan best of 3):");
+        println!(
+            "    {:>8} {:>9} {:>9} {:>9} {:>8} {:>12}",
+            "objects", "resident", "visible", "batches", "tris", "plan ms/frame"
+        );
+        for (objects, frames) in [(1_000u32, 100u32), (10_000, 32), (50_000, 8)] {
+            let scene = build_scene(objects);
+            let report = measure(&scene, &camera, frames);
+            assert_eq!(report.objects, objects);
+            assert_eq!(report.missing, 0);
+            assert_eq!(report.sphere_missing, 0);
+            assert_eq!(report.sphere_extra, 0);
+            println!(
+                "    {:>8} {:>9} {:>9} {:>9} {:>8} {:>12.3}",
+                objects,
+                report.resident,
+                report.visible,
+                report.batches,
+                report.triangles,
+                report.plan_ms
+            );
+        }
+    }
 }
 
 #[cfg(test)]
