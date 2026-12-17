@@ -5,14 +5,37 @@
 //! catalogue and the Windows output stream that pulls mixed buffers. On a
 //! machine without a sound device everything degrades to silence and the game
 //! keeps running.
+//!
+//! On top of the mixer sits a music/ambience director: dynamic music states
+//! (explore, combat, chase, pass, fail) cross-fade through [`StreamingSource`],
+//! ambient beds follow the same fade, short stingers accent events, and a
+//! dialogue player owns its voice plus the subtitle events it emits.
+//!
+//! # Hostile input policy
+//!
+//! The director never panics on garbage input; every entry point follows the
+//! same rules:
+//!
+//! - Unknown state or ambience names are ignored and the current state stays.
+//! - Non-finite or out-of-range volumes are silent (`0`), matching the mixer's
+//!   own `sanitize_unit`; a non-finite cross-fade time falls back to
+//!   [`DEFAULT_CROSSFADE_SECONDS`].
+//! - A track that fails to decode is rejected by `load_*`; a state whose track
+//!   is missing still switches and simply fades to silence.
+//! - Zero-length stingers and dialogue voices are refused, never admitted; the
+//!   subtitle still runs for the line's declared (or fallback) length.
+//! - Dialogue is preemptive: a new line hides the previous subtitle first, so
+//!   there is never more than one line and one dialogue voice active.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ow_audio::{
-    wav, AudioConfig, AudioSystem, ChannelGroup, CompressorSettings, EqBand, PlaybackMode,
-    ReverbZone,
+    wav, AudioConfig, AudioSystem, ChannelGroup, CompressorSettings, EqBand, LoopRegion,
+    PlaybackMode, ReverbZone, SoundFormat, StreamingConfig, StreamingSource, WavStream,
 };
 use ow_math::Vec3;
 
@@ -507,6 +530,921 @@ fn sanitize_eq_band(band: EqBand, settings: EqBandSettings, sample_rate: f32) ->
     }
 }
 
+// ---------------------------------------------------------------------------
+// Music director
+// ---------------------------------------------------------------------------
+
+/// Cross-fade used until the app picks one, in seconds.
+pub const DEFAULT_CROSSFADE_SECONDS: f32 = 1.5;
+/// Longest cross-fade the director accepts, in seconds.
+pub const MAX_CROSSFADE_SECONDS: f32 = 8.0;
+/// Frames decoded per streaming block.
+const STREAM_BLOCK_FRAMES: usize = 1024;
+/// Decoded blocks kept resident per streaming bed.
+const STREAM_RESIDENT_BLOCKS: usize = 4;
+/// Admission priority of a streamed music block: above ordinary SFX, below
+/// dialogue (9) and the radio bed (10).
+const MUSIC_BLOCK_PRIORITY: f32 = 8.0;
+/// Admission priority of a dialogue voice.
+const DIALOGUE_PRIORITY: f32 = 9.0;
+/// Dialogue length when neither the line nor its voice declares one.
+const DEFAULT_DIALOGUE_SECONDS: f32 = 1.0;
+/// Beds that may fade out at once; a newer transition pushes the oldest out.
+const MAX_FADING_BEDS: usize = 4;
+/// Mix calls a spent block voice may linger before it is force-reclaimed.
+const BLOCK_REAP_GRACE: u32 = 4;
+
+/// Clamps a mixer gain: finite values to `0..=1`, garbage to silence.
+fn sanitize_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Clamps a cross-fade time to `0..=`[`MAX_CROSSFADE_SECONDS`]; garbage falls
+/// back to [`DEFAULT_CROSSFADE_SECONDS`].
+fn sanitize_fade(seconds: f32) -> f32 {
+    if seconds.is_finite() {
+        seconds.clamp(0.0, MAX_CROSSFADE_SECONDS)
+    } else {
+        DEFAULT_CROSSFADE_SECONDS
+    }
+}
+
+/// Dynamic music state driven by gameplay.
+///
+/// [`MusicState::from_name`] is the scripted entry point; an unknown name
+/// returns `None` and the director keeps its current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MusicState {
+    Explore,
+    Combat,
+    Chase,
+    Pass,
+    Fail,
+}
+
+impl MusicState {
+    /// Every state, in a stable order.
+    pub const ALL: [MusicState; 5] = [
+        MusicState::Explore,
+        MusicState::Combat,
+        MusicState::Chase,
+        MusicState::Pass,
+        MusicState::Fail,
+    ];
+
+    /// Scripted name (lower case).
+    pub fn name(self) -> &'static str {
+        match self {
+            MusicState::Explore => "explore",
+            MusicState::Combat => "combat",
+            MusicState::Chase => "chase",
+            MusicState::Pass => "pass",
+            MusicState::Fail => "fail",
+        }
+    }
+
+    /// Parses a scripted name case-insensitively; unknown names are `None`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|state| state.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Ambient bed selected by the area the listener is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ambient {
+    Street,
+    Interior,
+}
+
+impl Ambient {
+    /// Every bed, in a stable order.
+    pub const ALL: [Ambient; 2] = [Ambient::Street, Ambient::Interior];
+
+    /// Scripted name (lower case).
+    pub fn name(self) -> &'static str {
+        match self {
+            Ambient::Street => "street",
+            Ambient::Interior => "interior",
+        }
+    }
+
+    /// Parses a scripted name case-insensitively; unknown names are `None`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|bed| bed.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Short musical accents played over the state beds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stinger {
+    Combat,
+    Chase,
+    Pass,
+    Fail,
+}
+
+impl Stinger {
+    /// Every stinger, in a stable order.
+    pub const ALL: [Stinger; 4] = [Stinger::Combat, Stinger::Chase, Stinger::Pass, Stinger::Fail];
+
+    /// Scripted name (lower case).
+    pub fn name(self) -> &'static str {
+        match self {
+            Stinger::Combat => "combat",
+            Stinger::Chase => "chase",
+            Stinger::Pass => "pass",
+            Stinger::Fail => "fail",
+        }
+    }
+}
+
+/// Synthesizes a short, enveloped stinger so the director needs no asset.
+fn synth_stinger(kind: Stinger, sample_rate: u32) -> ow_audio::Sound {
+    let rate = sample_rate.max(8_000) as f32;
+    // (frequency, start seconds, length seconds)
+    let (notes, total): (&[(f32, f32, f32)], f32) = match kind {
+        Stinger::Combat => (&[(220.0, 0.0, 0.18), (330.0, 0.12, 0.25)], 0.4),
+        Stinger::Chase => (&[(660.0, 0.0, 0.1), (880.0, 0.1, 0.1), (660.0, 0.2, 0.12)], 0.35),
+        Stinger::Pass => (&[(440.0, 0.0, 0.12), (554.37, 0.1, 0.12), (659.25, 0.2, 0.3)], 0.5),
+        Stinger::Fail => (&[(330.0, 0.0, 0.15), (247.5, 0.12, 0.15), (165.0, 0.24, 0.4)], 0.65),
+    };
+    let frames = ((rate * total).ceil() as usize).max(1);
+    let mut samples = vec![0.0f32; frames];
+    let attack_frames = (rate * 0.005).max(1.0);
+    for &(frequency, start, length) in notes {
+        let begin = (start * rate) as usize;
+        let note_frames = (length * rate) as usize;
+        for i in 0..note_frames {
+            let index = begin + i;
+            if index >= frames {
+                break;
+            }
+            let seconds = i as f32 / rate;
+            let attack = (i as f32 / attack_frames).min(1.0);
+            let decay = (-seconds * 6.0 / length).exp();
+            samples[index] +=
+                (std::f32::consts::TAU * frequency * seconds).sin() * 0.35 * attack * decay;
+        }
+    }
+    ow_audio::Sound::new(
+        format!("stinger-{}", kind.name()),
+        SoundFormat::PCM16,
+        sample_rate.max(8_000),
+        1,
+    )
+    .with_samples(samples)
+}
+
+/// A subtitle change emitted by the dialogue player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubtitleEvent {
+    /// A line started; `line` is the id returned by the start call.
+    Show {
+        line: u64,
+        speaker: Option<String>,
+        text: String,
+    },
+    /// The line ended or was preempted.
+    Hide { line: u64 },
+}
+
+/// One spoken line: an optional voice asset, the subtitle it shows and how
+/// long it runs.
+#[derive(Clone, Debug, Default)]
+pub struct DialogueLine {
+    /// Name shown before the text (for example `MICHAEL`).
+    pub speaker: Option<String>,
+    /// Subtitle text.
+    pub text: String,
+    /// Declared length in seconds. `None` (or garbage) derives it from the
+    /// voice, then from [`DEFAULT_DIALOGUE_SECONDS`].
+    pub seconds: Option<f32>,
+    /// Voice audio played on the `Voice` bus, if any.
+    pub voice: Option<ow_audio::Sound>,
+}
+
+impl DialogueLine {
+    /// A line with just its subtitle text.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Adds the speaker prefix.
+    pub fn with_speaker(mut self, speaker: impl Into<String>) -> Self {
+        self.speaker = Some(speaker.into());
+        self
+    }
+
+    /// Declares how long the line runs.
+    pub fn with_seconds(mut self, seconds: f32) -> Self {
+        self.seconds = Some(seconds);
+        self
+    }
+
+    /// Attaches voice audio.
+    pub fn with_voice(mut self, voice: ow_audio::Sound) -> Self {
+        self.voice = Some(voice);
+        self
+    }
+}
+
+/// Where a streaming track comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MusicSource {
+    /// A WAV file on disk, streamed through [`WavStream`].
+    File(PathBuf),
+    /// WAV bytes already in memory (embedded or generated music).
+    Bytes(Vec<u8>),
+}
+
+impl MusicSource {
+    fn open(&self) -> Result<StreamInput, MusicError> {
+        match self {
+            MusicSource::File(path) => Ok(StreamInput::File(std::fs::File::open(path)?)),
+            MusicSource::Bytes(bytes) => Ok(StreamInput::Memory(std::io::Cursor::new(bytes.clone()))),
+        }
+    }
+}
+
+/// Why a streaming track could not be opened.
+#[derive(Debug)]
+pub enum MusicError {
+    Io(std::io::Error),
+    Wav(wav::WavError),
+}
+
+impl fmt::Display for MusicError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MusicError::Io(error) => write!(f, "cannot open music file: {error}"),
+            MusicError::Wav(error) => write!(f, "cannot decode music stream: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for MusicError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            MusicError::Io(error) => Some(error),
+            MusicError::Wav(error) => Some(error),
+        }
+    }
+}
+
+impl From<std::io::Error> for MusicError {
+    fn from(value: std::io::Error) -> Self {
+        MusicError::Io(value)
+    }
+}
+
+impl From<wav::WavError> for MusicError {
+    fn from(value: wav::WavError) -> Self {
+        MusicError::Wav(value)
+    }
+}
+
+/// Seekable input backing a [`WavStream`]: a real file in the game, a cursor
+/// over bytes for embedded or generated music.
+enum StreamInput {
+    File(std::fs::File),
+    Memory(std::io::Cursor<Vec<u8>>),
+}
+
+impl Read for StreamInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            StreamInput::File(file) => file.read(buf),
+            StreamInput::Memory(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+impl Seek for StreamInput {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            StreamInput::File(file) => file.seek(pos),
+            StreamInput::Memory(cursor) => cursor.seek(pos),
+        }
+    }
+}
+
+/// W24-05's pull-based source over a WAV stream.
+type MusicStream = StreamingSource<WavStream<StreamInput>>;
+
+/// One looping music bed fed by [`StreamingSource`].
+///
+/// Blocks are pulled only when the mixer asks for output frames, resampled to
+/// the output rate so consecutive blocks join sample-exactly (the mixer then
+/// plays each block with a step of exactly one), and handed to the mixer as
+/// short-lived voices. At most one decoded block beyond the pending window is
+/// resident, so memory does not grow with the track.
+struct StreamingBed {
+    stream: MusicStream,
+    channels: usize,
+    source_rate: u32,
+    out_rate: u32,
+    /// Source samples not yet consumed, interleaved.
+    raw: VecDeque<f32>,
+    /// Fractional read position in `raw`, in source frames.
+    position: f64,
+    looping: bool,
+    ended: bool,
+    /// Block sounds waiting for their voice to finish, with mix-call age.
+    retired: VecDeque<(u32, u32)>,
+}
+
+impl StreamingBed {
+    fn open(source: MusicSource, out_rate: u32, looping: bool) -> Result<Self, MusicError> {
+        let wav_stream = WavStream::new(source.open()?)?;
+        let mut stream = StreamingSource::new(
+            wav_stream,
+            StreamingConfig {
+                frames_per_block: STREAM_BLOCK_FRAMES,
+                max_resident_blocks: STREAM_RESIDENT_BLOCKS,
+            },
+        );
+        let spec = stream.spec();
+        if looping {
+            if let Some(total) = spec.frame_count {
+                if total > 0 {
+                    // A full-track loop; the streaming source never lets a
+                    // block cross the loop end, so the wrap stays exact.
+                    let _ = stream.set_loop(Some(LoopRegion::new(0, total)));
+                }
+            }
+        }
+        Ok(Self {
+            stream,
+            channels: spec.channels.max(1) as usize,
+            source_rate: spec.sample_rate.max(1),
+            out_rate: out_rate.max(1),
+            raw: VecDeque::new(),
+            position: 0.0,
+            looping,
+            ended: false,
+            retired: VecDeque::new(),
+        })
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn available_frames(&self) -> usize {
+        self.raw.len() / self.channels
+    }
+
+    fn sample(&self, frame: usize, channel: usize) -> f32 {
+        self.raw
+            .get(frame * self.channels + channel)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Decodes one block into `raw`; a decode error ends the bed silently.
+    fn pull_block(&mut self) -> bool {
+        if self.ended {
+            return false;
+        }
+        match self.stream.next_block() {
+            Ok(Some(block)) => {
+                self.raw.extend(block.samples);
+                true
+            }
+            Ok(None) => {
+                if self.looping {
+                    if let Ok(0) = self.stream.seek(0) {
+                        if let Ok(Some(block)) = self.stream.next_block() {
+                            self.raw.extend(block.samples);
+                            return true;
+                        }
+                    }
+                }
+                self.ended = true;
+                false
+            }
+            Err(_) => {
+                self.ended = true;
+                false
+            }
+        }
+    }
+
+    /// Drops whole source frames already consumed by the resampler.
+    fn trim(&mut self) {
+        let consumed = (self.position.floor().max(0.0) as u64)
+            .min(self.available_frames() as u64) as usize;
+        if consumed == 0 {
+            return;
+        }
+        self.raw.drain(..consumed * self.channels);
+        self.position -= consumed as f64;
+    }
+
+    /// Produces exactly `frames` output-rate frames of interleaved samples.
+    ///
+    /// The source is resampled linearly with a fractional position carried
+    /// across calls, so a block boundary is just the next sample of the same
+    /// signal. Past end-of-stream the bed outputs silence.
+    fn pull(&mut self, frames: usize) -> Vec<f32> {
+        let channels = self.channels;
+        let step = self.source_rate as f64 / self.out_rate as f64;
+        let mut out = Vec::with_capacity(frames * channels);
+        for _ in 0..frames {
+            let index = self.position.floor().max(0.0) as u64;
+            let fraction = (self.position - index as f64) as f32;
+            while !self.ended && self.available_frames() as u64 <= index + 1 {
+                self.pull_block();
+            }
+            if self.available_frames() as u64 <= index {
+                out.extend(std::iter::repeat_n(0.0, channels));
+                continue;
+            }
+            for channel in 0..channels {
+                let first = self.sample(index as usize, channel);
+                let second = if self.available_frames() as u64 > index + 1 {
+                    self.sample(index as usize + 1, channel)
+                } else {
+                    first
+                };
+                out.push(first + (second - first) * fraction);
+            }
+            self.position += step;
+        }
+        self.trim();
+        out
+    }
+
+    /// Reclaims spent block voices.
+    fn reap(&mut self, system: &AudioSystem) {
+        self.retired.retain_mut(|(id, age)| {
+            *age += 1;
+            if *age > BLOCK_REAP_GRACE || !system.is_sound_active(*id) {
+                system.unregister_sound(*id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Registers one already-gained block as a voice on the `Music` bus.
+    fn play_block(&mut self, system: &AudioSystem, samples: Vec<f32>) {
+        self.reap(system);
+        if samples.is_empty() {
+            return;
+        }
+        let sound = ow_audio::Sound::new(
+            "music-block",
+            SoundFormat::Float32,
+            self.out_rate,
+            self.channels as u16,
+        )
+        .with_samples(samples);
+        let id = system.register_sound(sound);
+        system.set_sound_admission_priority(id, MUSIC_BLOCK_PRIORITY);
+        if system.play_sound_on(id, None, ChannelGroup::Music) {
+            self.retired.push_back((id, 0));
+        } else {
+            system.unregister_sound(id);
+        }
+    }
+
+    /// Unregisters every block sound still owned by the bed.
+    fn release(&mut self, system: &AudioSystem) {
+        for (id, _) in self.retired.drain(..) {
+            system.unregister_sound(id);
+        }
+        self.raw.clear();
+        self.ended = true;
+    }
+}
+
+/// A bed on its way out: its gain falls from `start_gain` to zero.
+struct FadingBed {
+    bed: StreamingBed,
+    elapsed: u64,
+    len: u64,
+    start_gain: f32,
+}
+
+/// One music/ambience layer: a current bed plus any beds still fading out.
+///
+/// Gains are computed per output frame with an equal-power curve
+/// (`sin`/`cos` of a quarter turn), so a transition neither clicks nor dips in
+/// loudness. A transition arriving mid-fade starts the old bed's fade-out from
+/// its *current* gain, keeping the envelope continuous; at most
+/// [`MAX_FADING_BEDS`] beds fade at once and the oldest is cut beyond that.
+struct CrossfadeLayer {
+    current: Option<StreamingBed>,
+    fading: Vec<FadingBed>,
+    /// Frames of the current bed's fade-in so far.
+    elapsed: u64,
+    fade_len: u64,
+    volume: f32,
+    /// Beds dropped outside a mix call, released on the next one.
+    to_release: Vec<StreamingBed>,
+}
+
+impl CrossfadeLayer {
+    fn new(volume: f32, fade_len: u64) -> Self {
+        Self {
+            current: None,
+            fading: Vec::new(),
+            elapsed: 0,
+            fade_len: fade_len.max(1),
+            volume: sanitize_volume(volume),
+            to_release: Vec::new(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.current.is_some() || !self.fading.is_empty()
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.volume = sanitize_volume(volume);
+    }
+
+    fn set_fade_frames(&mut self, frames: u64) {
+        self.fade_len = frames.max(1);
+    }
+
+    fn fade_in_gain(&self, offset: u64) -> f32 {
+        let t = ((self.elapsed + offset) as f32 / self.fade_len.max(1) as f32).clamp(0.0, 1.0);
+        (t * std::f32::consts::FRAC_PI_2).sin()
+    }
+
+    fn switch(&mut self, next: Option<StreamingBed>) {
+        let start_gain = self.fade_in_gain(0);
+        if let Some(bed) = self.current.take() {
+            self.fading.push(FadingBed {
+                bed,
+                elapsed: 0,
+                len: self.fade_len.max(1),
+                start_gain,
+            });
+            while self.fading.len() > MAX_FADING_BEDS {
+                let oldest = self.fading.remove(0);
+                self.to_release.push(oldest.bed);
+            }
+        }
+        self.current = next;
+        self.elapsed = 0;
+    }
+
+    fn fill(&mut self, system: &AudioSystem, frames: usize) {
+        // Beds queued outside a mix call are only released now: their last
+        // block voice was consumed by the mix that already happened.
+        for mut bed in self.to_release.drain(..) {
+            bed.release(system);
+        }
+        if frames == 0 {
+            return;
+        }
+
+        if let Some(bed) = self.current.as_mut() {
+            let mut samples = bed.pull(frames);
+            let channels = bed.channels();
+            let (fade_len, elapsed, volume) = (self.fade_len, self.elapsed, self.volume);
+            apply_gain(&mut samples, channels, |offset| {
+                let t = ((elapsed + offset) as f32 / fade_len.max(1) as f32).clamp(0.0, 1.0);
+                (t * std::f32::consts::FRAC_PI_2).sin() * volume
+            });
+            bed.play_block(system, samples);
+        }
+
+        let mut index = 0;
+        while index < self.fading.len() {
+            let volume = self.volume;
+            let finished = {
+                let fading = &mut self.fading[index];
+                let mut samples = fading.bed.pull(frames);
+                let channels = fading.bed.channels();
+                let (elapsed, len, start_gain) = (fading.elapsed, fading.len.max(1), fading.start_gain);
+                apply_gain(&mut samples, channels, |offset| {
+                    let t = ((elapsed + offset) as f32 / len as f32).clamp(0.0, 1.0);
+                    start_gain * (t * std::f32::consts::FRAC_PI_2).cos() * volume
+                });
+                fading.bed.play_block(system, samples);
+                fading.elapsed = fading.elapsed.saturating_add(frames as u64);
+                fading.elapsed >= fading.len
+            };
+            if finished {
+                let done = self.fading.remove(index);
+                self.to_release.push(done.bed);
+            } else {
+                index += 1;
+            }
+        }
+        self.elapsed = self.elapsed.saturating_add(frames as u64);
+    }
+
+    fn stop(&mut self, system: &AudioSystem) {
+        self.current = None;
+        for fading in self.fading.drain(..) {
+            let mut bed = fading.bed;
+            bed.release(system);
+        }
+        for mut bed in self.to_release.drain(..) {
+            bed.release(system);
+        }
+    }
+}
+
+/// Scales every frame of an interleaved buffer by `gain(offset_in_frames)`.
+fn apply_gain(samples: &mut [f32], channels: usize, gain: impl Fn(u64) -> f32) {
+    let channels = channels.max(1);
+    for (frame, chunk) in samples.chunks_mut(channels).enumerate() {
+        let gain = gain(frame as u64);
+        for sample in chunk {
+            *sample *= gain;
+        }
+    }
+}
+
+/// The line currently owning the dialogue slot.
+struct ActiveDialogue {
+    id: u64,
+    voice: Option<u32>,
+    remaining: u64,
+}
+
+/// Music/ambience director: state beds, ambient beds, stingers and dialogue.
+///
+/// It is fed by the same pull that renders the mix (see
+/// [`MusicDirector::fill`]), so every gain ramp is sample-aligned with the
+/// buffer it fades.
+pub struct MusicDirector {
+    out_rate: u32,
+    music: CrossfadeLayer,
+    ambient: CrossfadeLayer,
+    state: MusicState,
+    ambient_kind: Option<Ambient>,
+    music_sources: HashMap<MusicState, MusicSource>,
+    ambient_sources: HashMap<Ambient, MusicSource>,
+    stingers: HashMap<Stinger, u32>,
+    dialogue: Option<ActiveDialogue>,
+    next_line: u64,
+    subtitles: VecDeque<SubtitleEvent>,
+}
+
+impl MusicDirector {
+    /// Builds a director for a mixer running at `out_rate` and registers the
+    /// synthesized stingers on `system`.
+    pub fn new(out_rate: u32, system: &AudioSystem) -> Self {
+        let out_rate = out_rate.max(8_000);
+        let fade_len = (DEFAULT_CROSSFADE_SECONDS * out_rate as f32).round().max(1.0) as u64;
+        let mut stingers = HashMap::new();
+        for stinger in Stinger::ALL {
+            let id = system.register_sound(synth_stinger(stinger, out_rate));
+            stingers.insert(stinger, id);
+        }
+        Self {
+            out_rate,
+            music: CrossfadeLayer::new(1.0, fade_len),
+            ambient: CrossfadeLayer::new(1.0, fade_len),
+            state: MusicState::Explore,
+            ambient_kind: None,
+            music_sources: HashMap::new(),
+            ambient_sources: HashMap::new(),
+            stingers,
+            dialogue: None,
+            next_line: 0,
+            subtitles: VecDeque::new(),
+        }
+    }
+
+    /// Output sample rate the beds are resampled to.
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    /// Current music state (the last one requested, even while fading in).
+    pub fn state(&self) -> MusicState {
+        self.state
+    }
+
+    /// Current ambient bed, if one was selected.
+    pub fn ambient(&self) -> Option<Ambient> {
+        self.ambient_kind
+    }
+
+    /// Loads the track played while `state` is active. The track is validated
+    /// now, so a corrupt file is rejected at load instead of on the switch.
+    pub fn load_music(&mut self, state: MusicState, source: MusicSource) -> Result<(), MusicError> {
+        StreamingBed::open(source.clone(), self.out_rate, true)?;
+        self.music_sources.insert(state, source);
+        Ok(())
+    }
+
+    /// Loads the bed played while `ambient` is selected.
+    pub fn load_ambient(&mut self, ambient: Ambient, source: MusicSource) -> Result<(), MusicError> {
+        StreamingBed::open(source.clone(), self.out_rate, true)?;
+        self.ambient_sources.insert(ambient, source);
+        Ok(())
+    }
+
+    /// Switches the music state, cross-fading from whatever plays now.
+    pub fn set_state(&mut self, state: MusicState) {
+        if state == self.state && self.music.is_running() {
+            return;
+        }
+        self.state = state;
+        let next = self
+            .music_sources
+            .get(&state)
+            .cloned()
+            .and_then(|source| StreamingBed::open(source, self.out_rate, true).ok());
+        self.music.switch(next);
+    }
+
+    /// Switches by scripted name; an unknown name keeps the current state and
+    /// returns `false`.
+    pub fn set_state_named(&mut self, name: &str) -> bool {
+        match MusicState::from_name(name) {
+            Some(state) => {
+                self.set_state(state);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Switches the ambient bed, cross-fading from whatever plays now.
+    pub fn set_ambient(&mut self, ambient: Ambient) {
+        if self.ambient_kind == Some(ambient) && self.ambient.is_running() {
+            return;
+        }
+        self.ambient_kind = Some(ambient);
+        let next = self
+            .ambient_sources
+            .get(&ambient)
+            .cloned()
+            .and_then(|source| StreamingBed::open(source, self.out_rate, true).ok());
+        self.ambient.switch(next);
+    }
+
+    /// Switches ambient by scripted name; an unknown name keeps the current
+    /// bed and returns `false`.
+    pub fn set_ambient_named(&mut self, name: &str) -> bool {
+        match Ambient::from_name(name) {
+            Some(ambient) => {
+                self.set_ambient(ambient);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets the music bus gain; non-finite values are silent.
+    pub fn set_music_volume(&mut self, volume: f32) {
+        self.music.set_volume(volume);
+    }
+
+    /// Sets the ambient bus gain; non-finite values are silent.
+    pub fn set_ambient_volume(&mut self, volume: f32) {
+        self.ambient.set_volume(volume);
+    }
+
+    /// Sets the cross-fade length; garbage falls back to
+    /// [`DEFAULT_CROSSFADE_SECONDS`].
+    pub fn set_crossfade_seconds(&mut self, seconds: f32) {
+        let frames = (sanitize_fade(seconds) as f64 * self.out_rate as f64)
+            .round()
+            .max(1.0) as u64;
+        self.music.set_fade_frames(frames);
+        self.ambient.set_fade_frames(frames);
+    }
+
+    /// Plays a stinger; a stinger with no frames is refused.
+    pub fn play_stinger(&mut self, system: &AudioSystem, stinger: Stinger) -> bool {
+        let Some(&id) = self.stingers.get(&stinger) else {
+            return false;
+        };
+        Self::play_one_shot(system, id, MUSIC_BLOCK_PRIORITY)
+    }
+
+    /// The zero-length guard shared by stingers and other one-shots.
+    fn play_one_shot(system: &AudioSystem, id: u32, priority: f32) -> bool {
+        // The mixer would admit a zero-frame sound and only stop it on the
+        // first mix; refusing here keeps the voice table honest.
+        if system
+            .get_sound(id)
+            .is_none_or(|sound| sound.frame_count() == 0 || sound.sample_rate == 0)
+        {
+            return false;
+        }
+        system.set_sound_admission_priority(id, priority);
+        system.play_sound_on(id, None, ChannelGroup::Music)
+    }
+
+    /// Starts a dialogue line, preempting the current one, and returns its id.
+    pub fn start_dialogue(&mut self, system: &AudioSystem, line: DialogueLine) -> u64 {
+        self.stop_dialogue(system);
+        let id = self.next_line;
+        self.next_line = self.next_line.wrapping_add(1);
+
+        let DialogueLine {
+            speaker,
+            text,
+            seconds,
+            voice,
+        } = line;
+        let voice = voice.filter(|sound| sound.frame_count() > 0 && sound.sample_rate > 0);
+        let voice_seconds = voice
+            .as_ref()
+            .map(|sound| sound.duration)
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        let seconds = seconds
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .or(voice_seconds)
+            .unwrap_or(DEFAULT_DIALOGUE_SECONDS);
+        let remaining = ((seconds as f64 * self.out_rate as f64).round() as u64).max(1);
+
+        let voice = voice.and_then(|sound| {
+            let voice_id = system.register_sound(sound);
+            system.set_sound_admission_priority(voice_id, DIALOGUE_PRIORITY);
+            if system.play_sound_on(voice_id, None, ChannelGroup::Voice) {
+                Some(voice_id)
+            } else {
+                system.unregister_sound(voice_id);
+                None
+            }
+        });
+
+        self.subtitles.push_back(SubtitleEvent::Show {
+            line: id,
+            speaker,
+            text,
+        });
+        self.dialogue = Some(ActiveDialogue {
+            id,
+            voice,
+            remaining,
+        });
+        id
+    }
+
+    /// Ends the current line (hiding its subtitle); returns whether one ran.
+    pub fn stop_dialogue(&mut self, system: &AudioSystem) -> bool {
+        let Some(line) = self.dialogue.take() else {
+            return false;
+        };
+        if let Some(voice) = line.voice {
+            system.unregister_sound(voice);
+        }
+        self.subtitles.push_back(SubtitleEvent::Hide { line: line.id });
+        true
+    }
+
+    /// Drains the subtitle events emitted since the last call.
+    pub fn take_subtitle_events(&mut self) -> Vec<SubtitleEvent> {
+        self.subtitles.drain(..).collect()
+    }
+
+    /// Advances every layer by one mixed buffer of `frames` frames.
+    pub fn fill(&mut self, system: &AudioSystem, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        self.music.fill(system, frames);
+        self.ambient.fill(system, frames);
+        self.advance_dialogue(system, frames as u64);
+    }
+
+    fn advance_dialogue(&mut self, system: &AudioSystem, frames: u64) {
+        let finished = match self.dialogue.as_mut() {
+            Some(line) => {
+                line.remaining = line.remaining.saturating_sub(frames);
+                line.remaining == 0
+            }
+            None => false,
+        };
+        if finished {
+            self.stop_dialogue(system);
+        }
+    }
+
+    /// Silences every layer and ends the running line.
+    pub fn stop(&mut self, system: &AudioSystem) {
+        self.music.stop(system);
+        self.ambient.stop(system);
+        self.stop_dialogue(system);
+    }
+}
+
 pub struct Audio {
     root: PathBuf,
     enabled: bool,
@@ -528,6 +1466,8 @@ pub struct Audio {
     /// Synthesized music loop and whether it is currently playing.
     radio_id: u32,
     radio_active: bool,
+    /// Music/ambience director shared with the output thread.
+    director: Arc<Mutex<MusicDirector>>,
     /// Sound events requested this run (used by the smoke test log).
     pub played: Vec<&'static str>,
     /// Files that were found at startup.
@@ -571,8 +1511,13 @@ impl Audio {
         system.initialize();
         let bank_zone = Some(system.add_reverb_zone(bank_interior_zone()));
 
+        let director = Arc::new(Mutex::new(MusicDirector::new(
+            system.config().sample_rate,
+            &system,
+        )));
+
         let stream = if enabled && !ids.is_empty() {
-            spawn_output(system.clone())
+            spawn_output(system.clone(), director.clone())
         } else {
             None
         };
@@ -591,6 +1536,7 @@ impl Audio {
             interior_blend: 0.0,
             radio_id,
             radio_active: false,
+            director,
             played: Vec::new(),
             loaded,
         }
@@ -953,6 +1899,13 @@ impl Audio {
         }
         self.occlusion.clear();
         self.radio_active = false;
+        {
+            let mut director = self
+                .director
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            director.stop(&self.system);
+        }
         self.system.stop_all();
     }
 
@@ -1068,6 +2021,117 @@ impl Audio {
         self.radio_active && self.system.is_sound_playing(self.radio_id)
     }
 
+    // -- Music director ----------------------------------------------------
+
+    /// Locks the director; a poisoned lock still yields the inner value, since
+    /// the director holds no invariant a panic could break.
+    fn lock_director(&self) -> std::sync::MutexGuard<'_, MusicDirector> {
+        self.director
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Current dynamic music state.
+    pub fn music_state(&self) -> MusicState {
+        self.lock_director().state()
+    }
+
+    /// Switches the dynamic music state with a cross-fade.
+    pub fn set_music_state(&mut self, state: MusicState) {
+        self.lock_director().set_state(state);
+    }
+
+    /// Switches the music state by scripted name; unknown names are ignored
+    /// and keep the current state.
+    pub fn set_music_state_named(&mut self, name: &str) -> bool {
+        self.lock_director().set_state_named(name)
+    }
+
+    /// Loads the track played while one music state is active.
+    pub fn load_music(&mut self, state: MusicState, source: MusicSource) -> Result<(), MusicError> {
+        self.lock_director().load_music(state, source)
+    }
+
+    /// Current ambient bed, if one was selected.
+    pub fn ambient(&self) -> Option<Ambient> {
+        self.lock_director().ambient()
+    }
+
+    /// Switches the ambient bed with a cross-fade.
+    pub fn set_ambient(&mut self, ambient: Ambient) {
+        self.lock_director().set_ambient(ambient);
+    }
+
+    /// Switches the ambient bed by scripted name; unknown names are ignored.
+    pub fn set_ambient_named(&mut self, name: &str) -> bool {
+        self.lock_director().set_ambient_named(name)
+    }
+
+    /// Loads the bed played while one ambient scene is selected.
+    pub fn load_ambient(
+        &mut self,
+        ambient: Ambient,
+        source: MusicSource,
+    ) -> Result<(), MusicError> {
+        self.lock_director().load_ambient(ambient, source)
+    }
+
+    /// Music bus gain; non-finite values are silent.
+    pub fn set_music_volume(&mut self, volume: f32) {
+        self.lock_director().set_music_volume(volume);
+    }
+
+    /// Ambient bus gain; non-finite values are silent.
+    pub fn set_ambient_volume(&mut self, volume: f32) {
+        self.lock_director().set_ambient_volume(volume);
+    }
+
+    /// Cross-fade length in seconds; garbage falls back to the default.
+    pub fn set_crossfade_seconds(&mut self, seconds: f32) {
+        self.lock_director().set_crossfade_seconds(seconds);
+    }
+
+    /// Plays a short musical accent.
+    pub fn play_stinger(&mut self, stinger: Stinger) -> bool {
+        let mut director = self.lock_director();
+        director.play_stinger(&self.system, stinger)
+    }
+
+    /// Starts a dialogue line, preempting the previous one, and returns its id.
+    pub fn start_dialogue(&mut self, line: DialogueLine) -> u64 {
+        let mut director = self.lock_director();
+        director.start_dialogue(&self.system, line)
+    }
+
+    /// Ends the current line; returns whether one ran.
+    pub fn stop_dialogue(&mut self) -> bool {
+        let mut director = self.lock_director();
+        director.stop_dialogue(&self.system)
+    }
+
+    /// Drains the subtitle events emitted since the last call.
+    pub fn take_subtitle_events(&mut self) -> Vec<SubtitleEvent> {
+        self.lock_director().take_subtitle_events()
+    }
+
+    /// Advances the director and renders one interleaved mix.
+    ///
+    /// When a live output stream exists it drives the director itself, so
+    /// this only mixes; without one (headless or tests) this is the pull that
+    /// keeps the streaming beds, fades and dialogue running.
+    pub fn mix(&mut self, out: &mut [f32]) -> usize {
+        let channels = self.system.config().channels.max(1) as usize;
+        let frames = out.len() / channels;
+        if self.enabled && frames > 0 && self.stream.is_none() {
+            let mut director = self
+                .director
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            director.fill(&self.system, frames);
+        }
+        self.system.mix_interleaved(out)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -1106,14 +2170,17 @@ impl Drop for AudioStream {
     }
 }
 
-fn spawn_output(system: Arc<AudioSystem>) -> Option<AudioStream> {
+fn spawn_output(
+    system: Arc<AudioSystem>,
+    director: Arc<Mutex<MusicDirector>>,
+) -> Option<AudioStream> {
     #[cfg(windows)]
     {
-        waveout::spawn(system)
+        waveout::spawn(system, director)
     }
     #[cfg(not(windows))]
     {
-        let _ = system;
+        let _ = (system, director);
         None
     }
 }
@@ -1123,10 +2190,12 @@ mod waveout {
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use ow_audio::AudioSystem;
+
+    use super::MusicDirector;
 
     const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
     const WAVE_FORMAT_PCM: u16 = 1;
@@ -1208,7 +2277,10 @@ mod waveout {
         }
     }
 
-    pub fn spawn(system: Arc<AudioSystem>) -> Option<super::AudioStream> {
+    pub fn spawn(
+        system: Arc<AudioSystem>,
+        director: Arc<Mutex<MusicDirector>>,
+    ) -> Option<super::AudioStream> {
         unsafe {
             if waveOutGetNumDevs() == 0 {
                 return None;
@@ -1218,7 +2290,7 @@ mod waveout {
         let stop_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("ferge-audio".into())
-            .spawn(move || run(system, stop_thread))
+            .spawn(move || run(system, director, stop_thread))
             .ok()?;
         Some(super::AudioStream {
             stop,
@@ -1226,7 +2298,11 @@ mod waveout {
         })
     }
 
-    fn run(system: Arc<AudioSystem>, stop: Arc<AtomicBool>) {
+    fn run(
+        system: Arc<AudioSystem>,
+        director: Arc<Mutex<MusicDirector>>,
+        stop: Arc<AtomicBool>,
+    ) {
         let config = system.config();
         let channels = config.channels.max(1);
         let sample_rate = config.sample_rate.max(8000);
@@ -1259,6 +2335,12 @@ mod waveout {
             for block in blocks.iter_mut() {
                 let flags = block.header.dw_flags;
                 if flags & WHDR_PREPARED != 0 && flags & WHDR_INQUEUE == 0 {
+                    {
+                        let mut director = director
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        director.fill(&system, FRAMES);
+                    }
                     system.mix_interleaved(&mut mixed);
                     block.fill(&mixed);
                     block.header.dw_flags &= !WHDR_DONE;
@@ -1831,5 +2913,486 @@ mod tests {
         }
         assert!(!audio.system.is_sound_playing(audio.radio_id));
         assert_eq!(audio.system.voice_count(), 0);
+    }
+
+    // -- Music director pins ----------------------------------------------
+
+    /// Builds a PCM16 WAV container around `samples`.
+    fn pcm16_wav(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let block_align = channels * 2;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * block_align as u32).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    /// A mono 16-bit sine WAV of `seconds` at `rate`.
+    fn sine_wav(frequency: f32, seconds: f32, rate: u32, amplitude: f32) -> Vec<u8> {
+        let frames = (rate as f32 * seconds) as usize;
+        let samples: Vec<i16> = (0..frames)
+            .map(|i| {
+                let value =
+                    (std::f32::consts::TAU * frequency * i as f32 / rate as f32).sin() * amplitude;
+                (value * i16::MAX as f32) as i16
+            })
+            .collect();
+        pcm16_wav(&samples, rate, 1)
+    }
+
+    fn mix_into(audio: &mut Audio, frames: usize, out: &mut Vec<f32>) {
+        let mut buffer = vec![0.0; frames * 2];
+        audio.mix(&mut buffer);
+        out.extend_from_slice(&buffer);
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    fn max_step(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    fn min_window_rms(samples: &[f32], window: usize) -> f32 {
+        samples
+            .chunks(window.max(1))
+            .map(rms)
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    #[test]
+    fn music_state_transitions_crossfade_without_clicks() {
+        let mut audio = silent_audio(true);
+        audio.set_crossfade_seconds(0.1);
+        audio
+            .load_music(
+                MusicState::Explore,
+                MusicSource::Bytes(sine_wav(440.0, 1.0, 48_000, 0.3)),
+            )
+            .unwrap();
+        audio
+            .load_music(
+                MusicState::Combat,
+                MusicSource::Bytes(sine_wav(880.0, 1.0, 48_000, 0.3)),
+            )
+            .unwrap();
+        audio.set_music_state(MusicState::Explore);
+
+        let mut settle = Vec::new();
+        for _ in 0..20 {
+            mix_into(&mut audio, 480, &mut settle);
+        }
+        let steady = rms(&settle[settle.len() / 2..]);
+        assert!(steady > 0.15, "the explore bed must be audible, rms {steady}");
+
+        // Repeating the current state is a no-op, not a restart.
+        audio.set_music_state(MusicState::Explore);
+        assert!(
+            audio.director.lock().unwrap().music.fading.is_empty(),
+            "a repeated state must not start a fade"
+        );
+
+        audio.set_music_state(MusicState::Combat);
+        let mut transition = Vec::new();
+        for _ in 0..12 {
+            mix_into(&mut audio, 480, &mut transition);
+        }
+
+        // A hard switch would jump by the full sample amplitude; a sample-wise
+        // crossfade stays on the same smooth curve as either bed.
+        let click = max_step(&transition);
+        assert!(click < 0.08, "crossfade must not click, max step {click}");
+
+        // Equal-power gains keep the summed loudness flat; a linear fade would
+        // dip to ~0.707 of the steady level in the middle.
+        let floor = min_window_rms(&transition, 480 * 2);
+        assert!(
+            floor > steady * 0.85,
+            "equal-power crossfade must not dip: floor {floor}, steady {steady}"
+        );
+
+        assert!(
+            audio.director.lock().unwrap().music.fading.is_empty(),
+            "the old bed is dropped once the fade completes"
+        );
+    }
+
+    #[test]
+    fn a_second_transition_mid_fade_keeps_the_envelope_continuous() {
+        let mut audio = silent_audio(true);
+        audio.set_crossfade_seconds(0.2);
+        for (state, frequency) in [
+            (MusicState::Explore, 440.0),
+            (MusicState::Combat, 550.0),
+            (MusicState::Chase, 660.0),
+        ] {
+            audio
+                .load_music(state, MusicSource::Bytes(sine_wav(frequency, 1.0, 48_000, 0.3)))
+                .unwrap();
+        }
+        audio.set_music_state(MusicState::Explore);
+        for _ in 0..20 {
+            let mut buffer = vec![0.0; 480 * 2];
+            audio.mix(&mut buffer);
+        }
+
+        audio.set_music_state(MusicState::Combat);
+        let mut buffer = vec![0.0; 480 * 2];
+        audio.mix(&mut buffer);
+
+        audio.set_music_state(MusicState::Chase);
+        let mut transition = Vec::new();
+        for _ in 0..40 {
+            mix_into(&mut audio, 480, &mut transition);
+        }
+
+        let click = max_step(&transition);
+        assert!(
+            click < 0.12,
+            "a mid-fade switch must stay continuous, max step {click}"
+        );
+        assert!(audio.director.lock().unwrap().music.fading.len() <= MAX_FADING_BEDS);
+    }
+
+    #[test]
+    fn a_long_wav_streams_with_bounded_residency() {
+        let mut audio = silent_audio(true);
+        audio
+            .load_music(
+                MusicState::Explore,
+                MusicSource::Bytes(sine_wav(440.0, 3.0, 48_000, 0.3)),
+            )
+            .unwrap();
+        audio.set_music_state(MusicState::Explore);
+        let mut out = Vec::new();
+        for _ in 0..200 {
+            mix_into(&mut audio, 480, &mut out);
+        }
+
+        assert!(rms(&out) > 0.1, "the stream must keep sounding");
+        let click = max_step(&out);
+        assert!(click < 0.03, "block boundaries must join exactly, max step {click}");
+
+        let director = audio.director.lock().unwrap();
+        let bed = director
+            .music
+            .current
+            .as_ref()
+            .expect("the bed is still active");
+        assert!(bed.stream.resident_blocks() <= STREAM_RESIDENT_BLOCKS);
+        assert!(bed.stream.resident_samples() <= bed.stream.resident_capacity());
+        assert!(
+            bed.raw.len() / bed.channels <= STREAM_BLOCK_FRAMES * 2,
+            "pending source samples stay bounded, {} frames",
+            bed.raw.len() / bed.channels
+        );
+    }
+
+    #[test]
+    fn a_44k_bed_resamples_to_the_output_rate_without_steps() {
+        let mut audio = silent_audio(true);
+        audio
+            .load_music(
+                MusicState::Explore,
+                MusicSource::Bytes(sine_wav(440.0, 2.0, 44_100, 0.3)),
+            )
+            .unwrap();
+        audio.set_music_state(MusicState::Explore);
+        let mut out = Vec::new();
+        for _ in 0..150 {
+            mix_into(&mut audio, 480, &mut out);
+        }
+        assert!(rms(&out) > 0.1);
+        let click = max_step(&out);
+        assert!(
+            click < 0.03,
+            "resampled block boundaries must be continuous, max step {click}"
+        );
+    }
+
+    #[test]
+    fn a_dialogue_line_emits_a_subtitle_and_stops_at_its_end() {
+        let mut audio = silent_audio(true);
+        let voice = ow_audio::Sound::new("voice", SoundFormat::PCM16, 48_000, 1)
+            .with_samples(vec![0.2; 48_000]);
+        let line = DialogueLine::new("Get in the car.")
+            .with_speaker("MICHAEL")
+            .with_seconds(0.25)
+            .with_voice(voice);
+        let id = audio.start_dialogue(line);
+        assert_eq!(
+            audio.take_subtitle_events(),
+            vec![SubtitleEvent::Show {
+                line: id,
+                speaker: Some("MICHAEL".into()),
+                text: "Get in the car.".into(),
+            }]
+        );
+        assert_eq!(audio.system.voice_count(), 1);
+
+        // 0.25 s at 48 kHz is 12 000 frames: still running after 11 520.
+        for _ in 0..24 {
+            let mut buffer = vec![0.0; 480 * 2];
+            audio.mix(&mut buffer);
+        }
+        assert!(audio.take_subtitle_events().is_empty(), "the line still runs");
+        assert_eq!(audio.system.voice_count(), 1);
+
+        let mut buffer = vec![0.0; 480 * 2];
+        audio.mix(&mut buffer);
+        assert_eq!(
+            audio.take_subtitle_events(),
+            vec![SubtitleEvent::Hide { line: id }]
+        );
+        assert_eq!(audio.system.voice_count(), 0, "the voice stops with the line");
+    }
+
+    #[test]
+    fn overlapping_dialogue_is_preempted_by_the_newest_line() {
+        let mut audio = silent_audio(true);
+        let first = audio.start_dialogue(DialogueLine::new("first").with_seconds(1.0));
+        let second = audio.start_dialogue(DialogueLine::new("second").with_seconds(1.0));
+        assert_eq!(
+            audio.take_subtitle_events(),
+            vec![
+                SubtitleEvent::Show {
+                    line: first,
+                    speaker: None,
+                    text: "first".into(),
+                },
+                SubtitleEvent::Hide { line: first },
+                SubtitleEvent::Show {
+                    line: second,
+                    speaker: None,
+                    text: "second".into(),
+                },
+            ],
+            "the newest line preempts, and the old subtitle is hidden first"
+        );
+    }
+
+    #[test]
+    fn a_zero_length_dialogue_voice_is_refused_but_the_subtitle_runs() {
+        let mut audio = silent_audio(true);
+        let empty = ow_audio::Sound::new("empty-voice", SoundFormat::PCM16, 48_000, 1);
+        let id = audio.start_dialogue(
+            DialogueLine::new("silent")
+                .with_voice(empty)
+                .with_seconds(0.1),
+        );
+        assert_eq!(audio.system.voice_count(), 0, "a zero-frame voice is never admitted");
+        for _ in 0..11 {
+            let mut buffer = vec![0.0; 480 * 2];
+            audio.mix(&mut buffer);
+        }
+        assert_eq!(
+            audio.take_subtitle_events(),
+            vec![
+                SubtitleEvent::Show {
+                    line: id,
+                    speaker: None,
+                    text: "silent".into(),
+                },
+                SubtitleEvent::Hide { line: id },
+            ]
+        );
+    }
+
+    #[test]
+    fn stingers_play_once_and_zero_length_ones_are_refused() {
+        let mut audio = silent_audio(true);
+        assert!(audio.play_stinger(Stinger::Combat));
+        let mut buffer = vec![0.0; 480 * 2];
+        audio.mix(&mut buffer);
+        assert!(
+            buffer.iter().any(|sample| sample.abs() > 1.0e-4),
+            "the stinger is audible"
+        );
+        for _ in 0..80 {
+            let mut buffer = vec![0.0; 480 * 2];
+            audio.mix(&mut buffer);
+        }
+        assert_eq!(audio.system.voice_count(), 0, "the one-shot ends");
+
+        let empty = audio.system.register_sound(ow_audio::Sound::new(
+            "empty",
+            SoundFormat::PCM16,
+            48_000,
+            1,
+        ));
+        assert!(
+            !MusicDirector::play_one_shot(&audio.system, empty, MUSIC_BLOCK_PRIORITY),
+            "a zero-frame stinger must be refused, not admitted"
+        );
+        audio.system.unregister_sound(empty);
+    }
+
+    #[test]
+    fn non_finite_director_volumes_are_silent() {
+        let mut audio = silent_audio(true);
+        audio
+            .load_music(
+                MusicState::Explore,
+                MusicSource::Bytes(sine_wav(440.0, 1.0, 48_000, 0.3)),
+            )
+            .unwrap();
+        audio.set_music_state(MusicState::Explore);
+        // Short fade so the bed is at full gain before the volume is varied.
+        audio.set_crossfade_seconds(0.05);
+        for _ in 0..10 {
+            let mut buffer = vec![0.0; 480 * 2];
+            audio.mix(&mut buffer);
+        }
+
+        for hostile in [f32::NAN, f32::INFINITY, -1.0] {
+            audio.set_music_volume(hostile);
+            let mut out = Vec::new();
+            for _ in 0..10 {
+                mix_into(&mut audio, 480, &mut out);
+            }
+            assert!(
+                out.iter().all(|sample| *sample == 0.0),
+                "volume {hostile} must be silent, not a panic"
+            );
+        }
+
+        audio.set_music_volume(0.5);
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            mix_into(&mut audio, 480, &mut out);
+        }
+        assert!(rms(&out) > 0.05, "a finite volume restores the bed");
+    }
+
+    #[test]
+    fn unknown_director_names_keep_the_current_state() {
+        assert_eq!(MusicState::from_name("nope"), None);
+        assert_eq!(Ambient::from_name("nope"), None);
+
+        let mut audio = silent_audio(true);
+        audio.set_music_state(MusicState::Chase);
+        assert!(!audio.set_music_state_named("nope"));
+        assert_eq!(audio.music_state(), MusicState::Chase);
+        assert!(audio.set_music_state_named("COMBAT"));
+        assert_eq!(audio.music_state(), MusicState::Combat);
+
+        audio.set_ambient(Ambient::Interior);
+        assert!(!audio.set_ambient_named("void"));
+        assert_eq!(audio.ambient(), Some(Ambient::Interior));
+        assert!(audio.set_ambient_named("street"));
+        assert_eq!(audio.ambient(), Some(Ambient::Street));
+    }
+
+    #[test]
+    fn the_radio_bed_still_plays_under_the_director() {
+        let mut audio = silent_audio(true);
+        audio
+            .load_music(
+                MusicState::Explore,
+                MusicSource::Bytes(sine_wav(440.0, 1.0, 48_000, 0.3)),
+            )
+            .unwrap();
+        audio.set_music_state(MusicState::Explore);
+        assert!(audio.start_radio());
+        for _ in 0..20 {
+            let mut buffer = vec![0.0; 480 * 2];
+            audio.mix(&mut buffer);
+            assert!(audio.radio_playing(), "the radio bed must keep playing");
+        }
+    }
+
+    #[test]
+    fn a_corrupt_track_is_rejected_at_load() {
+        let mut audio = silent_audio(true);
+        let error = audio
+            .load_music(MusicState::Combat, MusicSource::Bytes(vec![0; 32]))
+            .unwrap_err();
+        assert!(matches!(error, MusicError::Wav(_)), "got {error}");
+
+        // A state without a track still switches, silently.
+        audio.set_music_state(MusicState::Combat);
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            mix_into(&mut audio, 480, &mut out);
+        }
+        assert!(out.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn ambient_beds_follow_the_scene_without_clicks() {
+        let mut audio = silent_audio(true);
+        audio.set_crossfade_seconds(0.1);
+        audio
+            .load_ambient(
+                Ambient::Street,
+                MusicSource::Bytes(sine_wav(220.0, 1.0, 48_000, 0.25)),
+            )
+            .unwrap();
+        audio
+            .load_ambient(
+                Ambient::Interior,
+                MusicSource::Bytes(sine_wav(330.0, 1.0, 48_000, 0.25)),
+            )
+            .unwrap();
+        audio.set_ambient(Ambient::Street);
+        for _ in 0..20 {
+            let mut buffer = vec![0.0; 480 * 2];
+            audio.mix(&mut buffer);
+        }
+
+        audio.set_ambient(Ambient::Interior);
+        let mut transition = Vec::new();
+        for _ in 0..12 {
+            mix_into(&mut audio, 480, &mut transition);
+        }
+        assert!(rms(&transition) > 0.05, "the interior bed is audible");
+        let click = max_step(&transition);
+        assert!(click < 0.06, "ambient crossfade must not click, max step {click}");
+        assert_eq!(audio.ambient(), Some(Ambient::Interior));
+    }
+
+    #[test]
+    fn an_empty_mix_does_not_advance_the_director() {
+        let mut audio = silent_audio(true);
+        audio.start_dialogue(DialogueLine::new("hold").with_seconds(1.0));
+        let before = audio
+            .director
+            .lock()
+            .unwrap()
+            .dialogue
+            .as_ref()
+            .unwrap()
+            .remaining;
+
+        let mut empty: [f32; 0] = [];
+        assert_eq!(audio.mix(&mut empty), 0);
+
+        let after = audio
+            .director
+            .lock()
+            .unwrap()
+            .dialogue
+            .as_ref()
+            .unwrap()
+            .remaining;
+        assert_eq!(before, after, "a zero-frame mix consumes no dialogue time");
     }
 }
