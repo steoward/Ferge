@@ -1296,6 +1296,10 @@ impl NavBaker {
 
     /// Number of cells whose obstacle coverage changed during the last
     /// obstacle edit or [`Self::rebake`].
+    ///
+    /// A move reports only cells that crossed between covered and uncovered:
+    /// the shared part of the old and new footprints is not counted, and a
+    /// cell that stays covered by another obstacle is not counted either.
     pub fn last_updated_cells(&self) -> usize {
         self.last_updated_cells
     }
@@ -1347,12 +1351,7 @@ impl NavBaker {
         let old = record.rect;
         let enabled = record.enabled;
         record.rect = rect;
-        let mut touched = 0;
-        if enabled {
-            touched += self.apply_rect(old, -1);
-            touched += self.apply_rect(rect, 1);
-        }
-        self.last_updated_cells = touched;
+        self.last_updated_cells = if enabled { self.move_rect(old, rect) } else { 0 };
         true
     }
 
@@ -1490,6 +1489,97 @@ impl NavBaker {
             }
         }
         touched
+    }
+
+    /// Re-evaluates a moved obstacle and returns the number of cells whose
+    /// coverage actually changed.
+    ///
+    /// Only the symmetric difference of the two footprints is touched: a cell
+    /// covered by both rectangles keeps its hit count and its grid state, so
+    /// an overlapping move cannot count it twice (or at all).
+    fn move_rect(&mut self, old: AABB, new: AABB) -> usize {
+        self.apply_rect_except(old, &new, -1) + self.apply_rect_except(new, &old, 1)
+    }
+
+    /// Adds (`delta = 1`) or removes (`delta = -1`) `rect`'s coverage on the
+    /// cells `other` does not cover too, and returns how many cells crossed
+    /// between covered and uncovered.
+    ///
+    /// The hit count is updated on every visited cell, but a cell that stays
+    /// covered (by `other` or by anything else) is not reported: its
+    /// walkability did not change.
+    fn apply_rect_except(&mut self, rect: AABB, other: &AABB, delta: i32) -> usize {
+        let radius = self.config.agent_radius;
+        let Some((x0, x1)) = cell_span(
+            rect.min.x - radius,
+            rect.max.x + radius,
+            self.grid.origin.x,
+            self.grid.cell_size,
+            self.grid.width,
+        ) else {
+            return 0;
+        };
+        let Some((z0, z1)) = cell_span(
+            rect.min.z - radius,
+            rect.max.z + radius,
+            self.grid.origin.z,
+            self.grid.cell_size,
+            self.grid.height,
+        ) else {
+            return 0;
+        };
+        let other_span = cell_span(
+            other.min.x - radius,
+            other.max.x + radius,
+            self.grid.origin.x,
+            self.grid.cell_size,
+            self.grid.width,
+        )
+        .zip(cell_span(
+            other.min.z - radius,
+            other.max.z + radius,
+            self.grid.origin.z,
+            self.grid.cell_size,
+            self.grid.height,
+        ));
+        let (max_step, agent_height) = (self.config.max_step, self.config.agent_height);
+        let width = self.grid.width;
+        let mut updated = 0;
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let i = z * width + x;
+                if !blocks_vertically(&rect, self.ground[i], max_step, agent_height) {
+                    continue;
+                }
+                if let Some(((ox0, ox1), (oz0, oz1))) = other_span {
+                    if x >= ox0
+                        && x <= ox1
+                        && z >= oz0
+                        && z <= oz1
+                        && blocks_vertically(other, self.ground[i], max_step, agent_height)
+                    {
+                        continue;
+                    }
+                }
+                let hits = self.obstacle_hits[i];
+                let next = if delta > 0 {
+                    hits.saturating_add(1)
+                } else {
+                    hits.saturating_sub(1)
+                };
+                if next == hits {
+                    continue;
+                }
+                self.obstacle_hits[i] = next;
+                // Only a cell crossing between covered and uncovered changes
+                // the walkable grid; 2 -> 1 stays blocked.
+                if (hits > 0) != (next > 0) {
+                    self.apply_cell(i);
+                    updated += 1;
+                }
+            }
+        }
+        updated
     }
 }
 
@@ -2492,6 +2582,156 @@ mod tests {
         assert!(baker.grid().is_walkable(10, 6));
         assert!(!baker.grid().is_walkable(10, 7));
         assert!(!baker.grid().is_walkable(10, 8));
+    }
+
+    /// `last_updated_cells` used to sum the old and new footprints, so every
+    /// cell covered by both rectangles of a moved obstacle was counted twice.
+    #[test]
+    fn bake_moved_obstacle_counts_only_the_symmetric_difference() {
+        let mut baker = baker_for(
+            12,
+            8,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let id = baker.add_obstacle(box3(
+            Vec3::new(2.0, -1.0, 0.0),
+            Vec3::new(5.0, 2.0, 3.0),
+        ));
+        assert_eq!(baker.last_updated_cells(), 9, "3 x 3 footprint");
+
+        // Old {2,3,4} x {0,1,2}, new {3,4,5,6} x {1,2,3}: 4 shared cells,
+        // 5 old-only and 8 new-only.
+        assert!(baker.set_obstacle(
+            id,
+            box3(Vec3::new(3.0, -1.0, 1.0), Vec3::new(7.0, 2.0, 4.0)),
+        ));
+        assert_eq!(
+            baker.last_updated_cells(),
+            13,
+            "only the old-only and new-only cells change"
+        );
+
+        for z in 0..8 {
+            for x in 0..12 {
+                let new = (3..=6).contains(&x) && (1..=3).contains(&z);
+                assert_eq!(
+                    !baker.grid().is_walkable(x, z),
+                    new,
+                    "cell ({x}, {z})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bake_noop_obstacle_move_reports_zero() {
+        let mut baker = baker_for(
+            8,
+            8,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let id = baker.add_obstacle(box3(
+            Vec3::new(2.0, -1.0, 2.0),
+            Vec3::new(5.0, 2.0, 5.0),
+        ));
+        assert_eq!(baker.last_updated_cells(), 9);
+
+        // The exact same box.
+        assert!(baker.set_obstacle(
+            id,
+            box3(Vec3::new(2.0, -1.0, 2.0), Vec3::new(5.0, 2.0, 5.0)),
+        ));
+        assert_eq!(baker.last_updated_cells(), 0);
+
+        // Different numbers, same rasterised cells.
+        assert!(baker.set_obstacle(
+            id,
+            box3(Vec3::new(2.1, -1.0, 2.1), Vec3::new(4.9, 2.0, 4.9)),
+        ));
+        assert_eq!(baker.last_updated_cells(), 0);
+    }
+
+    #[test]
+    fn bake_add_and_remove_report_their_own_footprints() {
+        let mut baker = baker_for(
+            10,
+            6,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let rect = box3(Vec3::new(1.0, -1.0, 1.0), Vec3::new(4.0, 2.0, 4.0));
+        let id = baker.add_obstacle(rect);
+        assert_eq!(baker.last_updated_cells(), 9, "pure add");
+        assert!(baker.remove_obstacle(id));
+        assert_eq!(baker.last_updated_cells(), 9, "pure remove");
+
+        // A move to a disjoint rectangle is a pure remove plus a pure add.
+        let id = baker.add_obstacle(rect);
+        assert!(baker.set_obstacle(
+            id,
+            box3(Vec3::new(6.0, -1.0, 1.0), Vec3::new(8.0, 2.0, 3.0)),
+        ));
+        assert_eq!(baker.last_updated_cells(), 9 + 4);
+    }
+
+    /// The reported count must equal the number of cells whose walkability
+    /// actually changed, even when a stationary obstacle overlaps the moved
+    /// one's old and new footprints.
+    #[test]
+    fn bake_move_count_matches_walkability_ground_truth() {
+        let mut baker = baker_for(
+            16,
+            10,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        baker.add_obstacle(box3(
+            Vec3::new(4.0, -1.0, 2.0),
+            Vec3::new(10.0, 2.0, 8.0),
+        ));
+        let mover = baker.add_obstacle(box3(
+            Vec3::new(2.0, -1.0, 3.0),
+            Vec3::new(6.0, 2.0, 6.0),
+        ));
+        let snapshot = |grid: &NavGrid| -> Vec<bool> {
+            (0..grid.cell_count())
+                .map(|i| grid.is_walkable(i % grid.width(), i / grid.width()))
+                .collect()
+        };
+        let targets = [
+            box3(Vec3::new(5.0, -1.0, 1.0), Vec3::new(9.0, 2.0, 5.0)),
+            box3(Vec3::new(2.0, -1.0, 3.0), Vec3::new(6.0, 2.0, 6.0)),
+            box3(Vec3::new(0.0, -1.0, 0.0), Vec3::new(3.0, 2.0, 3.0)),
+            box3(Vec3::new(8.0, -1.0, 6.0), Vec3::new(12.0, 2.0, 9.0)),
+        ];
+        for target in targets {
+            let before = snapshot(baker.grid());
+            assert!(baker.set_obstacle(mover, target));
+            let after = snapshot(baker.grid());
+            let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                baker.last_updated_cells(),
+                changed,
+                "target {target:?} must report exactly the walkability changes"
+            );
+            assert!(changed > 0, "target {target:?} must change something");
+        }
+
+        // Re-applying the current box is a no-op.
+        let before = snapshot(baker.grid());
+        assert!(baker.set_obstacle(mover, targets[targets.len() - 1]));
+        assert_eq!(baker.last_updated_cells(), 0);
+        assert_eq!(before, snapshot(baker.grid()));
     }
 
     #[test]
