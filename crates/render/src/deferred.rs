@@ -13,9 +13,11 @@
 //! - Skinned meshes render in bind pose: [`RenderObject`] carries no bone
 //!   palette, so the software geometry pass ignores `bone_weights` and
 //!   `bone_indices` (see [`project_vertex`]). The GPU path skins them.
-//! - Particles are not consumed by these passes: only [`RenderObject`]s are
-//!   drawn, and the particle instancing API is data-only from this path's
-//!   point of view.
+//! - Particles are composited by [`DeferredFrame::render_particles`] at the
+//!   end of the lighting pass, not by the geometry pass: submitted instances
+//!   are sorted back to front and depth-tested against the opaque G-buffer
+//!   without writing depth. The queue is consumed by that pass, so one
+//!   submission draws exactly once.
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -29,6 +31,9 @@ use crate::camera::{Camera, CameraType};
 use crate::light::{Light, LightType};
 use crate::material::{Material, MaterialProperty, Texture};
 use crate::mesh::{Mesh, Vertex};
+use crate::particles::{
+    sort_instances_back_to_front, ParticleInstance, ParticleQuadVertex, ParticleSystem,
+};
 use crate::pass::PostProcessEffect;
 use crate::renderer::Renderer;
 use crate::shadow_map::{
@@ -275,7 +280,9 @@ impl ShadowMap {
         };
         let x = (u * self.size as f32) as i32;
         let y = (v * self.size as f32) as i32;
-        let last = self.size as i32 - 1;
+        // `size` is a public field: a hand-built empty map degrades to "lit"
+        // through the bounds-guarded `get` instead of panicking in `clamp`.
+        let last = self.size.saturating_sub(1) as i32;
         let mut lit_samples = 0;
         let mut total = 0;
         for dy in -1..=1 {
@@ -304,17 +311,16 @@ impl ShadowMap {
             return 1.0;
         };
         let size = self.size as f32;
+        // Same hand-built-empty-map guard as `is_lit`: keep the clamp range
+        // non-empty, then let the bounds-guarded `get` return "lit".
+        let last = (size - 1.0).max(0.0);
         let x = u * size;
         let y = v * size;
         let mut lit = 0.0;
         for dy in -1..=1 {
             for dx in -1..=1 {
-                let sx = (x + dx as f32 * 1.5)
-                    .floor()
-                    .clamp(0.0, size - 1.0) as u32;
-                let sy = (y + dy as f32 * 1.5)
-                    .floor()
-                    .clamp(0.0, size - 1.0) as u32;
+                let sx = (x + dx as f32 * 1.5).floor().clamp(0.0, last) as u32;
+                let sy = (y + dy as f32 * 1.5).floor().clamp(0.0, last) as u32;
                 if depth - bias <= self.get(sx, sy) {
                     lit += 1.0;
                 }
@@ -988,6 +994,9 @@ pub struct DeferredFrame {
     pub gbuffer: RwLock<GBuffer>,
     pub lighting: RwLock<RenderTarget>,
     pub post: RwLock<PostTargets>,
+    /// Queued transparent particle instances, composited by
+    /// [`DeferredFrame::render_particles`] after the lighting pass.
+    particles: RwLock<Vec<ParticleInstance>>,
     /// Distance fog applied by [`DeferredFrame::render_lighting`].
     pub fog: RwLock<FogSettings>,
     /// Fitting knobs for the software cascaded shadow path.
@@ -1027,6 +1036,7 @@ impl DeferredFrame {
             gbuffer: RwLock::new(GBuffer::new(width, height)),
             lighting: RwLock::new(RenderTarget::new(width, height, Vec4::ZERO)),
             post: RwLock::new(PostTargets::new(width, height)),
+            particles: RwLock::new(Vec::new()),
             fog: RwLock::new(FogSettings::NONE),
             cascade_config: RwLock::new(CascadeConfig {
                 cascade_count: 1,
@@ -1706,6 +1716,8 @@ impl DeferredFrame {
 
     // -- Lighting pass -----------------------------------------------------
 
+    /// Shades the opaque G-buffer, then composites any queued particle
+    /// instances over the result (see [`DeferredFrame::render_particles`]).
     pub fn render_lighting(&self, renderer: &Renderer, use_ssao: bool) {
         let camera = renderer.get_camera(0);
         // Read the map sizes without holding the frame locks across the
@@ -1720,7 +1732,7 @@ impl DeferredFrame {
         let mut out = self.lighting.write();
         out.clear(Vec4::ZERO);
 
-        let eye = camera.as_ref().map(|c| c.position).unwrap_or(Vec3::ZERO);
+        let eye = finite_camera_eye(camera.as_ref());
         let fog = *self.fog.read();
 
         let width = gbuffer.width as usize;
@@ -1884,6 +1896,99 @@ impl DeferredFrame {
                 }
             },
         );
+
+        // Transparent particles composite after the opaque shading: the
+        // forward step of the deferred pipeline. Release the target guards
+        // first so `render_particles` takes its own locks in its own
+        // (particles -> G-buffer -> lighting) order.
+        drop(gbuffer);
+        drop(out);
+        self.render_particles(renderer);
+    }
+
+    // -- Particle pass -----------------------------------------------------
+
+    /// Replaces the queued particle instances with `instances`.
+    ///
+    /// The list is copied into the frame's reusable buffer, so a warmed frame
+    /// allocates nothing. Submission order does not matter:
+    /// [`DeferredFrame::render_particles`] stable-sorts back to front before
+    /// blending. This replaces the queue, never appends to it.
+    pub fn submit_particles(&self, instances: &[ParticleInstance]) {
+        let mut queued = self.particles.write();
+        queued.clear();
+        queued.extend_from_slice(instances);
+    }
+
+    /// Queues the live particles of `system` for the particle pass.
+    ///
+    /// Builds through [`ParticleSystem::build_instances_into`] straight into
+    /// the frame's reusable buffer. Like [`DeferredFrame::submit_particles`]
+    /// this replaces the queue.
+    pub fn submit_particle_system(&self, system: &ParticleSystem) {
+        let mut queued = self.particles.write();
+        system.build_instances_into(&mut queued);
+    }
+
+    /// Drops every queued particle instance.
+    pub fn clear_particles(&self) {
+        self.particles.write().clear();
+    }
+
+    /// Number of instances waiting for [`DeferredFrame::render_particles`].
+    pub fn queued_particles(&self) -> usize {
+        self.particles.read().len()
+    }
+
+    /// Composites the queued particle instances over the lit image.
+    ///
+    /// [`DeferredFrame::render_lighting`] calls this automatically at the end
+    /// of the lighting pass (the forward transparent step of the deferred
+    /// pipeline), so a pipeline that submits before lighting needs no extra
+    /// call. This entry point exists for callers that composite without
+    /// re-running lighting.
+    ///
+    /// - instances are stable-sorted back to front by camera distance
+    ///   ([`sort_instances_back_to_front`]);
+    /// - each instance is expanded into a camera-facing quad
+    ///   ([`ParticleInstance::expand`]) using the camera's screen-space
+    ///   right/up axes and rasterised as two triangles;
+    /// - every fragment is depth-tested against the opaque G-buffer and
+    ///   rejected unless it is strictly nearer, so particles hidden behind
+    ///   geometry never appear;
+    /// - surviving fragments blend source-over into the lighting target. The
+    ///   pass never writes depth: particles do not occlude each other, their
+    ///   sorted order does that.
+    ///
+    /// The queue is consumed: a submission draws exactly once, so a repeated
+    /// call cannot double-blend it. Returns the number of fragments blended (a
+    /// pixel overlapped by two particles counts twice). Without a camera
+    /// nothing is drawn and the queue is kept.
+    pub fn render_particles(&self, renderer: &Renderer) -> usize {
+        let Some(camera) = renderer.get_camera(0) else {
+            return 0;
+        };
+        let eye = finite_camera_eye(Some(&camera));
+        let view_proj = camera.projection_matrix * camera.view_matrix;
+        let basis = camera_billboard_basis(&camera);
+
+        let mut queued = self.particles.write();
+        sort_instances_back_to_front(queued.as_mut_slice(), eye);
+
+        let gbuffer = self.gbuffer.read();
+        let mut lighting = self.lighting.write();
+        let blended = composite_particle_instances(
+            (gbuffer.width as usize, gbuffer.height as usize),
+            &view_proj,
+            basis,
+            queued.as_slice(),
+            &gbuffer.depth.depth,
+            &mut lighting.pixels,
+        );
+        drop(lighting);
+        drop(gbuffer);
+        queued.clear();
+        blended
     }
 
     // -- Post process ------------------------------------------------------
@@ -2182,6 +2287,26 @@ fn capped_lights(lights: &[Light]) -> Vec<&Light> {
 /// `point_size`/`spot_size` are the shadow map edge lengths the frame renders,
 /// which turn into each light's per-unit-distance texel size (the GPU uploads
 /// the same pair as `u_point_shadow_texel_per_unit`/`u_spot_shadow_texel_per_unit`).
+/// The camera pose the lighting pass may trust.
+///
+/// `Camera::position` is public and documented as possibly non-finite; the
+/// camera itself sanitizes only its matrices and falls back to the origin
+/// (`crates/render/src/camera.rs`, `update_view_matrix`/`finite_position`).
+/// Reading the raw field here would poison fog, SSAO and the environment term
+/// with NaN while the geometry was projected from a finite view, so the same
+/// fallback rule is applied.
+fn finite_camera_eye(camera: Option<&Camera>) -> Vec3 {
+    let Some(camera) = camera else {
+        return Vec3::ZERO;
+    };
+    let position = camera.position;
+    if position.x.is_finite() && position.y.is_finite() && position.z.is_finite() {
+        position
+    } else {
+        Vec3::ZERO
+    }
+}
+
 fn prepare_lights(lights: &[Light], point_size: u32, spot_size: u32) -> Vec<PreparedLight> {
     let kept = capped_lights(lights);
     let owner = |kind: LightType| {
@@ -2673,15 +2798,9 @@ fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 ///
 /// The two products that cancel in the subtraction are kept so the tolerance
 /// can grow with their magnitudes (see [`edge_epsilon`]).
+#[cfg(test)]
 #[inline]
-fn edge_with_epsilon(
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    px: f32,
-    py: f32,
-) -> (f32, f32) {
+fn edge_with_epsilon(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> (f32, f32) {
     let term_a = (bx - ax) * (py - ay);
     let term_b = (by - ay) * (px - ax);
     (term_a - term_b, edge_epsilon(term_a, term_b))
@@ -2706,19 +2825,93 @@ fn edge_epsilon(term_a: f32, term_b: f32) -> f32 {
     EDGE_EPSILON + EDGE_ROUNDING_SLACK * (term_a.abs() + term_b.abs()) * f32::EPSILON
 }
 
-/// Pixel coverage of one edge under the OpenGL top-left fill rule.
+/// Pixel coverage of one edge under the pre-canonical OpenGL top-left rule.
 ///
-/// `w` is the edge function at the pixel centre: positive inside the
-/// triangle, zero exactly on the edge. `eps` is the per-edge tolerance from
-/// [`edge_epsilon`]; the top-left rule decides which of the two triangles
-/// sharing an edge owns the tolerance band, so a shared-edge pixel is never
-/// written twice (and never dropped).
+/// Kept for the mutation control: `w` is this triangle's own edge function, so
+/// the two triangles sharing an edge evaluate it from different origins and
+/// the values are not exact negations. The production path uses
+/// [`canonical_edge_covers`].
+#[cfg(test)]
 #[inline]
 fn edge_covers(w: f32, eps: f32, top_left: bool) -> bool {
     if top_left {
         w >= -eps
     } else {
         w > eps
+    }
+}
+
+/// One triangle edge prepared for shared-edge-consistent coverage.
+///
+/// The edge is stored in its canonical (top-left) direction, so the two
+/// triangles sharing an edge hold the same origin and direction and evaluate
+/// bit-identical edge functions with opposite signs. `owns` records whether
+/// this triangle traverses the edge in that canonical direction, i.e. whether
+/// it owns a pixel centre exactly on the shared edge under the GL top-left
+/// rule.
+#[derive(Debug, Clone, Copy)]
+struct EdgeSetup {
+    ox: f32,
+    oy: f32,
+    dx: f32,
+    dy: f32,
+    owns: bool,
+}
+
+/// Builds the canonical evaluation of the screen-space edge `from -> to`.
+///
+/// Reversing an edge negates both deltas exactly in IEEE arithmetic, so the
+/// two triangles sharing an edge derive the same canonical direction (the
+/// top-left one) and the same origin from either traversal order.
+#[inline]
+fn canonical_edge(from: Vec3, to: Vec3) -> EdgeSetup {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    if is_top_left_edge(dx, dy) {
+        EdgeSetup {
+            ox: from.x,
+            oy: from.y,
+            dx,
+            dy,
+            owns: true,
+        }
+    } else {
+        EdgeSetup {
+            ox: to.x,
+            oy: to.y,
+            dx: -dx,
+            dy: -dy,
+            owns: false,
+        }
+    }
+}
+
+/// Canonical edge function at a pixel centre together with its tolerance.
+///
+/// Both triangles sharing the edge run this exact computation, so the returned
+/// `w` is bit-identical for them (with opposite signs) instead of two
+/// differently rounded values.
+#[inline]
+fn canonical_edge_value(edge: EdgeSetup, px: f32, py: f32) -> (f32, f32) {
+    let term_a = edge.dx * (py - edge.oy);
+    let term_b = edge.dy * (px - edge.ox);
+    (term_a - term_b, edge_epsilon(term_a, term_b))
+}
+
+/// Coverage of one edge evaluated in its canonical (top-left) direction.
+///
+/// `w` is the canonical edge function, positive on the side the owner covers.
+/// Both triangles sharing an edge compute the same `w`, so the owner
+/// (`owns == true`) takes `w >= -eps` while the other takes `w < -eps`:
+/// exactly one of the two covers every pixel, with no crack and no
+/// double-coverage. This is the GL top-left fill rule with the tolerance band
+/// assigned to the owner.
+#[inline]
+fn canonical_edge_covers(w: f32, eps: f32, owns: bool) -> bool {
+    if owns {
+        w >= -eps
+    } else {
+        w < -eps
     }
 }
 
@@ -2788,25 +2981,30 @@ fn raster_triangle(
         return;
     }
 
-    // Shared-edge ownership: see `is_top_left_edge`. The edges tested below
-    // are b->c (`w0`), c->a (`w1`) and a->b (`w2`).
-    let top_left0 = is_top_left_edge(c.screen.x - b.screen.x, c.screen.y - b.screen.y);
-    let top_left1 = is_top_left_edge(a.screen.x - c.screen.x, a.screen.y - c.screen.y);
-    let top_left2 = is_top_left_edge(b.screen.x - a.screen.x, b.screen.y - a.screen.y);
+    // Shared-edge ownership. Each edge is evaluated in its canonical
+    // (top-left) direction: the two triangles sharing an edge then hold the
+    // same origin and direction, so they compute bit-identical edge values
+    // with opposite signs instead of two differently rounded numbers. See
+    // `canonical_edge` and `canonical_edge_covers`. The edges tested below are
+    // b->c (`w0`), c->a (`w1`) and a->b (`w2`).
+    let edge0 = canonical_edge(b.screen, c.screen);
+    let edge1 = canonical_edge(c.screen, a.screen);
+    let edge2 = canonical_edge(a.screen, b.screen);
 
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            let (w0, e0) =
-                edge_with_epsilon(b.screen.x, b.screen.y, c.screen.x, c.screen.y, px, py);
-            let (w1, e1) =
-                edge_with_epsilon(c.screen.x, c.screen.y, a.screen.x, a.screen.y, px, py);
-            let (w2, e2) =
-                edge_with_epsilon(a.screen.x, a.screen.y, b.screen.x, b.screen.y, px, py);
-            if !edge_covers(w0, e0, top_left0)
-                || !edge_covers(w1, e1, top_left1)
-                || !edge_covers(w2, e2, top_left2)
+            // This triangle's own edge functions for the barycentrics below.
+            let w0 = edge(b.screen.x, b.screen.y, c.screen.x, c.screen.y, px, py);
+            let w1 = edge(c.screen.x, c.screen.y, a.screen.x, a.screen.y, px, py);
+            let w2 = edge(a.screen.x, a.screen.y, b.screen.x, b.screen.y, px, py);
+            let (wc0, ec0) = canonical_edge_value(edge0, px, py);
+            let (wc1, ec1) = canonical_edge_value(edge1, px, py);
+            let (wc2, ec2) = canonical_edge_value(edge2, px, py);
+            if !canonical_edge_covers(wc0, ec0, edge0.owns)
+                || !canonical_edge_covers(wc1, ec1, edge1.owns)
+                || !canonical_edge_covers(wc2, ec2, edge2.owns)
             {
                 continue;
             }
@@ -2899,25 +3097,30 @@ fn raster_depth_triangle(
         return;
     }
 
-    // Shared-edge ownership: same top-left rule as `raster_triangle`, so an
-    // exact-edge texel is written by exactly one of the two triangles (the
-    // GPU path and the colour rasterizers already behave this way). The edges
-    // tested below are b->c (`w0`), c->a (`w1`) and a->b (`w2`).
-    let top_left0 = is_top_left_edge(c.x - b.x, c.y - b.y);
-    let top_left1 = is_top_left_edge(a.x - c.x, a.y - c.y);
-    let top_left2 = is_top_left_edge(b.x - a.x, b.y - a.y);
+    // Shared-edge ownership: same canonical (top-left) evaluation as
+    // `raster_triangle`, so an exact-edge texel is written by exactly one of
+    // the two triangles (the GPU path and the colour rasterizers already
+    // behave this way). The edges tested below are b->c (`w0`), c->a (`w1`)
+    // and a->b (`w2`).
+    let edge0 = canonical_edge(b, c);
+    let edge1 = canonical_edge(c, a);
+    let edge2 = canonical_edge(a, b);
 
     for y in min_y..=max_y {
         let base = (y as usize - first_row) * size;
         for x in min_x..=max_x {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            let (w0, e0) = edge_with_epsilon(b.x, b.y, c.x, c.y, px, py);
-            let (w1, e1) = edge_with_epsilon(c.x, c.y, a.x, a.y, px, py);
-            let (w2, e2) = edge_with_epsilon(a.x, a.y, b.x, b.y, px, py);
-            if !edge_covers(w0, e0, top_left0)
-                || !edge_covers(w1, e1, top_left1)
-                || !edge_covers(w2, e2, top_left2)
+            // This triangle's own edge functions for the depth interpolation.
+            let w0 = edge(b.x, b.y, c.x, c.y, px, py);
+            let w1 = edge(c.x, c.y, a.x, a.y, px, py);
+            let w2 = edge(a.x, a.y, b.x, b.y, px, py);
+            let (wc0, ec0) = canonical_edge_value(edge0, px, py);
+            let (wc1, ec1) = canonical_edge_value(edge1, px, py);
+            let (wc2, ec2) = canonical_edge_value(edge2, px, py);
+            if !canonical_edge_covers(wc0, ec0, edge0.owns)
+                || !canonical_edge_covers(wc1, ec1, edge1.owns)
+                || !canonical_edge_covers(wc2, ec2, edge2.owns)
             {
                 continue;
             }
@@ -2931,6 +3134,120 @@ fn raster_depth_triangle(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Particle rasterisation
+// ---------------------------------------------------------------------------
+
+/// World-space right/up axes of the camera's screen plane.
+///
+/// The first two rows of a view matrix are the camera's right and up in world
+/// space, so billboards expanded with them face the viewer. A degenerate
+/// matrix is fine: [`ParticleInstance::expand`] falls back to the world XY
+/// plane when the basis is unusable.
+fn camera_billboard_basis(camera: &Camera) -> (Vec3, Vec3) {
+    let m = &camera.view_matrix.m;
+    (Vec3::new(m[0], m[4], m[8]), Vec3::new(m[1], m[5], m[9]))
+}
+
+/// Projects one expanded billboard corner for the particle pass.
+///
+/// Same clip-space rules as [`project_vertex`]: a corner behind the eye or
+/// outside the depth range drops its triangle. The normal/tangent/bitangent
+/// fields are only interpolated by [`raster_triangle`]; an unlit billboard
+/// carries neutral axes for them.
+fn project_particle(
+    vertex: &ParticleQuadVertex,
+    view_proj: &Mat4,
+    width: usize,
+    height: usize,
+) -> Option<Projected> {
+    let clip = *view_proj * Vec4::new(vertex.position.x, vertex.position.y, vertex.position.z, 1.0);
+    if clip.w <= 1.0e-5 {
+        return None;
+    }
+    let inv_w = 1.0 / clip.w;
+    let ndc = Vec3::new(clip.x * inv_w, clip.y * inv_w, clip.z * inv_w);
+    if !(-1.0..=1.0).contains(&ndc.z) {
+        return None;
+    }
+    Some(Projected {
+        screen: Vec3::new(
+            (ndc.x + 1.0) * 0.5 * width as f32,
+            (1.0 - ndc.y) * 0.5 * height as f32,
+            (ndc.z + 1.0) * 0.5,
+        ),
+        inv_w,
+        world: vertex.position,
+        normal: Vec3::FORWARD,
+        tangent: Vec3::RIGHT,
+        bitangent: Vec3::UP,
+        uv: vertex.uv,
+        color: vertex.color,
+    })
+}
+
+/// Rasterises `instances` into `lighting`, depth-tested against `depth`.
+///
+/// `basis` is the camera's screen-space right/up. The instances are expected
+/// in back-to-front order (the caller sorts); this function deliberately does
+/// no sorting so a test can drive it with an explicit order. Each surviving
+/// fragment blends source-over and never writes `depth`. Returns the number of
+/// blended fragments.
+fn composite_particle_instances(
+    (width, height): (usize, usize),
+    view_proj: &Mat4,
+    basis: (Vec3, Vec3),
+    instances: &[ParticleInstance],
+    depth: &[f32],
+    lighting: &mut [Vec4],
+) -> usize {
+    if width == 0 || height == 0 || depth.len() < width * height || lighting.len() < width * height
+    {
+        return 0;
+    }
+    let (right, up) = basis;
+    let mut blended = 0;
+    for instance in instances {
+        let corners = instance.expand(right, up);
+        for triangle in ParticleInstance::QUAD_INDICES.as_chunks::<3>().0 {
+            let (Some(v0), Some(v1), Some(v2)) = (
+                project_particle(&corners[triangle[0] as usize], view_proj, width, height),
+                project_particle(&corners[triangle[1] as usize], view_proj, width, height),
+                project_particle(&corners[triangle[2] as usize], view_proj, width, height),
+            ) else {
+                continue;
+            };
+            raster_triangle(width, height, 0..height, &v0, &v1, &v2, |frag| {
+                let index = frag.y as usize * width + frag.x as usize;
+                // Read-only opaque depth: a rejected particle is hidden, and a
+                // passing one must not occlude the next (they are sorted).
+                if frag.depth >= depth[index] {
+                    return;
+                }
+                let source = frag.color;
+                let alpha = if source.w.is_finite() {
+                    source.w.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if alpha <= 0.0
+                    || !(source.x.is_finite() && source.y.is_finite() && source.z.is_finite())
+                {
+                    return;
+                }
+                let target = &mut lighting[index];
+                let inverse = 1.0 - alpha;
+                target.x = source.x * alpha + target.x * inverse;
+                target.y = source.y * alpha + target.y * inverse;
+                target.z = source.z * alpha + target.z * inverse;
+                target.w = alpha + target.w * inverse;
+                blended += 1;
+            });
+        }
+    }
+    blended
 }
 
 // ---------------------------------------------------------------------------
@@ -3265,6 +3582,7 @@ mod tests {
     use crate::light::Light;
     use crate::material::{Material, TextureFormat};
     use crate::mesh::{Mesh, Vertex};
+    use crate::particles::ParticleEmitterConfig;
     use crate::pass::{GeometryPass, LightingPass, PostProcessPass, RenderPass, ShadowPass};
     use crate::renderer::{RenderConfig, RenderObject};
     use crate::shadow_map::select_cascade;
@@ -3340,6 +3658,61 @@ mod tests {
         assert!(depth > 0.0 && depth < 1.0, "depth {depth}");
         // Outside the quad the depth stays at the far plane.
         assert_eq!(gbuffer.depth.get(1, 1), 1.0);
+    }
+
+    /// A non-finite or absurdly scaled object transform must not poison the
+    /// G-buffer or the lighting target: a vertex whose clip-space position is
+    /// not usable is dropped, and whatever still rasterises stays finite.
+    #[test]
+    fn non_finite_transforms_do_not_poison_the_deferred_path() {
+        let transforms = [
+            Mat4 { m: [f32::NAN; 16] },
+            Mat4 { m: [f32::INFINITY; 16] },
+            Mat4::translation(Vec3::new(f32::INFINITY, 0.0, 0.0)),
+            Mat4::translation(Vec3::new(f32::NAN, 1.0, 2.0)),
+            Mat4::scaling(Vec3::new(f32::INFINITY, 1.0, 1.0)),
+            Mat4::translation(Vec3::splat(f32::MAX)),
+        ];
+        for transform in transforms {
+            let renderer = scene();
+            // Keep the finite quad from `scene()` and add the hostile one: the
+            // pass must stay finite with both in the same object list.
+            let mesh = renderer.register_mesh(quad_mesh(1.0));
+            renderer.add_object(RenderObject::new(mesh, transform));
+            let frame = renderer.deferred_frame();
+            GeometryPass::new().execute(&renderer);
+            {
+                let gbuffer = frame.gbuffer.read();
+                for (name, target) in [
+                    ("albedo", &gbuffer.albedo),
+                    ("normal", &gbuffer.normal),
+                    ("position", &gbuffer.position),
+                ] {
+                    for (index, pixel) in target.pixels.iter().enumerate() {
+                        assert!(
+                            pixel.x.is_finite()
+                                && pixel.y.is_finite()
+                                && pixel.z.is_finite()
+                                && pixel.w.is_finite(),
+                            "{name}[{index}] poisoned by {transform:?}: {pixel:?}"
+                        );
+                    }
+                }
+                for (index, depth) in gbuffer.depth.depth.iter().enumerate() {
+                    assert!(
+                        depth.is_finite(),
+                        "depth[{index}] poisoned by {transform:?}: {depth}"
+                    );
+                }
+            }
+            LightingPass::new().execute(&renderer);
+            for (index, pixel) in frame.lighting.read().pixels.iter().enumerate() {
+                assert!(
+                    pixel.x.is_finite() && pixel.y.is_finite() && pixel.z.is_finite(),
+                    "lighting[{index}] poisoned by {transform:?}: {pixel:?}"
+                );
+            }
+        }
     }
 
     /// A non-finite albedo written straight into the public `base_color` field
@@ -3494,6 +3867,19 @@ mod tests {
     }
 
     #[test]
+    fn shadow_map_tolerates_a_hand_built_zero_size() {
+        // `ShadowMap::size` is public, so callers can bypass the `max(1)`
+        // invariant of `ShadowMap::new` (the same hazard the cube face test
+        // pins). Both samplers must degrade to the bounds-guarded "lit" value
+        // instead of panicking in `clamp(0, size - 1)`.
+        let mut map = ShadowMap::new(1);
+        map.size = 0;
+        map.depth.clear();
+        assert!(map.is_lit(Vec3::ZERO, 0.0));
+        assert_eq!(map.directional_factor(Vec3::ZERO, 0.0), 1.0);
+    }
+
+    #[test]
     fn cube_shadow_tolerates_a_hand_built_zero_size_face() {
         // `ShadowMap::size` is public, so callers can bypass the `max(1)`
         // invariant of `ShadowMap::new`. Sampling must then degrade to the
@@ -3505,6 +3891,39 @@ mod tests {
             face.depth.clear();
         }
         assert!(cube.is_lit(Vec3::new(5.0, 0.0, 0.0), 0.001));
+    }
+
+    #[test]
+    fn non_finite_camera_position_does_not_poison_lighting() {
+        // `Camera::position` is public and documented as possibly non-finite:
+        // the camera sanitizes its own matrices, but keeps the field raw. The
+        // lighting pass must shade with the same finite pose, not the raw one.
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        let mut camera = camera();
+        // Keep the helper's finite view of the quad; poison only the pose.
+        camera.position = Vec3::new(f32::NAN, f32::INFINITY, 0.0);
+        renderer.add_camera(camera);
+        let mesh = renderer.register_mesh(quad_mesh(1.0));
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()));
+        renderer.add_light(
+            Light::new("key", LightType::Directional)
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_color(Vec3::ONE)
+                .with_intensity(1.0),
+        );
+        let frame = renderer.deferred_frame();
+        GeometryPass::new().execute(&renderer);
+        LightingPass::new().execute(&renderer);
+        let lit = frame.lighting.read().get(32, 32);
+        assert!(
+            lit.x.is_finite() && lit.y.is_finite() && lit.z.is_finite(),
+            "a non-finite camera pose poisoned the lighting target: {lit:?}"
+        );
     }
 
     #[test]
@@ -6201,5 +6620,542 @@ mod tests {
                 depth[index]
             );
         }
+    }
+
+    // ---- Canonical shared-edge evaluation (watertight triangulations) ------
+
+    /// Rasterises one triangle into a per-pixel coverage mask through the
+    /// real deferred G-buffer path.
+    fn rasterize_coverage(triangle: [Projected; 3], width: usize, height: usize) -> Vec<bool> {
+        rasterize_normals(&[triangle], width, height)
+            .into_iter()
+            .map(|normal| normal != Vec3::ZERO)
+            .collect()
+    }
+
+    /// Per-pixel coverage of one triangle under the pre-canonical rule: every
+    /// edge is evaluated from this triangle's own origin, so the two
+    /// triangles sharing an edge do not hold exact negations of its value.
+    fn legacy_coverage(triangle: [Projected; 3], width: usize, height: usize) -> Vec<bool> {
+        let area = edge(
+            triangle[0].screen.x,
+            triangle[0].screen.y,
+            triangle[1].screen.x,
+            triangle[1].screen.y,
+            triangle[2].screen.x,
+            triangle[2].screen.y,
+        );
+        if area.abs() < 1.0e-6 {
+            return vec![false; width * height];
+        }
+        let (a, b, c) = if area < 0.0 {
+            (triangle[0], triangle[2], triangle[1])
+        } else {
+            (triangle[0], triangle[1], triangle[2])
+        };
+        let top_left0 = is_top_left_edge(c.screen.x - b.screen.x, c.screen.y - b.screen.y);
+        let top_left1 = is_top_left_edge(a.screen.x - c.screen.x, a.screen.y - c.screen.y);
+        let top_left2 = is_top_left_edge(b.screen.x - a.screen.x, b.screen.y - a.screen.y);
+        let mut covered = vec![false; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let (w0, e0) =
+                    edge_with_epsilon(b.screen.x, b.screen.y, c.screen.x, c.screen.y, px, py);
+                let (w1, e1) =
+                    edge_with_epsilon(c.screen.x, c.screen.y, a.screen.x, a.screen.y, px, py);
+                let (w2, e2) =
+                    edge_with_epsilon(a.screen.x, a.screen.y, b.screen.x, b.screen.y, px, py);
+                covered[y * width + x] = edge_covers(w0, e0, top_left0)
+                    && edge_covers(w1, e1, top_left1)
+                    && edge_covers(w2, e2, top_left2);
+            }
+        }
+        covered
+    }
+
+    /// The deferred analogue of the reported G-buffer quad-diagonal case: at
+    /// 64x64 with fov 60, a centred quad of size 2 at z = 2 (camera at
+    /// (0, 0, -1)) split along the anti-diagonal `[0, 1, 3], [0, 3, 2]` leaves
+    /// a pixel on the shared diagonal covered by neither triangle under the
+    /// pre-canonical rule, because each triangle evaluates the shared edge
+    /// from its own origin and both rounded values land inside the tolerance
+    /// band on the rejecting side.
+    #[test]
+    fn deferred_quad_diagonal_pixel_is_covered_by_exactly_one_triangle() {
+        const SIZE: usize = 64;
+        const PIXEL: (usize, usize) = (14, 49);
+
+        let proj = Mat4::perspective(60.0f32.to_radians(), 1.0, 0.1, 100.0);
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO, Vec3::UP);
+        let mvp = proj * view;
+        let corners = [
+            Vec3::new(-1.0, -1.0, 2.0),
+            Vec3::new(1.0, -1.0, 2.0),
+            Vec3::new(-1.0, 1.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+        ];
+        let vertices = corners.map(|position| {
+            project_vertex(
+                &Vertex::new(position).with_normal(Vec3::FORWARD),
+                &mvp,
+                &Mat4::identity(),
+                &Mat4::identity(),
+                SIZE as f32,
+                SIZE as f32,
+            )
+            .expect("quad corner projects")
+        });
+
+        let triangles = [[0usize, 1, 3], [0, 3, 2]];
+        let mut canonical = [false; 2];
+        let mut legacy = [false; 2];
+        for (index, triangle) in triangles.into_iter().enumerate() {
+            let triangle = [
+                vertices[triangle[0]],
+                vertices[triangle[1]],
+                vertices[triangle[2]],
+            ];
+            canonical[index] = rasterize_coverage(triangle, SIZE, SIZE)[PIXEL.1 * SIZE + PIXEL.0];
+            legacy[index] = legacy_coverage(triangle, SIZE, SIZE)[PIXEL.1 * SIZE + PIXEL.0];
+        }
+
+        // The shared diagonal 0-3 evaluated in its canonical direction is
+        // bit-identical from either traversal: same origin, same deltas.
+        let (px, py) = (PIXEL.0 as f32 + 0.5, PIXEL.1 as f32 + 0.5);
+        let forward = canonical_edge(vertices[0].screen, vertices[3].screen);
+        let reverse = canonical_edge(vertices[3].screen, vertices[0].screen);
+        assert_eq!(forward.ox.to_bits(), reverse.ox.to_bits());
+        assert_eq!(forward.oy.to_bits(), reverse.oy.to_bits());
+        assert_eq!(forward.dx.to_bits(), reverse.dx.to_bits());
+        assert_eq!(forward.dy.to_bits(), reverse.dy.to_bits());
+        assert_eq!(forward.owns, !reverse.owns);
+        let (w, eps) = canonical_edge_value(forward, px, py);
+        let (w_reverse, eps_reverse) = canonical_edge_value(reverse, px, py);
+        assert_eq!(w.to_bits(), w_reverse.to_bits());
+        assert_eq!(eps.to_bits(), eps_reverse.to_bits());
+
+        assert!(
+            canonical[0] ^ canonical[1],
+            "pixel {PIXEL:?} must be covered by exactly one triangle \
+             (first: {}, second: {})",
+            canonical[0],
+            canonical[1]
+        );
+        assert_eq!(
+            legacy,
+            [false, false],
+            "the pre-canonical rule was expected to reject pixel {PIXEL:?} from both triangles"
+        );
+
+        // The shadow-depth rasterizer shares the same coverage rule.
+        let positions = |triangle: [usize; 3]| {
+            triangle.map(|index| Vec3::new(vertices[index].screen.x, vertices[index].screen.y, 0.0))
+        };
+        let wrote = |triangle: [usize; 3]| {
+            rasterize_depth(&[(positions(triangle), [0.5f32; 3])], SIZE)[PIXEL.1 * SIZE + PIXEL.0]
+                < 1.0
+        };
+        assert!(
+            wrote(triangles[0]) ^ wrote(triangles[1]),
+            "the shadow-depth texel {PIXEL:?} must be written by exactly one triangle"
+        );
+    }
+
+    /// Pixels whose centre lies at least `margin` pixels inside the projected
+    /// quad; `screen` is indexed by corner and the perimeter order is
+    /// `0, 1, 3, 2`.
+    fn quad_interior(
+        width: usize,
+        height: usize,
+        screen: [(f32, f32); 4],
+        margin: f32,
+    ) -> Vec<bool> {
+        const PERIMETER: [usize; 4] = [0, 1, 3, 2];
+        let mut area = 0.0f64;
+        for k in 0..4 {
+            let (x0, y0) = screen[PERIMETER[k]];
+            let (x1, y1) = screen[PERIMETER[(k + 1) % 4]];
+            area += x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64;
+        }
+        let sign = if area >= 0.0 { 1.0f32 } else { -1.0 };
+        let mut interior = vec![false; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let mut inside = true;
+                for k in 0..4 {
+                    let (x0, y0) = screen[PERIMETER[k]];
+                    let (x1, y1) = screen[PERIMETER[(k + 1) % 4]];
+                    let (ex, ey) = (x1 - x0, y1 - y0);
+                    let len = (ex * ex + ey * ey).sqrt();
+                    if len == 0.0 {
+                        inside = false;
+                        break;
+                    }
+                    let distance = sign * (ex * (py - y0) - ey * (px - x0)) / len;
+                    if distance < margin {
+                        inside = false;
+                        break;
+                    }
+                }
+                interior[y * width + x] = inside;
+            }
+        }
+        interior
+    }
+
+    /// Sweeps quads over viewports, centres, side lengths, rotations and both
+    /// triangulations, rasterising each triangle separately through the real
+    /// deferred G-buffer path: every pixel with its centre clearly inside the
+    /// quad is covered exactly once and no pixel is ever covered twice.
+    ///
+    /// The same sweep replayed with the pre-canonical rule is the mutation
+    /// control: it must be caught with cracks or double coverage, proving the
+    /// sweep discriminates the rule and not the drawing path.
+    #[test]
+    fn deferred_quad_sweep_has_no_cracks_or_double_coverage() {
+        const TRIANGULATIONS: [[[usize; 3]; 2]; 2] =
+            [[[0, 1, 3], [0, 3, 2]], [[0, 1, 2], [2, 1, 3]]];
+        let mut bad = 0usize;
+        let mut legacy_bad = 0usize;
+        let mut interior_total = 0usize;
+        for &(width, height, cx, cy) in &[
+            (32usize, 32usize, 16.0f32, 16.0f32),
+            (37, 53, 13.3, 20.7),
+            (64, 64, 32.0, 32.0),
+            (256, 256, 130.7, 90.3),
+        ] {
+            for &half in &[0.3f32, 1.0, 2.5, 10.7] {
+                for &angle in &[0.0f32, 0.5, 1.1, 2.3] {
+                    let (sin, cos) = angle.sin_cos();
+                    let corner = |x: f32, y: f32| (cx + x * cos - y * sin, cy + x * sin + y * cos);
+                    let screen = [
+                        corner(-half, -half),
+                        corner(half, -half),
+                        corner(-half, half),
+                        corner(half, half),
+                    ];
+                    let vertices = screen.map(|(x, y)| projected(x, y, Vec3::UP));
+                    let interior = quad_interior(width, height, screen, 1.0);
+                    for triangles in TRIANGULATIONS {
+                        let mut coverage = vec![0u8; width * height];
+                        let mut legacy = vec![0u8; width * height];
+                        for triangle in triangles {
+                            let triangle = [
+                                vertices[triangle[0]],
+                                vertices[triangle[1]],
+                                vertices[triangle[2]],
+                            ];
+                            let canonical = rasterize_coverage(triangle, width, height);
+                            let old = legacy_coverage(triangle, width, height);
+                            for (index, (&canonical, &old)) in
+                                canonical.iter().zip(&old).enumerate()
+                            {
+                                coverage[index] += u8::from(canonical);
+                                legacy[index] += u8::from(old);
+                            }
+                        }
+                        for (index, (&count, &old)) in coverage.iter().zip(&legacy).enumerate() {
+                            if count > 1 {
+                                bad += 1;
+                            }
+                            if old > 1 {
+                                legacy_bad += 1;
+                            }
+                            if interior[index] {
+                                interior_total += 1;
+                                if count != 1 {
+                                    bad += 1;
+                                }
+                                if old != 1 {
+                                    legacy_bad += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(bad, 0, "{bad} pixels were cracked or double-covered");
+        assert!(
+            interior_total > 10_000,
+            "the sweep checked only {interior_total} interior pixels"
+        );
+        assert!(
+            legacy_bad > 0,
+            "the sweep did not detect the pre-canonical shared-edge rule"
+        );
+    }
+
+    // ---- Particle pass -----------------------------------------------------
+
+    fn particle_instance(position: Vec3, size: f32, color: Vec4) -> ParticleInstance {
+        ParticleInstance {
+            position,
+            uv: Vec2::ZERO,
+            color,
+            size,
+        }
+    }
+
+    /// Pixel-centre bounds of an instance's expanded quad in the 64x64 target.
+    ///
+    /// Computed from the projected corners with the plain NDC-to-screen
+    /// formula, independently of the rasteriser: the quad is planar and
+    /// axis-aligned for this camera, so its projection is an exact screen
+    /// rectangle.
+    fn instance_bounds(instance: &ParticleInstance, camera: &Camera) -> (f32, f32, f32, f32) {
+        let (right, up) = camera_billboard_basis(camera);
+        let view_proj = camera.projection_matrix * camera.view_matrix;
+        let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for corner in instance.expand(right, up) {
+            let clip =
+                view_proj * Vec4::new(corner.position.x, corner.position.y, corner.position.z, 1.0);
+            let inverse = 1.0 / clip.w;
+            let screen = Vec2::new(
+                (clip.x * inverse + 1.0) * 0.5 * 64.0,
+                (1.0 - clip.y * inverse) * 0.5 * 64.0,
+            );
+            min = Vec2::new(min.x.min(screen.x), min.y.min(screen.y));
+            max = Vec2::new(max.x.max(screen.x), max.y.max(screen.y));
+        }
+        (min.x, min.y, max.x, max.y)
+    }
+
+    fn bounds_cover(bounds: (f32, f32, f32, f32), x: u32, y: u32) -> bool {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        px >= bounds.0 && px <= bounds.2 && py >= bounds.1 && py <= bounds.3
+    }
+
+    /// The deferred particle pass composites submitted instances with the
+    /// right colours and the right back-to-front order.
+    #[test]
+    fn particle_instances_composite_into_the_target_sorted_back_to_front() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 128,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        let frame = renderer.deferred_frame();
+
+        // Same centre line, different depth: the near quad is smaller on
+        // screen, the far one larger, so the visible image is the far colour in
+        // a ring and the near colour inside it. The x offset keeps every quad
+        // diagonal off exact pixel centres (a shared-edge tolerance edge of the
+        // rasterizer, unrelated to the particle pass).
+        let near = particle_instance(
+            Vec3::new(0.37, 0.0, 2.0),
+            2.0,
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+        );
+        let far = particle_instance(
+            Vec3::new(0.37, 0.0, 0.0),
+            4.0,
+            Vec4::new(1.0, 0.0, 0.0, 1.0),
+        );
+
+        // Submitted front-to-back on purpose: the pass owns the sort.
+        frame.submit_particles(&[near, far]);
+        assert_eq!(frame.queued_particles(), 2);
+        let blended = frame.render_particles(&renderer);
+
+        let camera = renderer.get_camera(0).unwrap();
+        let near_bounds = instance_bounds(&near, &camera);
+        let far_bounds = instance_bounds(&far, &camera);
+        let mut expected = 0usize;
+        let lighting = frame.lighting.read();
+        for y in 0..64 {
+            for x in 0..64 {
+                let in_near = bounds_cover(near_bounds, x, y);
+                let in_far = bounds_cover(far_bounds, x, y);
+                expected += usize::from(in_near) + usize::from(in_far);
+                let pixel = lighting.get(x, y);
+                if in_near {
+                    assert_eq!(
+                        pixel, near.color,
+                        "the nearer particle must win the overlap at ({x}, {y}): {pixel:?}"
+                    );
+                } else if in_far {
+                    assert_eq!(
+                        pixel, far.color,
+                        "the farther particle must show outside the near one at ({x}, {y}): {pixel:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        pixel,
+                        Vec4::ZERO,
+                        "nothing outside the two quads at ({x}, {y}): {pixel:?}"
+                    );
+                }
+            }
+        }
+        assert!(expected > 0);
+        assert_eq!(
+            blended, expected,
+            "every covered pixel blends once per covering particle"
+        );
+
+        // Mutation control: the same rasteriser driven in submission order
+        // (near first, far second) paints the far colour over the overlap.
+        // The colour assertions above therefore fail if the sort is removed.
+        let depth = frame.gbuffer.read().depth.depth.clone();
+        let basis = camera_billboard_basis(&camera);
+        let view_proj = camera.projection_matrix * camera.view_matrix;
+        let mut unsorted = vec![Vec4::ZERO; 64 * 64];
+        let control = composite_particle_instances(
+            (64, 64),
+            &view_proj,
+            basis,
+            &[near, far],
+            &depth,
+            &mut unsorted,
+        );
+        assert_eq!(control, expected);
+        assert_eq!(
+            unsorted[32 * 64 + 32],
+            far.color,
+            "unsorted blending must paint the far particle last"
+        );
+
+        // ... and dropping the instances covers nothing, so the pin is not
+        // vacuous for a pass that never draws them.
+        let mut empty = vec![Vec4::ZERO; 64 * 64];
+        assert_eq!(
+            composite_particle_instances((64, 64), &view_proj, basis, &[], &depth, &mut empty),
+            0
+        );
+        assert!(empty.iter().all(|pixel| *pixel == Vec4::ZERO));
+    }
+
+    /// Particle fragments are depth-tested against opaque geometry and never
+    /// write depth.
+    #[test]
+    fn particle_instances_depth_test_against_opaque_geometry() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 128,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        let mesh = renderer.register_mesh(quad_mesh(1.0));
+        // Opaque quad at z = 1: between the two particle depths below.
+        renderer.add_object(RenderObject::new(
+            mesh,
+            Mat4::translation(Vec3::new(0.0, 0.0, 1.0)),
+        ));
+        let frame = renderer.deferred_frame();
+        GeometryPass::new().execute(&renderer);
+
+        let opaque_depth = frame.gbuffer.read().depth.get(32, 32);
+        assert!(opaque_depth < 1.0, "the quad must cover the centre");
+
+        // Behind the opaque quad: every fragment is rejected.
+        let behind = particle_instance(Vec3::new(0.0, 0.0, 0.0), 1.0, Vec4::ONE);
+        frame.submit_particles(&[behind]);
+        assert_eq!(frame.render_particles(&renderer), 0);
+        assert!(
+            frame
+                .lighting
+                .read()
+                .pixels
+                .iter()
+                .all(|pixel| *pixel == Vec4::ZERO),
+            "a particle behind opaque geometry must not be visible"
+        );
+
+        // In front of it: the same instance composites.
+        let in_front = particle_instance(Vec3::new(0.0, 0.0, 2.0), 1.0, Vec4::ONE);
+        frame.submit_particles(&[in_front]);
+        assert!(frame.render_particles(&renderer) > 0);
+        assert!(frame.lighting.read().get(32, 32).w > 0.0);
+
+        // The transparent pass leaves the opaque depth untouched.
+        assert_eq!(frame.gbuffer.read().depth.get(32, 32), opaque_depth);
+    }
+
+    /// The lighting pass is the production consumer: submitted instances are
+    /// composited after shading and consumed, so a second pass cannot blend
+    /// them twice.
+    #[test]
+    fn lighting_pass_composites_and_consumes_submitted_particles() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 128,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        let frame = renderer.deferred_frame();
+        let particle = particle_instance(
+            Vec3::new(0.0, 0.0, 2.0),
+            2.0,
+            Vec4::new(0.25, 0.5, 0.75, 1.0),
+        );
+        frame.submit_particles(&[particle]);
+        LightingPass::new().execute(&renderer);
+        // Perspective-correct interpolation rounds by an ulp, so compare with
+        // a tolerance instead of bit equality.
+        let pixel = frame.lighting.read().get(32, 32);
+        assert!(
+            (pixel.x - particle.color.x).abs() < 1.0e-6
+                && (pixel.y - particle.color.y).abs() < 1.0e-6
+                && (pixel.z - particle.color.z).abs() < 1.0e-6
+                && (pixel.w - particle.color.w).abs() < 1.0e-6,
+            "the lighting pass must composite the queued particle, got {pixel:?}"
+        );
+        assert_eq!(frame.queued_particles(), 0, "the pass consumes the queue");
+
+        // Re-running lighting clears the particle and does not redraw it.
+        LightingPass::new().execute(&renderer);
+        assert_eq!(frame.lighting.read().get(32, 32), Vec4::ZERO);
+    }
+
+    #[test]
+    fn particle_submission_replaces_the_queue_and_reads_the_live_set() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            ..RenderConfig::default()
+        });
+        let frame = renderer.deferred_frame();
+
+        let first = particle_instance(Vec3::new(0.0, 0.0, 1.0), 1.0, Vec4::ONE);
+        let second = particle_instance(Vec3::new(0.0, 0.0, 2.0), 1.0, Vec4::ONE);
+        frame.submit_particles(&[first, second]);
+        assert_eq!(frame.queued_particles(), 2);
+        frame.submit_particles(&[second]);
+        assert_eq!(
+            frame.queued_particles(),
+            1,
+            "submission replaces, never appends"
+        );
+        frame.clear_particles();
+        assert_eq!(frame.queued_particles(), 0);
+
+        // A live system feeds the queue through its reusable instance buffer.
+        let mut system = ParticleSystem::new(ParticleEmitterConfig {
+            max_particles: 8,
+            spawn_rate: 0.0,
+            lifetime: (10.0, 10.0),
+            speed: (0.0, 0.0),
+            spread_degrees: 0.0,
+            gravity: Vec3::ZERO,
+            size: (1.0, 1.0),
+            ..ParticleEmitterConfig::default()
+        });
+        system.emit(Vec3::new(0.0, 0.0, 2.0), 1);
+        system.emit(Vec3::new(0.0, 0.0, 0.0), 1);
+        frame.submit_particle_system(&system);
+        assert_eq!(frame.queued_particles(), 2);
+        // Expired particles never reach the queue.
+        system.advance(1.0e6);
+        frame.submit_particle_system(&system);
+        assert_eq!(frame.queued_particles(), 0);
     }
 }
