@@ -858,32 +858,26 @@ fn test_sat_axis(
     true
 }
 
-/// Scale-tolerant unit vector.
+/// Unit face normal of the triangle `(a, b, c)`.
 ///
-/// `Vec3::normalize` under/overflows when the squared length leaves the f32
-/// range (tiny cells or huge height differences); dividing by the largest
-/// component first keeps the result finite and unit for any non-zero input.
-fn normalized(v: Vec3) -> Vec3 {
-    let max = v.x.abs().max(v.y.abs()).max(v.z.abs());
-    if !max.is_finite() || max == 0.0 {
-        return Vec3::ZERO;
-    }
-    let scaled = v / max;
-    let len = scaled.length();
-    if !len.is_finite() || len == 0.0 {
-        Vec3::ZERO
-    } else {
-        scaled / len
-    }
-}
-
+/// The cross product is formed in f64. The f32 products leave the f32 range
+/// long before the inputs do: an edge of `1e-30` gives a cross of ~`1e-60`
+/// (underflows to zero) and an edge of `1e30` gives ~`1e60` (overflows to
+/// infinity), so any post-cross rescale receives zero or infinity and collapses
+/// the normal to UP. f64 covers the whole f32 input range with room to spare,
+/// so the direction survives at every finite extent. Degenerate (zero or
+/// non-finite) triangles fall back to UP.
 fn triangle_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let normal = normalized((b - a).cross(c - a));
-    if normal == Vec3::ZERO {
-        Vec3::UP
-    } else {
-        normal
+    let ab = b - a;
+    let ac = c - a;
+    let nx = ab.y as f64 * ac.z as f64 - ab.z as f64 * ac.y as f64;
+    let ny = ab.z as f64 * ac.x as f64 - ab.x as f64 * ac.z as f64;
+    let nz = ab.x as f64 * ac.y as f64 - ab.y as f64 * ac.x as f64;
+    let len = nx.hypot(ny).hypot(nz);
+    if !len.is_finite() || len == 0.0 {
+        return Vec3::UP;
     }
+    Vec3::new((nx / len) as f32, (ny / len) as f32, (nz / len) as f32)
 }
 
 /// Closest point on triangle `(a, b, c)` to `p` (Ericson, Real-Time
@@ -1615,6 +1609,58 @@ mod tests {
             assert!(finite(n), "normal not finite: {n:?}");
             approx(n.length(), 1.0, 1.0e-3);
         }
+    }
+
+    /// V2-22 (remaining): the same surface at a different extent must give the
+    /// same normal. The edge cross product scales as extent^2, so at 1e-30 it
+    /// underflows f32 to zero and at 1e30 it overflows to infinity; the
+    /// post-cross rescale then saw zero/inf and collapsed the normal to UP.
+    /// A flat field cannot see this (UP is the right answer there), so the
+    /// sweep uses a slope where the true normal is (-1, 1, 0)/sqrt(2) at every
+    /// scale.
+    #[test]
+    fn triangle_normals_are_scale_invariant() {
+        let expected = Vec3::new(-1.0, 1.0, 0.0).normalize();
+        for exp in -30..=30 {
+            let scale = 10.0f32.powi(exp);
+            // h = x: a 45-degree plane, uniformly scaled.
+            let mut heights = Vec::new();
+            for _z in 0..4 {
+                for x in 0..4 {
+                    heights.push(x as f32 * scale);
+                }
+            }
+            let field = Heightfield::new(Vec3::ZERO, 4, scale, heights);
+            // Interior points on both triangles of a cell.
+            for (x, z) in [(0.5f32, 0.25f32), (0.25, 0.5), (0.75, 0.75), (2.5, 1.5), (1.5, 2.5)] {
+                let n = field
+                    .normal_at(x * scale, z * scale)
+                    .unwrap_or_else(|| panic!("scale {scale:e}: query ({x}, {z}) outside"));
+                assert!(finite(n), "scale {scale:e}: non-finite normal {n:?}");
+                approx(n.length(), 1.0, 1.0e-4);
+                approx(n.x, expected.x, 1.0e-3);
+                approx(n.y, expected.y, 1.0e-3);
+                approx(n.z, expected.z, 1.0e-3);
+            }
+        }
+    }
+
+    /// V2-22: a triangle whose edges mix huge and tiny components has a
+    /// well-defined normal, but the f32 cross terms cancel to zero (or
+    /// overflow) before any post-cross rescale can help.
+    #[test]
+    fn triangle_normal_handles_mixed_magnitude_edges() {
+        let a = Vec3::ZERO;
+        // Edge components span 1e38 down to 1e-30.
+        let b = Vec3::new(1.0e38, 1.0e-30, 0.0);
+        let c = Vec3::new(1.0e38, 0.0, 1.0e-30);
+        let n = triangle_normal(a, b, c);
+        assert!(finite(n), "non-finite normal {n:?}");
+        approx(n.length(), 1.0, 1.0e-3);
+        // ab x ac = (1e-60, -1e8, -1e8): the y/z terms dominate.
+        approx(n.x, 0.0, 1.0e-3);
+        approx(n.y, -std::f32::consts::FRAC_1_SQRT_2, 1.0e-3);
+        approx(n.z, -std::f32::consts::FRAC_1_SQRT_2, 1.0e-3);
     }
 
     /// V2-02: the height query footprint is strict, matching
