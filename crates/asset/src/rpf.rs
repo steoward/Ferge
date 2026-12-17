@@ -673,10 +673,12 @@ impl<R: Read + Seek> RpfArchive<R> {
         }
         // Slow path: fully normalize the query and every stored path. Only
         // reached for queries the byte-wise fast path cannot represent.
+        // Entries without a virtual path (orphans outside every directory
+        // range) are never candidates: they are addressable by no query.
         let normalized = normalize_path_full(path);
         (0..self.entries.len()).rev().find(|&index| {
-            (index != 0 || !self.entries[index].virtual_path().is_empty())
-                && normalize_path_full(self.entries[index].virtual_path()) == normalized
+            let stored = self.entries[index].virtual_path();
+            !stored.is_empty() && normalize_path_full(stored) == normalized
         })
     }
 
@@ -945,7 +947,13 @@ impl<R: Read + Seek> RpfArchive<R> {
 
         // The body is everything after the opaque 16-byte prefix. Validate the
         // whole stored extent against the stream before allocating `container`.
-        let body_offset = file_offset + RSC7_HEADER_SIZE as u64;
+        let body_offset = file_offset
+            .checked_add(RSC7_HEADER_SIZE as u64)
+            .ok_or_else(|| {
+                RpfError::InvalidTOC(format!(
+                    "resource payload offset {file_offset} overflows the stream position"
+                ))
+            })?;
         let end = self.checked_payload_end(body_offset, (stored_size - RSC7_HEADER_SIZE) as u64)?;
 
         let mut container = vec![0u8; stored_size];
@@ -2039,6 +2047,27 @@ mod tests {
     }
 
     #[test]
+    fn test_resource_entry_offset_overflow_is_a_typed_error() {
+        // `read_resource_image` takes a caller-built entry: an offset near
+        // u64::MAX must be a typed TOC error, not an addition overflow panic.
+        let bytes = create_synthetic_rpf(&[("a.bin", b"x", false)]);
+        let mut archive = RpfArchive::from_bytes(bytes).expect("synthetic RPF parses");
+        let entry = RpfResourceFileEntry {
+            name: "overflow.ycd".into(),
+            name_offset: 0,
+            file_offset: u64::MAX,
+            file_size: 32,
+            system_flags: 0x20020000,
+            graphics_flags: 0xE0000000,
+            virtual_path: "overflow.ycd".into(),
+        };
+        let err = archive
+            .read_resource_image(&entry)
+            .expect_err("overflowing offset must be rejected");
+        assert!(matches!(err, RpfError::InvalidTOC(_)), "{err:?}");
+    }
+
+    #[test]
     fn test_sequential_entry_reads_do_not_reseek() {
         let bytes =
             create_synthetic_rpf(&[("a.bin", b"first", false), ("b.bin", b"second", false)]);
@@ -2191,6 +2220,48 @@ mod tests {
             matches!(error, RpfError::UnsupportedEncryption(RpfEncryption::Aes)),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn test_orphan_entries_are_not_addressable() {
+        // The root range covers entry 1 only; entry 2 is outside every
+        // directory range. It has no virtual path, so no query - not even the
+        // fully-normalized empty path - may resolve to it, and it must not be
+        // counted as a file.
+        let mut names = vec![0u8];
+        names.extend_from_slice(b"kept.bin\0");
+        names.extend_from_slice(b"orphan.bin\0");
+        let orphan_name = names.len() - b"orphan.bin\0".len();
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RPF7_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&RPF7_OPEN_ENCRYPTION.to_le_bytes());
+        // Entry 0: root directory, range 1..1 (entry 1 only).
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&RPF7_DIRECTORY_IDENT.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        // Entry 1: kept file.
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        // Entry 2: orphan file.
+        bytes.extend_from_slice(&(orphan_name as u64).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&names);
+
+        let archive = RpfArchive::from_bytes(bytes).expect("orphan TOC parses");
+        assert_eq!(archive.total_files(), 1, "the orphan is not addressable");
+        for query in ["", "/", ".", "./", "/."] {
+            assert!(
+                archive.get_entry(query).is_none(),
+                "{query:?} must not reach the orphan"
+            );
+        }
+        assert!(archive.get_entry("kept.bin").is_some());
     }
 
     #[test]

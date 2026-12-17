@@ -63,6 +63,35 @@ fn main() -> ExitCode {
     ExitCode::from(3)
 }
 
+/// Parses the command line.
+///
+/// # Grammar
+///
+/// ```text
+/// cmdline      := option*
+/// option       := flag
+///               | value_option SP value
+///               | value_option "=" value
+/// flag         := "--help" | "-h" | "--smoke" | "--gpu-deferred" | "--forward"
+///               | "--gpu-skinning" | "--no-audio" | "--mute" | "--splash"
+/// value_option := "--width" | "--height" | "--frames" | "--assets"
+///               | "--screenshot" | "--shot-every" | "--shot-prefix"
+/// ```
+///
+/// - The space form takes the next argument as the value. It must be present,
+///   non-empty, and must not start with `-`: a following flag
+///   (`--assets --smoke`) or a negative number (`--frames -1`) is a usage
+///   error, never a value.
+/// - The inline form (`--flag=value`) takes everything after the first `=`
+///   verbatim, so `--assets=-h` is the only way to pass a path that begins
+///   with a dash. An empty value (`--assets=`) is still a usage error.
+/// - Numeric values must parse as unsigned integers (`u32`/`u64`) and, for
+///   `--width`/`--height`, stay within [`MAX_WINDOW_DIM`]. `--width 0` and
+///   `--height 0` mean "use the app default", not an invalid size. (Rust's
+///   integer parser also accepts a leading `+`, so `--frames=+5` is 5.)
+/// - Options apply left to right; a repeated value option keeps the last
+///   occurrence. `--help`/`-h` stops parsing and returns `Ok(None)`.
+/// - Anything that is not one of the forms above is a usage error.
 #[cfg(windows)]
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut opts = Options::default();
@@ -90,7 +119,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             "--splash" => opts.splash = true,
             other => {
                 if let Some(v) = other.strip_prefix("--frames=") {
-                    opts.frames = Some(v.parse().map_err(|_| format!("bad --frames={v}"))?);
+                    opts.frames = Some(parse_u64("--frames", v)?);
                 } else if let Some(v) = other.strip_prefix("--width=") {
                     opts.width = parse_dimension("--width", v)?;
                 } else if let Some(v) = other.strip_prefix("--height=") {
@@ -100,7 +129,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 } else if let Some(v) = other.strip_prefix("--screenshot=") {
                     opts.screenshot = Some(inline_path("--screenshot", v)?);
                 } else if let Some(v) = other.strip_prefix("--shot-every=") {
-                    opts.shot_every = Some(v.parse().map_err(|_| format!("bad --shot-every={v}"))?);
+                    opts.shot_every = Some(parse_u64("--shot-every", v)?);
                 } else if let Some(v) = other.strip_prefix("--shot-prefix=") {
                     opts.shot_prefix = Some(inline_path("--shot-prefix", v)?);
                 } else {
@@ -113,19 +142,22 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
     Ok(Some(opts))
 }
 
-/// The inline form also accepts literal paths beginning with a dash.
+/// The inline form takes the value verbatim, so a literal path beginning with
+/// a dash (`--assets=-h`) stays expressible; only an empty path is rejected.
 #[cfg(windows)]
 fn inline_path(flag: &str, value: &str) -> Result<PathBuf, String> {
     if value.is_empty() {
-        return Err(format!("{flag} needs a non-empty path"));
+        return Err(format!("{flag} needs a non-empty value"));
     }
     Ok(PathBuf::from(value))
 }
 
-/// Takes the value that follows `flag`.
+/// Takes the value that follows `flag` (the space form).
 ///
 /// A following flag is not a value: `--assets --smoke` used to set the asset
-/// root to `"--smoke"` and silently drop the smoke request.
+/// root to `"--smoke"` and silently drop the smoke request. Single-dash
+/// values are rejected for the same reason (`--assets -h` would swallow the
+/// help flag); the inline form is the escape hatch for literal dash-paths.
 #[cfg(windows)]
 fn next_value(
     it: &mut std::iter::Peekable<impl Iterator<Item = String>>,
@@ -134,20 +166,31 @@ fn next_value(
     match it.next() {
         Some(v) if v.is_empty() => Err(format!("{flag} needs a non-empty value")),
         Some(v) if !v.starts_with('-') => Ok(v),
-        Some(v) => Err(format!("{flag} needs a value (got the flag `{v}`)")),
+        Some(v) => Err(format!(
+            "{flag} needs a value (got `{v}`, which starts with `-`)"
+        )),
         None => Err(format!("{flag} needs a value")),
     }
+}
+
+/// Parses an unsigned integer option value.
+#[cfg(windows)]
+fn parse_u64(flag: &str, v: &str) -> Result<u64, String> {
+    v.parse()
+        .map_err(|_| format!("bad value for {flag}: `{v}` (expected an unsigned integer)"))
 }
 
 #[cfg(windows)]
 fn next_u64(it: &mut std::iter::Peekable<impl Iterator<Item = String>>, flag: &str) -> Result<u64, String> {
     let v = next_value(it, flag)?;
-    v.parse().map_err(|_| format!("bad value for {flag}: {v}"))
+    parse_u64(flag, &v)
 }
 
 #[cfg(windows)]
 fn parse_dimension(flag: &str, v: &str) -> Result<u32, String> {
-    let n: u32 = v.parse().map_err(|_| format!("bad value for {flag}: {v}"))?;
+    let n: u32 = v
+        .parse()
+        .map_err(|_| format!("bad value for {flag}: `{v}` (expected an unsigned integer)"))?;
     if n > MAX_WINDOW_DIM {
         return Err(format!("{flag} must be at most {MAX_WINDOW_DIM} (got {n})"));
     }
@@ -315,6 +358,127 @@ mod tests {
             assert!(parse(&[flag, "-other"]).is_err());
         }
         assert_eq!(parsed(&["--assets=-h"]).assets, Some(PathBuf::from("-h")));
+    }
+
+    #[test]
+    fn both_value_forms_parse_for_every_value_option() {
+        let opts = parsed(&[
+            "--width=1600",
+            "--height",
+            "900",
+            "--frames=120",
+            "--assets=prologue/assets",
+            "--screenshot=out.bmp",
+            "--shot-every=5",
+            "--shot-prefix=out/frame",
+        ]);
+        assert_eq!(opts.width, 1600);
+        assert_eq!(opts.height, 900);
+        assert_eq!(opts.frames, Some(120));
+        assert_eq!(opts.assets, Some(PathBuf::from("prologue/assets")));
+        assert_eq!(opts.screenshot, Some(PathBuf::from("out.bmp")));
+        assert_eq!(opts.shot_every, Some(5));
+        assert_eq!(opts.shot_prefix, Some(PathBuf::from("out/frame")));
+
+        // The same options through the space form.
+        let opts = parsed(&[
+            "--width", "1600", "--height=900", "--frames", "120", "--assets",
+            "prologue/assets", "--screenshot", "out.bmp", "--shot-every", "5",
+            "--shot-prefix", "out/frame",
+        ]);
+        assert_eq!(opts.width, 1600);
+        assert_eq!(opts.height, 900);
+        assert_eq!(opts.frames, Some(120));
+        assert_eq!(opts.assets, Some(PathBuf::from("prologue/assets")));
+        assert_eq!(opts.screenshot, Some(PathBuf::from("out.bmp")));
+        assert_eq!(opts.shot_every, Some(5));
+        assert_eq!(opts.shot_prefix, Some(PathBuf::from("out/frame")));
+    }
+
+    #[test]
+    fn inline_values_reject_empty_for_every_value_option() {
+        for flag in [
+            "--width",
+            "--height",
+            "--frames",
+            "--assets",
+            "--screenshot",
+            "--shot-every",
+            "--shot-prefix",
+        ] {
+            let arg = format!("{flag}=");
+            let err = parse(&[&arg]).unwrap_err();
+            assert!(err.contains(flag), "{arg}: {err}");
+        }
+    }
+
+    #[test]
+    fn space_values_reject_empty_and_dash_prefixed_arguments() {
+        for flag in [
+            "--width",
+            "--height",
+            "--frames",
+            "--assets",
+            "--screenshot",
+            "--shot-every",
+            "--shot-prefix",
+        ] {
+            for bad in ["", "-h", "-1", "-", "--smoke", "--width=10"] {
+                assert!(parse(&[flag, bad]).is_err(), "{flag} {bad:?} must be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_path_values_may_begin_with_a_dash() {
+        assert_eq!(parsed(&["--assets=-h"]).assets, Some(PathBuf::from("-h")));
+        assert_eq!(
+            parsed(&["--screenshot=--smoke"]).screenshot,
+            Some(PathBuf::from("--smoke"))
+        );
+        assert_eq!(parsed(&["--shot-prefix=-"]).shot_prefix, Some(PathBuf::from("-")));
+    }
+
+    #[test]
+    fn inline_numeric_values_must_be_unsigned_and_fit_their_bound() {
+        for bad in [
+            "--frames=",
+            "--frames=-1",
+            "--frames=abc",
+            // u64::MAX + 1
+            "--frames=18446744073709551616",
+            "--width=",
+            "--width=-1",
+            "--width=abc",
+            "--width=16385",
+            "--height=4294967296",
+            "--shot-every=",
+            "--shot-every=-1",
+            "--shot-every=abc",
+        ] {
+            assert!(parse(&[bad]).is_err(), "{bad} must be rejected");
+        }
+        assert_eq!(parsed(&["--width=16384"]).width, MAX_WINDOW_DIM);
+        assert_eq!(parsed(&["--frames=0"]).frames, Some(0));
+        assert_eq!(parsed(&["--shot-every=0"]).shot_every, Some(0));
+    }
+
+    #[test]
+    fn the_last_occurrence_of_a_value_option_wins() {
+        let opts = parsed(&["--width", "800", "--width=1024", "--frames=1", "--frames", "2"]);
+        assert_eq!(opts.width, 1024);
+        assert_eq!(opts.frames, Some(2));
+
+        // The boolean pairs are last-wins too.
+        assert!(!parsed(&["--gpu-deferred", "--forward"]).gpu_deferred);
+        assert!(parsed(&["--forward", "--gpu-deferred"]).gpu_deferred);
+    }
+
+    #[test]
+    fn flags_do_not_take_inline_values() {
+        // `--smoke=1` is not a flag with a value; it is not a known form.
+        let err = parse(&["--smoke=1"]).unwrap_err();
+        assert!(err.contains("unknown argument"), "{err}");
     }
 
     #[test]

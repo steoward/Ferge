@@ -937,10 +937,23 @@ impl GtaVehicle {
         for part in &self.parts {
             let base = vertices.len() as u32;
             let matrix = part.transform.to_mat4();
+            // Normals live in the same space as the merged positions, so they
+            // follow the inverse transpose of the part matrix - the rotation
+            // alone is only correct under uniform scale.
+            let normal_matrix = matrix.inverse().map(|inverse| inverse.transpose());
             for vertex in &part.vertices {
                 let mut out = *vertex;
                 out.position = matrix.transform_point(vertex.position);
-                out.normal = part.transform.rotation.rotate_vector(vertex.normal).normalize();
+                out.normal = match normal_matrix {
+                    Some(normal_matrix) => normal_matrix.transform_vector(vertex.normal).normalize(),
+                    // A singular transform collapses the part; keep the
+                    // rotation direction instead of inventing a normal.
+                    None => part
+                        .transform
+                        .rotation
+                        .rotate_vector(vertex.normal)
+                        .normalize(),
+                };
                 vertices.push(out);
             }
             indices.extend(part.indices.iter().map(|index| index + base));
@@ -1562,12 +1575,16 @@ fn is_chassis_bone(name: &str) -> bool {
 /// Byte size of one `gr::Shader` entry (same layout as `rage`).
 const VEHICLE_SHADER_ENTRY_SIZE: usize = 48;
 
+/// Upper bound for the shader slots of a vehicle shader group (the same bound
+/// `rage::parse_shader_group` applies).
+const MAX_VEHICLE_SHADER_SLOTS: usize = 64;
+
 /// Reads the shader entries of a `gr::ShaderGroup`.
 ///
 /// This mirrors `rage::parse_shader_group` (48-byte entries reached through
-/// the `+0x10` pointer array) but keeps entries whose parameter pointer is
-/// null: vehicle groups contain placeholders, and dropping them would shift
-/// every later shader index.
+/// the `+0x10` pointer array, `shaderCount` at `+0x18`) but keeps entries whose
+/// parameter pointer is null: vehicle groups contain placeholders, and
+/// dropping them would shift every later shader index.
 fn read_vehicle_shaders(image: &RageImage, group_offset: Option<usize>) -> Vec<RageShader> {
     let mut shaders = Vec::new();
     let Some(group_offset) = group_offset else {
@@ -1579,7 +1596,16 @@ fn read_vehicle_shaders(image: &RageImage, group_offset: Option<usize>) -> Vec<R
     else {
         return shaders;
     };
-    for slot in 0..16usize {
+    // Read the declared slot count instead of assuming a fixed table size:
+    // truncating at sixteen would silently drop every shader past it, and
+    // reading past the count could admit unrelated pointers as entries.
+    let slot_count = image
+        .u16_at(group_offset + 0x18)
+        .map(usize::from)
+        .filter(|count| *count > 0)
+        .unwrap_or(16)
+        .min(MAX_VEHICLE_SHADER_SLOTS);
+    for slot in 0..slot_count {
         let Some(entry_pointer) = image.u64_at(arrays + slot * 8) else {
             break;
         };
@@ -4019,6 +4045,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn merged_binary_normals_use_the_inverse_transpose() {
+        // A part transform with a rotated, non-uniform scale: the merged .bin
+        // is in vehicle space, so normals must be carried by the inverse
+        // transpose of the part matrix, not by its rotation alone.
+        let transform = Transform::new(
+            Vec3::new(1.0, -2.0, 0.5),
+            Quat::from_axis_angle(Vec3::FORWARD, std::f32::consts::FRAC_PI_2),
+            Vec3::new(2.0, 0.5, 1.0),
+        );
+        let normal = Vec3::new(1.0, 1.0, 0.0).normalize();
+        let vertex = |position: Vec3| GtaVertex::new(position, normal, Vec2::ZERO, Vec4::ONE);
+        let part = GtaVehiclePart {
+            name: "wheel_fl".to_string(),
+            kind: GtaVehiclePartKind::Wheel(GtaWheelCorner::FrontLeft),
+            bone: Some("wheel_lf".to_string()),
+            transform,
+            vertices: vec![
+                vertex(Vec3::ZERO),
+                vertex(Vec3::new(1.0, 0.0, 0.0)),
+                vertex(Vec3::new(0.0, 1.0, 0.0)),
+            ],
+            indices: vec![0, 1, 2],
+            material: GtaVehicleMaterial::default(),
+        };
+        let vehicle = GtaVehicle {
+            name: "normals".to_string(),
+            parts: vec![part],
+            selected_lod: 0,
+            lod_triangle_counts: vec![1],
+            lod_switch_distances: [0.0; 4],
+            triangle_budget: 1,
+            missing_parts: Vec::new(),
+            bone_count: 1,
+            source_path: "synthetic".to_string(),
+        };
+
+        let merged = GtaVehicleModel::from_binary("normals", &vehicle.to_binary())
+            .expect("merged binary mesh parses");
+        let expected = transform
+            .to_mat4()
+            .inverse()
+            .expect("part transform is invertible")
+            .transpose()
+            .transform_vector(normal)
+            .normalize();
+        let rotation_only = transform.rotation.rotate_vector(normal).normalize();
+        assert!(
+            (expected - rotation_only).length() > 0.1,
+            "the fixture must separate the two formulas"
+        );
+        for vertex in &merged.vertices {
+            assert!(
+                (vertex.normal - expected).length() < 1e-4,
+                "normal {:?} is not the inverse-transpose direction {:?}",
+                vertex.normal,
+                expected
+            );
+        }
+    }
+
     // --- QA-GTA-06: LOD slot identity -------------------------------------
 
     /// Adds a second drawable that only provides LOD slot 2.
@@ -4165,6 +4252,29 @@ mod tests {
         assert_eq!(
             vehicle.part("wheel_fl").unwrap().material.shader_name,
             Some("vehicle_tire")
+        );
+    }
+
+    #[test]
+    fn shader_table_honours_the_declared_slot_count_past_sixteen() {
+        let mut image = synthetic_vehicle_fragment();
+        // Twenty shader slots, slot 18 carrying a known name.
+        put_u16(&mut image.image, 0x200 + 0x18, 20);
+        for slot in 0..20usize {
+            put_ptr(&mut image.image, 0x240 + slot * 8, 0x2800 + slot * 0x30);
+        }
+        write_shader(
+            &mut image.image,
+            0x2800 + 18 * 0x30,
+            crate::ycd::jenkins_one_at_a_time(b"vehicle_mesh"),
+        );
+        // The chassis geometry votes with shader index 18.
+        put_u16(&mut image.image, 0x630, 18);
+
+        let vehicle = GtaVehicle::from_fragment("shaders", &image, 3).expect("assemble");
+        assert_eq!(
+            vehicle.part("chassis").unwrap().material.shader_name,
+            Some("vehicle_mesh")
         );
     }
 

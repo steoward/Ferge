@@ -83,8 +83,15 @@ pub struct GtaMaterial {
     pub detail: Option<TextureAsset>,
     pub wrinkle: Option<TextureAsset>,
     /// UV multiplier applied to the detail map by the deferred shader.
+    ///
+    /// No RAGE drawable carries a numeric value for it today, so ped
+    /// materials keep the neutral default; the consumer sanitises whatever a
+    /// future source supplies.
     pub detail_scale: Vec2,
     /// Wrinkle blend weight in `0..=1` for the deferred shader.
+    ///
+    /// Same as [`Self::detail_scale`]: not authored from RAGE data yet, so it
+    /// stays at the neutral default.
     pub wrinkle_strength: f32,
 }
 
@@ -1217,6 +1224,43 @@ impl AssetLibrary {
         }
     }
 
+    /// Deletes every GL texture this library uploaded and zeroes the handles.
+    ///
+    /// `App` owns the GL context through its window, declared after this
+    /// library, so field drops release these while the context is still
+    /// current. A caller that can outlive its context must call this first:
+    /// afterwards the handles are gone and a second call is a no-op.
+    pub fn release_gl_resources(&mut self) {
+        for id in self.take_gl_texture_ids() {
+            unsafe { gl::glDeleteTextures(1, &id) };
+        }
+    }
+
+    /// Zeroes and returns every distinct non-zero texture handle.
+    ///
+    /// Split from [`Self::release_gl_resources`] so the ownership bookkeeping
+    /// is testable without a GL context.
+    fn take_gl_texture_ids(&mut self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let mut take = |slot: &mut u32| {
+            let id = std::mem::take(slot);
+            if id != 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        };
+        for texture in self.textures.values_mut() {
+            take(&mut texture.gl_id);
+        }
+        for material in &mut self.gta_materials {
+            for slot in PedTextureMap::ALL {
+                if let Some(texture) = material.map_mut(slot) {
+                    take(&mut texture.gl_id);
+                }
+            }
+        }
+        ids
+    }
+
     pub fn report(&self) {
         println!(
             "[ASSETS] models: {} real / {} procedural | textures: {} real / {} procedural | skinned: {}",
@@ -1238,6 +1282,12 @@ impl AssetLibrary {
                 .map(|model| model.bone_count())
                 .unwrap_or(0)
         );
+    }
+}
+
+impl Drop for AssetLibrary {
+    fn drop(&mut self) {
+        self.release_gl_resources();
     }
 }
 
@@ -2050,6 +2100,31 @@ mod tests {
         assert_eq!(slot, 9);
         assert_eq!(store_uploaded_texture(&mut slot, 9), None);
         assert_eq!(slot, 9);
+    }
+
+    #[test]
+    fn uploaded_texture_handles_are_released_exactly_once() {
+        let mut library = empty_library(AssetRoots::resolve(None));
+        library.textures.insert("a".into(), texture_asset("a", 5));
+        library.textures.insert("b".into(), texture_asset("b", 7));
+        let mut material = GtaMaterial::default();
+        material.set_map(PedTextureMap::Diffuse, texture_asset("head", 9));
+        // Two slots sharing one handle are deleted once.
+        material.set_map(PedTextureMap::Normal, texture_asset("head_n", 9));
+        library.gta_materials.push(material);
+
+        let mut ids = library.take_gl_texture_ids();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![5, 7, 9]);
+        assert!(library.textures.values().all(|texture| texture.gl_id == 0));
+        assert!(library.gta_materials.iter().all(|material| {
+            PedTextureMap::ALL
+                .into_iter()
+                .all(|slot| material.gl_texture(slot) == 0)
+        }));
+        // The second release finds nothing left, so `Drop` after this test
+        // issues no GL call.
+        assert!(library.take_gl_texture_ids().is_empty());
     }
 
     #[test]

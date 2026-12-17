@@ -14,24 +14,78 @@ use ow_math::Vec3;
 use crate::camera::{wrap_angle, CameraRig};
 use crate::collision::dist_xz;
 use crate::input::PlayerInput;
-use crate::level::{Level, CASH_PILES, CASH_REQUIRED, TRAIN_TRIGGER, VAULT_DOOR_Z};
+use crate::level::{Level, CASH_PILES, CASH_REQUIRED, CASH_TOTAL, TRAIN_TRIGGER, VAULT_DOOR_Z};
 use crate::mission::{Mission, Stage};
 use crate::weapons::has_los;
 
 /// Result of a scripted run.
 #[derive(Debug, Default)]
 pub struct SmokeReport {
+    /// Simulated frames: `1..=u64::MAX` for a report that can pass.
     pub frames: u64,
+    /// Wall-clock seconds: `0.0..=f64::MAX` (see [`WALL_SECONDS_BOUNDS`]).
     pub wall_seconds: f64,
     pub final_stage: Option<Stage>,
     pub stages: Vec<Stage>,
+    /// Collected cash: `0..=CASH_TOTAL`, and at least `CASH_REQUIRED` to pass.
     pub cash: u32,
+    /// Dead cops: capped by the level's `CopSpawn` markers, so there is no
+    /// static upper bound the report could check on its own.
     pub cops_killed: u32,
+    /// Hit ratio: `0.0..=1.0` (see [`ACCURACY_BOUNDS`]).
     pub accuracy: f32,
+    /// Simulated seconds: `0.0..=f32::MAX` (see [`ELAPSED_BOUNDS`]).
     pub elapsed: f32,
     pub screenshot: Option<String>,
     pub errors: Vec<String>,
 }
+
+/// Inclusive bounds for one [`SmokeReport`] statistic.
+///
+/// The bounds are the domain of the field's producer, not round numbers: each
+/// constant below cites where its value comes from.
+#[derive(Clone, Copy, Debug)]
+struct StatBounds {
+    /// Field name, used verbatim in the validation error.
+    name: &'static str,
+    /// Smallest value the producer can emit.
+    min: f64,
+    /// Largest value the producer can emit.
+    max: f64,
+}
+
+impl StatBounds {
+    const fn new(name: &'static str, min: f64, max: f64) -> Self {
+        Self { name, min, max }
+    }
+
+    /// Pushes a named error when `value` is non-finite or outside the bounds.
+    fn check(self, value: f64, errs: &mut Vec<String>) {
+        if !value.is_finite() {
+            errs.push(format!("non-finite statistic {}={value}", self.name));
+        } else if !(self.min..=self.max).contains(&value) {
+            errs.push(format!(
+                "out-of-range statistic {}={value} (documented range [{}, {}])",
+                self.name, self.min, self.max
+            ));
+        }
+    }
+}
+
+/// `wall_seconds` is `Instant::elapsed().as_secs_f64()`: a monotonic-clock
+/// duration, so it is never negative, and an f64 is its full domain.
+const WALL_SECONDS_BOUNDS: StatBounds = StatBounds::new("wall_seconds", 0.0, f64::MAX);
+
+/// `elapsed` is `Mission::total_time`, the sum of `FIXED_DT * time_scale`
+/// over the simulated frames. The engine's `time_scale` never exceeds 1.0
+/// (1.0 normally, 0.35 in the train slow-motion), so the sum cannot be
+/// negative; f32 is the field's type.
+const ELAPSED_BOUNDS: StatBounds = StatBounds::new("elapsed", 0.0, f32::MAX as f64);
+
+/// `accuracy` is `Mission::accuracy()`: `shots_hit / shots_fired`. A hit is
+/// only recorded for a shot that was actually fired, so the ratio cannot
+/// leave `0.0..=1.0` (it is 0.0 before the first shot).
+const ACCURACY_BOUNDS: StatBounds = StatBounds::new("accuracy", 0.0, 1.0);
 
 impl SmokeReport {
     /// Stage order the mission must produce for a successful run.
@@ -57,18 +111,23 @@ impl SmokeReport {
         if self.frames == 0 {
             errs.push("smoke run recorded no simulated frames".to_string());
         }
-        // Statistics feed `summary()` and CI logs; NaN/inf there would hide a
-        // broken run behind a PASS, so they are a validation failure.
-        for (name, value, upper) in [
-            ("wall_seconds", self.wall_seconds, f64::MAX),
-            ("elapsed", f64::from(self.elapsed), f64::MAX),
-            ("accuracy", f64::from(self.accuracy), 1.0),
+        // Statistics feed `summary()` and CI logs; NaN/inf or an impossible
+        // magnitude there would hide a broken run behind a PASS, so each one
+        // is checked against the documented range of its producer.
+        for (bounds, value) in [
+            (WALL_SECONDS_BOUNDS, self.wall_seconds),
+            (ELAPSED_BOUNDS, f64::from(self.elapsed)),
+            (ACCURACY_BOUNDS, f64::from(self.accuracy)),
         ] {
-            if !value.is_finite() {
-                errs.push(format!("non-finite statistic {name}={value}"));
-            } else if !(0.0..=upper).contains(&value) {
-                errs.push(format!("out-of-range statistic {name}={value}"));
-            }
+            bounds.check(value, &mut errs);
+        }
+        // Cash only grows from the three `CASH_PILES` in `update_collect_cash`,
+        // each collected once, so no smoke run can report more than their sum.
+        if self.cash > CASH_TOTAL {
+            errs.push(format!(
+                "cash ${} exceeds the ${CASH_TOTAL} in the level",
+                self.cash
+            ));
         }
         if self.final_stage != Some(Stage::Passed) {
             errs.push(format!(
@@ -705,6 +764,110 @@ mod tests {
             report.accuracy = accuracy;
             assert!(report.validate().is_empty());
         }
+    }
+
+    /// Corrupts a valid report and asserts whether validation passes. A
+    /// rejection must name the corrupted field.
+    fn assert_range(field: &str, corrupt: impl FnOnce(&mut SmokeReport), valid: bool) {
+        let mut report = complete_report();
+        corrupt(&mut report);
+        let errs = report.validate();
+        assert_eq!(errs.is_empty(), valid, "{field}: {errs:?}");
+        if !valid {
+            assert!(
+                errs.iter().any(|e| e.contains(field)),
+                "{field} must be named in {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accuracy_range_boundaries_are_pinned() {
+        // min - 1, min, min + 1 (min + 1 is already the max).
+        for (value, valid) in [(-1.0, false), (0.0, true), (1.0, true)] {
+            assert_range("accuracy", |r| r.accuracy = value, valid);
+        }
+        // max - 1, max, max + 1.
+        for (value, valid) in [(0.0, true), (1.0, true), (2.0, false)] {
+            assert_range("accuracy", |r| r.accuracy = value, valid);
+        }
+        // Interior value stays valid.
+        assert_range("accuracy", |r| r.accuracy = 0.5, true);
+    }
+
+    #[test]
+    fn elapsed_range_boundaries_are_pinned() {
+        // min - 1, min, min + 1.
+        for (value, valid) in [(-1.0, false), (0.0, true), (1.0, true)] {
+            assert_range("elapsed", |r| r.elapsed = value, valid);
+        }
+        // At the top of the f32 range the ulp is far larger than 1.0, so
+        // "max - 1" rounds to max; one step past max is the next float, inf.
+        for (value, valid) in [
+            (f32::MAX.next_down(), true),
+            (f32::MAX, true),
+            (f32::MAX.next_up(), false),
+        ] {
+            assert_range("elapsed", |r| r.elapsed = value, valid);
+        }
+    }
+
+    #[test]
+    fn wall_seconds_range_boundaries_are_pinned() {
+        // min - 1, min, min + 1.
+        for (value, valid) in [(-1.0, false), (0.0, true), (1.0, true)] {
+            assert_range("wall_seconds", |r| r.wall_seconds = value, valid);
+        }
+        // As above: max - 1 ulp, max, one step past max (inf).
+        for (value, valid) in [
+            (f64::MAX.next_down(), true),
+            (f64::MAX, true),
+            (f64::MAX.next_up(), false),
+        ] {
+            assert_range("wall_seconds", |r| r.wall_seconds = value, valid);
+        }
+    }
+
+    #[test]
+    fn cash_is_bounded_by_the_money_in_the_level() {
+        let mut report = complete_report();
+        // Every pile is the ceiling; one more than the level holds is a bug.
+        for value in [CASH_TOTAL - 1, CASH_TOTAL] {
+            report.cash = value;
+            assert!(
+                !report.validate().iter().any(|e| e.contains("exceeds")),
+                "cash={value} must be accepted"
+            );
+        }
+        for value in [CASH_TOTAL + 1, u32::MAX] {
+            report.cash = value;
+            let errs = report.validate();
+            assert!(
+                errs.iter().any(|e| e.contains("cash") && e.contains("exceeds")),
+                "cash={value}: {errs:?}"
+            );
+        }
+        // The required-cash floor is pinned by
+        // `a_pass_without_the_required_cash_fails_validation`.
+    }
+
+    #[test]
+    fn reports_at_the_range_extremes_still_validate() {
+        let mut report = complete_report();
+        report.frames = 1;
+        report.wall_seconds = 0.0;
+        report.elapsed = 0.0;
+        report.accuracy = 0.0;
+        report.cash = CASH_REQUIRED;
+        assert_eq!(report.validate(), Vec::<String>::new());
+
+        let mut report = complete_report();
+        report.frames = u64::MAX;
+        report.wall_seconds = f64::MAX;
+        report.elapsed = f32::MAX;
+        report.accuracy = 1.0;
+        report.cash = CASH_TOTAL;
+        assert_eq!(report.validate(), Vec::<String>::new());
     }
 
     #[test]

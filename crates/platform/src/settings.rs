@@ -109,9 +109,19 @@ impl NetSettings {
     ///
     /// Server names are normalized the same way the INI parser does it
     /// (trimmed, lowercased), so callers can look up the address they dialed.
+    /// The stored map is public and may contain keys inserted with their
+    /// original case; lookup normalizes those too instead of reporting a
+    /// present pin as absent (which would downgrade to first-use trust).
     pub fn known_host(&self, server: &str) -> Option<&str> {
+        let server = normalize_host(server);
         self.known_hosts
-            .get(&normalize_host(server))
+            .get(&server)
+            .or_else(|| {
+                self.known_hosts
+                    .iter()
+                    .find(|(host, _)| normalize_host(host) == server)
+                    .map(|(_, pin)| pin)
+            })
             .map(String::as_str)
     }
 
@@ -458,7 +468,11 @@ impl EngineSettings {
 /// keeping a hand-edited file from smuggling megabyte-long names around.
 const MAX_BINDING_NAME_LEN: usize = 64;
 
-/// Longest accepted server name or pin text in `[net]`.
+/// Longest `[net]` text written verbatim.
+///
+/// This is not a rejection limit: longer host or pin text is hex-escaped by
+/// [`encode_ini_text`] and preserved, because dropping it would silently
+/// downgrade the host to first-use trust.
 const MAX_KNOWN_HOST_LEN: usize = 255;
 
 /// Whether `text` can be written as an INI key token without corrupting the
@@ -997,6 +1011,23 @@ known_host.=emptyhost
         assert!(!settings.net.known_hosts.contains_key(""));
         // The preserved text survives a write/parse cycle unchanged.
         assert_eq!(EngineSettings::from_ini(&settings.to_ini()), settings);
+    }
+
+    #[test]
+    fn known_host_lookup_normalizes_directly_inserted_keys() {
+        // `known_hosts` is a public map: a caller (or the test above) may
+        // insert a host with its original case without going through
+        // `set_known_host`. Lookup must still find it, like every other
+        // host spelling, instead of silently reporting "no pin" (which
+        // would downgrade the next connection to first-use trust).
+        let mut settings = EngineSettings::default();
+        settings
+            .net
+            .known_hosts
+            .insert("Example.Test:7777".to_string(), "ab".to_string());
+        assert_eq!(settings.net.known_host("example.test:7777"), Some("ab"));
+        assert_eq!(settings.net.known_host(" EXAMPLE.Test:7777 "), Some("ab"));
+        assert_eq!(settings.net.known_host("other.test:7777"), None);
     }
 
     #[test]

@@ -4248,6 +4248,83 @@ mod tests {
         out
     }
 
+    /// One pause surface on a window below the full-layout floor.
+    ///
+    /// The compact layout scrolls a whole-item window instead of refusing the
+    /// menu, so every row it emits must be inside the window and the panel, the
+    /// selected row must be visible, and nothing may overhang the panel edge -
+    /// a row cut by the scroll window would paint past its bottom.
+    fn assert_scrolled_pause_surface(
+        name: &str,
+        tree: &crate::ui::UiTree,
+        viewport: Vec2,
+        panel: Rect,
+    ) {
+        use crate::ui::UiCommand;
+        // The selected row's background: the only highlight a pause tree paints.
+        const SELECTED_ROW: [f32; 4] = [0.94, 0.78, 0.32, 0.16];
+
+        let commands = tree.layout(viewport);
+        let interactive = tree.interactive_rects(viewport);
+        assert!(
+            !interactive.is_empty(),
+            "{name} shows no selectable row at all on {viewport:?}"
+        );
+        for rect in &interactive {
+            assert!(
+                rect.x >= -0.001
+                    && rect.y >= -0.001
+                    && rect.x + rect.w <= viewport.x + 0.001
+                    && rect.y + rect.h <= viewport.y + 0.001,
+                "{name} puts a row at {rect:?} outside a {viewport:?} window"
+            );
+            assert!(
+                rect.x >= panel.x - 0.001
+                    && rect.y >= panel.y - 0.001
+                    && rect.x + rect.w <= panel.x + panel.w + 0.001
+                    && rect.y + rect.h <= panel.y + panel.h + 0.001,
+                "{name} puts a row at {rect:?} outside its panel {panel:?} on {viewport:?}"
+            );
+            // The row is emitted whole: its padded background exists and the
+            // padding is still inside the panel. A window that cut an item
+            // would leave one of these hanging over the panel edge.
+            let padded = Rect::new(rect.x - 8.0, rect.y - 4.0, rect.w + 16.0, rect.h + 6.0);
+            assert!(
+                commands.iter().any(|command| matches!(
+                    command,
+                    UiCommand::Rect { rect, .. } if *rect == padded
+                )),
+                "{name} drew row {rect:?} without its whole background on {viewport:?}"
+            );
+            assert!(
+                padded.y >= panel.y - 0.001 && padded.y + padded.h <= panel.y + panel.h + 0.001,
+                "{name} split a row at the panel edge ({padded:?} vs {panel:?}) on {viewport:?}"
+            );
+        }
+
+        let selected: Vec<Rect> = commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Rect { rect, color } if *color == SELECTED_ROW => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            selected.len(),
+            1,
+            "{name} must highlight exactly the selected row on {viewport:?}"
+        );
+        assert!(
+            interactive.iter().any(|rect| Rect::new(
+                rect.x - 8.0,
+                rect.y - 4.0,
+                rect.w + 16.0,
+                rect.h + 6.0
+            ) == selected[0]),
+            "{name} scrolled the selected row out of the window on {viewport:?}"
+        );
+    }
+
     /// The longest failure reason the shipped mission can produce today, with
     /// room to spare: `mission.rs` fails with "The getaway truck was destroyed"
     /// (31 characters), so this is 72 characters of the same shape - the text
@@ -4743,7 +4820,9 @@ mod tests {
     }
 
     /// Every supported window height shows the whole pause surface, and every
-    /// height below the contract shows the refusal card - never a clipped menu.
+    /// height below the contract scrolls a whole-item window - never a clipped
+    /// menu. Every row the window emits stays inside the window and the panel,
+    /// the selected row stays visible, and no item is cut in half.
     ///
     /// Widths are swept as well: the panel clamps its own width and the key-hint
     /// line shrinks to fit, so a narrow window must not push text out of the
@@ -4785,7 +4864,9 @@ mod tests {
             (1280.0, 420.0),
             (1280.0, 360.0),
             (1280.0, 200.0),
+            (500.0, 400.0),
             (480.0, 360.0),
+            (320.0, 200.0),
             (200.0, 200.0),
         ] {
             let viewport = Vec2::new(win_w, win_h);
@@ -4794,19 +4875,51 @@ mod tests {
                 PauseFit::TooSmall,
                 "{win_w}x{win_h} is below the {PAUSE_MIN_VIEWPORT_H} px contract"
             );
+            let panel = pause_panel_rect(viewport);
             for (name, tree) in pause_surfaces(viewport) {
-                assert!(
-                    tree.interactive_rects(viewport).is_empty(),
-                    "{name} still offers rows on a {win_w}x{win_h} window instead of refusing"
-                );
                 for rect in command_bounds(&tree, viewport) {
                     assert!(
                         rect.x >= -0.001
                             && rect.y >= -0.001
                             && rect.x + rect.w <= viewport.x + 0.001
                             && rect.y + rect.h <= viewport.y + 0.001,
-                        "{name} draws its refusal at {rect:?}, outside a {win_w}x{win_h} window"
+                        "{name} draws {rect:?}, outside a {win_w}x{win_h} window"
                     );
+                    // The whole surface is inside the panel as well: the panel
+                    // is inset from the window, so this catches an item that is
+                    // only half emitted at the scroll window's bottom edge.
+                    assert!(
+                        rect.x >= panel.x - 0.001
+                            && rect.y >= panel.y - 0.001
+                            && rect.x + rect.w <= panel.x + panel.w + 0.001
+                            && rect.y + rect.h <= panel.y + panel.h + 0.001,
+                        "{name} draws {rect:?} outside its panel {panel:?} on a {win_w}x{win_h} window"
+                    );
+                }
+                assert_scrolled_pause_surface(name, &tree, viewport, panel);
+            }
+
+            // The window exists to keep the selection reachable: select every
+            // row of every surface in turn and require it to stay visible.
+            let mut menu = crate::menu::PauseMenu::new(0.8, true, 1.0);
+            menu.open = true;
+            for selected in 0..crate::menu::MENU_ITEMS.len() {
+                menu.selected = selected;
+                let tree = menu.model(true).tree(viewport);
+                assert_scrolled_pause_surface("MENU", &tree, viewport, panel);
+            }
+            for page in ["AUDIO", "VIDEO", "INPUT", "GAME"] {
+                menu.handle(crate::menu::MenuKeys {
+                    tab: true,
+                    ..Default::default()
+                });
+                menu.handle(crate::menu::MenuKeys::default());
+                let rows = menu.settings().row_count();
+                assert!(rows > 0, "{page} has no rows to keep visible");
+                for selected in 0..rows {
+                    menu.set_selected(selected);
+                    let tree = menu.model(true).tree(viewport);
+                    assert_scrolled_pause_surface(page, &tree, viewport, panel);
                 }
             }
         }

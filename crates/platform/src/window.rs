@@ -221,12 +221,16 @@ unsafe extern "system" fn window_proc(
                 state.client_width.store(width, Ordering::Relaxed);
                 state.client_height.store(height, Ordering::Relaxed);
                 state.push_event(WindowEvent::Resized { width, height });
+                // The capture clip is a screen rectangle: keep it on the new
+                // client area instead of the one that was current at capture.
+                refresh_owned_clip(hwnd);
                 return 0;
             }
             winapi::um::winuser::WM_MOVE => {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 state.push_event(WindowEvent::Moved { x, y });
+                refresh_owned_clip(hwnd);
                 return 0;
             }
             winapi::um::winuser::WM_SETFOCUS => {
@@ -424,6 +428,43 @@ impl ClipOwnership {
 
 #[cfg(windows)]
 static CURSOR_CLIP: Mutex<ClipOwnership> = Mutex::new(ClipOwnership { owner: None });
+
+/// Confines the cursor to `hwnd`'s client area (screen coordinates).
+///
+/// Returns `false` (leaving the cursor untouched) for an empty client area,
+/// which is what a minimized window reports: clipping to a zero-size rectangle
+/// would trap the pointer in a single point.
+#[cfg(windows)]
+unsafe fn clip_cursor_to_client(hwnd: winapi::shared::windef::HWND) -> bool {
+    let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
+    winapi::um::winuser::GetClientRect(hwnd, &mut rect);
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    let mut origin = winapi::shared::windef::POINT { x: 0, y: 0 };
+    winapi::um::winuser::ClientToScreen(hwnd, &mut origin);
+    rect.left += origin.x;
+    rect.right += origin.x;
+    rect.top += origin.y;
+    rect.bottom += origin.y;
+    winapi::um::winuser::ClipCursor(&rect) != 0
+}
+
+/// Re-installs the clip after the window moved or resized.
+///
+/// `ClipCursor` takes a screen rectangle, so the rectangle recorded when the
+/// clip was claimed goes stale as soon as the window moves or changes size
+/// (keyboard-driven Aero Snap, DPI/resolution changes, programmatic resizes),
+/// trapping the pointer in the old area. Only the current owner touches it.
+#[cfg(windows)]
+fn refresh_owned_clip(hwnd: winapi::shared::windef::HWND) {
+    let ownership = CURSOR_CLIP.lock();
+    if ownership.owner == Some(hwnd as isize) {
+        unsafe {
+            clip_cursor_to_client(hwnd);
+        }
+    }
+}
 
 /// Owns thread-affine window and graphics resources. Create, use and drop
 /// this window on its event-loop thread.
@@ -1233,24 +1274,16 @@ impl NativeWindow {
     pub fn set_cursor_clipped(&self, clip: bool) {
         #[cfg(windows)]
         if clip {
-            unsafe {
-                if self.hwnd.is_null() {
-                    return;
-                }
-                // Hold the ownership lock across the Win32 calls so the
-                // recorded owner always matches the clip actually in force.
-                let mut ownership = CURSOR_CLIP.lock();
-                ownership.claim(self.hwnd as isize);
+            if self.hwnd.is_null() {
+                return;
+            }
+            // Hold the ownership lock across the Win32 calls so the
+            // recorded owner always matches the clip actually in force.
+            let mut ownership = CURSOR_CLIP.lock();
+            ownership.claim(self.hwnd as isize);
 
-                let mut rect: winapi::shared::windef::RECT = std::mem::zeroed();
-                winapi::um::winuser::GetClientRect(self.hwnd, &mut rect);
-                let mut origin = winapi::shared::windef::POINT { x: 0, y: 0 };
-                winapi::um::winuser::ClientToScreen(self.hwnd, &mut origin);
-                rect.left += origin.x;
-                rect.right += origin.x;
-                rect.top += origin.y;
-                rect.bottom += origin.y;
-                winapi::um::winuser::ClipCursor(&rect);
+            unsafe {
+                clip_cursor_to_client(self.hwnd);
                 winapi::um::winuser::SetCapture(self.hwnd);
             }
         } else {
@@ -4356,6 +4389,61 @@ void main() {
             std::ptr::null_mut(),
             "the real owner must release the capture"
         );
+    }
+
+    /// The clip rectangle is in screen space: moving or resizing the window
+    /// while it owns the clip must move the rectangle with it, or the pointer
+    /// stays trapped in the area the window had when capture started.
+    #[cfg(windows)]
+    #[test]
+    fn test_owned_clip_follows_window_move_and_resize() {
+        let _guard = capture_test_guard();
+        let initial_clip = clip_rect();
+
+        let window = hidden_window("Clip follows");
+        window.set_mouse_capture(true);
+        let captured = clip_rect();
+        assert_ne!(captured, initial_clip, "capture must install a clip");
+
+        // A real resize dispatches WM_SIZE synchronously.
+        let resized = unsafe {
+            winapi::um::winuser::SetWindowPos(
+                window.hwnd(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                320,
+                240,
+                winapi::um::winuser::SWP_NOMOVE
+                    | winapi::um::winuser::SWP_NOZORDER
+                    | winapi::um::winuser::SWP_NOACTIVATE,
+            )
+        };
+        assert_ne!(resized, 0);
+        let after_resize = clip_rect();
+        assert_ne!(after_resize, captured, "the clip must follow a resize");
+
+        // Moving shifts the screen-space origin of the same client rect.
+        let mut bounds: winapi::shared::windef::RECT = unsafe { std::mem::zeroed() };
+        unsafe { winapi::um::winuser::GetWindowRect(window.hwnd(), &mut bounds) };
+        let moved = unsafe {
+            winapi::um::winuser::SetWindowPos(
+                window.hwnd(),
+                std::ptr::null_mut(),
+                bounds.left + 50,
+                bounds.top + 50,
+                0,
+                0,
+                winapi::um::winuser::SWP_NOSIZE
+                    | winapi::um::winuser::SWP_NOZORDER
+                    | winapi::um::winuser::SWP_NOACTIVATE,
+            )
+        };
+        assert_ne!(moved, 0);
+        assert_ne!(clip_rect(), after_resize, "the clip must follow a move");
+
+        window.set_mouse_capture(false);
+        assert_eq!(clip_rect(), initial_clip, "release must undo the clip");
     }
 
     /// The `ShowCursor` counter is per-thread: a hide performed on one thread

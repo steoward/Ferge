@@ -902,6 +902,45 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
             cpu_total_ms / gpu_ms.max(1e-6)
         );
     }
+    // Separate metric, never mixed into the number above: the game ships four
+    // 1024^2 directional cascades (`SHADOW_MAP_SIZE`/`SHADOW_CASCADE_COUNT` in
+    // `prologue/src/render.rs`), so the single-map frame time hides the cost of
+    // the shadow scheme actually rendered. Same scene, lights and camera; only
+    // the shadow scheme differs, and the cascade array is 1024^2 on the GPU.
+    let mut cascade_pass = ShadowPass::new(PARITY_SHADOW_MAP_SIZE, PARITY_CASCADE_COUNT);
+    cascade_pass.update_cascades(&view, 60f32.to_radians(), 640.0 / 480.0, 0.1, 200.0, light_dir);
+    let gpu_cascades = GpuCascade::from_shadow_pass(&cascade_pass);
+    assert_eq!(
+        gpu_cascades.len(),
+        PARITY_CASCADE_COUNT as usize,
+        "the cascade timing must measure the shipped cascade count"
+    );
+    let cascade_lighting = GpuLighting {
+        point_lights: &point_lights,
+        spot_lights: &spot_lights,
+        ..GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO).with_cascades(&gpu_cascades)
+    };
+    for _ in 0..3 {
+        gpu.render(&objects, &view, &projection, &cascade_lighting);
+    }
+    gpu.finish();
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        gpu.render(&objects, &view, &projection, &cascade_lighting);
+    }
+    gpu.finish();
+    let cascade_gpu_ms = t0.elapsed().as_secs_f64() / frames as f64 * 1000.0;
+    println!(
+        "  640x480 x{} cascades       : {:>7.2} ms/frame | {:>+6.2} ms vs single map (separate metric)",
+        PARITY_CASCADE_COUNT,
+        cascade_gpu_ms,
+        cascade_gpu_ms - gpu_ms
+    );
+    // The readbacks below expect the single-map frame that was timed above,
+    // so put it back before reading the pixel and the lighting buffer.
+    gpu.render(&objects, &view, &projection, &lighting);
+    gpu.finish();
+
     let pixel = gpu.read_pixel(320, 240);
     println!("  centre pixel RGBA           : {pixel:?}");
     assert!(

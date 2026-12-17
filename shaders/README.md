@@ -7,7 +7,7 @@ below GL 4.5 runs; the derived arm exists but is **not enabled**
 (`HLSL_GROUND_SHADOW_ARM_ENABLED = false`, see
 `docs/reviews/hlsl-shadow-parity.md` §0), so today every driver runs the
 hand-written pair. This directory is nevertheless **not** optional at build
-time: `crates/shader/src/shipped.rs` `include_str!`s all six goldens, so
+time: `crates/shader/src/shipped.rs` `include_str!`s all seven goldens, so
 deleting one breaks `cargo build` rather than silently falling back.
 
 Design contract: [`docs/design/hlsl-shader-path.md`](../docs/design/hlsl-shader-path.md).
@@ -76,14 +76,17 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `SkyDomeFragment.glsl` | 3933 | `B5AE9254DA83D98C` |
 | `QuadVertex.glsl` | 239 | `93071B17CD0EEDEE` |
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
+| `TaaFragment.glsl` | 6983 | `1CA7733A230DC13F` |
 
-## Six traps this pipeline actually produced
+## Seven traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
-texture (`DOWNSAMPLE_FRAGMENT`), and trap 6 while auditing the cache. Each would
-have shipped a wrong, invisible or unreproducible shader, and each is written up
-with the observation that produced it rather than from first principles.
+texture (`DOWNSAMPLE_FRAGMENT`), trap 6 while auditing the cache, and trap 7
+while porting the first multi-target, multi-sampler shader (`TAA_FRAGMENT`).
+Each would have shipped a wrong, invisible or unreproducible shader, and each is
+written up with the observation that produced it rather than from first
+principles.
 
 ### 1. HLSL has no attribute slots — `[[vk::location(n)]]` is mandatory
 
@@ -118,6 +121,13 @@ engine keeps calling `glUniformMatrix4fv(..., GL_FALSE, ...)` with its
 column-major `Mat4`. Any future "cleanup" that swaps the multiplication order,
 drops `row_major`, or flips the upload transpose inverts every transform in the
 scene. Leave it alone; this paragraph is the reason.
+
+The fragment-stage port of the TAA resolve shows the same lowering with an extra
+artifact: `layout(row_major) mat4 u_prev_view_proj;` plus
+`vec4(_58.xyz, 1.0) * spvWorkaroundRowMajor(TaaParams.u_prev_view_proj)` in
+`shaders/generated/TaaFragment.glsl`. `spvWorkaroundRowMajor` is a
+spirv-cross-generated identity helper, not something the HLSL wrote; the
+product is still the original column-major maths. Same rule: leave it alone.
 
 ### 3. Uniforms arrive inside a uniform block, so name-based upload breaks
 
@@ -158,6 +168,14 @@ NaN input into a *different* NaN-free result than the Rust path, so a
 byte-comparison of the two paths would not catch it. Check the lowering before
 claiming parity on any shader that ingests untrusted floats.
 
+The TAA resolve hit the same lowering twice more: `min(lo, neighbor)` /
+`max(hi, neighbor)` came back as the `mix(mix(..., isnan(...)), ...)` form, and
+so did `max(0.05, 0.02 * clip.w)` in `TaaFragment.glsl`. Neither can change this
+image - the neighbourhood values are sanitised to finite numbers before the
+min/max, and the tolerance is only evaluated when `clip.w > 0.0` - but the
+lowering is visible in the golden, so the reader knows it was checked rather
+than missed.
+
 ### 5. A sampled texture is renamed into a combined sampler
 
 The first sight is easy to miss. `Texture2D u_source : register(t0)` plus
@@ -182,15 +200,48 @@ silent:
 A ported sampling shader needs an explicit name mapping from the HLSL variables
 to the generated combined name, derived from the golden rather than guessed.
 
+With four samplers in one shader (`TaaFragment`) the same rename applies four
+times, and the golden's declaration order is not the register order
+(`u_position`, `u_current`, `u_prev_position`, `u_history` are registers t2, t0,
+t3, t1): the order is SPIR-V id order, so the mapping table must be keyed by
+variable name, never by position.
+
 ### 6. The cache key is byte-sensitive and the output is not
 
 A comment or whitespace edit to an `.hlsl` source changes the translation cache
 key (the key hashes the source bytes) but **does not** change the generated GLSL:
 an independent regeneration from a comment-and-whitespace-mutated source produced
-byte-identical goldens for **all six** shaders. So a comment edit
+byte-identical goldens for **all six** shaders. The seventh port is covered by
+the same property in `cache_key_is_source_sensitive_for_every_port`, which
+performs the comment-only edit for every port in its table. So a comment edit
 costs a recompile and never a golden diff, which is what keeps reviewer diffs
 honest. Do not "optimise" this by hashing a normalised source — the cache would
 then serve output for a source nobody has.
+
+### 7. A multi-target fragment shader loses `gl_FragData`'s implicit index
+
+`TAA_FRAGMENT` writes two attachments the GLSL 1.30 way:
+
+```glsl
+gl_FragData[0] = ...;  // resolved HDR colour
+gl_FragData[1] = ...;  // world position for next frame's rejection test
+```
+
+The HLSL port returns a struct with `SV_Target0` and `SV_Target1`, and
+spirv-cross lowers those to *named* outputs with explicit locations:
+
+```glsl
+layout(location = 0) out vec4 out_var_SV_Target0;
+layout(location = 1) out vec4 out_var_SV_Target1;
+```
+
+`gl_FragData[i]` addressed attachment `i` implicitly; the generated GLSL has no
+`gl_FragData` at all (it does not exist in core 4.50), so the attachment index
+now lives only in the `layout(location = N)` qualifier. Two silent failure modes
+follow: reordering the members of the return struct swaps the colour and
+position targets, and a host that binds draw buffers by output *name* (or
+assumes the first `out` declaration is attachment 0) binds nothing. The
+interface check for such a port must compare locations, not names.
 
 ## What is *not* claimed here
 

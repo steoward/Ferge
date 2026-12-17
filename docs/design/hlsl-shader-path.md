@@ -1,10 +1,12 @@
 # HLSL alongside Rust — the shader authoring path
 
-Status: **wave 19, landed.** Written before the code and kept afterwards as the
-contract; where this document and the tree disagree, the tree is what runs and
-the difference is a defect in this document. Two clauses deliberately do not
-describe the shipped state and are labelled as such — the derived arm is
-implemented but not enabled, and the parity oracle has not been run.
+Status: **wave 19, landed; wave 23, the ground-shadow arm enabled.** Written
+before the code and kept afterwards as the contract; where this document and
+the tree disagree, the tree is what runs and the difference is a defect in this
+document. The two clauses that did not describe the shipped state in wave 19
+(derived arm not enabled, parity oracle never run) are now history: wave 23
+wired the uniform-block upload into the pass, ran the GPU oracle and enabled
+`HLSL_GROUND_SHADOW_ARM_ENABLED` for ground shadow only.
 
 ## Why two paths instead of one
 
@@ -17,11 +19,13 @@ GPU — and one real cost: GLSL's shading language is *not* what the rest of the
 industry authors effects in, and there is no cross-compilation story if this
 engine ever grows a second graphics backend.
 
-HLSL is added **alongside**, never instead. The Rust constants are what every
-driver runs today, because the derived selection is gated off
-(`HLSL_GROUND_SHADOW_ARM_ENABLED = false`). Nothing may break on a machine with
-no shader toolchain installed — unless `FERGE_REQUIRE_SHADER_TOOLCHAIN=1`, which
-exists so CI can turn a silent skip into a failure.
+HLSL is added **alongside**, never instead. Every Rust constant stays compiled
+in: on a driver at or above the version floor the ground-shadow pass selects the
+derived pair (`HLSL_GROUND_SHADOW_ARM_ENABLED`, wave 23), below it the Rust
+constant is what runs, and every other pass still runs its Rust constant.
+Nothing may break on a machine with no shader toolchain installed — unless
+`FERGE_REQUIRE_SHADER_TOOLCHAIN=1`, which exists so CI can turn a silent skip
+into a failure.
 
 ## The pipeline
 
@@ -87,8 +91,8 @@ What a passing test suite does **not** mean, and must never be claimed:
   lighting-parity scenes as part of its default set and reports a mean absolute
   error against the reference frame — it takes an optional scene-name filter as
   its only argument and has no `--gpu-parity` flag (an earlier draft of this
-  document cited one, and it does not exist). It also has never been run against
-  a derived shader; until it has, a port's image is unverified.
+  document cited one, and it does not exist). Wave 23 ran it against the first
+  derived shader: see the wiring rule below for the numbers.
 - **It is not version-portability.** `spirv-cross --version 450` emits GLSL
   4.50; `shader.rs` declares `MIN_SUPPORTED_GLSL_VERSION = 130`. A golden that
   only compiles as 4.50 cannot replace a `#version 130` constant on a driver
@@ -142,6 +146,27 @@ needs a uniform-block upload path and the engine has none. Enabling it is a
 deliberate edit of `HLSL_GROUND_SHADOW_ARM_ENABLED`, guarded by a pin that fails
 the moment the constant is flipped without the rest. Two prerequisites must land
 first: a UBO upload path, and a GPU parity number for the pass.
+
+Wave 23 delivered both and took the switch, for ground shadow only:
+
+- the std140 upload path lives in `gpu_deferred.rs` (`UniformBlock`,
+  `GroundShadowBlocks`, block metadata pinned against the goldens), and the
+  pass binds and uploads through it in `prologue/src/render.rs`;
+- the parity oracle `hlsl_ground_shadow_arm_matches_the_rust_constant` measured
+  MAE 0.00000 with identical coverage (vehicle 1946/1946 px, character
+  495/495 px), and the pass-level oracle
+  `hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass` measured
+  MAE 0.000000 with 10919/10919 px on a GL 4.6 Radeon RX 580;
+- the negative control (blocks unbound, named `glUniform` uploads as before)
+  drew 0 px with MAE 0.50793, which is the evidence that the upload path, not
+  luck, is what made parity.
+- The prologue smoke render passes with the arm live (1280x720, 97.0 %
+  non-background, 1646 distinct colours).
+
+This is pixel equivalence for this pass on this driver, and still not a claim
+about other drivers: below the version floor the Rust constant runs, and
+`FERGE_REQUIRE_SHADER_TOOLCHAIN=1` still turns a missing toolchain into a
+failure rather than a skip.
 
 ## Anti-drift
 

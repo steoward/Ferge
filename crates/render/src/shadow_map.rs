@@ -253,7 +253,11 @@ pub struct CascadeParams {
     pub far: f32,
     /// Direction the sunlight travels, from the sun towards the scene.
     pub light_direction: Vec3,
-    /// Optional world-space scene AABB `(min, max)` used to clip cascades.
+    /// Optional world-space AABB `(min, max)` of the casters.
+    ///
+    /// A cascade grows its depth range towards any caster in these bounds that
+    /// can reach its receiver slice (see [`fit_cascades`]); the bounds never
+    /// shrink or widen the receiver slice itself.
     pub scene_bounds: Option<(Vec3, Vec3)>,
 }
 
@@ -515,10 +519,14 @@ fn sanitized_ortho_bounds(bounds: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) 
 ///
 /// For every split the frustum slice is bounded by a sphere (stable under
 /// camera motion), the sphere center is snapped to the shadow texel grid, and
-/// the depth range covers the slice plus any `scene_bounds` casters on the sun
-/// side. `scene_bounds` also widens the light-space box so off-slice casters
-/// whose shadows fall into the frustum are not clipped; it never shrinks the
-/// receiver slice itself.
+/// the depth range covers the slice plus any `scene_bounds` caster that can
+/// actually shadow it. Along the light direction the map is a pure
+/// orthographic projection, so a caster's shadow lands at its own light-space
+/// x/y and only reaches receivers farther from the light than the caster: a
+/// caster whose x/y misses the slice, or that lies entirely behind it, can
+/// never darken a receiver and is ignored. `scene_bounds` therefore never
+/// widens the lateral box (the slice sphere already covers every caster that
+/// can reach the slice) and never shrinks the receiver slice itself.
 ///
 /// The resulting [`Cascade::view_projection`] matrices can be uploaded
 /// directly to per-cascade shadow uniforms. Counts above [`MAX_CASCADES`] are
@@ -581,29 +589,46 @@ fn fit_cascades_with(
         let corners = slice(split_near, split_far);
         let (sphere_center, slice_radius) = bounding_sphere(&corners);
         let slice_radius = slice_radius.max(1.0e-3);
+        let (slice_light_min, slice_light_max) = light_space_bounds(&base_view, &corners);
 
-        // Casters outside the slice laterally still cast into it, so the
-        // light-space box covers the scene bounds too. Depth towards the sun
-        // is tracked separately so the light eye can be placed beyond them.
-        let mut extent = slice_radius;
+        // A directional caster's shadow lands at its own light-space x/y, and
+        // it can only darken receivers that are farther from the light than it
+        // is, so only casters overlapping the slice in x/y and not entirely
+        // behind it can affect the slice. The lateral box stays the slice's
+        // sphere: the overlapping part of a reaching caster is already inside
+        // the slice's own light-space bounds, and widening the box for the
+        // rest would only trade cascade resolution for margin (the old
+        // behaviour, reviewed and measured below). Casters that do reach the
+        // slice still grow the depth range towards the sun so the light eye
+        // can be placed beyond them.
         let mut caster_sun_distance = 0.0f32;
+        let mut caster_reaches_slice = false;
         if let Some(caster_corners) = &caster_corners {
-            let light_center = base_view.transform_point(sphere_center);
-            for corner in caster_corners {
-                let p = base_view.transform_point(*corner);
-                extent = extent
-                    .max(bounded_extent(p.x - light_center.x).abs())
-                    .max(bounded_extent(p.y - light_center.y).abs());
-                caster_sun_distance = caster_sun_distance
-                    .max(bounded_extent((*corner - sphere_center).dot(&(-direction))));
+            let (caster_min, caster_max) = light_space_bounds(&base_view, caster_corners);
+            // One slice texel of slack: the PCF kernel and the receiver normal
+            // offset both reach a little past the receiver itself.
+            let slack = 2.0 * slice_radius / map_size;
+            let overlaps_xy = caster_min.x <= slice_light_max.x + slack
+                && caster_max.x >= slice_light_min.x - slack
+                && caster_min.y <= slice_light_max.y + slack
+                && caster_max.y >= slice_light_min.y - slack;
+            // Light-space z grows towards the light, so a caster entirely
+            // behind the slice's farthest receiver shadows nothing in it.
+            let towards_light = caster_max.z >= slice_light_min.z - slack;
+            caster_reaches_slice = overlaps_xy && towards_light;
+            if caster_reaches_slice {
+                for corner in caster_corners {
+                    caster_sun_distance = caster_sun_distance
+                        .max(bounded_extent((*corner - sphere_center).dot(&(-direction))));
+                }
             }
         }
         // Enlarge by half a texel so snapping the center can never push a
         // covered corner outside the ortho box.
         let radius = if config.stabilize && map_size > 1.0 {
-            extent / (1.0 - 1.0 / map_size)
+            slice_radius / (1.0 - 1.0 / map_size)
         } else {
-            extent
+            slice_radius
         };
         let texel = 2.0 * radius / map_size;
 
@@ -636,11 +661,12 @@ fn fit_cascades_with(
             z_min = z_min.min(z);
             z_max = z_max.max(z);
         }
-        if let Some(caster_corners) = &caster_corners {
-            // Only casters between the light and the slice can shadow it, so
-            // grow the depth range towards the light (the z_max side) and
-            // never past the receiver slice on the far side.
-            for corner in caster_corners {
+        // Only casters between the light and the slice can shadow it, so grow
+        // the depth range towards the light (the z_max side) and never past
+        // the receiver slice on the far side. `flatten` yields no corner when
+        // the caster cannot reach this slice.
+        if caster_reaches_slice {
+            for corner in caster_corners.iter().flatten() {
                 let z = view.transform_point(*corner).z;
                 z_max = z_max.max(z);
             }
@@ -788,6 +814,24 @@ fn valid_scene_bounds(bounds: Option<(Vec3, Vec3)>) -> Option<(Vec3, Vec3)> {
     } else {
         None
     }
+}
+
+/// Axis-aligned light-space bounds of `corners` in the fixed cascade basis.
+///
+/// This is the basis texel snapping works in: its orientation is the light's,
+/// so x/y are the coordinates the shadow map projects along and z grows
+/// towards the light. Every per-cascade view shares that orientation and
+/// differs only by a translation, so comparing a caster's bounds against a
+/// slice's bounds here decides reachability exactly, whatever the eye offset.
+fn light_space_bounds(base_view: &Mat4, corners: &[Vec3; 8]) -> (Vec3, Vec3) {
+    let mut min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for corner in corners {
+        let p = base_view.transform_point(*corner);
+        min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+        max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+    }
+    (min, max)
 }
 
 fn aabb_corners(min: Vec3, max: Vec3) -> [Vec3; 8] {
@@ -1046,8 +1090,14 @@ mod tests {
         let view = view_at(Vec3::new(0.0, 30.0, 30.0), Vec3::ZERO);
         let light = Vec3::new(0.0, -1.0, 0.0);
         let open = fit(view, 0.1, 300.0, light, None, 3, 1024);
-        // Casters far on the sun side of every slice.
-        let bounds = (Vec3::new(-4.0, 1000.0, -4.0), Vec3::new(4.0, 1010.0, 4.0));
+        // Casters far on the sun side of every slice, wide enough that their
+        // light-space x/y projection overlaps every slice (a caster that
+        // misses a slice in x/y cannot shadow it; that contract is covered by
+        // `scene_bounds_never_widen_the_lateral_box`).
+        let bounds = (
+            Vec3::new(-1000.0, 1000.0, -1000.0),
+            Vec3::new(1000.0, 1010.0, 1000.0),
+        );
         let with_casters = fit(view, 0.1, 300.0, light, Some(bounds), 3, 1024);
         for (open, casters) in open.iter().zip(with_casters.iter()) {
             let caster_corners = aabb_corners(bounds.0, bounds.1);
@@ -1094,23 +1144,64 @@ mod tests {
     }
 
     #[test]
-    fn scene_bounds_widen_the_lateral_box() {
+    fn scene_bounds_never_widen_the_lateral_box() {
+        // Measured trade-off of the old growth (same 4-cascade 1024 fit,
+        // near 0.08 far 900, camera (0,5,12) -> origin, bounds
+        // (-200,-50,-200)..(200,100,200)): per-cascade texel
+        // 0.142/0.280/0.551/2.172 without it became
+        // 0.570/0.655/0.783/2.172 with it, i.e. 4.0x / 2.3x / 1.4x coarser for
+        // the three near cascades while the far one was unchanged.
         let view = view_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO);
         let light = Vec3::new(0.0, -1.0, 0.0);
         let open = fit(view, 0.1, 100.0, light, None, 2, 1024);
-        // Off-slice casters far to the side of the frustum.
-        let bounds = (Vec3::new(500.0, -2.0, -2.0), Vec3::new(502.0, 2.0, 2.0));
-        let widened = fit(view, 0.1, 100.0, light, Some(bounds), 2, 1024);
-        for (open, wide) in open.iter().zip(widened.iter()) {
+        let cases = [
+            // Far to the side at receiver depth: the light-space x/y
+            // projection misses the slice, so its shadow cannot land on it.
+            (Vec3::new(500.0, -2.0, -2.0), Vec3::new(502.0, 2.0, 2.0)),
+            // A wide slab behind the slice: x/y covers it, but every receiver
+            // is closer to the light than the slab is.
+            (Vec3::new(-500.0, -60.0, -500.0), Vec3::new(500.0, -50.0, 500.0)),
+            // A sun-side caster that does reach the slice: its depth must be
+            // included, but it still must not cost lateral resolution.
+            (Vec3::new(-1000.0, 100.0, -1000.0), Vec3::new(1000.0, 110.0, 1000.0)),
+        ];
+        for (case, bounds) in cases.into_iter().enumerate() {
+            let fitted = fit(view, 0.1, 100.0, light, Some(bounds), 2, 1024);
+            for (open, fitted) in open.iter().zip(&fitted) {
+                assert_eq!(
+                    fitted.radius, open.radius,
+                    "case {case} cascade {}: the lateral box grew to {} from {}",
+                    open.index, fitted.radius, open.radius
+                );
+                assert_eq!(
+                    fitted.texel_world, open.texel_world,
+                    "case {case} cascade {}: the texel size changed",
+                    open.index
+                );
+            }
+        }
+        // The reaching caster (case 2) is still inside the depth range: the
+        // sun-side growth is what keeps it from being clipped.
+        let reaching = fit(view, 0.1, 100.0, light, Some(cases[2]), 2, 1024);
+        let open = fit(view, 0.1, 100.0, light, None, 2, 1024);
+        for (open, reaching) in open.iter().zip(&reaching) {
             assert!(
-                wide.radius > open.radius * 1.5,
-                "cascade {}: off-slice casters must widen the box: {} -> {}",
-                open.index,
-                open.radius,
-                wide.radius
+                aabb_corners(cases[2].0, cases[2].1).iter().any(|corner| {
+                    let depth = -open.view.transform_point(*corner).z;
+                    depth < open.near || depth > open.far
+                }),
+                "cascade {}: the reaching caster is inside the open fit already",
+                open.index
             );
-            for corner in aabb_corners(bounds.0, bounds.1) {
-                assert_contains(wide, corner, 2.0e-3);
+            for corner in aabb_corners(cases[2].0, cases[2].1) {
+                let depth = -reaching.view.transform_point(corner).z;
+                assert!(
+                    depth >= reaching.near - 1.0e-2 && depth <= reaching.far + 1.0e-2,
+                    "cascade {} clips a reaching caster at depth {depth} outside {}..{}",
+                    reaching.index,
+                    reaching.near,
+                    reaching.far
+                );
             }
         }
     }

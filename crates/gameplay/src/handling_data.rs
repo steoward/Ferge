@@ -29,9 +29,10 @@
 //!   first non-whitespace character is `;` are also skipped, because some
 //!   releases use `;` for header comments.
 //! - Blank lines are ignored.
-//! - A leading UTF-8 byte-order mark (`U+FEFF`) is ignored: files edited on
-//!   Windows often carry one, and it must not become part of the first model
-//!   name (or a phantom entry of its own).
+//! - A UTF-8 byte-order mark (`U+FEFF`) at the start of any line is ignored:
+//!   files edited on Windows often carry one, and concatenated files can have
+//!   one mid-document; it must not become part of a model name (or a phantom
+//!   entry of its own).
 //! - The first token on a line is the model name. [`HandlingData::get`]
 //!   matches names case-insensitively (ASCII).
 //! - A malformed or non-finite number is a hard error carrying the 1-based
@@ -101,15 +102,23 @@ impl HandlingData {
     /// See the [module documentation](self) for the recognised syntax and
     /// the documented column subset.
     pub fn parse(text: &str) -> Result<HandlingData, HandlingDataError> {
-        // A UTF-8 BOM is not whitespace, so it would otherwise stick to the
-        // first token: the first model would be unfindable under its real name
-        // (or a BOM-named phantom entry would appear before a comment).
-        let text = text.trim_start_matches('\u{feff}');
         let mut entries = HashMap::new();
 
         for (index, raw_line) in text.lines().enumerate() {
             let line_number = index + 1;
-            let line = raw_line.split('!').next().unwrap_or_default().trim();
+            // A UTF-8 BOM is not whitespace, so it would otherwise stick to
+            // the first token of the line it starts: that model would be
+            // unfindable under its real name (or a BOM-named phantom entry
+            // would appear before a comment). It is stripped on every line,
+            // not only the first, because concatenated or re-encoded files
+            // can carry one mid-file.
+            let line = raw_line
+                .split('!')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_start_matches('\u{feff}')
+                .trim();
 
             if line.is_empty() || line.starts_with(';') {
                 continue;
@@ -559,6 +568,22 @@ suv    2100.0 1.2  80 0.0 0.0  0.1 1.0 6 0.6 1.2 160.0 0.8 0.50 1.2 30.0 1.4 1.2
         assert_eq!(data.len(), 1);
         assert!(data.get("ADDER").is_some());
         assert!(data.iter().all(|entry| entry.name == "ADDER"));
+    }
+
+    #[test]
+    fn bom_at_the_start_of_a_later_line_is_stripped_too() {
+        // Concatenated or re-encoded files can carry a BOM on any line, not
+        // only the first: it must not become part of that line's model name.
+        let data = HandlingData::parse("ADDER 1000.0\n\u{feff}SUV 2100.0\n").unwrap();
+        assert_eq!(data.len(), 2);
+        assert_eq!(data.get("SUV").unwrap().name, "SUV");
+        assert_eq!(data.get("suv").unwrap().config.mass, 2100.0);
+        assert!(data.iter().all(|entry| !entry.name.contains('\u{feff}')));
+
+        // The same applies when the BOM precedes a comment: no phantom entry.
+        let data = HandlingData::parse("ADDER 1000.0\n\u{feff}! note\n").unwrap();
+        assert_eq!(data.len(), 1);
+        assert!(data.get("ADDER").is_some());
     }
 
     #[test]

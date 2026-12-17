@@ -196,8 +196,9 @@ impl KeyExchange for X25519KeyExchange {
     }
 
     fn forget_secret(&mut self) {
-        // Dropping the StaticSecret is the best available erasure without the
-        // zeroize feature; the point is that it does not outlive derivation.
+        // Dropping the `StaticSecret` zeroizes it (x25519-dalek's `zeroize`
+        // feature is enabled by its default features); the point is that the
+        // secret does not outlive derivation.
         self.secret = None;
     }
 }

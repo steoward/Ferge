@@ -51,9 +51,12 @@
 //!
 //! Per-frame packed animation decoding (channel application, quantisation,
 //! bone mapping) is **not** implemented: the encoding inside a chunk is not
-//! established. The chunk header `hash` word, the packed fields at
-//! `+0x14/+0x18/+0x1C`, the hierarchy `+0x16` value and `+0x1C` hash remain
-//! undecoded, and the `+0x04` refcount words are recorded but not enforced.
+//! established. The chunk header `hash` word and zero word at `+0x08`, the
+//! packed fields at `+0x14/+0x18/+0x1C`, the hierarchy `+0x10` word, `+0x16`
+//! value and `+0x1C` hash remain undecoded. The vftable words are checked in
+//! full (tag and high half); the remaining all-12 invariants on those
+//! undecoded fields are not enforced because their meaning is unknown and a
+//! multi-clip specimen cannot confirm them.
 //! The `.ycd` RSC7 version is unknown (the RPF TOC does not carry it and
 //! `rpf.rs` synthesises version 0 for `.ycd` entries), so the parser gates on
 //! the RSC7 magic and the root vftable word instead of a version. Multi-clip
@@ -82,12 +85,25 @@ pub const YCD_FRAMES_PER_SECOND: f32 = 30.0;
 /// Observed vftable word of the `gr::AnimDictionary` root record.
 const ANIM_DICTIONARY_VFTABLE: u32 = 0x4057_0818;
 
-/// Observed vftable word of `gr::AnimClip` records (`0x1405A4088` as a u64:
-/// the low half is this tag, the high half is the refcount).
+/// Observed vftable word of `gr::AnimClip` records.
 const ANIM_CLIP_VFTABLE: u32 = 0x405A_4088;
 
 /// Observed vftable word of `gr::AnimHierarchy` records.
 const ANIM_HIERARCHY_VFTABLE: u32 = 0x405A_58F0;
+
+/// High half of every observed record vftable word.
+///
+/// The stored 64-bit word reads as the x64 vftable address (`0x1_405A_4088`
+/// for a clip): the low half is the class tag and the high half is 1. The
+/// format notes label the high word a refcount, but records referenced from
+/// several hash maps still store 1, so it is treated as part of the signature,
+/// not a per-record counter.
+const VFTABLE_HIGH: u64 = 0x1_0000_0000;
+
+/// Full stored vftable word for a class tag: `VFTABLE_HIGH | tag`.
+fn vftable_word(tag: u32) -> u64 {
+    VFTABLE_HIGH | u64::from(tag)
+}
 
 /// Upper bound on the chunks of one clip.
 const MAX_CLIP_CHUNKS: usize = 256;
@@ -253,7 +269,7 @@ impl YcdDictionary {
                 len: image.len(),
             });
         }
-        if read_u32(image, 0, "dictionary root vftable")? != ANIM_DICTIONARY_VFTABLE {
+        if read_u64(image, 0, "dictionary root vftable")? != vftable_word(ANIM_DICTIONARY_VFTABLE) {
             return Err(YcdError::Malformed(
                 "image does not start with a gr::AnimDictionary root",
             ));
@@ -286,7 +302,7 @@ impl YcdDictionary {
             // Hierarchy records share the hash map with clip records; only
             // clip records become clips (the hierarchy is reached from the
             // clip at +0x50).
-            if image.u32_at(entry.target) != Some(ANIM_CLIP_VFTABLE) {
+            if !has_record_tag(image, entry.target, ANIM_CLIP_VFTABLE) {
                 continue;
             }
             let parsed_target = parsed.entry(entry.target).or_insert_with(|| {
@@ -593,14 +609,22 @@ struct RawHashEntry {
     target: usize,
 }
 
+/// True when `offset` holds the full observed vftable word for `tag`.
+///
+/// The whole 64-bit word is compared, not just the class tag: the high half is
+/// part of the stored signature (see [`VFTABLE_HIGH`]).
+fn has_record_tag(image: &RageImage, offset: usize, tag: u32) -> bool {
+    image.u64_at(offset) == Some(vftable_word(tag))
+}
+
 /// Recovers hash entries of the observed 16-byte shape.
 ///
 /// The bucket-slot array encoding was never decoded, so entries are found by
 /// scanning every 4-byte-aligned window for `{ hash != 0; reserved == 0;
 /// pointer }` where the pointer is a zero-extended system-arena pointer that
 /// resolves to a record starting with an observed `gr::AnimClip` or
-/// `gr::AnimHierarchy` vftable word. Requiring the vftable tag keeps false
-/// positives out of random data.
+/// `gr::AnimHierarchy` vftable word. Requiring the full vftable word (tag and
+/// high half) keeps false positives out of random data.
 fn scan_hash_entries(image: &RageImage) -> Vec<RawHashEntry> {
     let mut entries = Vec::new();
     let mut seen: HashSet<RawHashEntry> = HashSet::new();
@@ -623,10 +647,9 @@ fn scan_hash_entries(image: &RageImage) -> Vec<RawHashEntry> {
         let Some(target) = image.system_ptr(pointer) else {
             continue;
         };
-        let Some(tag) = image.u32_at(target) else {
-            continue;
-        };
-        if tag != ANIM_CLIP_VFTABLE && tag != ANIM_HIERARCHY_VFTABLE {
+        if !has_record_tag(image, target, ANIM_CLIP_VFTABLE)
+            && !has_record_tag(image, target, ANIM_HIERARCHY_VFTABLE)
+        {
             continue;
         }
         if seen.insert(RawHashEntry { hash, target }) {
@@ -650,7 +673,7 @@ fn parse_clip(image: &RageImage, offset: usize) -> Result<YcdClip, YcdError> {
 
     let hierarchy_pointer = read_u64(image, offset + 0x50, "clip hierarchy pointer")?;
     let hierarchy = resolve_system(image, hierarchy_pointer, "clip hierarchy pointer")?;
-    if read_u32(image, hierarchy, "hierarchy vftable")? != ANIM_HIERARCHY_VFTABLE {
+    if read_u64(image, hierarchy, "hierarchy vftable")? != vftable_word(ANIM_HIERARCHY_VFTABLE) {
         return Err(YcdError::Malformed(
             "clip hierarchy record has an unexpected vftable word",
         ));
@@ -1577,6 +1600,35 @@ mod tests {
     }
 
     #[test]
+    fn record_vftable_high_half_is_part_of_the_signature() {
+        // Every observed record stores the full x64 vftable word, e.g.
+        // 0x1_405A_4088 for a clip: the low half is the class tag and the high
+        // half is 1. Matching only the tag would accept a record whose other
+        // four bytes are garbage.
+
+        // Root.
+        let mut image = roof_image();
+        write_u32(&mut image, 4, 0xDEAD_BEEF);
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+
+        // Clip: a tag-only match must not become a clip.
+        let mut image = roof_image();
+        write_u32(&mut image, CLIP_AT + 4, 0xDEAD_BEEF);
+        let error = YcdDictionary::parse(&synthetic_image(image)).unwrap_err();
+        assert!(
+            matches!(error, YcdError::ClipCountMismatch { recovered: 0, .. }),
+            "{error}"
+        );
+
+        // Hierarchy.
+        let mut image = roof_image();
+        write_u32(&mut image, HIERARCHY_AT + 4, 0xDEAD_BEEF);
+        let error = parse_clip(&synthetic_image(image), CLIP_AT).unwrap_err();
+        assert!(matches!(error, YcdError::Malformed(_)), "{error}");
+    }
+
+    #[test]
     fn rejects_hierarchy_duration_that_differs_from_the_clip() {
         let mut image = roof_image();
         write_f32(&mut image, HIERARCHY_AT + 0x18, 2.0);
@@ -1803,9 +1855,8 @@ mod tests {
     fn hash_entry_scan_stays_linear() {
         fn scan_image(count: usize) -> RageImage {
             let mut image = vec![0u8; 0x100 + count * YCD_HASH_ENTRY_SIZE];
-            write_u32(&mut image, 0, ANIM_DICTIONARY_VFTABLE);
-            write_u32(&mut image, 0x40, ANIM_HIERARCHY_VFTABLE);
-            write_u32(&mut image, 0x44, 1);
+            write_u64(&mut image, 0, vftable_word(ANIM_DICTIONARY_VFTABLE));
+            write_u64(&mut image, 0x40, vftable_word(ANIM_HIERARCHY_VFTABLE));
             for index in 0..count {
                 write_entry(
                     &mut image,

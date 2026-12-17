@@ -1,4 +1,4 @@
-use ow_math::{Quat, Vec3};
+use ow_math::{Quat, Vec2, Vec3};
 
 /// Vehicle drivetrain layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +185,28 @@ pub enum WheelCorner {
     RearRight = 3,
 }
 
+/// One wheel's tire force for a step, in wheel-local Newtons: `x` along the
+/// wheel's forward direction and `y` along its right direction.
+///
+/// [`Self::raw`] is the force the slip model asked for; [`Self::applied`] is
+/// what acted on the car after the friction-ellipse clamp. They differ only
+/// when the combined demand exceeds the tire's peak grip, in which case the
+/// pair is scaled uniformly onto the ellipse - never clamped per axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TireForce {
+    /// Pre-clamp force from the slip curve and the lateral model.
+    pub raw: Vec2,
+    /// Post-clamp force: `raw` times at most one, lying on the ellipse.
+    pub applied: Vec2,
+}
+
+impl TireForce {
+    pub const ZERO: Self = Self {
+        raw: Vec2::ZERO,
+        applied: Vec2::ZERO,
+    };
+}
+
 /// State of an individual wheel including raycast suspension and tire slip dynamics.
 #[derive(Debug, Clone)]
 pub struct WheelState {
@@ -210,6 +232,11 @@ pub struct WheelState {
     pub slip_low_speed: bool,
     pub slip_angle: f32,
     pub skid_intensity: f32,
+    /// Tire force at the contact patch this step: the raw slip-model demand and
+    /// the applied pair after the friction-ellipse clamp, in wheel-local
+    /// Newtons. Zero while the wheel is airborne. Exposed for telemetry and
+    /// tests; the simulation never reads it back.
+    pub tire_force: TireForce,
     /// Spring + damper load before anti-roll, in Newtons.
     pub suspension_load: f32,
     /// Vertical load carried by this wheel after anti-roll, in Newtons.
@@ -247,6 +274,7 @@ impl WheelState {
             slip_low_speed: false,
             slip_angle: 0.0,
             skid_intensity: 0.0,
+            tire_force: TireForce::ZERO,
             suspension_load: 0.0,
             normal_load: 0.0,
             load_transfer: 0.0,
@@ -600,6 +628,7 @@ impl FourWheelVehicle {
                 w.slip_low_speed = false;
                 w.slip_angle = 0.0;
                 w.skid_intensity = 0.0;
+                w.tire_force = TireForce::ZERO;
                 w.abs_active = false;
                 w.traction_control_active = false;
                 w.brake_scale = approach(w.brake_scale, 1.0, ABS_APPLY_RATE, dt);
@@ -854,6 +883,15 @@ impl FourWheelVehicle {
             let tire_force_vec = (wheel_forward * longitudinal_force
                 + wheel_right * lateral_force)
                 * combination_scale;
+            // Report the force actually applied, projected back on the wheel
+            // axes, so the observable cannot drift from the physics.
+            w.tire_force = TireForce {
+                raw: Vec2::new(longitudinal_force, lateral_force),
+                applied: Vec2::new(
+                    tire_force_vec.dot(&wheel_forward),
+                    tire_force_vec.dot(&wheel_right),
+                ),
+            };
             total_tire_force += tire_force_vec;
             // Tire forces act at the contact patch (below the CG), not at the
             // suspension mount, so they pitch/roll the body the right way.
@@ -2497,6 +2535,87 @@ mod tests {
             sliding_loss < straight_loss * 0.85,
             "combined slip did not trade longitudinal force for lateral force: \
              {sliding_loss} m/s lost while sliding vs {straight_loss} m/s straight"
+        );
+    }
+
+    #[test]
+    fn a_wheel_past_the_friction_limit_is_clamped_along_the_ellipse() {
+        // One 1e-4 s step from the same settled pose and grip-peak wheel spin
+        // as the proxy pin: with a large lateral contact velocity the viscous
+        // lateral term saturates, pushing the raw combined demand past 1.
+        fn after_one_step(lateral: f32) -> FourWheelVehicle {
+            let mut car = settled_car(HandlingConfig {
+                brake_force: 0.0,
+                ..Default::default()
+            });
+            let forward = car.forward_vector();
+            let right = car.right_vector();
+            car.linear_velocity = forward * 12.0 + right * lateral;
+            let radius = car.wheels[0].wheel_radius;
+            for w in &mut car.wheels {
+                w.angular_velocity = (12.0 - OPTIMAL_SLIP * 12.0) / radius;
+            }
+            car.update(1.0e-4, 0.0);
+            car
+        }
+
+        // Utilisation of a wheel-local force pair against the same per-axis
+        // peaks the friction ellipse uses.
+        fn utilisation(car: &FourWheelVehicle, w: &WheelState, force: Vec2) -> f32 {
+            let peak_longitudinal =
+                (w.normal_load * car.handling.tire_grip_longitudinal).max(1.0);
+            let peak_lateral = (w.normal_load * car.handling.tire_grip_lateral).max(1.0);
+            ((force.x / peak_longitudinal).powi(2) + (force.y / peak_lateral).powi(2)).sqrt()
+        }
+
+        // Straight running stays inside the ellipse: nothing is clamped and
+        // the applied force is the raw one (up to the projection round-off).
+        let straight = after_one_step(0.0);
+        for w in &straight.wheels {
+            assert!(w.is_grounded);
+            let raw = utilisation(&straight, w, w.tire_force.raw);
+            assert!(raw <= 1.0 + 1.0e-4, "straight wheel past the limit: {raw}");
+            assert!((w.tire_force.applied.x - w.tire_force.raw.x).abs() < 1.0e-2);
+            assert!((w.tire_force.applied.y - w.tire_force.raw.y).abs() < 1.0e-2);
+        }
+
+        let sliding = after_one_step(30.0);
+        let mut clamped = 0;
+        for w in &sliding.wheels {
+            assert!(w.is_grounded);
+            let raw = utilisation(&sliding, w, w.tire_force.raw);
+            let applied = utilisation(&sliding, w, w.tire_force.applied);
+            assert!(
+                applied <= 1.0 + 1.0e-4,
+                "{:?}: applied force is outside the ellipse: {applied}",
+                w.corner
+            );
+            if raw > 1.0 {
+                clamped += 1;
+                // Both components shrink by the same factor, so the applied
+                // pair sits exactly on the ellipse along the raw direction. A
+                // per-axis cap would leave the other axis below its limit and
+                // the applied sum inside the ellipse.
+                assert!(
+                    (applied - 1.0).abs() < 1.0e-3,
+                    "{:?}: clamped force must lie on the ellipse: {applied}",
+                    w.corner
+                );
+                let scale = 1.0 / raw;
+                assert!(
+                    (w.tire_force.applied.x - w.tire_force.raw.x * scale).abs()
+                        < 1.0e-2 + w.tire_force.raw.x.abs() * 1.0e-3
+                );
+                assert!(
+                    (w.tire_force.applied.y - w.tire_force.raw.y * scale).abs()
+                        < 1.0e-2 + w.tire_force.raw.y.abs() * 1.0e-3
+                );
+            }
+        }
+        assert_eq!(
+            clamped,
+            sliding.wheels.len(),
+            "every grounded wheel should be clamped in the sliding run"
         );
     }
 }

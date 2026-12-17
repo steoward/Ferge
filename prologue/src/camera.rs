@@ -908,8 +908,14 @@ impl CameraRig {
         // Pull in at once when the clamp moved the eye nearer the pivot, ease
         // back out otherwise: a wall between pivot and eye must not be
         // rendered through while the eye catches up.
+        //
+        // Never scale an overflowing step by a zero blend: `inf * 0` is NaN,
+        // and one NaN frame would poison the eye until the next repair.
         let toward = clipped - self.pos;
-        self.pos += toward * follow_step_blend(toward, self.pivot, self.pos, dt, 18.0);
+        let blend = follow_step_blend(toward, self.pivot, self.pos, dt, 18.0);
+        if blend > 0.0 && vec_finite(toward) {
+            self.pos += toward * blend;
+        }
         if vec_finite(feet) && self.pos.y < feet.y + 0.35 {
             self.pos.y = feet.y + 0.35;
         }
@@ -960,9 +966,13 @@ impl CameraRig {
             None => desired,
         };
         // Same rule as the walking camera: a clamp that pulls the chase eye in
-        // applies at once, extending back out eases.
+        // applies at once, extending back out eases. The finite guard is the
+        // same too: an overflowing step must not be scaled into NaN.
         let toward = clipped - self.pos;
-        self.pos += toward * follow_step_blend(toward, self.pivot, self.pos, dt, 12.0);
+        let blend = follow_step_blend(toward, self.pivot, self.pos, dt, 12.0);
+        if blend > 0.0 && vec_finite(toward) {
+            self.pos += toward * blend;
+        }
 
         let look = self.pivot + Vec3::new(sy, -0.10, cy) * 14.0;
         self.look = look;
@@ -1236,10 +1246,16 @@ fn safe_view_dir(dir: Vec3, fallback: Vec3) -> Vec3 {
         return fallback;
     }
     let len = dir.length();
-    if len <= 1e-4 {
+    if len.is_finite() && len <= 1e-4 {
         return fallback;
     }
-    let mut d = dir / len;
+    // `length` computes in f64 and casts back, so it can still overflow to
+    // infinity for a finite vector near `f32::MAX`. Dividing by that would
+    // collapse the direction to zero; `normalize` is scale-safe instead.
+    let mut d = if len.is_finite() { dir / len } else { dir.normalize() };
+    if d.length() <= 1e-4 {
+        return fallback;
+    }
     // cos(5°): stay off the poles where `up × forward` degenerates.
     const MAX_Y: f32 = 0.996;
     if d.y.abs() > MAX_Y {
@@ -2008,6 +2024,30 @@ mod tests {
     }
 
     #[test]
+    fn view_look_survives_a_finite_direction_whose_length_overflows() {
+        // Every component is finite, but `Vec3::length` squares them and
+        // overflows to infinity. Dividing by that infinity would collapse the
+        // view direction to zero (`look == pos`), which the renderer's look-at
+        // basis cannot survive. The direction must be scaled down first.
+        let mut c = camera();
+        c.pos = Vec3::ZERO;
+        c.look = Vec3::new(3.0e38, 3.0e38, 0.0);
+        let view = c.view();
+        let offset = view.look - view.pos;
+        assert!(
+            offset.length() > 1e-3,
+            "the view direction collapsed to zero: {offset:?}"
+        );
+        let dir = offset.normalize();
+        assert!(dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite());
+        assert!(
+            dir.y.abs() <= 0.9961,
+            "the pole guard must still apply: y {}",
+            dir.y
+        );
+    }
+
+    #[test]
     fn look_at_antipode_is_continuous_in_rotation() {
         // Sweep the target through the antipode: the rotation magnitude must
         // stay at pi*weight instead of dropping to zero at exactly 180°.
@@ -2206,5 +2246,19 @@ mod tests {
             );
             assert!(blend.is_finite() && (0.0..=1.0).contains(&blend), "{bad} -> {blend}");
         }
+    }
+
+    #[test]
+    fn overflowing_follow_step_does_not_poison_the_eye() {
+        // Two hostile-but-finite public fields make the step overflow to
+        // infinity; scaling that by a zero blend factor is NaN, and one NaN
+        // frame would then poison the pose until the next repair.
+        let level = Level::procedural();
+        let mut c = CameraRig::new();
+        c.pos = Vec3::splat(-f32::MAX);
+        c.pivot = Vec3::splat(f32::MAX);
+        c.distance = f32::MAX;
+        c.update_follow(1.0 / 60.0, &level, Vec3::ZERO, 0.0, 0.0);
+        assert!(vec_finite(c.pos), "pos = {:?}", c.pos);
     }
 }

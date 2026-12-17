@@ -586,6 +586,9 @@ impl Rope {
 
 #[cfg(test)]
 mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
     use super::*;
 
     fn cloth() -> Cloth {
@@ -932,6 +935,109 @@ mod tests {
         c.collide();
         assert_eq!(c.expanded_colliders.len(), 1);
         assert_eq!(c.expanded_colliders.as_ptr(), storage);
+    }
+
+    // -----------------------------------------------------------------------
+    // Allocation probe
+    // -----------------------------------------------------------------------
+
+    /// Allocator that counts allocations per thread. Counting is off until a
+    /// test enables it, so the other tests running in parallel in the same
+    /// process are unaffected.
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
+        static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn note_allocation() {
+        let _ = COUNT_ALLOCATIONS.try_with(|counting| {
+            if counting.get() {
+                let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note_allocation();
+            System.realloc(pointer, layout, new_size)
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            System.dealloc(pointer, layout);
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// Runs `work` and returns its value with the number of heap allocations
+    /// it made on this thread.
+    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATION_COUNT.with(|count| count.set(0));
+        COUNT_ALLOCATIONS.with(|counting| counting.set(true));
+        let value = work();
+        COUNT_ALLOCATIONS.with(|counting| counting.set(false));
+        let count = ALLOCATION_COUNT.with(Cell::get);
+        (value, count)
+    }
+
+    /// Steady state: once the scratch has grown to the collider count, repeated
+    /// `collide()` calls must not allocate. The pin counts real heap
+    /// allocations instead of inferring them from a stable pointer: a fresh
+    /// `Vec` of the same size class can be served the same address by the
+    /// allocator, so pointer and capacity stability alone prove nothing.
+    /// The test above covers shrink/regrow; this one covers the hot path a
+    /// running simulation actually executes.
+    #[test]
+    fn broadphase_steady_state_does_not_reallocate() {
+        let mut c = cloth();
+        // One collider overlapping the sheet and seven far away: both the
+        // correction loop and the broadphase rejection run every call.
+        c.add_collider(AABB::new(Vec3::new(-2.0, -1.0, -0.2), Vec3::new(2.0, 0.5, 0.2)));
+        for i in 0..7 {
+            c.add_collider(AABB::new(Vec3::splat(50.0 + i as f32), Vec3::splat(60.0)));
+        }
+        let before: Vec<Vec3> = c.positions().collect();
+
+        // The first call is allowed to grow the scratch to the collider count.
+        let ((), warmup) = measure_allocations(|| c.collide());
+        assert!(warmup > 0, "the first collide() must grow the scratch");
+        assert_eq!(c.expanded_colliders.len(), 8);
+        // The overlapping collider is live: it corrected particles on the way.
+        assert!(
+            c.positions().zip(&before).any(|(after, before)| after != *before),
+            "the near collider must actually correct particles"
+        );
+
+        // Non-vacuity: the probe observes the expansion path itself. Emptying
+        // the scratch forces the next call to grow it again, exactly like the
+        // first one did; a probe that missed that would also miss a
+        // re-introduced per-call allocation.
+        c.expanded_colliders = Vec::new();
+        let ((), regrown) = measure_allocations(|| c.collide());
+        assert!(regrown > 0, "the probe failed to observe the expansion path allocating");
+
+        // Steady state: 240 calls with nothing left to grow.
+        let ((), steady) = measure_allocations(|| {
+            for _ in 0..240 {
+                c.collide();
+            }
+        });
+        assert_eq!(steady, 0, "steady-state collide() allocated {steady} times");
+        assert_eq!(c.expanded_colliders.len(), 8);
     }
 
     #[test]

@@ -54,10 +54,12 @@ out vec3 v_view_dir;
 out vec4 v_light_space_pos;
 
 // Unit vector, or `fallback` for a zero/non-finite input (normalize(0) is
-// undefined in GLSL).
+// undefined in GLSL). The length bound is scale-independent: any finite
+// non-zero length divides to a unit vector, so tiny (centimetre-scale models)
+// and huge coordinates keep their real normals. 3.4028235e38 is f32::MAX.
 vec3 safe_normalize(vec3 v, vec3 fallback) {
     float len = length(v);
-    return (len > 1.0e-6 && len < 1.0e30) ? v / len : fallback;
+    return (len > 0.0 && len <= 3.4028235e38) ? v / len : fallback;
 }
 
 // Bone index clamped to u_bones[128] in float space BEFORE the int conversion:
@@ -171,10 +173,11 @@ uniform vec3 u_cam_pos;
 const float PI = 3.141592653589793;
 
 // Unit vector, or `fallback` for a zero/non-finite input. GLSL's normalize(0)
-// is undefined (NaN in practice), and a NaN poisons every BRDF term.
+// is undefined (NaN in practice), and a NaN poisons every BRDF term. The length
+// bound is scale-independent (see the vertex shader's copy).
 vec3 safe_normalize(vec3 v, vec3 fallback) {
     float len = length(v);
-    return (len > 1.0e-6 && len < 1.0e30) ? v / len : fallback;
+    return (len > 0.0 && len <= 3.4028235e38) ? v / len : fallback;
 }
 
 // Clamps to [0, hi]; NaN becomes 0 and +inf becomes hi. Plain clamp() is
@@ -554,6 +557,39 @@ mod tests {
             !vertex.contains("int(in_bone_indices"),
             "the int conversion must happen after the clamp"
         );
+    }
+
+    /// `safe_normalize` must accept every finite non-zero length.
+    ///
+    /// The old bounds (`len > 1e-6 && len < 1e30`) were absolute, so a model
+    /// scaled to centimetres (all transformed normals ~1e-7 long) had *every*
+    /// normal replaced by the fallback, and a huge-coordinate one fell back
+    /// too. Only zero and non-finite lengths are genuinely unusable: any
+    /// finite non-zero length divides to a unit vector.
+    #[test]
+    fn safe_normalize_accepts_every_finite_non_zero_length() {
+        for (name, shader) in [
+            ("vertex", MODERN_PBR_VERTEX_SHADER),
+            ("fragment", MODERN_PBR_FRAGMENT_SHADER),
+        ] {
+            let start = shader
+                .find("vec3 safe_normalize(vec3 v, vec3 fallback) {")
+                .expect("safe_normalize is declared");
+            let end = start + shader[start..].find('}').expect("closed body");
+            let body = &shader[start..=end];
+            assert!(
+                !body.contains("1.0e-6"),
+                "{name} safe_normalize must not reject tiny-but-valid vectors: {body}"
+            );
+            assert!(
+                !body.contains("1.0e30"),
+                "{name} safe_normalize must not reject huge-but-finite vectors: {body}"
+            );
+            assert!(
+                body.contains("len > 0.0") && body.contains("len <="),
+                "{name} safe_normalize must reject only zero and non-finite lengths: {body}"
+            );
+        }
     }
 
     #[test]

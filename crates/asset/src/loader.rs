@@ -116,9 +116,9 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
 
     let mut buffers = Vec::new();
     if let Some(items) = root.get_array("buffers") {
-        for b in items {
+        for (i, b) in items.iter().enumerate() {
             buffers.push(GltfBuffer {
-                byte_length: b.get_usize("byteLength", 0),
+                byte_length: optional_usize(b, "byteLength", "buffers.byteLength", i)?,
                 uri: b.get_str("uri").map(|s| s.to_string()),
             });
         }
@@ -132,12 +132,17 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
                     .get("buffer")
                     .and_then(JsonValue::as_usize)
                     .ok_or(LoadError::MissingMember { member: "buffer", index: i })?,
-                byte_offset: v.get_usize("byteOffset", 0),
+                byte_offset: optional_usize(v, "byteOffset", "bufferViews.byteOffset", i)?,
                 byte_length: v
                     .get("byteLength")
                     .and_then(JsonValue::as_usize)
                     .ok_or(LoadError::MissingMember { member: "byteLength", index: i })?,
-                byte_stride: v.get("byteStride").and_then(JsonValue::as_usize),
+                byte_stride: optional_usize_member(
+                    v,
+                    "byteStride",
+                    "bufferViews.byteStride",
+                    i,
+                )?,
             });
         }
     }
@@ -176,7 +181,7 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
 
             accessors.push(GltfAccessor {
                 buffer_view: a.get("bufferView").and_then(JsonValue::as_usize),
-                byte_offset: a.get_usize("byteOffset", 0),
+                byte_offset: optional_usize(a, "byteOffset", "accessors.byteOffset", i)?,
                 component_type,
                 normalized: a.get("normalized").and_then(JsonValue::as_bool).unwrap_or(false),
                 count: a
@@ -485,6 +490,61 @@ fn parse_asset(asset: Option<&JsonValue>) -> Result<GltfAsset, LoadError> {
     })
 }
 
+/// Reads an optional non-negative integer member, defaulting to `0` only when
+/// the member is absent.
+///
+/// glTF makes these members optional, but a member that is *present* and not a
+/// non-negative integer is a document error: silently defaulting it to zero
+/// would make the loader read from offset 0 while the document says something
+/// else, with no signal to the caller.
+fn optional_usize(
+    value: &JsonValue,
+    key: &str,
+    member: &'static str,
+    index: usize,
+) -> Result<usize, LoadError> {
+    match value.get(key) {
+        None => Ok(0),
+        Some(raw) => raw.as_usize().ok_or_else(|| LoadError::InvalidValue {
+            member,
+            index,
+            reason: format!("expected a non-negative integer, found {}", json_kind(raw)),
+        }),
+    }
+}
+
+/// Like [`optional_usize`], but keeps the member optional.
+fn optional_usize_member(
+    value: &JsonValue,
+    key: &str,
+    member: &'static str,
+    index: usize,
+) -> Result<Option<usize>, LoadError> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(raw) => raw
+            .as_usize()
+            .map(Some)
+            .ok_or_else(|| LoadError::InvalidValue {
+                member,
+                index,
+                reason: format!("expected a non-negative integer, found {}", json_kind(raw)),
+            }),
+    }
+}
+
+/// Short, bounded description of a JSON value for error messages.
+fn json_kind(value: &JsonValue) -> &'static str {
+    match value {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "a boolean",
+        JsonValue::Number(_) => "a number that is not a non-negative integer",
+        JsonValue::String(_) => "a string",
+        JsonValue::Array(_) => "an array",
+        JsonValue::Object(_) => "an object",
+    }
+}
+
 /// Truncates attacker-controlled text before it is embedded in an error.
 fn preview(text: &str) -> String {
     const MAX: usize = 64;
@@ -783,7 +843,9 @@ impl LoadedModel {
     /// other than 0 (external buffers are never fetched).
     pub fn accessor_bytes(&self, index: usize) -> Option<&[u8]> {
         let layout = self.accessor_layout(index)?;
-        if layout.stride != layout.element_size {
+        // Interleaved elements are not one contiguous slice - except a single
+        // element, whose stride never applies.
+        if layout.count > 1 && layout.stride != layout.element_size {
             return None;
         }
         let length = layout.count.checked_mul(layout.element_size)?;
@@ -1192,6 +1254,91 @@ mod tests {
     }
 
     #[test]
+    fn present_but_invalid_numeric_members_are_typed_errors_instead_of_zero() {
+        // A present-but-invalid byteOffset used to silently become 0, so the
+        // accessor read from the start of the view with no signal at all.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteOffset":-1,"byteLength":1}"#,
+            r#"{"byteLength":1}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::InvalidValue {
+                    member: "bufferViews.byteOffset",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // Same for an accessor offset: 1.5 is not an integer.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR","byteOffset":1.5}"#,
+            r#"{"buffer":0,"byteLength":1}"#,
+            r#"{"byteLength":1}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::InvalidValue {
+                    member: "accessors.byteOffset",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // A buffer length that is not a number must not read as "zero bytes".
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteLength":1}"#,
+            r#"{"byteLength":"one"}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::InvalidValue {
+                    member: "buffers.byteLength",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // An invalid byteStride used to be dropped, i.e. decoded as tightly
+        // packed, silently reinterpreting interleaved data.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":2,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteLength":2,"byteStride":2.5}"#,
+            r#"{"byteLength":2}"#,
+        );
+        let err = load_gltf_from_bytes(&json, vec![0; 2]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::InvalidValue {
+                    member: "bufferViews.byteStride",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // Absent members still default: glTF marks them optional.
+        let json = document_with(
+            r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+            r#"{"buffer":0,"byteLength":1}"#,
+            r#"{"byteLength":1}"#,
+        );
+        assert!(load_gltf_from_bytes(&json, vec![0; 1]).is_ok());
+    }
+
+    #[test]
     fn hostile_accessor_count_is_a_typed_error_not_a_panic() {
         // 1e300 used to saturate to usize::MAX, and `count * components * size`
         // then overflowed (panic in debug, wrap in release).
@@ -1250,6 +1397,20 @@ mod tests {
         assert_eq!(model.accessor_f32(0), Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
         // Interleaved elements are not one contiguous slice.
         assert_eq!(model.accessor_bytes(0), None);
+    }
+
+    #[test]
+    fn a_single_interleaved_element_is_still_one_contiguous_slice() {
+        // One element: there is no second element for the stride to separate,
+        // so the bytes are contiguous even though byteStride != element size.
+        let binary: Vec<u8> = (0..32).collect();
+        let mut model = single_accessor_model(
+            accessor(ComponentType::Float, AccessorType::Vec3, 1, 8),
+            binary,
+        );
+        model.document.buffer_views[0].byte_stride = Some(32);
+        let expected: Vec<u8> = (8u8..20).collect();
+        assert_eq!(model.accessor_bytes(0), Some(expected.as_slice()));
     }
 
     #[test]

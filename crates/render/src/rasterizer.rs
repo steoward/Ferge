@@ -1110,14 +1110,14 @@ impl Rasterizer {
         let depth_test = fb.depth_test;
 
         // Per-triangle constants hoisted out of the fragment loop: perspective
-        // divisors, depth-over-w terms and the material parameters that would
+        // divisors, window depths and the material parameters that would
         // otherwise be reloaded for every fragment.
         let iw0 = sv0.inv_w;
         let iw1 = sv1.inv_w;
         let iw2 = sv2.inv_w;
-        let z0iw = sv0.screen.z * iw0;
-        let z1iw = sv1.screen.z * iw1;
-        let z2iw = sv2.screen.z * iw2;
+        let z0 = sv0.screen.z;
+        let z1 = sv1.screen.z;
+        let z2 = sv2.screen.z;
         let n0 = sv0.world_normal;
         let n1 = sv1.world_normal;
         let n2 = sv2.world_normal;
@@ -1274,9 +1274,12 @@ impl Rasterizer {
                 }
                 let w = 1.0 / inv_w;
 
-                // Depth interpolation: (z / w) * w
-                let z_over_w = lambda0 * z0iw + lambda1 * z1iw + lambda2 * z2iw;
-                let depth = z_over_w * w;
+                // Window depth is affine in window space, unlike attributes:
+                // GL interpolates the projected z linearly with the plain
+                // barycentric weights. Interpolating it perspective-correctly
+                // as `(z/w)*w` would weight each vertex by `lambda_i/w_i` and
+                // can leave [0, 1] although every vertex depth is inside it.
+                let depth = lambda0 * z0 + lambda1 * z1 + lambda2 * z2;
                 // inf * 0 can still produce a non-finite depth with a finite
                 // positive 1/w; never let it reach the depth buffer, where
                 // `DepthTest::Always` would accept and store it.
@@ -2500,6 +2503,112 @@ mod tests {
         assert!(r2 > b2, "Red front triangle must remain visible");
     }
 
+    /// GL interpolates window depth linearly in window space
+    /// (`z_w = b0*z0 + b1*z1 + b2*z2`), unlike attributes, which are
+    /// perspective-correct. Interpolating depth as `(z/w)*w` is wrong away from
+    /// the vertices: it weights each vertex by `b_i/w_i` and can leave [0, 1]
+    /// even when every vertex depth is inside it.
+    #[test]
+    fn window_depth_is_affine_in_window_space() {
+        const SIZE: u32 = 64;
+        let mut fb = FrameBuffer::new(SIZE, SIZE);
+        fb.clear(0, 1.0);
+        // `Always` writes every covered pixel, so the assertions below check
+        // the interpolated value itself and not the depth test.
+        fb.set_depth_test(DepthTest::Always);
+
+        let mut rasterizer = Rasterizer::new();
+        rasterizer.shading_model = ShadingModel::Flat;
+        rasterizer.cull_mode = CullMode::None;
+
+        let vertex = |clip_pos: Vec4| TransformedVertex {
+            clip_pos,
+            world_pos: Vec3::ZERO,
+            world_normal: Vec3::new(0.0, 0.0, 1.0),
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+        };
+        // Strong perspective: w spans 0.5..4.0 (8x), and the window depths are
+        // 0.9, 0.2 and 0.5, so the two interpolation forms disagree strongly
+        // in the interior.
+        let verts = [
+            vertex(Vec4::new(-0.5, 0.5, 0.4, 0.5)),
+            vertex(Vec4::new(2.0, -2.0, -2.4, 4.0)),
+            vertex(Vec4::new(-2.0, -2.0, 0.0, 4.0)),
+        ];
+
+        let light = LightSetup::new(Vec3::new(0.0, 0.0, 1.0), Vec3::ONE, 0.1);
+        let mut stats = RasterizerStats::default();
+        assert!(rasterizer.rasterize_triangle(
+            &mut fb,
+            &verts[0],
+            &verts[1],
+            &verts[2],
+            &light,
+            Vec3::ZERO,
+            None,
+            None,
+            &mut stats,
+            TileBounds::full(SIZE, SIZE),
+        ));
+
+        let sv: Vec<ScreenVertex> = verts
+            .iter()
+            .map(|v| rasterizer.to_screen(v, SIZE as f32, SIZE as f32))
+            .collect();
+        let area = (sv[1].screen.x - sv[0].screen.x) * (sv[2].screen.y - sv[0].screen.y)
+            - (sv[1].screen.y - sv[0].screen.y) * (sv[2].screen.x - sv[0].screen.x);
+        assert!(area.abs() > 1.0);
+
+        let mut covered = 0u32;
+        let mut max_gap = 0.0f32;
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                // The vertex depths are all < 1, so a pixel still holding the
+                // clear value was not covered by this triangle.
+                let depth = fb.get_depth(x, y);
+                if depth == 1.0 {
+                    continue;
+                }
+                covered += 1;
+
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                // Window-space barycentrics, recomputed here from the
+                // projected vertices (same edge convention as the rasterizer).
+                let e0 = (sv[2].screen.x - sv[1].screen.x) * (py - sv[1].screen.y)
+                    - (sv[2].screen.y - sv[1].screen.y) * (px - sv[1].screen.x);
+                let e1 = (sv[0].screen.x - sv[2].screen.x) * (py - sv[2].screen.y)
+                    - (sv[0].screen.y - sv[2].screen.y) * (px - sv[2].screen.x);
+                let e2 = (sv[1].screen.x - sv[0].screen.x) * (py - sv[0].screen.y)
+                    - (sv[1].screen.y - sv[0].screen.y) * (px - sv[0].screen.x);
+                let (b0, b1, b2) = (e0 / area, e1 / area, e2 / area);
+
+                // What GL specifies: affine in window space.
+                let affine = b0 * sv[0].screen.z + b1 * sv[1].screen.z + b2 * sv[2].screen.z;
+                // What perspective-correct interpolation would give.
+                let inv_w = b0 * sv[0].inv_w + b1 * sv[1].inv_w + b2 * sv[2].inv_w;
+                let perspective = (b0 * sv[0].screen.z * sv[0].inv_w
+                    + b1 * sv[1].screen.z * sv[1].inv_w
+                    + b2 * sv[2].screen.z * sv[2].inv_w)
+                    / inv_w;
+                max_gap = max_gap.max((perspective - affine).abs());
+
+                assert!(
+                    (depth - affine).abs() < 1e-4,
+                    "window depth at ({x}, {y}) is {depth}, GL affine value is {affine}"
+                );
+            }
+        }
+
+        assert!(covered > 100, "triangle covered only {covered} pixels");
+        // Without a large gap the pin would pass on the perspective form too.
+        assert!(
+            max_gap > 0.1,
+            "perspective and affine depth differ by only {max_gap}"
+        );
+    }
+
     #[test]
     fn test_shading_models_and_wireframe() {
         let vertices = vec![
@@ -2950,11 +3059,10 @@ mod tests {
                 }
                 let w = 1.0 / inv_w;
 
-                // Depth interpolation: (z / w) * w
-                let z_over_w = lambda0 * (sv0.screen.z * sv0.inv_w)
-                    + lambda1 * (sv1.screen.z * sv1.inv_w)
-                    + lambda2 * (sv2.screen.z * sv2.inv_w);
-                let depth = z_over_w * w;
+                // Window depth is affine in window space (GL), while the
+                // attributes below stay perspective-correct.
+                let depth =
+                    lambda0 * sv0.screen.z + lambda1 * sv1.screen.z + lambda2 * sv2.screen.z;
                 if !depth.is_finite() {
                     continue;
                 }

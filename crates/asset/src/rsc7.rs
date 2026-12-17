@@ -1243,11 +1243,21 @@ pub fn half_to_f32(h: u16) -> f32 {
     }
 }
 
+/// True when `width` bytes at `offset` are inside `vdata`.
+///
+/// `offset` comes from a public channel record, so it can be any `usize`:
+/// `offset + width` must not overflow before the bounds check.
+fn channel_fits(vdata: &[u8], offset: usize, width: usize) -> bool {
+    offset
+        .checked_add(width)
+        .is_some_and(|end| end <= vdata.len())
+}
+
 fn read_vec3_channel(vdata: &[u8], ch: &Rsc7VertexChannel) -> Vec3 {
     let off = ch.offset;
     match ch.channel_type {
         Rsc7VertexChannelType::Float3 | Rsc7VertexChannelType::Float4 => {
-            if off + 12 <= vdata.len() {
+            if channel_fits(vdata, off, 12) {
                 let x = f32::from_le_bytes([vdata[off], vdata[off + 1], vdata[off + 2], vdata[off + 3]]);
                 let y = f32::from_le_bytes([vdata[off + 4], vdata[off + 5], vdata[off + 6], vdata[off + 7]]);
                 let z = f32::from_le_bytes([vdata[off + 8], vdata[off + 9], vdata[off + 10], vdata[off + 11]]);
@@ -1257,7 +1267,7 @@ fn read_vec3_channel(vdata: &[u8], ch: &Rsc7VertexChannel) -> Vec3 {
             }
         }
         Rsc7VertexChannelType::Half4 => {
-            if off + 6 <= vdata.len() {
+            if channel_fits(vdata, off, 6) {
                 let h0 = u16::from_le_bytes([vdata[off], vdata[off + 1]]);
                 let h1 = u16::from_le_bytes([vdata[off + 2], vdata[off + 3]]);
                 let h2 = u16::from_le_bytes([vdata[off + 4], vdata[off + 5]]);
@@ -1274,7 +1284,7 @@ fn read_vec2_channel(vdata: &[u8], ch: &Rsc7VertexChannel) -> Vec2 {
     let off = ch.offset;
     match ch.channel_type {
         Rsc7VertexChannelType::Float2 => {
-            if off + 8 <= vdata.len() {
+            if channel_fits(vdata, off, 8) {
                 let u = f32::from_le_bytes([vdata[off], vdata[off + 1], vdata[off + 2], vdata[off + 3]]);
                 let v = f32::from_le_bytes([vdata[off + 4], vdata[off + 5], vdata[off + 6], vdata[off + 7]]);
                 Vec2::new(u, v)
@@ -1283,7 +1293,7 @@ fn read_vec2_channel(vdata: &[u8], ch: &Rsc7VertexChannel) -> Vec2 {
             }
         }
         Rsc7VertexChannelType::Half2 => {
-            if off + 4 <= vdata.len() {
+            if channel_fits(vdata, off, 4) {
                 let h0 = u16::from_le_bytes([vdata[off], vdata[off + 1]]);
                 let h1 = u16::from_le_bytes([vdata[off + 2], vdata[off + 3]]);
                 Vec2::new(half_to_f32(h0), half_to_f32(h1))
@@ -1299,7 +1309,7 @@ fn read_vec4_channel(vdata: &[u8], ch: &Rsc7VertexChannel) -> Vec4 {
     let off = ch.offset;
     match ch.channel_type {
         Rsc7VertexChannelType::UByte4Norm | Rsc7VertexChannelType::UByte4 => {
-            if off + 4 <= vdata.len() {
+            if channel_fits(vdata, off, 4) {
                 let r = vdata[off] as f32 / 255.0;
                 let g = vdata[off + 1] as f32 / 255.0;
                 let b = vdata[off + 2] as f32 / 255.0;
@@ -1310,7 +1320,7 @@ fn read_vec4_channel(vdata: &[u8], ch: &Rsc7VertexChannel) -> Vec4 {
             }
         }
         Rsc7VertexChannelType::Float4 => {
-            if off + 16 <= vdata.len() {
+            if channel_fits(vdata, off, 16) {
                 let r = f32::from_le_bytes([vdata[off], vdata[off + 1], vdata[off + 2], vdata[off + 3]]);
                 let g = f32::from_le_bytes([vdata[off + 4], vdata[off + 5], vdata[off + 6], vdata[off + 7]]);
                 let b = f32::from_le_bytes([vdata[off + 8], vdata[off + 9], vdata[off + 10], vdata[off + 11]]);
@@ -2077,6 +2087,47 @@ mod tests {
 
         let vertices = geometry.to_vertex_buffer();
         assert_eq!(vertices.len(), 2, "only the two addressable vertices are produced");
+    }
+
+    #[test]
+    fn a_channel_offset_at_the_usize_ceiling_does_not_overflow() {
+        // `Rsc7VertexChannel` fields are public, so `offset` can be any usize.
+        // `offset + width` used to overflow (panic in debug, wrap then index
+        // panic in release) before the bounds check.
+        let mut geometry = empty_geometry();
+        geometry.vertex_count = 1;
+        geometry.vertex_stride = 36;
+        geometry.vertex_buffer_raw = vec![0u8; 36];
+        geometry.vertex_declaration.channels = vec![
+            Rsc7VertexChannel {
+                semantic: Rsc7VertexChannelSemantic::Position,
+                channel_type: Rsc7VertexChannelType::Float3,
+                offset: usize::MAX,
+            },
+            Rsc7VertexChannel {
+                semantic: Rsc7VertexChannelSemantic::Normal,
+                channel_type: Rsc7VertexChannelType::Float3,
+                offset: usize::MAX - 8,
+            },
+            Rsc7VertexChannel {
+                semantic: Rsc7VertexChannelSemantic::TexCoord0,
+                channel_type: Rsc7VertexChannelType::Half2,
+                offset: usize::MAX - 2,
+            },
+            Rsc7VertexChannel {
+                semantic: Rsc7VertexChannelSemantic::Color0,
+                channel_type: Rsc7VertexChannelType::UByte4,
+                offset: usize::MAX - 3,
+            },
+        ];
+
+        let vertices = geometry.to_vertex_buffer();
+        assert_eq!(vertices.len(), 1);
+        // Every out-of-bounds channel keeps its default instead of panicking.
+        assert_eq!(vertices[0].position, Vec3::ZERO);
+        assert_eq!(vertices[0].normal, Vec3::ZERO);
+        assert_eq!(vertices[0].uv0, Vec2::ZERO);
+        assert_eq!(vertices[0].color, Vec4::ONE);
     }
 
     #[test]

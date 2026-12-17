@@ -4,6 +4,7 @@ use parking_lot::RwLock;
 use ow_math::Mat4;
 use crate::camera::Camera;
 use crate::deferred::DeferredFrame;
+use crate::gpu_deferred::GpuObject;
 use crate::mesh::Mesh;
 use crate::material::Material;
 use crate::light::Light;
@@ -69,6 +70,87 @@ impl RenderObject {
     pub fn with_material(mut self, material_id: u32) -> Self {
         self.material_id = Some(material_id);
         self
+    }
+}
+
+/// Reusable storage for one frame's [`GpuObject`] draw list.
+///
+/// A [`GpuObject`] borrows the vertex and index slices it draws, so a list
+/// that survives across frames cannot store the objects themselves: their
+/// borrows end with the frame. This type stores only the allocation and lends
+/// it out through [`ObjectBatch::begin`], which clears the previous frame and
+/// returns an [`ObjectFrame`]. Pushing requires the object's data to outlive
+/// the frame, and reading is only possible through that same frame, so the
+/// stored lifetime is never observed after the data ends.
+///
+/// The caller owns the batch for as long as its renderer lives; after the
+/// first full-size frame, rebuilding the list allocates nothing.
+#[derive(Default)]
+pub struct ObjectBatch {
+    objects: Vec<GpuObject<'static>>,
+}
+
+impl ObjectBatch {
+    /// Creates an empty batch that grows on first use.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a batch with room for `capacity` objects up front.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            objects: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Clears the previous frame and lends the allocation for this one.
+    pub fn begin(&mut self) -> ObjectFrame<'_> {
+        self.objects.clear();
+        ObjectFrame {
+            objects: &mut self.objects,
+        }
+    }
+
+    /// Capacity of the reused allocation.
+    pub fn capacity(&self) -> usize {
+        self.objects.capacity()
+    }
+}
+
+/// One frame's view of an [`ObjectBatch`], created by [`ObjectBatch::begin`].
+pub struct ObjectFrame<'b> {
+    objects: &'b mut Vec<GpuObject<'static>>,
+}
+
+impl<'b> ObjectFrame<'b> {
+    /// Adds one object to this frame.
+    ///
+    /// The object's vertex/index data must outlive the frame; the compiler
+    /// enforces exactly that through `'a: 'b`.
+    pub fn push<'a: 'b>(&mut self, object: GpuObject<'a>) {
+        // SAFETY: `'a` outlives this frame (`'a: 'b`), and the batch is
+        // cleared by `ObjectBatch::begin` before any later frame can read it,
+        // so the object's data is never accessed after `'a` ends. Values are
+        // only handed back out with a lifetime shortened to the current frame
+        // borrow (`as_slice`), and `GpuObject` has no drop glue that could
+        // touch the references.
+        let object: GpuObject<'static> = unsafe { std::mem::transmute(object) };
+        self.objects.push(object);
+    }
+
+    /// This frame's objects, in submission order.
+    pub fn as_slice(&self) -> &[GpuObject<'_>] {
+        self.objects.as_slice()
+    }
+
+    /// Number of objects pushed this frame.
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Whether nothing was pushed this frame.
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
     }
 }
 
@@ -358,6 +440,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_deferred::GpuMaterial;
     use crate::light::LightType;
     use crate::mesh::Vertex;
     use crate::pass::{RenderPass, RenderPassType};
@@ -485,6 +568,49 @@ mod tests {
             (degenerate.width, degenerate.height, degenerate.shadow.read().size),
             (1, 1, 1)
         );
+    }
+
+    /// The object list is rebuilt every frame, but its allocation must not be:
+    /// after the first frame the same buffer is cleared and refilled, so the
+    /// pointer and capacity stay put.
+    #[test]
+    fn object_batch_reuses_its_allocation_across_frames() {
+        let vertices = [Vertex::new(Vec3::new(1.0, 2.0, 3.0))];
+        let indices = [0u32];
+        let material = GpuMaterial::flat(0.5, 0.25);
+        let mut batch = ObjectBatch::with_capacity(4);
+        let capacity = batch.capacity();
+        let mut first_pointer = 0usize;
+
+        for frame in 0..64 {
+            let pointer = {
+                let mut objects = batch.begin();
+                assert!(objects.is_empty(), "a new frame starts cleared");
+                for i in 0..2 {
+                    objects.push(GpuObject {
+                        vertices: &vertices,
+                        indices: &indices,
+                        model: Mat4::IDENTITY,
+                        material,
+                        bones: None,
+                        bone_count: i,
+                    });
+                }
+                assert_eq!(objects.len(), 2);
+                let slice = objects.as_slice();
+                assert_eq!(slice.len(), 2);
+                assert_eq!(slice[0].bone_count, 0);
+                assert_eq!(slice[1].bone_count, 1);
+                assert_eq!(slice[1].vertices.as_ptr(), vertices.as_ptr());
+                slice.as_ptr() as usize
+            };
+            assert_eq!(batch.capacity(), capacity, "frame {frame} grew the allocation");
+            if frame == 0 {
+                first_pointer = pointer;
+            } else {
+                assert_eq!(pointer, first_pointer, "frame {frame} moved the allocation");
+            }
+        }
     }
 
     #[test]

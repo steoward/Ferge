@@ -1199,6 +1199,9 @@ const MIN_STATE_DWELL: f32 = 0.08;
 const AIM_BLEND_RATE: f32 = 10.0;
 /// Default cross-fade when one layer switches state.
 const LAYER_FADE: f32 = 0.12;
+/// Samples averaged into the neutral idle stance when the bank has no idle
+/// clip.
+const IDLE_POSE_SAMPLES: usize = 16;
 
 /// Builds the parameters shared by both ped layers from movement and combat
 /// state.
@@ -1261,7 +1264,7 @@ struct PedClipSet {
     aim: usize,
     fire: usize,
     /// True when no idle clip exists, so `idle` reuses the walk clip and must
-    /// be held frozen instead of marching.
+    /// be held at a neutral stance instead of marching.
     idle_falls_back_to_walk: bool,
 }
 
@@ -1308,6 +1311,9 @@ impl PedClipSet {
 
 /// Names of the locomotion states, indexed by machine state.
 const LOCOMOTION_STATES: [&str; 3] = ["idle", "walk", "run"];
+/// Machine state the locomotion layer starts in (`configure_locomotion` adds
+/// idle first).
+const LOCOMOTION_IDLE_STATE: usize = 0;
 /// Names of the upper-body states, indexed by machine state.
 const AIM_STATES: [&str; 2] = ["aim", "fire"];
 
@@ -1380,6 +1386,9 @@ pub struct PedAnimator {
     /// [`AIM_STATES`]. A layer only overrides components its clip really keys,
     /// because production clips carry bind-pose tracks for every bone.
     authored: [Vec<Authored>; 2],
+    /// Neutral stance held by the idle state when the bank has no idle clip
+    /// and idle reuses the walk clip. `None` when a real idle clip exists.
+    idle_pose: Option<Pose>,
     locomotion: LayerPlayback,
     upper: LayerPlayback,
     aim_weight: f32,
@@ -1395,7 +1404,9 @@ impl PedAnimator {
     /// [`PED_CLIP_RUN`], [`PED_CLIP_AIM`] and [`PED_CLIP_FIRE`]. Missing clips
     /// fall back along the chains listed on [`Self::clip_name_for_state`] and
     /// [`Self::missing_required_clips`] reports them; the aim layer is
-    /// confined to [`BoneMask::upper_body`] by default.
+    /// confined to [`BoneMask::upper_body`] by default. Without an idle clip,
+    /// idle replays the walk clip at speed zero and holds the walk loop's
+    /// average stance rather than an arbitrary first frame.
     pub fn from_clips(clips: Vec<AnimationClip>, skeleton: &Skeleton) -> Self {
         let bone_count = skeleton.len();
         let clip_set = PedClipSet::resolve(&clips);
@@ -1403,6 +1414,15 @@ impl PedAnimator {
             authored_bones(&clips, clip_set.aim, skeleton),
             authored_bones(&clips, clip_set.fire, skeleton),
         ];
+        // With no idle clip the idle state replays the walk clip at speed
+        // zero; hold the loop-average stance rather than an arbitrary frame.
+        let idle_pose = if clip_set.idle_falls_back_to_walk {
+            clips
+                .get(clip_set.idle)
+                .map(|clip| neutral_pose(clip, bone_count))
+        } else {
+            None
+        };
         let clips: Arc<[AnimationClip]> = clips.into();
         // The shared bank lets these machines outlive the borrow of `clips`
         // and be stored in the same struct as the bank itself.
@@ -1420,6 +1440,7 @@ impl PedAnimator {
             locomotion_machine,
             upper_machine,
             authored,
+            idle_pose,
             locomotion: LayerPlayback::default(),
             upper: LayerPlayback::default(),
             aim_weight: 0.0,
@@ -1485,6 +1506,7 @@ impl PedAnimator {
             dt,
             &params,
             &mut self.pending_events,
+            self.idle_pose.as_ref(),
         );
 
         self.last_pose = Some(pose.clone());
@@ -1555,6 +1577,77 @@ impl PedAnimator {
             .filter(|name| !self.clips.iter().any(|clip| clip.name == *name))
             .collect()
     }
+}
+
+/// Averages `clip` over one loop into a neutral stance.
+///
+/// The production bank has no idle clip, so the idle state would otherwise
+/// hold whatever frame the walk clip happens to start on (a contact pose with
+/// the legs split). The loop average cancels the stride: translations and
+/// scales average linearly and rotations average as hemisphere-aligned
+/// quaternions, which is stable for a symmetric gait.
+fn neutral_pose(clip: &AnimationClip, bone_count: usize) -> Pose {
+    let mut pose = Pose::identity(bone_count);
+    if bone_count == 0 {
+        return pose;
+    }
+    let duration = if clip.duration.is_finite() && clip.duration > 0.0 {
+        clip.duration
+    } else {
+        0.0
+    };
+    let count = IDLE_POSE_SAMPLES;
+    let mut positions = vec![Vec3::ZERO; bone_count];
+    let mut scales = vec![Vec3::ZERO; bone_count];
+    let mut rotations = vec![[0.0f32; 4]; bone_count];
+    let mut morphs: Vec<(String, f32)> = Vec::new();
+    for sample_index in 0..count {
+        let time = duration * sample_index as f32 / count as f32;
+        let sample = clip.sample(time, bone_count);
+        for bone in 0..bone_count {
+            let local = sample.locals[bone];
+            positions[bone] += local.position;
+            scales[bone] += local.scale;
+            let q = local.rotation;
+            let acc = &mut rotations[bone];
+            // Keep every sample in one hemisphere, or a half turn averages
+            // to zero instead of to the rotation between the keys.
+            let sign = if acc[0] * q.x + acc[1] * q.y + acc[2] * q.z + acc[3] * q.w < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            acc[0] += q.x * sign;
+            acc[1] += q.y * sign;
+            acc[2] += q.z * sign;
+            acc[3] += q.w * sign;
+        }
+        for (name, weight) in sample.morphs.iter() {
+            match morphs.iter_mut().find(|(existing, _)| existing.as_str() == name) {
+                Some((_, sum)) => *sum += weight,
+                None => morphs.push((name.to_string(), weight)),
+            }
+        }
+    }
+    let inverse = 1.0 / count as f32;
+    for bone in 0..bone_count {
+        let [x, y, z, w] = rotations[bone];
+        let length = (x * x + y * y + z * z + w * w).sqrt();
+        let rotation = if length > 1.0e-6 {
+            Quat::new(x / length, y / length, z / length, w / length)
+        } else {
+            Quat::IDENTITY
+        };
+        pose.locals[bone] = Transform::new(
+            positions[bone] * inverse,
+            rotation,
+            scales[bone] * inverse,
+        );
+    }
+    for (name, weight) in morphs {
+        pose.morphs.set(&name, weight * inverse);
+    }
+    pose
 }
 
 /// Converts the renderer's bone mask into the animation blend mask.
@@ -1665,6 +1758,34 @@ fn advance_layer(
     params: &ParameterSet,
     events: &mut Vec<PedEvent>,
 ) -> LayerStep {
+    advance_layer_with_idle(
+        layer_name,
+        machine,
+        clips,
+        playback,
+        fade_duration,
+        dt,
+        params,
+        events,
+        None,
+    )
+}
+
+/// [`advance_layer`] with an optional pose overriding the sample while the
+/// layer sits in `state` (used to hold a neutral stance when the bank has no
+/// idle clip).
+#[allow(clippy::too_many_arguments)]
+fn advance_layer_with_idle(
+    layer_name: &'static str,
+    machine: &mut StateMachine<'_>,
+    clips: &[AnimationClip],
+    playback: &mut LayerPlayback,
+    fade_duration: f32,
+    dt: f32,
+    params: &ParameterSet,
+    events: &mut Vec<PedEvent>,
+    idle_override: Option<(usize, &Pose)>,
+) -> LayerStep {
     let previous = playback.state;
     let replay = playback.time + dt;
     let update = machine.replay(previous, replay, params);
@@ -1720,6 +1841,14 @@ fn advance_layer(
     }
 
     let mut pose = update.pose;
+    if let Some((idle_state, idle_pose)) = idle_override {
+        if !switched && previous == idle_state {
+            // No idle clip: hold the loop-average stance instead of the
+            // walk clip's arbitrary first frame. The fade below still eases
+            // between the walk sample and this stance.
+            pose = idle_pose.clone();
+        }
+    }
     if let Some(from) = playback.fade_from.take() {
         if switched {
             // On a switch frame the machine still returns the pose of the
@@ -1767,10 +1896,11 @@ fn step_layers(
     dt: f32,
     params: &ParameterSet,
     pending_events: &mut Vec<PedEvent>,
+    idle_pose: Option<&Pose>,
 ) -> Pose {
     // Each layer keeps its own clock, so drive the machines individually
     // instead of `LayeredStateMachine::update` (which shares one dt).
-    let locomotion = advance_layer(
+    let locomotion = advance_layer_with_idle(
         "locomotion",
         locomotion_machine,
         clips,
@@ -1779,6 +1909,7 @@ fn step_layers(
         dt,
         params,
         pending_events,
+        idle_pose.map(|pose| (LOCOMOTION_IDLE_STATE, pose)),
     );
     let upper = advance_layer(
         "aim",
@@ -1854,7 +1985,8 @@ fn loop_period(machine: &StateMachine<'_>, clips: &[AnimationClip], state: usize
 /// hysteresis around each threshold.
 ///
 /// When the bank has no idle clip the idle state replays the walk clip with
-/// speed zero: a stationary ped holds one frame instead of marching in place.
+/// speed zero and holds its loop-average stance: a stationary ped stands
+/// instead of marching in place.
 #[cfg(test)]
 fn locomotion_machine<'a>(
     clips: &'a [AnimationClip],
@@ -3377,6 +3509,13 @@ mod tests {
             first.locals[0].position, second.locals[0].position,
             "idle must not march through the walk cycle"
         );
+        // The held frame is the walk loop's average stance - a uniform ramp
+        // averages to 15/32 over the sixteen phase samples - not frame 0.
+        assert!(
+            (first.locals[0].position.x - 15.0 / 32.0).abs() < 1.0e-3,
+            "idle holds {}, expected the loop average",
+            first.locals[0].position.x
+        );
 
         // With a real idle clip the idle clock runs.
         let mut with_idle = PedAnimator::from_clips(
@@ -3389,6 +3528,58 @@ mod tests {
         let a = with_idle.update(0.1, &ped_parameters(0.0, false, false));
         let b = with_idle.update(0.1, &ped_parameters(0.0, false, false));
         assert!((a.locals[0].position - b.locals[0].position).length() > 1.0e-4);
+    }
+
+    #[test]
+    fn idle_selection_holds_the_neutral_stance_until_walk() {
+        let mut animator = PedAnimator::from_clips(
+            vec![ramp_clip("michael_walk", 0, Vec3::new(1.0, 0.0, 0.0))],
+            &humanoid_skeleton(),
+        );
+        // Stationary: one neutral stance, held frame after frame.
+        let idle = animator.update(1.0 / 60.0, &ped_parameters(0.0, false, false));
+        for _ in 0..30 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.0, false, false));
+        }
+        assert_eq!(animator.locomotion_state(), "idle");
+        assert_eq!(
+            animator.last_pose().expect("pose").locals[0].position,
+            idle.locals[0].position
+        );
+
+        // The entry threshold is strict: exactly 0.2 still holds idle...
+        for _ in 0..12 {
+            animator.update(
+                1.0 / 60.0,
+                &ped_parameters(WALK_SPEED_THRESHOLD, false, false),
+            );
+        }
+        assert_eq!(animator.locomotion_state(), "idle");
+        // ...and just above it the walk cycle advances.
+        let before = animator.last_pose().expect("pose").locals[0].position;
+        let mut advanced = false;
+        for _ in 0..12 {
+            let pose = animator.update(
+                1.0 / 60.0,
+                &ped_parameters(WALK_SPEED_THRESHOLD + 0.01, false, false),
+            );
+            advanced |= (pose.locals[0].position - before).length() > 1.0e-4;
+        }
+        assert_eq!(animator.locomotion_state(), "walk");
+        assert!(advanced, "walk must advance once above the threshold");
+
+        // Hysteresis: inside the band walk holds until the exit value.
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0, &ped_parameters(0.15, false, false));
+        }
+        assert_eq!(animator.locomotion_state(), "walk");
+        for _ in 0..12 {
+            animator.update(
+                1.0 / 60.0,
+                &ped_parameters(WALK_EXIT_SPEED - 0.01, false, false),
+            );
+        }
+        assert_eq!(animator.locomotion_state(), "idle");
     }
 
     #[test]
@@ -3599,6 +3790,7 @@ mod tests {
                 dt,
                 params,
                 &mut self.events,
+                animator.idle_pose.as_ref(),
             )
         }
     }
@@ -3880,6 +4072,241 @@ mod tests {
         assert_eq!(animator.bone_count(), model.bone_count());
         assert_eq!(animator.clip_count(), model.clips.len());
         assert!(animator.clip_name_for_state("walk").is_some());
+    }
+
+    /// Appends `bytes` to `bin` on a four-byte boundary, returning
+    /// `(byte_offset, byte_length)` for the matching bufferView.
+    fn push_bytes(bin: &mut Vec<u8>, bytes: &[u8]) -> (usize, usize) {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let start = bin.len();
+        bin.extend_from_slice(bytes);
+        (start, bytes.len())
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn u16_bytes(values: &[u16]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    /// Wraps a JSON payload and a BIN payload in a GLB container, padding the
+    /// JSON chunk with spaces and the BIN chunk with zeros as the spec asks.
+    fn glb_container(json: &[u8], bin: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (chunk_type, payload, pad) in [
+            (0x4E4F_534Au32, json, b' '),
+            (0x004E_4942u32, bin, 0u8),
+        ] {
+            body.extend_from_slice(&((payload.len() as u32 + 3) & !3).to_le_bytes());
+            body.extend_from_slice(&chunk_type.to_le_bytes());
+            body.extend_from_slice(payload);
+            body.extend(std::iter::repeat_n(pad, (4 - payload.len() % 4) % 4));
+        }
+        let mut out = Vec::with_capacity(12 + body.len());
+        out.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(12 + body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Builds a minimal skinned animation GLB: a five-bone rig (Hips, Spine,
+    /// Chest, Head, Arm) and one clip.
+    ///
+    /// Like a real exporter, the clip carries a seeded track for every bone and
+    /// only a few channels genuinely leave the bind pose:
+    /// - Chest: rotation away from bind - authored;
+    /// - Arm: translation away from bind - authored;
+    /// - Spine: translation held exactly at bind - seeded, not authored;
+    /// - Head: no GLB channel at all - seeded at bind by the clip builder.
+    fn animation_glb_fixture() -> Vec<u8> {
+        let mut bin = Vec::new();
+        // A small triangle, every vertex riding the root joint.
+        let positions = push_bytes(
+            &mut bin,
+            &f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        );
+        let joints = push_bytes(&mut bin, &[0u8; 12]);
+        let weights = push_bytes(
+            &mut bin,
+            &f32_bytes(&[
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+            ]),
+        );
+        let indices = push_bytes(&mut bin, &u16_bytes(&[0, 1, 2]));
+        let times = push_bytes(&mut bin, &f32_bytes(&[0.0, 1.0]));
+        // Constant 90-degree rotation about X, held on both keys.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let chest_rotation = push_bytes(
+            &mut bin,
+            &f32_bytes(&[half, 0.0, 0.0, half, half, 0.0, 0.0, half]),
+        );
+        // Constant translation away from the arm's bind (0.5) position.
+        let arm_translation = push_bytes(
+            &mut bin,
+            &f32_bytes(&[1.5, 0.0, 0.0, 1.5, 0.0, 0.0]),
+        );
+        // Both keys exactly the spine's bind translation.
+        let spine_translation = push_bytes(
+            &mut bin,
+            &f32_bytes(&[0.0, 1.0, 0.0, 0.0, 1.0, 0.0]),
+        );
+
+        let view = |(offset, length): (usize, usize)| {
+            format!(r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{length}}}"#)
+        };
+        let accessor = |view: usize, kind: u32, count: usize, ty: &str| {
+            format!(
+                r#"{{"bufferView":{view},"componentType":{kind},"count":{count},"type":"{ty}"}}"#
+            )
+        };
+
+        let mut json = String::new();
+        json.push_str(r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,5]}],"#);
+        json.push_str(concat!(
+            r#""nodes":["#,
+            r#"{"name":"Hips","children":[1]},"#,
+            r#"{"name":"Spine","translation":[0.0,1.0,0.0],"children":[2]},"#,
+            r#"{"name":"Chest","translation":[0.0,1.0,0.0],"children":[3,4]},"#,
+            r#"{"name":"Head","translation":[0.0,0.5,0.0]},"#,
+            r#"{"name":"Arm","translation":[0.5,0.0,0.0]},"#,
+            r#"{"name":"Body","mesh":0,"skin":0}],"#,
+            r#""meshes":[{"name":"Body","primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3}]}],"#,
+            r#""skins":[{"name":"Rig","joints":[0,1,2,3,4]}],"#,
+        ));
+        json.push_str(r#""accessors":["#);
+        json.push_str(
+            &[
+                accessor(0, 5126, 3, "VEC3"),
+                accessor(1, 5121, 3, "VEC4"),
+                accessor(2, 5126, 3, "VEC4"),
+                accessor(3, 5123, 3, "SCALAR"),
+                accessor(4, 5126, 2, "SCALAR"),
+                accessor(5, 5126, 2, "VEC4"),
+                accessor(6, 5126, 2, "VEC3"),
+                accessor(7, 5126, 2, "VEC3"),
+            ]
+            .join(","),
+        );
+        json.push_str(r#"],"bufferViews":["#);
+        json.push_str(
+            &[
+                view(positions),
+                view(joints),
+                view(weights),
+                view(indices),
+                view(times),
+                view(chest_rotation),
+                view(arm_translation),
+                view(spine_translation),
+            ]
+            .join(","),
+        );
+        json.push_str(&format!(
+            r#"],"buffers":[{{"byteLength":{}}}],"#,
+            bin.len()
+        ));
+        json.push_str(concat!(
+            r#""animations":[{"name":"aim","samplers":["#,
+            r#"{"input":4,"output":5,"interpolation":"LINEAR"},"#,
+            r#"{"input":4,"output":6,"interpolation":"LINEAR"},"#,
+            r#"{"input":4,"output":7,"interpolation":"LINEAR"}],"#,
+            r#""channels":["#,
+            r#"{"sampler":0,"target":{"node":2,"path":"rotation"}},"#,
+            r#"{"sampler":1,"target":{"node":4,"path":"translation"}},"#,
+            r#"{"sampler":2,"target":{"node":1,"path":"translation"}}"#,
+            r#"]}]}"#,
+        ));
+        glb_container(json.as_bytes(), &bin)
+    }
+
+    #[test]
+    fn glb_playback_respects_only_authored_channels() {
+        let bytes = animation_glb_fixture();
+        let mut model =
+            SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, &bytes).expect("the fixture GLB loads");
+        let spine = model.skeleton.bone_index("Spine").expect("spine");
+        let chest = model.skeleton.bone_index("Chest").expect("chest");
+        let arm = model.skeleton.bone_index("Arm").expect("arm");
+        let head = model.skeleton.bone_index("Head").expect("head");
+
+        // The F2 premise: every bone carries a channel because the builder
+        // seeds each one with the bind pose, so a channel is not authorship.
+        let aim = model.clips.get(PED_CLIP_AIM).expect("aim clip").clone();
+        assert_eq!(aim.channel_count(), model.skeleton.len());
+        let raw = aim.sample(0.0, model.skeleton.len());
+        assert_eq!(raw.locals[head], model.skeleton.bones[head].bind_local);
+        assert_eq!(raw.locals[spine], model.skeleton.bones[spine].bind_local);
+        // ...while the one really animated rotation is there in the raw sample.
+        assert!(
+            (quat_angle(raw.locals[chest].rotation, Quat::IDENTITY)
+                - std::f32::consts::FRAC_PI_2)
+                .abs()
+                < 1.0e-4
+        );
+
+        // A locomotion clip distinct from what the aim clip holds.
+        model.clips.insert(
+            "michael_walk".to_string(),
+            constant_clip(
+                "michael_walk",
+                &[
+                    (spine, Vec3::new(5.0, 0.0, 0.0)),
+                    (chest, Vec3::new(3.0, 0.0, 0.0)),
+                    (arm, Vec3::new(7.0, 0.0, 0.0)),
+                    (head, Vec3::new(9.0, 0.0, 0.0)),
+                ],
+            ),
+        );
+
+        let mut animator = PedAnimator::from_model(&model);
+        let params = ped_parameters(0.0, true, false);
+        for _ in 0..60 {
+            animator.update(1.0 / 60.0, &params);
+        }
+        assert!(animator.aim_weight() > 0.99);
+        let pose = animator.last_pose().expect("pose").clone();
+
+        // Authored channels replace the locomotion pose...
+        let angle = quat_angle(pose.locals[chest].rotation, Quat::IDENTITY);
+        assert!(
+            (angle - std::f32::consts::FRAC_PI_2).abs() < 1.0e-2,
+            "chest rotation {angle}"
+        );
+        assert!((pose.locals[arm].position - Vec3::new(1.5, 0.0, 0.0)).length() < 1.0e-3);
+        // ...while seeded channels (bind-only or absent) keep it, per component.
+        assert_eq!(pose.locals[chest].position, Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(pose.locals[spine].position, Vec3::new(5.0, 0.0, 0.0));
+        assert_eq!(pose.locals[arm].rotation, Quat::IDENTITY);
+        assert_eq!(pose.locals[head].position, Vec3::new(9.0, 0.0, 0.0));
+
+        // The guarded pose drives the real skinning path end to end.
+        let mut out = MeshBuf::new();
+        assert!(model.append_state_machine(
+            &mut out,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            &mut animator,
+            1.0 / 60.0,
+            &params,
+        ));
+        assert_eq!(out.verts.len(), model.vertex_count());
+        assert!(out.verts.iter().all(|vertex| {
+            vertex.position.x.is_finite()
+                && vertex.position.y.is_finite()
+                && vertex.position.z.is_finite()
+        }));
     }
 
     fn tiny_model() -> SkinnedModel {

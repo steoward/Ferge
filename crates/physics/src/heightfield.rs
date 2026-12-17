@@ -28,6 +28,11 @@ const TRIANGLE_EPSILON: f32 = 1.0e-5;
 #[cfg(test)]
 thread_local! {
     static CELLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Test-only probe: how many height samples the last query on this thread
+    // read, through `sample()` or the `bounds()` scan. `bounds()` is O(N), so a
+    // per-ray call to it reads the whole height array; this proves the raycast
+    // no longer does that.
+    static HEIGHTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A resolved contact between a shape and a heightfield.
@@ -98,6 +103,8 @@ impl Heightfield {
     }
 
     pub fn sample(&self, ix: usize, iz: usize) -> f32 {
+        #[cfg(test)]
+        HEIGHTS_READ.with(|read| read.set(read.get() + 1));
         if self.resolution == 0 {
             return 0.0;
         }
@@ -183,6 +190,8 @@ impl Heightfield {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for &h in &self.heights {
+            #[cfg(test)]
+            HEIGHTS_READ.with(|read| read.set(read.get() + 1));
             if h.is_finite() {
                 min_y = min_y.min(h);
                 max_y = max_y.max(h);
@@ -310,16 +319,17 @@ impl Heightfield {
         let epsilon = self.cell_size * 1.0e-3 + rounding;
         let bary_epsilon = ray_barycentric_epsilon(world_scale, self.cell_size);
         let extent = self.extent();
-        let raw = self.bounds();
-        let bounds = AABB::new(
-            Vec3::new(-epsilon, raw.min.y - self.cell_size * 1.0e-3, -epsilon),
-            Vec3::new(
-                extent + epsilon,
-                raw.max.y + self.cell_size * 1.0e-3,
-                extent + epsilon,
-            ),
+        // Only the XZ footprint bounds the traversal. The DDA walks cells in
+        // XZ and the per-cell triangle tests reject anything above or below the
+        // surface exactly, so a Y slab could only prune work, never change a
+        // result. Computing it needed `bounds()`, which scans every height
+        // (O(N) per ray); the infinite Y slab keeps `ray_aabb`'s XZ math with
+        // no height scan at all.
+        let footprint = AABB::new(
+            Vec3::new(-epsilon, f32::NEG_INFINITY, -epsilon),
+            Vec3::new(extent + epsilon, f32::INFINITY, extent + epsilon),
         );
-        let (t_enter, t_exit) = ray_aabb(&local, &bounds)?;
+        let (t_enter, t_exit) = ray_aabb(&local, &footprint)?;
         let max_t = local.max_distance.min(t_exit);
         if t_enter > max_t {
             return None;
@@ -1174,6 +1184,14 @@ mod tests {
         CELLS_VISITED.with(|visited| visited.get())
     }
 
+    fn reset_height_reads() {
+        HEIGHTS_READ.with(|read| read.set(0));
+    }
+
+    fn height_reads() -> usize {
+        HEIGHTS_READ.with(|read| read.get())
+    }
+
     #[test]
     fn raycast_fuzz_matches_brute_force() {
         let field = fuzz_field();
@@ -1269,6 +1287,60 @@ mod tests {
              rays examined strictly fewer than the full triangle set)",
             cells_hit_total as f64 / hits as f64,
             cells_hit_total as f64 * 2.0 / hits as f64
+        );
+    }
+
+    /// The raycast cost must be bounded by the cells the ray crosses, not by
+    /// the number of stored heights.
+    ///
+    /// `raycast_dda` used to call `bounds()` once per ray, and `bounds()` scans
+    /// every height (O(N) on top of the traversal). The probe counts every
+    /// height read from both `sample()` and `bounds()`, so a reintroduced scan
+    /// fails here even though the DDA itself still visits few cells.
+    #[test]
+    fn raycast_height_reads_are_bounded_by_the_traversal() {
+        let resolution = 256usize;
+        let mut heights = Vec::with_capacity(resolution * resolution);
+        for iz in 0..resolution {
+            for ix in 0..resolution {
+                heights.push(((ix * 7 + iz * 13) % 11) as f32 * 0.25);
+            }
+        }
+        let field = Heightfield::new(Vec3::ZERO, resolution, 1.0, heights);
+
+        // A DDA crosses at most `resolution - 1` cells per axis, and each cell
+        // reads its four corners. No ray may come near the O(N) bounds scan.
+        let per_ray_limit = 8 * resolution + 64;
+        let mut worst = 0usize;
+        let mut total = 0usize;
+        let mut rays = 0usize;
+        for (trial, ray) in fuzz_rays().into_iter().enumerate() {
+            reset_height_reads();
+            let _ = field.raycast(&ray);
+            let reads = height_reads();
+            worst = worst.max(reads);
+            total += reads;
+            rays += 1;
+            assert!(
+                reads <= per_ray_limit,
+                "trial {trial}: raycast read {reads} heights, over the {per_ray_limit} \
+                 bound implied by the traversal (field holds {})",
+                field.heights.len()
+            );
+        }
+        assert!(rays > 0);
+        // Concrete margin: the mean ray must read a tiny fraction of the field,
+        // so the pin fails loudly if the traversal ever degenerates.
+        assert!(
+            total < rays * field.heights.len() / 8,
+            "mean height reads: {:.1} per ray vs {} stored heights",
+            total as f64 / rays as f64,
+            field.heights.len()
+        );
+        assert!(
+            worst < field.heights.len() / 4,
+            "worst ray read {worst} heights of {}",
+            field.heights.len()
         );
     }
 

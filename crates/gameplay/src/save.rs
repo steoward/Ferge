@@ -706,7 +706,43 @@ mod tests {
         bytes.extend_from_slice(&(u32::MAX - 10).to_le_bytes());
         bytes.extend_from_slice(&[0; 4]);
         assert!(matches!(SaveGame::decode(&bytes), Err(SaveError::Corrupt(_))));
-    }    /// A payload with every float slot set to `bad`, wrapped in a valid header
+    }
+
+    #[test]
+    fn truncation_at_every_offset_is_a_typed_error() {
+        let mut save = SaveGame::new(GameMode::Sandbox, 2);
+        save.vehicle = Some(VehicleSnapshot::default());
+        let bytes = save.encode();
+
+        // Every proper prefix is a short header, a payload that runs past the
+        // end of the file, or a truncated checksum - never a panic and never a
+        // silently accepted save.
+        for len in 0..bytes.len() {
+            assert!(
+                SaveGame::decode(&bytes[..len]).is_err(),
+                "a save truncated to {len} of {} bytes decoded",
+                bytes.len()
+            );
+        }
+        assert!(SaveGame::decode(&bytes).is_ok());
+    }
+
+    #[test]
+    fn unknown_payload_mode_is_a_typed_error() {
+        let bytes = SaveGame::new(GameMode::Story, 1).encode();
+        let length = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+        let payload_end = 10 + length;
+        let mut hostile = bytes;
+        hostile[10] = 2; // Only 0 = Story and 1 = Sandbox exist.
+        let crc = crc32(&hostile[10..payload_end]);
+        hostile[payload_end..payload_end + 4].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            SaveGame::decode(&hostile),
+            Err(SaveError::CorruptValue("mode", 2))
+        ));
+    }
+
+    /// A payload with every float slot set to `bad`, wrapped in a valid header
     /// and a correct checksum: the shape a hand-edited save has once someone
     /// fixes the CRC. A save file is untrusted input, so `decode` has to survive
     /// this without a poisoned or out-of-range world state.

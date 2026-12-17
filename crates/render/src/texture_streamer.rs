@@ -101,7 +101,7 @@ impl StreamableTexture {
     /// This lets the streamer price a promotion without cloning the texture.
     pub fn resident_vram_bytes_at(&self, resident_mips: u8) -> usize {
         let resident_mips = resident_mips.clamp(1, self.total_mips);
-        let mut bytes = 0;
+        let mut bytes: usize = 0;
         let coarsest_level = self.total_mips.saturating_sub(1);
         let start_level = coarsest_level.saturating_sub(resident_mips.saturating_sub(1));
 
@@ -109,19 +109,20 @@ impl StreamableTexture {
             let factor = 1u32 << level;
             let w = (self.base_width / factor).max(1);
             let h = (self.base_height / factor).max(1);
-            bytes += self.format.compute_mip_bytes(w, h);
+            // Dimensions come from headers: a single mip can already saturate.
+            bytes = bytes.saturating_add(self.format.compute_mip_bytes(w, h));
         }
         bytes
     }
 
     /// Total VRAM bytes if all mips up to Mip 0 (native full resolution) were loaded.
     pub fn full_vram_bytes(&self) -> usize {
-        let mut bytes = 0;
+        let mut bytes: usize = 0;
         for level in 0..self.total_mips {
             let factor = 1 << level;
             let w = (self.base_width / factor).max(1);
             let h = (self.base_height / factor).max(1);
-            bytes += self.format.compute_mip_bytes(w, h);
+            bytes = bytes.saturating_add(self.format.compute_mip_bytes(w, h));
         }
         bytes
     }
@@ -339,7 +340,8 @@ impl TextureStreamer {
             self.vram_used_bytes = self.vram_used_bytes.saturating_sub(previous_bytes);
         }
         self.resident_bytes.insert(id, initial_bytes);
-        self.vram_used_bytes += initial_bytes;
+        // A header-declared texture can already saturate the footprint.
+        self.vram_used_bytes = self.vram_used_bytes.saturating_add(initial_bytes);
         self.queued_targets.remove(&id);
         // New content must be evaluated even if the camera has not moved.
         self.last_focus = None;
@@ -460,9 +462,9 @@ impl TextureStreamer {
             let new_bytes = tex.resident_vram_bytes_at(target);
             let delta = new_bytes.saturating_sub(old_bytes);
 
-            if self.vram_used_bytes + delta > self.vram_budget_bytes {
+            if self.vram_used_bytes.saturating_add(delta) > self.vram_budget_bytes {
                 self.evict_lru(delta, camera_pos, req.texture_id);
-                if self.vram_used_bytes + delta > self.vram_budget_bytes {
+                if self.vram_used_bytes.saturating_add(delta) > self.vram_budget_bytes {
                     // Retry next update; keep the desire visible even when the
                     // camera is static.
                     self.pending_retry = true;
@@ -479,8 +481,8 @@ impl TextureStreamer {
                 tex.resident_mips = target;
                 tex.last_access_frame = self.frame_counter;
                 self.resident_bytes.insert(req.texture_id, new_bytes);
-                self.vram_used_bytes += delta;
-                frame_bytes_transferred += delta;
+                self.vram_used_bytes = self.vram_used_bytes.saturating_add(delta);
+                frame_bytes_transferred = frame_bytes_transferred.saturating_add(delta);
                 self.stats.mips_loaded_this_frame += loaded;
             }
         }
@@ -1314,5 +1316,60 @@ mod tests {
             "a starved request is still pending work"
         );
         assert_eq!(streamer.stats().bytes_streamed_this_frame, 0);
+    }
+
+    /// Declared dimensions come from texture headers, so they can be the full
+    /// `u32` range. The per-mip byte count already saturates, but the *sum* over
+    /// mips used to overflow `usize` (a debug panic in `full_vram_bytes` /
+    /// `resident_vram_bytes_at`), and registering two such textures overflowed
+    /// the resident total as well.
+    #[test]
+    fn test_huge_declared_dimensions_saturate_vram_accounting() {
+        let huge = StreamableTexture::new(
+            TextureId(1),
+            "huge",
+            u32::MAX,
+            u32::MAX,
+            TextureFormat::Rgba8,
+            Vec3::ZERO,
+        );
+        assert_eq!(
+            huge.full_vram_bytes(),
+            usize::MAX,
+            "the mip sum must saturate instead of overflowing"
+        );
+        assert_eq!(
+            huge.resident_vram_bytes_at(huge.total_mips),
+            usize::MAX,
+            "the resident mip sum must saturate too"
+        );
+
+        let mut streamer = TextureStreamer::new(usize::MAX);
+        streamer.register_texture(huge);
+        // Promote the first texture to full resolution: its footprint
+        // saturates the resident total.
+        let total_mips = streamer
+            .get_texture(TextureId(1))
+            .expect("texture")
+            .total_mips;
+        force_resident(&mut streamer, TextureId(1), total_mips);
+        assert_eq!(streamer.current_vram_used(), usize::MAX);
+
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(2),
+            "huge again",
+            u32::MAX,
+            u32::MAX,
+            TextureFormat::Rgba8,
+            Vec3::ZERO,
+        ));
+        assert_eq!(
+            streamer.current_vram_used(),
+            usize::MAX,
+            "registration must saturate, not overflow"
+        );
+        // A saturated budget must keep updating without panicking.
+        streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
+        assert_eq!(streamer.current_vram_used(), usize::MAX);
     }
 }

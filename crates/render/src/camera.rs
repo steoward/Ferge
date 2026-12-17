@@ -322,15 +322,18 @@ impl Camera {
 
     /// Projects a world position to screen coordinates.
     ///
-    /// A point exactly on the camera plane has `w == 0`; dividing by it would
-    /// produce non-finite coordinates, so it maps to the viewport origin.
-    /// A representation overflow (finite inputs whose NDC or pixel product is
-    /// not representable) also maps to the origin instead of escaping as
-    /// infinity.
+    /// A point on or behind the camera plane has `w <= 0`; dividing by it would
+    /// produce non-finite or mirrored coordinates, so it maps to the viewport
+    /// origin. A representation overflow (finite inputs whose NDC or pixel
+    /// product is not representable) also maps to the origin instead of
+    /// escaping as infinity.
     pub fn world_to_screen(&self, world_pos: Vec3) -> Vec2 {
         let clip = self.view_projection_matrix
             * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
-        if !clip.w.is_finite() || clip.w.abs() <= f32::EPSILON {
+        // Negative `w` is behind the camera: the division would still be
+        // finite, but it mirrors the point onto the screen. Only the
+        // half-space in front (w > 0) has a screen position.
+        if !clip.w.is_finite() || clip.w <= f32::EPSILON {
             return Vec2::ZERO;
         }
         let ndc = clip.xyz() / clip.w;
@@ -379,11 +382,12 @@ mod tests {
     #[test]
     fn test_screen_to_world_round_trips_world_to_screen() {
         let camera = test_camera();
-        // Points in front of the camera (it looks down -Z from its position).
+        // Points in front of the camera. With an identity rotation the camera
+        // looks along +Z from its position (the view matrix maps +Z to -Z).
         for world in [
-            Vec3::new(3.0, 4.0, -3.0),
-            Vec3::new(1.5, 6.0, 0.0),
-            Vec3::new(4.0, 3.5, 4.5),
+            Vec3::new(3.0, 4.0, 8.0),
+            Vec3::new(1.5, 6.0, 10.0),
+            Vec3::new(4.5, 3.5, 9.5),
         ] {
             let screen = camera.world_to_screen(world);
             assert!(screen.x.is_finite() && screen.y.is_finite());
@@ -631,6 +635,30 @@ mod tests {
                 "{world:?} -> {screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_world_to_screen_rejects_points_behind_the_camera() {
+        // The sentinel is only meaningful if the mirrored projection of a
+        // behind-camera point cannot reach it: for a perspective camera those
+        // points have `clip.w < 0`, and dividing by it used to mirror them onto
+        // a plausible-looking on-screen position.
+        let camera = test_camera();
+        let forward = camera.rotation.rotate_vector(Vec3::FORWARD);
+        let front = camera.position + forward * 10.0;
+        let behind = camera.position - forward * 10.0;
+        let clip = |world: Vec3| {
+            camera.view_projection_matrix * Vec4::new(world.x, world.y, world.z, 1.0)
+        };
+        assert!(clip(front).w > 0.0, "front point must have a positive w");
+        assert!(clip(behind).w < 0.0, "behind point must have a negative w");
+
+        assert_ne!(camera.world_to_screen(front), Vec2::ZERO);
+        assert_eq!(
+            camera.world_to_screen(behind),
+            Vec2::ZERO,
+            "a behind-camera point must map to the sentinel, not mirror on screen"
+        );
     }
 
     #[test]

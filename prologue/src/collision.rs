@@ -1989,6 +1989,169 @@ mod tests {
         assert_ne!(before, after, "door tag flip must invalidate the index");
     }
 
+    /// One LOS-relevant mutation, checked from both sides of the memo contract
+    /// that `actors::Cop::line_of_sight` implements: the key it stores (the
+    /// collision revision) must change, **and** the answer must actually flip,
+    /// so a cache that ignored the mutation would return the stale answer.
+    ///
+    /// The memo itself is private to `actors.rs`; this pins its two public
+    /// halves, `level_collision_revision` and `weapons::has_los`, which is all
+    /// the cache does: compare the key, then replay the pure query.
+    fn assert_los_mutation(
+        level: &mut Level,
+        from: Vec3,
+        to: Vec3,
+        label: &str,
+        mutate: impl FnOnce(&mut Level),
+    ) {
+        let before_revision = level_collision_revision(level);
+        let before = crate::weapons::has_los(level, from, to);
+        mutate(level);
+        let after_revision = level_collision_revision(level);
+        let after = crate::weapons::has_los(level, from, to);
+        assert_ne!(
+            before_revision, after_revision,
+            "{label}: the LOS memo key did not change"
+        );
+        assert_ne!(
+            before, after,
+            "{label}: the mutation did not change the LOS answer"
+        );
+    }
+
+    /// Every in-place collider mutation the memo can observe: geometry, tag
+    /// (the vault door opens and closes) and list membership.
+    #[test]
+    fn los_memo_is_invalidated_by_every_collider_mutation() {
+        let from = Vec3::new(0.0, 1.0, 0.0);
+        let to = Vec3::new(0.0, 1.0, 10.0);
+        let wall = || BoxCollider::solid(Vec3::new(0.0, 1.0, 5.0), Vec3::new(2.0, 1.0, 0.5));
+
+        // A moving solid: translate out of the ray and back.
+        let mut level = test_level(vec![wall()]);
+        assert!(!crate::weapons::has_los(&level, from, to));
+        assert_los_mutation(&mut level, from, to, "move a solid aside", |l| {
+            l.colliders[0].center.x = 50.0;
+        });
+        assert_los_mutation(&mut level, from, to, "move the solid back", |l| {
+            l.colliders[0].center.x = 0.0;
+        });
+
+        // Resizing in place (same centre) must invalidate as well.
+        let mut level = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 3.0, 5.0),
+            Vec3::new(2.0, 1.0, 0.5),
+        )]);
+        assert!(crate::weapons::has_los(&level, from, to));
+        assert_los_mutation(&mut level, from, to, "grow the solid onto the ray", |l| {
+            l.colliders[0].half.y = 2.5;
+        });
+        assert_los_mutation(&mut level, from, to, "shrink it off the ray", |l| {
+            l.colliders[0].half.y = 1.0;
+        });
+
+        // Door open/close retagging: the vault blast and a level reset.
+        let mut level = test_level(vec![BoxCollider {
+            tag: ColliderTag::Door,
+            ..wall()
+        }]);
+        assert!(!crate::weapons::has_los(&level, from, to));
+        assert_los_mutation(&mut level, from, to, "open the door", |l| {
+            l.colliders[0].tag = ColliderTag::OpenDoor;
+        });
+        assert_los_mutation(&mut level, from, to, "close the door", |l| {
+            l.colliders[0].tag = ColliderTag::Door;
+        });
+
+        // A non-cover tag flip: a wall turned into ground stops blocking sight.
+        let mut level = test_level(vec![wall()]);
+        assert_los_mutation(&mut level, from, to, "solid becomes a floor", |l| {
+            l.colliders[0].tag = ColliderTag::Floor;
+        });
+        assert_los_mutation(&mut level, from, to, "floor becomes solid", |l| {
+            l.colliders[0].tag = ColliderTag::Solid;
+        });
+
+        // List membership: add and remove.
+        let mut level = test_level(Vec::new());
+        assert!(crate::weapons::has_los(&level, from, to));
+        assert_los_mutation(&mut level, from, to, "add a wall", |l| {
+            l.colliders.push(wall());
+        });
+        assert_los_mutation(&mut level, from, to, "remove the wall", |l| {
+            l.colliders.clear();
+        });
+    }
+
+    /// Terrain edits change LOS, so they must change the memo key whether they
+    /// go through `set_terrain` (the revision counter) or straight into the
+    /// public field (the content signature).
+    #[test]
+    fn los_memo_is_invalidated_by_terrain_edits() {
+        let from = Vec3::new(0.0, 3.0, 0.0);
+        let to = Vec3::new(0.0, 1.0, 10.0);
+        let flat = |h: f32| {
+            GroundField::new(Heightfield::flat(
+                Vec3::new(-10.0, 0.0, -10.0),
+                21,
+                1.0,
+                h,
+            ))
+        };
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(flat(0.0)));
+        assert!(crate::weapons::has_los(&level, from, to));
+
+        assert_los_mutation(&mut level, from, to, "raise terrain through the setter", |l| {
+            l.set_terrain(Some(flat(2.0)));
+        });
+
+        // Direct field write: `terrain_revision` stays put, only the signature
+        // can catch it. Assert that the counter really did not move, so this
+        // case would fail if the fingerprint ever dropped the signature.
+        let revision = level.terrain_revision;
+        assert_los_mutation(&mut level, from, to, "lower terrain by direct write", |l| {
+            l.terrain = Some(flat(0.0));
+        });
+        assert_eq!(
+            level.terrain_revision, revision,
+            "a direct field write must not bump the revision counter"
+        );
+
+        assert_los_mutation(&mut level, from, to, "raise terrain by direct write", |l| {
+            l.terrain = Some(flat(2.0));
+        });
+        assert_los_mutation(&mut level, from, to, "clear terrain by direct write", |l| {
+            l.terrain = None;
+        });
+    }
+
+    /// Bounds clamp the terrain half of a ray, so they are collision state:
+    /// moving a bound must invalidate the memo even when no collider or sample
+    /// changed.
+    #[test]
+    fn los_memo_is_invalidated_by_bounds_changes() {
+        let from = Vec3::new(0.0, 3.0, 0.0);
+        let to = Vec3::new(0.0, 1.0, 10.0);
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::new(-10.0, 0.0, -10.0),
+            21,
+            1.0,
+            2.0,
+        ))));
+        assert!(
+            !crate::weapons::has_los(&level, from, to),
+            "the terrain crosses the ray at z = 5"
+        );
+        assert_los_mutation(&mut level, from, to, "clip the bounds before the crossing", |l| {
+            l.bounds_max.z = 2.0;
+        });
+        assert_los_mutation(&mut level, from, to, "restore the bounds", |l| {
+            l.bounds_max.z = 200.0;
+        });
+    }
+
     /// F1: a capsule under an upper floor is not teleported onto it.
     #[test]
     fn stacked_floors_do_not_teleport_the_capsule() {
@@ -2300,6 +2463,19 @@ mod tests {
 
         // One changed sample is enough (full-field signature).
         level.terrain = Some(GroundField::new(Heightfield::flat(Vec3::ZERO, 4, 2.0, 2.0)));
+        assert_ne!(first, level_collision_revision(&level));
+
+        // Coverage is part of the signature: identical heights, one hole.
+        let mut coverage = vec![true; 16];
+        coverage[3] = false;
+        level.terrain = Some(GroundField::with_coverage(
+            Heightfield::flat(Vec3::ZERO, 4, 2.0, 2.0),
+            coverage,
+        ));
+        assert_ne!(first, level_collision_revision(&level));
+
+        // Directly clearing the field is a change too.
+        level.terrain = None;
         assert_ne!(first, level_collision_revision(&level));
     }
 

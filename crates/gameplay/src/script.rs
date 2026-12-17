@@ -266,6 +266,21 @@ impl ScriptFiber {
     }
 }
 
+/// A fiber that finished during one [`ScriptManager::update`] call.
+///
+/// The manager drops finished fibers at the end of the tick, so this report is
+/// the last chance to observe a faulted VM's [`ScriptVm::last_error`]. Closure
+/// fibers and VMs that ended cleanly report `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedFiber {
+    /// Id the fiber was spawned with.
+    pub id: u32,
+    /// Name the fiber was spawned with.
+    pub name: String,
+    /// Error that ended the fiber's VM, if it faulted.
+    pub last_error: Option<ScriptError>,
+}
+
 /// Cooperative script manager running gameplay mission threads and ambient cutscenes.
 pub struct ScriptManager {
     pub context: ScriptContext,
@@ -301,9 +316,14 @@ impl ScriptManager {
 
     /// Ticks all active fibers and advances context time.
     ///
+    /// Returns one [`FinishedFiber`] per fiber that finished during this call,
+    /// in tick order, just before dropping it. This is the only place a faulted
+    /// VM fiber's error survives: the fiber and its VM are gone afterwards.
+    /// Callers that ignore the return value keep the previous behaviour.
+    ///
     /// Non-finite or negative deltas are clamped to zero so they cannot poison
     /// timers or the accumulated simulation time.
-    pub fn update(&mut self, dt: f32) {
+    pub fn update(&mut self, dt: f32) -> Vec<FinishedFiber> {
         let dt = sanitize_seconds(dt);
         self.context.delta_time = dt;
         self.context.total_time += dt;
@@ -314,8 +334,22 @@ impl ScriptManager {
             fiber.tick(&mut self.context);
         }
 
-        // Clean up completed fibers
-        self.fibers.retain(|f| !f.is_finished);
+        // Clean up completed fibers, reporting them before they (and a VM's
+        // last error) are dropped.
+        let mut finished = Vec::new();
+        self.fibers.retain(|fiber| {
+            if fiber.is_finished {
+                finished.push(FinishedFiber {
+                    id: fiber.id,
+                    name: fiber.name.clone(),
+                    last_error: fiber.vm().and_then(|vm| vm.last_error().cloned()),
+                });
+                false
+            } else {
+                true
+            }
+        });
+        finished
     }
 
     pub fn active_fiber_count(&self) -> usize {
@@ -2725,6 +2759,44 @@ mod tests {
         assert_eq!(manager.active_fiber_count(), 1);
         manager.update(0.016);
         assert_eq!(manager.active_fiber_count(), 0);
+    }
+
+    #[test]
+    fn update_reports_a_faulted_vm_fibers_error_to_the_caller() {
+        let mut clean = ScriptProgramBuilder::new();
+        clean
+            .emit(Instruction::PushInt(1))
+            .emit(Instruction::Return);
+        let mut faulting = ScriptProgramBuilder::new();
+        emit(
+            &mut faulting,
+            &[
+                Instruction::PushInt(1),
+                Instruction::PushInt(0),
+                Instruction::Div,
+                Instruction::Return,
+            ],
+        );
+
+        let mut manager = ScriptManager::new();
+        let clean_id =
+            manager.spawn_vm("Clean", ScriptVm::new(clean.build(), NativeRegistry::new()));
+        let faulting_id = manager.spawn_vm(
+            "Faulting",
+            ScriptVm::new(faulting.build(), NativeRegistry::new()),
+        );
+
+        let finished = manager.update(0.016);
+        assert_eq!(manager.active_fiber_count(), 0, "both fibers are dropped");
+        assert_eq!(finished.len(), 2);
+        assert_eq!(finished[0].id, clean_id);
+        assert_eq!(finished[0].last_error, None);
+        assert_eq!(finished[1].id, faulting_id);
+        assert_eq!(finished[1].name, "Faulting");
+        assert_eq!(finished[1].last_error, Some(ScriptError::DivisionByZero));
+
+        // Reports are per update: the next tick must not resurrect the old error.
+        assert!(manager.update(0.016).is_empty());
     }
 
     #[test]

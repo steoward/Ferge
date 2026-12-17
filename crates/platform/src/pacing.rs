@@ -72,8 +72,11 @@ impl FrameCap {
 
     /// Parses `24`, `60fps`, `120`, `unlimited` or `0`.
     pub fn parse(text: &str) -> Option<Self> {
-        let trimmed = text.trim().trim_end_matches("fps").trim_end();
-        if trimmed.eq_ignore_ascii_case("unlimited") || trimmed.eq_ignore_ascii_case("off") {
+        // The whole token is case-insensitive, like the "unlimited"/"off"
+        // words: `60FPS` from a hand-edited file must parse too.
+        let normalized = text.trim().to_ascii_lowercase();
+        let trimmed = normalized.trim_end_matches("fps").trim_end();
+        if trimmed == "unlimited" || trimmed == "off" {
             return Some(FrameCap::Unlimited);
         }
         let fps: u32 = trimmed.parse().ok()?;
@@ -220,7 +223,11 @@ impl FramePacer {
             deadline: Deadline {
                 next: Instant::now(),
             },
-            frame_times_ms: VecDeque::with_capacity(config.stats_window.max(8)),
+            // The window length is only a comparison; pre-allocating the
+            // caller's value would panic with "capacity overflow" (or abort
+            // on an impossible allocation) for an absurd `stats_window`
+            // before a single frame was measured. Cap the reservation.
+            frame_times_ms: VecDeque::with_capacity(config.stats_window.clamp(8, 4096)),
             frames: 0,
             simulation_steps: 0,
             late_frames: 0,
@@ -423,6 +430,10 @@ mod tests {
             assert_eq!(FrameCap::parse(cap.as_str()), Some(cap), "{cap:?}");
         }
         assert_eq!(FrameCap::parse("60fps"), Some(FrameCap::Fps60));
+        // The suffix is not a magic lowercase token: a hand-edited file with
+        // "60FPS" must not silently keep the default cap.
+        assert_eq!(FrameCap::parse("60FPS"), Some(FrameCap::Fps60));
+        assert_eq!(FrameCap::parse(" 144 FpS "), Some(FrameCap::Fps144));
         assert_eq!(FrameCap::parse(" off "), Some(FrameCap::Unlimited));
         assert_eq!(FrameCap::parse("bogus"), None);
         assert_eq!(FrameCap::parse(""), None);
@@ -554,6 +565,21 @@ mod tests {
         let timing = pacer.advance(Duration::MAX);
         assert_eq!(timing.steps, 5);
         assert!(timing.dropped_time > 0.0);
+    }
+
+    #[test]
+    fn an_absurd_stats_window_does_not_abort_at_construction() {
+        // `stats_window` is public config. Pre-allocating the requested
+        // length turned a large value into a "capacity overflow" panic (or
+        // an allocation abort) before a single frame was measured.
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            stats_window: usize::MAX,
+            ..Default::default()
+        });
+        pacer.advance(Duration::from_millis(1));
+        let stats = pacer.stats();
+        assert!(stats.average_frame_ms.is_finite());
+        assert!(stats.average_frame_ms > 0.0);
     }
 
     #[test]

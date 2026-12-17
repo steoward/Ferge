@@ -24,6 +24,10 @@ pub struct Name(pub String);
 /// value owned by the caller, not an engine invariant. Only finiteness is
 /// guaranteed here — `Health::new` coerces a non-finite or negative maximum to
 /// `0`, and `sanitize_current` keeps `current` finite and within `0..=max`.
+///
+/// Liveness is defined on the normalized value: [`Health::is_alive`] is
+/// exactly `ratio() > 0.0`, and [`Health::ratio`] is the single source of
+/// truth for both.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Health {
     pub current: f32,
@@ -38,11 +42,16 @@ impl Health {
         Self { current: max, max }
     }
 
-    /// Whether there is positive health left, using the same sanitisation as
-    /// [`Health::ratio`]: a poisoned `current`/`max` (they are public fields)
-    /// can neither report alive with a zero ratio nor the reverse.
+    /// Whether the entity is alive: exactly `ratio() > 0.0`.
+    ///
+    /// [`Health::ratio`] is the single source of truth, so liveness and the
+    /// normalized value can never disagree, even for poisoned `current`/`max`
+    /// (they are public fields). The quotient is computed in `f32`: a positive
+    /// `current` that is vanishingly small relative to `max` (for example
+    /// `f32::from_bits(1)` against `f32::MAX`) underflows to zero and is
+    /// reported as not alive.
     pub fn is_alive(&self) -> bool {
-        sanitize_current(self.current, self.max) > 0.0
+        self.ratio() > 0.0
     }
 
     /// Applies damage, clamping the result into `[0, max]`. Non-finite
@@ -68,14 +77,17 @@ impl Health {
 
     /// `current / max` in `[0, 1]`, or 0 for a non-positive/non-finite max or
     /// a NaN current.
+    ///
+    /// This is the single source of truth for liveness
+    /// ([`Health::is_alive`] is exactly `ratio() > 0.0`). The quotient is
+    /// computed in `f32`, so a positive result smaller than half the smallest
+    /// positive subnormal rounds to zero; such health counts as dead.
     pub fn ratio(&self) -> f32 {
-        if !self.max.is_finite() || self.max <= 0.0 {
+        let max = max_bound(self.max);
+        if max == 0.0 {
             return 0.0;
         }
-        if self.current.is_nan() {
-            return 0.0;
-        }
-        (self.current / self.max).clamp(0.0, 1.0)
+        (sanitize_current(self.current, self.max) / max).clamp(0.0, 1.0)
     }
 }
 
@@ -202,6 +214,14 @@ mod tests {
             (f32::NAN, f32::NAN),
             (1.0, f32::INFINITY),
             (1.0, -10.0),
+            // Subnormal extremes: the smallest positive value against the
+            // largest finite max underflows to a zero quotient.
+            (f32::from_bits(1), f32::MAX),
+            (f32::from_bits(1), 2.0),
+            (f32::from_bits(1), f32::from_bits(1)),
+            (f32::from_bits(1), 1.0),
+            (f32::MAX, f32::MAX),
+            (f32::MAX, f32::from_bits(1)),
         ];
         for (current, max) in cases {
             let health = Health { current, max };
@@ -214,6 +234,50 @@ mod tests {
         }
     }
 
+    /// Pins the documented contract at the `f32` extremes: liveness is
+    /// exactly `ratio() > 0`, so a positive `current` whose quotient
+    /// underflows to zero is dead, while every representable positive ratio is
+    /// alive. This is the table `is_alive_agrees_with_ratio_for_poisoned_state`
+    /// cannot pin on its own (it only checks agreement, not direction).
+    #[test]
+    fn liveness_is_pinned_at_the_f32_extremes() {
+        let cases = [
+            // current, max, expected ratio, expected alive
+            // Smallest subnormal against the largest max: underflows to 0.
+            (f32::from_bits(1), f32::MAX, 0.0, false),
+            // The same current is representable against smaller maxima.
+            (f32::from_bits(1), 1.0, f32::from_bits(1), true),
+            (f32::from_bits(1), f32::from_bits(1), 1.0, true),
+            // Positive max against max, and clamping against a subnormal max.
+            (f32::MAX, f32::MAX, 1.0, true),
+            (f32::MAX, f32::from_bits(1), 1.0, true),
+            // Zero, negative, NaN and infinity on both sides.
+            (0.0, f32::MAX, 0.0, false),
+            (-f32::from_bits(1), f32::MAX, 0.0, false),
+            (f32::NAN, f32::MAX, 0.0, false),
+            (f32::INFINITY, f32::MAX, 1.0, true),
+            (f32::MAX, f32::INFINITY, 0.0, false),
+            (f32::MAX, f32::NAN, 0.0, false),
+            (f32::MAX, 0.0, 0.0, false),
+            (f32::MAX, -f32::from_bits(1), 0.0, false),
+        ];
+        for (current, max, expected_ratio, expected_alive) in cases {
+            let health = Health { current, max };
+            assert_eq!(
+                health.ratio().to_bits(),
+                expected_ratio.to_bits(),
+                "ratio(current={current}, max={max})"
+            );
+            assert_eq!(
+                health.is_alive(),
+                expected_alive,
+                "is_alive(current={current}, max={max})"
+            );
+            // The one rule, checked independently of the pinned values.
+            assert_eq!(health.is_alive(), health.ratio() > 0.0);
+        }
+    }
+
     #[test]
     fn operations_never_produce_nan_or_escape_bounds() {
         let values = [
@@ -222,6 +286,7 @@ mod tests {
             f32::NEG_INFINITY,
             f32::MAX,
             f32::MIN,
+            f32::from_bits(1),
             -1.0,
             -0.0,
             0.0,

@@ -179,6 +179,11 @@ impl MeshBuf {
         segments: usize,
         color: Vec4,
     ) {
+        // A zero-length axis would normalize a zero vector and emit NaN
+        // vertices; zero segments emit nothing usable either.
+        if segments == 0 || (end - start).length_squared() < 1e-12 {
+            return;
+        }
         let axis = (end - start).normalize();
         let up = if axis.y.abs() > 0.95 { Vec3::RIGHT } else { Vec3::UP };
         let t = axis.cross(up).normalize();
@@ -203,6 +208,11 @@ impl MeshBuf {
 
     /// Flat disc facing `normal`.
     pub fn disc(&mut self, center: Vec3, normal: Vec3, radius: f32, segments: usize, color: Vec4) {
+        // A zero normal would normalize to NaN, and zero segments leave only a
+        // centre vertex with a NaN rim.
+        if segments == 0 || normal.length_squared() < 1e-12 {
+            return;
+        }
         let up = if normal.y.abs() > 0.95 { Vec3::RIGHT } else { Vec3::UP };
         let t = normal.cross(up).normalize();
         let b = normal.cross(t).normalize();
@@ -230,6 +240,11 @@ impl MeshBuf {
         segments: usize,
         color: Vec4,
     ) {
+        // A zero direction would normalize to NaN and zero segments divide by
+        // zero for the row parameter.
+        if segments == 0 || Vec3::new(dir.x, 0.0, dir.z).length_squared() < 1e-12 {
+            return;
+        }
         let d = Vec3::new(dir.x, 0.0, dir.z).normalize();
         let side = Vec3::new(-d.z, 0.0, d.x);
         let base = self.verts.len() as u32;
@@ -312,9 +327,12 @@ pub fn transform_normal(mat: &Mat4, n: Vec3) -> Vec3 {
 
 /// Cofactor rows of the upper-left 3x3, i.e. the inverse-transpose without the
 /// determinant scale (normals are normalized afterwards). `None` for singular
-/// matrices, where the input normal is kept unchanged.
+/// or non-finite matrices, where the input normal is kept unchanged.
 fn normal_matrix_rows(mat: &Mat4) -> Option<[Vec3; 3]> {
     let m = &mat.m;
+    if !m.iter().all(|value| value.is_finite()) {
+        return None;
+    }
     // Columns of the 3x3 are (a, b, c); the inverse-transpose maps n by the
     // cofactor matrix rows, which is exactly (b x c, c x a, a x b).
     let a = Vec3::new(m[0], m[4], m[8]);
@@ -587,5 +605,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn degenerate_builders_emit_nothing_instead_of_nan_vertices() {
+        // Zero-length axes, zero segments and zero normals/directions all used
+        // to normalize a zero vector and push NaN geometry.
+        let mut m = MeshBuf::new();
+        m.cylinder(Vec3::ZERO, Vec3::ZERO, 0.5, 0.5, 8, Vec4::ONE);
+        m.cylinder(Vec3::ZERO, Vec3::UP, 0.5, 0.5, 0, Vec4::ONE);
+        m.disc(Vec3::ZERO, Vec3::ZERO, 1.0, 12, Vec4::ONE);
+        m.disc(Vec3::ZERO, Vec3::UP, 1.0, 0, Vec4::ONE);
+        m.ridge(Vec3::ZERO, 5.0, 1.0, 0.5, Vec3::ZERO, 8, Vec4::ONE);
+        m.ridge(Vec3::ZERO, 5.0, 1.0, 0.5, Vec3::FORWARD, 0, Vec4::ONE);
+        assert!(m.verts.is_empty(), "degenerate builders emitted {:?}", m.verts);
+        assert!(m.indices.is_empty());
+
+        // The same builders with usable parameters still produce finite
+        // geometry.
+        let mut ok = MeshBuf::new();
+        ok.cylinder(Vec3::ZERO, Vec3::UP, 0.5, 0.5, 8, Vec4::ONE);
+        ok.disc(Vec3::ZERO, Vec3::UP, 1.0, 12, Vec4::ONE);
+        ok.ridge(Vec3::ZERO, 5.0, 1.0, 0.5, Vec3::FORWARD, 8, Vec4::ONE);
+        assert!(!ok.verts.is_empty());
+        assert!(ok.verts.iter().all(|v| {
+            v.position.x.is_finite()
+                && v.position.y.is_finite()
+                && v.position.z.is_finite()
+                && v.normal.x.is_finite()
+                && v.normal.y.is_finite()
+                && v.normal.z.is_finite()
+        }));
+    }
+
+    #[test]
+    fn a_non_finite_transform_keeps_the_input_normal() {
+        // NaN slips past the determinant test (`NaN < 1e-8` is false), so the
+        // cofactor rows used to come out NaN and poison the normal.
+        let mut mat = Mat4::IDENTITY;
+        mat.m[0] = f32::NAN;
+        let normal = Vec3::new(0.2, 0.4, 0.9).normalize();
+        assert_eq!(transform_normal(&mat, normal), normal);
     }
 }

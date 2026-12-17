@@ -1429,6 +1429,17 @@ mod tests {
         );
     }
 
+    /// The locomotion thresholds read planar speed only: falling or riding a
+    /// lift must not select walk.
+    #[test]
+    fn actor_speed_is_planar() {
+        let mut actor = Actor::new("TEST", Faction::Player, Vec3::ZERO, 0.0, "michael");
+        actor.vel = Vec3::new(3.0, 0.0, 4.0);
+        assert_eq!(actor.speed(), 5.0);
+        actor.vel = Vec3::new(0.0, 9.0, 0.0);
+        assert_eq!(actor.speed(), 0.0);
+    }
+
     #[test]
     fn cop_los_cache_tracks_terrain_changes() {
         use ow_physics::Heightfield;

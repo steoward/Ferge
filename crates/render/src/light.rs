@@ -122,8 +122,23 @@ impl Light {
 
     /// Sets the light axis. Non-finite and zero directions fall back to
     /// [`Vec3::FORWARD`] so downstream normalisation never yields NaN.
+    ///
+    /// A non-finite component rejects the whole vector: filling it from
+    /// `FORWARD` component-wise would keep the other components and drop the
+    /// bad one, silently turning `(1, NaN, 0)` into the never-authored
+    /// `(1, 0, 0)`.
     pub fn with_direction(mut self, direction: Vec3) -> Self {
-        let normalized = finite_vec3(direction, Vec3::FORWARD).normalize();
+        // One bad component rejects the whole vector: filling it from the
+        // fallback component-wise would invent an axis that was never authored.
+        let direction = if direction.x.is_finite()
+            && direction.y.is_finite()
+            && direction.z.is_finite()
+        {
+            direction
+        } else {
+            Vec3::FORWARD
+        };
+        let normalized = direction.normalize();
         self.params.direction = if normalized.length() > 0.0 {
             normalized
         } else {
@@ -258,6 +273,30 @@ mod tests {
         assert_eq!(light.outer_cone_angle, 35.0);
         assert_eq!(light.shadow_map_size, 512);
         assert_eq!(light.shadow_bias, 0.01);
+    }
+
+    /// A direction with one bad component must fall back as a whole.
+    ///
+    /// The per-component fallback used to keep the finite components and fill
+    /// only the bad one from `FORWARD`, silently turning `(1, NaN, 0)` into
+    /// `(1, 0, 0)` instead of a clean fallback.
+    #[test]
+    fn a_partially_non_finite_direction_falls_back_whole() {
+        for (direction, label) in [
+            (Vec3::new(1.0, f32::NAN, 0.0), "NaN y"),
+            (Vec3::new(f32::INFINITY, 0.0, 0.0), "infinite x"),
+            (Vec3::new(0.0, 0.0, f32::NEG_INFINITY), "negative infinite z"),
+        ] {
+            let light = Light::new("mixed", LightType::Spot).with_direction(direction);
+            assert_eq!(
+                light.direction,
+                Vec3::FORWARD,
+                "a {label} direction must fall back whole, not per component"
+            );
+        }
+        // A fully finite direction is still normalised exactly as authored.
+        let light = Light::new("ok", LightType::Spot).with_direction(Vec3::new(0.0, -2.0, 0.0));
+        assert_eq!(light.direction, Vec3::new(0.0, -1.0, 0.0));
     }
 
     #[test]

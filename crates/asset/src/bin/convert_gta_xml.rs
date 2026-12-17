@@ -8,7 +8,7 @@
 //! staged before either is published.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,6 +26,7 @@ const MAX_INDICES: usize = 16_000_000;
 const VERTEX_BUFFER_TAG: &str = "<VertexBuffer>";
 const VERTEX_BUFFER_END_TAG: &str = "</VertexBuffer>";
 const INDEX_BUFFER_TAG: &str = "<IndexBuffer>";
+const INDEX_BUFFER_END_TAG: &str = "</IndexBuffer>";
 const DATA_START_TAG: &str = "<Data>";
 const DATA_END_TAG: &str = "</Data>";
 
@@ -82,6 +83,17 @@ fn vec3_from(parts: &[&str], base: usize, fallback: Vec3) -> Vec3 {
     ) {
         (Some(x), Some(y), Some(z)) => Vec3::new(x, y, z),
         _ => fallback,
+    }
+}
+
+/// Reads a normal, falling back when it is missing, non-finite or zero-length
+/// (a zero-length normal carries no direction and would be a degenerate value).
+fn normal_from(parts: &[&str], base: usize) -> Vec3 {
+    let normal = vec3_from(parts, base, Vec3::UP);
+    if normal.length_squared() == 0.0 {
+        Vec3::UP
+    } else {
+        normal
     }
 }
 
@@ -164,7 +176,11 @@ fn parse_cw_xml(xml_path: &Path, model_name: &str) -> Result<GtaVehicleModel, St
 
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             if parts.len() < 3 {
-                continue;
+                let line_number = content[..data_begin].matches('\n').count() + 1 + line_offset;
+                return Err(format!(
+                    "Vertex line with fewer than 3 values at line {line_number} of {}",
+                    describe_path(xml_path)
+                ));
             }
 
             let position = match (
@@ -189,14 +205,14 @@ fn parse_cw_xml(xml_path: &Path, model_name: &str) -> Result<GtaVehicleModel, St
             // r g b a (14..18) u v (18..20)
             let (normal, uv, color) = if parts.len() >= 20 {
                 (
-                    vec3_from(&parts, 11, Vec3::UP),
+                    normal_from(&parts, 11),
                     vec2_from(&parts, 18, Vec2::ZERO),
                     color_from(&parts, 14),
                 )
             } else if parts.len() >= 8 {
                 // Simpler layout: pos (0..3), norm (3..6), uv (6..8)
                 (
-                    vec3_from(&parts, 3, Vec3::UP),
+                    normal_from(&parts, 3),
                     vec2_from(&parts, 6, Vec2::ZERO),
                     Vec4::ONE,
                 )
@@ -218,47 +234,66 @@ fn parse_cw_xml(xml_path: &Path, model_name: &str) -> Result<GtaVehicleModel, St
         let mut consumed = after_data;
         if let Some(index_offset) = content[after_data..index_region_end].find(INDEX_BUFFER_TAG) {
             let index_start = after_data + index_offset;
-            if let Some(ids_offset) = content[index_start..index_region_end].find(DATA_START_TAG) {
-                let ids = index_start + ids_offset + DATA_START_TAG.len();
-                let Some(ide_offset) = content[ids..index_region_end].find(DATA_END_TAG) else {
+            // Bound the search to this element: a <Data> from a later
+            // <IndexBuffer> must not be attributed to an empty one.
+            let index_end = content[index_start..index_region_end]
+                .find(INDEX_BUFFER_END_TAG)
+                .map_or(index_region_end, |offset| index_start + offset);
+            let Some(ids_offset) = content[index_start..index_end].find(DATA_START_TAG) else {
+                return Err(format!(
+                    "<IndexBuffer> without <Data> in {}",
+                    describe_path(xml_path)
+                ));
+            };
+            let ids = index_start + ids_offset + DATA_START_TAG.len();
+            let Some(ide_offset) = content[ids..index_end].find(DATA_END_TAG) else {
+                return Err(format!(
+                    "Unterminated <IndexBuffer> <Data> in {}",
+                    describe_path(xml_path)
+                ));
+            };
+            let index_data = &content[ids..ids + ide_offset];
+            let block_vertices = vertices.len() as u64 - u64::from(vertex_base);
+
+            for token in index_data.split_whitespace() {
+                let index = token.parse::<u32>().map_err(|_| {
+                    format!(
+                        "Invalid index token in <IndexBuffer> <Data> of {}",
+                        describe_path(xml_path)
+                    )
+                })?;
+                if u64::from(index) >= block_vertices {
                     return Err(format!(
-                        "Unterminated <IndexBuffer> <Data> in {}",
+                        "Index {index} out of range for {block_vertices} vertices in {}",
                         describe_path(xml_path)
                     ));
-                };
-                let index_data = &content[ids..ids + ide_offset];
-                let block_vertices = vertices.len() as u64 - u64::from(vertex_base);
-
-                for token in index_data.split_whitespace() {
-                    let index = token.parse::<u32>().map_err(|_| {
-                        format!(
-                            "Invalid index token in <IndexBuffer> <Data> of {}",
-                            describe_path(xml_path)
-                        )
-                    })?;
-                    if u64::from(index) >= block_vertices {
-                        return Err(format!(
-                            "Index {index} out of range for {block_vertices} vertices in {}",
-                            describe_path(xml_path)
-                        ));
-                    }
-                    check_limit(indices.len(), MAX_INDICES, "index", xml_path)?;
-                    let global = vertex_base.checked_add(index).ok_or_else(|| {
-                        format!(
-                            "Index {index} overflows the vertex table in {}",
-                            describe_path(xml_path)
-                        )
-                    })?;
-                    indices.push(global);
                 }
-                consumed = ids + ide_offset + DATA_END_TAG.len();
+                check_limit(indices.len(), MAX_INDICES, "index", xml_path)?;
+                let global = vertex_base.checked_add(index).ok_or_else(|| {
+                    format!(
+                        "Index {index} overflows the vertex table in {}",
+                        describe_path(xml_path)
+                    )
+                })?;
+                indices.push(global);
             }
+            consumed = ids + ide_offset + DATA_END_TAG.len();
         }
         pos = consumed;
     }
 
     if vertices.is_empty() {
         return Err(format!("No vertices found in {}", describe_path(xml_path)));
+    }
+
+    // `triangle_count` truncates, so a partial triangle would be dropped
+    // silently by every consumer; reject it here instead.
+    if !indices.len().is_multiple_of(3) {
+        return Err(format!(
+            "Index count {} is not a multiple of 3 in {}",
+            indices.len(),
+            describe_path(xml_path)
+        ));
     }
 
     let mut bmin = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
@@ -360,12 +395,27 @@ fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
 }
 
 fn stage_file(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    let staged = unique_sibling(target, "tmp");
-    if let Err(error) = fs::write(&staged, bytes) {
-        let _ = fs::remove_file(&staged);
-        return Err(format!("Failed to write {}: {}", describe_path(&staged), error));
+    loop {
+        let staged = unique_sibling(target, "tmp");
+        match write_new_file(&staged, bytes) {
+            Ok(()) => return Ok(staged),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                let _ = fs::remove_file(&staged);
+                return Err(format!("Failed to write {}: {}", describe_path(&staged), error));
+            }
+        }
     }
-    Ok(staged)
+}
+
+/// Creates `path` exclusively (an existing file or symlink at that path is an
+/// `AlreadyExists` error, never followed or replaced) and writes `bytes`.
+fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)
 }
 
 fn rollback(published: &[(PathBuf, Option<PathBuf>)]) {
@@ -601,7 +651,7 @@ mod tests {
         let xml = format!(
             "<VertexBuffer><Data>\n{}\n{}\n</Data></VertexBuffer>\
              <VertexBuffer><Data>\n{}\n{}\n</Data></VertexBuffer>\
-             <IndexBuffer><Data>0 1</Data></IndexBuffer>",
+             <IndexBuffer><Data>0 1 1</Data></IndexBuffer>",
             vertex_line(0.0, 0.0, 0.0),
             vertex_line(1.0, 0.0, 0.0),
             vertex_line(2.0, 0.0, 0.0),
@@ -609,7 +659,7 @@ mod tests {
         );
         let model = parse(&xml).expect("parse");
         assert_eq!(model.vertices.len(), 4);
-        assert_eq!(model.indices, vec![2, 3]);
+        assert_eq!(model.indices, vec![2, 3, 3]);
     }
 
     #[test]
@@ -617,12 +667,12 @@ mod tests {
         let xml = format!(
             "<VertexBuffer><Data>\n{}\n</Data></VertexBuffer>\
              <VertexBuffer><Data>\n{}\n</Data></VertexBuffer>\
-             <IndexBuffer><Data>0</Data></IndexBuffer>",
+             <IndexBuffer><Data>0 0 0</Data></IndexBuffer>",
             vertex_line(0.0, 0.0, 0.0),
             vertex_line(1.0, 0.0, 0.0)
         );
         let model = parse(&xml).expect("parse");
-        assert_eq!(model.indices, vec![1]);
+        assert_eq!(model.indices, vec![1, 1, 1]);
     }
 
     #[test]
@@ -701,6 +751,58 @@ mod tests {
         assert_eq!(colour.y, 0.0);
         assert_eq!(colour.z, 1.0);
         assert_eq!(colour.w, 0.0);
+    }
+
+    #[test]
+    fn short_vertex_line_is_rejected_instead_of_dropped() {
+        let error = parse("<VertexBuffer><Data>\n5 5\n</Data></VertexBuffer>")
+            .expect_err("a two-token vertex line must not be dropped silently");
+        assert!(error.contains("fewer than 3"), "{error}");
+    }
+
+    #[test]
+    fn zero_length_normal_falls_back_to_up() {
+        // GTAV1 layout: the normal is tokens 11..14.
+        let line = "0 0 0 0 0 0 0 0 0 0 0 0 0 0 255 255 255 255 0.5 0.25".to_string();
+        let model = parse(&xml_with(&[line])).expect("parse");
+        assert_eq!(model.vertices[0].normal, Vec3::UP);
+
+        // Simple layout: pos 0..3, normal 3..6.
+        let model = parse(&xml_with(&["0 0 0 0 0 0 0.5 0.25".to_string()])).expect("parse");
+        assert_eq!(model.vertices[0].normal, Vec3::UP);
+    }
+
+    #[test]
+    fn index_buffer_without_data_is_rejected() {
+        let xml = format!(
+            "<VertexBuffer><Data>\n{}\n</Data></VertexBuffer><IndexBuffer></IndexBuffer>",
+            vertex_line(0.0, 0.0, 0.0)
+        );
+        let error = parse(&xml).expect_err("an IndexBuffer without Data is malformed");
+        assert!(error.contains("without <Data>"), "{error}");
+    }
+
+    #[test]
+    fn empty_index_data_is_allowed() {
+        let xml = format!(
+            "<VertexBuffer><Data>\n{}\n</Data></VertexBuffer>\
+             <IndexBuffer><Data></Data></IndexBuffer>",
+            vertex_line(0.0, 0.0, 0.0)
+        );
+        let model = parse(&xml).expect("an explicitly empty index buffer is legal");
+        assert!(model.indices.is_empty());
+    }
+
+    #[test]
+    fn index_count_not_a_multiple_of_three_is_rejected() {
+        let xml = format!(
+            "<VertexBuffer><Data>\n{}\n{}\n</Data></VertexBuffer>\
+             <IndexBuffer><Data>0 1</Data></IndexBuffer>",
+            vertex_line(0.0, 0.0, 0.0),
+            vertex_line(1.0, 0.0, 0.0)
+        );
+        let error = parse(&xml).expect_err("a partial triangle must not be truncated");
+        assert!(error.contains("multiple of 3"), "{error}");
     }
 
     #[test]
@@ -846,5 +948,36 @@ mod tests {
             .filter(|name| name != "model.glb")
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn staging_never_follows_or_replaces_an_existing_path() {
+        let dir = TempDir::new();
+        let planted = dir.path().join("planted.tmp");
+        fs::write(&planted, b"keep").expect("plant");
+
+        let error = write_new_file(&planted, b"converted").expect_err("must not overwrite");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&planted).expect("read planted"), b"keep");
+
+        let fresh = dir.path().join("fresh.tmp");
+        write_new_file(&fresh, b"converted").expect("create fresh");
+        assert_eq!(fs::read(&fresh).expect("read fresh"), b"converted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_does_not_follow_a_planted_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new();
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"keep").expect("write outside");
+        let planted = dir.path().join("planted.tmp");
+        symlink(&outside, &planted).expect("plant symlink");
+
+        let error = write_new_file(&planted, b"converted").expect_err("must not follow");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&outside).expect("read outside"), b"keep");
     }
 }

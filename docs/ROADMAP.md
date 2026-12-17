@@ -125,14 +125,19 @@ implemented, tested and merged.
   byte-sensitive while the output is not. Reproducibility is enforced by a
   pinned regeneration test rather than asserted, and the goldens are
   LF-normalised with `.gitattributes` keeping them that way. Honest limits, in
-  the wave document: interface equivalence is **not** pixel equivalence — no GPU
-  parity run exists for any ported shader — and the derived arm is **not
-  enabled**: a driver-gated selector exists and is tested as a pure predicate,
-  but `HLSL_GROUND_SHADOW_ARM_ENABLED` is `false`, because the goldens need
-  distinct uniform-block binding points (fixed in the HLSL and pinned) and no
-  uniform-block upload path exists yet, so the Rust constants remain what the
-  engine actually runs. At most one shipped pass per wave may switch, only after
-  the GPU oracle speaks.
+  the wave document: interface equivalence is **not** pixel equivalence, and in
+  wave 19 no GPU parity run existed for any ported shader, so the derived arm
+  stayed disabled. **Wave 23 finished the first arm**: the std140 uniform-block
+  upload path landed in `gpu_deferred.rs` (block metadata pinned against the
+  goldens), the pass binds and uploads through it in `prologue/src/render.rs`,
+  and `HLSL_GROUND_SHADOW_ARM_ENABLED` is now `true` for ground shadow only.
+  Both GPU oracles measure MAE 0.00000 with identical coverage (vehicle
+  1946/1946 px, character 495/495 px; pass-level 10919/10919 px, MAE 0.000000 on
+  a GL 4.6 Radeon RX 580), the negative control with the blocks unbound drew
+  0 px at MAE 0.50793, and the prologue smoke render passes with the arm live.
+  Below the version floor the Rust constant still runs, and every other pass
+  still runs its Rust constant. At most one shipped pass per wave may switch,
+  only after the GPU oracle speaks.
 
 - Wave 17 audit sweep — every item of the backlog below was traced against
   `888917f` and recorded as fixed-with-a-pin, already-fixed-at-HEAD (commit +
@@ -773,10 +778,18 @@ untouched.
       long-range scene. Pin: `per_cascade_culling_rejects_casters_and_changes_no_texel`,
       whose ±0.6 sensitivity perturbation fails with "cascade 3 differs in 16
       depth texels". Timing was deliberately not asserted in a unit test.
-    Remaining: a 4-cascade *timing* line for the benchmark (a new metric, not a
-    parity fix), and the unreviewed `scene_bounds` growth, which widens the
-    lateral light-space box for casters whose ortho projection cannot reach the
-    slice and so trades cascade resolution for margin.
+    Both remainders closed in wave 23. The software 4-cascade timing line
+    already existed (`b3c1a09`, 16.55 ms/frame this run) and the GPU/shipped
+    path now has its own: 21.01 ms/frame vs 12.53 for a single map (+8.48),
+    printed as a separate metric and never mixed into the total. The
+    `scene_bounds` growth was the real defect: caster AABBs widened every
+    cascade's *lateral* box even when the caster's light-space projection could
+    never reach the slice. Growth is now reachability-filtered (only the depth
+    range grows, and only for overlapping casters), pin
+    `scene_bounds_never_widen_the_lateral_box`; measured per-cascade texel
+    0.142/0.280/0.551/2.172 now vs 0.570/0.655/0.783/2.172 before, i.e. the
+    first three cascades were 4.0x/2.3x/1.4x coarser for no coverage gain. The
+    4-cascade parity scene is unchanged (MAE 0.0002 over 165 763 px).
 12. **Network round-3 / security-net residuals beyond item 2 — RESOLVED
     (wave 17, one behaviour change)**: Ed25519 (`8bc7efd`), secret forgetting
     (`055b8e3`), typed transcript gating (`e36563d`), HELLO rate limiting with
@@ -826,8 +839,18 @@ untouched.
       deleted; they were true at `2361dc1` and are kept here as the history
       they are**), and the UDP receive buffer is sized
       `HEADER_BYTES + min(max_payload, MAX_UDP_PAYLOAD)`.
-    Remaining: security-net lows and real fuzz targets — in-tree LCG pins only,
-    there is no `fuzz/` tree. Unstarted, not traced.
+    Security-net lows: **traced in wave 23 and closed at HEAD** — #12 is
+    latched at the sequence ceiling instead of wrapping (`3d6a0a0`,
+    `b886f03`), #14's crypto wrappers return `None`/empty sentinels instead of
+    panicking (`b886f03`), #15 rejects trailing bytes and applies deltas
+    validate-then-commit (`c9c5426`, `5aad55e`, `64ebff1`). Fuzz targets: a
+    deterministic in-tree runner now exists (`crates/net/tests/fuzz_decoders.rs`,
+    no new dependency) over the datagram, message and delta decoders with an
+    allocation budget and re-encode round-trips; it proved itself by catching a
+    temporarily removed entry-count guard. Session-parser fuzzing landed too
+    (`crates/net/tests/session_fuzz.rs`, 2624 inputs over every documented
+    session state, allocation-budgeted and round-tripping); it found no
+    production defect.
 13. **Script-VM v2 lows / spec decisions — RESOLVED (decisions recorded)**:
     VM2-01–VM2-05 closed by `9f982ad`, W1/W2 by `63f11c9` and W3 by `ab6c6fe`
     (item 6). The remaining lows were re-traced at HEAD and each is a documented
@@ -992,9 +1015,11 @@ untouched.
     "the rear channels were dropped: stereo peak 0" without the fix), with
     `a_sound_at_another_sample_rate_is_resampled_over_its_real_duration` and
     `the_reverb_return_is_processed_by_the_master_bus` (master-bus F11)
-    alongside. Residuals accepted: `wav.rs` reports a block-alignment fault
-    as `UnsupportedBits(bits)`, which misnames the cause (cosmetic; the
-    clean fix adds a public `WavError` variant).
+    alongside. The `wav.rs` block-alignment residual is **resolved**: the
+    public `WavError::BlockAlign { .. }` variant now names the block, not the
+    bit depth (`58eea00`, pinned by
+    `a_short_block_align_names_the_block_not_the_bit_depth`), and
+    `UnsupportedBits` keeps only its real meaning.
 21. **Mission/weapons residuals — PARTIAL**: wave-11 M1–M3 (`3ed0362`) and
     contract edges (`c06b705`) landed pre-sync; wave-11 L1 fixed by `0165e5e` —
     Q-cycle now uses the cancelling switch like 1/2/3 with the result surfaced
@@ -1038,9 +1063,19 @@ untouched.
       `non_finite_restitution_does_not_poison_velocity`), and `RigidBody::get_aabb`
       documents its finite plane-slab contract (`crates/physics/src/body.rs:117-127`,
       pin `:178`).
-    Remaining (performance, not correctness): the cloth broadphase still allocates
-    its expanded-collider list per `collide()`, and `Heightfield::raycast` pays a
-    per-ray O(N) Y-slab scan through `bounds()`.
+    Performance follow-ups: the cloth broadphase allocation was already gone at
+    HEAD (`888917f` reuses one scratch list; wave 23 added the steady-state
+    no-realloc pin `broadphase_steady_state_does_not_reallocate`), and wave 23
+    fixed `Heightfield::raycast`'s remaining per-ray `bounds()` scan: the 2-D DDA
+    from `59897c5` was still calling the O(N) bounds once per ray, and the
+    traversal is now bounded by the XZ footprint slab alone. Before the fix
+    every ray paid one full `bounds()` scan - 65,536 height reads on a 256x256
+    field, plus the per-cell samples - so 65,540 was a floor, not a mean. The
+    pin `raycast_height_reads_are_bounded_by_the_traversal` counts reads through
+    a test-only probe and asserts mean < 8192, worst < 16384 and at most 2112
+    per ray (the package reported mean 36.5 / worst 288; the pin does not print
+    them). The per-cell triangle tests reject above/below exactly, so the Y slab
+    could only prune work, never change a result.
 23. **Render residuals beyond the CSM/TAA/post waves — mostly RESOLVED**:
     wave6 F2/S1 (`686ed19`), wave10 B1/B2 (`c543f6b`) and wave15 F1 (`fb4a23d`)
     landed pre-sync; wave9 M3/M4/M5 fixed by `a611c00` — light params are
@@ -1078,8 +1113,18 @@ untouched.
       streams one reusable RGB row (`crates/render/src/rasterizer.rs:145`, pins
       `ppm_export_is_byte_identical_to_the_whole_image_encoding`,
       `ppm_export_validates_before_truncation`).
-    Remaining: wave-16 F7 (Low) — the TAA ramp's "exact mean" documentation
-    caveat. CSM-side remainders are listed under item 11.
+    Wave-16 F7 (Low, the TAA ramp's "exact mean" documentation caveat) is
+    **closed**: `888917f` rewrote it at `gpu_deferred.rs:3692-3696` to say the
+    weight is the running mean only for uninterrupted, unmodified history, and
+    that reprojection, rejection and neighbourhood clipping change a pixel's
+    actual history. Wave 23 re-ran the GPU parity harness at HEAD (Radeon RX 580,
+    2026-12-17): concave-SSAO scene MAE 0.0001, p95 0.0005, edge MAE 0.0002,
+    interior max 0.0693 < the unchanged 0.1 gate, coverage 254577/254577,
+    geometry mismatch 0/932, no threshold relaxed. The one residual pixel
+    (585,363) is a D24-vs-f32 depth tie at a box edge - two faces within a few
+    depth steps - not a defect; the TAA-resolved variant's visible residual
+    (interior max 0.3345, MAE 0.0098 < 0.02) is a separate item in the queue.
+    CSM-side remainders are listed under item 11.
 24. **Terrain-integration residuals — RESOLVED (wave 17)**:
     `qa-terrain-integration.md` F6–F14 are traced at HEAD and fixed: world-space
     raycast distances (`prologue/src/collision.rs:795-822`), an LOS fingerprint
@@ -1148,7 +1193,9 @@ untouched.
     `head_on_pedestrians_sidestep`, `sidewalk_direction_fades_for_perpendicular_targets`,
     `wander_bearing_changes_between_arrivals`, `readding_node_preserves_connected_lanes`),
     as were the navigation lows (`90bc65a`/`37fd6fc`) and `Heightfield::raycast`'s
-    O(N) Y-slab scan, replaced by a 2-D DDA (`59897c5`, `raycast_fuzz_matches_brute_force`).
+    O(N) Y-slab scan, replaced by a 2-D DDA (`59897c5`, `raycast_fuzz_matches_brute_force`)
+    — though that DDA still paid one O(N) `bounds()` call per ray until wave 23
+    removed it (see item 22's measurement).
 27. **Lower queue — mostly RESOLVED (wave 17)**:
     - **Plugin JS 1a/1b/1c and JS-2 fixed** in
       `.opencode/plugins/ferge-routing/index.js`: `replay` was split into
@@ -1275,9 +1322,12 @@ untouched.
     - **Open, not defects:** the pause menu's row flow starts its contents at
       `y + 106` and its rows break below roughly 460 px of height
       (`prologue/src/menu.rs`), so a very small window clips the list rather
-      than scrolling it; the `wav.rs` block-align case is reported as
-      `UnsupportedBits` rather than its own error; and `security-net` #8
-      (client identity, session-id width) remains `needs design` — #4 landed in
-      wave 22 (`docs/design/net-transport-auth.md`) and #7 in wave 21
-      (`e705470`). See `docs/design/net-authentication.md` §10, which states the
-      trusted-network assumption the shipped code makes.
+      than scrolling it (package `menu-ui` in wave 23); and `security-net` #8
+      (client identity, session-id width) is now **designed, not implemented**:
+      `docs/design/net-client-identity.md` (wave 23) recommends keeping the
+      32-bit session id (a routing label, 1.49e-8 collision per handshake at the
+      64-session cap, refused never replaced) and adds client identity only at
+      v5, via CONFIRM-attested identity, when a product feature and key custody
+      exist. #4 landed in wave 22 (`docs/design/net-transport-auth.md`) and #7
+      in wave 21 (`e705470`). See `docs/design/net-authentication.md` §10,
+      which states the trusted-network assumption the shipped code makes.

@@ -49,6 +49,23 @@ const VERTEX_ATTRIBUTES: [(u32, i32, usize); 9] = [
     (8, 4, offset_of!(Vertex, bone_indices)),
 ];
 
+/// Attribute layout the engine's shaders actually bind: position, normal,
+/// colour, uv0, tangent, bitangent.
+///
+/// This mirrors the layout uploaded by the deferred G-buffer and by the
+/// Prologue's forward PBR program. `GpuMesh`'s own default layout instead
+/// follows the field order of [`Vertex`] (tangent before colour, uv0 after
+/// colour), which no engine shader consumes; a batch that is really drawn must
+/// use this one.
+pub const ENGINE_VERTEX_ATTRIBUTES: [(u32, i32, usize); 6] = [
+    (0, 3, offset_of!(Vertex, position)),
+    (1, 3, offset_of!(Vertex, normal)),
+    (2, 4, offset_of!(Vertex, color)),
+    (3, 2, offset_of!(Vertex, uv0)),
+    (4, 3, offset_of!(Vertex, tangent)),
+    (5, 3, offset_of!(Vertex, bitangent)),
+];
+
 /// The OpenGL entry points [`GpuMesh`] needs.
 ///
 /// Implemented by [`RealGl`] in production and by a recording fake in tests,
@@ -186,6 +203,16 @@ impl GpuMesh {
         indices: &[u32],
         dynamic: bool,
     ) -> Self {
+        Self::create_with_layout(api, vertices, indices, dynamic, &VERTEX_ATTRIBUTES)
+    }
+
+    fn create_with_layout(
+        api: &impl MeshGl,
+        vertices: &[Vertex],
+        indices: &[u32],
+        dynamic: bool,
+        layout: &[(u32, i32, usize)],
+    ) -> Self {
         let vertices = sanitized_vertices(vertices);
         let indices = sanitized_indices(indices, vertices.len());
         let (Some(vertex_bytes), Some(index_bytes)) = (
@@ -221,7 +248,7 @@ impl GpuMesh {
         api.buffer_data(gl::GL_ELEMENT_ARRAY_BUFFER, index_bytes, data_ptr(&indices[..]), usage);
 
         let stride = size_of::<Vertex>() as i32;
-        for (location, components, offset) in VERTEX_ATTRIBUTES {
+        for &(location, components, offset) in layout {
             api.enable_vertex_attrib_array(location);
             api.vertex_attrib_pointer(
                 location,
@@ -394,6 +421,78 @@ impl GpuMesh {
 impl Drop for GpuMesh {
     fn drop(&mut self) {
         self.release(&RealGl);
+    }
+}
+
+/// An owned, reusable submission batch for one dynamic mesh.
+///
+/// The caller owns the batch for as long as its pass lives and refills it
+/// every frame. The first submission creates the GPU mesh with
+/// [`ENGINE_VERTEX_ATTRIBUTES`]; every later one updates those same vertex and
+/// element buffers in place, so the steady state creates no GL objects and
+/// performs no heap allocation.
+///
+/// A batch whose first creation failed stays inert (its `draw` is a no-op)
+/// rather than retrying every frame: the failure is reported once through
+/// [`MeshBatch::is_ready`], so the caller can fall back to a legacy path.
+#[derive(Debug, Default)]
+pub struct MeshBatch {
+    mesh: Option<GpuMesh>,
+}
+
+impl MeshBatch {
+    /// Creates an empty batch; the GPU mesh appears on first submission.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Uploads `vertices`/`indices`, reusing the GPU buffers after the first
+    /// successful upload. Returns whether the batch can draw afterwards.
+    pub fn submit(&mut self, vertices: &[Vertex], indices: &[u32]) -> bool {
+        self.submit_with(&RealGl, vertices, indices)
+    }
+
+    fn submit_with(&mut self, api: &impl MeshGl, vertices: &[Vertex], indices: &[u32]) -> bool {
+        if let Some(mut mesh) = self.mesh.take() {
+            // Same buffers: re-specify only when growing, otherwise overwrite
+            // in place.
+            mesh.update_vertices_with(api, vertices);
+            mesh.update_indices_with(api, indices);
+            self.mesh = Some(mesh);
+        } else if !vertices.is_empty() || !indices.is_empty() {
+            self.mesh = Some(GpuMesh::create_with_layout(
+                api,
+                vertices,
+                indices,
+                true,
+                &ENGINE_VERTEX_ATTRIBUTES,
+            ));
+        }
+        self.is_ready()
+    }
+
+    /// Whether the batch owns a GPU mesh with something to draw.
+    pub fn is_ready(&self) -> bool {
+        self.mesh
+            .as_ref()
+            .is_some_and(|mesh| mesh.vao != 0 && mesh.index_count > 0)
+    }
+
+    /// Draws the batch; a no-op before the first submission or after a
+    /// failed one.
+    pub fn draw(&self) {
+        self.draw_with(&RealGl);
+    }
+
+    fn draw_with(&self, api: &impl MeshGl) {
+        if let Some(mesh) = &self.mesh {
+            mesh.draw_with(api);
+        }
+    }
+
+    /// The GPU mesh, once created.
+    pub fn mesh(&self) -> Option<&GpuMesh> {
+        self.mesh.as_ref()
     }
 }
 
@@ -1222,5 +1321,103 @@ mod tests {
         assert_eq!(draw_count(0), Some(0));
         assert_eq!(draw_count(i32::MAX as usize), Some(i32::MAX));
         assert_eq!(draw_count(i32::MAX as usize + 1), None);
+    }
+
+    #[test]
+    fn mesh_batch_reuses_the_same_gpu_buffers_across_frames() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let indices = [0u32, 1, 2];
+        let mut batch = MeshBatch::new();
+
+        // Before any data there is nothing to draw and no GL object exists.
+        assert!(!batch.is_ready());
+        batch.draw_with(&fake);
+        assert!(fake.calls.borrow().is_empty(), "an empty batch must not touch GL");
+
+        assert!(batch.submit_with(&fake, &vertices, &indices));
+        let ids = {
+            let mesh = batch.mesh().expect("first submission creates the mesh");
+            (mesh.vao, mesh.vbo, mesh.ebo)
+        };
+        assert_eq!(
+            fake.buffer_data_calls().len(),
+            2,
+            "the first frame creates both buffers"
+        );
+
+        // The engine's shader layout reaches the VAO, not `GpuMesh`'s
+        // field-order one.
+        assert_eq!(
+            fake.attribute_calls(),
+            ENGINE_VERTEX_ATTRIBUTES
+                .iter()
+                .map(|&(index, size, offset)| (index, size, size_of::<Vertex>() as i32, offset))
+                .collect::<Vec<_>>()
+        );
+
+        fake.calls.borrow_mut().clear();
+        for _ in 0..64 {
+            assert!(batch.submit_with(&fake, &vertices, &indices));
+        }
+
+        // Steady state: no new GL objects, only in-place buffer updates.
+        assert!(!fake
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| matches!(call, Call::GenVertexArray | Call::GenBuffer)));
+        assert!(fake.buffer_data_calls().is_empty());
+        let updates = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| matches!(call, Call::BufferSubData { .. }))
+            .count();
+        assert_eq!(updates, 64 * 2, "one vertex and one index update per frame");
+
+        let mesh = batch.mesh().unwrap();
+        assert_eq!(
+            (mesh.vao, mesh.vbo, mesh.ebo),
+            ids,
+            "the GL object ids are stable"
+        );
+        assert_eq!(mesh.vertex_count, vertices.len());
+        assert_eq!(mesh.index_count, indices.len());
+
+        batch.draw_with(&fake);
+        assert!(fake.calls.borrow().iter().any(|call| matches!(
+            call,
+            Call::DrawElements { count: 3, .. }
+        )));
+    }
+
+    #[test]
+    fn mesh_batch_stays_inert_when_the_first_creation_fails() {
+        let fake = FakeGl::new();
+        fake.inject_failure();
+        let mut batch = MeshBatch::new();
+
+        assert!(!batch.submit_with(&fake, &triangle_vertices(), &[0, 1, 2]));
+        assert!(!batch.is_ready());
+        // The failed creation released everything it made ...
+        assert_eq!(fake.deletes().len(), 3);
+
+        // ... and the batch does not retry, so a broken context cannot make
+        // it generate and release objects on every frame.
+        fake.calls.borrow_mut().clear();
+        assert!(!batch.submit_with(&fake, &triangle_vertices(), &[0, 1, 2]));
+        assert!(fake.calls.borrow().is_empty());
+        batch.draw_with(&fake);
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn mesh_batch_with_empty_data_generates_nothing() {
+        let fake = FakeGl::new();
+        let mut batch = MeshBatch::new();
+        assert!(!batch.submit_with(&fake, &[], &[]));
+        assert!(fake.calls.borrow().is_empty());
+        assert!(batch.mesh().is_none());
     }
 }

@@ -1190,8 +1190,14 @@ fn place(
             } else {
                 [0.96, 0.96, 0.96, 1.0]
             };
-            commands.push_text(label, Vec2::new(rect.x, rect.y), 1.5, color);
-            commands.push_text_right(value, rect.x + rect.w, rect.y, 1.3, color);
+            // A narrow row shrinks both halves instead of painting past the
+            // panel edge; at the reference size the room is ample and both
+            // scales keep their exact old values.
+            let value_scale = fit_text_scale(value, 1.3, rect.w * 0.55);
+            let label_room = (rect.w - hud::text_width(value, value_scale) - 8.0).max(1.0);
+            let label_scale = fit_text_scale(label, 1.5, label_room);
+            commands.push_text(label, Vec2::new(rect.x, rect.y), label_scale, color);
+            commands.push_text_right(value, rect.x + rect.w, rect.y, value_scale, color);
         }
         Widget::Spacer { .. } => {}
         Widget::Bar {
@@ -2108,6 +2114,135 @@ impl Tooltip {
 }
 
 // ---------------------------------------------------------------------------
+// Small-window scrolling
+// ---------------------------------------------------------------------------
+
+/// Largest text scale that keeps `text` within `max_width`, never above `scale`.
+///
+/// The pause menu shrinks with the window, so a fixed scale can run a label
+/// past the panel edge. At the reference size the room is wider than every
+/// label, so the scale comes back unchanged and the layout is exact.
+fn fit_text_scale(text: &str, scale: f32, max_width: f32) -> f32 {
+    let width = hud::text_width(text, 1.0);
+    if width <= 0.0 || max_width <= 0.0 {
+        scale
+    } else {
+        scale.min(max_width / width)
+    }
+}
+
+/// Height of a uniform-gap column with the given item heights.
+fn column_height(heights: impl IntoIterator<Item = f32>, gap: f32) -> f32 {
+    let mut total = 0.0;
+    let mut count = 0usize;
+    for height in heights {
+        total += height;
+        count += 1;
+    }
+    total + gap * count.saturating_sub(1) as f32
+}
+
+/// Whole-item window over a uniform-gap column.
+///
+/// The pause panel shrinks with the window, so on a short window its rows
+/// cannot all be shown. The window trims the column to the items that fit,
+/// keeps the selected item visible and never cuts an item in half - the
+/// emitted column therefore needs no clipping. `first..end` are the item
+/// indices to emit; their positions stay exactly those of the full column
+/// measured from `first`, because the gaps between consecutive items are
+/// unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FlowWindow {
+    first: usize,
+    end: usize,
+}
+
+impl FlowWindow {
+    /// `heights` are the item heights of the full column, `gap` the space
+    /// between two items, `viewport` the height the column may use and `keep`
+    /// the item that must stay visible.
+    fn new(heights: &[f32], gap: f32, viewport: f32, keep: usize) -> Self {
+        let count = heights.len();
+        if count == 0 {
+            return Self { first: 0, end: 0 };
+        }
+        let keep = keep.min(count - 1);
+        let start = |index: usize| heights[..index].iter().sum::<f32>() + gap * index as f32;
+        let content = start(count - 1) + heights[count - 1];
+        if content <= viewport {
+            return Self {
+                first: 0,
+                end: count,
+            };
+        }
+        // Prefer the last page (the window that reaches the end) whenever it
+        // still contains `keep`; otherwise the selected item starts the page.
+        let mut first = 0;
+        while first < keep && content - start(first) > viewport {
+            first += 1;
+        }
+        let mut end = first;
+        while end < count && (end == first || start(end) + heights[end] - start(first) <= viewport)
+        {
+            end += 1;
+        }
+        if heights[first] > viewport {
+            // Not even one item fits honestly; show nothing rather than paint
+            // a row outside the panel.
+            end = first;
+        }
+        Self { first, end }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.first <= index && index < self.end
+    }
+}
+
+/// Trims `items` to the whole-item window that fits `viewport_height` while
+/// keeping item `keep` visible. See [`FlowWindow`].
+fn window_items(
+    items: Vec<Widget>,
+    gap: f32,
+    viewport_height: f32,
+    keep: usize,
+    width: f32,
+) -> Vec<Widget> {
+    let heights: Vec<f32> = items
+        .iter()
+        .map(|item| item.measure(Vec2::new(width, viewport_height)).y)
+        .collect();
+    let window = FlowWindow::new(&heights, gap, viewport_height, keep);
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| window.contains(*index))
+        .map(|(_, item)| item)
+        .collect()
+}
+
+/// The pause panel: [`hud::pause_panel_rect`] with `children` in a column.
+///
+/// Only the compact (small-window) layouts use this; the roomy layouts keep
+/// their original construction so their output is unchanged.
+fn pause_panel_tree(viewport: Vec2, gap: f32, children: Vec<Widget>) -> UiTree {
+    let panel_rect = hud::pause_panel_rect(viewport);
+    let panel = Widget::Panel {
+        color: [0.035, 0.04, 0.05, 0.94],
+        accent: Some([0.94, 0.78, 0.32, 1.0]),
+        size: Some(Vec2::new(panel_rect.w, panel_rect.h)),
+        layout: StackLayout {
+            direction: Direction::Column,
+            gap,
+            padding: 24.0,
+            align: Align::Start,
+        },
+        children,
+    };
+    UiTree::new(panel).with_anchor(Anchor::TopLeft, Vec2::new(panel_rect.x, panel_rect.y))
+}
+
+// ---------------------------------------------------------------------------
 // Data-driven menu screen
 // ---------------------------------------------------------------------------
 
@@ -2139,10 +2274,11 @@ impl MenuModel {
         if let Some(settings) = &self.settings {
             return settings.tree(self.settings_selected, viewport);
         }
-        // A window too short for the menu gets the refusal card rather than a
-        // panel whose rows are cut off the bottom or its title off the top.
+        // A window too short for the full panel gets the scrolling layout
+        // rather than a panel whose rows are cut off the bottom or its title
+        // off the top.
         if hud::pause_menu_fit(viewport) == hud::PauseFit::TooSmall {
-            return hud::pause_too_small_tree(viewport);
+            return self.compact_tree(viewport);
         }
         let gold = [0.94, 0.78, 0.32, 1.0];
         let dim = [0.72, 0.74, 0.78, 1.0];
@@ -2197,6 +2333,71 @@ impl MenuModel {
             children,
         };
         UiTree::new(panel).with_anchor(Anchor::TopLeft, Vec2::new(panel_rect.x, panel_rect.y))
+    }
+
+    /// The pause list on a window too short for the full panel.
+    ///
+    /// The title block stays pinned while the rows flow through a whole-item
+    /// window that keeps the selected row visible: a 320x200 window shows a
+    /// usable three-row list instead of clipping the column off the panel.
+    fn compact_tree(&self, viewport: Vec2) -> UiTree {
+        let gold = [0.94, 0.78, 0.32, 1.0];
+        let dim = [0.72, 0.74, 0.78, 1.0];
+        let panel_rect = hud::pause_panel_rect(viewport);
+        let content_w = (panel_rect.w - 48.0).max(0.0);
+        let content_h = (panel_rect.h - 48.0).max(0.0);
+        const GAP: f32 = 10.0;
+
+        let mut items: Vec<Widget> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| Widget::Row {
+                label: row.label.clone(),
+                value: row.value.clone(),
+                selected: index == self.selected,
+                enabled: row.enabled,
+            })
+            .collect();
+        items.push(Widget::Spacer { height: 14.0 });
+        let hint = hud::text_width(&self.footer, 1.0);
+        let room = content_w.max(1.0);
+        items.push(Widget::Label {
+            text: self.footer.clone(),
+            scale: if hint > room { room / hint } else { 1.0 },
+            color: dim,
+        });
+
+        let mut header = vec![
+            Widget::Label {
+                text: self.title.clone(),
+                scale: fit_text_scale(&self.title, 2.6, content_w),
+                color: gold,
+            },
+            Widget::Label {
+                text: self.subtitle.clone(),
+                scale: fit_text_scale(&self.subtitle, 1.1, content_w),
+                color: dim,
+            },
+            Widget::Spacer { height: 10.0 },
+        ];
+        let height_of = |item: &Widget| item.measure(Vec2::new(content_w, content_h)).y;
+        let header_h = column_height(header.iter().map(height_of), GAP);
+        let selected_h = items
+            .get(self.selected.min(items.len() - 1))
+            .map(height_of)
+            .unwrap_or(0.0);
+        if content_h < header_h + GAP + selected_h {
+            header.clear();
+        }
+        let header_h = column_height(header.iter().map(height_of), GAP);
+        let body_h = if header.is_empty() {
+            content_h
+        } else {
+            (content_h - header_h - GAP).max(0.0)
+        };
+        header.extend(window_items(items, GAP, body_h, self.selected, content_w));
+        pause_panel_tree(viewport, GAP, header)
     }
 
     /// Keyboard focus over the menu rows, starting on the selected row.
@@ -2282,7 +2483,7 @@ impl SettingsPage {
         let bar_background = [0.08, 0.09, 0.10, 1.0];
 
         if hud::pause_menu_fit(viewport) == hud::PauseFit::TooSmall {
-            return hud::pause_too_small_tree(viewport);
+            return self.compact_tree(selected, viewport);
         }
 
         let selected = selected.min(self.row_count().saturating_sub(1));
@@ -2342,6 +2543,85 @@ impl SettingsPage {
             children,
         };
         UiTree::new(panel).with_anchor(Anchor::TopLeft, Vec2::new(panel_rect.x, panel_rect.y))
+    }
+
+    /// The page on a window too short for the full panel.
+    ///
+    /// Same pinned-title, whole-item-window scheme as the main pause list; the
+    /// selected row (and its slider bar) stay visible while the rest scrolls.
+    fn compact_tree(&self, selected: usize, viewport: Vec2) -> UiTree {
+        let gold = [0.94, 0.78, 0.32, 1.0];
+        let dim = [0.72, 0.74, 0.78, 1.0];
+        let header_color = [0.55, 0.75, 0.95, 1.0];
+        let bar_fill = [0.32, 0.62, 0.90, 1.0];
+        let bar_background = [0.08, 0.09, 0.10, 1.0];
+        let panel_rect = hud::pause_panel_rect(viewport);
+        let content_w = (panel_rect.w - 48.0).max(0.0);
+        let content_h = (panel_rect.h - 48.0).max(0.0);
+        const GAP: f32 = 8.0;
+
+        let selected = selected.min(self.row_count().saturating_sub(1));
+        let mut items = Vec::new();
+        let mut keep = 0usize;
+        let mut row_index = 0usize;
+        for section in &self.sections {
+            items.push(Widget::Label {
+                text: section.header.clone(),
+                scale: fit_text_scale(&section.header, 1.3, content_w),
+                color: header_color,
+            });
+            for row in &section.rows {
+                if row_index == selected {
+                    keep = items.len();
+                }
+                items.push(Widget::Row {
+                    label: row.label.clone(),
+                    value: row.display_value(),
+                    selected: row_index == selected,
+                    enabled: true,
+                });
+                if let SettingsKind::Slider { value } = row.kind {
+                    items.push(Widget::Bar {
+                        fraction: value,
+                        fill: bar_fill,
+                        background: bar_background,
+                        size: Vec2::new(320.0_f32.min(content_w), 6.0),
+                    });
+                }
+                row_index += 1;
+            }
+            items.push(Widget::Spacer { height: 8.0 });
+        }
+        items.push(Widget::Spacer { height: 4.0 });
+        let footer = "TAB NEXT PAGE   SHIFT+TAB PREVIOUS   ESC BACK";
+        items.push(Widget::Label {
+            text: footer.to_string(),
+            scale: fit_text_scale(footer, 1.0, content_w),
+            color: dim,
+        });
+
+        let mut header = vec![
+            Widget::Label {
+                text: self.title.clone(),
+                scale: fit_text_scale(&self.title, 2.4, content_w),
+                color: gold,
+            },
+            Widget::Spacer { height: 6.0 },
+        ];
+        let height_of = |item: &Widget| item.measure(Vec2::new(content_w, content_h)).y;
+        let header_h = column_height(header.iter().map(height_of), GAP);
+        let selected_h = items.get(keep).map(height_of).unwrap_or(0.0);
+        if content_h < header_h + GAP + selected_h {
+            header.clear();
+        }
+        let header_h = column_height(header.iter().map(height_of), GAP);
+        let body_h = if header.is_empty() {
+            content_h
+        } else {
+            (content_h - header_h - GAP).max(0.0)
+        };
+        header.extend(window_items(items, GAP, body_h, keep, content_w));
+        pause_panel_tree(viewport, GAP, header)
     }
 }
 
@@ -5490,4 +5770,228 @@ mod tests {
             }]
         );
     }
+
+    // -- Pause surface at small and reference sizes ------------------------
+
+    /// The 1280x720 pause layout is a contract: adding the small-window
+    /// scrolling must not move a single command at the reference size. The
+    /// goldens are the exact `Debug` of the command stream captured from the
+    /// code before the change; `Debug` round-trips every f32 and string
+    /// exactly, so string equality is structural equality.
+    #[test]
+    fn pause_layout_at_1280x720_is_byte_identical() {
+        use crate::menu::{MenuKeys, PauseMenu};
+
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, true, 1.0);
+        menu.open = true;
+        assert_eq!(
+            format!("{:?}", menu.model(true).tree(viewport).layout(viewport)),
+            MENU_720,
+            "the main pause menu moved at 1280x720"
+        );
+
+        menu.handle(MenuKeys {
+            tab: true,
+            ..Default::default()
+        });
+        menu.handle(MenuKeys::default());
+        assert_eq!(
+            format!("{:?}", menu.model(true).tree(viewport).layout(viewport)),
+            AUDIO_720,
+            "the AUDIO settings page moved at 1280x720"
+        );
+    }
+
+    /// Every command of a tree, as the box it paints.
+    fn command_boxes(tree: &UiTree, viewport: Vec2) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for command in tree.layout(viewport) {
+            match command {
+                UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => out.push(rect),
+                UiCommand::Text {
+                    text,
+                    position,
+                    scale,
+                    ..
+                } => out.push(Rect::new(
+                    position.x,
+                    position.y,
+                    hud::text_width(&text, scale),
+                    hud::CHAR_H * scale,
+                )),
+                UiCommand::TextRight {
+                    text,
+                    right,
+                    y,
+                    scale,
+                    ..
+                } => {
+                    let width = hud::text_width(&text, scale);
+                    out.push(Rect::new(right - width, y, width, hud::CHAR_H * scale));
+                }
+                UiCommand::TextCentered {
+                    text,
+                    center_x,
+                    y,
+                    scale,
+                    ..
+                } => {
+                    let width = hud::text_width(&text, scale);
+                    out.push(Rect::new(center_x - width * 0.5, y, width, hud::CHAR_H * scale));
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_inside_panel(tree: &UiTree, viewport: Vec2) {
+        let panel = hud::pause_panel_rect(viewport);
+        for rect in command_boxes(tree, viewport) {
+            assert!(
+                rect.x >= panel.x - 0.001
+                    && rect.y >= panel.y - 0.001
+                    && rect.x + rect.w <= panel.x + panel.w + 0.001
+                    && rect.y + rect.h <= panel.y + panel.h + 0.001,
+                "command {rect:?} leaves the pause panel {panel:?} on {viewport:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pause_menu_scrolls_instead_of_clipping_on_a_small_window() {
+        use crate::menu::{PauseMenu, MENU_ITEMS};
+
+        let viewport = Vec2::new(320.0, 200.0);
+        let mut menu = PauseMenu::new(0.8, true, 1.0);
+        menu.open = true;
+
+        let mut reached = std::collections::BTreeSet::new();
+        for (index, item) in MENU_ITEMS.iter().enumerate() {
+            menu.selected = index;
+            let tree = menu.model(true).tree(viewport);
+            assert_inside_panel(&tree, viewport);
+            let drawn = texts(&tree, viewport);
+            assert!(
+                !drawn.iter().any(|text| text.contains("TOO SHORT")),
+                "a 320x200 window must scroll the list, not refuse it: {drawn:?}"
+            );
+            let selected = item.label();
+            assert!(
+                drawn.iter().any(|text| text == selected),
+                "the selected row {selected} is not drawn at 320x200: {drawn:?}"
+            );
+            for item in MENU_ITEMS {
+                if drawn.iter().any(|text| text == item.label()) {
+                    reached.insert(item.label());
+                }
+            }
+            if index == 0 {
+                assert!(
+                    !drawn.iter().any(|text| text == MENU_ITEMS[5].label()),
+                    "the whole list must not be squeezed into the window: {drawn:?}"
+                );
+            }
+        }
+        assert_eq!(
+            reached.len(),
+            MENU_ITEMS.len(),
+            "every row must be reachable by scrolling: {reached:?}"
+        );
+    }
+
+    #[test]
+    fn settings_page_scrolls_instead_of_clipping_on_a_small_window() {
+        use crate::menu::{MenuKeys, PauseMenu};
+
+        let viewport = Vec2::new(320.0, 200.0);
+        let mut menu = PauseMenu::new(0.8, true, 1.0);
+        menu.open = true;
+        menu.handle(MenuKeys {
+            tab: true,
+            ..Default::default()
+        });
+        menu.handle(MenuKeys::default());
+
+        let rows: Vec<String> = menu
+            .settings()
+            .current()
+            .expect("settings page")
+            .rows()
+            .map(|row| row.label.clone())
+            .collect();
+        assert!(rows.len() > 6, "the AUDIO page is taller than the window");
+        for (index, label) in rows.iter().enumerate() {
+            menu.set_selected(index);
+            let tree = menu.model(true).tree(viewport);
+            assert_inside_panel(&tree, viewport);
+            let drawn = texts(&tree, viewport);
+            assert!(
+                drawn.iter().any(|text| text == label),
+                "the selected settings row {label} is not drawn at 320x200: {drawn:?}"
+            );
+        }
+    }
+
+    /// Every pause surface - the main menu and each settings page - stays
+    /// inside its panel on windows below the full-layout floor.
+    #[test]
+    fn pause_surfaces_stay_inside_the_panel_on_a_tiny_window() {
+        use crate::menu::{MenuKeys, PauseMenu};
+
+        for (width, height) in [(320.0, 200.0), (200.0, 200.0), (480.0, 360.0), (1280.0, 200.0)] {
+            let viewport = Vec2::new(width, height);
+            let mut menu = PauseMenu::new(0.8, true, 1.0);
+            menu.open = true;
+            assert_inside_panel(&menu.model(true).tree(viewport), viewport);
+            for _ in 0..4 {
+                menu.handle(MenuKeys {
+                    tab: true,
+                    ..Default::default()
+                });
+                menu.handle(MenuKeys::default());
+                assert_inside_panel(&menu.model(true).tree(viewport), viewport);
+            }
+        }
+    }
+
+    #[test]
+    fn flow_window_keeps_the_kept_item_visible_and_never_splits_one() {
+        let heights = [10.0, 10.0, 10.0, 10.0, 10.0];
+        let gap = 5.0;
+        // Five items need 70 px; a 35 px viewport holds two items (10+5+10).
+        assert_eq!(
+            FlowWindow::new(&heights, gap, 35.0, 0),
+            FlowWindow { first: 0, end: 2 }
+        );
+        // Keeping the middle item starts the window on it.
+        assert_eq!(
+            FlowWindow::new(&heights, gap, 35.0, 2),
+            FlowWindow { first: 2, end: 4 }
+        );
+        // Keeping the last item scrolls to the last page instead of past it.
+        assert_eq!(
+            FlowWindow::new(&heights, gap, 35.0, 4),
+            FlowWindow { first: 3, end: 5 }
+        );
+        // Everything fits: no trimming.
+        assert_eq!(
+            FlowWindow::new(&heights, gap, 70.0, 4),
+            FlowWindow { first: 0, end: 5 }
+        );
+        // An empty viewport shows nothing rather than a half item.
+        assert_eq!(
+            FlowWindow::new(&heights, gap, 0.0, 0),
+            FlowWindow { first: 0, end: 0 }
+        );
+        assert_eq!(
+            FlowWindow::new(&[], gap, 35.0, 0),
+            FlowWindow { first: 0, end: 0 }
+        );
+    }
+
+    // Exact 1280x720 command streams, captured before the small-window
+    // scrolling was added (see `pause_layout_at_1280x720_is_byte_identical`).
+    const MENU_720: &str = r#"[Rect { rect: Rect { x: 320.0, y: 130.0, w: 640.0, h: 460.0 }, color: [0.035, 0.04, 0.05, 0.94] }, Rect { rect: Rect { x: 320.0, y: 130.0, w: 640.0, h: 3.0 }, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: "PAUSED", position: Vec2 { x: 344.0, y: 154.0 }, scale: 2.6, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: "PROLOGUE - LUDENDORFF 2004", position: Vec2 { x: 344.0, y: 182.2 }, scale: 1.1, color: [0.72, 0.74, 0.78, 1.0] }, Rect { rect: Rect { x: 336.0, y: 215.9, w: 608.0, h: 17.2 }, color: [0.94, 0.78, 0.32, 0.16] }, Rect { rect: Rect { x: 336.0, y: 215.9, w: 3.0, h: 17.2 }, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: ">", position: Vec2 { x: 324.0, y: 219.9 }, scale: 1.5, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: "RESUME", position: Vec2 { x: 344.0, y: 219.9 }, scale: 1.5, color: [0.94, 0.78, 0.32, 1.0] }, TextRight { text: "", right: 936.0, y: 219.9, scale: 1.3, color: [0.94, 0.78, 0.32, 1.0] }, Rect { rect: Rect { x: 336.0, y: 237.09999, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "MASTER VOLUME", position: Vec2 { x: 344.0, y: 241.09999 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "MUTED", right: 936.0, y: 241.09999, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 336.0, y: 258.3, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "MUTE", position: Vec2 { x: 344.0, y: 262.3 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "OFF", right: 936.0, y: 262.3, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 336.0, y: 279.5, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "MOUSE SENSITIVITY", position: Vec2 { x: 344.0, y: 283.5 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "1.00X", right: 936.0, y: 283.5, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 336.0, y: 300.7, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "RESTART CHECKPOINT", position: Vec2 { x: 344.0, y: 304.7 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "", right: 936.0, y: 304.7, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 336.0, y: 321.90002, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "QUIT TO DESKTOP", position: Vec2 { x: 344.0, y: 325.90002 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "", right: 936.0, y: 325.90002, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Text { text: "UP/DOWN SELECT   LEFT/RIGHT ADJUST   ENTER CONFIRM   TAB SETTINGS   ESC RESUME", position: Vec2 { x: 344.0, y: 371.10004 }, scale: 1.0, color: [0.72, 0.74, 0.78, 1.0] }]"#;
+    const AUDIO_720: &str = r#"[Rect { rect: Rect { x: 320.0, y: 130.0, w: 640.0, h: 460.0 }, color: [0.035, 0.04, 0.05, 0.94] }, Rect { rect: Rect { x: 320.0, y: 130.0, w: 640.0, h: 3.0 }, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: "AUDIO", position: Vec2 { x: 344.0, y: 154.0 }, scale: 2.4, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: "SOUND", position: Vec2 { x: 344.0, y: 192.8 }, scale: 1.3, color: [0.55, 0.75, 0.95, 1.0] }, Rect { rect: Rect { x: 336.0, y: 205.90001, w: 608.0, h: 17.2 }, color: [0.94, 0.78, 0.32, 0.16] }, Rect { rect: Rect { x: 336.0, y: 205.90001, w: 3.0, h: 17.2 }, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: ">", position: Vec2 { x: 324.0, y: 209.90001 }, scale: 1.5, color: [0.94, 0.78, 0.32, 1.0] }, Text { text: "MASTER VOLUME", position: Vec2 { x: 344.0, y: 209.90001 }, scale: 1.5, color: [0.94, 0.78, 0.32, 1.0] }, TextRight { text: "MUTED", right: 936.0, y: 209.90001, scale: 1.3, color: [0.94, 0.78, 0.32, 1.0] }, Rect { rect: Rect { x: 344.0, y: 229.1, w: 320.0, h: 6.0 }, color: [0.08, 0.09, 0.1, 1.0] }, Rect { rect: Rect { x: 336.0, y: 239.1, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "MUTE", position: Vec2 { x: 344.0, y: 243.1 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "OFF", right: 936.0, y: 243.1, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 336.0, y: 258.3, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "MOUSE SENSITIVITY", position: Vec2 { x: 344.0, y: 262.3 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "1.00X", right: 936.0, y: 262.3, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 344.0, y: 281.5, w: 320.0, h: 6.0 }, color: [0.08, 0.09, 0.1, 1.0] }, Rect { rect: Rect { x: 344.0, y: 281.5, w: 87.27273, h: 6.0 }, color: [0.32, 0.62, 0.9, 1.0] }, Text { text: "MASTER BUS", position: Vec2 { x: 344.0, y: 311.5 }, scale: 1.3, color: [0.55, 0.75, 0.95, 1.0] }, Rect { rect: Rect { x: 336.0, y: 324.6, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "EQ LOW", position: Vec2 { x: 344.0, y: 328.6 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "-2.5 DB", right: 936.0, y: 328.6, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 344.0, y: 347.80002, w: 320.0, h: 6.0 }, color: [0.08, 0.09, 0.1, 1.0] }, Rect { rect: Rect { x: 344.0, y: 347.80002, w: 143.33333, h: 6.0 }, color: [0.32, 0.62, 0.9, 1.0] }, Rect { rect: Rect { x: 336.0, y: 357.80002, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "EQ MID", position: Vec2 { x: 344.0, y: 361.80002 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "-1.0 DB", right: 936.0, y: 361.80002, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 344.0, y: 381.00003, w: 320.0, h: 6.0 }, color: [0.08, 0.09, 0.1, 1.0] }, Rect { rect: Rect { x: 344.0, y: 381.00003, w: 153.33333, h: 6.0 }, color: [0.32, 0.62, 0.9, 1.0] }, Rect { rect: Rect { x: 336.0, y: 391.00003, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "EQ HIGH", position: Vec2 { x: 344.0, y: 395.00003 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "+0.5 DB", right: 936.0, y: 395.00003, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 344.0, y: 414.20004, w: 320.0, h: 6.0 }, color: [0.08, 0.09, 0.1, 1.0] }, Rect { rect: Rect { x: 344.0, y: 414.20004, w: 163.33334, h: 6.0 }, color: [0.32, 0.62, 0.9, 1.0] }, Rect { rect: Rect { x: 336.0, y: 424.20004, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "LIMITER", position: Vec2 { x: 344.0, y: 428.20004 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "ON", right: 936.0, y: 428.20004, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 336.0, y: 443.40005, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "LIMITER THRESHOLD", position: Vec2 { x: 344.0, y: 447.40005 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "0.80", right: 936.0, y: 447.40005, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Rect { rect: Rect { x: 344.0, y: 466.60007, w: 320.0, h: 6.0 }, color: [0.08, 0.09, 0.1, 1.0] }, Rect { rect: Rect { x: 344.0, y: 466.60007, w: 255.31915, h: 6.0 }, color: [0.32, 0.62, 0.9, 1.0] }, Rect { rect: Rect { x: 336.0, y: 476.60007, w: 608.0, h: 17.2 }, color: [0.0, 0.0, 0.0, 0.0] }, Text { text: "MASTER BUS", position: Vec2 { x: 344.0, y: 480.60007 }, scale: 1.5, color: [0.96, 0.96, 0.96, 1.0] }, TextRight { text: "ON", right: 936.0, y: 480.60007, scale: 1.3, color: [0.96, 0.96, 0.96, 1.0] }, Text { text: "TAB NEXT PAGE   SHIFT+TAB PREVIOUS   ESC BACK", position: Vec2 { x: 344.0, y: 527.80005 }, scale: 1.0, color: [0.72, 0.74, 0.78, 1.0] }]"#;
 }
