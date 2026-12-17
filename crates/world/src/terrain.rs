@@ -1165,4 +1165,988 @@ mod tests {
         // resident centre with its stencil samples tilted the normal.
         assert_eq!(s.normal_at(Vec3::new(1.5, 0.0, 1.5)), None);
     }
+
+    // ------------------------------------------------------------------
+    // terrain-fuzz: deterministic model check of the terrain/streamer
+    // invariants.
+    //
+    // A fixed-seed LCG drives a bounded operation sequence (register,
+    // unload, camera move, height write, coverage flip) against a simple
+    // reference model: a `HashMap` of sector -> heightfield samples plus the
+    // residency and accounting state the streaming manager must agree with.
+    // After every step a query is cross-checked against the model. The
+    // corpus is a pure function of the seed, so a failure reproduces exactly.
+    // ------------------------------------------------------------------
+
+    use std::collections::{HashMap, HashSet};
+
+    /// LOD tiers of the model-check streamers. Distinct radii make camera
+    /// moves actually change a chunk's tier, so the model checks the whole
+    /// selection ladder rather than a single radius.
+    const HIGH_LOD_RADIUS: f32 = 80.0;
+    const MEDIUM_LOD_RADIUS: f32 = 140.0;
+    const LOW_LOD_RADIUS: f32 = 200.0;
+    const MAX_STREAMING_RADIUS: f32 = 260.0;
+
+    /// Reference LOD selection: the documented distance ladder.
+    fn model_lod(distance: f32) -> Option<ChunkLod> {
+        if !distance.is_finite() {
+            return None;
+        }
+        let distance = distance.max(0.0);
+        if distance <= HIGH_LOD_RADIUS {
+            Some(ChunkLod::High)
+        } else if distance <= MEDIUM_LOD_RADIUS {
+            Some(ChunkLod::Medium)
+        } else if distance <= LOW_LOD_RADIUS {
+            Some(ChunkLod::Low)
+        } else if distance <= MAX_STREAMING_RADIUS {
+            Some(ChunkLod::Impostor)
+        } else {
+            None
+        }
+    }
+
+    /// Fixed-seed LCG: no dependency, identical corpus on every run.
+    struct ModelRng(u64);
+
+    impl ModelRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u32() as usize) % n
+        }
+
+        fn unit(&mut self) -> f32 {
+            self.next_u32() as f32 / u32::MAX as f32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn chance(&mut self, percent: u32) -> bool {
+            self.next_u32() % 100 < percent
+        }
+    }
+
+    /// A sample value from the hostile end of what public fields can hold.
+    fn hostile_value(rng: &mut ModelRng) -> f32 {
+        match rng.below(8) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => 3.0e38,
+            4 => -3.0e38,
+            5 => f32::MIN_POSITIVE,
+            6 => -f32::MIN_POSITIVE,
+            _ => rng.range(-50.0, 50.0),
+        }
+    }
+
+    /// Reference heightfield for one sector, evaluated independently of
+    /// `TerrainChunk`.
+    #[derive(Clone)]
+    struct ModelChunk {
+        origin: Vec3,
+        resolution: usize,
+        cell_size: f32,
+        heights: Vec<f32>,
+    }
+
+    impl ModelChunk {
+        fn extent(&self) -> f32 {
+            self.resolution.saturating_sub(1) as f32 * self.cell_size
+        }
+
+        fn contains_xz(&self, pos: Vec3) -> bool {
+            let extent = self.extent();
+            pos.x >= self.origin.x
+                && pos.x <= self.origin.x + extent
+                && pos.z >= self.origin.z
+                && pos.z <= self.origin.z + extent
+        }
+
+        fn sample(&self, ix: usize, iz: usize) -> f32 {
+            self.heights[iz * self.resolution + ix]
+        }
+
+        /// Triangle interpolation over the documented `(p00, p01, p10)` /
+        /// `(p10, p01, p11)` split, evaluated in `f64`.
+        fn height_at(&self, pos: Vec3) -> Option<f32> {
+            if self.resolution < 2 || !self.contains_xz(pos) {
+                return None;
+            }
+            let extent = self.extent();
+            let lx = (pos.x - self.origin.x).clamp(0.0, extent);
+            let lz = (pos.z - self.origin.z).clamp(0.0, extent);
+            let gx = lx / self.cell_size;
+            let gz = lz / self.cell_size;
+            let ix = (gx.floor() as usize).min(self.resolution - 2);
+            let iz = (gz.floor() as usize).min(self.resolution - 2);
+            let fx = f64::from(gx - ix as f32);
+            let fz = f64::from(gz - iz as f32);
+            let h00 = f64::from(self.sample(ix, iz));
+            let h10 = f64::from(self.sample(ix + 1, iz));
+            let h01 = f64::from(self.sample(ix, iz + 1));
+            let h11 = f64::from(self.sample(ix + 1, iz + 1));
+            let value = if fx + fz <= 1.0 {
+                h00 + fx * (h10 - h00) + fz * (h01 - h00)
+            } else {
+                let a = 1.0 - fx;
+                let b = 1.0 - fz;
+                h11 + a * (h01 - h11) + b * (h10 - h11)
+            };
+            let value = value as f32;
+            value.is_finite().then_some(value)
+        }
+    }
+
+    /// Bounds snapshot taken at registration time: the streaming manager
+    /// keeps the bounds it was handed, so in-place height writes must not
+    /// move them.
+    #[derive(Clone, Copy)]
+    struct StreamBounds {
+        min: Vec3,
+        max: Vec3,
+    }
+
+    /// The reference model: sector -> heightfield, plus the residency and
+    /// accounting state the streaming manager must agree with.
+    struct TerrainModel {
+        chunks: HashMap<SectorId, ModelChunk>,
+        stream_bounds: HashMap<SectorId, StreamBounds>,
+        memory: HashMap<SectorId, usize>,
+        resident: HashSet<SectorId>,
+        camera: Vec3,
+    }
+
+    impl TerrainModel {
+        fn new() -> Self {
+            Self {
+                chunks: HashMap::new(),
+                stream_bounds: HashMap::new(),
+                memory: HashMap::new(),
+                resident: HashSet::new(),
+                camera: Vec3::ZERO,
+            }
+        }
+
+        /// Mirrors `TerrainStreamer::register_chunk`: snapshot the bounds,
+        /// charge the sample memory, and reset residency (the manager owns it).
+        fn register(&mut self, id: SectorId, chunk: ModelChunk) {
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for &height in &chunk.heights {
+                if height.is_finite() {
+                    min_y = min_y.min(height);
+                    max_y = max_y.max(height);
+                }
+            }
+            if !min_y.is_finite() || !max_y.is_finite() {
+                min_y = 0.0;
+                max_y = 0.0;
+            }
+            let extent = chunk.extent();
+            self.stream_bounds.insert(
+                id,
+                StreamBounds {
+                    min: Vec3::new(chunk.origin.x, min_y, chunk.origin.z),
+                    max: Vec3::new(chunk.origin.x + extent, max_y, chunk.origin.z + extent),
+                },
+            );
+            self.memory.insert(
+                id,
+                std::mem::size_of::<TerrainChunk>()
+                    + chunk.heights.len() * std::mem::size_of::<f32>(),
+            );
+            self.chunks.insert(id, chunk);
+            self.resident.remove(&id);
+        }
+
+        /// The manager replaces non-finite camera components with the last
+        /// finite camera point.
+        fn sanitize_camera(&mut self, camera: Vec3) -> Vec3 {
+            let pick =
+                |value: f32, last: f32| if value.is_finite() { value } else { last };
+            let camera = Vec3::new(
+                pick(camera.x, self.camera.x),
+                pick(camera.y, self.camera.y),
+                pick(camera.z, self.camera.z),
+            );
+            self.camera = camera;
+            camera
+        }
+
+        /// Distance from `camera` to a chunk's registered bounds.
+        fn distance_to(&self, id: SectorId, camera: Vec3) -> f32 {
+            let bounds = self.stream_bounds[&id];
+            let closest = Vec3::new(
+                camera.x.clamp(bounds.min.x, bounds.max.x),
+                camera.y.clamp(bounds.min.y, bounds.max.y),
+                camera.z.clamp(bounds.min.z, bounds.max.z),
+            );
+            (camera - closest).length()
+        }
+
+        /// Chunks the streaming radius keeps, evaluated against the bounds
+        /// snapshotted at registration.
+        fn desired(&self, camera: Vec3) -> HashSet<SectorId> {
+            self.chunks
+                .keys()
+                .copied()
+                .filter(|id| model_lod(self.distance_to(*id, camera)).is_some())
+                .collect()
+        }
+
+        /// Lowest-SectorId resolution over the model's heightfields.
+        fn height_at(&self, pos: Vec3, resident_only: bool) -> Option<f32> {
+            self.chunks
+                .iter()
+                .filter(|(id, _)| !resident_only || self.resident.contains(*id))
+                .filter_map(|(id, chunk)| chunk.height_at(pos).map(|height| (*id, height)))
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, height)| height)
+        }
+
+        /// Lowest-SectorId chunk whose footprint covers `pos`, whether or not
+        /// it can produce a finite height.
+        fn authority(&self, pos: Vec3, resident_only: bool) -> Option<SectorId> {
+            self.chunks
+                .iter()
+                .filter(|(id, _)| !resident_only || self.resident.contains(*id))
+                .filter(|(_, chunk)| chunk.contains_xz(pos))
+                .map(|(id, _)| *id)
+                .min()
+        }
+
+        fn covering_count(&self, pos: Vec3) -> usize {
+            self.chunks
+                .values()
+                .filter(|chunk| chunk.contains_xz(pos))
+                .count()
+        }
+
+        /// Registered ids in a stable order. `HashMap` iteration order is
+        /// randomized per process, so the operation corpus must never depend
+        /// on it; indexing the raw key order made the "deterministic" run
+        /// differ from process to process.
+        fn sorted_ids(&self) -> Vec<SectorId> {
+            let mut ids: Vec<SectorId> = self.chunks.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        /// Range of the finite samples of every chunk covering `pos`; a
+        /// finite interpolation cannot leave it.
+        fn finite_height_range(&self, pos: Vec3) -> Option<(f32, f32)> {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for chunk in self.chunks.values().filter(|chunk| chunk.contains_xz(pos)) {
+                for &height in &chunk.heights {
+                    if height.is_finite() {
+                        lo = lo.min(height);
+                        hi = hi.max(height);
+                    }
+                }
+            }
+            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+        }
+    }
+
+    fn model_chunk_of(chunk: &TerrainChunk) -> ModelChunk {
+        ModelChunk {
+            origin: Vec3::new(chunk.origin.x, 0.0, chunk.origin.z),
+            resolution: chunk.resolution,
+            cell_size: chunk.cell_size,
+            heights: chunk.heights.clone(),
+        }
+    }
+
+    fn write_heights(target: &mut [f32], values: &[f32]) {
+        for (sample, value) in target.iter_mut().zip(values) {
+            *sample = *value;
+        }
+    }
+
+    /// `HashMap` key order is randomized per process; the corpus picks from
+    /// this list by index, so it must be sorted to stay deterministic.
+    fn sorted_registered_ids(registered: &HashMap<SectorId, usize>) -> Vec<SectorId> {
+        let mut ids: Vec<SectorId> = registered.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn sector_ids() -> [SectorId; 6] {
+        [
+            SectorId::new(0, 0),
+            SectorId::new(0, 1),
+            SectorId::new(1, 0),
+            SectorId::new(1, 2),
+            SectorId::new(2, 1),
+            SectorId::new(3, 0),
+        ]
+    }
+
+    fn model_streamer() -> TerrainStreamer {
+        let config = StreamingConfig {
+            sector_size: 100.0,
+            high_lod_radius: HIGH_LOD_RADIUS,
+            medium_lod_radius: MEDIUM_LOD_RADIUS,
+            low_lod_radius: LOW_LOD_RADIUS,
+            max_streaming_radius: MAX_STREAMING_RADIUS,
+            velocity_anticipation_seconds: 0.0,
+        };
+        let budget = StreamingBudget {
+            max_memory_bytes: usize::MAX,
+            current_memory_bytes: 0,
+            max_loading_per_frame: 64,
+        };
+        TerrainStreamer::new(config, budget)
+    }
+
+    fn random_terrain_chunk(rng: &mut ModelRng, id: SectorId) -> TerrainChunk {
+        let origins = [
+            Vec3::ZERO,
+            Vec3::new(20.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 20.0),
+            Vec3::new(35.0, 0.0, 5.0),
+            Vec3::new(60.0, 0.0, 60.0),
+        ];
+        let origin = origins[rng.below(origins.len())];
+        let resolution = [2usize, 3, 4, 5, 9][rng.below(5)];
+        let cell_size = [1.0f32, 2.0, 7.5, 25.0][rng.below(4)];
+        let heights: Vec<f32> = (0..resolution * resolution)
+            .map(|_| rng.range(-50.0, 50.0))
+            .collect();
+        let mut chunk = TerrainChunk::new(id, origin, resolution, cell_size, heights);
+        // Hostile samples can only exist through the public fields.
+        if rng.chance(25) {
+            for _ in 0..1 + rng.below(3) {
+                let index = rng.below(chunk.heights.len());
+                chunk.heights[index] = hostile_value(rng);
+            }
+        }
+        chunk
+    }
+
+    fn random_camera(rng: &mut ModelRng) -> Vec3 {
+        if rng.chance(15) {
+            Vec3::new(
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0e38][rng.below(4)],
+                rng.range(-20.0, 20.0),
+                [f32::NAN, 0.0, -5.0][rng.below(3)],
+            )
+        } else {
+            Vec3::new(
+                rng.range(-40.0, 200.0),
+                rng.range(-20.0, 20.0),
+                rng.range(-40.0, 200.0),
+            )
+        }
+    }
+
+    fn random_finite_camera(rng: &mut ModelRng) -> Vec3 {
+        if rng.chance(10) {
+            // A finite teleport far outside the streaming radius.
+            Vec3::new(1.0e38, 0.0, -1.0e38)
+        } else {
+            Vec3::new(
+                rng.range(-40.0, 200.0),
+                rng.range(-20.0, 20.0),
+                rng.range(-40.0, 200.0),
+            )
+        }
+    }
+
+    fn random_query_pos(rng: &mut ModelRng, model: &TerrainModel) -> Vec3 {
+        if rng.chance(10) {
+            return Vec3::new(
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3)],
+                0.0,
+                rng.range(-10.0, 100.0),
+            );
+        }
+        if rng.chance(45) && !model.chunks.is_empty() {
+            // Bias towards covered ground: a point inside a registered
+            // chunk, sometimes on an exact sample row / chunk edge.
+            let ids = model.sorted_ids();
+            let chunk = &model.chunks[&ids[rng.below(ids.len())]];
+            let extent = chunk.extent();
+            let (lx, lz) = if rng.chance(30) {
+                (
+                    rng.below(chunk.resolution.min(4)) as f32 * chunk.cell_size,
+                    extent,
+                )
+            } else {
+                (rng.range(0.0, extent), rng.range(0.0, extent))
+            };
+            return Vec3::new(chunk.origin.x + lx, 0.0, chunk.origin.z + lz);
+        }
+        Vec3::new(
+            rng.range(-40.0, 200.0),
+            rng.range(-100.0, 100.0),
+            rng.range(-40.0, 200.0),
+        )
+    }
+
+    fn approx_relative(actual: f32, expected: f32) {
+        let scale = actual.abs().max(expected.abs()).max(1.0);
+        assert!(
+            (actual - expected).abs() <= scale * 1.0e-5,
+            "{actual} != {expected} (relative comparison)"
+        );
+    }
+
+    #[derive(Default)]
+    struct ModelCounts {
+        queries: usize,
+        height_some: usize,
+        height_none: usize,
+        lod_checks: usize,
+        normal_some: usize,
+        normal_none: usize,
+        overlaps: usize,
+        hostile_queries: usize,
+    }
+
+    /// Accounting invariants that hold at every step: the charged bytes are
+    /// exactly the saturating sum over resident chunks (no underflow, no
+    /// double count), never exceed the budget, and the resident set reported
+    /// by the streamer matches both the model and the manager's own snapshot.
+    fn check_accounting(s: &TerrainStreamer, model: &TerrainModel) {
+        let charged = model
+            .resident
+            .iter()
+            .fold(0usize, |total, id| total.saturating_add(model.memory[id]));
+        assert_eq!(s.manager.budget.current_memory_bytes, charged);
+        assert!(s.manager.budget.current_memory_bytes <= s.manager.budget.max_memory_bytes);
+
+        let stats = s.manager.stats();
+        assert_eq!(stats.resident_chunks, model.resident.len());
+        assert_eq!(stats.resident_bytes, charged);
+
+        let ids = s.resident_chunk_ids();
+        let unique: HashSet<SectorId> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "resident ids must not repeat");
+        assert_eq!(unique, model.resident);
+
+        for (id, &memory) in &model.memory {
+            assert_eq!(
+                s.manager.get_chunk(*id).expect("registered").memory_size_bytes,
+                memory
+            );
+        }
+
+        // LOD selection is the model's distance ladder, not a fixed tier:
+        // resident chunks carry their selected LOD, everything else none.
+        for id in model.chunks.keys() {
+            let expected = if model.resident.contains(id) {
+                model_lod(model.distance_to(*id, model.camera))
+            } else {
+                None
+            };
+            assert_eq!(s.lod_of(*id), expected, "lod of {id:?}");
+        }
+    }
+
+    fn check_query(
+        s: &TerrainStreamer,
+        model: &TerrainModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        let pos = random_query_pos(rng, model);
+        counts.queries += 1;
+        if model.covering_count(pos) >= 2 {
+            counts.overlaps += 1;
+        }
+        if !pos.x.is_finite() || !pos.z.is_finite() {
+            counts.hostile_queries += 1;
+        }
+
+        // Full-resolution height query against the reference model.
+        let actual = s.height_at(pos);
+        let expected = model.height_at(pos, true);
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => {
+                assert!(actual.is_finite(), "height_at leaked {actual} at {pos:?}");
+                approx_relative(actual, expected);
+                counts.height_some += 1;
+            }
+            (None, None) => counts.height_none += 1,
+            (actual, expected) => {
+                panic!("height_at({pos:?}) = {actual:?}, model says {expected:?}")
+            }
+        }
+
+        // The lowest SectorId covering the point must answer whenever it can.
+        if let Some(authority) = model.authority(pos, true) {
+            if let Some(height) = model.chunks[&authority].height_at(pos) {
+                assert_eq!(
+                    s.height_at(pos),
+                    Some(height),
+                    "overlap at {pos:?} must resolve to {authority:?}"
+                );
+            }
+        }
+
+        // Registered-only query (the normal stencil's source) ignores
+        // residency but resolves overlaps the same way.
+        match (s.height_at_registered(pos), model.height_at(pos, false)) {
+            (Some(actual), Some(expected)) => {
+                assert!(actual.is_finite());
+                approx_relative(actual, expected);
+            }
+            (None, None) => {}
+            (actual, expected) => panic!(
+                "height_at_registered({pos:?}) = {actual:?}, model says {expected:?}"
+            ),
+        }
+
+        // LOD queries: never non-finite, in range, High delegates to the
+        // full-resolution answer, and both compose from the lowest id that
+        // can answer.
+        let lod =
+            [ChunkLod::High, ChunkLod::Medium, ChunkLod::Low, ChunkLod::Impostor][rng.below(4)];
+        let lod_height = s.height_at_lod(pos, lod);
+        if let Some(height) = lod_height {
+            assert!(
+                height.is_finite(),
+                "height_at_lod leaked {height} at {pos:?}"
+            );
+            if let Some((lo, hi)) = model.finite_height_range(pos) {
+                let span = hi - lo;
+                let epsilon = if span.is_finite() {
+                    span.abs() * 1.0e-4 + 1.0e-3
+                } else {
+                    f32::INFINITY
+                };
+                assert!(
+                    height >= lo - epsilon && height <= hi + epsilon,
+                    "height_at_lod {height} outside covered range [{lo}, {hi}] at {pos:?}"
+                );
+            }
+        }
+        assert_eq!(
+            s.height_at_lod(pos, ChunkLod::High),
+            s.height_at(pos),
+            "High LOD must delegate to the full-resolution query"
+        );
+
+        let mut covering: Vec<SectorId> = model
+            .chunks
+            .keys()
+            .copied()
+            .filter(|id| model.resident.contains(id) && model.chunks[id].contains_xz(pos))
+            .collect();
+        covering.sort_unstable();
+        let expected_lod = covering
+            .iter()
+            .find_map(|id| s.terrain_chunk(*id)?.height_at_lod(pos, lod));
+        assert_eq!(lod_height, expected_lod, "lod {lod:?} at {pos:?}");
+        let expected_current = covering.iter().find_map(|id| {
+            let lod = s.lod_of(*id)?;
+            s.terrain_chunk(*id)?.height_at_lod(pos, lod)
+        });
+        assert_eq!(
+            s.height_at_current_lod(pos),
+            expected_current,
+            "current lod at {pos:?}"
+        );
+        counts.lod_checks += 1;
+
+        // Normal: present exactly when the lowest-id covering chunk is
+        // resident and can answer; always finite and normalized.
+        let expected_normal = model
+            .authority(pos, false)
+            .filter(|id| model.resident.contains(id))
+            .filter(|id| model.chunks[id].height_at(pos).is_some());
+        match (s.normal_at(pos), expected_normal) {
+            (Some(normal), Some(_)) => {
+                assert!(
+                    normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite(),
+                    "normal_at leaked {normal:?} at {pos:?}"
+                );
+                let length =
+                    (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+                approx_relative(length, 1.0);
+                assert!(normal.y > 0.0);
+                counts.normal_some += 1;
+            }
+            (None, None) => counts.normal_none += 1,
+            (normal, expected) => panic!(
+                "normal_at({pos:?}) = {normal:?}, model expects authority {expected:?}"
+            ),
+        }
+    }
+
+    /// terrain-fuzz: 400 deterministic steps of register / unload / camera
+    /// move / height write / coverage flip against the reference model, with
+    /// a query checked after every step.
+    ///
+    /// The budget is unlimited and the load limit is larger than the sector
+    /// pool, so residency is exactly the desired set: one update must load
+    /// every in-radius chunk and unload the rest. A separate test covers
+    /// tight-budget eviction, where the exact resident set is an eviction
+    /// policy decision but the accounting invariants still hold.
+    #[test]
+    fn terrain_streamer_matches_reference_model() {
+        const STEPS: usize = 400;
+
+        let mut rng = ModelRng::new(0x7E44_A1B2_C3D4_E5F6);
+        let sectors = sector_ids();
+        let mut s = model_streamer();
+        let mut model = TerrainModel::new();
+        let mut counts = ModelCounts::default();
+        let mut frame = 0u64;
+
+        for _ in 0..STEPS {
+            match rng.below(100) {
+                0..=17 => {
+                    let id = sectors[rng.below(sectors.len())];
+                    let chunk = random_terrain_chunk(&mut rng, id);
+                    let reference = model_chunk_of(&chunk);
+                    s.register_chunk(chunk);
+                    model.register(id, reference);
+                }
+                18..=27 if !model.chunks.is_empty() => {
+                    let ids = model.sorted_ids();
+                    let id = ids[rng.below(ids.len())];
+                    s.manager.unload_chunk(id);
+                    model.resident.remove(&id);
+                }
+                18..=27 => {}
+                28..=47 => {
+                    let camera = random_camera(&mut rng);
+                    s.update(camera, Vec3::ZERO, frame);
+                    frame += 1;
+                    let camera = model.sanitize_camera(camera);
+                    model.resident = model.desired(camera);
+                }
+                48..=62 => {
+                    if !model.chunks.is_empty() {
+                        let ids = model.sorted_ids();
+                        let id = ids[rng.below(ids.len())];
+                        let len = model.chunks[&id].heights.len();
+                        let index = rng.below(len);
+                        let value = hostile_value(&mut rng);
+                        s.chunks.get_mut(&id).expect("registered").heights[index] = value;
+                        model.chunks.get_mut(&id).expect("registered").heights[index] = value;
+                    }
+                }
+                63..=72 if !model.chunks.is_empty() => {
+                    let ids = model.sorted_ids();
+                    let id = ids[rng.below(ids.len())];
+                    let hostile = model.chunks[&id]
+                        .heights
+                        .iter()
+                        .any(|height| !height.is_finite());
+                    let len = model.chunks[&id].heights.len();
+                    let values: Vec<f32> = (0..len)
+                        .map(|_| {
+                            if hostile {
+                                rng.range(-50.0, 50.0)
+                            } else {
+                                hostile_value(&mut rng)
+                            }
+                        })
+                        .collect();
+                    write_heights(
+                        &mut s.chunks.get_mut(&id).expect("registered").heights,
+                        &values,
+                    );
+                    write_heights(
+                        &mut model.chunks.get_mut(&id).expect("registered").heights,
+                        &values,
+                    );
+                }
+                63..=72 => {}
+                _ => {}
+            }
+
+            check_accounting(&s, &model);
+            check_query(&s, &model, &mut rng, &mut counts);
+        }
+
+        assert_eq!(counts.queries, STEPS);
+        assert!(counts.height_some > 0, "no covered query was answered");
+        assert!(counts.height_none > 0, "no uncovered query was exercised");
+        assert!(counts.lod_checks > 0);
+        assert!(counts.normal_some > 0, "no normal was produced");
+        assert!(counts.normal_none > 0, "no normal was suppressed");
+        assert!(
+            counts.overlaps > 0,
+            "the sequence must exercise overlapping sector registration"
+        );
+        assert!(
+            counts.hostile_queries > 0,
+            "the sequence must exercise hostile query positions"
+        );
+        println!(
+            "terrain model check: {} steps, {} queries ({} answered / {} none), {} LOD, {} normals ({} present / {} suppressed), {} overlapping, {} hostile",
+            STEPS,
+            counts.queries,
+            counts.height_some,
+            counts.height_none,
+            counts.lod_checks,
+            counts.normal_some + counts.normal_none,
+            counts.normal_some,
+            counts.normal_none,
+            counts.overlaps,
+            counts.hostile_queries,
+        );
+    }
+
+    /// terrain-fuzz: under a tight memory budget the exact resident set is an
+    /// eviction-policy decision, but these invariants must hold after every
+    /// operation: residency is a subset of the desired set, the charged bytes
+    /// equal the saturating sum over resident chunks (so the accounting can
+    /// never underflow or double count), it never exceeds the budget, and when
+    /// the budget fits every desired chunk none may be left out.
+    #[test]
+    fn terrain_streamer_eviction_keeps_accounting_truthful() {
+        const STEPS: usize = 300;
+
+        let sectors = sector_ids();
+        let probe = TerrainChunk::flat(sectors[0], 100.0, 5, 1.0);
+        let chunk_bytes = probe.memory_size_bytes();
+        let config = StreamingConfig {
+            sector_size: 100.0,
+            high_lod_radius: HIGH_LOD_RADIUS,
+            medium_lod_radius: MEDIUM_LOD_RADIUS,
+            low_lod_radius: LOW_LOD_RADIUS,
+            max_streaming_radius: MAX_STREAMING_RADIUS,
+            velocity_anticipation_seconds: 0.0,
+        };
+        let budget = StreamingBudget {
+            max_memory_bytes: chunk_bytes * 2 + chunk_bytes / 2,
+            current_memory_bytes: 0,
+            max_loading_per_frame: 64,
+        };
+        let mut s = TerrainStreamer::new(config, budget);
+        let mut rng = ModelRng::new(0x0B0B_5EED_1234_5678);
+        let mut registered: HashMap<SectorId, usize> = HashMap::new();
+        let mut camera = Vec3::ZERO;
+        let mut frame = 0u64;
+
+        for _ in 0..STEPS {
+            let mut updated = false;
+            match rng.below(100) {
+                0..=19 => {
+                    let id = sectors[rng.below(sectors.len())];
+                    let chunk = random_terrain_chunk(&mut rng, id);
+                    registered.insert(id, chunk.memory_size_bytes());
+                    s.register_chunk(chunk);
+                }
+                20..=29 => {
+                    if !registered.is_empty() {
+                        let ids = sorted_registered_ids(&registered);
+                        let id = ids[rng.below(ids.len())];
+                        s.manager.unload_chunk(id);
+                    }
+                }
+                30..=69 => {
+                    camera = random_finite_camera(&mut rng);
+                    s.update(camera, Vec3::ZERO, frame);
+                    frame += 1;
+                    updated = true;
+                }
+                70..=79 if !registered.is_empty() => {
+                    let ids = sorted_registered_ids(&registered);
+                    let id = ids[rng.below(ids.len())];
+                    let chunk = s.chunks.get_mut(&id).expect("registered");
+                    let index = rng.below(chunk.heights.len());
+                    chunk.heights[index] = hostile_value(&mut rng);
+                }
+                70..=79 => {}
+                _ => {}
+            }
+
+            assert_eq!(s.manager.total_chunks(), registered.len());
+            let resident: HashSet<SectorId> = s.resident_chunk_ids().into_iter().collect();
+            let charged = resident
+                .iter()
+                .fold(0usize, |total, id| total.saturating_add(registered[id]));
+            assert_eq!(
+                s.manager.budget.current_memory_bytes,
+                charged,
+                "the budget must equal the resident charge after every operation"
+            );
+            assert!(s.manager.budget.current_memory_bytes <= s.manager.budget.max_memory_bytes);
+            let stats = s.manager.stats();
+            assert_eq!(stats.resident_chunks, resident.len());
+            assert_eq!(stats.resident_bytes, charged);
+
+            let desired: HashSet<SectorId> = registered
+                .keys()
+                .copied()
+                .filter(|id| s.manager.select_lod(*id, camera).is_some())
+                .collect();
+            assert!(
+                resident.is_subset(&desired),
+                "resident chunk outside the desired set: {:?}",
+                resident.difference(&desired).collect::<Vec<_>>()
+            );
+            // A resident chunk carries the tier its distance selects; an
+            // unloaded one carries none, whatever the camera wants.
+            for id in registered.keys() {
+                let expected = if resident.contains(id) {
+                    s.manager.select_lod(*id, camera)
+                } else {
+                    None
+                };
+                assert_eq!(s.lod_of(*id), expected, "lod of {id:?}");
+            }
+            if updated {
+                let desired_bytes = desired
+                    .iter()
+                    .fold(0usize, |total, id| total.saturating_add(registered[id]));
+                if desired_bytes <= s.manager.budget.max_memory_bytes {
+                    assert_eq!(
+                        resident, desired,
+                        "the budget fits every desired chunk, so none may be left out"
+                    );
+                }
+            }
+
+            let pos = Vec3::new(
+                rng.range(-40.0, 200.0),
+                rng.range(-100.0, 100.0),
+                rng.range(-40.0, 200.0),
+            );
+            if let Some(height) = s.height_at(pos) {
+                assert!(height.is_finite());
+            }
+            if let Some(height) = s.height_at_current_lod(pos) {
+                assert!(height.is_finite());
+            }
+            if let Some(normal) = s.normal_at(pos) {
+                assert!(normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite());
+            }
+        }
+
+        let stats = s.manager.stats();
+        assert!(stats.loads > 0, "the sequence must load chunks");
+        assert!(stats.unloads > 0, "the sequence must unload chunks");
+        assert!(
+            stats.evictions > 0,
+            "the sequence must force budget evictions"
+        );
+        println!(
+            "terrain eviction check: loads={} unloads={} evictions={} resident_bytes={} budget={}",
+            stats.loads,
+            stats.unloads,
+            stats.evictions,
+            stats.resident_bytes,
+            s.manager.budget.max_memory_bytes,
+        );
+    }
+
+    /// terrain-fuzz: random public-field mutations (resolution, cell size,
+    /// origin, heights) must never panic, and must never leak a non-finite
+    /// height or normal. These are the hostile-construction paths the audit
+    /// fixed; this drives them randomly instead of one case at a time.
+    #[test]
+    fn terrain_chunk_hostile_field_mutations_never_panic() {
+        let mut rng = ModelRng::new(0xDEAD_BEEF_0BAD_F00D);
+        let resolutions = [0usize, 1, 2, 3, 9, 1000, usize::MAX];
+        let cell_sizes = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -5.0,
+            -0.0,
+            0.0,
+            1.0e-30,
+            7.5,
+            1.0e30,
+        ];
+        let origins = [
+            Vec3::ZERO,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, f32::NEG_INFINITY, 1.0e38),
+            Vec3::new(-1.0e38, f32::NAN, 3.0),
+        ];
+
+        for _ in 0..300 {
+            let resolution = resolutions[rng.below(resolutions.len())];
+            let cell_size = cell_sizes[rng.below(cell_sizes.len())];
+            let origin = origins[rng.below(origins.len())];
+            let height_count = rng.below(20);
+            let heights: Vec<f32> = (0..height_count).map(|_| hostile_value(&mut rng)).collect();
+            let chunk = TerrainChunk {
+                id: SectorId::new(rng.next_u32() as i32, rng.next_u32() as i32),
+                origin,
+                resolution,
+                cell_size,
+                heights,
+            };
+            let pos = Vec3::new(
+                if rng.chance(15) {
+                    f32::NAN
+                } else {
+                    rng.range(-1.0e30, 1.0e30)
+                },
+                if rng.chance(15) {
+                    f32::INFINITY
+                } else {
+                    rng.range(-1.0e30, 1.0e30)
+                },
+                if rng.chance(15) {
+                    f32::NEG_INFINITY
+                } else {
+                    rng.range(-1.0e30, 1.0e30)
+                },
+            );
+
+            let _ = chunk.extent();
+            for lod in [
+                ChunkLod::High,
+                ChunkLod::Medium,
+                ChunkLod::Low,
+                ChunkLod::Impostor,
+            ] {
+                assert!(chunk.lod_stride(lod) >= 1);
+                if let Some(height) = chunk.height_at_lod(pos, lod) {
+                    assert!(height.is_finite(), "LOD height leaked {height}");
+                }
+            }
+            let _ = chunk.sample(usize::MAX, usize::MAX);
+            let _ = chunk.height_at_local(1.0e30, -1.0e30);
+            if let Some(height) = chunk.height_at(pos) {
+                assert!(height.is_finite(), "height_at leaked {height}");
+            }
+            if let Some(normal) = chunk.normal_at(pos) {
+                assert!(
+                    normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite(),
+                    "normal leaked {normal:?}"
+                );
+            }
+            let bounds = chunk.bounds();
+            for value in [
+                bounds.min.x,
+                bounds.min.y,
+                bounds.min.z,
+                bounds.max.x,
+                bounds.max.y,
+                bounds.max.z,
+            ] {
+                assert!(
+                    value.is_finite(),
+                    "bounds leaked a non-finite component: {bounds:?}"
+                );
+            }
+        }
+    }
 }
