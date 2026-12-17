@@ -1,20 +1,40 @@
-//! Actors: the player, companions, hostages and police.
+//! Actors: the player, companions, hostages, civilians, police and gangs.
 //!
 //! Each actor owns a capsule, a pose (for procedural limb animation when no
 //! skinned model is available) and a small behaviour state machine.
+//!
+//! # Navigation, response and factions
+//!
+//! [`Cop`] can steer along a [`Navigator`] path ([`Cop::navigate_to`],
+//! [`Cop::update_with_nav`]) instead of walking a straight line into a wall,
+//! and the foot-cop answer to a wanted level is spawned from [`Wanted`]
+//! ([`spawn_response`]). Civilians react through a [`ow_gameplay::behavior`]
+//! tree ([`Civilian`]) and report what they witness to the wanted system, and
+//! [`Gangster`] is the second hostile faction, fighting the police.
+//!
+//! # Hostile input policy
+//!
+//! The actor entry points are total: a non-finite destination, threat, goal or
+//! pose is never stored or repaired into a zero, `dt` is sanitised by
+//! [`sanitize_dt`], an unreachable navigation goal stops the agent instead of
+//! falling back to a blind straight line, and a stale path is dropped before it
+//! can steer. Each entry point documents its own policy and pins it in a test.
 
 use std::cell::RefCell;
 
+use ow_gameplay::behavior::{Action, Behavior, Blackboard, Condition, Selector, Sequence, Status};
 use ow_math::{Quat, Vec3, Vec4};
 
 use crate::assets::AssetLibrary;
 use crate::collision::{self, Capsule};
 use crate::geom::MeshBuf;
-use crate::render::TexturedBatch;
 use crate::level::{BoxCollider, ColliderTag, Level, MarkerKind};
+use crate::navigator::{FollowStatus, NavAgent, Navigator, Path, PathCursor};
+use crate::render::TexturedBatch;
 use crate::skinned::{
     clip_for_actor, ped_parameters, pose_as_clip, AnimState, LayeredPose, PedAnimator,
 };
+use crate::wanted::{Crime, UnitKind, Wanted};
 use crate::weapons::{has_los, Rng};
 
 /// Clip name used to hand the layered machine's composite pose to the
@@ -42,6 +62,10 @@ pub enum Faction {
     Companion,
     Hostage,
     Police,
+    /// A pedestrian with no stake in the fight.
+    Civilian,
+    /// Rival gang: hostile to the police and the player alike.
+    Gang,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +296,14 @@ impl Actor {
             self.vel = Vec3::ZERO;
         }
         let delta = Vec3::new(self.vel.x * dt, self.vel.y * dt, self.vel.z * dt);
+        // A finite velocity can still overflow the position sum. The sweep now
+        // refuses such a move and keeps the last good pose, so the overflow is
+        // detected here and the velocity dropped exactly like the old
+        // post-check did.
+        if !vec3_finite(self.feet + delta) {
+            self.vel = Vec3::ZERO;
+            return;
+        }
         let mut cap = self.capsule();
         let res = collision::move_capsule(level, &mut cap, delta);
         // A huge finite velocity can overflow the position sum inside the
@@ -673,6 +705,15 @@ pub enum CopState {
     Dead,
 }
 
+/// How a cop approaches its cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApproachMode {
+    /// Straight line to the cover spot.
+    Direct,
+    /// Swing wide to the flank before closing in.
+    Flank,
+}
+
 // -- Combat AI tuning -------------------------------------------------------
 
 /// Range at which a cop notices the player.
@@ -708,6 +749,13 @@ const COVER_SEARCH_RADIUS: f32 = 16.0;
 const FLANK_OFFSET: f32 = 3.5;
 /// Minimum collider height above the feet to count as cover.
 const COVER_MIN_HEIGHT: f32 = 0.6;
+/// How often a followed navigation path is replanned while still current.
+const REPATH_INTERVAL: f32 = 0.75;
+/// How long a cop chases an unseen player along the navigation path before
+/// falling back to cover.
+const CHASE_TIME: f32 = 5.0;
+/// Candidate cover spots probed with a path per refresh.
+const COVER_PATH_TRIES: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct Cop {
@@ -734,6 +782,20 @@ pub struct Cop {
     /// Last line-of-sight answer, reused while the endpoints and the level
     /// collider set are unchanged.
     los_cache: Option<LosCache>,
+    /// Navigator-followed steering plan (see [`Self::navigate_to`]).
+    nav: Option<NavPlan>,
+    /// Seconds spent chasing an unseen player along the navigation path.
+    chase_timer: f32,
+}
+
+/// A Navigator path the cop is following, with the goal it was planned for.
+#[derive(Clone, Debug)]
+struct NavPlan {
+    path: Path,
+    cursor: PathCursor,
+    goal: Vec3,
+    /// Seconds until the path is replanned even while it stays current.
+    repath: f32,
 }
 
 /// Memoised line-of-sight result for one cop.
@@ -768,6 +830,8 @@ impl Cop {
             retreat_cooldown: 0.0,
             cover_refresh: 0.0,
             los_cache: None,
+            nav: None,
+            chase_timer: 0.0,
         }
     }
 
@@ -919,6 +983,203 @@ impl Cop {
         }
     }
 
+    /// Re-picks cover among the candidates a [`Navigator`] can actually reach.
+    ///
+    /// Candidates are ranked exactly like [`Self::best_cover`] (score, then
+    /// collider order); up to [`COVER_PATH_TRIES`] of them are probed with a
+    /// path and the first reachable one wins. When none is reachable the old
+    /// cover is kept, so a cop never abandons a working spot for a sealed one.
+    fn refresh_cover_with_nav(
+        &mut self,
+        level: &Level,
+        nav: &mut Navigator,
+        threat_eye: Vec3,
+    ) {
+        nav.sync(level);
+        let mut ranked: Vec<(Vec3, f32, usize)> = level
+            .colliders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, collider)| {
+                self.cover_candidate(level, collider, threat_eye)
+                    .map(|(spot, score)| (spot, score, i))
+            })
+            .collect();
+        // Highest score first; equal scores keep collider order.
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.cmp(&b.2)));
+        for (spot, score, _) in ranked.into_iter().take(COVER_PATH_TRIES) {
+            if nav.find_path(self.actor.feet, spot).is_some() {
+                self.cover = spot;
+                self.cover_score = score;
+                return;
+            }
+        }
+    }
+
+    /// Chooses the approach to cover with a small behavior tree: a pinned
+    /// (suppressed) cop flanks, a distant one flanks, otherwise it walks the
+    /// straight line. This is the old
+    /// `pressure > SUPPRESSED_LEVEL || dist > FLANK_RANGE` rule as nodes, so
+    /// cover, flank and suppression stay composable.
+    fn approach_mode(&self, pressure: f32, dist: f32) -> ApproachMode {
+        const PRESSURE: &str = "pressure";
+        const DISTANCE: &str = "distance";
+        const APPROACH: &str = "approach";
+        let mut board = Blackboard::new();
+        board.set_flag(PRESSURE, pressure);
+        board.set_flag(DISTANCE, dist);
+        let mut decide = Selector::new(vec![
+            Box::new(Sequence::new(vec![
+                Box::new(Condition(Box::new(|bb: &Blackboard| {
+                    bb.get_flag_or(PRESSURE, 0.0) > SUPPRESSED_LEVEL
+                }))),
+                Box::new(Action(Box::new(|bb: &mut Blackboard| {
+                    bb.set_flag(APPROACH, 1.0);
+                    Status::Success
+                }))),
+            ])),
+            Box::new(Sequence::new(vec![
+                Box::new(Condition(Box::new(|bb: &Blackboard| {
+                    bb.get_flag_or(DISTANCE, 0.0) > FLANK_RANGE
+                }))),
+                Box::new(Action(Box::new(|bb: &mut Blackboard| {
+                    bb.set_flag(APPROACH, 1.0);
+                    Status::Success
+                }))),
+            ])),
+            Box::new(Action(Box::new(|bb: &mut Blackboard| {
+                bb.set_flag(APPROACH, 0.0);
+                Status::Success
+            }))),
+        ]);
+        let _ = decide.tick(&mut board);
+        if board.get_flag_or(APPROACH, 0.0) > 0.5 {
+            ApproachMode::Flank
+        } else {
+            ApproachMode::Direct
+        }
+    }
+
+    /// Whether the cop is currently following a Navigator path.
+    pub fn nav_path(&self) -> Option<&Path> {
+        self.nav.as_ref().map(|plan| &plan.path)
+    }
+
+    /// Stops the cop without touching its pose.
+    fn halt(&mut self) {
+        self.actor.vel = Vec3::ZERO;
+        self.actor.state = ActorState::Idle;
+    }
+
+    /// Plans (when needed) and follows a Navigator path to `goal`, moving the
+    /// cop through collision.
+    ///
+    /// A walkable straight line ([`nav_line_of_sight`]) is steered directly
+    /// and needs no plan; otherwise the cop follows a smoothed path around the
+    /// obstacle, replanned every [`REPATH_INTERVAL`] seconds or as soon as the
+    /// goal changes.
+    ///
+    /// # Hostile input policy
+    ///
+    /// One policy for every bad input, pinned by the tests:
+    /// * A non-finite goal or pose drops the plan and moves nothing.
+    /// * An unreachable goal (no path) drops the plan and stops the cop: it
+    ///   never falls back to walking straight into the obstacle.
+    /// * A stale path (the level changed since its bake) is dropped before it
+    ///   can steer; the next plan is made on the new bake.
+    /// * A non-finite or negative `dt` is sanitised to zero and a non-finite
+    ///   `speed` becomes zero, like every other actor update.
+    pub fn navigate_to(
+        &mut self,
+        nav: &mut Navigator,
+        level: &Level,
+        goal: Vec3,
+        speed: f32,
+        dt: f32,
+    ) -> FollowStatus {
+        let dt = sanitize_dt(dt);
+        let speed = if speed.is_finite() { speed.max(0.0) } else { 0.0 };
+        if !vec3_finite(goal) || !vec3_finite(self.actor.feet) {
+            self.nav = None;
+            self.halt();
+            return FollowStatus::Idle;
+        }
+        // Keep the bake in step with the level: any collider, terrain or door
+        // change bumps the generation, which retires the old path below.
+        nav.sync(level);
+        if self
+            .nav
+            .as_ref()
+            .is_some_and(|plan| !nav.path_is_current(&plan.path))
+        {
+            self.nav = None;
+        }
+        if nav_line_of_sight(nav, self.actor.feet, goal) {
+            // A walkable straight line needs no path.
+            self.nav = None;
+            return if self.actor.steer_to(level, goal, speed, dt) {
+                FollowStatus::Arrived
+            } else {
+                FollowStatus::Moving
+            };
+        }
+        let replan = match &mut self.nav {
+            Some(plan) => {
+                plan.repath -= dt;
+                plan.goal != goal || plan.repath <= 0.0
+            }
+            None => true,
+        };
+        if replan {
+            self.nav = nav.find_path(self.actor.feet, goal).map(|path| NavPlan {
+                path,
+                cursor: PathCursor::new(),
+                goal,
+                repath: REPATH_INTERVAL,
+            });
+        }
+        let Some(plan) = self.nav.as_mut() else {
+            self.halt();
+            return FollowStatus::Idle;
+        };
+        let mut agent = NavAgent::cop(self.actor.feet, self.actor.yaw);
+        agent.max_speed = speed;
+        let before = self.actor.feet;
+        let status = nav.follow(&plan.path, &mut plan.cursor, &mut agent, dt);
+        match status {
+            FollowStatus::Moving => {
+                self.actor.yaw = agent.yaw;
+                self.actor.state = if speed > 4.5 {
+                    ActorState::Run
+                } else {
+                    ActorState::Walk
+                };
+                if dt > 0.0 {
+                    let step = Vec3::new(
+                        agent.position.x - before.x,
+                        0.0,
+                        agent.position.z - before.z,
+                    );
+                    self.actor.vel = step / dt;
+                    self.actor.integrate(level, dt);
+                    // Collision swallowed the step: replan instead of grinding.
+                    if collision::dist_xz(before, self.actor.feet) < step.length() * 0.5 {
+                        plan.repath = 0.0;
+                    }
+                }
+            }
+            FollowStatus::Arrived => self.halt(),
+            FollowStatus::Stale => {
+                // The bake changed between sync and follow (never expected,
+                // but the contract is explicit): drop the path.
+                self.nav = None;
+                self.halt();
+            }
+            FollowStatus::Idle => self.halt(),
+        }
+        status
+    }
+
     /// Returns `Some((origin, dir, damage))` when the cop fires this frame.
     pub fn update(
         &mut self,
@@ -926,6 +1187,35 @@ impl Cop {
         level: &Level,
         player_feet: Vec3,
         rng: &mut Rng,
+    ) -> Option<(Vec3, Vec3, f32)> {
+        self.update_inner(dt, level, player_feet, rng, None)
+    }
+
+    /// [`Self::update`] with a [`Navigator`]: an unseen player is chased around
+    /// walls along a baked path, cover is chosen among reachable spots and
+    /// repositioning follows paths instead of straight lines.
+    ///
+    /// The caller owns the navigator (one bake is shared by every agent), so
+    /// the app must supply it; without one the cop behaves exactly like
+    /// [`Self::update`].
+    pub fn update_with_nav(
+        &mut self,
+        dt: f32,
+        level: &Level,
+        player_feet: Vec3,
+        rng: &mut Rng,
+        nav: &mut Navigator,
+    ) -> Option<(Vec3, Vec3, f32)> {
+        self.update_inner(dt, level, player_feet, rng, Some(nav))
+    }
+
+    fn update_inner(
+        &mut self,
+        dt: f32,
+        level: &Level,
+        player_feet: Vec3,
+        rng: &mut Rng,
+        mut nav: Option<&mut Navigator>,
     ) -> Option<(Vec3, Vec3, f32)> {
         let dt = sanitize_dt(dt);
         self.actor.tick(dt);
@@ -955,6 +1245,7 @@ impl Cop {
             && self.actor.health <= self.actor.max_health * RETREAT_HEALTH
         {
             self.state = CopState::Retreat;
+            self.chase_timer = 0.0;
             self.retreat_timer = rng.range(1.2, 2.2);
             self.aim_timer = 0.0;
             self.burst_left = 0;
@@ -975,6 +1266,7 @@ impl Cop {
                 self.actor.state = ActorState::Aim;
                 if self.reaction <= 0.0 {
                     self.state = CopState::Engage;
+                    self.chase_timer = 0.0;
                     self.aim_timer = 0.0;
                 }
             }
@@ -1021,6 +1313,27 @@ impl Cop {
                     return Some((origin, aim, COP_SHOT_DAMAGE));
                 }
 
+                // Unseen player: with a Navigator, route around the wall to
+                // the last known position before breaking for cover. The
+                // chase is bounded so a hidden player still gets a search.
+                if !los {
+                    if let Some(navigator) = nav.as_deref_mut() {
+                        self.chase_timer += dt;
+                        let status = self.navigate_to(navigator, level, player_feet, 4.2, dt);
+                        if status == FollowStatus::Arrived || self.chase_timer >= CHASE_TIME {
+                            self.state = CopState::Reposition;
+                            self.chase_timer = 0.0;
+                            self.aim_timer = 0.0;
+                            self.burst_left = 0;
+                            self.fire_timer = 0.0;
+                            self.cover_refresh = 0.0;
+                        }
+                        return None;
+                    }
+                } else {
+                    self.chase_timer = 0.0;
+                }
+
                 // A pinned cop breaks for cover; otherwise the old
                 // restlessness applies. Never abandon a burst half-fired.
                 let pinned = pressure > SUPPRESSED_LEVEL && self.aim_timer > 0.8;
@@ -1030,6 +1343,7 @@ impl Cop {
                         && ((pinned && rng.chance(dt * 0.9)) || rng.chance(dt * 0.18)))
                 {
                     self.state = CopState::Reposition;
+                    self.chase_timer = 0.0;
                     self.aim_timer = 0.0;
                     self.burst_left = 0;
                     self.fire_timer = 0.0;
@@ -1042,17 +1356,24 @@ impl Cop {
                 self.cover_refresh -= dt;
                 if self.cover_refresh <= 0.0 {
                     self.cover_refresh = 0.5;
-                    self.refresh_cover(level, chest);
+                    if let Some(navigator) = nav.as_deref_mut() {
+                        self.refresh_cover_with_nav(level, navigator, chest);
+                    } else {
+                        self.refresh_cover(level, chest);
+                    }
                 }
                 // Suppressed or far cops swing wide instead of walking the
-                // straight line to cover.
-                let flanking = pressure > SUPPRESSED_LEVEL || dist > FLANK_RANGE;
-                let target = if flanking {
-                    self.flank_target(chest, self.cover)
-                } else {
-                    self.cover
+                // straight line to cover; the behavior tree keeps that rule
+                // composable.
+                let target = match self.approach_mode(pressure, dist) {
+                    ApproachMode::Flank => self.flank_target(chest, self.cover),
+                    ApproachMode::Direct => self.cover,
                 };
-                let arrived = self.actor.steer_to(level, target, 3.6, dt);
+                let arrived = if let Some(navigator) = nav.as_deref_mut() {
+                    self.navigate_to(navigator, level, target, 3.6, dt) == FollowStatus::Arrived
+                } else {
+                    self.actor.steer_to(level, target, 3.6, dt)
+                };
                 if arrived || self.aim_timer > 2.6 {
                     self.state = CopState::Engage;
                     self.aim_timer = 0.0;
@@ -1067,9 +1388,17 @@ impl Cop {
                 self.cover_refresh -= dt;
                 if self.cover_refresh <= 0.0 {
                     self.cover_refresh = 0.6;
-                    self.refresh_cover(level, chest);
+                    if let Some(navigator) = nav.as_deref_mut() {
+                        self.refresh_cover_with_nav(level, navigator, chest);
+                    } else {
+                        self.refresh_cover(level, chest);
+                    }
                 }
-                let arrived = self.actor.steer_to(level, self.cover, 4.2, dt);
+                let arrived = if let Some(navigator) = nav {
+                    self.navigate_to(navigator, level, self.cover, 4.2, dt) == FollowStatus::Arrived
+                } else {
+                    self.actor.steer_to(level, self.cover, 4.2, dt)
+                };
                 if arrived {
                     // Hold cover until the hold timer runs out.
                     self.actor.state = ActorState::Crouch;
@@ -1080,6 +1409,7 @@ impl Cop {
                 }
                 if self.retreat_timer <= 0.0 {
                     self.state = CopState::Engage;
+                    self.chase_timer = 0.0;
                     self.retreat_cooldown = 8.0;
                     self.aim_timer = 0.0;
                     self.fire_timer = 0.0;
@@ -1261,6 +1591,327 @@ impl Hostage {
 }
 
 // ---------------------------------------------------------------------------
+// Civilians
+// ---------------------------------------------------------------------------
+
+/// What a civilian is doing in reaction to danger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CivilianState {
+    /// Nothing to react to.
+    Idle,
+    /// Running away from the threat.
+    Flee,
+    /// Too close to run: crouched and frozen.
+    Cower,
+    /// Calling the police about what they saw.
+    CallPolice,
+}
+
+/// How close a threat must be for a civilian to cower instead of flee.
+const COWER_RANGE: f32 = 5.0;
+/// Threat level at which a civilian flees.
+const CIVILIAN_FLEE_LEVEL: f32 = 0.5;
+/// Threat level at which a civilian notices and calls the police.
+const CIVILIAN_ALERT_LEVEL: f32 = 0.2;
+/// Seconds between police calls from one civilian.
+const CALL_COOLDOWN: f32 = 2.0;
+/// How far a civilian runs from the threat.
+const FLEE_DISTANCE: f32 = 10.0;
+
+/// A pedestrian reacting to danger: flees, cowers or calls the police.
+///
+/// The reaction is chosen by a small [`ow_gameplay::behavior`] tree over a
+/// [`Blackboard`] (`threat_distance`, `threat_level`), so the states are
+/// composable nodes rather than a hand-rolled if-chain.
+pub struct Civilian {
+    pub actor: Actor,
+    state: CivilianState,
+    board: Blackboard,
+    behavior: Selector,
+    /// Where the civilian runs from the current threat.
+    flee_target: Vec3,
+    /// Seconds until this civilian may call the police again.
+    call_cooldown: f32,
+}
+
+impl Civilian {
+    pub fn new(pos: Vec3, yaw: f32) -> Self {
+        let mut actor = Actor::new("CIVILIAN", Faction::Civilian, pos, yaw, "civilian");
+        actor.tint = Vec4::new(0.55, 0.52, 0.47, 1.0);
+        actor.health = 40.0;
+        actor.max_health = 40.0;
+        Self {
+            actor,
+            state: CivilianState::Idle,
+            board: Blackboard::new(),
+            behavior: build_civilian_behavior(),
+            flee_target: pos,
+            call_cooldown: 0.0,
+        }
+    }
+
+    /// Current reaction.
+    pub fn state(&self) -> CivilianState {
+        self.state
+    }
+
+    /// Reacts to a threat for one frame.
+    ///
+    /// `threat` is the danger's position and `threat_level` its perceived
+    /// severity 0..1 (a close gunshot is high). The behavior tree picks the
+    /// state; fleeing steers away through collision, and calling the police
+    /// reports a gunfire crime to `wanted` at most once per [`CALL_COOLDOWN`].
+    ///
+    /// # Hostile input policy
+    ///
+    /// A non-finite threat position is ignored (as if there were none), a
+    /// non-finite threat level counts as zero, and `dt` is sanitised like
+    /// every actor update. The civilian never stores a non-finite target.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        level: &Level,
+        threat: Option<Vec3>,
+        threat_level: f32,
+        wanted: &mut Wanted,
+    ) -> CivilianState {
+        let dt = sanitize_dt(dt);
+        self.actor.tick(dt);
+        if !self.actor.is_alive() {
+            self.actor.vel = Vec3::ZERO;
+            return self.state;
+        }
+        self.call_cooldown = (self.call_cooldown - dt).max(0.0);
+        let threat = threat.filter(|t| vec3_finite(*t));
+        let threat_level = if threat_level.is_finite() {
+            threat_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let distance = threat.map_or(f32::MAX, |t| collision::dist_xz(self.actor.feet, t));
+        self.board.delta_time = dt;
+        self.board.set_flag("threat_distance", distance);
+        self.board.set_flag("threat_level", threat_level);
+        let _ = self.behavior.tick(&mut self.board);
+        self.state = match self.board.get_flag_or("reaction", 0.0) as i32 {
+            3 => CivilianState::Cower,
+            2 => CivilianState::Flee,
+            1 => CivilianState::CallPolice,
+            _ => CivilianState::Idle,
+        };
+
+        match self.state {
+            CivilianState::Flee => {
+                if let Some(t) = threat {
+                    let away = Vec3::new(self.actor.feet.x - t.x, 0.0, self.actor.feet.z - t.z);
+                    let dir = if away.length() > 1e-3 {
+                        away.normalize()
+                    } else {
+                        Vec3::FORWARD
+                    };
+                    self.flee_target = self.actor.feet + dir * FLEE_DISTANCE;
+                }
+                self.actor.steer_to(level, self.flee_target, 3.4, dt);
+            }
+            CivilianState::Cower => {
+                self.actor.vel = Vec3::ZERO;
+                self.actor.state = ActorState::Crouch;
+                if let Some(t) = threat {
+                    self.actor.yaw =
+                        approach_angle(self.actor.yaw, angle_to(self.actor.feet, t), 6.0 * dt);
+                }
+            }
+            CivilianState::CallPolice => {
+                self.actor.vel = Vec3::ZERO;
+                self.actor.state = ActorState::Idle;
+                if let Some(t) = threat {
+                    self.actor.yaw =
+                        approach_angle(self.actor.yaw, angle_to(self.actor.feet, t), 5.0 * dt);
+                }
+                if self.call_cooldown <= 0.0 {
+                    self.call_cooldown = CALL_COOLDOWN;
+                    wanted.report_crime(Crime::Gunfire);
+                }
+            }
+            CivilianState::Idle => {
+                self.actor.vel = Vec3::ZERO;
+                self.actor.state = ActorState::Idle;
+            }
+        }
+        self.state
+    }
+}
+
+/// The civilian reaction tree: cower when the danger is on top of you, flee
+/// when it is near, call the police when it is only noticed, otherwise idle.
+fn build_civilian_behavior() -> Selector {
+    const DISTANCE: &str = "threat_distance";
+    const LEVEL: &str = "threat_level";
+    const REACTION: &str = "reaction";
+    Selector::new(vec![
+        Box::new(Sequence::new(vec![
+            Box::new(Condition(Box::new(|bb: &Blackboard| {
+                bb.get_flag_or(DISTANCE, f32::MAX) < COWER_RANGE
+                    && bb.get_flag_or(LEVEL, 0.0) >= CIVILIAN_FLEE_LEVEL
+            }))),
+            Box::new(Action(Box::new(|bb: &mut Blackboard| {
+                bb.set_flag(REACTION, 3.0);
+                Status::Success
+            }))),
+        ])),
+        Box::new(Sequence::new(vec![
+            Box::new(Condition(Box::new(|bb: &Blackboard| {
+                bb.get_flag_or(LEVEL, 0.0) >= CIVILIAN_FLEE_LEVEL
+            }))),
+            Box::new(Action(Box::new(|bb: &mut Blackboard| {
+                bb.set_flag(REACTION, 2.0);
+                Status::Success
+            }))),
+        ])),
+        Box::new(Sequence::new(vec![
+            Box::new(Condition(Box::new(|bb: &Blackboard| {
+                bb.get_flag_or(LEVEL, 0.0) >= CIVILIAN_ALERT_LEVEL
+            }))),
+            Box::new(Action(Box::new(|bb: &mut Blackboard| {
+                bb.set_flag(REACTION, 1.0);
+                Status::Success
+            }))),
+        ])),
+        Box::new(Action(Box::new(|bb: &mut Blackboard| {
+            bb.set_flag(REACTION, 0.0);
+            Status::Success
+        }))),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Gangsters
+// ---------------------------------------------------------------------------
+
+/// What a gang member is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GangState {
+    /// No police in sight.
+    Idle,
+    /// Advancing on or shooting at the police.
+    Engage,
+    Dead,
+}
+
+/// Range at which a gangster engages a cop.
+const GANG_FIRE_RANGE: f32 = 24.0;
+/// Range within which a gangster holds position to shoot.
+const GANG_HOLD_RANGE: f32 = 10.0;
+/// Damage of one gang round.
+const GANG_SHOT_DAMAGE: f32 = 9.0;
+
+/// A rival gang member: the second hostile faction, fighting the police.
+#[derive(Clone, Debug)]
+pub struct Gangster {
+    pub actor: Actor,
+    pub state: GangState,
+    pub fire_timer: f32,
+    /// Cop position engaged this frame.
+    pub target: Option<Vec3>,
+}
+
+impl Gangster {
+    pub fn new(pos: Vec3, yaw: f32) -> Self {
+        let mut a = Actor::new("GANGSTER", Faction::Gang, pos, yaw, "gangster");
+        a.tint = Vec4::new(0.35, 0.30, 0.18, 1.0);
+        a.health = 70.0;
+        a.max_health = 70.0;
+        Self {
+            actor: a,
+            state: GangState::Idle,
+            fire_timer: 0.0,
+            target: None,
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.actor.is_alive()
+    }
+
+    /// Picks the nearest visible living cop and fights it.
+    ///
+    /// Returns the shot `(origin, direction, damage)` when it fires this
+    /// frame. Hostile inputs (non-finite position, timestep) move nothing and
+    /// fire nothing; the cadence comes from the seeded RNG like the cop burst.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        level: &Level,
+        cops: &[(Vec3, bool)],
+        rng: &mut Rng,
+    ) -> Option<(Vec3, Vec3, f32)> {
+        let dt = sanitize_dt(dt);
+        self.actor.tick(dt);
+        if !self.actor.is_alive() {
+            self.state = GangState::Dead;
+            return None;
+        }
+        let eye = self.actor.eye();
+        if !vec3_finite(eye) {
+            return None;
+        }
+        let mut best: Option<(Vec3, f32)> = None;
+        for (feet, alive) in cops {
+            if !alive || !vec3_finite(*feet) {
+                continue;
+            }
+            let d = collision::dist_xz(eye, *feet);
+            if d < GANG_FIRE_RANGE
+                && has_los(level, eye, *feet + Vec3::new(0.0, 1.1, 0.0))
+                && best.is_none_or(|b| d < b.1)
+            {
+                best = Some((*feet, d));
+            }
+        }
+        let Some((target, dist)) = best else {
+            self.state = GangState::Idle;
+            self.target = None;
+            self.actor.vel = Vec3::ZERO;
+            self.actor.state = ActorState::Idle;
+            return None;
+        };
+        self.state = GangState::Engage;
+        self.target = Some(target);
+        let chest = target + Vec3::new(0.0, 1.1, 0.0);
+        self.actor.yaw = approach_angle(self.actor.yaw, angle_to(eye, chest), 8.0 * dt);
+        if dist > GANG_HOLD_RANGE {
+            self.actor.steer_to(level, target, 2.4, dt);
+        } else {
+            self.actor.vel = Vec3::ZERO;
+            self.actor.state = ActorState::Aim;
+        }
+        self.fire_timer -= dt;
+        if self.fire_timer > 0.0 {
+            return None;
+        }
+        self.fire_timer = rng.range(0.5, 1.1);
+        self.actor.state = ActorState::Shoot;
+        self.actor.flash = 0.08;
+        let origin = eye + forward(self.actor.yaw) * 0.55;
+        let dir = if rng.chance(0.5) {
+            (chest - origin).normalize()
+        } else {
+            let miss = Vec3::new(
+                rng.range(-1.0, 1.0),
+                rng.range(-0.4, 0.6),
+                rng.range(-1.0, 1.0),
+            );
+            (chest + miss - origin).normalize()
+        };
+        Some((origin, dir, GANG_SHOT_DAMAGE))
+    }
+
+    pub fn damage(&mut self, amount: f32) -> bool {
+        self.actor.damage(amount)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -1278,6 +1929,23 @@ fn sanitize_dt(dt: f32) -> f32 {
 
 fn vec3_finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Whether `to` is on a walkable straight line from `from` on `nav`'s grid.
+///
+/// This is the navigation view of line of sight: the grid's supercover walk
+/// between the two cells never enters a blocked cell and never cuts a diagonal
+/// corner. A non-finite position, or an endpoint outside the grid, is not
+/// visible.
+pub fn nav_line_of_sight(nav: &Navigator, from: Vec3, to: Vec3) -> bool {
+    if !vec3_finite(from) || !vec3_finite(to) {
+        return false;
+    }
+    let grid = nav.grid();
+    match (grid.cell_at(from), grid.cell_at(to)) {
+        (Some(a), Some(b)) => grid.line_walkable(a, b),
+        _ => false,
+    }
 }
 
 pub fn forward(yaw: f32) -> Vec3 {
@@ -1333,6 +2001,72 @@ pub fn spawn_cops(level: &Level) -> Vec<Cop> {
             // a cop would be permanently inert, so skip it like a hostile
             // marker instead of spawning it.
             vec3_finite(c.actor.feet).then_some(c)
+        })
+        .collect()
+}
+
+/// Golden angle between response spawns so waves do not stack on one spot.
+const RESPONSE_ANGLE: f32 = 2.399_963_1;
+
+/// Spawns the foot-cop part of `wanted`'s police response around `center`.
+///
+/// One cop per pending [`UnitKind::FootCop`] slot, placed on a deterministic
+/// ring and resolved onto the ground exactly like [`spawn_cops`]. Cruisers and
+/// their crews are vehicles, so the app spawns those from the same
+/// [`Wanted::pending_spawns`] roster instead.
+///
+/// A non-finite `center` spawns nothing, and a slot whose placement resolves
+/// non-finite is skipped, never spawned inert.
+pub fn spawn_response(level: &Level, wanted: &Wanted, center: Vec3) -> Vec<Cop> {
+    if !vec3_finite(center) {
+        return Vec::new();
+    }
+    wanted
+        .pending_spawns()
+        .filter(|slot| slot.kind == UnitKind::FootCop)
+        .filter_map(|slot| {
+            let angle = (slot.wave as f32 * 3.0 + slot.slot as f32) * RESPONSE_ANGLE;
+            let radius = 9.0 + slot.slot as f32 * 2.5;
+            let pos = center + Vec3::new(angle.cos() * radius, 0.0, angle.sin() * radius);
+            let mut cop = Cop::new(pos, angle, pos);
+            cop.actor.feet = collision::resolve_spawn(level, cop.actor.feet);
+            if let Some(ground) = level
+                .terrain_height(cop.actor.feet.x, cop.actor.feet.z)
+                .filter(|h| h.is_finite())
+            {
+                cop.actor.feet.y = ground;
+                cop.actor.feet = collision::resolve_spawn(level, cop.actor.feet);
+            }
+            if !vec3_finite(cop.actor.feet) {
+                return None;
+            }
+            cop.actor.alerted = true;
+            cop.state = CopState::Engage;
+            Some(cop)
+        })
+        .collect()
+}
+
+/// Spawns gang members at the level's enemy path points.
+///
+/// The points are authored ground positions, resolved like cop spawns; a
+/// hostile (non-finite) point or placement is skipped.
+pub fn spawn_gangsters(level: &Level) -> Vec<Gangster> {
+    level
+        .enemy_path
+        .iter()
+        .copied()
+        .filter(|p| vec3_finite(*p))
+        .filter_map(|p| {
+            let mut feet = collision::resolve_spawn(level, p + Vec3::new(0.0, 0.02, 0.0));
+            if let Some(h) = level
+                .terrain_height(feet.x, feet.z)
+                .filter(|h| h.is_finite())
+            {
+                feet.y = h;
+                feet = collision::resolve_spawn(level, feet);
+            }
+            vec3_finite(feet).then(|| Gangster::new(feet, angle_to(feet, Vec3::ZERO)))
         })
         .collect()
 }
@@ -2258,5 +2992,357 @@ mod tests {
                 .contains_key(PED_MACHINE_CLIP),
             "the synthetic machine clip leaked into the bank"
         );
+    }
+
+    // -- Navigation-driven AI ---------------------------------------------
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// `test_level` with a small nav-friendly footprint (40 x 40 grid cells).
+    fn nav_level(colliders: Vec<BoxCollider>) -> Level {
+        let mut level = test_level(colliders);
+        level.bounds_min = Vec3::new(-10.0, -2.0, -10.0);
+        level.bounds_max = Vec3::new(30.0, 6.0, 30.0);
+        level
+    }
+
+    /// A wall on x = 10..11 spanning z = -10..=4: from the west side the only
+    /// route to the east side is around its north end.
+    fn routing_wall() -> BoxCollider {
+        BoxCollider::solid(Vec3::new(10.5, 2.0, -3.0), Vec3::new(0.5, 2.0, 7.0))
+    }
+
+    /// A 6 x 6 m room around (20, 0, 20), sealed by four solid walls.
+    fn sealed_room_level() -> Level {
+        nav_level(vec![
+            BoxCollider::solid(Vec3::new(16.5, 2.0, 20.0), Vec3::new(0.5, 2.0, 4.0)),
+            BoxCollider::solid(Vec3::new(23.5, 2.0, 20.0), Vec3::new(0.5, 2.0, 4.0)),
+            BoxCollider::solid(Vec3::new(20.0, 2.0, 16.5), Vec3::new(4.0, 2.0, 0.5)),
+            BoxCollider::solid(Vec3::new(20.0, 2.0, 23.5), Vec3::new(4.0, 2.0, 0.5)),
+        ])
+    }
+
+    #[test]
+    fn a_cop_routes_around_a_wall_to_the_player() {
+        let level = nav_level(vec![routing_wall()]);
+        let mut nav = Navigator::from_level(&level);
+        let start = Vec3::new(0.0, 0.0, 0.0);
+        let goal = Vec3::new(20.0, 0.0, 0.0);
+        let mut cop = Cop::new(start, 0.0, start);
+
+        let mut max_z = f32::MIN;
+        let mut path_waypoints = 0;
+        for _ in 0..1800 {
+            cop.navigate_to(&mut nav, &level, goal, 4.6, DT);
+            max_z = max_z.max(cop.actor.feet.z);
+            path_waypoints = path_waypoints.max(cop.nav_path().map_or(0, |p| p.points().len()));
+        }
+        assert!(
+            max_z > 4.0,
+            "the cop never went around the wall's north end: max z {max_z}"
+        );
+        assert!(
+            path_waypoints > 2,
+            "the straight line should not have been enough: {path_waypoints} waypoints"
+        );
+        assert!(
+            collision::dist_xz(cop.actor.feet, goal) < 1.5,
+            "the cop did not reach the player: {:?}",
+            cop.actor.feet
+        );
+    }
+
+    #[test]
+    fn a_stale_nav_path_is_dropped_after_a_collider_change() {
+        let mut level = nav_level(vec![routing_wall()]);
+        let mut nav = Navigator::from_level(&level);
+        let start = Vec3::new(0.0, 0.0, 0.0);
+        let goal = Vec3::new(20.0, 0.0, 0.0);
+        let mut cop = Cop::new(start, 0.0, start);
+        assert_eq!(
+            cop.navigate_to(&mut nav, &level, goal, 4.6, DT),
+            FollowStatus::Moving
+        );
+        let old_generation = cop.nav_path().expect("a path around the wall").generation();
+
+        // Extend the wall across the whole level: every route is cut.
+        level.colliders[0].center.z = 10.0;
+        level.colliders[0].half.z = 20.0;
+        let before = cop.actor.feet;
+        assert_eq!(
+            cop.navigate_to(&mut nav, &level, goal, 4.6, DT),
+            FollowStatus::Idle
+        );
+        assert_ne!(nav.generation(), old_generation, "the bake must have changed");
+        assert!(cop.nav_path().is_none(), "the stale path must be dropped");
+        assert_eq!(cop.actor.feet, before, "a stale path must not move the cop");
+    }
+
+    /// One documented policy for every hostile navigation input.
+    #[test]
+    fn cop_navigation_hostile_inputs_follow_one_policy() {
+        let level = nav_level(Vec::new());
+        let mut nav = Navigator::from_level(&level);
+
+        // A non-finite goal plans nothing and moves nothing.
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        assert_eq!(
+            cop.navigate_to(&mut nav, &level, Vec3::new(f32::NAN, 0.0, 0.0), 4.6, DT),
+            FollowStatus::Idle
+        );
+        assert!(cop.nav_path().is_none());
+        assert_eq!(cop.actor.feet, Vec3::ZERO);
+
+        // An unreachable goal stops the cop: no blind straight line into the
+        // wall.
+        let sealed = sealed_room_level();
+        let mut sealed_nav = Navigator::from_level(&sealed);
+        let mut outside = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        assert_eq!(
+            outside.navigate_to(&mut sealed_nav, &sealed, Vec3::new(20.0, 0.0, 20.0), 4.6, DT),
+            FollowStatus::Idle
+        );
+        assert!(outside.nav_path().is_none());
+        assert_eq!(outside.actor.feet, Vec3::ZERO);
+
+        // A non-finite (or negative) timestep integrates nothing.
+        let mut mover = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        mover.navigate_to(&mut nav, &level, Vec3::new(10.0, 0.0, 0.0), 4.6, f32::NAN);
+        assert_eq!(mover.actor.feet, Vec3::ZERO);
+        mover.navigate_to(&mut nav, &level, Vec3::new(10.0, 0.0, 0.0), 4.6, -1.0);
+        assert_eq!(mover.actor.feet, Vec3::ZERO);
+
+        // A poisoned pose is never repaired in place and plans nothing.
+        let mut poisoned = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        poisoned.actor.feet = Vec3::new(f32::NAN, 0.0, 0.0);
+        assert_eq!(
+            poisoned.navigate_to(&mut nav, &level, Vec3::ZERO, 4.6, DT),
+            FollowStatus::Idle
+        );
+        assert!(poisoned.nav_path().is_none());
+        assert!(
+            poisoned.actor.feet.x.is_nan(),
+            "the pose is never repaired in place"
+        );
+    }
+
+    #[test]
+    fn a_cop_chases_an_unseen_player_around_a_wall_with_nav() {
+        // A shorter wall so the detour fits inside the chase window.
+        let level = nav_level(vec![BoxCollider::solid(
+            Vec3::new(10.5, 2.0, 0.0),
+            Vec3::new(0.5, 2.0, 4.0),
+        )]);
+        let mut nav = Navigator::from_level(&level);
+        let player = Vec3::new(16.0, 0.0, 0.0);
+        let chest = player + Vec3::new(0.0, 1.1, 0.0);
+        let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        cop.state = CopState::Engage;
+        cop.aim_timer = 1.0;
+        let mut rng = Rng::new(0x5EED);
+
+        let mut chased = false;
+        for _ in 0..900 {
+            cop.update_with_nav(DT, &level, player, &mut rng, &mut nav);
+            if has_los(&level, cop.actor.eye(), chest) {
+                chased = true;
+                break;
+            }
+        }
+        assert!(
+            chased,
+            "the cop never regained sight of the player: {:?}",
+            cop.actor.feet
+        );
+        assert!(
+            cop.actor.feet.z > 4.0,
+            "the cop did not go around the wall: {:?}",
+            cop.actor.feet
+        );
+    }
+
+    #[test]
+    fn cover_selection_skips_spots_the_navigator_cannot_reach() {
+        // Cop north of the wall, threat south of it: the wall's cover spot
+        // lies just north of the wall, and the cop is far enough away that a
+        // chamber around that spot does not contain it.
+        let threat_eye = Vec3::new(0.0, 1.66, -2.0);
+        let wall = BoxCollider::solid(Vec3::new(0.0, 1.0, 4.0), Vec3::new(3.0, 1.5, 0.5));
+        let mut level = nav_level(vec![wall.clone()]);
+        let cop = Cop::new(Vec3::new(0.0, 0.0, 10.0), 0.0, Vec3::ZERO);
+        let (sealed, sealed_score) = cop
+            .cover_candidate(&level, &wall, threat_eye)
+            .expect("the near wall is cover");
+        let (best, best_score) = cop.best_cover(&level, threat_eye).expect("cover exists");
+        assert_eq!(best, sealed);
+        assert_eq!(best_score, sealed_score);
+
+        // Wall the cover spot into a chamber: it stays the scored favourite
+        // but can no longer be reached.
+        for (offset, half) in [
+            (Vec3::new(0.0, 1.0, 3.0), Vec3::new(2.8, 2.0, 0.3)),
+            (Vec3::new(0.0, 1.0, -3.0), Vec3::new(2.8, 2.0, 0.3)),
+            (Vec3::new(3.0, 1.0, 0.0), Vec3::new(0.3, 2.0, 2.8)),
+            (Vec3::new(-3.0, 1.0, 0.0), Vec3::new(0.3, 2.0, 2.8)),
+        ] {
+            level
+                .colliders
+                .push(BoxCollider::solid(sealed + offset, half));
+        }
+        let mut nav = Navigator::from_level(&level);
+        assert!(
+            nav.find_path(cop.actor.feet, sealed).is_none(),
+            "the chamber must be unreachable from the cop"
+        );
+        let mut cop = Cop::new(Vec3::new(0.0, 0.0, 10.0), 0.0, Vec3::ZERO);
+        cop.refresh_cover_with_nav(&level, &mut nav, threat_eye);
+        assert_ne!(cop.cover, sealed, "an unreachable spot must be rejected");
+    }
+
+    #[test]
+    fn cop_navigation_is_deterministic() {
+        fn run() -> Vec<Vec3> {
+            let level = nav_level(vec![routing_wall()]);
+            let mut nav = Navigator::from_level(&level);
+            let mut cop = Cop::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+            let mut trail = Vec::new();
+            for _ in 0..240 {
+                cop.navigate_to(&mut nav, &level, Vec3::new(20.0, 0.0, 0.0), 4.6, DT);
+                trail.push(cop.actor.feet);
+            }
+            trail
+        }
+        assert_eq!(run(), run());
+    }
+
+    // -- Wanted response ---------------------------------------------------
+
+    #[test]
+    fn wanted_waves_spawn_a_deterministic_cop_response() {
+        let level = nav_level(Vec::new());
+        let center = Vec3::new(10.0, 0.0, 10.0);
+        let mut wanted = Wanted::new();
+        wanted.force_level(3);
+        wanted.tick(DT, center, false);
+
+        let expected = wanted
+            .pending_spawns()
+            .filter(|slot| slot.kind == UnitKind::FootCop)
+            .count();
+        assert_eq!(expected, 4, "level 3 asks for four foot cops");
+
+        let first = spawn_response(&level, &wanted, center);
+        assert_eq!(first.len(), expected);
+        let second = spawn_response(&level, &wanted, center);
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(&second) {
+            assert_eq!(a.actor.feet, b.actor.feet);
+            assert_eq!(a.actor.yaw, b.actor.yaw);
+            let feet = a.actor.feet;
+            assert!(
+                feet.x.is_finite() && feet.y.is_finite() && feet.z.is_finite(),
+                "non-finite response spawn {feet:?}"
+            );
+            assert!(
+                !collision::point_in_solid(&level, feet + Vec3::new(0.0, 0.9, 0.0)),
+                "response cop inside geometry at {feet:?}"
+            );
+            assert!(a.actor.alerted, "a response cop must be alerted");
+            assert_eq!(a.state, CopState::Engage);
+        }
+
+        // A hostile centre spawns nothing; clearing the level withdraws all.
+        assert!(spawn_response(&level, &wanted, Vec3::new(f32::NAN, 0.0, 0.0)).is_empty());
+        wanted.force_level(0);
+        assert!(spawn_response(&level, &wanted, center).is_empty());
+    }
+
+    // -- Civilians and gangs ----------------------------------------------
+
+    #[test]
+    fn civilians_flee_gunfire_and_call_the_police() {
+        let level = nav_level(Vec::new());
+
+        // Gunfire nearby: flee away from the shot.
+        let mut wanted = Wanted::new();
+        let mut fleeing = Civilian::new(Vec3::ZERO, 0.0);
+        let shot = Vec3::new(0.0, 0.0, 8.0);
+        assert_eq!(
+            fleeing.update(DT, &level, Some(shot), 0.9, &mut wanted),
+            CivilianState::Flee
+        );
+        let start = fleeing.actor.feet;
+        for _ in 0..60 {
+            fleeing.update(DT, &level, Some(shot), 0.9, &mut wanted);
+        }
+        assert!(
+            collision::dist_xz(fleeing.actor.feet, shot) > collision::dist_xz(start, shot),
+            "the civilian did not run from the gunfire: {:?}",
+            fleeing.actor.feet
+        );
+
+        // Point-blank danger: cower instead of running.
+        let mut wanted = Wanted::new();
+        let mut close = Civilian::new(Vec3::ZERO, 0.0);
+        assert_eq!(
+            close.update(DT, &level, Some(Vec3::new(0.0, 0.0, 2.0)), 0.9, &mut wanted),
+            CivilianState::Cower
+        );
+
+        // A noticed but distant threat: call the police, which feeds Wanted.
+        let mut wanted = Wanted::new();
+        let mut witness = Civilian::new(Vec3::ZERO, 0.0);
+        assert_eq!(
+            witness.update(DT, &level, Some(Vec3::new(0.0, 0.0, 20.0)), 0.3, &mut wanted),
+            CivilianState::CallPolice
+        );
+        assert_eq!(wanted.level(), 1, "the call reports a gunfire crime");
+
+        // No threat: idle.
+        let mut wanted = Wanted::new();
+        let mut calm = Civilian::new(Vec3::ZERO, 0.0);
+        assert_eq!(
+            calm.update(DT, &level, None, 0.0, &mut wanted),
+            CivilianState::Idle
+        );
+    }
+
+    #[test]
+    fn gangsters_fight_the_cops() {
+        let level = nav_level(Vec::new());
+        let mut rng = Rng::new(7);
+        let mut gang = Gangster::new(Vec3::ZERO, 0.0);
+        gang.fire_timer = 0.0;
+        let cop = (Vec3::new(4.0, 0.0, 0.0), true);
+        let shot = gang
+            .update(DT, &level, &[cop], &mut rng)
+            .expect("a visible cop is a target");
+        assert!((shot.1.length() - 1.0).abs() < 1e-3, "the shot must be a direction");
+        assert_eq!(gang.state, GangState::Engage);
+        assert_eq!(gang.actor.faction, Faction::Gang);
+
+        // No living cop in sight: no target, no shot.
+        let mut alone = Gangster::new(Vec3::ZERO, 0.0);
+        assert!(alone.update(DT, &level, &[], &mut rng).is_none());
+        assert_eq!(alone.state, GangState::Idle);
+        assert!(alone.update(DT, &level, &[(Vec3::new(4.0, 0.0, 0.0), false)], &mut rng).is_none());
+
+        // A wall blocks the only cop.
+        let blocked = nav_level(vec![BoxCollider::solid(
+            Vec3::new(2.0, 1.0, 0.0),
+            Vec3::new(0.5, 2.0, 4.0),
+        )]);
+        let mut blind = Gangster::new(Vec3::ZERO, 0.0);
+        assert!(blind.update(DT, &blocked, &[cop], &mut rng).is_none());
+        assert_eq!(blind.state, GangState::Idle);
+
+        // The procedural level's enemy path spawns a finite gang.
+        let gangsters = spawn_gangsters(&Level::procedural());
+        assert!(!gangsters.is_empty());
+        for gangster in &gangsters {
+            let feet = gangster.actor.feet;
+            assert!(feet.x.is_finite() && feet.y.is_finite() && feet.z.is_finite());
+            assert_eq!(gangster.actor.faction, Faction::Gang);
+        }
     }
 }
