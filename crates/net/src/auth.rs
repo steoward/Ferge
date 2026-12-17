@@ -817,7 +817,10 @@ mod tests {
                     })
                 })
                 .collect();
-            let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect();
 
             let mut winners = 0;
             let mut losers = 0;
@@ -883,8 +886,8 @@ mod tests {
         );
         // Single HELLO/WELCOME round trip: drive the pre-cookie mode (the
         // enforced HELLO cookie challenge has its own tests in `session`).
-        let mut server = SecureSession::server_secure(config, Arc::new(server_identity))
-            .without_hello_cookie();
+        let mut server =
+            SecureSession::server_secure(config, Arc::new(server_identity)).without_hello_cookie();
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = sent(server.receive(&hello, now)).expect("welcome");
@@ -924,11 +927,9 @@ mod tests {
         );
         // Single HELLO/WELCOME round trip: drive the pre-cookie mode (the
         // enforced HELLO cookie challenge has its own tests in `session`).
-        let mut server = SecureSession::server_secure(
-            config,
-            Arc::new(Ed25519Identity::from_seed([0x42; 32])),
-        )
-        .without_hello_cookie();
+        let mut server =
+            SecureSession::server_secure(config, Arc::new(Ed25519Identity::from_seed([0x42; 32])))
+                .without_hello_cookie();
 
         let hello = client.start(now).pop().expect("hello");
         let welcome = sent(server.receive(&hello, now)).expect("welcome");

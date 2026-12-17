@@ -77,8 +77,7 @@ use std::sync::Arc;
 use crate::auth::{
     confirm_body, derive_session_id, session_key_info, transcript_key, transcript_t0,
     transcript_t1, transcript_t2, welcome_signature_message, ConfirmRole, HandshakeError,
-    TrustPolicy, AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305,
-    LEGACY_PROTOCOL_VERSION,
+    TrustPolicy, AUTH_SUITE_ED25519_PINNED, CIPHER_SUITE_CHACHA20POLY1305, LEGACY_PROTOCOL_VERSION,
 };
 use crate::crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 use crate::serialize::{Reader, Writer};
@@ -868,7 +867,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     &peer_key,
                     &self.remote_nonce,
                 );
-                let Some(identity_pk) = self.identity.as_ref().map(|identity| identity.public_key())
+                let Some(identity_pk) =
+                    self.identity.as_ref().map(|identity| identity.public_key())
                 else {
                     self.reset_handshake();
                     return self.fail(HandshakeError::IdentityRequired, false);
@@ -877,12 +877,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     self.reset_handshake();
                     return self.fail(HandshakeError::CryptoFailure, false);
                 };
-                self.transcript = transcript_t2(
-                    &self.t1,
-                    &local_key,
-                    &self.local_nonce,
-                    &identity_pk,
-                );
+                self.transcript =
+                    transcript_t2(&self.t1, &local_key, &self.local_nonce, &identity_pk);
                 self.session_id = derive_session_id(&self.transcript);
                 let installed = self.install_key(&shared);
                 wipe_secret(&mut shared);
@@ -892,7 +888,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 }
                 self.last_received = now;
                 self.last_sent = now;
-                let Some(welcome) = self.build_welcome() else {                    self.reset_handshake();
+                let Some(welcome) = self.build_welcome() else {
+                    self.reset_handshake();
                     return self.fail(HandshakeError::IdentityRequired, false);
                 };
                 self.state = State::WelcomeSent;
@@ -932,7 +929,8 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                 if version != self.version {
                     return self.fail(HandshakeError::UnsupportedVersion, true);
                 }
-                let (Ok(auth_suite), Ok(cipher_suite)) = (reader.read_u8(), reader.read_u8()) else {
+                let (Ok(auth_suite), Ok(cipher_suite)) = (reader.read_u8(), reader.read_u8())
+                else {
                     return out;
                 };
                 if auth_suite != AUTH_SUITE_ED25519_PINNED
@@ -1083,9 +1081,7 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
                     TAG_CONFIRM_ACK => {
                         self.role == SessionRole::Client && self.state == State::Handshaking
                     }
-                    TAG_DATA | TAG_PING | TAG_PONG | TAG_CLOSE => {
-                        self.state == State::Established
-                    }
+                    TAG_DATA | TAG_PING | TAG_PONG | TAG_CLOSE => self.state == State::Established,
                     _ => false,
                 };
                 if meaningful {
@@ -1587,11 +1583,7 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
     /// Such diagnostics are tagged with session id 0 because no session was
     /// created for them. The wire stays silent either way: nothing is
     /// returned that should be sent to the peer.
-    pub fn handle_with_failures(
-        &mut self,
-        message: &[u8],
-        now: f64,
-    ) -> Vec<(u32, SessionOutput)> {
+    pub fn handle_with_failures(&mut self, message: &[u8], now: f64) -> Vec<(u32, SessionOutput)> {
         self.handle_from_with_failures(DEFAULT_HELLO_SOURCE, message, now)
     }
 
@@ -1651,11 +1643,7 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
                     self.key_exchange.clone(),
                     identity,
                 ),
-                None => Session::server(
-                    self.config,
-                    self.aead.clone(),
-                    self.key_exchange.clone(),
-                ),
+                None => Session::server(self.config, self.aead.clone(), self.key_exchange.clone()),
             };
             // The table owns the cookie secret: the session that issues a
             // challenge is dropped, so the retried HELLO must find the same
@@ -1702,9 +1690,7 @@ impl<A: Aead + Clone, K: KeyExchange + Clone> SessionTable<A, K> {
                     // A stateless challenge is not a session, but it is the
                     // one output that must still reach the peer: the client
                     // needs it to retry. It is tagged with the no-session id 0.
-                    SessionOutput::Send(message) => {
-                        message.first() == Some(&KIND_HELLO_CHALLENGE)
-                    }
+                    SessionOutput::Send(message) => message.first() == Some(&KIND_HELLO_CHALLENGE),
                     SessionOutput::Failed(_) => report_hello_failures,
                     _ => false,
                 };
@@ -1817,11 +1803,7 @@ fn parse_hello(message: &[u8]) -> Option<Hello<'_>> {
     reader.read_u16().ok()?;
     let auth_suite = reader.read_u8().ok()?;
     let cipher_suite = reader.read_u8().ok()?;
-    let nonce = reader
-        .read_raw(HANDSHAKE_NONCE_LEN)
-        .ok()?
-        .try_into()
-        .ok()?;
+    let nonce = reader.read_raw(HANDSHAKE_NONCE_LEN).ok()?.try_into().ok()?;
     let length = reader.read_varint().ok()?;
     let public = reader.read_raw(length as usize).ok()?;
     let cookie = if reader.is_empty() {
@@ -1830,11 +1812,7 @@ fn parse_hello(message: &[u8]) -> Option<Hello<'_>> {
         if reader.read_varint().ok()? as usize != HELLO_COOKIE_LEN {
             return None;
         }
-        let cookie = reader
-            .read_raw(HELLO_COOKIE_LEN)
-            .ok()?
-            .try_into()
-            .ok()?;
+        let cookie = reader.read_raw(HELLO_COOKIE_LEN).ok()?.try_into().ok()?;
         if !reader.is_empty() {
             return None;
         }
@@ -2036,7 +2014,12 @@ mod tests {
 
     fn tag(key: &[u8], nonce: &[u8; NONCE_LEN], aad: &[u8], data: &[u8]) -> [u8; 8] {
         let mut hash = FNV_OFFSET;
-        for byte in key.iter().chain(nonce.iter()).chain(aad.iter()).chain(data.iter()) {
+        for byte in key
+            .iter()
+            .chain(nonce.iter())
+            .chain(aad.iter())
+            .chain(data.iter())
+        {
             hash ^= *byte as u64;
             hash = hash.wrapping_mul(FNV_PRIME);
         }
@@ -2195,12 +2178,7 @@ mod tests {
     struct SilentSealAead;
 
     impl Aead for SilentSealAead {
-        fn derive_key(
-            &self,
-            shared_secret: &[u8],
-            _salt: &[u8],
-            _info: &[u8],
-        ) -> Option<Vec<u8>> {
+        fn derive_key(&self, shared_secret: &[u8], _salt: &[u8], _info: &[u8]) -> Option<Vec<u8>> {
             (!shared_secret.is_empty()).then(|| vec![0x11; 16])
         }
 
@@ -2399,7 +2377,14 @@ mod tests {
         }
         for _ in 0..3000 {
             now += 1.0 / 120.0;
-            pump(&mut loopback, &mut client, &mut server, now, &mut Vec::new(), &mut Vec::new());
+            pump(
+                &mut loopback,
+                &mut client,
+                &mut server,
+                now,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
             if client.is_established() && server.is_established() {
                 return (loopback, client, server, now);
             }
@@ -2505,7 +2490,9 @@ mod tests {
             .without_hello_cookie();
             let outputs = server.receive(&hello_with_key(key), 1.0);
             assert!(
-                !outputs.iter().any(|output| matches!(output, SessionOutput::Send(_))),
+                !outputs
+                    .iter()
+                    .any(|output| matches!(output, SessionOutput::Send(_))),
                 "forged HELLO with a {}-byte key produced {outputs:?}",
                 key.len()
             );
@@ -2529,7 +2516,9 @@ mod tests {
             assert_eq!(client.start(1.0).len(), 1);
             let outputs = client.receive(&welcome_with_key(7, key), 1.1);
             assert!(
-                !outputs.iter().any(|output| matches!(output, SessionOutput::Send(_))),
+                !outputs
+                    .iter()
+                    .any(|output| matches!(output, SessionOutput::Send(_))),
                 "forged WELCOME with a {}-byte key produced {outputs:?}",
                 key.len()
             );
@@ -2684,11 +2673,11 @@ mod tests {
     #[test]
     fn session_table_routes_multiple_clients() {
         // Handshake-mechanics test: drive the pre-cookie mode.
-        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
-            .without_hello_cookie();
-        let mut clients: Vec<Session<TestAead, TestKeyExchange>> = (0..2)
-            .map(|i| client_session(10 + i))
-            .collect();
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie();
+        let mut clients: Vec<Session<TestAead, TestKeyExchange>> =
+            (0..2).map(|i| client_session(10 + i)).collect();
         let now = 0.0;
         let mut ids = Vec::new();
         for client in clients.iter_mut() {
@@ -2723,7 +2712,9 @@ mod tests {
         // Closing one session removes it from the table.
         let close = table.close(ids[0], now).unwrap();
         assert_eq!(table.len(), 1);
-        assert!(clients[0].receive(&close, now).contains(&SessionOutput::Closed));
+        assert!(clients[0]
+            .receive(&close, now)
+            .contains(&SessionOutput::Closed));
 
         // The idle session times out and is evicted.
         let outputs = table.tick(now + 100.0);
@@ -2735,9 +2726,14 @@ mod tests {
 
     #[test]
     fn session_table_never_exceeds_its_capacity() {
-        let mut table =
-            SessionTable::with_capacity_and_identity(config(), TestAead, TestKeyExchange::new(7), 4, identity(2))
-            .without_hello_cookie();
+        let mut table = SessionTable::with_capacity_and_identity(
+            config(),
+            TestAead,
+            TestKeyExchange::new(7),
+            4,
+            identity(2),
+        )
+        .without_hello_cookie();
         assert_eq!(table.max_sessions(), 4);
         let now = 0.0;
         for seed in 0..32u8 {
@@ -2752,8 +2748,9 @@ mod tests {
     #[test]
     fn duplicate_session_id_does_not_replace_the_established_session() {
         // Handshake-mechanics test: drive the pre-cookie mode.
-        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
-            .without_hello_cookie();
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie();
         let now = 0.0;
         let mut first = client_session(10);
         let hello = first.start(now).pop().unwrap();
@@ -2777,10 +2774,7 @@ mod tests {
             "colliding HELLO must be dropped"
         );
         assert_eq!(table.len(), 1);
-        assert!(
-            table.is_established(id),
-            "established session must survive"
-        );
+        assert!(table.is_established(id), "established session must survive");
     }
 
     #[test]
@@ -2879,7 +2873,9 @@ mod tests {
         let outputs = server.receive(&retired, now);
         assert_eq!(
             outputs,
-            vec![SessionOutput::Fault(SessionFault::RemovedMessage { tag: 7 })],
+            vec![SessionOutput::Fault(SessionFault::RemovedMessage {
+                tag: 7
+            })],
             "a removed in-band rotation must be reported, not ignored"
         );
         assert!(server.is_closed(), "the session cannot outlive the refusal");
@@ -2899,7 +2895,10 @@ mod tests {
             outputs.is_empty(),
             "an unknown tag must stay ignored: {outputs:?}"
         );
-        assert!(!server.is_closed(), "an unknown tag must not end the session");
+        assert!(
+            !server.is_closed(),
+            "an unknown tag must not end the session"
+        );
     }
 
     #[test]
@@ -2931,7 +2930,9 @@ mod tests {
         assert!(
             server
                 .receive(&reserved, now)
-                .contains(&SessionOutput::Fault(SessionFault::RemovedMessage { tag: 7 })),
+                .contains(&SessionOutput::Fault(SessionFault::RemovedMessage {
+                    tag: 7
+                })),
             "the reserved value must be refused, not accepted as a new message"
         );
     }
@@ -3017,8 +3018,7 @@ mod tests {
     fn data_ping_and_close_are_ignored_before_establishment() {
         let (mut client, mut server, confirm) = partial_handshake();
         let now = 1.0;
-        let cases: [(u8, &[u8]); 3] =
-            [(TAG_DATA, b"early"), (TAG_PING, &[]), (TAG_CLOSE, &[])];
+        let cases: [(u8, &[u8]); 3] = [(TAG_DATA, b"early"), (TAG_PING, &[]), (TAG_CLOSE, &[])];
 
         let mut early_data = Vec::new();
         for (tag, body) in cases {
@@ -3078,7 +3078,11 @@ mod tests {
         let mut padded = hello.clone();
         padded.push(0xAA);
         assert!(server.receive(&padded, 0.0).is_empty());
-        assert_eq!(server.state, State::Idle, "padded HELLO must not be accepted");
+        assert_eq!(
+            server.state,
+            State::Idle,
+            "padded HELLO must not be accepted"
+        );
         assert_eq!(server.session_id(), None);
 
         let welcome = server
@@ -3145,7 +3149,8 @@ mod tests {
     fn session_table_close_at_exhaustion_evicts_the_session() {
         let (_loopback, _client, server, now) = establish();
         let id = server.session_id().unwrap();
-        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2));
         table.sessions.insert(id, server);
         table.sessions.get_mut(&id).unwrap().send_sequence = u32::MAX;
         assert!(table.close(id, now).is_none());
@@ -3194,7 +3199,10 @@ mod tests {
             let outputs = table.handle(&hello((i % 251) as u8, &LOW_ORDER_POINT), 0.0);
             assert!(outputs.is_empty(), "forged HELLO {i} produced a response");
         }
-        assert!(table.is_empty(), "forged HELLOs must not occupy table slots");
+        assert!(
+            table.is_empty(),
+            "forged HELLOs must not occupy table slots"
+        );
         assert!(table.tick(1000.0).is_empty());
 
         // A legitimate client still connects after the flood.
@@ -3206,8 +3214,8 @@ mod tests {
             identity(3),
         );
         let hello = client.start(0.0).pop().unwrap();
-        let (id, welcome) = first_send(table.handle(&hello, 0.0))
-            .expect("a legitimate client must still connect");
+        let (id, welcome) =
+            first_send(table.handle(&hello, 0.0)).expect("a legitimate client must still connect");
         let confirm = client
             .receive(&welcome, 0.0)
             .into_iter()
@@ -3281,13 +3289,9 @@ mod tests {
         assert_eq!(table.hello_rate_limit(), (1, DEFAULT_HELLO_RATE));
 
         // Time moving backwards never manufactures tokens.
-        let mut table = SessionTable::with_identity(
-            config(),
-            TestAead,
-            TestKeyExchange::new(7),
-            identity(2),
-        )
-        .with_hello_rate_limit(1, 1.0);
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .with_hello_rate_limit(1, 1.0);
         assert!(table.allow_hello_from(DEFAULT_HELLO_SOURCE, 10.0));
         assert!(!table.allow_hello_from(DEFAULT_HELLO_SOURCE, 9.0));
         assert!(!table.allow_hello_from(DEFAULT_HELLO_SOURCE, 9.5));
@@ -3366,8 +3370,9 @@ mod tests {
     #[test]
     fn session_table_close_evicts_a_half_open_session() {
         // Handshake-mechanics test: drive the pre-cookie mode.
-        let mut table = SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
-            .without_hello_cookie();
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie();
         let mut client = client_session(10);
         let hello = client.start(0.0).pop().unwrap();
         let (id, _welcome) = first_send(table.handle(&hello, 0.0)).expect("welcome");
@@ -3462,18 +3467,21 @@ mod tests {
     #[test]
     fn retains_secret_tracks_key_material_across_terminal_paths() {
         let (_loopback, mut client, mut server, now) = establish();
-        assert!(client.retains_secret(), "an established session holds a key");
+        assert!(
+            client.retains_secret(),
+            "an established session holds a key"
+        );
         assert!(server.retains_secret());
 
         client.close(now);
-        assert!(
-            !client.retains_secret(),
-            "close must wipe the session key"
-        );
+        assert!(!client.retains_secret(), "close must wipe the session key");
 
         server.tick(now + config().timeout + 1.0);
         assert!(server.is_closed());
-        assert!(!server.retains_secret(), "timeout must wipe the session key");
+        assert!(
+            !server.retains_secret(),
+            "timeout must wipe the session key"
+        );
     }
 
     #[test]
@@ -3487,18 +3495,16 @@ mod tests {
     #[test]
     fn variable_length_peer_keys_are_rejected_before_the_transcript() {
         for len in [1usize, 31, 33, 64] {
-            let mut server = Session::server_with_identity(
-                config(),
-                TestAead,
-                VariableKeyExchange,
-                identity(2),
-            );
+            let mut server =
+                Session::server_with_identity(config(), TestAead, VariableKeyExchange, identity(2));
             // `public_key_len() == None` used to admit any length; the
             // fixed-width transcript must reject it rather than hash an
             // ambiguous concatenation.
             let public = [0x11u8; 64];
-            let outputs =
-                server.receive(&hello_message(&[7; HANDSHAKE_NONCE_LEN], &public[..len]), 0.0);
+            let outputs = server.receive(
+                &hello_message(&[7; HANDSHAKE_NONCE_LEN], &public[..len]),
+                0.0,
+            );
             assert!(
                 outputs.contains(&SessionOutput::Failed(HandshakeError::InvalidPeerPublicKey)),
                 "{len}-byte peer key: {outputs:?}"
@@ -3532,9 +3538,7 @@ mod tests {
         w.write_varint(LOW_ORDER_POINT.len() as u32);
         w.write_raw(&LOW_ORDER_POINT);
         let outputs = server.receive(&w.into_inner(), 0.0);
-        assert!(outputs.contains(&SessionOutput::Failed(
-            HandshakeError::InvalidPeerPublicKey
-        )));
+        assert!(outputs.contains(&SessionOutput::Failed(HandshakeError::InvalidPeerPublicKey)));
         assert!(
             !server.key_exchange.retains_secret(),
             "the ephemeral secret must not outlive the failed handshake"
@@ -3698,13 +3702,13 @@ mod tests {
     #[test]
     fn every_welcome_field_is_authenticated() {
         let cases: [(usize, HandshakeError); 8] = [
-            (1, HandshakeError::UnsupportedVersion), // version
-            (3, HandshakeError::SuiteMismatch),       // auth suite
-            (4, HandshakeError::SuiteMismatch),       // cipher suite
-            (5, HandshakeError::TranscriptMismatch),  // session id
-            (9, HandshakeError::TranscriptMismatch),  // n_server
-            (42, HandshakeError::TranscriptMismatch), // e_server
-            (74, HandshakeError::TranscriptMismatch), // server identity
+            (1, HandshakeError::UnsupportedVersion),   // version
+            (3, HandshakeError::SuiteMismatch),        // auth suite
+            (4, HandshakeError::SuiteMismatch),        // cipher suite
+            (5, HandshakeError::TranscriptMismatch),   // session id
+            (9, HandshakeError::TranscriptMismatch),   // n_server
+            (42, HandshakeError::TranscriptMismatch),  // e_server
+            (74, HandshakeError::TranscriptMismatch),  // server identity
             (106, HandshakeError::BadServerSignature), // signature
         ];
         for (offset, expected) in cases {
@@ -3881,8 +3885,7 @@ mod tests {
     fn confirm_and_ack_body_mismatches_abort() {
         // Valid AEAD, wrong CONFIRM body.
         let (mut client, mut server, _confirm) = partial_handshake();
-        let mut bad_body =
-            confirm_body(&client.transcript, client.session_id, ConfirmRole::Client);
+        let mut bad_body = confirm_body(&client.transcript, client.session_id, ConfirmRole::Client);
         bad_body[0] ^= 1;
         let bad_confirm = client.seal_frame(TAG_CONFIRM, &bad_body).unwrap();
         let outputs = server.receive(&bad_confirm, 1.0);
@@ -3896,8 +3899,7 @@ mod tests {
         let (mut client, mut server, confirm) = partial_handshake();
         let outputs = server.receive(&confirm, 1.0);
         assert!(outputs.contains(&SessionOutput::Established));
-        let mut bad_body =
-            confirm_body(&server.transcript, server.session_id, ConfirmRole::Server);
+        let mut bad_body = confirm_body(&server.transcript, server.session_id, ConfirmRole::Server);
         bad_body[0] ^= 1;
         let bad_ack = server.seal_frame(TAG_CONFIRM_ACK, &bad_body).unwrap();
         let outputs = client.receive(&bad_ack, 1.1);
@@ -4212,7 +4214,7 @@ mod tests {
         let hello = w.into_inner();
         let mut table =
             SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
-            .without_hello_cookie();
+                .without_hello_cookie();
 
         // The default stays response-free (the forged-flood contract).
         assert!(table.handle(&hello, 0.0).is_empty());
@@ -4300,7 +4302,7 @@ mod tests {
     fn session_table_reports_a_colliding_hello() {
         let mut table =
             SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
-            .without_hello_cookie();
+                .without_hello_cookie();
         let now = 0.0;
         let mut first = client_session(10);
         let hello = first.start(now).pop().unwrap();
@@ -4373,14 +4375,18 @@ mod tests {
         // otherwise complete `WelcomeSent` session instead.
         let mut table =
             SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
-            .without_hello_cookie();
+                .without_hello_cookie();
 
         let mut silent = server_session(2);
         silent.state = State::WelcomeSent;
         silent.session_id = 0;
         assert!(
             table
-                .admit_hello(silent, vec![SessionOutput::Send(b"welcome".to_vec())], false)
+                .admit_hello(
+                    silent,
+                    vec![SessionOutput::Send(b"welcome".to_vec())],
+                    false
+                )
                 .is_empty(),
             "the default path stays response-free"
         );
@@ -4388,11 +4394,8 @@ mod tests {
         let mut forced = server_session(2);
         forced.state = State::WelcomeSent;
         forced.session_id = 0;
-        let reported = table.admit_hello(
-            forced,
-            vec![SessionOutput::Send(b"welcome".to_vec())],
-            true,
-        );
+        let reported =
+            table.admit_hello(forced, vec![SessionOutput::Send(b"welcome".to_vec())], true);
         assert_eq!(
             reported,
             vec![(0, SessionOutput::Failed(HandshakeError::TranscriptMismatch))]
@@ -4621,19 +4624,13 @@ mod tests {
 
     #[test]
     fn session_table_can_require_a_hello_cookie() {
-        let mut table = SessionTable::with_identity(
-            config(),
-            TestAead,
-            TestKeyExchange::new(7),
-            identity(2),
-        )
-        .with_hello_cookie();
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .with_hello_cookie();
         let mut client = client_session(10);
         let hello = client.start(0.0).pop().unwrap();
 
-        let challenge = first_send(table.handle(&hello, 0.0))
-            .expect("challenge")
-            .1;
+        let challenge = first_send(table.handle(&hello, 0.0)).expect("challenge").1;
         assert_eq!(challenge[0], KIND_HELLO_CHALLENGE);
         assert!(table.is_empty(), "a challenge must not occupy a slot");
 
@@ -4655,9 +4652,7 @@ mod tests {
         // The table still holds the secret: a fresh attempt completes.
         let mut client = client_session(10);
         let hello = client.start(0.0).pop().unwrap();
-        let challenge = first_send(table.handle(&hello, 0.0))
-            .expect("challenge")
-            .1;
+        let challenge = first_send(table.handle(&hello, 0.0)).expect("challenge").1;
         let retry = sent(client.receive(&challenge, 0.0)).expect("retry");
         let (id, welcome) = first_send(table.handle(&retry, 0.0)).expect("welcome");
         let confirm = sent(client.receive(&welcome, 0.0)).expect("confirm");
@@ -4709,8 +4704,11 @@ mod tests {
     #[test]
     fn a_hello_cookie_is_ignored_when_the_challenge_is_off() {
         let mut server = server_session(2);
-        let hello =
-            hello_with_cookie(&[7; HANDSHAKE_NONCE_LEN], &[9; 32], &[0xAA; HELLO_COOKIE_LEN]);
+        let hello = hello_with_cookie(
+            &[7; HANDSHAKE_NONCE_LEN],
+            &[9; 32],
+            &[0xAA; HELLO_COOKIE_LEN],
+        );
         assert!(
             sent(server.receive(&hello, 0.0)).is_some(),
             "the original path still welcomes"
@@ -4781,8 +4779,7 @@ mod tests {
         )
         .with_hello_cookie();
 
-        let outputs =
-            server.receive(&hello_message(&[7; HANDSHAKE_NONCE_LEN], &[0x11; 32]), 0.0);
+        let outputs = server.receive(&hello_message(&[7; HANDSHAKE_NONCE_LEN], &[0x11; 32]), 0.0);
         assert!(
             outputs.contains(&SessionOutput::Failed(HandshakeError::CookieInvalid)),
             "{outputs:?}"
@@ -4967,13 +4964,9 @@ mod tests {
 
     #[test]
     fn a_hello_flood_from_one_source_does_not_starve_another_source() {
-        let mut table = SessionTable::with_identity(
-            config(),
-            TestAead,
-            TestKeyExchange::new(7),
-            identity(2),
-        )
-        .with_hello_rate_limit(2, 0.001);
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .with_hello_rate_limit(2, 0.001);
         let mut attacker = client_session(1);
         let hello = attacker.start(0.0).pop().unwrap();
         for _ in 0..16 {
@@ -4999,14 +4992,10 @@ mod tests {
     /// source-less entry point cannot silently change meaning.
     #[test]
     fn the_source_less_handle_shares_one_hello_bucket() {
-        let mut table = SessionTable::with_identity(
-            config(),
-            TestAead,
-            TestKeyExchange::new(7),
-            identity(2),
-        )
-        .without_hello_cookie()
-        .with_hello_rate_limit(1, 1.0);
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie()
+                .with_hello_rate_limit(1, 1.0);
 
         let mut first = client_session(1);
         let hello = first.start(0.0).pop().unwrap();
@@ -5028,13 +5017,9 @@ mod tests {
 
     #[test]
     fn non_finite_time_neither_grants_a_burst_nor_freezes_refill() {
-        let mut table = SessionTable::with_identity(
-            config(),
-            TestAead,
-            TestKeyExchange::new(7),
-            identity(2),
-        )
-        .with_hello_rate_limit(1, 1.0);
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .with_hello_rate_limit(1, 1.0);
         assert!(table.allow_hello_from(7, 0.0));
         assert!(!table.allow_hello_from(7, 0.0));
         for poisoned in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
@@ -5055,13 +5040,9 @@ mod tests {
 
     #[test]
     fn hello_source_map_is_bounded_and_evicts_the_oldest() {
-        let mut table = SessionTable::with_identity(
-            config(),
-            TestAead,
-            TestKeyExchange::new(7),
-            identity(2),
-        )
-        .with_hello_sources(2);
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .with_hello_sources(2);
         assert!(table.allow_hello_from(1, 0.0));
         assert!(table.allow_hello_from(2, 1.0));
         assert!(table.allow_hello_from(3, 2.0));
@@ -5076,13 +5057,9 @@ mod tests {
 
     #[test]
     fn malformed_hellos_do_not_spend_the_hello_budget() {
-        let mut table = SessionTable::with_identity(
-            config(),
-            TestAead,
-            TestKeyExchange::new(7),
-            identity(2),
-        )
-        .with_hello_rate_limit(1, 0.001);
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .with_hello_rate_limit(1, 0.001);
 
         // A bare kind byte and a truncated HELLO are not admissible.
         assert!(table.handle(&[KIND_HELLO], 0.0).is_empty());

@@ -62,7 +62,11 @@ pub fn plan_packets(
     let mut changes: Vec<(f64, u32, Change)> =
         Vec::with_capacity(full.added.len() + full.updated.len());
     for (id, state) in &full.added {
-        changes.push((distance_key(&target, *id, center), *id, Change::Add(*id, *state)));
+        changes.push((
+            distance_key(&target, *id, center),
+            *id,
+            Change::Add(*id, *state),
+        ));
     }
     for change in &full.updated {
         changes.push((
@@ -186,7 +190,10 @@ mod tests {
 
         assert_eq!(plan.packets.len(), 3);
         assert_eq!(plan.entities_sent, 25);
-        assert!(plan.packets.iter().all(|p| p.added.len() + p.updated.len() <= 10));
+        assert!(plan
+            .packets
+            .iter()
+            .all(|p| p.added.len() + p.updated.len() <= 10));
         assert!(plan.bytes > 0);
 
         let mut client = known;
@@ -226,7 +233,11 @@ mod tests {
         let known = Snapshot::new(1);
         let current = Snapshot::from_entities(
             2,
-            [(1, entity(90.0, 100)), (2, entity(5.0, 100)), (3, entity(40.0, 100))],
+            [
+                (1, entity(90.0, 100)),
+                (2, entity(5.0, 100)),
+                (3, entity(40.0, 100)),
+            ],
         );
         let plan = plan_packets(&known, &current, Vec3::ZERO, &config(1));
         assert_eq!(plan.packets.len(), 3);

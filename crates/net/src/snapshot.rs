@@ -429,8 +429,8 @@ impl BaselineHistory {
 mod tests {
     use super::*;
     use crate::state::{
-        EntityFlags, EntityKind, FIELD_FLAGS, FIELD_HEADING, FIELD_HEALTH, FIELD_KIND,
-        FIELD_MODEL, FIELD_POSITION, FIELD_VELOCITY, POSITION_SCALE, VELOCITY_SCALE,
+        EntityFlags, EntityKind, FIELD_FLAGS, FIELD_HEADING, FIELD_HEALTH, FIELD_KIND, FIELD_MODEL,
+        FIELD_POSITION, FIELD_VELOCITY, POSITION_SCALE, VELOCITY_SCALE,
     };
     use ow_math::Vec3;
 
@@ -461,7 +461,13 @@ mod tests {
         let old = baseline();
         let mut new = old.clone();
         new.tick = 20;
-        new.insert(1, EntityState { health: 55, ..entity(10, 9.0) });
+        new.insert(
+            1,
+            EntityState {
+                health: 55,
+                ..entity(10, 9.0)
+            },
+        );
         new.remove(2);
         new.insert(4, entity(40, 4.0));
 
@@ -478,7 +484,14 @@ mod tests {
         let old = baseline();
         let mut new = old.clone();
         new.tick = 20;
-        new.insert(1, EntityState { health: 55, position: Vec3::new(7.0, 0.0, 0.0), ..entity(10, 9.0) });
+        new.insert(
+            1,
+            EntityState {
+                health: 55,
+                position: Vec3::new(7.0, 0.0, 0.0),
+                ..entity(10, 9.0)
+            },
+        );
         new.remove(2);
         new.insert(4, entity(40, 4.0));
 
@@ -500,7 +513,13 @@ mod tests {
         let old = baseline();
         let mut new = old.clone();
         new.tick = 21;
-        new.insert(1, EntityState { health: 1, ..entity(10, 5.0) });
+        new.insert(
+            1,
+            EntityState {
+                health: 1,
+                ..entity(10, 5.0)
+            },
+        );
         new.remove(3);
         new.insert(9, entity(90, 9.0));
         let delta = new.delta_from(&old);
@@ -510,7 +529,11 @@ mod tests {
         assert_eq!(decoded.tick, 21);
         assert_eq!(decoded.baseline_tick, 10);
         assert_eq!(decoded.change_count(), delta.change_count());
-        assert_eq!(decoded.to_bytes().unwrap(), bytes, "encoding is deterministic");
+        assert_eq!(
+            decoded.to_bytes().unwrap(),
+            bytes,
+            "encoding is deterministic"
+        );
 
         let mut client = old;
         client.apply_delta(&decoded).unwrap();
@@ -540,7 +563,10 @@ mod tests {
                 EntityDelta {
                     id: 1,
                     mask: FIELD_HEALTH,
-                    state: EntityState { health: 5, ..entity(10, 1.0) },
+                    state: EntityState {
+                        health: 5,
+                        ..entity(10, 1.0)
+                    },
                 },
                 EntityDelta {
                     id: 42,
@@ -550,8 +576,14 @@ mod tests {
             ],
             removed: vec![2],
         };
-        assert_eq!(snapshot.apply_delta(&delta), Err(NetError::UnknownEntity(42)));
-        assert_eq!(snapshot, before, "a rejected delta must not partially apply");
+        assert_eq!(
+            snapshot.apply_delta(&delta),
+            Err(NetError::UnknownEntity(42))
+        );
+        assert_eq!(
+            snapshot, before,
+            "a rejected delta must not partially apply"
+        );
 
         let bad_mask = Delta {
             updated: vec![EntityDelta {
@@ -579,7 +611,10 @@ mod tests {
             updated: vec![EntityDelta {
                 id: 5,
                 mask: FIELD_HEALTH,
-                state: EntityState { health: 9, ..EntityState::default() },
+                state: EntityState {
+                    health: 9,
+                    ..EntityState::default()
+                },
             }],
             removed: Vec::new(),
         };
@@ -610,7 +645,10 @@ mod tests {
                 });
             }
             assert!(
-                matches!(Delta::from_bytes(w.as_slice()), Err(NetError::InvalidField(_))),
+                matches!(
+                    Delta::from_bytes(w.as_slice()),
+                    Err(NetError::InvalidField(_))
+                ),
                 "section {section} accepted a count larger than the remaining bytes"
             );
         }
@@ -637,7 +675,10 @@ mod tests {
             updated: vec![EntityDelta {
                 id: 9,
                 mask: FIELD_HEALTH,
-                state: EntityState { health: 3, ..EntityState::default() },
+                state: EntityState {
+                    health: 3,
+                    ..EntityState::default()
+                },
             }],
             removed: vec![9, 1],
         };
@@ -711,7 +752,10 @@ mod tests {
             ..Delta::default()
         };
         let bytes = at_cap.to_bytes().unwrap();
-        assert_eq!(Delta::from_bytes(&bytes).unwrap().removed.len(), MAX_DELTA_ENTRIES);
+        assert_eq!(
+            Delta::from_bytes(&bytes).unwrap().removed.len(),
+            MAX_DELTA_ENTRIES
+        );
     }
 
     #[test]
@@ -733,11 +777,20 @@ mod tests {
         let delta = Delta {
             tick: 7,
             baseline_tick: 6,
-            added: vec![(3, EntityState { health: 9, ..EntityState::default() })],
+            added: vec![(
+                3,
+                EntityState {
+                    health: 9,
+                    ..EntityState::default()
+                },
+            )],
             updated: vec![EntityDelta {
                 id: 1,
                 mask: FIELD_HEALTH,
-                state: EntityState { health: 4, ..EntityState::default() },
+                state: EntityState {
+                    health: 4,
+                    ..EntityState::default()
+                },
             }],
             removed: vec![2],
         };
@@ -762,7 +815,10 @@ mod tests {
             oversized.encode_into(&mut w),
             Err(NetError::InvalidField(_))
         ));
-        assert!(w.is_empty(), "a refused delta must not write a partial header");
+        assert!(
+            w.is_empty(),
+            "a refused delta must not write a partial header"
+        );
     }
 
     #[test]
@@ -779,7 +835,10 @@ mod tests {
             removed: Vec::new(),
         };
         let mut snapshot = Snapshot::new(0);
-        assert_eq!(snapshot.apply_delta(&delta), Err(NetError::UnknownEntity(42)));
+        assert_eq!(
+            snapshot.apply_delta(&delta),
+            Err(NetError::UnknownEntity(42))
+        );
     }
 
     #[test]
@@ -787,7 +846,10 @@ mod tests {
         assert_eq!(Delta::from_bytes(b"nope").unwrap_err(), NetError::BadMagic);
         let mut bytes = Delta::default().to_bytes().unwrap();
         bytes[4] = 99;
-        assert_eq!(Delta::from_bytes(&bytes).unwrap_err(), NetError::BadVersion(99));
+        assert_eq!(
+            Delta::from_bytes(&bytes).unwrap_err(),
+            NetError::BadVersion(99)
+        );
         assert!(Delta::from_bytes(&bytes[..6]).is_err());
 
         let bad_mask = {
@@ -799,8 +861,16 @@ mod tests {
             w.write_varint(0);
             w.write_varint(1);
             w.write_varint(7);
-            w.write_u16(FIELD_KIND | FIELD_MODEL | FIELD_POSITION | FIELD_VELOCITY
-                | FIELD_HEADING | FIELD_HEALTH | FIELD_FLAGS | (1 << 15));
+            w.write_u16(
+                FIELD_KIND
+                    | FIELD_MODEL
+                    | FIELD_POSITION
+                    | FIELD_VELOCITY
+                    | FIELD_HEADING
+                    | FIELD_HEALTH
+                    | FIELD_FLAGS
+                    | (1 << 15),
+            );
             w.into_inner()
         };
         assert!(matches!(
@@ -919,7 +989,9 @@ mod tests {
                     assert!(Delta::from_bytes(&encoded).is_ok());
                 }
                 if let Ok(message) = NetMessage::decode(&bytes) {
-                    let encoded = message.encode().expect("an accepted message must re-encode");
+                    let encoded = message
+                        .encode()
+                        .expect("an accepted message must re-encode");
                     assert!(NetMessage::decode(&encoded).is_ok());
                 }
             }

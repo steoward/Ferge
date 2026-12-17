@@ -79,7 +79,10 @@ mod tests {
         let filtered = filter_snapshot(
             &snapshot,
             Vec3::ZERO,
-            &InterestConfig { radius: 100.0, max_entities: 64 },
+            &InterestConfig {
+                radius: 100.0,
+                max_entities: 64,
+            },
         );
         assert_eq!(filtered.len(), 2);
         assert!(filtered.get(1).is_some());
@@ -90,14 +93,14 @@ mod tests {
 
     #[test]
     fn cap_keeps_the_nearest_entities() {
-        let snapshot = Snapshot::from_entities(
-            7,
-            (0..10).map(|i| (i, at(i as f32 * 10.0))),
-        );
+        let snapshot = Snapshot::from_entities(7, (0..10).map(|i| (i, at(i as f32 * 10.0))));
         let filtered = filter_snapshot(
             &snapshot,
             Vec3::ZERO,
-            &InterestConfig { radius: 1000.0, max_entities: 3 },
+            &InterestConfig {
+                radius: 1000.0,
+                max_entities: 3,
+            },
         );
         assert_eq!(filtered.len(), 3);
         let ids: Vec<u32> = filtered.entities.keys().copied().collect();
@@ -110,7 +113,10 @@ mod tests {
         let filtered = filter_snapshot(
             &snapshot,
             Vec3::ZERO,
-            &InterestConfig { radius: 10.0, max_entities: 8 },
+            &InterestConfig {
+                radius: 10.0,
+                max_entities: 8,
+            },
         );
         assert!(filtered.is_empty());
         assert_eq!(filtered.tick, 3);
@@ -122,7 +128,10 @@ mod tests {
         let filtered = filter_snapshot(
             &snapshot,
             Vec3::ZERO,
-            &InterestConfig { radius: 100.0, max_entities: 0 },
+            &InterestConfig {
+                radius: 100.0,
+                max_entities: 0,
+            },
         );
         assert!(
             filtered.is_empty(),
@@ -139,7 +148,10 @@ mod tests {
         let filtered = filter_snapshot(
             &snapshot,
             Vec3::ZERO,
-            &InterestConfig { radius: 1.0e20, max_entities: 64 },
+            &InterestConfig {
+                radius: 1.0e20,
+                max_entities: 64,
+            },
         );
         assert!(filtered.get(1).is_some(), "exactly at the radius is inside");
         assert!(filtered.get(2).is_none(), "beyond the radius must stay out");

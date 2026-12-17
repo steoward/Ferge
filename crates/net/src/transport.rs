@@ -57,18 +57,27 @@ const FAST_RETRANSMIT_THRESHOLD: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
-    PayloadTooLarge { size: usize, max: usize },
+    PayloadTooLarge {
+        size: usize,
+        max: usize,
+    },
     /// An empty payload can never be delivered as reliable data.
     EmptyPayload,
     /// The send queue is at its configured datagram or byte bound.
-    QueueFull { queued: usize, max: usize },
+    QueueFull {
+        queued: usize,
+        max: usize,
+    },
     /// Unacknowledged data outlived the configured pending lifetime.
     PeerUnresponsive,
     /// The 32-bit transport sequence space is exhausted; the channel must be
     /// discarded and recreated.
     SequenceExhausted,
     /// Delivered payloads were not drained by the application.
-    DeliveredFull { delivered: usize, max: usize },
+    DeliveredFull {
+        delivered: usize,
+        max: usize,
+    },
     Malformed,
     ProtocolMismatch,
     /// A keyed datagram's header tag did not verify: the header was modified, or
@@ -80,20 +89,28 @@ pub enum TransportError {
     /// keyed. Refused by name: reading an unauthenticated header here would be
     /// exactly the downgrade item #4 exists to prevent, and parsing its 16 byte
     /// prefix as payload would be silent corruption.
-    UnsupportedVersion { magic: u32 },
+    UnsupportedVersion {
+        magic: u32,
+    },
 }
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TransportError::PayloadTooLarge { size, max } => {
-                write!(f, "payload of {size} bytes exceeds the {max}-byte datagram budget")
+                write!(
+                    f,
+                    "payload of {size} bytes exceeds the {max}-byte datagram budget"
+                )
             }
             TransportError::EmptyPayload => {
                 f.write_str("empty payloads cannot be sent as reliable data")
             }
             TransportError::QueueFull { queued, max } => {
-                write!(f, "send queue holds {queued} (limit {max}): apply backpressure")
+                write!(
+                    f,
+                    "send queue holds {queued} (limit {max}): apply backpressure"
+                )
             }
             TransportError::PeerUnresponsive => {
                 f.write_str("peer did not acknowledge in-flight data before its lifetime expired")
@@ -102,10 +119,15 @@ impl fmt::Display for TransportError {
                 f.write_str("the 32-bit sequence space is exhausted; recreate the channel")
             }
             TransportError::DeliveredFull { delivered, max } => {
-                write!(f, "{delivered} delivered payloads are waiting (limit {max})")
+                write!(
+                    f,
+                    "{delivered} delivered payloads are waiting (limit {max})"
+                )
             }
             TransportError::Malformed => f.write_str("malformed datagram"),
-            TransportError::ProtocolMismatch => f.write_str("datagram is not a Ferge transport packet"),
+            TransportError::ProtocolMismatch => {
+                f.write_str("datagram is not a Ferge transport packet")
+            }
             TransportError::UnauthenticatedHeader => {
                 f.write_str("transport header tag did not verify")
             }
@@ -226,11 +248,7 @@ impl HeaderMac {
     ///
     /// The payload itself is deliberately not covered: it belongs to the AEAD one
     /// layer up, and its *length* is the boundary this parser trusts.
-    pub fn tag(
-        &self,
-        header: &[u8; HEADER_BYTES],
-        payload_len: usize,
-    ) -> [u8; HEADER_TAG_BYTES] {
+    pub fn tag(&self, header: &[u8; HEADER_BYTES], payload_len: usize) -> [u8; HEADER_TAG_BYTES] {
         let mut mac = self.inner.clone();
         mac.update(header);
         mac.update(&(payload_len as u32).to_le_bytes());
@@ -525,8 +543,7 @@ impl ReliableChannel {
         if self.failed {
             return Err(TransportError::PeerUnresponsive);
         }
-        if payload.len() > self.config.max_payload
-            || payload.len() > self.config.max_pending_bytes
+        if payload.len() > self.config.max_payload || payload.len() > self.config.max_pending_bytes
         {
             return Err(TransportError::PayloadTooLarge {
                 size: payload.len(),
@@ -579,7 +596,9 @@ impl ReliableChannel {
     pub fn rto(&self) -> f64 {
         match self.srtt {
             None => self.config.rto_base,
-            Some(srtt) => (srtt + 4.0 * self.rttvar).clamp(self.config.rto_min, self.config.rto_max),
+            Some(srtt) => {
+                (srtt + 4.0 * self.rttvar).clamp(self.config.rto_min, self.config.rto_max)
+            }
         }
     }
 
@@ -700,8 +719,7 @@ impl ReliableChannel {
             let mut give_up = false;
             let mut payload = Vec::new();
             if let Some(packet) = self.pending.get_mut(&sequence) {
-                if self.config.max_retransmits > 0
-                    && packet.attempts >= self.config.max_retransmits
+                if self.config.max_retransmits > 0 && packet.attempts >= self.config.max_retransmits
                 {
                     give_up = true;
                 } else {
@@ -976,9 +994,7 @@ impl ReliableChannel {
             if let Some(packet) = self.remove_pending(sequence) {
                 self.stats.acked += 1;
                 // Karn: never sample RTT from a retransmitted packet.
-                if packet.attempts == 1
-                    && (sequence == ack || sequence == cumulative)
-                {
+                if packet.attempts == 1 && (sequence == ack || sequence == cumulative) {
                     self.sample_rtt(now - packet.last_sent);
                 }
             }
@@ -1074,7 +1090,11 @@ impl ReliableChannel {
         match (&self.header_auth, decoded.tagged) {
             (HeaderAuth::Plain, false) => Ok(()),
             (HeaderAuth::Keyed(keys), true) => match decoded.tag {
-                Some(tag) if keys.recv.verify(&decoded.header_bytes, decoded.payload.len(), tag) => {
+                Some(tag)
+                    if keys
+                        .recv
+                        .verify(&decoded.header_bytes, decoded.payload.len(), tag) =>
+                {
                     Ok(())
                 }
                 _ => Err(TransportError::UnauthenticatedHeader),
@@ -1095,7 +1115,11 @@ impl ReliableChannel {
     fn datagram(&self, sequence: u32, payload: &[u8]) -> Vec<u8> {
         let header = PacketHeader {
             sequence,
-            ack: if self.ack_valid { self.ack_latest } else { NO_ACK },
+            ack: if self.ack_valid {
+                self.ack_latest
+            } else {
+                NO_ACK
+            },
             ack_bits: if self.ack_valid { self.ack_bits } else { 0 },
             cumulative_ack: if self.next_expected == 0 {
                 NO_ACK
@@ -1180,7 +1204,8 @@ fn decode_datagram(bytes: &[u8]) -> Result<DecodedDatagram<'_>, TransportError> 
     } else {
         (None, rest)
     };
-    let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let word =
+        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     let header = PacketHeader {
         sequence: word(4),
         ack: word(8),
@@ -1610,11 +1635,7 @@ pub struct Loopback {
 }
 
 impl Loopback {
-    pub fn new(
-        channel: ReliableChannelConfig,
-        link: LinkConfig,
-        seed: u32,
-    ) -> Self {
+    pub fn new(channel: ReliableChannelConfig, link: LinkConfig, seed: u32) -> Self {
         Self {
             client: ReliableChannel::new(channel.clone()),
             server: ReliableChannel::new(channel),
@@ -1698,7 +1719,10 @@ mod tests {
         for d in datagrams {
             receiver.receive(&d, 0.0).unwrap();
         }
-        assert_eq!(receiver.take_delivered(), vec![b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(
+            receiver.take_delivered(),
+            vec![b"one".to_vec(), b"two".to_vec()]
+        );
     }
 
     #[test]
@@ -1726,7 +1750,10 @@ mod tests {
         receiver.receive(&datagrams[1], 0.0).unwrap();
         assert_eq!(receiver.take_delivered(), Vec::<Vec<u8>>::new());
         receiver.receive(&datagrams[0], 0.0).unwrap();
-        assert_eq!(receiver.take_delivered(), vec![b"zero".to_vec(), b"one".to_vec()]);
+        assert_eq!(
+            receiver.take_delivered(),
+            vec![b"zero".to_vec(), b"one".to_vec()]
+        );
     }
 
     #[test]
@@ -1817,7 +1844,10 @@ mod tests {
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(std::time::Instant::now() < deadline, "datagram never arrived");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "datagram never arrived"
+                    );
                     std::thread::yield_now();
                 }
                 Err(e) => panic!("{e}"),
@@ -1990,8 +2020,15 @@ mod tests {
         channel.queue(b"last".to_vec()).unwrap();
         assert!(channel.poll_outgoing(0.0).is_empty());
         assert!(channel.is_failed());
-        assert_eq!(channel.take_error(), Some(TransportError::SequenceExhausted));
-        assert_eq!(channel.queued_len(), 1, "no payload is dequeued at the ceiling");
+        assert_eq!(
+            channel.take_error(),
+            Some(TransportError::SequenceExhausted)
+        );
+        assert_eq!(
+            channel.queued_len(),
+            1,
+            "no payload is dequeued at the ceiling"
+        );
         assert_eq!(
             channel.queue(b"more".to_vec()),
             Err(TransportError::PeerUnresponsive)
@@ -2012,7 +2049,10 @@ mod tests {
         channel.queue(b"last".to_vec()).unwrap();
         assert!(channel.poll_outgoing(0.0).is_empty());
         assert!(channel.is_failed());
-        assert_eq!(channel.take_error(), Some(TransportError::SequenceExhausted));
+        assert_eq!(
+            channel.take_error(),
+            Some(TransportError::SequenceExhausted)
+        );
         assert_eq!(channel.queued_len(), 1, "the payload is never dequeued");
     }
 
@@ -2038,7 +2078,11 @@ mod tests {
         assert_eq!(out.len(), 1, "the last in-flight packet is retransmitted");
         assert!(!channel.is_failed());
         assert_eq!(channel.take_error(), None);
-        assert_eq!(channel.pending_count(), 1, "the packet stays pending for its ACK");
+        assert_eq!(
+            channel.pending_count(),
+            1,
+            "the packet stays pending for its ACK"
+        );
     }
 
     #[test]
@@ -2049,7 +2093,10 @@ mod tests {
         channel.received.insert(u32::MAX, vec![1u8]);
         assert!(channel.take_delivered().is_empty());
         assert!(channel.is_failed());
-        assert_eq!(channel.take_error(), Some(TransportError::SequenceExhausted));
+        assert_eq!(
+            channel.take_error(),
+            Some(TransportError::SequenceExhausted)
+        );
         assert_eq!(channel.next_expected(), u32::MAX);
     }
 
@@ -2152,7 +2199,10 @@ mod tests {
         assert_eq!(config.max_pending_lifetime, defaults.max_pending_lifetime);
         assert_eq!(config.rto_base, defaults.rto_base);
         assert_eq!(config.rto_min, 2.0);
-        assert!(config.rto_max >= config.rto_min, "RTO bounds must stay ordered");
+        assert!(
+            config.rto_max >= config.rto_min,
+            "RTO bounds must stay ordered"
+        );
 
         // One byte still moves end to end, and the first RTT sample must not
         // panic in `f64::clamp`.
@@ -2168,7 +2218,10 @@ mod tests {
             max_pending_lifetime: -1.0,
             ..channel()
         });
-        assert_eq!(negative.config().max_pending_lifetime, defaults.max_pending_lifetime);
+        assert_eq!(
+            negative.config().max_pending_lifetime,
+            defaults.max_pending_lifetime
+        );
 
         let nan_rto = ReliableChannel::new(ReliableChannelConfig {
             rto_min: f64::NAN,
@@ -2302,8 +2355,10 @@ mod tests {
             }
         }
         assert!(
-            reported.iter().any(|(direction, error)| *direction == Direction::AtoB
-                && matches!(error, TransportError::DeliveredFull { .. })),
+            reported
+                .iter()
+                .any(|(direction, error)| *direction == Direction::AtoB
+                    && matches!(error, TransportError::DeliveredFull { .. })),
             "step must surface the receiver's pressure: {reported:?}"
         );
     }
@@ -2649,7 +2704,10 @@ mod tests {
         receiver.receive(&datagrams[4], 0.02).unwrap();
         let ack = receiver.poll_outgoing(0.021);
         sender.receive(&ack[0], 0.022).unwrap();
-        assert!(sender.cwnd() < before, "fast retransmit must halve the window");
+        assert!(
+            sender.cwnd() < before,
+            "fast retransmit must halve the window"
+        );
         assert!(sender.cwnd() >= MIN_CWND);
 
         let out = sender.poll_outgoing(0.03);
@@ -2731,7 +2789,10 @@ mod tests {
             loopback.server.take_delivered();
         }
         let grown = loopback.client.cwnd();
-        assert!(grown > INITIAL_CWND, "window must grow without loss: {grown}");
+        assert!(
+            grown > INITIAL_CWND,
+            "window must grow without loss: {grown}"
+        );
 
         // The link starts dropping: the window must shrink.
         loopback.link.config.loss = 0.3;
@@ -2922,7 +2983,11 @@ mod header_auth_tests {
             1,
             "a rejected header must not retire in-flight data"
         );
-        assert_eq!(client.stats(), before, "a rejected header changes no counters");
+        assert_eq!(
+            client.stats(),
+            before,
+            "a rejected header changes no counters"
+        );
 
         // Failing-first: the same forgery on an untagged channel retires the
         // packet, which is the behaviour the tag check above prevents.

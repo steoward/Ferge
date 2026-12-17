@@ -60,7 +60,10 @@ mod tests {
     #[test]
     fn ping_roundtrips() {
         let message = NetMessage::Ping { id: 42 };
-        assert_eq!(NetMessage::decode(&message.encode().unwrap()).unwrap(), message);
+        assert_eq!(
+            NetMessage::decode(&message.encode().unwrap()).unwrap(),
+            message
+        );
     }
 
     #[test]
@@ -72,7 +75,10 @@ mod tests {
             ..Delta::default()
         };
         let message = NetMessage::Delta(delta);
-        assert_eq!(NetMessage::decode(&message.encode().unwrap()).unwrap(), message);
+        assert_eq!(
+            NetMessage::decode(&message.encode().unwrap()).unwrap(),
+            message
+        );
     }
 
     #[test]

@@ -66,13 +66,7 @@ pub trait Aead {
     /// empty ciphertext as failure. A successful seal is never empty - even an
     /// empty plaintext carries the authentication tag - so the sentinel is
     /// unambiguous. Implementations must not panic on such inputs.
-    fn seal(
-        &self,
-        key: &[u8],
-        nonce: &[u8; NONCE_LEN],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Vec<u8>;
+    fn seal(&self, key: &[u8], nonce: &[u8; NONCE_LEN], aad: &[u8], plaintext: &[u8]) -> Vec<u8>;
 
     /// Verifies and decrypts a sealed message.
     ///

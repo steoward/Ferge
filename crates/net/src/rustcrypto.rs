@@ -50,13 +50,7 @@ impl Aead for ChaCha20Poly1305Aead {
         Some(key)
     }
 
-    fn seal(
-        &self,
-        key: &[u8],
-        nonce: &[u8; NONCE_LEN],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Vec<u8> {
+    fn seal(&self, key: &[u8], nonce: &[u8; NONCE_LEN], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
         // Fallible wrapper: a wrong key length or an oversized input must fail
         // the frame, not panic the process. An empty ciphertext is the failure
         // sentinel (a successful seal always carries a 16-byte tag).
@@ -397,7 +391,10 @@ mod tests {
             "a clone must not duplicate the ephemeral secret"
         );
         assert_eq!(template.public_key().map(|key| key.to_vec()), Some(public));
-        assert!(exchange.retains_secret(), "the original keeps its own secret");
+        assert!(
+            exchange.retains_secret(),
+            "the original keeps its own secret"
+        );
     }
 
     #[test]
@@ -412,10 +409,7 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.len(), KEY_LEN);
 
-        assert_ne!(
-            Some(first),
-            aead.derive_key(b"other secret", salt, info)
-        );
+        assert_ne!(Some(first), aead.derive_key(b"other secret", salt, info));
         assert_ne!(
             Some(aead.derive_key(shared, salt, info).unwrap()),
             aead.derive_key(shared, b"other salt", info)
@@ -566,8 +560,8 @@ mod tests {
         );
         // A verifier-only value accepts the signature under the *presented*
         // key: verification uses the argument, not the verifier's own key.
-        let verifier = Ed25519Identity::from_public_key(signer.verifying_key())
-            .expect("valid public key");
+        let verifier =
+            Ed25519Identity::from_public_key(signer.verifying_key()).expect("valid public key");
         assert!(verifier.verify(&signer.verifying_key(), message, &signature));
         assert!(!verifier.verify(&other.verifying_key(), message, &signature));
     }
@@ -601,7 +595,10 @@ mod tests {
         );
         assert_eq!(template.verifying_key(), identity.verifying_key());
         assert_eq!(template.sign(b"x"), None, "a template cannot sign");
-        assert!(identity.retains_secret(), "the original keeps its own secret");
+        assert!(
+            identity.retains_secret(),
+            "the original keeps its own secret"
+        );
         assert!(identity.sign(b"x").is_some());
     }
 
