@@ -57,7 +57,7 @@ use ow_math::{Vec2, Vec3};
 use crate::ambient::{AmbientConfig, AmbientLife};
 use crate::collision::dist_xz;
 use crate::level::Level;
-use crate::mission::{DirectorError, Mission, MissionDirector};
+use crate::mission::{DirectorError, Mission, MissionDirector, SavedMissionPosition};
 use crate::vehicles::{Car, VehicleArchetype};
 use crate::wanted::{Crime, Wanted, WantedPhase, WantedRules};
 
@@ -850,6 +850,11 @@ impl FreeRoam {
     /// Every field is written from the live authority, so the payload is
     /// exact. A module that is absent writes its documented default (a calm
     /// wanted snapshot, the configured ambient seed at time zero).
+    ///
+    /// The mission id is the world's mode, so it is written through the save
+    /// rule ([`SavedMissionPosition::adopting`]): the progress word keeps its
+    /// documented meaning for whichever mission the id names, instead of
+    /// leaving a heist stage behind a content mission id.
     pub fn write_save(&self, save: &mut SaveGame) {
         save.wanted = match &self.wanted {
             Some(wanted) => WantedSnapshot {
@@ -871,7 +876,7 @@ impl FreeRoam {
             seed: self.config.ambient_config.seed,
             sim_time: self.ambient.as_ref().map_or(0.0, AmbientLife::sim_time),
         };
-        save.mission_id = self.active_mission.clone();
+        SavedMissionPosition::adopting(save, self.active_mission.as_deref()).write(save);
         save.map_waypoints = self.to_save_waypoints();
         save.completed_missions = self.completed_missions.clone();
         save.unlocked_activities = self.unlocked_activities.clone();
@@ -880,17 +885,24 @@ impl FreeRoam {
     /// Adopts the version-2 save state this module owns.
     ///
     /// Exact: the mission id (mode), map waypoints, completed missions and
-    /// unlocked activities. The wanted star level is restored through the
-    /// authority's own scripted override and its search centre through a
-    /// zero-time tick, but the exact heat and evasion timers have no restore
-    /// entry point in [`Wanted`] yet, so they are re-derived from the level
-    /// (a cross-scope gap, reported to the Lead). Ambient bodies respawn from
-    /// the configured seed, so the ambient snapshot is not applied either.
+    /// unlocked activities. The mission id is read through the save rule
+    /// ([`SavedMissionPosition`]), so a heist id and a content id are both
+    /// adopted as the active mission; the objective index is the mission
+    /// authority's state, not the world's. The wanted star level is restored
+    /// through the authority's own scripted override and its search centre
+    /// through a zero-time tick, but the exact heat and evasion timers have no
+    /// restore entry point in [`Wanted`] yet, so they are re-derived from the
+    /// level (a cross-scope gap, reported to the Lead). Ambient bodies respawn
+    /// from the configured seed, so the ambient snapshot is not applied
+    /// either.
     pub fn read_save(&mut self, save: &SaveGame) {
         self.load_waypoints(&save.map_waypoints);
         self.completed_missions = save.completed_missions.clone();
         self.unlocked_activities = save.unlocked_activities.clone();
-        self.active_mission = save.mission_id.clone();
+        self.active_mission = match SavedMissionPosition::read(save) {
+            SavedMissionPosition::Heist { id, .. } => id,
+            SavedMissionPosition::Content { id, .. } => Some(id),
+        };
 
         if let Some(wanted) = self.wanted.as_mut() {
             let level = u32::from(save.wanted.level).min(crate::wanted::MAX_STARS);
@@ -996,8 +1008,8 @@ fn vec3_finite(v: Vec3) -> bool {
 mod tests {
     use super::*;
     use crate::level::PLAYER_SPAWN;
-    use crate::mission::{Stage, HEIST_MISSION_ID};
-    use crate::missions::Status;
+    use crate::mission::{SavedMissionPosition, Stage, HEIST_MISSION_ID};
+    use crate::missions::{Status, STEALTH_MISSION_ID};
     use crate::wanted::{ClearReason, WantedEvent};
     use ow_gameplay::save::GameMode;
 
@@ -1030,6 +1042,24 @@ mod tests {
             .register(HEIST_MISSION_ID, crate::missions::heist)
             .expect("the heist is registered once");
         director
+    }
+
+    /// A launcher that accepts any id; the save tests care about the id the
+    /// world records, not about a mission definition running.
+    #[derive(Default)]
+    struct RecordingLauncher {
+        active: Option<String>,
+    }
+
+    impl MissionLauncher for RecordingLauncher {
+        fn start_mission(&mut self, id: &str) -> Result<(), Refusal> {
+            self.active = Some(id.to_string());
+            Ok(())
+        }
+
+        fn active_mission(&self) -> Option<&str> {
+            self.active.as_deref()
+        }
     }
 
     #[test]
@@ -1542,6 +1572,14 @@ mod tests {
         let mut save = SaveGame::new(GameMode::Sandbox, 1);
         world.write_save(&mut save);
         assert_eq!(save.mission_id.as_deref(), Some(HEIST_MISSION_ID));
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Heist {
+                id: Some(HEIST_MISSION_ID.to_string()),
+                stage: 0,
+            },
+            "a heist id keeps the stage meaning"
+        );
         assert_eq!(save.wanted.level, 3);
         assert_eq!(save.map_waypoints.len(), 1);
 
@@ -1553,5 +1591,48 @@ mod tests {
         assert_eq!(restored.waypoints(), world.waypoints());
         assert_eq!(restored.completed_missions(), world.completed_missions());
         assert_eq!(restored.unlocked_activities(), world.unlocked_activities());
+    }
+
+    #[test]
+    fn a_free_roam_save_with_a_content_mission_keeps_the_objective_meaning() {
+        let level = Level::procedural();
+        let mut world = FreeRoam::new(&level, quiet_config());
+        world.add_mission_marker(MissionMarker::new(
+            STEALTH_MISSION_ID,
+            "Bank ambush",
+            PLAYER_SPAWN,
+            3.0,
+        ));
+        let mut launcher = RecordingLauncher::default();
+        assert_eq!(
+            world.use_marker(PLAYER_SPAWN, &mut launcher),
+            Ok(STEALTH_MISSION_ID)
+        );
+
+        // A save that already carries heist progress: the content id must
+        // replace the stage word with an objective index, not leave it behind
+        // to be misread as objective 8.
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        save.mission_stage = Stage::Getaway.save_index();
+        world.write_save(&mut save);
+
+        assert_eq!(save.mission_id.as_deref(), Some(STEALTH_MISSION_ID));
+        assert_eq!(
+            save.mission_stage, 0,
+            "a content id makes the word an objective index"
+        );
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Content {
+                id: STEALTH_MISSION_ID.to_string(),
+                objective: 0,
+            }
+        );
+
+        // The world reads its mode back from the same pair.
+        let mut restored = FreeRoam::new(&level, quiet_config());
+        restored.read_save(&save);
+        assert_eq!(restored.mode(), WorldMode::Mission);
+        assert_eq!(restored.active_mission(), Some(STEALTH_MISSION_ID));
     }
 }

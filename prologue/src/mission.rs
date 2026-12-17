@@ -12,6 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use ow_gameplay::handling::HandlingConfig;
+use ow_gameplay::save::SaveGame;
 use ow_gameplay::script::{
     FinishedFiber, Instruction, NativeContext, NativeRegistry, ScriptError, ScriptManager,
     ScriptProgram, ScriptProgramBuilder, ScriptVm,
@@ -95,7 +96,45 @@ impl Stage {
     pub fn is_playing(self) -> bool {
         !matches!(self, Stage::Passed | Stage::Failed)
     }
+
+    /// Index this stage has in a save's `mission_stage` (the heist encoding).
+    ///
+    /// The field is one word shared with the content-mission objective index,
+    /// so its meaning is decided by the mission id first; see
+    /// [`SavedMissionPosition`]. Appending a stage is safe, but existing
+    /// indices must never be reordered or an old save would resume on the
+    /// wrong stage.
+    pub fn save_index(self) -> u32 {
+        SAVE_STAGES
+            .iter()
+            .position(|&candidate| candidate == self)
+            .unwrap_or(0) as u32
+    }
+
+    /// Stage for a saved index; an unknown index starts at the cold open.
+    pub fn from_save_index(index: u32) -> Self {
+        SAVE_STAGES
+            .get(index as usize)
+            .copied()
+            .unwrap_or(Stage::ColdOpen)
+    }
 }
+
+/// Stage order used by the heist encoding of `SaveGame::mission_stage`.
+const SAVE_STAGES: [Stage; 12] = [
+    Stage::ColdOpen,
+    Stage::FollowTrevor,
+    Stage::HostageControl,
+    Stage::PlantC4,
+    Stage::BlowVault,
+    Stage::CollectCash,
+    Stage::PoliceArrival,
+    Stage::StreetShootout,
+    Stage::Getaway,
+    Stage::TrainCrossing,
+    Stage::Passed,
+    Stage::Failed,
+];
 
 impl std::fmt::Display for Stage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -312,6 +351,107 @@ pub struct Checkpoint {
 
 /// Id of the heist on the mission director.
 pub const HEIST_MISSION_ID: &str = "prologue-heist";
+
+/// The mission progress a save slot carries in `mission_id` + `mission_stage`.
+///
+/// The save format has exactly one progress word and one mission name, so the
+/// id decides what the word means. This is the one rule every save writer and
+/// reader follows:
+///
+/// - `mission_id` is `None` or [`HEIST_MISSION_ID`]: `mission_stage` is the
+///   heist stage index ([`Stage::save_index`]);
+/// - any other `mission_id`: `mission_stage` is that content mission's
+///   objective index.
+///
+/// A version-1 save has no mission id field at all, so it is always the first
+/// case: its `mission_stage` keeps loading as a heist stage exactly as it did
+/// before the content missions existed. A save that still names the heist in
+/// `mission_id` is the same first case - the id is a name, not a switch to the
+/// objective meaning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavedMissionPosition {
+    /// The heist (or a legacy save with no id): `mission_stage` is a stage.
+    Heist {
+        /// The id field, kept verbatim (`None` for a version-1 save).
+        id: Option<String>,
+        /// Heist stage index.
+        stage: u32,
+    },
+    /// A content mission: `mission_stage` is its objective index.
+    Content {
+        /// Registered mission id (never the heist's).
+        id: String,
+        /// Objective index inside that mission's run.
+        objective: u32,
+    },
+}
+
+impl SavedMissionPosition {
+    /// Reads a save's progress pair under the one documented rule.
+    pub fn read(save: &SaveGame) -> Self {
+        match save.mission_id.as_deref() {
+            Some(id) if id != HEIST_MISSION_ID => Self::Content {
+                id: id.to_string(),
+                objective: save.mission_stage,
+            },
+            id => Self::Heist {
+                id: id.map(str::to_string),
+                stage: save.mission_stage,
+            },
+        }
+    }
+
+    /// Writes the pair so both fields agree under the rule.
+    pub fn write(self, save: &mut SaveGame) {
+        match self {
+            Self::Heist { id, stage } => {
+                save.mission_id = id;
+                save.mission_stage = stage;
+            }
+            Self::Content { id, objective } => {
+                save.mission_id = Some(id);
+                save.mission_stage = objective;
+            }
+        }
+    }
+
+    /// The position to write when only the mission id is known.
+    ///
+    /// The free-roam world owns the mission id (its mode) but not the run's
+    /// progress. It keeps the progress word already in `save` when that save
+    /// names the same mission, so the mission authority's objective index is
+    /// not overwritten. When the id changes the old word belonged to another
+    /// mission and cannot be reused: the new mission is written at its start
+    /// (objective 0, or the cold-open stage for the heist).
+    pub fn adopting(save: &SaveGame, id: Option<&str>) -> Self {
+        let previous = Self::read(save);
+        match id {
+            Some(id) if id != HEIST_MISSION_ID => {
+                let objective = match previous {
+                    Self::Content {
+                        id: ref old,
+                        objective,
+                    } if old == id => objective,
+                    _ => 0,
+                };
+                Self::Content {
+                    id: id.to_string(),
+                    objective,
+                }
+            }
+            id => {
+                let stage = match previous {
+                    Self::Heist { stage, .. } => stage,
+                    Self::Content { .. } => Stage::ColdOpen.save_index(),
+                };
+                Self::Heist {
+                    id: id.map(str::to_string),
+                    stage,
+                }
+            }
+        }
+    }
+}
 
 /// Why the director refused to register or start a mission.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1046,7 +1186,11 @@ impl Mission {
     /// objectives write it from their enter hooks, so the heist stage machine
     /// must not overwrite it when it enters a stage or reaches a terminal one.
     /// The heist keeps the line whenever its own run is active.
-    fn content_mission_active(&self) -> bool {
+    ///
+    /// This is also the predicate behind [`Self::content_mission_position`]
+    /// and the save rule ([`SavedMissionPosition`]): an active content mission
+    /// is what makes `mission_stage` an objective index.
+    pub fn content_mission_active(&self) -> bool {
         self.director
             .active_id()
             .is_some_and(|id| id != HEIST_MISSION_ID)
@@ -2981,8 +3125,10 @@ impl Mission {
     /// This is the pair the save layer writes for a content mission, and the
     /// inverse of [`Self::restore_mission_position`].
     pub fn content_mission_position(&self) -> Option<(&'static str, usize)> {
+        if !self.content_mission_active() {
+            return None;
+        }
         self.mission_position()
-            .filter(|(id, _)| *id != HEIST_MISSION_ID)
     }
 
     /// Restores a saved mission position: mission id plus objective index.
@@ -5747,6 +5893,144 @@ mod tests {
         assert!(!mission.restore_mission_position(STEALTH_MISSION_ID, 99));
         assert_eq!(mission.director().active_id(), active);
         assert_eq!(mission.director().current_id(), current);
+    }
+
+    // -- Save encoding -----------------------------------------------------
+
+    #[test]
+    fn stage_indices_round_trip_through_the_save_encoding() {
+        for (index, stage) in SAVE_STAGES.iter().enumerate() {
+            assert_eq!(stage.save_index(), index as u32, "{stage:?}");
+            assert_eq!(Stage::from_save_index(index as u32), *stage, "{stage:?}");
+        }
+        assert_eq!(Stage::from_save_index(u32::MAX), Stage::ColdOpen);
+    }
+
+    #[test]
+    fn the_save_progress_word_is_read_by_the_mission_id_rule() {
+        let mut save = SaveGame {
+            mission_stage: Stage::Getaway.save_index(),
+            ..Default::default()
+        };
+
+        // A version-1 save has no id: the word is a heist stage.
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Heist {
+                id: None,
+                stage: Stage::Getaway.save_index(),
+            }
+        );
+
+        // Naming the heist keeps the stage meaning: the id is a name, not a
+        // switch to the objective meaning.
+        save.mission_id = Some(HEIST_MISSION_ID.to_string());
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Heist {
+                id: Some(HEIST_MISSION_ID.to_string()),
+                stage: Stage::Getaway.save_index(),
+            }
+        );
+
+        // Any other id makes the same word an objective index.
+        save.mission_id = Some(STEALTH_MISSION_ID.to_string());
+        save.mission_stage = 3;
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Content {
+                id: STEALTH_MISSION_ID.to_string(),
+                objective: 3,
+            }
+        );
+
+        // Writing is the inverse and keeps both fields agreeing.
+        for position in [
+            SavedMissionPosition::Heist {
+                id: None,
+                stage: 7,
+            },
+            SavedMissionPosition::Heist {
+                id: Some(HEIST_MISSION_ID.to_string()),
+                stage: 8,
+            },
+            SavedMissionPosition::Content {
+                id: STEALTH_MISSION_ID.to_string(),
+                objective: 2,
+            },
+        ] {
+            position.clone().write(&mut save);
+            assert_eq!(SavedMissionPosition::read(&save), position);
+        }
+    }
+
+    #[test]
+    fn a_world_writer_adopts_the_mission_authoritys_progress() {
+        let mut save = SaveGame::default();
+
+        // The mission authority wrote a content objective; the world knows
+        // only the id and must not reinterpret the word.
+        SavedMissionPosition::Content {
+            id: STEALTH_MISSION_ID.to_string(),
+            objective: 3,
+        }
+        .write(&mut save);
+        SavedMissionPosition::adopting(&save, Some(STEALTH_MISSION_ID)).write(&mut save);
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Content {
+                id: STEALTH_MISSION_ID.to_string(),
+                objective: 3,
+            }
+        );
+
+        // A different content mission cannot reuse that objective: the world
+        // writes the new mission at its start instead.
+        SavedMissionPosition::adopting(&save, Some(CHASE_MISSION_ID)).write(&mut save);
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Content {
+                id: CHASE_MISSION_ID.to_string(),
+                objective: 0,
+            }
+        );
+
+        // Switching back to the heist: the old word was an objective index,
+        // not a stage, so it starts at the cold open.
+        SavedMissionPosition::adopting(&save, Some(HEIST_MISSION_ID)).write(&mut save);
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Heist {
+                id: Some(HEIST_MISSION_ID.to_string()),
+                stage: Stage::ColdOpen.save_index(),
+            }
+        );
+
+        // A heist stage already in the save survives a world write unchanged.
+        save.mission_stage = Stage::Getaway.save_index();
+        SavedMissionPosition::adopting(&save, Some(HEIST_MISSION_ID)).write(&mut save);
+        assert_eq!(save.mission_stage, Stage::Getaway.save_index());
+
+        // Leaving the mission clears the id but keeps the heist stage.
+        SavedMissionPosition::adopting(&save, None).write(&mut save);
+        assert_eq!(save.mission_id, None);
+        assert_eq!(save.mission_stage, Stage::Getaway.save_index());
+    }
+
+    #[test]
+    fn content_mission_active_is_the_shared_predicate() {
+        let mut mission = Mission::new(&Level::procedural());
+        assert!(!mission.content_mission_active(), "the heist is not content");
+        mission
+            .start_mission(STEALTH_MISSION_ID)
+            .expect("the stealth mission is registered at start");
+        assert!(mission.content_mission_active());
+        assert_eq!(mission.content_mission_position(), mission.mission_position());
+        mission
+            .start_mission(HEIST_MISSION_ID)
+            .expect("the heist is registered");
+        assert!(!mission.content_mission_active());
+        assert_eq!(mission.content_mission_position(), None);
     }
 
     #[test]

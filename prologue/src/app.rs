@@ -35,8 +35,8 @@ use crate::{
     level::{Level, CASH_REQUIRED},
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
-        Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
-        HEIST_MISSION_ID,
+        Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, SavedMissionPosition,
+        Stage, WeaponSnapshot,
     },
     netplay::{
         NetplayConfig, NetplayEntity, NetplayError, NetplayEvent, NetplayMode, NetplaySession,
@@ -2301,7 +2301,7 @@ fn minimap_anchor(mission: &Mission) -> Vec3 {
 /// The marker's kind picks the blip, so a vehicle target is not drawn as a
 /// plain objective dot.
 fn objective_marker(mission: &Mission, level: &Level) -> Option<(Vec3, u8)> {
-    if content_mission_active(mission) {
+    if mission.content_mission_active() {
         let run = mission.director().run()?;
         let index = match run.current_id() {
             Some(current) => run.def().index_of(current)?,
@@ -2313,14 +2313,6 @@ fn objective_marker(mission: &Mission, level: &Level) -> Option<(Vec3, u8)> {
     }
     heist_objective_position(mission, level)
         .map(|position| (position, hud::MinimapLayout::BLIP_OBJECTIVE))
-}
-
-/// Whether an authored content mission (any run but the heist) is active.
-fn content_mission_active(mission: &Mission) -> bool {
-    mission
-        .director()
-        .active_id()
-        .is_some_and(|id| id != HEIST_MISSION_ID)
 }
 
 /// World position of the current objective marker (see [`objective_marker`]).
@@ -2779,39 +2771,6 @@ fn camera_basis(view: &CameraView) -> (Vec3, Vec3) {
 // Saves
 // ---------------------------------------------------------------------------
 
-/// Stage order used by `SaveGame::mission_stage`.
-///
-/// Appending is safe; existing indices must never be reordered or an old save
-/// would resume on the wrong stage.
-const SAVE_STAGES: [Stage; 12] = [
-    Stage::ColdOpen,
-    Stage::FollowTrevor,
-    Stage::HostageControl,
-    Stage::PlantC4,
-    Stage::BlowVault,
-    Stage::CollectCash,
-    Stage::PoliceArrival,
-    Stage::StreetShootout,
-    Stage::Getaway,
-    Stage::TrainCrossing,
-    Stage::Passed,
-    Stage::Failed,
-];
-
-fn stage_index(stage: Stage) -> u32 {
-    SAVE_STAGES
-        .iter()
-        .position(|&candidate| candidate == stage)
-        .unwrap_or(0) as u32
-}
-
-fn stage_from_index(index: u32) -> Stage {
-    SAVE_STAGES
-        .get(index as usize)
-        .copied()
-        .unwrap_or(Stage::ColdOpen)
-}
-
 /// Active quick-save slot: the mode and slot the settings remember.
 fn quick_slot(settings: &EngineSettings) -> (GameMode, u8) {
     (
@@ -3100,17 +3059,21 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
     let mut save = SaveGame::new(mode, slot);
     let position = mission.player.position();
     save.playtime_secs = mission.total_time.max(0.0) as f64;
-    // A content run has no heist stage of its own: `mission_id` names it and
-    // `mission_stage` carries its objective index instead (the format has one
-    // progress field, and the id says which meaning applies). A version 1 save
-    // has no mission id, and the heist keeps the plain stage index.
-    match mission.content_mission_position() {
-        Some((id, objective)) => {
-            save.mission_id = Some(id.to_string());
-            save.mission_stage = objective as u32;
-        }
-        None => save.mission_stage = stage_index(mission.stage),
-    }
+    // The format has one progress field, so the id says which meaning it has
+    // (see [`SavedMissionPosition`]): a content run stores its objective
+    // index, the heist stores its stage index. A version 1 save has no
+    // mission id and is read as the heist case.
+    let saved_position = match mission.content_mission_position() {
+        Some((id, objective)) => SavedMissionPosition::Content {
+            id: id.to_string(),
+            objective: objective as u32,
+        },
+        None => SavedMissionPosition::Heist {
+            id: None,
+            stage: mission.stage.save_index(),
+        },
+    };
+    saved_position.write(&mut save);
     save.player_position = [position.x, position.y, position.z];
     save.player_yaw = mission.player.actor.yaw;
     save.player_health = mission.player.health;
@@ -3159,22 +3122,22 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
 
 /// Restores the mission position a save carries, before its checkpoint.
 ///
-/// A version 1 save has no mission id and the heist is identified by its own
-/// id: both keep the existing path, where the checkpoint's heist stage is the
-/// position. For any other registered mission, `mission_id` names it and
-/// `mission_stage` carries the objective index (see [`save_from_mission`]).
+/// The pair is decoded by the one save rule ([`SavedMissionPosition`]): a
+/// version 1 save has no mission id, and a save naming the heist keeps the
+/// existing path where the checkpoint's heist stage is the position. For any
+/// other registered mission, `mission_id` names it and `mission_stage`
+/// carries the objective index (see [`save_from_mission`]).
 ///
 /// Returns false and leaves the active run untouched when the id is not
 /// registered or the index is out of range
 /// ([`Mission::restore_mission_position`]).
 fn restore_saved_mission(mission: &mut Mission, save: &SaveGame) -> bool {
-    let Some(id) = save.mission_id.as_deref() else {
-        return true;
-    };
-    if id == HEIST_MISSION_ID {
-        return true;
+    match SavedMissionPosition::read(save) {
+        SavedMissionPosition::Heist { .. } => true,
+        SavedMissionPosition::Content { id, objective } => {
+            mission.restore_mission_position(&id, objective as usize)
+        }
     }
-    mission.restore_mission_position(id, save.mission_stage as usize)
 }
 
 /// Ammo of the weapon [`InventorySnapshot::restore`] equips: the saved
@@ -3222,7 +3185,7 @@ fn checkpoint_from_save(save: &SaveGame) -> Checkpoint {
         100.0
     };
     Checkpoint {
-        stage: stage_from_index(save.mission_stage),
+        stage: Stage::from_save_index(save.mission_stage),
         pos: Vec3::new(
             save.player_position[0],
             save.player_position[1],
@@ -3292,20 +3255,12 @@ mod tests {
     use crate::actors::Cop;
     use crate::camera::Ease;
     use crate::level::{CameraKey, CameraPath, Level, StaticBatch, TextureSlot};
+    use crate::mission::HEIST_MISSION_ID;
     use crate::missions::{CHASE_MISSION_ID, STEALTH_MISSION_ID};
     use crate::render::SectorBatches;
     use crate::vehicles::{Car, PursuitCar};
     use ow_world::streaming::{ChunkLod, SectorId, StreamingBudget, StreamingConfig};
     use std::collections::BTreeMap;
-
-    #[test]
-    fn stage_indices_round_trip() {
-        for (index, stage) in SAVE_STAGES.iter().enumerate() {
-            assert_eq!(stage_index(*stage), index as u32, "{stage:?}");
-            assert_eq!(stage_from_index(index as u32), *stage, "{stage:?}");
-        }
-        assert_eq!(stage_from_index(u32::MAX), Stage::ColdOpen);
-    }
 
     #[test]
     fn quick_slot_maps_the_mode_preference_and_clamps() {
@@ -4183,7 +4138,15 @@ mod tests {
         let save = save_from_mission(&mission, GameMode::Sandbox, 4);
         assert_eq!(save.mode, GameMode::Sandbox);
         assert_eq!(save.slot, 4);
-        assert_eq!(save.mission_stage, stage_index(Stage::ColdOpen));
+        assert_eq!(save.mission_stage, Stage::ColdOpen.save_index());
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Heist {
+                id: None,
+                stage: Stage::ColdOpen.save_index(),
+            },
+            "the heist writer stores the stage meaning with no id"
+        );
         assert_eq!(save.cash, 4321);
         assert!((save.player_health - 66.0).abs() < 1e-6);
         assert!((save.playtime_secs - 99.5).abs() < 1e-6);
@@ -4344,7 +4307,7 @@ mod tests {
 
         let save = save_from_mission(&mission, GameMode::Story, 2);
         assert_eq!(save.mission_id, None, "the heist keeps the stage path");
-        assert_eq!(save.mission_stage, stage_index(Stage::Getaway));
+        assert_eq!(save.mission_stage, Stage::Getaway.save_index());
 
         let mut fresh = Mission::new(&level);
         assert!(restore_saved_mission(&mut fresh, &save));
@@ -4367,6 +4330,56 @@ mod tests {
             .any(|event| matches!(event, MissionEvent::LevelDirty)));
     }
 
+    /// A save that still names the heist in `mission_id` keeps the stage
+    /// meaning: the id is a name, not a switch to the content objective.
+    #[test]
+    fn a_heist_save_with_a_mission_id_still_restores_its_stage() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.stage = Stage::Getaway;
+        let mut save = save_from_mission(&mission, GameMode::Story, 2);
+        assert_eq!(save.mission_id, None, "the heist writer leaves the id empty");
+        // Another writer (a world, or an older build) may fill the id in.
+        save.mission_id = Some(HEIST_MISSION_ID.to_string());
+        assert_eq!(save.mission_stage, Stage::Getaway.save_index());
+
+        let mut fresh = Mission::new(&level);
+        assert!(restore_saved_mission(&mut fresh, &save));
+        assert_eq!(
+            fresh.mission_position(),
+            Some((HEIST_MISSION_ID, 0)),
+            "the heist id must not be read as objective {}",
+            save.mission_stage
+        );
+        fresh.checkpoint = Some(checkpoint_from_save(&save));
+        let _ = fresh.restart_from_checkpoint(&mut level);
+        assert_eq!(fresh.stage, Stage::Getaway);
+    }
+
+    /// A version-1 save has no mission id field at all: its word keeps
+    /// loading as a heist stage, exactly as before the content missions.
+    #[test]
+    fn a_v1_save_without_a_mission_id_loads_its_heist_stage() {
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        save.mission_id = None;
+        save.mission_stage = Stage::StreetShootout.save_index();
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Heist {
+                id: None,
+                stage: Stage::StreetShootout.save_index(),
+            }
+        );
+
+        let mut mission = Mission::new(&Level::procedural());
+        assert!(restore_saved_mission(&mut mission, &save));
+        assert_eq!(
+            checkpoint_from_save(&save).stage,
+            Stage::StreetShootout,
+            "a v1 payload keeps its heist stage"
+        );
+    }
+
     /// The content-mission half of the save: the payload carries the run's id
     /// and objective index, and loading restores that position instead of a
     /// heist stage.
@@ -4387,6 +4400,14 @@ mod tests {
             save.mission_stage,
             2,
             "a content save carries the objective index in mission_stage"
+        );
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Content {
+                id: STEALTH_MISSION_ID.to_string(),
+                objective: 2,
+            },
+            "the content writer stores the objective meaning under its id"
         );
 
         // The load path: restore the run by id + index, then its checkpoint.
