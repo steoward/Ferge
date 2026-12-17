@@ -23,6 +23,17 @@
 //! [`HandlingConfig::gear_ratios`] and [`HandlingConfig::final_drive_ratio`]
 //! keep their defaults.
 //!
+//! # Chassis geometry
+//!
+//! The classic table carries no track, wheelbase, wheel radius or mount height
+//! columns, so [`HandlingConfig::chassis`] keeps its default here. A caller
+//! that knows the vehicle's real dimensions (for example from the parsed model
+//! bounds via [`crate::handling::ChassisGeometry::from_model_bounds`]) sets
+//! them on the config explicitly; the parser never guesses them from unrelated
+//! columns. The complete numeric row stays available in
+//! [`HandlingEntry::columns`] for a caller whose table variant does carry
+//! geometry.
+//!
 //! # Parsing policy
 //!
 //! - A `!` starts a comment that runs to the end of the line. Lines whose
@@ -338,6 +349,20 @@ suv    2100.0 1.2  80 0.0 0.0  0.1 1.0 6 0.6 1.2 160.0 0.8 0.50 1.2 30.0 1.4 1.2
     }
 
     #[test]
+    fn classic_rows_leave_chassis_geometry_at_its_default() {
+        // The RAGE text layout has no wheelbase/track/radius columns; even a
+        // long row must not be reinterpreted as geometry.
+        let data = HandlingData::parse(
+            "SUV 2100.0 1.2 80 0.0 0.0 0.1 1.0 6 0.6 1.2 160.0 0.8 0.50 1.2 30.0 1.4 1.2 1.1 0.1 0.5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            data.get("SUV").unwrap().config.chassis,
+            crate::handling::ChassisGeometry::default()
+        );
+    }
+
+    #[test]
     fn lookup_is_case_insensitive() {
         let data = sample();
         for query in ["ADDER", "Adder", "adder", "aDdEr"] {
@@ -519,6 +544,15 @@ suv    2100.0 1.2  80 0.0 0.0  0.1 1.0 6 0.6 1.2 160.0 0.8 0.50 1.2 30.0 1.4 1.2
             (0.2..=2.5).contains(&config.tire_grip_longitudinal),
             "longitudinal grip {}",
             config.tire_grip_longitudinal
+        );
+
+        // The classic table has no chassis geometry columns: the parser must
+        // leave the historical chassis untouched (sanitisation happens in the
+        // vehicle simulation, not here).
+        assert_eq!(
+            config.chassis,
+            crate::handling::ChassisGeometry::default(),
+            "the parser must not invent chassis geometry"
         );
 
         let drivetrain_matches = match config.drivetrain {

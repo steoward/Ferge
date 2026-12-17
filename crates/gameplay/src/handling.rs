@@ -8,9 +8,103 @@ pub enum DrivetrainType {
     AllWheelDrive,
 }
 
+/// Physical chassis geometry the four wheel raycasts are placed with.
+///
+/// These are per-vehicle lengths: the wheel mounts, the tire contact patches,
+/// the suspension rays and the weight-transfer arms are all built from them.
+/// [`Self::default`] reproduces the historical fixed chassis (1.70 m track,
+/// 2.70 m wheelbase, 0.34 m wheels mounted 0.35 m above the chassis origin),
+/// so a vehicle that supplies no geometry behaves exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChassisGeometry {
+    /// Distance between the left and right wheel centres, in metres.
+    pub track: f32,
+    /// Distance between the front and rear axle centres, in metres.
+    pub wheelbase: f32,
+    /// Wheel (tire) radius in metres: the contact patch is this far below the
+    /// wheel centre, and the suspension ray starts this far above the ground.
+    pub wheel_radius: f32,
+    /// Vertical distance from the chassis origin to the suspension mounts.
+    pub mount_height: f32,
+}
+
+impl Default for ChassisGeometry {
+    fn default() -> Self {
+        Self {
+            track: DEFAULT_TRACK,
+            wheelbase: DEFAULT_WHEELBASE,
+            wheel_radius: DEFAULT_WHEEL_RADIUS,
+            mount_height: DEFAULT_MOUNT_HEIGHT,
+        }
+    }
+}
+
+impl ChassisGeometry {
+    /// Half the track: lateral distance from the chassis centreline to a wheel
+    /// mount, i.e. the lateral weight-transfer denominator.
+    pub fn half_track(self) -> f32 {
+        self.track * 0.5
+    }
+
+    /// Half the wheelbase: longitudinal distance from the chassis centre to an
+    /// axle, i.e. the pitch weight-transfer denominator.
+    pub fn half_wheelbase(self) -> f32 {
+        self.wheelbase * 0.5
+    }
+
+    /// Estimates the chassis geometry from a parsed vehicle model's
+    /// axis-aligned bounds (its min and max corners, in metres).
+    ///
+    /// A body bounding box is an envelope: it knows the vehicle's overall
+    /// width, height and length, not where the wheel wells are. The estimate
+    /// therefore scales the box by documented fractions (87% of the width for
+    /// the track, 55% of the length for the wheelbase, 23% of the height for
+    /// the wheel radius). Explicit geometry from vehicle metadata should
+    /// always be preferred when the caller has it.
+    ///
+    /// Hostile bounds are handled per axis: a non-finite, zero or negative
+    /// extent (including inverted corners) leaves that field at its default,
+    /// and finite extents are clamped to the legal range. The mount height is
+    /// a suspension attachment choice rather than a body dimension, so it
+    /// keeps its default.
+    pub fn from_model_bounds(bounds_min: Vec3, bounds_max: Vec3) -> Self {
+        let default = Self::default();
+        let extent = |min: f32, max: f32| {
+            let extent = max - min;
+            if extent.is_finite() && extent > 0.0 {
+                Some(extent)
+            } else {
+                None
+            }
+        };
+        sanitize_chassis(Self {
+            track: extent(bounds_min.x, bounds_max.x)
+                .map_or(default.track, |width| width * ESTIMATED_TRACK_FRACTION),
+            wheelbase: extent(bounds_min.z, bounds_max.z)
+                .map_or(default.wheelbase, |length| length * ESTIMATED_WHEELBASE_FRACTION),
+            wheel_radius: extent(bounds_min.y, bounds_max.y)
+                .map_or(default.wheel_radius, |height| height * ESTIMATED_WHEEL_RADIUS_FRACTION),
+            mount_height: default.mount_height,
+        })
+    }
+
+    /// Lowest chassis-origin height above the ground the suspension geometry
+    /// is planned for: the ground clamp, the mount/wheel-radius offset, and
+    /// margin.
+    fn min_suspension_origin(self) -> f32 {
+        GROUND_CLAMP_HEIGHT + (self.mount_height - self.wheel_radius) + 0.01
+    }
+}
+
 /// Comprehensive vehicle handling configuration matching RAGE handling.dat parameters.
 #[derive(Debug, Clone)]
 pub struct HandlingConfig {
+    /// Chassis geometry: wheel positions and size. Defaults to the historical
+    /// fixed chassis; parsed vehicle data may supply a per-vehicle value.
+    ///
+    /// Applied when the vehicle is constructed ([`FourWheelVehicle::new`]);
+    /// mutating it afterwards does not move the existing wheel mounts.
+    pub chassis: ChassisGeometry,
     /// Total vehicle curb mass in kilograms.
     pub mass: f32,
     /// Aerodynamic air resistance drag coefficient.
@@ -59,6 +153,7 @@ pub struct HandlingConfig {
 impl Default for HandlingConfig {
     fn default() -> Self {
         Self {
+            chassis: ChassisGeometry::default(),
             mass: 1550.0,
             drag_coefficient: 0.32,
             downforce_mult: 1.5,
@@ -83,10 +178,34 @@ impl Default for HandlingConfig {
     }
 }
 
-// Chassis geometry (a 1.70 m wide, 2.70 m wheelbase car).
-const HALF_TRACK: f32 = 0.85;
-const HALF_WHEELBASE: f32 = 1.35;
-const MOUNT_HEIGHT: f32 = 0.35;
+// Chassis geometry defaults: the historical fixed chassis (a 1.70 m track,
+// 2.70 m wheelbase car with 0.34 m wheels mounted 0.35 m above the origin).
+const DEFAULT_TRACK: f32 = 1.70;
+const DEFAULT_WHEELBASE: f32 = 2.70;
+const DEFAULT_WHEEL_RADIUS: f32 = 0.34;
+const DEFAULT_MOUNT_HEIGHT: f32 = 0.35;
+
+// Legal chassis geometry range, in metres. Zero, negative and non-finite
+// lengths are meaningless and fall back to the defaults before these clamps;
+// finite positive ones are bounded here so a hostile model cannot build a
+// kilometres-wide chassis.
+const MIN_TRACK: f32 = 0.5;
+const MAX_TRACK: f32 = 4.0;
+const MIN_WHEELBASE: f32 = 0.5;
+const MAX_WHEELBASE: f32 = 8.0;
+const MIN_WHEEL_RADIUS: f32 = 0.05;
+const MAX_WHEEL_RADIUS: f32 = 1.2;
+const MIN_MOUNT_HEIGHT: f32 = 0.05;
+const MAX_MOUNT_HEIGHT: f32 = 2.0;
+
+/// Fractions of a parsed model's bounding box used when the geometry has to be
+/// estimated: the track takes 87% of the width (a tire half-width plus fender
+/// inboard per side), the wheelbase 55% of the length (the rest is front/rear
+/// overhang) and the wheel radius 23% of the height (a wheel diameter just
+/// under half the body height).
+const ESTIMATED_TRACK_FRACTION: f32 = 0.87;
+const ESTIMATED_WHEELBASE_FRACTION: f32 = 0.55;
+const ESTIMATED_WHEEL_RADIUS_FRACTION: f32 = 0.23;
 
 /// Physical slip ratio at which the tire reaches peak longitudinal grip.
 ///
@@ -141,14 +260,6 @@ const MAX_LINEAR_SPEED: f32 = 100.0;
 /// or teleport otherwise injects far more energy than the spring can absorb
 /// (a light car pogos forever because the damper spike throws it back up).
 const DAMPER_LOAD_MULTIPLE: f32 = 10.0;
-
-/// Default wheel radius, matching [`WheelState::new`].
-const DEFAULT_WHEEL_RADIUS: f32 = 0.34;
-
-/// Lowest chassis-origin height above the ground the suspension geometry is
-/// planned for: the ground clamp, the mount/wheel-radius offset, and margin.
-const MIN_SUSPENSION_ORIGIN: f32 =
-    GROUND_CLAMP_HEIGHT + (MOUNT_HEIGHT - DEFAULT_WHEEL_RADIUS) + 0.01;
 
 /// Lowest torque factor a gear can deliver: a zero gear ratio leaves the car
 /// crawling instead of making it undriveable.
@@ -214,6 +325,9 @@ pub struct WheelState {
     pub relative_mount_point: Vec3,
     pub is_steering: bool,
     pub is_driven: bool,
+    /// Wheel (tire) radius in metres. [`WheelState::new`] starts at the
+    /// historical default; [`FourWheelVehicle::new`] replaces it with the
+    /// configured [`ChassisGeometry::wheel_radius`].
     pub wheel_radius: f32,
     pub steer_angle: f32,
     pub current_suspension_length: f32,
@@ -262,7 +376,7 @@ impl WheelState {
             relative_mount_point: mount,
             is_steering,
             is_driven,
-            wheel_radius: 0.34,
+            wheel_radius: DEFAULT_WHEEL_RADIUS,
             steer_angle: 0.0,
             current_suspension_length: 0.45,
             suspension_velocity: 0.0,
@@ -323,17 +437,23 @@ impl FourWheelVehicle {
         // Spawn at the static equilibrium height instead of a fixed guess: a
         // light or soft car dropped from 0.5 m can bounce forever.
         let equilibrium_height = handling.suspension_rest_height();
-        let mount_height = MOUNT_HEIGHT;
+        let geometry = handling.chassis;
+        let mount_height = geometry.mount_height;
+        let half_track = geometry.half_track();
+        let half_wheelbase = geometry.half_wheelbase();
 
         let is_fwd = handling.drivetrain == DrivetrainType::FrontWheelDrive || handling.drivetrain == DrivetrainType::AllWheelDrive;
         let is_rwd = handling.drivetrain == DrivetrainType::RearWheelDrive || handling.drivetrain == DrivetrainType::AllWheelDrive;
 
-        let wheels = [
-            WheelState::new(WheelCorner::FrontLeft, Vec3::new(-HALF_TRACK, mount_height, HALF_WHEELBASE), true, is_fwd),
-            WheelState::new(WheelCorner::FrontRight, Vec3::new(HALF_TRACK, mount_height, HALF_WHEELBASE), true, is_fwd),
-            WheelState::new(WheelCorner::RearLeft, Vec3::new(-HALF_TRACK, mount_height, -HALF_WHEELBASE), false, is_rwd),
-            WheelState::new(WheelCorner::RearRight, Vec3::new(HALF_TRACK, mount_height, -HALF_WHEELBASE), false, is_rwd),
+        let mut wheels = [
+            WheelState::new(WheelCorner::FrontLeft, Vec3::new(-half_track, mount_height, half_wheelbase), true, is_fwd),
+            WheelState::new(WheelCorner::FrontRight, Vec3::new(half_track, mount_height, half_wheelbase), true, is_fwd),
+            WheelState::new(WheelCorner::RearLeft, Vec3::new(-half_track, mount_height, -half_wheelbase), false, is_rwd),
+            WheelState::new(WheelCorner::RearRight, Vec3::new(half_track, mount_height, -half_wheelbase), false, is_rwd),
         ];
+        for wheel in &mut wheels {
+            wheel.wheel_radius = geometry.wheel_radius;
+        }
 
         Self {
             handling,
@@ -476,9 +596,9 @@ impl FourWheelVehicle {
         let mut compression = [0.0f32; 4];
         let mut arms = [Vec3::ZERO; 4];
 
-        let max_ray_len = self.handling.suspension_rest_length + 0.34; // Spring rest + tire radius
-
         for (index, w) in self.wheels.iter_mut().enumerate() {
+            // Spring rest plus this wheel's tire radius.
+            let max_ray_len = self.handling.suspension_rest_length + w.wheel_radius;
             let world_mount = self.position + self.rotation.rotate_vector(w.relative_mount_point);
             let ray_origin = world_mount;
             let wheel_bottom = ray_origin.y - max_ray_len;
@@ -1041,11 +1161,44 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Validates chassis geometry so malformed public fields cannot poison or
+/// collapse the simulation.
+///
+/// A non-finite or non-positive length is meaningless, so it falls back to the
+/// historical default; a finite positive one is clamped to the legal range.
+fn sanitize_chassis(chassis: ChassisGeometry) -> ChassisGeometry {
+    let defaults = ChassisGeometry::default();
+    let sanitize = |value: f32, default: f32, min: f32, max: f32| {
+        if value.is_finite() && value > 0.0 {
+            value.clamp(min, max)
+        } else {
+            default
+        }
+    };
+    ChassisGeometry {
+        track: sanitize(chassis.track, defaults.track, MIN_TRACK, MAX_TRACK),
+        wheelbase: sanitize(chassis.wheelbase, defaults.wheelbase, MIN_WHEELBASE, MAX_WHEELBASE),
+        wheel_radius: sanitize(
+            chassis.wheel_radius,
+            defaults.wheel_radius,
+            MIN_WHEEL_RADIUS,
+            MAX_WHEEL_RADIUS,
+        ),
+        mount_height: sanitize(
+            chassis.mount_height,
+            defaults.mount_height,
+            MIN_MOUNT_HEIGHT,
+            MAX_MOUNT_HEIGHT,
+        ),
+    }
+}
+
 /// Validates a handling configuration so malformed public fields cannot
 /// poison or panic the simulation.
 fn sanitize_handling(mut handling: HandlingConfig) -> HandlingConfig {
     let defaults = HandlingConfig::default();
 
+    handling.chassis = sanitize_chassis(handling.chassis);
     handling.mass = finite_or(handling.mass, defaults.mass).clamp(MIN_MASS, MAX_MASS);
     handling.drag_coefficient =
         finite_or(handling.drag_coefficient, defaults.drag_coefficient).clamp(0.0, 2.0);
@@ -1100,7 +1253,7 @@ fn sanitize_handling(mut handling: HandlingConfig) -> HandlingConfig {
     // are individually legal; the combination is what has to be checked.
     // Rest length is raised rather than travel cut, so the requested travel
     // (the useful part) is preserved.
-    let min_rest_length = handling.suspension_travel * 0.8 + MIN_SUSPENSION_ORIGIN;
+    let min_rest_length = handling.suspension_travel * 0.8 + handling.chassis.min_suspension_origin();
     handling.suspension_rest_length = handling
         .suspension_rest_length
         .max(min_rest_length)
@@ -1135,13 +1288,14 @@ impl HandlingConfig {
     /// and pogo on its landing. Sanitises itself, so it is safe on any input.
     fn suspension_rest_height(&self) -> f32 {
         let handling = sanitize_handling(self.clone());
+        let geometry = handling.chassis;
         let static_compression =
             (handling.mass * 9.81 / (4.0 * handling.suspension_stiffness))
                 .clamp(0.0, handling.suspension_travel);
-        // Mirrors the raycast: current_length = origin.y + MOUNT_HEIGHT
+        // Mirrors the raycast: current_length = origin.y + mount_height
         // − ground − wheel_radius at equilibrium equals rest − compression.
-        (handling.suspension_rest_length - static_compression + DEFAULT_WHEEL_RADIUS
-            - MOUNT_HEIGHT)
+        (handling.suspension_rest_length - static_compression + geometry.wheel_radius
+            - geometry.mount_height)
             .max(GROUND_CLAMP_HEIGHT)
     }
 }
@@ -1442,7 +1596,7 @@ mod tests {
         let deceleration = (speed_before - speed_after) / elapsed;
         let cg_height = car.position.y.max(0.2);
         let physical = 2.0 * car.handling.mass * deceleration * cg_height
-            / (2.0 * HALF_WHEELBASE);
+            / (2.0 * car.handling.chassis.half_wheelbase());
         let measured = differential_sum / samples as f32;
 
         assert!(measured > 0.0, "braking should load the front axle: {measured}");
@@ -1467,6 +1621,169 @@ mod tests {
             left > right,
             "a right turn should load the left wheels: left={left}, right={right}"
         );
+    }
+
+    // ---- chassis geometry --------------------------------------------------
+
+    /// Parsed body bounds of the prologue SUV (2.3047 m wide, 1.8022 m tall,
+    /// 5.2773 m long), centred in X/Z with its tire bottoms at y = 0.
+    fn suv_model_bounds() -> (Vec3, Vec3) {
+        (
+            Vec3::new(-1.15235, 0.0, -2.63865),
+            Vec3::new(1.15235, 1.8022, 2.63865),
+        )
+    }
+
+    #[test]
+    fn default_chassis_is_the_historical_chassis() {
+        let geometry = ChassisGeometry::default();
+        assert_eq!(geometry.track, 1.70);
+        assert_eq!(geometry.wheelbase, 2.70);
+        assert_eq!(geometry.wheel_radius, 0.34);
+        assert_eq!(geometry.mount_height, 0.35);
+        assert_eq!(geometry.half_track(), 0.85);
+        assert_eq!(geometry.half_wheelbase(), 1.35);
+
+        let car = FourWheelVehicle::new(HandlingConfig::default());
+        let expected = [
+            Vec3::new(-0.85, 0.35, 1.35),
+            Vec3::new(0.85, 0.35, 1.35),
+            Vec3::new(-0.85, 0.35, -1.35),
+            Vec3::new(0.85, 0.35, -1.35),
+        ];
+        for (wheel, mount) in car.wheels.iter().zip(expected) {
+            assert_eq!(wheel.relative_mount_point, mount);
+            assert_eq!(wheel.wheel_radius, 0.34);
+        }
+    }
+
+    #[test]
+    fn parsed_model_bounds_scale_mounts_and_transfer_arms() {
+        let (min, max) = suv_model_bounds();
+        let geometry = ChassisGeometry::from_model_bounds(min, max);
+        let car = FourWheelVehicle::new(HandlingConfig {
+            chassis: geometry,
+            ..Default::default()
+        });
+        let stock = FourWheelVehicle::new(HandlingConfig::default());
+
+        // The wheel mounts *are* the weight-transfer arms: the lateral arm is
+        // half the track and the longitudinal arm half the wheelbase, and the
+        // contact patch radius is the wheel radius.
+        assert!((car.wheels[1].relative_mount_point.x - geometry.half_track()).abs() < 1.0e-6);
+        assert!((car.wheels[0].relative_mount_point.z - geometry.half_wheelbase()).abs() < 1.0e-6);
+        assert_eq!(car.wheels[0].wheel_radius, geometry.wheel_radius);
+
+        let lateral_ratio =
+            car.wheels[1].relative_mount_point.x / stock.wheels[1].relative_mount_point.x;
+        let pitch_ratio =
+            car.wheels[0].relative_mount_point.z / stock.wheels[0].relative_mount_point.z;
+        assert!((lateral_ratio - geometry.track / 1.70).abs() < 1.0e-5);
+        assert!((pitch_ratio - geometry.wheelbase / 2.70).abs() < 1.0e-5);
+
+        // The drawn SUV mesh measures a 2.00 m track, 2.90 m wheelbase and
+        // 0.42 m wheels: the bounds estimate lands within 1% of it, i.e. it
+        // corrects the historical 1.176x lateral / 1.074x pitch mismatch.
+        assert!((lateral_ratio - 2.00 / 1.70).abs() < 0.01, "lateral {lateral_ratio}");
+        assert!((pitch_ratio - 2.90 / 2.70).abs() < 0.01, "pitch {pitch_ratio}");
+        assert!(
+            (geometry.wheel_radius - 0.42).abs() < 0.01,
+            "radius {}",
+            geometry.wheel_radius
+        );
+    }
+
+    #[test]
+    fn hostile_model_bounds_fall_back_to_default_geometry() {
+        let default = ChassisGeometry::default();
+        let hostile = [
+            // Zero extents.
+            (Vec3::ZERO, Vec3::ZERO),
+            // Inverted corners: negative extents.
+            (Vec3::new(2.0, 2.0, 2.0), Vec3::new(1.0, 1.0, 1.0)),
+            // NaN corners.
+            (Vec3::splat(f32::NAN), Vec3::splat(f32::NAN)),
+            // Infinite extent.
+            (Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY)),
+        ];
+        for (min, max) in hostile {
+            assert_eq!(ChassisGeometry::from_model_bounds(min, max), default);
+        }
+
+        // The fallback is per axis: a hostile width keeps the default track
+        // while valid length and height still derive.
+        let mixed = ChassisGeometry::from_model_bounds(
+            Vec3::new(f32::NAN, 0.0, -2.63865),
+            Vec3::new(1.0, 1.8022, 2.63865),
+        );
+        assert_eq!(mixed.track, default.track);
+        assert!((mixed.wheelbase - 5.2773 * ESTIMATED_WHEELBASE_FRACTION).abs() < 1.0e-4);
+        assert!((mixed.wheel_radius - 1.8022 * ESTIMATED_WHEEL_RADIUS_FRACTION).abs() < 1.0e-4);
+
+        // A finite but absurd extent is clamped, never infinite.
+        let huge = ChassisGeometry::from_model_bounds(Vec3::ZERO, Vec3::splat(f32::MAX));
+        assert_eq!(huge.track, MAX_TRACK);
+        assert_eq!(huge.wheelbase, MAX_WHEELBASE);
+        assert_eq!(huge.wheel_radius, MAX_WHEEL_RADIUS);
+        assert_eq!(huge.mount_height, default.mount_height);
+    }
+
+    #[test]
+    fn hostile_chassis_fields_are_sanitized() {
+        let defaults = ChassisGeometry::default();
+        let hostile = [
+            ChassisGeometry {
+                track: f32::NAN,
+                wheelbase: -1.0,
+                wheel_radius: 0.0,
+                mount_height: f32::INFINITY,
+            },
+            ChassisGeometry {
+                track: f32::INFINITY,
+                wheelbase: f32::NAN,
+                wheel_radius: -0.5,
+                mount_height: -0.1,
+            },
+        ];
+        for chassis in hostile {
+            let car = FourWheelVehicle::new(HandlingConfig {
+                chassis,
+                ..Default::default()
+            });
+            assert_eq!(car.handling.chassis, defaults);
+            assert_eq!(car.wheels[1].relative_mount_point, Vec3::new(0.85, 0.35, 1.35));
+            assert_eq!(car.wheels[0].wheel_radius, defaults.wheel_radius);
+        }
+
+        // Finite out-of-range values clamp instead of falling back.
+        let car = FourWheelVehicle::new(HandlingConfig {
+            chassis: ChassisGeometry {
+                track: 1.0e9,
+                wheelbase: 1.0e9,
+                wheel_radius: 1.0e9,
+                mount_height: 1.0e9,
+            },
+            ..Default::default()
+        });
+        assert_eq!(car.handling.chassis.track, MAX_TRACK);
+        assert_eq!(car.handling.chassis.wheelbase, MAX_WHEELBASE);
+        assert_eq!(car.handling.chassis.wheel_radius, MAX_WHEEL_RADIUS);
+        assert_eq!(car.handling.chassis.mount_height, MAX_MOUNT_HEIGHT);
+    }
+
+    #[test]
+    fn wheel_radius_lifts_the_spawn_height_by_its_difference() {
+        let small = FourWheelVehicle::new(HandlingConfig::default());
+        let large = FourWheelVehicle::new(HandlingConfig {
+            chassis: ChassisGeometry {
+                wheel_radius: 0.42,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        // Equilibrium origin = rest − compression + radius − mount, so a
+        // bigger wheel lifts the chassis by exactly the radius difference.
+        assert!((large.position.y - small.position.y - 0.08).abs() < 1.0e-5);
     }
 
     // ---- standstill --------------------------------------------------------
@@ -2136,7 +2453,8 @@ mod tests {
                 ..Default::default()
             });
             assert!(
-                car.handling.suspension_rest_length >= travel * 0.8 + MIN_SUSPENSION_ORIGIN,
+                car.handling.suspension_rest_length
+                    >= travel * 0.8 + car.handling.chassis.min_suspension_origin(),
                 "rest length {} was not raised for travel {travel}",
                 car.handling.suspension_rest_length
             );
