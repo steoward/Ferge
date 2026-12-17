@@ -625,6 +625,81 @@ mod tests {
         assert_eq!(largest, None);
     }
 
+    /// `sample_nearest` wraps by one period in both axes, clamps to the last
+    /// texel, and agrees with `get_pixel_vec4` at the texel it selects.
+    ///
+    /// Non-finite coordinates are part of the hostile-input contract: the
+    /// saturating float→int cast must never panic or index past the data, and
+    /// every returned channel stays finite.
+    #[test]
+    fn sample_nearest_wraps_clamps_and_survives_non_finite_coordinates() {
+        let texture = Texture::new("nearest", 4, 3, TextureFormat::RGBA8)
+            .with_data(test_data(4 * 3 * 4));
+        let coords = [-2.0f32, -1.0, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 2.0];
+        for u in coords {
+            for v in coords {
+                let base = texture.sample_nearest(u, v);
+                assert_eq!(texture.sample_nearest(u + 1.0, v), base, "u period ({u}, {v})");
+                assert_eq!(texture.sample_nearest(u, v + 1.0), base, "v period ({u}, {v})");
+                let expected = texture.get_pixel_vec4(
+                    ((u.rem_euclid(1.0) * 4.0).floor() as u32).min(3),
+                    ((v.rem_euclid(1.0) * 3.0).floor() as u32).min(2),
+                );
+                assert_eq!(base, expected, "texel selection ({u}, {v})");
+            }
+        }
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let sampled = texture.sample_nearest(bad, bad);
+            for channel in [sampled.x, sampled.y, sampled.z, sampled.w] {
+                assert!(channel.is_finite(), "non-finite channel for {bad}");
+            }
+        }
+
+        // Out-of-range pixel coordinates clamp to the edge texel instead of
+        // reading past the payload.
+        assert_eq!(texture.get_pixel_vec4(u32::MAX, u32::MAX), texture.get_pixel_vec4(3, 2));
+
+        // Zero-sized and empty textures short-circuit to opaque white.
+        for empty in [
+            Texture::new("zero-w", 0, 3, TextureFormat::RGBA8).with_data(vec![1, 2, 3, 4]),
+            Texture::new("zero-h", 3, 0, TextureFormat::RGBA8).with_data(vec![1, 2, 3, 4]),
+            Texture::new("no-data", 3, 3, TextureFormat::RGBA8),
+        ] {
+            assert_eq!(empty.sample_nearest(0.5, 0.5), Vec4::ONE);
+        }
+    }
+
+    /// Property lookups return exactly the stored variant: no default and no
+    /// type coercion live in `Material`, so a missing name is `None` and a
+    /// name re-written with another type returns the new variant. Consumers
+    /// own their defaults for missing/mistyped properties.
+    #[test]
+    fn properties_round_trip_exactly_with_no_type_coercion() {
+        let mut material = Material::new("props");
+        assert_eq!(material.get_property("missing"), None);
+
+        let entries = [
+            ("float", MaterialProperty::Float(0.25)),
+            ("vec2", MaterialProperty::Vec2(ow_math::Vec2::new(1.0, 2.0))),
+            ("vec3", MaterialProperty::Vec3(Vec3::new(1.0, 2.0, 3.0))),
+            ("vec4", MaterialProperty::Vec4(Vec4::new(1.0, 2.0, 3.0, 4.0))),
+            ("int", MaterialProperty::Int(-7)),
+            ("bool", MaterialProperty::Bool(true)),
+            ("texture", MaterialProperty::Texture(42)),
+        ];
+        for (name, property) in entries {
+            material.set_property(name, property);
+            assert_eq!(material.get_property(name), Some(&property), "{name}");
+        }
+
+        // Overwriting a name replaces the old type; a lookup never coerces it
+        // to what an earlier reader expected.
+        material.set_property("float", MaterialProperty::Int(7));
+        assert_eq!(material.get_property("float"), Some(&MaterialProperty::Int(7)));
+        assert!(matches!(material.get_property("float"), Some(MaterialProperty::Int(_))));
+    }
+
     /// The scalar material setters map every non-finite value onto a legal
     /// member of `[0, 1]` (qa-render sweep: setter → shader uniform).
     ///

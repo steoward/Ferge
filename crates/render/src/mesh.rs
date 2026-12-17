@@ -15,6 +15,11 @@ pub struct Vertex {
 }
 
 impl Vertex {
+    /// A vertex at `position` with neutral attributes.
+    ///
+    /// The default normal/tangent/bitangent are placeholders (`+Y`/`+X`/`+Z`),
+    /// not a handedness-correct TBN; author the frame or run
+    /// [`compute_tangents`] before normal mapping.
     pub fn new(position: Vec3) -> Self {
         Self {
             position,
@@ -151,6 +156,12 @@ impl Mesh {
     /// Non-finite positions are skipped; an empty (or entirely non-finite)
     /// mesh resets the bounds to zero instead of keeping stale values from a
     /// previous call.
+    ///
+    /// The sphere radius is an `f32`, so it saturates to infinity when the
+    /// true radius cannot be represented (vertices at opposite `f32` extremes:
+    /// half the box diagonal is ~5.9e38 > `f32::MAX`). That is still a
+    /// conservative bound; consumers that need a finite extent clamp it, as
+    /// `shadow_map` does with its slice extent.
     pub fn calculate_bounds(&mut self) {
         let mut min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
         let mut max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -191,6 +202,8 @@ impl Mesh {
         self.bounding_sphere = (center, max_dist);
     }
 
+    /// Whole triangles only: a trailing partial triangle in the index buffer
+    /// is not counted (and is dropped by the draw paths).
     pub fn triangle_count(&self) -> usize {
         self.index_buffer.index_count / 3
     }
@@ -767,6 +780,141 @@ mod tests {
         let mut no_vertices: Vec<Vertex> = Vec::new();
         super::compute_tangents(&mut no_vertices, &[0, 1, 2]);
         assert!(no_vertices.is_empty(), "no vertex may be invented");
+    }
+
+    /// Adversarial vertex soup: normals and UVs are drawn from a pool of NaN,
+    /// infinities, the `f32` extremes, subnormals and zero; positions mix the
+    /// same values with moderate coordinates; and the index list mixes valid,
+    /// repeated and out-of-range triangles.
+    ///
+    /// Contracts pinned on every round:
+    /// - the bounding box stays ordered (`min <= max` per axis) and its centre
+    ///   stays finite;
+    /// - every finite position lies inside the box and within the sphere
+    ///   radius;
+    /// - `compute_tangents` leaves every vertex with a finite, unit-length,
+    ///   mutually orthogonal tangent/bitangent pair, whatever the normal or UV.
+    ///
+    /// The `f32` corners at the top are the largest representable positions:
+    /// the box must still stay ordered and its centre finite. The sphere
+    /// radius saturates to infinity there because no `f32` radius can enclose
+    /// those corners (half the box diagonal is ~5.9e38 > `f32::MAX`), which is
+    /// the one non-finite result `calculate_bounds` documents.
+    #[test]
+    fn hostile_vertex_soup_keeps_bounds_and_tangent_basis_valid() {
+        let mesh = Mesh::new("extreme").with_vertices(vec![
+            Vertex::new(Vec3::new(f32::MAX, f32::MAX, f32::MAX)),
+            Vertex::new(Vec3::new(-f32::MAX, -f32::MAX, -f32::MAX)),
+            Vertex::new(Vec3::new(f32::MAX, -f32::MAX, 0.0)),
+        ]);
+        let (min, max) = mesh.bounding_box;
+        assert!(min.x <= max.x && min.y <= max.y && min.z <= max.z);
+        let (center, radius) = mesh.bounding_sphere;
+        assert!(center.x.is_finite() && center.y.is_finite() && center.z.is_finite());
+        assert!(radius >= 0.0);
+
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        // Normals and UVs get the full hostile pool; positions are mostly
+        // moderate so that finite-radius spheres are actually exercised
+        // (the extreme positions are the block above).
+        let pick = |bits: u32| -> f32 {
+            match bits % 8 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => f32::MAX,
+                4 => -f32::MAX,
+                5 => f32::MIN_POSITIVE,
+                6 => 0.0,
+                _ => (bits as f32) / 1.0e9,
+            }
+        };
+        let coord = |bits: u32| -> f32 {
+            match bits % 16 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => f32::MAX,
+                4 => -f32::MAX,
+                _ => (bits as f32 / u32::MAX as f32) * 20.0 - 10.0,
+            }
+        };
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        let mut saw_positive_radius = false;
+        for round in 0..512 {
+            let n = (next() % 16) as usize;
+            let mut verts: Vec<Vertex> = (0..n)
+                .map(|_| {
+                    // One extra draw per vertex: a vertex consumes eight values
+                    // and the generator's low bits cycle with period eight, so
+                    // without it every vertex in a round would be identical.
+                    let _phase = next();
+                    Vertex {
+                        position: Vec3::new(coord(next()), coord(next()), coord(next())),
+                        normal: Vec3::new(pick(next()), pick(next()), pick(next())),
+                        uv0: Vec2::new(pick(next()), pick(next())),
+                        ..Vertex::new(Vec3::ZERO)
+                    }
+                })
+                .collect();
+            let indices: Vec<u32> = (0..(next() % 30)).map(|_| next() % (n as u32 + 3)).collect();
+            let mut mesh = Mesh::new("soup").with_vertices(verts.clone());
+            mesh.index_buffer = IndexBuffer::new(indices.clone());
+            mesh.calculate_bounds();
+            let (min, max) = mesh.bounding_box;
+            assert!(
+                min.x <= max.x && min.y <= max.y && min.z <= max.z,
+                "round {round}: inverted box {min:?} {max:?}"
+            );
+            let (center, radius) = mesh.bounding_sphere;
+            assert!(
+                center.x.is_finite() && center.y.is_finite() && center.z.is_finite(),
+                "round {round}: non-finite centre {center:?}"
+            );
+            if radius.is_finite() && radius > 0.0 {
+                saw_positive_radius = true;
+            }
+            for vertex in &verts {
+                let p = vertex.position;
+                if !finite(p) {
+                    continue;
+                }
+                assert!(
+                    min.x <= p.x && p.x <= max.x
+                        && min.y <= p.y && p.y <= max.y
+                        && min.z <= p.z && p.z <= max.z,
+                    "round {round}: {p:?} outside {min:?}..{max:?}"
+                );
+                assert!(
+                    (p - center).length() <= radius,
+                    "round {round}: {p:?} outside sphere {center:?} r={radius}"
+                );
+            }
+            compute_tangents(&mut verts, &indices);
+            for v in &verts {
+                assert!(
+                    finite(v.tangent) && finite(v.bitangent),
+                    "round {round}: non-finite basis {v:?}"
+                );
+                assert!(
+                    (v.tangent.length() - 1.0).abs() < 1.0e-3
+                        && (v.bitangent.length() - 1.0).abs() < 1.0e-3,
+                    "round {round}: non-unit basis {v:?}"
+                );
+                assert!(
+                    v.tangent.dot(&v.bitangent).abs() < 1.0e-3,
+                    "round {round}: non-orthogonal basis {v:?}"
+                );
+            }
+        }
+        assert!(
+            saw_positive_radius,
+            "the soup must exercise a non-trivial bounding sphere"
+        );
     }
 }
 
