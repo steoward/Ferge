@@ -2,7 +2,7 @@
 
 **Status: design only, awaiting the decisions in §5.** No code or test changes are
 proposed by this document itself. Everything in §1 is current behaviour at HEAD
-`caecc7c`, cited `file:line`; everything in §2.2/§3.4 marked *proposed* is a
+`617164f`, cited `file:line`; everything in §2.2/§3.4 marked *proposed* is a
 design, not code.
 
 Package: `net-identity-design` (wave 22). Owner file: this document only.
@@ -16,7 +16,7 @@ at HEAD.
 rekey/post-compromise finding, resolved by deletion in wave 21
 (`security-net.md:18`). The label this package shortens to "`security-net` #8
 (client identity, session-id width)" is the roadmap's, at
-`docs/ROADMAP.md:1290-1291`. This document treats the roadmap label as the
+`docs/ROADMAP.md:1331-1332`. This document treats the roadmap label as the
 package definition and the review row as history: there is no rekey work left
 here.
 
@@ -38,17 +38,17 @@ here.
 ### 1.1 The server has a long-term Ed25519 identity
 
 - `Ed25519Identity` is the production `Identity` implementation
-  (`rustcrypto.rs:205-225`). It can be generated from OS randomness
-  (`rustcrypto.rs:232-238`), built from a seed (`:245-252`), or built
-  verifier-only from a public key (`:254-265`).
+  (`rustcrypto.rs:215-220,307-328`). It can be generated from OS randomness
+  (`rustcrypto.rs:227-233`), built from a seed (`:240-247`), or built
+  verifier-only from a public key (`:249-260`).
 - The server signs `SHA256("ferge-net-welcome-sig-v2" || T2)` and sends the
   public key plus the 64-byte signature in WELCOME
-  (`session.rs:619-635`, digest at `auth.rs:461-463`).
-- The client parses that key and signature (`session.rs:956-961`), makes a
-  trust decision on the presented key (`session.rs:978-997`), re-derives the
-  transcript and session id (`session.rs:1001-1005`), and only then verifies
-  the signature under the **presented** key (`session.rs:1007-1010`;
-  `rustcrypto.rs:322-332` verifies under `public_key`, not under the verifier's
+  (`session.rs:618-634`, digest at `auth.rs:461-463`).
+- The client parses that key and signature (`session.rs:954-959`), makes a
+  trust decision on the presented key (`session.rs:976-995`), re-derives the
+  transcript and session id (`session.rs:999-1003`), and only then verifies
+  the signature under the **presented** key (`session.rs:1005-1008`;
+  `rustcrypto.rs:317-327` verifies under `public_key`, not under the verifier's
   own key).
 - What the transcript binds: T0 binds domain, wire version, both suite ids and
   both roles (`auth.rs:396-402`); T1 binds the client ephemeral key and nonce
@@ -59,22 +59,22 @@ here.
 
 - HELLO carries only `kind`, `version`, both suite bytes, the client nonce,
   the client ephemeral key and an optional cookie suffix
-  (`session.rs:566-582`); the parser's complete field set is
+  (`session.rs:565-581`); the parser's complete field set is
   `Hello { auth_suite, cipher_suite, nonce, public, cookie }`
-  (`session.rs:1797-1849`). There is no client identity key and no client
+  (`session.rs:1783-1835`). There is no client identity key and no client
   signature anywhere in it.
 - The client `Session`'s `identity` field is documented as "Server signing
-  identity, or the client's signature verifier" (`session.rs:304-305`), and a
-  client only ever calls `verify` on it (`session.rs:998-1010`).
-  `client_secure` takes that verifier as an argument (`secure.rs:109-121`).
+  identity, or the client's signature verifier" (`session.rs:303-304`), and a
+  client only ever calls `verify` on it (`session.rs:996-1008`).
+  `client_secure` takes that verifier as an argument (`secure.rs:119-131`).
 - The production-path test makes the point concretely: it generates a
   "client identity" Ed25519 key (`prologue/tests/netplay_session_tests.rs:467`)
   and passes it as the *verifier* (`:470-474`). The server never sees it, and
   the same test would pass with the server's own key as verifier.
 - The only client-to-server proof is the sealed CONFIRM body,
   `SHA256("ferge-net-confirm-client-v2" || T2 || u32le session_id)`
-  (`auth.rs:465-471`), sent at `session.rs:1037-1041` and checked at
-  `session.rs:1095-1116`. It proves possession of the T2-derived key and
+  (`auth.rs:465-471`), sent at `session.rs:1035-1039` and checked at
+  `session.rs:1091-1112`. It proves possession of the T2-derived key and
   agreement on the transcript; it does not name who the client is. That is
   recorded as a by-design limit in `qa-net-auth.md:288-294` ("CONFIRM proves
   key possession + transcript agreement, never client identity") and
@@ -82,8 +82,8 @@ here.
 - The primitive seam is already role-neutral: `Identity` has
   `public_key`/`sign`/`verify` and `sign` is fallible so a verifier cannot
   pretend to sign (`crypto.rs:35-44`); a clone of `Ed25519Identity` is a
-  verifier template that cannot sign (`rustcrypto.rs:283-292`), and
-  `forget_secret` drops the signing half (`:278-280`). What is missing is the
+  verifier template that cannot sign (`rustcrypto.rs:278-287`), and
+  `forget_secret` drops the signing half (`:273-275`). What is missing is the
   wire fields, the transcript binding and a server-side trust decision — not
   a crypto type.
 
@@ -91,9 +91,9 @@ here.
 
 With `Ed25519Identity` in hand, a client could sign today, but nothing in the
 protocol asks it to and nothing on the server could judge the answer: the
-server's only identity is the one it signs WELCOME with (`session.rs:1315,
-1364-1374`), and `SessionTable` has no client-trust field
-(`session.rs:1311-1331`). A signature without a policy is a self-asserted
+server's only identity is the one it signs WELCOME with (`session.rs:1311,
+1360-1370`), and `SessionTable` has no client-trust field
+(`session.rs:1307-1327`). A signature without a policy is a self-asserted
 name.
 
 ### 1.3 The v4 transcript has no reserved client-identity slot
@@ -106,22 +106,22 @@ name.
 - T2 = `SHA256(T1 || e_server || n_server || server_identity_pk)`
   (`auth.rs:431-438`).
 - Everything downstream consumes T2: session id (`auth.rs:441-449`), HKDF salt
-  (`session.rs:637-640`), HKDF info (`auth.rs:452-458`), WELCOME signature
+  (`session.rs:636-639`), HKDF info (`auth.rs:452-458`), WELCOME signature
   (`auth.rs:461-463`), both CONFIRM bodies (`auth.rs:465-471`).
 - Golden vectors pin the field order and every digest (`auth.rs:566-606`).
   Any inserted field changes all of them.
 - Both message parsers are exact-consumption: HELLO rejects a cookie of the
-  wrong length and any trailing bytes (`session.rs:1827-1842`); WELCOME checks
-  `reader.is_empty()` (`session.rs:962-964`). An old peer therefore cannot
+  wrong length and any trailing bytes (`session.rs:1809-1824`); WELCOME checks
+  `reader.is_empty()` (`session.rs:960-962`). An old peer therefore cannot
   ignore a new field, and a new peer cannot accept an old layout.
 - The accepted version set is exactly `{PROTOCOL_VERSION = 4,
   LEGACY_PROTOCOL_VERSION = 2}` (`auth.rs:49`, `:58`; checked at
-  `session.rs:774-776` and `:1860-1868`). A v5 bump is therefore also a
+  `session.rs:773-775` and `:1838-1846`). A v5 bump is therefore also a
   decision about the legacy slot: either v2 support is dropped, or the
   two-constant scheme becomes a version set. Note that the legacy path is
-  never cookie-challenged (`session.rs:806`, `:1635`), so every version kept
+  never cookie-challenged (`session.rs:805`, `:1627`), so every version kept
   as "legacy" keeps a cookie-less HELLO path; that is today's documented
-  trade-off for v2 (`session.rs:64-67`, `:1303-1305`).
+  trade-off for v2 (`session.rs:64-67`, `:1299-1301`).
 
 ### 1.4 Session id: derivation, carriage, admission
 
@@ -132,45 +132,45 @@ session_id = u32le( SHA256("ferge-net-session-id-v2" || T2)[0..4] )
            = 1 if that value is 0 (0 is the "no session" sentinel)
 ```
 
-- The server derives it from its own T2 (`session.rs:886`).
+- The server derives it from its own T2 (`session.rs:882`).
 - The client recomputes it from the received WELCOME fields and rejects a
-  mismatch *before* trusting the header (`session.rs:1001-1005`); it stores the
-  id only after the signature verified (`session.rs:1024`).
+  mismatch *before* trusting the header (`session.rs:999-1003`); it stores the
+  id only after the signature verified (`session.rs:1022`).
 - A forged transmitted id is rejected even with a genuine signature
-  (`session.rs:3806-3819`, `a_forged_session_id_is_rejected_even_with_a_valid_signature`).
+  (`session.rs:3811-3824`, `a_forged_session_id_is_rejected_even_with_a_valid_signature`).
 - `0` is reserved as "no session": `session_id()` returns `None` for it
-  (`session.rs:480-482`), and admission refuses it (`session.rs:1717-1725`).
+  (`session.rs:479-481`), and admission refuses it (`session.rs:1703-1711`).
 
 **Carriage:**
 
 | Where | Width | Evidence |
 |---|---|---|
-| WELCOME | 4 B | write `session.rs:628`, read `session.rs:943` |
-| Sealed frame header | 4 B | write `session.rs:738`, read `session.rs:1044` |
-| AEAD associated data | 4 B of a 10-byte AAD | `aad_for` `session.rs:1979-1985` |
+| WELCOME | 4 B | write `session.rs:627`, read `session.rs:941` |
+| Sealed frame header | 4 B | write `session.rs:737`, read `session.rs:1042` |
+| AEAD associated data | 4 B of a 10-byte AAD | `aad_for` `session.rs:1957-1963` |
 | CONFIRM / CONFIRM_ACK body | 4 B inside the 32-byte digest | `auth.rs:469-471` |
-| Transport header | **absent** | `PacketHeader` is `sequence/ack/ack_bits/cumulative_ack` (`transport.rs:129-137`); header is 20 B (`transport.rs:39`) |
+| Transport header | **absent** | `PacketHeader` is `sequence/ack/ack_bits/cumulative_ack` (`transport.rs:151-159`); header is 20 B (`transport.rs:39`) |
 
-**Admission** (`SessionTable::admit_hello`, `session.rs:1692-1756`):
+**Admission** (`SessionTable::admit_hello`, `session.rs:1680-1742`):
 
 - Only a session that reached `WelcomeSent` can occupy a slot
-  (`session.rs:1699-1716`).
-- A zero id is refused (`session.rs:1717-1725`).
+  (`session.rs:1687-1704`).
+- A zero id is refused (`session.rs:1703-1711`).
 - An id already in the table is **refused, never replaced**
-  (`session.rs:1726-1732`); the shipped test for it is
+  (`session.rs:1712-1718`); the shipped test for it is
   `duplicate_session_id_does_not_replace_the_established_session`
-  (`session.rs:2753-2784`).
-- The table is capped at `DEFAULT_MAX_SESSIONS = 64` (`session.rs:1343`);
+  (`session.rs:2749-2779`).
+- The table is capped at `DEFAULT_MAX_SESSIONS = 64` (`session.rs:1339`);
   a full table evicts only an already-closed session and otherwise refuses the
-  new one (`session.rs:1733-1752`).
-- The table is a `BTreeMap<u32, Session<..>>` (`session.rs:1316`), and sealed
-  frames are routed by the 4-byte header field (`session.rs:1668-1682`).
+  new one (`session.rs:1719-1738`).
+- The table is a `BTreeMap<u32, Session<..>>` (`session.rs:1312`), and sealed
+  frames are routed by the 4-byte header field (`session.rs:1656-1670`).
 
 **Public API is `u32` throughout:** `session_id() -> Option<u32>`
-(`session.rs:480-482`), `session_ids() -> Vec<u32>` (`:1543-1545`),
-`is_established(u32)` (`:1547-1552`), `seal(u32, ..)`/`close(u32, ..)`
-(`:1776-1792`), and every `SessionOutput` is tagged with a `u32` session id in
-`SessionTable` results (`session.rs:1569-1606`).
+(`session.rs:479-481`), `session_ids() -> Vec<u32>` (`:1539-1541`),
+`is_established(u32)` (`:1543-1548`), `seal(u32, ..)`/`close(u32, ..)`
+(`:1762-1778`), and every `SessionOutput` is tagged with a `u32` session id in
+`SessionTable` results (`session.rs:1565-1602`).
 
 ---
 
@@ -185,11 +185,11 @@ none of them, except the key-possession proof CONFIRM already gives (which
 names no identity):
 
 1. **A long-term key pair per side** (server: `Ed25519Identity`,
-   `rustcrypto.rs:205-225`; client: none on the wire, §1.2).
+   `rustcrypto.rs:215-220,307-328`; client: none on the wire, §1.2).
 2. **A possession proof on the wire** (server: WELCOME signature,
-   `session.rs:619-635`; client: none).
+   `session.rs:618-634`; client: none).
 3. **A trust decision by the peer** (client: `TrustPolicy`,
-   `auth.rs:171-181`; server: none, `session.rs:1311-1331`).
+   `auth.rs:171-181`; server: none, `session.rs:1307-1327`).
 4. **Transcript binding** so the proof cannot be stripped, relayed or
    downgraded. The client identity field must enter T1 or T2, and the client's
    signature must cover a digest that includes the server's fresh contribution
@@ -207,7 +207,7 @@ includes T1 (`auth.rs:422-438`). No second server signature is needed.
 Sizes are exact for the current X25519/32-byte-nonce layout: HELLO 70 B
 (87 B with cookie), WELCOME 170 B, CONFIRM 60 B, sealed data frame `27 + body`
 B (`docs/design/net-transport-auth.md:47-48`, matching
-`session.rs:566-582`, `:619-635`, `:711-743`).
+`session.rs:565-581`, `:618-634`, `:710-742`).
 
 #### A — Server-only authentication (status quo, v4)
 
@@ -234,7 +234,7 @@ T2     = SHA256(T1_B || e_server || n_server || server_identity_pk) -- unchanged
 
 The server would: parse, validate the peer key, check the cookie, look up
 `client_identity_pk` in its client policy, verify `client_sig`, and only then
-generate its ephemeral/do DH (`session.rs:844` is today's first expensive
+generate its ephemeral/do DH (`session.rs:843` is today's first expensive
 step). WELCOME stays 170 B; CONFIRM stays 60 B.
 
 - **Proves:** the client holds the key it names, before server DH. The server
@@ -265,7 +265,7 @@ sealed CONFIRM frame = 11 + 1 + 128 + 16 = 156 B (was 60)
 ```
 
 The server would open the AEAD (already proves session-key possession), check
-the 32-byte digest as today (`session.rs:1095-1116`), then check the policy and
+the 32-byte digest as today (`session.rs:1091-1112`), then check the policy and
 verify `client_sig` before emitting `Established`.
 
 - **Proves:** the holder of the named client key agreed to *this exact*
@@ -276,7 +276,7 @@ verify `client_sig` before emitting `Established`.
 - **Privacy:** the identity and signature are inside the sealed frame; only
   the server sees them.
 - **Limits:** the server cannot refuse before doing DH (the cookie already
-  bounds that work: `session.rs:802-837`), and it learns the identity only at
+  bounds that work: `session.rs:805-835`), and it learns the identity only at
   the end. A client must not send its long-term identity to a server it only
   trusts `Ephemeral`ly (§2.4).
 - **Cost:** +96 B CONFIRM, an extended CONFIRM body and parser, server-side
@@ -325,7 +325,7 @@ new protocol, not a field.
 - **Now (v4): A.** The repository has no client-identity requirement, no
   client key custody (the only persistence story in the net area is a text
   server pin in platform settings, `auth.rs:219-231`,
-  `crates/platform/src/settings.rs:102-128`), and no server-side client policy.
+  `crates/platform/src/settings.rs:200-240`), and no server-side client policy.
   Adding a client key now would produce a name anyone can regenerate.
 - **When a feature needs it (v5): C.** It binds the complete transcript
   including the server identity, keeps the identity confidential, and adds a
@@ -347,18 +347,18 @@ new protocol, not a field.
 
 The existing `TrustPolicy` is a **client-side decision about the server key**
 (`auth.rs:151-181`), enforced while handling WELCOME
-(`session.rs:978-997`). It says nothing about the client's identity and no
+(`session.rs:976-995`). It says nothing about the client's identity and no
 option changes that. Today:
 
 - `Pinned([u8;32])`: only that exact server key is accepted
-  (`auth.rs:173-175`, `session.rs:984-991`).
+  (`auth.rs:173-175`, `session.rs:982-989`).
 - `Tofu(TofuStore)`: first server key is stored, later ones must match, and a
   mismatch never overwrites (`auth.rs:175-176`, `:283-324`,
-  `session.rs:1028-1034`).
+  `session.rs:1026-1032`).
 - `Ephemeral`: any correctly signed server key is accepted; explicitly the only
   unauthenticated policy (`auth.rs:157-164`, `:183-191`) and excluded from
   `AuthenticatedTrust` so the secure client constructor cannot select it
-  (`secure.rs:53-59`, `:85-95`).
+  (`secure.rs:44-61`, `:87-97`).
 
 Per option:
 
@@ -395,11 +395,11 @@ today:
   The effective space is `2^32 - 1` values; the bias is negligible and only
   ever doubles the collision chance of id 1.
 - T2 includes fresh ephemeral keys and independent nonces from both sides
-  (`auth.rs:431-438`; generation at `session.rs:524`, `:532`, `:844`, `:849`;
-  OS randomness in `crypto.rs:134-142`), so two honest handshakes do not share
+  (`auth.rs:431-438`; generation at `session.rs:523`, `:531`, `:843`, `:848`;
+  OS randomness in `crypto.rs:128-136`), so two honest handshakes do not share
   an id. A repeated T2 (and therefore a guaranteed collision) requires reused
   key material; the shipped test forces exactly that with the deterministic
-  test key exchange (`session.rs:2753-2784`, comment at `:2772`).
+  test key exchange (`session.rs:2749-2779`, comment at `:2769`).
 
 ### 3.2 Collision exposure in `SessionTable`
 
@@ -418,27 +418,27 @@ P_collision(n) = 1 - Π(1 - p_i)  ≈  n / (2^32 - 1)
 | 1,048,576 | 2.44e-4 | 4,095 |
 
 What a collision costs, from the code: the new session is **not** inserted and
-its WELCOME `Send` output is discarded (`session.rs:1726-1732` returns before
-the `out.extend` at `:1753`); the incumbent is untouched (test at
-`session.rs:2753-2784`). The client gets no WELCOME, times out after
-`handshake_timeout` (default 5 s, `session.rs:171-178`, timeout path
-`:1256-1262`), and a retry builds a new session with a fresh ephemeral and a
+its WELCOME `Send` output is discarded (`session.rs:1712-1718` returns before
+the `out.extend` at `:1739`); the incumbent is untouched (test at
+`session.rs:2749-2779`). The client gets no WELCOME, times out after
+`handshake_timeout` (default 5 s, `session.rs:170-177`, timeout path
+`:1252-1258`), and a retry builds a new session with a fresh ephemeral and a
 new id. So the expected cost is one 5-second retry, not a lost session.
 
 At the default cap and a sustained 128 HELLOs/s (the default per-source rate,
-`session.rs:1349`) against a permanently full table, a collision occurs about
+`session.rs:1345`) against a permanently full table, a collision occurs about
 once per 524,000 s (~6 days). It scales linearly with the rate and with `n`.
 
 **Deliberate grinding.** To force a collision an attacker must complete
 HELLO→WELCOME, because the id depends on the server ephemeral (`T2` contains
 `e_server`, `auth.rs:431-438`). The server does generate + DH + sign + install
-before admission (`session.rs:844-899`; recorded as the F9 residual in
+before admission (`session.rs:843-896`; recorded as the F9 residual in
 `qa-net-auth.md:276-286`), so a collision with any of `n` live ids costs the
 attacker ~`2^32/n` server handshakes (67.1e6 at `n = 64`). The payoff is a
 refused WELCOME for one new session. A full table already refuses new sessions
-(`session.rs:1733-1752`), so grinding adds no capability the attacker does not
+(`session.rs:1719-1738`), so grinding adds no capability the attacker does not
 already have by filling slots; the cookie and token bucket bound the work
-(`session.rs:802-837`, `:1485-1514`).
+(`session.rs:805-835`, `:1481-1510`).
 
 ### 3.3 Guessing exposure
 
@@ -446,19 +446,19 @@ The id is public (clear in WELCOME and in every sealed header) and is **not a
 bearer token**. An attacker who knows or guesses the id of a live session:
 
 - can route a frame to it: `handle_message` reads the id and looks the session
-  up (`session.rs:1668-1682`);
-- then must pass the id equality check (`session.rs:1044-1049`), the epoch
-  check (`:1050-1061`), the replay window (`:1062-1064`) and finally the AEAD
-  open under the session key (`:1065-1072`). The key is 32 bytes of HKDF output
+  up (`session.rs:1656-1670`);
+- then must pass the id equality check (`session.rs:1042-1047`), the epoch
+  check (`:1048-1059`), the replay window (`:1060-1062`) and finally the AEAD
+  open under the session key (`:1063-1070`). The key is 32 bytes of HKDF output
   from a T2-bound X25519 secret; a wrong tag is a silent drop, and the replay
-  window is marked only after a successful open (`:1073`). No sequence number
+  window is marked only after a successful open (`:1071`). No sequence number
   is consumed, no response is emitted, and no state changes.
 - cannot make a client accept a WELCOME: the client re-derives the id and
-  compares (`session.rs:1001-1005`).
+  compares (`session.rs:999-1003`).
 - cannot touch the transport header: the session id is not in it
-  (`transport.rs:129-137`).
+  (`transport.rs:151-159`).
 
-The AAD binds the id (`session.rs:1979-1985`) and the key is per-transcript, so
+The AAD binds the id (`session.rs:1957-1963`) and the key is per-transcript, so
 a frame from session X cannot be replayed into session Y even if their ids
 collide. The only measurable effect of a guess is a `BTreeMap` lookup and, on a
 hit, one Poly1305 verification under a key the attacker does not know. The
@@ -469,17 +469,17 @@ bounds accidental demultiplexing collisions.
 
 Proposed `u32 -> u64`:
 
-- **Wire:** WELCOME 170 → 174 B (`session.rs:628`, `:943`); every sealed frame
+- **Wire:** WELCOME 170 → 174 B (`session.rs:627`, `:941`); every sealed frame
   header 11 → 15 B, so a data frame `27 + body` → `31 + body`, PING/PONG
   27 → 31 B, and CONFIRM/ACK 60 → 68 B (4 B in the header plus 4 B in the
-  digest, `session.rs:738`, `:1044`); AAD 10 → 14 B
-  (`session.rs:1979-1985`); CONFIRM digest input 4 → 8 bytes of session id
+  digest, `session.rs:737`, `:1042`); AAD 10 → 14 B
+  (`session.rs:1957-1963`); CONFIRM digest input 4 → 8 bytes of session id
   (`auth.rs:469-471`). HELLO unchanged.
 - **Code/API:** `derive_session_id` return type (`auth.rs:441`), the `Session`
-  field (`session.rs:284`), `session_id()` (`:480-482`), `session_ids()`
-  (`:1543`), `is_established` (`:1547`), `seal`/`close` (`:1777`, `:1782`),
-  `SessionTable`'s map key (`:1316`), every `(u32, SessionOutput)` tuple
-  (`:1569-1606`), `aad_for` (`:1979`), and the golden id vector
+  field (`session.rs:283`), `session_id()` (`:479-481`), `session_ids()`
+  (`:1539`), `is_established` (`:1543`), `seal`/`close` (`:1763`, `:1768`),
+  `SessionTable`'s map key (`:1312`), every `(u32, SessionOutput)` tuple
+  (`:1565-1602`), `aad_for` (`:1957`), and the golden id vector
   (`auth.rs:593`). Prologue's test only compares client and server ids
   (`prologue/tests/netplay_session_tests.rs:501-505`) and would compile
   unchanged.
@@ -505,13 +505,13 @@ Arguments, all from the code above:
 (collision 1.5e-5 per attempt), or if session ids ever become a *global*
 namespace shared across servers/relays where an attacker can grind ids
 cheaply. Neither is true today (`DEFAULT_MAX_SESSIONS = 64`,
-`session.rs:1343`).
+`session.rs:1339`).
 
 **Cheap hardening that needs no width change:** document `session_id` as a
 routing label (not a credential) next to `session_id()` (`session.rs:480`), and
 add a unit pin for the `0→1` mapping (it has no direct test today: the golden
 vector picks a nonzero id, `auth.rs:593`, so a regression that let 0 through
-would only surface as an admission refusal later, `session.rs:1717-1725`).
+would only surface as an admission refusal later, `session.rs:1703-1711`).
 Factoring the map step out of the hash makes it testable without grinding a
 SHA-256 prefix.
 
@@ -542,19 +542,19 @@ SHA-256 prefix.
    or WELCOME bytes; assert by scanning the sent handshake messages before the
    CONFIRM.
 8. **Policy semantics:** allowlist match accepted; non-match rejected; TOFU
-   mismatch never overwrites (patterns: `session.rs:2753-2784`,
+   mismatch never overwrites (patterns: `session.rs:2749-2779`,
    `auth.rs:671-685`); a corrupt persisted entry fails closed
-   (`auth.rs:340-348`); no `Ephemeral` path exists in the secure server
+   (`auth.rs:341-349`); no `Ephemeral` path exists in the secure server
    constructor.
 9. **Ephemeral interaction:** a client configured with `TrustPolicy::Ephemeral`
    does not send a long-term identity unless explicitly opted in.
 10. **Downgrade:** a v4 HELLO/WELCOME is refused (or v4 is a documented legacy
     path with its cookie caveat); suite/version tamper tests stay green
-    (pattern `session.rs:3700-3729`).
+    (pattern `session.rs:3703-3739`).
 11. **Custody:** client identity follows the `Ed25519Identity` rules already
-    pinned - clone cannot sign (`rustcrypto.rs:283-292`), `sign` is `None`
-    after `forget_secret` (`:278-280`, tests `:609-617`), `Debug` never prints
-    the secret (`:302-310`).
+    pinned - clone cannot sign (`rustcrypto.rs:278-287`), `sign` is `None`
+    after `forget_secret` (`:273-275`, tests `:605-616`), `Debug` never prints
+    the secret (`:297-305`).
 
 ### 4.2 If the session id is widened (only if the §3.5 trigger fires)
 
@@ -566,11 +566,11 @@ change, so a changelog entry is part of the work).
 ### 4.3 Pins that must stay green whatever is decided
 
 `duplicate_session_id_does_not_replace_the_established_session`
-(`session.rs:2753`), `a_forged_session_id_is_rejected_even_with_a_valid_signature`
-(`:3806`), the per-field WELCOME tamper table (`:3700-3729`), cross-session
+(`session.rs:2749`), `a_forged_session_id_is_rejected_even_with_a_valid_signature`
+(`:3811`), the per-field WELCOME tamper table (`:3703-3739`), cross-session
 sealed-frame rejection, replay/tamper rejection, table routing and cap
-(`:2684-2750`) with the code's closed-only eviction (`:1733-1752`),
-pinned/TOFU mismatch tests (`secure.rs:582-660`), and
+(`:2674-2747`) with the code's closed-only eviction (`:1719-1738`),
+pinned/TOFU mismatch tests (`secure.rs:626-704`), and
 the v4 golden vectors until a version bump replaces them.
 
 ---

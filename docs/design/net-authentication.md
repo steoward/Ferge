@@ -10,15 +10,15 @@ Out of scope (dependencies, not solved here): finding 3 (stateless cookie
 before HELLO crypto), 4 (transport ACK auth), 6 (pre-establishment gating,
 partly landed), 7–8 (rekey resync / post-compromise recovery — see §6).
 
-**Status at HEAD `547f6d4`:** findings 2 and 5 are implemented, and the
+**Status at HEAD `617164f`:** findings 2 and 5 are implemented, and the
 finding-3 cookie that this document treats as an external dependency has since
 landed too. Handshake v3 binds the version, cipher/identity suites, both
 ephemeral public keys, both nonces and the server identity key into `T2`,
 derives the session id and the HKDF salt from it, and uses role-labelled
-CONFIRM transcript digests (`crates/net/src/session.rs:12-56`); a version-1
+CONFIRM transcript digests (`crates/net/src/session.rs:19-27`); a version-1
 peer is never accepted. The HELLO cookie is enforced by default for every
-server (`session.rs:393`) with `without_hello_cookie` as the documented
-opt-out (`:359`, `:1462`). Everything below in §1–§5 is the pre-implementation
+server (`session.rs:421`) with `without_hello_cookie` as the documented
+opt-out (`:390`, `:1464`). Everything below in §1–§5 is the pre-implementation
 record and describes the v1 wire layout, not HEAD.
 
 ---
@@ -58,10 +58,10 @@ deletion.)*:
    transcript that produced the key.
 
 Primitives already in the tree and kept: X25519 + contributory check
-(`rustcrypto.rs:122-148`), HKDF-SHA256, ChaCha20-Poly1305
-(`rustcrypto.rs:36-88`), OS randomness for ephemerals, sealed-frame
-nonce/AAD/replay machinery (`session.rs:325-351, 818-832`). Finding 1's fix
-(empty-δIKM rejection, `derive_key` `session.rs:300-312`) is retained as-is.
+(`X25519KeyExchange` in `rustcrypto.rs`), HKDF-SHA256, ChaCha20-Poly1305
+(`rustcrypto.rs:39-89`), OS randomness for ephemerals, sealed-frame
+nonce/AAD/replay machinery (`ReplayWindow`, `nonce_for` and `aad_for` in `session.rs`). Finding 1's fix
+(empty-δIKM rejection, `derive_key` in `install_key`, `session.rs`) is retained as-is.
 
 ## 2. Options compared
 
@@ -77,7 +77,7 @@ nonce/AAD/replay machinery (`session.rs:325-351, 818-832`). Finding 1's fix
 | Main failure mode | Pin distribution/rotation (D2, D5) | XX-without-fingerprint-check = silent TOFU; IK static-key distribution same as pinning | Weak/human room codes ⇒ online guessing; provisioning UX |
 
 **Recommendation: A, as `PROTOCOL_VERSION = 2`**, because the deployed shape
-is one server (`SessionTable`, `session.rs:669-816`) facing many ephemeral
+is one server (`SessionTable`, in `session.rs`) facing many ephemeral
 clients — exactly A's model — with the smallest delta to tested machinery.
 *(The recommendation was taken and the constant has moved since: 3 added the
 HELLO cookie, and it is 4 since `security-net` #4 authenticated the transport
@@ -177,7 +177,7 @@ before the peer's CONFIRM body verifies — the existing state gating
 (`session.rs:472-505`) is the hook; a body mismatch aborts the handshake
 (§5) and consumes nothing beyond the frame's sequence. CONFIRM_ACK loss
 behaviour is unchanged from today (client waits for `handshake_timeout`,
-`session.rs:653-657`); retransmission policy is out of scope here.
+`session.rs:1252-1258`); retransmission policy is out of scope here.
 
 For B (Noise) the equivalent is already inside the pattern's payload
 authentication — do not add a second CONFIRM. For C, the PAKE's own
@@ -187,7 +187,7 @@ key-confirmation must be bound to the same T2 or it does not count.
 
 New internal error taxonomy (names are today's working titles; exact API is
 D9). **Wire behaviour for every pre-auth failure is silent drop** (today's
-style, `session.rs:371-373` etc.) — no plaintext alerts to oracle against;
+style, `session.rs:402-404` etc.) — no plaintext alerts to oracle against;
 failures surface locally (new `SessionOutput::Failed`-style variant or a
 returned error — D9) and the handshake then dies by the existing timeout.
 
@@ -211,16 +211,16 @@ no silent path from `Pinned` to `Tofu`).
 
 Residual: authentication does not fix finding 3 — an attacker HELLO still
 costs the server a sign+DH until a stateless cookie/cap pre-check exists.
-**Landed at HEAD `547f6d4`:** that pre-check now exists. The v3 HELLO carries a
+**Landed at HEAD `617164f`:** that pre-check now exists. The v3 HELLO carries a
 stateless cookie and no key pair is generated until it verifies
-(`crates/net/src/session.rs:34-56`), enforced by default for every server
-(`hello_cookie: role == SessionRole::Server`, `session.rs:393`), with
-`without_hello_cookie` as the documented opt-out (`session.rs:359`,
-`session.rs:1462`). The residual above therefore applies only to a server that
+(`crates/net/src/session.rs:44-60`), enforced by default for every server
+(`hello_cookie: role == SessionRole::Server`, `session.rs:421`), with
+`without_hello_cookie` as the documented opt-out (`session.rs:390`,
+`session.rs:1464`). The residual above therefore applies only to a server that
 opts out of the cookie or to the legacy v2 handshake, which is never challenged.
 Sequence the remaining work accordingly (D11): do not sign before the §5
 pre-checks in the eventual implementation, and keep `SessionTable`'s
-cap-before-insert behaviour (`session.rs:746-762`) intact.
+cap-before-insert behaviour (`session.rs:1719-1738`) intact.
 
 ## 6. Rekey vs key rotation (do not conflate)
 
@@ -269,7 +269,7 @@ beyond the specified point.
 
 1. **Pinned happy path:** generated server identity, client pinned to its
    public key → both `Established`, equal derived session ids, data
-   round-trips (extends `secure_handshake_…` in `secure.rs:128-240`).
+   round-trips (extends `secure_handshake_…` in `secure.rs:138-250`).
 2. **Wrong signer:** valid ephemeral DH but WELCOME signed by a different key
    → client rejects (`BadServerSignature`), sends no CONFIRM, real server
    times out unestablished.
@@ -325,7 +325,7 @@ beyond the specified point.
     a test loudly.
 16. **Ephemeral hygiene:** after `derive_key`, the production
     `X25519KeyExchange` reports no retained secret (accessor/debug assert,
-    following the existing no-secret-in-`Debug` pattern, `rustcrypto.rs:113-120`).
+    following the existing no-secret-in-`Debug` pattern, `rustcrypto.rs:146-153`).
 
 ## 8. Migration plan (keeping current tests meaningful)
 
@@ -346,7 +346,7 @@ is cheap and preferred over a defaulted generic:
 2. **Constructors.** `SecureSession::client_secure(config, trust)`,
    `server_secure(config, server_identity)`,
    `SecureSessionTable::secure(config, server_identity)` (one identity
-   shared by the table; sessions created per-HELLO at `session.rs:732`
+   shared by the table; sessions created per-HELLO at `session.rs:1639-1646`
    receive a clone/Arc of the *signing capability*, never a serialisable
    copy). Decide whether the generic `Session::client/server` become
    `pub(crate)` (security review conditional A) — recommended once nothing
@@ -359,7 +359,7 @@ is cheap and preferred over a defaulted generic:
 4. **Wire v2.** Bump `PROTOCOL_VERSION` to 2 and `KEY_LABEL` to
    `ferge-net-session-v2`; rewrite `build_hello`/`build_welcome`/`salt()` per
    §3; delete `nonce_from_public`/`derive_session_id` (FNV versions);
-   update test helpers (`hello_with_key` @ `session.rs:1135`) to the v2 layout.
+   update test helpers (`hello_with_key` @ `session.rs:2438`) to the v2 layout.
 5. **CONFIRM bodies** per §4; keep all existing state gating.
 6. **Tests:** same test names/flows with builders updated to inject a
    generated test identity + pin (§7.13), plus the §7.1–12, 15–16 additions
@@ -425,9 +425,9 @@ it. Two layers exist and they make **different** promises:
 - **Session layer (`crates/net/src/session.rs`)** — authenticated. Every
   `DATA`/`PING`/`CLOSE` frame is AEAD-sealed under the established key, the
   replay window is only advanced *after* a successful open (`mark` runs
-  post-`open`, `session.rs:999-1002`), the transcript binds both ephemerals and
+  post-`open`, `session.rs:1063-1071`), the transcript binds both ephemerals and
   every `WELCOME` field, and a v3 `HELLO` without a cookie is challenged by
-  default (`session.rs:359,393`; opt-out `without_hello_cookie`, legacy v2 peers
+  default (`session.rs:390,421`; opt-out `without_hello_cookie`, legacy v2 peers
   exempt). A forged in-window frame therefore **cannot consume a sequence
   number**, which is the property that matters against an off-path attacker.
 - **Transport layer (`crates/net/src/transport.rs`)** — **not** authenticated.
@@ -446,7 +446,7 @@ Consequences, stated plainly rather than implied:
 3. An **off-path** attacker can send anything to the port. Two classes have been
    closed: oversized datagrams no longer kill the link (a third-party
    `WSAEMSGSIZE` used to abort the drain loop and tear down netplay,
-   `transport.rs:935-958,1066-1078`), and unauthenticated `HELLO` floods are
+   `transport.rs:1277-1304,1419-1431`), and unauthenticated `HELLO` floods are
    bounded by the cookie plus a per-source bucket.
 4. **Still open by design decision:** authenticating transport control frames
    needs a MAC over the header keyed by the session key *and* a framing bump.

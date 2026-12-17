@@ -84,7 +84,7 @@ What a passing test suite means:
    that reason, and `ow_shader::shipped::block_bindings` exists only to read
    `binding = N` out of the text, because `UniformBlock` carries no binding
    field. That scanner cannot answer whether two stages of one program collide on
-   a binding point; `do_not_share_a_uniform_block_binding` does, by parsing both
+   a binding point; `ground_shadow_stages_do_not_share_a_uniform_block_binding` does, by parsing both
    goldens.
 
 What a passing test suite does **not** mean, and must never be claimed:
