@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use ow_audio::EqBand;
 use ow_gameplay::save::{GameMode, SaveGame, VehicleSnapshot, MAX_SLOTS};
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
+use ow_net::state::EntityKind;
 use ow_platform::pacing::{FramePacer, PacerConfig};
 use ow_platform::settings::{
     default_settings_path, user_data_dir, EngineSettings, GameModePreference,
@@ -73,9 +74,15 @@ pub struct Options {
     /// Skin characters in the G-buffer vertex shader instead of on the CPU.
     pub gpu_skinning: bool,
     /// Optional two-peer netplay session. Disabled by default, so
-    /// single-player is untouched; [`NETPLAY_ENV`] can enable it from the
-    /// binary without a CLI flag (see [`resolve_netplay_config`]).
+    /// single-player is untouched; `--netplay` fills it and [`NETPLAY_ENV`] is
+    /// the fallback when the flag is absent (see [`resolve_netplay_config`]).
     pub netplay: NetplayConfig,
+    /// Whether [`Self::netplay`] came from the command line.
+    ///
+    /// This is what lets an explicit `--netplay off` override a
+    /// `FERGE_NETPLAY=host:...` environment value: a disabled config alone
+    /// cannot be told apart from "the flag was not given".
+    pub netplay_explicit: bool,
 }
 
 impl Default for Options {
@@ -94,6 +101,7 @@ impl Default for Options {
             gpu_deferred: true,
             gpu_skinning: false,
             netplay: NetplayConfig::disabled(),
+            netplay_explicit: false,
         }
     }
 }
@@ -102,12 +110,13 @@ impl Default for Options {
 // Netplay opt-in
 // ---------------------------------------------------------------------------
 
-/// Environment variable that enables netplay when [`Options::netplay`] is
-/// left disabled: `host:ADDR`, `join:ADDR` (`ADDR` is `IP:port`) or `off`.
+/// Environment variable used when `--netplay` was not given:
+/// `host:ADDR`, `join:ADDR` (`ADDR` is `IP:port`) or `off`.
 ///
-/// It exists because `main.rs` owns CLI parsing and the app owns the session:
-/// the binary can opt in without a new flag, and a future flag only has to
-/// fill [`Options::netplay`].
+/// It exists because the binary can configure netplay without a flag (and the
+/// flag parser lives in `main.rs` while the session lives here). Precedence is
+/// explicit option, then this variable, then disabled; an explicit
+/// `--netplay off` also wins over an enabled environment value.
 pub const NETPLAY_ENV: &str = "FERGE_NETPLAY";
 
 /// Parses one [`NETPLAY_ENV`] value.
@@ -143,11 +152,30 @@ pub fn parse_netplay_setting(value: &str) -> Result<NetplayConfig, String> {
 /// Resolves the session configuration: an explicit enabled [`Options`] value
 /// wins, otherwise the environment opt-in is parsed, otherwise netplay is
 /// disabled.
+///
+/// This is the historical entry point: it treats an enabled config as
+/// explicit and a disabled one as "not given", because a bare
+/// [`NetplayConfig`] cannot say which it is. [`resolve_netplay_config_explicit`]
+/// is the same rule with that fact supplied by the caller (the CLI parser
+/// knows whether `--netplay` appeared, including `--netplay off`).
 pub fn resolve_netplay_config(
     explicit: &NetplayConfig,
     env: Option<&str>,
 ) -> Result<NetplayConfig, String> {
-    if explicit.mode.is_enabled() {
+    resolve_netplay_config_explicit(explicit, explicit.mode.is_enabled(), env)
+}
+
+/// Resolves the session configuration with an explicit "was it given" flag.
+///
+/// Precedence: `explicit` when `explicit_set` (or when it is enabled), then
+/// `env`, then disabled. `explicit_set` is what makes `--netplay off` override
+/// `FERGE_NETPLAY=host:...` instead of falling through to it.
+pub fn resolve_netplay_config_explicit(
+    explicit: &NetplayConfig,
+    explicit_set: bool,
+    env: Option<&str>,
+) -> Result<NetplayConfig, String> {
+    if explicit_set || explicit.mode.is_enabled() {
         explicit.validate().map_err(|error| error.to_string())?;
         return Ok(explicit.clone());
     }
@@ -237,6 +265,10 @@ impl NetplayDriver {
         self.events.clear();
         self.events.extend(events);
         if self.session.mode() == NetplayMode::Join {
+            // `remote_world` mirrors the host, so it is rebuilt rather than
+            // merged: an entity the host removed must stop being drawn, and a
+            // local entity the join never received cannot leak into it.
+            self.remote_world.clear();
             self.session.apply_remote(&mut self.remote_world);
         }
         if self.session.mode() == NetplayMode::Host {
@@ -536,11 +568,15 @@ impl App {
         input.set_sensitivity(0.0022 * settings.input.mouse_sensitivity);
         input.set_invert_y(settings.input.invert_y);
 
-        // Netplay is opt-in: the explicit option wins, then the environment,
-        // then the disabled default. A disabled config builds no session and
-        // binds no socket.
+        // Netplay is opt-in: an explicit `--netplay` value wins (including
+        // `off`), then the environment, then the disabled default. A disabled
+        // config builds no session and binds no socket.
         let netplay_env = std::env::var(NETPLAY_ENV).ok();
-        let netplay_config = resolve_netplay_config(&opts.netplay, netplay_env.as_deref())?;
+        let netplay_config = resolve_netplay_config_explicit(
+            &opts.netplay,
+            opts.netplay_explicit,
+            netplay_env.as_deref(),
+        )?;
         let netplay = NetplayDriver::from_config(&netplay_config)
             .map_err(|error| format!("netplay: {error}"))?;
         if let Some(driver) = netplay.as_ref() {
@@ -1151,6 +1187,11 @@ impl App {
                 cast(&pursuit.car);
             }
         }
+        // Replicated bodies are part of the scene too: the join draws them, so
+        // they ground exactly like the local bodies of the same kind.
+        if let Some(netplay) = self.netplay.as_ref() {
+            render::push_remote_shadow_casters(casters, netplay.remote_world());
+        }
     }
 
     fn build_dynamic_geometry(&mut self, viewer: Vec3) {
@@ -1195,6 +1236,12 @@ impl App {
                 .dyn_actors
                 .append_transformed(&m, &Mat4::IDENTITY, Vec4::ONE);
         }
+        // The join's replicated world is drawn with its own kind/model/pose.
+        // It is never inserted into the mission, so local input cannot drive
+        // these entities; this is presentation only.
+        if let Some(netplay) = self.netplay.as_ref() {
+            self.renderer.build_remote_entities(netplay.remote_world());
+        }
     }
 
     fn draw_overlays(&mut self, w: u32, h: u32) {
@@ -1214,7 +1261,12 @@ impl App {
 
             {
                 let anchor = minimap_anchor(&self.mission);
-                let blips = mission_blips(&self.mission, &self.level, anchor);
+                let mut blips = mission_blips(&self.mission, &self.level, anchor);
+                // The join's replicated bodies are on the HUD map too; they
+                // are display-only and never enter the mission entity lists.
+                if let Some(netplay) = self.netplay.as_ref() {
+                    blips.extend(netplay_blips(netplay.remote_world(), anchor));
+                }
                 let mut extras = self.hud_extras;
                 let state = self.hud_state(w as f32, h as f32, &blips);
                 let drew = hud::draw_with_extras(&state, &mut extras);
@@ -1710,6 +1762,25 @@ fn mission_blips(mission: &Mission, level: &Level, player: Vec3) -> Vec<(f32, f3
             target,
             hud::MinimapLayout::BLIP_OBJECTIVE,
         );
+    }
+    blips
+}
+
+/// Player-relative minimap blips for the join's replicated world.
+///
+/// The peer's bodies are display-only markers: characters are ally green,
+/// vehicles police blue and objects the gold objective pin, matching the
+/// shapes the mission map already distinguishes. Nothing here is inserted into
+/// the mission, so a remote entity can never be driven by local input.
+fn netplay_blips(entities: &[NetplayEntity], player: Vec3) -> Vec<(f32, f32, u8)> {
+    let mut blips = Vec::with_capacity(entities.len());
+    for entity in entities {
+        let kind = match entity.kind {
+            EntityKind::Player | EntityKind::Ped => hud::MinimapLayout::BLIP_ALLY,
+            EntityKind::Vehicle => hud::MinimapLayout::BLIP_POLICE,
+            EntityKind::Object => hud::MinimapLayout::BLIP_OBJECTIVE,
+        };
+        push_blip(&mut blips, player, entity.position, kind);
     }
     blips
 }
@@ -2511,6 +2582,34 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_netplay_option_wins_over_the_environment_even_when_off() {
+        let env = Some("host:127.0.0.1:9000");
+        let resolved =
+            resolve_netplay_config_explicit(&NetplayConfig::disabled(), true, env).expect("explicit off");
+        assert_eq!(
+            resolved.mode,
+            NetplayMode::Disabled,
+            "an explicit `off` must beat the environment fallback"
+        );
+
+        let explicit = NetplayConfig::join(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let resolved =
+            resolve_netplay_config_explicit(&explicit, true, env).expect("explicit join");
+        assert_eq!(resolved.mode, NetplayMode::Join);
+
+        // Without the flag the environment is the fallback, exactly as before.
+        let resolved =
+            resolve_netplay_config_explicit(&NetplayConfig::disabled(), false, env).expect("env");
+        assert_eq!(resolved.mode, NetplayMode::Host);
+        assert_eq!(
+            resolve_netplay_config(&NetplayConfig::disabled(), env)
+                .expect("historical entry point")
+                .mode,
+            NetplayMode::Host
+        );
+    }
+
+    #[test]
     fn netplay_setting_parses_roles_and_rejects_garbage() {
         assert_eq!(
             parse_netplay_setting("off").unwrap().mode,
@@ -2576,6 +2675,102 @@ mod tests {
             host.remote_world().is_empty(),
             "the host has no remote world"
         );
+    }
+
+    /// End to end through the app composition: the host moves a replicated
+    /// entity, the join's *draw list* follows after the drivers step, and a
+    /// local entity passed on the join cannot drive the remote one.
+    #[test]
+    fn join_render_list_follows_the_host_and_ignores_local_input() {
+        let (mut host, mut join) = NetplayDriver::pair(30.0, 8).expect("pair");
+        let dt = FIXED_DT as f64;
+        let moved = NetplayEntity::new(1, Vec3::new(4.0, 1.0, -2.0), Vec3::ZERO, 0.0)
+            .with_kind(EntityKind::Vehicle)
+            .with_model(3);
+
+        for _ in 0..240 {
+            host.step(dt, Some(moved)).expect("host step");
+            join.step(dt, None).expect("join step");
+        }
+        assert!(
+            join.session().is_connected(),
+            "the join never received the host world"
+        );
+
+        let draws = render::remote_entity_draws(join.remote_world());
+        assert_eq!(draws.len(), 1, "{draws:?}");
+        assert_eq!(draws[0].kind, EntityKind::Vehicle);
+        assert_eq!(draws[0].model, 3);
+        assert_eq!(draws[0].position, moved.position);
+        assert_eq!(draws[0].heading, moved.yaw);
+
+        // The same list feeds the frame's dynamic actor batch.
+        let mut mesh = MeshBuf::new();
+        assert_eq!(render::push_remote_entities(&mut mesh, join.remote_world()), 1);
+        assert!(!mesh.is_empty(), "a remote entity must produce geometry");
+
+        // Local input/entity on the join never reaches the replicated world.
+        let local = NetplayEntity::new(1, Vec3::new(99.0, 0.0, 99.0), Vec3::ZERO, 1.0);
+        for _ in 0..30 {
+            join.step(dt, Some(local)).expect("join step");
+        }
+        assert_eq!(join.remote_world(), std::slice::from_ref(&moved));
+        assert_eq!(
+            render::remote_entity_draws(join.remote_world())[0].position,
+            moved.position
+        );
+    }
+
+    /// A host that stops replicating an id must remove it from the join's
+    /// draw list, not leave a ghost behind.
+    #[test]
+    fn join_render_list_drops_entities_the_host_removed() {
+        let (mut host, mut join) = NetplayDriver::pair(30.0, 8).expect("pair");
+        let dt = FIXED_DT as f64;
+        let first = NetplayEntity::new(1, Vec3::ZERO, Vec3::ZERO, 0.0);
+        let second = NetplayEntity::new(2, Vec3::new(8.0, 0.0, 0.0), Vec3::ZERO, 0.0);
+
+        for _ in 0..120 {
+            host.step(dt, Some(first)).expect("host step");
+            join.step(dt, None).expect("join step");
+        }
+        assert_eq!(join.remote_world(), std::slice::from_ref(&first));
+
+        // The host's next snapshot carries only id 2: id 1 is a removal.
+        for _ in 0..240 {
+            host.step(dt, Some(second)).expect("host step");
+            join.step(dt, None).expect("join step");
+        }
+        assert_eq!(
+            join.remote_world(),
+            std::slice::from_ref(&second),
+            "a removed remote entity must leave the draw list"
+        );
+    }
+
+    #[test]
+    fn netplay_blips_are_player_relative_and_kind_mapped() {
+        let player = Vec3::new(1.0, 0.0, 2.0);
+        let entities = [
+            NetplayEntity::new(1, Vec3::new(4.0, 0.0, 6.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Player),
+            NetplayEntity::new(2, Vec3::new(-2.0, 0.0, 2.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Vehicle),
+            NetplayEntity::new(3, Vec3::new(1.0, 0.0, -1.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Object),
+        ];
+        assert_eq!(
+            netplay_blips(&entities, player),
+            vec![
+                (3.0, 4.0, hud::MinimapLayout::BLIP_ALLY),
+                (-3.0, 0.0, hud::MinimapLayout::BLIP_POLICE),
+                (0.0, -3.0, hud::MinimapLayout::BLIP_OBJECTIVE),
+            ]
+        );
+        // A poisoned source is skipped by the same finite check as the mission.
+        let poisoned =
+            NetplayEntity::new(4, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::ZERO, 0.0);
+        assert!(netplay_blips(&[poisoned], player).is_empty());
     }
 
     /// `App` owns the GL context through `window`, and Rust drops struct

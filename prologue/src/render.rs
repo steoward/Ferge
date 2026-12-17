@@ -8,7 +8,8 @@
 // documented once here.
 #![allow(clippy::missing_safety_doc)]
 
-use ow_math::{Mat4, Vec2, Vec3, Vec4};
+use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ow_net::state::EntityKind;
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::Vertex;
 use ow_render::gpu_deferred::{
@@ -26,6 +27,7 @@ use ow_world::WaterBody;
 
 use crate::geom::MeshBuf;
 use crate::level::{Level, TextureSlot};
+use crate::netplay::NetplayEntity;
 
 // ---------------------------------------------------------------------------
 // Material parameters shared by the forward and deferred paths
@@ -1818,6 +1820,14 @@ impl Renderer {
         push_ground_shadow_quads(&mut self.dyn_shadows, &mut self.shadow_ranges, casters)
     }
 
+    /// Merges a join's replicated world into this frame's dynamic actor batch.
+    ///
+    /// Returns how many entities were drawn. Presentation only: nothing here
+    /// touches the local simulation, so a remote body is never controllable.
+    pub fn build_remote_entities(&mut self, entities: &[NetplayEntity]) -> usize {
+        push_remote_entities(&mut self.dyn_actors, entities)
+    }
+
 
     /// Screen-space flash / vignette drawn after the 3D pass.
     pub fn draw_screen_flash(&self, alpha: f32, color: [f32; 4]) {
@@ -1863,6 +1873,128 @@ impl Drop for Renderer {
         // the field-order invariant documented on `App`.
         self.release_gl_resources();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Replicated entities
+// ---------------------------------------------------------------------------
+
+/// One replicated entity as the scene draws it.
+///
+/// Kept separate from the pixels so a test can assert what a join would draw:
+/// the replicated kind and model are carried verbatim, and the pose is the
+/// replicated position/heading. Nothing in this type is wired to local input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemoteEntityDraw {
+    pub id: u32,
+    pub kind: EntityKind,
+    pub model: u32,
+    pub position: Vec3,
+    pub heading: f32,
+}
+
+impl RemoteEntityDraw {
+    /// Half-extents of the body before heading rotation.
+    ///
+    /// The kind decides the silhouette (a walker, a car, a crate) and the
+    /// model id picks a deterministic size variant: the wire model is a
+    /// numeric id, not a prologue asset name, so this keeps two models of one
+    /// kind distinct instead of collapsing them.
+    pub fn half_extents(self) -> Vec3 {
+        let base = match self.kind {
+            EntityKind::Player | EntityKind::Ped => Vec3::new(0.28, 0.90, 0.24),
+            EntityKind::Vehicle => Vec3::new(1.05, 0.75, 2.30),
+            EntityKind::Object => Vec3::new(0.45, 0.45, 0.45),
+        };
+        base * (1.0 + (self.model % 4) as f32 * 0.05)
+    }
+
+    /// Body colour: the kind sets the hue, the model a deterministic variant.
+    pub fn color(self) -> Vec4 {
+        let variant = (self.model % 4) as f32 * 0.04;
+        match self.kind {
+            EntityKind::Player => Vec4::new(0.28 + variant, 0.56, 0.92, 1.0),
+            EntityKind::Ped => Vec4::new(0.86, 0.66 + variant, 0.32, 1.0),
+            EntityKind::Vehicle => Vec4::new(0.68 + variant, 0.70, 0.74, 1.0),
+            EntityKind::Object => Vec4::new(0.56, 0.44 + variant, 0.76, 1.0),
+        }
+    }
+
+    /// Centre of the body.
+    ///
+    /// The replicated position is the feet/contact point, like an actor's, so
+    /// the box sits half a body above it rather than sinking into the ground.
+    pub fn center(self) -> Vec3 {
+        self.position + Vec3::new(0.0, self.half_extents().y, 0.0)
+    }
+
+    /// World transform carrying the replicated position and heading.
+    pub fn transform(self) -> Mat4 {
+        crate::geom::trs(self.center(), self.heading, Vec3::ONE)
+    }
+}
+
+/// Converts a replicated world into its draw list.
+///
+/// A pose the GPU cannot take (non-finite position or heading) is dropped here,
+/// the same way the shadow pass rejects a poisoned caster: the wire guarantees
+/// finite state, but `NetplayEntity` has public fields and a caller can hand in
+/// anything.
+pub fn remote_entity_draws(entities: &[NetplayEntity]) -> Vec<RemoteEntityDraw> {
+    entities
+        .iter()
+        .filter(|entity| {
+            entity.position.x.is_finite()
+                && entity.position.y.is_finite()
+                && entity.position.z.is_finite()
+                && entity.yaw.is_finite()
+        })
+        .map(|entity| RemoteEntityDraw {
+            id: entity.id,
+            kind: entity.kind,
+            model: entity.model,
+            position: entity.position,
+            heading: entity.yaw,
+        })
+        .collect()
+}
+
+/// Appends one body per replicated entity to `out`; returns how many.
+pub fn push_remote_entities(out: &mut MeshBuf, entities: &[NetplayEntity]) -> usize {
+    let draws = remote_entity_draws(entities);
+    for draw in &draws {
+        let rot = Quat::from_axis_angle(Vec3::UP, draw.heading);
+        out.oriented_box(draw.center(), draw.half_extents(), rot, draw.color(), 1.0);
+    }
+    draws.len()
+}
+
+/// Appends one ground-contact caster per replicated body; returns how many.
+///
+/// The shadow pass only has walker and wheeled modes, so objects use the
+/// chassis blob: a crate is closer to a box on the ground than to two feet.
+pub fn push_remote_shadow_casters(
+    out: &mut Vec<ShadowCaster>,
+    entities: &[NetplayEntity],
+) -> usize {
+    for entity in entities {
+        let kind = match entity.kind {
+            EntityKind::Player | EntityKind::Ped => ShadowKind::Character,
+            EntityKind::Vehicle | EntityKind::Object => ShadowKind::Vehicle,
+        };
+        let grounded = match kind {
+            ShadowKind::Vehicle => vehicle_is_grounded(entity.position, entity.velocity),
+            ShadowKind::Character => actor_is_grounded(entity.position, entity.velocity),
+        };
+        out.push(ShadowCaster {
+            pos: entity.position,
+            yaw: entity.yaw,
+            scale: kind.footprint(),
+            kind,
+            grounded,
+        });
+    }
+    entities.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -4466,5 +4598,85 @@ mod tests {
         assert!(!taa_available(false, true), "forward path has no TAA");
         assert!(!taa_available(true, false), "no pipeline, no TAA");
         assert!(!taa_available(false, false));
+    }
+
+    #[test]
+    fn remote_entities_keep_kind_model_pose_and_build_geometry() {
+        let entities = [
+            NetplayEntity::new(
+                1,
+                Vec3::new(2.0, 0.0, -1.0),
+                Vec3::ZERO,
+                std::f32::consts::FRAC_PI_2,
+            )
+            .with_kind(EntityKind::Vehicle)
+            .with_model(1),
+            NetplayEntity::new(2, Vec3::new(-3.0, 1.0, 4.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Ped)
+                .with_model(2),
+        ];
+
+        let draws = remote_entity_draws(&entities);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(
+            (draws[0].id, draws[0].kind, draws[0].model),
+            (1, EntityKind::Vehicle, 1)
+        );
+        assert_eq!(draws[0].position, entities[0].position);
+        assert_eq!(draws[0].heading, entities[0].yaw);
+        // Kind and model both shape the body.
+        assert_ne!(draws[0].half_extents(), draws[1].half_extents());
+        assert_ne!(draws[0].color(), draws[1].color());
+
+        let mut out = MeshBuf::new();
+        assert_eq!(push_remote_entities(&mut out, &entities), 2);
+        assert_eq!(out.tri_count(), 24, "two boxes are 12 triangles each");
+        assert!(out.verts.iter().all(|v| {
+            v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite()
+        }));
+
+        // The first box is centred on the replicated pose...
+        let first = &out.verts[..24];
+        let center = first
+            .iter()
+            .fold(Vec3::ZERO, |sum, v| sum + v.position)
+            * (1.0 / 24.0);
+        assert!((center - draws[0].center()).length() < 1e-4);
+        // ...and the heading turned the long vehicle axis onto x.
+        let min_x = first
+            .iter()
+            .map(|v| v.position.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = first
+            .iter()
+            .map(|v| v.position.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            ((max_x - min_x) * 0.5 - draws[0].half_extents().z).abs() < 1e-4,
+            "a quarter-turn vehicle must extend by its half length along x"
+        );
+    }
+
+    #[test]
+    fn remote_entities_skip_poisoned_poses_and_ground_like_bodies() {
+        let poisoned = NetplayEntity::new(9, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::ZERO, 0.0);
+        assert!(remote_entity_draws(&[poisoned]).is_empty());
+        let mut out = MeshBuf::new();
+        assert_eq!(push_remote_entities(&mut out, &[poisoned]), 0);
+        assert!(out.is_empty(), "a poisoned pose must write no vertices");
+
+        let entities = [
+            NetplayEntity::new(1, Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Player),
+            NetplayEntity::new(2, Vec3::new(4.0, 0.0, 0.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Vehicle),
+        ];
+        let mut casters = Vec::new();
+        assert_eq!(push_remote_shadow_casters(&mut casters, &entities), 2);
+        assert_eq!(casters[0].kind, ShadowKind::Character);
+        assert_eq!(casters[1].kind, ShadowKind::Vehicle);
+        assert!(casters.iter().all(|caster| caster.grounded));
+        assert_eq!(casters[0].pos, entities[0].position);
+        assert_eq!(casters[0].yaw, entities[0].yaw);
     }
 }

@@ -163,9 +163,16 @@ impl NetplayConfig {
 }
 
 /// One replicated entity, in engine units.
+///
+/// `kind` and `model` are the wire identity the host authored: a joining peer
+/// keeps them so the renderer can draw the entity as what it is instead of a
+/// generic object. [`Self::new`] defaults to an object with model `0`, which is
+/// what the prologue's own player entity has always been.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NetplayEntity {
     pub id: u32,
+    pub kind: EntityKind,
+    pub model: u32,
     pub position: Vec3,
     pub velocity: Vec3,
     /// Facing angle in radians, wrapped into `0..TAU` on the wire.
@@ -176,17 +183,31 @@ impl NetplayEntity {
     pub fn new(id: u32, position: Vec3, velocity: Vec3, yaw: f32) -> Self {
         Self {
             id,
+            kind: EntityKind::Object,
+            model: 0,
             position,
             velocity,
             yaw,
         }
     }
 
+    /// The same entity with its replicated kind set.
+    pub fn with_kind(mut self, kind: EntityKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// The same entity with its replicated model id set.
+    pub fn with_model(mut self, model: u32) -> Self {
+        self.model = model;
+        self
+    }
+
     /// The wire form of this entity.
     pub fn to_state(self) -> EntityState {
         EntityState {
-            kind: EntityKind::Object,
-            model: 0,
+            kind: self.kind,
+            model: self.model,
             position: finite_or_zero(self.position),
             velocity: finite_or_zero(self.velocity),
             heading: wrap_heading(self.yaw),
@@ -199,6 +220,8 @@ impl NetplayEntity {
     pub fn from_state(id: u32, state: &EntityState) -> Self {
         Self {
             id,
+            kind: state.kind,
+            model: state.model,
             position: state.position,
             velocity: state.velocity,
             yaw: state.heading,
@@ -965,6 +988,28 @@ mod tests {
             join.snapshot(&[entity(1, 0.0)]),
             Err(NetplayError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn kind_and_model_round_trip_through_the_wire_state() {
+        // The default constructor stays the generic object the prologue has
+        // always replicated.
+        let plain = NetplayEntity::new(1, Vec3::ZERO, Vec3::ZERO, 0.0);
+        assert_eq!(plain.kind, EntityKind::Object);
+        assert_eq!(plain.model, 0);
+
+        let entity = NetplayEntity::new(
+            9,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(0.5, 0.0, -0.25),
+            0.0,
+        )
+        .with_kind(EntityKind::Vehicle)
+        .with_model(7);
+        let state = entity.to_state();
+        assert_eq!(state.kind, EntityKind::Vehicle);
+        assert_eq!(state.model, 7);
+        assert_eq!(NetplayEntity::from_state(9, &state), entity);
     }
 
     #[test]

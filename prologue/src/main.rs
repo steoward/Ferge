@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! ferge-prologue [--width N] [--height N] [--assets DIR] [--frames N]
-//!                [--smoke] [--screenshot PATH] [--no-audio] [--splash] [--help]
+//!                [--smoke] [--screenshot PATH] [--no-audio] [--splash]
+//!                [--netplay host:ADDR|join:ADDR|off] [--help]
 //! ```
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(windows)]
-use ferge_prologue::app::{self, Options};
+use ferge_prologue::app::{self, parse_netplay_setting, Options};
 
 /// Largest accepted window dimension.
 ///
@@ -76,8 +77,13 @@ fn main() -> ExitCode {
 ///               | "--gpu-skinning" | "--no-audio" | "--mute" | "--splash"
 /// value_option := "--width" | "--height" | "--frames" | "--assets"
 ///               | "--screenshot" | "--shot-every" | "--shot-prefix"
+///               | "--netplay"
 /// ```
 ///
+/// - `--netplay` takes `host:ADDR`, `join:ADDR` (`ADDR` is `IP:port`) or `off`,
+///   parsed by [`parse_netplay_setting`]. When it is absent the
+///   `FERGE_NETPLAY` environment variable is the fallback; an explicit
+///   `--netplay off` still wins over it.
 /// - The space form takes the next argument as the value. It must be present,
 ///   non-empty, and must not start with `-`: a following flag
 ///   (`--assets --smoke`) or a negative number (`--frames -1`) is a usage
@@ -111,6 +117,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             "--shot-prefix" => {
                 opts.shot_prefix = Some(PathBuf::from(next_value(&mut it, "--shot-prefix")?));
             }
+            "--netplay" => set_netplay(&mut opts, &next_value(&mut it, "--netplay")?)?,
             "--smoke" => opts.smoke = true,
             "--gpu-deferred" => opts.gpu_deferred = true,
             "--forward" => opts.gpu_deferred = false,
@@ -132,6 +139,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                     opts.shot_every = Some(parse_u64("--shot-every", v)?);
                 } else if let Some(v) = other.strip_prefix("--shot-prefix=") {
                     opts.shot_prefix = Some(inline_path("--shot-prefix", v)?);
+                } else if let Some(v) = other.strip_prefix("--netplay=") {
+                    set_netplay(&mut opts, v)?;
                 } else {
                     return Err(format!("unknown argument `{other}`"));
                 }
@@ -150,6 +159,21 @@ fn inline_path(flag: &str, value: &str) -> Result<PathBuf, String> {
         return Err(format!("{flag} needs a non-empty value"));
     }
     Ok(PathBuf::from(value))
+}
+
+/// Applies one `--netplay` value.
+///
+/// The flag being present is recorded even for `off`: that is what lets an
+/// explicit `off` override an enabled `FERGE_NETPLAY` fallback instead of
+/// being indistinguishable from "not given".
+#[cfg(windows)]
+fn set_netplay(opts: &mut Options, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("--netplay needs a non-empty value".to_string());
+    }
+    opts.netplay = parse_netplay_setting(value).map_err(|error| format!("--netplay: {error}"))?;
+    opts.netplay_explicit = true;
+    Ok(())
 }
 
 /// Takes the value that follows `flag` (the space form).
@@ -223,6 +247,8 @@ OPTIONS:
     --screenshot PATH    Write a BMP of the final frame
     --shot-every N       Capture a frame every N frames (needs --shot-prefix)
     --shot-prefix PATH   Base path for periodic captures (PATH_00000.bmp)
+    --netplay SPEC       Two-peer session: host:ADDR, join:ADDR or off
+                         (FERGE_NETPLAY is the fallback when the flag is absent)
     --gpu-deferred       Render the opaque scene through the GPU deferred path (default)
     --forward            Use the forward PBR renderer instead
     --gpu-skinning       Skin characters in the G-buffer shader (needs --gpu-deferred)
@@ -241,6 +267,7 @@ EXAMPLES:
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use ferge_prologue::netplay::NetplayMode;
 
     fn parse(args: &[&str]) -> Result<Option<Options>, String> {
         parse_args(args.iter().map(|arg| (*arg).to_string()))
@@ -263,6 +290,8 @@ mod tests {
         assert!(!opts.gpu_skinning);
         assert!(!opts.no_audio);
         assert!(!opts.splash);
+        assert_eq!(opts.netplay.mode, NetplayMode::Disabled);
+        assert!(!opts.netplay_explicit);
     }
 
     #[test]
@@ -405,6 +434,7 @@ mod tests {
             "--screenshot",
             "--shot-every",
             "--shot-prefix",
+            "--netplay",
         ] {
             let arg = format!("{flag}=");
             let err = parse(&[&arg]).unwrap_err();
@@ -422,6 +452,7 @@ mod tests {
             "--screenshot",
             "--shot-every",
             "--shot-prefix",
+            "--netplay",
         ] {
             for bad in ["", "-h", "-1", "-", "--smoke", "--width=10"] {
                 assert!(parse(&[flag, bad]).is_err(), "{flag} {bad:?} must be rejected");
@@ -479,6 +510,43 @@ mod tests {
         // `--smoke=1` is not a flag with a value; it is not a known form.
         let err = parse(&["--smoke=1"]).unwrap_err();
         assert!(err.contains("unknown argument"), "{err}");
+    }
+
+    #[test]
+    fn netplay_takes_the_documented_spec_and_records_explicitness() {
+        let opts = parsed(&["--netplay", "host:127.0.0.1:9000"]);
+        assert_eq!(opts.netplay.mode, NetplayMode::Host);
+        assert_eq!(
+            opts.netplay.peer,
+            Some("127.0.0.1:9000".parse().unwrap())
+        );
+        assert!(opts.netplay_explicit);
+
+        let opts = parsed(&["--netplay=join:127.0.0.1:9001"]);
+        assert_eq!(opts.netplay.mode, NetplayMode::Join);
+        assert!(opts.netplay_explicit);
+
+        // `off` is explicit too: that is what lets it override the env fallback.
+        let opts = parsed(&["--netplay=off"]);
+        assert_eq!(opts.netplay.mode, NetplayMode::Disabled);
+        assert!(opts.netplay_explicit);
+
+        // Left to right: the last occurrence wins, like every value option.
+        let opts = parsed(&["--netplay=host:127.0.0.1:1", "--netplay", "off"]);
+        assert_eq!(opts.netplay.mode, NetplayMode::Disabled);
+
+        for bad in [
+            "",
+            "host",
+            "peer:127.0.0.1:1",
+            "host:not-an-address",
+            "host:127.0.0.1",
+        ] {
+            assert!(
+                parse(&[&format!("--netplay={bad}")]).is_err(),
+                "--netplay={bad} must be rejected"
+            );
+        }
     }
 
     #[test]
