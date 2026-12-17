@@ -256,10 +256,14 @@ impl InventorySnapshot {
 
 /// Restore state of the mission at a stage entry.
 ///
-/// The mission library run is not stored here: its position is exactly the
-/// checkpoint's [`stage`](Self::stage), and
+/// The mission library run is not stored here. For the heist its position is
+/// exactly the checkpoint's [`stage`](Self::stage), and
 /// [`Mission::restart_from_checkpoint`] re-aligns the run from it, so a
 /// checkpoint written by the save layer or by an older build stays valid.
+/// A content mission has no stage of its own: its position is saved beside
+/// this checkpoint as mission id + objective index and restored with
+/// [`Mission::restore_mission_position`] before the restart, which then leaves
+/// the seeked run alone (a v1 save has no mission id and keeps the heist path).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
     pub stage: Stage,
@@ -343,6 +347,11 @@ type MissionFactory<H> = Box<dyn Fn() -> MissionDef<H>>;
 struct RegisteredMission<H> {
     id: &'static str,
     build: MissionFactory<H>,
+    /// Whether [`MissionDirector::register`] may replace this entry once.
+    ///
+    /// Only the host's built-in content missions are replaceable defaults; an
+    /// ordinary registration (and the heist) is never replaced.
+    replaceable: bool,
 }
 
 /// The mission the director is currently running.
@@ -384,21 +393,46 @@ impl<H> MissionDirector<H> {
 
     /// Registers `build` under `id`.
     ///
-    /// Registering the same id twice is refused; nothing else is checked here
+    /// Registering the same id twice is refused, with one exception: a
+    /// replaceable default (see [`Self::register_default`]) is replaced by the
+    /// first later registration under its id. Nothing else is checked here
     /// (see the type docs for why validation waits for [`Self::start`]).
     pub fn register(
         &mut self,
         id: &'static str,
         build: impl Fn() -> MissionDef<H> + 'static,
     ) -> Result<(), DirectorError> {
-        if self.missions.iter().any(|mission| mission.id == id) {
-            return Err(DirectorError::DuplicateMission(id));
+        if let Some(existing) = self.missions.iter_mut().find(|mission| mission.id == id) {
+            if !existing.replaceable {
+                return Err(DirectorError::DuplicateMission(id));
+            }
+            existing.replaceable = false;
+            existing.build = Box::new(build);
+            return Ok(());
         }
         self.missions.push(RegisteredMission {
             id,
             build: Box::new(build),
+            replaceable: false,
         });
         Ok(())
+    }
+
+    /// Registers `build` as the default mission under `id`.
+    ///
+    /// A default is a normal registration except that [`Self::register`] may
+    /// replace it once. The live [`Mission`] installs the authored content
+    /// missions this way, so an embedding app (or an older wiring path) that
+    /// registers them again keeps working instead of hitting a duplicate
+    /// error. The heist is not a default: the stage machine owns it, and a
+    /// second registration there is still refused.
+    fn register_default(&mut self, id: &'static str, build: impl Fn() -> MissionDef<H> + 'static) {
+        debug_assert!(!self.has_mission(id), "a default id must be fresh");
+        self.missions.push(RegisteredMission {
+            id,
+            build: Box::new(build),
+            replaceable: true,
+        });
     }
 
     /// Ids of every registered mission, in registration order.
@@ -427,6 +461,49 @@ impl<H> MissionDirector<H> {
         let run = MissionRun::start(def).map_err(DirectorError::Invalid)?;
         self.active = Some(ActiveMission { id, run });
         Ok(())
+    }
+
+    /// Starts `id` with its run positioned at objective `objective`.
+    ///
+    /// Builds and positions the run before touching the active one: an
+    /// unknown id, an invalid definition or an out-of-range index leaves the
+    /// previous run exactly as it was and returns false. The seek is
+    /// [`MissionRun::seek_to`], so no hook is replayed and no time passes.
+    pub fn start_at(&mut self, id: &str, objective: usize) -> bool {
+        let Some(mission) = self.missions.iter().find(|mission| mission.id == id) else {
+            return false;
+        };
+        let active_id = mission.id;
+        let Ok(mut run) = MissionRun::start((mission.build)()) else {
+            return false;
+        };
+        if !run.seek_to(objective) {
+            return false;
+        }
+        self.active = Some(ActiveMission { id: active_id, run });
+        true
+    }
+
+    /// Seeks the active run to objective `index` without replaying hooks or
+    /// time; see [`MissionRun::seek_to`] for the full contract.
+    ///
+    /// Returns false when there is no active run or the run refused the seek.
+    pub fn seek(&mut self, index: usize) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|active| active.run.seek_to(index))
+    }
+
+    /// Number of objectives in the mission registered under `id`.
+    ///
+    /// Builds the definition once to count (factories are cheap and free of
+    /// side effects by contract), so a caller can validate an index before
+    /// starting or seeking anything.
+    fn objective_count(&self, id: &str) -> Option<usize> {
+        self.missions
+            .iter()
+            .find(|mission| mission.id == id)
+            .map(|mission| (mission.build)().objectives.len())
     }
 
     /// Id of the active mission, if any.
@@ -807,10 +884,21 @@ impl Mission {
         let mut director = MissionDirector::new();
         director
             .register(HEIST_MISSION_ID, heist_mission)
-            .expect("the heist is the only mission registered at construction");
+            .expect("the heist id is unique on a fresh director");
         director
             .start(HEIST_MISSION_ID)
             .expect("the heist definition is valid");
+        // The authored content missions ride the same live director. They are
+        // replaceable defaults (see `MissionDirector::register_default`) so
+        // the library registry can still register them again.
+        director.register_default(
+            crate::missions::CHASE_MISSION_ID,
+            crate::missions::chase_mission,
+        );
+        director.register_default(
+            crate::missions::STEALTH_MISSION_ID,
+            crate::missions::stealth_mission,
+        );
 
         let mut m = Self {
             stage: Stage::ColdOpen,
@@ -952,6 +1040,18 @@ impl Mission {
         self.enter_stage(stage);
     }
 
+    /// Whether an authored content mission (any run but the heist) is active.
+    ///
+    /// While it is, the mission library owns the HUD objective line: content
+    /// objectives write it from their enter hooks, so the heist stage machine
+    /// must not overwrite it when it enters a stage or reaches a terminal one.
+    /// The heist keeps the line whenever its own run is active.
+    fn content_mission_active(&self) -> bool {
+        self.director
+            .active_id()
+            .is_some_and(|id| id != HEIST_MISSION_ID)
+    }
+
     fn enter_stage(&mut self, stage: Stage) {
         self.stage = stage;
         self.stage_time = 0.0;
@@ -965,7 +1065,11 @@ impl Mission {
             self.script_beat = None;
         }
 
-        self.objective = objective_text(stage).to_string();
+        // The content missions write their own HUD line from their enter
+        // hooks; a heist stage entry while one is active must not replace it.
+        if !self.content_mission_active() {
+            self.objective = objective_text(stage).to_string();
+        }
         self.interact_prompt = None;
 
         match stage {
@@ -1031,7 +1135,9 @@ impl Mission {
                 self.train.start(38.0);
             }
             Stage::Passed => {
-                self.objective = "MISSION PASSED".into();
+                if !self.content_mission_active() {
+                    self.objective = "MISSION PASSED".into();
+                }
                 self.subtitle.clear();
                 self.subtitle_time = 0.0;
             }
@@ -1175,6 +1281,12 @@ impl Mission {
     /// Restores the last checkpoint (R on the fail screen).
     pub fn restart_from_checkpoint(&mut self, level: &mut Level) -> Vec<MissionEvent> {
         let mut events = Vec::new();
+        // Whether the run belongs to an authored content mission. Its position
+        // is restored by `restore_mission_position` (mission id + objective
+        // index) before this checkpoint, and the checkpoint's heist `Stage` is
+        // only the save format's carrier: re-entering it would rewind the run
+        // and overwrite the content objective.
+        let content = self.content_mission_active();
         let cp = self.checkpoint.clone().unwrap_or(Checkpoint {
             stage: Stage::ColdOpen,
             pos: PLAYER_SPAWN,
@@ -1300,7 +1412,7 @@ impl Mission {
         // reachable with the charge already planted, and every later stage has
         // detonated it, so the stage decides. `vault_open` alone lost the
         // charge (and its position) when the detonation was retried.
-        self.c4_planted = cp.vault_open || cp.stage == Stage::BlowVault;
+        self.c4_planted = cp.vault_open || (!content && cp.stage == Stage::BlowVault);
         self.c4_pos = if self.c4_planted { C4_POS } else { Vec3::ZERO };
 
         // A street checkpoint must rebuild the police line, otherwise retrying
@@ -1308,7 +1420,7 @@ impl Mission {
         // level is materialised into the first response wave (a zero step: no
         // time passes, but the wave the forced level owes is spawned). Later
         // stages rebuild no line: the getaway is a pursuit, not a shootout.
-        if matches!(cp.stage, Stage::PoliceArrival | Stage::StreetShootout) {
+        if !content && matches!(cp.stage, Stage::PoliceArrival | Stage::StreetShootout) {
             self.tick_wanted(0.0, level);
         }
 
@@ -1316,18 +1428,25 @@ impl Mission {
         // was re-opened above.
         events.push(MissionEvent::LevelDirty);
 
-        self.enter_stage(cp.stage);
-        // The mission library run is re-aligned with the restored stage: its
-        // progress is derived from the stage, so a fail-screen retry or a
-        // loaded save cannot leave the run on another objective.
-        self.resync_director(cp.stage);
+        if content {
+            // The content run was already positioned (mission id + objective
+            // index) through `MissionRun::seek_to`; its next update enters the
+            // restored objective. Entering a heist stage here would rewind the
+            // run and replace the library's HUD line.
+        } else {
+            self.enter_stage(cp.stage);
+            // The mission library run is re-aligned with the restored stage:
+            // its progress is derived from the stage, so a fail-screen retry
+            // or a loaded save cannot leave the run on another objective.
+            self.resync_director(cp.stage);
+        }
 
         // The fail screen stops the siren bed, and only the police-arrival
         // frame (or a live pursuit during the getaway) starts it again. A
         // street checkpoint restarts straight into the shootout, past that
         // frame, so the police line rebuilt above would fight in silence. The
         // loop call is idempotent: exactly one request cannot stack voices.
-        if self.stage == Stage::StreetShootout {
+        if !content && self.stage == Stage::StreetShootout {
             events.push(MissionEvent::Loop(Sound::Siren));
         }
 
@@ -1350,7 +1469,9 @@ impl Mission {
         // The fail screen shows no wanted stars; a checkpoint restart restores
         // the level captured with the checkpoint.
         self.wanted.force_level(0);
-        self.objective = "MISSION FAILED".into();
+        if !self.content_mission_active() {
+            self.objective = "MISSION FAILED".into();
+        }
         self.stage_log.push(Stage::Failed);
         println!("[MISSION] stage -> Failed ({})", reason);
         events.push(MissionEvent::Sound(Sound::Impact));
@@ -2830,10 +2951,69 @@ impl Mission {
 
     /// Starts the registered mission `id`, replacing the active run.
     ///
-    /// The heist is registered at construction; another mission has to be
-    /// registered through [`Self::director_mut`] first.
+    /// The heist and the authored content missions are registered at
+    /// construction; a mission registered later through [`Self::director_mut`]
+    /// starts the same way. An unknown id is reported and the active run keeps
+    /// running (see [`MissionDirector::start`]).
     pub fn start_mission(&mut self, id: &str) -> Result<(), DirectorError> {
         self.director.start(id)
+    }
+
+    /// Mission id and objective index of the active run, if any.
+    ///
+    /// This is the position a version-2 save stores for a content mission
+    /// (`SaveGame::mission_id` plus the objective index); the heist keeps
+    /// restoring from [`Checkpoint::stage`] instead. A finished run reports
+    /// the objective a retry would re-enter.
+    pub fn mission_position(&self) -> Option<(&'static str, usize)> {
+        let id = self.director.active_id()?;
+        let run = self.director.run()?;
+        let index = match run.current_id() {
+            Some(current) => run.def().index_of(current)?,
+            None => run.checkpoint_index(),
+        };
+        Some((id, index))
+    }
+
+    /// Position of the active run when it is an authored content mission.
+    ///
+    /// `None` for the heist, whose restore path stays [`Checkpoint::stage`].
+    /// This is the pair the save layer writes for a content mission, and the
+    /// inverse of [`Self::restore_mission_position`].
+    pub fn content_mission_position(&self) -> Option<(&'static str, usize)> {
+        self.mission_position()
+            .filter(|(id, _)| *id != HEIST_MISSION_ID)
+    }
+
+    /// Restores a saved mission position: mission id plus objective index.
+    ///
+    /// This is the content-mission counterpart of the [`Checkpoint::stage`]
+    /// restore. A content mission has no stage of its own, so the save layer
+    /// stores its id and objective index and this seeks back through
+    /// [`MissionRun::seek_to`] instead of replaying hooks or time.
+    ///
+    /// Returns false and leaves the active run untouched when `id` is not
+    /// registered or `objective` is out of range. When `id` is already active
+    /// the seek happens in place (keeping history and banked rewards), after
+    /// retrying a failed run; an open attempt is replaced by a fresh run
+    /// because the library refuses to abandon an attempt without its exit
+    /// hook.
+    pub fn restore_mission_position(&mut self, id: &str, objective: usize) -> bool {
+        let Some(count) = self.director.objective_count(id) else {
+            return false;
+        };
+        if objective >= count {
+            return false;
+        }
+        if self.director.active_id().is_some_and(|active| active == id) {
+            if self.director.seek(objective) {
+                return true;
+            }
+            if self.director.retry() && self.director.seek(objective) {
+                return true;
+            }
+        }
+        self.director.start_at(id, objective)
     }
 
     /// True while the level should render the bank interior lighting.
@@ -3109,6 +3289,7 @@ fn spawn_foot_cop(level: &Level, marker: &Marker, index: usize) -> Option<Cop> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::missions::{CHASE_MISSION_ID, STEALTH_MISSION_ID};
 
     const DT: f32 = 1.0 / 60.0;
 
@@ -5436,5 +5617,158 @@ mod tests {
             "a cruiser spawned after a route change must take the current route"
         );
         assert_eq!(spawned.path.last().copied(), level.getaway_path.last().copied());
+    }
+
+    // -- Mission selection and content restore ------------------------------
+
+    #[test]
+    fn the_live_director_registers_the_content_missions_at_start() {
+        let mission = Mission::new(&Level::procedural());
+        assert_eq!(
+            mission.director().mission_ids().collect::<Vec<_>>(),
+            [HEIST_MISSION_ID, CHASE_MISSION_ID, STEALTH_MISSION_ID],
+            "the live director must expose the heist and both content missions"
+        );
+        assert_eq!(mission.director().active_id(), Some(HEIST_MISSION_ID));
+    }
+
+    #[test]
+    fn a_content_default_is_replaced_once_by_an_explicit_registration() {
+        // The live Mission installs the content missions itself; the library
+        // registry (or an older wiring path) registering them again must not be
+        // a duplicate error, but a second explicit registration still is.
+        let mut mission = Mission::new(&Level::procedural());
+        assert_eq!(
+            mission
+                .director_mut()
+                .register(CHASE_MISSION_ID, crate::missions::chase_mission),
+            Ok(())
+        );
+        assert_eq!(
+            mission
+                .director_mut()
+                .register(CHASE_MISSION_ID, crate::missions::chase_mission),
+            Err(DirectorError::DuplicateMission(CHASE_MISSION_ID))
+        );
+    }
+
+    #[test]
+    fn a_content_mission_started_by_id_owns_the_objective_line() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        mission
+            .start_mission(CHASE_MISSION_ID)
+            .expect("the chase is registered at start");
+        assert_eq!(mission.director().active_id(), Some(CHASE_MISSION_ID));
+
+        mission.update(
+            DT,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert_eq!(mission.objective, "Get in the getaway SUV");
+
+        // The heist stage machine entering stages - including its pass screen
+        // - and failing must not rewrite the line the content mission owns.
+        mission.enter_stage(Stage::FollowTrevor);
+        assert_eq!(mission.objective, "Get in the getaway SUV");
+        mission.enter_stage(Stage::Passed);
+        assert_eq!(mission.objective, "Get in the getaway SUV");
+        mission.stage = Stage::FollowTrevor;
+        mission.fail("the heist lost", &mut events);
+        assert_eq!(mission.objective, "Get in the getaway SUV");
+
+        // With the heist active again, stage entry owns the line.
+        mission
+            .start_mission(HEIST_MISSION_ID)
+            .expect("the heist is registered");
+        mission.enter_stage(Stage::HostageControl);
+        assert_eq!(mission.objective, "Keep the hostages covered");
+    }
+
+    #[test]
+    fn a_content_mission_restores_by_id_and_objective_through_seek() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+
+        mission
+            .start_mission(STEALTH_MISSION_ID)
+            .expect("the stealth mission is registered at start");
+        mission.update(
+            DT,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert_eq!(mission.director().current_id(), Some("sneak-past-teller"));
+        assert_eq!(mission.mission_position(), Some((STEALTH_MISSION_ID, 1)));
+        assert_eq!(mission.content_mission_position(), Some((STEALTH_MISSION_ID, 1)));
+
+        // The save names the mission and the objective index; the restore
+        // seeks there instead of replaying every hook.
+        assert!(mission.restore_mission_position(STEALTH_MISSION_ID, 4));
+        assert_eq!(mission.director().current_id(), Some("survive-ambush"));
+
+        // Restoring the checkpoint keeps that position: it belongs to the run,
+        // not to the heist stage the checkpoint format carries.
+        let checkpoint = mission.checkpoint.clone().expect("a checkpoint exists");
+        mission.checkpoint = Some(checkpoint);
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(mission.director().active_id(), Some(STEALTH_MISSION_ID));
+        assert_eq!(mission.director().current_id(), Some("survive-ambush"));
+
+        // The next update enters it and writes its HUD line.
+        mission.update(
+            DT,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert_eq!(mission.objective, "Survive the police ambush");
+
+        // Unknown ids and out-of-range indices are refused without touching
+        // the active run.
+        let active = mission.director().active_id();
+        let current = mission.director().current_id();
+        assert_eq!(
+            mission.start_mission("not-a-mission"),
+            Err(DirectorError::UnknownMission("not-a-mission".to_string()))
+        );
+        assert!(!mission.restore_mission_position("not-a-mission", 0));
+        assert!(!mission.restore_mission_position(STEALTH_MISSION_ID, 99));
+        assert_eq!(mission.director().active_id(), active);
+        assert_eq!(mission.director().current_id(), current);
+    }
+
+    #[test]
+    fn a_heist_checkpoint_still_restores_its_stage_and_run() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.stage = Stage::CollectCash;
+        mission.save_checkpoint(Stage::CollectCash);
+        mission.player.alive = false;
+        let mut events = Vec::new();
+        mission.check_death(&mut events);
+        assert_eq!(mission.stage, Stage::Failed);
+
+        let _ = mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(mission.stage, Stage::CollectCash);
+        assert_eq!(mission.director().active_id(), Some(HEIST_MISSION_ID));
+        assert_eq!(
+            mission.director().current_id(),
+            Some(Stage::CollectCash.name())
+        );
+        assert_eq!(mission.objective, "Collect the cash - at least $170,000");
+        assert_eq!(mission.content_mission_position(), None);
     }
 }
