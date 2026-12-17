@@ -1170,8 +1170,12 @@ untouched.
     the desktop-global `GetAsyncKeyState` unconditionally, so an unfocused or
     minimised window answered for keys held in other applications
     (`crates/platform/src/window.rs:105-112,140,699-718`, two pins). Remaining:
-    `qa-rebinding` F-01/F-02/F-03/F-04/F-06/F-11/F-12/F-13/F-14 live in
-    `prologue/**` (F-12, the non-atomic `MenuKeys::read`, is the priority).
+    `qa-rebinding` F-01..F-15 were re-verified id by id in wave 23: 14 are
+    closed with a pin that asserts the specific contract (F-12, the once
+    non-atomic `MenuKeys::read`, is pinned at `menu.rs:2871`), and the only
+    survivor is F-10 - a later invalid `bind.*` value discards an earlier
+    valid one in `crates/platform/src/settings.rs:442-455` (package
+    `settings-binding-validation`).
 26. **World re-audit remainders (population/navigation/RPF IO/YCD) — PARTIAL**:
     wave9 M6 (`2fe28f6`) and population spawn clearance (`dd78952`) landed
     pre-sync; wave9 L3 fixed by `10a5146` — resident incumbency bonus so cutoff

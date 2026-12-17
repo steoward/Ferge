@@ -42,9 +42,14 @@ shaders/generated/<Name>.glsl   (checked in, spirv-cross text with \r\n -> \n)
    exit 0, and the interface is compared against the Rust constant it mirrors
 ```
 
-Tool locations are taken from `PATH`; the pinned local toolchain is
-`C:\VulkanSDK\1.4.357.0\Bin` (`dxc.exe`, `spirv-cross.exe`,
-`glslangValidator.exe`, `spirv-val.exe`).
+Tool discovery, as implemented in `crates/shader/src/toolchain.rs`: an explicit
+`FERGE_SHADER_TOOLCHAIN` directory wins, then `VULKAN_SDK`'s `Bin`, then every
+version directory under `C:\VulkanSDK` in numeric order (so `1.4.10` outranks
+`1.4.9`), then `PATH`. The tools are `dxc.exe`, `spirv-cross.exe`,
+`glslangValidator.exe` and `spirv-val.exe`; this machine's pinned toolchain is
+`C:\VulkanSDK\1.4.357.0\Bin`. A directory with only some of them is reported
+with the names it does have, and a tool that disappears mid-chain is
+`ToolchainAbsent`, not an I/O error.
 
 ## The guarantees, stated precisely
 
