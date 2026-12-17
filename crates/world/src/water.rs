@@ -170,8 +170,15 @@ impl WaterBody {
     /// Builds the unit normal from a wave slope, rescaling before
     /// normalization so an overflowing slope cannot collapse it to zero or a
     /// non-finite vector.
+    ///
+    /// An overflowing slope is saturated, not flattened: `-inf` must stay
+    /// negative, otherwise the normal leans uphill by a full half turn.
     fn normal_from_slope(slope: f32, direction: Vec3) -> Vec3 {
-        let slope = if slope.is_finite() { slope } else { f32::MAX };
+        let slope = if slope.is_nan() {
+            f32::MAX
+        } else {
+            slope.clamp(-f32::MAX, f32::MAX)
+        };
         let nx = -(slope * direction.x);
         let nz = -(slope * direction.z);
         let scale = nx.abs().max(nz.abs()).max(1.0);
@@ -207,6 +214,10 @@ impl WaterBody {
     }
 
     /// Water depth above `terrain_height`; positive when submerged.
+    ///
+    /// The result is finite for ordinary inputs. It saturates to `±infinity`
+    /// when the difference leaves the f32 range (an extreme surface against an
+    /// extreme terrain height) and is NaN only when `terrain_height` is NaN.
     pub fn water_depth(&self, pos: Vec3, terrain_height: f32, time: f32) -> f32 {
         self.surface_height(pos, time) - terrain_height
     }
@@ -674,5 +685,736 @@ mod tests {
         );
         // `2 * radius` overflows f32; the dimensionless ratio must stay exact.
         approx(water.buoyancy_factor(Vec3::ZERO, 3.0e38, 0.0), 20.0 / 27.0);
+    }
+
+    /// Deterministic hostile sweep over the public water API.
+    ///
+    /// The generator is a seeded xorshift64* (no dependency, identical on every
+    /// platform), so a failing case is reproducible from its seed alone. The
+    /// sweep asserts the documented envelope of every query: no panic, finite
+    /// results (or the documented NaN/±inf sentinel), the surface stays inside
+    /// `level ± amplitude`, points below the trough are always wet, shore
+    /// zones agree with the depth, and buoyancy is bounded, monotone in depth
+    /// and sign-correct.
+    mod fuzz {
+        use crate::water::{ShoreZone, WaterBody, MIN_WAVE_LENGTH};
+        use ow_math::Vec3;
+
+        /// Seed of the main sweep. Changing it changes every case.
+        const SEED: u64 = 0x5EED_0022;
+        /// Cases in the main hostile sweep.
+        const CASES: usize = 4000;
+
+        /// xorshift64*: tiny, deterministic and dependency-free.
+        struct Rng(u64);
+
+        impl Rng {
+            fn new(seed: u64) -> Self {
+                // xorshift never leaves zero.
+                Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+            }
+
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+
+            fn next_u32(&mut self) -> u32 {
+                (self.next_u64() >> 32) as u32
+            }
+
+            /// Uniform in `[0, 1)`.
+            fn unit(&mut self) -> f32 {
+                ((self.next_u64() >> 40) as f32) * (1.0 / (1u64 << 24) as f32)
+            }
+
+            fn range(&mut self, lo: f32, hi: f32) -> f32 {
+                lo + (hi - lo) * self.unit()
+            }
+
+            /// Any f32 bit pattern: subnormals, NaN, infinities and huge values.
+            fn bits(&mut self) -> f32 {
+                f32::from_bits(self.next_u32())
+            }
+
+            /// Log-uniform magnitude over the whole f32 range, random sign.
+            fn magnitude(&mut self) -> f32 {
+                let mag = 10.0f32.powf(self.range(-44.0, 37.0)) * self.range(1.0, 10.0);
+                if self.next_u64() & 1 == 0 {
+                    mag
+                } else {
+                    -mag
+                }
+            }
+
+            fn pick<T: Copy>(&mut self, options: &[T]) -> T {
+                options[(self.next_u64() % options.len() as u64) as usize]
+            }
+
+            /// Log-uniform in `1e-30..=1e30`, random sign.
+            fn world_coordinate(&mut self) -> f32 {
+                let mag = 10.0f32.powf(self.range(-30.0, 30.0));
+                if self.next_u64() & 1 == 0 {
+                    mag
+                } else {
+                    -mag
+                }
+            }
+        }
+
+        /// Hostile scalar hitting ordinary values and every IEEE class.
+        fn hostile_scalar(rng: &mut Rng) -> f32 {
+            match rng.next_u64() % 8 {
+                0 => rng.bits(),
+                1 => rng.magnitude(),
+                2 => rng.pick(&[0.0, -0.0, 1.0, -1.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE]),
+                3 => rng.pick(&[
+                    f32::MAX,
+                    f32::MIN,
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ]),
+                4 => rng.range(-2.0, 2.0),
+                5 => rng.range(1.0e-6, 1.0e6),
+                6 => rng.range(1.0e-45, 1.0e-30),
+                _ => rng.range(1.0e30, 3.4e38),
+            }
+        }
+
+        /// Hostile horizontal-ish direction, including zero, vertical and
+        /// non-finite components.
+        fn hostile_direction(rng: &mut Rng) -> Vec3 {
+            match rng.next_u64() % 6 {
+                0 => Vec3::new(hostile_scalar(rng), hostile_scalar(rng), hostile_scalar(rng)),
+                1 => Vec3::UP,
+                2 => Vec3::ZERO,
+                3 => Vec3::RIGHT,
+                4 => Vec3::new(1.0, 0.0, -1.0),
+                _ => Vec3::new(hostile_scalar(rng), 0.0, hostile_scalar(rng)),
+            }
+        }
+
+        /// Query point across `1e-30..1e30` per axis, sometimes non-finite.
+        fn hostile_position(rng: &mut Rng) -> Vec3 {
+            Vec3::new(
+                hostile_coordinate(rng),
+                hostile_coordinate(rng),
+                hostile_coordinate(rng),
+            )
+        }
+
+        fn hostile_coordinate(rng: &mut Rng) -> f32 {
+            match rng.next_u64() % 8 {
+                0 => f32::NAN,
+                1 => rng.pick(&[f32::INFINITY, f32::NEG_INFINITY]),
+                2 => 0.0,
+                _ => rng.world_coordinate(),
+            }
+        }
+
+        /// Time from `0` to `1e20`, sometimes non-finite.
+        fn hostile_time(rng: &mut Rng) -> f32 {
+            match rng.next_u64() % 8 {
+                0 => f32::NAN,
+                1 => rng.pick(&[f32::INFINITY, f32::NEG_INFINITY]),
+                2 => 0.0,
+                3 => rng.range(0.0, 100.0),
+                _ => 10.0f32.powf(rng.range(0.0, 20.0)),
+            }
+        }
+
+        /// Hostile body: constructors and a fully hostile struct literal.
+        fn hostile_body(rng: &mut Rng) -> WaterBody {
+            match rng.next_u64() % 4 {
+                0 => WaterBody::calm(hostile_scalar(rng)),
+                1 => WaterBody::ocean(hostile_scalar(rng), hostile_scalar(rng)),
+                2 => WaterBody::river(
+                    hostile_scalar(rng),
+                    hostile_direction(rng),
+                    hostile_scalar(rng),
+                ),
+                _ => WaterBody {
+                    level: hostile_scalar(rng),
+                    flow_direction: hostile_direction(rng),
+                    flow_speed: hostile_scalar(rng),
+                    wave_amplitude: hostile_scalar(rng),
+                    wave_length: hostile_scalar(rng),
+                    wave_speed: hostile_scalar(rng),
+                    wave_direction: hostile_direction(rng),
+                    shoreline_width: hostile_scalar(rng),
+                },
+            }
+        }
+
+        /// Ordinary body for the continuity and periodicity properties, where a
+        /// meaningful wavelength and slope are required.
+        fn moderate_body(rng: &mut Rng) -> WaterBody {
+            WaterBody {
+                level: rng.range(-100.0, 100.0),
+                flow_direction: Vec3::new(rng.range(-1.0, 1.0), 0.0, rng.range(-1.0, 1.0)),
+                flow_speed: rng.range(0.0, 10.0),
+                wave_amplitude: rng.range(0.0, 2.0),
+                wave_length: rng.range(0.5, 50.0),
+                wave_speed: rng.range(0.0, 5.0),
+                wave_direction: Vec3::new(
+                    rng.range(-1.0, 1.0),
+                    rng.range(-1.0, 1.0),
+                    rng.range(-1.0, 1.0),
+                ),
+                shoreline_width: rng.range(0.0, 5.0),
+            }
+        }
+
+        /// Test-side replica of the documented level sanitisation: a non-finite
+        /// level acts as zero.
+        fn effective_level(level: f32) -> f64 {
+            if level.is_finite() {
+                level as f64
+            } else {
+                0.0
+            }
+        }
+
+        /// Test-side replica of the documented wave sanitisation: the amplitude
+        /// only applies when the horizontal direction and the wavelength are
+        /// usable.
+        fn effective_amplitude(body: &WaterBody) -> f64 {
+            let dir_len =
+                (body.wave_direction.x as f64).hypot(body.wave_direction.z as f64);
+            let dir_ok = dir_len.is_finite() && dir_len >= 1.0e-6;
+            let length_ok = body.wave_length.is_finite() && body.wave_length >= MIN_WAVE_LENGTH;
+            let amplitude = if body.wave_amplitude.is_finite() {
+                (body.wave_amplitude as f64).abs()
+            } else {
+                0.0
+            };
+            if dir_ok && length_ok {
+                amplitude
+            } else {
+                0.0
+            }
+        }
+
+        /// Relative slack covering the final f32 rounding of a value at `scale`.
+        fn slack(scale: f64) -> f64 {
+            scale * 1.0e-6 + 1.0e-30
+        }
+
+        /// Wetness order of the shore zones: raising the terrain never lowers it.
+        fn shore_rank(zone: ShoreZone) -> u8 {
+            match zone {
+                ShoreZone::Underwater => 0,
+                ShoreZone::Shoreline => 1,
+                ShoreZone::Beach => 2,
+                ShoreZone::Inland => 3,
+            }
+        }
+
+        /// Counts proving the sweep actually reached the hostile corners.
+        #[derive(Debug, Default)]
+        struct Coverage {
+            cases: usize,
+            wavy: usize,
+            non_finite_level: usize,
+            non_finite_position: usize,
+            huge_position: usize,
+            non_finite_time: usize,
+            huge_time: usize,
+            non_finite_terrain: usize,
+            non_finite_radius: usize,
+        }
+
+        /// Surface, normal and flow queries for one body/point/time.
+        fn check_surface(body: &WaterBody, pos: Vec3, time: f32) {
+            let surface = body.surface_height(pos, time);
+            assert!(
+                surface.is_finite(),
+                "surface_height {surface} for {body:?} at {pos:?} t={time}"
+            );
+
+            let normal = body.surface_normal(pos, time);
+            assert!(
+                normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite(),
+                "surface_normal {normal:?} for {body:?} at {pos:?} t={time}"
+            );
+            assert!(
+                (normal.length() - 1.0).abs() <= 1.0e-4,
+                "surface_normal not unit: {normal:?} for {body:?} at {pos:?} t={time}"
+            );
+            assert!(
+                normal.y > 0.0,
+                "surface_normal points down: {normal:?} for {body:?} at {pos:?} t={time}"
+            );
+
+            // The surface is a height field over XZ: the query's Y is ignored.
+            assert_eq!(
+                surface,
+                body.surface_height(Vec3::new(pos.x, 1.0e7, pos.z), time),
+                "surface_height depends on the query Y for {body:?} at {pos:?} t={time}"
+            );
+            assert_eq!(
+                normal,
+                body.surface_normal(Vec3::new(pos.x, -1.0e7, pos.z), time),
+                "surface_normal depends on the query Y for {body:?} at {pos:?} t={time}"
+            );
+
+            let flow = body.flow_velocity();
+            assert!(
+                flow.x.is_finite() && flow.y.is_finite() && flow.z.is_finite(),
+                "flow_velocity {flow:?} for {body:?}"
+            );
+            assert_eq!(flow.y, 0.0, "flow_velocity has a vertical part: {flow:?}");
+            // A usable horizontal direction keeps the requested speed.
+            let horizontal =
+                (body.flow_direction.x as f64).hypot(body.flow_direction.z as f64);
+            if horizontal.is_finite() && horizontal >= 1.0e-3 && body.flow_speed.is_finite() {
+                let speed = (body.flow_speed as f64).abs();
+                let got = (flow.x as f64)
+                    .hypot(flow.y as f64)
+                    .hypot(flow.z as f64);
+                assert!(
+                    (got - speed).abs() <= speed * 1.0e-5 + 1.0e-6,
+                    "flow magnitude {got} != {speed} for {body:?}"
+                );
+            }
+
+            let level = effective_level(body.level);
+            let amplitude = effective_amplitude(body);
+            let height = surface as f64;
+            let tol = slack(level.abs() + amplitude);
+            assert!(
+                height >= level - amplitude - tol,
+                "surface {surface} below trough {} for {body:?} at {pos:?} t={time}",
+                level - amplitude
+            );
+            assert!(
+                height <= level + amplitude + tol,
+                "surface {surface} above crest {} for {body:?} at {pos:?} t={time}",
+                level + amplitude
+            );
+
+            // A calm body is exactly its level, and its normal is exactly up.
+            if amplitude == 0.0 && body.level.is_finite() {
+                assert_eq!(
+                    surface, body.level,
+                    "calm surface drifted from level for {body:?} at {pos:?} t={time}"
+                );
+                assert_eq!(
+                    normal,
+                    Vec3::UP,
+                    "calm normal is not up for {body:?} at {pos:?} t={time}"
+                );
+            }
+        }
+
+        /// Depth, shore classification and the inside/outside containment.
+        fn check_depth(body: &WaterBody, pos: Vec3, terrain: f32, time: f32) {
+            let depth = body.water_depth(pos, terrain, time);
+            let shore = body.shore_distance(pos, terrain, time);
+            assert_eq!(
+                depth.to_bits(),
+                shore.to_bits(),
+                "shore_distance and water_depth disagree for {body:?} at {pos:?} terrain {terrain} t={time}"
+            );
+            assert_eq!(
+                depth.is_nan(),
+                terrain.is_nan(),
+                "depth {depth} for terrain {terrain} ({body:?} at {pos:?} t={time})"
+            );
+
+            let submerged = body.is_submerged(pos, terrain, time);
+            assert_eq!(
+                submerged,
+                depth > 0.0,
+                "is_submerged disagrees with depth {depth} for {body:?} at {pos:?} terrain {terrain}"
+            );
+
+            let zone = body.classify_shore(pos, terrain, time);
+            if depth.is_nan() {
+                assert_eq!(
+                    zone,
+                    ShoreZone::Inland,
+                    "NaN depth must classify as Inland for {body:?} at {pos:?}"
+                );
+            } else {
+                match zone {
+                    ShoreZone::Underwater | ShoreZone::Shoreline => assert!(
+                        depth > 0.0,
+                        "wet zone {zone:?} with dry depth {depth} for {body:?} at {pos:?} terrain {terrain}"
+                    ),
+                    ShoreZone::Beach | ShoreZone::Inland => assert!(
+                        depth <= 0.0,
+                        "dry zone {zone:?} with wet depth {depth} for {body:?} at {pos:?} terrain {terrain}"
+                    ),
+                }
+            }
+            assert_eq!(
+                submerged,
+                matches!(zone, ShoreZone::Underwater | ShoreZone::Shoreline),
+                "zone {zone:?} disagrees with is_submerged for depth {depth}"
+            );
+            // A width that sanitises to zero leaves no shoreline band.
+            if !(body.shoreline_width.is_finite() && body.shoreline_width > 0.0) {
+                assert_ne!(
+                    zone,
+                    ShoreZone::Shoreline,
+                    "Shoreline with an unusable width {} for {body:?}",
+                    body.shoreline_width
+                );
+            }
+
+            // Raising the terrain can only move the classification inland and
+            // can only turn water into land.
+            let delta = terrain.abs() * 0.5 + 1.0;
+            let raised = terrain + delta;
+            if raised > terrain && !raised.is_nan() {
+                let zone_raised = body.classify_shore(pos, raised, time);
+                let depth_raised = body.water_depth(pos, raised, time);
+                if !depth.is_nan() && !depth_raised.is_nan() {
+                    assert!(
+                        shore_rank(zone_raised) >= shore_rank(zone),
+                        "raising the terrain from {terrain} to {raised} moved {zone:?} back to {zone_raised:?} for {body:?}"
+                    );
+                }
+                if !submerged {
+                    assert!(
+                        !body.is_submerged(pos, raised, time),
+                        "dry terrain {terrain} became wet when raised to {raised} for {body:?}"
+                    );
+                }
+            }
+
+            // Points below the trough are never reported drier than the level,
+            // points above the crest are never reported wet.
+            let level = effective_level(body.level);
+            let amplitude = effective_amplitude(body);
+            let tol = slack(level.abs() + amplitude);
+            let trough = level - amplitude - tol;
+            let y = trough as f32;
+            if trough > f32::MIN as f64
+                && trough < f32::MAX as f64
+                && (y as f64) < level - amplitude - tol
+            {
+                assert!(
+                    body.is_submerged(pos, y, time),
+                    "point {y} below trough {} reported dry for {body:?} at {pos:?} t={time}",
+                    level - amplitude
+                );
+            }
+            let crest = level + amplitude + tol;
+            let y = crest as f32;
+            if crest > f32::MIN as f64
+                && crest < f32::MAX as f64
+                && (y as f64) > level + amplitude + tol
+            {
+                assert!(
+                    !body.is_submerged(pos, y, time),
+                    "point {y} above crest {} reported wet for {body:?} at {pos:?} t={time}",
+                    level + amplitude
+                );
+            }
+        }
+
+        /// Buoyancy bounds, sign and monotonicity in depth.
+        fn check_buoyancy(body: &WaterBody, xz: Vec3, y: f32, radius: f32, time: f32) {
+            let center = Vec3::new(xz.x, y, xz.z);
+            let factor = body.buoyancy_factor(center, radius, time);
+            assert!(
+                factor.is_finite() && (0.0..=1.0).contains(&factor),
+                "buoyancy {factor} outside [0, 1] for {body:?} centre {center:?} radius {radius} t={time}"
+            );
+
+            let surface = body.surface_height(center, time) as f64;
+            let y = y as f64;
+            let r = (radius.abs()) as f64;
+            // The clearance is exact in f64 (difference of two f32 values),
+            // unlike `y + r`, which rounds a tiny radius away next to a huge
+            // centre.
+            let clearance = surface - y;
+            if radius.is_finite() && radius != 0.0 {
+                if clearance >= r {
+                    assert_eq!(
+                        factor, 1.0,
+                        "fully submerged sphere is not 1 for {body:?} centre {center:?} radius {radius}"
+                    );
+                }
+                if clearance <= -r {
+                    assert_eq!(
+                        factor, 0.0,
+                        "fully emerged sphere is not 0 for {body:?} centre {center:?} radius {radius}"
+                    );
+                }
+            }
+
+            // Sign-correct: below the surface pushes up (at least half
+            // submerged), above it pushes down. Rounding can make a barely
+            // submerged sphere exactly 0.5, never less.
+            if y < surface {
+                assert!(
+                    factor >= 0.5,
+                    "sphere below the surface reports {factor} < 0.5 for {body:?} centre {center:?} radius {radius}"
+                );
+            }
+            if y > surface {
+                assert!(
+                    factor <= 0.5,
+                    "sphere above the surface reports {factor} > 0.5 for {body:?} centre {center:?} radius {radius}"
+                );
+            }
+
+            // Monotone in depth: lowering the centre can never reduce buoyancy.
+            if y.is_finite() {
+                for step in [1.0f64, 1.0e-30, 1.0e30] {
+                    let below = y - step;
+                    if below < y && below >= f32::MIN as f64 {
+                        let lowered = body.buoyancy_factor(
+                            Vec3::new(center.x, below as f32, center.z),
+                            radius,
+                            time,
+                        );
+                        assert!(
+                            lowered >= factor,
+                            "buoyancy fell from {factor} to {lowered} when lowering the centre for {body:?} radius {radius}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn hostile_water_sweep_stays_finite_and_consistent() {
+            let mut rng = Rng::new(SEED);
+            let mut coverage = Coverage::default();
+            for _ in 0..CASES {
+                let body = hostile_body(&mut rng);
+                let pos = hostile_position(&mut rng);
+                let time = hostile_time(&mut rng);
+
+                check_surface(&body, pos, time);
+
+                let terrain = hostile_scalar(&mut rng);
+                check_depth(&body, pos, terrain, time);
+
+                let radius = hostile_scalar(&mut rng);
+                let y = hostile_scalar(&mut rng);
+                check_buoyancy(&body, pos, y, radius, time);
+
+                coverage.cases += 1;
+                coverage.wavy += usize::from(effective_amplitude(&body) > 0.0);
+                coverage.non_finite_level += usize::from(!body.level.is_finite());
+                coverage.non_finite_position += usize::from(
+                    !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite(),
+                );
+                coverage.huge_position += usize::from(
+                    pos.x.abs() >= 1.0e15 || pos.y.abs() >= 1.0e15 || pos.z.abs() >= 1.0e15,
+                );
+                coverage.non_finite_time += usize::from(!time.is_finite());
+                coverage.huge_time += usize::from(time >= 1.0e15);
+                coverage.non_finite_terrain += usize::from(!terrain.is_finite());
+                coverage.non_finite_radius += usize::from(!radius.is_finite());
+            }
+
+            eprintln!("water fuzz coverage: {coverage:?}");
+            let Coverage {
+                cases,
+                wavy,
+                non_finite_level,
+                non_finite_position,
+                huge_position,
+                non_finite_time,
+                huge_time,
+                non_finite_terrain,
+                non_finite_radius,
+            } = coverage;
+            assert_eq!(cases, CASES);
+            // The sweep must keep hitting every hostile corner; a generator
+            // change that silently calms it down fails here.
+            for (name, count, minimum) in [
+                ("wavy", wavy, 800),
+                ("non_finite_level", non_finite_level, 150),
+                ("non_finite_position", non_finite_position, 150),
+                ("huge_position", huge_position, 150),
+                ("non_finite_time", non_finite_time, 150),
+                ("huge_time", huge_time, 150),
+                ("non_finite_terrain", non_finite_terrain, 150),
+                ("non_finite_radius", non_finite_radius, 150),
+            ] {
+                assert!(count >= minimum, "{name}: only {count} of {minimum} cases");
+            }
+        }
+
+        /// Same seed, same cases: the sweep replays bit for bit.
+        #[test]
+        fn hostile_water_sweep_is_deterministic() {
+            fn run(seed: u64) -> Vec<u32> {
+                let mut rng = Rng::new(seed);
+                let mut out = Vec::new();
+                for _ in 0..256 {
+                    let body = hostile_body(&mut rng);
+                    let pos = hostile_position(&mut rng);
+                    let time = hostile_time(&mut rng);
+                    let terrain = hostile_scalar(&mut rng);
+                    let radius = hostile_scalar(&mut rng);
+                    let center = Vec3::new(pos.x, hostile_scalar(&mut rng), pos.z);
+                    out.push(body.surface_height(pos, time).to_bits());
+                    let normal = body.surface_normal(pos, time);
+                    out.extend([normal.x.to_bits(), normal.y.to_bits(), normal.z.to_bits()]);
+                    let flow = body.flow_velocity();
+                    out.extend([flow.x.to_bits(), flow.y.to_bits(), flow.z.to_bits()]);
+                    out.push(body.water_depth(pos, terrain, time).to_bits());
+                    out.push(body.classify_shore(pos, terrain, time) as u32);
+                    out.push(body.buoyancy_factor(center, radius, time).to_bits());
+                }
+                out
+            }
+
+            assert_eq!(run(SEED), run(SEED), "same seed must replay identically");
+            assert_ne!(
+                run(SEED),
+                run(SEED ^ 0xA5),
+                "different seeds should explore different cases"
+            );
+        }
+
+        /// Shore distance is Lipschitz across a cell: the wave slope bounds the
+        /// jump, so a classification boundary cannot be a discontinuity.
+        #[test]
+        fn shore_distance_across_a_cell_jumps_no_more_than_the_wave_slope() {
+            const CELL: f32 = 0.5;
+            let mut rng = Rng::new(0x5EED_2222);
+            for _ in 0..200 {
+                let body = moderate_body(&mut rng);
+                let time = rng.range(0.0, 1000.0);
+                let start = Vec3::new(rng.range(-1.0e4, 1.0e4), 0.0, rng.range(-1.0e4, 1.0e4));
+                let terrain_slope = rng.range(-1.0, 1.0);
+                let terrain0 = rng.range(-5.0, 5.0);
+                // |Δalong| <= CELL, so |Δphase| <= CELL/length*TAU and
+                // |Δsin| <= |Δphase|; the terrain adds |slope|*CELL.
+                let bound = body.wave_amplitude.abs()
+                    * std::f32::consts::TAU
+                    * CELL
+                    / body.wave_length.max(MIN_WAVE_LENGTH)
+                    + terrain_slope.abs() * CELL
+                    + 1.0e-3;
+                let mut prev = body.shore_distance(start, terrain0, time);
+                assert!(prev.is_finite());
+                for i in 1..=20 {
+                    let p = Vec3::new(start.x + i as f32 * CELL, start.y, start.z);
+                    let terrain = terrain0 + terrain_slope * (p.x - start.x);
+                    let distance = body.shore_distance(p, terrain, time);
+                    assert!(
+                        distance.is_finite(),
+                        "shore distance {distance} for {body:?} at {p:?} t={time}"
+                    );
+                    assert!(
+                        (distance - prev).abs() <= bound,
+                        "shore distance jumped {} > {bound} between samples for {body:?} t={time}",
+                        (distance - prev).abs()
+                    );
+                    prev = distance;
+                }
+            }
+        }
+
+        /// Wave phase: spatial and temporal periodicity, and the normal is the
+        /// height gradient. Flow is horizontal with the requested magnitude.
+        #[test]
+        fn wave_and_flow_phases_are_periodic_and_consistent() {
+            let mut rng = Rng::new(0x5EED_3333);
+            for _ in 0..300 {
+                let body = moderate_body(&mut rng);
+                let pos = Vec3::new(rng.range(-1.0e3, 1.0e3), 0.0, rng.range(-1.0e3, 1.0e3));
+                let time = rng.range(0.0, 100.0);
+                let amplitude = effective_amplitude(&body) as f32;
+                let horizontal = Vec3::new(body.wave_direction.x, 0.0, body.wave_direction.z);
+                let dir = horizontal.normalize();
+                let height = body.surface_height(pos, time);
+
+                if amplitude > 0.0 && dir.length() > 0.5 {
+                    // One wavelength along the direction changes nothing.
+                    let shifted = body.surface_height(pos + dir * body.wave_length, time);
+                    assert!(
+                        (height - shifted).abs() <= amplitude * 1.0e-3 + 1.0e-5,
+                        "not periodic in space: {height} vs {shifted} for {body:?}"
+                    );
+                }
+                if amplitude > 0.0 && body.wave_speed.abs() > 1.0e-3 {
+                    // One wave period in time changes nothing.
+                    let period = 1.0 / body.wave_speed;
+                    let later = body.surface_height(pos, time + period);
+                    assert!(
+                        (height - later).abs() <= amplitude * 1.0e-2 + 1.0e-5,
+                        "not periodic in time: {height} vs {later} for {body:?} t={time}"
+                    );
+                }
+
+                // dh/dx = -n.x/n.y: a rising slope leans the normal backwards.
+                let eps = 1.0e-3;
+                let normal = body.surface_normal(pos, time);
+                for (offset, n_along) in [
+                    (Vec3::new(eps, 0.0, 0.0), normal.x),
+                    (Vec3::new(0.0, 0.0, eps), normal.z),
+                ] {
+                    let ahead = body.surface_height(pos + offset, time);
+                    let rise = ahead - height;
+                    let noise = amplitude * 1.0e-4 + 1.0e-6;
+                    if rise > noise {
+                        assert!(
+                            n_along < 0.0,
+                            "rising slope {rise} but normal leans along it: {normal:?} for {body:?}"
+                        );
+                    } else if rise < -noise {
+                        assert!(
+                            n_along > 0.0,
+                            "falling slope {rise} but normal leans against it: {normal:?} for {body:?}"
+                        );
+                    }
+                }
+
+                let flow = body.flow_velocity();
+                let speed = body.flow_speed.abs();
+                if horizontal.length() >= 1.0e-3 && body.flow_speed.is_finite() {
+                    assert!(
+                        (flow.length() - speed).abs() <= speed * 1.0e-5 + 1.0e-6,
+                        "flow magnitude {} != {speed} for {body:?}",
+                        flow.length()
+                    );
+                }
+            }
+        }
+
+        /// Failing-first pin: an overflowing wave slope must keep its sign.
+        ///
+        /// Half a wavelength along +X the wave descends, so the surface normal
+        /// must lean towards +X. A huge amplitude on a millimetre wavelength
+        /// overflows the f32 slope to `-inf`; the old sanitisation flattened
+        /// that to `+f32::MAX` and flipped the normal to -X (uphill).
+        #[test]
+        fn overflowing_wave_slope_keeps_its_lean_direction() {
+            let water = WaterBody {
+                level: 0.0,
+                wave_amplitude: f32::MAX,
+                wave_length: MIN_WAVE_LENGTH,
+                wave_speed: 0.0,
+                wave_direction: Vec3::RIGHT,
+                ..WaterBody::default()
+            };
+            let pos = Vec3::new(0.5 * MIN_WAVE_LENGTH, 0.0, 0.0);
+            let normal = water.surface_normal(pos, 0.0);
+            assert!(
+                normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite(),
+                "{normal:?}"
+            );
+            assert!(
+                normal.x > 0.0,
+                "normal must lean downhill (+X), got {normal:?}"
+            );
+            assert!((normal.length() - 1.0).abs() <= 1.0e-4, "{normal:?}");
+        }
     }
 }
