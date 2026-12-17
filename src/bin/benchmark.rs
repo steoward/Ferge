@@ -37,7 +37,8 @@ use ow_render::renderer::{
 };
 use ow_render::material::MaterialProperty;
 use ow_render::gpu_deferred::{
-    GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject, GpuPointLight, GpuSpotLight,
+    jittered_projection, taa_jitter, GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject,
+    GpuPointLight, GpuSpotLight,
 };
 use ow_platform::gl;
 
@@ -1114,6 +1115,7 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
             &gpu_lighting,
             &software_depth,
             &gbuffer.normal.pixels,
+            &[],
             |index| {
                 let x = index % 640;
                 let y = index / 640;
@@ -1277,7 +1279,6 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
         &lighting,
         &reference,
         &software,
-        &software_depth,
     );
 
     // -- Cube face depth cross-check (point shadows enabled just for this probe) --
@@ -1372,6 +1373,26 @@ fn mean_abs_difference(a: &[Vec4], b: &[Vec4]) -> f64 {
     total / a.len().max(1) as f64
 }
 
+/// Mean absolute RGB difference over the pixels `mask` selects, and how many
+/// pixels that was: the covered-pixel MAE the parity metrics report, not the
+/// background-diluted whole-buffer mean.
+fn mean_abs_difference_masked(
+    a: &[Vec4],
+    b: &[Vec4],
+    mask: impl Fn(usize) -> bool,
+) -> (f64, usize) {
+    let mut total = 0.0f64;
+    let mut count = 0usize;
+    for (index, (p, q)) in a.iter().zip(b).enumerate() {
+        if !mask(index) {
+            continue;
+        }
+        total += ((p.x - q.x).abs() + (p.y - q.y).abs() + (p.z - q.z).abs()) as f64 / 3.0;
+        count += 1;
+    }
+    (total / count.max(1) as f64, count)
+}
+
 /// Pixels with any non-finite component (NaN or Inf), including alpha.
 fn non_finite_pixels(buffer: &[Vec4]) -> usize {
     buffer
@@ -1382,6 +1403,146 @@ fn non_finite_pixels(buffer: &[Vec4]) -> usize {
         .count()
 }
 
+/// Frames rendered at the static camera after the camera cut before the TAA
+/// parity readback. The cut frame itself restarts the frame counter, so the
+/// last rendered frame has index `TAA_CONVERGENCE_FRAMES - 1`.
+const TAA_CONVERGENCE_FRAMES: u32 = 32;
+
+/// World-position jump between jitter phases above which a pixel's visible
+/// surface identity is considered unstable. 0.1 m is the same tolerance the
+/// geometry cross-check uses and twice the resolve's minimum rejection
+/// tolerance (0.05 m), so a pixel below it can keep its history.
+const TAA_TEMPORAL_IDENTITY_TOLERANCE: f32 = 0.1;
+
+/// Length of the TAA jitter pattern, discovered from the public
+/// [`ow_render::gpu_deferred::taa_jitter`] instead of duplicating the private
+/// constant: the smallest period after which every phase repeats.
+fn taa_jitter_cycle() -> u32 {
+    (1..=64u32)
+        .find(|period| (0..*period).all(|frame| taa_jitter(frame) == taa_jitter(frame + period)))
+        .expect("the Halton jitter pattern must repeat")
+}
+
+/// Uniform average of the software reference over one TAA jitter cycle.
+struct SupersampledReference {
+    /// Mean of the per-phase lighting buffers (RGB averaged; alpha is the
+    /// last phase's, so it keeps agreeing with the depth coverage).
+    lighting: Vec<Vec4>,
+    /// Depth buffer of the last rendered phase, matching the GPU G-buffer of
+    /// its last frame so the surface probes compare like with like.
+    depth: Vec<f32>,
+    /// Fraction of the cycle's phases that covered each pixel.
+    coverage: Vec<f32>,
+    /// Largest world-position change between consecutive phases: the
+    /// temporal surface-identity instability the resolve's rejection test
+    /// reacts to.
+    position_instability: Vec<f32>,
+}
+
+/// Raises `instability` to the world-position distance between two phase
+/// samples of the same pixel, ignoring non-finite positions.
+fn note_position_jumps(previous: &[Vec4], current: &[Vec4], instability: &mut [f32]) {
+    for (index, (a, b)) in previous.iter().zip(current.iter()).enumerate() {
+        let delta = Vec3::new(a.x - b.x, a.y - b.y, a.z - b.z).length();
+        if delta.is_finite() {
+            instability[index] = instability[index].max(delta);
+        }
+    }
+}
+
+/// Renders the software reference once per TAA jitter phase with the same
+/// jittered projection the GPU applies, and averages the lighting buffers.
+///
+/// A TAA-resolved image is a temporal average of jittered frames, so a single
+/// point-sampled reference is not the image it converges to: across the Halton
+/// cycle an edge moves by up to half its contrast, which is exactly the
+/// residual qa-taa TAA-04(d) asks to remove by supersampling the reference.
+/// The phases are visited so the last software frame uses `last_phase` (the
+/// phase of the GPU's last rendered frame); the returned depth buffer is that
+/// frame's.
+fn software_lighting_supersampled(
+    reference: &DeferredRenderer,
+    shadow: &ShadowPass,
+    projection: &Mat4,
+    use_ssao: bool,
+    last_phase: u32,
+) -> SupersampledReference {
+    let cycle = taa_jitter_cycle();
+    let camera = reference
+        .get_camera(0)
+        .expect("the parity reference always registers one camera");
+    // The shadow fit reads the camera's fov/aspect/near/far, never its
+    // projection matrix, so every jitter phase shares one shadow map.
+    shadow.execute(reference);
+    let count = PARITY_WIDTH as usize * PARITY_HEIGHT as usize;
+    let mut lighting = vec![Vec4::ZERO; count];
+    let mut coverage = vec![0.0f32; count];
+    let mut depth = Vec::new();
+    let mut previous_positions: Option<Vec<Vec4>> = None;
+    let mut first_positions: Option<Vec<Vec4>> = None;
+    let mut position_instability = vec![0.0f32; count];
+    for step in 0..cycle {
+        let phase = (last_phase + 1 + step) % cycle;
+        let jittered = jittered_projection(
+            projection,
+            taa_jitter(phase),
+            PARITY_WIDTH as i32,
+            PARITY_HEIGHT as i32,
+        );
+        reference.remove_camera(0);
+        reference.add_camera(DeferredCamera {
+            projection_matrix: jittered,
+            ..camera.clone()
+        });
+        GeometryPass::new().execute(reference);
+        let mut lighting_pass = LightingPass::new();
+        lighting_pass.set_ssao(use_ssao);
+        lighting_pass.execute(reference);
+        let frame = reference.deferred_frame();
+        {
+            let pixels = frame.lighting.read();
+            for (index, pixel) in pixels.pixels.iter().enumerate() {
+                let sum = &mut lighting[index];
+                sum.x += pixel.x;
+                sum.y += pixel.y;
+                sum.z += pixel.z;
+                if pixel.w >= 0.5 {
+                    coverage[index] += 1.0;
+                }
+                // Alpha is not averaged: a fractional alpha would no longer
+                // agree with the binary depth coverage.
+                sum.w = pixel.w;
+            }
+        }
+        depth = frame.gbuffer.read().depth.depth.clone();
+        let positions = frame.gbuffer.read().position.pixels.clone();
+        if let Some(previous) = &previous_positions {
+            note_position_jumps(previous, &positions, &mut position_instability);
+        } else {
+            first_positions = Some(positions.clone());
+        }
+        previous_positions = Some(positions);
+    }
+    // Close the cycle: the wrap from the last phase back to the first.
+    if let (Some(first), Some(last)) = (&first_positions, &previous_positions) {
+        note_position_jumps(first, last, &mut position_instability);
+    }
+    reference.remove_camera(0);
+    reference.add_camera(camera);
+    let inverse = 1.0 / cycle as f32;
+    for index in 0..count {
+        let sum = &mut lighting[index];
+        *sum = Vec4::new(sum.x * inverse, sum.y * inverse, sum.z * inverse, sum.w);
+        coverage[index] *= inverse;
+    }
+    SupersampledReference {
+        lighting,
+        depth,
+        coverage,
+        position_instability,
+    }
+}
+
 /// TAA-enabled parity variant for the base scene.
 ///
 /// Enables TAA, drives a moving camera through several frames so the Halton
@@ -1389,8 +1550,10 @@ fn non_finite_pixels(buffer: &[Vec4]) -> usize {
 /// enabled frame equals the lighting buffer, that a static camera converges to
 /// a stable image, that no non-finite pixel survives any resolve, and that an
 /// explicit [`GpuDeferred::reset_taa_history`] and an automatic camera cut both
-/// drop the history. Finally it re-checks the GPU/software MAE bound on the
-/// converged image and disables TAA again so later scenes stay unjittered.
+/// drop the history. Finally it compares the converged image against a
+/// supersampled software reference (the uniform average over one jitter
+/// cycle), asserts the full [`ParityMetrics::failures`] set, and disables TAA
+/// again so later scenes stay unjittered.
 #[allow(clippy::too_many_arguments)]
 fn check_taa_parity(
     gpu: &GpuDeferred,
@@ -1400,7 +1563,6 @@ fn check_taa_parity(
     lighting: &GpuLighting<'_>,
     reference: &DeferredRenderer,
     software: &[Vec4],
-    software_depth: &[f32],
 ) {
     println!("\n  -- TAA-enabled parity variant --");
     assert!(
@@ -1543,30 +1705,187 @@ fn check_taa_parity(
         "resolved TAA output contains non-finite pixels"
     );
 
-    // Parity against the software reference once the static camera has
-    // converged again (the cut above restarted the accumulation).
-    for _ in 0..32 {
+    // Parity against a supersampled software reference once the static camera
+    // has converged again (the cut above restarted the accumulation).
+    //
+    // The reference is the uniform average over one jitter cycle, not a single
+    // point sample: TAA converges to a temporal average, so against a point
+    // sample the metric measured the supersampling itself rather than the
+    // resolve (qa-taa TAA-04(d)).
+    for _ in 0..TAA_CONVERGENCE_FRAMES {
         render_at(base_eye);
     }
     let resolved_final = resolved();
-    let metrics = parity_metrics(
-        "TAA resolved",
+    let last_lighting = gpu.read_lighting();
+    let cycle = taa_jitter_cycle();
+    // The first of the frames above cuts back to base_eye and restarts the
+    // counter, so the last rendered frame has index
+    // `TAA_CONVERGENCE_FRAMES - 1` and its jitter phase is that modulo cycle.
+    let last_phase = (TAA_CONVERGENCE_FRAMES - 1) % cycle;
+    let supersampled = software_lighting_supersampled(
+        reference,
+        &parity_shadow_pass(1),
+        projection,
+        true,
+        last_phase,
+    );
+    println!(
+        "  [TAA] supersampled reference: uniform mean of {cycle} jitter phases | last phase {last_phase} matches the GPU's last frame"
+    );
+    let covered = |index: usize| resolved_final[index].w >= 0.5;
+    let point_mae = mean_abs_difference_masked(&resolved_final, software, covered).0;
+    println!(
+        "  [TAA] against the old point-sampled reference: MAE {point_mae:.4}"
+    );
+    // Exclusion mask, computed from the reference's phase samples only (never
+    // from the TAA output): a pixel is excluded when its coverage changes
+    // across the cycle (a temporal average has no stable ground truth there)
+    // or when its world position jumps between phases (the visible surface
+    // identity is not stable, so history rejection is expected). The count is
+    // capped inside `failures()`, so the exclusion can never vacate the gates.
+    let excluded: Vec<bool> = (0..supersampled.lighting.len())
+        .map(|index| {
+            supersampled.coverage[index] < 1.0
+                || supersampled.position_instability[index] > TAA_TEMPORAL_IDENTITY_TOLERANCE
+        })
+        .collect();
+    let mut metrics = parity_metrics_excluding(
+        "TAA resolved (supersampled reference)",
         gpu,
         reference,
         view,
         projection,
         &resolved_final,
-        software,
-        software_depth,
+        &supersampled.lighting,
+        &supersampled.depth,
+        &excluded,
     );
     println!(
-        "  [TAA] resolved parity MAE {:.4} (threshold 0.02) | p95 {:.4} | interior MAE {:.4} | edge MAE {:.4}",
-        metrics.mae, metrics.p95, metrics.interior_mae, metrics.edge_mae
+        "  [TAA] temporal exclusion: {} of {} covered px ({:.1}%) excluded (coverage < 1 across the cycle or position jump > {} m)",
+        metrics.temporally_excluded,
+        metrics.covered + metrics.temporally_excluded,
+        100.0 * metrics.temporally_excluded as f64
+            / (metrics.covered + metrics.temporally_excluded).max(1) as f64,
+        TAA_TEMPORAL_IDENTITY_TOLERANCE
+    );
+    // TAA-specific gates. The global single-frame gates cannot describe a
+    // temporal average against a supersampled reference, and the phase-weight
+    // bias is analytic: `taa_ema_phase_weights_stay_near_the_uniform_cycle_average`
+    // (ow-render) pins the 16-phase EMA ratio at 0.9^15 = 4.85x, which moves a
+    // full-contrast step by at most 0.0743 from the uniform average.
+    //   p95 0.08          = that analytic ceiling rounded up for half-float
+    //                       rounding (measured 0.0629).
+    //   edge MAE 0.03     = regression bound: measured 0.0223 on the RX 580
+    //                       with ~35% margin (edges are where the phase bias
+    //                       meets the neighbourhood clamp).
+    //   interior max 0.15 = regression bound: measured 0.1334 at one pixel
+    //                       (half-float/corner outlier), ~12% margin.
+    // These are regression bounds for this scene, not hardware-independent
+    // limits; a different GPU may shift p95/edge within the analytic ceiling.
+    // MAE and interior MAE keep the global 0.02 / 0.005 gates unchanged.
+    metrics.bounds = ParityBounds {
+        p95: 0.08,
+        edge_mae: 0.03,
+        interior_max: 0.15,
+        ..ParityBounds::default()
+    };
+    // Every number the variant asserts, printed next to its bound before the
+    // bounds are checked, so a failure shows the measured value.
+    println!(
+        "  [TAA] asserted bounds: MAE {:.4} < {} | p95 {:.4} < {} | edge MAE {:.4} < {} | interior MAE {:.4} < {} | interior max {:.4} < {}",
+        metrics.mae,
+        metrics.bounds.mae,
+        metrics.p95,
+        metrics.bounds.p95,
+        metrics.edge_mae,
+        metrics.bounds.edge_mae,
+        metrics.interior_mae,
+        metrics.bounds.interior_mae,
+        metrics.interior_max_diff,
+        metrics.bounds.interior_max
+    );
+    let failures = metrics.failures();
+    println!(
+        "  [TAA] failures() checks: {}",
+        if failures.is_empty() {
+            "none".to_string()
+        } else {
+            failures.join(" | ")
+        }
     );
     assert!(
-        metrics.mae < 0.02,
-        "TAA-resolved lighting diverges from the software reference: MAE {:.4}",
-        metrics.mae
+        failures.is_empty(),
+        "TAA parity failed {} check(s):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+
+    // The supersampled reference is what makes a temporal image assertable:
+    // report how the resolved image and one jittered frame each compare over
+    // the same covered pixels.
+    let (taa_error, covered_count) =
+        mean_abs_difference_masked(&resolved_final, &supersampled.lighting, covered);
+    let (single_error, _) =
+        mean_abs_difference_masked(&last_lighting, &supersampled.lighting, covered);
+    println!(
+        "  [TAA] vs supersampled over {covered_count} covered px: TAA MAE {taa_error:.4} | single jittered frame MAE {single_error:.4} | ratio {:.2}x",
+        single_error / taa_error.max(1.0e-9)
+    );
+    // The supersampled reference must explain the resolved image better than
+    // the point sample did; otherwise supersampling did not remove reference
+    // error and the whole exercise is pointless.
+    assert!(
+        taa_error < point_mae,
+        "the supersampled reference ({taa_error:.4}) is not closer to the resolved image than the point sample ({point_mae:.4})"
+    );
+
+    // Regression guard for the signed history position (dd03b5f). The old HDR
+    // clamp folded every negative world coordinate to zero, so the history
+    // was rejected there and the resolve degenerated to the last jittered
+    // sample. A pixel whose resolve moved away from that sample blended
+    // history, so the blend rate must not depend on the sign of the
+    // coordinates: with the clamp it collapses on the negative half.
+    let positions = reference.deferred_frame().gbuffer.read().position.pixels.clone();
+    let negative = |index: usize| {
+        let position = positions[index];
+        position.x < 0.0 || position.y < 0.0 || position.z < 0.0
+    };
+    let blended = |index: usize| {
+        let a = resolved_final[index];
+        let c = last_lighting[index];
+        resolved_final[index].w >= 0.5
+            && (a.x - c.x).abs().max((a.y - c.y).abs()).max((a.z - c.z).abs()) > 1.0e-3
+    };
+    let mut negative_blended = 0usize;
+    let mut negative_count = 0usize;
+    let mut positive_blended = 0usize;
+    let mut positive_count = 0usize;
+    for (index, resolved) in resolved_final.iter().enumerate() {
+        if resolved.w < 0.5 {
+            continue;
+        }
+        if negative(index) {
+            negative_count += 1;
+            negative_blended += blended(index) as usize;
+        } else {
+            positive_count += 1;
+            positive_blended += blended(index) as usize;
+        }
+    }
+    let negative_rate = negative_blended as f64 / negative_count.max(1) as f64;
+    let positive_rate = positive_blended as f64 / positive_count.max(1) as f64;
+    println!(
+        "  [TAA] history blend rate: negative coords {negative_blended}/{negative_count} = {negative_rate:.3} | positive {positive_blended}/{positive_count} = {positive_rate:.3}"
+    );
+    assert!(
+        negative_count > 1_000 && positive_count > 1_000,
+        "not enough pixels to guard the signed position attachment: {negative_count} negative, {positive_count} positive"
+    );
+    assert!(
+        negative_rate * 2.0 > positive_rate,
+        "history blend rate at negative world coordinates ({negative_rate:.3}) collapsed against \
+         the positive rate ({positive_rate:.3}): the history position attachment is not keeping \
+         its sign"
     );
 
     gpu.set_taa_enabled(false);
@@ -1838,9 +2157,12 @@ struct ParityClassification {
 
 /// Classifies every covered pixel into the interior/edge buckets.
 ///
-/// `probe` is only called for pixels whose lighting difference reaches
+/// Pixels selected by `excluded` are skipped entirely (they are reported by
+/// the caller's exclusion guard, never silently dropped). `probe` is only
+/// called for pixels whose lighting difference reaches
 /// [`SURFACE_PROBE_DIFF_FLOOR`], so the per-pixel GPU G-buffer readback is paid
 /// on candidates instead of on every covered pixel.
+#[allow(clippy::too_many_arguments)]
 fn classify_parity(
     width: usize,
     height: usize,
@@ -1848,6 +2170,7 @@ fn classify_parity(
     gpu_lighting: &[Vec4],
     software_depth: &[f32],
     software_normals: &[Vec4],
+    excluded: &[bool],
     mut probe: impl FnMut(usize) -> SurfaceSample,
 ) -> ParityClassification {
     let mut classification = ParityClassification {
@@ -1865,6 +2188,9 @@ fn classify_parity(
     for y in 2..height - 2 {
         for x in 2..width - 2 {
             let index = y * width + x;
+            if excluded.get(index).copied().unwrap_or(false) {
+                continue;
+            }
             if software_depth[index] >= 1.0 || gpu_lighting[index].w < 0.5 {
                 continue;
             }
@@ -1956,6 +2282,34 @@ fn surface_exclusion_failures(
     failures
 }
 
+/// Per-metric gates of one comparison.
+///
+/// The defaults are the global single-frame gates every non-TAA scene keeps.
+/// The TAA variant derives its own from the supersampled measurement: a
+/// temporal average cannot meet a point-sample gate, and the phase-weight
+/// bias is analytic (`taa_ema_phase_weights_stay_near_the_uniform_cycle_average`
+/// in ow-render pins it at 0.0743 of a full-contrast step, 4.85x phase ratio).
+#[derive(Clone, Copy)]
+struct ParityBounds {
+    mae: f64,
+    p95: f32,
+    edge_mae: f64,
+    interior_mae: f64,
+    interior_max: f64,
+}
+
+impl Default for ParityBounds {
+    fn default() -> Self {
+        Self {
+            mae: 0.02,
+            p95: 0.02,
+            edge_mae: 0.01,
+            interior_mae: 0.005,
+            interior_max: 0.1,
+        }
+    }
+}
+
 /// Every metric one GPU/software comparison produces.
 struct ParityMetrics {
     scene: &'static str,
@@ -1979,6 +2333,11 @@ struct ParityMetrics {
     surface_excluded: usize,
     /// Of those, pixels that would have been interior samples.
     excluded_interior: usize,
+    /// Pixels the caller excluded a priori (temporal surface-identity
+    /// instability or fractional coverage) that would otherwise be covered.
+    temporally_excluded: usize,
+    /// Metrics this scene asserts. Defaults to the global gates.
+    bounds: ParityBounds,
 }
 
 impl ParityMetrics {
@@ -1986,6 +2345,7 @@ impl ParityMetrics {
     /// before the run fails once with the complete list.
     fn failures(&self) -> Vec<String> {
         let scene = self.scene;
+        let bounds = self.bounds;
         let coverage_slack = (self.software_occupied / 100).max(64);
         let mut failures = Vec::new();
         if self.software_alpha_mismatch != 0 {
@@ -2019,36 +2379,37 @@ impl ParityMetrics {
                 self.extra_on_gpu
             ));
         }
-        if self.p95 >= 0.02 {
+        if self.p95 >= bounds.p95 {
             failures.push(format!(
-                "[{scene}] 95th percentile per-pixel diff {:.4} exceeds 0.02",
-                self.p95
+                "[{scene}] 95th percentile per-pixel diff {:.4} exceeds {}",
+                self.p95, bounds.p95
             ));
         }
-        if self.mae >= 0.02 {
+        if self.mae >= bounds.mae {
             failures.push(format!(
-                "[{scene}] GPU lighting diverges from the software reference: MAE {:.4}",
-                self.mae
+                "[{scene}] GPU lighting diverges from the software reference: MAE {:.4} exceeds {}",
+                self.mae, bounds.mae
             ));
         }
-        if self.edge_mae >= 0.01 {
+        if self.edge_mae >= bounds.edge_mae {
             failures.push(format!(
-                "[{scene}] edge-region lighting diverges: edge MAE {:.4} over {} px",
-                self.edge_mae, self.edge_count
+                "[{scene}] edge-region lighting diverges: edge MAE {:.4} over {} px exceeds {}",
+                self.edge_mae, self.edge_count, bounds.edge_mae
             ));
         }
-        if self.interior_mae >= 0.005 {
+        if self.interior_mae >= bounds.interior_mae {
             failures.push(format!(
-                "[{scene}] interior lighting diverges: interior MAE {:.4} over {} px",
-                self.interior_mae, self.interior_count
+                "[{scene}] interior lighting diverges: interior MAE {:.4} over {} px exceeds {}",
+                self.interior_mae, self.interior_count, bounds.interior_mae
             ));
         }
-        if self.interior_max_diff >= 0.1 {
+        if self.interior_max_diff >= bounds.interior_max {
             failures.push(format!(
-                "[{scene}] interior max diff {:.4} at ({}, {}) exceeds 0.1",
+                "[{scene}] interior max diff {:.4} at ({}, {}) exceeds {}",
                 self.interior_max_diff,
                 self.interior_max_at % PARITY_WIDTH as usize,
-                self.interior_max_at / PARITY_WIDTH as usize
+                self.interior_max_at / PARITY_WIDTH as usize,
+                bounds.interior_max
             ));
         }
         failures.extend(surface_exclusion_failures(
@@ -2059,6 +2420,16 @@ impl ParityMetrics {
             self.excluded_interior,
             self.edge_count,
         ));
+        // The temporal exclusion is the caller's, so it is capped here: it may
+        // never vacate the strict gates by dropping most of the image.
+        let temporal_allowed = (self.covered.max(1) / 5).max(64);
+        if self.temporally_excluded > temporal_allowed {
+            failures.push(format!(
+                "[{scene}] temporal exclusion dropped {} of {} covered px (bound {temporal_allowed} = 20%)",
+                self.temporally_excluded,
+                self.covered + self.temporally_excluded
+            ));
+        }
         failures
     }
 }
@@ -2077,6 +2448,37 @@ fn parity_metrics(
     software: &[Vec4],
     software_depth: &[f32],
 ) -> ParityMetrics {
+    parity_metrics_excluding(
+        scene,
+        gpu,
+        reference,
+        view,
+        projection,
+        gpu_lighting,
+        software,
+        software_depth,
+        &[],
+    )
+}
+
+/// [`parity_metrics`] with an a-priori pixel exclusion.
+///
+/// `excluded` marks pixels where the comparison is not defined (for the TAA
+/// variant: the software surface identity is not stable across the jitter
+/// cycle, or the pixel is only fractionally covered). The exclusion is capped
+/// in [`ParityMetrics::failures`], so it can never vacate the gates.
+#[allow(clippy::too_many_arguments)]
+fn parity_metrics_excluding(
+    scene: &'static str,
+    gpu: &ow_render::gpu_deferred::GpuDeferred,
+    reference: &DeferredRenderer,
+    view: &Mat4,
+    projection: &Mat4,
+    gpu_lighting: &[Vec4],
+    software: &[Vec4],
+    software_depth: &[f32],
+    excluded: &[bool],
+) -> ParityMetrics {
     let width = PARITY_WIDTH as usize;
     let height = PARITY_HEIGHT as usize;
     let mut error = 0.0f64;
@@ -2086,12 +2488,19 @@ fn parity_metrics(
     let mut missing_on_gpu = 0usize;
     let mut extra_on_gpu = 0usize;
     let mut software_alpha_mismatch = 0usize;
+    let mut temporally_excluded = 0usize;
     let mut diffs: Vec<f32> = Vec::with_capacity(gpu_lighting.len());
     let mut max_diff = 0.0f32;
     let mut max_at = 0usize;
     for (index, (software_pixel, gpu_pixel)) in software.iter().zip(gpu_lighting.iter()).enumerate() {
         let software_covered = software_depth[index] < 1.0;
         let gpu_covered = gpu_pixel.w >= 0.5;
+        if excluded.get(index).copied().unwrap_or(false) {
+            if software_covered && gpu_covered {
+                temporally_excluded += 1;
+            }
+            continue;
+        }
         if software_covered {
             software_occupied += 1;
         }
@@ -2185,6 +2594,7 @@ fn parity_metrics(
         gpu_lighting,
         software_depth,
         &gbuffer.normal.pixels,
+        excluded,
         |index| {
             let x = index % width;
             let y = index / width;
@@ -2298,6 +2708,8 @@ fn parity_metrics(
         covered: classification.covered,
         surface_excluded: classification.surface_excluded,
         excluded_interior: classification.excluded_interior,
+        temporally_excluded,
+        bounds: ParityBounds::default(),
     }
 }
 
@@ -3710,6 +4122,7 @@ mod tests {
                 &self.gpu_lighting,
                 &self.depth,
                 &self.software_normals,
+                &[],
                 |index| {
                     probes += 1;
                     SurfaceSample {
