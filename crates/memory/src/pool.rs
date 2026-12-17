@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::marker::PhantomData;
 
 /// Handle to a pooled item.
@@ -13,7 +15,9 @@ pub struct PoolHandle {
 pub struct Pool<T> {
     items: Vec<Option<T>>,
     generations: Vec<u32>,
-    free_list: Vec<u32>,
+    /// Free slots as a min-heap, so `insert` always reuses the lowest slot
+    /// regardless of the order slots were freed in.
+    free_list: BinaryHeap<Reverse<u32>>,
     _phantom: PhantomData<T>,
 }
 
@@ -22,7 +26,7 @@ impl<T> Pool<T> {
         Self {
             items: Vec::new(),
             generations: Vec::new(),
-            free_list: Vec::new(),
+            free_list: BinaryHeap::new(),
             _phantom: PhantomData,
         }
     }
@@ -31,19 +35,22 @@ impl<T> Pool<T> {
         Self {
             items: Vec::with_capacity(capacity),
             generations: Vec::with_capacity(capacity),
-            free_list: Vec::with_capacity(capacity),
+            free_list: BinaryHeap::with_capacity(capacity),
             _phantom: PhantomData,
         }
     }
 
     /// Inserts `item`, reusing the lowest free slot when one exists.
     ///
+    /// Slot reuse is deterministic regardless of the order slots were
+    /// removed in, which keeps handle sequences reproducible.
+    ///
     /// # Panics
     ///
     /// Panics if the slot index space is exhausted (more than `u32::MAX`
     /// slots); handles are `u32`-indexed, so a silent wrap is not an option.
     pub fn insert(&mut self, item: T) -> PoolHandle {
-        if let Some(index) = self.free_list.pop() {
+        if let Some(Reverse(index)) = self.free_list.pop() {
             let index = index as usize;
             self.items[index] = Some(item);
             PoolHandle {
@@ -99,7 +106,7 @@ impl<T> Pool<T> {
             // brand-new items (ABA).
             if let Some(next_generation) = self.generations[index].checked_add(1) {
                 self.generations[index] = next_generation;
-                self.free_list.push(handle.index);
+                self.free_list.push(Reverse(handle.index));
             } else {
                 self.generations[index] = u32::MAX;
             }
@@ -161,12 +168,11 @@ impl<T> Pool<T> {
         }
         // Rebuild from the slot table (the authority) instead of trusting the
         // incremental pushes: after a panic the loop stopped early, so slots
-        // that were already empty may not have been pushed yet. Push in
-        // reverse so the pop order hands out the lowest slot first.
+        // that were already empty may not have been pushed yet.
         self.free_list.clear();
-        for index in (0..self.items.len()).rev() {
+        for index in 0..self.items.len() {
             if self.items[index].is_none() && self.generations[index] != u32::MAX {
-                self.free_list.push(index as u32);
+                self.free_list.push(Reverse(index as u32));
             }
         }
         if let Some(payload) = panic_payload {
@@ -202,6 +208,39 @@ mod tests {
         assert_eq!(b.generation, a.generation + 1);
         assert!(pool.get(a).is_none());
         assert_eq!(pool.get(b), Some(&"b"));
+    }
+
+    #[test]
+    fn insert_reuses_the_lowest_free_slot_not_the_most_recently_freed() {
+        let mut pool = Pool::new();
+        let a = pool.insert("a");
+        let b = pool.insert("b");
+        let c = pool.insert("c");
+        assert_eq!((a.index, b.index, c.index), (0, 1, 2));
+
+        // Freed in ascending order: a LIFO free list would hand out 2 first.
+        assert_eq!(pool.remove(a), Some("a"));
+        assert_eq!(pool.remove(b), Some("b"));
+        assert_eq!(pool.remove(c), Some("c"));
+        let d = pool.insert("d");
+        let e = pool.insert("e");
+        let f = pool.insert("f");
+        assert_eq!((d.index, e.index, f.index), (0, 1, 2));
+        assert_eq!(d.generation, a.generation + 1);
+        assert!(pool.get(a).is_none());
+
+        // Interleaved: a stale remove does not touch the free list, and
+        // freeing 0 before 2 still hands out 0 first (LIFO would give 2).
+        assert_eq!(pool.remove(d), Some("d"));
+        assert_eq!(pool.remove(d), None);
+        assert_eq!(pool.remove(f), Some("f"));
+        let g = pool.insert("g");
+        let h = pool.insert("h");
+        assert_eq!((g.index, h.index), (0, 2));
+        assert!(pool.get(d).is_none());
+        assert!(pool.get(f).is_none());
+        assert_eq!(pool.get(g), Some(&"g"));
+        assert_eq!(pool.get(h), Some(&"h"));
     }
 
     #[test]
@@ -465,6 +504,9 @@ mod tests {
         let mut rng = Lcg::new(0x5EED);
         let mut live: Vec<(PoolHandle, u32)> = Vec::new();
         let mut next_value = 0u32;
+        // Model of the free slots: insert must always take the lowest one.
+        let mut free: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut slots = 0u32;
 
         for _ in 0..4000 {
             match rng.below(100) {
@@ -472,6 +514,17 @@ mod tests {
                     let value = next_value;
                     next_value += 1;
                     let handle = pool.insert(value);
+                    let expected_index = match free.iter().next() {
+                        Some(&index) => {
+                            free.remove(&index);
+                            index
+                        }
+                        None => {
+                            slots += 1;
+                            slots - 1
+                        }
+                    };
+                    assert_eq!(handle.index, expected_index);
                     assert_eq!(pool.get(handle), Some(&value));
                     live.push((handle, value));
                 }
@@ -479,6 +532,7 @@ mod tests {
                     let index = rng.below(live.len() as u32) as usize;
                     let (handle, value) = live.swap_remove(index);
                     assert_eq!(pool.remove(handle), Some(value));
+                    assert!(free.insert(handle.index));
                     assert_eq!(pool.remove(handle), None);
                     assert!(pool.get(handle).is_none());
                 }
@@ -496,6 +550,7 @@ mod tests {
                     for (handle, _) in live.drain(..) {
                         assert!(pool.get(handle).is_none());
                     }
+                    free = (0..slots).collect();
                 }
             }
 
