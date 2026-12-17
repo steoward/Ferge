@@ -705,8 +705,11 @@ impl Rsc7Drawable {
 
         // Read 4-tier LOD Models: High (+0x50), Med (+0x58), Low (+0x60), VLow (+0x68).
         // One output budget spans every tier, so duplicate or aliasing geometry
-        // pointers cannot multiply retained copies across the drawable.
-        let mut geometry_budget = RSC7_MAX_GEOMETRY_OUTPUT_BYTES;
+        // pointers cannot multiply retained copies across the drawable. The
+        // payload stays alive while geometry is copied out of it, so both share
+        // the decode cap.
+        let payload_bytes = system_segment.len().saturating_add(graphics_segment.len());
+        let mut geometry_budget = geometry_output_budget(payload_bytes);
         let lod_high = parse_lod_tier(&reader, 0x50, bounding_box_min, bounding_box_max, &mut geometry_budget)?;
         let lod_med = parse_lod_tier(&reader, 0x58, bounding_box_min, bounding_box_max, &mut geometry_budget)?;
         let lod_low = parse_lod_tier(&reader, 0x60, bounding_box_min, bounding_box_max, &mut geometry_budget)?;
@@ -871,7 +874,7 @@ fn bounded_entry_count(available: usize, offset: usize, declared: u32) -> usize 
     (declared as usize).min(addressable)
 }
 
-/// Total bytes of geometry buffers one drawable may retain.
+/// Total bytes of geometry output one drawable decode may retain.
 ///
 /// `bounded_entry_count` limits how many pointers are walked, not how much
 /// memory the walk produces: every entry may legally point at the same (or an
@@ -879,9 +882,41 @@ fn bounded_entry_count(available: usize, offset: usize, declared: u32) -> usize 
 /// Deduplicating pointers is not enough because distinct pointers can still
 /// address the same graphics bytes, so the copies are charged against this
 /// budget (the same cap as decompression, which is ample for real assets).
+///
+/// The budget covers the whole output, not just the copied buffers: each
+/// retained geometry's struct slot, its declaration channels and its dedup
+/// entry are charged too, so a hostile count cannot allocate them without
+/// limit when the graphics pointers resolve to nothing.
 const RSC7_MAX_GEOMETRY_OUTPUT_BYTES: usize = RSC7_MAX_DECOMPRESSED_SIZE;
 
-/// Charges `bytes` of copied geometry against the remaining drawable budget.
+/// Geometry output budget left for a decode whose decompressed payload is
+/// `payload_bytes` long.
+///
+/// The payload is still alive while geometry is copied out of it, so one
+/// resource decode never owns more than [`RSC7_MAX_GEOMETRY_OUTPUT_BYTES`] in
+/// total; an input that fills the cap leaves nothing for copies.
+fn geometry_output_budget(payload_bytes: usize) -> usize {
+    RSC7_MAX_GEOMETRY_OUTPUT_BYTES.saturating_sub(payload_bytes)
+}
+
+/// Bytes charged for one entry of a tier's geometry dedup set.
+///
+/// `HashSet<usize>` keeps one key plus a control byte per bucket at a 7/8 load
+/// factor; 16 bytes covers that with headroom for table growth.
+const RSC7_GEOMETRY_DEDUP_ENTRY_BYTES: usize = 16;
+
+/// Retained metadata bytes of one parsed geometry, excluding its buffers.
+///
+/// A tier stores the geometry inline in a `Vec`, and its declaration owns a
+/// heap channel list; both are charged so records that copy no graphics bytes
+/// still consume the budget.
+fn geometry_metadata_bytes(geom: &Rsc7Geometry) -> usize {
+    std::mem::size_of::<Rsc7Geometry>()
+        + geom.vertex_declaration.channels.capacity()
+            * std::mem::size_of::<Rsc7VertexChannel>()
+}
+
+/// Charges `bytes` of decoded output against the remaining drawable budget.
 fn charge_geometry_budget(budget: &mut usize, bytes: usize) -> Result<(), Rsc7Error> {
     if bytes > *budget {
         return Err(Rsc7Error::GeometryOutputBudgetExceeded {
@@ -893,12 +928,31 @@ fn charge_geometry_budget(budget: &mut usize, bytes: usize) -> Result<(), Rsc7Er
     Ok(())
 }
 
+/// Stores one parsed geometry in a tier, charging its retained metadata first.
+///
+/// `reserve_exact(1)` keeps `capacity == len`, so the bytes charged for the
+/// slot are the bytes actually retained; a doubling `Vec` would hold up to
+/// twice the charge.
+fn retain_submesh(
+    submeshes: &mut Vec<Rsc7Geometry>,
+    geom: Rsc7Geometry,
+    output_budget: &mut usize,
+) -> Result<(), Rsc7Error> {
+    charge_geometry_budget(output_budget, geometry_metadata_bytes(&geom))?;
+    if submeshes.len() == submeshes.capacity() {
+        submeshes.reserve_exact(1);
+    }
+    submeshes.push(geom);
+    Ok(())
+}
+
 /// Parses an LOD tier from a pointer offset on the Drawable struct.
 ///
 /// Geometry pointers are deduplicated by their resolved system offset, and
-/// every copied buffer byte is charged against `output_budget`, which is
-/// shared across all tiers of one drawable. Exhausting it is a typed error
-/// rather than a silently truncated mesh.
+/// every retained byte (copied buffers, geometry metadata and dedup entries)
+/// is charged against `output_budget`, which is shared across all tiers of one
+/// drawable. Exhausting it is a typed error rather than a silently truncated
+/// mesh or an allocation blow-up.
 fn parse_lod_tier(
     reader: &Rsc7VirtualReader,
     lod_ptr_offset: usize,
@@ -935,11 +989,15 @@ fn parse_lod_tier(
                 let Ok(geom_offset) = reader.resolve_system_offset(single_geom_ptr) else {
                     continue;
                 };
-                if !seen_geometry.insert(geom_offset) {
+                if seen_geometry.contains(&geom_offset) {
                     continue;
                 }
+                // The dedup entry itself is retained for the tier, so it is
+                // charged before it is inserted.
+                charge_geometry_budget(output_budget, RSC7_GEOMETRY_DEDUP_ENTRY_BYTES)?;
+                seen_geometry.insert(geom_offset);
                 match parse_geometry_with_budget(reader, single_geom_ptr, output_budget) {
-                    Ok(geom) => submeshes.push(geom),
+                    Ok(geom) => retain_submesh(&mut submeshes, geom, output_budget)?,
                     // A budget breach is a resource-level failure, not a
                     // malformed entry to skip.
                     Err(err @ Rsc7Error::GeometryOutputBudgetExceeded { .. }) => return Err(err),
@@ -952,7 +1010,7 @@ fn parse_lod_tier(
     // Direct fallback if geometries array was inlined directly
     if submeshes.is_empty() {
         match parse_geometry_with_budget(reader, ptr, output_budget) {
-            Ok(geom) => submeshes.push(geom),
+            Ok(geom) => retain_submesh(&mut submeshes, geom, output_budget)?,
             Err(err @ Rsc7Error::GeometryOutputBudgetExceeded { .. }) => return Err(err),
             Err(_) => {}
         }
@@ -2297,7 +2355,13 @@ mod tests {
         assert_eq!(model.submeshes.len(), 1, "duplicate pointers parse once");
         assert_eq!(model.submeshes[0].vertex_buffer_raw.len(), 4);
         assert_eq!(model.submeshes[0].index_buffer_raw.len(), 4);
-        assert_eq!(budget, 1024 - 8, "only the unique geometry is charged");
+        assert_eq!(
+            budget,
+            1024 - 8
+                - RSC7_GEOMETRY_DEDUP_ENTRY_BYTES
+                - geometry_metadata_bytes(&model.submeshes[0]),
+            "only the unique geometry, its metadata and its dedup entry are charged"
+        );
 
         // A budget smaller than one geometry's copied bytes fails with the
         // typed error before anything beyond the budget is retained.
@@ -2305,5 +2369,168 @@ mod tests {
         let err = parse_lod_tier(&reader, 0, min, max, &mut tight)
             .expect_err("the output budget is enforced");
         assert!(matches!(err, Rsc7Error::GeometryOutputBudgetExceeded { .. }));
+    }
+
+    /// Builds a drawable image whose LOD tier at offset 0 lists `entries`
+    /// pointers cycling through `records` distinct geometry records, each
+    /// naming the same vertex/index buffers. `declared` is the untrusted count
+    /// stored in the LOD record; `graphics_len` sizes the graphics segment
+    /// (0 makes every buffer copy length fail, so only metadata is charged).
+    fn lod_amplification_image(
+        declared: u32,
+        entries: usize,
+        records: usize,
+        graphics_len: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        assert!(records > 0 && entries > 0);
+        let base = u64::from(RSC7_SYSTEM_BASE);
+        let lod = 0x000usize;
+        let geom_list = 0x100usize;
+        let record_stride = 0x80usize;
+        let records_start = (geom_list + entries * 8 + 0x7F) & !0x7F;
+        let vertex_buffer = records_start + records * record_stride;
+        let index_buffer = vertex_buffer + 0x40;
+        let mut image = vec![0u8; index_buffer + 0x40];
+
+        // The tier pointer is read at the offset handed to parse_lod_tier (0).
+        put_u64(&mut image, lod, base | lod as u64);
+        put_u64(&mut image, lod + 0x08, base | geom_list as u64);
+        put_u32(&mut image, lod + 0x10, declared);
+
+        for slot in 0..entries {
+            let record = records_start + (slot % records) * record_stride;
+            put_u64(&mut image, geom_list + slot * 8, base | record as u64);
+        }
+        for record in 0..records {
+            let at = records_start + record * record_stride;
+            put_u64(&mut image, at + 0x18, base | vertex_buffer as u64);
+            put_u64(&mut image, at + 0x38, base | index_buffer as u64);
+            put_u32(&mut image, at + 0x58, 2); // index count -> 4 bytes
+            put_u16(&mut image, at + 0x60, 1); // vertex count -> 4 bytes at stride 4
+        }
+
+        put_u16(&mut image, vertex_buffer + 0x08, 4); // vertex stride
+        put_u64(&mut image, vertex_buffer + 0x10, u64::from(RSC7_GRAPHICS_BASE));
+        put_u64(&mut image, index_buffer + 0x10, u64::from(RSC7_GRAPHICS_BASE) | 4);
+
+        (image, vec![0u8; graphics_len])
+    }
+
+    #[test]
+    fn many_entries_naming_one_geometry_are_charged_once() {
+        let (image, graphics) = lod_amplification_image(64, 64, 1, 8);
+        let reader = Rsc7VirtualReader::new(&image, &graphics);
+        let min = Vec3::ZERO;
+        let max = Vec3::ONE;
+
+        let mut wide = RSC7_MAX_GEOMETRY_OUTPUT_BYTES;
+        let model = parse_lod_tier(&reader, 0, min, max, &mut wide)
+            .expect("tier parses")
+            .expect("tier present");
+        assert_eq!(model.submeshes.len(), 1, "64 pointers to one record parse once");
+        let consumed = RSC7_MAX_GEOMETRY_OUTPUT_BYTES - wide;
+
+        // Exactly the bytes of that one retained geometry are charged.
+        let mut exact = consumed;
+        let model = parse_lod_tier(&reader, 0, min, max, &mut exact)
+            .expect("tier parses at the exact budget")
+            .expect("tier present");
+        assert_eq!(model.submeshes.len(), 1);
+        assert_eq!(exact, 0);
+
+        let mut one_short = consumed - 1;
+        let err = parse_lod_tier(&reader, 0, min, max, &mut one_short)
+            .expect_err("one byte short is a typed error");
+        assert!(matches!(err, Rsc7Error::GeometryOutputBudgetExceeded { .. }));
+    }
+
+    #[test]
+    fn distinct_records_aliasing_the_same_graphics_bytes_are_charged_per_copy() {
+        let min = Vec3::ZERO;
+        let max = Vec3::ONE;
+
+        let (one_image, one_graphics) = lod_amplification_image(1, 1, 1, 8);
+        let mut wide = RSC7_MAX_GEOMETRY_OUTPUT_BYTES;
+        parse_lod_tier(
+            &Rsc7VirtualReader::new(&one_image, &one_graphics),
+            0,
+            min,
+            max,
+            &mut wide,
+        )
+        .expect("tier parses")
+        .expect("tier present");
+        let one_copy = RSC7_MAX_GEOMETRY_OUTPUT_BYTES - wide;
+
+        let (two_image, two_graphics) = lod_amplification_image(2, 2, 2, 8);
+        let two_reader = Rsc7VirtualReader::new(&two_image, &two_graphics);
+        let mut exact = one_copy * 2;
+        let model = parse_lod_tier(&two_reader, 0, min, max, &mut exact)
+            .expect("tier parses")
+            .expect("tier present");
+        assert_eq!(model.submeshes.len(), 2);
+        assert_eq!(exact, 0, "two aliasing records retain and charge two copies");
+
+        let mut one_short = one_copy * 2 - 1;
+        let err = parse_lod_tier(&two_reader, 0, min, max, &mut one_short)
+            .expect_err("aliasing copies are not free");
+        assert!(matches!(err, Rsc7Error::GeometryOutputBudgetExceeded { .. }));
+    }
+
+    #[test]
+    fn output_budget_boundary_is_exact_for_distinct_geometry() {
+        let (image, graphics) = lod_amplification_image(4, 4, 4, 8);
+        let reader = Rsc7VirtualReader::new(&image, &graphics);
+        let min = Vec3::ZERO;
+        let max = Vec3::ONE;
+
+        let mut wide = RSC7_MAX_GEOMETRY_OUTPUT_BYTES;
+        let model = parse_lod_tier(&reader, 0, min, max, &mut wide)
+            .expect("tier parses")
+            .expect("tier present");
+        assert_eq!(model.submeshes.len(), 4);
+        let consumed = RSC7_MAX_GEOMETRY_OUTPUT_BYTES - wide;
+
+        // The exact total budget is accepted...
+        let mut exact = consumed;
+        let model = parse_lod_tier(&reader, 0, min, max, &mut exact)
+            .expect("tier parses at the exact budget")
+            .expect("tier present");
+        assert_eq!(model.submeshes.len(), 4);
+        assert_eq!(exact, 0);
+
+        // ...and one byte less is the typed error, never a silent truncation.
+        let mut one_short = consumed - 1;
+        match parse_lod_tier(&reader, 0, min, max, &mut one_short) {
+            Err(Rsc7Error::GeometryOutputBudgetExceeded { requested, remaining }) => {
+                assert!(remaining < requested);
+            }
+            other => panic!("expected the typed budget error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hostile_count_cannot_allocate_geometry_metadata_past_the_budget() {
+        // u32::MAX entries, every one naming a distinct record whose buffers
+        // copy nothing (the graphics segment is empty): only metadata is
+        // charged. Without metadata accounting this returned thousands of
+        // empty submeshes and left the budget untouched.
+        let (image, graphics) = lod_amplification_image(u32::MAX, 4096, 4096, 0);
+        let reader = Rsc7VirtualReader::new(&image, &graphics);
+        let mut budget = 4096usize;
+        let err = parse_lod_tier(&reader, 0, Vec3::ZERO, Vec3::ONE, &mut budget)
+            .expect_err("the hostile count is stopped by the output budget");
+        assert!(matches!(err, Rsc7Error::GeometryOutputBudgetExceeded { .. }));
+    }
+
+    #[test]
+    fn decode_output_budget_shrinks_with_the_payload() {
+        assert_eq!(geometry_output_budget(0), RSC7_MAX_GEOMETRY_OUTPUT_BYTES);
+        assert_eq!(
+            geometry_output_budget(RSC7_MAX_GEOMETRY_OUTPUT_BYTES / 2),
+            RSC7_MAX_GEOMETRY_OUTPUT_BYTES / 2
+        );
+        assert_eq!(geometry_output_budget(RSC7_MAX_GEOMETRY_OUTPUT_BYTES), 0);
+        assert_eq!(geometry_output_budget(RSC7_MAX_GEOMETRY_OUTPUT_BYTES + 1), 0);
     }
 }
