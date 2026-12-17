@@ -1785,6 +1785,19 @@ pub unsafe fn draw_with_dt(h: &HudState, dt: f32) -> bool {
     })
 }
 
+/// One viewport policy for every immediate-mode 2D pass in this module.
+///
+/// A viewport is drawable only when both extents are finite and positive. A
+/// zero, negative or non-finite extent makes the ortho projection singular
+/// (divide by zero) and every emitted vertex garbage, so each 2D site skips
+/// its whole draw instead: no GL matrix is pushed, no geometry is emitted and
+/// no animation state is consumed. The HUD, the pause menu, the letterbox and
+/// the tree surfaces all go through this, so a minimized window behaves the
+/// same on every path.
+fn viewport_is_drawable(width: f32, height: f32) -> bool {
+    width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0
+}
+
 /// Draws the HUD, feeding the optional widgets from `extras`.
 ///
 /// The retained panels and their cache are unchanged; every new widget is
@@ -1799,7 +1812,7 @@ pub unsafe fn draw_with_dt(h: &HudState, dt: f32) -> bool {
 /// draw must only do it when this returns `true`.
 pub unsafe fn draw_with_extras(h: &HudState, extras: &mut HudExtras) -> bool {
     // A zero or non-finite viewport would divide by zero in the ortho setup.
-    if !(h.win_w.is_finite() && h.win_h.is_finite()) || h.win_w <= 0.0 || h.win_h <= 0.0 {
+    if !viewport_is_drawable(h.win_w, h.win_h) {
         return false;
     }
     // Retained-mode panels: objective, money/police, health and weapon. The
@@ -2386,35 +2399,58 @@ unsafe fn draw_status(h: &HudState) {
 // ---------------------------------------------------------------------------
 
 pub unsafe fn draw_mission_passed(win_w: f32, win_h: f32, elapsed: f32, cash: u32, kills: u32, accuracy: f32) {
+    if !viewport_is_drawable(win_w, win_h) {
+        return;
+    }
     let viewport = ow_math::Vec2::new(win_w, win_h);
     let tree = crate::ui::mission_passed_tree(elapsed, cash, kills, accuracy, viewport);
     crate::ui::draw_trees(&[tree], viewport);
 }
 
 pub unsafe fn draw_mission_failed(win_w: f32, win_h: f32, reason: &str, checkpoint_name: &str) {
+    if !viewport_is_drawable(win_w, win_h) {
+        return;
+    }
     let viewport = ow_math::Vec2::new(win_w, win_h);
     let tree = crate::ui::mission_failed_tree(reason, checkpoint_name, viewport);
     crate::ui::draw_trees(&[tree], viewport);
 }
 
-pub unsafe fn draw_letterbox(win_w: f32, win_h: f32, frac: f32, color: [f32; 4]) {
-    if frac <= 0.001 {
-        return;
+/// The two letterbox bands for a `frac` of the window height.
+///
+/// `None` means the pass must be skipped: a fraction at or below `0.001`
+/// draws nothing, and a viewport that is not [`viewport_is_drawable`] would
+/// turn the bands into NaN, negative or infinite quads instead of usable
+/// geometry.
+fn letterbox_bands(win_w: f32, win_h: f32, frac: f32) -> Option<[Rect; 2]> {
+    if frac <= 0.001 || !viewport_is_drawable(win_w, win_h) {
+        return None;
     }
     let h = win_h * frac * 0.5;
+    Some([
+        Rect::new(0.0, 0.0, win_w, h),
+        Rect::new(0.0, win_h - h, win_w, h),
+    ])
+}
+
+pub unsafe fn draw_letterbox(win_w: f32, win_h: f32, frac: f32, color: [f32; 4]) {
+    let Some(bands) = letterbox_bands(win_w, win_h, frac) else {
+        return;
+    };
     begin_2d(win_w, win_h);
     gl::glDisable(gl::GL_DEPTH_TEST);
     gl::glEnable(gl::GL_BLEND);
     gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-    rect(0.0, 0.0, win_w, h, color);
-    rect(0.0, win_h - h, win_w, h, color);
+    for band in bands {
+        rect(band.x, band.y, band.w, band.h, color);
+    }
     gl::glDisable(gl::GL_BLEND);
     gl::glEnable(gl::GL_DEPTH_TEST);
     end_2d();
 }
 
 pub unsafe fn draw_fade(win_w: f32, win_h: f32, alpha: f32) {
-    if alpha <= 0.002 {
+    if alpha <= 0.002 || !viewport_is_drawable(win_w, win_h) {
         return;
     }
     let viewport = ow_math::Vec2::new(win_w, win_h);
@@ -2435,8 +2471,23 @@ pub struct PauseMenuView<'a> {
     pub footer: &'a str,
 }
 
+/// Panel the immediate-mode pause overlay draws into, or `None` when the
+/// viewport is degenerate and the whole pass must be skipped.
+///
+/// Same geometry as the shipped retained tree (`ui::MenuModel::tree`), so
+/// reviving this immediate-mode path cannot reintroduce the clip that
+/// [`pause_panel_rect`] exists to prevent, and the same viewport policy as
+/// every other 2D site in this module.
+fn pause_menu_panel(win_w: f32, win_h: f32) -> Option<Rect> {
+    viewport_is_drawable(win_w, win_h).then(|| pause_panel_rect(Vec2::new(win_w, win_h)))
+}
+
 pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
     use crate::menu::MENU_ITEMS;
+
+    let Some(panel) = pause_menu_panel(win_w, win_h) else {
+        return;
+    };
 
     begin_2d(win_w, win_h);
     gl::glDisable(gl::GL_DEPTH_TEST);
@@ -2445,11 +2496,6 @@ pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
 
     rect(0.0, 0.0, win_w, win_h, [0.0, 0.0, 0.0, 0.52]);
 
-    let viewport = Vec2::new(win_w, win_h);
-    // Same geometry as the shipped retained tree (`ui::MenuModel::tree`), so
-    // reviving this immediate-mode path cannot reintroduce the clip that
-    // `pause_panel_rect` exists to prevent.
-    let panel = pause_panel_rect(viewport);
     let (x, y) = (panel.x, panel.y);
     let (panel_w, panel_h) = (panel.w, panel.h);
     rect(x, y, panel_w, panel_h, [0.035, 0.04, 0.05, 0.94]);
@@ -2501,6 +2547,9 @@ pub unsafe fn draw_pause_menu(win_w: f32, win_h: f32, view: &PauseMenuView) {
 
 /// Draws the engine logo / title card used by `--splash`.
 pub unsafe fn draw_title_card(win_w: f32, win_h: f32) {
+    if !viewport_is_drawable(win_w, win_h) {
+        return;
+    }
     let viewport = ow_math::Vec2::new(win_w, win_h);
     let screen = crate::ui::title_card_screen(viewport);
     crate::ui::draw_trees(&[screen.tree], viewport);
@@ -3737,6 +3786,125 @@ mod tests {
                 1.0,
                 "a skipped draw must not decay the wanted pulse"
             );
+        }
+    }
+
+    // -- 2D pass viewport policy -------------------------------------------
+
+    /// One policy for the HUD, the pause overlay, the letterbox and the tree
+    /// surfaces: only a finite, positive viewport may begin a 2D pass.
+    #[test]
+    fn viewport_policy_accepts_only_finite_positive_extents() {
+        for (w, h) in [(1280.0, 720.0), (1.0, 1.0), (0.5, 4000.0)] {
+            assert!(viewport_is_drawable(w, h), "{w}x{h} must be drawable");
+        }
+        for (w, h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (0.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::NAN),
+            (f32::INFINITY, 720.0),
+            (1280.0, f32::NEG_INFINITY),
+        ] {
+            assert!(!viewport_is_drawable(w, h), "{w}x{h} must be rejected");
+        }
+    }
+
+    /// The letterbox keeps its exact shipped geometry at 1280x720 and never
+    /// hands a degenerate viewport to `begin_2d`/`rect`.
+    #[test]
+    fn letterbox_bands_are_exact_at_the_development_size_and_skip_degenerate_viewports() {
+        let bands = letterbox_bands(1280.0, 720.0, 0.16).expect("a normal viewport draws");
+        approx_rect(bands[0], Rect::new(0.0, 0.0, 1280.0, 57.6));
+        approx_rect(bands[1], Rect::new(0.0, 662.4, 1280.0, 57.6));
+        for band in bands {
+            assert!(
+                band.x.is_finite()
+                    && band.y.is_finite()
+                    && band.w.is_finite()
+                    && band.h.is_finite()
+                    && band.x >= 0.0
+                    && band.y >= 0.0
+                    && band.w >= 0.0
+                    && band.h >= 0.0,
+                "garbage letterbox band {band:?}"
+            );
+            assert!(
+                band.x + band.w <= 1280.0 + 0.001 && band.y + band.h <= 720.0 + 0.001,
+                "letterbox band {band:?} escapes the viewport"
+            );
+        }
+
+        // A fraction at or below the floor still draws nothing.
+        assert_eq!(letterbox_bands(1280.0, 720.0, 0.0), None);
+        assert_eq!(letterbox_bands(1280.0, 720.0, -0.5), None);
+
+        // Degenerate viewports never produce bands, so no NaN, negative or
+        // infinite quad can reach the GL path.
+        for (w, h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::INFINITY),
+        ] {
+            assert_eq!(letterbox_bands(w, h, 0.16), None, "{w}x{h}");
+        }
+    }
+
+    /// The pause overlay keeps its exact shipped panel at 1280x720 and is
+    /// skipped entirely on a degenerate viewport.
+    #[test]
+    fn pause_menu_panel_is_exact_at_the_development_size_and_skipped_when_degenerate() {
+        assert_eq!(
+            pause_menu_panel(1280.0, 720.0),
+            Some(Rect::new(320.0, 130.0, 640.0, 460.0))
+        );
+        for (w, h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::INFINITY),
+        ] {
+            assert_eq!(pause_menu_panel(w, h), None, "{w}x{h}");
+        }
+    }
+
+    /// Every 2D draw in this module rejects a degenerate viewport before its
+    /// first GL call, so a minimized window cannot panic or emit garbage.
+    #[test]
+    fn degenerate_viewports_skip_every_2d_draw_without_panicking() {
+        let view = PauseMenuView {
+            selected: 1,
+            volume: 0.8,
+            muted: false,
+            sensitivity: 1.0,
+            restart_enabled: true,
+            footer: "footer",
+        };
+        for (win_w, win_h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::INFINITY),
+        ] {
+            // Safe: a degenerate viewport returns before any GL call.
+            unsafe {
+                draw_letterbox(win_w, win_h, 0.16, [0.0, 0.0, 0.0, 1.0]);
+                draw_pause_menu(win_w, win_h, &view);
+                draw_mission_passed(win_w, win_h, 12.0, 500, 3, 0.5);
+                draw_mission_failed(win_w, win_h, "reason", "checkpoint");
+                draw_fade(win_w, win_h, 1.0);
+                draw_title_card(win_w, win_h);
+            }
         }
     }
 
