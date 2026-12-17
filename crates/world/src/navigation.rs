@@ -24,6 +24,10 @@
 //! * **Reusable scratch** - the convenience wrappers ([`NavGrid::find_path`],
 //!   [`NavGrid::find_path_cells`]) share a thread-local [`NavScratch`], so
 //!   repeated queries do not reallocate the full-grid arrays.
+//! * **Baking from level geometry** - [`NavBaker`] rasterises axis-aligned
+//!   collider boxes and a heightfield into a walkable grid (agent radius,
+//!   height clearance, slope limits) and incrementally re-bakes only the cells
+//!   a door or collider change touches.
 //!
 //! Coordinates are XZ-plane cells; `Vec3::y` is carried through from the grid
 //! origin so callers can attach a ground height.
@@ -34,6 +38,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use ow_math::Vec3;
+use ow_physics::{Heightfield, AABB};
 
 const SQRT2: f32 = std::f32::consts::SQRT_2;
 const DIAGONAL_COST: f32 = SQRT2;
@@ -989,6 +994,505 @@ impl PartialOrd for Open {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Baking: colliders + heightfield -> NavGrid
+// ---------------------------------------------------------------------------
+
+/// Default cap on the number of cells a bake may allocate.
+///
+/// At roughly 14 bytes of baker state per cell this is about 56 MiB, far more
+/// than a district-sized level needs at a 1 m grid.
+const DEFAULT_MAX_BAKE_CELLS: usize = 4_194_304;
+
+/// Tuning for [`NavBaker`].
+///
+/// Hostile values are repaired by [`NavBakeConfig::sanitized`], which the
+/// baker applies on entry; see [`NavBaker`] for the full input policy.
+#[derive(Clone, Copy, Debug)]
+pub struct NavBakeConfig {
+    /// World units per grid cell.
+    pub cell_size: f32,
+    /// Agent radius in world units. Obstacles are expanded by it, so a gap
+    /// narrower than twice the radius is not walkable. Zero is valid.
+    pub agent_radius: f32,
+    /// Agent height in world units. An obstacle only blocks a cell when it
+    /// overlaps the agent's vertical span above the ground.
+    pub agent_height: f32,
+    /// Height the agent can step over. Obstacles whose top is at most this
+    /// far above the ground do not block.
+    pub max_step: f32,
+    /// Maximum walkable slope, as rise over run. Steeper cells are blocked.
+    pub max_slope: f32,
+    /// Extra traversal cost per unit of slope (flat ground stays at 1).
+    pub slope_cost: f32,
+    /// Largest grid the bake may allocate; exceeding it panics.
+    pub max_cells: usize,
+}
+
+impl Default for NavBakeConfig {
+    fn default() -> Self {
+        Self {
+            cell_size: 1.0,
+            agent_radius: 0.5,
+            agent_height: 1.8,
+            max_step: 0.3,
+            max_slope: 0.75,
+            slope_cost: 2.0,
+            max_cells: DEFAULT_MAX_BAKE_CELLS,
+        }
+    }
+}
+
+impl NavBakeConfig {
+    /// Repairs hostile configuration values.
+    ///
+    /// A non-finite or non-positive `cell_size` becomes the default; every
+    /// other non-finite scalar falls back to its [`Default`] value. Finite
+    /// sizes, slopes and costs are clamped to at least zero, `max_step` is
+    /// clamped to `agent_height` (so the clearance interval never inverts)
+    /// and `max_cells` is at least one.
+    pub fn sanitized(self) -> Self {
+        let defaults = Self::default();
+        let non_negative = |value: f32, fallback: f32| {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                fallback
+            }
+        };
+        let agent_height = non_negative(self.agent_height, defaults.agent_height);
+        Self {
+            cell_size: if self.cell_size.is_finite() && self.cell_size > 0.0 {
+                self.cell_size
+            } else {
+                defaults.cell_size
+            },
+            agent_radius: non_negative(self.agent_radius, defaults.agent_radius),
+            agent_height,
+            max_step: non_negative(self.max_step, defaults.max_step).min(agent_height),
+            max_slope: non_negative(self.max_slope, defaults.max_slope),
+            slope_cost: non_negative(self.slope_cost, defaults.slope_cost),
+            max_cells: self.max_cells.max(1),
+        }
+    }
+}
+
+/// Stable handle for an obstacle registered with a [`NavBaker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NavObstacleId(u32);
+
+impl NavObstacleId {
+    /// Raw handle value.
+    pub fn value(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NavObstacleRecord {
+    /// Normalised box; non-finite spans were widened to the whole axis.
+    rect: AABB,
+    enabled: bool,
+}
+
+/// Bakes and incrementally maintains a walkable [`NavGrid`] from level
+/// geometry.
+///
+/// A bake rasterises axis-aligned collider boxes and a [`Heightfield`] onto a
+/// grid:
+///
+/// * a cell is walkable only when the heightfield has a finite height and a
+///   walkable normal there (cells outside its footprint are blocked);
+/// * a slope above [`NavBakeConfig::max_slope`] blocks a cell, and walkable
+///   slope raises its traversal cost;
+/// * an obstacle blocks a cell when it covers the cell centre after being
+///   expanded by the agent radius in XZ, and its vertical span overlaps
+///   `(ground + max_step, ground + agent_height)`. Obstacles below the step
+///   height (kerbs) and above the agent's head (bridges) therefore do not
+///   block.
+///
+/// Obstacles are registered after the bake and can be moved, disabled (an
+/// opened door) or removed; each change re-evaluates only the cells the
+/// obstacle covers, which [`Self::last_updated_cells`] reports. Overlapping
+/// obstacles are counted per cell, so removing one keeps cells covered by
+/// another blocked.
+///
+/// # Hostile input
+///
+/// The bake repairs what has an obvious meaning and blocks what it cannot
+/// trust; it never invents walkable space:
+///
+/// * Bounds and obstacle boxes are normalised per axis, so an inverted
+///   rectangle behaves exactly like its sorted equivalent.
+/// * A non-finite bounds coordinate becomes `0` (a degenerate extent bakes a
+///   single cell).
+/// * A non-finite obstacle coordinate widens that obstacle to the whole grid
+///   on the affected axis, so it blocks instead of silently disappearing.
+/// * Non-finite heightfield samples, cells outside the heightfield footprint
+///   and cells under an unusable heightfield (fewer than two samples, or a
+///   non-finite/non-positive cell size) are blocked.
+/// * Overlapping obstacles are counted, not merged.
+/// * Configuration values are repaired by [`NavBakeConfig::sanitized`].
+/// * A grid larger than [`NavBakeConfig::max_cells`], or whose cell count
+///   would overflow `usize`, is rejected with a panic rather than silently
+///   truncated; clamp the bounds or raise `max_cells` deliberately.
+///
+/// # Panics
+///
+/// [`Self::bake`] panics when the requested grid exceeds
+/// [`NavBakeConfig::max_cells`] or overflows `usize`.
+pub struct NavBaker {
+    grid: NavGrid,
+    config: NavBakeConfig,
+    /// Ground height per cell (finite; 0 where there is no ground).
+    ground: Vec<f32>,
+    /// Cells blocked by the heightfield alone.
+    base_blocked: Vec<bool>,
+    /// Cost contributed by the heightfield alone.
+    base_cost: Vec<f32>,
+    /// Number of enabled obstacles covering each cell.
+    obstacle_hits: Vec<u32>,
+    /// Normalised obstacle boxes keyed by handle.
+    obstacles: HashMap<u32, NavObstacleRecord>,
+    next_handle: u32,
+    last_updated_cells: usize,
+}
+
+/// A coordinate that is not finite has no usable value for bounds; collapse
+/// it to zero so the grid stays at the origin.
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Sorts a span and treats a NaN endpoint as unbounded, so hostile geometry
+/// blocks rather than vanishes.
+fn conservative_span(a: f32, b: f32) -> (f32, f32) {
+    if a.is_nan() || b.is_nan() {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else {
+        (a.min(b), a.max(b))
+    }
+}
+
+fn normalise_rect(rect: AABB) -> AABB {
+    let (min_x, max_x) = conservative_span(rect.min.x, rect.max.x);
+    let (min_y, max_y) = conservative_span(rect.min.y, rect.max.y);
+    let (min_z, max_z) = conservative_span(rect.min.z, rect.max.z);
+    AABB::new(
+        Vec3::new(min_x, min_y, min_z),
+        Vec3::new(max_x, max_y, max_z),
+    )
+}
+
+/// Number of cells for one axis, saturating instead of wrapping.
+fn axis_cells(extent: f64) -> usize {
+    if !extent.is_finite() {
+        return usize::MAX;
+    }
+    extent.ceil().max(1.0).min(usize::MAX as f64) as usize
+}
+
+/// Inclusive cell range whose centres lie in `[lo, hi]`.
+///
+/// `origin` and `cell_size` are always finite and positive here (the grid
+/// sanitises them), so the only non-finite inputs are hostile `lo`/`hi`,
+/// which the f64 arithmetic turns into a clamped or empty range.
+fn cell_span(lo: f32, hi: f32, origin: f32, cell_size: f32, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    let inverse = 1.0f64 / f64::from(cell_size);
+    // Cell i has centre origin + (i + 0.5) * cell_size.
+    let lo = (f64::from(lo) - f64::from(origin)) * inverse - 0.5;
+    let hi = (f64::from(hi) - f64::from(origin)) * inverse - 0.5;
+    let first = lo.ceil().max(0.0).min(len as f64);
+    let last = hi.floor().max(-1.0).min((len - 1) as f64);
+    if first > last {
+        None
+    } else {
+        Some((first as usize, last as usize))
+    }
+}
+
+/// Whether an obstacle overlaps the agent's vertical span at `ground`.
+fn blocks_vertically(rect: &AABB, ground: f32, max_step: f32, agent_height: f32) -> bool {
+    // f64 keeps `ground + agent_height` exact even at the f32 extremes.
+    let low = f64::from(ground) + f64::from(max_step);
+    let high = f64::from(ground) + f64::from(agent_height);
+    f64::from(rect.max.y) > low && f64::from(rect.min.y) < high
+}
+
+impl NavBaker {
+    /// Bakes `bounds` against `heightfield`.
+    ///
+    /// `bounds` is the world-space area covered by the grid; only its X and Z
+    /// components are used, and the grid origin is `(min.x, 0, min.z)`.
+    pub fn bake(bounds: AABB, config: NavBakeConfig, heightfield: &Heightfield) -> Self {
+        let config = config.sanitized();
+        let ax = finite_or_zero(bounds.min.x);
+        let bx = finite_or_zero(bounds.max.x);
+        let az = finite_or_zero(bounds.min.z);
+        let bz = finite_or_zero(bounds.max.z);
+        let (min_x, max_x) = (ax.min(bx), ax.max(bx));
+        let (min_z, max_z) = (az.min(bz), az.max(bz));
+
+        let width = axis_cells((f64::from(max_x) - f64::from(min_x)) / f64::from(config.cell_size));
+        let height =
+            axis_cells((f64::from(max_z) - f64::from(min_z)) / f64::from(config.cell_size));
+        let cells = width
+            .checked_mul(height)
+            .filter(|&count| count <= config.max_cells)
+            .unwrap_or_else(|| {
+                panic!(
+                    "NavBaker grid exceeds the cell budget ({width} x {height} cells, max {})",
+                    config.max_cells
+                )
+            });
+
+        let grid = NavGrid::new(
+            width,
+            height,
+            config.cell_size,
+            Vec3::new(min_x, 0.0, min_z),
+        );
+        let mut baker = Self {
+            grid,
+            config,
+            ground: vec![0.0; cells],
+            base_blocked: vec![false; cells],
+            base_cost: vec![1.0; cells],
+            obstacle_hits: vec![0; cells],
+            obstacles: HashMap::new(),
+            next_handle: 0,
+            last_updated_cells: 0,
+        };
+        baker.resample(heightfield);
+        baker
+    }
+
+    /// The baked grid.
+    pub fn grid(&self) -> &NavGrid {
+        &self.grid
+    }
+
+    /// Consumes the baker and returns the baked grid.
+    pub fn into_grid(self) -> NavGrid {
+        self.grid
+    }
+
+    /// The sanitised configuration in use.
+    pub fn config(&self) -> NavBakeConfig {
+        self.config
+    }
+
+    /// Number of registered obstacles (enabled or not).
+    pub fn obstacle_count(&self) -> usize {
+        self.obstacles.len()
+    }
+
+    /// Number of cells whose obstacle coverage changed during the last
+    /// obstacle edit or [`Self::rebake`].
+    pub fn last_updated_cells(&self) -> usize {
+        self.last_updated_cells
+    }
+
+    /// Registers an obstacle and blocks the cells it now covers.
+    ///
+    /// The box is normalised (see [`NavBaker`]); it is only consulted for
+    /// cells whose centre it covers after the agent-radius expansion, and
+    /// only where it overlaps the agent's vertical span.
+    pub fn add_obstacle(&mut self, rect: AABB) -> NavObstacleId {
+        // Handles are never reused while an obstacle is alive; the wrap
+        // branch only skips ids that are still registered.
+        let handle = loop {
+            let candidate = self.next_handle;
+            self.next_handle = self.next_handle.wrapping_add(1);
+            if !self.obstacles.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let rect = normalise_rect(rect);
+        self.obstacles
+            .insert(handle, NavObstacleRecord { rect, enabled: true });
+        self.last_updated_cells = self.apply_rect(rect, 1);
+        NavObstacleId(handle)
+    }
+
+    /// Removes an obstacle, unblocking cells no other obstacle covers.
+    ///
+    /// Returns `false` for an unknown handle.
+    pub fn remove_obstacle(&mut self, id: NavObstacleId) -> bool {
+        let Some(record) = self.obstacles.remove(&id.0) else {
+            return false;
+        };
+        self.last_updated_cells = if record.enabled {
+            self.apply_rect(record.rect, -1)
+        } else {
+            0
+        };
+        true
+    }
+
+    /// Moves or resizes an obstacle, re-evaluating only the old and new
+    /// footprints. Returns `false` for an unknown handle.
+    pub fn set_obstacle(&mut self, id: NavObstacleId, rect: AABB) -> bool {
+        let rect = normalise_rect(rect);
+        let Some(record) = self.obstacles.get_mut(&id.0) else {
+            return false;
+        };
+        let old = record.rect;
+        let enabled = record.enabled;
+        record.rect = rect;
+        let mut touched = 0;
+        if enabled {
+            touched += self.apply_rect(old, -1);
+            touched += self.apply_rect(rect, 1);
+        }
+        self.last_updated_cells = touched;
+        true
+    }
+
+    /// Enables or disables an obstacle (a door opening or closing) while
+    /// keeping its handle and box. Returns `false` for an unknown handle.
+    pub fn set_obstacle_enabled(&mut self, id: NavObstacleId, enabled: bool) -> bool {
+        let Some(record) = self.obstacles.get_mut(&id.0) else {
+            return false;
+        };
+        if record.enabled == enabled {
+            self.last_updated_cells = 0;
+            return true;
+        }
+        record.enabled = enabled;
+        let rect = record.rect;
+        self.last_updated_cells = self.apply_rect(rect, if enabled { 1 } else { -1 });
+        true
+    }
+
+    /// Re-samples the heightfield and re-applies every registered obstacle.
+    ///
+    /// Use this after the terrain itself changes; obstacle edits do not need
+    /// it.
+    pub fn rebake(&mut self, heightfield: &Heightfield) {
+        self.resample(heightfield);
+        let mut handles: Vec<u32> = self
+            .obstacles
+            .iter()
+            .filter(|(_, record)| record.enabled)
+            .map(|(&handle, _)| handle)
+            .collect();
+        handles.sort_unstable();
+        let mut touched = 0;
+        for handle in handles {
+            if let Some(record) = self.obstacles.get(&handle) {
+                touched += self.apply_rect(record.rect, 1);
+            }
+        }
+        self.last_updated_cells = touched;
+    }
+
+    /// Recomputes the heightfield-derived base layer and resets the obstacle
+    /// coverage counters.
+    fn resample(&mut self, heightfield: &Heightfield) {
+        let usable = heightfield.resolution >= 2
+            && heightfield.cell_size.is_finite()
+            && heightfield.cell_size > 0.0;
+        let (max_slope, slope_cost) = (self.config.max_slope, self.config.slope_cost);
+        for z in 0..self.grid.height {
+            for x in 0..self.grid.width {
+                let i = z * self.grid.width + x;
+                let centre = self.grid.world_of(x, z);
+                let mut ground = 0.0;
+                let mut blocked = true;
+                let mut cost = 1.0;
+                if usable {
+                    if let Some(h) = heightfield.height_at(centre.x, centre.z) {
+                        if let Some(n) = heightfield.normal_at(centre.x, centre.z) {
+                            // A non-finite normal or a downward/vertical
+                            // surface has no walkable ground.
+                            if n.x.is_finite()
+                                && n.y.is_finite()
+                                && n.z.is_finite()
+                                && n.y > 1.0e-6
+                            {
+                                let slope = (n.x * n.x + n.z * n.z).sqrt() / n.y;
+                                if slope <= max_slope {
+                                    blocked = false;
+                                    ground = h;
+                                    cost = (1.0 + slope * slope_cost).clamp(1.0, 8.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.ground[i] = ground;
+                self.base_blocked[i] = blocked;
+                self.base_cost[i] = cost;
+                self.obstacle_hits[i] = 0;
+                self.apply_cell(i);
+            }
+        }
+    }
+
+    /// Pushes one cell's combined state into the grid.
+    fn apply_cell(&mut self, i: usize) {
+        let (x, z) = (i % self.grid.width, i / self.grid.width);
+        let blocked = self.base_blocked[i] || self.obstacle_hits[i] > 0;
+        self.grid.set_blocked(x, z, blocked);
+        self.grid.set_cost(x, z, if blocked { 1.0 } else { self.base_cost[i] });
+    }
+
+    /// Adds (`delta = 1`) or removes (`delta = -1`) one obstacle's coverage
+    /// and returns how many cells changed.
+    fn apply_rect(&mut self, rect: AABB, delta: i32) -> usize {
+        let radius = self.config.agent_radius;
+        let Some((x0, x1)) = cell_span(
+            rect.min.x - radius,
+            rect.max.x + radius,
+            self.grid.origin.x,
+            self.grid.cell_size,
+            self.grid.width,
+        ) else {
+            return 0;
+        };
+        let Some((z0, z1)) = cell_span(
+            rect.min.z - radius,
+            rect.max.z + radius,
+            self.grid.origin.z,
+            self.grid.cell_size,
+            self.grid.height,
+        ) else {
+            return 0;
+        };
+        let (max_step, agent_height) = (self.config.max_step, self.config.agent_height);
+        let width = self.grid.width;
+        let mut touched = 0;
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let i = z * width + x;
+                if !blocks_vertically(&rect, self.ground[i], max_step, agent_height) {
+                    continue;
+                }
+                let hits = self.obstacle_hits[i];
+                let next = if delta > 0 {
+                    hits.saturating_add(1)
+                } else {
+                    hits.saturating_sub(1)
+                };
+                if next != hits {
+                    self.obstacle_hits[i] = next;
+                    self.apply_cell(i);
+                    touched += 1;
+                }
+            }
+        }
+        touched
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1573,5 +2077,436 @@ mod tests {
                 }
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Baking
+    // -----------------------------------------------------------------
+
+    fn flat_field(size: usize) -> Heightfield {
+        Heightfield::flat(Vec3::ZERO, size, 1.0, 0.0)
+    }
+
+    /// A baker over a `width` x `height` flat area, one world unit per cell.
+    fn baker_for(width: usize, height: usize, config: NavBakeConfig) -> NavBaker {
+        let field = flat_field(width.max(height) + 1);
+        NavBaker::bake(
+            AABB::new(Vec3::ZERO, Vec3::new(width as f32, 4.0, height as f32)),
+            config,
+            &field,
+        )
+    }
+
+    fn box3(min: Vec3, max: Vec3) -> AABB {
+        AABB::new(min, max)
+    }
+
+    #[test]
+    fn bake_wall_and_door_fixture() {
+        let mut baker = baker_for(
+            24,
+            16,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        // Wall at x = 10 with a door gap at z = 6..8.
+        baker.add_obstacle(box3(
+            Vec3::new(10.0, -1.0, 2.0),
+            Vec3::new(11.0, 3.0, 6.0),
+        ));
+        baker.add_obstacle(box3(
+            Vec3::new(10.0, -1.0, 8.0),
+            Vec3::new(11.0, 3.0, 12.0),
+        ));
+        let door = baker.add_obstacle(box3(
+            Vec3::new(10.0, -1.0, 6.0),
+            Vec3::new(11.0, 3.0, 8.0),
+        ));
+
+        let start = Vec3::new(1.5, 0.0, 7.0);
+        let goal = Vec3::new(22.5, 0.0, 7.0);
+        let crosses_door = |path: &NavPath| {
+            path.cells
+                .iter()
+                .any(|&(x, z)| x == 10 && (6..8).contains(&z))
+        };
+
+        let closed = baker
+            .grid()
+            .find_path(start, goal)
+            .expect("there is a route around the wall");
+        assert!(
+            !crosses_door(&closed),
+            "closed door was crossed: {:?}",
+            closed.cells
+        );
+        assert!(
+            closed
+                .cells
+                .iter()
+                .any(|&(x, z)| x == 10 && !(6..8).contains(&z)),
+            "closed-door path must round the wall: {:?}",
+            closed.cells
+        );
+
+        assert!(baker.set_obstacle_enabled(door, false));
+        let open = baker
+            .grid()
+            .find_path(start, goal)
+            .expect("the open door is a route");
+        assert!(
+            crosses_door(&open),
+            "open door was not used: {:?}",
+            open.cells
+        );
+        assert!(open.cost < closed.cost);
+
+        assert!(baker.set_obstacle_enabled(door, true));
+        let reclosed = baker.grid().find_path(start, goal).expect("detour again");
+        assert!(!crosses_door(&reclosed), "re-closed door was crossed");
+    }
+
+    #[test]
+    fn bake_narrow_gap_is_blocked_by_agent_radius() {
+        let walls = [
+            box3(Vec3::new(0.0, -1.0, 0.0), Vec3::new(8.0, 3.0, 4.0)),
+            box3(Vec3::new(0.0, -1.0, 5.0), Vec3::new(8.0, 3.0, 8.0)),
+        ];
+        let mut wide = baker_for(
+            8,
+            8,
+            NavBakeConfig {
+                agent_radius: 0.6,
+                ..Default::default()
+            },
+        );
+        let mut thin = baker_for(
+            8,
+            8,
+            NavBakeConfig {
+                agent_radius: 0.2,
+                ..Default::default()
+            },
+        );
+        for wall in walls {
+            wide.add_obstacle(wall);
+            thin.add_obstacle(wall);
+        }
+        let start = Vec3::new(4.5, 0.0, 1.5);
+        let goal = Vec3::new(4.5, 0.0, 6.5);
+        assert!(
+            wide.grid().find_path(start, goal).is_none(),
+            "a 0.6 radius agent must not fit a 1-unit gap"
+        );
+        assert!(
+            thin.grid().find_path(start, goal).is_some(),
+            "a 0.2 radius agent fits the same gap"
+        );
+    }
+
+    #[test]
+    fn bake_zero_agent_radius_is_valid_and_does_not_dilate() {
+        let wall = box3(Vec3::new(10.0, -1.0, 0.0), Vec3::new(11.0, 3.0, 4.0));
+
+        let mut bare = baker_for(
+            12,
+            4,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        bare.add_obstacle(wall);
+        assert!(!bare.grid().is_walkable(10, 0));
+        assert!(bare.grid().is_walkable(9, 0));
+        assert!(bare.grid().is_walkable(11, 0));
+
+        let mut padded = baker_for(
+            12,
+            4,
+            NavBakeConfig {
+                agent_radius: 0.6,
+                ..Default::default()
+            },
+        );
+        padded.add_obstacle(wall);
+        assert!(!padded.grid().is_walkable(9, 0));
+        assert!(!padded.grid().is_walkable(10, 0));
+        assert!(!padded.grid().is_walkable(11, 0));
+        assert!(padded.grid().is_walkable(8, 0));
+    }
+
+    #[test]
+    fn bake_respects_height_clearance_and_step_height() {
+        let mut baker = baker_for(
+            6,
+            6,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                agent_height: 1.8,
+                max_step: 0.3,
+                ..Default::default()
+            },
+        );
+        // A bridge above the agent's head does not block.
+        baker.add_obstacle(box3(
+            Vec3::new(0.0, 2.5, 2.0),
+            Vec3::new(6.0, 3.0, 3.0),
+        ));
+        assert!(baker.grid().is_walkable(3, 2));
+        // A kerb below the step height does not block.
+        baker.add_obstacle(box3(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(6.0, 0.2, 5.0),
+        ));
+        assert!(baker.grid().is_walkable(3, 4));
+        // A wall spanning the agent's body does.
+        baker.add_obstacle(box3(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(6.0, 2.0, 1.0),
+        ));
+        assert!(!baker.grid().is_walkable(3, 0));
+    }
+
+    #[test]
+    fn bake_overlapping_colliders_are_counted() {
+        let mut baker = baker_for(
+            10,
+            4,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let a = baker.add_obstacle(box3(
+            Vec3::new(2.0, -1.0, 0.0),
+            Vec3::new(5.0, 2.0, 4.0),
+        ));
+        let b = baker.add_obstacle(box3(
+            Vec3::new(3.0, -1.0, 0.0),
+            Vec3::new(6.0, 2.0, 4.0),
+        ));
+        for x in 3..5 {
+            assert!(!baker.grid().is_walkable(x, 0));
+        }
+        assert!(baker.remove_obstacle(a));
+        for x in 3..5 {
+            assert!(
+                !baker.grid().is_walkable(x, 0),
+                "cell {x} is still covered by the other collider"
+            );
+        }
+        assert!(!baker.grid().is_walkable(5, 0));
+        assert!(baker.grid().is_walkable(2, 0));
+        assert!(baker.remove_obstacle(b));
+        for x in 0..10 {
+            assert!(baker.grid().is_walkable(x, 0));
+        }
+        assert!(!baker.remove_obstacle(a), "removing twice must fail");
+    }
+
+    #[test]
+    fn bake_normalises_inverted_rectangles() {
+        let config = NavBakeConfig {
+            agent_radius: 0.0,
+            ..Default::default()
+        };
+        let mut normal = baker_for(8, 8, config);
+        let mut inverted = baker_for(8, 8, config);
+        normal.add_obstacle(box3(
+            Vec3::new(2.0, -1.0, 3.0),
+            Vec3::new(5.0, 2.0, 6.0),
+        ));
+        inverted.add_obstacle(box3(
+            Vec3::new(5.0, 2.0, 3.0),
+            Vec3::new(2.0, -1.0, 6.0),
+        ));
+        for z in 0..8 {
+            for x in 0..8 {
+                assert_eq!(
+                    normal.grid().is_walkable(x, z),
+                    inverted.grid().is_walkable(x, z),
+                    "cell ({x}, {z})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bake_non_finite_obstacle_blocks_conservatively() {
+        let mut baker = baker_for(
+            8,
+            8,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let id = baker.add_obstacle(box3(
+            Vec3::new(f32::NAN, -1.0, 3.0),
+            Vec3::new(4.0, 2.0, 4.0),
+        ));
+        for x in 0..8 {
+            assert!(
+                !baker.grid().is_walkable(x, 3),
+                "a NaN x span must block row 3 at x = {x}"
+            );
+        }
+        assert!(baker.grid().is_walkable(0, 4));
+        // The widened box is stored consistently, so removal restores it.
+        assert!(baker.remove_obstacle(id));
+        for x in 0..8 {
+            assert!(baker.grid().is_walkable(x, 3));
+        }
+    }
+
+    #[test]
+    fn bake_blocks_non_finite_heightfield_cells() {
+        let bounds = AABB::new(Vec3::ZERO, Vec3::new(4.0, 2.0, 4.0));
+
+        let mut field = flat_field(5);
+        field.heights[0] = f32::NAN;
+        let baker = NavBaker::bake(bounds, NavBakeConfig::default(), &field);
+        assert!(
+            !baker.grid().is_walkable(0, 0),
+            "a NaN sample must block its cell"
+        );
+        assert!(baker.grid().is_walkable(3, 3));
+
+        // A heightfield with no usable cell size has no ground at all.
+        let mut broken = flat_field(5);
+        broken.cell_size = f32::INFINITY;
+        let baker = NavBaker::bake(bounds, NavBakeConfig::default(), &broken);
+        for z in 0..4 {
+            for x in 0..4 {
+                assert!(
+                    !baker.grid().is_walkable(x, z),
+                    "cell ({x}, {z}) has no usable ground"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bake_blocks_cells_outside_the_heightfield() {
+        let field = flat_field(5); // covers 0..4
+        let bounds = AABB::new(Vec3::ZERO, Vec3::new(10.0, 2.0, 10.0));
+        let baker = NavBaker::bake(bounds, NavBakeConfig::default(), &field);
+        assert!(baker.grid().is_walkable(0, 0));
+        assert!(!baker.grid().is_walkable(8, 8));
+    }
+
+    #[test]
+    fn bake_blocks_steep_slopes_and_prices_walkable_ones() {
+        let bounds = AABB::new(Vec3::ZERO, Vec3::new(6.0, 12.0, 6.0));
+
+        // A 0.5 rise per cell is walkable but costs more than flat ground.
+        let mut heights = vec![0.0f32; 49];
+        for z in 0..7 {
+            for x in 0..7 {
+                heights[z * 7 + x] = match x {
+                    0 | 1 => 0.0,
+                    2 => 0.5,
+                    _ => 1.0,
+                };
+            }
+        }
+        let ramp = Heightfield::new(Vec3::ZERO, 7, 1.0, heights);
+        let baker = NavBaker::bake(bounds, NavBakeConfig::default(), &ramp);
+        assert!(baker.grid().is_walkable(1, 0));
+        assert!(
+            baker.grid().cost(1, 0) > 1.0,
+            "a sloped cell must cost more than flat ground"
+        );
+
+        // A cliff of 3 units per cell is far above `max_slope`.
+        let mut heights = vec![0.0f32; 49];
+        for z in 0..7 {
+            for x in 0..7 {
+                heights[z * 7 + x] = if x >= 2 { 3.0 } else { 0.0 };
+            }
+        }
+        let cliff = Heightfield::new(Vec3::ZERO, 7, 1.0, heights);
+        let baker = NavBaker::bake(bounds, NavBakeConfig::default(), &cliff);
+        assert!(!baker.grid().is_walkable(1, 0), "the cliff face is blocked");
+        assert!(baker.grid().is_walkable(0, 0));
+        assert!(baker.grid().is_walkable(3, 0));
+    }
+
+    #[test]
+    fn bake_incremental_door_update_touches_only_its_cells() {
+        let mut baker = baker_for(
+            24,
+            16,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        baker.add_obstacle(box3(
+            Vec3::new(10.0, -1.0, 2.0),
+            Vec3::new(11.0, 3.0, 6.0),
+        ));
+        baker.add_obstacle(box3(
+            Vec3::new(10.0, -1.0, 8.0),
+            Vec3::new(11.0, 3.0, 12.0),
+        ));
+        let door = baker.add_obstacle(box3(
+            Vec3::new(10.0, -1.0, 6.0),
+            Vec3::new(11.0, 3.0, 8.0),
+        ));
+
+        assert!(baker.set_obstacle_enabled(door, false));
+        assert_eq!(
+            baker.last_updated_cells(),
+            2,
+            "only the two door cells change"
+        );
+        assert!(baker.grid().is_walkable(10, 6) && baker.grid().is_walkable(10, 7));
+        assert!(baker.last_updated_cells() < baker.grid().cell_count());
+
+        // A full rebake from the same inputs must agree with the
+        // incrementally maintained state.
+        let (width, height) = (baker.grid().width(), baker.grid().height());
+        let snapshot = |grid: &NavGrid| -> Vec<bool> {
+            (0..grid.cell_count())
+                .map(|i| grid.is_blocked(i % width, i / width))
+                .collect()
+        };
+        let before = snapshot(baker.grid());
+        baker.rebake(&flat_field(25));
+        assert_eq!(before, snapshot(baker.grid()));
+        assert_eq!(height, 16);
+
+        // Moving the door updates both the old and the new footprint.
+        assert!(baker.set_obstacle_enabled(door, true));
+        assert!(baker.set_obstacle(
+            door,
+            box3(
+                Vec3::new(10.0, -1.0, 7.0),
+                Vec3::new(11.0, 3.0, 9.0),
+            )
+        ));
+        assert!(baker.grid().is_walkable(10, 6));
+        assert!(!baker.grid().is_walkable(10, 7));
+        assert!(!baker.grid().is_walkable(10, 8));
+    }
+
+    #[test]
+    #[should_panic(expected = "cell budget")]
+    fn bake_rejects_grids_over_the_cell_budget() {
+        let field = flat_field(2);
+        let bounds = AABB::new(Vec3::ZERO, Vec3::new(1_000_000.0, 0.0, 1_000_000.0));
+        let _ = NavBaker::bake(
+            bounds,
+            NavBakeConfig {
+                cell_size: 0.001,
+                max_cells: 1024,
+                ..Default::default()
+            },
+            &field,
+        );
     }
 }
